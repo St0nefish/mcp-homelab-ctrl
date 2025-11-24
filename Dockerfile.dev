@@ -1,0 +1,25 @@
+FROM python:3.11-slim
+
+# Install system dependencies
+RUN apt-get update && apt-get install -y \
+    openssh-client \
+    rsync \
+    docker.io \
+    && rm -rf /var/lib/apt/lists/*
+
+# Create working directory
+WORKDIR /app
+
+# Copy source code structure first
+COPY pyproject.toml /app/
+COPY ci/deployer /app/ci/deployer
+COPY ci/tests /app/ci/tests
+
+# Install Python dependencies
+RUN pip install --no-cache-dir -e '.[dev]'
+
+# Set PYTHONPATH so imports work
+ENV PYTHONPATH=/app/ci
+
+# Default command
+CMD ["/bin/bash"]

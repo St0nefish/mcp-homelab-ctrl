@@ -1,0 +1,55 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "homelab-deployer"
+version = "0.1.0"
+description = "Homelab CI/CD deployment system"
+readme = "README.md"
+requires-python = ">=3.10"
+authors = [
+    {name = "stonefish"}
+]
+
+dependencies = [
+    "click>=8.1.0",
+    "pydantic>=2.0.0",
+    "rich>=13.0.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=7.4.0",
+    "pytest-cov>=4.1.0",
+    "pytest-mock>=3.11.0",
+    "mypy>=1.5.0",
+]
+
+[project.scripts]
+homelab-deploy = "deployer.cli:cli"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["deployer*", "remote*"]
+
+[tool.pytest.ini_options]
+testpaths = ["deployer/tests"]
+python_files = "test_*.py"
+python_classes = "Test*"
+python_functions = "test_*"
+
+[tool.coverage.run]
+source = ["deployer"]
+omit = ["*/tests/*", "*/test_*"]
+
+[tool.mypy]
+python_version = "3.10"
+strict = true
+warn_return_any = true
+warn_unused_configs = true
+warn_unused_ignores = true
+disallow_untyped_defs = true
+disallow_any_unimported = true
+no_implicit_optional = true
+show_error_codes = true

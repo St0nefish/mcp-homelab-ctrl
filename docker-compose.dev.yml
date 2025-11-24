@@ -1,0 +1,20 @@
+services:
+  deployer-dev:
+    build:
+      context: .
+      dockerfile: Dockerfile.dev
+    volumes:
+      # Mount source code for live editing
+      - ./ci/deployer:/app/ci/deployer:ro
+      - ./ci/tests:/app/ci/tests:ro
+      - ./nodes:/app/nodes:ro
+      - ./secrets:/app/secrets:ro
+      - ./pyproject.toml:/app/pyproject.toml:ro
+      # Mount SSH directory for actual deployments
+      - ~/.ssh:/root/.ssh:ro
+    working_dir: /app
+    environment:
+      - PYTHONPATH=/app/ci
+    command: /bin/bash
+    stdin_open: true
+    tty: true

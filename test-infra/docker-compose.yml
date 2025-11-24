@@ -1,0 +1,15 @@
+services:
+  test-node:
+    build:
+      context: .
+      dockerfile: Dockerfile.test-node
+    hostname: test-node
+    privileged: true
+    ports:
+      - "2222:22"
+    networks:
+      - test-net
+
+networks:
+  test-net:
+    driver: bridge
