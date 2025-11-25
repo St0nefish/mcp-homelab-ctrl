@@ -1,0 +1,65 @@
+name: Build and Push Docker Image
+
+on:
+  push:
+    branches:
+      - master
+
+jobs:
+  type-check:
+    runs-on: ubuntu-latest
+    container:
+      image: catthehacker/ubuntu:act-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+
+      - name: Install dependencies
+        run: |
+          pip install -e .[dev]
+
+      - name: Run mypy type checking
+        run: |
+          mypy deployer/ remote/
+
+      - name: Run tests
+        run: |
+          pytest deployer/tests/
+
+  build:
+    needs: type-check
+    runs-on: ubuntu-latest
+    container:
+      image: catthehacker/ubuntu:act-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to Gitea Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: git.example.org
+          username: ${{ github.actor }}
+          password: ${{ secrets.PACKAGE_REGISTRY_TOKEN }}
+
+      - name: Build and push Docker image
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: ./Dockerfile
+          push: true
+          tags: |
+            git.example.org/stonefish/homelab-deployer:latest
+            git.example.org/stonefish/homelab-deployer:${{ github.sha }}
+          cache-from: |
+            type=registry,ref=git.example.org/stonefish/homelab-deployer:buildcache
+            type=registry,ref=git.example.org/stonefish/homelab-deployer:latest
+          cache-to: type=registry,ref=git.example.org/stonefish/homelab-deployer:buildcache,mode=max
