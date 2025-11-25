@@ -131,4 +131,4 @@ class TestProjectConfig:
 
         # Should not be able to modify
         with pytest.raises(ValidationError):
-            config.priority = 5  # type: ignore
+            config.priority = 5

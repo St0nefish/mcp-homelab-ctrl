@@ -12,14 +12,11 @@ WORKDIR /app
 
 # Copy source code structure first
 COPY pyproject.toml /app/
-COPY ci/deployer /app/ci/deployer
-COPY ci/tests /app/ci/tests
+COPY deployer /app/deployer
+COPY remote /app/remote
 
 # Install Python dependencies
 RUN pip install --no-cache-dir -e '.[dev]'
-
-# Set PYTHONPATH so imports work
-ENV PYTHONPATH=/app/ci
 
 # Default command
 CMD ["/bin/bash"]
