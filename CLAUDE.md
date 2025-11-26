@@ -26,9 +26,29 @@ make clean         # Clean up containers and caches
 - `remote/` - Scripts deployed to target nodes (docker_manager.py)
 - Tests use pytest with `integration` marker for DinD tests
 
+## Project Configuration
+
+Each project has a `deploy.json` file with these fields:
+
+```json
+{
+  "enabled": true,        // Deploy this project (default: true)
+  "pull": true,           // Pull images before deploy (default: true)
+  "path": "/path/on/host",
+  "owner": "user",
+  "group": "group",
+  "priority": 1,          // Lower = deploy first (default: 1)
+  "services": [],         // Specific services to deploy (default: all)
+  "datasets": []          // ZFS datasets to create
+}
+```
+
 ## Key Features
 
 - Git-crypt support for encrypted secrets (`unlock-secrets` command)
 - Environment variable merging (global → node → project, env and secrets)
 - Docker Compose deployment with change detection
-- `--pull/--no-pull` flag for image updates (default: pull)
+- Image pulling with project-level control (`"pull": false` in deploy.json)
+- CLI override: `--pull` or `--no-pull` flags override all project configs
+- Priority-based deployment ordering
+- ZFS dataset preparation
