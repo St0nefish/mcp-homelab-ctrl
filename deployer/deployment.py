@@ -105,7 +105,7 @@ class Deployer:
             # Step 7: Run health checks if available
             self._run_health_checks()
 
-            log_success(f"✓ {self._project} deployed successfully")
+            log_success(f"{self._project} deployed successfully")
 
         finally:
             self._ssh.close()
