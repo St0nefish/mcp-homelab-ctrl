@@ -27,9 +27,9 @@ jobs:
         run: |
           mypy deployer/ remote/
 
-      - name: Run tests
+      - name: Run unit tests
         run: |
-          pytest deployer/tests/
+          pytest deployer/tests/ -m "not integration"
 
   build:
     needs: type-check

@@ -250,8 +250,8 @@ def test_fixtures_dir(tmp_path: Path) -> Path:
     # Create nodes directory structure
     nodes_dir = tmp_path / "nodes"
 
-    # Copy test-node fixtures
-    shutil.copytree(FIXTURES_DIR / "test-node", nodes_dir / "test-node")
+    # Copy test-node fixtures (fixtures are under nodes/test-node)
+    shutil.copytree(FIXTURES_DIR / "nodes" / "test-node", nodes_dir / "test-node")
 
     # Create remote utilities directory
     remote_dir = tmp_path / "remote"
