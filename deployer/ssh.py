@@ -215,9 +215,9 @@ class SSHClient:
         """
         log_step(f"Syncing remote utilities to {self.target}:{remote_utils_dir}")
 
-        # Ensure remote directory exists
+        # Ensure remote directory exists and is writable by connecting user
         self.run_remote(
-            f"sudo mkdir -p {remote_utils_dir} && sudo chmod 755 {remote_utils_dir}",
+            f"sudo mkdir -p {remote_utils_dir} && sudo chown {self._user}:{self._user} {remote_utils_dir} && sudo chmod 755 {remote_utils_dir}",
             hide_output=True,
         )
 

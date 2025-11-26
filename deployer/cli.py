@@ -128,8 +128,6 @@ def setup_ssh(nodes: tuple[str, ...], key: str | None, ssh_dir: Path | None) -> 
     # Write SSH key only if provided
     if key:
         key_path: Path = ssh_dir / "id_rsa"
-        # Debug: show key stats
-        log_info(f"SSH key length: {len(key)}, starts with: {key[:30]!r}...")
         # Ensure key ends with newline (required for SSH)
         key_content = key if key.endswith("\n") else key + "\n"
         key_path.write_text(key_content, encoding="utf-8")
