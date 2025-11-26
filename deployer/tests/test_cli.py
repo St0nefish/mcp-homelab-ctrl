@@ -183,7 +183,7 @@ class TestSetupSshCommand:
                     # Should write key file
                     key_path = ssh_dir / "id_rsa"
                     assert key_path.exists()
-                    assert key_path.read_text() == "my-secret-key"
+                    assert key_path.read_text() == "my-secret-key\n"
 
     def test_setup_ssh_without_key_uses_agent(self, tmp_path: Path) -> None:
         """Test setup-ssh uses SSH agent when no key provided."""
