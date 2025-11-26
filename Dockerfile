@@ -9,6 +9,8 @@ RUN apt-get update && apt-get install -y \
     git \
     curl \
     ca-certificates \
+    nodejs \
+    npm \
     && rm -rf /var/lib/apt/lists/*
 
 # Install Docker CLI and Compose plugin from official Docker repo
