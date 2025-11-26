@@ -1,0 +1,24 @@
+services:
+  app:
+    image: alpine:latest
+    container_name: test-app-with-env
+    command: ["sh", "-c", "env | sort && sleep 3600"]
+    environment:
+      # Global env vars
+      - GLOBAL_VAR=${GLOBAL_VAR:-NOT_SET}
+      # Node env vars
+      - NODE_VAR=${NODE_VAR:-NOT_SET}
+      # Project env vars
+      - PROJECT_VAR=${PROJECT_VAR:-NOT_SET}
+      # Override test (should be project_secret_value - last one wins)
+      - OVERRIDE_TEST=${OVERRIDE_TEST:-NOT_SET}
+      # Global secrets
+      - GLOBAL_SECRET=${GLOBAL_SECRET:-NOT_SET}
+      # Node secrets
+      - NODE_SECRET=${NODE_SECRET:-NOT_SET}
+      # Project secrets
+      - PROJECT_SECRET=${PROJECT_SECRET:-NOT_SET}
+      # Secret override test (should be project_secret_value - last one wins)
+      - SECRET_OVERRIDE=${SECRET_OVERRIDE:-NOT_SET}
+      # Project base path (injected by deployer)
+      - PROJECT_BASE_PATH=${PROJECT_BASE_PATH:-NOT_SET}

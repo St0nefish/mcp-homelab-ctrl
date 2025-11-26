@@ -8,10 +8,11 @@ from pathlib import Path
 
 import click
 
-from .config import NodeName, ProjectName
+from .config import NodeConfig, NodeName, ProjectName
 from .deployment import Deployer
 from .node_deployment import NodeDeployer
 from .output import log_error, log_info, log_step, log_success
+from .ssh import SSHClient
 from .validation import ComposeValidator
 
 
@@ -97,7 +98,14 @@ def validate(node: str, project: str) -> None:
     required=False,
     help="SSH private key (or set SSH_KEY env var). If not provided, uses SSH agent.",
 )
-def setup_ssh(nodes: tuple[str, ...], key: str | None) -> None:
+@click.option(
+    "--ssh-dir",
+    type=click.Path(path_type=Path),
+    default=None,
+    hidden=True,
+    help="SSH directory (defaults to ~/.ssh, used for testing).",
+)
+def setup_ssh(nodes: tuple[str, ...], key: str | None, ssh_dir: Path | None) -> None:
     """
     Configure SSH for CI/CD deployment and sync remote utilities.
 
@@ -112,8 +120,9 @@ def setup_ssh(nodes: tuple[str, ...], key: str | None) -> None:
     """
     log_step("Configuring SSH...")
 
-    # Setup SSH directory
-    ssh_dir: Path = Path.home() / ".ssh"
+    # Setup SSH directory (default to ~/.ssh)
+    if ssh_dir is None:
+        ssh_dir = Path.home() / ".ssh"
     ssh_dir.mkdir(mode=0o700, exist_ok=True)
 
     # Write SSH key only if provided
@@ -127,16 +136,12 @@ def setup_ssh(nodes: tuple[str, ...], key: str | None) -> None:
 
     # Remote utilities directory
     remote_utils_path = "/opt/homelab/bin"
-    local_utils_dir: Path = Path("remote")
+    # Look for remote utilities in Docker image location first, then local
+    docker_utils_dir: Path = Path("/opt/deployer/remote")
+    local_utils_dir: Path = docker_utils_dir if docker_utils_dir.exists() else Path("remote")
 
     # Add host keys and sync utilities for each node
     for node in nodes:
-        node_name = NodeName(node)
-
-        # Read hostname from deploy.json
-        from .config import NodeConfig
-        from .ssh import SSHClient
-
         node_config_path: Path = Path(f"nodes/{node}/deploy.json")
 
         if not node_config_path.exists():

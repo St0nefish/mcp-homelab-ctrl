@@ -1,0 +1,6 @@
+{
+  "enabled": true,
+  "path": "/opt/homelab/deployments/test-app-basic",
+  "owner": "deploy",
+  "group": "deploy"
+}

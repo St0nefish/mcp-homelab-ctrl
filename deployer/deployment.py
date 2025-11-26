@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import subprocess
 from pathlib import Path
 from typing import Literal
 
@@ -220,8 +221,6 @@ class Deployer:
         log_step("Running health checks...")
 
         try:
-            import subprocess
-
             result = subprocess.run(
                 [str(test_script), self._ssh.target],
                 check=True,

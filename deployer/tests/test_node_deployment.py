@@ -1,0 +1,260 @@
+"""Tests for node-level deployment orchestration."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from unittest.mock import MagicMock, patch, call
+
+import pytest
+
+from deployer.node_deployment import NodeDeployer, ProjectInfo
+from deployer.config import NodeName, ProjectName
+
+
+class TestProjectInfo:
+    """Tests for ProjectInfo dataclass."""
+
+    def test_project_info_creation(self) -> None:
+        """Test ProjectInfo can be created with all fields."""
+        info = ProjectInfo(
+            name=ProjectName("myapp"),
+            priority=10,
+            enabled=True,
+        )
+
+        assert info.name == "myapp"
+        assert info.priority == 10
+        assert info.enabled is True
+
+    def test_project_info_frozen(self) -> None:
+        """Test ProjectInfo is immutable (frozen dataclass)."""
+        info = ProjectInfo(
+            name=ProjectName("myapp"),
+            priority=10,
+            enabled=True,
+        )
+
+        with pytest.raises(AttributeError):
+            info.priority = 20  # type: ignore[misc]
+
+
+class TestNodeDeployerInit:
+    """Tests for NodeDeployer initialization."""
+
+    def test_init_with_node_only(self) -> None:
+        """Test initialization with just node name."""
+        deployer = NodeDeployer(node=NodeName("testnode"))
+
+        assert deployer._node == "testnode"
+        assert deployer._root == Path.cwd()
+
+    def test_init_with_root_dir(self) -> None:
+        """Test initialization with custom root directory."""
+        deployer = NodeDeployer(
+            node=NodeName("testnode"),
+            root_dir=Path("/custom/root"),
+        )
+
+        assert deployer._node == "testnode"
+        assert deployer._root == Path("/custom/root")
+
+
+class TestDiscoverProjects:
+    """Tests for _discover_projects method."""
+
+    def test_discover_projects_finds_valid_projects(self, tmp_path: Path) -> None:
+        """Test that valid projects with deploy.json are discovered."""
+        # Setup: create node directory structure
+        node_dir = tmp_path / "nodes" / "testnode"
+
+        # Project 1: valid (ProjectConfig requires path, owner, group)
+        proj1_dir = node_dir / "webapp"
+        proj1_dir.mkdir(parents=True)
+        (proj1_dir / "docker-compose.yml").write_text("version: '3'")
+        (proj1_dir / "deploy.json").write_text(
+            '{"priority": 10, "enabled": true, "path": "/opt/webapp", "owner": "app", "group": "app"}'
+        )
+
+        # Project 2: valid but disabled
+        proj2_dir = node_dir / "database"
+        proj2_dir.mkdir(parents=True)
+        (proj2_dir / "docker-compose.yml").write_text("version: '3'")
+        (proj2_dir / "deploy.json").write_text(
+            '{"priority": 5, "enabled": false, "path": "/opt/db", "owner": "db", "group": "db"}'
+        )
+
+        deployer = NodeDeployer(node=NodeName("testnode"), root_dir=tmp_path)
+        projects = deployer._discover_projects()
+
+        assert len(projects) == 2
+
+        # Check both projects found (sorted alphabetically by name)
+        names = [p.name for p in projects]
+        assert "database" in names
+        assert "webapp" in names
+
+    def test_discover_projects_skips_missing_deploy_json(self, tmp_path: Path) -> None:
+        """Test that projects without deploy.json are skipped."""
+        node_dir = tmp_path / "nodes" / "testnode"
+
+        # Project with docker-compose but no deploy.json
+        proj_dir = node_dir / "incomplete"
+        proj_dir.mkdir(parents=True)
+        (proj_dir / "docker-compose.yml").write_text("version: '3'")
+
+        deployer = NodeDeployer(node=NodeName("testnode"), root_dir=tmp_path)
+        projects = deployer._discover_projects()
+
+        assert len(projects) == 0
+
+    def test_discover_projects_skips_invalid_deploy_json(self, tmp_path: Path) -> None:
+        """Test that projects with invalid deploy.json are skipped."""
+        node_dir = tmp_path / "nodes" / "testnode"
+
+        proj_dir = node_dir / "broken"
+        proj_dir.mkdir(parents=True)
+        (proj_dir / "docker-compose.yml").write_text("version: '3'")
+        (proj_dir / "deploy.json").write_text("not valid json {{{")
+
+        deployer = NodeDeployer(node=NodeName("testnode"), root_dir=tmp_path)
+        projects = deployer._discover_projects()
+
+        assert len(projects) == 0
+
+    def test_discover_projects_empty_node(self, tmp_path: Path) -> None:
+        """Test discovery on node with no projects."""
+        node_dir = tmp_path / "nodes" / "emptynode"
+        node_dir.mkdir(parents=True)
+
+        deployer = NodeDeployer(node=NodeName("emptynode"), root_dir=tmp_path)
+        projects = deployer._discover_projects()
+
+        assert len(projects) == 0
+
+
+class TestGroupByPriority:
+    """Tests for _group_by_priority method."""
+
+    def test_group_by_priority_basic(self) -> None:
+        """Test grouping projects by priority."""
+        deployer = NodeDeployer(node=NodeName("testnode"))
+
+        projects = [
+            ProjectInfo(name=ProjectName("low"), priority=100, enabled=True),
+            ProjectInfo(name=ProjectName("high"), priority=10, enabled=True),
+            ProjectInfo(name=ProjectName("medium"), priority=50, enabled=True),
+            ProjectInfo(name=ProjectName("also_high"), priority=10, enabled=True),
+        ]
+
+        grouped = deployer._group_by_priority(projects)
+
+        assert len(grouped) == 3
+        assert len(grouped[10]) == 2  # high and also_high
+        assert len(grouped[50]) == 1  # medium
+        assert len(grouped[100]) == 1  # low
+
+    def test_group_by_priority_empty(self) -> None:
+        """Test grouping empty list."""
+        deployer = NodeDeployer(node=NodeName("testnode"))
+
+        grouped = deployer._group_by_priority([])
+
+        assert grouped == {}
+
+
+class TestDeployAll:
+    """Tests for deploy_all method."""
+
+    def test_deploy_all_no_projects(self, tmp_path: Path) -> None:
+        """Test deploy_all with no projects logs warning."""
+        node_dir = tmp_path / "nodes" / "emptynode"
+        node_dir.mkdir(parents=True)
+
+        deployer = NodeDeployer(node=NodeName("emptynode"), root_dir=tmp_path)
+
+        # Should not raise, just warn
+        deployer.deploy_all()
+
+    def test_deploy_all_skips_disabled(self, tmp_path: Path) -> None:
+        """Test that disabled projects are skipped."""
+        node_dir = tmp_path / "nodes" / "testnode"
+
+        proj_dir = node_dir / "disabled_app"
+        proj_dir.mkdir(parents=True)
+        (proj_dir / "docker-compose.yml").write_text("version: '3'")
+        (proj_dir / "deploy.json").write_text('{"priority": 10, "enabled": false}')
+
+        deployer = NodeDeployer(node=NodeName("testnode"), root_dir=tmp_path)
+
+        with patch.object(deployer, '_discover_projects') as mock_discover:
+            mock_discover.return_value = [
+                ProjectInfo(name=ProjectName("disabled_app"), priority=10, enabled=False)
+            ]
+
+            # Should not create a Deployer for disabled project
+            with patch("deployer.node_deployment.Deployer") as mock_deployer_class:
+                deployer.deploy_all()
+                mock_deployer_class.assert_not_called()
+
+    def test_deploy_all_priority_order(self, tmp_path: Path) -> None:
+        """Test that projects are deployed in priority order (lower first)."""
+        deployer = NodeDeployer(node=NodeName("testnode"), root_dir=tmp_path)
+
+        deploy_order: list[str] = []
+
+        with patch.object(deployer, '_discover_projects') as mock_discover:
+            mock_discover.return_value = [
+                ProjectInfo(name=ProjectName("low_priority"), priority=100, enabled=True),
+                ProjectInfo(name=ProjectName("high_priority"), priority=10, enabled=True),
+                ProjectInfo(name=ProjectName("medium_priority"), priority=50, enabled=True),
+            ]
+
+            def track_deploy(node: str, project: str, root: Path) -> MagicMock:
+                mock = MagicMock()
+                def deploy_side_effect() -> None:
+                    deploy_order.append(project)
+                mock.deploy.side_effect = deploy_side_effect
+                return mock
+
+            with patch("deployer.node_deployment.Deployer", side_effect=track_deploy):
+                deployer.deploy_all()
+
+        # Should be: high (10), medium (50), low (100)
+        assert deploy_order == ["high_priority", "medium_priority", "low_priority"]
+
+    def test_deploy_all_stops_on_failure(self, tmp_path: Path) -> None:
+        """Test that deploy_all stops when a project fails (log_error raises SystemExit)."""
+        deployer = NodeDeployer(node=NodeName("testnode"), root_dir=tmp_path)
+
+        with patch.object(deployer, '_discover_projects') as mock_discover:
+            mock_discover.return_value = [
+                ProjectInfo(name=ProjectName("will_fail"), priority=10, enabled=True),
+                ProjectInfo(name=ProjectName("will_succeed"), priority=20, enabled=True),
+            ]
+
+            mock_deployer = MagicMock()
+            mock_deployer.deploy.side_effect = SystemExit(1)
+
+            with patch("deployer.node_deployment.Deployer", return_value=mock_deployer):
+                # Should raise SystemExit because log_error always raises
+                with pytest.raises(SystemExit):
+                    deployer.deploy_all()
+
+    def test_deploy_all_creates_deployer_correctly(self, tmp_path: Path) -> None:
+        """Test that Deployer is created with correct arguments."""
+        deployer = NodeDeployer(node=NodeName("testnode"), root_dir=tmp_path)
+
+        with patch.object(deployer, '_discover_projects') as mock_discover:
+            mock_discover.return_value = [
+                ProjectInfo(name=ProjectName("myapp"), priority=10, enabled=True),
+            ]
+
+            with patch("deployer.node_deployment.Deployer") as mock_deployer_class:
+                mock_deployer_class.return_value = MagicMock()
+                deployer.deploy_all()
+
+                mock_deployer_class.assert_called_once_with(
+                    NodeName("testnode"),
+                    ProjectName("myapp"),
+                    tmp_path,
+                )

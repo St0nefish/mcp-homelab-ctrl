@@ -51,3 +51,4 @@ ENV/
 # OS
 .DS_Store
 Thumbs.db
+deployer/tests/integration/ssh_keys/

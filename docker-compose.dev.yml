@@ -5,6 +5,8 @@ services:
       dockerfile: Dockerfile.dev
     volumes:
       # Mount source code for live editing
+      - ./deployer:/app/deployer:ro
+      - ./remote:/app/remote:ro
       - ./ci/deployer:/app/ci/deployer:ro
       - ./ci/tests:/app/ci/tests:ro
       - ./nodes:/app/nodes:ro

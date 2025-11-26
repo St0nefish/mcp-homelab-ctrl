@@ -38,6 +38,9 @@ testpaths = ["deployer/tests"]
 python_files = "test_*.py"
 python_classes = "Test*"
 python_functions = "test_*"
+markers = [
+    "integration: marks tests as integration tests (require DinD container)",
+]
 
 [tool.coverage.run]
 source = ["deployer"]

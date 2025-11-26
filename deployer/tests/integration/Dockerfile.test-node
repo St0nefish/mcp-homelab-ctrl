@@ -1,0 +1,44 @@
+# Docker-in-Docker container with SSH for integration testing
+# Simulates a deployment target node with Docker and SSH access
+
+FROM docker:dind
+
+# Install OpenSSH server, Python, and sudo
+RUN apk add --no-cache \
+    openssh-server \
+    python3 \
+    py3-pip \
+    rsync \
+    bash \
+    sudo
+
+# Configure SSH server
+RUN mkdir -p /var/run/sshd \
+    && ssh-keygen -A \
+    && sed -i 's/#PermitRootLogin.*/PermitRootLogin yes/' /etc/ssh/sshd_config \
+    && sed -i 's/#PubkeyAuthentication.*/PubkeyAuthentication yes/' /etc/ssh/sshd_config \
+    && sed -i 's/#PasswordAuthentication.*/PasswordAuthentication no/' /etc/ssh/sshd_config
+
+# Create deploy user with passwordless sudo and docker group access
+# Note: -D creates user without password, but we need to unlock the account for SSH
+RUN adduser -D -s /bin/bash deploy \
+    && passwd -u deploy \
+    && echo "deploy ALL=(ALL) NOPASSWD:ALL" >> /etc/sudoers \
+    && addgroup deploy docker \
+    && mkdir -p /home/deploy/.ssh \
+    && chmod 700 /home/deploy/.ssh \
+    && chown -R deploy:deploy /home/deploy/.ssh
+
+# Create directories for remote utilities and deployments
+RUN mkdir -p /opt/homelab/bin \
+    && mkdir -p /opt/homelab/deployments \
+    && chown -R deploy:deploy /opt/homelab
+
+# Expose SSH port
+EXPOSE 22
+
+# Copy entrypoint script
+COPY entrypoint.sh /entrypoint.sh
+RUN chmod +x /entrypoint.sh
+
+ENTRYPOINT ["/entrypoint.sh"]
