@@ -90,6 +90,71 @@ def validate(node: str, project: str) -> None:
     validator.validate()
 
 
+@cli.command(name="unlock-secrets")
+@click.option(
+    "--key",
+    envvar="GIT_CRYPT_KEY",
+    required=True,
+    help="Base64-encoded git-crypt key (or set GIT_CRYPT_KEY env var).",
+)
+def unlock_secrets(key: str) -> None:
+    """
+    Unlock git-crypt encrypted secrets.
+
+    The key should be base64-encoded. This is typically set as a CI secret.
+
+    Examples:
+        GIT_CRYPT_KEY="..." homelab-deploy unlock-secrets
+        homelab-deploy unlock-secrets --key "base64-encoded-key"
+    """
+    import base64
+    import tempfile
+
+    log_step("Unlocking git-crypt secrets...")
+
+    # Decode the base64 key
+    try:
+        key_bytes = base64.b64decode(key)
+    except Exception as e:
+        log_error(f"Failed to decode base64 key: {e}")
+
+    # Write to temp file
+    with tempfile.NamedTemporaryFile(delete=False) as f:
+        f.write(key_bytes)
+        key_file = f.name
+
+    try:
+        # Run git-crypt unlock
+        result = subprocess.run(
+            ["git-crypt", "unlock", key_file],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+
+        log_success("Secrets unlocked")
+
+        # Show status for verification
+        status_result = subprocess.run(
+            ["git-crypt", "status"],
+            capture_output=True,
+            text=True,
+        )
+        # Count decrypted files
+        decrypted = [
+            line for line in status_result.stdout.split("\n")
+            if "secrets/" in line and "not encrypted" not in line.lower()
+        ]
+        if decrypted:
+            log_info(f"Decrypted {len(decrypted)} secret file(s)")
+
+    except subprocess.CalledProcessError as e:
+        log_error(f"git-crypt unlock failed: {e.stderr}")
+    finally:
+        # Clean up key file
+        Path(key_file).unlink(missing_ok=True)
+
+
 @cli.command(name="setup-ssh")
 @click.argument("nodes", nargs=-1, required=True)
 @click.option(

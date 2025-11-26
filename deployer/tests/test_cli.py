@@ -285,3 +285,122 @@ class TestSetupSshCommand:
         result = runner.invoke(cli, ["setup-ssh"])
 
         assert result.exit_code != 0
+
+
+class TestUnlockSecretsCommand:
+    """Tests for unlock-secrets command."""
+
+    def test_unlock_secrets_success(self, tmp_path: Path) -> None:
+        """Test unlock-secrets successfully unlocks git-crypt."""
+        import base64
+
+        runner = CliRunner()
+
+        # Create a fake base64-encoded key
+        fake_key = base64.b64encode(b"fake-git-crypt-key-content").decode()
+
+        with runner.isolated_filesystem(temp_dir=tmp_path):
+            with patch("deployer.cli.subprocess.run") as mock_run:
+                # Mock successful git-crypt unlock and status
+                mock_run.return_value = MagicMock(
+                    stdout="secrets/charlie/node.env: encrypted\n",
+                    stderr="",
+                    returncode=0,
+                )
+
+                result = runner.invoke(cli, ["unlock-secrets", "--key", fake_key])
+
+                assert result.exit_code == 0
+                assert "Secrets unlocked" in result.output
+
+                # Verify git-crypt unlock was called
+                calls = mock_run.call_args_list
+                assert any("git-crypt" in str(call) and "unlock" in str(call) for call in calls)
+
+    def test_unlock_secrets_from_env_var(self, tmp_path: Path) -> None:
+        """Test unlock-secrets reads key from GIT_CRYPT_KEY env var."""
+        import base64
+
+        runner = CliRunner()
+
+        fake_key = base64.b64encode(b"fake-key").decode()
+
+        with runner.isolated_filesystem(temp_dir=tmp_path):
+            with patch("deployer.cli.subprocess.run") as mock_run:
+                mock_run.return_value = MagicMock(stdout="", stderr="", returncode=0)
+
+                result = runner.invoke(
+                    cli,
+                    ["unlock-secrets"],
+                    env={"GIT_CRYPT_KEY": fake_key},
+                )
+
+                assert result.exit_code == 0
+
+    def test_unlock_secrets_invalid_base64(self) -> None:
+        """Test unlock-secrets fails with invalid base64 key."""
+        runner = CliRunner()
+
+        result = runner.invoke(cli, ["unlock-secrets", "--key", "not-valid-base64!!!"])
+
+        # Should fail due to base64 decode error
+        assert result.exit_code != 0
+
+    def test_unlock_secrets_git_crypt_failure(self, tmp_path: Path) -> None:
+        """Test unlock-secrets handles git-crypt failure."""
+        import base64
+        import subprocess
+
+        runner = CliRunner()
+
+        fake_key = base64.b64encode(b"wrong-key").decode()
+
+        with runner.isolated_filesystem(temp_dir=tmp_path):
+            with patch("deployer.cli.subprocess.run") as mock_run:
+                error = subprocess.CalledProcessError(1, "git-crypt")
+                error.stderr = "Error: key is invalid"
+                mock_run.side_effect = error
+
+                result = runner.invoke(cli, ["unlock-secrets", "--key", fake_key])
+
+                # Should fail (log_error raises SystemExit)
+                assert result.exit_code != 0
+
+    def test_unlock_secrets_requires_key(self) -> None:
+        """Test unlock-secrets requires key argument or env var."""
+        runner = CliRunner()
+
+        result = runner.invoke(cli, ["unlock-secrets"])
+
+        assert result.exit_code != 0
+        assert "Missing option" in result.output or "required" in result.output.lower()
+
+    def test_unlock_secrets_cleans_up_temp_file(self, tmp_path: Path) -> None:
+        """Test unlock-secrets removes temporary key file after use."""
+        import base64
+
+        runner = CliRunner()
+
+        fake_key = base64.b64encode(b"fake-key").decode()
+
+        with runner.isolated_filesystem(temp_dir=tmp_path):
+            # Track what temp files exist before/after
+            temp_dir = Path("/tmp")
+
+            with patch("deployer.cli.subprocess.run") as mock_run:
+                mock_run.return_value = MagicMock(stdout="", stderr="", returncode=0)
+
+                result = runner.invoke(cli, ["unlock-secrets", "--key", fake_key])
+
+                # Command should succeed
+                assert result.exit_code == 0
+
+                # The key file should have been cleaned up - verify by checking
+                # that no file in /tmp contains our fake key content
+                for f in temp_dir.iterdir():
+                    if f.is_file():
+                        try:
+                            content = f.read_bytes()
+                            assert b"fake-key" not in content, f"Key not cleaned up from {f}"
+                        except (PermissionError, OSError):
+                            pass  # Skip files we can't read
