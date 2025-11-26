@@ -38,13 +38,19 @@ def deploy() -> None:
     default="fast",
     help="Deployment mode",
 )
-def deploy_project(node: str, project: str, mode: str) -> None:
+@click.option(
+    "--pull/--no-pull",
+    default=True,
+    help="Pull latest images before deploying (default: --pull)",
+)
+def deploy_project(node: str, project: str, mode: str, pull: bool) -> None:
     """
     Deploy a single project.
 
     Examples:
         homelab-deploy deploy project charlie media
         homelab-deploy deploy project alpha admin --mode blue-green
+        homelab-deploy deploy project charlie media --no-pull
     """
     node_name = NodeName(node)
     project_name = ProjectName(project)
@@ -52,25 +58,31 @@ def deploy_project(node: str, project: str, mode: str) -> None:
     deployer = Deployer(node_name, project_name)
 
     if mode == "fast":
-        deployer.deploy(mode="fast")
+        deployer.deploy(mode="fast", pull=pull)
     elif mode == "blue-green":
-        deployer.deploy(mode="blue-green")
+        deployer.deploy(mode="blue-green", pull=pull)
 
 
 @deploy.command(name="node")
 @click.argument("node", type=str)
-def deploy_node(node: str) -> None:
+@click.option(
+    "--pull/--no-pull",
+    default=True,
+    help="Pull latest images before deploying (default: --pull)",
+)
+def deploy_node(node: str, pull: bool) -> None:
     """
     Deploy all enabled projects on a node.
 
     Examples:
         homelab-deploy deploy node charlie
         homelab-deploy deploy node alpha
+        homelab-deploy deploy node charlie --no-pull
     """
     node_name = NodeName(node)
 
     deployer = NodeDeployer(node_name)
-    deployer.deploy_all()
+    deployer.deploy_all(pull=pull)
 
 
 @cli.command()

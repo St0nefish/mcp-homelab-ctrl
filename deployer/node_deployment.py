@@ -35,9 +35,12 @@ class NodeDeployer:
         self._node: NodeName = node
         self._root: Path = root_dir or Path.cwd()
 
-    def deploy_all(self) -> None:
+    def deploy_all(self, pull: bool = True) -> None:
         """
         Deploy all enabled projects on the node in priority order.
+
+        Args:
+            pull: If True, pull latest images before deploying
 
         Raises:
             SystemExit: If any deployment fails
@@ -84,7 +87,7 @@ class NodeDeployer:
 
                 try:
                     deployer = Deployer(self._node, project_info.name, self._root)
-                    actions = deployer.deploy(aggregate_summary=True)
+                    actions = deployer.deploy(aggregate_summary=True, pull=pull)
                     # Merge container actions
                     all_container_actions.update(actions)
                     deployed_count += 1

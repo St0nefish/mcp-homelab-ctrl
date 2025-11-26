@@ -71,6 +71,7 @@ class Deployer:
         self,
         mode: DeployMode = "fast",
         aggregate_summary: bool = False,
+        pull: bool = True,
     ) -> ContainerActions:
         """
         Execute deployment.
@@ -79,6 +80,7 @@ class Deployer:
             mode: Deployment mode (fast or blue-green)
             aggregate_summary: If True, suppress per-project summary and return
                                container actions for aggregation at node level
+            pull: If True, pull latest images before deploying
 
         Returns:
             Dictionary mapping container names to actions (for aggregation)
@@ -117,7 +119,7 @@ class Deployer:
                 log_error("Blue-green deployment not yet implemented")
             else:
                 container_actions = self._deploy_fast(
-                    env_content, json_output=aggregate_summary
+                    env_content, json_output=aggregate_summary, pull=pull
                 )
 
             # Step 7: Run health checks if available
@@ -200,13 +202,16 @@ class Deployer:
 
         self._ssh.rsync(source, destination, exclude=exclude)
 
-    def _deploy_fast(self, env_content: str, json_output: bool = False) -> ContainerActions:
+    def _deploy_fast(
+        self, env_content: str, json_output: bool = False, pull: bool = True
+    ) -> ContainerActions:
         """
         Deploy using fast mode (direct docker compose up).
 
         Args:
             env_content: Merged environment file content
             json_output: If True, request JSON output from remote and parse it
+            pull: If True, pull latest images before deploying
 
         Returns:
             Dictionary mapping container names to actions
@@ -231,6 +236,10 @@ class Deployer:
         if self._project_config.services:
             cmd.append("--services")
             cmd.extend(self._project_config.services)
+
+        # Add pull flag
+        if not pull:
+            cmd.append("--no-pull")
 
         # Request JSON output for aggregation
         if json_output:
