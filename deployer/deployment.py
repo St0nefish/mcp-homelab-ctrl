@@ -276,8 +276,14 @@ class Deployer:
         )
         if match:
             try:
-                result: ContainerActions = json.loads(match.group(1).strip())
-                return result
+                data = json.loads(match.group(1).strip())
+                # New format: {"container_actions": {...}, "pull_results": {...}}
+                if isinstance(data, dict) and "container_actions" in data:
+                    result: ContainerActions = data["container_actions"]
+                    return result
+                # Legacy format: just container actions dict
+                if isinstance(data, dict):
+                    return dict(data)
             except json.JSONDecodeError:
                 pass
         return {}
