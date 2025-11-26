@@ -83,7 +83,7 @@ class NodeDeployer:
                 try:
                     deployer = Deployer(self._node, project_info.name, self._root)
                     deployer.deploy()
-                    log_success(f"✓ {project_info.name} deployed")
+                    log_success(f"{project_info.name} deployed")
                     deployed_count += 1
 
                 except SystemExit:
