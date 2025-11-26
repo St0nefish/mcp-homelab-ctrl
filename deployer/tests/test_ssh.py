@@ -69,13 +69,35 @@ class TestRunRemote:
         with patch("deployer.ssh.subprocess.run", return_value=mock_result) as mock_run:
             result = client.run_remote(["ls", "-la"], hide_output=True)
 
+            # List commands are joined and quoted for remote shell
             mock_run.assert_called_once_with(
-                ["ssh", "-p", "22", "testuser@example.com", "ls", "-la"],
+                ["ssh", "-p", "22", "testuser@example.com", "ls -la"],
                 check=True,
                 capture_output=True,
                 text=True,
             )
             assert result == "output"
+
+    def test_run_remote_list_command_quotes_special_chars(self) -> None:
+        """Test that list commands properly quote special shell characters like JSON."""
+        client = SSHClient(host="example.com", user="testuser")
+
+        mock_result = MagicMock()
+        mock_result.stdout = ""
+        mock_result.returncode = 0
+
+        with patch("deployer.ssh.subprocess.run", return_value=mock_result) as mock_run:
+            # Simulate passing JSON with curly braces (like ZFS properties)
+            client.run_remote(
+                ["python3", "script.py", "--properties", '{"compression": "lz4"}'],
+                hide_output=True,
+            )
+
+            # The JSON should be properly quoted to survive remote shell
+            call_args = mock_run.call_args[0][0]
+            # Should be a single quoted command string as the last arg
+            assert len(call_args) == 5  # ssh, -p, 22, user@host, "quoted command"
+            assert call_args[4] == "python3 script.py --properties '{\"compression\": \"lz4\"}'"
 
     def test_run_remote_prints_output_when_not_hidden(self, capsys: pytest.CaptureFixture[str]) -> None:
         """Test that output is printed when hide_output=False."""

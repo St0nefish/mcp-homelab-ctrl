@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shlex
 import subprocess
 import tempfile
 from pathlib import Path
@@ -51,8 +52,9 @@ class SSHClient:
         if isinstance(command, str):
             ssh_cmd: list[str] = ssh_base + [command]
         else:
-            # If list, join for remote execution
-            ssh_cmd = ssh_base + command
+            # If list, properly quote each argument for remote shell
+            quoted_cmd = " ".join(shlex.quote(arg) for arg in command)
+            ssh_cmd = ssh_base + [quoted_cmd]
 
         try:
             result = subprocess.run(
