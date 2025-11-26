@@ -588,3 +588,195 @@ class TestEnvMerging:
 
                 # Should still write .env file (with PROJECT_BASE_PATH at minimum)
                 deployer._ssh.write_remote_file.assert_called()
+
+
+class TestAggregateSummary:
+    """Tests for aggregate_summary functionality and JSON output parsing."""
+
+    def test_deploy_returns_empty_dict_by_default(self, tmp_path: Path) -> None:
+        """Test that deploy returns empty dict when aggregate_summary=False."""
+        root = create_test_configs(tmp_path)
+
+        with patch("deployer.deployment.SSHClient"):
+            with patch("deployer.deployment.ComposeValidator") as mock_validator:
+                mock_validator.return_value.validate.return_value = None
+
+                deployer = Deployer(
+                    node=NodeName("testnode"),
+                    project=ProjectName("testproject"),
+                    root_dir=root,
+                )
+
+                deployer._ssh = MagicMock()
+                deployer._ssh.run_remote.return_value = "some output"
+
+                result = deployer.deploy(aggregate_summary=False)
+
+                assert result == {}
+
+    def test_deploy_returns_container_actions_when_aggregate_summary_true(
+        self, tmp_path: Path
+    ) -> None:
+        """Test that deploy returns container actions when aggregate_summary=True."""
+        root = create_test_configs(tmp_path)
+
+        with patch("deployer.deployment.SSHClient"):
+            with patch("deployer.deployment.ComposeValidator") as mock_validator:
+                mock_validator.return_value.validate.return_value = None
+
+                deployer = Deployer(
+                    node=NodeName("testnode"),
+                    project=ProjectName("testproject"),
+                    root_dir=root,
+                )
+
+                deployer._ssh = MagicMock()
+                # Simulate JSON output from docker_manager.py
+                json_output = """▶ Validating compose configuration...
+✓ Validation passed (no warnings or errors)
+▶ Deploying with docker compose...
+__DEPLOY_RESULT_JSON__
+{"webapp-nginx": "Started", "webapp-redis": "Recreated"}
+__DEPLOY_RESULT_END__
+"""
+                deployer._ssh.run_remote.return_value = json_output
+
+                result = deployer.deploy(aggregate_summary=True)
+
+                assert result == {"webapp-nginx": "Started", "webapp-redis": "Recreated"}
+
+    def test_deploy_passes_json_output_format_when_aggregate_summary_true(
+        self, tmp_path: Path
+    ) -> None:
+        """Test that --output-format json is passed to docker_manager when aggregate_summary=True."""
+        root = create_test_configs(tmp_path)
+
+        with patch("deployer.deployment.SSHClient"):
+            with patch("deployer.deployment.ComposeValidator") as mock_validator:
+                mock_validator.return_value.validate.return_value = None
+
+                deployer = Deployer(
+                    node=NodeName("testnode"),
+                    project=ProjectName("testproject"),
+                    root_dir=root,
+                )
+
+                deployer._ssh = MagicMock()
+                deployer._ssh.run_remote.return_value = "__DEPLOY_RESULT_JSON__\n{}\n__DEPLOY_RESULT_END__"
+
+                deployer.deploy(aggregate_summary=True)
+
+                # Check that run_remote was called with --output-format json
+                run_remote_calls = deployer._ssh.run_remote.call_args_list
+                deploy_call = [c for c in run_remote_calls if "docker_manager.py" in str(c)][0]
+                cmd_args = deploy_call[0][0]
+                assert "--output-format" in cmd_args
+                assert "json" in cmd_args
+
+    def test_deploy_hides_output_when_aggregate_summary_true(
+        self, tmp_path: Path
+    ) -> None:
+        """Test that output is hidden when aggregate_summary=True."""
+        root = create_test_configs(tmp_path)
+
+        with patch("deployer.deployment.SSHClient"):
+            with patch("deployer.deployment.ComposeValidator") as mock_validator:
+                mock_validator.return_value.validate.return_value = None
+
+                deployer = Deployer(
+                    node=NodeName("testnode"),
+                    project=ProjectName("testproject"),
+                    root_dir=root,
+                )
+
+                deployer._ssh = MagicMock()
+                deployer._ssh.run_remote.return_value = "__DEPLOY_RESULT_JSON__\n{}\n__DEPLOY_RESULT_END__"
+
+                deployer.deploy(aggregate_summary=True)
+
+                # Find the docker_manager.py call and check hide_output
+                run_remote_calls = deployer._ssh.run_remote.call_args_list
+                deploy_call = [c for c in run_remote_calls if "docker_manager.py" in str(c)][0]
+                assert deploy_call[1]["hide_output"] is True
+
+    def test_parse_deploy_json_extracts_data_correctly(self, tmp_path: Path) -> None:
+        """Test that _parse_deploy_json correctly extracts JSON from output."""
+        root = create_test_configs(tmp_path)
+
+        with patch("deployer.deployment.SSHClient"):
+            deployer = Deployer(
+                node=NodeName("testnode"),
+                project=ProjectName("testproject"),
+                root_dir=root,
+            )
+
+            output = """Some prefix output
+__DEPLOY_RESULT_JSON__
+{"container1": "Started", "container2": "Running"}
+__DEPLOY_RESULT_END__
+Some suffix output"""
+
+            result = deployer._parse_deploy_json(output)
+            assert result == {"container1": "Started", "container2": "Running"}
+
+    def test_parse_deploy_json_returns_empty_on_invalid_json(
+        self, tmp_path: Path
+    ) -> None:
+        """Test that _parse_deploy_json returns empty dict on invalid JSON."""
+        root = create_test_configs(tmp_path)
+
+        with patch("deployer.deployment.SSHClient"):
+            deployer = Deployer(
+                node=NodeName("testnode"),
+                project=ProjectName("testproject"),
+                root_dir=root,
+            )
+
+            output = """__DEPLOY_RESULT_JSON__
+{invalid json}
+__DEPLOY_RESULT_END__"""
+
+            result = deployer._parse_deploy_json(output)
+            assert result == {}
+
+    def test_parse_deploy_json_returns_empty_on_missing_markers(
+        self, tmp_path: Path
+    ) -> None:
+        """Test that _parse_deploy_json returns empty dict when markers are missing."""
+        root = create_test_configs(tmp_path)
+
+        with patch("deployer.deployment.SSHClient"):
+            deployer = Deployer(
+                node=NodeName("testnode"),
+                project=ProjectName("testproject"),
+                root_dir=root,
+            )
+
+            output = "Just regular output without JSON markers"
+
+            result = deployer._parse_deploy_json(output)
+            assert result == {}
+
+    def test_deploy_disabled_project_returns_empty_dict(self, tmp_path: Path) -> None:
+        """Test that disabled projects return empty dict."""
+        root = create_test_configs(tmp_path)
+
+        # Update project config to be disabled
+        project_config = root / "nodes" / "testnode" / "testproject" / "deploy.json"
+        project_config.write_text(json.dumps({
+            "enabled": False,
+            "path": "/opt/app",
+            "owner": "appuser",
+            "group": "appgroup",
+        }))
+
+        with patch("deployer.deployment.SSHClient"):
+            deployer = Deployer(
+                node=NodeName("testnode"),
+                project=ProjectName("testproject"),
+                root_dir=root,
+            )
+
+            result = deployer.deploy(aggregate_summary=True)
+
+            assert result == {}

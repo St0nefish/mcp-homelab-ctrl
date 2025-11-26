@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import subprocess
 import sys
 from pathlib import Path
@@ -193,6 +194,12 @@ def main() -> None:
         nargs="*",
         help="Specific services to deploy (default: all)",
     )
+    deploy_parser.add_argument(
+        "--output-format",
+        choices=["text", "json"],
+        default="text",
+        help="Output format (default: text)",
+    )
 
     # status command
     status_parser = subparsers.add_parser("status", help="Show container status")
@@ -208,10 +215,17 @@ def main() -> None:
         validate_compose(args.compose_dir)
         # Then deploy
         actions = deploy_compose(args.compose_dir, args.services)
-        # Print deployment summary
-        print_deployment_summary(actions)
-        # Show status
-        show_status(args.compose_dir)
+
+        if args.output_format == "json":
+            # Output JSON for machine parsing (used by node-level aggregation)
+            print("__DEPLOY_RESULT_JSON__")
+            print(json.dumps(actions))
+            print("__DEPLOY_RESULT_END__")
+        else:
+            # Print human-readable deployment summary
+            print_deployment_summary(actions)
+            # Show status
+            show_status(args.compose_dir)
 
     elif args.command == "status":
         show_status(args.compose_dir)

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import re
 import subprocess
 from pathlib import Path
 from typing import Literal
@@ -14,6 +16,9 @@ from .validation import ComposeValidator
 from .zfs import REMOTE_UTILS_PATH, ZFSManager
 
 DeployMode = Literal["fast", "blue-green"]
+
+# Type alias for container actions
+ContainerActions = dict[str, str]
 
 
 class Deployer:
@@ -62,12 +67,21 @@ class Deployer:
         self._validator: ComposeValidator = ComposeValidator(node, project)
         self._env_merger: EnvMerger = EnvMerger()
 
-    def deploy(self, mode: DeployMode = "fast") -> None:
+    def deploy(
+        self,
+        mode: DeployMode = "fast",
+        aggregate_summary: bool = False,
+    ) -> ContainerActions:
         """
         Execute deployment.
 
         Args:
             mode: Deployment mode (fast or blue-green)
+            aggregate_summary: If True, suppress per-project summary and return
+                               container actions for aggregation at node level
+
+        Returns:
+            Dictionary mapping container names to actions (for aggregation)
 
         Raises:
             SystemExit: If deployment fails at any step
@@ -75,9 +89,11 @@ class Deployer:
         if not self._project_config.enabled:
             log_info(f"Project {self._node}/{self._project} is disabled")
             log_info("Skipping deployment")
-            return
+            return {}
 
         log_info(f"Deploying {self._project} to {self._ssh.target}")
+
+        container_actions: ContainerActions = {}
 
         try:
             # Step 1: Validate locally
@@ -100,7 +116,9 @@ class Deployer:
             if mode == "blue-green":
                 log_error("Blue-green deployment not yet implemented")
             else:
-                self._deploy_fast(env_content)
+                container_actions = self._deploy_fast(
+                    env_content, json_output=aggregate_summary
+                )
 
             # Step 7: Run health checks if available
             self._run_health_checks()
@@ -109,6 +127,8 @@ class Deployer:
 
         finally:
             self._ssh.close()
+
+        return container_actions
 
     def _prepare_directory(self) -> None:
         """Prepare deployment directory on remote host."""
@@ -180,12 +200,16 @@ class Deployer:
 
         self._ssh.rsync(source, destination, exclude=exclude)
 
-    def _deploy_fast(self, env_content: str) -> None:
+    def _deploy_fast(self, env_content: str, json_output: bool = False) -> ContainerActions:
         """
         Deploy using fast mode (direct docker compose up).
 
         Args:
             env_content: Merged environment file content
+            json_output: If True, request JSON output from remote and parse it
+
+        Returns:
+            Dictionary mapping container names to actions
         """
         log_step("Deploying with docker compose...")
 
@@ -208,8 +232,42 @@ class Deployer:
             cmd.append("--services")
             cmd.extend(self._project_config.services)
 
+        # Request JSON output for aggregation
+        if json_output:
+            cmd.extend(["--output-format", "json"])
+
         # Execute remote deployment
-        self._ssh.run_remote(cmd, hide_output=False)
+        output = self._ssh.run_remote(cmd, hide_output=json_output)
+
+        # Parse JSON output if requested
+        if json_output and output:
+            return self._parse_deploy_json(output)
+
+        return {}
+
+    def _parse_deploy_json(self, output: str) -> ContainerActions:
+        """
+        Parse JSON output from docker_manager.py.
+
+        Args:
+            output: Raw output from remote command
+
+        Returns:
+            Dictionary mapping container names to actions
+        """
+        # Look for JSON between markers
+        match = re.search(
+            r"__DEPLOY_RESULT_JSON__\s*\n(.+?)\n\s*__DEPLOY_RESULT_END__",
+            output,
+            re.DOTALL,
+        )
+        if match:
+            try:
+                result: ContainerActions = json.loads(match.group(1).strip())
+                return result
+            except json.JSONDecodeError:
+                pass
+        return {}
 
     def _run_health_checks(self) -> None:
         """Run health check script if available."""

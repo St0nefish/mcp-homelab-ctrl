@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .config import NodeName, ProjectConfig, ProjectName
-from .deployment import Deployer
+from .deployment import ContainerActions, Deployer
 from .output import log_error, log_info, log_step, log_success, log_warn
 
 
@@ -65,8 +65,9 @@ class NodeDeployer:
             f"{enabled_count} enabled, {skipped_count} disabled"
         )
 
-        # Deploy in priority order
+        # Deploy in priority order, collecting container actions for summary
         deployed_count: int = 0
+        all_container_actions: ContainerActions = {}
 
         for priority in sorted(projects_by_priority.keys()):
             priority_projects: list[ProjectInfo] = projects_by_priority[priority]
@@ -82,12 +83,16 @@ class NodeDeployer:
 
                 try:
                     deployer = Deployer(self._node, project_info.name, self._root)
-                    deployer.deploy()
-                    log_success(f"{project_info.name} deployed")
+                    actions = deployer.deploy(aggregate_summary=True)
+                    # Merge container actions
+                    all_container_actions.update(actions)
                     deployed_count += 1
 
                 except SystemExit:
                     log_error(f"✗ {project_info.name} deployment failed")
+
+        # Print aggregated deployment summary
+        self._print_deployment_summary(all_container_actions)
 
         log_success(f"Deployment complete for {self._node}")
         log_info(f"Deployed: {deployed_count}, Skipped: {skipped_count}")
@@ -161,3 +166,62 @@ class NodeDeployer:
             grouped[project.priority].append(project)
 
         return dict(grouped)
+
+    def _print_deployment_summary(self, actions: ContainerActions) -> None:
+        """
+        Print aggregated deployment summary for all projects.
+
+        Args:
+            actions: Dictionary mapping container names to actions
+        """
+        if not actions:
+            print("\n▶ Deployment summary: No containers deployed")
+            return
+
+        # Group by action type
+        recreated: list[str] = []
+        started: list[str] = []
+        created: list[str] = []
+        unchanged: list[str] = []  # "Running" means no changes needed
+
+        for container, action in actions.items():
+            if action == "Recreated":
+                recreated.append(container)
+            elif action == "Started":
+                started.append(container)
+            elif action == "Created":
+                created.append(container)
+            elif action == "Running":
+                unchanged.append(container)
+            else:
+                # Unknown action, treat as started
+                started.append(f"{container} ({action})")
+
+        print("\n" + "=" * 60)
+        print(f"▶ Deployment Summary for {self._node}")
+        print("=" * 60)
+
+        if recreated:
+            print(f"\n  🔄 Recreated ({len(recreated)}):")
+            for c in sorted(recreated):
+                print(f"     - {c}")
+
+        if created:
+            print(f"\n  ✨ Created ({len(created)}):")
+            for c in sorted(created):
+                print(f"     - {c}")
+
+        if started:
+            print(f"\n  ▶️  Started ({len(started)}):")
+            for c in sorted(started):
+                print(f"     - {c}")
+
+        if unchanged:
+            print(f"\n  ✓ Unchanged ({len(unchanged)}):")
+            for c in sorted(unchanged):
+                print(f"     - {c}")
+
+        total = len(actions)
+        changed = len(recreated) + len(created) + len(started)
+        print(f"\n  Total: {total} containers, {changed} changed, {len(unchanged)} unchanged")
+        print("=" * 60)

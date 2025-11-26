@@ -211,8 +211,9 @@ class TestDeployAll:
 
             def track_deploy(node: str, project: str, root: Path) -> MagicMock:
                 mock = MagicMock()
-                def deploy_side_effect() -> None:
+                def deploy_side_effect(aggregate_summary: bool = False) -> dict[str, str]:
                     deploy_order.append(project)
+                    return {}
                 mock.deploy.side_effect = deploy_side_effect
                 return mock
 
@@ -234,6 +235,7 @@ class TestDeployAll:
 
             mock_deployer = MagicMock()
             mock_deployer.deploy.side_effect = SystemExit(1)
+            mock_deployer.deploy.return_value = {}
 
             with patch("deployer.node_deployment.Deployer", return_value=mock_deployer):
                 # Should raise SystemExit because log_error always raises
@@ -250,7 +252,9 @@ class TestDeployAll:
             ]
 
             with patch("deployer.node_deployment.Deployer") as mock_deployer_class:
-                mock_deployer_class.return_value = MagicMock()
+                mock_instance = MagicMock()
+                mock_instance.deploy.return_value = {}
+                mock_deployer_class.return_value = mock_instance
                 deployer.deploy_all()
 
                 mock_deployer_class.assert_called_once_with(
@@ -258,3 +262,113 @@ class TestDeployAll:
                     ProjectName("myapp"),
                     tmp_path,
                 )
+
+
+class TestDeploymentSummary:
+    """Tests for aggregated deployment summary."""
+
+    def test_deploy_all_aggregates_container_actions(self, tmp_path: Path) -> None:
+        """Test that container actions from all projects are aggregated."""
+        deployer = NodeDeployer(node=NodeName("testnode"), root_dir=tmp_path)
+
+        with patch.object(deployer, '_discover_projects') as mock_discover:
+            mock_discover.return_value = [
+                ProjectInfo(name=ProjectName("project1"), priority=10, enabled=True),
+                ProjectInfo(name=ProjectName("project2"), priority=20, enabled=True),
+            ]
+
+            def create_mock_deployer(node: str, project: str, root: Path) -> MagicMock:
+                mock = MagicMock()
+                if project == "project1":
+                    mock.deploy.return_value = {"app1-web": "Started", "app1-db": "Recreated"}
+                else:
+                    mock.deploy.return_value = {"app2-api": "Running", "app2-cache": "Created"}
+                return mock
+
+            with patch("deployer.node_deployment.Deployer", side_effect=create_mock_deployer):
+                with patch.object(deployer, '_print_deployment_summary') as mock_summary:
+                    deployer.deploy_all()
+
+                    # Should have been called with aggregated actions
+                    mock_summary.assert_called_once()
+                    aggregated = mock_summary.call_args[0][0]
+                    assert aggregated == {
+                        "app1-web": "Started",
+                        "app1-db": "Recreated",
+                        "app2-api": "Running",
+                        "app2-cache": "Created",
+                    }
+
+    def test_deploy_all_calls_deploy_with_aggregate_summary_true(
+        self, tmp_path: Path
+    ) -> None:
+        """Test that deploy is called with aggregate_summary=True."""
+        deployer = NodeDeployer(node=NodeName("testnode"), root_dir=tmp_path)
+
+        with patch.object(deployer, '_discover_projects') as mock_discover:
+            mock_discover.return_value = [
+                ProjectInfo(name=ProjectName("myapp"), priority=10, enabled=True),
+            ]
+
+            mock_deployer_instance = MagicMock()
+            mock_deployer_instance.deploy.return_value = {}
+
+            with patch("deployer.node_deployment.Deployer", return_value=mock_deployer_instance):
+                deployer.deploy_all()
+
+                mock_deployer_instance.deploy.assert_called_once_with(aggregate_summary=True)
+
+    def test_print_deployment_summary_groups_by_action(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """Test that _print_deployment_summary groups containers by action type."""
+        deployer = NodeDeployer(node=NodeName("testnode"), root_dir=tmp_path)
+
+        actions = {
+            "container1": "Started",
+            "container2": "Recreated",
+            "container3": "Running",
+            "container4": "Created",
+            "container5": "Started",
+        }
+
+        deployer._print_deployment_summary(actions)
+
+        captured = capsys.readouterr()
+        output = captured.out
+
+        # Check section headers
+        assert "Deployment Summary for testnode" in output
+        assert "Recreated (1)" in output
+        assert "Created (1)" in output
+        assert "Started (2)" in output
+        assert "Unchanged (1)" in output
+
+        # Check totals
+        assert "Total: 5 containers, 4 changed, 1 unchanged" in output
+
+    def test_print_deployment_summary_empty_actions(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """Test that _print_deployment_summary handles empty actions."""
+        deployer = NodeDeployer(node=NodeName("testnode"), root_dir=tmp_path)
+
+        deployer._print_deployment_summary({})
+
+        captured = capsys.readouterr()
+        assert "No containers deployed" in captured.out
+
+    def test_print_deployment_summary_unknown_action(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """Test that unknown actions are treated as started."""
+        deployer = NodeDeployer(node=NodeName("testnode"), root_dir=tmp_path)
+
+        actions = {"container1": "SomeUnknownAction"}
+
+        deployer._print_deployment_summary(actions)
+
+        captured = capsys.readouterr()
+        # Unknown action should be in Started section with the action name
+        assert "Started (1)" in captured.out
+        assert "SomeUnknownAction" in captured.out
