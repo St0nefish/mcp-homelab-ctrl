@@ -372,3 +372,106 @@ class TestDeploymentSummary:
         # Unknown action should be in Started section with the action name
         assert "Started (1)" in captured.out
         assert "SomeUnknownAction" in captured.out
+
+
+class TestShowContainerStatus:
+    """Tests for _show_container_status method."""
+
+    def test_show_container_status_empty_list(self, tmp_path: Path) -> None:
+        """Test that empty container list returns early."""
+        deployer = NodeDeployer(node=NodeName("testnode"), root_dir=tmp_path)
+
+        # Should not raise or attempt SSH connection
+        deployer._show_container_status([])
+
+    def test_show_container_status_missing_node_config(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """Test that missing node config returns early."""
+        deployer = NodeDeployer(node=NodeName("testnode"), root_dir=tmp_path)
+
+        # Should not raise even without node config
+        deployer._show_container_status(["container1"])
+
+        captured = capsys.readouterr()
+        assert "Container Status" not in captured.out
+
+    def test_show_container_status_calls_ssh_with_filters(self, tmp_path: Path) -> None:
+        """Test that SSH is called with correct docker ps command."""
+        # Setup node config
+        node_dir = tmp_path / "nodes" / "testnode"
+        node_dir.mkdir(parents=True)
+        (node_dir / "deploy.json").write_text(
+            '{"host": "test.example.com", "user": "deploy", "port": 22}'
+        )
+
+        deployer = NodeDeployer(node=NodeName("testnode"), root_dir=tmp_path)
+
+        with patch("deployer.node_deployment.SSHClient") as mock_ssh_class:
+            mock_ssh = MagicMock()
+            mock_ssh.run_remote.return_value = "NAMES\tIMAGE\tSTATUS\ncontainer1\timage:latest\tUp 1 hour"
+            mock_ssh_class.return_value = mock_ssh
+
+            deployer._show_container_status(["container1", "container2"])
+
+            # Verify SSH client was created with correct params
+            mock_ssh_class.assert_called_once_with("test.example.com", "deploy", 22)
+
+            # Verify docker ps was called with filters
+            call_args = mock_ssh.run_remote.call_args
+            cmd = call_args[0][0]
+            assert "docker ps" in cmd
+            assert "--filter name=container1" in cmd
+            assert "--filter name=container2" in cmd
+            assert "--format" in cmd
+
+            # Verify SSH was closed
+            mock_ssh.close.assert_called_once()
+
+    def test_show_container_status_prints_output(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """Test that container status output is printed."""
+        # Setup node config
+        node_dir = tmp_path / "nodes" / "testnode"
+        node_dir.mkdir(parents=True)
+        (node_dir / "deploy.json").write_text(
+            '{"host": "test.example.com", "user": "deploy", "port": 22}'
+        )
+
+        deployer = NodeDeployer(node=NodeName("testnode"), root_dir=tmp_path)
+
+        mock_output = "NAMES\tIMAGE\tSTATUS\tPORTS\napp-web-1\tnginx:latest\tUp 2 hours\t80/tcp"
+
+        with patch("deployer.node_deployment.SSHClient") as mock_ssh_class:
+            mock_ssh = MagicMock()
+            mock_ssh.run_remote.return_value = mock_output
+            mock_ssh_class.return_value = mock_ssh
+
+            deployer._show_container_status(["app-web-1"])
+
+            captured = capsys.readouterr()
+            assert "Container Status:" in captured.out
+            assert mock_output in captured.out
+
+    def test_show_container_status_closes_ssh_on_error(self, tmp_path: Path) -> None:
+        """Test that SSH is closed even if command fails."""
+        # Setup node config
+        node_dir = tmp_path / "nodes" / "testnode"
+        node_dir.mkdir(parents=True)
+        (node_dir / "deploy.json").write_text(
+            '{"host": "test.example.com", "user": "deploy", "port": 22}'
+        )
+
+        deployer = NodeDeployer(node=NodeName("testnode"), root_dir=tmp_path)
+
+        with patch("deployer.node_deployment.SSHClient") as mock_ssh_class:
+            mock_ssh = MagicMock()
+            mock_ssh.run_remote.side_effect = Exception("SSH error")
+            mock_ssh_class.return_value = mock_ssh
+
+            # Should raise but still close SSH
+            with pytest.raises(Exception, match="SSH error"):
+                deployer._show_container_status(["container1"])
+
+            mock_ssh.close.assert_called_once()

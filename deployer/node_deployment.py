@@ -6,9 +6,10 @@ from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 
-from .config import NodeName, ProjectConfig, ProjectName
+from .config import NodeConfig, NodeName, ProjectConfig, ProjectName
 from .deployment import ContainerActions, Deployer
 from .output import log_error, log_info, log_step, log_success, log_warn
+from .ssh import SSHClient
 
 
 @dataclass(frozen=True)
@@ -91,7 +92,7 @@ class NodeDeployer:
                 except SystemExit:
                     log_error(f"✗ {project_info.name} deployment failed")
 
-        # Print aggregated deployment summary
+        # Print aggregated deployment summary with container status grid
         self._print_deployment_summary(all_container_actions)
 
         log_success(f"Deployment complete for {self._node}")
@@ -225,3 +226,36 @@ class NodeDeployer:
         changed = len(recreated) + len(created) + len(started)
         print(f"\n  Total: {total} containers, {changed} changed, {len(unchanged)} unchanged")
         print("=" * 60)
+
+        # Show container status grid
+        self._show_container_status(list(actions.keys()))
+
+    def _show_container_status(self, container_names: list[str]) -> None:
+        """
+        Show docker ps output for the deployed containers.
+
+        Args:
+            container_names: List of container names to show status for
+        """
+        if not container_names:
+            return
+
+        # Load node config to get SSH connection info
+        node_config_path = self._root / f"nodes/{self._node}/deploy.json"
+        if not node_config_path.exists():
+            return
+
+        node_config = NodeConfig.from_file(node_config_path)
+        ssh = SSHClient(node_config.host, node_config.user, node_config.port)
+
+        try:
+            # Build filter for just our containers
+            filters = " ".join(f"--filter name={name}" for name in container_names)
+            cmd = f"docker ps {filters} --format 'table {{{{.Names}}}}\\t{{{{.Image}}}}\\t{{{{.Status}}}}\\t{{{{.Ports}}}}'"
+
+            print("\n▶ Container Status:")
+            output = ssh.run_remote(cmd, hide_output=True)
+            if output:
+                print(output)
+        finally:
+            ssh.close()
