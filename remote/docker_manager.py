@@ -46,7 +46,7 @@ def validate_compose(compose_dir: Path) -> None:
     print("✓ Validation passed (no warnings or errors)")
 
 
-def pull_images(compose_dir: Path, services: list[str] | None = None) -> dict[str, str]:
+def pull_images(compose_dir: Path, services: list[str] | None = None) -> None:
     """
     Pull latest images for docker-compose stack.
 
@@ -54,15 +54,12 @@ def pull_images(compose_dir: Path, services: list[str] | None = None) -> dict[st
         compose_dir: Directory containing docker-compose.yml and .env
         services: Specific services to pull (empty = all)
 
-    Returns:
-        Dictionary mapping service names to pull status (Pulled, Up to date, etc.)
-
     Raises:
         SystemExit: If pull fails
     """
     print("▶ Pulling latest images...")
 
-    cmd: list[str] = ["docker", "compose", "pull"]
+    cmd: list[str] = ["docker", "compose", "pull", "--quiet"]
 
     if services:
         cmd.extend(services)
@@ -79,27 +76,7 @@ def pull_images(compose_dir: Path, services: list[str] | None = None) -> dict[st
         print(result.stderr, file=sys.stderr)
         sys.exit(1)
 
-    # Parse pull results from stderr
-    # Lines look like: " ✔ nginx Pulled" or " ✔ redis Pulled"
-    pull_results: dict[str, str] = {}
-    for line in result.stderr.split("\n"):
-        line = line.strip()
-        if not line:
-            continue
-        # Remove leading checkmark/status symbol
-        if line.startswith("✔") or line.startswith("✓"):
-            line = line[1:].strip()
-        # Parse "service_name Status" format
-        parts = line.split()
-        if len(parts) >= 2:
-            service_name = parts[0]
-            status = parts[-1]  # Pulled, etc.
-            pull_results[service_name] = status
-
-    pulled_count = sum(1 for s in pull_results.values() if s == "Pulled")
-    print(f"✓ Images pulled ({pulled_count} updated)")
-
-    return pull_results
+    print("✓ Images pulled")
 
 
 @dataclass
@@ -107,7 +84,7 @@ class DeployResult:
     """Result of a deployment operation."""
 
     container_actions: dict[str, str]  # container_name -> action (Started, Recreated, etc.)
-    pull_results: dict[str, str]  # service_name -> status (Pulled, etc.)
+    # Note: "Recreated" means image or config changed - this is the key metric for pull effectiveness
 
 
 def deploy_compose(
@@ -124,15 +101,14 @@ def deploy_compose(
         pull: If True, pull latest images before deploying
 
     Returns:
-        DeployResult with container actions and pull results
+        DeployResult with container actions
 
     Raises:
         SystemExit: If deployment fails
     """
     # Pull images first if requested
-    pull_results: dict[str, str] = {}
     if pull:
-        pull_results = pull_images(compose_dir, services)
+        pull_images(compose_dir, services)
 
     print("▶ Deploying with docker compose...")
 
@@ -167,7 +143,7 @@ def deploy_compose(
                 action = parts[-1]  # Started, Recreated, Running, Created, etc.
                 actions[container_name] = action
 
-    return DeployResult(container_actions=actions, pull_results=pull_results)
+    return DeployResult(container_actions=actions)
 
 
 def show_status(compose_dir: Path) -> None:
@@ -195,10 +171,9 @@ def print_deployment_summary(result: DeployResult) -> None:
     Print a summary of deployment actions.
 
     Args:
-        result: DeployResult with container actions and pull results
+        result: DeployResult with container actions
     """
     actions = result.container_actions
-    pull_results = result.pull_results
 
     if not actions:
         print("\n▶ Deployment summary: No containers found")
@@ -223,17 +198,9 @@ def print_deployment_summary(result: DeployResult) -> None:
             # Unknown action, treat as started
             started.append(f"{container} ({action})")
 
-    # Group pull results
-    pulled: list[str] = [svc for svc, status in pull_results.items() if status == "Pulled"]
-
     print("\n" + "=" * 50)
     print("▶ Deployment Summary")
     print("=" * 50)
-
-    if pulled:
-        print(f"\n  [v] Pulled ({len(pulled)}):")
-        for s in sorted(pulled):
-            print(f"     - {s}")
 
     if recreated:
         print(f"\n  [~] Recreated ({len(recreated)}):")
@@ -258,8 +225,6 @@ def print_deployment_summary(result: DeployResult) -> None:
     total = len(actions)
     changed = len(recreated) + len(created) + len(started)
     print(f"\n  Total: {total} containers, {changed} changed, {len(unchanged)} unchanged")
-    if pulled:
-        print(f"  Images: {len(pulled)} pulled")
     print("=" * 50)
 
 
@@ -316,7 +281,6 @@ def main() -> None:
             print("__DEPLOY_RESULT_JSON__")
             print(json.dumps({
                 "container_actions": result.container_actions,
-                "pull_results": result.pull_results,
             }))
             print("__DEPLOY_RESULT_END__")
         else:

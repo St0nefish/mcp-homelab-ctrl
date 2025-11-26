@@ -34,28 +34,27 @@ class TestPullImages:
         with patch("docker_manager.subprocess.run") as mock_run:
             mock_run.return_value = MagicMock(
                 returncode=0,
-                stderr=" ✔ nginx Pulled\n ✔ redis Pulled\n",
+                stderr="",
             )
 
-            result = pull_images(tmp_path)
+            pull_images(tmp_path)
 
             mock_run.assert_called_once()
             cmd = mock_run.call_args[0][0]
-            assert cmd == ["docker", "compose", "pull"]
-            assert result == {"nginx": "Pulled", "redis": "Pulled"}
+            assert cmd == ["docker", "compose", "pull", "--quiet"]
 
     def test_pull_images_with_services(self, tmp_path: Path) -> None:
         """Test pull with specific services."""
         with patch("docker_manager.subprocess.run") as mock_run:
             mock_run.return_value = MagicMock(
                 returncode=0,
-                stderr=" ✔ nginx Pulled\n",
+                stderr="",
             )
 
-            result = pull_images(tmp_path, services=["nginx"])
+            pull_images(tmp_path, services=["nginx"])
 
             cmd = mock_run.call_args[0][0]
-            assert cmd == ["docker", "compose", "pull", "nginx"]
+            assert cmd == ["docker", "compose", "pull", "--quiet", "nginx"]
 
     def test_pull_images_failure_exits(self, tmp_path: Path) -> None:
         """Test that pull failure exits."""
@@ -75,8 +74,6 @@ class TestDeployCompose:
     def test_deploy_with_pull_default(self, tmp_path: Path) -> None:
         """Test deploy calls pull by default."""
         with patch("docker_manager.pull_images") as mock_pull:
-            mock_pull.return_value = {"nginx": "Pulled"}
-
             with patch("docker_manager.subprocess.run") as mock_run:
                 mock_run.return_value = MagicMock(
                     returncode=0,
@@ -86,7 +83,6 @@ class TestDeployCompose:
                 result = deploy_compose(tmp_path)
 
                 mock_pull.assert_called_once_with(tmp_path, None)
-                assert result.pull_results == {"nginx": "Pulled"}
                 assert result.container_actions == {"nginx-1": "Started"}
 
     def test_deploy_without_pull(self, tmp_path: Path) -> None:
@@ -101,14 +97,11 @@ class TestDeployCompose:
                 result = deploy_compose(tmp_path, pull=False)
 
                 mock_pull.assert_not_called()
-                assert result.pull_results == {}
                 assert result.container_actions == {"nginx-1": "Running"}
 
     def test_deploy_with_services(self, tmp_path: Path) -> None:
         """Test deploy with specific services."""
         with patch("docker_manager.pull_images") as mock_pull:
-            mock_pull.return_value = {}
-
             with patch("docker_manager.subprocess.run") as mock_run:
                 mock_run.return_value = MagicMock(
                     returncode=0,
@@ -129,51 +122,49 @@ class TestDeployResult:
         """Test DeployResult can be created."""
         result = DeployResult(
             container_actions={"web-1": "Started"},
-            pull_results={"web": "Pulled"},
         )
 
         assert result.container_actions == {"web-1": "Started"}
-        assert result.pull_results == {"web": "Pulled"}
 
 
 class TestPrintDeploymentSummary:
     """Tests for print_deployment_summary function."""
 
-    def test_summary_includes_pulled(self, capsys: pytest.CaptureFixture[str]) -> None:
-        """Test summary shows pulled images."""
+    def test_summary_shows_recreated(self, capsys: pytest.CaptureFixture[str]) -> None:
+        """Test summary shows recreated containers (indicates new image pulled)."""
         result = DeployResult(
-            container_actions={"web-1": "Started"},
-            pull_results={"web": "Pulled", "redis": "Pulled"},
+            container_actions={"web-1": "Recreated", "db-1": "Recreated"},
         )
 
         print_deployment_summary(result)
 
         captured = capsys.readouterr()
-        assert "[v] Pulled (2)" in captured.out
-        assert "web" in captured.out
-        assert "redis" in captured.out
+        assert "[~] Recreated (2)" in captured.out
+        assert "web-1" in captured.out
+        assert "db-1" in captured.out
 
-    def test_summary_without_pulled(self, capsys: pytest.CaptureFixture[str]) -> None:
-        """Test summary works without pulled images."""
+    def test_summary_shows_unchanged(self, capsys: pytest.CaptureFixture[str]) -> None:
+        """Test summary shows unchanged containers."""
         result = DeployResult(
             container_actions={"web-1": "Running"},
-            pull_results={},
         )
 
         print_deployment_summary(result)
 
         captured = capsys.readouterr()
-        assert "[v] Pulled" not in captured.out
         assert "[=] Unchanged (1)" in captured.out
 
-    def test_summary_shows_images_count(self, capsys: pytest.CaptureFixture[str]) -> None:
-        """Test summary shows images pulled count."""
+    def test_summary_shows_totals(self, capsys: pytest.CaptureFixture[str]) -> None:
+        """Test summary shows total counts."""
         result = DeployResult(
-            container_actions={"web-1": "Recreated"},
-            pull_results={"web": "Pulled"},
+            container_actions={
+                "web-1": "Recreated",
+                "db-1": "Running",
+                "cache-1": "Started",
+            },
         )
 
         print_deployment_summary(result)
 
         captured = capsys.readouterr()
-        assert "Images: 1 pulled" in captured.out
+        assert "Total: 3 containers, 2 changed, 1 unchanged" in captured.out
