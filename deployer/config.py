@@ -56,6 +56,9 @@ class ProjectConfig(BaseModel):
     enabled: bool = Field(
         default=True, description="Whether project should be deployed"
     )
+    pull: bool = Field(
+        default=True, description="Whether to pull latest images before deploying"
+    )
     path: str = Field(..., description="Deployment path on target host")
     owner: str = Field(..., description="Directory owner")
     group: str = Field(..., description="Directory group")

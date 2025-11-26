@@ -212,7 +212,7 @@ class TestDeployAll:
             def track_deploy(node: str, project: str, root: Path) -> MagicMock:
                 mock = MagicMock()
                 def deploy_side_effect(
-                    aggregate_summary: bool = False, pull: bool = True
+                    aggregate_summary: bool = False, pull_override: bool | None = None
                 ) -> dict[str, str]:
                     deploy_order.append(project)
                     return {}
@@ -304,7 +304,7 @@ class TestDeploymentSummary:
     def test_deploy_all_calls_deploy_with_aggregate_summary_true(
         self, tmp_path: Path
     ) -> None:
-        """Test that deploy is called with aggregate_summary=True and pull=True."""
+        """Test that deploy is called with aggregate_summary=True and pull_override=None."""
         deployer = NodeDeployer(node=NodeName("testnode"), root_dir=tmp_path)
 
         with patch.object(deployer, '_discover_projects') as mock_discover:
@@ -319,13 +319,13 @@ class TestDeploymentSummary:
                 deployer.deploy_all()
 
                 mock_deployer_instance.deploy.assert_called_once_with(
-                    aggregate_summary=True, pull=True
+                    aggregate_summary=True, pull_override=None
                 )
 
-    def test_deploy_all_respects_no_pull_flag(
+    def test_deploy_all_respects_no_pull_override(
         self, tmp_path: Path
     ) -> None:
-        """Test that deploy is called with pull=False when specified."""
+        """Test that deploy is called with pull_override=False when specified."""
         deployer = NodeDeployer(node=NodeName("testnode"), root_dir=tmp_path)
 
         with patch.object(deployer, '_discover_projects') as mock_discover:
@@ -337,10 +337,10 @@ class TestDeploymentSummary:
             mock_deployer_instance.deploy.return_value = {}
 
             with patch("deployer.node_deployment.Deployer", return_value=mock_deployer_instance):
-                deployer.deploy_all(pull=False)
+                deployer.deploy_all(pull_override=False)
 
                 mock_deployer_instance.deploy.assert_called_once_with(
-                    aggregate_summary=True, pull=False
+                    aggregate_summary=True, pull_override=False
                 )
 
     def test_print_deployment_summary_groups_by_action(

@@ -103,9 +103,19 @@ class TestProjectConfig:
         )
 
         assert config.enabled is True
+        assert config.pull is True
         assert config.priority == 1
         assert config.services == []
         assert config.datasets == []
+
+    def test_project_config_pull_false(self) -> None:
+        """Test project config with pull disabled."""
+        config = ProjectConfig(
+            path="/opt/app", owner="appuser", group="appuser", pull=False
+        )
+
+        assert config.enabled is True
+        assert config.pull is False
 
     def test_priority_validation(self) -> None:
         """Test priority must be non-negative."""

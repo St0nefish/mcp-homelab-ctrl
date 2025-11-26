@@ -40,10 +40,10 @@ def deploy() -> None:
 )
 @click.option(
     "--pull/--no-pull",
-    default=True,
-    help="Pull latest images before deploying (default: --pull)",
+    default=None,
+    help="Pull latest images before deploying (default: use project config)",
 )
-def deploy_project(node: str, project: str, mode: str, pull: bool) -> None:
+def deploy_project(node: str, project: str, mode: str, pull: bool | None) -> None:
     """
     Deploy a single project.
 
@@ -58,19 +58,19 @@ def deploy_project(node: str, project: str, mode: str, pull: bool) -> None:
     deployer = Deployer(node_name, project_name)
 
     if mode == "fast":
-        deployer.deploy(mode="fast", pull=pull)
+        deployer.deploy(mode="fast", pull_override=pull)
     elif mode == "blue-green":
-        deployer.deploy(mode="blue-green", pull=pull)
+        deployer.deploy(mode="blue-green", pull_override=pull)
 
 
 @deploy.command(name="node")
 @click.argument("node", type=str)
 @click.option(
     "--pull/--no-pull",
-    default=True,
-    help="Pull latest images before deploying (default: --pull)",
+    default=None,
+    help="Pull latest images before deploying (default: use project config)",
 )
-def deploy_node(node: str, pull: bool) -> None:
+def deploy_node(node: str, pull: bool | None) -> None:
     """
     Deploy all enabled projects on a node.
 
@@ -82,7 +82,7 @@ def deploy_node(node: str, pull: bool) -> None:
     node_name = NodeName(node)
 
     deployer = NodeDeployer(node_name)
-    deployer.deploy_all(pull=pull)
+    deployer.deploy_all(pull_override=pull)
 
 
 @cli.command()

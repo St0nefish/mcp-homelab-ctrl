@@ -71,7 +71,7 @@ class Deployer:
         self,
         mode: DeployMode = "fast",
         aggregate_summary: bool = False,
-        pull: bool = True,
+        pull_override: bool | None = None,
     ) -> ContainerActions:
         """
         Execute deployment.
@@ -80,7 +80,8 @@ class Deployer:
             mode: Deployment mode (fast or blue-green)
             aggregate_summary: If True, suppress per-project summary and return
                                container actions for aggregation at node level
-            pull: If True, pull latest images before deploying
+            pull_override: If set, overrides project config pull setting.
+                           None = use project config, True = force pull, False = skip pull
 
         Returns:
             Dictionary mapping container names to actions (for aggregation)
@@ -92,6 +93,9 @@ class Deployer:
             log_info(f"Project {self._node}/{self._project} is disabled")
             log_info("Skipping deployment")
             return {}
+
+        # Determine pull behavior: CLI override > project config
+        pull = pull_override if pull_override is not None else self._project_config.pull
 
         log_info(f"Deploying {self._project} to {self._ssh.target}")
 

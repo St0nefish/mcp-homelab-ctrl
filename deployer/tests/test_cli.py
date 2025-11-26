@@ -50,8 +50,8 @@ class TestDeployProjectCommand:
             assert call_args[0] == "testnode"
             assert call_args[1] == "myapp"
 
-            # Check deploy was called with fast mode and pull=True (default)
-            mock_deployer.deploy.assert_called_once_with(mode="fast", pull=True)
+            # Check deploy was called with fast mode and pull_override=None (use project config)
+            mock_deployer.deploy.assert_called_once_with(mode="fast", pull_override=None)
 
     def test_deploy_project_blue_green_mode(self) -> None:
         """Test deploy project with blue-green mode."""
@@ -65,7 +65,7 @@ class TestDeployProjectCommand:
                 cli, ["deploy", "project", "testnode", "myapp", "--mode", "blue-green"]
             )
 
-            mock_deployer.deploy.assert_called_once_with(mode="blue-green", pull=True)
+            mock_deployer.deploy.assert_called_once_with(mode="blue-green", pull_override=None)
 
     def test_deploy_project_no_pull(self) -> None:
         """Test deploy project with --no-pull flag."""
@@ -79,7 +79,21 @@ class TestDeployProjectCommand:
                 cli, ["deploy", "project", "testnode", "myapp", "--no-pull"]
             )
 
-            mock_deployer.deploy.assert_called_once_with(mode="fast", pull=False)
+            mock_deployer.deploy.assert_called_once_with(mode="fast", pull_override=False)
+
+    def test_deploy_project_pull_flag(self) -> None:
+        """Test deploy project with --pull flag (explicit override)."""
+        runner = CliRunner()
+
+        with patch("deployer.cli.Deployer") as mock_deployer_class:
+            mock_deployer = MagicMock()
+            mock_deployer_class.return_value = mock_deployer
+
+            result = runner.invoke(
+                cli, ["deploy", "project", "testnode", "myapp", "--pull"]
+            )
+
+            mock_deployer.deploy.assert_called_once_with(mode="fast", pull_override=True)
 
     def test_deploy_project_invalid_mode(self) -> None:
         """Test deploy project rejects invalid mode."""
