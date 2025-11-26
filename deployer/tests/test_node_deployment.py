@@ -451,7 +451,6 @@ class TestShowContainerStatus:
             deployer._show_container_status(["app-web-1"])
 
             captured = capsys.readouterr()
-            assert "Container Status:" in captured.out
             assert mock_output in captured.out
 
     def test_show_container_status_closes_ssh_on_error(self, tmp_path: Path) -> None:

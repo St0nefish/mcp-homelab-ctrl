@@ -198,34 +198,35 @@ class NodeDeployer:
                 # Unknown action, treat as started
                 started.append(f"{container} ({action})")
 
-        print("\n" + "=" * 60)
-        print(f"▶ Deployment Summary for {self._node}")
+        print("=" * 60)
+        print(f"Deployment Summary for {self._node}")
         print("=" * 60)
 
         if recreated:
-            print(f"\n  🔄 Recreated ({len(recreated)}):")
+            print(f"  [~] Recreated ({len(recreated)}):")
             for c in sorted(recreated):
-                print(f"     - {c}")
+                print(f"      - {c}")
 
         if created:
-            print(f"\n  ✨ Created ({len(created)}):")
+            print(f"  [+] Created ({len(created)}):")
             for c in sorted(created):
-                print(f"     - {c}")
+                print(f"      - {c}")
 
         if started:
-            print(f"\n  ▶️  Started ({len(started)}):")
+            print(f"  [>] Started ({len(started)}):")
             for c in sorted(started):
-                print(f"     - {c}")
+                print(f"      - {c}")
 
         if unchanged:
-            print(f"\n  ✓ Unchanged ({len(unchanged)}):")
+            print(f"  [=] Unchanged ({len(unchanged)}):")
             for c in sorted(unchanged):
-                print(f"     - {c}")
+                print(f"      - {c}")
 
         total = len(actions)
         changed = len(recreated) + len(created) + len(started)
-        print(f"\n  Total: {total} containers, {changed} changed, {len(unchanged)} unchanged")
+        print(f"  Total: {total} containers, {changed} changed, {len(unchanged)} unchanged")
         print("=" * 60)
+        print("Container Status:")
 
         # Show container status grid
         self._show_container_status(list(actions.keys()))
@@ -253,7 +254,6 @@ class NodeDeployer:
             filters = " ".join(f"--filter name={name}" for name in container_names)
             cmd = f"docker ps {filters} --format 'table {{{{.Names}}}}\\t{{{{.Image}}}}\\t{{{{.Status}}}}\\t{{{{.Ports}}}}'"
 
-            print("\n▶ Container Status:")
             output = ssh.run_remote(cmd, hide_output=True)
             if output:
                 print(output)
