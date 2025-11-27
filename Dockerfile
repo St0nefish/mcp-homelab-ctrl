@@ -30,9 +30,6 @@ RUN mkdir -p /root/.ssh && chmod 700 /root/.ssh
 COPY pyproject.toml .
 COPY deployer/ deployer/
 
-# Copy remote utilities to a fixed location (not in /workspace which gets mounted)
-COPY remote/ /opt/deployer/remote/
-
 # Install Python package (not editable, so it survives /workspace mounts)
 RUN pip install --no-cache-dir .
 
