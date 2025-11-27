@@ -79,7 +79,7 @@ jobs:
           git config user.name "Gitea CI"
           git config user.email "ci@example.org"
           git tag ${{ steps.version.outputs.version }}
-          git push https://ci:${{ secrets.GIT_PUSH_TOKEN }}@git.example.org/stonefish/homelab-deployer.git ${{ steps.version.outputs.version }}
+          git push https://stonefish:${{ secrets.GIT_PUSH_TOKEN }}@git.example.org/stonefish/homelab-deployer.git ${{ steps.version.outputs.version }}
 
       - name: Refresh image on CI runner
         run: |
