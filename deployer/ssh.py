@@ -173,9 +173,9 @@ class SSHClient:
                 text=True,
             )
 
-            # Set permissions
+            # Set permissions (quote path to prevent injection)
             mode_str: str = oct(mode)[2:]
-            self.run_remote(f"chmod {mode_str} {remote_path}", hide_output=True)
+            self.run_remote(f"chmod {mode_str} {shlex.quote(str(remote_path))}", hide_output=True)
 
             log_info(f"Written {remote_path} on {self.target}")
 
@@ -208,7 +208,11 @@ class SSHClient:
         """
         log_step(f"Preparing directory {path} on {self.target}")
 
-        mkdir_cmd = f"sudo mkdir -p '{path}' && sudo chown {owner}:{group} '{path}'"
+        # Quote all user-provided values to prevent shell injection
+        path_quoted = shlex.quote(str(path))
+        owner_quoted = shlex.quote(owner)
+        group_quoted = shlex.quote(group)
+        mkdir_cmd = f"sudo mkdir -p {path_quoted} && sudo chown {owner_quoted}:{group_quoted} {path_quoted}"
         self.run_remote(mkdir_cmd, hide_output=True)
 
         log_info(f"Directory prepared: {path} ({owner}:{group})")

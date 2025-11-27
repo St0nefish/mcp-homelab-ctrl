@@ -288,8 +288,9 @@ class TestPrepareDirectory:
             call_args = mock_run.call_args[0][0]
             assert call_args[0] == "ssh"
             cmd = call_args[-1]
-            assert "sudo mkdir -p '/opt/app'" in cmd
-            assert "sudo chown appuser:appgroup '/opt/app'" in cmd
+            # shlex.quote() only adds quotes when needed (special chars)
+            assert "sudo mkdir -p /opt/app" in cmd
+            assert "sudo chown appuser:appgroup /opt/app" in cmd
 
     def test_prepare_directory_failure_exits(self) -> None:
         """Test that directory prep failure raises SystemExit."""

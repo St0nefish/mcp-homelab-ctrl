@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shlex
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -71,7 +72,8 @@ class DockerComposeClient:
         Returns:
             Command stdout
         """
-        full_cmd = f"cd {self._compose_dir} && docker compose {cmd}"
+        # Quote compose_dir to prevent shell injection
+        full_cmd = f"cd {shlex.quote(str(self._compose_dir))} && docker compose {cmd}"
         return self._ssh.run_remote(full_cmd, hide_output=hide_output)
 
     def validate(self) -> None:
@@ -166,7 +168,8 @@ class DockerComposeClient:
 
         cmd = "pull --quiet"
         if services:
-            cmd += " " + " ".join(services)
+            # Quote service names to prevent shell injection
+            cmd += " " + " ".join(shlex.quote(s) for s in services)
 
         self._run(cmd, hide_output=True)
         log_info("Images pulled")
@@ -185,7 +188,8 @@ class DockerComposeClient:
 
         cmd = "up -d"
         if services:
-            cmd += " " + " ".join(services)
+            # Quote service names to prevent shell injection
+            cmd += " " + " ".join(shlex.quote(s) for s in services)
 
         self._run(cmd, hide_output=True)
         log_info("Containers started")

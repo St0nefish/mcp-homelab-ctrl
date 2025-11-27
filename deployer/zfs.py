@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shlex
 import subprocess
 
 from .config import DatasetConfig
@@ -58,7 +59,8 @@ class ZFSManager:
         Raises:
             SystemExit: If SSH connection fails (exit code 255)
         """
-        cmd = f"sudo zfs list -H -o name '{name}' 2>/dev/null"
+        # Quote dataset name to prevent shell injection
+        cmd = f"sudo zfs list -H -o name {shlex.quote(name)} 2>/dev/null"
         try:
             self._ssh.run_remote(cmd, hide_output=True, check=False)
             return True
@@ -90,15 +92,15 @@ class ZFSManager:
             log_info(f"    ✓ Dataset already exists")
             return
 
-        # Build zfs create command
+        # Build zfs create command with proper quoting
         cmd_parts = ["sudo", "zfs", "create"]
-        cmd_parts.extend(["-o", f"mountpoint={dataset.mountpoint}"])
+        cmd_parts.extend(["-o", f"mountpoint={shlex.quote(dataset.mountpoint)}"])
 
-        # Add additional properties
+        # Add additional properties (quote values to be safe)
         for key, value in dataset.properties.items():
-            cmd_parts.extend(["-o", f"{key}={value}"])
+            cmd_parts.extend(["-o", f"{shlex.quote(key)}={shlex.quote(value)}"])
 
-        cmd_parts.append(dataset.name)
+        cmd_parts.append(shlex.quote(dataset.name))
 
         # Create dataset
         log_info(f"    Creating dataset...")
@@ -106,7 +108,10 @@ class ZFSManager:
         self._ssh.run_remote(cmd, hide_output=True)
         log_info(f"    ✓ Dataset created")
 
-        # Set ownership on mountpoint
-        chown_cmd = f"sudo chown {dataset.owner}:{dataset.group} '{dataset.mountpoint}'"
+        # Set ownership on mountpoint (quote all user-provided values)
+        owner_quoted = shlex.quote(dataset.owner)
+        group_quoted = shlex.quote(dataset.group)
+        mountpoint_quoted = shlex.quote(dataset.mountpoint)
+        chown_cmd = f"sudo chown {owner_quoted}:{group_quoted} {mountpoint_quoted}"
         self._ssh.run_remote(chown_cmd, hide_output=True)
         log_info(f"    ✓ Ownership set: {dataset.owner}:{dataset.group}")
