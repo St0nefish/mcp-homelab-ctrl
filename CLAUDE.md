@@ -23,7 +23,9 @@ make clean         # Clean up containers and caches
 ## Architecture
 
 - `deployer/` - Main Python package (runs in CI container)
-- `remote/` - Scripts deployed to target nodes (docker_manager.py)
+- All operations execute via direct SSH commands (no remote scripts)
+- Docker state tracked via `docker compose ps/images --format json`
+- ZFS operations via `sudo zfs list/create` commands
 - Tests use pytest with `integration` marker for DinD tests
 
 ## Project Configuration
