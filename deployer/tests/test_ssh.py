@@ -36,6 +36,16 @@ class TestSSHClientInit:
 
         assert client.target == "admin@192.168.1.100"
 
+    def test_init_sets_up_control_path(self) -> None:
+        """Test that init sets up ControlMaster socket path."""
+        client = SSHClient(host="example.com", user="testuser", port=2222)
+
+        assert client._control_path is not None
+        assert "cm-testuser@example.com:2222" in str(client._control_path)
+        assert client._ssh_opts is not None
+        assert "-o" in client._ssh_opts
+        assert "ControlMaster=auto" in client._ssh_opts
+
 
 class TestRunRemote:
     """Tests for run_remote method."""
@@ -51,12 +61,17 @@ class TestRunRemote:
         with patch("deployer.ssh.subprocess.run", return_value=mock_result) as mock_run:
             result = client.run_remote("echo hello", hide_output=True)
 
-            mock_run.assert_called_once_with(
-                ["ssh", "-p", "2222", "testuser@example.com", "echo hello"],
-                check=True,
-                capture_output=True,
-                text=True,
-            )
+            mock_run.assert_called_once()
+            call_args = mock_run.call_args[0][0]
+
+            # Check command structure includes multiplexing options
+            assert call_args[0] == "ssh"
+            assert "-o" in call_args
+            assert "ControlMaster=auto" in call_args
+            assert "-p" in call_args
+            assert "2222" in call_args
+            assert "testuser@example.com" in call_args
+            assert call_args[-1] == "echo hello"
             assert result == "command output"
 
     def test_run_remote_success_list_command(self) -> None:
@@ -70,13 +85,11 @@ class TestRunRemote:
         with patch("deployer.ssh.subprocess.run", return_value=mock_result) as mock_run:
             result = client.run_remote(["ls", "-la"], hide_output=True)
 
+            call_args = mock_run.call_args[0][0]
+
             # List commands are joined and quoted for remote shell
-            mock_run.assert_called_once_with(
-                ["ssh", "-p", "22", "testuser@example.com", "ls -la"],
-                check=True,
-                capture_output=True,
-                text=True,
-            )
+            assert call_args[0] == "ssh"
+            assert call_args[-1] == "ls -la"
             assert result == "output"
 
     def test_run_remote_list_command_quotes_special_chars(self) -> None:
@@ -96,9 +109,8 @@ class TestRunRemote:
 
             # The JSON should be properly quoted to survive remote shell
             call_args = mock_run.call_args[0][0]
-            # Should be a single quoted command string as the last arg
-            assert len(call_args) == 5  # ssh, -p, 22, user@host, "quoted command"
-            assert call_args[4] == "python3 script.py --properties '{\"compression\": \"lz4\"}'"
+            # Last arg should be the quoted command string
+            assert call_args[-1] == "python3 script.py --properties '{\"compression\": \"lz4\"}'"
 
     def test_run_remote_prints_output_when_not_hidden(self, capsys: pytest.CaptureFixture[str]) -> None:
         """Test that output is printed when hide_output=False."""
@@ -156,7 +168,12 @@ class TestRsync:
             assert call_args[0] == "rsync"
             assert "-a" in call_args
             assert "-e" in call_args
-            assert "ssh -p 22" in call_args
+            # Find the -e argument value
+            e_idx = call_args.index("-e")
+            ssh_cmd = call_args[e_idx + 1]
+            assert "ssh" in ssh_cmd
+            assert "-p 22" in ssh_cmd
+            assert "ControlMaster=auto" in ssh_cmd
             assert "/local/path/" in call_args
             assert "testuser@example.com:/remote/path/" in call_args
 
@@ -186,7 +203,9 @@ class TestRsync:
             client.rsync(Path("/local"), Path("/remote"))
 
             call_args = mock_run.call_args[0][0]
-            assert "ssh -p 2222" in call_args
+            e_idx = call_args.index("-e")
+            ssh_cmd = call_args[e_idx + 1]
+            assert "-p 2222" in ssh_cmd
 
     def test_rsync_failure_exits(self) -> None:
         """Test that rsync failure raises SystemExit."""
@@ -204,7 +223,7 @@ class TestWriteRemoteFile:
     """Tests for write_remote_file method."""
 
     def test_write_remote_file_success(self) -> None:
-        """Test successful remote file write."""
+        """Test successful remote file write via SSH pipe."""
         client = SSHClient(host="example.com", user="testuser", port=2222)
 
         mock_result = MagicMock()
@@ -218,22 +237,24 @@ class TestWriteRemoteFile:
                 mode=0o644,
             )
 
-            # Should have two calls: scp and chmod via ssh
-            assert mock_run.call_count == 2
+            # Should have single SSH call with piped input
+            mock_run.assert_called_once()
+            call_args = mock_run.call_args[0][0]
+            call_kwargs = mock_run.call_args[1]
 
-            # First call should be scp
-            scp_call = mock_run.call_args_list[0]
-            scp_args = scp_call[0][0]
-            assert scp_args[0] == "scp"
-            assert "-P" in scp_args
-            assert "2222" in scp_args
-            assert "testuser@example.com:/remote/file.txt" in scp_args
+            # Check SSH command structure
+            assert call_args[0] == "ssh"
+            assert "-p" in call_args
+            assert "2222" in call_args
+            assert "testuser@example.com" in call_args
 
-            # Second call should be ssh chmod
-            chmod_call = mock_run.call_args_list[1]
-            chmod_args = chmod_call[0][0]
-            assert chmod_args[0] == "ssh"
-            assert "chmod 644 /remote/file.txt" in chmod_args
+            # Check remote command does cat + chmod
+            remote_cmd = call_args[-1]
+            assert "cat > /remote/file.txt" in remote_cmd
+            assert "chmod 644 /remote/file.txt" in remote_cmd
+
+            # Check content is piped via input
+            assert call_kwargs["input"] == "file content"
 
     def test_write_remote_file_default_mode(self) -> None:
         """Test remote file write with default mode (0o600)."""
@@ -248,17 +269,16 @@ class TestWriteRemoteFile:
                 remote_path=Path("/remote/secret.txt"),
             )
 
-            # Check chmod uses 600
-            chmod_call = mock_run.call_args_list[1]
-            chmod_args = chmod_call[0][0]
-            assert "chmod 600" in chmod_args[-1]
+            call_args = mock_run.call_args[0][0]
+            remote_cmd = call_args[-1]
+            assert "chmod 600" in remote_cmd
 
     def test_write_remote_file_failure_exits(self) -> None:
-        """Test that scp failure raises SystemExit."""
+        """Test that SSH failure raises SystemExit."""
         client = SSHClient(host="example.com", user="testuser")
 
-        error = subprocess.CalledProcessError(1, "scp")
-        error.stderr = "scp error"
+        error = subprocess.CalledProcessError(1, "ssh")
+        error.stderr = "write error"
 
         with patch("deployer.ssh.subprocess.run", side_effect=error):
             with pytest.raises(SSHError):
@@ -312,9 +332,78 @@ class TestPrepareDirectory:
 class TestClose:
     """Tests for close method."""
 
-    def test_close_is_noop(self) -> None:
-        """Test that close is a no-op (doesn't raise)."""
+    def test_close_terminates_control_master(self) -> None:
+        """Test that close terminates the ControlMaster connection."""
         client = SSHClient(host="example.com", user="testuser")
+
+        # Create a fake control socket file
+        client._control_path.parent.mkdir(parents=True, exist_ok=True)
+        client._control_path.touch()
+
+        with patch("deployer.ssh.subprocess.run") as mock_run:
+            client.close()
+
+            # Should call ssh -O exit to terminate master
+            mock_run.assert_called_once()
+            call_args = mock_run.call_args[0][0]
+            assert call_args[0] == "ssh"
+            assert "-O" in call_args
+            assert "exit" in call_args
+
+    def test_close_handles_missing_socket(self) -> None:
+        """Test that close handles missing socket gracefully."""
+        client = SSHClient(host="example.com", user="testuser")
+
+        # Ensure socket doesn't exist
+        if client._control_path.exists():
+            client._control_path.unlink()
 
         # Should not raise
         client.close()
+
+    def test_close_handles_subprocess_error(self) -> None:
+        """Test that close handles subprocess errors gracefully."""
+        client = SSHClient(host="example.com", user="testuser")
+
+        # Create a fake control socket file
+        client._control_path.parent.mkdir(parents=True, exist_ok=True)
+        client._control_path.touch()
+
+        error = subprocess.CalledProcessError(1, "ssh")
+
+        with patch("deployer.ssh.subprocess.run", side_effect=error):
+            # Should not raise
+            client.close()
+
+
+class TestContextManager:
+    """Tests for context manager support."""
+
+    def test_context_manager_returns_client(self) -> None:
+        """Test that entering context returns the client."""
+        client = SSHClient(host="example.com", user="testuser")
+
+        with patch.object(client, "close"):
+            with client as ctx:
+                assert ctx is client
+
+    def test_context_manager_calls_close(self) -> None:
+        """Test that exiting context calls close."""
+        client = SSHClient(host="example.com", user="testuser")
+
+        with patch.object(client, "close") as mock_close:
+            with client:
+                pass
+
+            mock_close.assert_called_once()
+
+    def test_context_manager_calls_close_on_exception(self) -> None:
+        """Test that close is called even when exception occurs."""
+        client = SSHClient(host="example.com", user="testuser")
+
+        with patch.object(client, "close") as mock_close:
+            with pytest.raises(ValueError):
+                with client:
+                    raise ValueError("test error")
+
+            mock_close.assert_called_once()

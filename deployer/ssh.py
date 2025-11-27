@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import shlex
 import subprocess
 import tempfile
@@ -12,11 +13,11 @@ from .output import fatal, log_info, log_step
 
 
 class SSHClient:
-    """SSH client using subprocess to call system SSH."""
+    """SSH client using subprocess to call system SSH with connection multiplexing."""
 
     def __init__(self, host: str, user: str, port: int = 22) -> None:
         """
-        Initialize SSH client.
+        Initialize SSH client with ControlMaster multiplexing.
 
         Args:
             host: Target hostname or IP
@@ -27,6 +28,19 @@ class SSHClient:
         self._user: str = user
         self._port: int = port
         self._target: str = f"{user}@{host}"
+
+        # Set up control socket for connection multiplexing
+        self._control_dir: Path = Path(tempfile.gettempdir()) / "homelab-deployer-ssh"
+        self._control_dir.mkdir(parents=True, exist_ok=True)
+        # Include PID to avoid conflicts between concurrent deployments
+        self._control_path: Path = self._control_dir / f"cm-{user}@{host}:{port}-{os.getpid()}"
+
+        # SSH options for connection multiplexing
+        self._ssh_opts: list[str] = [
+            "-o", "ControlMaster=auto",
+            "-o", f"ControlPath={self._control_path}",
+            "-o", "ControlPersist=60",  # Keep connection alive for 60s after last use
+        ]
 
     @property
     def target(self) -> str:
@@ -54,8 +68,8 @@ class SSHClient:
             SystemExit: If command fails and check=True
             subprocess.CalledProcessError: If command fails and check=False
         """
-        # Build SSH command with port
-        ssh_base: list[str] = ["ssh", "-p", str(self._port), self._target]
+        # Build SSH command with port and multiplexing options
+        ssh_base: list[str] = ["ssh"] + self._ssh_opts + ["-p", str(self._port), self._target]
 
         if isinstance(command, str):
             ssh_cmd: list[str] = ssh_base + [command]
@@ -109,8 +123,9 @@ class SSHClient:
         """
         log_step(f"Syncing files to {self.target}:{destination}")
 
-        # Build rsync command with port
-        rsync_cmd: list[str] = ["rsync", "-a", "-e", f"ssh -p {self._port}"]
+        # Build rsync command with port and multiplexing options
+        ssh_opts_str = " ".join(self._ssh_opts)
+        rsync_cmd: list[str] = ["rsync", "-a", "-e", f"ssh {ssh_opts_str} -p {self._port}"]
 
         # Add exclusions
         for pattern in exclude or []:
@@ -147,7 +162,7 @@ class SSHClient:
         """
         Write content to remote file securely.
 
-        Uses a temp file and scp to transfer, then sets permissions.
+        Pipes content directly via SSH - single connection, no temp files.
 
         Args:
             content: File content to write
@@ -159,29 +174,22 @@ class SSHClient:
         """
         log_step(f"Writing {remote_path} on {self.target}")
 
-        # Create temp file with content
-        with tempfile.NamedTemporaryFile(
-            mode='w',
-            encoding='utf-8',
-            delete=False,
-            prefix='homelab_',
-        ) as tmp:
-            tmp.write(content)
-            tmp_path = Path(tmp.name)
+        # Quote path and build remote command to write file and set permissions
+        path_quoted = shlex.quote(str(remote_path))
+        mode_str = oct(mode)[2:]
+        remote_cmd = f"cat > {path_quoted} && chmod {mode_str} {path_quoted}"
+
+        # Build SSH command with multiplexing options
+        ssh_cmd = ["ssh"] + self._ssh_opts + ["-p", str(self._port), self._target, remote_cmd]
 
         try:
-            # Transfer via scp with port
             subprocess.run(
-                ["scp", "-P", str(self._port), str(tmp_path), f"{self.target}:{remote_path}"],
+                ssh_cmd,
+                input=content,
                 check=True,
                 capture_output=True,
                 text=True,
             )
-
-            # Set permissions (quote path to prevent injection)
-            mode_str: str = oct(mode)[2:]
-            self.run_remote(f"chmod {mode_str} {shlex.quote(str(remote_path))}", hide_output=True)
-
             log_info(f"Written {remote_path} on {self.target}")
 
         except subprocess.CalledProcessError as e:
@@ -191,9 +199,6 @@ class SSHClient:
                 f"Stderr: {e.stderr}",
                 SSHError,
             )
-        finally:
-            # Clean up temp file
-            tmp_path.unlink(missing_ok=True)
 
     def prepare_directory(
         self,
@@ -224,5 +229,29 @@ class SSHClient:
         log_info(f"Directory prepared: {path} ({owner}:{group})")
 
     def close(self) -> None:
-        """Close SSH connection (no-op for subprocess-based client)."""
-        pass
+        """Close SSH ControlMaster connection and clean up socket."""
+        if self._control_path.exists():
+            try:
+                subprocess.run(
+                    ["ssh", "-O", "exit", "-o", f"ControlPath={self._control_path}", self._target],
+                    capture_output=True,
+                    timeout=5,
+                )
+            except (subprocess.TimeoutExpired, subprocess.SubprocessError):
+                # Best effort cleanup - socket may already be gone
+                pass
+            # Clean up socket file if it still exists
+            self._control_path.unlink(missing_ok=True)
+
+    def __enter__(self) -> "SSHClient":
+        """Enter context manager."""
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: object,
+    ) -> None:
+        """Exit context manager and close connection."""
+        self.close()

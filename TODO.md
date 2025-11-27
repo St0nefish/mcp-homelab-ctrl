@@ -1,7 +1,6 @@
 # Homelab Deployer - Roadmap
 
 <!-- Delete completed items, don't check them off -->
-- [ ] SSH connection pooling - Reuse connections for multiple commands
 - [ ] Rollback capability - Capture pre-deployment state, enable restoration
 - [ ] Deployment locking - Prevent concurrent deployments to same node
 - [ ] Deployment history - Track who/what/when/duration/status
