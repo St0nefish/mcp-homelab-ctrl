@@ -32,19 +32,26 @@ class SSHClient:
         """Get formatted target (user@host)."""
         return self._target
 
-    def run_remote(self, command: str | list[str], hide_output: bool = False) -> str:
+    def run_remote(
+        self,
+        command: str | list[str],
+        hide_output: bool = False,
+        check: bool = True,
+    ) -> str:
         """
         Execute command on remote host via SSH.
 
         Args:
             command: Shell command string or list of arguments to execute
             hide_output: Whether to hide command output
+            check: Whether to raise on non-zero exit code (default True)
 
         Returns:
             Command stdout as string
 
         Raises:
-            SystemExit: If command fails
+            SystemExit: If command fails and check=True
+            subprocess.CalledProcessError: If command fails and check=False
         """
         # Build SSH command with port
         ssh_base: list[str] = ["ssh", "-p", str(self._port), self._target]
@@ -70,6 +77,8 @@ class SSHClient:
             return result.stdout.strip()
 
         except subprocess.CalledProcessError as e:
+            if not check:
+                raise
             log_error(
                 f"Remote command failed on {self.target}\n"
                 f"Command: {command}\n"

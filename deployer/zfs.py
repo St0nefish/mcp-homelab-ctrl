@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import subprocess
+
 from .config import DatasetConfig
 from .output import log_info, log_step
 from .ssh import SSHClient
@@ -52,13 +54,23 @@ class ZFSManager:
 
         Returns:
             True if dataset exists, False otherwise
+
+        Raises:
+            SystemExit: If SSH connection fails (exit code 255)
         """
-        # Use zfs list to check - returns 0 if exists, non-zero otherwise
         cmd = f"sudo zfs list -H -o name '{name}' 2>/dev/null"
         try:
-            self._ssh.run_remote(cmd, hide_output=True)
+            self._ssh.run_remote(cmd, hide_output=True, check=False)
             return True
-        except SystemExit:
+        except subprocess.CalledProcessError as e:
+            # Exit code 1 = dataset doesn't exist (normal)
+            # Exit code 255 = SSH connection failed (fatal)
+            if e.returncode == 255:
+                from .output import log_error
+                log_error(
+                    f"SSH connection failed to {self._ssh.target}\n"
+                    f"Stderr: {e.stderr}"
+                )
             return False
 
     def _prepare_single_dataset(self, dataset: DatasetConfig) -> None:

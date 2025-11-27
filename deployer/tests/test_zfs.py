@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import subprocess
 from unittest.mock import MagicMock, call
 
 import pytest
@@ -41,12 +42,26 @@ class TestDatasetExists:
     def test_dataset_exists_returns_false_when_not_exists(self) -> None:
         """Test that _dataset_exists returns False when dataset doesn't exist."""
         mock_ssh = MagicMock()
-        mock_ssh.run_remote.side_effect = SystemExit(1)
+        error = subprocess.CalledProcessError(1, "ssh")
+        error.stderr = ""
+        mock_ssh.run_remote.side_effect = error
         manager = ZFSManager(ssh=mock_ssh)
 
         result = manager._dataset_exists("fast/missing")
 
         assert result is False
+
+    def test_dataset_exists_raises_on_ssh_failure(self) -> None:
+        """Test that _dataset_exists raises SystemExit on SSH connection failure."""
+        mock_ssh = MagicMock()
+        mock_ssh.target = "user@host"
+        error = subprocess.CalledProcessError(255, "ssh")
+        error.stderr = "Host key verification failed"
+        mock_ssh.run_remote.side_effect = error
+        manager = ZFSManager(ssh=mock_ssh)
+
+        with pytest.raises(SystemExit):
+            manager._dataset_exists("fast/missing")
 
 
 class TestPrepareDatasets:
@@ -87,10 +102,12 @@ class TestPrepareDatasets:
         # First call (exists check) fails, subsequent calls succeed
         call_count = [0]
 
-        def mock_run_remote(cmd: str, hide_output: bool = False) -> str:
+        def mock_run_remote(cmd: str, hide_output: bool = False, check: bool = True) -> str:
             call_count[0] += 1
             if call_count[0] == 1:  # Exists check
-                raise SystemExit(1)
+                error = subprocess.CalledProcessError(1, "ssh")
+                error.stderr = ""
+                raise error
             return ""
 
         mock_ssh.run_remote.side_effect = mock_run_remote
@@ -115,10 +132,12 @@ class TestPrepareDatasets:
 
         calls: list[str] = []
 
-        def mock_run_remote(cmd: str, hide_output: bool = False) -> str:
+        def mock_run_remote(cmd: str, hide_output: bool = False, check: bool = True) -> str:
             calls.append(cmd)
             if len(calls) == 1:  # Exists check
-                raise SystemExit(1)
+                error = subprocess.CalledProcessError(1, "ssh")
+                error.stderr = ""
+                raise error
             return ""
 
         mock_ssh.run_remote.side_effect = mock_run_remote
@@ -170,10 +189,12 @@ class TestPrepareDatasets:
 
         calls: list[str] = []
 
-        def mock_run_remote(cmd: str, hide_output: bool = False) -> str:
+        def mock_run_remote(cmd: str, hide_output: bool = False, check: bool = True) -> str:
             calls.append(cmd)
             if len(calls) == 1:
-                raise SystemExit(1)
+                error = subprocess.CalledProcessError(1, "ssh")
+                error.stderr = ""
+                raise error
             return ""
 
         mock_ssh.run_remote.side_effect = mock_run_remote
@@ -196,12 +217,14 @@ class TestPrepareDatasets:
 
         call_count = [0]
 
-        def mock_run_remote(cmd: str, hide_output: bool = False) -> str:
+        def mock_run_remote(cmd: str, hide_output: bool = False, check: bool = True) -> str:
             call_count[0] += 1
             if call_count[0] == 1:  # Exists check
-                raise SystemExit(1)  # Doesn't exist
+                error = subprocess.CalledProcessError(1, "ssh")
+                error.stderr = ""
+                raise error  # Doesn't exist
             if call_count[0] == 2:  # Create
-                raise SystemExit(1)  # Create fails
+                raise SystemExit(1)  # Create fails (check=True by default)
             return ""
 
         mock_ssh.run_remote.side_effect = mock_run_remote
@@ -238,10 +261,12 @@ class TestPrepareDatasets:
 
         calls: list[str] = []
 
-        def mock_run_remote(cmd: str, hide_output: bool = False) -> str:
+        def mock_run_remote(cmd: str, hide_output: bool = False, check: bool = True) -> str:
             calls.append(cmd)
             if len(calls) == 1:
-                raise SystemExit(1)
+                error = subprocess.CalledProcessError(1, "ssh")
+                error.stderr = ""
+                raise error
             return ""
 
         mock_ssh.run_remote.side_effect = mock_run_remote
