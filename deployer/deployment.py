@@ -2,18 +2,17 @@
 
 from __future__ import annotations
 
-import json
-import re
 import subprocess
 from pathlib import Path
 from typing import Literal
 
 from .config import NodeConfig, NodeName, ProjectConfig, ProjectName
+from .docker import DeployResult, DockerComposeClient, print_deployment_summary
 from .env_merger import EnvMerger
 from .output import log_error, log_info, log_step, log_success
 from .ssh import SSHClient
 from .validation import ComposeValidator
-from .zfs import REMOTE_UTILS_PATH, ZFSManager
+from .zfs import ZFSManager
 
 DeployMode = Literal["fast", "blue-green"]
 
@@ -118,15 +117,21 @@ class Deployer:
             # Step 5: Sync files to target
             self._sync_files()
 
-            # Step 6: Deploy based on mode
+            # Step 6: Write .env file
+            self._write_env_file(env_content)
+
+            # Step 7: Deploy based on mode
             if mode == "blue-green":
                 log_error("Blue-green deployment not yet implemented")
             else:
-                container_actions = self._deploy_fast(
-                    env_content, json_output=aggregate_summary, pull=pull
-                )
+                result = self._deploy_fast(pull=pull)
+                container_actions = result.container_actions
 
-            # Step 7: Run health checks if available
+                # Print summary unless aggregating
+                if not aggregate_summary:
+                    print_deployment_summary(result)
+
+            # Step 8: Run health checks if available
             self._run_health_checks()
 
             log_success(f"{self._project} deployed successfully")
@@ -206,87 +211,35 @@ class Deployer:
 
         self._ssh.rsync(source, destination, exclude=exclude)
 
-    def _deploy_fast(
-        self, env_content: str, json_output: bool = False, pull: bool = True
-    ) -> ContainerActions:
+    def _write_env_file(self, env_content: str) -> None:
+        """Write .env file to remote host."""
+        deploy_path: Path = Path(self._project_config.path)
+        env_file_path: Path = deploy_path / ".env"
+        self._ssh.write_remote_file(env_content, env_file_path, mode=0o600)
+
+    def _deploy_fast(self, pull: bool = True) -> DeployResult:
         """
         Deploy using fast mode (direct docker compose up).
 
         Args:
-            env_content: Merged environment file content
-            json_output: If True, request JSON output from remote and parse it
             pull: If True, pull latest images before deploying
 
         Returns:
-            Dictionary mapping container names to actions
+            DeployResult with container actions and pull info
         """
-        log_step("Deploying with docker compose...")
+        deploy_path = Path(self._project_config.path)
 
-        deploy_path: Path = Path(self._project_config.path)
+        # Create Docker Compose client
+        docker = DockerComposeClient(self._ssh, deploy_path)
 
-        # Write .env file to remote
-        env_file_path: Path = deploy_path / ".env"
-        self._ssh.write_remote_file(env_content, env_file_path, mode=0o600)
+        # Validate on remote (catches issues with .env interpolation)
+        docker.validate()
 
-        # Call remote Docker manager utility
-        cmd = [
-            "python3",
-            f"{REMOTE_UTILS_PATH}/docker_manager.py",
-            "deploy",
-            str(deploy_path),
-        ]
-
-        # Add specific services if configured
-        if self._project_config.services:
-            cmd.append("--services")
-            cmd.extend(self._project_config.services)
-
-        # Add pull flag
-        if not pull:
-            cmd.append("--no-pull")
-
-        # Request JSON output for aggregation
-        if json_output:
-            cmd.extend(["--output-format", "json"])
-
-        # Execute remote deployment
-        output = self._ssh.run_remote(cmd, hide_output=json_output)
-
-        # Parse JSON output if requested
-        if json_output and output:
-            return self._parse_deploy_json(output)
-
-        return {}
-
-    def _parse_deploy_json(self, output: str) -> ContainerActions:
-        """
-        Parse JSON output from docker_manager.py.
-
-        Args:
-            output: Raw output from remote command
-
-        Returns:
-            Dictionary mapping container names to actions
-        """
-        # Look for JSON between markers
-        match = re.search(
-            r"__DEPLOY_RESULT_JSON__\s*\n(.+?)\n\s*__DEPLOY_RESULT_END__",
-            output,
-            re.DOTALL,
+        # Deploy with state tracking
+        return docker.deploy(
+            services=self._project_config.services,
+            pull=pull,
         )
-        if match:
-            try:
-                data = json.loads(match.group(1).strip())
-                # New format: {"container_actions": {...}, "pull_results": {...}}
-                if isinstance(data, dict) and "container_actions" in data:
-                    result: ContainerActions = data["container_actions"]
-                    return result
-                # Legacy format: just container actions dict
-                if isinstance(data, dict):
-                    return dict(data)
-            except json.JSONDecodeError:
-                pass
-        return {}
 
     def _run_health_checks(self) -> None:
         """Run health check script if available."""

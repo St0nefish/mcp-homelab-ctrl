@@ -198,7 +198,7 @@ class NodeDeployer:
                 started.append(container)
             elif action == "Created":
                 created.append(container)
-            elif action == "Running":
+            elif action == "Unchanged":
                 unchanged.append(container)
             else:
                 # Unknown action, treat as started

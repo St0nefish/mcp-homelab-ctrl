@@ -1,0 +1,320 @@
+"""Docker Compose operations via SSH."""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from .output import log_error, log_info, log_step
+from .ssh import SSHClient
+
+
+@dataclass
+class ContainerState:
+    """State of a container from docker compose ps."""
+
+    name: str
+    service: str
+    image: str
+    created_at: str
+    state: str  # running, exited, etc.
+
+
+@dataclass
+class ImageState:
+    """State of an image from docker compose images."""
+
+    container_name: str
+    image_id: str
+    repository: str
+    tag: str
+
+
+@dataclass
+class DeployResult:
+    """Result of a deployment operation."""
+
+    container_actions: dict[str, str]  # container_name -> action
+    images_pulled: list[str] = field(default_factory=list)  # containers with new images
+
+    # Action types:
+    # - "Created": New container (didn't exist before)
+    # - "Recreated": Container recreated (new image or config change)
+    # - "Started": Container was stopped, now started
+    # - "Unchanged": Container already running, no changes
+
+
+class DockerComposeClient:
+    """Docker Compose client that executes commands via SSH."""
+
+    def __init__(self, ssh: SSHClient, compose_dir: Path) -> None:
+        """
+        Initialize Docker Compose client.
+
+        Args:
+            ssh: SSH client for remote execution
+            compose_dir: Remote directory containing docker-compose.yml
+        """
+        self._ssh = ssh
+        self._compose_dir = compose_dir
+
+    def _run(self, cmd: str, hide_output: bool = False, check: bool = True) -> str:
+        """
+        Run a docker compose command in the compose directory.
+
+        Args:
+            cmd: Command to run (without 'docker compose' prefix)
+            hide_output: Whether to hide command output
+            check: Whether to exit on failure (default: True)
+
+        Returns:
+            Command stdout
+        """
+        full_cmd = f"cd {self._compose_dir} && docker compose {cmd}"
+        return self._ssh.run_remote(full_cmd, hide_output=hide_output)
+
+    def validate(self) -> None:
+        """
+        Validate docker-compose configuration.
+
+        Raises:
+            SystemExit: If validation fails
+        """
+        log_step("Validating compose configuration...")
+
+        # Run config to validate - captures stderr for warnings
+        output = self._run("config", hide_output=True)
+
+        # Check validation passed (if we got here, returncode was 0)
+        log_info("Validation passed")
+
+    def get_container_states(self) -> dict[str, ContainerState]:
+        """
+        Get current container states.
+
+        Returns:
+            Dictionary mapping container name to ContainerState
+        """
+        try:
+            output = self._run("ps --format json -a", hide_output=True)
+        except SystemExit:
+            return {}
+
+        states: dict[str, ContainerState] = {}
+        # Output is one JSON object per line (NDJSON format)
+        for line in output.strip().split("\n"):
+            if not line:
+                continue
+            try:
+                data = json.loads(line)
+                name = data.get("Name", "")
+                if name:
+                    states[name] = ContainerState(
+                        name=name,
+                        service=data.get("Service", ""),
+                        image=data.get("Image", ""),
+                        created_at=data.get("CreatedAt", ""),
+                        state=data.get("State", ""),
+                    )
+            except json.JSONDecodeError:
+                continue
+
+        return states
+
+    def get_image_states(self) -> dict[str, ImageState]:
+        """
+        Get current image states.
+
+        Returns:
+            Dictionary mapping container name to ImageState
+        """
+        try:
+            output = self._run("images --format json", hide_output=True)
+        except SystemExit:
+            return {}
+
+        states: dict[str, ImageState] = {}
+        try:
+            data = json.loads(output)
+            if isinstance(data, list):
+                for item in data:
+                    container_name = item.get("ContainerName", "")
+                    if container_name:
+                        states[container_name] = ImageState(
+                            container_name=container_name,
+                            image_id=item.get("ID", ""),
+                            repository=item.get("Repository", ""),
+                            tag=item.get("Tag", ""),
+                        )
+        except json.JSONDecodeError:
+            pass
+
+        return states
+
+    def pull(self, services: list[str] | None = None) -> None:
+        """
+        Pull latest images.
+
+        Args:
+            services: Specific services to pull (None = all)
+
+        Raises:
+            SystemExit: If pull fails
+        """
+        log_step("Pulling latest images...")
+
+        cmd = "pull --quiet"
+        if services:
+            cmd += " " + " ".join(services)
+
+        self._run(cmd, hide_output=True)
+        log_info("Images pulled")
+
+    def up(self, services: list[str] | None = None) -> None:
+        """
+        Start containers with docker compose up -d.
+
+        Args:
+            services: Specific services to start (None = all)
+
+        Raises:
+            SystemExit: If deployment fails
+        """
+        log_step("Deploying with docker compose...")
+
+        cmd = "up -d"
+        if services:
+            cmd += " " + " ".join(services)
+
+        self._run(cmd, hide_output=True)
+        log_info("Containers started")
+
+    def deploy(
+        self,
+        services: list[str] | None = None,
+        pull: bool = True,
+    ) -> DeployResult:
+        """
+        Deploy docker-compose stack with state tracking.
+
+        Args:
+            services: Specific services to deploy (None = all)
+            pull: Whether to pull images before deploying
+
+        Returns:
+            DeployResult with container actions and pull info
+        """
+        # Capture state before operations
+        containers_before = self.get_container_states()
+        images_before = self.get_image_states()
+
+        # Pull images if requested
+        images_pulled: list[str] = []
+        if pull:
+            self.pull(services)
+            # Check which images actually changed
+            images_after_pull = self.get_image_states()
+            for name, img_state in images_after_pull.items():
+                img_before = images_before.get(name)
+                if img_before is None or img_before.image_id != img_state.image_id:
+                    images_pulled.append(name)
+
+        # Deploy
+        self.up(services)
+
+        # Get state after deployment
+        containers_after = self.get_container_states()
+
+        # Determine actions by comparing before/after states
+        actions: dict[str, str] = {}
+        for name, container_after in containers_after.items():
+            container_before = containers_before.get(name)
+            if container_before is None:
+                actions[name] = "Created"
+            elif container_before.created_at != container_after.created_at:
+                actions[name] = "Recreated"
+            elif container_before.state != "running" and container_after.state == "running":
+                actions[name] = "Started"
+            else:
+                actions[name] = "Unchanged"
+
+        return DeployResult(container_actions=actions, images_pulled=images_pulled)
+
+    def ps(self) -> str:
+        """
+        Get container status (human-readable).
+
+        Returns:
+            Container status output
+        """
+        return self._run("ps", hide_output=True)
+
+
+def print_deployment_summary(result: DeployResult) -> None:
+    """
+    Print a summary of deployment actions.
+
+    Args:
+        result: DeployResult with container actions and images pulled
+    """
+    actions = result.container_actions
+    images_pulled = result.images_pulled
+
+    if not actions:
+        print("\n▶ Deployment summary: No containers found")
+        return
+
+    # Group by action type
+    recreated: list[str] = []
+    started: list[str] = []
+    created: list[str] = []
+    unchanged: list[str] = []
+
+    for container, action in actions.items():
+        if action == "Recreated":
+            recreated.append(container)
+        elif action == "Started":
+            started.append(container)
+        elif action == "Created":
+            created.append(container)
+        elif action == "Unchanged":
+            unchanged.append(container)
+        else:
+            started.append(f"{container} ({action})")
+
+    print("\n" + "=" * 50)
+    print("▶ Deployment Summary")
+    print("=" * 50)
+
+    if images_pulled:
+        print(f"\n  [v] Images pulled ({len(images_pulled)}):")
+        for c in sorted(images_pulled):
+            print(f"      - {c}")
+
+    if recreated:
+        print(f"\n  [~] Recreated ({len(recreated)}):")
+        for c in sorted(recreated):
+            print(f"      - {c}")
+
+    if created:
+        print(f"\n  [+] Created ({len(created)}):")
+        for c in sorted(created):
+            print(f"      - {c}")
+
+    if started:
+        print(f"\n  [>] Started ({len(started)}):")
+        for c in sorted(started):
+            print(f"      - {c}")
+
+    if unchanged:
+        print(f"\n  [=] Unchanged ({len(unchanged)}):")
+        for c in sorted(unchanged):
+            print(f"      - {c}")
+
+    total = len(actions)
+    changed = len(recreated) + len(created) + len(started)
+    print(f"\n  Total: {total} containers, {changed} changed, {len(unchanged)} unchanged")
+    if images_pulled:
+        print(f"  Images: {len(images_pulled)} pulled")
+    print("=" * 50)

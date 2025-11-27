@@ -352,7 +352,7 @@ class TestDeploymentSummary:
         actions = {
             "container1": "Started",
             "container2": "Recreated",
-            "container3": "Running",
+            "container3": "Unchanged",
             "container4": "Created",
             "container5": "Started",
         }
