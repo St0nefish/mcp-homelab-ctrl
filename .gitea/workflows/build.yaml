@@ -13,6 +13,9 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -26,6 +29,25 @@ jobs:
         run: |
           mypy deployer/
           pytest deployer/tests/ -m "not integration"
+
+      - name: Calculate version
+        id: version
+        run: |
+          MAJOR_MINOR=$(cat VERSION)
+          SHORT_SHA=$(echo "${{ github.sha }}" | cut -c1-7)
+
+          LATEST_TAG=$(git tag -l "v${MAJOR_MINOR}.*" | sort -V | tail -n1)
+
+          if [ -z "$LATEST_TAG" ]; then
+            PATCH=0
+          else
+            PATCH=$(echo "$LATEST_TAG" | sed "s/v${MAJOR_MINOR}\.//" | awk -F. '{print $1 + 1}')
+          fi
+
+          VERSION="${MAJOR_MINOR}.${PATCH}"
+          echo "version=v${VERSION}" >> $GITHUB_OUTPUT
+          echo "short_sha=sha-${SHORT_SHA}" >> $GITHUB_OUTPUT
+          echo "Calculated version: v${VERSION} (${SHORT_SHA})"
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -45,11 +67,19 @@ jobs:
           push: true
           tags: |
             git.example.org/stonefish/homelab-deployer:latest
-            git.example.org/stonefish/homelab-deployer:${{ github.sha }}
+            git.example.org/stonefish/homelab-deployer:${{ steps.version.outputs.version }}
+            git.example.org/stonefish/homelab-deployer:${{ steps.version.outputs.short_sha }}
           cache-from: |
             type=registry,ref=git.example.org/stonefish/homelab-deployer:buildcache
             type=registry,ref=git.example.org/stonefish/homelab-deployer:latest
           cache-to: type=registry,ref=git.example.org/stonefish/homelab-deployer:buildcache,mode=max
+
+      - name: Push git tag
+        run: |
+          git config user.name "Gitea CI"
+          git config user.email "ci@example.org"
+          git tag ${{ steps.version.outputs.version }}
+          git push https://ci:${{ secrets.GIT_PUSH_TOKEN }}@git.example.org/stonefish/homelab-deployer.git ${{ steps.version.outputs.version }}
 
       - name: Refresh image on CI runner
         run: |

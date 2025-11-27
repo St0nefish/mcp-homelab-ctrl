@@ -1,5 +1,6 @@
 # Homelab Deployer - Roadmap
 
+- [ ] Image version tagging - VERSION file (major.minor) + CI auto-patch from git tags + short hash
 - [ ] Infrastructure project in homelab - Create shared project with `priority: 0` for external networks
 - [ ] Structured logging - JSON output option for log aggregation (Loki)
 - [ ] Dry-run mode - Validate deployment without executing
