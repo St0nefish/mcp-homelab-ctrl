@@ -9,7 +9,8 @@ from typing import Literal
 from .config import NodeConfig, NodeName, ProjectConfig, ProjectName
 from .docker import DeployResult, DockerComposeClient, print_deployment_summary
 from .env_merger import EnvMerger
-from .output import log_error, log_info, log_step, log_success
+from .exceptions import ConfigError, DeploymentError
+from .output import fatal, log_info, log_step, log_success
 from .ssh import SSHClient
 from .validation import ComposeValidator
 from .zfs import ZFSManager
@@ -46,10 +47,10 @@ class Deployer:
         project_config_path: Path = self._root / f"nodes/{node}/{project}/deploy.json"
 
         if not node_config_path.exists():
-            log_error(f"Node config not found: {node_config_path}")
+            fatal(f"Node config not found: {node_config_path}", ConfigError)
 
         if not project_config_path.exists():
-            log_error(f"Project config not found: {project_config_path}")
+            fatal(f"Project config not found: {project_config_path}", ConfigError)
 
         self._node_config: NodeConfig = NodeConfig.from_file(node_config_path)
         self._project_config: ProjectConfig = ProjectConfig.from_file(
@@ -122,7 +123,7 @@ class Deployer:
 
             # Step 7: Deploy based on mode
             if mode == "blue-green":
-                log_error("Blue-green deployment not yet implemented")
+                fatal("Blue-green deployment not yet implemented", DeploymentError)
             else:
                 result = self._deploy_fast(pull=pull)
                 container_actions = result.container_actions
@@ -248,9 +249,10 @@ class Deployer:
             log_success("Health checks passed")
 
         except subprocess.CalledProcessError as e:
-            log_error(
+            fatal(
                 f"Health checks failed:\n"
                 f"Exit code: {e.returncode}\n"
                 f"Output: {e.stdout}\n"
-                f"Error: {e.stderr}"
+                f"Error: {e.stderr}",
+                DeploymentError,
             )

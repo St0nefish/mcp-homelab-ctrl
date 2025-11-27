@@ -8,7 +8,8 @@ from pathlib import Path
 
 from .config import NodeConfig, NodeName, ProjectConfig, ProjectName
 from .deployment import ContainerActions, Deployer
-from .output import log_error, log_info, log_step, log_success, log_warn
+from .exceptions import ConfigError, DeployerError
+from .output import fatal, log_error_no_exit, log_info, log_step, log_success, log_warn
 from .ssh import SSHClient
 
 
@@ -95,8 +96,11 @@ class NodeDeployer:
                     all_container_actions.update(actions)
                     deployed_count += 1
 
-                except SystemExit:
-                    log_error(f"✗ {project_info.name} deployment failed")
+                except DeployerError as e:
+                    # Log but continue with other projects
+                    log_error_no_exit(f"{project_info.name} deployment failed: {e}")
+                    # Re-raise to stop deployment (fail fast)
+                    raise
 
         # Print aggregated deployment summary with container status grid
         self._print_deployment_summary(all_container_actions)
@@ -116,7 +120,7 @@ class NodeDeployer:
         node_dir: Path = self._root / f"nodes/{self._node}"
 
         if not node_dir.exists():
-            log_error(f"Node directory not found: {node_dir}")
+            fatal(f"Node directory not found: {node_dir}", ConfigError)
 
         projects: list[ProjectInfo] = []
 

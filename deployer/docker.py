@@ -7,7 +7,8 @@ import shlex
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .output import log_error, log_info, log_step
+from .exceptions import DockerError, SSHError
+from .output import fatal, log_info, log_step
 from .ssh import SSHClient
 
 
@@ -100,7 +101,8 @@ class DockerComposeClient:
         """
         try:
             output = self._run("ps --format json -a", hide_output=True)
-        except SystemExit:
+        except SSHError:
+            # If SSH/docker fails, return empty (no containers known)
             return {}
 
         states: dict[str, ContainerState] = {}
@@ -133,7 +135,8 @@ class DockerComposeClient:
         """
         try:
             output = self._run("images --format json", hide_output=True)
-        except SystemExit:
+        except SSHError:
+            # If SSH/docker fails, return empty (no images known)
             return {}
 
         states: dict[str, ImageState] = {}

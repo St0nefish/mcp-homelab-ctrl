@@ -7,7 +7,8 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from .output import log_error, log_info, log_step
+from .exceptions import SSHCommandError, SSHConnectionError, SSHError
+from .output import fatal, log_info, log_step
 
 
 class SSHClient:
@@ -79,11 +80,14 @@ class SSHClient:
         except subprocess.CalledProcessError as e:
             if not check:
                 raise
-            log_error(
+            # Exit code 255 typically means SSH connection failed
+            exc_class = SSHConnectionError if e.returncode == 255 else SSHCommandError
+            fatal(
                 f"Remote command failed on {self.target}\n"
                 f"Command: {command}\n"
                 f"Exit code: {e.returncode}\n"
-                f"Stderr: {e.stderr}"
+                f"Stderr: {e.stderr}",
+                exc_class,
             )
 
     def rsync(
@@ -126,11 +130,12 @@ class SSHClient:
             log_info("Files synced successfully")
 
         except subprocess.CalledProcessError as e:
-            log_error(
+            fatal(
                 f"rsync failed\n"
                 f"Command: {' '.join(rsync_cmd)}\n"
                 f"Exit code: {e.returncode}\n"
-                f"Stderr: {e.stderr}"
+                f"Stderr: {e.stderr}",
+                SSHError,
             )
 
     def write_remote_file(
@@ -180,10 +185,11 @@ class SSHClient:
             log_info(f"Written {remote_path} on {self.target}")
 
         except subprocess.CalledProcessError as e:
-            log_error(
+            fatal(
                 f"Failed to write {remote_path} on {self.target}\n"
                 f"Exit code: {e.returncode}\n"
-                f"Stderr: {e.stderr}"
+                f"Stderr: {e.stderr}",
+                SSHError,
             )
         finally:
             # Clean up temp file

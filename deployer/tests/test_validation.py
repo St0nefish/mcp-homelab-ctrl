@@ -9,6 +9,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from deployer.config import NodeName, ProjectName
+from deployer.exceptions import ValidationError
 from deployer.validation import ComposeValidator
 
 
@@ -68,7 +69,7 @@ class TestValidate:
             project=ProjectName("project"),
         )
 
-        with pytest.raises(SystemExit):
+        with pytest.raises(ValidationError):
             validator.validate()
 
     def test_validate_filters_variable_warnings(self, tmp_path: Path) -> None:
@@ -116,7 +117,7 @@ class TestValidate:
         mock_result.stdout = ""
 
         with patch("deployer.validation.subprocess.run", return_value=mock_result):
-            with pytest.raises(SystemExit):
+            with pytest.raises(ValidationError):
                 validator.validate()
 
     def test_validate_catches_structural_errors(self, tmp_path: Path) -> None:
@@ -139,7 +140,7 @@ class TestValidate:
         mock_result.stdout = ""
 
         with patch("deployer.validation.subprocess.run", return_value=mock_result):
-            with pytest.raises(SystemExit):
+            with pytest.raises(ValidationError):
                 validator.validate()
 
     def test_validate_catches_invalid_keyword(self, tmp_path: Path) -> None:
@@ -161,7 +162,7 @@ class TestValidate:
         mock_result.stdout = ""
 
         with patch("deployer.validation.subprocess.run", return_value=mock_result):
-            with pytest.raises(SystemExit):
+            with pytest.raises(ValidationError):
                 validator.validate()
 
     def test_validate_catches_unknown_keyword(self, tmp_path: Path) -> None:
@@ -183,7 +184,7 @@ class TestValidate:
         mock_result.stdout = ""
 
         with patch("deployer.validation.subprocess.run", return_value=mock_result):
-            with pytest.raises(SystemExit):
+            with pytest.raises(ValidationError):
                 validator.validate()
 
     def test_validate_catches_deprecated_keyword(self, tmp_path: Path) -> None:
@@ -205,7 +206,7 @@ class TestValidate:
         mock_result.stdout = ""
 
         with patch("deployer.validation.subprocess.run", return_value=mock_result):
-            with pytest.raises(SystemExit):
+            with pytest.raises(ValidationError):
                 validator.validate()
 
     def test_validate_docker_not_found(self, tmp_path: Path) -> None:
@@ -222,7 +223,7 @@ class TestValidate:
         validator._compose_file = compose_file
 
         with patch("deployer.validation.subprocess.run", side_effect=FileNotFoundError()):
-            with pytest.raises(SystemExit):
+            with pytest.raises(ValidationError):
                 validator.validate()
 
     def test_validate_general_exception(self, tmp_path: Path) -> None:
@@ -239,7 +240,7 @@ class TestValidate:
         validator._compose_file = compose_file
 
         with patch("deployer.validation.subprocess.run", side_effect=RuntimeError("Unexpected error")):
-            with pytest.raises(SystemExit):
+            with pytest.raises(ValidationError):
                 validator.validate()
 
     def test_validate_nonzero_return_code(self, tmp_path: Path) -> None:
@@ -261,5 +262,5 @@ class TestValidate:
         mock_result.stdout = ""
 
         with patch("deployer.validation.subprocess.run", return_value=mock_result):
-            with pytest.raises(SystemExit):
+            with pytest.raises(ValidationError):
                 validator.validate()

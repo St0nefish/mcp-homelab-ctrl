@@ -11,6 +11,7 @@ import pytest
 from deployer.config import NodeName, ProjectName
 from deployer.deployment import Deployer, DeployMode
 from deployer.docker import DeployResult
+from deployer.exceptions import ConfigError, DeploymentError
 
 
 def create_test_configs(tmp_path: Path, node: str = "testnode", project: str = "testproject") -> Path:
@@ -66,8 +67,8 @@ class TestDeployerInit:
             assert deployer._project_config.path == "/opt/app"
 
     def test_init_missing_node_config(self, tmp_path: Path) -> None:
-        """Test that missing node config raises SystemExit."""
-        with pytest.raises(SystemExit):
+        """Test that missing node config raises ConfigError."""
+        with pytest.raises(ConfigError):
             Deployer(
                 node=NodeName("nonexistent"),
                 project=ProjectName("project"),
@@ -75,7 +76,7 @@ class TestDeployerInit:
             )
 
     def test_init_missing_project_config(self, tmp_path: Path) -> None:
-        """Test that missing project config raises SystemExit."""
+        """Test that missing project config raises ConfigError."""
         # Create node config only
         node_dir = tmp_path / "nodes" / "testnode"
         node_dir.mkdir(parents=True)
@@ -85,7 +86,7 @@ class TestDeployerInit:
             "user": "testuser",
         }))
 
-        with pytest.raises(SystemExit):
+        with pytest.raises(ConfigError):
             Deployer(
                 node=NodeName("testnode"),
                 project=ProjectName("nonexistent"),
@@ -398,7 +399,7 @@ class TestDeploy:
 
                 deployer._ssh = MagicMock()
 
-                with pytest.raises(SystemExit):
+                with pytest.raises(DeploymentError):
                     deployer.deploy(mode="blue-green")
 
     def test_deploy_closes_ssh_on_success(self, tmp_path: Path) -> None:
@@ -427,12 +428,14 @@ class TestDeploy:
 
     def test_deploy_closes_ssh_on_failure(self, tmp_path: Path) -> None:
         """Test that SSH connection is closed even on failure."""
+        from deployer.exceptions import ValidationError
+
         root = create_test_configs(tmp_path)
 
         with patch("deployer.deployment.SSHClient"):
             with patch("deployer.deployment.ComposeValidator") as mock_validator:
                 # Make validator fail
-                mock_validator.return_value.validate.side_effect = SystemExit(1)
+                mock_validator.return_value.validate.side_effect = ValidationError("test")
 
                 deployer = Deployer(
                     node=NodeName("testnode"),
@@ -442,7 +445,7 @@ class TestDeploy:
 
                 deployer._ssh = MagicMock()
 
-                with pytest.raises(SystemExit):
+                with pytest.raises(ValidationError):
                     deployer.deploy()
 
                 deployer._ssh.close.assert_called_once()
@@ -552,7 +555,7 @@ class TestHealthChecks:
                         error.stderr = "error"
                         mock_run.side_effect = error
 
-                        with pytest.raises(SystemExit):
+                        with pytest.raises(DeploymentError):
                             deployer.deploy()
 
 

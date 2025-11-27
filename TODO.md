@@ -1,6 +1,5 @@
 # Homelab Deployer - Roadmap
 
-- [ ] Custom exception hierarchy - Replace SystemExit catching pattern with proper exceptions
 - [ ] Infrastructure project in homelab - Create shared project with `priority: 0` for external networks
 - [ ] Structured logging - JSON output option for log aggregation (Loki)
 - [ ] Dry-run mode - Validate deployment without executing

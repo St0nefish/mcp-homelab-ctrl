@@ -8,6 +8,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from deployer.exceptions import SSHCommandError, SSHError
 from deployer.ssh import SSHClient
 
 
@@ -135,7 +136,7 @@ class TestRunRemote:
         error.stderr = "Connection refused"
 
         with patch("deployer.ssh.subprocess.run", side_effect=error):
-            with pytest.raises(SystemExit):
+            with pytest.raises(SSHCommandError):
                 client.run_remote("failing command")
 
 
@@ -195,7 +196,7 @@ class TestRsync:
         error.stderr = "rsync error"
 
         with patch("deployer.ssh.subprocess.run", side_effect=error):
-            with pytest.raises(SystemExit):
+            with pytest.raises(SSHError):
                 client.rsync(Path("/local"), Path("/remote"))
 
 
@@ -260,7 +261,7 @@ class TestWriteRemoteFile:
         error.stderr = "scp error"
 
         with patch("deployer.ssh.subprocess.run", side_effect=error):
-            with pytest.raises(SystemExit):
+            with pytest.raises(SSHError):
                 client.write_remote_file(
                     content="content",
                     remote_path=Path("/remote/file.txt"),
@@ -300,7 +301,7 @@ class TestPrepareDirectory:
         error.stderr = "Permission denied"
 
         with patch("deployer.ssh.subprocess.run", side_effect=error):
-            with pytest.raises(SystemExit):
+            with pytest.raises(SSHCommandError):
                 client.prepare_directory(
                     path=Path("/opt/app"),
                     owner="user",

@@ -6,7 +6,8 @@ import shlex
 import subprocess
 
 from .config import DatasetConfig
-from .output import log_info, log_step
+from .exceptions import ZFSError
+from .output import fatal, log_info, log_step
 from .ssh import SSHClient
 
 
@@ -68,10 +69,10 @@ class ZFSManager:
             # Exit code 1 = dataset doesn't exist (normal)
             # Exit code 255 = SSH connection failed (fatal)
             if e.returncode == 255:
-                from .output import log_error
-                log_error(
+                fatal(
                     f"SSH connection failed to {self._ssh.target}\n"
-                    f"Stderr: {e.stderr}"
+                    f"Stderr: {e.stderr}",
+                    ZFSError,
                 )
             return False
 

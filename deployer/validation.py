@@ -6,7 +6,8 @@ import subprocess
 from pathlib import Path
 
 from .config import NodeName, ProjectName
-from .output import log_error, log_step, log_success
+from .exceptions import ValidationError
+from .output import fatal, log_step, log_success
 
 
 class ComposeValidator:
@@ -29,12 +30,12 @@ class ComposeValidator:
         Validate compose file syntax and structure.
 
         Raises:
-            SystemExit: If validation fails
+            ValidationError: If validation fails
         """
         log_step(f"Validating {self._compose_file}")
 
         if not self._compose_file.exists():
-            log_error(f"Compose file not found: {self._compose_file}")
+            fatal(f"Compose file not found: {self._compose_file}", ValidationError)
 
         # Run docker compose config to check syntax
         try:
@@ -61,16 +62,15 @@ class ComposeValidator:
 
             if result.returncode != 0 or critical_errors:
                 error_msg = "\n".join(critical_errors) if critical_errors else result.stderr
-                log_error(
-                    f"Compose file has critical errors:\n{error_msg}"
-                )
+                fatal(f"Compose file has critical errors:\n{error_msg}", ValidationError)
 
             log_success("Validation passed")
 
         except FileNotFoundError:
-            log_error(
+            fatal(
                 "docker command not found. Is Docker installed?\n"
-                "Validation requires docker to be available locally."
+                "Validation requires docker to be available locally.",
+                ValidationError,
             )
         except Exception as e:
-            log_error(f"Validation failed: {e}")
+            fatal(f"Validation failed: {e}", ValidationError)

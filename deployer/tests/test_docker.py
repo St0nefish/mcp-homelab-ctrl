@@ -15,6 +15,7 @@ from deployer.docker import (
     ImageState,
     print_deployment_summary,
 )
+from deployer.exceptions import SSHError
 
 
 class TestDockerComposeClientInit:
@@ -54,7 +55,7 @@ class TestGetContainerStates:
     def test_returns_empty_on_failure(self) -> None:
         """Test returns empty dict when command fails."""
         mock_ssh = MagicMock()
-        mock_ssh.run_remote.side_effect = SystemExit(1)
+        mock_ssh.run_remote.side_effect = SSHError("test error")
 
         client = DockerComposeClient(mock_ssh, Path("/opt/app"))
         states = client.get_container_states()
@@ -98,7 +99,7 @@ class TestGetImageStates:
     def test_returns_empty_on_failure(self) -> None:
         """Test returns empty dict when command fails."""
         mock_ssh = MagicMock()
-        mock_ssh.run_remote.side_effect = SystemExit(1)
+        mock_ssh.run_remote.side_effect = SSHError("test error")
 
         client = DockerComposeClient(mock_ssh, Path("/opt/app"))
         states = client.get_image_states()

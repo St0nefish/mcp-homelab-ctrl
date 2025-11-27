@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import sys
 from enum import Enum
-from typing import NoReturn
+from typing import NoReturn, TypeVar
 
 from rich.console import Console
 from rich.theme import Theme
+
+from .exceptions import DeployerError
 
 # Custom theme matching bash colors
 custom_theme = Theme(
@@ -54,6 +56,9 @@ def log_warn(message: str) -> None:
     console.print(f"⚠ {message}", style="warning")
 
 
+E = TypeVar("E", bound=DeployerError)
+
+
 def log_error(message: str) -> NoReturn:
     """Log error message and exit."""
     console_stderr.print(f"✗ {message}", style="error")
@@ -63,3 +68,20 @@ def log_error(message: str) -> NoReturn:
 def log_error_no_exit(message: str) -> None:
     """Log error message without exiting."""
     console_stderr.print(f"✗ {message}", style="error")
+
+
+def fatal(message: str, exception_class: type[E] = DeployerError) -> NoReturn:  # type: ignore[assignment]
+    """Log error and raise a DeployerError subclass.
+
+    Use this instead of log_error() when you want callers to be able to catch
+    and handle the error rather than immediately exiting.
+
+    Args:
+        message: Error message to log and include in exception
+        exception_class: Exception class to raise (default: DeployerError)
+
+    Raises:
+        DeployerError (or subclass): Always raises
+    """
+    console_stderr.print(f"✗ {message}", style="error")
+    raise exception_class(message)

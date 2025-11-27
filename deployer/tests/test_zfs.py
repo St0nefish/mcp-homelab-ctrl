@@ -8,6 +8,7 @@ from unittest.mock import MagicMock, call
 import pytest
 
 from deployer.config import DatasetConfig
+from deployer.exceptions import SSHCommandError, ZFSError
 from deployer.zfs import ZFSManager
 
 
@@ -60,7 +61,7 @@ class TestDatasetExists:
         mock_ssh.run_remote.side_effect = error
         manager = ZFSManager(ssh=mock_ssh)
 
-        with pytest.raises(SystemExit):
+        with pytest.raises(ZFSError):
             manager._dataset_exists("fast/missing")
 
 
@@ -212,7 +213,7 @@ class TestPrepareDatasets:
         assert "sudo chown root:root" in chown_cmd
 
     def test_prepare_datasets_failure_propagates(self) -> None:
-        """Test that SSH failure during create propagates (raises SystemExit)."""
+        """Test that SSH failure during create propagates (raises SSHCommandError)."""
         mock_ssh = MagicMock()
 
         call_count = [0]
@@ -224,7 +225,7 @@ class TestPrepareDatasets:
                 error.stderr = ""
                 raise error  # Doesn't exist
             if call_count[0] == 2:  # Create
-                raise SystemExit(1)  # Create fails (check=True by default)
+                raise SSHCommandError("Create failed")  # Create fails
             return ""
 
         mock_ssh.run_remote.side_effect = mock_run_remote
@@ -235,7 +236,7 @@ class TestPrepareDatasets:
             mountpoint="/tank/fail",
         )
 
-        with pytest.raises(SystemExit):
+        with pytest.raises(SSHCommandError):
             manager.prepare_datasets([dataset])
 
     def test_prepare_datasets_hides_output(self) -> None:
