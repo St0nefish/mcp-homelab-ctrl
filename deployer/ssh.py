@@ -204,33 +204,6 @@ class SSHClient:
 
         log_info(f"Directory prepared: {path} ({owner}:{group})")
 
-    def sync_remote_utilities(self, local_utils_dir: Path, remote_utils_dir: str) -> None:
-        """
-        Sync remote utilities to target host.
-
-        Args:
-            local_utils_dir: Local directory containing utilities
-            remote_utils_dir: Remote directory path (e.g., /opt/homelab/bin)
-
-        Raises:
-            SystemExit: If sync fails
-        """
-        log_step(f"Syncing remote utilities to {self.target}:{remote_utils_dir}")
-
-        # Ensure remote directory exists and is writable by connecting user
-        self.run_remote(
-            f"sudo mkdir -p {remote_utils_dir} && sudo chown {self._user}:{self._user} {remote_utils_dir} && sudo chmod 755 {remote_utils_dir}",
-            hide_output=True,
-        )
-
-        # Sync utilities
-        self.rsync(local_utils_dir, Path(remote_utils_dir), exclude=["__pycache__", "*.pyc"])
-
-        # Make utilities executable
-        self.run_remote(f"sudo chmod +x {remote_utils_dir}/*.py", hide_output=True)
-
-        log_info("Remote utilities synced successfully")
-
     def close(self) -> None:
         """Close SSH connection (no-op for subprocess-based client)."""
         pass

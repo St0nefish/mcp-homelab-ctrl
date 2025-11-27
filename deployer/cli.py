@@ -12,7 +12,6 @@ from .config import NodeConfig, NodeName, ProjectName
 from .deployment import Deployer
 from .node_deployment import NodeDeployer
 from .output import log_error, log_info, log_step, log_success
-from .ssh import SSHClient
 from .validation import ComposeValidator
 
 
@@ -184,8 +183,9 @@ def unlock_secrets(key: str) -> None:
 )
 def setup_ssh(nodes: tuple[str, ...], key: str | None, ssh_dir: Path | None) -> None:
     """
-    Configure SSH for CI/CD deployment and sync remote utilities.
+    Configure SSH for CI/CD deployment.
 
+    Sets up SSH key (if provided) and adds host keys to known_hosts.
     Reads hostnames from nodes/{node}/deploy.json for each node.
 
     Examples:
@@ -213,13 +213,7 @@ def setup_ssh(nodes: tuple[str, ...], key: str | None, ssh_dir: Path | None) -> 
     else:
         log_info("Using SSH agent for authentication")
 
-    # Remote utilities directory
-    remote_utils_path = "/opt/homelab/bin"
-    # Look for remote utilities in Docker image location first, then local
-    docker_utils_dir: Path = Path("/opt/deployer/remote")
-    local_utils_dir: Path = docker_utils_dir if docker_utils_dir.exists() else Path("remote")
-
-    # Add host keys and sync utilities for each node
+    # Add host keys for each node
     for node in nodes:
         node_config_path: Path = Path(f"nodes/{node}/deploy.json")
 
@@ -246,10 +240,6 @@ def setup_ssh(nodes: tuple[str, ...], key: str | None, ssh_dir: Path | None) -> 
                 f.write(result.stdout)
 
             log_success(f"SSH configured for: {node} ({host})")
-
-            # Sync remote utilities
-            ssh_client = SSHClient(host, node_config.user, node_config.port)
-            ssh_client.sync_remote_utilities(local_utils_dir, remote_utils_path)
 
         except subprocess.CalledProcessError as e:
             log_error(f"ssh-keyscan failed for {host}: {e.stderr}")

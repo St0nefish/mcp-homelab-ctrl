@@ -190,28 +190,23 @@ class TestSetupSshCommand:
             Path("nodes/testnode/deploy.json").write_text(
                 '{"host": "192.168.1.100", "user": "deploy", "port": 22}'
             )
-            Path("remote").mkdir()
             ssh_dir = Path("ssh_test")
             ssh_dir.mkdir()
 
             with patch("deployer.cli.subprocess.run") as mock_run:
                 mock_run.return_value = MagicMock(stdout="ssh-rsa AAAA...", returncode=0)
 
-                with patch("deployer.cli.SSHClient") as mock_ssh_class:
-                    mock_ssh = MagicMock()
-                    mock_ssh_class.return_value = mock_ssh
+                result = runner.invoke(
+                    cli,
+                    ["setup-ssh", "testnode", "--key", "my-secret-key", "--ssh-dir", str(ssh_dir)],
+                )
 
-                    result = runner.invoke(
-                        cli,
-                        ["setup-ssh", "testnode", "--key", "my-secret-key", "--ssh-dir", str(ssh_dir)],
-                    )
+                assert result.exit_code == 0
 
-                    assert result.exit_code == 0
-
-                    # Should write key file
-                    key_path = ssh_dir / "id_rsa"
-                    assert key_path.exists()
-                    assert key_path.read_text() == "my-secret-key\n"
+                # Should write key file
+                key_path = ssh_dir / "id_rsa"
+                assert key_path.exists()
+                assert key_path.read_text() == "my-secret-key\n"
 
     def test_setup_ssh_without_key_uses_agent(self, tmp_path: Path) -> None:
         """Test setup-ssh uses SSH agent when no key provided."""
@@ -222,22 +217,17 @@ class TestSetupSshCommand:
             Path("nodes/testnode/deploy.json").write_text(
                 '{"host": "192.168.1.100", "user": "deploy", "port": 22}'
             )
-            Path("remote").mkdir()
             ssh_dir = Path("ssh_test")
             ssh_dir.mkdir()
 
             with patch("deployer.cli.subprocess.run") as mock_run:
                 mock_run.return_value = MagicMock(stdout="ssh-rsa AAAA...", returncode=0)
 
-                with patch("deployer.cli.SSHClient") as mock_ssh_class:
-                    mock_ssh = MagicMock()
-                    mock_ssh_class.return_value = mock_ssh
+                result = runner.invoke(cli, ["setup-ssh", "testnode", "--ssh-dir", str(ssh_dir)])
 
-                    result = runner.invoke(cli, ["setup-ssh", "testnode", "--ssh-dir", str(ssh_dir)])
-
-                    # Check output mentions SSH agent
-                    assert "SSH agent" in result.output
-                    assert result.exit_code == 0
+                # Check output mentions SSH agent
+                assert "SSH agent" in result.output
+                assert result.exit_code == 0
 
     def test_setup_ssh_multiple_nodes(self, tmp_path: Path) -> None:
         """Test setup-ssh configures multiple nodes."""
@@ -250,26 +240,18 @@ class TestSetupSshCommand:
                 Path(f"nodes/{node}/deploy.json").write_text(
                     f'{{"host": "{host}", "user": "deploy", "port": 22}}'
                 )
-            Path("remote").mkdir()
             ssh_dir = Path("ssh_test")
             ssh_dir.mkdir()
 
             with patch("deployer.cli.subprocess.run") as mock_run:
                 mock_run.return_value = MagicMock(stdout="ssh-rsa AAAA...", returncode=0)
 
-                with patch("deployer.cli.SSHClient") as mock_ssh_class:
-                    mock_ssh = MagicMock()
-                    mock_ssh_class.return_value = mock_ssh
+                result = runner.invoke(cli, ["setup-ssh", "node1", "node2", "--ssh-dir", str(ssh_dir)])
 
-                    result = runner.invoke(cli, ["setup-ssh", "node1", "node2", "--ssh-dir", str(ssh_dir)])
+                assert result.exit_code == 0, f"Exit code: {result.exit_code}, Output: {result.output}"
 
-                    assert result.exit_code == 0, f"Exit code: {result.exit_code}, Output: {result.output}"
-
-                    # ssh-keyscan should be called twice
-                    assert mock_run.call_count == 2
-
-                    # SSHClient should be created twice
-                    assert mock_ssh_class.call_count == 2
+                # ssh-keyscan should be called twice (once per node)
+                assert mock_run.call_count == 2
 
     def test_setup_ssh_missing_node_config(self, tmp_path: Path) -> None:
         """Test setup-ssh fails gracefully when node config missing."""
@@ -277,8 +259,6 @@ class TestSetupSshCommand:
 
         with runner.isolated_filesystem(temp_dir=tmp_path):
             # Don't create node config
-            Path("remote").mkdir()
-
             result = runner.invoke(cli, ["setup-ssh", "nonexistent"])
 
             # Should fail (log_error raises SystemExit)
@@ -293,7 +273,6 @@ class TestSetupSshCommand:
             Path("nodes/testnode/deploy.json").write_text(
                 '{"host": "192.168.1.100", "user": "deploy", "port": 22}'
             )
-            Path("remote").mkdir()
 
             with patch("deployer.cli.subprocess.run") as mock_run:
                 import subprocess

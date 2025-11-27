@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-from unittest.mock import MagicMock, patch, call
+from unittest.mock import MagicMock, call
 
 import pytest
 
 from deployer.config import DatasetConfig
-from deployer.zfs import ZFSManager, REMOTE_UTILS_PATH
+from deployer.zfs import ZFSManager
 
 
 class TestZFSManagerInit:
@@ -19,6 +19,34 @@ class TestZFSManagerInit:
         manager = ZFSManager(ssh=mock_ssh)
 
         assert manager._ssh is mock_ssh
+
+
+class TestDatasetExists:
+    """Tests for _dataset_exists method."""
+
+    def test_dataset_exists_returns_true_when_exists(self) -> None:
+        """Test that _dataset_exists returns True when dataset exists."""
+        mock_ssh = MagicMock()
+        mock_ssh.run_remote.return_value = "fast/media"
+        manager = ZFSManager(ssh=mock_ssh)
+
+        result = manager._dataset_exists("fast/media")
+
+        assert result is True
+        mock_ssh.run_remote.assert_called_once()
+        call_args = mock_ssh.run_remote.call_args[0][0]
+        assert "zfs list" in call_args
+        assert "fast/media" in call_args
+
+    def test_dataset_exists_returns_false_when_not_exists(self) -> None:
+        """Test that _dataset_exists returns False when dataset doesn't exist."""
+        mock_ssh = MagicMock()
+        mock_ssh.run_remote.side_effect = SystemExit(1)
+        manager = ZFSManager(ssh=mock_ssh)
+
+        result = manager._dataset_exists("fast/missing")
+
+        assert result is False
 
 
 class TestPrepareDatasets:
@@ -34,10 +62,10 @@ class TestPrepareDatasets:
 
         mock_ssh.run_remote.assert_not_called()
 
-    def test_prepare_datasets_single(self) -> None:
-        """Test preparing a single dataset."""
+    def test_prepare_datasets_skips_existing(self) -> None:
+        """Test that existing datasets are skipped."""
         mock_ssh = MagicMock()
-        mock_ssh.run_remote.return_value = ""
+        mock_ssh.run_remote.return_value = "fast/media"  # Dataset exists
         manager = ZFSManager(ssh=mock_ssh)
 
         dataset = DatasetConfig(
@@ -45,87 +73,110 @@ class TestPrepareDatasets:
             mountpoint="/fast/media",
             owner="stonefish",
             group="stonefish",
+        )
+
+        manager.prepare_datasets([dataset])
+
+        # Should only call run_remote once (the exists check)
+        assert mock_ssh.run_remote.call_count == 1
+
+    def test_prepare_datasets_creates_new(self) -> None:
+        """Test that new datasets are created."""
+        mock_ssh = MagicMock()
+
+        # First call (exists check) fails, subsequent calls succeed
+        call_count = [0]
+
+        def mock_run_remote(cmd: str, hide_output: bool = False) -> str:
+            call_count[0] += 1
+            if call_count[0] == 1:  # Exists check
+                raise SystemExit(1)
+            return ""
+
+        mock_ssh.run_remote.side_effect = mock_run_remote
+        manager = ZFSManager(ssh=mock_ssh)
+
+        dataset = DatasetConfig(
+            name="fast/new",
+            mountpoint="/fast/new",
+            owner="stonefish",
+            group="stonefish",
             properties={"compression": "lz4"},
         )
 
         manager.prepare_datasets([dataset])
 
-        # Should have called run_remote once
-        mock_ssh.run_remote.assert_called_once()
-
-        # Verify command structure
-        call_args = mock_ssh.run_remote.call_args[0][0]
-        assert call_args[0] == "python3"
-        assert f"{REMOTE_UTILS_PATH}/zfs_manager.py" in call_args[1]
-        assert "create" in call_args
-        assert "fast/media" in call_args
-        assert "--mountpoint" in call_args
-        assert "/fast/media" in call_args
-        assert "--owner" in call_args
-        assert "stonefish" in call_args
-        assert "--group" in call_args
-        assert "--properties" in call_args
-
-    def test_prepare_datasets_multiple(self) -> None:
-        """Test preparing multiple datasets."""
-        mock_ssh = MagicMock()
-        mock_ssh.run_remote.return_value = ""
-        manager = ZFSManager(ssh=mock_ssh)
-
-        datasets = [
-            DatasetConfig(
-                name="fast/media",
-                mountpoint="/fast/media",
-            ),
-            DatasetConfig(
-                name="fast/config",
-                mountpoint="/fast/config",
-            ),
-            DatasetConfig(
-                name="fast/data",
-                mountpoint="/fast/data",
-            ),
-        ]
-
-        manager.prepare_datasets(datasets)
-
-        # Should have called run_remote three times
+        # Should have called: exists check, create, chown
         assert mock_ssh.run_remote.call_count == 3
 
-    def test_prepare_datasets_with_properties(self) -> None:
-        """Test that properties are passed as JSON."""
+    def test_prepare_datasets_create_command(self) -> None:
+        """Test that create command is correct."""
         mock_ssh = MagicMock()
-        mock_ssh.run_remote.return_value = ""
+
+        calls: list[str] = []
+
+        def mock_run_remote(cmd: str, hide_output: bool = False) -> str:
+            calls.append(cmd)
+            if len(calls) == 1:  # Exists check
+                raise SystemExit(1)
+            return ""
+
+        mock_ssh.run_remote.side_effect = mock_run_remote
         manager = ZFSManager(ssh=mock_ssh)
 
         dataset = DatasetConfig(
             name="tank/data",
             mountpoint="/tank/data",
-            properties={
-                "compression": "zstd",
-                "quota": "1T",
-                "recordsize": "128k",
-            },
+            owner="app",
+            group="app",
+            properties={"compression": "zstd", "quota": "1T"},
         )
 
         manager.prepare_datasets([dataset])
 
-        # Get the properties argument
-        call_args = mock_ssh.run_remote.call_args[0][0]
-        props_index = call_args.index("--properties") + 1
-        props_json = call_args[props_index]
+        # Check create command (second call)
+        create_cmd = calls[1]
+        assert "sudo zfs create" in create_cmd
+        assert "mountpoint=/tank/data" in create_cmd
+        assert "compression=zstd" in create_cmd
+        assert "quota=1T" in create_cmd
+        assert "tank/data" in create_cmd
 
-        # Should contain JSON with properties
-        import json
-        props = json.loads(props_json)
-        assert props["compression"] == "zstd"
-        assert props["quota"] == "1T"
-        assert props["recordsize"] == "128k"
+        # Check chown command (third call)
+        chown_cmd = calls[2]
+        assert "sudo chown app:app" in chown_cmd
+        assert "/tank/data" in chown_cmd
+
+    def test_prepare_datasets_multiple(self) -> None:
+        """Test preparing multiple datasets."""
+        mock_ssh = MagicMock()
+        mock_ssh.run_remote.return_value = "existing"  # All exist
+        manager = ZFSManager(ssh=mock_ssh)
+
+        datasets = [
+            DatasetConfig(name="fast/media", mountpoint="/fast/media"),
+            DatasetConfig(name="fast/config", mountpoint="/fast/config"),
+            DatasetConfig(name="fast/data", mountpoint="/fast/data"),
+        ]
+
+        manager.prepare_datasets(datasets)
+
+        # Should have called run_remote three times (one exists check per dataset)
+        assert mock_ssh.run_remote.call_count == 3
 
     def test_prepare_datasets_default_owner_group(self) -> None:
         """Test that default owner/group (root:root) is used."""
         mock_ssh = MagicMock()
-        mock_ssh.run_remote.return_value = ""
+
+        calls: list[str] = []
+
+        def mock_run_remote(cmd: str, hide_output: bool = False) -> str:
+            calls.append(cmd)
+            if len(calls) == 1:
+                raise SystemExit(1)
+            return ""
+
+        mock_ssh.run_remote.side_effect = mock_run_remote
         manager = ZFSManager(ssh=mock_ssh)
 
         dataset = DatasetConfig(
@@ -135,38 +186,25 @@ class TestPrepareDatasets:
 
         manager.prepare_datasets([dataset])
 
-        call_args = mock_ssh.run_remote.call_args[0][0]
-        owner_index = call_args.index("--owner") + 1
-        group_index = call_args.index("--group") + 1
-
-        assert call_args[owner_index] == "root"
-        assert call_args[group_index] == "root"
-
-    def test_prepare_datasets_empty_properties(self) -> None:
-        """Test that empty properties are passed as empty JSON object."""
-        mock_ssh = MagicMock()
-        mock_ssh.run_remote.return_value = ""
-        manager = ZFSManager(ssh=mock_ssh)
-
-        dataset = DatasetConfig(
-            name="tank/simple",
-            mountpoint="/tank/simple",
-        )
-
-        manager.prepare_datasets([dataset])
-
-        call_args = mock_ssh.run_remote.call_args[0][0]
-        props_index = call_args.index("--properties") + 1
-        props_json = call_args[props_index]
-
-        import json
-        props = json.loads(props_json)
-        assert props == {}
+        # Check chown uses root:root
+        chown_cmd = calls[2]
+        assert "sudo chown root:root" in chown_cmd
 
     def test_prepare_datasets_failure_propagates(self) -> None:
-        """Test that SSH failure propagates (raises SystemExit)."""
+        """Test that SSH failure during create propagates (raises SystemExit)."""
         mock_ssh = MagicMock()
-        mock_ssh.run_remote.side_effect = SystemExit(1)
+
+        call_count = [0]
+
+        def mock_run_remote(cmd: str, hide_output: bool = False) -> str:
+            call_count[0] += 1
+            if call_count[0] == 1:  # Exists check
+                raise SystemExit(1)  # Doesn't exist
+            if call_count[0] == 2:  # Create
+                raise SystemExit(1)  # Create fails
+            return ""
+
+        mock_ssh.run_remote.side_effect = mock_run_remote
         manager = ZFSManager(ssh=mock_ssh)
 
         dataset = DatasetConfig(
@@ -177,10 +215,10 @@ class TestPrepareDatasets:
         with pytest.raises(SystemExit):
             manager.prepare_datasets([dataset])
 
-    def test_prepare_datasets_output_not_hidden(self) -> None:
-        """Test that remote utility output is shown (hide_output=False)."""
+    def test_prepare_datasets_hides_output(self) -> None:
+        """Test that individual commands hide output."""
         mock_ssh = MagicMock()
-        mock_ssh.run_remote.return_value = ""
+        mock_ssh.run_remote.return_value = "existing"
         manager = ZFSManager(ssh=mock_ssh)
 
         dataset = DatasetConfig(
@@ -190,14 +228,34 @@ class TestPrepareDatasets:
 
         manager.prepare_datasets([dataset])
 
-        # Verify hide_output=False was passed
+        # Verify hide_output=True was passed (we log our own messages)
         call_kwargs = mock_ssh.run_remote.call_args[1]
-        assert call_kwargs.get("hide_output") is False
+        assert call_kwargs.get("hide_output") is True
 
+    def test_prepare_datasets_empty_properties(self) -> None:
+        """Test that datasets with no properties work correctly."""
+        mock_ssh = MagicMock()
 
-class TestRemoteUtilsPath:
-    """Tests for REMOTE_UTILS_PATH constant."""
+        calls: list[str] = []
 
-    def test_remote_utils_path_value(self) -> None:
-        """Test that REMOTE_UTILS_PATH has expected value."""
-        assert REMOTE_UTILS_PATH == "/opt/homelab/bin"
+        def mock_run_remote(cmd: str, hide_output: bool = False) -> str:
+            calls.append(cmd)
+            if len(calls) == 1:
+                raise SystemExit(1)
+            return ""
+
+        mock_ssh.run_remote.side_effect = mock_run_remote
+        manager = ZFSManager(ssh=mock_ssh)
+
+        dataset = DatasetConfig(
+            name="tank/simple",
+            mountpoint="/tank/simple",
+        )
+
+        manager.prepare_datasets([dataset])
+
+        # Create command should still have mountpoint but no other -o options
+        create_cmd = calls[1]
+        assert "mountpoint=/tank/simple" in create_cmd
+        # Should not have compression, quota, etc. since properties is empty
+        assert "compression=" not in create_cmd

@@ -307,68 +307,6 @@ class TestPrepareDirectory:
                 )
 
 
-class TestSyncRemoteUtilities:
-    """Tests for sync_remote_utilities method."""
-
-    def test_sync_remote_utilities_success(self) -> None:
-        """Test successful utility sync."""
-        client = SSHClient(host="example.com", user="testuser")
-
-        mock_result = MagicMock()
-        mock_result.stdout = ""
-
-        with patch("deployer.ssh.subprocess.run", return_value=mock_result) as mock_run:
-            client.sync_remote_utilities(
-                local_utils_dir=Path("/local/utils"),
-                remote_utils_dir="/opt/homelab/bin",
-            )
-
-            # Should have multiple calls:
-            # 1. SSH mkdir for remote dir
-            # 2. rsync for files
-            # 3. SSH chmod for executables
-            assert mock_run.call_count >= 3
-
-            # Check mkdir call
-            mkdir_call = mock_run.call_args_list[0]
-            mkdir_args = mkdir_call[0][0]
-            assert "sudo mkdir -p /opt/homelab/bin" in mkdir_args[-1]
-
-            # Check rsync call
-            rsync_call = mock_run.call_args_list[1]
-            rsync_args = rsync_call[0][0]
-            assert rsync_args[0] == "rsync"
-
-            # Check chmod call
-            chmod_call = mock_run.call_args_list[2]
-            chmod_args = chmod_call[0][0]
-            assert "sudo chmod +x /opt/homelab/bin/*.py" in chmod_args[-1]
-
-    def test_sync_remote_utilities_excludes_pycache(self) -> None:
-        """Test that __pycache__ and .pyc files are excluded."""
-        client = SSHClient(host="example.com", user="testuser")
-
-        mock_result = MagicMock()
-        mock_result.stdout = ""
-
-        with patch("deployer.ssh.subprocess.run", return_value=mock_result) as mock_run:
-            client.sync_remote_utilities(
-                local_utils_dir=Path("/local/utils"),
-                remote_utils_dir="/opt/homelab/bin",
-            )
-
-            # Find rsync call
-            rsync_call = mock_run.call_args_list[1]
-            rsync_args = rsync_call[0][0]
-
-            # Should have exclusions
-            assert "--exclude" in rsync_args
-            exclude_indices = [i for i, x in enumerate(rsync_args) if x == "--exclude"]
-            excluded_patterns = [rsync_args[i + 1] for i in exclude_indices]
-            assert "__pycache__" in excluded_patterns
-            assert "*.pyc" in excluded_patterns
-
-
 class TestClose:
     """Tests for close method."""
 

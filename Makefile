@@ -7,7 +7,7 @@ dev-shell:
 	docker compose -f docker-compose.dev.yml run --rm deployer-dev
 
 typecheck:
-	docker compose -f docker-compose.dev.yml run --rm deployer-dev mypy deployer/ remote/
+	docker compose -f docker-compose.dev.yml run --rm deployer-dev mypy deployer/
 
 # Run unit tests only (exclude integration tests)
 test-unit: typecheck

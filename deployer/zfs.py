@@ -1,20 +1,14 @@
-"""ZFS dataset management."""
+"""ZFS dataset management via SSH."""
 
 from __future__ import annotations
-
-import json
-from pathlib import Path
 
 from .config import DatasetConfig
 from .output import log_info, log_step
 from .ssh import SSHClient
 
-# Remote utility path (where utilities are synced on remote nodes)
-REMOTE_UTILS_PATH = "/opt/homelab/bin"
-
 
 class ZFSManager:
-    """Manages ZFS datasets on remote hosts."""
+    """Manages ZFS datasets on remote hosts via direct SSH commands."""
 
     def __init__(self, ssh: SSHClient) -> None:
         """
@@ -49,9 +43,27 @@ class ZFSManager:
 
         log_step("ZFS datasets prepared")
 
+    def _dataset_exists(self, name: str) -> bool:
+        """
+        Check if ZFS dataset exists.
+
+        Args:
+            name: Dataset name (e.g., 'fast/media')
+
+        Returns:
+            True if dataset exists, False otherwise
+        """
+        # Use zfs list to check - returns 0 if exists, non-zero otherwise
+        cmd = f"sudo zfs list -H -o name '{name}' 2>/dev/null"
+        try:
+            self._ssh.run_remote(cmd, hide_output=True)
+            return True
+        except SystemExit:
+            return False
+
     def _prepare_single_dataset(self, dataset: DatasetConfig) -> None:
         """
-        Prepare a single ZFS dataset using remote utility.
+        Prepare a single ZFS dataset using direct SSH commands.
 
         Args:
             dataset: Dataset configuration
@@ -61,23 +73,28 @@ class ZFSManager:
         """
         log_info(f"  Dataset: {dataset.name} -> {dataset.mountpoint}")
 
-        # Call remote ZFS manager utility
-        props_json = json.dumps(dataset.properties)
+        # Check if dataset already exists
+        if self._dataset_exists(dataset.name):
+            log_info(f"    ✓ Dataset already exists")
+            return
 
-        cmd = [
-            "python3",
-            f"{REMOTE_UTILS_PATH}/zfs_manager.py",
-            "create",
-            dataset.name,
-            "--mountpoint",
-            dataset.mountpoint,
-            "--owner",
-            dataset.owner,
-            "--group",
-            dataset.group,
-            "--properties",
-            props_json,
-        ]
+        # Build zfs create command
+        cmd_parts = ["sudo", "zfs", "create"]
+        cmd_parts.extend(["-o", f"mountpoint={dataset.mountpoint}"])
 
-        # Execute remote utility (output is already formatted)
-        self._ssh.run_remote(cmd, hide_output=False)
+        # Add additional properties
+        for key, value in dataset.properties.items():
+            cmd_parts.extend(["-o", f"{key}={value}"])
+
+        cmd_parts.append(dataset.name)
+
+        # Create dataset
+        log_info(f"    Creating dataset...")
+        cmd = " ".join(cmd_parts)
+        self._ssh.run_remote(cmd, hide_output=True)
+        log_info(f"    ✓ Dataset created")
+
+        # Set ownership on mountpoint
+        chown_cmd = f"sudo chown {dataset.owner}:{dataset.group} '{dataset.mountpoint}'"
+        self._ssh.run_remote(chown_cmd, hide_output=True)
+        log_info(f"    ✓ Ownership set: {dataset.owner}:{dataset.group}")

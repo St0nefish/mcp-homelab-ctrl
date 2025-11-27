@@ -23,9 +23,6 @@ class TestDeployBasicProject:
         cleanup_remote_containers: None,
     ) -> None:
         """Test deploying a basic nginx project."""
-        # First, sync remote utilities to the test node
-        self._sync_remote_utilities(test_node, ssh_options, test_fixtures_dir)
-
         # Prepare the deployment directory
         deploy_path = "/opt/homelab/deployments/test-app-basic"
         self._prepare_directory(test_node, ssh_options, deploy_path)
@@ -100,46 +97,6 @@ class TestDeployBasicProject:
 
         assert verify_result.returncode == 0
         assert "nginx:alpine" in verify_result.stdout
-
-    def _sync_remote_utilities(
-        self,
-        test_node: NodeInfo,
-        ssh_options: list[str],
-        fixtures_dir: Path,
-    ) -> None:
-        """Sync remote utilities to test node."""
-        remote_utils_dir = "/opt/homelab/bin"
-
-        # Create directory
-        subprocess.run(
-            [
-                "ssh",
-                *ssh_options,
-                "-p",
-                str(test_node.port),
-                f"{test_node.user}@{test_node.host}",
-                f"mkdir -p {remote_utils_dir}",
-            ],
-            check=True,
-            capture_output=True,
-        )
-
-        # Sync utilities
-        ssh_opts = " ".join(ssh_options)
-        subprocess.run(
-            [
-                "rsync",
-                "-a",
-                "-e",
-                f"ssh {ssh_opts} -p {test_node.port}",
-                "--exclude",
-                "__pycache__",
-                f"{fixtures_dir}/remote/",
-                f"{test_node.user}@{test_node.host}:{remote_utils_dir}/",
-            ],
-            check=True,
-            capture_output=True,
-        )
 
     def _prepare_directory(
         self,
