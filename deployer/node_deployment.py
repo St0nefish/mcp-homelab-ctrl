@@ -25,16 +25,20 @@ class ProjectInfo:
 class NodeDeployer:
     """Deploys all enabled projects on a node."""
 
-    def __init__(self, node: NodeName, root_dir: Path | None = None) -> None:
+    def __init__(
+        self, node: NodeName, root_dir: Path | None = None, dry_run: bool = False
+    ) -> None:
         """
         Initialize node deployer.
 
         Args:
             node: Node name
             root_dir: Repository root directory (defaults to current directory)
+            dry_run: If True, show what would be done without making changes
         """
         self._node: NodeName = node
         self._root: Path = root_dir or Path.cwd()
+        self._dry_run: bool = dry_run
 
     def deploy_all(self, pull_override: bool | None = None) -> None:
         """
@@ -88,7 +92,9 @@ class NodeDeployer:
                 )
 
                 try:
-                    deployer = Deployer(self._node, project_info.name, self._root)
+                    deployer = Deployer(
+                        self._node, project_info.name, self._root, dry_run=self._dry_run
+                    )
                     actions = deployer.deploy(
                         aggregate_summary=True, pull_override=pull_override
                     )

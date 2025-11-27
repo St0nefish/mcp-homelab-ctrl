@@ -1,10 +1,8 @@
 # Homelab Deployer - Roadmap
 
-- [ ] Image version tagging - VERSION file (major.minor) + CI auto-patch from git tags + short hash
-- [ ] Infrastructure project in homelab - Create shared project with `priority: 0` for external networks
-- [ ] Structured logging - JSON output option for log aggregation (Loki)
-- [ ] Dry-run mode - Validate deployment without executing
+<!-- Delete completed items, don't check them off -->
 - [ ] Validate ZFS dataset after creation - Confirm dataset exists after create command
+- [ ] Warn on ZFS dataset config mismatch - Alert if existing dataset owner/group/properties differs from deploy.json
 - [ ] SSH connection pooling - Reuse connections for multiple commands
 - [ ] Rollback capability - Capture pre-deployment state, enable restoration
 - [ ] Deployment locking - Prevent concurrent deployments to same node

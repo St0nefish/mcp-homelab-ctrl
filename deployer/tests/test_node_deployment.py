@@ -209,7 +209,9 @@ class TestDeployAll:
                 ProjectInfo(name=ProjectName("medium_priority"), priority=50, enabled=True),
             ]
 
-            def track_deploy(node: str, project: str, root: Path) -> MagicMock:
+            def track_deploy(
+                node: str, project: str, root: Path, dry_run: bool = False
+            ) -> MagicMock:
                 mock = MagicMock()
                 def deploy_side_effect(
                     aggregate_summary: bool = False, pull_override: bool | None = None
@@ -263,6 +265,7 @@ class TestDeployAll:
                     NodeName("testnode"),
                     ProjectName("myapp"),
                     tmp_path,
+                    dry_run=False,
                 )
 
 
@@ -279,7 +282,9 @@ class TestDeploymentSummary:
                 ProjectInfo(name=ProjectName("project2"), priority=20, enabled=True),
             ]
 
-            def create_mock_deployer(node: str, project: str, root: Path) -> MagicMock:
+            def create_mock_deployer(
+                node: str, project: str, root: Path, dry_run: bool = False
+            ) -> MagicMock:
                 mock = MagicMock()
                 if project == "project1":
                     mock.deploy.return_value = {"app1-web": "Started", "app1-db": "Recreated"}

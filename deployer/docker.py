@@ -201,6 +201,7 @@ class DockerComposeClient:
         self,
         services: list[str] | None = None,
         pull: bool = True,
+        dry_run: bool = False,
     ) -> DeployResult:
         """
         Deploy docker-compose stack with state tracking.
@@ -208,6 +209,7 @@ class DockerComposeClient:
         Args:
             services: Specific services to deploy (None = all)
             pull: Whether to pull images before deploying
+            dry_run: If True, only show what would be done without making changes
 
         Returns:
             DeployResult with container actions and pull info
@@ -219,19 +221,30 @@ class DockerComposeClient:
         # Pull images if requested
         images_pulled: list[str] = []
         if pull:
-            self.pull(services)
-            # Check which images actually changed
-            images_after_pull = self.get_image_states()
-            for name, img_state in images_after_pull.items():
-                img_before = images_before.get(name)
-                if img_before is None or img_before.image_id != img_state.image_id:
-                    images_pulled.append(name)
+            if dry_run:
+                # In dry-run mode, just log what would be pulled
+                services_str = " ".join(services) if services else "all services"
+                log_info(f"[DRY RUN] Would pull images for: {services_str}")
+            else:
+                self.pull(services)
+                # Check which images actually changed
+                images_after_pull = self.get_image_states()
+                for name, img_state in images_after_pull.items():
+                    img_before = images_before.get(name)
+                    if img_before is None or img_before.image_id != img_state.image_id:
+                        images_pulled.append(name)
 
         # Deploy
-        self.up(services)
-
-        # Get state after deployment
-        containers_after = self.get_container_states()
+        if dry_run:
+            # In dry-run mode, just log what would be started
+            services_str = " ".join(services) if services else "all services"
+            log_info(f"[DRY RUN] Would start containers for: {services_str}")
+            # Use current state as "after" state since we didn't change anything
+            containers_after = containers_before
+        else:
+            self.up(services)
+            # Get state after deployment
+            containers_after = self.get_container_states()
 
         # Determine actions by comparing before/after states
         actions: dict[str, str] = {}

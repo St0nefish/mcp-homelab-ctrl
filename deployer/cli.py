@@ -42,7 +42,13 @@ def deploy() -> None:
     default=None,
     help="Pull latest images before deploying (default: use project config)",
 )
-def deploy_project(node: str, project: str, mode: str, pull: bool | None) -> None:
+@click.option(
+    "--dry-run",
+    is_flag=True,
+    default=False,
+    help="Show what would be deployed without making changes",
+)
+def deploy_project(node: str, project: str, mode: str, pull: bool | None, dry_run: bool) -> None:
     """
     Deploy a single project.
 
@@ -54,7 +60,7 @@ def deploy_project(node: str, project: str, mode: str, pull: bool | None) -> Non
     node_name = NodeName(node)
     project_name = ProjectName(project)
 
-    deployer = Deployer(node_name, project_name)
+    deployer = Deployer(node_name, project_name, dry_run=dry_run)
 
     if mode == "fast":
         deployer.deploy(mode="fast", pull_override=pull)
@@ -69,7 +75,13 @@ def deploy_project(node: str, project: str, mode: str, pull: bool | None) -> Non
     default=None,
     help="Pull latest images before deploying (default: use project config)",
 )
-def deploy_node(node: str, pull: bool | None) -> None:
+@click.option(
+    "--dry-run",
+    is_flag=True,
+    default=False,
+    help="Show what would be deployed without making changes",
+)
+def deploy_node(node: str, pull: bool | None, dry_run: bool) -> None:
     """
     Deploy all enabled projects on a node.
 
@@ -80,7 +92,7 @@ def deploy_node(node: str, pull: bool | None) -> None:
     """
     node_name = NodeName(node)
 
-    deployer = NodeDeployer(node_name)
+    deployer = NodeDeployer(node_name, dry_run=dry_run)
     deployer.deploy_all(pull_override=pull)
 
 
