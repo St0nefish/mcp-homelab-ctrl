@@ -79,9 +79,19 @@ class TestPrepareDatasets:
         mock_ssh.run_remote.assert_not_called()
 
     def test_prepare_datasets_skips_existing(self) -> None:
-        """Test that existing datasets are skipped."""
+        """Test that existing datasets skip creation but still validate."""
         mock_ssh = MagicMock()
-        mock_ssh.run_remote.return_value = "fast/media"  # Dataset exists
+
+        def mock_run_remote(cmd: str, hide_output: bool = False, check: bool = True) -> str:
+            if "zfs list" in cmd:
+                return "fast/media"  # Dataset exists
+            if "zfs get" in cmd:
+                return "mountpoint\t/fast/media"  # Correct mountpoint
+            if "stat" in cmd:
+                return "stonefish\tstonefish"  # Correct owner/group
+            return ""
+
+        mock_ssh.run_remote.side_effect = mock_run_remote
         manager = ZFSManager(ssh=mock_ssh)
 
         dataset = DatasetConfig(
@@ -93,22 +103,29 @@ class TestPrepareDatasets:
 
         manager.prepare_datasets([dataset])
 
-        # Should only call run_remote once (the exists check)
-        assert mock_ssh.run_remote.call_count == 1
+        # Should call: exists check, then validation (exists check, zfs get, stat)
+        assert mock_ssh.run_remote.call_count == 4
 
     def test_prepare_datasets_creates_new(self) -> None:
-        """Test that new datasets are created."""
+        """Test that new datasets are created and then validated."""
         mock_ssh = MagicMock()
 
-        # First call (exists check) fails, subsequent calls succeed
         call_count = [0]
 
         def mock_run_remote(cmd: str, hide_output: bool = False, check: bool = True) -> str:
             call_count[0] += 1
-            if call_count[0] == 1:  # Exists check
+            # First exists check (before create) - doesn't exist
+            if call_count[0] == 1 and "zfs list" in cmd:
                 error = subprocess.CalledProcessError(1, "ssh")
                 error.stderr = ""
                 raise error
+            # Validation exists check (after create) - now exists
+            if "zfs list" in cmd:
+                return "fast/new"
+            if "zfs get" in cmd:
+                return "mountpoint\t/fast/new\ncompression\tlz4"
+            if "stat" in cmd:
+                return "stonefish\tstonefish"
             return ""
 
         mock_ssh.run_remote.side_effect = mock_run_remote
@@ -124,21 +141,31 @@ class TestPrepareDatasets:
 
         manager.prepare_datasets([dataset])
 
-        # Should have called: exists check, create, chown
-        assert mock_ssh.run_remote.call_count == 3
+        # Should have called: exists check, create, chown, validation (exists, zfs get, stat)
+        assert mock_ssh.run_remote.call_count == 6
 
     def test_prepare_datasets_create_command(self) -> None:
         """Test that create command is correct."""
         mock_ssh = MagicMock()
 
         calls: list[str] = []
+        call_count = [0]
 
         def mock_run_remote(cmd: str, hide_output: bool = False, check: bool = True) -> str:
             calls.append(cmd)
-            if len(calls) == 1:  # Exists check
+            call_count[0] += 1
+            # First exists check - doesn't exist
+            if call_count[0] == 1 and "zfs list" in cmd:
                 error = subprocess.CalledProcessError(1, "ssh")
                 error.stderr = ""
                 raise error
+            # Validation phase
+            if "zfs list" in cmd:
+                return "tank/data"
+            if "zfs get" in cmd:
+                return "mountpoint\t/tank/data\ncompression\tzstd\nquota\t1T"
+            if "stat" in cmd:
+                return "app\tapp"
             return ""
 
         mock_ssh.run_remote.side_effect = mock_run_remote
@@ -170,7 +197,23 @@ class TestPrepareDatasets:
     def test_prepare_datasets_multiple(self) -> None:
         """Test preparing multiple datasets."""
         mock_ssh = MagicMock()
-        mock_ssh.run_remote.return_value = "existing"  # All exist
+
+        def mock_run_remote(cmd: str, hide_output: bool = False, check: bool = True) -> str:
+            if "zfs list" in cmd:
+                return "existing"  # All exist
+            if "zfs get" in cmd:
+                # Return correct mountpoint for whichever dataset is being checked
+                if "fast/media" in cmd:
+                    return "mountpoint\t/fast/media"
+                if "fast/config" in cmd:
+                    return "mountpoint\t/fast/config"
+                if "fast/data" in cmd:
+                    return "mountpoint\t/fast/data"
+            if "stat" in cmd:
+                return "root\troot"  # Default owner/group
+            return ""
+
+        mock_ssh.run_remote.side_effect = mock_run_remote
         manager = ZFSManager(ssh=mock_ssh)
 
         datasets = [
@@ -181,21 +224,32 @@ class TestPrepareDatasets:
 
         manager.prepare_datasets(datasets)
 
-        # Should have called run_remote three times (one exists check per dataset)
-        assert mock_ssh.run_remote.call_count == 3
+        # Each dataset: exists check + validation (exists, zfs get, stat) = 4 calls
+        # 3 datasets * 4 = 12 calls
+        assert mock_ssh.run_remote.call_count == 12
 
     def test_prepare_datasets_default_owner_group(self) -> None:
         """Test that default owner/group (root:root) is used."""
         mock_ssh = MagicMock()
 
         calls: list[str] = []
+        call_count = [0]
 
         def mock_run_remote(cmd: str, hide_output: bool = False, check: bool = True) -> str:
             calls.append(cmd)
-            if len(calls) == 1:
+            call_count[0] += 1
+            # First exists check - doesn't exist
+            if call_count[0] == 1 and "zfs list" in cmd:
                 error = subprocess.CalledProcessError(1, "ssh")
                 error.stderr = ""
                 raise error
+            # Validation phase
+            if "zfs list" in cmd:
+                return "tank/default"
+            if "zfs get" in cmd:
+                return "mountpoint\t/tank/default"
+            if "stat" in cmd:
+                return "root\troot"
             return ""
 
         mock_ssh.run_remote.side_effect = mock_run_remote
@@ -242,7 +296,17 @@ class TestPrepareDatasets:
     def test_prepare_datasets_hides_output(self) -> None:
         """Test that individual commands hide output."""
         mock_ssh = MagicMock()
-        mock_ssh.run_remote.return_value = "existing"
+
+        def mock_run_remote(cmd: str, hide_output: bool = False, check: bool = True) -> str:
+            if "zfs list" in cmd:
+                return "tank/visible"
+            if "zfs get" in cmd:
+                return "mountpoint\t/tank/visible"
+            if "stat" in cmd:
+                return "root\troot"
+            return ""
+
+        mock_ssh.run_remote.side_effect = mock_run_remote
         manager = ZFSManager(ssh=mock_ssh)
 
         dataset = DatasetConfig(
@@ -252,22 +316,32 @@ class TestPrepareDatasets:
 
         manager.prepare_datasets([dataset])
 
-        # Verify hide_output=True was passed (we log our own messages)
-        call_kwargs = mock_ssh.run_remote.call_args[1]
-        assert call_kwargs.get("hide_output") is True
+        # Verify hide_output=True was passed for all calls
+        for call in mock_ssh.run_remote.call_args_list:
+            assert call[1].get("hide_output") is True
 
     def test_prepare_datasets_empty_properties(self) -> None:
         """Test that datasets with no properties work correctly."""
         mock_ssh = MagicMock()
 
         calls: list[str] = []
+        call_count = [0]
 
         def mock_run_remote(cmd: str, hide_output: bool = False, check: bool = True) -> str:
             calls.append(cmd)
-            if len(calls) == 1:
+            call_count[0] += 1
+            # First exists check - doesn't exist
+            if call_count[0] == 1 and "zfs list" in cmd:
                 error = subprocess.CalledProcessError(1, "ssh")
                 error.stderr = ""
                 raise error
+            # Validation phase
+            if "zfs list" in cmd:
+                return "tank/simple"
+            if "zfs get" in cmd:
+                return "mountpoint\t/tank/simple"
+            if "stat" in cmd:
+                return "root\troot"
             return ""
 
         mock_ssh.run_remote.side_effect = mock_run_remote
@@ -285,3 +359,125 @@ class TestPrepareDatasets:
         assert "mountpoint=/tank/simple" in create_cmd
         # Should not have compression, quota, etc. since properties is empty
         assert "compression=" not in create_cmd
+
+
+class TestValidation:
+    """Tests for ZFS dataset validation."""
+
+    def test_mountpoint_mismatch_is_fatal(self) -> None:
+        """Test that mountpoint mismatch raises ZFSError."""
+        mock_ssh = MagicMock()
+
+        def mock_run_remote(cmd: str, hide_output: bool = False, check: bool = True) -> str:
+            if "zfs list" in cmd:
+                return "tank/data"  # Exists
+            if "zfs get" in cmd:
+                return "mountpoint\t/wrong/path"  # Wrong mountpoint!
+            if "stat" in cmd:
+                return "root\troot"
+            return ""
+
+        mock_ssh.run_remote.side_effect = mock_run_remote
+        manager = ZFSManager(ssh=mock_ssh)
+
+        dataset = DatasetConfig(
+            name="tank/data",
+            mountpoint="/tank/data",  # Config says /tank/data
+        )
+
+        with pytest.raises(ZFSError):
+            manager.prepare_datasets([dataset])
+
+    def test_property_mismatch_logs_warning(self, capsys: pytest.CaptureFixture[str]) -> None:
+        """Test that property mismatch logs a warning but doesn't fail."""
+        mock_ssh = MagicMock()
+
+        def mock_run_remote(cmd: str, hide_output: bool = False, check: bool = True) -> str:
+            if "zfs list" in cmd:
+                return "tank/data"
+            if "zfs get" in cmd:
+                return "mountpoint\t/tank/data\ncompression\tlz4"  # Config wants zstd
+            if "stat" in cmd:
+                return "root\troot"
+            return ""
+
+        mock_ssh.run_remote.side_effect = mock_run_remote
+        manager = ZFSManager(ssh=mock_ssh)
+
+        dataset = DatasetConfig(
+            name="tank/data",
+            mountpoint="/tank/data",
+            properties={"compression": "zstd"},  # Config wants zstd
+        )
+
+        # Should not raise
+        manager.prepare_datasets([dataset])
+
+        captured = capsys.readouterr()
+        assert "Property mismatch" in captured.out
+        assert "compression=lz4" in captured.out
+        assert "config: zstd" in captured.out
+
+    def test_owner_mismatch_logs_warning(self, capsys: pytest.CaptureFixture[str]) -> None:
+        """Test that owner mismatch logs a warning but doesn't fail."""
+        mock_ssh = MagicMock()
+
+        def mock_run_remote(cmd: str, hide_output: bool = False, check: bool = True) -> str:
+            if "zfs list" in cmd:
+                return "tank/data"
+            if "zfs get" in cmd:
+                return "mountpoint\t/tank/data"
+            if "stat" in cmd:
+                return "root\troot"  # Actual is root:root
+            return ""
+
+        mock_ssh.run_remote.side_effect = mock_run_remote
+        manager = ZFSManager(ssh=mock_ssh)
+
+        dataset = DatasetConfig(
+            name="tank/data",
+            mountpoint="/tank/data",
+            owner="app",  # Config wants app
+            group="app",
+        )
+
+        # Should not raise
+        manager.prepare_datasets([dataset])
+
+        captured = capsys.readouterr()
+        assert "Owner mismatch" in captured.out
+        assert "root" in captured.out
+        assert "config: app" in captured.out
+
+    def test_validation_after_create_confirms_exists(self) -> None:
+        """Test that validation confirms dataset exists after creation."""
+        mock_ssh = MagicMock()
+
+        call_count = [0]
+
+        def mock_run_remote(cmd: str, hide_output: bool = False, check: bool = True) -> str:
+            call_count[0] += 1
+            # First exists check - doesn't exist
+            if call_count[0] == 1 and "zfs list" in cmd:
+                error = subprocess.CalledProcessError(1, "ssh")
+                error.stderr = ""
+                raise error
+            # Validation exists check - still doesn't exist (create failed silently?)
+            if "zfs list" in cmd:
+                error = subprocess.CalledProcessError(1, "ssh")
+                error.stderr = ""
+                raise error
+            return ""
+
+        mock_ssh.run_remote.side_effect = mock_run_remote
+        mock_ssh.target = "user@host"
+        manager = ZFSManager(ssh=mock_ssh)
+
+        dataset = DatasetConfig(
+            name="tank/data",
+            mountpoint="/tank/data",
+        )
+
+        # Should raise because validation finds dataset doesn't exist
+        with pytest.raises(ZFSError):
+            manager.prepare_datasets([dataset])

@@ -1,8 +1,6 @@
 # Homelab Deployer - Roadmap
 
 <!-- Delete completed items, don't check them off -->
-- [ ] Validate ZFS dataset after creation - Confirm dataset exists after create command
-- [ ] Warn on ZFS dataset config mismatch - Alert if existing dataset owner/group/properties differs from deploy.json
 - [ ] SSH connection pooling - Reuse connections for multiple commands
 - [ ] Rollback capability - Capture pre-deployment state, enable restoration
 - [ ] Deployment locking - Prevent concurrent deployments to same node
