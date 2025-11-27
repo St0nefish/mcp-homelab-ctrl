@@ -103,8 +103,7 @@ run_deployer() {
     shift
 
     # Mount fixtures as workspace root (mimics real project structure)
-    # Fixtures contains: global.env, nodes/, secrets/
-    # Remote utilities are built into the image at /opt/deployer/remote
+    # Fixtures contains: global.env, nodes/ (all .env files can be git-crypt encrypted)
     docker run --rm \
         --network "$network" \
         -v "$SCRIPT_DIR/ssh_keys/id_rsa:/tmp/ssh_key:ro" \
@@ -144,7 +143,7 @@ test_ssh_connectivity() {
     fi
 }
 
-# Test: Setup SSH (sync remote utilities)
+# Test: Setup SSH (adds host keys to known_hosts)
 test_setup_ssh() {
     log_step "Test: Setup SSH command"
 
@@ -153,10 +152,6 @@ test_setup_ssh() {
 
     # Run setup-ssh command
     run_deployer "$network" setup-ssh test-node
-
-    # Verify remote utilities were synced
-    run_on_test_node ls -la /opt/homelab/bin/
-    run_on_test_node test -f /opt/homelab/bin/docker_manager.py
 
     log_info "PASSED: Setup SSH"
 }
@@ -180,9 +175,9 @@ test_deploy_basic_project() {
     log_info "PASSED: Deploy basic project"
 }
 
-# Test: Deploy with environment variables and secrets
+# Test: Deploy with environment variables (3-tier hierarchy)
 test_deploy_with_env() {
-    log_step "Test: Deploy with environment variables and secrets"
+    log_step "Test: Deploy with environment variables (3-tier hierarchy)"
 
     local network
     network=$(get_test_network)
@@ -203,39 +198,36 @@ test_deploy_with_env() {
     echo "$env_output"
 
     # Verify all environment variables from different levels
+    # All .env files can be git-crypt encrypted - hierarchy is:
+    # 1. global.env
+    # 2. nodes/{node}/node.env
+    # 3. nodes/{node}/{project}/project.env
     local failed=0
 
-    # Global env
+    # Global env (includes secrets now)
     echo "$env_output" | grep -q "GLOBAL_VAR=from_global" || { log_error "Missing GLOBAL_VAR from global.env"; failed=1; }
+    echo "$env_output" | grep -q "GLOBAL_SECRET=secret_from_global" || { log_error "Missing GLOBAL_SECRET from global.env"; failed=1; }
 
-    # Node env
+    # Node env (includes secrets now)
     echo "$env_output" | grep -q "NODE_VAR=from_node" || { log_error "Missing NODE_VAR from node.env"; failed=1; }
+    echo "$env_output" | grep -q "NODE_SECRET=secret_from_node" || { log_error "Missing NODE_SECRET from node.env"; failed=1; }
 
-    # Project env
+    # Project env (includes secrets now)
     echo "$env_output" | grep -q "PROJECT_VAR=from_project" || { log_error "Missing PROJECT_VAR from project.env"; failed=1; }
-
-    # Global secrets
-    echo "$env_output" | grep -q "GLOBAL_SECRET=secret_from_global" || { log_error "Missing GLOBAL_SECRET from secrets/global.env"; failed=1; }
-
-    # Node secrets
-    echo "$env_output" | grep -q "NODE_SECRET=secret_from_node" || { log_error "Missing NODE_SECRET from secrets/test-node/node.env"; failed=1; }
-
-    # Project secrets
-    echo "$env_output" | grep -q "PROJECT_SECRET=secret_from_project" || { log_error "Missing PROJECT_SECRET from secrets/test-node/test-app-with-env.env"; failed=1; }
+    echo "$env_output" | grep -q "PROJECT_SECRET=secret_from_project" || { log_error "Missing PROJECT_SECRET from project.env"; failed=1; }
 
     # Override test - project env should override node which overrides global
-    # But secrets come after env, so project secret wins
-    echo "$env_output" | grep -q "SECRET_OVERRIDE=project_secret_value" || { log_error "SECRET_OVERRIDE should be project_secret_value (last wins)"; failed=1; }
+    echo "$env_output" | grep -q "SECRET_OVERRIDE=project_secret_value" || { log_error "SECRET_OVERRIDE should be project_secret_value (project wins)"; failed=1; }
 
     # PROJECT_BASE_PATH should be set from deploy.json
     echo "$env_output" | grep -q "PROJECT_BASE_PATH=" || { log_error "Missing PROJECT_BASE_PATH"; failed=1; }
 
     if [[ $failed -eq 1 ]]; then
-        log_error "FAILED: Deploy with environment variables and secrets"
+        log_error "FAILED: Deploy with environment variables"
         return 1
     fi
 
-    log_info "PASSED: Deploy with environment variables and secrets"
+    log_info "PASSED: Deploy with environment variables"
 }
 
 # Test: Validate compose file

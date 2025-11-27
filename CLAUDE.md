@@ -47,8 +47,9 @@ Each project has a `deploy.json` file with these fields:
 
 ## Key Features
 
-- Git-crypt support for encrypted secrets (`unlock-secrets` command)
-- Environment variable merging (global → node → project, env and secrets)
+- Git-crypt support for encrypted .env files (`unlock-secrets` command)
+- Simple 3-tier env hierarchy: `global.env` → `nodes/{node}/node.env` → `nodes/{node}/{project}/project.env`
+- All .env files can be git-crypt encrypted (no separate secrets/ directory)
 - Docker Compose deployment with change detection
 - Image pulling with project-level control (`"pull": false` in deploy.json)
 - CLI override: `--pull` or `--no-pull` flags override all project configs

@@ -159,18 +159,11 @@ class Deployer:
         """
         log_step("Merging environment variables...")
 
-        # Define all possible env file paths
+        # Define env file paths (all may be git-crypt encrypted)
         global_env: Path | None = self._root / "global.env"
         node_env: Path | None = self._root / f"nodes/{self._node}/node.env"
         project_env: Path | None = (
             self._root / f"nodes/{self._node}/{self._project}/project.env"
-        )
-
-        # Secret paths
-        global_secrets: Path | None = self._root / "secrets/global.env"
-        node_secrets: Path | None = self._root / f"secrets/{self._node}/node.env"
-        project_secrets: Path | None = (
-            self._root / f"secrets/{self._node}/{self._project}.env"
         )
 
         # Convert to None if files don't exist
@@ -180,12 +173,6 @@ class Deployer:
             node_env = None
         if project_env is not None and not project_env.exists():
             project_env = None
-        if global_secrets is not None and not global_secrets.exists():
-            global_secrets = None
-        if node_secrets is not None and not node_secrets.exists():
-            node_secrets = None
-        if project_secrets is not None and not project_secrets.exists():
-            project_secrets = None
 
         # Merge using EnvMerger
         merged: str = self._env_merger.merge(
@@ -193,9 +180,6 @@ class Deployer:
             node_env=node_env,
             project_env=project_env,
             project_path=self._project_config.path,
-            global_secrets=global_secrets,
-            node_secrets=node_secrets,
-            project_secrets=project_secrets,
         )
 
         log_info("Environment variables merged")

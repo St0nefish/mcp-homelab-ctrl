@@ -26,9 +26,6 @@ class TestEnvMerger:
                 node_env=None,
                 project_env=None,
                 project_path="/opt/app",
-                global_secrets=None,
-                node_secrets=None,
-                project_secrets=None,
             )
 
             assert "# Global environment variables" in result
@@ -65,9 +62,6 @@ class TestEnvMerger:
                 node_env=node_env,
                 project_env=project_env,
                 project_path="/opt/app",
-                global_secrets=None,
-                node_secrets=None,
-                project_secrets=None,
             )
 
             # Check all sections are present
@@ -88,39 +82,29 @@ class TestEnvMerger:
             node_env.unlink()
             project_env.unlink()
 
-    def test_merge_with_secrets(self) -> None:
-        """Test merging with secret files."""
+    def test_merge_with_secrets_in_project_env(self) -> None:
+        """Test merging with secrets included in project.env (git-crypt encrypted)."""
         with tempfile.NamedTemporaryFile(
             mode="w", suffix=".env", delete=False
         ) as f:
-            f.write("PUBLIC=value")
-            public_env = Path(f.name)
-
-        with tempfile.NamedTemporaryFile(
-            mode="w", suffix=".env", delete=False
-        ) as f:
-            f.write("SECRET=supersecret")
-            secret_env = Path(f.name)
+            f.write("PUBLIC=value\nSECRET=supersecret")
+            project_env = Path(f.name)
 
         try:
             merger = EnvMerger()
             result = merger.merge(
-                global_env=public_env,
+                global_env=None,
                 node_env=None,
-                project_env=None,
+                project_env=project_env,
                 project_path="/opt/app",
-                global_secrets=None,
-                node_secrets=None,
-                project_secrets=secret_env,
             )
 
             assert "PUBLIC=value" in result
             assert "SECRET=supersecret" in result
-            assert "# Project secrets" in result
+            assert "# Project-specific environment variables" in result
 
         finally:
-            public_env.unlink()
-            secret_env.unlink()
+            project_env.unlink()
 
     def test_merge_missing_files(self) -> None:
         """Test that missing files are handled gracefully."""
@@ -130,9 +114,6 @@ class TestEnvMerger:
             node_env=None,
             project_env=None,
             project_path="/opt/app",
-            global_secrets=None,
-            node_secrets=None,
-            project_secrets=None,
         )
 
         # Should only have project path
@@ -159,9 +140,6 @@ class TestEnvMerger:
                 node_env=file2,
                 project_env=None,
                 project_path="/opt/app",
-                global_secrets=None,
-                node_secrets=None,
-                project_secrets=None,
             )
 
             # Sections should be separated by double newlines
