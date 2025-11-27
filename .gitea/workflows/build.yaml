@@ -25,10 +25,10 @@ jobs:
       - name: Install dependencies
         run: pip install -e .[dev]
 
-      - name: Type check and test
+      - name: Type check and unit tests
         run: |
           mypy deployer/
-          pytest deployer/tests/ -m "not integration"
+          pytest -v deployer/tests/ -m "not integration"
 
       - name: Calculate version
         id: version

@@ -6,17 +6,16 @@ All development tasks run inside Docker containers. Never run pytest, mypy, or o
 
 ### Testing
 ```bash
-make test          # Run unit tests (includes typecheck)
-make test-unit     # Run unit tests only
+make test              # Run all tests (unit + integration)
+make test-typecheck    # Run mypy type checking
+make test-unit         # Run unit tests only (includes typecheck)
 make test-integration  # Run integration tests (DinD)
-make test-all      # Run all tests
 ```
 
 ### Other commands
 ```bash
 make dev-build     # Build dev container
 make dev-shell     # Interactive shell in dev container
-make typecheck     # Run mypy type checking
 make clean         # Clean up containers and caches
 ```
 
