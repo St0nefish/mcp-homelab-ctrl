@@ -326,17 +326,17 @@ apt install cockpit-machines
 
 ---
 
-## Open Questions
+## Design Decisions
 
-1. **Runner isolation**: Should each CI job get its own VM, or share? (Recommend: own VM per job for isolation)
+1. **Single VM target**: One VM for all VM-based tests. KISS principle - no parallel VMs or complex orchestration.
 
-2. **Parallel tests**: Can we run multiple VMs simultaneously for parallel test execution?
+2. **No parallel tests**: Keep infrastructure lightweight. Tests run sequentially within the VM.
 
-3. **Base image updates**: Rebuild weekly? On dependency change? Manual trigger?
+3. **Base image updates**: On-demand only. Rebuild when dependencies change, not on a schedule.
 
-4. **DinD deprecation**: Keep DinD tests for quick feedback, VM tests for thorough testing? Or migrate fully?
+4. **DinD coexistence**: Keep DinD for tests without filesystem dependencies. Slow migration - VM only for tests that actually need ZFS/btrfs.
 
-5. **Test markers**: `@pytest.mark.vm_required` for tests that need real filesystems vs tests that work in DinD?
+5. **Test markers**: Use `@pytest.mark.zfs` and `@pytest.mark.btrfs` to tag tests requiring real filesystems. Unmarked tests run on DinD (faster CI feedback).
 
 ---
 

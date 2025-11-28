@@ -2,8 +2,7 @@
 
 <!-- Delete completed items, don't check them off -->
 
-## Healthcheck & Rollback (in progress)
-- [ ] Deployment state tracking - Gitea commit status API for per-project state propagation (see `.claude/plans/deployment-state-tracking.md`)
+## Rollback (in progress)
 - [ ] Git-based rollback - Default rollback strategy, checkout prior commit + redeploy (no filesystem deps)
 - [ ] Btrfs snapshot support - Alternative to ZFS for non-ZFS nodes
 

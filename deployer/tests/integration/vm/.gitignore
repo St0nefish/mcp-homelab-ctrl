@@ -1,0 +1,14 @@
+# Generated images and disks
+*.qcow2
+*.iso
+
+# Packer build artifacts
+packer_cache/
+output-*/
+output/
+
+# SSH keys (generated at runtime)
+ssh_keys/
+
+# Local config overrides
+vm.conf.local

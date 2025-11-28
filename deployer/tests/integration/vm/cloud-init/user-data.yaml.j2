@@ -1,0 +1,44 @@
+#cloud-config
+# Test-time cloud-init configuration
+#
+# This runs when booting the VM for tests (not during Packer build).
+# It configures SSH access and sets up the test filesystems.
+#
+# Template variables:
+#   {{ ssh_public_key }} - Injected by pytest fixture
+
+users:
+  - name: deploy
+    sudo: ALL=(ALL) NOPASSWD:ALL
+    shell: /bin/bash
+    ssh_authorized_keys:
+      - {{ ssh_public_key }}
+
+# Disable cloud-init network config (we use QEMU user-mode networking)
+network:
+  config: disabled
+
+runcmd:
+  # Ensure Docker is running
+  - systemctl enable --now docker
+
+  # Create ZFS pool and base dataset on /dev/vdb
+  - |
+    if [ -b /dev/vdb ] && ! zpool list testpool >/dev/null 2>&1; then
+      zpool create -f testpool /dev/vdb
+      zfs create testpool/deployments
+      chown deploy:deploy /testpool/deployments
+    fi
+
+  # Create btrfs filesystem and base subvolume on /dev/vdc
+  - |
+    if [ -b /dev/vdc ]; then
+      mkfs.btrfs -f /dev/vdc
+      mkdir -p /testbtrfs
+      mount /dev/vdc /testbtrfs
+      btrfs subvolume create /testbtrfs/deployments
+      chown deploy:deploy /testbtrfs/deployments
+    fi
+
+  # Signal that cloud-init is complete (pytest waits for this)
+  - touch /run/cloud-init-complete

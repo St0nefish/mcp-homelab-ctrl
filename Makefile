@@ -1,4 +1,5 @@
-.PHONY: dev-build dev-shell test test-typecheck test-unit test-integration clean
+.PHONY: dev-build dev-shell test test-typecheck test-unit test-integration clean \
+        vm-test vm-build vm-shell vm-clean
 
 dev-build:
 	docker compose -f docker-compose.dev.yml build
@@ -28,3 +29,17 @@ clean:
 	rm -rf deployer/tests/integration/ssh_keys
 	find . -type d -name __pycache__ -exec rm -rf {} +
 	find . -type f -name "*.pyc" -delete
+
+# VM-based integration tests (for ZFS/btrfs rollback testing)
+# Requires: VM_TEST_HOST, VM_TEST_USER, VM_TEST_SSH_KEY, VM_TEST_REMOTE_PATH env vars
+vm-test:
+	./deployer/tests/integration/vm/vm-test-remote.sh
+
+vm-build:
+	./deployer/tests/integration/vm/vm-test-remote.sh --build-only
+
+vm-shell:
+	./deployer/tests/integration/vm/vm-test-remote.sh --shell
+
+vm-clean:
+	./deployer/tests/integration/vm/vm-test-remote.sh --clean-all
