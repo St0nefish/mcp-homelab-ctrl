@@ -82,3 +82,22 @@ jobs:
           ssh stonefish@charlie.local.example.org "docker pull git.example.org/stonefish/homelab-deployer:latest"
         env:
           SSH_KEY: ${{ secrets.SSH_KEY_CHARLIE }}
+
+  integration-tests:
+    runs-on: ubuntu-latest
+    needs: build
+    container:
+      image: catthehacker/ubuntu:act-latest
+    steps:
+      - name: Run VM integration tests on charlie
+        run: |
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          echo "$SSH_KEY" > ~/.ssh/id_rsa
+          chmod 600 ~/.ssh/id_rsa
+          ssh-keyscan -H charlie.local.example.org >> ~/.ssh/known_hosts
+          # Run VM tests on charlie (has KVM/QEMU)
+          ssh stonefish@charlie.local.example.org "cd /scratch/workspace/homelab-deployer && git pull && make vm-test"
+        env:
+          SSH_KEY: ${{ secrets.SSH_KEY_CHARLIE }}
+        timeout-minutes: 10
