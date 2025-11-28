@@ -47,12 +47,7 @@ PACKER_SOURCES := $(wildcard $(PACKER_DIR)/*.hcl) \
 # ============================================================================
 
 check-deps: check-config
-	@command -v qemu-system-x86_64 >/dev/null || (echo "Error: qemu-system-x86_64 not found"; exit 1)
-	@command -v qemu-img >/dev/null || (echo "Error: qemu-img not found"; exit 1)
-	@command -v packer >/dev/null || (echo "Error: packer not found"; exit 1)
-	@command -v cloud-localds >/dev/null || (echo "Error: cloud-localds not found (apt install cloud-image-utils)"; exit 1)
-	@test -e /dev/kvm || (echo "Error: /dev/kvm not found - KVM not available"; exit 1)
-	@echo "All dependencies available"
+	@$(VM_DIR)scripts/check-deps.sh
 
 # ============================================================================
 # Base image building (with auto-rebuild on source changes)
