@@ -7,6 +7,7 @@ from pathlib import Path
 
 import click
 
+from . import __version__
 from .config import NodeConfig, NodeName, ProjectName
 from .deployment import Deployer
 from .node_deployment import NodeDeployer
@@ -16,7 +17,7 @@ from .validation import ComposeValidator
 
 
 @click.group()
-@click.version_option(version="0.1.0", prog_name="homelab-deploy")
+@click.version_option(version=__version__, prog_name="homelab-deploy")
 def cli() -> None:
     """Homelab deployment tools."""
     pass
