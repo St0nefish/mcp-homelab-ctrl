@@ -22,6 +22,10 @@ runcmd:
   # Ensure Docker is running
   - systemctl enable --now docker
 
+  # Create deployment directory for integration tests
+  - mkdir -p /opt/homelab/deployments
+  - chown deploy:deploy /opt/homelab/deployments
+
   # Create ZFS pool and base dataset on /dev/vdb
   - |
     if [ -b /dev/vdb ] && ! zpool list testpool >/dev/null 2>&1; then

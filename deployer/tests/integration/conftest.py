@@ -18,7 +18,7 @@ import pytest
 
 @dataclass
 class NodeInfo:
-    """Information about the test node container."""
+    """Information about the test node (VM or container)."""
 
     host: str
     user: str
@@ -28,78 +28,7 @@ class NodeInfo:
 
 # Directory paths
 INTEGRATION_DIR = Path(__file__).parent
-SSH_KEYS_DIR = INTEGRATION_DIR / "ssh_keys"
 FIXTURES_DIR = INTEGRATION_DIR.parent / "fixtures"
-
-
-def _generate_ssh_keys() -> Path:
-    """Generate SSH key pair for testing."""
-    SSH_KEYS_DIR.mkdir(exist_ok=True)
-
-    private_key = SSH_KEYS_DIR / "id_rsa"
-    public_key = SSH_KEYS_DIR / "id_rsa.pub"
-    authorized_keys = SSH_KEYS_DIR / "authorized_keys"
-
-    # Generate new key if it doesn't exist
-    if not private_key.exists():
-        subprocess.run(
-            [
-                "ssh-keygen",
-                "-t",
-                "rsa",
-                "-b",
-                "2048",
-                "-f",
-                str(private_key),
-                "-N",
-                "",  # No passphrase
-                "-C",
-                "test@homelab-deployer",
-            ],
-            check=True,
-            capture_output=True,
-        )
-
-    # Create authorized_keys file
-    public_key_content = public_key.read_text()
-    authorized_keys.write_text(public_key_content)
-    authorized_keys.chmod(0o600)
-
-    return private_key
-
-
-def _wait_for_container_healthy(container_name: str, timeout: int = 120) -> bool:
-    """Wait for container to become healthy."""
-    start_time = time.time()
-
-    while time.time() - start_time < timeout:
-        try:
-            result = subprocess.run(
-                ["docker", "inspect", "--format", "{{.State.Health.Status}}", container_name],
-                capture_output=True,
-                text=True,
-            )
-
-            if result.returncode == 0:
-                status = result.stdout.strip()
-                if status == "healthy":
-                    return True
-                elif status == "unhealthy":
-                    # Get logs for debugging
-                    logs = subprocess.run(
-                        ["docker", "logs", "--tail", "50", container_name],
-                        capture_output=True,
-                        text=True,
-                    )
-                    print(f"Container unhealthy. Logs:\n{logs.stdout}\n{logs.stderr}")
-                    return False
-
-        except subprocess.CalledProcessError:
-            pass
-
-        time.sleep(2)
-
-    return False
 
 
 def _wait_for_ssh(host: str, port: int, key_path: Path, timeout: int = 60) -> bool:
@@ -146,18 +75,38 @@ def test_node() -> Iterator[NodeInfo]:
     """
     Provide test node connection info for integration testing.
 
-    If TEST_NODE_HOST environment variable is set, use external container
-    (e.g., when running inside the integration test runner script).
+    Checks for VM environment variables first (VM_TEST_HOST, etc.),
+    then falls back to TEST_NODE_HOST for legacy compatibility.
 
-    Otherwise, start a local DinD container:
-    1. Generates SSH keys for authentication
-    2. Starts the docker-compose test infrastructure
-    3. Waits for container to be healthy
-    4. Waits for SSH to be available
-    5. Yields node connection info
-    6. Cleans up container after tests complete
+    When running via 'make vm-pytest', VM env vars are set and tests
+    run against the QEMU VM which has Docker, SSH, ZFS, and btrfs.
     """
-    # Check if running with external test node (from run-integration-tests.sh)
+    # Check for VM test environment (preferred - set by vm-test.sh / docker-compose)
+    vm_host = os.environ.get("VM_TEST_HOST")
+    vm_port = os.environ.get("VM_TEST_PORT")
+    vm_user = os.environ.get("VM_TEST_USER")
+    vm_ssh_key = os.environ.get("VM_TEST_SSH_KEY")
+
+    if all([vm_host, vm_port, vm_user, vm_ssh_key]):
+        ssh_key_path = Path(vm_ssh_key)  # type: ignore[arg-type]
+        if not ssh_key_path.exists():
+            raise RuntimeError(f"VM SSH key not found: {ssh_key_path}")
+
+        node_info = NodeInfo(
+            host=vm_host,  # type: ignore[arg-type]
+            user=vm_user,  # type: ignore[arg-type]
+            port=int(vm_port),  # type: ignore[arg-type]
+            ssh_key_path=ssh_key_path,
+        )
+        print(f"\nUsing VM test node: {node_info.host}:{node_info.port}")
+
+        if not _wait_for_ssh(node_info.host, node_info.port, ssh_key_path):
+            raise RuntimeError("SSH failed to become available on VM")
+
+        yield node_info
+        return
+
+    # Legacy: check for external test node (TEST_NODE_HOST)
     external_host = os.environ.get("TEST_NODE_HOST")
     if external_host:
         ssh_key_path = Path(os.environ.get("SSH_KEY_PATH", "/tmp/ssh_keys/id_rsa"))
@@ -169,67 +118,17 @@ def test_node() -> Iterator[NodeInfo]:
         )
         print(f"\nUsing external test node: {node_info.host}:{node_info.port}")
 
-        # Wait for SSH to be available
         if not _wait_for_ssh(node_info.host, node_info.port, ssh_key_path):
             raise RuntimeError("SSH failed to become available on external node")
 
         yield node_info
-        return  # No cleanup needed for external node
+        return
 
-    # Generate SSH keys for local container
-    ssh_key_path = _generate_ssh_keys()
-
-    # Change to integration directory for docker-compose
-    original_dir = os.getcwd()
-    os.chdir(INTEGRATION_DIR)
-
-    try:
-        # Build and start the test container
-        print("\nStarting test node container...")
-        subprocess.run(
-            ["docker", "compose", "-f", "docker-compose.test.yml", "build"],
-            check=True,
-            capture_output=True,
-        )
-
-        subprocess.run(
-            ["docker", "compose", "-f", "docker-compose.test.yml", "up", "-d"],
-            check=True,
-            capture_output=True,
-        )
-
-        # Wait for container to be healthy
-        container_name = "integration-test-node-1"
-        print("Waiting for container to be healthy...")
-        if not _wait_for_container_healthy(container_name):
-            # Try alternate container name format
-            container_name = "integration_test-node_1"
-            if not _wait_for_container_healthy(container_name):
-                raise RuntimeError("Container failed to become healthy")
-
-        # Wait for SSH to be available
-        print("Waiting for SSH to be available...")
-        node_info = NodeInfo(
-            host="localhost",
-            user="deploy",
-            port=2222,
-            ssh_key_path=ssh_key_path,
-        )
-
-        if not _wait_for_ssh(node_info.host, node_info.port, ssh_key_path):
-            raise RuntimeError("SSH failed to become available")
-
-        print("Test node ready!")
-        yield node_info
-
-    finally:
-        # Cleanup
-        print("\nStopping test node container...")
-        subprocess.run(
-            ["docker", "compose", "-f", "docker-compose.test.yml", "down", "-v"],
-            capture_output=True,
-        )
-        os.chdir(original_dir)
+    # No external node configured - skip (DinD fallback removed)
+    pytest.skip(
+        "No test node configured. Set VM_TEST_HOST/VM_TEST_PORT/VM_TEST_USER/VM_TEST_SSH_KEY "
+        "or run via 'make vm-pytest'."
+    )
 
 
 @pytest.fixture
@@ -270,21 +169,20 @@ def test_fixtures_dir(tmp_path: Path) -> Path:
     Copy test fixtures to a temporary directory.
 
     Returns path to the temporary fixtures directory structured
-    like a homelab deployment repository.
+    like a homelab deployment repository. Always copies to tmp_path
+    so tests can modify fixtures as needed.
     """
-    # When running with external node (in container), fixtures are at a fixed path
-    external_host = os.environ.get("TEST_NODE_HOST")
-    if external_host:
-        # Inside the container, fixtures are at /workspace/deployer/tests/fixtures
-        container_fixtures = Path("/workspace/deployer/tests/fixtures")
-        if container_fixtures.exists():
-            return container_fixtures
+    # Determine source fixtures path
+    vm_host = os.environ.get("VM_TEST_HOST")
+    if vm_host:
+        # Inside container, fixtures are at /app/deployer/tests/fixtures
+        source_fixtures = Path("/app/deployer/tests/fixtures")
+    else:
+        source_fixtures = FIXTURES_DIR
 
-    # Create nodes directory structure
+    # Always copy to tmp_path so tests can modify
     nodes_dir = tmp_path / "nodes"
-
-    # Copy test-node fixtures (fixtures are under nodes/test-node)
-    shutil.copytree(FIXTURES_DIR / "nodes" / "test-node", nodes_dir / "test-node")
+    shutil.copytree(source_fixtures / "nodes" / "test-node", nodes_dir / "test-node")
 
     return tmp_path
 

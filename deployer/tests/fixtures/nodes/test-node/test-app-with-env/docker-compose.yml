@@ -3,23 +3,5 @@ services:
     image: alpine:latest
     container_name: test-app-with-env
     command: ["sh", "-c", "env | sort && sleep 3600"]
-    environment:
-      # All env vars come from 3-tier hierarchy (all can be git-crypt encrypted):
-      # 1. global.env
-      # 2. nodes/{node}/node.env
-      # 3. nodes/{node}/{project}/project.env
-
-      # From global.env
-      - GLOBAL_VAR=${GLOBAL_VAR:-NOT_SET}
-      - GLOBAL_SECRET=${GLOBAL_SECRET:-NOT_SET}
-      # From nodes/{node}/node.env
-      - NODE_VAR=${NODE_VAR:-NOT_SET}
-      - NODE_SECRET=${NODE_SECRET:-NOT_SET}
-      # From nodes/{node}/{project}/project.env
-      - PROJECT_VAR=${PROJECT_VAR:-NOT_SET}
-      - PROJECT_SECRET=${PROJECT_SECRET:-NOT_SET}
-      # Override tests (project wins - last in hierarchy)
-      - OVERRIDE_TEST=${OVERRIDE_TEST:-NOT_SET}
-      - SECRET_OVERRIDE=${SECRET_OVERRIDE:-NOT_SET}
-      # Project base path (injected by deployer from deploy.json)
-      - PROJECT_BASE_PATH=${PROJECT_BASE_PATH:-NOT_SET}
+    env_file:
+      - .env

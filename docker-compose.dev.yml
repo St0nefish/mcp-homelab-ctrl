@@ -35,4 +35,5 @@ services:
       - VM_TEST_PORT=${VM_SSH_PORT:-2223}
       - VM_TEST_USER=deploy
       - VM_TEST_SSH_KEY=/vm_ssh_keys/id_rsa
-    command: pytest deployer/tests/integration/vm/ -m "vm or zfs or btrfs" -v
+    # Run all integration tests (VM provides Docker, SSH, ZFS, btrfs)
+    command: pytest deployer/tests/integration/ -v
