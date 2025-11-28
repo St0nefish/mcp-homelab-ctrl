@@ -886,3 +886,160 @@ class TestBaselineProbing:
         assert result is not None
         assert result.state == "failure"
         assert "unhealthy" in result.description.lower()
+
+
+class TestStatusWritingOnFailure:
+    """Tests for writing statuses even when deployment fails."""
+
+    def test_deploy_all_writes_statuses_on_failure(self, tmp_path: Path) -> None:
+        """Test that statuses are written to Gitea even when a deployment fails."""
+        from deployer.gitea import CommitStatus
+        from deployer.exceptions import DeployerError
+
+        config = RunConfig(current_sha="new123", previous_sha="old456")
+        deployer = NodeDeployer(node=NodeName("testnode"), root_dir=tmp_path, config=config)
+
+        mock_gitea = MagicMock()
+        mock_gitea.get_statuses.return_value = {}
+
+        with patch.object(deployer, "_discover_projects") as mock_discover:
+            mock_discover.return_value = [
+                ProjectInfo(name=ProjectName("project1"), priority=10, enabled=True),
+                ProjectInfo(name=ProjectName("project2"), priority=20, enabled=True),
+            ]
+
+            with patch.object(deployer, "_should_skip_deploy", return_value=(False, None)):
+                # First project succeeds, second fails
+                mock_deployer1 = MagicMock()
+                mock_deployer1.deploy.return_value = {"app1": "Started"}
+
+                mock_deployer2 = MagicMock()
+                mock_deployer2.deploy.side_effect = DeployerError("Deployment failed")
+
+                def create_deployer(
+                    node: str, project: str, root: Path, config: RunConfig | None = None
+                ) -> MagicMock:
+                    if project == "project1":
+                        return mock_deployer1
+                    return mock_deployer2
+
+                with patch("deployer.node_deployment.Deployer", side_effect=create_deployer):
+                    with patch.object(config, "_gitea", mock_gitea):
+                        with patch.object(config, "_gitea_initialized", True):
+                            with patch.object(deployer, "_print_deployment_summary"):
+                                with pytest.raises(DeployerError):
+                                    deployer.deploy_all()
+
+        # Verify statuses were written despite the failure
+        mock_gitea.set_status.assert_called()
+
+        # Check both success and failure statuses were written
+        calls = mock_gitea.set_status.call_args_list
+        contexts = [c[1]["context"] for c in calls]
+        states = {c[1]["context"]: c[1]["state"] for c in calls}
+
+        assert "deploy/testnode/project1" in contexts
+        assert "deploy/testnode/project2" in contexts
+        assert states["deploy/testnode/project1"] == "success"
+        assert states["deploy/testnode/project2"] == "failure"
+
+    def test_deploy_all_writes_failure_status_with_error_message(
+        self, tmp_path: Path
+    ) -> None:
+        """Test that failure status includes error message."""
+        from deployer.exceptions import DeployerError
+
+        config = RunConfig(current_sha="new123", previous_sha="old456")
+        deployer = NodeDeployer(node=NodeName("testnode"), root_dir=tmp_path, config=config)
+
+        mock_gitea = MagicMock()
+        mock_gitea.get_statuses.return_value = {}
+
+        with patch.object(deployer, "_discover_projects") as mock_discover:
+            mock_discover.return_value = [
+                ProjectInfo(name=ProjectName("myapp"), priority=10, enabled=True),
+            ]
+
+            with patch.object(deployer, "_should_skip_deploy", return_value=(False, None)):
+                mock_deployer = MagicMock()
+                mock_deployer.deploy.side_effect = DeployerError("Healthcheck failed: connection refused")
+
+                with patch("deployer.node_deployment.Deployer", return_value=mock_deployer):
+                    with patch.object(config, "_gitea", mock_gitea):
+                        with patch.object(config, "_gitea_initialized", True):
+                            with patch.object(deployer, "_print_deployment_summary"):
+                                with pytest.raises(DeployerError):
+                                    deployer.deploy_all()
+
+        # Verify failure status contains error message
+        mock_gitea.set_status.assert_called()
+        call_kwargs = mock_gitea.set_status.call_args[1]
+        assert call_kwargs["state"] == "failure"
+        assert "Healthcheck failed" in call_kwargs["description"]
+
+    def test_deploy_all_reraises_exception_after_writing_statuses(
+        self, tmp_path: Path
+    ) -> None:
+        """Test that the original exception is re-raised after writing statuses."""
+        from deployer.exceptions import DeployerError
+
+        config = RunConfig(current_sha="new123", previous_sha="old456")
+        deployer = NodeDeployer(node=NodeName("testnode"), root_dir=tmp_path, config=config)
+
+        mock_gitea = MagicMock()
+        mock_gitea.get_statuses.return_value = {}
+
+        with patch.object(deployer, "_discover_projects") as mock_discover:
+            mock_discover.return_value = [
+                ProjectInfo(name=ProjectName("myapp"), priority=10, enabled=True),
+            ]
+
+            with patch.object(deployer, "_should_skip_deploy", return_value=(False, None)):
+                mock_deployer = MagicMock()
+                original_error = DeployerError("Original error message")
+                mock_deployer.deploy.side_effect = original_error
+
+                with patch("deployer.node_deployment.Deployer", return_value=mock_deployer):
+                    with patch.object(config, "_gitea", mock_gitea):
+                        with patch.object(config, "_gitea_initialized", True):
+                            with patch.object(deployer, "_print_deployment_summary"):
+                                with pytest.raises(DeployerError) as exc_info:
+                                    deployer.deploy_all()
+
+        # Verify the exact same exception is re-raised
+        assert exc_info.value is original_error
+        assert str(exc_info.value) == "Original error message"
+
+    def test_deploy_all_writes_aggregate_status_on_failure(
+        self, tmp_path: Path
+    ) -> None:
+        """Test that aggregate node status is written even on failure."""
+        from deployer.exceptions import DeployerError
+
+        config = RunConfig(current_sha="new123", previous_sha="old456")
+        deployer = NodeDeployer(node=NodeName("testnode"), root_dir=tmp_path, config=config)
+
+        mock_gitea = MagicMock()
+        mock_gitea.get_statuses.return_value = {}
+
+        with patch.object(deployer, "_discover_projects") as mock_discover:
+            mock_discover.return_value = [
+                ProjectInfo(name=ProjectName("myapp"), priority=10, enabled=True),
+            ]
+
+            with patch.object(deployer, "_should_skip_deploy", return_value=(False, None)):
+                mock_deployer = MagicMock()
+                mock_deployer.deploy.side_effect = DeployerError("Deployment failed")
+
+                with patch("deployer.node_deployment.Deployer", return_value=mock_deployer):
+                    with patch.object(config, "_gitea", mock_gitea):
+                        with patch.object(config, "_gitea_initialized", True):
+                            with patch.object(deployer, "_print_deployment_summary"):
+                                with pytest.raises(DeployerError):
+                                    deployer.deploy_all()
+
+        # Verify aggregate status was written
+        mock_gitea.set_aggregate_status.assert_called_once()
+        call_kwargs = mock_gitea.set_aggregate_status.call_args[1]
+        assert call_kwargs["sha"] == "new123"
+        assert call_kwargs["node"] == "testnode"

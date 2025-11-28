@@ -99,70 +99,81 @@ class NodeDeployer:
         skipped_unchanged: int = 0
         all_container_actions: ContainerActions = {}
         current_statuses: dict[str, CommitStatus] = {}
+        deployment_error: DeployerError | None = None
 
-        for priority in sorted(projects_by_priority.keys()):
-            priority_projects: list[ProjectInfo] = projects_by_priority[priority]
+        try:
+            for priority in sorted(projects_by_priority.keys()):
+                priority_projects: list[ProjectInfo] = projects_by_priority[priority]
 
-            for project_info in priority_projects:
-                context = f"deploy/{self._node}/{project_info.name}"
+                for project_info in priority_projects:
+                    context = f"deploy/{self._node}/{project_info.name}"
 
-                if not project_info.enabled:
-                    log_info(f"Skipping {project_info.name}: disabled")
-                    continue
+                    if not project_info.enabled:
+                        log_info(f"Skipping {project_info.name}: disabled")
+                        continue
 
-                # Check if we should skip based on state tracking
-                should_skip, status_to_copy = self._should_skip_deploy(
-                    project_info, context, prev_statuses
-                )
-                if should_skip:
-                    # Copy forward status (from Gitea or probed baseline)
-                    if status_to_copy:
-                        current_statuses[context] = status_to_copy
-                        skipped_unchanged += 1
-                    continue
-
-                log_step(
-                    f"Deploying {project_info.name} (priority {project_info.priority})..."
-                )
-
-                try:
-                    deployer = Deployer(
-                        self._node, project_info.name, self._root, config=self._config
+                    # Check if we should skip based on state tracking
+                    should_skip, status_to_copy = self._should_skip_deploy(
+                        project_info, context, prev_statuses
                     )
-                    actions = deployer.deploy(aggregate_summary=True)
-                    # Merge container actions
-                    all_container_actions.update(actions)
-                    deployed_count += 1
+                    if should_skip:
+                        # Copy forward status (from Gitea or probed baseline)
+                        if status_to_copy:
+                            current_statuses[context] = status_to_copy
+                            skipped_unchanged += 1
+                        continue
 
-                    # Record success status
-                    if self._config.gitea and self._config.current_sha:
-                        timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
-                        current_statuses[context] = CommitStatus(
-                            context=context,
-                            state="success",
-                            description=f"Deployed at {timestamp}",
+                    log_step(
+                        f"Deploying {project_info.name} (priority {project_info.priority})..."
+                    )
+
+                    try:
+                        deployer = Deployer(
+                            self._node, project_info.name, self._root, config=self._config
                         )
+                        actions = deployer.deploy(aggregate_summary=True)
+                        # Merge container actions
+                        all_container_actions.update(actions)
+                        deployed_count += 1
 
-                except DeployerError as e:
-                    # Record failure status
-                    if self._config.gitea and self._config.current_sha:
-                        current_statuses[context] = CommitStatus(
-                            context=context,
-                            state="failure",
-                            description=f"Failed: {str(e)[:100]}",
-                        )
+                        # Record success status
+                        if self._config.gitea and self._config.current_sha:
+                            timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+                            current_statuses[context] = CommitStatus(
+                                context=context,
+                                state="success",
+                                description=f"Deployed at {timestamp}",
+                            )
 
-                    # Log but continue with other projects
-                    log_error_no_exit(f"{project_info.name} deployment failed: {e}")
-                    # Re-raise to stop deployment (fail fast)
-                    raise
+                    except DeployerError as e:
+                        # Record failure status
+                        if self._config.gitea and self._config.current_sha:
+                            current_statuses[context] = CommitStatus(
+                                context=context,
+                                state="failure",
+                                description=f"Failed: {str(e)[:100]}",
+                            )
 
-        # Write statuses to Gitea
-        if self._config.gitea and self._config.current_sha and not self._config.dry_run:
-            self._write_statuses(current_statuses)
+                        log_error_no_exit(f"{project_info.name} deployment failed: {e}")
+                        deployment_error = e
+                        # Break out of loops to write statuses before failing
+                        break
+
+                # Break outer loop if we hit an error
+                if deployment_error:
+                    break
+
+        finally:
+            # Always write statuses to Gitea, even on failure
+            if self._config.gitea and self._config.current_sha and not self._config.dry_run:
+                self._write_statuses(current_statuses)
 
         # Print aggregated deployment summary with container status grid
         self._print_deployment_summary(all_container_actions)
+
+        # Re-raise after writing statuses
+        if deployment_error:
+            raise deployment_error
 
         log_success(f"Deployment complete for {self._node}")
         if skipped_unchanged > 0:
