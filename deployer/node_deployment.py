@@ -12,6 +12,7 @@ from .deployment import ContainerActions, Deployer
 from .exceptions import ConfigError, DeployerError
 from .git import tree_changed
 from .gitea import CommitStatus, GiteaError
+from .healthcheck import create_healthcheck
 from .output import fatal, log_error_no_exit, log_info, log_step, log_success, log_warn
 from .run_config import RunConfig
 from .ssh import SSHClient
@@ -110,10 +111,13 @@ class NodeDeployer:
                     continue
 
                 # Check if we should skip based on state tracking
-                if self._should_skip_deploy(project_info, context, prev_statuses):
-                    # Copy forward previous status
-                    if context in prev_statuses:
-                        current_statuses[context] = prev_statuses[context]
+                should_skip, status_to_copy = self._should_skip_deploy(
+                    project_info, context, prev_statuses
+                )
+                if should_skip:
+                    # Copy forward status (from Gitea or probed baseline)
+                    if status_to_copy:
+                        current_statuses[context] = status_to_copy
                         skipped_unchanged += 1
                     continue
 
@@ -171,7 +175,7 @@ class NodeDeployer:
         project_info: ProjectInfo,
         context: str,
         prev_statuses: dict[str, CommitStatus],
-    ) -> bool:
+    ) -> tuple[bool, CommitStatus | None]:
         """
         Check if deployment should be skipped based on state tracking.
 
@@ -181,11 +185,13 @@ class NodeDeployer:
             prev_statuses: Previous commit statuses
 
         Returns:
-            True if deployment should be skipped, False otherwise
+            Tuple of (should_skip, status_to_copy_forward)
+            - should_skip: True if deployment should be skipped
+            - status_to_copy_forward: Status to write for this project (if skipping)
         """
         # No state tracking - always deploy
         if not self._config.state_tracking_enabled:
-            return False
+            return False, None
 
         # Check if project files changed
         project_path = f"nodes/{self._node}/{project_info.name}"
@@ -199,7 +205,7 @@ class NodeDeployer:
         except Exception as e:
             # If tree check fails, deploy to be safe
             log_warn(f"Tree change check failed for {project_info.name}: {e}")
-            return False
+            return False, None
 
         if changed:
             # Files changed - deploy regardless of previous state
@@ -208,15 +214,123 @@ class NodeDeployer:
                 log_info(f"Deploying {project_info.name}: files changed (was failed, retrying)")
             else:
                 log_info(f"Deploying {project_info.name}: files changed")
-            return False
+            return False, None
 
         # Files unchanged - check previous status
         prev_status = prev_statuses.get(context)
-        if prev_status and prev_status.state == "failure":
-            log_info(f"Skipping {project_info.name}: no changes (previous failure)")
-        else:
-            log_info(f"Skipping {project_info.name}: no changes")
-        return True
+
+        if prev_status:
+            # Have previous Gitea status - use it
+            if prev_status.state == "failure":
+                log_info(f"Skipping {project_info.name}: no changes (previous failure)")
+            else:
+                log_info(f"Skipping {project_info.name}: no changes")
+            return True, prev_status
+
+        # No previous Gitea status - probe baseline from remote
+        # This handles importing existing long-running projects
+        baseline_status = self._probe_baseline_status(project_info, context)
+        if baseline_status:
+            if baseline_status.state == "success":
+                log_info(f"Skipping {project_info.name}: no changes (baseline healthy)")
+            else:
+                log_info(f"Skipping {project_info.name}: no changes (baseline unhealthy)")
+            return True, baseline_status
+
+        # No baseline available - deploy as new project
+        log_info(f"Deploying {project_info.name}: no previous state")
+        return False, None
+
+    def _probe_baseline_status(
+        self,
+        project_info: ProjectInfo,
+        context: str,
+    ) -> CommitStatus | None:
+        """
+        Probe the current state of an existing project on the remote.
+
+        This is used when no previous Gitea status exists, to bootstrap
+        state tracking for long-running projects.
+
+        Args:
+            project_info: Project information
+            context: Status context for the resulting status
+
+        Returns:
+            CommitStatus if project exists and state can be determined, None otherwise
+        """
+        # Load project config
+        project_config_path = self._root / f"nodes/{self._node}/{project_info.name}/deploy.json"
+        if not project_config_path.exists():
+            return None
+
+        try:
+            project_config = ProjectConfig.from_file(project_config_path)
+        except Exception:
+            return None
+
+        # Load node config for SSH
+        node_config_path = self._root / f"nodes/{self._node}/deploy.json"
+        if not node_config_path.exists():
+            return None
+
+        try:
+            node_config = NodeConfig.from_file(node_config_path)
+        except Exception:
+            return None
+
+        # Connect to remote
+        ssh = SSHClient(node_config.host, node_config.user, node_config.port)
+        deploy_path = Path(project_config.path)
+
+        try:
+            # Check if containers exist via docker compose ps
+            cmd = f"cd {deploy_path} && docker compose ps -q 2>/dev/null"
+            try:
+                output = ssh.run_remote(cmd, hide_output=True)
+                containers = [c.strip() for c in output.strip().split("\n") if c.strip()]
+            except Exception:
+                containers = []
+
+            if not containers:
+                # No containers running - can't determine baseline
+                log_info(f"  No containers found for {project_info.name}, treating as new")
+                return None
+
+            # Containers exist - run healthcheck if configured
+            if project_config.healthcheck:
+                log_info(f"  Probing baseline health for {project_info.name}...")
+                runner = create_healthcheck(
+                    project_config.healthcheck,
+                    ssh,
+                    deploy_path,
+                    services=project_config.services or None,
+                )
+                result = runner.check()
+
+                if result.healthy:
+                    return CommitStatus(
+                        context=context,
+                        state="success",
+                        description="Baseline healthy (imported)",
+                    )
+                else:
+                    return CommitStatus(
+                        context=context,
+                        state="failure",
+                        description=f"Baseline unhealthy: {result.message[:80]}",
+                    )
+            else:
+                # No healthcheck configured - assume healthy if containers running
+                log_info(f"  Containers running for {project_info.name}, assuming healthy")
+                return CommitStatus(
+                    context=context,
+                    state="success",
+                    description="Baseline running (imported, no healthcheck)",
+                )
+
+        finally:
+            ssh.close()
 
     def _write_statuses(self, statuses: dict[str, CommitStatus]) -> None:
         """

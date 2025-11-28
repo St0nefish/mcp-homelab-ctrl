@@ -517,9 +517,12 @@ class TestStateTracking:
         deployer = NodeDeployer(node=NodeName("testnode"), root_dir=tmp_path)
         project_info = ProjectInfo(name=ProjectName("myapp"), priority=10, enabled=True)
 
-        result = deployer._should_skip_deploy(project_info, "deploy/testnode/myapp", {})
+        should_skip, status = deployer._should_skip_deploy(
+            project_info, "deploy/testnode/myapp", {}
+        )
 
-        assert result is False
+        assert should_skip is False
+        assert status is None
 
     def test_should_skip_deploy_returns_false_when_files_changed(
         self, tmp_path: Path
@@ -533,29 +536,41 @@ class TestStateTracking:
         with patch.object(config, "_gitea", MagicMock()):
             with patch.object(config, "_gitea_initialized", True):
                 with patch("deployer.node_deployment.tree_changed", return_value=True):
-                    result = deployer._should_skip_deploy(
+                    should_skip, status = deployer._should_skip_deploy(
                         project_info, "deploy/testnode/myapp", {}
                     )
 
-        assert result is False
+        assert should_skip is False
+        assert status is None
 
     def test_should_skip_deploy_returns_true_when_no_changes(
         self, tmp_path: Path
     ) -> None:
-        """Test that _should_skip_deploy returns True when no file changes."""
+        """Test that _should_skip_deploy returns True when no file changes and has prev status."""
+        from deployer.gitea import CommitStatus
+
         config = RunConfig(current_sha="new123", previous_sha="old456")
         deployer = NodeDeployer(node=NodeName("testnode"), root_dir=tmp_path, config=config)
         project_info = ProjectInfo(name=ProjectName("myapp"), priority=10, enabled=True)
+
+        # Provide previous status so we don't try to probe baseline
+        prev_statuses = {
+            "deploy/testnode/myapp": CommitStatus(
+                "deploy/testnode/myapp", "success", "Previously successful"
+            )
+        }
 
         # Mock to enable state tracking
         with patch.object(config, "_gitea", MagicMock()):
             with patch.object(config, "_gitea_initialized", True):
                 with patch("deployer.node_deployment.tree_changed", return_value=False):
-                    result = deployer._should_skip_deploy(
-                        project_info, "deploy/testnode/myapp", {}
+                    should_skip, status = deployer._should_skip_deploy(
+                        project_info, "deploy/testnode/myapp", prev_statuses
                     )
 
-        assert result is True
+        assert should_skip is True
+        assert status is not None
+        assert status.state == "success"
 
     def test_should_skip_deploy_logs_previous_failure(
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
@@ -596,12 +611,13 @@ class TestStateTracking:
                 with patch("deployer.node_deployment.tree_changed") as mock_tree:
                     mock_tree.side_effect = Exception("git error")
 
-                    result = deployer._should_skip_deploy(
+                    should_skip, status = deployer._should_skip_deploy(
                         project_info, "deploy/testnode/myapp", {}
                     )
 
         # Should return False (deploy to be safe) on error
-        assert result is False
+        assert should_skip is False
+        assert status is None
 
     def test_write_statuses_does_nothing_without_gitea(self, tmp_path: Path) -> None:
         """Test that _write_statuses does nothing when gitea not available."""
@@ -633,6 +649,8 @@ class TestStateTracking:
 
     def test_deploy_all_skips_unchanged_projects(self, tmp_path: Path) -> None:
         """Test that deploy_all skips projects with no file changes."""
+        from deployer.gitea import CommitStatus
+
         config = RunConfig(current_sha="new123", previous_sha="old456")
         deployer = NodeDeployer(node=NodeName("testnode"), root_dir=tmp_path, config=config)
 
@@ -643,8 +661,9 @@ class TestStateTracking:
             ]
 
             with patch.object(deployer, "_should_skip_deploy") as mock_skip:
-                # app1 unchanged (skip), app2 changed (deploy)
-                mock_skip.side_effect = [True, False]
+                # app1 unchanged (skip with status), app2 changed (deploy)
+                app1_status = CommitStatus("deploy/testnode/app1", "success", "OK")
+                mock_skip.side_effect = [(True, app1_status), (False, None)]
 
                 mock_deployer_instance = MagicMock()
                 mock_deployer_instance.deploy.return_value = {}
@@ -671,7 +690,7 @@ class TestStateTracking:
                 ProjectInfo(name=ProjectName("myapp"), priority=10, enabled=True),
             ]
 
-            with patch.object(deployer, "_should_skip_deploy", return_value=False):
+            with patch.object(deployer, "_should_skip_deploy", return_value=(False, None)):
                 mock_deployer_instance = MagicMock()
                 mock_deployer_instance.deploy.return_value = {}
 
@@ -703,8 +722,8 @@ class TestStateTracking:
                 ProjectInfo(name=ProjectName("myapp"), priority=10, enabled=True),
             ]
 
-            # Simulate unchanged project
-            with patch.object(deployer, "_should_skip_deploy", return_value=True):
+            # Simulate unchanged project - return tuple with skip=True and the status to copy
+            with patch.object(deployer, "_should_skip_deploy", return_value=(True, prev_status)):
                 with patch.object(config, "_gitea", mock_gitea):
                     with patch.object(config, "_gitea_initialized", True):
                         with patch.object(deployer, "_write_statuses") as mock_write:
@@ -716,3 +735,154 @@ class TestStateTracking:
         statuses = mock_write.call_args[0][0]
         assert "deploy/testnode/myapp" in statuses
         assert statuses["deploy/testnode/myapp"].state == "failure"
+
+
+class TestBaselineProbing:
+    """Tests for baseline status probing."""
+
+    def test_probe_baseline_returns_none_without_config(self, tmp_path: Path) -> None:
+        """Test that _probe_baseline_status returns None when config missing."""
+        deployer = NodeDeployer(node=NodeName("testnode"), root_dir=tmp_path)
+        project_info = ProjectInfo(name=ProjectName("myapp"), priority=10, enabled=True)
+
+        result = deployer._probe_baseline_status(project_info, "deploy/testnode/myapp")
+
+        assert result is None
+
+    def test_probe_baseline_returns_none_when_no_containers(
+        self, tmp_path: Path
+    ) -> None:
+        """Test that _probe_baseline_status returns None when no containers running."""
+        # Create config files
+        node_dir = tmp_path / "nodes" / "testnode"
+        node_dir.mkdir(parents=True)
+        project_dir = node_dir / "myapp"
+        project_dir.mkdir()
+
+        (node_dir / "deploy.json").write_text('{"host": "testhost", "user": "testuser"}')
+        (project_dir / "deploy.json").write_text(
+            '{"enabled": true, "path": "/opt/myapp", "owner": "deploy", "group": "deploy"}'
+        )
+
+        deployer = NodeDeployer(node=NodeName("testnode"), root_dir=tmp_path)
+        project_info = ProjectInfo(name=ProjectName("myapp"), priority=10, enabled=True)
+
+        with patch("deployer.node_deployment.SSHClient") as mock_ssh_class:
+            mock_ssh = MagicMock()
+            mock_ssh_class.return_value = mock_ssh
+            mock_ssh.run_remote.return_value = ""  # No containers
+
+            result = deployer._probe_baseline_status(project_info, "deploy/testnode/myapp")
+
+        assert result is None
+        mock_ssh.close.assert_called_once()
+
+    def test_probe_baseline_returns_success_when_containers_running_no_healthcheck(
+        self, tmp_path: Path
+    ) -> None:
+        """Test baseline returns success when containers running without healthcheck."""
+        # Create config files
+        node_dir = tmp_path / "nodes" / "testnode"
+        node_dir.mkdir(parents=True)
+        project_dir = node_dir / "myapp"
+        project_dir.mkdir()
+
+        (node_dir / "deploy.json").write_text('{"host": "testhost", "user": "testuser"}')
+        (project_dir / "deploy.json").write_text(
+            '{"enabled": true, "path": "/opt/myapp", "owner": "deploy", "group": "deploy"}'
+        )
+
+        deployer = NodeDeployer(node=NodeName("testnode"), root_dir=tmp_path)
+        project_info = ProjectInfo(name=ProjectName("myapp"), priority=10, enabled=True)
+
+        with patch("deployer.node_deployment.SSHClient") as mock_ssh_class:
+            mock_ssh = MagicMock()
+            mock_ssh_class.return_value = mock_ssh
+            mock_ssh.run_remote.return_value = "abc123\ndef456\n"  # Two containers
+
+            result = deployer._probe_baseline_status(project_info, "deploy/testnode/myapp")
+
+        assert result is not None
+        assert result.state == "success"
+        assert "imported" in result.description.lower()
+        mock_ssh.close.assert_called_once()
+
+    def test_probe_baseline_runs_healthcheck_when_configured(
+        self, tmp_path: Path
+    ) -> None:
+        """Test baseline runs healthcheck when configured and healthy."""
+        from deployer.healthcheck import HealthcheckResult
+
+        # Create config files with healthcheck
+        node_dir = tmp_path / "nodes" / "testnode"
+        node_dir.mkdir(parents=True)
+        project_dir = node_dir / "myapp"
+        project_dir.mkdir()
+
+        (node_dir / "deploy.json").write_text('{"host": "testhost", "user": "testuser"}')
+        (project_dir / "deploy.json").write_text(
+            '{"enabled": true, "path": "/opt/myapp", "owner": "deploy", "group": "deploy", "healthcheck": {"type": "command-ssh", "command": "true"}}'
+        )
+
+        deployer = NodeDeployer(node=NodeName("testnode"), root_dir=tmp_path)
+        project_info = ProjectInfo(name=ProjectName("myapp"), priority=10, enabled=True)
+
+        with patch("deployer.node_deployment.SSHClient") as mock_ssh_class:
+            mock_ssh = MagicMock()
+            mock_ssh_class.return_value = mock_ssh
+            mock_ssh.run_remote.return_value = "abc123\n"  # One container
+
+            with patch("deployer.node_deployment.create_healthcheck") as mock_create:
+                mock_runner = MagicMock()
+                mock_runner.check.return_value = HealthcheckResult(
+                    healthy=True, message="OK", duration_seconds=0.5
+                )
+                mock_create.return_value = mock_runner
+
+                result = deployer._probe_baseline_status(
+                    project_info, "deploy/testnode/myapp"
+                )
+
+        assert result is not None
+        assert result.state == "success"
+        mock_runner.check.assert_called_once()
+
+    def test_probe_baseline_returns_failure_when_healthcheck_fails(
+        self, tmp_path: Path
+    ) -> None:
+        """Test baseline returns failure when healthcheck fails."""
+        from deployer.healthcheck import HealthcheckResult
+
+        # Create config files with healthcheck
+        node_dir = tmp_path / "nodes" / "testnode"
+        node_dir.mkdir(parents=True)
+        project_dir = node_dir / "myapp"
+        project_dir.mkdir()
+
+        (node_dir / "deploy.json").write_text('{"host": "testhost", "user": "testuser"}')
+        (project_dir / "deploy.json").write_text(
+            '{"enabled": true, "path": "/opt/myapp", "owner": "deploy", "group": "deploy", "healthcheck": {"type": "command-ssh", "command": "false"}}'
+        )
+
+        deployer = NodeDeployer(node=NodeName("testnode"), root_dir=tmp_path)
+        project_info = ProjectInfo(name=ProjectName("myapp"), priority=10, enabled=True)
+
+        with patch("deployer.node_deployment.SSHClient") as mock_ssh_class:
+            mock_ssh = MagicMock()
+            mock_ssh_class.return_value = mock_ssh
+            mock_ssh.run_remote.return_value = "abc123\n"  # One container
+
+            with patch("deployer.node_deployment.create_healthcheck") as mock_create:
+                mock_runner = MagicMock()
+                mock_runner.check.return_value = HealthcheckResult(
+                    healthy=False, message="Connection refused", duration_seconds=1.0
+                )
+                mock_create.return_value = mock_runner
+
+                result = deployer._probe_baseline_status(
+                    project_info, "deploy/testnode/myapp"
+                )
+
+        assert result is not None
+        assert result.state == "failure"
+        assert "unhealthy" in result.description.lower()
