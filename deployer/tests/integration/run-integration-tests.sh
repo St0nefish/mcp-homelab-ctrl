@@ -284,7 +284,8 @@ test_cli_help() {
 test_cli_version() {
     log_step "Test: CLI version"
 
-    docker run --rm homelab-deployer homelab-deploy --version | grep -q "0.1.0"
+    EXPECTED_VERSION=$(cat "$PROJECT_ROOT/VERSION")
+    docker run --rm homelab-deployer homelab-deploy --version | grep -q "$EXPECTED_VERSION"
 
     log_info "PASSED: CLI version"
 }

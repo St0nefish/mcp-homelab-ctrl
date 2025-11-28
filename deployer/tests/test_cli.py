@@ -8,6 +8,7 @@ from unittest.mock import MagicMock, patch, call
 import pytest
 from click.testing import CliRunner
 
+from deployer import __version__
 from deployer.cli import cli, deploy_project, deploy_node, validate, setup_ssh
 
 
@@ -28,7 +29,7 @@ class TestCliGroup:
         result = runner.invoke(cli, ["--version"])
 
         assert result.exit_code == 0
-        assert "0.1.0" in result.output
+        assert __version__ in result.output
 
 
 class TestDeployProjectCommand:
