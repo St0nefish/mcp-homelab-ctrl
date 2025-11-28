@@ -357,3 +357,111 @@ class TestCreateHealthcheck:
 
         assert isinstance(runner, DockerHealthcheckRunner)
         assert runner._services == ["web"]
+
+
+class TestCommandSSHHealthcheckRetries:
+    """Tests for CommandSSHHealthcheckRunner retry functionality."""
+
+    def test_retries_on_failure(self) -> None:
+        """Test that healthcheck retries the configured number of times."""
+        mock_ssh = MagicMock()
+        mock_ssh.target = "user@host"
+        mock_ssh.run_remote.side_effect = [
+            Exception("Connection refused"),
+            Exception("Connection refused"),
+            None,  # Success on third attempt
+        ]
+
+        config = CommandSSHHealthcheck(command="echo ok", retries=3, interval=0)
+        runner = CommandSSHHealthcheckRunner(config, mock_ssh)
+
+        result = runner.check()
+
+        assert result.healthy is True
+        assert mock_ssh.run_remote.call_count == 3
+
+    def test_fails_after_all_retries_exhausted(self) -> None:
+        """Test that healthcheck fails after all retries are exhausted."""
+        mock_ssh = MagicMock()
+        mock_ssh.target = "user@host"
+        mock_ssh.run_remote.side_effect = Exception("Connection refused")
+
+        config = CommandSSHHealthcheck(command="echo ok", retries=3, interval=0)
+        runner = CommandSSHHealthcheckRunner(config, mock_ssh)
+
+        result = runner.check()
+
+        assert result.healthy is False
+        assert "after 3 attempts" in result.message
+        assert mock_ssh.run_remote.call_count == 3
+
+    def test_start_period_delays_first_check(self) -> None:
+        """Test that start_period causes a delay before first check."""
+        mock_ssh = MagicMock()
+        mock_ssh.target = "user@host"
+        mock_ssh.run_remote.return_value = None
+
+        config = CommandSSHHealthcheck(command="echo ok", start_period=1)
+        runner = CommandSSHHealthcheckRunner(config, mock_ssh)
+
+        with patch("deployer.healthcheck.time.sleep") as mock_sleep:
+            runner.check()
+            mock_sleep.assert_called_with(1)
+
+
+class TestContainerHealthcheckRetries:
+    """Tests for ContainerHealthcheckRunner retry functionality."""
+
+    def test_retries_on_failure(self) -> None:
+        """Test that container healthcheck retries."""
+        mock_ssh = MagicMock()
+        mock_ssh.run_remote.side_effect = [
+            Exception("Container failed"),
+            None,  # Success on second attempt
+        ]
+
+        config = ContainerHealthcheck(
+            image="busybox", command="echo ok", retries=2, interval=0
+        )
+        runner = ContainerHealthcheckRunner(config, mock_ssh, Path("/opt/app"))
+
+        result = runner.check()
+
+        assert result.healthy is True
+        assert mock_ssh.run_remote.call_count == 2
+
+
+class TestCommandHealthcheckRetries:
+    """Tests for CommandHealthcheckRunner retry functionality."""
+
+    def test_retries_on_nonzero_exit(self) -> None:
+        """Test that command healthcheck retries on non-zero exit code."""
+        failed_result = MagicMock()
+        failed_result.returncode = 1
+        failed_result.stderr = "error"
+
+        success_result = MagicMock()
+        success_result.returncode = 0
+
+        config = CommandHealthcheck(command="echo ok", retries=2, interval=0)
+        runner = CommandHealthcheckRunner(config)
+
+        with patch("subprocess.run", side_effect=[failed_result, success_result]):
+            result = runner.check()
+
+        assert result.healthy is True
+
+    def test_fails_after_retries(self) -> None:
+        """Test that command healthcheck fails after retries exhausted."""
+        failed_result = MagicMock()
+        failed_result.returncode = 1
+        failed_result.stderr = "error"
+
+        config = CommandHealthcheck(command="echo ok", retries=2, interval=0)
+        runner = CommandHealthcheckRunner(config)
+
+        with patch("subprocess.run", return_value=failed_result):
+            result = runner.check()
+
+        assert result.healthy is False
+        assert "after 2 attempts" in result.message

@@ -173,9 +173,14 @@ class ContainerHealthcheckRunner(BaseHealthcheck):
         self._compose_dir = compose_dir
 
     def check(self) -> HealthcheckResult:
-        """Spin up container and run healthcheck command."""
+        """Spin up container and run healthcheck command with retries."""
         log_step(f"Running healthcheck in container ({self._config.image})...")
         start_time = time.time()
+
+        # Wait for start_period before first check
+        if self._config.start_period > 0:
+            log_info(f"Waiting {self._config.start_period}s before first check...")
+            time.sleep(self._config.start_period)
 
         # Build docker run command
         docker_cmd = ["docker", "run", "--rm"]
@@ -189,22 +194,29 @@ class ContainerHealthcheckRunner(BaseHealthcheck):
         # Quote for remote execution
         remote_cmd = " ".join(shlex.quote(arg) for arg in docker_cmd)
 
-        try:
-            self._ssh.run_remote(remote_cmd, hide_output=True)
-            duration = time.time() - start_time
-            log_info(f"Healthcheck passed in {duration:.1f}s")
-            return HealthcheckResult(
-                healthy=True,
-                message="Container healthcheck passed",
-                duration_seconds=duration,
-            )
-        except Exception as e:
-            duration = time.time() - start_time
-            return HealthcheckResult(
-                healthy=False,
-                message=f"Container healthcheck failed: {e}",
-                duration_seconds=duration,
-            )
+        last_error: Exception | None = None
+        for attempt in range(self._config.retries):
+            try:
+                self._ssh.run_remote(remote_cmd, hide_output=True)
+                duration = time.time() - start_time
+                log_info(f"Healthcheck passed in {duration:.1f}s")
+                return HealthcheckResult(
+                    healthy=True,
+                    message="Container healthcheck passed",
+                    duration_seconds=duration,
+                )
+            except Exception as e:
+                last_error = e
+                if attempt < self._config.retries - 1:
+                    log_info(f"Healthcheck attempt {attempt + 1}/{self._config.retries} failed, retrying in {self._config.interval}s...")
+                    time.sleep(self._config.interval)
+
+        duration = time.time() - start_time
+        return HealthcheckResult(
+            healthy=False,
+            message=f"Container healthcheck failed after {self._config.retries} attempts: {last_error}",
+            duration_seconds=duration,
+        )
 
 
 class CommandHealthcheckRunner(BaseHealthcheck):
@@ -214,47 +226,51 @@ class CommandHealthcheckRunner(BaseHealthcheck):
         self._config = config
 
     def check(self) -> HealthcheckResult:
-        """Run local command for healthcheck."""
+        """Run local command for healthcheck with retries."""
         log_step("Running local healthcheck command...")
         start_time = time.time()
 
-        try:
-            result = subprocess.run(
-                self._config.command,
-                shell=True,
-                capture_output=True,
-                text=True,
-                timeout=self._config.timeout,
-            )
-            duration = time.time() - start_time
+        # Wait for start_period before first check
+        if self._config.start_period > 0:
+            log_info(f"Waiting {self._config.start_period}s before first check...")
+            time.sleep(self._config.start_period)
 
-            if result.returncode == 0:
-                log_info(f"Healthcheck passed in {duration:.1f}s")
-                return HealthcheckResult(
-                    healthy=True,
-                    message="Command healthcheck passed",
-                    duration_seconds=duration,
+        last_error: str | None = None
+        for attempt in range(self._config.retries):
+            try:
+                result = subprocess.run(
+                    self._config.command,
+                    shell=True,
+                    capture_output=True,
+                    text=True,
+                    timeout=self._config.timeout,
                 )
-            else:
-                return HealthcheckResult(
-                    healthy=False,
-                    message=f"Command failed with exit code {result.returncode}: {result.stderr}",
-                    duration_seconds=duration,
-                )
-        except subprocess.TimeoutExpired:
-            duration = time.time() - start_time
-            return HealthcheckResult(
-                healthy=False,
-                message=f"Command timed out after {self._config.timeout}s",
-                duration_seconds=duration,
-            )
-        except Exception as e:
-            duration = time.time() - start_time
-            return HealthcheckResult(
-                healthy=False,
-                message=f"Command failed: {e}",
-                duration_seconds=duration,
-            )
+                duration = time.time() - start_time
+
+                if result.returncode == 0:
+                    log_info(f"Healthcheck passed in {duration:.1f}s")
+                    return HealthcheckResult(
+                        healthy=True,
+                        message="Command healthcheck passed",
+                        duration_seconds=duration,
+                    )
+                else:
+                    last_error = f"Command failed with exit code {result.returncode}: {result.stderr}"
+            except subprocess.TimeoutExpired:
+                last_error = f"Command timed out after {self._config.timeout}s"
+            except Exception as e:
+                last_error = f"Command failed: {e}"
+
+            if attempt < self._config.retries - 1:
+                log_info(f"Healthcheck attempt {attempt + 1}/{self._config.retries} failed, retrying in {self._config.interval}s...")
+                time.sleep(self._config.interval)
+
+        duration = time.time() - start_time
+        return HealthcheckResult(
+            healthy=False,
+            message=f"{last_error} (after {self._config.retries} attempts)",
+            duration_seconds=duration,
+        )
 
 
 class CommandSSHHealthcheckRunner(BaseHealthcheck):
@@ -265,26 +281,38 @@ class CommandSSHHealthcheckRunner(BaseHealthcheck):
         self._ssh = ssh
 
     def check(self) -> HealthcheckResult:
-        """Run remote command for healthcheck."""
+        """Run remote command for healthcheck with retries."""
         log_step(f"Running healthcheck on {self._ssh.target}...")
         start_time = time.time()
 
-        try:
-            self._ssh.run_remote(self._config.command, hide_output=True)
-            duration = time.time() - start_time
-            log_info(f"Healthcheck passed in {duration:.1f}s")
-            return HealthcheckResult(
-                healthy=True,
-                message="SSH command healthcheck passed",
-                duration_seconds=duration,
-            )
-        except Exception as e:
-            duration = time.time() - start_time
-            return HealthcheckResult(
-                healthy=False,
-                message=f"SSH command failed: {e}",
-                duration_seconds=duration,
-            )
+        # Wait for start_period before first check
+        if self._config.start_period > 0:
+            log_info(f"Waiting {self._config.start_period}s before first check...")
+            time.sleep(self._config.start_period)
+
+        last_error: Exception | None = None
+        for attempt in range(self._config.retries):
+            try:
+                self._ssh.run_remote(self._config.command, hide_output=True)
+                duration = time.time() - start_time
+                log_info(f"Healthcheck passed in {duration:.1f}s")
+                return HealthcheckResult(
+                    healthy=True,
+                    message="SSH command healthcheck passed",
+                    duration_seconds=duration,
+                )
+            except Exception as e:
+                last_error = e
+                if attempt < self._config.retries - 1:
+                    log_info(f"Healthcheck attempt {attempt + 1}/{self._config.retries} failed, retrying in {self._config.interval}s...")
+                    time.sleep(self._config.interval)
+
+        duration = time.time() - start_time
+        return HealthcheckResult(
+            healthy=False,
+            message=f"SSH command failed after {self._config.retries} attempts: {last_error}",
+            duration_seconds=duration,
+        )
 
 
 def create_healthcheck(

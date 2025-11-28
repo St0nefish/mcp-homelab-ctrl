@@ -69,6 +69,9 @@ class ContainerHealthcheck(BaseModel):
     command: str = Field(..., description="Command to run (e.g., 'wget -q -O- http://api:8080/health')")
     network: str | None = Field(default=None, description="Docker network to attach to")
     timeout: int = Field(default=30, description="Max seconds for command to complete")
+    retries: int = Field(default=1, description="Number of attempts before failing")
+    interval: int = Field(default=2, description="Seconds between retry attempts")
+    start_period: int = Field(default=0, description="Seconds to wait before first check")
 
 
 class CommandHealthcheck(BaseModel):
@@ -79,6 +82,9 @@ class CommandHealthcheck(BaseModel):
     type: Literal["command"] = "command"
     command: str = Field(..., description="Command to run locally")
     timeout: int = Field(default=30, description="Max seconds for command to complete")
+    retries: int = Field(default=1, description="Number of attempts before failing")
+    interval: int = Field(default=2, description="Seconds between retry attempts")
+    start_period: int = Field(default=0, description="Seconds to wait before first check")
 
 
 class CommandSSHHealthcheck(BaseModel):
@@ -89,6 +95,9 @@ class CommandSSHHealthcheck(BaseModel):
     type: Literal["command-ssh"] = "command-ssh"
     command: str = Field(..., description="Command to run on remote node")
     timeout: int = Field(default=30, description="Max seconds for command to complete")
+    retries: int = Field(default=1, description="Number of attempts before failing")
+    interval: int = Field(default=2, description="Seconds between retry attempts")
+    start_period: int = Field(default=0, description="Seconds to wait before first check")
 
 
 # Discriminated union for healthcheck types
