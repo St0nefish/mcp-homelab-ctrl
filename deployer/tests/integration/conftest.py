@@ -286,11 +286,6 @@ def test_fixtures_dir(tmp_path: Path) -> Path:
     # Copy test-node fixtures (fixtures are under nodes/test-node)
     shutil.copytree(FIXTURES_DIR / "nodes" / "test-node", nodes_dir / "test-node")
 
-    # Create remote utilities directory
-    remote_dir = tmp_path / "remote"
-    project_root = INTEGRATION_DIR.parent.parent.parent
-    shutil.copytree(project_root / "remote", remote_dir)
-
     return tmp_path
 
 
@@ -348,3 +343,32 @@ def cleanup_remote_containers(test_node: NodeInfo, ssh_options: list[str]) -> It
         )
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
         pass  # Ignore cleanup errors
+
+
+# =============================================================================
+# VM-based test fixtures (for ZFS/btrfs testing)
+# =============================================================================
+
+# Import VM fixture for tests that need real filesystems
+# Usage: @pytest.mark.zfs or @pytest.mark.btrfs tests use vm_test_node
+try:
+    from deployer.tests.integration.vm.fixtures import vm_test_node  # noqa: F401
+except ImportError:
+    # VM fixtures may not be available in all environments (e.g., CI without KVM)
+    pass
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    """Register custom pytest markers."""
+    config.addinivalue_line(
+        "markers",
+        "zfs: mark test as requiring ZFS filesystem support (runs on VM, not DinD)",
+    )
+    config.addinivalue_line(
+        "markers",
+        "btrfs: mark test as requiring btrfs filesystem support (runs on VM, not DinD)",
+    )
+    config.addinivalue_line(
+        "markers",
+        "vm: mark test as requiring a real VM (not Docker container)",
+    )

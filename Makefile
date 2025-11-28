@@ -1,5 +1,5 @@
 .PHONY: dev-build dev-shell test test-typecheck test-unit test-integration clean \
-        vm-test vm-build vm-shell vm-clean
+        vm-test vm-build vm-boot vm-pytest vm-stop vm-shell vm-clean
 
 dev-build:
 	docker compose -f docker-compose.dev.yml build
@@ -31,15 +31,26 @@ clean:
 	find . -type f -name "*.pyc" -delete
 
 # VM-based integration tests (for ZFS/btrfs rollback testing)
-# Requires: VM_TEST_HOST, VM_TEST_USER, VM_TEST_SSH_KEY, VM_TEST_REMOTE_PATH env vars
+# Local: Set VM_HOST=localhost in vm.conf.local (requires KVM access)
+# Remote: Set VM_HOST, VM_USER, VM_SSH_KEY in vm.conf.local
 vm-test:
-	./deployer/tests/integration/vm/vm-test-remote.sh
+	./deployer/tests/integration/vm/vm-test.sh
 
 vm-build:
-	./deployer/tests/integration/vm/vm-test-remote.sh --build-only
+	./deployer/tests/integration/vm/vm-test.sh --build-only
+
+# Separate lifecycle steps for debugging
+vm-boot:
+	./deployer/tests/integration/vm/vm-test.sh --boot
+
+vm-pytest:
+	./deployer/tests/integration/vm/vm-test.sh --pytest
+
+vm-stop:
+	./deployer/tests/integration/vm/vm-test.sh --stop
 
 vm-shell:
-	./deployer/tests/integration/vm/vm-test-remote.sh --shell
+	./deployer/tests/integration/vm/vm-test.sh --shell
 
 vm-clean:
-	./deployer/tests/integration/vm/vm-test-remote.sh --clean-all
+	./deployer/tests/integration/vm/vm-test.sh --clean-all
