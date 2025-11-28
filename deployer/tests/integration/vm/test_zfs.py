@@ -10,6 +10,7 @@ The VM has /dev/vdb available as an empty disk for pool creation.
 from __future__ import annotations
 
 import subprocess
+from typing import Iterator
 
 import pytest
 
@@ -17,8 +18,10 @@ from deployer.config import DatasetConfig
 from deployer.ssh import SSHClient
 from deployer.zfs import ZFSManager
 
+from .fixtures import VMNodeInfo
 
-def run_ssh_cmd(vm_test_node, cmd: str) -> subprocess.CompletedProcess[str]:
+
+def run_ssh_cmd(vm_test_node: VMNodeInfo, cmd: str) -> subprocess.CompletedProcess[str]:
     """Run an SSH command on the VM."""
     return subprocess.run(
         [
@@ -42,7 +45,7 @@ def run_ssh_cmd(vm_test_node, cmd: str) -> subprocess.CompletedProcess[str]:
 
 
 @pytest.fixture(scope="module")
-def zfs_pool(vm_test_node):
+def zfs_pool(vm_test_node: VMNodeInfo) -> Iterator[str]:
     """
     Create a ZFS pool on /dev/vdb for testing.
 
@@ -69,7 +72,7 @@ def zfs_pool(vm_test_node):
 
 
 @pytest.fixture
-def ssh_client(vm_test_node):
+def ssh_client(vm_test_node: VMNodeInfo) -> Iterator[SSHClient]:
     """Create an SSHClient connected to the VM."""
     client = SSHClient(
         vm_test_node.host,
@@ -83,7 +86,7 @@ def ssh_client(vm_test_node):
 
 
 @pytest.fixture
-def zfs_manager(ssh_client):
+def zfs_manager(ssh_client: SSHClient) -> ZFSManager:
     """Create a ZFSManager instance."""
     return ZFSManager(ssh=ssh_client)
 
@@ -92,7 +95,7 @@ def zfs_manager(ssh_client):
 class TestPrepareDatasets:
     """Integration tests for prepare_datasets method."""
 
-    def test_creates_new_dataset(self, vm_test_node, zfs_pool, zfs_manager):
+    def test_creates_new_dataset(self, vm_test_node: VMNodeInfo, zfs_pool: str, zfs_manager: ZFSManager) -> None:
         """Test creating a new ZFS dataset."""
         dataset_name = f"{zfs_pool}/testdata"
         mountpoint = f"/{zfs_pool}/testdata"
@@ -126,7 +129,7 @@ class TestPrepareDatasets:
             # Cleanup
             run_ssh_cmd(vm_test_node, f"sudo zfs destroy -r {dataset_name}")
 
-    def test_creates_dataset_with_properties(self, vm_test_node, zfs_pool, zfs_manager):
+    def test_creates_dataset_with_properties(self, vm_test_node: VMNodeInfo, zfs_pool: str, zfs_manager: ZFSManager) -> None:
         """Test creating a dataset with custom ZFS properties."""
         dataset_name = f"{zfs_pool}/compressed"
         mountpoint = f"/{zfs_pool}/compressed"
@@ -155,7 +158,7 @@ class TestPrepareDatasets:
         finally:
             run_ssh_cmd(vm_test_node, f"sudo zfs destroy -r {dataset_name}")
 
-    def test_validates_existing_dataset(self, vm_test_node, zfs_pool, zfs_manager):
+    def test_validates_existing_dataset(self, vm_test_node: VMNodeInfo, zfs_pool: str, zfs_manager: ZFSManager) -> None:
         """Test that existing datasets are validated without recreation."""
         dataset_name = f"{zfs_pool}/existing"
         mountpoint = f"/{zfs_pool}/existing"
@@ -181,7 +184,7 @@ class TestPrepareDatasets:
         finally:
             run_ssh_cmd(vm_test_node, f"sudo zfs destroy -r {dataset_name}")
 
-    def test_creates_nested_datasets(self, vm_test_node, zfs_pool, zfs_manager):
+    def test_creates_nested_datasets(self, vm_test_node: VMNodeInfo, zfs_pool: str, zfs_manager: ZFSManager) -> None:
         """Test creating nested/child datasets."""
         parent_name = f"{zfs_pool}/parent"
         child_name = f"{zfs_pool}/parent/child"
@@ -215,7 +218,7 @@ class TestPrepareDatasets:
 class TestSnapshotDatasets:
     """Integration tests for snapshot operations."""
 
-    def test_creates_snapshot(self, vm_test_node, zfs_pool, zfs_manager):
+    def test_creates_snapshot(self, vm_test_node: VMNodeInfo, zfs_pool: str, zfs_manager: ZFSManager) -> None:
         """Test creating a snapshot of a dataset."""
         dataset_name = f"{zfs_pool}/snaptest"
         mountpoint = f"/{zfs_pool}/snaptest"
@@ -246,7 +249,7 @@ class TestSnapshotDatasets:
         finally:
             run_ssh_cmd(vm_test_node, f"sudo zfs destroy -r {dataset_name}")
 
-    def test_list_snapshots_filters_by_prefix(self, vm_test_node, zfs_pool, zfs_manager):
+    def test_list_snapshots_filters_by_prefix(self, vm_test_node: VMNodeInfo, zfs_pool: str, zfs_manager: ZFSManager) -> None:
         """Test that list_snapshots only returns snapshots matching prefix."""
         dataset_name = f"{zfs_pool}/listtest"
         mountpoint = f"/{zfs_pool}/listtest"
@@ -286,7 +289,7 @@ class TestSnapshotDatasets:
 class TestRollbackSnapshot:
     """Integration tests for rollback operations."""
 
-    def test_rollback_restores_data(self, vm_test_node, zfs_pool, zfs_manager):
+    def test_rollback_restores_data(self, vm_test_node: VMNodeInfo, zfs_pool: str, zfs_manager: ZFSManager) -> None:
         """Test that rollback actually restores data to snapshot state."""
         dataset_name = f"{zfs_pool}/rollbacktest"
         mountpoint = f"/{zfs_pool}/rollbacktest"
@@ -327,7 +330,7 @@ class TestRollbackSnapshot:
 class TestCleanupSnapshots:
     """Integration tests for snapshot cleanup."""
 
-    def test_cleanup_keeps_n_most_recent(self, vm_test_node, zfs_pool, zfs_manager):
+    def test_cleanup_keeps_n_most_recent(self, vm_test_node: VMNodeInfo, zfs_pool: str, zfs_manager: ZFSManager) -> None:
         """Test that cleanup keeps only N most recent snapshots."""
         dataset_name = f"{zfs_pool}/cleanuptest"
         mountpoint = f"/{zfs_pool}/cleanuptest"
@@ -362,7 +365,7 @@ class TestCleanupSnapshots:
         finally:
             run_ssh_cmd(vm_test_node, f"sudo zfs destroy -r {dataset_name}")
 
-    def test_cleanup_ignores_other_prefixes(self, vm_test_node, zfs_pool, zfs_manager):
+    def test_cleanup_ignores_other_prefixes(self, vm_test_node: VMNodeInfo, zfs_pool: str, zfs_manager: ZFSManager) -> None:
         """Test that cleanup doesn't touch snapshots with different prefixes."""
         dataset_name = f"{zfs_pool}/prefixtest"
         mountpoint = f"/{zfs_pool}/prefixtest"

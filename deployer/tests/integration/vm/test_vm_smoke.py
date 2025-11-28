@@ -9,9 +9,11 @@ import subprocess
 
 import pytest
 
+from .fixtures import VMNodeInfo
+
 
 @pytest.mark.vm
-def test_vm_boots_and_ssh_works(vm_test_node):
+def test_vm_boots_and_ssh_works(vm_test_node: VMNodeInfo) -> None:
     """Verify VM boots and SSH is accessible."""
     result = subprocess.run(
         [
@@ -37,7 +39,7 @@ def test_vm_boots_and_ssh_works(vm_test_node):
 
 
 @pytest.mark.zfs
-def test_zfs_available(vm_test_node):
+def test_zfs_available(vm_test_node: VMNodeInfo) -> None:
     """Verify ZFS tools are installed and /dev/vdb is available for pool creation."""
     result = subprocess.run(
         [
@@ -63,7 +65,7 @@ def test_zfs_available(vm_test_node):
 
 
 @pytest.mark.btrfs
-def test_btrfs_available(vm_test_node):
+def test_btrfs_available(vm_test_node: VMNodeInfo) -> None:
     """Verify btrfs tools are installed and /dev/vdc is available."""
     result = subprocess.run(
         [
@@ -89,7 +91,7 @@ def test_btrfs_available(vm_test_node):
 
 
 @pytest.mark.vm
-def test_docker_available(vm_test_node):
+def test_docker_available(vm_test_node: VMNodeInfo) -> None:
     """Verify Docker is running in the VM."""
     result = subprocess.run(
         [
