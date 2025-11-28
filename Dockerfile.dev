@@ -13,7 +13,6 @@ WORKDIR /app
 # Copy source code structure first
 COPY pyproject.toml /app/
 COPY deployer /app/deployer
-COPY remote /app/remote
 
 # Install Python dependencies
 RUN pip install --no-cache-dir -e '.[dev]'
