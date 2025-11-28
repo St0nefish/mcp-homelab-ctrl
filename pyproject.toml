@@ -15,6 +15,7 @@ authors = [
 dependencies = [
     "click>=8.1.0",
     "pydantic>=2.0.0",
+    "requests>=2.31.0",
     "rich>=13.0.0",
 ]
 
@@ -24,6 +25,7 @@ dev = [
     "pytest-cov>=4.1.0",
     "pytest-mock>=3.11.0",
     "mypy>=1.5.0",
+    "types-requests>=2.31.0",
 ]
 
 [project.scripts]

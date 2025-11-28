@@ -1,0 +1,11 @@
+{
+  "enabled": true,
+  "path": "/opt/homelab/deployments/test-app-healthcheck-ssh",
+  "owner": "deploy",
+  "group": "deploy",
+  "healthcheck": {
+    "type": "command-ssh",
+    "command": "curl -sf http://localhost:8082/ || wget -q -O- http://localhost:8082/",
+    "timeout": 30
+  }
+}

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 import subprocess
 from pathlib import Path
 
@@ -12,6 +11,7 @@ from .config import NodeConfig, NodeName, ProjectName
 from .deployment import Deployer
 from .node_deployment import NodeDeployer
 from .output import log_error, log_info, log_step, log_success
+from .run_config import RunConfig
 from .validation import ComposeValidator
 
 
@@ -32,12 +32,6 @@ def deploy() -> None:
 @click.argument("node", type=str)
 @click.argument("project", type=str)
 @click.option(
-    "--mode",
-    type=click.Choice(["fast", "blue-green"]),
-    default="fast",
-    help="Deployment mode",
-)
-@click.option(
     "--pull/--no-pull",
     default=None,
     help="Pull latest images before deploying (default: use project config)",
@@ -48,24 +42,17 @@ def deploy() -> None:
     default=False,
     help="Show what would be deployed without making changes",
 )
-def deploy_project(node: str, project: str, mode: str, pull: bool | None, dry_run: bool) -> None:
+def deploy_project(node: str, project: str, pull: bool | None, dry_run: bool) -> None:
     """
     Deploy a single project.
 
     Examples:
         homelab-deploy deploy project charlie media
-        homelab-deploy deploy project alpha admin --mode blue-green
         homelab-deploy deploy project charlie media --no-pull
     """
-    node_name = NodeName(node)
-    project_name = ProjectName(project)
-
-    deployer = Deployer(node_name, project_name, dry_run=dry_run)
-
-    if mode == "fast":
-        deployer.deploy(mode="fast", pull_override=pull)
-    elif mode == "blue-green":
-        deployer.deploy(mode="blue-green", pull_override=pull)
+    config = RunConfig(dry_run=dry_run, pull_override=pull)
+    deployer = Deployer(NodeName(node), ProjectName(project), config=config)
+    deployer.deploy()
 
 
 @deploy.command(name="node")
@@ -81,19 +68,38 @@ def deploy_project(node: str, project: str, mode: str, pull: bool | None, dry_ru
     default=False,
     help="Show what would be deployed without making changes",
 )
-def deploy_node(node: str, pull: bool | None, dry_run: bool) -> None:
+@click.option(
+    "--ci",
+    is_flag=True,
+    default=False,
+    help="Enable CI mode: auto-detect git SHAs for state tracking",
+)
+def deploy_node(node: str, pull: bool | None, dry_run: bool, ci: bool) -> None:
     """
     Deploy all enabled projects on a node.
 
+    State tracking (--ci flag):
+        In CI mode, deployment state is tracked via Gitea commit statuses.
+        Projects with unchanged files are skipped, and their previous status
+        is propagated forward. Requires GITEA_URL, GITEA_OWNER, GITEA_REPO,
+        and GITEA_TOKEN env vars.
+
     Examples:
         homelab-deploy deploy node charlie
-        homelab-deploy deploy node alpha
         homelab-deploy deploy node charlie --no-pull
+        homelab-deploy deploy node charlie --ci
     """
-    node_name = NodeName(node)
+    config = RunConfig.for_ci(dry_run=dry_run) if ci else RunConfig(dry_run=dry_run)
+    if pull is not None:
+        config = RunConfig(
+            dry_run=config.dry_run,
+            pull_override=pull,
+            current_sha=config.current_sha,
+            previous_sha=config.previous_sha,
+        )
 
-    deployer = NodeDeployer(node_name, dry_run=dry_run)
-    deployer.deploy_all(pull_override=pull)
+    deployer = NodeDeployer(NodeName(node), config=config)
+    deployer.deploy_all()
 
 
 @cli.command()

@@ -15,7 +15,14 @@ from .output import fatal, log_info, log_step
 class SSHClient:
     """SSH client using subprocess to call system SSH with connection multiplexing."""
 
-    def __init__(self, host: str, user: str, port: int = 22) -> None:
+    def __init__(
+        self,
+        host: str,
+        user: str,
+        port: int = 22,
+        identity_file: Path | str | None = None,
+        strict_host_checking: bool = True,
+    ) -> None:
         """
         Initialize SSH client with ControlMaster multiplexing.
 
@@ -23,6 +30,8 @@ class SSHClient:
             host: Target hostname or IP
             user: SSH username
             port: SSH port (default: 22)
+            identity_file: Path to SSH private key file
+            strict_host_checking: Whether to verify host keys (default: True)
         """
         self._host: str = host
         self._user: str = user
@@ -41,6 +50,17 @@ class SSHClient:
             "-o", f"ControlPath={self._control_path}",
             "-o", "ControlPersist=60",  # Keep connection alive for 60s after last use
         ]
+
+        # Add identity file if specified
+        if identity_file:
+            self._ssh_opts.extend(["-i", str(identity_file)])
+
+        # Disable strict host key checking if requested (useful for testing)
+        if not strict_host_checking:
+            self._ssh_opts.extend([
+                "-o", "StrictHostKeyChecking=no",
+                "-o", "UserKnownHostsFile=/dev/null",
+            ])
 
     @property
     def target(self) -> str:

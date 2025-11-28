@@ -9,6 +9,7 @@ import pytest
 
 from deployer.node_deployment import NodeDeployer, ProjectInfo
 from deployer.config import NodeName, ProjectName
+from deployer.run_config import RunConfig
 
 
 class TestProjectInfo:
@@ -210,12 +211,10 @@ class TestDeployAll:
             ]
 
             def track_deploy(
-                node: str, project: str, root: Path, dry_run: bool = False
+                node: str, project: str, root: Path, config: RunConfig | None = None
             ) -> MagicMock:
                 mock = MagicMock()
-                def deploy_side_effect(
-                    aggregate_summary: bool = False, pull_override: bool | None = None
-                ) -> dict[str, str]:
+                def deploy_side_effect(aggregate_summary: bool = False) -> dict[str, str]:
                     deploy_order.append(project)
                     return {}
                 mock.deploy.side_effect = deploy_side_effect
@@ -261,12 +260,11 @@ class TestDeployAll:
                 mock_deployer_class.return_value = mock_instance
                 deployer.deploy_all()
 
-                mock_deployer_class.assert_called_once_with(
-                    NodeName("testnode"),
-                    ProjectName("myapp"),
-                    tmp_path,
-                    dry_run=False,
-                )
+                # Check positional args and config keyword arg
+                call_args = mock_deployer_class.call_args
+                assert call_args[0] == (NodeName("testnode"), ProjectName("myapp"), tmp_path)
+                assert "config" in call_args[1]
+                assert call_args[1]["config"].dry_run is False
 
 
 class TestDeploymentSummary:
@@ -283,7 +281,7 @@ class TestDeploymentSummary:
             ]
 
             def create_mock_deployer(
-                node: str, project: str, root: Path, dry_run: bool = False
+                node: str, project: str, root: Path, config: RunConfig | None = None
             ) -> MagicMock:
                 mock = MagicMock()
                 if project == "project1":
@@ -309,7 +307,7 @@ class TestDeploymentSummary:
     def test_deploy_all_calls_deploy_with_aggregate_summary_true(
         self, tmp_path: Path
     ) -> None:
-        """Test that deploy is called with aggregate_summary=True and pull_override=None."""
+        """Test that deploy is called with aggregate_summary=True."""
         deployer = NodeDeployer(node=NodeName("testnode"), root_dir=tmp_path)
 
         with patch.object(deployer, '_discover_projects') as mock_discover:
@@ -324,29 +322,31 @@ class TestDeploymentSummary:
                 deployer.deploy_all()
 
                 mock_deployer_instance.deploy.assert_called_once_with(
-                    aggregate_summary=True, pull_override=None
+                    aggregate_summary=True
                 )
 
-    def test_deploy_all_respects_no_pull_override(
+    def test_deploy_all_respects_pull_override_in_config(
         self, tmp_path: Path
     ) -> None:
-        """Test that deploy is called with pull_override=False when specified."""
-        deployer = NodeDeployer(node=NodeName("testnode"), root_dir=tmp_path)
+        """Test that pull_override in RunConfig is passed through to Deployer."""
+        config = RunConfig(pull_override=False)
+        deployer = NodeDeployer(node=NodeName("testnode"), root_dir=tmp_path, config=config)
 
         with patch.object(deployer, '_discover_projects') as mock_discover:
             mock_discover.return_value = [
                 ProjectInfo(name=ProjectName("myapp"), priority=10, enabled=True),
             ]
 
-            mock_deployer_instance = MagicMock()
-            mock_deployer_instance.deploy.return_value = {}
+            with patch("deployer.node_deployment.Deployer") as mock_deployer_class:
+                mock_deployer_instance = MagicMock()
+                mock_deployer_instance.deploy.return_value = {}
+                mock_deployer_class.return_value = mock_deployer_instance
 
-            with patch("deployer.node_deployment.Deployer", return_value=mock_deployer_instance):
-                deployer.deploy_all(pull_override=False)
+                deployer.deploy_all()
 
-                mock_deployer_instance.deploy.assert_called_once_with(
-                    aggregate_summary=True, pull_override=False
-                )
+                # Check that Deployer was called with the config
+                call_kwargs = mock_deployer_class.call_args[1]
+                assert call_kwargs["config"].pull_override is False
 
     def test_print_deployment_summary_groups_by_action(
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
@@ -504,3 +504,215 @@ class TestShowContainerStatus:
                 deployer._show_container_status(["container1"])
 
             mock_ssh.close.assert_called_once()
+
+
+class TestStateTracking:
+    """Tests for deployment state tracking."""
+
+    def test_should_skip_deploy_returns_false_without_state_tracking(
+        self, tmp_path: Path
+    ) -> None:
+        """Test that _should_skip_deploy returns False when state tracking disabled."""
+        # No SHAs = no state tracking
+        deployer = NodeDeployer(node=NodeName("testnode"), root_dir=tmp_path)
+        project_info = ProjectInfo(name=ProjectName("myapp"), priority=10, enabled=True)
+
+        result = deployer._should_skip_deploy(project_info, "deploy/testnode/myapp", {})
+
+        assert result is False
+
+    def test_should_skip_deploy_returns_false_when_files_changed(
+        self, tmp_path: Path
+    ) -> None:
+        """Test that _should_skip_deploy returns False when project files changed."""
+        config = RunConfig(current_sha="new123", previous_sha="old456")
+        deployer = NodeDeployer(node=NodeName("testnode"), root_dir=tmp_path, config=config)
+        project_info = ProjectInfo(name=ProjectName("myapp"), priority=10, enabled=True)
+
+        # Mock gitea client to enable state tracking
+        with patch.object(config, "_gitea", MagicMock()):
+            with patch.object(config, "_gitea_initialized", True):
+                with patch("deployer.node_deployment.tree_changed", return_value=True):
+                    result = deployer._should_skip_deploy(
+                        project_info, "deploy/testnode/myapp", {}
+                    )
+
+        assert result is False
+
+    def test_should_skip_deploy_returns_true_when_no_changes(
+        self, tmp_path: Path
+    ) -> None:
+        """Test that _should_skip_deploy returns True when no file changes."""
+        config = RunConfig(current_sha="new123", previous_sha="old456")
+        deployer = NodeDeployer(node=NodeName("testnode"), root_dir=tmp_path, config=config)
+        project_info = ProjectInfo(name=ProjectName("myapp"), priority=10, enabled=True)
+
+        # Mock to enable state tracking
+        with patch.object(config, "_gitea", MagicMock()):
+            with patch.object(config, "_gitea_initialized", True):
+                with patch("deployer.node_deployment.tree_changed", return_value=False):
+                    result = deployer._should_skip_deploy(
+                        project_info, "deploy/testnode/myapp", {}
+                    )
+
+        assert result is True
+
+    def test_should_skip_deploy_logs_previous_failure(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """Test that skipping logs previous failure status."""
+        from deployer.gitea import CommitStatus
+
+        config = RunConfig(current_sha="new123", previous_sha="old456")
+        deployer = NodeDeployer(node=NodeName("testnode"), root_dir=tmp_path, config=config)
+        project_info = ProjectInfo(name=ProjectName("myapp"), priority=10, enabled=True)
+
+        prev_statuses = {
+            "deploy/testnode/myapp": CommitStatus(
+                "deploy/testnode/myapp", "failure", "Previous failure"
+            )
+        }
+
+        with patch.object(config, "_gitea", MagicMock()):
+            with patch.object(config, "_gitea_initialized", True):
+                with patch("deployer.node_deployment.tree_changed", return_value=False):
+                    deployer._should_skip_deploy(
+                        project_info, "deploy/testnode/myapp", prev_statuses
+                    )
+
+        captured = capsys.readouterr()
+        assert "previous failure" in captured.out.lower()
+
+    def test_should_skip_deploy_handles_tree_check_error(
+        self, tmp_path: Path
+    ) -> None:
+        """Test that _should_skip_deploy returns False on tree check error."""
+        config = RunConfig(current_sha="new123", previous_sha="old456")
+        deployer = NodeDeployer(node=NodeName("testnode"), root_dir=tmp_path, config=config)
+        project_info = ProjectInfo(name=ProjectName("myapp"), priority=10, enabled=True)
+
+        with patch.object(config, "_gitea", MagicMock()):
+            with patch.object(config, "_gitea_initialized", True):
+                with patch("deployer.node_deployment.tree_changed") as mock_tree:
+                    mock_tree.side_effect = Exception("git error")
+
+                    result = deployer._should_skip_deploy(
+                        project_info, "deploy/testnode/myapp", {}
+                    )
+
+        # Should return False (deploy to be safe) on error
+        assert result is False
+
+    def test_write_statuses_does_nothing_without_gitea(self, tmp_path: Path) -> None:
+        """Test that _write_statuses does nothing when gitea not available."""
+        deployer = NodeDeployer(node=NodeName("testnode"), root_dir=tmp_path)
+
+        # Should not raise
+        deployer._write_statuses({})
+
+    def test_write_statuses_writes_each_status(self, tmp_path: Path) -> None:
+        """Test that _write_statuses writes each status to Gitea."""
+        from deployer.gitea import CommitStatus
+
+        config = RunConfig(current_sha="abc123", previous_sha="def456")
+        deployer = NodeDeployer(node=NodeName("testnode"), root_dir=tmp_path, config=config)
+
+        mock_gitea = MagicMock()
+        statuses = {
+            "deploy/testnode/app1": CommitStatus("deploy/testnode/app1", "success", "OK"),
+            "deploy/testnode/app2": CommitStatus("deploy/testnode/app2", "failure", "Failed"),
+        }
+
+        with patch.object(config, "_gitea", mock_gitea):
+            with patch.object(config, "_gitea_initialized", True):
+                deployer._write_statuses(statuses)
+
+        # Should have called set_status twice + set_aggregate_status once
+        assert mock_gitea.set_status.call_count == 2
+        mock_gitea.set_aggregate_status.assert_called_once()
+
+    def test_deploy_all_skips_unchanged_projects(self, tmp_path: Path) -> None:
+        """Test that deploy_all skips projects with no file changes."""
+        config = RunConfig(current_sha="new123", previous_sha="old456")
+        deployer = NodeDeployer(node=NodeName("testnode"), root_dir=tmp_path, config=config)
+
+        with patch.object(deployer, "_discover_projects") as mock_discover:
+            mock_discover.return_value = [
+                ProjectInfo(name=ProjectName("app1"), priority=10, enabled=True),
+                ProjectInfo(name=ProjectName("app2"), priority=20, enabled=True),
+            ]
+
+            with patch.object(deployer, "_should_skip_deploy") as mock_skip:
+                # app1 unchanged (skip), app2 changed (deploy)
+                mock_skip.side_effect = [True, False]
+
+                mock_deployer_instance = MagicMock()
+                mock_deployer_instance.deploy.return_value = {}
+
+                with patch("deployer.node_deployment.Deployer", return_value=mock_deployer_instance):
+                    with patch.object(deployer, "_write_statuses"):
+                        with patch.object(deployer, "_print_deployment_summary"):
+                            deployer.deploy_all()
+
+                # Deployer should only be called once (for app2)
+                assert mock_deployer_instance.deploy.call_count == 1
+
+    def test_deploy_all_records_success_status(self, tmp_path: Path) -> None:
+        """Test that deploy_all records success status after deployment."""
+        from deployer.gitea import CommitStatus
+
+        config = RunConfig(current_sha="new123", previous_sha="old456")
+        deployer = NodeDeployer(node=NodeName("testnode"), root_dir=tmp_path, config=config)
+
+        mock_gitea = MagicMock()
+
+        with patch.object(deployer, "_discover_projects") as mock_discover:
+            mock_discover.return_value = [
+                ProjectInfo(name=ProjectName("myapp"), priority=10, enabled=True),
+            ]
+
+            with patch.object(deployer, "_should_skip_deploy", return_value=False):
+                mock_deployer_instance = MagicMock()
+                mock_deployer_instance.deploy.return_value = {}
+
+                with patch("deployer.node_deployment.Deployer", return_value=mock_deployer_instance):
+                    with patch.object(config, "_gitea", mock_gitea):
+                        with patch.object(config, "_gitea_initialized", True):
+                            with patch.object(deployer, "_print_deployment_summary"):
+                                deployer.deploy_all()
+
+        # Check that success status was written
+        mock_gitea.set_status.assert_called()
+        call_kwargs = mock_gitea.set_status.call_args[1]
+        assert call_kwargs["state"] == "success"
+        assert "deploy/testnode/myapp" == call_kwargs["context"]
+
+    def test_deploy_all_copies_status_for_unchanged(self, tmp_path: Path) -> None:
+        """Test that deploy_all copies previous status for unchanged projects."""
+        from deployer.gitea import CommitStatus
+
+        config = RunConfig(current_sha="new123", previous_sha="old456")
+        deployer = NodeDeployer(node=NodeName("testnode"), root_dir=tmp_path, config=config)
+
+        mock_gitea = MagicMock()
+        prev_status = CommitStatus("deploy/testnode/myapp", "failure", "Previous failure")
+        mock_gitea.get_statuses.return_value = {"deploy/testnode/myapp": prev_status}
+
+        with patch.object(deployer, "_discover_projects") as mock_discover:
+            mock_discover.return_value = [
+                ProjectInfo(name=ProjectName("myapp"), priority=10, enabled=True),
+            ]
+
+            # Simulate unchanged project
+            with patch.object(deployer, "_should_skip_deploy", return_value=True):
+                with patch.object(config, "_gitea", mock_gitea):
+                    with patch.object(config, "_gitea_initialized", True):
+                        with patch.object(deployer, "_write_statuses") as mock_write:
+                            with patch.object(deployer, "_print_deployment_summary"):
+                                deployer.deploy_all()
+
+        # Check that previous status was preserved and written
+        mock_write.assert_called_once()
+        statuses = mock_write.call_args[0][0]
+        assert "deploy/testnode/myapp" in statuses
+        assert statuses["deploy/testnode/myapp"].state == "failure"

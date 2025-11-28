@@ -34,8 +34,8 @@ class TestCliGroup:
 class TestDeployProjectCommand:
     """Tests for deploy project command."""
 
-    def test_deploy_project_fast_mode(self) -> None:
-        """Test deploy project with default fast mode."""
+    def test_deploy_project_basic(self) -> None:
+        """Test deploy project with defaults."""
         runner = CliRunner()
 
         with patch("deployer.cli.Deployer") as mock_deployer_class:
@@ -46,26 +46,16 @@ class TestDeployProjectCommand:
 
             # Check Deployer was instantiated correctly
             mock_deployer_class.assert_called_once()
-            call_args = mock_deployer_class.call_args[0]
-            assert call_args[0] == "testnode"
-            assert call_args[1] == "myapp"
+            call_args = mock_deployer_class.call_args
+            assert call_args[0][0] == "testnode"
+            assert call_args[0][1] == "myapp"
+            # Config should have dry_run=False, pull_override=None
+            config = call_args[1]["config"]
+            assert config.dry_run is False
+            assert config.pull_override is None
 
-            # Check deploy was called with fast mode and pull_override=None (use project config)
-            mock_deployer.deploy.assert_called_once_with(mode="fast", pull_override=None)
-
-    def test_deploy_project_blue_green_mode(self) -> None:
-        """Test deploy project with blue-green mode."""
-        runner = CliRunner()
-
-        with patch("deployer.cli.Deployer") as mock_deployer_class:
-            mock_deployer = MagicMock()
-            mock_deployer_class.return_value = mock_deployer
-
-            result = runner.invoke(
-                cli, ["deploy", "project", "testnode", "myapp", "--mode", "blue-green"]
-            )
-
-            mock_deployer.deploy.assert_called_once_with(mode="blue-green", pull_override=None)
+            # Check deploy was called
+            mock_deployer.deploy.assert_called_once()
 
     def test_deploy_project_no_pull(self) -> None:
         """Test deploy project with --no-pull flag."""
@@ -79,7 +69,9 @@ class TestDeployProjectCommand:
                 cli, ["deploy", "project", "testnode", "myapp", "--no-pull"]
             )
 
-            mock_deployer.deploy.assert_called_once_with(mode="fast", pull_override=False)
+            config = mock_deployer_class.call_args[1]["config"]
+            assert config.pull_override is False
+            mock_deployer.deploy.assert_called_once()
 
     def test_deploy_project_pull_flag(self) -> None:
         """Test deploy project with --pull flag (explicit override)."""
@@ -93,18 +85,25 @@ class TestDeployProjectCommand:
                 cli, ["deploy", "project", "testnode", "myapp", "--pull"]
             )
 
-            mock_deployer.deploy.assert_called_once_with(mode="fast", pull_override=True)
+            config = mock_deployer_class.call_args[1]["config"]
+            assert config.pull_override is True
+            mock_deployer.deploy.assert_called_once()
 
-    def test_deploy_project_invalid_mode(self) -> None:
-        """Test deploy project rejects invalid mode."""
+    def test_deploy_project_dry_run(self) -> None:
+        """Test deploy project with --dry-run flag."""
         runner = CliRunner()
 
-        result = runner.invoke(
-            cli, ["deploy", "project", "testnode", "myapp", "--mode", "invalid"]
-        )
+        with patch("deployer.cli.Deployer") as mock_deployer_class:
+            mock_deployer = MagicMock()
+            mock_deployer_class.return_value = mock_deployer
 
-        assert result.exit_code != 0
-        assert "Invalid value for '--mode'" in result.output
+            result = runner.invoke(
+                cli, ["deploy", "project", "testnode", "myapp", "--dry-run"]
+            )
+
+            config = mock_deployer_class.call_args[1]["config"]
+            assert config.dry_run is True
+            mock_deployer.deploy.assert_called_once()
 
     def test_deploy_project_missing_arguments(self) -> None:
         """Test deploy project requires node and project arguments."""

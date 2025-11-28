@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import NewType
+from typing import Annotated, Literal, NewType, Union
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -48,6 +48,73 @@ class DatasetConfig(BaseModel):
     )
 
 
+# Healthcheck configuration types
+class DockerHealthcheck(BaseModel):
+    """Use container's built-in HEALTHCHECK."""
+
+    model_config = ConfigDict(strict=True, frozen=True)
+
+    type: Literal["docker"] = "docker"
+    timeout: int = Field(default=60, description="Max seconds to wait for healthy")
+    interval: int = Field(default=2, description="Seconds between health checks")
+
+
+class ContainerHealthcheck(BaseModel):
+    """Spin up a sidecar container to run healthcheck command."""
+
+    model_config = ConfigDict(strict=True, frozen=True)
+
+    type: Literal["container"] = "container"
+    image: str = Field(..., description="Container image (e.g., 'busybox', 'curlimages/curl')")
+    command: str = Field(..., description="Command to run (e.g., 'wget -q -O- http://api:8080/health')")
+    network: str | None = Field(default=None, description="Docker network to attach to")
+    timeout: int = Field(default=30, description="Max seconds for command to complete")
+
+
+class CommandHealthcheck(BaseModel):
+    """Run a local command (from CI) for healthcheck."""
+
+    model_config = ConfigDict(strict=True, frozen=True)
+
+    type: Literal["command"] = "command"
+    command: str = Field(..., description="Command to run locally")
+    timeout: int = Field(default=30, description="Max seconds for command to complete")
+
+
+class CommandSSHHealthcheck(BaseModel):
+    """SSH to remote node and run healthcheck command."""
+
+    model_config = ConfigDict(strict=True, frozen=True)
+
+    type: Literal["command-ssh"] = "command-ssh"
+    command: str = Field(..., description="Command to run on remote node")
+    timeout: int = Field(default=30, description="Max seconds for command to complete")
+
+
+# Discriminated union for healthcheck types
+HealthcheckConfig = Annotated[
+    Union[DockerHealthcheck, ContainerHealthcheck, CommandHealthcheck, CommandSSHHealthcheck],
+    Field(discriminator="type"),
+]
+
+
+class SnapshotConfig(BaseModel):
+    """ZFS snapshot retention configuration for rollback."""
+
+    model_config = ConfigDict(strict=True, frozen=True)
+
+    keep: int = Field(default=5, description="Number of deploy snapshots to retain")
+    prefix: str = Field(default="deploy", description="Snapshot name prefix")
+
+    @field_validator("keep")
+    @classmethod
+    def validate_keep(cls, v: int) -> int:
+        """Ensure keep is positive."""
+        if v < 1:
+            raise ValueError("keep must be at least 1")
+        return v
+
+
 class ProjectConfig(BaseModel):
     """Project deployment configuration from nodes/{node}/{project}/deploy.json."""
 
@@ -71,6 +138,12 @@ class ProjectConfig(BaseModel):
     )
     datasets: list[DatasetConfig] = Field(
         default_factory=list, description="ZFS datasets to prepare"
+    )
+    healthcheck: HealthcheckConfig | None = Field(
+        default=None, description="Healthcheck configuration (enables rollback)"
+    )
+    snapshots: SnapshotConfig = Field(
+        default_factory=SnapshotConfig, description="ZFS snapshot retention settings"
     )
 
     @field_validator("priority")

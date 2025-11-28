@@ -12,6 +12,7 @@ from deployer.docker import (
     ContainerState,
     DeployResult,
     DockerComposeClient,
+    ImageDigest,
     ImageState,
     print_deployment_summary,
 )
@@ -402,3 +403,190 @@ class TestPrintDeploymentSummary:
 
         captured = capsys.readouterr()
         assert "No containers found" in captured.out
+
+
+class TestImageDigest:
+    """Tests for ImageDigest dataclass."""
+
+    def test_create_image_digest(self) -> None:
+        """Test creating an ImageDigest."""
+        digest = ImageDigest(
+            service="web",
+            image_ref="nginx:alpine",
+            digest="sha256:abc123def456",
+        )
+
+        assert digest.service == "web"
+        assert digest.image_ref == "nginx:alpine"
+        assert digest.digest == "sha256:abc123def456"
+
+    def test_create_image_digest_without_digest(self) -> None:
+        """Test creating an ImageDigest without digest (local image)."""
+        digest = ImageDigest(
+            service="web",
+            image_ref="myapp:latest",
+            digest="",
+        )
+
+        assert digest.digest == ""
+
+
+class TestGetImageDigests:
+    """Tests for get_image_digests method."""
+
+    def test_get_image_digests_returns_digests(self) -> None:
+        """Test get_image_digests returns image digests."""
+        mock_ssh = MagicMock()
+
+        def mock_run_remote(cmd: str, hide_output: bool = False) -> str:
+            if "ps -q" in cmd:
+                return "abc123\ndef456\n"
+            if "docker inspect abc123 def456" in cmd:
+                return json.dumps([
+                    {
+                        "Name": "/web-1",
+                        "Config": {
+                            "Labels": {"com.docker.compose.service": "web"},
+                            "Image": "nginx:alpine",
+                        },
+                        "Image": "sha256:imageid123",
+                    },
+                    {
+                        "Name": "/db-1",
+                        "Config": {
+                            "Labels": {"com.docker.compose.service": "db"},
+                            "Image": "postgres:15",
+                        },
+                        "Image": "sha256:imageid456",
+                    },
+                ])
+            if "docker image inspect" in cmd:
+                return "nginx@sha256:repodigest123"
+            return ""
+
+        mock_ssh.run_remote.side_effect = mock_run_remote
+
+        client = DockerComposeClient(mock_ssh, Path("/opt/app"))
+        digests = client.get_image_digests()
+
+        assert len(digests) == 2
+        services = [d.service for d in digests]
+        assert "web" in services
+        assert "db" in services
+
+    def test_get_image_digests_filters_by_services(self) -> None:
+        """Test get_image_digests filters by services."""
+        mock_ssh = MagicMock()
+
+        def mock_run_remote(cmd: str, hide_output: bool = False) -> str:
+            if "ps -q" in cmd:
+                return "abc123\ndef456\n"
+            if "docker inspect" in cmd and "abc123" in cmd:
+                return json.dumps([
+                    {
+                        "Name": "/web-1",
+                        "Config": {
+                            "Labels": {"com.docker.compose.service": "web"},
+                            "Image": "nginx:alpine",
+                        },
+                        "Image": "sha256:imageid123",
+                    },
+                    {
+                        "Name": "/db-1",
+                        "Config": {
+                            "Labels": {"com.docker.compose.service": "db"},
+                            "Image": "postgres:15",
+                        },
+                        "Image": "sha256:imageid456",
+                    },
+                ])
+            if "docker image inspect" in cmd:
+                return "nginx@sha256:repodigest123"
+            return ""
+
+        mock_ssh.run_remote.side_effect = mock_run_remote
+
+        client = DockerComposeClient(mock_ssh, Path("/opt/app"))
+        digests = client.get_image_digests(services=["web"])
+
+        assert len(digests) == 1
+        assert digests[0].service == "web"
+
+    def test_get_image_digests_returns_empty_on_error(self) -> None:
+        """Test get_image_digests returns empty list on error."""
+        mock_ssh = MagicMock()
+        mock_ssh.run_remote.side_effect = SSHError("test error")
+
+        client = DockerComposeClient(mock_ssh, Path("/opt/app"))
+        digests = client.get_image_digests()
+
+        assert digests == []
+
+
+class TestDeployWithDigests:
+    """Tests for deploy_with_digests method."""
+
+    def test_deploy_with_digests_creates_override_file(self) -> None:
+        """Test deploy_with_digests creates override file."""
+        mock_ssh = MagicMock()
+        mock_ssh.run_remote.return_value = ""
+
+        client = DockerComposeClient(mock_ssh, Path("/opt/app"))
+
+        digests = [
+            ImageDigest(service="web", image_ref="nginx:alpine", digest="sha256:abc123"),
+        ]
+
+        client.deploy_with_digests(digests)
+
+        # Check that write_remote_file was called
+        mock_ssh.write_remote_file.assert_called_once()
+        call_args = mock_ssh.write_remote_file.call_args
+        content = call_args[0][0]
+        assert "services:" in content
+        assert "web:" in content
+        assert "nginx@sha256:abc123" in content
+
+    def test_deploy_with_digests_uses_image_ref_without_digest(self) -> None:
+        """Test deploy_with_digests uses image_ref when no digest."""
+        mock_ssh = MagicMock()
+        mock_ssh.run_remote.return_value = ""
+
+        client = DockerComposeClient(mock_ssh, Path("/opt/app"))
+
+        digests = [
+            ImageDigest(service="web", image_ref="myapp:latest", digest=""),
+        ]
+
+        client.deploy_with_digests(digests)
+
+        call_args = mock_ssh.write_remote_file.call_args
+        content = call_args[0][0]
+        assert "myapp:latest" in content
+
+    def test_deploy_with_digests_cleans_up_override_file(self) -> None:
+        """Test deploy_with_digests cleans up override file."""
+        mock_ssh = MagicMock()
+        mock_ssh.run_remote.return_value = ""
+
+        client = DockerComposeClient(mock_ssh, Path("/opt/app"))
+
+        digests = [
+            ImageDigest(service="web", image_ref="nginx:alpine", digest="sha256:abc123"),
+        ]
+
+        client.deploy_with_digests(digests)
+
+        # Check that rm -f was called to clean up
+        rm_calls = [c for c in mock_ssh.run_remote.call_args_list if "rm -f" in str(c)]
+        assert len(rm_calls) == 1
+
+    def test_deploy_with_digests_empty_list_does_nothing(self) -> None:
+        """Test deploy_with_digests does nothing with empty list."""
+        mock_ssh = MagicMock()
+
+        client = DockerComposeClient(mock_ssh, Path("/opt/app"))
+
+        client.deploy_with_digests([])
+
+        mock_ssh.write_remote_file.assert_not_called()

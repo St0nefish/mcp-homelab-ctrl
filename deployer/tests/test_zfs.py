@@ -481,3 +481,197 @@ class TestValidation:
         # Should raise because validation finds dataset doesn't exist
         with pytest.raises(ZFSError):
             manager.prepare_datasets([dataset])
+
+
+class TestSnapshotDatasets:
+    """Tests for snapshot_datasets method."""
+
+    def test_snapshot_creates_snapshots(self) -> None:
+        """Test that snapshot_datasets creates snapshots for each dataset."""
+        mock_ssh = MagicMock()
+        mock_ssh.run_remote.return_value = "tank/data"  # Dataset exists
+        manager = ZFSManager(ssh=mock_ssh)
+
+        datasets = [
+            DatasetConfig(name="tank/data", mountpoint="/tank/data"),
+            DatasetConfig(name="tank/config", mountpoint="/tank/config"),
+        ]
+
+        snapshots = manager.snapshot_datasets(datasets, prefix="deploy", git_sha="abc1234def")
+
+        assert len(snapshots) == 2
+        # Snapshot names should contain prefix, git sha, and dataset name
+        assert all("deploy-abc1234" in s for s in snapshots)
+        assert any("tank/data@" in s for s in snapshots)
+        assert any("tank/config@" in s for s in snapshots)
+
+    def test_snapshot_empty_list_returns_empty(self) -> None:
+        """Test that empty dataset list returns empty snapshot list."""
+        mock_ssh = MagicMock()
+        manager = ZFSManager(ssh=mock_ssh)
+
+        snapshots = manager.snapshot_datasets([], prefix="deploy", git_sha="abc1234")
+
+        assert snapshots == []
+        mock_ssh.run_remote.assert_not_called()
+
+    def test_snapshot_skips_nonexistent_dataset(self) -> None:
+        """Test that nonexistent datasets are skipped."""
+        mock_ssh = MagicMock()
+
+        def mock_run_remote(cmd: str, hide_output: bool = False, check: bool = True) -> str:
+            if "zfs list" in cmd:
+                error = subprocess.CalledProcessError(1, "ssh")
+                error.stderr = ""
+                raise error
+            return ""
+
+        mock_ssh.run_remote.side_effect = mock_run_remote
+        manager = ZFSManager(ssh=mock_ssh)
+
+        datasets = [DatasetConfig(name="tank/missing", mountpoint="/tank/missing")]
+
+        snapshots = manager.snapshot_datasets(datasets, prefix="deploy", git_sha="abc1234")
+
+        assert snapshots == []
+
+    def test_snapshot_command_format(self) -> None:
+        """Test that snapshot command is correctly formatted."""
+        mock_ssh = MagicMock()
+        calls: list[str] = []
+
+        def mock_run_remote(cmd: str, hide_output: bool = False, check: bool = True) -> str:
+            calls.append(cmd)
+            return "tank/data"
+
+        mock_ssh.run_remote.side_effect = mock_run_remote
+        manager = ZFSManager(ssh=mock_ssh)
+
+        datasets = [DatasetConfig(name="tank/data", mountpoint="/tank/data")]
+        manager.snapshot_datasets(datasets, prefix="deploy", git_sha="abc1234")
+
+        # Find the snapshot command
+        snapshot_cmd = [c for c in calls if "zfs snapshot" in c][0]
+        assert "sudo zfs snapshot" in snapshot_cmd
+        assert "tank/data@deploy-abc1234" in snapshot_cmd
+
+
+class TestListSnapshots:
+    """Tests for list_snapshots method."""
+
+    def test_list_snapshots_returns_matching(self) -> None:
+        """Test that list_snapshots returns snapshots matching prefix."""
+        mock_ssh = MagicMock()
+        mock_ssh.run_remote.return_value = (
+            "tank/data@deploy-abc1234-20250101T120000\n"
+            "tank/data@deploy-def5678-20250102T120000\n"
+            "tank/data@autosnap_2025-01-01_00:00:00_daily\n"
+        )
+        manager = ZFSManager(ssh=mock_ssh)
+
+        snapshots = manager.list_snapshots("tank/data", "deploy")
+
+        assert len(snapshots) == 2
+        assert "tank/data@deploy-abc1234-20250101T120000" in snapshots
+        assert "tank/data@deploy-def5678-20250102T120000" in snapshots
+        # Should not include sanoid snapshot
+        assert not any("autosnap" in s for s in snapshots)
+
+    def test_list_snapshots_returns_empty_on_error(self) -> None:
+        """Test that list_snapshots returns empty list on error."""
+        mock_ssh = MagicMock()
+        mock_ssh.run_remote.side_effect = subprocess.CalledProcessError(1, "ssh")
+        manager = ZFSManager(ssh=mock_ssh)
+
+        snapshots = manager.list_snapshots("tank/missing", "deploy")
+
+        assert snapshots == []
+
+
+class TestRollbackSnapshot:
+    """Tests for rollback_snapshot method."""
+
+    def test_rollback_calls_zfs_rollback(self) -> None:
+        """Test that rollback_snapshot calls zfs rollback."""
+        mock_ssh = MagicMock()
+        mock_ssh.run_remote.return_value = ""
+        manager = ZFSManager(ssh=mock_ssh)
+
+        manager.rollback_snapshot("tank/data@deploy-abc1234-20250101T120000")
+
+        mock_ssh.run_remote.assert_called_once()
+        call_args = mock_ssh.run_remote.call_args[0][0]
+        assert "sudo zfs rollback -r" in call_args
+        assert "tank/data@deploy-abc1234-20250101T120000" in call_args
+
+    def test_rollback_raises_on_failure(self) -> None:
+        """Test that rollback_snapshot raises ZFSError on failure."""
+        mock_ssh = MagicMock()
+        error = subprocess.CalledProcessError(1, "ssh")
+        error.stderr = "cannot rollback"
+        mock_ssh.run_remote.side_effect = error
+        manager = ZFSManager(ssh=mock_ssh)
+
+        with pytest.raises(ZFSError):
+            manager.rollback_snapshot("tank/data@deploy-abc1234-20250101T120000")
+
+
+class TestCleanupSnapshots:
+    """Tests for cleanup_snapshots method."""
+
+    def test_cleanup_keeps_recent_snapshots(self) -> None:
+        """Test that cleanup keeps the N most recent snapshots."""
+        mock_ssh = MagicMock()
+
+        calls: list[str] = []
+
+        def mock_run_remote(cmd: str, hide_output: bool = False, check: bool = True) -> str:
+            calls.append(cmd)
+            if "zfs list -t snapshot" in cmd:
+                return (
+                    "tank/data@deploy-aaa-20250101T100000\n"
+                    "tank/data@deploy-bbb-20250101T110000\n"
+                    "tank/data@deploy-ccc-20250101T120000\n"
+                    "tank/data@deploy-ddd-20250101T130000\n"
+                    "tank/data@deploy-eee-20250101T140000\n"
+                )
+            return ""
+
+        mock_ssh.run_remote.side_effect = mock_run_remote
+        manager = ZFSManager(ssh=mock_ssh)
+
+        datasets = [DatasetConfig(name="tank/data", mountpoint="/tank/data")]
+        deleted = manager.cleanup_snapshots(datasets, prefix="deploy", keep=3)
+
+        # Should delete 2 oldest (aaa, bbb), keep 3 newest (ccc, ddd, eee)
+        assert deleted == 2
+        destroy_calls = [c for c in calls if "zfs destroy" in c]
+        assert len(destroy_calls) == 2
+        assert any("aaa" in c for c in destroy_calls)
+        assert any("bbb" in c for c in destroy_calls)
+
+    def test_cleanup_does_nothing_when_under_limit(self) -> None:
+        """Test that cleanup does nothing when snapshot count <= keep."""
+        mock_ssh = MagicMock()
+        mock_ssh.run_remote.return_value = (
+            "tank/data@deploy-aaa-20250101T100000\n"
+            "tank/data@deploy-bbb-20250101T110000\n"
+        )
+        manager = ZFSManager(ssh=mock_ssh)
+
+        datasets = [DatasetConfig(name="tank/data", mountpoint="/tank/data")]
+        deleted = manager.cleanup_snapshots(datasets, prefix="deploy", keep=5)
+
+        assert deleted == 0
+        # Should only call list, not destroy
+        assert mock_ssh.run_remote.call_count == 1
+
+    def test_cleanup_empty_datasets_returns_zero(self) -> None:
+        """Test that empty dataset list returns 0."""
+        mock_ssh = MagicMock()
+        manager = ZFSManager(ssh=mock_ssh)
+
+        deleted = manager.cleanup_snapshots([], prefix="deploy", keep=5)
+
+        assert deleted == 0
+        mock_ssh.run_remote.assert_not_called()

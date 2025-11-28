@@ -8,7 +8,10 @@ import subprocess
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterator
+from typing import Callable, Iterator, TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from deployer.ssh import SSHClient
 
 import pytest
 
@@ -141,9 +144,12 @@ def _wait_for_ssh(host: str, port: int, key_path: Path, timeout: int = 60) -> bo
 @pytest.fixture(scope="session")
 def test_node() -> Iterator[NodeInfo]:
     """
-    Start DinD container for integration testing.
+    Provide test node connection info for integration testing.
 
-    This is a session-scoped fixture that:
+    If TEST_NODE_HOST environment variable is set, use external container
+    (e.g., when running inside the integration test runner script).
+
+    Otherwise, start a local DinD container:
     1. Generates SSH keys for authentication
     2. Starts the docker-compose test infrastructure
     3. Waits for container to be healthy
@@ -151,7 +157,26 @@ def test_node() -> Iterator[NodeInfo]:
     5. Yields node connection info
     6. Cleans up container after tests complete
     """
-    # Generate SSH keys
+    # Check if running with external test node (from run-integration-tests.sh)
+    external_host = os.environ.get("TEST_NODE_HOST")
+    if external_host:
+        ssh_key_path = Path(os.environ.get("SSH_KEY_PATH", "/tmp/ssh_keys/id_rsa"))
+        node_info = NodeInfo(
+            host=external_host,
+            user=os.environ.get("TEST_NODE_USER", "deploy"),
+            port=int(os.environ.get("TEST_NODE_PORT", "22")),
+            ssh_key_path=ssh_key_path,
+        )
+        print(f"\nUsing external test node: {node_info.host}:{node_info.port}")
+
+        # Wait for SSH to be available
+        if not _wait_for_ssh(node_info.host, node_info.port, ssh_key_path):
+            raise RuntimeError("SSH failed to become available on external node")
+
+        yield node_info
+        return  # No cleanup needed for external node
+
+    # Generate SSH keys for local container
     ssh_key_path = _generate_ssh_keys()
 
     # Change to integration directory for docker-compose
@@ -247,6 +272,14 @@ def test_fixtures_dir(tmp_path: Path) -> Path:
     Returns path to the temporary fixtures directory structured
     like a homelab deployment repository.
     """
+    # When running with external node (in container), fixtures are at a fixed path
+    external_host = os.environ.get("TEST_NODE_HOST")
+    if external_host:
+        # Inside the container, fixtures are at /workspace/deployer/tests/fixtures
+        container_fixtures = Path("/workspace/deployer/tests/fixtures")
+        if container_fixtures.exists():
+            return container_fixtures
+
     # Create nodes directory structure
     nodes_dir = tmp_path / "nodes"
 
@@ -259,6 +292,35 @@ def test_fixtures_dir(tmp_path: Path) -> Path:
     shutil.copytree(project_root / "remote", remote_dir)
 
     return tmp_path
+
+
+@pytest.fixture
+def ssh_client_factory(test_node: NodeInfo) -> Iterator[Callable[[], "SSHClient"]]:
+    """
+    Factory fixture for creating SSHClient instances with proper test configuration.
+
+    Returns a function that creates SSHClient instances configured for the test node.
+    """
+    from deployer.ssh import SSHClient
+
+    clients: list[SSHClient] = []
+
+    def create_client() -> SSHClient:
+        client = SSHClient(
+            test_node.host,
+            test_node.user,
+            test_node.port,
+            identity_file=test_node.ssh_key_path,
+            strict_host_checking=False,
+        )
+        clients.append(client)
+        return client
+
+    yield create_client
+
+    # Clean up all created clients
+    for client in clients:
+        client.close()
 
 
 @pytest.fixture

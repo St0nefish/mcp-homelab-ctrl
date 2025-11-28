@@ -243,6 +243,34 @@ test_validate() {
     log_info "PASSED: Validate compose file"
 }
 
+# Test: Pytest integration tests
+test_pytest_integration() {
+    log_step "Test: Pytest integration tests"
+
+    local network
+    network=$(get_test_network)
+
+    # Get test node port (it's mapped to 2222 on the host network, but internal is 22)
+    # Inside the docker network, we access it directly on port 22
+
+    # Run pytest inside the dev container against the test node
+    # Mount both the source code and SSH keys
+    docker run --rm \
+        --network "$network" \
+        -v "$PROJECT_ROOT:/workspace" \
+        -v "$SCRIPT_DIR/ssh_keys:/tmp/ssh_keys:ro" \
+        -e TEST_NODE_HOST=test-node \
+        -e TEST_NODE_PORT=22 \
+        -e TEST_NODE_USER=deploy \
+        -e SSH_KEY_PATH=/tmp/ssh_keys/id_rsa \
+        -w /workspace \
+        --entrypoint bash \
+        homelab-deployer \
+        -c "pip install -q pytest && pytest -v -m integration deployer/tests/integration/"
+
+    log_info "PASSED: Pytest integration tests"
+}
+
 # Test: CLI help
 test_cli_help() {
     log_step "Test: CLI help"
@@ -284,6 +312,9 @@ main() {
     test_validate || failed=1
     test_deploy_basic_project || failed=1
     test_deploy_with_env || failed=1
+
+    # Run pytest integration tests
+    test_pytest_integration || failed=1
 
     # Summary
     echo ""

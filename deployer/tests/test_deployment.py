@@ -9,9 +9,10 @@ from unittest.mock import MagicMock, patch, call
 import pytest
 
 from deployer.config import NodeName, ProjectName
-from deployer.deployment import Deployer, DeployMode
+from deployer.deployment import Deployer
 from deployer.docker import DeployResult
 from deployer.exceptions import ConfigError, DeploymentError
+from deployer.run_config import RunConfig
 
 
 def create_test_configs(tmp_path: Path, node: str = "testnode", project: str = "testproject") -> Path:
@@ -383,25 +384,6 @@ class TestDeploy:
                     deploy_call = mock_docker.return_value.deploy.call_args
                     assert deploy_call[1]["services"] == ["web", "worker"]
 
-    def test_deploy_blue_green_not_implemented(self, tmp_path: Path) -> None:
-        """Test that blue-green mode raises SystemExit."""
-        root = create_test_configs(tmp_path)
-
-        with patch("deployer.deployment.SSHClient"):
-            with patch("deployer.deployment.ComposeValidator") as mock_validator:
-                mock_validator.return_value.validate.return_value = None
-
-                deployer = Deployer(
-                    node=NodeName("testnode"),
-                    project=ProjectName("testproject"),
-                    root_dir=root,
-                )
-
-                deployer._ssh = MagicMock()
-
-                with pytest.raises(DeploymentError):
-                    deployer.deploy(mode="blue-green")
-
     def test_deploy_closes_ssh_on_success(self, tmp_path: Path) -> None:
         """Test that SSH connection is closed after deployment."""
         root = create_test_configs(tmp_path)
@@ -687,10 +669,10 @@ class TestAggregateSummary:
 
 
 class TestPullOverride:
-    """Tests for pull_override parameter."""
+    """Tests for pull_override via RunConfig."""
 
     def test_deploy_passes_pull_override_true(self, tmp_path: Path) -> None:
-        """Test that pull_override=True forces pull."""
+        """Test that pull_override=True in RunConfig forces pull."""
         root = create_test_configs(tmp_path)
 
         # Set pull=False in config
@@ -711,23 +693,23 @@ class TestPullOverride:
                     )
                     mock_validator.return_value.validate.return_value = None
 
+                    config = RunConfig(pull_override=True)
                     deployer = Deployer(
                         node=NodeName("testnode"),
                         project=ProjectName("testproject"),
                         root_dir=root,
+                        config=config,
                     )
 
                     deployer._ssh = MagicMock()
-
-                    # Override to True
-                    deployer.deploy(pull_override=True)
+                    deployer.deploy()
 
                     # Should pull despite config saying False
                     deploy_call = mock_docker.return_value.deploy.call_args
                     assert deploy_call[1]["pull"] is True
 
     def test_deploy_passes_pull_override_false(self, tmp_path: Path) -> None:
-        """Test that pull_override=False skips pull."""
+        """Test that pull_override=False in RunConfig skips pull."""
         root = create_test_configs(tmp_path)
 
         # Set pull=True in config (default)
@@ -748,23 +730,23 @@ class TestPullOverride:
                     )
                     mock_validator.return_value.validate.return_value = None
 
+                    config = RunConfig(pull_override=False)
                     deployer = Deployer(
                         node=NodeName("testnode"),
                         project=ProjectName("testproject"),
                         root_dir=root,
+                        config=config,
                     )
 
                     deployer._ssh = MagicMock()
-
-                    # Override to False
-                    deployer.deploy(pull_override=False)
+                    deployer.deploy()
 
                     # Should not pull despite config saying True
                     deploy_call = mock_docker.return_value.deploy.call_args
                     assert deploy_call[1]["pull"] is False
 
     def test_deploy_uses_config_pull_when_no_override(self, tmp_path: Path) -> None:
-        """Test that config pull value is used when no override."""
+        """Test that config pull value is used when no override in RunConfig."""
         root = create_test_configs(tmp_path)
 
         # Set pull=False in config
@@ -785,6 +767,7 @@ class TestPullOverride:
                     )
                     mock_validator.return_value.validate.return_value = None
 
+                    # No pull_override in RunConfig (defaults to None)
                     deployer = Deployer(
                         node=NodeName("testnode"),
                         project=ProjectName("testproject"),
@@ -792,9 +775,7 @@ class TestPullOverride:
                     )
 
                     deployer._ssh = MagicMock()
-
-                    # No override (None)
-                    deployer.deploy(pull_override=None)
+                    deployer.deploy()
 
                     # Should use config value (False)
                     deploy_call = mock_docker.return_value.deploy.call_args

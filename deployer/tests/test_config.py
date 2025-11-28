@@ -9,7 +9,16 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-from deployer.config import DatasetConfig, NodeConfig, ProjectConfig
+from deployer.config import (
+    CommandHealthcheck,
+    CommandSSHHealthcheck,
+    ContainerHealthcheck,
+    DatasetConfig,
+    DockerHealthcheck,
+    NodeConfig,
+    ProjectConfig,
+    SnapshotConfig,
+)
 
 
 class TestNodeConfig:
@@ -142,3 +151,161 @@ class TestProjectConfig:
         # Should not be able to modify
         with pytest.raises(ValidationError):
             config.priority = 5
+
+    def test_project_config_with_healthcheck(self) -> None:
+        """Test project config with healthcheck configured."""
+        config = ProjectConfig(
+            path="/opt/app",
+            owner="user",
+            group="user",
+            healthcheck=DockerHealthcheck(),
+        )
+
+        assert config.healthcheck is not None
+        assert isinstance(config.healthcheck, DockerHealthcheck)
+
+    def test_project_config_healthcheck_default_none(self) -> None:
+        """Test project config defaults to no healthcheck."""
+        config = ProjectConfig(
+            path="/opt/app", owner="user", group="user"
+        )
+
+        assert config.healthcheck is None
+
+    def test_project_config_snapshots_default(self) -> None:
+        """Test project config has default snapshot config."""
+        config = ProjectConfig(
+            path="/opt/app", owner="user", group="user"
+        )
+
+        assert config.snapshots.keep == 5
+        assert config.snapshots.prefix == "deploy"
+
+
+class TestHealthcheckConfigs:
+    """Tests for healthcheck configuration types."""
+
+    def test_docker_healthcheck_defaults(self) -> None:
+        """Test DockerHealthcheck with defaults."""
+        config = DockerHealthcheck()
+
+        assert config.type == "docker"
+        assert config.timeout == 60
+        assert config.interval == 2
+
+    def test_docker_healthcheck_custom_values(self) -> None:
+        """Test DockerHealthcheck with custom values."""
+        config = DockerHealthcheck(timeout=120, interval=5)
+
+        assert config.timeout == 120
+        assert config.interval == 5
+
+    def test_container_healthcheck_required_fields(self) -> None:
+        """Test ContainerHealthcheck requires image and command."""
+        config = ContainerHealthcheck(
+            image="busybox",
+            command="wget -q -O- http://api:8080/health",
+        )
+
+        assert config.type == "container"
+        assert config.image == "busybox"
+        assert config.command == "wget -q -O- http://api:8080/health"
+        assert config.network is None
+        assert config.timeout == 30
+
+    def test_container_healthcheck_with_network(self) -> None:
+        """Test ContainerHealthcheck with network."""
+        config = ContainerHealthcheck(
+            image="curlimages/curl",
+            command="curl -sf http://api:8080/health",
+            network="myapp_internal",
+        )
+
+        assert config.network == "myapp_internal"
+
+    def test_container_healthcheck_missing_required(self) -> None:
+        """Test ContainerHealthcheck fails without required fields."""
+        with pytest.raises(ValidationError):
+            ContainerHealthcheck(image="busybox")  # type: ignore[call-arg]
+
+    def test_command_healthcheck(self) -> None:
+        """Test CommandHealthcheck."""
+        config = CommandHealthcheck(
+            command="curl -sf http://localhost:8080/health",
+        )
+
+        assert config.type == "command"
+        assert config.command == "curl -sf http://localhost:8080/health"
+        assert config.timeout == 30
+
+    def test_command_ssh_healthcheck(self) -> None:
+        """Test CommandSSHHealthcheck."""
+        config = CommandSSHHealthcheck(
+            command="curl -sf http://localhost:8080/health",
+            timeout=60,
+        )
+
+        assert config.type == "command-ssh"
+        assert config.command == "curl -sf http://localhost:8080/health"
+        assert config.timeout == 60
+
+    def test_healthcheck_discriminator(self) -> None:
+        """Test that all healthcheck types work with ProjectConfig."""
+        docker_config = ProjectConfig(
+            path="/opt/app",
+            owner="user",
+            group="user",
+            healthcheck=DockerHealthcheck(timeout=90),
+        )
+        assert isinstance(docker_config.healthcheck, DockerHealthcheck)
+        assert docker_config.healthcheck.timeout == 90
+
+        container_config = ProjectConfig(
+            path="/opt/app",
+            owner="user",
+            group="user",
+            healthcheck=ContainerHealthcheck(image="busybox", command="echo ok"),
+        )
+        assert isinstance(container_config.healthcheck, ContainerHealthcheck)
+
+        command_config = ProjectConfig(
+            path="/opt/app",
+            owner="user",
+            group="user",
+            healthcheck=CommandHealthcheck(command="echo ok"),
+        )
+        assert isinstance(command_config.healthcheck, CommandHealthcheck)
+
+        ssh_config = ProjectConfig(
+            path="/opt/app",
+            owner="user",
+            group="user",
+            healthcheck=CommandSSHHealthcheck(command="echo ok"),
+        )
+        assert isinstance(ssh_config.healthcheck, CommandSSHHealthcheck)
+
+
+class TestSnapshotConfig:
+    """Tests for SnapshotConfig."""
+
+    def test_snapshot_config_defaults(self) -> None:
+        """Test SnapshotConfig defaults."""
+        config = SnapshotConfig()
+
+        assert config.keep == 5
+        assert config.prefix == "deploy"
+
+    def test_snapshot_config_custom_values(self) -> None:
+        """Test SnapshotConfig with custom values."""
+        config = SnapshotConfig(keep=10, prefix="rollback")
+
+        assert config.keep == 10
+        assert config.prefix == "rollback"
+
+    def test_snapshot_config_keep_validation(self) -> None:
+        """Test keep must be at least 1."""
+        with pytest.raises(ValidationError, match="at least 1"):
+            SnapshotConfig(keep=0)
+
+        with pytest.raises(ValidationError):
+            SnapshotConfig(keep=-1)

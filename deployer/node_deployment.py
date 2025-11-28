@@ -4,12 +4,16 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 
 from .config import NodeConfig, NodeName, ProjectConfig, ProjectName
 from .deployment import ContainerActions, Deployer
 from .exceptions import ConfigError, DeployerError
+from .git import tree_changed
+from .gitea import CommitStatus, GiteaError
 from .output import fatal, log_error_no_exit, log_info, log_step, log_success, log_warn
+from .run_config import RunConfig
 from .ssh import SSHClient
 
 
@@ -26,7 +30,10 @@ class NodeDeployer:
     """Deploys all enabled projects on a node."""
 
     def __init__(
-        self, node: NodeName, root_dir: Path | None = None, dry_run: bool = False
+        self,
+        node: NodeName,
+        root_dir: Path | None = None,
+        config: RunConfig | None = None,
     ) -> None:
         """
         Initialize node deployer.
@@ -34,19 +41,21 @@ class NodeDeployer:
         Args:
             node: Node name
             root_dir: Repository root directory (defaults to current directory)
-            dry_run: If True, show what would be done without making changes
+            config: Runtime configuration (defaults to RunConfig.default())
         """
         self._node: NodeName = node
         self._root: Path = root_dir or Path.cwd()
-        self._dry_run: bool = dry_run
+        self._config: RunConfig = config or RunConfig.default()
 
-    def deploy_all(self, pull_override: bool | None = None) -> None:
+    def deploy_all(self) -> None:
         """
         Deploy all enabled projects on the node in priority order.
 
-        Args:
-            pull_override: If set, overrides project config pull setting.
-                           None = use project config, True = force pull, False = skip pull
+        When state tracking is enabled (RunConfig has current_sha and previous_sha):
+        - Checks if project files changed between commits
+        - Skips deployment if files unchanged, copies previous status forward
+        - Deploys and writes new status if files changed
+        - Writes aggregate node status at the end
 
         Raises:
             SystemExit: If any deployment fails
@@ -75,16 +84,37 @@ class NodeDeployer:
             f"{enabled_count} enabled, {skipped_count} disabled"
         )
 
-        # Deploy in priority order, collecting container actions for summary
+        # Get previous statuses if state tracking is enabled
+        prev_statuses: dict[str, CommitStatus] = {}
+        if self._config.gitea and self._config.previous_sha:
+            try:
+                prev_statuses = self._config.gitea.get_statuses(self._config.previous_sha)
+                log_info(f"State tracking enabled: {len(prev_statuses)} previous status(es)")
+            except GiteaError as e:
+                log_warn(f"Failed to get previous statuses: {e}")
+
+        # Deploy in priority order, collecting container actions and statuses
         deployed_count: int = 0
+        skipped_unchanged: int = 0
         all_container_actions: ContainerActions = {}
+        current_statuses: dict[str, CommitStatus] = {}
 
         for priority in sorted(projects_by_priority.keys()):
             priority_projects: list[ProjectInfo] = projects_by_priority[priority]
 
             for project_info in priority_projects:
+                context = f"deploy/{self._node}/{project_info.name}"
+
                 if not project_info.enabled:
                     log_info(f"Skipping {project_info.name}: disabled")
+                    continue
+
+                # Check if we should skip based on state tracking
+                if self._should_skip_deploy(project_info, context, prev_statuses):
+                    # Copy forward previous status
+                    if context in prev_statuses:
+                        current_statuses[context] = prev_statuses[context]
+                        skipped_unchanged += 1
                     continue
 
                 log_step(
@@ -93,26 +123,134 @@ class NodeDeployer:
 
                 try:
                     deployer = Deployer(
-                        self._node, project_info.name, self._root, dry_run=self._dry_run
+                        self._node, project_info.name, self._root, config=self._config
                     )
-                    actions = deployer.deploy(
-                        aggregate_summary=True, pull_override=pull_override
-                    )
+                    actions = deployer.deploy(aggregate_summary=True)
                     # Merge container actions
                     all_container_actions.update(actions)
                     deployed_count += 1
 
+                    # Record success status
+                    if self._config.gitea and self._config.current_sha:
+                        timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+                        current_statuses[context] = CommitStatus(
+                            context=context,
+                            state="success",
+                            description=f"Deployed at {timestamp}",
+                        )
+
                 except DeployerError as e:
+                    # Record failure status
+                    if self._config.gitea and self._config.current_sha:
+                        current_statuses[context] = CommitStatus(
+                            context=context,
+                            state="failure",
+                            description=f"Failed: {str(e)[:100]}",
+                        )
+
                     # Log but continue with other projects
                     log_error_no_exit(f"{project_info.name} deployment failed: {e}")
                     # Re-raise to stop deployment (fail fast)
                     raise
 
+        # Write statuses to Gitea
+        if self._config.gitea and self._config.current_sha and not self._config.dry_run:
+            self._write_statuses(current_statuses)
+
         # Print aggregated deployment summary with container status grid
         self._print_deployment_summary(all_container_actions)
 
         log_success(f"Deployment complete for {self._node}")
-        log_info(f"Deployed: {deployed_count}, Skipped: {skipped_count}")
+        if skipped_unchanged > 0:
+            log_info(f"Deployed: {deployed_count}, Unchanged: {skipped_unchanged}, Disabled: {skipped_count}")
+        else:
+            log_info(f"Deployed: {deployed_count}, Skipped: {skipped_count}")
+
+    def _should_skip_deploy(
+        self,
+        project_info: ProjectInfo,
+        context: str,
+        prev_statuses: dict[str, CommitStatus],
+    ) -> bool:
+        """
+        Check if deployment should be skipped based on state tracking.
+
+        Args:
+            project_info: Project information
+            context: Status context (e.g., "deploy/charlie/project1")
+            prev_statuses: Previous commit statuses
+
+        Returns:
+            True if deployment should be skipped, False otherwise
+        """
+        # No state tracking - always deploy
+        if not self._config.state_tracking_enabled:
+            return False
+
+        # Check if project files changed
+        project_path = f"nodes/{self._node}/{project_info.name}"
+        try:
+            changed = tree_changed(
+                path=project_path,
+                from_sha=self._config.previous_sha,  # type: ignore[arg-type]
+                to_sha=self._config.current_sha,  # type: ignore[arg-type]
+                cwd=self._root,
+            )
+        except Exception as e:
+            # If tree check fails, deploy to be safe
+            log_warn(f"Tree change check failed for {project_info.name}: {e}")
+            return False
+
+        if changed:
+            # Files changed - deploy regardless of previous state
+            prev_status = prev_statuses.get(context)
+            if prev_status and prev_status.state == "failure":
+                log_info(f"Deploying {project_info.name}: files changed (was failed, retrying)")
+            else:
+                log_info(f"Deploying {project_info.name}: files changed")
+            return False
+
+        # Files unchanged - check previous status
+        prev_status = prev_statuses.get(context)
+        if prev_status and prev_status.state == "failure":
+            log_info(f"Skipping {project_info.name}: no changes (previous failure)")
+        else:
+            log_info(f"Skipping {project_info.name}: no changes")
+        return True
+
+    def _write_statuses(self, statuses: dict[str, CommitStatus]) -> None:
+        """
+        Write statuses to Gitea for current commit.
+
+        Args:
+            statuses: Dictionary mapping context to CommitStatus
+        """
+        gitea = self._config.gitea
+        current_sha = self._config.current_sha
+        if not gitea or not current_sha:
+            return
+
+        for context, status in statuses.items():
+            try:
+                gitea.set_status(
+                    sha=current_sha,
+                    context=context,
+                    state=status.state,
+                    description=status.description,
+                    target_url=status.target_url,
+                )
+            except GiteaError as e:
+                log_warn(f"Failed to write status for {context}: {e}")
+
+        # Write aggregate node status
+        try:
+            gitea.set_aggregate_status(
+                sha=current_sha,
+                node=self._node,
+                project_statuses=statuses,
+            )
+        except GiteaError as e:
+            log_warn(f"Failed to write aggregate status: {e}")
 
     def _discover_projects(self) -> list[ProjectInfo]:
         """

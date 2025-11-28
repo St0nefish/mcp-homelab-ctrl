@@ -4,18 +4,17 @@ from __future__ import annotations
 
 import subprocess
 from pathlib import Path
-from typing import Literal
 
 from .config import NodeConfig, NodeName, ProjectConfig, ProjectName
-from .docker import DeployResult, DockerComposeClient, print_deployment_summary
+from .docker import DeployResult, DockerComposeClient, ImageDigest, print_deployment_summary
 from .env_merger import EnvMerger
 from .exceptions import ConfigError, DeploymentError
-from .output import fatal, log_info, log_step, log_success
+from .healthcheck import HealthcheckResult, create_healthcheck
+from .output import fatal, log_info, log_step, log_success, log_warn
+from .run_config import RunConfig
 from .ssh import SSHClient
 from .validation import ComposeValidator
 from .zfs import ZFSManager
-
-DeployMode = Literal["fast", "blue-green"]
 
 # Type alias for container actions
 ContainerActions = dict[str, str]
@@ -29,7 +28,7 @@ class Deployer:
         node: NodeName,
         project: ProjectName,
         root_dir: Path | None = None,
-        dry_run: bool = False,
+        config: RunConfig | None = None,
     ) -> None:
         """
         Initialize deployer.
@@ -38,12 +37,12 @@ class Deployer:
             node: Node name
             project: Project name
             root_dir: Repository root directory (defaults to current directory)
-            dry_run: If True, show what would be done without making changes
+            config: Runtime configuration (defaults to RunConfig.default())
         """
         self._node: NodeName = node
         self._project: ProjectName = project
         self._root: Path = root_dir or Path.cwd()
-        self._dry_run: bool = dry_run
+        self._config: RunConfig = config or RunConfig.default()
 
         # Load configurations
         node_config_path: Path = self._root / f"nodes/{node}/deploy.json"
@@ -72,19 +71,14 @@ class Deployer:
 
     def deploy(
         self,
-        mode: DeployMode = "fast",
         aggregate_summary: bool = False,
-        pull_override: bool | None = None,
     ) -> ContainerActions:
         """
         Execute deployment.
 
         Args:
-            mode: Deployment mode (fast or blue-green)
             aggregate_summary: If True, suppress per-project summary and return
                                container actions for aggregation at node level
-            pull_override: If set, overrides project config pull setting.
-                           None = use project config, True = force pull, False = skip pull
 
         Returns:
             Dictionary mapping container names to actions (for aggregation)
@@ -97,23 +91,42 @@ class Deployer:
             log_info("Skipping deployment")
             return {}
 
-        # Determine pull behavior: CLI override > project config
-        pull = pull_override if pull_override is not None else self._project_config.pull
+        # Determine pull behavior: RunConfig override > project config
+        pull = (
+            self._config.pull_override
+            if self._config.pull_override is not None
+            else self._project_config.pull
+        )
 
-        if self._dry_run:
+        if self._config.dry_run:
             log_info(f"[DRY RUN] Would deploy {self._project} to {self._ssh.target}")
         else:
             log_info(f"Deploying {self._project} to {self._ssh.target}")
 
         container_actions: ContainerActions = {}
 
+        # Rollback state - only populated if healthcheck is configured
+        baseline_healthy: bool | None = None
+        pre_deploy_snapshots: list[str] = []
+        pre_deploy_digests: list[ImageDigest] = []
+        deploy_path = Path(self._project_config.path)
+
         try:
             # Step 1: Validate locally (read-only, always run)
             self._validator.validate()
 
-            # Step 2: Prepare ZFS datasets (if any)
+            # Step 2: Pre-deploy healthcheck (if configured) - establish baseline
+            if self._project_config.healthcheck and not self._config.dry_run:
+                baseline_result = self._run_configured_healthcheck()
+                baseline_healthy = baseline_result.healthy if baseline_result else None
+                if baseline_healthy:
+                    log_info("Pre-deploy healthcheck: healthy (rollback enabled)")
+                else:
+                    log_info("Pre-deploy healthcheck: unhealthy (rollback disabled)")
+
+            # Step 3: Prepare ZFS datasets (if any)
             if self._project_config.datasets:
-                if self._dry_run:
+                if self._config.dry_run:
                     for ds in self._project_config.datasets:
                         log_info(f"[DRY RUN] Would create ZFS dataset: {ds.name}")
                         if ds.properties:
@@ -122,50 +135,102 @@ class Deployer:
                 else:
                     self._zfs.prepare_datasets(self._project_config.datasets)
 
-            # Step 3: Prepare target directory
-            if self._dry_run:
+            # Step 4: ZFS snapshots (if healthcheck configured and baseline was healthy)
+            if (
+                self._project_config.healthcheck
+                and self._project_config.datasets
+                and baseline_healthy
+                and not self._config.dry_run
+            ):
+                git_sha = self._get_git_sha()
+                pre_deploy_snapshots = self._zfs.snapshot_datasets(
+                    self._project_config.datasets,
+                    prefix=self._project_config.snapshots.prefix,
+                    git_sha=git_sha,
+                )
+
+            # Step 5: Capture image digests (if healthcheck configured and baseline healthy)
+            if self._project_config.healthcheck and baseline_healthy and not self._config.dry_run:
+                docker = DockerComposeClient(self._ssh, deploy_path)
+                pre_deploy_digests = docker.get_image_digests(
+                    services=self._project_config.services or None
+                )
+                if pre_deploy_digests:
+                    log_info(f"Captured {len(pre_deploy_digests)} image digest(s) for rollback")
+
+            # Step 6: Prepare target directory
+            if self._config.dry_run:
                 log_info(f"[DRY RUN] Would prepare directory: {self._project_config.path}")
                 log_info(f"[DRY RUN]   Owner: {self._project_config.owner}:{self._project_config.group}")
             else:
                 self._prepare_directory()
 
-            # Step 4: Merge environment files (read-only, always run)
+            # Step 7: Merge environment files (read-only, always run)
             env_content: str = self._merge_env_files()
 
-            # Step 5: Sync files to target
-            if self._dry_run:
+            # Step 8: Sync files to target
+            if self._config.dry_run:
                 source = self._root / f"nodes/{self._node}/{self._project}"
                 log_info(f"[DRY RUN] Would sync files from {source} to {self._project_config.path}")
             else:
                 self._sync_files()
 
-            # Step 6: Write .env file
-            if self._dry_run:
+            # Step 9: Write .env file
+            if self._config.dry_run:
                 env_file_path = Path(self._project_config.path) / ".env"
                 log_info(f"[DRY RUN] Would write .env file to {env_file_path}")
             else:
                 self._write_env_file(env_content)
 
-            # Step 7: Deploy based on mode
-            if mode == "blue-green":
-                fatal("Blue-green deployment not yet implemented", DeploymentError)
-            else:
-                result = self._deploy_fast(pull=pull, dry_run=self._dry_run)
-                container_actions = result.container_actions
+            # Step 10: Deploy
+            result = self._deploy_fast(pull=pull, dry_run=self._config.dry_run)
+            container_actions = result.container_actions
 
-                # Print summary unless aggregating
-                if not aggregate_summary:
-                    print_deployment_summary(result)
+            # Print summary unless aggregating
+            if not aggregate_summary:
+                print_deployment_summary(result)
 
-            # Step 8: Run health checks if available
-            if self._dry_run:
+            # Step 11: Post-deploy healthcheck & rollback decision
+            if self._project_config.healthcheck and baseline_healthy and not self._config.dry_run:
+                post_result = self._run_configured_healthcheck()
+                if post_result and not post_result.healthy:
+                    log_warn("Post-deploy healthcheck FAILED - initiating rollback")
+                    self._execute_rollback(
+                        pre_deploy_snapshots,
+                        pre_deploy_digests,
+                        deploy_path,
+                    )
+                    fatal(
+                        f"Deployment rolled back: was healthy, now unhealthy\n"
+                        f"Reason: {post_result.message}",
+                        DeploymentError,
+                    )
+                elif post_result:
+                    log_info(f"Post-deploy healthcheck: healthy ({post_result.duration_seconds:.1f}s)")
+
+            # Step 12: Run legacy health checks (external script) if available
+            if self._config.dry_run:
                 test_script = self._root / f"ci/tests/{self._node}-{self._project}.sh"
                 if test_script.exists():
                     log_info(f"[DRY RUN] Would run health checks: {test_script}")
             else:
                 self._run_health_checks()
 
-            if self._dry_run:
+            # Step 13: Cleanup old snapshots
+            if (
+                self._project_config.healthcheck
+                and self._project_config.datasets
+                and not self._config.dry_run
+            ):
+                deleted = self._zfs.cleanup_snapshots(
+                    self._project_config.datasets,
+                    prefix=self._project_config.snapshots.prefix,
+                    keep=self._project_config.snapshots.keep,
+                )
+                if deleted > 0:
+                    log_info(f"Cleaned up {deleted} old snapshot(s)")
+
+            if self._config.dry_run:
                 log_success(f"[DRY RUN] {self._project} validation complete")
             else:
                 log_success(f"{self._project} deployed successfully")
@@ -293,3 +358,77 @@ class Deployer:
                 f"Error: {e.stderr}",
                 DeploymentError,
             )
+
+    def _run_configured_healthcheck(self) -> HealthcheckResult | None:
+        """
+        Run the configured healthcheck for this project.
+
+        Returns:
+            HealthcheckResult if healthcheck is configured, None otherwise
+        """
+        if not self._project_config.healthcheck:
+            return None
+
+        deploy_path = Path(self._project_config.path)
+        runner = create_healthcheck(
+            self._project_config.healthcheck,
+            self._ssh,
+            deploy_path,
+            services=self._project_config.services or None,
+        )
+        return runner.check()
+
+    def _execute_rollback(
+        self,
+        snapshots: list[str],
+        digests: list[ImageDigest],
+        deploy_path: Path,
+    ) -> None:
+        """
+        Execute rollback to pre-deployment state.
+
+        Args:
+            snapshots: List of ZFS snapshots to rollback
+            digests: List of image digests to redeploy
+            deploy_path: Path to the compose directory
+        """
+        log_step("Executing rollback...")
+
+        # Rollback ZFS snapshots (restores data/volumes)
+        for snapshot in snapshots:
+            try:
+                self._zfs.rollback_snapshot(snapshot)
+            except Exception as e:
+                log_warn(f"Failed to rollback snapshot {snapshot}: {e}")
+
+        # Redeploy previous images
+        if digests:
+            docker = DockerComposeClient(self._ssh, deploy_path)
+            try:
+                docker.deploy_with_digests(
+                    digests,
+                    services=self._project_config.services or None,
+                )
+            except Exception as e:
+                log_warn(f"Failed to redeploy previous images: {e}")
+
+        log_info("Rollback complete")
+
+    def _get_git_sha(self) -> str:
+        """
+        Get the current git SHA.
+
+        Returns:
+            Git SHA string (or 'unknown' if not in a git repo)
+        """
+        try:
+            result = subprocess.run(
+                ["git", "rev-parse", "HEAD"],
+                capture_output=True,
+                text=True,
+                check=True,
+                cwd=self._root,
+            )
+            return result.stdout.strip()
+        except (subprocess.CalledProcessError, FileNotFoundError):
+            return "unknown"

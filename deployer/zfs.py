@@ -239,3 +239,161 @@ class ZFSManager:
         # Always validate - confirms creation worked or checks existing matches config
         self._validate_dataset(dataset)
         log_info(f"    ✓ Validated")
+
+    def snapshot_datasets(
+        self,
+        datasets: list[DatasetConfig],
+        prefix: str,
+        git_sha: str,
+    ) -> list[str]:
+        """
+        Create snapshots of datasets for rollback.
+
+        Snapshot naming: {dataset}@{prefix}-{git_sha_short}-{timestamp}
+        Example: tank/myapp/data@deploy-a1b2c3d-20250127T143022
+
+        Args:
+            datasets: List of dataset configurations to snapshot
+            prefix: Snapshot name prefix (e.g., 'deploy')
+            git_sha: Git commit SHA (will be truncated to 7 chars)
+
+        Returns:
+            List of created snapshot names (dataset@snapshot)
+
+        Raises:
+            SystemExit: If snapshot creation fails
+        """
+        if not datasets:
+            return []
+
+        from datetime import datetime
+
+        timestamp = datetime.utcnow().strftime("%Y%m%dT%H%M%S")
+        git_short = git_sha[:7] if git_sha else "unknown"
+        snapshot_suffix = f"{prefix}-{git_short}-{timestamp}"
+
+        created: list[str] = []
+        log_step(f"Creating ZFS snapshots ({snapshot_suffix})...")
+
+        for dataset in datasets:
+            if not self._dataset_exists(dataset.name):
+                log_warn(f"  Dataset {dataset.name} does not exist, skipping snapshot")
+                continue
+
+            snapshot_name = f"{dataset.name}@{snapshot_suffix}"
+            name_quoted = shlex.quote(snapshot_name)
+            cmd = f"sudo zfs snapshot {name_quoted}"
+
+            try:
+                self._ssh.run_remote(cmd, hide_output=True)
+                created.append(snapshot_name)
+                log_info(f"  ✓ {snapshot_name}")
+            except subprocess.CalledProcessError as e:
+                fatal(
+                    f"Failed to create snapshot {snapshot_name}\n"
+                    f"Stderr: {e.stderr}",
+                    ZFSError,
+                )
+
+        return created
+
+    def list_snapshots(self, dataset: str, prefix: str) -> list[str]:
+        """
+        List snapshots for a dataset matching prefix.
+
+        Args:
+            dataset: Dataset name (e.g., 'tank/myapp/data')
+            prefix: Snapshot prefix to filter (e.g., 'deploy')
+
+        Returns:
+            List of snapshot names sorted oldest first
+        """
+        name_quoted = shlex.quote(dataset)
+        cmd = f"sudo zfs list -t snapshot -H -o name -s creation {name_quoted} 2>/dev/null"
+
+        try:
+            output = self._ssh.run_remote(cmd, hide_output=True)
+        except subprocess.CalledProcessError:
+            return []
+
+        snapshots: list[str] = []
+        for line in output.strip().split("\n"):
+            line = line.strip()
+            if not line:
+                continue
+            # Check if snapshot matches prefix pattern: dataset@{prefix}-*
+            if "@" in line:
+                snap_suffix = line.split("@", 1)[1]
+                if snap_suffix.startswith(f"{prefix}-"):
+                    snapshots.append(line)
+
+        return snapshots
+
+    def rollback_snapshot(self, snapshot: str) -> None:
+        """
+        Rollback dataset to a snapshot.
+
+        WARNING: This destroys all data created after the snapshot.
+
+        Args:
+            snapshot: Full snapshot name (dataset@snapshot)
+
+        Raises:
+            SystemExit: If rollback fails
+        """
+        log_step(f"Rolling back to snapshot {snapshot}...")
+        name_quoted = shlex.quote(snapshot)
+
+        # -r destroys any snapshots more recent than the one specified
+        cmd = f"sudo zfs rollback -r {name_quoted}"
+
+        try:
+            self._ssh.run_remote(cmd, hide_output=True)
+            log_info(f"  ✓ Rolled back to {snapshot}")
+        except subprocess.CalledProcessError as e:
+            fatal(
+                f"Failed to rollback to {snapshot}\n"
+                f"Stderr: {e.stderr}",
+                ZFSError,
+            )
+
+    def cleanup_snapshots(
+        self,
+        datasets: list[DatasetConfig],
+        prefix: str,
+        keep: int,
+    ) -> int:
+        """
+        Clean up old deploy snapshots, keeping the N most recent.
+
+        Only removes snapshots matching the prefix (won't touch sanoid's autosnap_*, etc.)
+
+        Args:
+            datasets: List of dataset configurations
+            prefix: Snapshot prefix to filter (e.g., 'deploy')
+            keep: Number of most recent snapshots to keep
+
+        Returns:
+            Number of snapshots deleted
+        """
+        if not datasets:
+            return 0
+
+        deleted = 0
+        for dataset in datasets:
+            snapshots = self.list_snapshots(dataset.name, prefix)
+
+            # Keep the most recent N, delete older ones
+            to_delete = snapshots[:-keep] if len(snapshots) > keep else []
+
+            for snapshot in to_delete:
+                name_quoted = shlex.quote(snapshot)
+                cmd = f"sudo zfs destroy {name_quoted}"
+                try:
+                    self._ssh.run_remote(cmd, hide_output=True)
+                    log_info(f"  Cleaned up old snapshot: {snapshot}")
+                    deleted += 1
+                except subprocess.CalledProcessError:
+                    log_warn(f"  Failed to delete snapshot: {snapshot}")
+
+        return deleted

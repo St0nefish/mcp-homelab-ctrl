@@ -34,6 +34,15 @@ class ImageState:
 
 
 @dataclass
+class ImageDigest:
+    """Image digest for rollback - uniquely identifies an image."""
+
+    service: str
+    image_ref: str  # repository:tag or repository@digest
+    digest: str  # sha256:... (empty if local-only image)
+
+
+@dataclass
 class DeployResult:
     """Result of a deployment operation."""
 
@@ -269,6 +278,125 @@ class DockerComposeClient:
             Container status output
         """
         return self._run("ps", hide_output=True)
+
+    def get_image_digests(self, services: list[str] | None = None) -> list[ImageDigest]:
+        """
+        Get image digests for running containers (for rollback).
+
+        Args:
+            services: Specific services to get digests for (None = all)
+
+        Returns:
+            List of ImageDigest objects with service name, image ref, and digest
+        """
+        # Get container IDs from compose
+        try:
+            output = self._run("ps -q", hide_output=True)
+        except SSHError:
+            return []
+
+        container_ids = [c.strip() for c in output.strip().split("\n") if c.strip()]
+        if not container_ids:
+            return []
+
+        # Inspect all containers at once
+        ids_arg = " ".join(shlex.quote(cid) for cid in container_ids)
+        inspect_cmd = f"docker inspect {ids_arg}"
+        try:
+            output = self._ssh.run_remote(inspect_cmd, hide_output=True)
+            containers = json.loads(output)
+        except Exception:
+            return []
+
+        result: list[ImageDigest] = []
+        for container in containers:
+            service = container.get("Config", {}).get("Labels", {}).get(
+                "com.docker.compose.service", ""
+            )
+
+            # Skip if services filter is set and this isn't in it
+            if services and service not in services:
+                continue
+
+            image_ref = container.get("Config", {}).get("Image", "")
+
+            # Get actual digest from image inspect
+            image_id = container.get("Image", "")
+            digest = ""
+            if image_id:
+                try:
+                    img_output = self._ssh.run_remote(
+                        f"docker image inspect {shlex.quote(image_id)} --format '{{{{index .RepoDigests 0}}}}'",
+                        hide_output=True,
+                    )
+                    # RepoDigests format: repo@sha256:...
+                    if "@sha256:" in img_output:
+                        digest = img_output.split("@")[1].strip()
+                except Exception:
+                    pass
+
+            result.append(ImageDigest(
+                service=service,
+                image_ref=image_ref,
+                digest=digest,
+            ))
+
+        return result
+
+    def deploy_with_digests(
+        self,
+        digests: list[ImageDigest],
+        services: list[str] | None = None,
+    ) -> None:
+        """
+        Redeploy using specific image digests (for rollback).
+
+        Creates a temporary override file to pin images to their digests.
+
+        Args:
+            digests: List of ImageDigest objects to deploy
+            services: Specific services to deploy (None = all from digests)
+        """
+        if not digests:
+            return
+
+        log_step("Redeploying previous images...")
+
+        # Build image overrides - use digest if available, otherwise image_ref
+        overrides: dict[str, str] = {}
+        for d in digests:
+            if services and d.service not in services:
+                continue
+            if d.digest:
+                # Use the full digest reference for exact image
+                repo = d.image_ref.split(":")[0] if ":" in d.image_ref else d.image_ref
+                overrides[d.service] = f"{repo}@{d.digest}"
+            else:
+                overrides[d.service] = d.image_ref
+
+        if not overrides:
+            log_info("No image overrides to apply")
+            return
+
+        # Generate simple YAML for docker-compose override
+        yaml_lines = ["services:"]
+        for service, image in overrides.items():
+            yaml_lines.append(f"  {service}:")
+            yaml_lines.append(f"    image: {image}")
+        override_yaml = "\n".join(yaml_lines) + "\n"
+
+        override_path = Path(f"{self._compose_dir}/docker-compose.rollback.yml")
+
+        # Write override file via SSH client
+        self._ssh.write_remote_file(override_yaml, override_path, mode=0o644)
+
+        try:
+            # Deploy with override
+            self._run("-f docker-compose.yml -f docker-compose.rollback.yml up -d", hide_output=True)
+            log_info("Redeployed with previous images")
+        finally:
+            # Clean up override file
+            self._ssh.run_remote(f"rm -f {shlex.quote(str(override_path))}", hide_output=True)
 
 
 def print_deployment_summary(result: DeployResult) -> None:
