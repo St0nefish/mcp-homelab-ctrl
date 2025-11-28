@@ -265,18 +265,16 @@ jobs:
 
 ### 8. Storage on Charlie
 
-**Base image location**: `/var/lib/homelab-test/images/`
+**ZFS datasets** (already created):
 ```
-/var/lib/homelab-test/
-├── images/
-│   ├── base-ubuntu-zfs-20250127.qcow2      # Built images
-│   ├── base-ubuntu-zfs-20250127.qcow2.sha256
-│   └── latest -> base-ubuntu-zfs-20250127.qcow2
-└── tmp/
-    └── ...                                  # Ephemeral test disks
+scratch/qemu/images      - Base images (recordsize=1M, no snapshots)
+fast/qemu/transient   - Ephemeral test disks (sync=disabled)
+fast/qemu/persistent  - Future persistent VMs
 ```
 
-**Cleanup policy**: Keep last 3 base images, delete older
+**Versioning**: `base-ubuntu-zfs-{major}.{minor}.{patch}.qcow2`
+- major.minor from VERSION file
+- patch auto-incremented per build
 
 ### 9. cockpit-machines Setup
 
@@ -295,34 +293,27 @@ apt install cockpit-machines
 
 ## Implementation Phases
 
-### Phase 1: Foundation
-- [ ] Create directory structure
-- [ ] Write Packer template for base image
-- [ ] Write provisioning scripts (ZFS, btrfs, Docker)
-- [ ] Test manual image build on charlie
+### Phase 1: Foundation - DONE
+Base image builds with Packer, VM boots with QEMU, ZFS/btrfs/Docker working.
 
-### Phase 2: Test Harness
-- [ ] Write QEMU launch script
-- [ ] Write cloud-init templates
+### Phase 2: Test Harness - IN PROGRESS
 - [ ] Create `vm_test_node` pytest fixture
+- [ ] Add pytest markers (@pytest.mark.zfs, @pytest.mark.btrfs)
 - [ ] Verify existing tests work against VM
 
 ### Phase 3: Filesystem Tests
 - [ ] Write ZFS snapshot/rollback integration tests
 - [ ] Write btrfs snapshot/rollback integration tests
-- [ ] Write LVM snapshot integration tests (if desired)
 - [ ] Write git-based rollback integration tests
 
 ### Phase 4: CI Integration
 - [ ] Set up self-hosted runner on charlie
-- [ ] Create Gitea Actions workflow
-- [ ] Test full CI pipeline
+- [ ] Create Gitea Actions workflow for VM tests
 
 ### Phase 5: Rollback Implementation
 - [ ] Implement git-based rollback (default strategy)
 - [ ] Implement btrfs snapshot support
 - [ ] Update deployment.py with strategy selection
-- [ ] Full end-to-end rollback tests
 
 ---
 
