@@ -1,5 +1,19 @@
 # VM Integration Tests - Architecture Notes
 
+## CRITICAL: DO NOT TOUCH PRIMARY NETWORK INTERFACES
+
+**NEVER** run commands that modify the host's primary network interfaces:
+- **DO NOT** enable promiscuous mode on eth1 or eth1.2
+- **DO NOT** create bridges using eth1 or eth1.2 as bridge ports
+- **DO NOT** change IP configuration on eth1, eth1.2, or any interface the host uses for connectivity
+- **DO NOT** run `brctl addif` or `ip link set master` on production interfaces
+
+These interfaces provide SSH access to charlie. Breaking them requires physical console access to fix.
+
+The ONLY interface you may modify is the tap device itself (tap-vm). If networking doesn't work, document the issue and ask the user - DO NOT attempt workarounds that touch primary interfaces.
+
+The bridge (br-ci0) was set up manually by the user and must not be modified.
+
 ## Critical: No "Local Mode" - Always Use VM_HOST
 
 **DO NOT** create special handling for "local" vs "remote" execution. There is ONE code path:
@@ -67,32 +81,34 @@ VM_HOST=charlie.local.example.org make test-vm
 The VM has two network interfaces for different access patterns:
 
 ### NIC 1: User-mode (localhost access)
+- **Interface**: `eth-internal`
 - **MAC**: `52:54:00:00:00:01`
 - **Purpose**: Reliable SSH access via port forwarding
 - **Access**: `localhost:2222` from the QEMU host
 - **DHCP**: QEMU's internal DHCP (always works)
 - **Use case**: CI/CD, tests, primary access path
 
-### NIC 2: Macvtap (LAN access)
+### NIC 2: Bridge+tap (LAN access)
+- **Interface**: `eth-lan`
 - **MAC**: `52:54:00:00:00:02`
-- **Purpose**: Optional direct LAN access
+- **Purpose**: Direct LAN access via host bridge
 - **Access**: Via DHCP-assigned hostname (e.g., `deployer-vm.local.example.org`)
-- **DHCP**: External network DHCP server
+- **DHCP**: External network DHCP server (via br-ci0 bridge)
 - **Use case**: Interactive debugging, accessing from other machines
 
 ### Why Two NICs?
 
 1. **User-mode is reliable** - QEMU's internal DHCP always works, no external dependencies
-2. **Macvtap enables LAN access** - VM gets a real IP on the network, accessible from anywhere
-3. **Fallback strategy** - If macvtap fails (no DHCP, wrong VLAN), user-mode still works
+2. **Bridge+tap enables LAN access** - VM gets a real IP on the network, accessible from anywhere
+3. **Fallback strategy** - If bridge/DHCP fails, user-mode still works
 
 ### Key Configuration Details
 
 **systemd-networkd-wait-online**: Must use `--any` flag (baked into base image) so boot doesn't hang waiting for all interfaces. See `packer/scripts/provision.sh`.
 
-**Netplan**: Uses driver matching (`driver: virtio_net`) with `optional: true` for all interfaces. See base image provisioning.
+**Netplan**: Uses MAC-based matching with `set-name` to assign predictable interface names (`eth-internal`, `eth-lan`). The `eth-lan` interface is marked `optional: true` so boot doesn't hang if external DHCP is unavailable. See `packer/scripts/provision.sh`.
 
-**Unique MACs required**: Each NIC must have a distinct MAC address or cloud-init gets confused trying to rename devices.
+**Hardcoded MACs**: The MAC addresses are hardcoded in both `launch-vm.sh` (QEMU args) and the base image netplan config. If you change them, update both places.
 
 ## Cloud-init SSH Key Configuration
 

@@ -75,19 +75,24 @@ echo "==> Configuring netplan for dual-NIC setup..."
 # Remove cloud-init's default network config
 rm -f /etc/netplan/50-cloud-init.yaml
 
-# Create netplan config that handles both NICs:
-#   First NIC (ens3/enp0s3): user-mode, QEMU internal DHCP - reliable
-#   Second NIC (ens4/enp0s4): macvtap, external LAN DHCP - optional
-# All interfaces marked optional here; systemd-networkd-wait-online --any
-# ensures we wait for at least one to come up before continuing boot.
+# Create netplan config with explicit MAC-based interface naming:
+#   eth-internal (MAC 52:54:00:00:00:01): user-mode, QEMU internal DHCP - reliable
+#   eth-lan (MAC 52:54:00:00:00:02): macvtap, external LAN DHCP - optional
+# MACs are hardcoded in launch-vm.sh QEMU args.
 cat > /etc/netplan/99-vm-network.yaml << 'EOF'
 network:
   version: 2
   ethernets:
-    # Match all virtio NICs, use DHCP, mark optional so boot doesn't hang
-    all-en:
+    eth-internal:
       match:
-        driver: virtio_net
+        macaddress: "52:54:00:00:00:01"
+      set-name: eth-internal
+      dhcp4: true
+      dhcp-identifier: mac
+    eth-lan:
+      match:
+        macaddress: "52:54:00:00:00:02"
+      set-name: eth-lan
       dhcp4: true
       dhcp-identifier: mac
       optional: true

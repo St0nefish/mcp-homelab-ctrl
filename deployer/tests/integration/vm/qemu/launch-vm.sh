@@ -30,7 +30,7 @@ source "${VM_DIR}/vm.conf"
 VM_BASE_IMAGE="$("${VM_DIR}/scripts/version.sh" --latest-image)"
 
 # Validate required config
-for var in VM_IMAGE_DIR VM_RUN_DIR VM_BASE_IMAGE VM_QEMU_MEMORY VM_QEMU_CPUS VM_SSH_PORT VM_MACVTAP_PARENT VM_HOSTNAME; do
+for var in VM_IMAGE_DIR VM_RUN_DIR VM_BASE_IMAGE VM_QEMU_MEMORY VM_QEMU_CPUS VM_SSH_PORT VM_BRIDGE VM_HOSTNAME; do
     if [[ -z "${!var:-}" ]]; then
         echo "Error: $var not set in vm.conf"
         exit 1
@@ -73,8 +73,8 @@ CLOUD_INIT_ISO="${VM_RUN_DIR}/cloud-init-${RUN_ID}.iso"
 SSH_KEY_DIR="${VM_RUN_DIR}/ssh_keys"
 PID_FILE="${VM_RUN_DIR}/vm-${RUN_ID}.pid"
 
-# macvtap device name (will be created/cleaned up by this script)
-MACVTAP_DEV="macvtap-vm"
+# tap device name (will be created/cleaned up by this script)
+TAP_DEV="tap-vm"
 
 # ============================================================================
 # Setup
@@ -84,10 +84,10 @@ cleanup() {
     echo "==> Cleaning up ephemeral disks..."
     rm -f "$OVERLAY_DISK" "$ZFS_DISK" "$BTRFS_DISK" "$CLOUD_INIT_ISO"
     rm -f "$PID_FILE"
-    # Clean up macvtap device
-    if ip link show "$MACVTAP_DEV" &>/dev/null; then
-        echo "==> Removing macvtap device..."
-        sudo ip link delete "$MACVTAP_DEV"
+    # Clean up tap device
+    if ip link show "$TAP_DEV" &>/dev/null; then
+        echo "==> Removing tap device..."
+        sudo ip link delete "$TAP_DEV"
     fi
     # Keep SSH keys for potential debugging
 }
@@ -160,28 +160,22 @@ cloud-localds "$CLOUD_INIT_ISO" "${CLOUD_INIT_DIR}/user-data" "${CLOUD_INIT_DIR}
 rm -rf "$CLOUD_INIT_DIR"
 
 # ============================================================================
-# Setup macvtap for external network access
+# Setup tap device on bridge for external network access
 # ============================================================================
 
-echo "==> Creating macvtap device on ${VM_MACVTAP_PARENT}..."
+echo "==> Creating tap device on bridge ${VM_BRIDGE}..."
 
-# Clean up any existing macvtap device
-if ip link show "$MACVTAP_DEV" &>/dev/null; then
-    sudo ip link delete "$MACVTAP_DEV"
+# Clean up any existing tap device
+if ip link show "$TAP_DEV" &>/dev/null; then
+    sudo ip link delete "$TAP_DEV"
 fi
 
-# Create macvtap device in bridge mode (allows VM to talk to other hosts on the network)
-sudo ip link add link "$VM_MACVTAP_PARENT" name "$MACVTAP_DEV" type macvtap mode bridge
-sudo ip link set "$MACVTAP_DEV" up
+# Create tap device and attach to bridge
+sudo ip tuntap add dev "$TAP_DEV" mode tap user "$(whoami)"
+sudo ip link set "$TAP_DEV" master "$VM_BRIDGE"
+sudo ip link set "$TAP_DEV" up
 
-# Get the tap device file descriptor
-MACVTAP_IFINDEX=$(cat /sys/class/net/"$MACVTAP_DEV"/ifindex)
-MACVTAP_TAPDEV="/dev/tap${MACVTAP_IFINDEX}"
-
-# Make tap device accessible (QEMU needs to read/write it)
-sudo chown "$(whoami)" "$MACVTAP_TAPDEV"
-
-echo "==> macvtap ready: $MACVTAP_DEV (tap device: $MACVTAP_TAPDEV)"
+echo "==> tap device ready: $TAP_DEV (on bridge: $VM_BRIDGE)"
 
 # ============================================================================
 # Boot VM
@@ -210,8 +204,8 @@ QEMU_ARGS=(
     -netdev "user,id=net0,hostfwd=tcp::${VM_SSH_PORT}-:22"
     -device "virtio-net-pci,netdev=net0,mac=52:54:00:00:00:01"
 
-    # Network 2: macvtap for external LAN access (optional, depends on external DHCP)
-    -netdev "tap,id=net1,fd=3"
+    # Network 2: tap on bridge for external LAN access (depends on external DHCP)
+    -netdev "tap,id=net1,ifname=${TAP_DEV},script=no,downscript=no"
     -device "virtio-net-pci,netdev=net1,mac=52:54:00:00:00:02"
 
     # No graphics
@@ -225,12 +219,12 @@ echo "    SSH (network):    ssh -i ${SSH_PRIVATE_KEY} deploy@${VM_HOSTNAME}.loca
 
 case "$MODE" in
     foreground)
-        qemu-system-x86_64 "${QEMU_ARGS[@]}" 3<>"$MACVTAP_TAPDEV"
+        qemu-system-x86_64 "${QEMU_ARGS[@]}"
         ;;
     background)
         # Redirect QEMU output to log file so SSH can return
         QEMU_LOG="${VM_RUN_DIR}/qemu-console.log"
-        qemu-system-x86_64 "${QEMU_ARGS[@]}" 3<>"$MACVTAP_TAPDEV" > "$QEMU_LOG" 2>&1 &
+        qemu-system-x86_64 "${QEMU_ARGS[@]}" > "$QEMU_LOG" 2>&1 &
         echo $! > "$PID_FILE"
         echo "==> VM started in background (PID: $(cat "$PID_FILE"))"
         echo "==> Waiting for SSH on localhost:${VM_SSH_PORT}..."
@@ -244,7 +238,7 @@ case "$MODE" in
         echo "  kill $(cat "$PID_FILE")"
         ;;
     interactive)
-        qemu-system-x86_64 "${QEMU_ARGS[@]}" 3<>"$MACVTAP_TAPDEV" &
+        qemu-system-x86_64 "${QEMU_ARGS[@]}" &
         QEMU_PID=$!
         echo "==> Waiting for SSH..."
         "${SCRIPT_DIR}/wait-for-ssh.sh" --port "$VM_SSH_PORT" --key "$SSH_PRIVATE_KEY"
