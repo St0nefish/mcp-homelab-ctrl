@@ -160,6 +160,12 @@ def ssh_options(test_node: NodeInfo) -> list[str]:
         "UserKnownHostsFile=/dev/null",
         "-o",
         "BatchMode=yes",
+        "-o",
+        "ServerAliveInterval=5",
+        "-o",
+        "ServerAliveCountMax=3",
+        "-o",
+        "ConnectTimeout=10",
     ]
 
 
@@ -270,3 +276,118 @@ def pytest_configure(config: pytest.Config) -> None:
         "markers",
         "vm: mark test as requiring a real VM (not Docker container)",
     )
+
+
+def _validate_vm_infrastructure() -> None:
+    """
+    Validate critical VM infrastructure before running any tests.
+
+    Fails fast if:
+    - VM environment variables are not set
+    - SSH key doesn't exist
+    - Cannot connect to VM via SSH
+    - Docker is not available on VM
+    - ZFS/btrfs filesystems are not ready
+
+    This runs once at session start to avoid wasting time on broken infra.
+    """
+    import sys
+
+    # Check environment variables
+    vm_host = os.environ.get("VM_TEST_HOST")
+    vm_port = os.environ.get("VM_TEST_PORT")
+    vm_user = os.environ.get("VM_TEST_USER")
+    vm_ssh_key = os.environ.get("VM_TEST_SSH_KEY")
+
+    if not all([vm_host, vm_port, vm_user, vm_ssh_key]):
+        # Not running in VM mode, skip validation
+        return
+
+    print("\n" + "=" * 60)
+    print("VALIDATING VM INFRASTRUCTURE")
+    print("=" * 60)
+
+    ssh_key_path = Path(vm_ssh_key)  # type: ignore[arg-type]
+    port = int(vm_port)  # type: ignore[arg-type]
+
+    # Check SSH key exists
+    print(f"\n[1/4] Checking SSH key: {ssh_key_path}")
+    if not ssh_key_path.exists():
+        print(f"  FAILED: SSH key not found")
+        sys.exit(1)
+    print("  OK")
+
+    # Check SSH connection
+    print(f"\n[2/4] Connecting to VM at {vm_host}:{port}")
+    ssh_cmd = [
+        "ssh", "-i", str(ssh_key_path), "-p", str(port),
+        "-o", "StrictHostKeyChecking=no",
+        "-o", "UserKnownHostsFile=/dev/null",
+        "-o", "ConnectTimeout=30",
+        "-o", "BatchMode=yes",
+        f"{vm_user}@{vm_host}",
+        "echo ready"
+    ]
+    try:
+        result = subprocess.run(ssh_cmd, capture_output=True, text=True, timeout=15)
+        if result.returncode != 0 or "ready" not in result.stdout:
+            print(f"  FAILED: SSH connection failed")
+            print(f"  stderr: {result.stderr}")
+            sys.exit(1)
+    except subprocess.TimeoutExpired:
+        print(f"  FAILED: SSH connection timed out")
+        sys.exit(1)
+    print("  OK")
+
+    # Check Docker is available
+    print(f"\n[3/4] Checking Docker on VM")
+    docker_cmd = ssh_cmd[:-1] + ["docker info --format '{{.ServerVersion}}'"]
+    try:
+        result = subprocess.run(docker_cmd, capture_output=True, text=True, timeout=15)
+        if result.returncode != 0:
+            print(f"  FAILED: Docker not available")
+            print(f"  stderr: {result.stderr}")
+            sys.exit(1)
+        print(f"  OK (Docker {result.stdout.strip()})")
+    except subprocess.TimeoutExpired:
+        print(f"  FAILED: Docker check timed out")
+        sys.exit(1)
+
+    # Check ZFS is available
+    print(f"\n[4/5] Checking ZFS on VM")
+    zfs_cmd = ssh_cmd[:-1] + ["zpool list -H -o name 2>/dev/null || echo 'no pools'; ls /dev/vdb"]
+    try:
+        result = subprocess.run(zfs_cmd, capture_output=True, text=True, timeout=15)
+        if result.returncode != 0 or "/dev/vdb" not in result.stdout:
+            print(f"  FAILED: ZFS disk /dev/vdb not available")
+            print(f"  stdout: {result.stdout}")
+            print(f"  stderr: {result.stderr}")
+            sys.exit(1)
+        print("  OK (/dev/vdb available for ZFS)")
+    except subprocess.TimeoutExpired:
+        print(f"  FAILED: ZFS check timed out")
+        sys.exit(1)
+
+    # Check btrfs disk is available
+    print(f"\n[5/5] Checking btrfs on VM")
+    btrfs_cmd = ssh_cmd[:-1] + ["ls /dev/vdc && which mkfs.btrfs"]
+    try:
+        result = subprocess.run(btrfs_cmd, capture_output=True, text=True, timeout=15)
+        if result.returncode != 0 or "/dev/vdc" not in result.stdout:
+            print(f"  FAILED: btrfs disk /dev/vdc not available")
+            print(f"  stdout: {result.stdout}")
+            print(f"  stderr: {result.stderr}")
+            sys.exit(1)
+        print("  OK (/dev/vdc available for btrfs)")
+    except subprocess.TimeoutExpired:
+        print(f"  FAILED: btrfs check timed out")
+        sys.exit(1)
+
+    print("\n" + "=" * 60)
+    print("VM INFRASTRUCTURE READY")
+    print("=" * 60 + "\n")
+
+
+def pytest_sessionstart(session: pytest.Session) -> None:
+    """Validate VM infrastructure before running any tests."""
+    _validate_vm_infrastructure()

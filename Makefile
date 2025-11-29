@@ -1,5 +1,5 @@
-.PHONY: dev-build dev-shell test test-typecheck test-unit test-integration clean \
-        vm-test vm-build vm-boot vm-pytest vm-stop vm-shell vm-clean
+.PHONY: dev-build dev-shell test test-typecheck test-unit test-dind test-vm clean \
+        vm-build vm-boot vm-pytest vm-stop vm-shell vm-clean
 
 dev-build:
 	docker compose -f docker-compose.dev.yml build
@@ -15,13 +15,17 @@ test-typecheck:
 test-unit: test-typecheck
 	docker compose -f docker-compose.dev.yml run --rm deployer-dev pytest -v -m "not integration"
 
-# Run integration tests (requires Docker)
-# Builds deployer image, starts DinD test node, runs deployer against it
-test-integration:
+# Run integration tests via DinD (fast, no ZFS/btrfs)
+test-dind:
 	./deployer/tests/integration/run-integration-tests.sh
 
-# Run all tests (unit + integration)
-test: test-unit test-integration
+# Run integration tests against QEMU VM (full, includes ZFS/btrfs)
+# Runs as 3 discrete steps: boot -> pytest -> stop
+# CI can run these as separate jobs for better status visibility
+test-vm: vm-boot vm-pytest vm-stop
+
+# Run all tests (unit + VM integration)
+test: test-unit test-vm
 
 clean:
 	docker compose -f docker-compose.dev.yml down
@@ -30,16 +34,10 @@ clean:
 	find . -type d -name __pycache__ -exec rm -rf {} +
 	find . -type f -name "*.pyc" -delete
 
-# VM-based integration tests (for ZFS/btrfs rollback testing)
-# Local: Set VM_HOST=localhost in vm.conf.local (requires KVM access)
-# Remote: Set VM_HOST, VM_USER, VM_SSH_KEY in vm.conf.local
-vm-test:
-	./deployer/tests/integration/vm/vm-test.sh
-
+# VM lifecycle commands for debugging
 vm-build:
 	./deployer/tests/integration/vm/vm-test.sh --build-only
 
-# Separate lifecycle steps for debugging
 vm-boot:
 	./deployer/tests/integration/vm/vm-test.sh --boot
 

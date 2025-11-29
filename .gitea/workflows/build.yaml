@@ -88,16 +88,23 @@ jobs:
     needs: build
     container:
       image: catthehacker/ubuntu:act-latest
+    env:
+      VM_HOST: ${{ vars.VM_HOST }}
+      VM_USER: ${{ vars.VM_USER }}
     steps:
-      - name: Run VM integration tests on charlie
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup SSH
         run: |
           mkdir -p ~/.ssh
           chmod 700 ~/.ssh
-          echo "$SSH_KEY" > ~/.ssh/id_rsa
+          echo "${{ secrets.SSH_KEY_CHARLIE }}" > ~/.ssh/id_rsa
           chmod 600 ~/.ssh/id_rsa
-          ssh-keyscan -H charlie.local.example.org >> ~/.ssh/known_hosts
-          # Run VM tests on charlie (has KVM/QEMU)
-          ssh stonefish@charlie.local.example.org "cd /scratch/workspace/homelab-deployer && git pull && make vm-test"
-        env:
-          SSH_KEY: ${{ secrets.SSH_KEY_CHARLIE }}
+          ssh-keyscan -H $VM_HOST >> ~/.ssh/known_hosts
+
+      - name: Run VM integration tests
+        run: |
+          export VM_SSH_KEY=~/.ssh/id_rsa
+          ./deployer/tests/integration/vm/vm-test.sh
         timeout-minutes: 10

@@ -10,6 +10,9 @@ import pytest
 
 from .conftest import NodeInfo
 
+# Safety timeout for SSH commands (seconds) - should never be hit in normal operation
+SSH_TIMEOUT = 60
+
 
 @pytest.mark.integration
 class TestDeployBasicProject:
@@ -43,6 +46,7 @@ class TestDeployBasicProject:
             ],
             capture_output=True,
             text=True,
+            timeout=SSH_TIMEOUT,
         )
 
         assert result.returncode == 0, f"Docker compose failed: {result.stderr}"
@@ -62,6 +66,7 @@ class TestDeployBasicProject:
             ],
             capture_output=True,
             text=True,
+            timeout=SSH_TIMEOUT,
         )
 
         assert "test-app-basic-web" in verify_result.stdout
