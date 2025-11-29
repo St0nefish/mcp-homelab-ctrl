@@ -48,9 +48,56 @@ useradd -m -s /bin/bash deploy
 echo "deploy ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/deploy
 usermod -aG docker deploy
 
+# Create .ssh directory for deploy user so cloud-init can add authorized_keys
+mkdir -p /home/deploy/.ssh
+chmod 700 /home/deploy/.ssh
+touch /home/deploy/.ssh/authorized_keys
+chmod 600 /home/deploy/.ssh/authorized_keys
+chown -R deploy:deploy /home/deploy/.ssh
+
 echo "==> Enabling services..."
 systemctl enable docker
 systemctl enable qemu-guest-agent
 systemctl enable ssh
+
+echo "==> Configuring systemd-networkd-wait-online for multi-NIC..."
+# By default, systemd-networkd-wait-online waits for ALL interfaces to be ready.
+# With multiple NICs (macvtap + user-mode), this causes boot hangs.
+# Override to wait for ANY interface instead.
+mkdir -p /etc/systemd/system/systemd-networkd-wait-online.service.d
+cat > /etc/systemd/system/systemd-networkd-wait-online.service.d/override.conf << 'EOF'
+[Service]
+ExecStart=
+ExecStart=/usr/lib/systemd/systemd-networkd-wait-online --any
+EOF
+
+echo "==> Configuring netplan for dual-NIC setup..."
+# Remove cloud-init's default network config
+rm -f /etc/netplan/50-cloud-init.yaml
+
+# Create netplan config that handles both NICs:
+#   First NIC (ens3/enp0s3): user-mode, QEMU internal DHCP - reliable
+#   Second NIC (ens4/enp0s4): macvtap, external LAN DHCP - optional
+# All interfaces marked optional here; systemd-networkd-wait-online --any
+# ensures we wait for at least one to come up before continuing boot.
+cat > /etc/netplan/99-vm-network.yaml << 'EOF'
+network:
+  version: 2
+  ethernets:
+    # Match all virtio NICs, use DHCP, mark optional so boot doesn't hang
+    all-en:
+      match:
+        driver: virtio_net
+      dhcp4: true
+      dhcp-identifier: mac
+      optional: true
+EOF
+
+# Generate netplan config
+netplan generate
+
+echo "==> Cleaning up cloud-init for fresh run..."
+# Reset cloud-init so it runs fresh on next boot with new instance-id
+cloud-init clean --logs
 
 echo "==> Provisioning complete!"

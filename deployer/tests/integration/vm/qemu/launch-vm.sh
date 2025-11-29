@@ -30,7 +30,7 @@ source "${VM_DIR}/vm.conf"
 VM_BASE_IMAGE="$("${VM_DIR}/scripts/version.sh" --latest-image)"
 
 # Validate required config
-for var in VM_IMAGE_DIR VM_RUN_DIR VM_BASE_IMAGE VM_QEMU_MEMORY VM_QEMU_CPUS VM_SSH_PORT; do
+for var in VM_IMAGE_DIR VM_RUN_DIR VM_BASE_IMAGE VM_QEMU_MEMORY VM_QEMU_CPUS VM_SSH_PORT VM_MACVTAP_PARENT VM_HOSTNAME; do
     if [[ -z "${!var:-}" ]]; then
         echo "Error: $var not set in vm.conf"
         exit 1
@@ -73,6 +73,9 @@ CLOUD_INIT_ISO="${VM_RUN_DIR}/cloud-init-${RUN_ID}.iso"
 SSH_KEY_DIR="${VM_RUN_DIR}/ssh_keys"
 PID_FILE="${VM_RUN_DIR}/vm-${RUN_ID}.pid"
 
+# macvtap device name (will be created/cleaned up by this script)
+MACVTAP_DEV="macvtap-vm"
+
 # ============================================================================
 # Setup
 # ============================================================================
@@ -81,6 +84,11 @@ cleanup() {
     echo "==> Cleaning up ephemeral disks..."
     rm -f "$OVERLAY_DISK" "$ZFS_DISK" "$BTRFS_DISK" "$CLOUD_INIT_ISO"
     rm -f "$PID_FILE"
+    # Clean up macvtap device
+    if ip link show "$MACVTAP_DEV" &>/dev/null; then
+        echo "==> Removing macvtap device..."
+        sudo ip link delete "$MACVTAP_DEV"
+    fi
     # Keep SSH keys for potential debugging
 }
 
@@ -135,12 +143,16 @@ CLOUD_INIT_DIR=$(mktemp -d)
 
 # meta-data
 cat > "${CLOUD_INIT_DIR}/meta-data" <<EOF
-instance-id: test-vm-${RUN_ID}
-local-hostname: test-node
+instance-id: ${VM_HOSTNAME}-${RUN_ID}
+local-hostname: ${VM_HOSTNAME}
 EOF
 
-# user-data (render template)
-sed "s|{{ ssh_public_key }}|${SSH_PUBKEY_CONTENT}|g" \
+# Get extra SSH key (single key, optional)
+EXTRA_SSH_KEY="${VM_EXTRA_SSH_KEY:-}"
+
+# user-data (simple substitution)
+sed -e "s|{{ ssh_public_key }}|${SSH_PUBKEY_CONTENT}|g" \
+    -e "s|{{ extra_ssh_key }}|${EXTRA_SSH_KEY}|g" \
     "${VM_DIR}/cloud-init/user-data.yaml.j2" > "${CLOUD_INIT_DIR}/user-data"
 
 # Generate ISO
@@ -148,11 +160,35 @@ cloud-localds "$CLOUD_INIT_ISO" "${CLOUD_INIT_DIR}/user-data" "${CLOUD_INIT_DIR}
 rm -rf "$CLOUD_INIT_DIR"
 
 # ============================================================================
+# Setup macvtap for external network access
+# ============================================================================
+
+echo "==> Creating macvtap device on ${VM_MACVTAP_PARENT}..."
+
+# Clean up any existing macvtap device
+if ip link show "$MACVTAP_DEV" &>/dev/null; then
+    sudo ip link delete "$MACVTAP_DEV"
+fi
+
+# Create macvtap device in bridge mode (allows VM to talk to other hosts on the network)
+sudo ip link add link "$VM_MACVTAP_PARENT" name "$MACVTAP_DEV" type macvtap mode bridge
+sudo ip link set "$MACVTAP_DEV" up
+
+# Get the tap device file descriptor
+MACVTAP_IFINDEX=$(cat /sys/class/net/"$MACVTAP_DEV"/ifindex)
+MACVTAP_TAPDEV="/dev/tap${MACVTAP_IFINDEX}"
+
+# Make tap device accessible (QEMU needs to read/write it)
+sudo chown "$(whoami)" "$MACVTAP_TAPDEV"
+
+echo "==> macvtap ready: $MACVTAP_DEV (tap device: $MACVTAP_TAPDEV)"
+
+# ============================================================================
 # Boot VM
 # ============================================================================
 
 QEMU_ARGS=(
-    -name "test-node-${RUN_ID}"
+    -name "${VM_HOSTNAME}-${RUN_ID}"
     -machine "type=q35,accel=kvm"
     -cpu host
     -m "$VM_QEMU_MEMORY"
@@ -170,9 +206,13 @@ QEMU_ARGS=(
     # cloud-init config
     -drive "file=${CLOUD_INIT_ISO},format=raw,if=virtio,readonly=on"
 
-    # Networking - user mode with SSH port forward
+    # Network 1: user mode with SSH port forward (reliable, for localhost/CI access)
     -netdev "user,id=net0,hostfwd=tcp::${VM_SSH_PORT}-:22"
-    -device "virtio-net-pci,netdev=net0"
+    -device "virtio-net-pci,netdev=net0,mac=52:54:00:00:00:01"
+
+    # Network 2: macvtap for external LAN access (optional, depends on external DHCP)
+    -netdev "tap,id=net1,fd=3"
+    -device "virtio-net-pci,netdev=net1,mac=52:54:00:00:00:02"
 
     # No graphics
     -nographic
@@ -180,27 +220,31 @@ QEMU_ARGS=(
 )
 
 echo "==> Booting VM..."
-echo "    SSH will be available at: ssh -i ${SSH_PRIVATE_KEY} -p ${VM_SSH_PORT} deploy@localhost"
+echo "    SSH (localhost):  ssh -i ${SSH_PRIVATE_KEY} -p ${VM_SSH_PORT} deploy@localhost"
+echo "    SSH (network):    ssh -i ${SSH_PRIVATE_KEY} deploy@${VM_HOSTNAME}.local.example.org"
 
 case "$MODE" in
     foreground)
-        qemu-system-x86_64 "${QEMU_ARGS[@]}"
+        qemu-system-x86_64 "${QEMU_ARGS[@]}" 3<>"$MACVTAP_TAPDEV"
         ;;
     background)
-        qemu-system-x86_64 "${QEMU_ARGS[@]}" &
+        # Redirect QEMU output to log file so SSH can return
+        QEMU_LOG="${VM_RUN_DIR}/qemu-console.log"
+        qemu-system-x86_64 "${QEMU_ARGS[@]}" 3<>"$MACVTAP_TAPDEV" > "$QEMU_LOG" 2>&1 &
         echo $! > "$PID_FILE"
         echo "==> VM started in background (PID: $(cat "$PID_FILE"))"
-        echo "==> Waiting for SSH..."
+        echo "==> Waiting for SSH on localhost:${VM_SSH_PORT}..."
         "${SCRIPT_DIR}/wait-for-ssh.sh" --port "$VM_SSH_PORT" --key "$SSH_PRIVATE_KEY"
         echo ""
         echo "VM is ready. Connect with:"
         echo "  ssh -i ${SSH_PRIVATE_KEY} -o StrictHostKeyChecking=no -p ${VM_SSH_PORT} deploy@localhost"
+        echo "  ssh -i ${SSH_PRIVATE_KEY} -o StrictHostKeyChecking=no deploy@${VM_HOSTNAME}.local.example.org"
         echo ""
         echo "Stop VM with:"
         echo "  kill $(cat "$PID_FILE")"
         ;;
     interactive)
-        qemu-system-x86_64 "${QEMU_ARGS[@]}" &
+        qemu-system-x86_64 "${QEMU_ARGS[@]}" 3<>"$MACVTAP_TAPDEV" &
         QEMU_PID=$!
         echo "==> Waiting for SSH..."
         "${SCRIPT_DIR}/wait-for-ssh.sh" --port "$VM_SSH_PORT" --key "$SSH_PRIVATE_KEY"
