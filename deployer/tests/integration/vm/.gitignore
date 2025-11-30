@@ -12,3 +12,4 @@ ssh_keys/
 
 # Local config overrides
 vm.conf.local
+.tmp/

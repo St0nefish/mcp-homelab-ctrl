@@ -1,4 +1,9 @@
-# VM Integration Tests - Architecture Notes
+# VM Integration Tests - Claude Notes
+
+## Related Docs
+
+- @ARCHITECTURE.md - Container architecture, CI pipeline, test design
+- @/TODO.md - Implementation tasks and roadmap
 
 ## CRITICAL: DO NOT TOUCH PRIMARY NETWORK INTERFACES
 
@@ -48,33 +53,9 @@ Optional:
 - `VM_USER` - SSH user for VM_HOST (default: current user)
 - `VM_SSH_KEY` - SSH key for VM_HOST (default: `~/.ssh/id_rsa`)
 
-## How It Works
-
-```
-┌─────────────────┐     SSH      ┌─────────────────┐
-│  Test Runner    │─────────────▶│    VM_HOST      │
-│  (container)    │              │  (runs QEMU)    │
-└─────────────────┘              └─────────────────┘
-        │                               │
-        │ SSH to VM_HOST:2222           │ QEMU VM
-        ▼                               ▼
-┌─────────────────────────────────────────────────┐
-│                    Test VM                       │
-│  (Docker, ZFS, btrfs available for testing)     │
-└─────────────────────────────────────────────────┘
-```
-
-The test container SSHes to VM_HOST:2222 (the VM's forwarded SSH port). The VM_HOST machine runs QEMU with port forwarding from 2222 to the VM's port 22.
-
 ## Running Tests
 
-```bash
-# Local development (from charlie or anywhere)
-VM_HOST=charlie.local.example.org make test-vm
-
-# CI sets VM_HOST via repository variables
-# Same code path, same behavior
-```
+See @ARCHITECTURE.md for full details on container architecture and CI pipeline.
 
 ## Dual-NIC Network Architecture
 

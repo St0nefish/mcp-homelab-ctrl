@@ -1,0 +1,118 @@
+# VM Integration Tests - Architecture
+
+## Overview
+
+VM-based integration tests validate the deployer against real ZFS/btrfs filesystems. Tests run in a CI container that orchestrates deployments to a QEMU VM via the production deployer image.
+
+## Container Architecture
+
+### Named Volume: `homelab-deployer`
+
+Project-specific volume (avoids collisions on shared Docker host like charlie):
+- Persists git checkout between CI runs for faster fetch+reset vs full clone
+- Shared between ci-test and deployer containers
+- Single Gitea runner means no concurrent job conflicts
+
+### Compose-based Infrastructure
+
+`docker-compose.vm-test.yml` defines two services sharing the volume:
+
+```
+┌─────────────────────────────────────┐
+│  ci-test container                  │
+│  - mounts homelab-deployer:/workspace
+│  - mounts /var/run/docker.sock      │
+│  - starts deployer container with   │
+│    tail -f /dev/null entrypoint     │
+└─────────────────────────────────────┘
+            │
+            │ docker exec deployer deploy node vm --root /deploy/fixtures/v1
+            │ docker exec deployer deploy node vm --root /deploy/fixtures/v2
+            │ ...
+            ▼
+┌─────────────────────────────────────┐
+│  deployer container (long-running)  │
+│  - mounts homelab-deployer:/deploy  │
+│  - exec'd multiple times per test   │
+│  - rsyncs /deploy/fixtures/* to VM  │
+│  - runs docker compose on VM        │
+└─────────────────────────────────────┘
+```
+
+Using a single long-running deployer container with exec avoids container startup overhead for each deployment phase (v1 → v2 → rollback).
+
+### Git Checkout Optimization
+
+```bash
+# In CI, instead of fresh clone each time:
+if [ -d /workspace/.git ]; then
+  git fetch origin
+  git reset --hard origin/$BRANCH
+  git clean -fdx
+else
+  git clone $REPO /workspace
+fi
+```
+
+## CI Pipeline Flow
+
+```
+1. Build deployer image
+2. SSH to VM_HOST → boot VM
+3. docker compose -f docker-compose.vm-test.yml run ci-test
+   └─ pytest runs, spawns deployer containers via shared volume
+4. SSH to VM_HOST → stop VM (always, even on failure)
+```
+
+## Test Fixtures
+
+Source-controlled in `deployer/tests/integration/vm/fixtures/`:
+- `project-v1/` - initial deployment
+- `project-v2/` - update deployment
+- `project-v2-broken/` - triggers rollback
+
+Fixtures are already in the volume (part of repo checkout). Tests use `--root` to point deployer at the fixture path:
+
+```bash
+deployer deploy node vm-node --root /deploy/deployer/tests/integration/vm/fixtures/project-v1
+```
+
+## QEMU Lifecycle
+
+Separate scripts handle VM boot/stop (run on CI runner, not in container):
+- `vm-boot.sh` - SSH to VM_HOST, run QEMU in background, wait for SSH ready
+- `vm-stop.sh` - SSH to VM_HOST, stop QEMU, cleanup ephemeral disks
+
+These just need SSH access to VM_HOST.
+
+## Test Progression
+
+Tests are incremental - simpler cases first:
+
+**Phase 1: Fresh deployments**
+- `test_deploy_fresh_zfs` - deploy new project to `/testpool/deployments/`
+- `test_deploy_fresh_btrfs` - deploy new project to `/testbtrfs/deployments/`
+
+**Phase 2: Updates**
+- `test_update_zfs` - deploy v1, then v2, verify update worked
+- `test_update_btrfs` - same on btrfs
+
+**Phase 3: Rollbacks**
+- `test_rollback_zfs` - deploy v1, deploy v2 (fails), verify rollback to v1
+- `test_rollback_btrfs` - same on btrfs
+
+## Network Architecture
+
+See @CLAUDE.md for:
+- Dual-NIC setup (user-mode + bridge+tap)
+- Cloud-init SSH key configuration
+- Critical warnings about network interfaces
+
+## Environment Variables
+
+Required:
+- `VM_HOST` - Hostname where QEMU runs (e.g., `charlie.local.example.org`)
+
+Optional:
+- `VM_USER` - SSH user for VM_HOST (default: current user)
+- `VM_SSH_KEY` - SSH key for VM_HOST (default: `~/.ssh/id_rsa`)
