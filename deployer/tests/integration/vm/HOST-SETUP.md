@@ -65,21 +65,25 @@ deployer ALL=(root) NOPASSWD: /usr/bin/ip link set tap-vm master br0
 
 ## 4. Directory Setup
 
-Create the required directories:
+Create the required directories with kvm group ownership (allows any kvm group member to use them):
 
 ```bash
 # Image directory (base images, persistent)
 sudo mkdir -p /var/lib/qemu/images
-sudo chown deployer:deployer /var/lib/qemu/images
+sudo chgrp kvm /var/lib/qemu/images
+sudo chmod g+w /var/lib/qemu/images
 
 # Transient directory (ephemeral disks, can be on tmpfs for speed)
 sudo mkdir -p /var/lib/qemu/transient
-sudo chown deployer:deployer /var/lib/qemu/transient
+sudo chgrp kvm /var/lib/qemu/transient
+sudo chmod g+w /var/lib/qemu/transient
 ```
 
 Or configure different paths via Gitea variables:
 - `VM_IMAGE_DIR` - where base images are stored
 - `VM_RUN_DIR` - where ephemeral disks go (overlay, ZFS disk, btrfs disk, cloud-init ISO)
+
+**Note**: Using kvm group ownership means any user in the kvm group (including deployer) can read/write these directories.
 
 ## 5. SSH Key Authorization
 
