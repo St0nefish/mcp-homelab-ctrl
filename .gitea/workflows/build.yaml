@@ -108,9 +108,17 @@ jobs:
         env:
           VM_HOST_SSH_KEY: ${{ secrets.VM_HOST_SSH_KEY }}
 
-      - name: Run VM integration tests
-        run: ./deployer/tests/integration/vm/vm-test.sh
-        timeout-minutes: 10
+      - name: Start VM
+        run: ./deployer/tests/integration/vm/vm-test.sh --boot
+        timeout-minutes: 5
+
+      - name: Run tests
+        run: ./deployer/tests/integration/vm/vm-test.sh --pytest
+        timeout-minutes: 5
+
+      - name: Stop VM
+        if: always()
+        run: ./deployer/tests/integration/vm/vm-test.sh --stop
 
   release:
     runs-on: ubuntu-latest

@@ -345,18 +345,34 @@ USERDATA
         echo \$!
     "
 
-    # Wait for SSH
+    # Verify QEMU process started
+    echo "  Verifying QEMU process..."
+    sleep 2  # Give it a moment to start
+    if ! run_on_host "pgrep -f 'qemu-system-x86_64.*${VM_HOSTNAME}'" >/dev/null 2>&1; then
+        echo "  ✗ QEMU process not found - VM failed to start"
+        echo "  Check ${VM_RUN_DIR}/qemu-console.log for errors"
+        return 1
+    fi
+    echo "  ✓ QEMU process running"
+
+    # Wait for SSH (check QEMU is still alive between attempts)
     echo "  Waiting for VM SSH (${VM_GUEST_ADDR}:${VM_GUEST_PORT})..."
-    local max_attempts=60
+    local max_attempts=30
     local attempt=0
     while [[ ${attempt} -lt ${max_attempts} ]]; do
-        if run_on_host "ssh -o BatchMode=yes -o ConnectTimeout=2 -o StrictHostKeyChecking=no -o LogLevel=ERROR -i '${ssh_private_key}' -p '${VM_GUEST_PORT}' deploy@localhost echo ok" >/dev/null 2>&1; then
+        # First verify QEMU is still running
+        if ! run_on_host "pgrep -f 'qemu-system-x86_64.*${VM_HOSTNAME}'" >/dev/null 2>&1; then
+            echo "  ✗ QEMU process died unexpectedly"
+            return 1
+        fi
+
+        if run_on_host "ssh -o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=no -o LogLevel=ERROR -i '${ssh_private_key}' -p '${VM_GUEST_PORT}' deploy@localhost echo ok" >/dev/null 2>&1; then
             echo "  ✓ VM is ready"
             return 0
         fi
         attempt=$((attempt + 1))
-        debug "SSH attempt ${attempt}/${max_attempts}..."
-        sleep 2
+        echo "  SSH attempt ${attempt}/${max_attempts}..."
+        sleep 5
     done
 
     echo "  ✗ VM failed to become ready after ${max_attempts} attempts"
@@ -402,12 +418,14 @@ run_pytest() {
 
 case "$ACTION" in
     test)
+        # Full test cycle - use discrete steps in CI instead
+        # This is for local development convenience only
         validate_config
-        trap stop_vm EXIT
         check_host_deps
         check_base_image
         boot_vm
         run_pytest
+        stop_vm
         ;;
     build-only)
         echo "ERROR: build-only not supported via remote execution"
