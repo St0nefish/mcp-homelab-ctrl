@@ -157,7 +157,8 @@ validate_config() {
 # ============================================================================
 
 # SSH options for VM_HOST connections
-SSH_OPTS="-o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null"
+# LogLevel=ERROR suppresses "Warning: Permanently added" messages
+SSH_OPTS="-o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR"
 
 # Run a command on VM_HOST via SSH
 run_on_host() {
@@ -348,7 +349,7 @@ USERDATA
     local max_attempts=60
     local attempt=0
     while [[ ${attempt} -lt ${max_attempts} ]]; do
-        if run_on_host "ssh -o BatchMode=yes -o ConnectTimeout=2 -o StrictHostKeyChecking=no -i '${ssh_private_key}' -p '${VM_GUEST_PORT}' deploy@localhost echo ok" >/dev/null 2>&1; then
+        if run_on_host "ssh -o BatchMode=yes -o ConnectTimeout=2 -o StrictHostKeyChecking=no -o LogLevel=ERROR -i '${ssh_private_key}' -p '${VM_GUEST_PORT}' deploy@localhost echo ok" >/dev/null 2>&1; then
             echo "  ✓ VM is ready"
             return 0
         fi
