@@ -21,32 +21,32 @@ ContainerActions = dict[str, str]
 
 
 class Deployer:
-    """Orchestrates deployment of a single project."""
+    """Orchestrates deployment of a single project.
 
-    def __init__(
-        self,
-        node: NodeName,
-        project: ProjectName,
-        root_dir: Path | None = None,
-        config: RunConfig | None = None,
-    ) -> None:
+    Takes ONLY a RunConfig object. All configuration flows through RunConfig.
+    Do not add constructor parameters - add fields to RunConfig instead.
+    """
+
+    def __init__(self, config: RunConfig) -> None:
         """
         Initialize deployer.
 
         Args:
-            node: Node name
-            project: Project name
-            root_dir: Repository root directory (defaults to current directory)
-            config: Runtime configuration (defaults to RunConfig.default())
+            config: Runtime configuration containing node, project, and all settings
         """
-        self._node: NodeName = node
-        self._project: ProjectName = project
-        self._root: Path = root_dir or Path.cwd()
-        self._config: RunConfig = config or RunConfig.default()
+        if config.node is None:
+            fatal("RunConfig.node is required for Deployer", ConfigError)
+        if config.project is None:
+            fatal("RunConfig.project is required for Deployer", ConfigError)
+
+        self._config: RunConfig = config
+        self._node: NodeName = config.node
+        self._project: ProjectName = config.project
+        self._root: Path = config.root_dir
 
         # Load configurations
-        node_config_path: Path = self._root / f"nodes/{node}/deploy.json"
-        project_config_path: Path = self._root / f"nodes/{node}/{project}/deploy.json"
+        node_config_path: Path = self._root / f"nodes/{self._node}/deploy.json"
+        project_config_path: Path = self._root / f"nodes/{self._node}/{self._project}/deploy.json"
 
         if not node_config_path.exists():
             fatal(f"Node config not found: {node_config_path}", ConfigError)
@@ -66,7 +66,7 @@ class Deployer:
             self._node_config.port,
         )
         self._zfs: ZFSManager = ZFSManager(self._ssh)
-        self._validator: ComposeValidator = ComposeValidator(node, project)
+        self._validator: ComposeValidator = ComposeValidator(self._node, self._project)
         self._env_merger: EnvMerger = EnvMerger()
 
     def deploy(

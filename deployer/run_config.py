@@ -1,10 +1,25 @@
-"""Runtime configuration for deployments."""
+"""Runtime configuration for deployments.
+
+Architecture Note:
+    RunConfig is the SINGLE source of configuration for all deployment operations.
+    Deployer and NodeDeployer constructors take ONLY a RunConfig object.
+
+    When adding new configuration options:
+    1. Add the field here with a sensible default
+    2. Add CLI flags to populate it (in cli.py)
+    3. Use it where needed in the deployer code
+
+    Do NOT add parameters to Deployer/NodeDeployer constructors. All config
+    flows through RunConfig. This keeps the API clean and makes testing simple.
+"""
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from . import git
+from .config import NodeName, ProjectName
 from .gitea import GiteaClient, GiteaConfig, GiteaError
 
 
@@ -13,10 +28,17 @@ class RunConfig:
     """
     Runtime configuration for deployment operations.
 
-    This object is created once (typically by CLI or CI) and passed through
-    the deployment chain. It holds all runtime settings that affect how
-    deployments are executed.
+    This object is created once (typically by CLI) and passed to Deployer
+    or NodeDeployer. It holds ALL settings that affect deployment.
+
+    Deployers take ONLY this config object - no other constructor parameters.
+    This ensures configuration is centralized and easy to extend.
     """
+
+    # Target specification
+    node: NodeName | None = None
+    project: ProjectName | None = None  # None for node-level deployment
+    base_dir: Path | None = None  # None = use current directory
 
     # Deployment behavior
     dry_run: bool = False
@@ -30,13 +52,24 @@ class RunConfig:
     _gitea: GiteaClient | None = field(default=None, repr=False, compare=False)
     _gitea_initialized: bool = field(default=False, repr=False, compare=False)
 
+    @property
+    def root_dir(self) -> Path:
+        """Resolve the base directory (defaults to cwd if not set)."""
+        return self.base_dir or Path.cwd()
+
     @classmethod
     def default(cls) -> RunConfig:
         """Create config with defaults for manual/interactive use."""
         return cls()
 
     @classmethod
-    def for_ci(cls, dry_run: bool = False) -> RunConfig:
+    def for_ci(
+        cls,
+        node: NodeName,
+        project: ProjectName | None = None,
+        base_dir: Path | None = None,
+        dry_run: bool = False,
+    ) -> RunConfig:
         """
         Create config for CI context with auto-detected git SHAs.
 
@@ -54,9 +87,27 @@ class RunConfig:
             pass
 
         return cls(
+            node=node,
+            project=project,
+            base_dir=base_dir,
             dry_run=dry_run,
             current_sha=current_sha,
             previous_sha=previous_sha,
+        )
+
+    def with_project(self, project: ProjectName) -> RunConfig:
+        """Create a copy of this config with the project field set.
+
+        Used by NodeDeployer to create per-project configs for Deployer.
+        """
+        return RunConfig(
+            node=self.node,
+            project=project,
+            base_dir=self.base_dir,
+            dry_run=self.dry_run,
+            pull_override=self.pull_override,
+            current_sha=self.current_sha,
+            previous_sha=self.previous_sha,
         )
 
     @property

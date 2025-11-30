@@ -7,6 +7,7 @@ from unittest.mock import patch, MagicMock
 
 import pytest
 
+from deployer.config import NodeName
 from deployer.run_config import RunConfig
 from deployer.gitea import GiteaError
 
@@ -56,7 +57,7 @@ class TestRunConfigForCi:
             mock_git.get_current_sha.return_value = "current123"
             mock_git.get_parent_sha.return_value = "parent456"
 
-            config = RunConfig.for_ci()
+            config = RunConfig.for_ci(node=NodeName("testnode"))
 
             assert config.current_sha == "current123"
             assert config.previous_sha == "parent456"
@@ -69,7 +70,7 @@ class TestRunConfigForCi:
             mock_git.get_current_sha.return_value = "abc"
             mock_git.get_parent_sha.return_value = "def"
 
-            config = RunConfig.for_ci(dry_run=True)
+            config = RunConfig.for_ci(node=NodeName("testnode"), dry_run=True)
 
             assert config.dry_run is True
 
@@ -81,7 +82,7 @@ class TestRunConfigForCi:
             mock_git.GitError = GitError
             mock_git.get_current_sha.side_effect = GitError("not a repo")
 
-            config = RunConfig.for_ci()
+            config = RunConfig.for_ci(node=NodeName("testnode"))
 
             # Should still create config, just without SHAs
             assert config.current_sha is None
@@ -93,7 +94,7 @@ class TestRunConfigForCi:
             mock_git.get_current_sha.return_value = "initial123"
             mock_git.get_parent_sha.return_value = None
 
-            config = RunConfig.for_ci()
+            config = RunConfig.for_ci(node=NodeName("testnode"))
 
             assert config.current_sha == "initial123"
             assert config.previous_sha is None

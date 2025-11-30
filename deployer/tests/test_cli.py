@@ -45,13 +45,11 @@ class TestDeployProjectCommand:
 
             result = runner.invoke(cli, ["deploy", "project", "testnode", "myapp"])
 
-            # Check Deployer was instantiated correctly
+            # Check Deployer was instantiated with config
             mock_deployer_class.assert_called_once()
-            call_args = mock_deployer_class.call_args
-            assert call_args[0][0] == "testnode"
-            assert call_args[0][1] == "myapp"
-            # Config should have dry_run=False, pull_override=None
-            config = call_args[1]["config"]
+            config = mock_deployer_class.call_args[0][0]
+            assert config.node == "testnode"
+            assert config.project == "myapp"
             assert config.dry_run is False
             assert config.pull_override is None
 
@@ -70,7 +68,7 @@ class TestDeployProjectCommand:
                 cli, ["deploy", "project", "testnode", "myapp", "--no-pull"]
             )
 
-            config = mock_deployer_class.call_args[1]["config"]
+            config = mock_deployer_class.call_args[0][0]
             assert config.pull_override is False
             mock_deployer.deploy.assert_called_once()
 
@@ -86,7 +84,7 @@ class TestDeployProjectCommand:
                 cli, ["deploy", "project", "testnode", "myapp", "--pull"]
             )
 
-            config = mock_deployer_class.call_args[1]["config"]
+            config = mock_deployer_class.call_args[0][0]
             assert config.pull_override is True
             mock_deployer.deploy.assert_called_once()
 
@@ -102,7 +100,7 @@ class TestDeployProjectCommand:
                 cli, ["deploy", "project", "testnode", "myapp", "--dry-run"]
             )
 
-            config = mock_deployer_class.call_args[1]["config"]
+            config = mock_deployer_class.call_args[0][0]
             assert config.dry_run is True
             mock_deployer.deploy.assert_called_once()
 
@@ -133,8 +131,8 @@ class TestDeployNodeCommand:
             result = runner.invoke(cli, ["deploy", "node", "testnode"])
 
             mock_deployer_class.assert_called_once()
-            call_args = mock_deployer_class.call_args[0]
-            assert call_args[0] == "testnode"
+            config = mock_deployer_class.call_args[0][0]
+            assert config.node == "testnode"
 
             mock_deployer.deploy_all.assert_called_once()
 

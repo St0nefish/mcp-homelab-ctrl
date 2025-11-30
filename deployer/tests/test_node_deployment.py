@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 from unittest.mock import MagicMock, patch, call
 
 import pytest
@@ -10,6 +11,21 @@ import pytest
 from deployer.node_deployment import NodeDeployer, ProjectInfo
 from deployer.config import NodeName, ProjectName
 from deployer.run_config import RunConfig
+
+
+def make_config(
+    base_dir: Path | None = None,
+    node: str = "testnode",
+    **kwargs: Any,
+) -> RunConfig:
+    """Create a RunConfig for testing.
+
+    Args:
+        base_dir: Base directory (required for most tests)
+        node: Node name (defaults to "testnode")
+        **kwargs: Additional RunConfig fields (pull_override, current_sha, etc.)
+    """
+    return RunConfig(node=NodeName(node), base_dir=base_dir, **kwargs)
 
 
 class TestProjectInfo:
@@ -42,19 +58,16 @@ class TestProjectInfo:
 class TestNodeDeployerInit:
     """Tests for NodeDeployer initialization."""
 
-    def test_init_with_node_only(self) -> None:
-        """Test initialization with just node name."""
-        deployer = NodeDeployer(node=NodeName("testnode"))
+    def test_init_with_defaults(self) -> None:
+        """Test initialization with minimal config."""
+        deployer = NodeDeployer(make_config())
 
         assert deployer._node == "testnode"
         assert deployer._root == Path.cwd()
 
-    def test_init_with_root_dir(self) -> None:
-        """Test initialization with custom root directory."""
-        deployer = NodeDeployer(
-            node=NodeName("testnode"),
-            root_dir=Path("/custom/root"),
-        )
+    def test_init_with_base_dir(self) -> None:
+        """Test initialization with custom base directory."""
+        deployer = NodeDeployer(make_config(base_dir=Path("/custom/root")))
 
         assert deployer._node == "testnode"
         assert deployer._root == Path("/custom/root")
@@ -84,7 +97,7 @@ class TestDiscoverProjects:
             '{"priority": 5, "enabled": false, "path": "/opt/db", "owner": "db", "group": "db"}'
         )
 
-        deployer = NodeDeployer(node=NodeName("testnode"), root_dir=tmp_path)
+        deployer = NodeDeployer(make_config(tmp_path))
         projects = deployer._discover_projects()
 
         assert len(projects) == 2
@@ -103,7 +116,7 @@ class TestDiscoverProjects:
         proj_dir.mkdir(parents=True)
         (proj_dir / "docker-compose.yml").write_text("version: '3'")
 
-        deployer = NodeDeployer(node=NodeName("testnode"), root_dir=tmp_path)
+        deployer = NodeDeployer(make_config(tmp_path))
         projects = deployer._discover_projects()
 
         assert len(projects) == 0
@@ -117,7 +130,7 @@ class TestDiscoverProjects:
         (proj_dir / "docker-compose.yml").write_text("version: '3'")
         (proj_dir / "deploy.json").write_text("not valid json {{{")
 
-        deployer = NodeDeployer(node=NodeName("testnode"), root_dir=tmp_path)
+        deployer = NodeDeployer(make_config(tmp_path))
         projects = deployer._discover_projects()
 
         assert len(projects) == 0
@@ -127,7 +140,7 @@ class TestDiscoverProjects:
         node_dir = tmp_path / "nodes" / "emptynode"
         node_dir.mkdir(parents=True)
 
-        deployer = NodeDeployer(node=NodeName("emptynode"), root_dir=tmp_path)
+        deployer = NodeDeployer(make_config(tmp_path, node="emptynode"))
         projects = deployer._discover_projects()
 
         assert len(projects) == 0
@@ -138,7 +151,7 @@ class TestGroupByPriority:
 
     def test_group_by_priority_basic(self) -> None:
         """Test grouping projects by priority."""
-        deployer = NodeDeployer(node=NodeName("testnode"))
+        deployer = NodeDeployer(make_config())
 
         projects = [
             ProjectInfo(name=ProjectName("low"), priority=100, enabled=True),
@@ -156,7 +169,7 @@ class TestGroupByPriority:
 
     def test_group_by_priority_empty(self) -> None:
         """Test grouping empty list."""
-        deployer = NodeDeployer(node=NodeName("testnode"))
+        deployer = NodeDeployer(make_config())
 
         grouped = deployer._group_by_priority([])
 
@@ -171,7 +184,7 @@ class TestDeployAll:
         node_dir = tmp_path / "nodes" / "emptynode"
         node_dir.mkdir(parents=True)
 
-        deployer = NodeDeployer(node=NodeName("emptynode"), root_dir=tmp_path)
+        deployer = NodeDeployer(make_config(tmp_path, node="emptynode"))
 
         # Should not raise, just warn
         deployer.deploy_all()
@@ -185,7 +198,7 @@ class TestDeployAll:
         (proj_dir / "docker-compose.yml").write_text("version: '3'")
         (proj_dir / "deploy.json").write_text('{"priority": 10, "enabled": false}')
 
-        deployer = NodeDeployer(node=NodeName("testnode"), root_dir=tmp_path)
+        deployer = NodeDeployer(make_config(tmp_path))
 
         with patch.object(deployer, '_discover_projects') as mock_discover:
             mock_discover.return_value = [
@@ -199,7 +212,7 @@ class TestDeployAll:
 
     def test_deploy_all_priority_order(self, tmp_path: Path) -> None:
         """Test that projects are deployed in priority order (lower first)."""
-        deployer = NodeDeployer(node=NodeName("testnode"), root_dir=tmp_path)
+        deployer = NodeDeployer(make_config(tmp_path))
 
         deploy_order: list[str] = []
 
@@ -210,12 +223,10 @@ class TestDeployAll:
                 ProjectInfo(name=ProjectName("medium_priority"), priority=50, enabled=True),
             ]
 
-            def track_deploy(
-                node: str, project: str, root: Path, config: RunConfig | None = None
-            ) -> MagicMock:
+            def track_deploy(config: RunConfig) -> MagicMock:
                 mock = MagicMock()
                 def deploy_side_effect(aggregate_summary: bool = False) -> dict[str, str]:
-                    deploy_order.append(project)
+                    deploy_order.append(str(config.project))
                     return {}
                 mock.deploy.side_effect = deploy_side_effect
                 return mock
@@ -228,7 +239,7 @@ class TestDeployAll:
 
     def test_deploy_all_stops_on_failure(self, tmp_path: Path) -> None:
         """Test that deploy_all stops when a project fails (log_error raises SystemExit)."""
-        deployer = NodeDeployer(node=NodeName("testnode"), root_dir=tmp_path)
+        deployer = NodeDeployer(make_config(tmp_path))
 
         with patch.object(deployer, '_discover_projects') as mock_discover:
             mock_discover.return_value = [
@@ -247,7 +258,7 @@ class TestDeployAll:
 
     def test_deploy_all_creates_deployer_correctly(self, tmp_path: Path) -> None:
         """Test that Deployer is created with correct arguments."""
-        deployer = NodeDeployer(node=NodeName("testnode"), root_dir=tmp_path)
+        deployer = NodeDeployer(make_config(tmp_path))
 
         with patch.object(deployer, '_discover_projects') as mock_discover:
             mock_discover.return_value = [
@@ -260,11 +271,13 @@ class TestDeployAll:
                 mock_deployer_class.return_value = mock_instance
                 deployer.deploy_all()
 
-                # Check positional args and config keyword arg
+                # Deployer takes single config argument with all settings
                 call_args = mock_deployer_class.call_args
-                assert call_args[0] == (NodeName("testnode"), ProjectName("myapp"), tmp_path)
-                assert "config" in call_args[1]
-                assert call_args[1]["config"].dry_run is False
+                config = call_args[0][0]
+                assert config.node == "testnode"
+                assert config.project == "myapp"
+                assert config.base_dir == tmp_path
+                assert config.dry_run is False
 
 
 class TestDeploymentSummary:
@@ -272,7 +285,7 @@ class TestDeploymentSummary:
 
     def test_deploy_all_aggregates_container_actions(self, tmp_path: Path) -> None:
         """Test that container actions from all projects are aggregated."""
-        deployer = NodeDeployer(node=NodeName("testnode"), root_dir=tmp_path)
+        deployer = NodeDeployer(make_config(tmp_path))
 
         with patch.object(deployer, '_discover_projects') as mock_discover:
             mock_discover.return_value = [
@@ -280,11 +293,9 @@ class TestDeploymentSummary:
                 ProjectInfo(name=ProjectName("project2"), priority=20, enabled=True),
             ]
 
-            def create_mock_deployer(
-                node: str, project: str, root: Path, config: RunConfig | None = None
-            ) -> MagicMock:
+            def create_mock_deployer(config: RunConfig) -> MagicMock:
                 mock = MagicMock()
-                if project == "project1":
+                if config.project == "project1":
                     mock.deploy.return_value = {"app1-web": "Started", "app1-db": "Recreated"}
                 else:
                     mock.deploy.return_value = {"app2-api": "Running", "app2-cache": "Created"}
@@ -308,7 +319,7 @@ class TestDeploymentSummary:
         self, tmp_path: Path
     ) -> None:
         """Test that deploy is called with aggregate_summary=True."""
-        deployer = NodeDeployer(node=NodeName("testnode"), root_dir=tmp_path)
+        deployer = NodeDeployer(make_config(tmp_path))
 
         with patch.object(deployer, '_discover_projects') as mock_discover:
             mock_discover.return_value = [
@@ -329,8 +340,7 @@ class TestDeploymentSummary:
         self, tmp_path: Path
     ) -> None:
         """Test that pull_override in RunConfig is passed through to Deployer."""
-        config = RunConfig(pull_override=False)
-        deployer = NodeDeployer(node=NodeName("testnode"), root_dir=tmp_path, config=config)
+        deployer = NodeDeployer(make_config(tmp_path, pull_override=False))
 
         with patch.object(deployer, '_discover_projects') as mock_discover:
             mock_discover.return_value = [
@@ -344,15 +354,15 @@ class TestDeploymentSummary:
 
                 deployer.deploy_all()
 
-                # Check that Deployer was called with the config
-                call_kwargs = mock_deployer_class.call_args[1]
-                assert call_kwargs["config"].pull_override is False
+                # Check that Deployer was called with config containing pull_override
+                config = mock_deployer_class.call_args[0][0]
+                assert config.pull_override is False
 
     def test_print_deployment_summary_groups_by_action(
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
     ) -> None:
         """Test that _print_deployment_summary groups containers by action type."""
-        deployer = NodeDeployer(node=NodeName("testnode"), root_dir=tmp_path)
+        deployer = NodeDeployer(make_config(tmp_path))
 
         actions = {
             "container1": "Started",
@@ -381,7 +391,7 @@ class TestDeploymentSummary:
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
     ) -> None:
         """Test that _print_deployment_summary handles empty actions."""
-        deployer = NodeDeployer(node=NodeName("testnode"), root_dir=tmp_path)
+        deployer = NodeDeployer(make_config(tmp_path))
 
         deployer._print_deployment_summary({})
 
@@ -392,7 +402,7 @@ class TestDeploymentSummary:
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
     ) -> None:
         """Test that unknown actions are treated as started."""
-        deployer = NodeDeployer(node=NodeName("testnode"), root_dir=tmp_path)
+        deployer = NodeDeployer(make_config(tmp_path))
 
         actions = {"container1": "SomeUnknownAction"}
 
@@ -409,7 +419,7 @@ class TestShowContainerStatus:
 
     def test_show_container_status_empty_list(self, tmp_path: Path) -> None:
         """Test that empty container list returns early."""
-        deployer = NodeDeployer(node=NodeName("testnode"), root_dir=tmp_path)
+        deployer = NodeDeployer(make_config(tmp_path))
 
         # Should not raise or attempt SSH connection
         deployer._show_container_status([])
@@ -418,7 +428,7 @@ class TestShowContainerStatus:
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
     ) -> None:
         """Test that missing node config returns early."""
-        deployer = NodeDeployer(node=NodeName("testnode"), root_dir=tmp_path)
+        deployer = NodeDeployer(make_config(tmp_path))
 
         # Should not raise even without node config
         deployer._show_container_status(["container1"])
@@ -435,7 +445,7 @@ class TestShowContainerStatus:
             '{"host": "test.example.com", "user": "deploy", "port": 22}'
         )
 
-        deployer = NodeDeployer(node=NodeName("testnode"), root_dir=tmp_path)
+        deployer = NodeDeployer(make_config(tmp_path))
 
         with patch("deployer.node_deployment.SSHClient") as mock_ssh_class:
             mock_ssh = MagicMock()
@@ -469,7 +479,7 @@ class TestShowContainerStatus:
             '{"host": "test.example.com", "user": "deploy", "port": 22}'
         )
 
-        deployer = NodeDeployer(node=NodeName("testnode"), root_dir=tmp_path)
+        deployer = NodeDeployer(make_config(tmp_path))
 
         mock_output = "NAMES\tIMAGE\tSTATUS\tPORTS\napp-web-1\tnginx:latest\tUp 2 hours\t80/tcp"
 
@@ -492,7 +502,7 @@ class TestShowContainerStatus:
             '{"host": "test.example.com", "user": "deploy", "port": 22}'
         )
 
-        deployer = NodeDeployer(node=NodeName("testnode"), root_dir=tmp_path)
+        deployer = NodeDeployer(make_config(tmp_path))
 
         with patch("deployer.node_deployment.SSHClient") as mock_ssh_class:
             mock_ssh = MagicMock()
@@ -514,7 +524,7 @@ class TestStateTracking:
     ) -> None:
         """Test that _should_skip_deploy returns False when state tracking disabled."""
         # No SHAs = no state tracking
-        deployer = NodeDeployer(node=NodeName("testnode"), root_dir=tmp_path)
+        deployer = NodeDeployer(make_config(tmp_path))
         project_info = ProjectInfo(name=ProjectName("myapp"), priority=10, enabled=True)
 
         should_skip, status = deployer._should_skip_deploy(
@@ -528,8 +538,8 @@ class TestStateTracking:
         self, tmp_path: Path
     ) -> None:
         """Test that _should_skip_deploy returns False when project files changed."""
-        config = RunConfig(current_sha="new123", previous_sha="old456")
-        deployer = NodeDeployer(node=NodeName("testnode"), root_dir=tmp_path, config=config)
+        config = make_config(tmp_path, current_sha="new123", previous_sha="old456")
+        deployer = NodeDeployer(config)
         project_info = ProjectInfo(name=ProjectName("myapp"), priority=10, enabled=True)
 
         # Mock gitea client to enable state tracking
@@ -549,8 +559,8 @@ class TestStateTracking:
         """Test that _should_skip_deploy returns True when no file changes and has prev status."""
         from deployer.gitea import CommitStatus
 
-        config = RunConfig(current_sha="new123", previous_sha="old456")
-        deployer = NodeDeployer(node=NodeName("testnode"), root_dir=tmp_path, config=config)
+        config = make_config(tmp_path, current_sha="new123", previous_sha="old456")
+        deployer = NodeDeployer(config)
         project_info = ProjectInfo(name=ProjectName("myapp"), priority=10, enabled=True)
 
         # Provide previous status so we don't try to probe baseline
@@ -578,8 +588,8 @@ class TestStateTracking:
         """Test that skipping logs previous failure status."""
         from deployer.gitea import CommitStatus
 
-        config = RunConfig(current_sha="new123", previous_sha="old456")
-        deployer = NodeDeployer(node=NodeName("testnode"), root_dir=tmp_path, config=config)
+        config = make_config(tmp_path, current_sha="new123", previous_sha="old456")
+        deployer = NodeDeployer(config)
         project_info = ProjectInfo(name=ProjectName("myapp"), priority=10, enabled=True)
 
         prev_statuses = {
@@ -602,8 +612,8 @@ class TestStateTracking:
         self, tmp_path: Path
     ) -> None:
         """Test that _should_skip_deploy returns False on tree check error."""
-        config = RunConfig(current_sha="new123", previous_sha="old456")
-        deployer = NodeDeployer(node=NodeName("testnode"), root_dir=tmp_path, config=config)
+        config = make_config(tmp_path, current_sha="new123", previous_sha="old456")
+        deployer = NodeDeployer(config)
         project_info = ProjectInfo(name=ProjectName("myapp"), priority=10, enabled=True)
 
         with patch.object(config, "_gitea", MagicMock()):
@@ -621,7 +631,7 @@ class TestStateTracking:
 
     def test_write_statuses_does_nothing_without_gitea(self, tmp_path: Path) -> None:
         """Test that _write_statuses does nothing when gitea not available."""
-        deployer = NodeDeployer(node=NodeName("testnode"), root_dir=tmp_path)
+        deployer = NodeDeployer(make_config(tmp_path))
 
         # Should not raise
         deployer._write_statuses({})
@@ -630,8 +640,8 @@ class TestStateTracking:
         """Test that _write_statuses writes each status to Gitea."""
         from deployer.gitea import CommitStatus
 
-        config = RunConfig(current_sha="abc123", previous_sha="def456")
-        deployer = NodeDeployer(node=NodeName("testnode"), root_dir=tmp_path, config=config)
+        config = make_config(tmp_path, current_sha="abc123", previous_sha="def456")
+        deployer = NodeDeployer(config)
 
         mock_gitea = MagicMock()
         statuses = {
@@ -651,8 +661,8 @@ class TestStateTracking:
         """Test that deploy_all skips projects with no file changes."""
         from deployer.gitea import CommitStatus
 
-        config = RunConfig(current_sha="new123", previous_sha="old456")
-        deployer = NodeDeployer(node=NodeName("testnode"), root_dir=tmp_path, config=config)
+        config = make_config(tmp_path, current_sha="new123", previous_sha="old456")
+        deployer = NodeDeployer(config)
 
         with patch.object(deployer, "_discover_projects") as mock_discover:
             mock_discover.return_value = [
@@ -680,8 +690,8 @@ class TestStateTracking:
         """Test that deploy_all records success status after deployment."""
         from deployer.gitea import CommitStatus
 
-        config = RunConfig(current_sha="new123", previous_sha="old456")
-        deployer = NodeDeployer(node=NodeName("testnode"), root_dir=tmp_path, config=config)
+        config = make_config(tmp_path, current_sha="new123", previous_sha="old456")
+        deployer = NodeDeployer(config)
 
         mock_gitea = MagicMock()
 
@@ -710,8 +720,8 @@ class TestStateTracking:
         """Test that deploy_all copies previous status for unchanged projects."""
         from deployer.gitea import CommitStatus
 
-        config = RunConfig(current_sha="new123", previous_sha="old456")
-        deployer = NodeDeployer(node=NodeName("testnode"), root_dir=tmp_path, config=config)
+        config = make_config(tmp_path, current_sha="new123", previous_sha="old456")
+        deployer = NodeDeployer(config)
 
         mock_gitea = MagicMock()
         prev_status = CommitStatus("deploy/testnode/myapp", "failure", "Previous failure")
@@ -742,7 +752,7 @@ class TestBaselineProbing:
 
     def test_probe_baseline_returns_none_without_config(self, tmp_path: Path) -> None:
         """Test that _probe_baseline_status returns None when config missing."""
-        deployer = NodeDeployer(node=NodeName("testnode"), root_dir=tmp_path)
+        deployer = NodeDeployer(make_config(tmp_path))
         project_info = ProjectInfo(name=ProjectName("myapp"), priority=10, enabled=True)
 
         result = deployer._probe_baseline_status(project_info, "deploy/testnode/myapp")
@@ -764,7 +774,7 @@ class TestBaselineProbing:
             '{"enabled": true, "path": "/opt/myapp", "owner": "deploy", "group": "deploy"}'
         )
 
-        deployer = NodeDeployer(node=NodeName("testnode"), root_dir=tmp_path)
+        deployer = NodeDeployer(make_config(tmp_path))
         project_info = ProjectInfo(name=ProjectName("myapp"), priority=10, enabled=True)
 
         with patch("deployer.node_deployment.SSHClient") as mock_ssh_class:
@@ -792,7 +802,7 @@ class TestBaselineProbing:
             '{"enabled": true, "path": "/opt/myapp", "owner": "deploy", "group": "deploy"}'
         )
 
-        deployer = NodeDeployer(node=NodeName("testnode"), root_dir=tmp_path)
+        deployer = NodeDeployer(make_config(tmp_path))
         project_info = ProjectInfo(name=ProjectName("myapp"), priority=10, enabled=True)
 
         with patch("deployer.node_deployment.SSHClient") as mock_ssh_class:
@@ -824,7 +834,7 @@ class TestBaselineProbing:
             '{"enabled": true, "path": "/opt/myapp", "owner": "deploy", "group": "deploy", "healthcheck": {"type": "command-ssh", "command": "true"}}'
         )
 
-        deployer = NodeDeployer(node=NodeName("testnode"), root_dir=tmp_path)
+        deployer = NodeDeployer(make_config(tmp_path))
         project_info = ProjectInfo(name=ProjectName("myapp"), priority=10, enabled=True)
 
         with patch("deployer.node_deployment.SSHClient") as mock_ssh_class:
@@ -864,7 +874,7 @@ class TestBaselineProbing:
             '{"enabled": true, "path": "/opt/myapp", "owner": "deploy", "group": "deploy", "healthcheck": {"type": "command-ssh", "command": "false"}}'
         )
 
-        deployer = NodeDeployer(node=NodeName("testnode"), root_dir=tmp_path)
+        deployer = NodeDeployer(make_config(tmp_path))
         project_info = ProjectInfo(name=ProjectName("myapp"), priority=10, enabled=True)
 
         with patch("deployer.node_deployment.SSHClient") as mock_ssh_class:
@@ -896,8 +906,8 @@ class TestStatusWritingOnFailure:
         from deployer.gitea import CommitStatus
         from deployer.exceptions import DeployerError
 
-        config = RunConfig(current_sha="new123", previous_sha="old456")
-        deployer = NodeDeployer(node=NodeName("testnode"), root_dir=tmp_path, config=config)
+        config = make_config(tmp_path, current_sha="new123", previous_sha="old456")
+        deployer = NodeDeployer(config)
 
         mock_gitea = MagicMock()
         mock_gitea.get_statuses.return_value = {}
@@ -916,10 +926,8 @@ class TestStatusWritingOnFailure:
                 mock_deployer2 = MagicMock()
                 mock_deployer2.deploy.side_effect = DeployerError("Deployment failed")
 
-                def create_deployer(
-                    node: str, project: str, root: Path, config: RunConfig | None = None
-                ) -> MagicMock:
-                    if project == "project1":
+                def create_deployer(config: RunConfig) -> MagicMock:
+                    if config.project == "project1":
                         return mock_deployer1
                     return mock_deployer2
 
@@ -949,8 +957,8 @@ class TestStatusWritingOnFailure:
         """Test that failure status includes error message."""
         from deployer.exceptions import DeployerError
 
-        config = RunConfig(current_sha="new123", previous_sha="old456")
-        deployer = NodeDeployer(node=NodeName("testnode"), root_dir=tmp_path, config=config)
+        config = make_config(tmp_path, current_sha="new123", previous_sha="old456")
+        deployer = NodeDeployer(config)
 
         mock_gitea = MagicMock()
         mock_gitea.get_statuses.return_value = {}
@@ -983,8 +991,8 @@ class TestStatusWritingOnFailure:
         """Test that the original exception is re-raised after writing statuses."""
         from deployer.exceptions import DeployerError
 
-        config = RunConfig(current_sha="new123", previous_sha="old456")
-        deployer = NodeDeployer(node=NodeName("testnode"), root_dir=tmp_path, config=config)
+        config = make_config(tmp_path, current_sha="new123", previous_sha="old456")
+        deployer = NodeDeployer(config)
 
         mock_gitea = MagicMock()
         mock_gitea.get_statuses.return_value = {}
@@ -1016,8 +1024,8 @@ class TestStatusWritingOnFailure:
         """Test that aggregate node status is written even on failure."""
         from deployer.exceptions import DeployerError
 
-        config = RunConfig(current_sha="new123", previous_sha="old456")
-        deployer = NodeDeployer(node=NodeName("testnode"), root_dir=tmp_path, config=config)
+        config = make_config(tmp_path, current_sha="new123", previous_sha="old456")
+        deployer = NodeDeployer(config)
 
         mock_gitea = MagicMock()
         mock_gitea.get_statuses.return_value = {}

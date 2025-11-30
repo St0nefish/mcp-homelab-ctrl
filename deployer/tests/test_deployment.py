@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Any
 from unittest.mock import MagicMock, patch, call
 
 import pytest
@@ -13,6 +14,28 @@ from deployer.deployment import Deployer
 from deployer.docker import DeployResult
 from deployer.exceptions import ConfigError, DeploymentError
 from deployer.run_config import RunConfig
+
+
+def make_config(
+    base_dir: Path,
+    node: str = "testnode",
+    project: str = "testproject",
+    **kwargs: Any,
+) -> RunConfig:
+    """Create a RunConfig for testing.
+
+    Args:
+        base_dir: Base directory (required)
+        node: Node name (defaults to "testnode")
+        project: Project name (defaults to "testproject")
+        **kwargs: Additional RunConfig fields (dry_run, pull_override, etc.)
+    """
+    return RunConfig(
+        node=NodeName(node),
+        project=ProjectName(project),
+        base_dir=base_dir,
+        **kwargs,
+    )
 
 
 def create_test_configs(tmp_path: Path, node: str = "testnode", project: str = "testproject") -> Path:
@@ -56,11 +79,7 @@ class TestDeployerInit:
         root = create_test_configs(tmp_path)
 
         with patch("deployer.deployment.SSHClient"):
-            deployer = Deployer(
-                node=NodeName("testnode"),
-                project=ProjectName("testproject"),
-                root_dir=root,
-            )
+            deployer = Deployer(make_config(root))
 
             assert deployer._node == "testnode"
             assert deployer._project == "testproject"
@@ -70,11 +89,7 @@ class TestDeployerInit:
     def test_init_missing_node_config(self, tmp_path: Path) -> None:
         """Test that missing node config raises ConfigError."""
         with pytest.raises(ConfigError):
-            Deployer(
-                node=NodeName("nonexistent"),
-                project=ProjectName("project"),
-                root_dir=tmp_path,
-            )
+            Deployer(make_config(tmp_path, node="nonexistent", project="project"))
 
     def test_init_missing_project_config(self, tmp_path: Path) -> None:
         """Test that missing project config raises ConfigError."""
@@ -88,22 +103,14 @@ class TestDeployerInit:
         }))
 
         with pytest.raises(ConfigError):
-            Deployer(
-                node=NodeName("testnode"),
-                project=ProjectName("nonexistent"),
-                root_dir=tmp_path,
-            )
+            Deployer(make_config(tmp_path, project="nonexistent"))
 
     def test_init_creates_components(self, tmp_path: Path) -> None:
         """Test that SSH, ZFS, validator, and env merger are created."""
         root = create_test_configs(tmp_path)
 
         with patch("deployer.deployment.SSHClient") as mock_ssh:
-            deployer = Deployer(
-                node=NodeName("testnode"),
-                project=ProjectName("testproject"),
-                root_dir=root,
-            )
+            deployer = Deployer(make_config(root))
 
             # SSH client should be created with config values
             mock_ssh.assert_called_once_with("192.168.1.100", "testuser", 22)
@@ -131,11 +138,7 @@ class TestDeploy:
         }))
 
         with patch("deployer.deployment.SSHClient") as mock_ssh:
-            deployer = Deployer(
-                node=NodeName("testnode"),
-                project=ProjectName("testproject"),
-                root_dir=root,
-            )
+            deployer = Deployer(make_config(root))
 
             # Should not raise, just skip
             deployer.deploy()
@@ -154,11 +157,7 @@ class TestDeploy:
                     mock_docker.return_value.deploy.return_value = DeployResult(
                         container_actions={}, images_pulled=[]
                     )
-                    deployer = Deployer(
-                        node=NodeName("testnode"),
-                        project=ProjectName("testproject"),
-                        root_dir=root,
-                    )
+                    deployer = Deployer(make_config(root))
 
                     # Make validator pass
                     mock_validator.return_value.validate.return_value = None
@@ -193,11 +192,7 @@ class TestDeploy:
                     )
                     mock_validator.return_value.validate.return_value = None
 
-                    deployer = Deployer(
-                        node=NodeName("testnode"),
-                        project=ProjectName("testproject"),
-                        root_dir=root,
-                    )
+                    deployer = Deployer(make_config(root))
 
                     deployer._zfs = MagicMock()
                     deployer._ssh = MagicMock()
@@ -222,11 +217,7 @@ class TestDeploy:
                     )
                     mock_validator.return_value.validate.return_value = None
 
-                    deployer = Deployer(
-                        node=NodeName("testnode"),
-                        project=ProjectName("testproject"),
-                        root_dir=root,
-                    )
+                    deployer = Deployer(make_config(root))
 
                     deployer._zfs = MagicMock()
                     deployer._ssh = MagicMock()
@@ -247,11 +238,7 @@ class TestDeploy:
                     )
                     mock_validator.return_value.validate.return_value = None
 
-                    deployer = Deployer(
-                        node=NodeName("testnode"),
-                        project=ProjectName("testproject"),
-                        root_dir=root,
-                    )
+                    deployer = Deployer(make_config(root))
 
                     deployer._ssh = MagicMock()
 
@@ -275,11 +262,7 @@ class TestDeploy:
                     )
                     mock_validator.return_value.validate.return_value = None
 
-                    deployer = Deployer(
-                        node=NodeName("testnode"),
-                        project=ProjectName("testproject"),
-                        root_dir=root,
-                    )
+                    deployer = Deployer(make_config(root))
 
                     deployer._ssh = MagicMock()
 
@@ -304,11 +287,7 @@ class TestDeploy:
                     )
                     mock_validator.return_value.validate.return_value = None
 
-                    deployer = Deployer(
-                        node=NodeName("testnode"),
-                        project=ProjectName("testproject"),
-                        root_dir=root,
-                    )
+                    deployer = Deployer(make_config(root))
 
                     deployer._ssh = MagicMock()
 
@@ -333,11 +312,7 @@ class TestDeploy:
                     )
                     mock_validator.return_value.validate.return_value = None
 
-                    deployer = Deployer(
-                        node=NodeName("testnode"),
-                        project=ProjectName("testproject"),
-                        root_dir=root,
-                    )
+                    deployer = Deployer(make_config(root))
 
                     deployer._ssh = MagicMock()
 
@@ -370,11 +345,7 @@ class TestDeploy:
                     )
                     mock_validator.return_value.validate.return_value = None
 
-                    deployer = Deployer(
-                        node=NodeName("testnode"),
-                        project=ProjectName("testproject"),
-                        root_dir=root,
-                    )
+                    deployer = Deployer(make_config(root))
 
                     deployer._ssh = MagicMock()
 
@@ -396,11 +367,7 @@ class TestDeploy:
                     )
                     mock_validator.return_value.validate.return_value = None
 
-                    deployer = Deployer(
-                        node=NodeName("testnode"),
-                        project=ProjectName("testproject"),
-                        root_dir=root,
-                    )
+                    deployer = Deployer(make_config(root))
 
                     deployer._ssh = MagicMock()
 
@@ -419,11 +386,7 @@ class TestDeploy:
                 # Make validator fail
                 mock_validator.return_value.validate.side_effect = ValidationError("test")
 
-                deployer = Deployer(
-                    node=NodeName("testnode"),
-                    project=ProjectName("testproject"),
-                    root_dir=root,
-                )
+                deployer = Deployer(make_config(root))
 
                 deployer._ssh = MagicMock()
 
@@ -455,11 +418,7 @@ class TestHealthChecks:
                     )
                     mock_validator.return_value.validate.return_value = None
 
-                    deployer = Deployer(
-                        node=NodeName("testnode"),
-                        project=ProjectName("testproject"),
-                        root_dir=root,
-                    )
+                    deployer = Deployer(make_config(root))
 
                     deployer._ssh = MagicMock()
                     deployer._ssh.target = "testuser@192.168.1.100"
@@ -488,11 +447,7 @@ class TestHealthChecks:
                     )
                     mock_validator.return_value.validate.return_value = None
 
-                    deployer = Deployer(
-                        node=NodeName("testnode"),
-                        project=ProjectName("testproject"),
-                        root_dir=root,
-                    )
+                    deployer = Deployer(make_config(root))
 
                     deployer._ssh = MagicMock()
 
@@ -521,11 +476,7 @@ class TestHealthChecks:
                     )
                     mock_validator.return_value.validate.return_value = None
 
-                    deployer = Deployer(
-                        node=NodeName("testnode"),
-                        project=ProjectName("testproject"),
-                        root_dir=root,
-                    )
+                    deployer = Deployer(make_config(root))
 
                     deployer._ssh = MagicMock()
                     deployer._ssh.target = "testuser@192.168.1.100"
@@ -566,11 +517,7 @@ class TestEnvMerging:
                     )
                     mock_validator.return_value.validate.return_value = None
 
-                    deployer = Deployer(
-                        node=NodeName("testnode"),
-                        project=ProjectName("testproject"),
-                        root_dir=root,
-                    )
+                    deployer = Deployer(make_config(root))
 
                     deployer._ssh = MagicMock()
 
@@ -598,11 +545,7 @@ class TestEnvMerging:
                     )
                     mock_validator.return_value.validate.return_value = None
 
-                    deployer = Deployer(
-                        node=NodeName("testnode"),
-                        project=ProjectName("testproject"),
-                        root_dir=root,
-                    )
+                    deployer = Deployer(make_config(root))
 
                     deployer._ssh = MagicMock()
 
@@ -631,11 +574,7 @@ class TestAggregateSummary:
                     )
                     mock_validator.return_value.validate.return_value = None
 
-                    deployer = Deployer(
-                        node=NodeName("testnode"),
-                        project=ProjectName("testproject"),
-                        root_dir=root,
-                    )
+                    deployer = Deployer(make_config(root))
 
                     deployer._ssh = MagicMock()
 
@@ -657,11 +596,7 @@ class TestAggregateSummary:
         }))
 
         with patch("deployer.deployment.SSHClient"):
-            deployer = Deployer(
-                node=NodeName("testnode"),
-                project=ProjectName("testproject"),
-                root_dir=root,
-            )
+            deployer = Deployer(make_config(root))
 
             result = deployer.deploy(aggregate_summary=True)
 
@@ -693,13 +628,7 @@ class TestPullOverride:
                     )
                     mock_validator.return_value.validate.return_value = None
 
-                    config = RunConfig(pull_override=True)
-                    deployer = Deployer(
-                        node=NodeName("testnode"),
-                        project=ProjectName("testproject"),
-                        root_dir=root,
-                        config=config,
-                    )
+                    deployer = Deployer(make_config(root, pull_override=True))
 
                     deployer._ssh = MagicMock()
                     deployer.deploy()
@@ -730,13 +659,7 @@ class TestPullOverride:
                     )
                     mock_validator.return_value.validate.return_value = None
 
-                    config = RunConfig(pull_override=False)
-                    deployer = Deployer(
-                        node=NodeName("testnode"),
-                        project=ProjectName("testproject"),
-                        root_dir=root,
-                        config=config,
-                    )
+                    deployer = Deployer(make_config(root, pull_override=False))
 
                     deployer._ssh = MagicMock()
                     deployer.deploy()
@@ -768,11 +691,7 @@ class TestPullOverride:
                     mock_validator.return_value.validate.return_value = None
 
                     # No pull_override in RunConfig (defaults to None)
-                    deployer = Deployer(
-                        node=NodeName("testnode"),
-                        project=ProjectName("testproject"),
-                        root_dir=root,
-                    )
+                    deployer = Deployer(make_config(root))
 
                     deployer._ssh = MagicMock()
                     deployer.deploy()

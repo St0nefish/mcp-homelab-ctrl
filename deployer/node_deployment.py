@@ -28,25 +28,25 @@ class ProjectInfo:
 
 
 class NodeDeployer:
-    """Deploys all enabled projects on a node."""
+    """Deploys all enabled projects on a node.
 
-    def __init__(
-        self,
-        node: NodeName,
-        root_dir: Path | None = None,
-        config: RunConfig | None = None,
-    ) -> None:
+    Takes ONLY a RunConfig object. All configuration flows through RunConfig.
+    Do not add constructor parameters - add fields to RunConfig instead.
+    """
+
+    def __init__(self, config: RunConfig) -> None:
         """
         Initialize node deployer.
 
         Args:
-            node: Node name
-            root_dir: Repository root directory (defaults to current directory)
-            config: Runtime configuration (defaults to RunConfig.default())
+            config: Runtime configuration containing node and all settings
         """
-        self._node: NodeName = node
-        self._root: Path = root_dir or Path.cwd()
-        self._config: RunConfig = config or RunConfig.default()
+        if config.node is None:
+            fatal("RunConfig.node is required for NodeDeployer", ConfigError)
+
+        self._config: RunConfig = config
+        self._node: NodeName = config.node
+        self._root: Path = config.root_dir
 
     def deploy_all(self) -> None:
         """
@@ -128,9 +128,8 @@ class NodeDeployer:
                     )
 
                     try:
-                        deployer = Deployer(
-                            self._node, project_info.name, self._root, config=self._config
-                        )
+                        project_config = self._config.with_project(project_info.name)
+                        deployer = Deployer(project_config)
                         actions = deployer.deploy(aggregate_summary=True)
                         # Merge container actions
                         all_container_actions.update(actions)

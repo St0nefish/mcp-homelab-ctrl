@@ -43,17 +43,31 @@ def deploy() -> None:
     default=False,
     help="Show what would be deployed without making changes",
 )
-def deploy_project(node: str, project: str, pull: bool | None, dry_run: bool) -> None:
+@click.option(
+    "--base-dir",
+    type=click.Path(exists=True, file_okay=False, path_type=Path),
+    default=None,
+    help="Base directory containing nodes/ (default: current directory)",
+)
+def deploy_project(
+    node: str, project: str, pull: bool | None, dry_run: bool, base_dir: Path | None
+) -> None:
     """
     Deploy a single project.
 
     Examples:
         homelab-deploy deploy project charlie media
         homelab-deploy deploy project charlie media --no-pull
+        homelab-deploy deploy project charlie media --base-dir /path/to/config
     """
-    config = RunConfig(dry_run=dry_run, pull_override=pull)
-    deployer = Deployer(NodeName(node), ProjectName(project), config=config)
-    deployer.deploy()
+    config = RunConfig(
+        node=NodeName(node),
+        project=ProjectName(project),
+        base_dir=base_dir,
+        dry_run=dry_run,
+        pull_override=pull,
+    )
+    Deployer(config).deploy()
 
 
 @deploy.command(name="node")
@@ -75,7 +89,15 @@ def deploy_project(node: str, project: str, pull: bool | None, dry_run: bool) ->
     default=False,
     help="Enable CI mode: auto-detect git SHAs for state tracking",
 )
-def deploy_node(node: str, pull: bool | None, dry_run: bool, ci: bool) -> None:
+@click.option(
+    "--base-dir",
+    type=click.Path(exists=True, file_okay=False, path_type=Path),
+    default=None,
+    help="Base directory containing nodes/ (default: current directory)",
+)
+def deploy_node(
+    node: str, pull: bool | None, dry_run: bool, ci: bool, base_dir: Path | None
+) -> None:
     """
     Deploy all enabled projects on a node.
 
@@ -89,18 +111,34 @@ def deploy_node(node: str, pull: bool | None, dry_run: bool, ci: bool) -> None:
         homelab-deploy deploy node charlie
         homelab-deploy deploy node charlie --no-pull
         homelab-deploy deploy node charlie --ci
+        homelab-deploy deploy node charlie --base-dir /path/to/config
     """
-    config = RunConfig.for_ci(dry_run=dry_run) if ci else RunConfig(dry_run=dry_run)
-    if pull is not None:
+    node_name = NodeName(node)
+    if ci:
+        config = RunConfig.for_ci(
+            node=node_name,
+            base_dir=base_dir,
+            dry_run=dry_run,
+        )
+        # Apply pull override if specified
+        if pull is not None:
+            config = RunConfig(
+                node=config.node,
+                base_dir=config.base_dir,
+                dry_run=config.dry_run,
+                pull_override=pull,
+                current_sha=config.current_sha,
+                previous_sha=config.previous_sha,
+            )
+    else:
         config = RunConfig(
-            dry_run=config.dry_run,
+            node=node_name,
+            base_dir=base_dir,
+            dry_run=dry_run,
             pull_override=pull,
-            current_sha=config.current_sha,
-            previous_sha=config.previous_sha,
         )
 
-    deployer = NodeDeployer(NodeName(node), config=config)
-    deployer.deploy_all()
+    NodeDeployer(config).deploy_all()
 
 
 @cli.command()

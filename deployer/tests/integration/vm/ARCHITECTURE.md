@@ -26,8 +26,8 @@ Project-specific volume (avoids collisions on shared Docker host):
 │    tail -f /dev/null entrypoint     │
 └─────────────────────────────────────┘
             │
-            │ docker exec deployer deploy node vm --root /deploy/fixtures/v1
-            │ docker exec deployer deploy node vm --root /deploy/fixtures/v2
+            │ docker exec deployer deploy node vm --base-dir /deploy/fixtures/v1
+            │ docker exec deployer deploy node vm --base-dir /deploy/fixtures/v2
             │ ...
             ▼
 ┌─────────────────────────────────────┐
@@ -74,10 +74,10 @@ Source-controlled in `deployer/tests/integration/vm/fixtures/`:
 - `project-v2/` - update deployment
 - `project-v2-broken/` - triggers rollback
 
-Fixtures are already in the volume (part of repo checkout). Tests use `--root` to point deployer at the fixture path:
+Fixtures are already in the volume (part of repo checkout). Tests use `--base-dir` to point deployer at the fixture path:
 
 ```bash
-deployer deploy node vm-node --root /deploy/deployer/tests/integration/vm/fixtures/project-v1
+deployer deploy node vm-node --base-dir /deploy/deployer/tests/integration/vm/fixtures/project-v1
 ```
 
 ## QEMU Lifecycle

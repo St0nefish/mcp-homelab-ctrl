@@ -6,9 +6,6 @@
 
 See @deployer/tests/integration/vm/ARCHITECTURE.md for full design.
 
-### CLI Enhancement
-- [ ] Add `--root` option to `deploy project` and `deploy node` commands (Deployer already supports `root_dir` param)
-
 ### Container Infrastructure
 - [ ] Create `docker-compose.vm-test.yml` with shared `homelab-deployer` volume
 - [ ] `ci-test` service: dev image + Docker socket + pytest
