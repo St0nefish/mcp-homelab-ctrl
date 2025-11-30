@@ -233,13 +233,14 @@ check_host_deps() {
 check_base_image() {
     echo "==> Checking base image on VM_HOST..."
 
-    # Get latest base image path using version script logic
+    # Get latest base image path (sorted by modification time)
+    # Image naming: base-ubuntu-zfs-0.1.4.qcow2 (no 'v' prefix)
     local base_image
-    base_image=$(run_on_host "ls -t '${VM_IMAGE_DIR}/${VM_BASE_IMAGE_NAME}'-v*.qcow2 2>/dev/null | head -1" || true)
+    base_image=$(run_on_host "ls -t '${VM_IMAGE_DIR}/${VM_BASE_IMAGE_NAME}'-*.qcow2 2>/dev/null | head -1" || true)
 
     if [[ -z "${base_image}" ]]; then
         echo "  ✗ No base image found in ${VM_IMAGE_DIR}"
-        echo "  Expected: ${VM_BASE_IMAGE_NAME}-v*.qcow2"
+        echo "  Expected: ${VM_BASE_IMAGE_NAME}-*.qcow2"
         return 1
     fi
 
