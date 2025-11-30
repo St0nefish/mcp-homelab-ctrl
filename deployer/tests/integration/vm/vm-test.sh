@@ -112,6 +112,33 @@ validate_config() {
     fi
 
     echo "  Configuration OK"
+    echo ""
+
+    # Validate SSH connection to VM host
+    echo "==> Testing SSH connection to VM host..."
+    echo "  Target: ${VM_HOST_USER}@${VM_HOST_ADDR}"
+
+    if ! ssh -o BatchMode=yes \
+            -o ConnectTimeout=10 \
+            -o StrictHostKeyChecking=no \
+            -o UserKnownHostsFile=/dev/null \
+            "${VM_HOST_USER}@${VM_HOST_ADDR}" \
+            "echo 'SSH connection OK'" 2>/dev/null; then
+        echo ""
+        echo "ERROR: Cannot SSH to ${VM_HOST_USER}@${VM_HOST_ADDR}"
+        echo ""
+        echo "Possible causes:"
+        echo "  - User '${VM_HOST_USER}' does not exist on ${VM_HOST_ADDR}"
+        echo "  - SSH key not authorized for ${VM_HOST_USER}"
+        echo "  - sshd not running on ${VM_HOST_ADDR}"
+        echo "  - Firewall blocking SSH"
+        echo ""
+        echo "To fix, ensure:"
+        echo "  1. User '${VM_HOST_USER}' exists: sudo useradd -m ${VM_HOST_USER}"
+        echo "  2. SSH key is authorized in ~${VM_HOST_USER}/.ssh/authorized_keys"
+        echo "  3. sshd is running: sudo systemctl start sshd"
+        exit 1
+    fi
 }
 
 # ============================================================================
