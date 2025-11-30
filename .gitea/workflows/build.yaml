@@ -107,11 +107,19 @@ jobs:
 
       - name: Setup SSH
         run: |
+          # Validate required secret
+          if [ -z "$VM_HOST_SSH_KEY" ]; then
+            echo "ERROR: VM_HOST_SSH_KEY secret is not set"
+            echo "Configure this secret in repository settings"
+            exit 1
+          fi
           mkdir -p ~/.ssh
           chmod 700 ~/.ssh
-          echo "${{ secrets.VM_HOST_SSH_KEY }}" > ~/.ssh/id_rsa
+          echo "$VM_HOST_SSH_KEY" > ~/.ssh/id_rsa
           chmod 600 ~/.ssh/id_rsa
           ssh-keyscan -H $VM_HOST_ADDR >> ~/.ssh/known_hosts
+        env:
+          VM_HOST_SSH_KEY: ${{ secrets.VM_HOST_SSH_KEY }}
 
       - name: Run VM integration tests
         run: ./deployer/tests/integration/vm/vm-test.sh

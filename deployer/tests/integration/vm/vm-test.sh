@@ -51,6 +51,70 @@ while [[ $# -gt 0 ]]; do
 done
 
 # ============================================================================
+# Validation
+# ============================================================================
+
+validate_config() {
+    local errors=0
+
+    echo "==> Validating configuration..."
+
+    # Required for VM host access
+    if [[ -z "${VM_HOST_ADDR:-}" ]]; then
+        echo "  ERROR: VM_HOST_ADDR not set"
+        errors=$((errors + 1))
+    else
+        echo "  VM_HOST_ADDR: ${VM_HOST_ADDR}"
+    fi
+
+    if [[ -z "${VM_HOST_USER:-}" ]]; then
+        echo "  ERROR: VM_HOST_USER not set"
+        errors=$((errors + 1))
+    else
+        echo "  VM_HOST_USER: ${VM_HOST_USER}"
+    fi
+
+    # Required for guest VM access
+    if [[ -z "${VM_GUEST_ADDR:-}" ]]; then
+        echo "  ERROR: VM_GUEST_ADDR not set"
+        errors=$((errors + 1))
+    else
+        echo "  VM_GUEST_ADDR: ${VM_GUEST_ADDR}"
+    fi
+
+    if [[ -z "${VM_GUEST_PORT:-}" ]]; then
+        echo "  ERROR: VM_GUEST_PORT not set"
+        errors=$((errors + 1))
+    else
+        echo "  VM_GUEST_PORT: ${VM_GUEST_PORT}"
+    fi
+
+    # Required paths
+    if [[ -z "${VM_IMAGE_DIR:-}" ]]; then
+        echo "  ERROR: VM_IMAGE_DIR not set"
+        errors=$((errors + 1))
+    else
+        echo "  VM_IMAGE_DIR: ${VM_IMAGE_DIR}"
+    fi
+
+    if [[ -z "${VM_RUN_DIR:-}" ]]; then
+        echo "  ERROR: VM_RUN_DIR not set"
+        errors=$((errors + 1))
+    else
+        echo "  VM_RUN_DIR: ${VM_RUN_DIR}"
+    fi
+
+    if [[ $errors -gt 0 ]]; then
+        echo ""
+        echo "ERROR: $errors configuration error(s) found"
+        echo "Set variables via environment or vm.conf.local"
+        exit 1
+    fi
+
+    echo "  Configuration OK"
+}
+
+# ============================================================================
 # Functions
 # ============================================================================
 
@@ -94,6 +158,7 @@ run_pytest() {
 
 case "$ACTION" in
     test)
+        validate_config
         run_make "check-deps"
         run_make "check-base-image" || run_make "build-base"
         trap stop_vm EXIT
@@ -101,10 +166,12 @@ case "$ACTION" in
         run_pytest
         ;;
     build-only)
+        validate_config
         run_make "check-deps"
         run_make "build-base"
         ;;
     boot)
+        validate_config
         run_make "check-base-image"
         boot_vm
         echo ""

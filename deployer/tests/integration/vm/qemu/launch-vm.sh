@@ -30,7 +30,7 @@ source "${VM_DIR}/vm.conf"
 VM_BASE_IMAGE="$("${VM_DIR}/scripts/version.sh" --latest-image)"
 
 # Validate required config
-for var in VM_IMAGE_DIR VM_RUN_DIR VM_BASE_IMAGE VM_QEMU_MEMORY VM_QEMU_CPUS VM_SSH_PORT VM_BRIDGE VM_HOSTNAME; do
+for var in VM_IMAGE_DIR VM_RUN_DIR VM_BASE_IMAGE VM_QEMU_MEMORY VM_QEMU_CPUS VM_GUEST_PORT VM_BRIDGE VM_HOSTNAME; do
     if [[ -z "${!var:-}" ]]; then
         echo "Error: $var not set in vm.conf"
         exit 1
@@ -201,7 +201,7 @@ QEMU_ARGS=(
     -drive "file=${CLOUD_INIT_ISO},format=raw,if=virtio,readonly=on"
 
     # Network 1: user mode with SSH port forward (reliable, for localhost/CI access)
-    -netdev "user,id=net0,hostfwd=tcp::${VM_SSH_PORT}-:22"
+    -netdev "user,id=net0,hostfwd=tcp::${VM_GUEST_PORT}-:22"
     -device "virtio-net-pci,netdev=net0,mac=52:54:00:00:00:01"
 
     # Network 2: tap on bridge for external LAN access (depends on external DHCP)
@@ -214,7 +214,7 @@ QEMU_ARGS=(
 )
 
 echo "==> Booting VM..."
-echo "    SSH (localhost):  ssh -i ${SSH_PRIVATE_KEY} -p ${VM_SSH_PORT} deploy@localhost"
+echo "    SSH (localhost):  ssh -i ${SSH_PRIVATE_KEY} -p ${VM_GUEST_PORT} deploy@localhost"
 echo "    SSH (network):    ssh -i ${SSH_PRIVATE_KEY} deploy@${VM_HOSTNAME}.local.example.org"
 
 case "$MODE" in
@@ -227,11 +227,11 @@ case "$MODE" in
         qemu-system-x86_64 "${QEMU_ARGS[@]}" > "$QEMU_LOG" 2>&1 &
         echo $! > "$PID_FILE"
         echo "==> VM started in background (PID: $(cat "$PID_FILE"))"
-        echo "==> Waiting for SSH on localhost:${VM_SSH_PORT}..."
-        "${SCRIPT_DIR}/wait-for-ssh.sh" --port "$VM_SSH_PORT" --key "$SSH_PRIVATE_KEY"
+        echo "==> Waiting for SSH on localhost:${VM_GUEST_PORT}..."
+        "${SCRIPT_DIR}/wait-for-ssh.sh" --port "$VM_GUEST_PORT" --key "$SSH_PRIVATE_KEY"
         echo ""
         echo "VM is ready. Connect with:"
-        echo "  ssh -i ${SSH_PRIVATE_KEY} -o StrictHostKeyChecking=no -p ${VM_SSH_PORT} deploy@localhost"
+        echo "  ssh -i ${SSH_PRIVATE_KEY} -o StrictHostKeyChecking=no -p ${VM_GUEST_PORT} deploy@localhost"
         echo "  ssh -i ${SSH_PRIVATE_KEY} -o StrictHostKeyChecking=no deploy@${VM_HOSTNAME}.local.example.org"
         echo ""
         echo "Stop VM with:"
@@ -241,12 +241,12 @@ case "$MODE" in
         qemu-system-x86_64 "${QEMU_ARGS[@]}" &
         QEMU_PID=$!
         echo "==> Waiting for SSH..."
-        "${SCRIPT_DIR}/wait-for-ssh.sh" --port "$VM_SSH_PORT" --key "$SSH_PRIVATE_KEY"
+        "${SCRIPT_DIR}/wait-for-ssh.sh" --port "$VM_GUEST_PORT" --key "$SSH_PRIVATE_KEY"
         echo "==> Connecting to VM..."
         ssh -i "$SSH_PRIVATE_KEY" \
             -o StrictHostKeyChecking=no \
             -o UserKnownHostsFile=/dev/null \
-            -p "$VM_SSH_PORT" \
+            -p "$VM_GUEST_PORT" \
             deploy@localhost
         echo "==> Shutting down VM..."
         kill "$QEMU_PID" 2>/dev/null || true
