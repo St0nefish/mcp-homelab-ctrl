@@ -1,6 +1,6 @@
-# Test Infrastructure
+# DinD (Docker-in-Docker) Test Infrastructure
 
-This directory contains Docker-based test infrastructure for safely testing the deployment system without touching real nodes.
+Local Docker-based test infrastructure for safely testing the deployment system without touching real nodes. This is for local development testing - CI uses VM-based tests in `../vm/`.
 
 ## Components
 
@@ -15,7 +15,7 @@ This directory contains Docker-based test infrastructure for safely testing the 
 ### 1. Start the test node
 
 ```bash
-cd test-infra
+cd deployer/tests/integration/dind
 docker compose up -d
 ```
 
@@ -63,7 +63,7 @@ curl http://localhost:8080
 
 ```bash
 # Stop and remove test node
-cd test-infra
+cd deployer/tests/integration/dind
 docker compose down -v
 
 # Remove deployed files
@@ -73,7 +73,6 @@ ssh -i ~/.ssh/test_key -p 2222 testuser@localhost "rm -rf /tmp/homelab-test"
 ## What Gets Tested
 
 - ✅ SSH connectivity with non-standard port
-- ✅ Remote utility sync (`/opt/homelab/bin`)
 - ✅ Environment variable merging
 - ✅ Docker compose validation
 - ✅ Container deployment
