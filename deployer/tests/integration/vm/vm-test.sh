@@ -29,6 +29,17 @@ PROJECT_ROOT="$(cd "${SCRIPT_DIR}/../../../.." && pwd)"
 source "${SCRIPT_DIR}/vm.conf"
 [[ -f "${SCRIPT_DIR}/vm.conf.local" ]] && source "${SCRIPT_DIR}/vm.conf.local"
 
+# Debug logging (set VM_DEBUG=1 or VM_DEBUG=2 for verbose)
+VM_DEBUG="${VM_DEBUG:-0}"
+
+debug() {
+    [[ "${VM_DEBUG}" -ge 1 ]] && echo "[DEBUG] $*" >&2 || true
+}
+
+debug2() {
+    [[ "${VM_DEBUG}" -ge 2 ]] && echo "[DEBUG2] $*" >&2 || true
+}
+
 ACTION="test"
 
 usage() {
@@ -150,64 +161,222 @@ SSH_OPTS="-o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/de
 
 # Run a command on VM_HOST via SSH
 run_on_host() {
-    ssh ${SSH_OPTS} "${VM_HOST_USER}@${VM_HOST_ADDR}" "$@"
+    debug "run_on_host: $*"
+    local output
+    if output=$(ssh ${SSH_OPTS} "${VM_HOST_USER}@${VM_HOST_ADDR}" "$@" 2>&1); then
+        debug2 "run_on_host output: ${output}"
+        echo "${output}"
+        return 0
+    else
+        local rc=$?
+        debug "run_on_host FAILED (rc=${rc}): ${output}"
+        echo "${output}"
+        return ${rc}
+    fi
 }
 
-# Copy scripts to VM_HOST and return the remote path
-copy_scripts_to_host() {
-    local remote_dir="/tmp/vm-test-$$"
-    echo "==> Copying scripts to VM_HOST:${remote_dir}..."
-    run_on_host "mkdir -p ${remote_dir}"
-    scp ${SSH_OPTS} -r "${SCRIPT_DIR}"/* "${VM_HOST_USER}@${VM_HOST_ADDR}:${remote_dir}/" >/dev/null
-    echo "${remote_dir}"
+# Check dependencies on VM_HOST
+check_host_deps() {
+    echo "==> Checking VM_HOST dependencies..."
+    local errors=0
+
+    # Check required commands
+    for cmd in qemu-system-x86_64 qemu-img cloud-localds; do
+        debug "Checking for ${cmd}..."
+        if run_on_host "command -v ${cmd}" >/dev/null 2>&1; then
+            echo "  ✓ ${cmd}"
+        else
+            echo "  ✗ ${cmd} not found"
+            errors=$((errors + 1))
+        fi
+    done
+
+    # Check /dev/kvm
+    debug "Checking /dev/kvm..."
+    if run_on_host "test -r /dev/kvm -a -w /dev/kvm" 2>/dev/null; then
+        echo "  ✓ /dev/kvm accessible"
+    else
+        echo "  ✗ /dev/kvm not accessible (user needs kvm group)"
+        errors=$((errors + 1))
+    fi
+
+    # Check directories
+    for dir in "${VM_IMAGE_DIR}" "${VM_RUN_DIR}"; do
+        debug "Checking directory ${dir}..."
+        if run_on_host "test -d '${dir}' -a -w '${dir}'" 2>/dev/null; then
+            echo "  ✓ ${dir}"
+        else
+            echo "  ✗ ${dir} not accessible"
+            errors=$((errors + 1))
+        fi
+    done
+
+    # Check bridge exists
+    debug "Checking bridge ${VM_BRIDGE}..."
+    if run_on_host "ip link show '${VM_BRIDGE}'" >/dev/null 2>&1; then
+        echo "  ✓ bridge ${VM_BRIDGE}"
+    else
+        echo "  ✗ bridge ${VM_BRIDGE} not found"
+        errors=$((errors + 1))
+    fi
+
+    if [[ ${errors} -gt 0 ]]; then
+        echo ""
+        echo "ERROR: ${errors} dependency check(s) failed on VM_HOST"
+        return 1
+    fi
+    echo "  All dependencies OK"
 }
 
-run_make() {
-    local target="$1"
-    make -C "${SCRIPT_DIR}" "$target"
+# Check base image exists on VM_HOST
+check_base_image() {
+    echo "==> Checking base image on VM_HOST..."
+
+    # Get latest base image path using version script logic
+    local base_image
+    base_image=$(run_on_host "ls -t '${VM_IMAGE_DIR}/${VM_BASE_IMAGE_NAME}'-v*.qcow2 2>/dev/null | head -1" || true)
+
+    if [[ -z "${base_image}" ]]; then
+        echo "  ✗ No base image found in ${VM_IMAGE_DIR}"
+        echo "  Expected: ${VM_BASE_IMAGE_NAME}-v*.qcow2"
+        return 1
+    fi
+
+    echo "  ✓ Found: ${base_image}"
+    # Export for use in boot_vm
+    VM_BASE_IMAGE="${base_image}"
 }
 
-# Run make target on VM_HOST
-run_make_on_host() {
-    local target="$1"
-    local remote_dir="$2"
-    run_on_host "make -C ${remote_dir} ${target}"
-}
+# Unique run ID for this session
+RUN_ID=""
 
 boot_vm() {
-    local remote_dir="$1"
     echo "==> Booting VM on ${VM_HOST_ADDR}..."
 
-    # Export config variables for remote script
-    run_on_host "cd ${remote_dir} && \
-        VM_IMAGE_DIR='${VM_IMAGE_DIR}' \
-        VM_RUN_DIR='${VM_RUN_DIR}' \
-        VM_BRIDGE='${VM_BRIDGE}' \
-        VM_HOSTNAME='${VM_HOSTNAME}' \
-        VM_GUEST_PORT='${VM_GUEST_PORT}' \
-        VM_QEMU_MEMORY='${VM_QEMU_MEMORY}' \
-        VM_QEMU_CPUS='${VM_QEMU_CPUS}' \
-        VM_EXTRA_SSH_KEY='${VM_EXTRA_SSH_KEY:-}' \
-        ./qemu/launch-vm.sh --background"
+    RUN_ID="$(date +%s)-$$"
+    debug "RUN_ID: ${RUN_ID}"
+
+    local overlay_disk="${VM_RUN_DIR}/overlay-${RUN_ID}.qcow2"
+    local zfs_disk="${VM_RUN_DIR}/zfs-disk-${RUN_ID}.qcow2"
+    local btrfs_disk="${VM_RUN_DIR}/btrfs-disk-${RUN_ID}.qcow2"
+    local cloud_init_iso="${VM_RUN_DIR}/cloud-init-${RUN_ID}.iso"
+    local ssh_key_dir="${VM_RUN_DIR}/ssh_keys"
+    local ssh_private_key="${ssh_key_dir}/id_rsa"
+    local ssh_public_key="${ssh_key_dir}/id_rsa.pub"
+
+    debug "overlay_disk: ${overlay_disk}"
+    debug "zfs_disk: ${zfs_disk}"
+    debug "btrfs_disk: ${btrfs_disk}"
+    debug "cloud_init_iso: ${cloud_init_iso}"
+
+    # Generate SSH keys if needed
+    echo "  Checking SSH keys..."
+    run_on_host "mkdir -p '${ssh_key_dir}'"
+    if ! run_on_host "test -f '${ssh_private_key}'" 2>/dev/null; then
+        echo "  Generating SSH keys..."
+        run_on_host "ssh-keygen -t rsa -b 2048 -f '${ssh_private_key}' -N '' -C 'vm-test@homelab-deployer'" >/dev/null
+    fi
+
+    local ssh_pubkey
+    ssh_pubkey=$(run_on_host "cat '${ssh_public_key}'")
+    debug "ssh_pubkey: ${ssh_pubkey}"
+
+    # Create disks
+    echo "  Creating overlay disk..."
+    run_on_host "qemu-img create -f qcow2 -b '${VM_BASE_IMAGE}' -F qcow2 '${overlay_disk}'" >/dev/null
+
+    echo "  Creating ZFS test disk (5G)..."
+    run_on_host "qemu-img create -f qcow2 '${zfs_disk}' 5G" >/dev/null
+
+    echo "  Creating btrfs test disk (5G)..."
+    run_on_host "qemu-img create -f qcow2 '${btrfs_disk}' 5G" >/dev/null
+
+    # Generate cloud-init
+    echo "  Generating cloud-init ISO..."
+    local extra_key="${VM_EXTRA_SSH_KEY:-}"
+    run_on_host "
+        CLOUD_INIT_DIR=\$(mktemp -d)
+        cat > \"\${CLOUD_INIT_DIR}/meta-data\" <<METADATA
+instance-id: ${VM_HOSTNAME}-${RUN_ID}
+local-hostname: ${VM_HOSTNAME}
+METADATA
+        cat > \"\${CLOUD_INIT_DIR}/user-data\" <<USERDATA
+#cloud-config
+users:
+  - name: deploy
+    ssh_authorized_keys:
+      - ${ssh_pubkey}
+      - ${extra_key}
+USERDATA
+        cloud-localds '${cloud_init_iso}' \"\${CLOUD_INIT_DIR}/user-data\" \"\${CLOUD_INIT_DIR}/meta-data\"
+        rm -rf \"\${CLOUD_INIT_DIR}\"
+    "
+
+    # Setup tap device
+    echo "  Setting up tap device..."
+    run_on_host "sudo /usr/bin/ip link delete tap-vm 2>/dev/null || true"
+    run_on_host "sudo /usr/bin/ip tuntap add dev tap-vm mode tap user ${VM_HOST_USER}"
+    run_on_host "sudo /usr/bin/ip link set tap-vm master ${VM_BRIDGE}"
+    run_on_host "sudo /usr/bin/ip link set tap-vm up"
+
+    # Boot QEMU
+    echo "  Starting QEMU..."
+    local qemu_log="${VM_RUN_DIR}/qemu-console.log"
+    run_on_host "
+        nohup qemu-system-x86_64 \
+            -name '${VM_HOSTNAME}-${RUN_ID}' \
+            -machine 'type=q35,accel=kvm' \
+            -cpu host \
+            -m '${VM_QEMU_MEMORY}' \
+            -smp '${VM_QEMU_CPUS}' \
+            -drive 'file=${overlay_disk},format=qcow2,if=virtio' \
+            -drive 'file=${zfs_disk},format=qcow2,if=virtio' \
+            -drive 'file=${btrfs_disk},format=qcow2,if=virtio' \
+            -drive 'file=${cloud_init_iso},format=raw,if=virtio,readonly=on' \
+            -netdev 'user,id=net0,hostfwd=tcp::${VM_GUEST_PORT}-:22' \
+            -device 'virtio-net-pci,netdev=net0,mac=52:54:00:00:00:01' \
+            -netdev 'tap,id=net1,ifname=tap-vm,script=no,downscript=no' \
+            -device 'virtio-net-pci,netdev=net1,mac=52:54:00:00:00:02' \
+            -nographic \
+            -serial mon:stdio \
+            > '${qemu_log}' 2>&1 &
+        echo \$!
+    "
+
+    # Wait for SSH
+    echo "  Waiting for VM SSH (${VM_GUEST_ADDR}:${VM_GUEST_PORT})..."
+    local max_attempts=60
+    local attempt=0
+    while [[ ${attempt} -lt ${max_attempts} ]]; do
+        if run_on_host "ssh -o BatchMode=yes -o ConnectTimeout=2 -o StrictHostKeyChecking=no -i '${ssh_private_key}' -p '${VM_GUEST_PORT}' deploy@localhost echo ok" >/dev/null 2>&1; then
+            echo "  ✓ VM is ready"
+            return 0
+        fi
+        attempt=$((attempt + 1))
+        debug "SSH attempt ${attempt}/${max_attempts}..."
+        sleep 2
+    done
+
+    echo "  ✗ VM failed to become ready after ${max_attempts} attempts"
+    return 1
 }
 
 stop_vm() {
     echo "==> Stopping VM on ${VM_HOST_ADDR}..."
-    run_on_host "pkill -f 'qemu-system-x86_64.*test-node-' || true"
-    run_on_host "rm -f '${VM_RUN_DIR}'/overlay-*.qcow2"
-    run_on_host "rm -f '${VM_RUN_DIR}'/zfs-disk-*.qcow2"
-    run_on_host "rm -f '${VM_RUN_DIR}'/btrfs-disk-*.qcow2"
-    run_on_host "rm -f '${VM_RUN_DIR}'/cloud-init-*.iso"
-    # Clean up tap device if it exists
-    run_on_host "sudo /usr/bin/ip link delete tap-vm 2>/dev/null || true"
-}
 
-cleanup_remote_scripts() {
-    local remote_dir="$1"
-    if [[ -n "${remote_dir:-}" ]]; then
-        echo "==> Cleaning up remote scripts..."
-        run_on_host "rm -rf '${remote_dir}'" 2>/dev/null || true
-    fi
+    debug "Killing QEMU processes..."
+    run_on_host "pkill -f 'qemu-system-x86_64.*${VM_HOSTNAME}' || true" 2>/dev/null || true
+
+    debug "Cleaning ephemeral disks..."
+    run_on_host "rm -f '${VM_RUN_DIR}'/overlay-*.qcow2" 2>/dev/null || true
+    run_on_host "rm -f '${VM_RUN_DIR}'/zfs-disk-*.qcow2" 2>/dev/null || true
+    run_on_host "rm -f '${VM_RUN_DIR}'/btrfs-disk-*.qcow2" 2>/dev/null || true
+    run_on_host "rm -f '${VM_RUN_DIR}'/cloud-init-*.iso" 2>/dev/null || true
+
+    debug "Removing tap device..."
+    run_on_host "sudo /usr/bin/ip link delete tap-vm 2>/dev/null || true" 2>/dev/null || true
+
+    echo "  Done"
 }
 
 run_pytest() {
@@ -229,76 +398,59 @@ run_pytest() {
 # Actions
 # ============================================================================
 
-REMOTE_SCRIPT_DIR=""
-
-cleanup_all() {
-    stop_vm
-    cleanup_remote_scripts "${REMOTE_SCRIPT_DIR}"
-}
-
 case "$ACTION" in
     test)
         validate_config
-        REMOTE_SCRIPT_DIR="$(copy_scripts_to_host)"
-        trap cleanup_all EXIT
-        run_make_on_host "check-deps" "${REMOTE_SCRIPT_DIR}"
-        run_make_on_host "check-base-image" "${REMOTE_SCRIPT_DIR}"
-        boot_vm "${REMOTE_SCRIPT_DIR}"
+        trap stop_vm EXIT
+        check_host_deps
+        check_base_image
+        boot_vm
         run_pytest
         ;;
     build-only)
-        validate_config
-        REMOTE_SCRIPT_DIR="$(copy_scripts_to_host)"
-        trap 'cleanup_remote_scripts "${REMOTE_SCRIPT_DIR}"' EXIT
-        run_make_on_host "check-deps" "${REMOTE_SCRIPT_DIR}"
-        run_make_on_host "build-base" "${REMOTE_SCRIPT_DIR}"
+        echo "ERROR: build-only not supported via remote execution"
+        echo "Run packer directly on VM_HOST to build base images"
+        exit 1
         ;;
     boot)
         validate_config
-        REMOTE_SCRIPT_DIR="$(copy_scripts_to_host)"
-        run_make_on_host "check-base-image" "${REMOTE_SCRIPT_DIR}"
-        boot_vm "${REMOTE_SCRIPT_DIR}"
+        check_base_image
+        boot_vm
         echo ""
         echo "VM is running. Run pytest with: ./vm-test.sh --pytest"
         echo "Stop VM with: ./vm-test.sh --stop"
-        echo "Note: Remote scripts at ${REMOTE_SCRIPT_DIR} will remain until --stop"
         ;;
     pytest)
         run_pytest
         ;;
     stop)
+        validate_config
         stop_vm
         ;;
     shell)
-        validate_config
-        REMOTE_SCRIPT_DIR="$(copy_scripts_to_host)"
-        trap cleanup_all EXIT
-        run_make_on_host "check-base-image" "${REMOTE_SCRIPT_DIR}"
-        run_on_host "cd ${REMOTE_SCRIPT_DIR} && \
-            VM_IMAGE_DIR='${VM_IMAGE_DIR}' \
-            VM_RUN_DIR='${VM_RUN_DIR}' \
-            VM_BRIDGE='${VM_BRIDGE}' \
-            VM_HOSTNAME='${VM_HOSTNAME}' \
-            VM_GUEST_PORT='${VM_GUEST_PORT}' \
-            VM_QEMU_MEMORY='${VM_QEMU_MEMORY}' \
-            VM_QEMU_CPUS='${VM_QEMU_CPUS}' \
-            VM_EXTRA_SSH_KEY='${VM_EXTRA_SSH_KEY:-}' \
-            ./qemu/launch-vm.sh --interactive"
+        echo "ERROR: shell not supported via remote execution"
+        echo "SSH directly to VM_HOST and run ./qemu/launch-vm.sh --interactive"
+        exit 1
         ;;
     clean)
+        validate_config
+        echo "==> Cleaning ephemeral disks on VM_HOST..."
         run_on_host "rm -f '${VM_RUN_DIR}'/overlay-*.qcow2"
         run_on_host "rm -f '${VM_RUN_DIR}'/zfs-disk-*.qcow2"
         run_on_host "rm -f '${VM_RUN_DIR}'/btrfs-disk-*.qcow2"
         run_on_host "rm -f '${VM_RUN_DIR}'/cloud-init-*.iso"
-        run_on_host "rm -rf '${VM_RUN_DIR}'/ssh_keys"
+        echo "  Done"
         ;;
     clean-all)
+        validate_config
+        echo "==> Cleaning all VM artifacts on VM_HOST..."
         run_on_host "rm -f '${VM_RUN_DIR}'/overlay-*.qcow2"
         run_on_host "rm -f '${VM_RUN_DIR}'/zfs-disk-*.qcow2"
         run_on_host "rm -f '${VM_RUN_DIR}'/btrfs-disk-*.qcow2"
         run_on_host "rm -f '${VM_RUN_DIR}'/cloud-init-*.iso"
         run_on_host "rm -rf '${VM_RUN_DIR}'/ssh_keys"
         run_on_host "rm -f '${VM_IMAGE_DIR}'/*.qcow2"
+        echo "  Done"
         ;;
 esac
 
