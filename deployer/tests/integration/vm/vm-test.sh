@@ -145,23 +145,69 @@ validate_config() {
 # Functions
 # ============================================================================
 
+# SSH options for VM_HOST connections
+SSH_OPTS="-o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null"
+
+# Run a command on VM_HOST via SSH
+run_on_host() {
+    ssh ${SSH_OPTS} "${VM_HOST_USER}@${VM_HOST_ADDR}" "$@"
+}
+
+# Copy scripts to VM_HOST and return the remote path
+copy_scripts_to_host() {
+    local remote_dir="/tmp/vm-test-$$"
+    echo "==> Copying scripts to VM_HOST:${remote_dir}..."
+    run_on_host "mkdir -p ${remote_dir}"
+    scp ${SSH_OPTS} -r "${SCRIPT_DIR}"/* "${VM_HOST_USER}@${VM_HOST_ADDR}:${remote_dir}/" >/dev/null
+    echo "${remote_dir}"
+}
+
 run_make() {
     local target="$1"
     make -C "${SCRIPT_DIR}" "$target"
 }
 
+# Run make target on VM_HOST
+run_make_on_host() {
+    local target="$1"
+    local remote_dir="$2"
+    run_on_host "make -C ${remote_dir} ${target}"
+}
+
 boot_vm() {
-    echo "==> Booting VM..."
-    "${SCRIPT_DIR}/qemu/launch-vm.sh" --background
+    local remote_dir="$1"
+    echo "==> Booting VM on ${VM_HOST_ADDR}..."
+
+    # Export config variables for remote script
+    run_on_host "cd ${remote_dir} && \
+        VM_IMAGE_DIR='${VM_IMAGE_DIR}' \
+        VM_RUN_DIR='${VM_RUN_DIR}' \
+        VM_BRIDGE='${VM_BRIDGE}' \
+        VM_HOSTNAME='${VM_HOSTNAME}' \
+        VM_GUEST_PORT='${VM_GUEST_PORT}' \
+        VM_QEMU_MEMORY='${VM_QEMU_MEMORY}' \
+        VM_QEMU_CPUS='${VM_QEMU_CPUS}' \
+        VM_EXTRA_SSH_KEY='${VM_EXTRA_SSH_KEY:-}' \
+        ./qemu/launch-vm.sh --background"
 }
 
 stop_vm() {
-    echo "==> Stopping VM..."
-    pkill -f "qemu-system-x86_64.*test-node-" || true
-    rm -f "${VM_RUN_DIR}"/overlay-*.qcow2
-    rm -f "${VM_RUN_DIR}"/zfs-disk-*.qcow2
-    rm -f "${VM_RUN_DIR}"/btrfs-disk-*.qcow2
-    rm -f "${VM_RUN_DIR}"/cloud-init-*.iso
+    echo "==> Stopping VM on ${VM_HOST_ADDR}..."
+    run_on_host "pkill -f 'qemu-system-x86_64.*test-node-' || true"
+    run_on_host "rm -f '${VM_RUN_DIR}'/overlay-*.qcow2"
+    run_on_host "rm -f '${VM_RUN_DIR}'/zfs-disk-*.qcow2"
+    run_on_host "rm -f '${VM_RUN_DIR}'/btrfs-disk-*.qcow2"
+    run_on_host "rm -f '${VM_RUN_DIR}'/cloud-init-*.iso"
+    # Clean up tap device if it exists
+    run_on_host "sudo /usr/bin/ip link delete tap-vm 2>/dev/null || true"
+}
+
+cleanup_remote_scripts() {
+    local remote_dir="$1"
+    if [[ -n "${remote_dir:-}" ]]; then
+        echo "==> Cleaning up remote scripts..."
+        run_on_host "rm -rf '${remote_dir}'" 2>/dev/null || true
+    fi
 }
 
 run_pytest() {
@@ -183,27 +229,39 @@ run_pytest() {
 # Actions
 # ============================================================================
 
+REMOTE_SCRIPT_DIR=""
+
+cleanup_all() {
+    stop_vm
+    cleanup_remote_scripts "${REMOTE_SCRIPT_DIR}"
+}
+
 case "$ACTION" in
     test)
         validate_config
-        run_make "check-deps"
-        run_make "check-base-image" || run_make "build-base"
-        trap stop_vm EXIT
-        boot_vm
+        REMOTE_SCRIPT_DIR="$(copy_scripts_to_host)"
+        trap cleanup_all EXIT
+        run_make_on_host "check-deps" "${REMOTE_SCRIPT_DIR}"
+        run_make_on_host "check-base-image" "${REMOTE_SCRIPT_DIR}"
+        boot_vm "${REMOTE_SCRIPT_DIR}"
         run_pytest
         ;;
     build-only)
         validate_config
-        run_make "check-deps"
-        run_make "build-base"
+        REMOTE_SCRIPT_DIR="$(copy_scripts_to_host)"
+        trap 'cleanup_remote_scripts "${REMOTE_SCRIPT_DIR}"' EXIT
+        run_make_on_host "check-deps" "${REMOTE_SCRIPT_DIR}"
+        run_make_on_host "build-base" "${REMOTE_SCRIPT_DIR}"
         ;;
     boot)
         validate_config
-        run_make "check-base-image"
-        boot_vm
+        REMOTE_SCRIPT_DIR="$(copy_scripts_to_host)"
+        run_make_on_host "check-base-image" "${REMOTE_SCRIPT_DIR}"
+        boot_vm "${REMOTE_SCRIPT_DIR}"
         echo ""
-        echo "VM is running. Run pytest with: make vm-pytest"
-        echo "Stop VM with: make vm-stop"
+        echo "VM is running. Run pytest with: ./vm-test.sh --pytest"
+        echo "Stop VM with: ./vm-test.sh --stop"
+        echo "Note: Remote scripts at ${REMOTE_SCRIPT_DIR} will remain until --stop"
         ;;
     pytest)
         run_pytest
@@ -212,13 +270,35 @@ case "$ACTION" in
         stop_vm
         ;;
     shell)
-        run_make "shell"
+        validate_config
+        REMOTE_SCRIPT_DIR="$(copy_scripts_to_host)"
+        trap cleanup_all EXIT
+        run_make_on_host "check-base-image" "${REMOTE_SCRIPT_DIR}"
+        run_on_host "cd ${REMOTE_SCRIPT_DIR} && \
+            VM_IMAGE_DIR='${VM_IMAGE_DIR}' \
+            VM_RUN_DIR='${VM_RUN_DIR}' \
+            VM_BRIDGE='${VM_BRIDGE}' \
+            VM_HOSTNAME='${VM_HOSTNAME}' \
+            VM_GUEST_PORT='${VM_GUEST_PORT}' \
+            VM_QEMU_MEMORY='${VM_QEMU_MEMORY}' \
+            VM_QEMU_CPUS='${VM_QEMU_CPUS}' \
+            VM_EXTRA_SSH_KEY='${VM_EXTRA_SSH_KEY:-}' \
+            ./qemu/launch-vm.sh --interactive"
         ;;
     clean)
-        run_make "clean"
+        run_on_host "rm -f '${VM_RUN_DIR}'/overlay-*.qcow2"
+        run_on_host "rm -f '${VM_RUN_DIR}'/zfs-disk-*.qcow2"
+        run_on_host "rm -f '${VM_RUN_DIR}'/btrfs-disk-*.qcow2"
+        run_on_host "rm -f '${VM_RUN_DIR}'/cloud-init-*.iso"
+        run_on_host "rm -rf '${VM_RUN_DIR}'/ssh_keys"
         ;;
     clean-all)
-        run_make "clean-all"
+        run_on_host "rm -f '${VM_RUN_DIR}'/overlay-*.qcow2"
+        run_on_host "rm -f '${VM_RUN_DIR}'/zfs-disk-*.qcow2"
+        run_on_host "rm -f '${VM_RUN_DIR}'/btrfs-disk-*.qcow2"
+        run_on_host "rm -f '${VM_RUN_DIR}'/cloud-init-*.iso"
+        run_on_host "rm -rf '${VM_RUN_DIR}'/ssh_keys"
+        run_on_host "rm -f '${VM_IMAGE_DIR}'/*.qcow2"
         ;;
 esac
 
