@@ -75,17 +75,17 @@ def test_node() -> Iterator[NodeInfo]:
     """
     Provide test node connection info for integration testing.
 
-    Checks for VM environment variables first (VM_TEST_HOST, etc.),
+    Checks for VM environment variables first (VM_GUEST_ADDR, etc.),
     then falls back to TEST_NODE_HOST for legacy compatibility.
 
     When running via 'make vm-pytest', VM env vars are set and tests
     run against the QEMU VM which has Docker, SSH, ZFS, and btrfs.
     """
     # Check for VM test environment (preferred - set by vm-test.sh / docker-compose)
-    vm_host = os.environ.get("VM_TEST_HOST")
-    vm_port = os.environ.get("VM_TEST_PORT")
-    vm_user = os.environ.get("VM_TEST_USER")
-    vm_ssh_key = os.environ.get("VM_TEST_SSH_KEY")
+    vm_host = os.environ.get("VM_GUEST_ADDR")
+    vm_port = os.environ.get("VM_GUEST_PORT")
+    vm_user = os.environ.get("VM_GUEST_USER")
+    vm_ssh_key = os.environ.get("VM_GUEST_SSH_KEY")
 
     if all([vm_host, vm_port, vm_user, vm_ssh_key]):
         ssh_key_path = Path(vm_ssh_key)  # type: ignore[arg-type]
@@ -126,7 +126,7 @@ def test_node() -> Iterator[NodeInfo]:
 
     # No external node configured - skip (DinD fallback removed)
     pytest.skip(
-        "No test node configured. Set VM_TEST_HOST/VM_TEST_PORT/VM_TEST_USER/VM_TEST_SSH_KEY "
+        "No test node configured. Set VM_GUEST_ADDR/VM_GUEST_PORT/VM_GUEST_USER/VM_GUEST_SSH_KEY "
         "or run via 'make vm-pytest'."
     )
 
@@ -179,7 +179,7 @@ def test_fixtures_dir(tmp_path: Path) -> Path:
     so tests can modify fixtures as needed.
     """
     # Determine source fixtures path
-    vm_host = os.environ.get("VM_TEST_HOST")
+    vm_host = os.environ.get("VM_GUEST_ADDR")
     if vm_host:
         # Inside container, fixtures are at /app/deployer/tests/fixtures
         source_fixtures = Path("/app/deployer/tests/fixtures")
@@ -294,10 +294,10 @@ def _validate_vm_infrastructure() -> None:
     import sys
 
     # Check environment variables
-    vm_host = os.environ.get("VM_TEST_HOST")
-    vm_port = os.environ.get("VM_TEST_PORT")
-    vm_user = os.environ.get("VM_TEST_USER")
-    vm_ssh_key = os.environ.get("VM_TEST_SSH_KEY")
+    vm_host = os.environ.get("VM_GUEST_ADDR")
+    vm_port = os.environ.get("VM_GUEST_PORT")
+    vm_user = os.environ.get("VM_GUEST_USER")
+    vm_ssh_key = os.environ.get("VM_GUEST_SSH_KEY")
 
     if not all([vm_host, vm_port, vm_user, vm_ssh_key]):
         # Not running in VM mode, skip validation

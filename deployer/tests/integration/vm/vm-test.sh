@@ -3,7 +3,7 @@
 #
 # This script handles the VM test lifecycle:
 #   1. Boot VM on host (requires KVM)
-#   2. Run pytest in container (connects to VM via VM_TEST_HOST)
+#   2. Run pytest in container (connects to VM via VM_GUEST_ADDR:VM_GUEST_PORT)
 #   3. Stop VM and cleanup
 #
 # Usage:
@@ -76,8 +76,16 @@ stop_vm() {
 run_pytest() {
     echo "==> Running pytest in container..."
     cd "${PROJECT_ROOT}"
-    export VM_TEST_HOST VM_SSH_PORT
-    docker compose -f docker-compose.dev.yml run --rm vm-test
+    export VM_GUEST_ADDR VM_GUEST_PORT VM_GUEST_USER
+
+    # Use host networking when VM_GUEST_ADDR is localhost
+    local compose_files="-f docker-compose.dev.yml"
+    if [[ "${VM_GUEST_ADDR}" == "localhost" ]]; then
+        compose_files="${compose_files} -f docker-compose.vm-local.yml"
+        echo "    Using host networking (VM_GUEST_ADDR=localhost)"
+    fi
+
+    docker compose ${compose_files} run --rm vm-test
 }
 
 # ============================================================================

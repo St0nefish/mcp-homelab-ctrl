@@ -88,9 +88,19 @@ jobs:
     needs: build
     container:
       image: catthehacker/ubuntu:act-latest
+      # Host networking required when VM_HOST_ADDR=localhost (default)
+      # Allows container to SSH to host's sshd via localhost
+      options: --network=host
     env:
-      VM_HOST: ${{ vars.VM_HOST }}
-      VM_USER: ${{ vars.VM_USER }}
+      # VM_HOST_* - The hypervisor running QEMU
+      # Default to localhost (CI runner is on same host as QEMU)
+      VM_HOST_ADDR: ${{ vars.VM_HOST_ADDR || 'localhost' }}
+      VM_HOST_USER: ${{ vars.VM_HOST_USER || 'deployer' }}
+      # QEMU infrastructure paths (on VM_HOST)
+      VM_IMAGE_DIR: ${{ vars.VM_IMAGE_DIR }}
+      VM_RUN_DIR: ${{ vars.VM_RUN_DIR }}
+      VM_BRIDGE: ${{ vars.VM_BRIDGE }}
+      VM_EXTRA_SSH_KEY: ${{ vars.VM_EXTRA_SSH_KEY }}
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -99,12 +109,10 @@ jobs:
         run: |
           mkdir -p ~/.ssh
           chmod 700 ~/.ssh
-          echo "${{ secrets.SSH_KEY_CHARLIE }}" > ~/.ssh/id_rsa
+          echo "${{ secrets.VM_HOST_SSH_KEY }}" > ~/.ssh/id_rsa
           chmod 600 ~/.ssh/id_rsa
-          ssh-keyscan -H $VM_HOST >> ~/.ssh/known_hosts
+          ssh-keyscan -H $VM_HOST_ADDR >> ~/.ssh/known_hosts
 
       - name: Run VM integration tests
-        run: |
-          export VM_SSH_KEY=~/.ssh/id_rsa
-          ./deployer/tests/integration/vm/vm-test.sh
+        run: ./deployer/tests/integration/vm/vm-test.sh
         timeout-minutes: 10

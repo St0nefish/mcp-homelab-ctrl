@@ -8,7 +8,7 @@ VM-based integration tests validate the deployer against real ZFS/btrfs filesyst
 
 ### Named Volume: `homelab-deployer`
 
-Project-specific volume (avoids collisions on shared Docker host like charlie):
+Project-specific volume (avoids collisions on shared Docker host):
 - Persists git checkout between CI runs for faster fetch+reset vs full clone
 - Shared between ci-test and deployer containers
 - Single Gitea runner means no concurrent job conflicts
@@ -58,11 +58,14 @@ fi
 
 ```
 1. Build deployer image
-2. SSH to VM_HOST → boot VM
-3. docker compose -f docker-compose.vm-test.yml run ci-test
-   └─ pytest runs, spawns deployer containers via shared volume
-4. SSH to VM_HOST → stop VM (always, even on failure)
+2. SSH to VM_HOST_ADDR → boot VM via QEMU
+3. Run vm-test.sh which:
+   └─ docker compose -f docker-compose.dev.yml [-f docker-compose.vm-local.yml] run vm-test
+   └─ pytest connects to VM_GUEST_ADDR:VM_GUEST_PORT
+4. Stop VM and cleanup (always, even on failure)
 ```
+
+When `VM_HOST_ADDR=localhost` (default), containers use `--network=host` so SSH to localhost reaches the Docker host.
 
 ## Test Fixtures
 
@@ -110,9 +113,13 @@ See @CLAUDE.md for:
 
 ## Environment Variables
 
-Required:
-- `VM_HOST` - Hostname where QEMU runs (e.g., `charlie.local.example.org`)
+### VM_HOST_* - The hypervisor running QEMU
 
-Optional:
-- `VM_USER` - SSH user for VM_HOST (default: current user)
-- `VM_SSH_KEY` - SSH key for VM_HOST (default: `~/.ssh/id_rsa`)
+- `VM_HOST_ADDR` - Hostname of QEMU host (default: `localhost`)
+- `VM_HOST_USER` - SSH user for QEMU host (default: `deployer`)
+
+### VM_GUEST_* - The test VM guest
+
+- `VM_GUEST_ADDR` - Hostname to reach VM (default: `localhost` via port forward)
+- `VM_GUEST_PORT` - SSH port for VM (default: `2222`)
+- `VM_GUEST_USER` - SSH user inside VM (default: `deploy`)

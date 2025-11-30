@@ -8,50 +8,43 @@
 ## CRITICAL: DO NOT TOUCH PRIMARY NETWORK INTERFACES
 
 **NEVER** run commands that modify the host's primary network interfaces:
-- **DO NOT** enable promiscuous mode on eth1 or eth1.2
-- **DO NOT** create bridges using eth1 or eth1.2 as bridge ports
-- **DO NOT** change IP configuration on eth1, eth1.2, or any interface the host uses for connectivity
+- **DO NOT** enable promiscuous mode on production interfaces
+- **DO NOT** create bridges using production interfaces as bridge ports
+- **DO NOT** change IP configuration on interfaces the host uses for connectivity
 - **DO NOT** run `brctl addif` or `ip link set master` on production interfaces
 
-These interfaces provide SSH access to charlie. Breaking them requires physical console access to fix.
+These interfaces provide SSH access to the host. Breaking them requires physical console access to fix.
 
 The ONLY interface you may modify is the tap device itself (tap-vm). If networking doesn't work, document the issue and ask the user - DO NOT attempt workarounds that touch primary interfaces.
 
-The bridge (br-ci0) was set up manually by the user and must not be modified.
-
-## Critical: No "Local Mode" - Always Use VM_HOST
-
-**DO NOT** create special handling for "local" vs "remote" execution. There is ONE code path:
-
-1. Set `VM_HOST` to a resolvable hostname (e.g., `charlie.local.example.org`)
-2. SSH to `VM_HOST` to run QEMU commands
-3. Test container connects to `VM_HOST:2222` for the VM
-
-This works identically whether:
-- You're running tests from charlie itself (VM_HOST=charlie.local.example.org)
-- You're running tests from CI on charlie (VM_HOST=charlie.local.example.org)
-- You're running tests from a different machine (VM_HOST=charlie.local.example.org)
-
-## Why No Local Mode?
-
-Previous attempts to add "local mode" optimizations have failed repeatedly:
-
-1. **`localhost` from a container means the container, not the host** - This is the fundamental problem. Any code that tries to use `localhost` for "local" execution will break when running in Docker.
-
-2. **`host.docker.internal` is fragile** - It requires `extra_hosts` configuration, doesn't work consistently across Docker versions/platforms, and adds complexity for zero benefit.
-
-3. **SSH to yourself works fine** - SSHing to `charlie.local.example.org` from charlie has negligible overhead and uses the exact same code path as remote execution.
-
-4. **One code path = fewer bugs** - Every "optimization" for local mode doubles the test surface and creates edge cases.
-
 ## Environment Variables
 
-Required:
-- `VM_HOST` - The resolvable hostname where QEMU runs (e.g., `charlie.local.example.org`)
+There are two SSH targets with separate configuration:
 
-Optional:
-- `VM_USER` - SSH user for VM_HOST (default: current user)
-- `VM_SSH_KEY` - SSH key for VM_HOST (default: `~/.ssh/id_rsa`)
+### VM_HOST_* - The hypervisor running QEMU
+
+Where we SSH to execute QEMU commands (boot/stop VM):
+
+- `VM_HOST_ADDR` - Hostname of QEMU host (default: `localhost`)
+- `VM_HOST_USER` - SSH user for QEMU host (default: `deployer`)
+
+### VM_GUEST_* - The test VM guest
+
+Where the deployer SSHes to deploy test projects:
+
+- `VM_GUEST_ADDR` - Hostname to reach VM (default: `localhost` via port forward)
+- `VM_GUEST_PORT` - SSH port (default: `2222`)
+- `VM_GUEST_USER` - SSH user inside VM (default: `deploy`)
+
+## Localhost Mode with Host Networking
+
+When `VM_HOST_ADDR=localhost` (the default), the CI container uses `--network=host` so that:
+1. SSH to `localhost` reaches the Docker host's sshd (not the container)
+2. The pytest container can reach `localhost:2222` (QEMU's port forward)
+
+This is handled automatically by:
+- CI workflow: `options: --network=host` on the container
+- vm-test.sh: Adds `-f docker-compose.vm-local.yml` when `VM_GUEST_ADDR=localhost`
 
 ## Running Tests
 
@@ -73,8 +66,8 @@ The VM has two network interfaces for different access patterns:
 - **Interface**: `eth-lan`
 - **MAC**: `52:54:00:00:00:02`
 - **Purpose**: Direct LAN access via host bridge
-- **Access**: Via DHCP-assigned hostname (e.g., `deployer-vm.local.example.org`)
-- **DHCP**: External network DHCP server (via br-ci0 bridge)
+- **Access**: Via DHCP-assigned hostname
+- **DHCP**: External network DHCP server (via bridge)
 - **Use case**: Interactive debugging, accessing from other machines
 
 ### Why Two NICs?

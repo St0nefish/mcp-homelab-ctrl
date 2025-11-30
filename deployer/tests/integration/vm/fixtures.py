@@ -7,11 +7,11 @@ enabling tests that require ZFS, btrfs, or other kernel-level features.
 The VM lifecycle is managed by vm-test.sh on the host. Pytest runs inside
 a container and connects to the VM via SSH.
 
-Required environment variables (set by vm-test.sh):
-    VM_TEST_HOST: SSH host (usually localhost)
-    VM_TEST_PORT: SSH port (usually 2223)
-    VM_TEST_USER: SSH user (usually deploy)
-    VM_TEST_SSH_KEY: Path to SSH private key
+Required environment variables (set by vm-test.sh via docker-compose):
+    VM_GUEST_ADDR: SSH host (usually localhost via port forward)
+    VM_GUEST_PORT: SSH port (usually 2222)
+    VM_GUEST_USER: SSH user (usually deploy)
+    VM_GUEST_SSH_KEY: Path to SSH private key
 
 Usage:
     @pytest.mark.zfs
@@ -102,11 +102,11 @@ def vm_test_node() -> Iterator[VMNodeInfo]:
 
     Yields VMNodeInfo with same interface as NodeInfo (host, user, port, ssh_key_path).
     """
-    # Get connection info from environment (set by vm-test.sh)
-    host = os.environ.get("VM_TEST_HOST")
-    port_str = os.environ.get("VM_TEST_PORT")
-    user = os.environ.get("VM_TEST_USER")
-    ssh_key = os.environ.get("VM_TEST_SSH_KEY")
+    # Get connection info from environment (set by vm-test.sh via docker-compose)
+    host = os.environ.get("VM_GUEST_ADDR")
+    port_str = os.environ.get("VM_GUEST_PORT")
+    user = os.environ.get("VM_GUEST_USER")
+    ssh_key = os.environ.get("VM_GUEST_SSH_KEY")
 
     if not all([host, port_str, user, ssh_key]):
         pytest.skip(
