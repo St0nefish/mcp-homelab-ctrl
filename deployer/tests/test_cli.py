@@ -116,6 +116,23 @@ class TestDeployProjectCommand:
         result = runner.invoke(cli, ["deploy", "project", "testnode"])
         assert result.exit_code != 0
 
+    def test_deploy_project_base_dir(self, tmp_path: Path) -> None:
+        """Test deploy project with --base-dir flag."""
+        runner = CliRunner()
+
+        with patch("deployer.cli.Deployer") as mock_deployer_class:
+            mock_deployer = MagicMock()
+            mock_deployer_class.return_value = mock_deployer
+
+            result = runner.invoke(
+                cli,
+                ["deploy", "project", "testnode", "myapp", "--base-dir", str(tmp_path)],
+            )
+
+            config = mock_deployer_class.call_args[0][0]
+            assert config.base_dir == tmp_path
+            mock_deployer.deploy.assert_called_once()
+
 
 class TestDeployNodeCommand:
     """Tests for deploy node command."""
@@ -142,6 +159,22 @@ class TestDeployNodeCommand:
 
         result = runner.invoke(cli, ["deploy", "node"])
         assert result.exit_code != 0
+
+    def test_deploy_node_base_dir(self, tmp_path: Path) -> None:
+        """Test deploy node with --base-dir flag."""
+        runner = CliRunner()
+
+        with patch("deployer.cli.NodeDeployer") as mock_deployer_class:
+            mock_deployer = MagicMock()
+            mock_deployer_class.return_value = mock_deployer
+
+            result = runner.invoke(
+                cli, ["deploy", "node", "testnode", "--base-dir", str(tmp_path)]
+            )
+
+            config = mock_deployer_class.call_args[0][0]
+            assert config.base_dir == tmp_path
+            mock_deployer.deploy_all.assert_called_once()
 
 
 class TestValidateCommand:

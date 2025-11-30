@@ -13,6 +13,7 @@ from .conftest import NodeInfo
 
 
 @pytest.mark.integration
+@pytest.mark.dind
 class TestSSHConnect:
     """Tests for SSH connectivity."""
 
@@ -41,6 +42,7 @@ class TestSSHConnect:
 
 
 @pytest.mark.integration
+@pytest.mark.dind
 class TestSSHRunCommand:
     """Tests for running remote commands via SSH."""
 
@@ -135,6 +137,7 @@ class TestSSHRunCommand:
 
 
 @pytest.mark.integration
+@pytest.mark.dind
 class TestSSHRsync:
     """Tests for rsync file transfer."""
 
@@ -240,6 +243,7 @@ class TestSSHRsync:
 
 
 @pytest.mark.integration
+@pytest.mark.dind
 class TestSSHWriteFile:
     """Tests for writing files to remote host."""
 
@@ -348,6 +352,7 @@ class TestSSHWriteFile:
 
 
 @pytest.mark.integration
+@pytest.mark.dind
 class TestSSHPrepareDirectory:
     """Tests for preparing directories on remote host."""
 

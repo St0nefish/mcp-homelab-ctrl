@@ -91,6 +91,8 @@ def zfs_manager(ssh_client: SSHClient) -> ZFSManager:
     return ZFSManager(ssh=ssh_client)
 
 
+@pytest.mark.integration
+@pytest.mark.vm
 @pytest.mark.zfs
 class TestPrepareDatasets:
     """Integration tests for prepare_datasets method."""
@@ -214,6 +216,8 @@ class TestPrepareDatasets:
             run_ssh_cmd(vm_test_node, f"sudo zfs destroy -r {parent_name}")
 
 
+@pytest.mark.integration
+@pytest.mark.vm
 @pytest.mark.zfs
 class TestSnapshotDatasets:
     """Integration tests for snapshot operations."""
@@ -285,6 +289,8 @@ class TestSnapshotDatasets:
             run_ssh_cmd(vm_test_node, f"sudo zfs destroy -r {dataset_name}")
 
 
+@pytest.mark.integration
+@pytest.mark.vm
 @pytest.mark.zfs
 class TestRollbackSnapshot:
     """Integration tests for rollback operations."""
@@ -326,6 +332,8 @@ class TestRollbackSnapshot:
             run_ssh_cmd(vm_test_node, f"sudo zfs destroy -r {dataset_name}")
 
 
+@pytest.mark.integration
+@pytest.mark.vm
 @pytest.mark.zfs
 class TestCleanupSnapshots:
     """Integration tests for snapshot cleanup."""

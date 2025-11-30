@@ -24,6 +24,7 @@ if TYPE_CHECKING:
 
 
 @pytest.mark.integration
+@pytest.mark.dind
 class TestDockerHealthcheck:
     """Integration tests for Docker healthcheck type."""
 
@@ -164,6 +165,7 @@ class TestDockerHealthcheck:
 
 
 @pytest.mark.integration
+@pytest.mark.dind
 class TestCommandSSHHealthcheck:
     """Integration tests for command-ssh healthcheck type."""
 
@@ -262,6 +264,7 @@ class TestCommandSSHHealthcheck:
 
 
 @pytest.mark.integration
+@pytest.mark.dind
 class TestImageDigestCapture:
     """Integration tests for image digest capture."""
 
@@ -344,6 +347,7 @@ class TestImageDigestCapture:
 
 
 @pytest.mark.integration
+@pytest.mark.dind
 class TestCreateHealthcheckFactory:
     """Integration tests for healthcheck factory function."""
 

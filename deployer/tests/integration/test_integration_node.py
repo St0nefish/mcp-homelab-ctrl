@@ -13,6 +13,7 @@ from .conftest import NodeInfo
 
 
 @pytest.mark.integration
+@pytest.mark.dind
 class TestNodeDeployAll:
     """Tests for deploying all projects on a node."""
 
@@ -116,6 +117,7 @@ class TestNodeDeployAll:
 
 
 @pytest.mark.integration
+@pytest.mark.dind
 class TestNodeDeployPriorityOrder:
     """Tests for priority-based deployment ordering."""
 
@@ -145,6 +147,7 @@ class TestNodeDeployPriorityOrder:
 
 
 @pytest.mark.integration
+@pytest.mark.dind
 class TestNodeDeploySkipsDisabled:
     """Tests for skipping disabled projects during node deployment."""
 
@@ -173,6 +176,7 @@ class TestNodeDeploySkipsDisabled:
 
 
 @pytest.mark.integration
+@pytest.mark.dind
 class TestNodeDeployContinuesOnFailure:
     """Tests for deployment continuation after failures."""
 

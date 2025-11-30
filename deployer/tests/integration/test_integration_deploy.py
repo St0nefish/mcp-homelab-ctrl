@@ -15,6 +15,7 @@ SSH_TIMEOUT = 60
 
 
 @pytest.mark.integration
+@pytest.mark.dind
 class TestDeployBasicProject:
     """Tests for basic project deployment."""
 
@@ -151,6 +152,7 @@ class TestDeployBasicProject:
 
 
 @pytest.mark.integration
+@pytest.mark.dind
 class TestDeployWithEnvVars:
     """Tests for deployment with environment variables."""
 
@@ -247,6 +249,7 @@ class TestDeployWithEnvVars:
 
 
 @pytest.mark.integration
+@pytest.mark.dind
 class TestDeployUpdatesExisting:
     """Tests for updating existing deployments."""
 
@@ -361,6 +364,7 @@ class TestDeployUpdatesExisting:
 
 
 @pytest.mark.integration
+@pytest.mark.dind
 class TestDeploySkipsDisabled:
     """Tests for skipping disabled projects."""
 
