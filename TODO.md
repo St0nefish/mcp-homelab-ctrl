@@ -4,36 +4,31 @@
 
 ## VM Integration Tests
 
-See @deployer/tests/integration/vm/ARCHITECTURE.md for full design.
+See `deployer/tests/integration/vm/ARCHITECTURE.md` for full design.
 
-### Container Infrastructure
-- [ ] Create `docker-compose.vm-test.yml` with shared `homelab-deployer` volume
-- [ ] `ci-test` service: dev image + Docker socket + pytest
-- [ ] `deployer` service: production image, mounts volume at `/deploy`
+**Completed:**
+- VM infrastructure working in CI/CD
+- QEMU lifecycle via `vm-test.sh` (--boot, --stop, --wait-ssh, --pytest)
+- Base Ubuntu image with ZFS/btrfs/Docker
+- SSH key injection via cloud-init
+- Gated releases (integration tests must pass)
 
 ### Test Fixtures
 - [ ] Create `deployer/tests/integration/vm/fixtures/project-v1/`
 - [ ] Create `deployer/tests/integration/vm/fixtures/project-v2/`
 - [ ] Create `deployer/tests/integration/vm/fixtures/project-v2-broken/`
 
-### QEMU Lifecycle Scripts
-- [ ] `vm-boot.sh` - SSH to VM_HOST, run QEMU, wait for SSH ready
-- [ ] `vm-stop.sh` - SSH to VM_HOST, stop QEMU, cleanup disks
+### Rollback Tests
+- [ ] `test_deploy_fresh_zfs` - Fresh deployment with ZFS datasets
+- [ ] `test_deploy_fresh_btrfs` - Fresh deployment with btrfs
+- [ ] `test_update_zfs` - Update existing deployment
+- [ ] `test_update_btrfs` - Update existing deployment
+- [ ] `test_rollback_zfs` - Healthcheck failure triggers ZFS rollback
+- [ ] `test_rollback_btrfs` - Healthcheck failure triggers btrfs rollback
 
-### Tests
-- [ ] `test_deploy_fresh_zfs`
-- [ ] `test_deploy_fresh_btrfs`
-- [ ] `test_update_zfs`
-- [ ] `test_update_btrfs`
-- [ ] `test_rollback_zfs`
-- [ ] `test_rollback_btrfs`
-
-## Rollback
+## Rollback Implementation
 - [ ] Git-based rollback - Default strategy, checkout prior commit + redeploy
 - [ ] Btrfs snapshot support - Alternative to ZFS for non-ZFS nodes
-
-## Infrastructure
-- [ ] Self-hosted Gitea runner on charlie for VM tests
 
 ## Features
 - [ ] Web dashboard - Deployment status, history, one-click rollback

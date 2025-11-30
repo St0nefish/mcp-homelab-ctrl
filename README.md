@@ -8,7 +8,7 @@ A type-safe, Python-based deployment system for managing Docker Compose stacks a
 - **SSH Support**: Both SSH agent (1Password) and explicit keys
 - **Priority Ordering**: Deploy infrastructure projects before applications
 - **ZFS Management**: Automatic dataset creation and configuration
-- **Environment Merging**: Four-level hierarchy (global → node → project → secrets)
+- **Environment Merging**: Four-level hierarchy (global → node → path → project)
 - **Rich Output**: Colored, formatted console output
 - **Service Selection**: Deploy subset of compose services
 
@@ -81,7 +81,19 @@ Deploy ALL enabled projects on a node in priority order.
 
 ```bash
 homelab-deploy deploy node charlie
+
+# With CI state tracking (skips unchanged projects)
+homelab-deploy deploy node charlie --ci
+
+# Control image pulling
+homelab-deploy deploy node charlie --pull      # Force pull all
+homelab-deploy deploy node charlie --no-pull   # Skip all pulls
 ```
+
+The `--ci` flag enables state tracking via Gitea commit statuses:
+- Tracks deployment status per project at each commit
+- Skips projects whose files haven't changed since last successful deploy
+- Propagates status forward to new commits automatically
 
 ### `homelab-deploy validate <node> <project>`
 
@@ -114,6 +126,7 @@ Deployment configuration:
 ```json
 {
   "enabled": true,
+  "pull": true,
   "path": "/fast/docker/data/myproject",
   "owner": "stonefish",
   "group": "stonefish",
@@ -130,9 +143,20 @@ Deployment configuration:
         "quota": "1T"
       }
     }
-  ]
+  ],
+  "healthcheck": {
+    "type": "docker",
+    "timeout": 60,
+    "interval": 2
+  },
+  "snapshots": {
+    "keep": 5,
+    "prefix": "deploy"
+  }
 }
 ```
+
+See [docs/configuration.md](docs/configuration.md) for all options including healthcheck types (docker, container, command, command-ssh).
 
 ## Architecture
 
@@ -140,19 +164,19 @@ Deployment configuration:
 
 - **`deployer/cli.py`** - Click-based CLI interface
 - **`deployer/config.py`** - Pydantic configuration models
-- **`deployer/deployment.py`** - Main deployment orchestration
-- **`deployer/ssh.py`** - SSH operations using subprocess
-- **`deployer/zfs.py`** - ZFS dataset management
+- **`deployer/run_config.py`** - Runtime configuration (single source of truth)
+- **`deployer/deployment.py`** - Single project deployment orchestration
+- **`deployer/node_deployment.py`** - Multi-project node orchestration
+- **`deployer/ssh.py`** - SSH operations with connection multiplexing
+- **`deployer/docker.py`** - Docker Compose operations
+- **`deployer/zfs.py`** - ZFS dataset and snapshot management
+- **`deployer/healthcheck.py`** - Healthcheck runners (docker, container, command, ssh)
 - **`deployer/env_merger.py`** - Environment variable merging
 - **`deployer/validation.py`** - Docker Compose validation
+- **`deployer/git.py`** - Git operations for state tracking
+- **`deployer/gitea.py`** - Gitea commit status API client
+- **`deployer/exceptions.py`** - Exception hierarchy
 - **`deployer/output.py`** - Rich console output
-
-### Remote Utilities
-
-Scripts synced to `/opt/homelab/bin/` on target nodes:
-
-- **`remote/zfs_manager.py`** - ZFS operations
-- **`remote/docker_manager.py`** - Docker Compose operations
 
 ### Type Safety
 
@@ -179,26 +203,32 @@ class ProjectConfig(BaseModel):
 
 ## Testing
 
-### Test Infrastructure
+All tests run inside Docker containers. Never run pytest, mypy, or other tools directly on the host.
 
-Docker-based test environment:
-
-```bash
-cd test-infra
-./test-deployment.sh
-```
-
-See `test-infra/README.md` for complete testing guide.
-
-### Unit Tests
+### Make Targets
 
 ```bash
-# Run all tests
-make test
-
-# Type checking only
-make typecheck
+make test              # Run all tests (unit + integration)
+make test-typecheck    # Run mypy type checking
+make test-unit         # Run unit tests only (includes typecheck)
+make test-integration  # Run integration tests (DinD)
 ```
+
+### VM-Based Integration Tests
+
+For ZFS/btrfs rollback testing, VM-based tests run against real QEMU virtual machines:
+
+```bash
+make vm-test           # Full cycle: boot VM, run tests, stop VM
+make vm-build          # Build base VM image only
+make vm-boot           # Boot VM
+make vm-pytest         # Run pytest against running VM
+make vm-stop           # Stop VM
+make vm-shell          # SSH into VM for debugging
+make vm-clean          # Clean ephemeral VM disks
+```
+
+See `deployer/tests/integration/vm/` for VM test architecture documentation.
 
 ## CI/CD Integration
 

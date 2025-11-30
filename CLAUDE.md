@@ -40,14 +40,19 @@ Each project has a `deploy.json` file with these fields:
   "group": "group",
   "priority": 1,          // Lower = deploy first (default: 1)
   "services": [],         // Specific services to deploy (default: all)
-  "datasets": []          // ZFS datasets to create
+  "datasets": [],         // ZFS datasets to create
+  "healthcheck": {},      // Optional healthcheck config (docker, container, command, command-ssh)
+  "snapshots": {          // ZFS snapshot retention (default: keep 5)
+    "keep": 5,
+    "prefix": "deploy"
+  }
 }
 ```
 
 ## Key Features
 
 - Git-crypt support for encrypted .env files (`unlock-secrets` command)
-- Simple 3-tier env hierarchy: `global.env` → `nodes/{node}/node.env` → `nodes/{node}/{project}/project.env`
+- 3-file env hierarchy with auto-injection: `global.env` → `node.env` → `project.env` (plus `PROJECT_BASE_PATH` from deploy.json)
 - All .env files can be git-crypt encrypted (no separate secrets/ directory)
 - Docker Compose deployment with change detection
 - Image pulling with project-level control (`"pull": false` in deploy.json)
