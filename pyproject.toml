@@ -49,6 +49,7 @@ markers = [
     "vm: marks tests that run against QEMU VM",
     "zfs: marks tests that require ZFS filesystem",
     "btrfs: marks tests that require btrfs filesystem",
+    "deployment: marks tests that exercise full deployment flow",
 ]
 
 [tool.coverage.run]
