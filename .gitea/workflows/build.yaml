@@ -10,6 +10,11 @@ on:
       - '.claude/**'
       - 'deployer/tests/integration/dind/**'
 
+# Never cancel running builds - cleanup steps must complete
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
 jobs:
   build:
     runs-on: ubuntu-latest
