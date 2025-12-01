@@ -66,7 +66,7 @@ class Deployer:
             self._node_config.port,
         )
         self._zfs: ZFSManager = ZFSManager(self._ssh)
-        self._validator: ComposeValidator = ComposeValidator(self._node, self._project)
+        self._validator: ComposeValidator = ComposeValidator(config)
         self._env_merger: EnvMerger = EnvMerger()
 
     def deploy(

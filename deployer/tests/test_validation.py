@@ -10,22 +10,32 @@ import pytest
 
 from deployer.config import NodeName, ProjectName
 from deployer.exceptions import ValidationError
+from deployer.run_config import RunConfig
 from deployer.validation import ComposeValidator
+
+
+def make_config(
+    tmp_path: Path,
+    node: str = "testnode",
+    project: str = "testproject",
+) -> RunConfig:
+    """Create a RunConfig for testing."""
+    return RunConfig(
+        node=NodeName(node),
+        project=ProjectName(project),
+        base_dir=tmp_path,
+    )
 
 
 class TestComposeValidatorInit:
     """Tests for ComposeValidator initialization."""
 
-    def test_init_sets_compose_path(self) -> None:
+    def test_init_sets_compose_path(self, tmp_path: Path) -> None:
         """Test that compose file path is set correctly."""
-        validator = ComposeValidator(
-            node=NodeName("charlie"),
-            project=ProjectName("media"),
-        )
+        config = make_config(tmp_path, node="charlie", project="media")
+        validator = ComposeValidator(config)
 
-        assert validator._node == "charlie"
-        assert validator._project == "media"
-        assert validator._compose_file == Path("nodes/charlie/media/docker-compose.yml")
+        assert validator._compose_file == tmp_path / "nodes/charlie/media/docker-compose.yml"
 
 
 class TestValidate:
@@ -39,13 +49,7 @@ class TestValidate:
         compose_file = compose_dir / "docker-compose.yml"
         compose_file.write_text("version: '3'\nservices:\n  web:\n    image: nginx\n")
 
-        validator = ComposeValidator(
-            node=NodeName("testnode"),
-            project=ProjectName("testproject"),
-        )
-
-        # Patch the compose file path to use our temp file
-        validator._compose_file = compose_file
+        validator = ComposeValidator(make_config(tmp_path))
 
         mock_result = MagicMock()
         mock_result.returncode = 0
@@ -62,12 +66,9 @@ class TestValidate:
             assert call_args[1] == "compose"
             assert "-f" in call_args
 
-    def test_validate_file_not_found(self) -> None:
+    def test_validate_file_not_found(self, tmp_path: Path) -> None:
         """Test validation fails when compose file doesn't exist."""
-        validator = ComposeValidator(
-            node=NodeName("nonexistent"),
-            project=ProjectName("project"),
-        )
+        validator = ComposeValidator(make_config(tmp_path, node="nonexistent", project="project"))
 
         with pytest.raises(ValidationError):
             validator.validate()
@@ -79,11 +80,7 @@ class TestValidate:
         compose_file = compose_dir / "docker-compose.yml"
         compose_file.write_text("version: '3'\nservices:\n  web:\n    image: nginx\n")
 
-        validator = ComposeValidator(
-            node=NodeName("testnode"),
-            project=ProjectName("testproject"),
-        )
-        validator._compose_file = compose_file
+        validator = ComposeValidator(make_config(tmp_path))
 
         # Simulate stderr with variable warnings but no real errors
         mock_result = MagicMock()
@@ -105,11 +102,7 @@ class TestValidate:
         compose_file = compose_dir / "docker-compose.yml"
         compose_file.write_text("invalid yaml content: [\n")
 
-        validator = ComposeValidator(
-            node=NodeName("testnode"),
-            project=ProjectName("testproject"),
-        )
-        validator._compose_file = compose_file
+        validator = ComposeValidator(make_config(tmp_path))
 
         mock_result = MagicMock()
         mock_result.returncode = 1
@@ -127,11 +120,7 @@ class TestValidate:
         compose_file = compose_dir / "docker-compose.yml"
         compose_file.write_text("version: '3'\nservices:\n  web:\n    image: nginx\n")
 
-        validator = ComposeValidator(
-            node=NodeName("testnode"),
-            project=ProjectName("testproject"),
-        )
-        validator._compose_file = compose_file
+        validator = ComposeValidator(make_config(tmp_path))
 
         # Return code 0 but with critical error in stderr
         mock_result = MagicMock()
@@ -150,11 +139,7 @@ class TestValidate:
         compose_file = compose_dir / "docker-compose.yml"
         compose_file.write_text("version: '3'\nservices:\n  web:\n    image: nginx\n")
 
-        validator = ComposeValidator(
-            node=NodeName("testnode"),
-            project=ProjectName("testproject"),
-        )
-        validator._compose_file = compose_file
+        validator = ComposeValidator(make_config(tmp_path))
 
         mock_result = MagicMock()
         mock_result.returncode = 0
@@ -172,11 +157,7 @@ class TestValidate:
         compose_file = compose_dir / "docker-compose.yml"
         compose_file.write_text("version: '3'\nservices:\n  web:\n    image: nginx\n")
 
-        validator = ComposeValidator(
-            node=NodeName("testnode"),
-            project=ProjectName("testproject"),
-        )
-        validator._compose_file = compose_file
+        validator = ComposeValidator(make_config(tmp_path))
 
         mock_result = MagicMock()
         mock_result.returncode = 0
@@ -194,11 +175,7 @@ class TestValidate:
         compose_file = compose_dir / "docker-compose.yml"
         compose_file.write_text("version: '3'\nservices:\n  web:\n    image: nginx\n")
 
-        validator = ComposeValidator(
-            node=NodeName("testnode"),
-            project=ProjectName("testproject"),
-        )
-        validator._compose_file = compose_file
+        validator = ComposeValidator(make_config(tmp_path))
 
         mock_result = MagicMock()
         mock_result.returncode = 0
@@ -216,11 +193,7 @@ class TestValidate:
         compose_file = compose_dir / "docker-compose.yml"
         compose_file.write_text("version: '3'\nservices:\n  web:\n    image: nginx\n")
 
-        validator = ComposeValidator(
-            node=NodeName("testnode"),
-            project=ProjectName("testproject"),
-        )
-        validator._compose_file = compose_file
+        validator = ComposeValidator(make_config(tmp_path))
 
         with patch("deployer.validation.subprocess.run", side_effect=FileNotFoundError()):
             with pytest.raises(ValidationError):
@@ -233,11 +206,7 @@ class TestValidate:
         compose_file = compose_dir / "docker-compose.yml"
         compose_file.write_text("version: '3'\nservices:\n  web:\n    image: nginx\n")
 
-        validator = ComposeValidator(
-            node=NodeName("testnode"),
-            project=ProjectName("testproject"),
-        )
-        validator._compose_file = compose_file
+        validator = ComposeValidator(make_config(tmp_path))
 
         with patch("deployer.validation.subprocess.run", side_effect=RuntimeError("Unexpected error")):
             with pytest.raises(ValidationError):
@@ -250,11 +219,7 @@ class TestValidate:
         compose_file = compose_dir / "docker-compose.yml"
         compose_file.write_text("version: '3'\nservices:\n  web:\n    image: nginx\n")
 
-        validator = ComposeValidator(
-            node=NodeName("testnode"),
-            project=ProjectName("testproject"),
-        )
-        validator._compose_file = compose_file
+        validator = ComposeValidator(make_config(tmp_path))
 
         mock_result = MagicMock()
         mock_result.returncode = 1

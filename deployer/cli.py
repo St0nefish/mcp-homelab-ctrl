@@ -144,17 +144,26 @@ def deploy_node(
 @cli.command()
 @click.argument("node", type=str)
 @click.argument("project", type=str)
-def validate(node: str, project: str) -> None:
+@click.option(
+    "--base-dir",
+    type=click.Path(exists=True, path_type=Path),
+    default=None,
+    help="Base directory for configuration files (default: current directory)",
+)
+def validate(node: str, project: str, base_dir: Path | None) -> None:
     """
     Validate docker-compose file.
 
     Examples:
         homelab-deploy validate charlie media
     """
-    node_name = NodeName(node)
-    project_name = ProjectName(project)
+    config = RunConfig(
+        node=NodeName(node),
+        project=ProjectName(project),
+        base_dir=base_dir,
+    )
 
-    validator = ComposeValidator(node_name, project_name)
+    validator = ComposeValidator(config)
     validator.validate()
 
 

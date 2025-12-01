@@ -191,9 +191,10 @@ class TestValidateCommand:
             result = runner.invoke(cli, ["validate", "testnode", "myapp"])
 
             mock_validator_class.assert_called_once()
-            call_args = mock_validator_class.call_args[0]
-            assert call_args[0] == "testnode"
-            assert call_args[1] == "myapp"
+            # ComposeValidator now takes a RunConfig
+            config = mock_validator_class.call_args[0][0]
+            assert config.node == "testnode"
+            assert config.project == "myapp"
 
             mock_validator.validate.assert_called_once()
 

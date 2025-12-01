@@ -5,25 +5,25 @@ from __future__ import annotations
 import subprocess
 from pathlib import Path
 
-from .config import NodeName, ProjectName
 from .exceptions import ValidationError
 from .output import fatal, log_step, log_success
+from .run_config import RunConfig
 
 
 class ComposeValidator:
     """Validates Docker Compose files."""
 
-    def __init__(self, node: NodeName, project: ProjectName) -> None:
+    def __init__(self, config: RunConfig) -> None:
         """
         Initialize validator.
 
         Args:
-            node: Node name
-            project: Project name
+            config: Runtime configuration (must have node and project set)
         """
-        self._node: NodeName = node
-        self._project: ProjectName = project
-        self._compose_file: Path = Path(f"nodes/{node}/{project}/docker-compose.yml")
+        self._config = config
+        self._compose_file: Path = (
+            config.root_dir / f"nodes/{config.node}/{config.project}/docker-compose.yml"
+        )
 
     def validate(self) -> None:
         """
