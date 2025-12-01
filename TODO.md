@@ -14,6 +14,9 @@ See `deployer/tests/integration/vm/ARCHITECTURE.md` for full design.
 - Gated releases (integration tests must pass)
 
 ### Test Fixtures
+
+See `.claude/plans/vm-test-fixtures.md` for detailed fixture design and coverage analysis.
+
 - [ ] Create `deployer/tests/integration/vm/fixtures/project-v1/`
 - [ ] Create `deployer/tests/integration/vm/fixtures/project-v2/`
 - [ ] Create `deployer/tests/integration/vm/fixtures/project-v2-broken/`

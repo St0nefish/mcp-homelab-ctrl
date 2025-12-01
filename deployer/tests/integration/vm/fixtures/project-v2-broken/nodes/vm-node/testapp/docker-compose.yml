@@ -1,0 +1,34 @@
+services:
+  web:
+    image: nginx:1.26-alpine
+    container_name: testapp-web
+    ports:
+      - "8080:80"
+    volumes:
+      - ${PROJECT_BASE_PATH}/html:/usr/share/nginx/html:ro
+      - /testpool/testapp-data:/data
+    environment:
+      - APP_VERSION=v2-broken
+      - GLOBAL_VAR=${GLOBAL_VAR}
+      - NODE_VAR=${NODE_VAR}
+      - PROJECT_VAR=${PROJECT_VAR}
+    healthcheck:
+      # BROKEN: Check nonexistent path - will always fail
+      test: ["CMD", "wget", "-q", "--spider", "http://localhost/nonexistent"]
+      interval: 2s
+      timeout: 2s
+      retries: 2
+      start_period: 1s
+
+  api:
+    image: hashicorp/http-echo:0.2.3
+    container_name: testapp-api
+    command: ["-text=v2-broken", "-listen=:8081"]
+    ports:
+      - "8081:8081"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O-", "http://localhost:8081/"]
+      interval: 5s
+      timeout: 3s
+      retries: 3
+      start_period: 2s

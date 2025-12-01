@@ -1,0 +1,29 @@
+{
+  "enabled": true,
+  "pull": true,
+  "path": "/testpool/deployments/testapp",
+  "owner": "deploy",
+  "group": "deploy",
+  "priority": 1,
+  "services": [],
+  "datasets": [
+    {
+      "name": "testpool/testapp-data",
+      "mountpoint": "/testpool/testapp-data",
+      "owner": "deploy",
+      "group": "deploy",
+      "properties": {
+        "compression": "lz4"
+      }
+    }
+  ],
+  "healthcheck": {
+    "type": "docker",
+    "timeout": 60,
+    "interval": 2
+  },
+  "snapshots": {
+    "keep": 3,
+    "prefix": "deploy"
+  }
+}
