@@ -113,7 +113,13 @@ class TestDeployerInit:
             deployer = Deployer(make_config(root))
 
             # SSH client should be created with config values
-            mock_ssh.assert_called_once_with("192.168.1.100", "testuser", 22)
+            mock_ssh.assert_called_once_with(
+                "192.168.1.100",
+                "testuser",
+                22,
+                identity_file=None,
+                strict_host_checking=True,
+            )
 
             # Other components should exist
             assert deployer._zfs is not None

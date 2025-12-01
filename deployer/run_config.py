@@ -44,6 +44,10 @@ class RunConfig:
     dry_run: bool = False
     pull_override: bool | None = None  # None = use project config
 
+    # SSH settings (override node config)
+    ssh_identity_file: Path | None = None  # Path to SSH private key
+    ssh_strict_host_checking: bool = True  # Set False for testing
+
     # State tracking (for skipping unchanged projects)
     current_sha: str | None = None
     previous_sha: str | None = None
@@ -106,6 +110,8 @@ class RunConfig:
             base_dir=self.base_dir,
             dry_run=self.dry_run,
             pull_override=self.pull_override,
+            ssh_identity_file=self.ssh_identity_file,
+            ssh_strict_host_checking=self.ssh_strict_host_checking,
             current_sha=self.current_sha,
             previous_sha=self.previous_sha,
         )

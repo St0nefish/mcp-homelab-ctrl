@@ -49,8 +49,26 @@ def deploy() -> None:
     default=None,
     help="Base directory containing nodes/ (default: current directory)",
 )
+@click.option(
+    "--ssh-key",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    default=None,
+    help="Path to SSH private key file",
+)
+@click.option(
+    "--no-strict-host-check",
+    is_flag=True,
+    default=False,
+    help="Disable SSH strict host key checking (for testing)",
+)
 def deploy_project(
-    node: str, project: str, pull: bool | None, dry_run: bool, base_dir: Path | None
+    node: str,
+    project: str,
+    pull: bool | None,
+    dry_run: bool,
+    base_dir: Path | None,
+    ssh_key: Path | None,
+    no_strict_host_check: bool,
 ) -> None:
     """
     Deploy a single project.
@@ -66,6 +84,8 @@ def deploy_project(
         base_dir=base_dir,
         dry_run=dry_run,
         pull_override=pull,
+        ssh_identity_file=ssh_key,
+        ssh_strict_host_checking=not no_strict_host_check,
     )
     Deployer(config).deploy()
 
@@ -95,8 +115,26 @@ def deploy_project(
     default=None,
     help="Base directory containing nodes/ (default: current directory)",
 )
+@click.option(
+    "--ssh-key",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    default=None,
+    help="Path to SSH private key file",
+)
+@click.option(
+    "--no-strict-host-check",
+    is_flag=True,
+    default=False,
+    help="Disable SSH strict host key checking (for testing)",
+)
 def deploy_node(
-    node: str, pull: bool | None, dry_run: bool, ci: bool, base_dir: Path | None
+    node: str,
+    pull: bool | None,
+    dry_run: bool,
+    ci: bool,
+    base_dir: Path | None,
+    ssh_key: Path | None,
+    no_strict_host_check: bool,
 ) -> None:
     """
     Deploy all enabled projects on a node.
@@ -120,22 +158,25 @@ def deploy_node(
             base_dir=base_dir,
             dry_run=dry_run,
         )
-        # Apply pull override if specified
-        if pull is not None:
-            config = RunConfig(
-                node=config.node,
-                base_dir=config.base_dir,
-                dry_run=config.dry_run,
-                pull_override=pull,
-                current_sha=config.current_sha,
-                previous_sha=config.previous_sha,
-            )
+        # Apply pull override and SSH settings if specified
+        config = RunConfig(
+            node=config.node,
+            base_dir=config.base_dir,
+            dry_run=config.dry_run,
+            pull_override=pull if pull is not None else config.pull_override,
+            ssh_identity_file=ssh_key,
+            ssh_strict_host_checking=not no_strict_host_check,
+            current_sha=config.current_sha,
+            previous_sha=config.previous_sha,
+        )
     else:
         config = RunConfig(
             node=node_name,
             base_dir=base_dir,
             dry_run=dry_run,
             pull_override=pull,
+            ssh_identity_file=ssh_key,
+            ssh_strict_host_checking=not no_strict_host_check,
         )
 
     NodeDeployer(config).deploy_all()

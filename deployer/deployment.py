@@ -64,6 +64,8 @@ class Deployer:
             self._node_config.host,
             self._node_config.user,
             self._node_config.port,
+            identity_file=config.ssh_identity_file,
+            strict_host_checking=config.ssh_strict_host_checking,
         )
         self._zfs: ZFSManager = ZFSManager(self._ssh)
         self._validator: ComposeValidator = ComposeValidator(config)

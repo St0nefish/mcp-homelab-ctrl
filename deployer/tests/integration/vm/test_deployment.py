@@ -38,7 +38,12 @@ def run_ssh_cmd(vm: VMNodeInfo, cmd: str) -> subprocess.CompletedProcess[str]:
     )
 
 
-def run_deploy(fixture_name: str, node: str = "vm-node", project: str = "testapp") -> subprocess.CompletedProcess[str]:
+def run_deploy(
+    fixture_name: str,
+    vm: VMNodeInfo,
+    node: str = "vm-node",
+    project: str = "testapp",
+) -> subprocess.CompletedProcess[str]:
     """Run homelab-deploy against a fixture."""
     base_dir = FIXTURES_DIR / fixture_name
     return subprocess.run(
@@ -47,6 +52,8 @@ def run_deploy(fixture_name: str, node: str = "vm-node", project: str = "testapp
             "deploy", "project",
             node, project,
             "--base-dir", str(base_dir),
+            "--ssh-key", str(vm.ssh_key_path),
+            "--no-strict-host-check",
         ],
         capture_output=True,
         text=True,
@@ -105,7 +112,7 @@ class TestFreshDeployment:
     ) -> None:
         """Fresh deployment creates ZFS dataset and healthy containers."""
         # Deploy v1
-        result = run_deploy("project-v1")
+        result = run_deploy("project-v1", vm_test_node)
 
         # Should succeed
         assert result.returncode == 0, f"Deploy failed: {result.stderr}\n{result.stdout}"
@@ -169,7 +176,7 @@ class TestUpdateDeployment:
     ) -> None:
         """Update deployment changes content and creates new snapshot."""
         # Deploy v1 first
-        result = run_deploy("project-v1")
+        result = run_deploy("project-v1", vm_test_node)
         assert result.returncode == 0, f"v1 deploy failed: {result.stderr}"
 
         # Write marker to ZFS dataset to verify it persists
@@ -183,7 +190,7 @@ class TestUpdateDeployment:
         initial_snapshots = int(result.stdout.strip())
 
         # Deploy v2
-        result = run_deploy("project-v2")
+        result = run_deploy("project-v2", vm_test_node)
         assert result.returncode == 0, f"v2 deploy failed: {result.stderr}\n{result.stdout}"
 
         # Verify content updated
@@ -228,7 +235,7 @@ class TestRollbackDeployment:
     ) -> None:
         """Failed healthcheck triggers rollback to previous state."""
         # Deploy v1 (healthy baseline)
-        result = run_deploy("project-v1")
+        result = run_deploy("project-v1", vm_test_node)
         assert result.returncode == 0, f"v1 deploy failed: {result.stderr}"
 
         # Write marker to verify rollback restores data
@@ -246,7 +253,7 @@ class TestRollbackDeployment:
         v1_image = result.stdout.strip()
 
         # Deploy v2-broken (healthcheck will fail)
-        result = run_deploy("project-v2-broken")
+        result = run_deploy("project-v2-broken", vm_test_node)
 
         # Deployment should fail (non-zero exit) due to healthcheck failure
         assert result.returncode != 0, "Broken deployment should fail"
