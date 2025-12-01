@@ -3,10 +3,15 @@ Deployment integration tests using VM fixtures.
 
 Tests the full deployment flow: fresh deploy → update → rollback.
 Uses project-v1, project-v2, and project-v2-broken fixtures.
+
+These tests run deployments via `docker exec deployer ...` to test the actual
+built Docker image, not just the code. This catches issues like missing
+dependencies in the production image.
 """
 
 from __future__ import annotations
 
+import os
 import subprocess
 from pathlib import Path
 from typing import Iterator
@@ -16,8 +21,10 @@ import pytest
 from .fixtures import VMNodeInfo
 
 
-# Path to fixtures (relative to repo root)
-FIXTURES_DIR = Path(__file__).parent / "fixtures"
+# Container paths (mapped by vm-test.sh when starting deployer container)
+DEPLOYER_CONTAINER = "deployer-test"
+CONTAINER_FIXTURES_DIR = "/deploy/deployer/tests/integration/vm/fixtures"
+CONTAINER_SSH_KEY = "/ssh_keys/id_ed25519"
 
 
 def run_ssh_cmd(vm: VMNodeInfo, cmd: str) -> subprocess.CompletedProcess[str]:
@@ -44,15 +51,25 @@ def run_deploy(
     node: str = "vm-node",
     project: str = "testapp",
 ) -> subprocess.CompletedProcess[str]:
-    """Run homelab-deploy against a fixture."""
-    base_dir = FIXTURES_DIR / fixture_name
+    """
+    Run homelab-deploy against a fixture via docker exec.
+
+    The deployer container is started by vm-test.sh with:
+    - Repo mounted at /deploy
+    - SSH keys mounted at /ssh_keys
+    - Host networking for VM access
+    """
+    container_base_dir = f"{CONTAINER_FIXTURES_DIR}/{fixture_name}"
+
     return subprocess.run(
         [
+            "docker", "exec",
+            DEPLOYER_CONTAINER,
             "homelab-deploy",
             "deploy", "project",
             node, project,
-            "--base-dir", str(base_dir),
-            "--ssh-key", str(vm.ssh_key_path),
+            "--base-dir", container_base_dir,
+            "--ssh-key", CONTAINER_SSH_KEY,
             "--no-strict-host-check",
         ],
         capture_output=True,

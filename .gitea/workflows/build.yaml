@@ -131,6 +131,18 @@ jobs:
         env:
           VM_SSH_PRIVATE_KEY: /tmp/vm_ssh_keys/id_ed25519
 
+      - name: Login to Gitea Container Registry
+        run: echo "${{ secrets.PACKAGE_REGISTRY_TOKEN }}" | docker login git.example.org -u ${{ github.actor }} --password-stdin
+
+      - name: Pull deployer image
+        run: docker pull git.example.org/stonefish/homelab-deployer:${{ needs.build.outputs.short_sha }}
+
+      - name: Start deployer container
+        run: ./deployer/tests/integration/vm/vm-test.sh --start-deployer
+        env:
+          VM_SSH_PRIVATE_KEY: /tmp/vm_ssh_keys/id_ed25519
+          DEPLOYER_IMAGE: git.example.org/stonefish/homelab-deployer:${{ needs.build.outputs.short_sha }}
+
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
@@ -144,6 +156,10 @@ jobs:
         timeout-minutes: 5
         env:
           VM_SSH_PRIVATE_KEY: /tmp/vm_ssh_keys/id_ed25519
+
+      - name: Stop deployer container
+        if: always()
+        run: ./deployer/tests/integration/vm/vm-test.sh --stop-deployer
 
       - name: Stop VM
         if: always()

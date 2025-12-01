@@ -10,16 +10,19 @@
 #   ./vm-test.sh [options]
 #
 # Options:
-#   --boot         Boot VM (requires VM_SSH_PUBKEY env var)
-#   --wait-ssh     Wait for VM SSH to be ready (requires VM_SSH_PRIVATE_KEY)
-#   --pytest       Run pytest (requires VM_SSH_PRIVATE_KEY)
-#   --stop         Stop VM and clean ephemeral disks
-#   --clean        Clean up ephemeral disks
-#   --clean-all    Also remove base images
+#   --boot            Boot VM (requires VM_SSH_PUBKEY env var)
+#   --wait-ssh        Wait for VM SSH to be ready (requires VM_SSH_PRIVATE_KEY)
+#   --start-deployer  Start deployer container (requires DEPLOYER_IMAGE, VM_SSH_PRIVATE_KEY)
+#   --pytest          Run pytest (requires VM_SSH_PRIVATE_KEY)
+#   --stop-deployer   Stop and remove deployer container
+#   --stop            Stop VM and clean ephemeral disks
+#   --clean           Clean up ephemeral disks
+#   --clean-all       Also remove base images
 #
 # Environment:
 #   VM_SSH_PUBKEY      Public key to inject into VM (for --boot)
 #   VM_SSH_PRIVATE_KEY Private key path for SSH access (for --wait-ssh, --pytest)
+#   DEPLOYER_IMAGE     Docker image to use for deployer container (for --start-deployer)
 #
 # Configuration is loaded from vm.conf (and vm.conf.local if present)
 
@@ -52,14 +55,16 @@ usage() {
 
 while [[ $# -gt 0 ]]; do
     case $1 in
-        --boot)       ACTION="boot"; shift ;;
-        --wait-ssh)   ACTION="wait-ssh"; shift ;;
-        --pytest)     ACTION="pytest"; shift ;;
-        --stop)       ACTION="stop"; shift ;;
-        --clean)      ACTION="clean"; shift ;;
-        --clean-all)  ACTION="clean-all"; shift ;;
-        -h|--help)    usage ;;
-        *)            echo "Unknown option: $1"; usage ;;
+        --boot)            ACTION="boot"; shift ;;
+        --wait-ssh)        ACTION="wait-ssh"; shift ;;
+        --start-deployer)  ACTION="start-deployer"; shift ;;
+        --pytest)          ACTION="pytest"; shift ;;
+        --stop-deployer)   ACTION="stop-deployer"; shift ;;
+        --stop)            ACTION="stop"; shift ;;
+        --clean)           ACTION="clean"; shift ;;
+        --clean-all)       ACTION="clean-all"; shift ;;
+        -h|--help)         usage ;;
+        *)                 echo "Unknown option: $1"; usage ;;
     esac
 done
 
@@ -407,6 +412,57 @@ stop_vm() {
     echo "  Done"
 }
 
+# Deployer container name (must match test_deployment.py DEPLOYER_CONTAINER)
+DEPLOYER_CONTAINER_NAME="deployer-test"
+
+start_deployer_container() {
+    echo "==> Starting deployer container..."
+
+    local image="${DEPLOYER_IMAGE:-}"
+    if [[ -z "${image}" ]]; then
+        echo "  ERROR: DEPLOYER_IMAGE not set"
+        echo "  Set to the built deployer image (e.g., git.example.org/stonefish/homelab-deployer:sha-abc1234)"
+        return 1
+    fi
+
+    local ssh_key="${VM_SSH_PRIVATE_KEY:-}"
+    if [[ -z "${ssh_key}" ]]; then
+        echo "  ERROR: VM_SSH_PRIVATE_KEY not set"
+        return 1
+    fi
+
+    local ssh_key_dir
+    ssh_key_dir="$(dirname "${ssh_key}")"
+
+    # Stop any existing container
+    docker rm -f "${DEPLOYER_CONTAINER_NAME}" 2>/dev/null || true
+
+    echo "  Image: ${image}"
+    echo "  SSH keys: ${ssh_key_dir} -> /ssh_keys"
+    echo "  Repo: ${PROJECT_ROOT} -> /deploy"
+
+    # Start container with:
+    # - Repo mounted at /deploy (for fixtures)
+    # - SSH keys mounted at /ssh_keys
+    # - Host networking for VM access
+    # - tail -f /dev/null to keep container running
+    docker run -d \
+        --name "${DEPLOYER_CONTAINER_NAME}" \
+        --network host \
+        -v "${PROJECT_ROOT}:/deploy:ro" \
+        -v "${ssh_key_dir}:/ssh_keys:ro" \
+        "${image}" \
+        tail -f /dev/null
+
+    echo "  ✓ Container started: ${DEPLOYER_CONTAINER_NAME}"
+}
+
+stop_deployer_container() {
+    echo "==> Stopping deployer container..."
+    docker rm -f "${DEPLOYER_CONTAINER_NAME}" 2>/dev/null || true
+    echo "  Done"
+}
+
 run_pytest() {
     echo "==> Running pytest..."
 
@@ -440,7 +496,9 @@ case "$ACTION" in
         check_base_image
         boot_vm
         wait_for_ssh
+        start_deployer_container
         run_pytest
+        stop_deployer_container
         stop_vm
         ;;
     boot)
@@ -454,8 +512,14 @@ case "$ACTION" in
     wait-ssh)
         wait_for_ssh
         ;;
+    start-deployer)
+        start_deployer_container
+        ;;
     pytest)
         run_pytest
+        ;;
+    stop-deployer)
+        stop_deployer_container
         ;;
     stop)
         validate_config
