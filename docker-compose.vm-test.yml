@@ -1,0 +1,50 @@
+# VM Integration Test Infrastructure
+#
+# Two containers sharing a volume:
+# - ci-test: runs pytest, has docker socket to exec into deployer
+# - deployer: the built deployer image, tests exec deployments here
+#
+# The shared volume contains:
+# - Full repo checkout (including fixtures)
+# - SSH keys at .vm_ssh_keys/
+#
+# Usage:
+#   # vm-test.sh --compose-up copies repo to volume and starts deployer
+#   # vm-test.sh --compose-test runs ci-test with pytest
+#
+# Environment variables:
+#   DEPLOYER_IMAGE: The deployer image to test (required)
+#   VM_GUEST_ADDR, VM_GUEST_PORT, VM_GUEST_USER: VM connection info
+
+services:
+  deployer:
+    image: ${DEPLOYER_IMAGE:?DEPLOYER_IMAGE is required}
+    container_name: deployer-test
+    volumes:
+      - vm-test-data:/deploy:ro
+    network_mode: host
+    command: ["tail", "-f", "/dev/null"]
+
+  ci-test:
+    image: python:3.10-slim
+    volumes:
+      - vm-test-data:/workspace
+      - /var/run/docker.sock:/var/run/docker.sock
+    working_dir: /workspace
+    network_mode: host
+    environment:
+      - VM_GUEST_ADDR=${VM_GUEST_ADDR:-localhost}
+      - VM_GUEST_PORT=${VM_GUEST_PORT:-2222}
+      - VM_GUEST_USER=${VM_GUEST_USER:-deploy}
+      # SSH keys copied to volume at .vm_ssh_keys/
+      - VM_GUEST_SSH_KEY=/workspace/.vm_ssh_keys/id_ed25519
+    depends_on:
+      - deployer
+    command: >
+      sh -c "
+        pip install -q -e .[dev] &&
+        pytest deployer/tests/integration/vm/ -v
+      "
+
+volumes:
+  vm-test-data:

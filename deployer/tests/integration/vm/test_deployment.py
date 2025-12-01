@@ -21,13 +21,9 @@ import pytest
 from .fixtures import VMNodeInfo
 
 
-# Container paths - deployer mounts shared volume at /deploy
-# CI container mounts same volume at /workspace
-# Checkout goes to /workspace/<owner>/<repo>, so deployer sees it at /deploy/<owner>/<repo>
-# DEPLOYER_BASE_PATH env var provides the correct base (set by CI)
+# Container paths - repo is copied to /deploy via docker cp
 DEPLOYER_CONTAINER = "deployer-test"
-DEPLOYER_BASE_PATH = os.environ.get("DEPLOYER_BASE_PATH", "/deploy")
-CONTAINER_FIXTURES_DIR = f"{DEPLOYER_BASE_PATH}/deployer/tests/integration/vm/fixtures"
+CONTAINER_FIXTURES_DIR = "/deploy/deployer/tests/integration/vm/fixtures"
 CONTAINER_SSH_KEY = "/deploy/.vm_ssh_keys/id_ed25519"
 
 

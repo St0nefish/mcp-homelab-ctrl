@@ -12,17 +12,18 @@
 # Options:
 #   --boot            Boot VM (requires VM_SSH_PUBKEY env var)
 #   --wait-ssh        Wait for VM SSH to be ready (requires VM_SSH_PRIVATE_KEY)
-#   --start-deployer  Start deployer container (requires DEPLOYER_IMAGE, VM_SSH_PRIVATE_KEY)
-#   --pytest          Run pytest (requires VM_SSH_PRIVATE_KEY)
-#   --stop-deployer   Stop and remove deployer container
+#   --compose-up      Start test infrastructure via docker-compose (requires DEPLOYER_IMAGE)
+#   --compose-test    Run pytest via docker-compose
+#   --compose-down    Stop and clean up docker-compose infrastructure
+#   --pytest          Run pytest directly (requires VM_SSH_PRIVATE_KEY)
 #   --stop            Stop VM and clean ephemeral disks
 #   --clean           Clean up ephemeral disks
 #   --clean-all       Also remove base images
 #
 # Environment:
 #   VM_SSH_PUBKEY      Public key to inject into VM (for --boot)
-#   VM_SSH_PRIVATE_KEY Private key path for SSH access (for --wait-ssh, --pytest)
-#   DEPLOYER_IMAGE     Docker image to use for deployer container (for --start-deployer)
+#   VM_SSH_PRIVATE_KEY Private key path for SSH access
+#   DEPLOYER_IMAGE     Docker image to use for deployer container
 #
 # Configuration is loaded from vm.conf (and vm.conf.local if present)
 
@@ -55,16 +56,17 @@ usage() {
 
 while [[ $# -gt 0 ]]; do
     case $1 in
-        --boot)            ACTION="boot"; shift ;;
-        --wait-ssh)        ACTION="wait-ssh"; shift ;;
-        --start-deployer)  ACTION="start-deployer"; shift ;;
-        --pytest)          ACTION="pytest"; shift ;;
-        --stop-deployer)   ACTION="stop-deployer"; shift ;;
-        --stop)            ACTION="stop"; shift ;;
-        --clean)           ACTION="clean"; shift ;;
-        --clean-all)       ACTION="clean-all"; shift ;;
-        -h|--help)         usage ;;
-        *)                 echo "Unknown option: $1"; usage ;;
+        --boot)          ACTION="boot"; shift ;;
+        --wait-ssh)      ACTION="wait-ssh"; shift ;;
+        --compose-up)    ACTION="compose-up"; shift ;;
+        --compose-test)  ACTION="compose-test"; shift ;;
+        --compose-down)  ACTION="compose-down"; shift ;;
+        --pytest)        ACTION="pytest"; shift ;;
+        --stop)          ACTION="stop"; shift ;;
+        --clean)         ACTION="clean"; shift ;;
+        --clean-all)     ACTION="clean-all"; shift ;;
+        -h|--help)       usage ;;
+        *)               echo "Unknown option: $1"; usage ;;
     esac
 done
 
@@ -412,46 +414,66 @@ stop_vm() {
     echo "  Done"
 }
 
-# Deployer container name (must match test_deployment.py DEPLOYER_CONTAINER)
-DEPLOYER_CONTAINER_NAME="deployer-test"
+# Docker Compose file for VM tests
+COMPOSE_FILE="${PROJECT_ROOT}/docker-compose.vm-test.yml"
 
-start_deployer_container() {
-    echo "==> Starting deployer container..."
+compose_up() {
+    echo "==> Starting test infrastructure via docker-compose..."
 
     local image="${DEPLOYER_IMAGE:-}"
     if [[ -z "${image}" ]]; then
         echo "  ERROR: DEPLOYER_IMAGE not set"
-        echo "  Set to the built deployer image (e.g., git.example.org/stonefish/homelab-deployer:sha-abc1234)"
         return 1
     fi
 
-    # Stop any existing container
-    docker rm -f "${DEPLOYER_CONTAINER_NAME}" 2>/dev/null || true
+    local repo_path="${GITHUB_WORKSPACE:-${PROJECT_ROOT}}"
+    local ssh_key="${VM_SSH_PRIVATE_KEY:-}"
+    local ssh_key_dir
+    ssh_key_dir="$(dirname "${ssh_key}")"
 
-    echo "  Image: ${image}"
-    echo "  Volume: homelab-deployer -> /deploy"
+    echo "  Deployer image: ${image}"
+    echo "  Repo path: ${repo_path}"
+    echo "  SSH keys: ${ssh_key_dir}"
 
-    # Start container with:
-    # - Named volume homelab-deployer mounted at /deploy (shared with CI container)
-    # - Host networking for VM access
-    # - tail -f /dev/null to keep container running for exec
-    #
-    # The CI container mounts the same volume at /workspace, so:
-    # - CI checkout at /workspace/... -> deployer sees at /deploy/...
-    # - SSH keys at /workspace/.vm_ssh_keys/ -> deployer sees at /deploy/.vm_ssh_keys/
-    docker run -d \
-        --name "${DEPLOYER_CONTAINER_NAME}" \
-        --network host \
-        -v homelab-deployer:/deploy \
-        "${image}" \
-        tail -f /dev/null
+    # Clean up any previous run
+    docker compose -f "${COMPOSE_FILE}" down -v 2>/dev/null || true
 
-    echo "  ✓ Container started: ${DEPLOYER_CONTAINER_NAME}"
+    # Copy repo into the shared volume
+    echo "  Copying repo to shared volume..."
+    docker volume create vm-test-data >/dev/null 2>&1 || true
+    docker run --rm \
+        -v vm-test-data:/data \
+        -v "${repo_path}:/src:ro" \
+        alpine sh -c "cp -a /src/. /data/"
+
+    # Start the deployer container (ci-test will be started by compose-test)
+    echo "  Starting deployer container..."
+    export DEPLOYER_IMAGE="${image}"
+    export VM_SSH_KEY_PATH="${ssh_key_dir}"
+    docker compose -f "${COMPOSE_FILE}" up -d deployer
+
+    echo "  ✓ Infrastructure ready"
 }
 
-stop_deployer_container() {
-    echo "==> Stopping deployer container..."
-    docker rm -f "${DEPLOYER_CONTAINER_NAME}" 2>/dev/null || true
+compose_test() {
+    echo "==> Running tests via docker-compose..."
+
+    local ssh_key="${VM_SSH_PRIVATE_KEY:-}"
+    local ssh_key_dir
+    ssh_key_dir="$(dirname "${ssh_key}")"
+
+    export DEPLOYER_IMAGE="${DEPLOYER_IMAGE}"
+    export VM_SSH_KEY_PATH="${ssh_key_dir}"
+    export VM_GUEST_ADDR="${VM_GUEST_ADDR}"
+    export VM_GUEST_PORT="${VM_GUEST_PORT}"
+    export VM_GUEST_USER="${VM_GUEST_USER}"
+
+    docker compose -f "${COMPOSE_FILE}" run --rm ci-test
+}
+
+compose_down() {
+    echo "==> Stopping test infrastructure..."
+    docker compose -f "${COMPOSE_FILE}" down -v 2>/dev/null || true
     echo "  Done"
 }
 
@@ -488,9 +510,9 @@ case "$ACTION" in
         check_base_image
         boot_vm
         wait_for_ssh
-        start_deployer_container
-        run_pytest
-        stop_deployer_container
+        compose_up
+        compose_test
+        compose_down
         stop_vm
         ;;
     boot)
@@ -504,14 +526,17 @@ case "$ACTION" in
     wait-ssh)
         wait_for_ssh
         ;;
-    start-deployer)
-        start_deployer_container
+    compose-up)
+        compose_up
+        ;;
+    compose-test)
+        compose_test
+        ;;
+    compose-down)
+        compose_down
         ;;
     pytest)
         run_pytest
-        ;;
-    stop-deployer)
-        stop_deployer_container
         ;;
     stop)
         validate_config
