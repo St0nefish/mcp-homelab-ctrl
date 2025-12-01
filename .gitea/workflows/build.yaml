@@ -78,9 +78,9 @@ jobs:
     needs: build
     container:
       image: catthehacker/ubuntu:act-latest
-      # Host networking required when VM_HOST_ADDR=localhost (default)
-      # Allows container to SSH to host's sshd via localhost
-      options: --network=host
+      # Host networking: SSH to localhost reaches Docker host's sshd
+      # Named volume: shared with deployer container (mounts at /deploy)
+      options: --network=host -v homelab-deployer:/workspace
     env:
       # VM_HOST_* - The hypervisor running QEMU
       # Default to localhost (CI runner is on same host as QEMU)
@@ -115,9 +115,10 @@ jobs:
 
       - name: Generate VM SSH key
         run: |
-          mkdir -p /tmp/vm_ssh_keys
-          ssh-keygen -t ed25519 -f /tmp/vm_ssh_keys/id_ed25519 -N "" -C "ci-vm-test"
-          echo "VM_SSH_PUBKEY=$(cat /tmp/vm_ssh_keys/id_ed25519.pub)" >> $GITHUB_ENV
+          # Generate SSH keys on the shared volume so deployer container can access them
+          mkdir -p /workspace/.vm_ssh_keys
+          ssh-keygen -t ed25519 -f /workspace/.vm_ssh_keys/id_ed25519 -N "" -C "ci-vm-test"
+          echo "VM_SSH_PUBKEY=$(cat /workspace/.vm_ssh_keys/id_ed25519.pub)" >> $GITHUB_ENV
 
       - name: Start VM
         run: ./deployer/tests/integration/vm/vm-test.sh --boot
@@ -125,22 +126,26 @@ jobs:
         env:
           VM_SSH_PUBKEY: ${{ env.VM_SSH_PUBKEY }}
 
-      - name: Wait for SSH
-        run: ./deployer/tests/integration/vm/vm-test.sh --wait-ssh
+      # Run SSH wait and deployer setup in parallel (independent operations)
+      - name: Wait for SSH + Pull deployer image
+        run: |
+          # Start SSH wait in background
+          ./deployer/tests/integration/vm/vm-test.sh --wait-ssh &
+          SSH_PID=$!
+
+          # Pull image while waiting
+          echo "${{ secrets.PACKAGE_REGISTRY_TOKEN }}" | docker login git.example.org -u ${{ github.actor }} --password-stdin
+          docker pull git.example.org/stonefish/homelab-deployer:${{ needs.build.outputs.short_sha }}
+
+          # Wait for SSH to be ready
+          wait $SSH_PID
         timeout-minutes: 3
         env:
-          VM_SSH_PRIVATE_KEY: /tmp/vm_ssh_keys/id_ed25519
-
-      - name: Login to Gitea Container Registry
-        run: echo "${{ secrets.PACKAGE_REGISTRY_TOKEN }}" | docker login git.example.org -u ${{ github.actor }} --password-stdin
-
-      - name: Pull deployer image
-        run: docker pull git.example.org/stonefish/homelab-deployer:${{ needs.build.outputs.short_sha }}
+          VM_SSH_PRIVATE_KEY: /workspace/.vm_ssh_keys/id_ed25519
 
       - name: Start deployer container
         run: ./deployer/tests/integration/vm/vm-test.sh --start-deployer
         env:
-          VM_SSH_PRIVATE_KEY: /tmp/vm_ssh_keys/id_ed25519
           DEPLOYER_IMAGE: git.example.org/stonefish/homelab-deployer:${{ needs.build.outputs.short_sha }}
 
       - name: Set up Python
@@ -155,7 +160,7 @@ jobs:
         run: ./deployer/tests/integration/vm/vm-test.sh --pytest
         timeout-minutes: 5
         env:
-          VM_SSH_PRIVATE_KEY: /tmp/vm_ssh_keys/id_ed25519
+          VM_SSH_PRIVATE_KEY: /workspace/.vm_ssh_keys/id_ed25519
 
       - name: Stop deployer container
         if: always()

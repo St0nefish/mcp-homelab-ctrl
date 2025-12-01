@@ -425,32 +425,24 @@ start_deployer_container() {
         return 1
     fi
 
-    local ssh_key="${VM_SSH_PRIVATE_KEY:-}"
-    if [[ -z "${ssh_key}" ]]; then
-        echo "  ERROR: VM_SSH_PRIVATE_KEY not set"
-        return 1
-    fi
-
-    local ssh_key_dir
-    ssh_key_dir="$(dirname "${ssh_key}")"
-
     # Stop any existing container
     docker rm -f "${DEPLOYER_CONTAINER_NAME}" 2>/dev/null || true
 
     echo "  Image: ${image}"
-    echo "  SSH keys: ${ssh_key_dir} -> /ssh_keys"
-    echo "  Repo: ${PROJECT_ROOT} -> /deploy"
+    echo "  Volume: homelab-deployer -> /deploy"
 
     # Start container with:
-    # - Repo mounted at /deploy (for fixtures)
-    # - SSH keys mounted at /ssh_keys
+    # - Named volume homelab-deployer mounted at /deploy (shared with CI container)
     # - Host networking for VM access
-    # - tail -f /dev/null to keep container running
+    # - tail -f /dev/null to keep container running for exec
+    #
+    # The CI container mounts the same volume at /workspace, so:
+    # - CI checkout at /workspace/... -> deployer sees at /deploy/...
+    # - SSH keys at /workspace/.vm_ssh_keys/ -> deployer sees at /deploy/.vm_ssh_keys/
     docker run -d \
         --name "${DEPLOYER_CONTAINER_NAME}" \
         --network host \
-        -v "${PROJECT_ROOT}:/deploy:ro" \
-        -v "${ssh_key_dir}:/ssh_keys:ro" \
+        -v homelab-deployer:/deploy \
         "${image}" \
         tail -f /dev/null
 

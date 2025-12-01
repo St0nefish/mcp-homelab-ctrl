@@ -21,10 +21,12 @@ import pytest
 from .fixtures import VMNodeInfo
 
 
-# Container paths (mapped by vm-test.sh when starting deployer container)
+# Container paths - deployer mounts shared volume at /deploy
+# CI container mounts same volume at /workspace, so paths map:
+#   /workspace/... (CI) -> /deploy/... (deployer)
 DEPLOYER_CONTAINER = "deployer-test"
 CONTAINER_FIXTURES_DIR = "/deploy/deployer/tests/integration/vm/fixtures"
-CONTAINER_SSH_KEY = "/ssh_keys/id_ed25519"
+CONTAINER_SSH_KEY = "/deploy/.vm_ssh_keys/id_ed25519"
 
 
 def run_ssh_cmd(vm: VMNodeInfo, cmd: str) -> subprocess.CompletedProcess[str]:
