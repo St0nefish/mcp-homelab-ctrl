@@ -444,6 +444,7 @@ compose_up() {
     docker volume create homelab-deployer >/dev/null
 
     # Start a temporary container with the volume mounted
+    docker rm -f vol-init >/dev/null 2>&1 || true
     docker run -d --name vol-init -v homelab-deployer:/data alpine tail -f /dev/null
 
     # docker cp works from CI container's filesystem (not Docker host)
