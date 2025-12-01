@@ -440,7 +440,8 @@ compose_up() {
 
     # Copy repo into the shared volume using docker cp (works in DinD)
     echo "  Copying repo to shared volume..."
-    docker volume create homelab-deployer >/dev/null 2>&1 || true
+    docker volume rm homelab-deployer >/dev/null 2>&1 || true
+    docker volume create homelab-deployer >/dev/null
 
     # Start a temporary container with the volume mounted
     docker run -d --name vol-init -v homelab-deployer:/data alpine tail -f /dev/null
