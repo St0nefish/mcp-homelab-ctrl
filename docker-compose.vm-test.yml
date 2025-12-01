@@ -48,3 +48,4 @@ services:
 
 volumes:
   homelab-deployer:
+    external: true
