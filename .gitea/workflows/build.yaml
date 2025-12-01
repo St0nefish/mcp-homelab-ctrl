@@ -143,36 +143,16 @@ jobs:
         env:
           VM_SSH_PRIVATE_KEY: /workspace/.vm_ssh_keys/id_ed25519
 
-      - name: Debug - verify volume contents
-        run: |
-          echo "=== Working directory ==="
-          pwd
-          echo "=== GITHUB_WORKSPACE ==="
-          echo "$GITHUB_WORKSPACE"
-          echo "=== Listing current dir ==="
-          ls -la
-          echo "=== Checking if /workspace exists ==="
-          ls -la /workspace || echo "/workspace not found"
-          echo "=== Checking fixtures path ==="
-          ls -la deployer/tests/integration/vm/fixtures/ || echo "Fixtures not found relative"
-          ls -la /workspace/deployer/tests/integration/vm/fixtures/ || echo "Fixtures not found at /workspace"
-          echo "=== Checking SSH keys ==="
-          ls -la .vm_ssh_keys/ || echo "SSH keys not found relative"
-          ls -la /workspace/.vm_ssh_keys/ || echo "SSH keys not found at /workspace"
-
       - name: Start deployer container
         run: ./deployer/tests/integration/vm/vm-test.sh --start-deployer
         env:
           DEPLOYER_IMAGE: git.example.org/stonefish/homelab-deployer:${{ needs.build.outputs.short_sha }}
 
-      - name: Debug - verify deployer sees volume
+      - name: Verify deployer volume
         run: |
-          echo "=== Deployer container /deploy contents ==="
-          docker exec deployer-test ls -la /deploy || echo "Cannot list /deploy"
-          echo "=== Checking fixtures in deployer ==="
-          docker exec deployer-test ls -la /deploy/deployer/tests/integration/vm/fixtures/ || echo "Fixtures not in deployer"
-          echo "=== Checking SSH keys in deployer ==="
-          docker exec deployer-test ls -la /deploy/.vm_ssh_keys/ || echo "SSH keys not in deployer"
+          echo "Repo path in deployer: /deploy/${{ github.repository }}"
+          docker exec deployer-test ls /deploy/${{ github.repository }}/deployer/tests/integration/vm/fixtures/
+          docker exec deployer-test ls /deploy/.vm_ssh_keys/
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -187,6 +167,8 @@ jobs:
         timeout-minutes: 5
         env:
           VM_SSH_PRIVATE_KEY: /workspace/.vm_ssh_keys/id_ed25519
+          # Repo is at /workspace/<owner>/<repo>, deployer sees /deploy/<owner>/<repo>
+          DEPLOYER_BASE_PATH: /deploy/${{ github.repository }}
 
       - name: Stop deployer container
         if: always()

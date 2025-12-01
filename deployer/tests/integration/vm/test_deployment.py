@@ -22,10 +22,12 @@ from .fixtures import VMNodeInfo
 
 
 # Container paths - deployer mounts shared volume at /deploy
-# CI container mounts same volume at /workspace, so paths map:
-#   /workspace/... (CI) -> /deploy/... (deployer)
+# CI container mounts same volume at /workspace
+# Checkout goes to /workspace/<owner>/<repo>, so deployer sees it at /deploy/<owner>/<repo>
+# DEPLOYER_BASE_PATH env var provides the correct base (set by CI)
 DEPLOYER_CONTAINER = "deployer-test"
-CONTAINER_FIXTURES_DIR = "/deploy/deployer/tests/integration/vm/fixtures"
+DEPLOYER_BASE_PATH = os.environ.get("DEPLOYER_BASE_PATH", "/deploy")
+CONTAINER_FIXTURES_DIR = f"{DEPLOYER_BASE_PATH}/deployer/tests/integration/vm/fixtures"
 CONTAINER_SSH_KEY = "/deploy/.vm_ssh_keys/id_ed25519"
 
 
