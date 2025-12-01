@@ -21,14 +21,14 @@ services:
     image: ${DEPLOYER_IMAGE:?DEPLOYER_IMAGE is required}
     container_name: deployer-test
     volumes:
-      - vm-test-data:/deploy:ro
+      - homelab-deployer:/deploy:ro
     network_mode: host
     command: ["tail", "-f", "/dev/null"]
 
   ci-test:
     image: python:3.10-slim
     volumes:
-      - vm-test-data:/workspace
+      - homelab-deployer:/workspace
       - /var/run/docker.sock:/var/run/docker.sock
     working_dir: /workspace
     network_mode: host
@@ -47,4 +47,4 @@ services:
       "
 
 volumes:
-  vm-test-data:
+  homelab-deployer:

@@ -440,9 +440,9 @@ compose_up() {
 
     # Copy repo into the shared volume
     echo "  Copying repo to shared volume..."
-    docker volume create vm-test-data >/dev/null 2>&1 || true
+    docker volume create homelab-deployer >/dev/null 2>&1 || true
     docker run --rm \
-        -v vm-test-data:/data \
+        -v homelab-deployer:/data \
         -v "${repo_path}:/src:ro" \
         alpine sh -c "cp -a /src/. /data/"
 
