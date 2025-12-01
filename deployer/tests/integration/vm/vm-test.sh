@@ -427,36 +427,24 @@ compose_up() {
     fi
 
     local repo_path="${GITHUB_WORKSPACE:-${PROJECT_ROOT}}"
-    local ssh_key="${VM_SSH_PRIVATE_KEY:-}"
-    local ssh_key_dir
-    ssh_key_dir="$(dirname "${ssh_key}")"
 
     echo "  Deployer image: ${image}"
     echo "  Repo path: ${repo_path}"
-    echo "  SSH keys: ${ssh_key_dir}"
 
-    # Clean up any previous run
+    # Preemptive cleanup - static names make this reliable
+    echo "  Cleaning up previous run..."
     docker compose -f "${COMPOSE_FILE}" down -v 2>/dev/null || true
+    docker rm -f deployer-test ci-test 2>/dev/null || true
 
-    # Copy repo into the shared volume using docker cp (works in DinD)
+    # Populate shared volume via compose run
+    # -T disables pseudo-tty so stdin works for tar piping
     echo "  Copying repo to shared volume..."
-    docker volume rm homelab-deployer >/dev/null 2>&1 || true
-    docker volume create homelab-deployer >/dev/null
+    (cd "${repo_path}" && tar cf - .) | \
+        docker compose -f "${COMPOSE_FILE}" run --rm -T ci-test \
+        tar xf - -C /workspace
 
-    # Start a temporary container with the volume mounted
-    docker rm -f vol-init >/dev/null 2>&1 || true
-    docker run -d --name vol-init -v homelab-deployer:/data alpine tail -f /dev/null
-
-    # docker cp works from CI container's filesystem (not Docker host)
-    docker cp "${repo_path}/." vol-init:/data/
-
-    # Clean up temp container
-    docker rm -f vol-init >/dev/null
-
-    # Start the deployer container (ci-test will be started by compose-test)
+    # Start long-running deployer container (tests use docker exec)
     echo "  Starting deployer container..."
-    export DEPLOYER_IMAGE="${image}"
-    export VM_SSH_KEY_PATH="${ssh_key_dir}"
     docker compose -f "${COMPOSE_FILE}" up -d deployer
 
     echo "  ✓ Infrastructure ready"
@@ -465,22 +453,17 @@ compose_up() {
 compose_test() {
     echo "==> Running tests via docker-compose..."
 
-    local ssh_key="${VM_SSH_PRIVATE_KEY:-}"
-    local ssh_key_dir
-    ssh_key_dir="$(dirname "${ssh_key}")"
-
-    export DEPLOYER_IMAGE="${DEPLOYER_IMAGE}"
-    export VM_SSH_KEY_PATH="${ssh_key_dir}"
-    export VM_GUEST_ADDR="${VM_GUEST_ADDR}"
-    export VM_GUEST_PORT="${VM_GUEST_PORT}"
-    export VM_GUEST_USER="${VM_GUEST_USER}"
-
-    docker compose -f "${COMPOSE_FILE}" run --rm ci-test
+    docker compose -f "${COMPOSE_FILE}" run --rm ci-test \
+        sh -c "pip install -q -e .[dev] && pytest deployer/tests/integration/vm/ -v"
 }
 
 compose_down() {
     echo "==> Stopping test infrastructure..."
-    docker compose -f "${COMPOSE_FILE}" down -v 2>/dev/null || true
+    # Set dummy image for compose file parsing (actual value doesn't matter for down)
+    DEPLOYER_IMAGE="${DEPLOYER_IMAGE:-cleanup}" \
+        docker compose -f "${COMPOSE_FILE}" down -v 2>/dev/null || true
+    # Preemptive cleanup of static container names
+    docker rm -f deployer-test ci-test 2>/dev/null || true
     echo "  Done"
 }
 
