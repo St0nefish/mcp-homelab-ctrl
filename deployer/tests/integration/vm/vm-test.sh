@@ -438,13 +438,18 @@ compose_up() {
     # Clean up any previous run
     docker compose -f "${COMPOSE_FILE}" down -v 2>/dev/null || true
 
-    # Copy repo into the shared volume
+    # Copy repo into the shared volume using docker cp (works in DinD)
     echo "  Copying repo to shared volume..."
     docker volume create homelab-deployer >/dev/null 2>&1 || true
-    docker run --rm \
-        -v homelab-deployer:/data \
-        -v "${repo_path}:/src:ro" \
-        alpine sh -c "cp -a /src/. /data/"
+
+    # Start a temporary container with the volume mounted
+    docker run -d --name vol-init -v homelab-deployer:/data alpine tail -f /dev/null
+
+    # docker cp works from CI container's filesystem (not Docker host)
+    docker cp "${repo_path}/." vol-init:/data/
+
+    # Clean up temp container
+    docker rm -f vol-init >/dev/null
 
     # Start the deployer container (ci-test will be started by compose-test)
     echo "  Starting deployer container..."
