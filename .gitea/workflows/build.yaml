@@ -96,6 +96,12 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
+      - name: Cleanup previous run
+        run: |
+          # Kill any leftover VM and containers from canceled runs
+          ./deployer/tests/integration/vm/vm-test.sh --compose-down || true
+          ./deployer/tests/integration/vm/vm-test.sh --stop || true
+
       - name: Setup SSH
         run: |
           # Validate required secret
