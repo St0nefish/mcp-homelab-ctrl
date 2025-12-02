@@ -20,9 +20,9 @@ services:
       start_period: 5s
 
   api:
-    image: hashicorp/http-echo:0.2.3
+    image: busybox:latest
     container_name: testapp-api
-    command: ["-text=v2-healthy", "-listen=:8081"]
+    command: ["sh", "-c", "mkdir -p /www && echo 'v2-healthy' > /www/index.html && httpd -f -p 8081 -h /www"]
     ports:
       - "8081:8081"
     healthcheck:

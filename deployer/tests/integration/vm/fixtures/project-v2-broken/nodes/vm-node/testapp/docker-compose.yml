@@ -21,14 +21,16 @@ services:
       start_period: 1s
 
   api:
-    image: hashicorp/http-echo:0.2.3
+    image: busybox:latest
     container_name: testapp-api
-    command: ["-text=v2-broken", "-listen=:8081"]
+    # Broken: httpd not started, just sleep forever
+    command: ["sh", "-c", "echo 'v2-broken' && sleep infinity"]
     ports:
       - "8081:8081"
     healthcheck:
+      # Will fail because httpd isn't running
       test: ["CMD", "wget", "-q", "-O-", "http://localhost:8081/"]
-      interval: 5s
-      timeout: 3s
-      retries: 3
-      start_period: 2s
+      interval: 2s
+      timeout: 2s
+      retries: 2
+      start_period: 1s
