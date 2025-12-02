@@ -454,7 +454,7 @@ compose_test() {
     echo "==> Running tests via docker-compose..."
 
     docker compose -f "${COMPOSE_FILE}" run --rm ci-test \
-        sh -c "apt-get update -qq && apt-get install -y -qq openssh-client >/dev/null && pip install -q -e .[dev] && pytest deployer/tests/integration/vm/ -v"
+        sh -c "apt-get update -qq && apt-get install -y -qq openssh-client docker.io >/dev/null && pip install -q -e .[dev] && pytest deployer/tests/integration/vm/ -v"
 }
 
 compose_down() {
