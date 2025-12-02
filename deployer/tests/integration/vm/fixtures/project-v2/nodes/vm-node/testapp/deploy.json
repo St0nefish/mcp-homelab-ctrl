@@ -8,6 +8,15 @@
   "services": ["web", "api"],
   "datasets": [
     {
+      "name": "testpool/deployments/testapp",
+      "mountpoint": "/testpool/deployments/testapp",
+      "owner": "deploy",
+      "group": "deploy",
+      "properties": {
+        "compression": "lz4"
+      }
+    },
+    {
       "name": "testpool/testapp-data",
       "mountpoint": "/testpool/testapp-data",
       "owner": "deploy",

@@ -93,9 +93,8 @@ def zfs_pool(vm_test_node: VMNodeInfo) -> Iterator[str]:
     if result.returncode != 0:
         pytest.fail(f"Failed to create ZFS pool: {result.stderr}")
 
-    # Create deployments directory
-    run_ssh_cmd(vm_test_node, f"sudo mkdir -p /{pool_name}/deployments")
-    run_ssh_cmd(vm_test_node, f"sudo chown deploy:deploy /{pool_name}/deployments")
+    # Note: Deployer creates ZFS datasets for deployment path automatically
+    # Don't create /testpool/deployments as a directory - it conflicts with ZFS dataset
 
     yield pool_name
 
