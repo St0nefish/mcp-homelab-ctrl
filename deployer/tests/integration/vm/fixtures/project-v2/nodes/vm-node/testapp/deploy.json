@@ -6,33 +6,35 @@
   "group": "deploy",
   "priority": 1,
   "services": ["web", "api"],
-  "datasets": [
-    {
-      "name": "testpool/testapp",
-      "mountpoint": "/testpool/testapp",
-      "owner": "deploy",
-      "group": "deploy",
-      "properties": {
-        "compression": "lz4"
+  "zfs": {
+    "datasets": [
+      {
+        "name": "testpool/testapp",
+        "mountpoint": "/testpool/testapp",
+        "owner": "deploy",
+        "group": "deploy",
+        "properties": {
+          "compression": "lz4"
+        }
+      },
+      {
+        "name": "testpool/testapp-data",
+        "mountpoint": "/testpool/testapp-data",
+        "owner": "deploy",
+        "group": "deploy",
+        "properties": {
+          "compression": "lz4"
+        }
       }
-    },
-    {
-      "name": "testpool/testapp-data",
-      "mountpoint": "/testpool/testapp-data",
-      "owner": "deploy",
-      "group": "deploy",
-      "properties": {
-        "compression": "lz4"
-      }
+    ],
+    "snapshots": {
+      "keep": 3,
+      "prefix": "deploy"
     }
-  ],
+  },
   "healthcheck": {
     "type": "docker",
     "timeout": 60,
     "interval": 2
-  },
-  "snapshots": {
-    "keep": 3,
-    "prefix": "deploy"
   }
 }
