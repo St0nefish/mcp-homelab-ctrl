@@ -12,26 +12,13 @@ See `deployer/tests/integration/vm/ARCHITECTURE.md` for full design.
 - Base Ubuntu image with ZFS/btrfs/Docker
 - SSH key injection via cloud-init
 - Gated releases (integration tests must pass)
-
-### Test Fixtures
-
-See `.claude/plans/vm-test-fixtures.md` for detailed fixture design and coverage analysis.
-
-- [ ] Create `deployer/tests/integration/vm/fixtures/project-v1/`
-- [ ] Create `deployer/tests/integration/vm/fixtures/project-v2/`
-- [ ] Create `deployer/tests/integration/vm/fixtures/project-v2-broken/`
-
-### Rollback Tests
-- [ ] `test_deploy_fresh_zfs` - Fresh deployment with ZFS datasets
-- [ ] `test_deploy_fresh_btrfs` - Fresh deployment with btrfs
-- [ ] `test_update_zfs` - Update existing deployment
-- [ ] `test_update_btrfs` - Update existing deployment
-- [ ] `test_rollback_zfs` - Healthcheck failure triggers ZFS rollback
-- [ ] `test_rollback_btrfs` - Healthcheck failure triggers btrfs rollback
+- Test fixtures (project-v1, project-v2, project-v2-broken)
+- ZFS rollback tests (fresh, update, rollback)
+- Btrfs rollback tests (fresh, update, rollback)
+- Local VM testing via `vm-local-test.sh`
 
 ## Rollback Implementation
 - [ ] Git-based rollback - Default strategy, checkout prior commit + redeploy
-- [ ] Btrfs snapshot support - Alternative to ZFS for non-ZFS nodes
 
 ## Features
 - [ ] Web dashboard - Deployment status, history, one-click rollback
