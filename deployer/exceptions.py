@@ -42,6 +42,12 @@ class ZFSError(DeployerError):
     pass
 
 
+class BtrfsError(DeployerError):
+    """Btrfs operation failed."""
+
+    pass
+
+
 class ConfigError(DeployerError):
     """Configuration error (missing file, invalid format, etc.)."""
 

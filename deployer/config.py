@@ -48,6 +48,16 @@ class DatasetConfig(BaseModel):
     )
 
 
+class SubvolumeConfig(BaseModel):
+    """Btrfs subvolume configuration."""
+
+    model_config = ConfigDict(strict=True, frozen=True)
+
+    path: str = Field(..., description="Subvolume path (e.g., '/data/myapp')")
+    owner: str = Field(default="root", description="Directory owner")
+    group: str = Field(default="root", description="Directory group")
+
+
 # Healthcheck configuration types
 class DockerHealthcheck(BaseModel):
     """Use container's built-in HEALTHCHECK."""
@@ -108,7 +118,7 @@ HealthcheckConfig = Annotated[
 
 
 class SnapshotConfig(BaseModel):
-    """ZFS snapshot retention configuration for rollback."""
+    """Snapshot retention configuration for rollback (shared by ZFS and Btrfs)."""
 
     model_config = ConfigDict(strict=True, frozen=True)
 
@@ -122,6 +132,32 @@ class SnapshotConfig(BaseModel):
         if v < 1:
             raise ValueError("keep must be at least 1")
         return v
+
+
+class ZFSConfig(BaseModel):
+    """ZFS configuration block for a project."""
+
+    model_config = ConfigDict(strict=True, frozen=True)
+
+    datasets: list[DatasetConfig] = Field(
+        default_factory=list, description="ZFS datasets to prepare"
+    )
+    snapshots: SnapshotConfig = Field(
+        default_factory=SnapshotConfig, description="Snapshot retention settings"
+    )
+
+
+class BtrfsConfig(BaseModel):
+    """Btrfs configuration block for a project."""
+
+    model_config = ConfigDict(strict=True, frozen=True)
+
+    subvolumes: list[SubvolumeConfig] = Field(
+        default_factory=list, description="Btrfs subvolumes to prepare"
+    )
+    snapshots: SnapshotConfig = Field(
+        default_factory=SnapshotConfig, description="Snapshot retention settings"
+    )
 
 
 class ProjectConfig(BaseModel):
@@ -145,14 +181,14 @@ class ProjectConfig(BaseModel):
     services: list[str] = Field(
         default_factory=list, description="Specific services to deploy (empty = all)"
     )
-    datasets: list[DatasetConfig] = Field(
-        default_factory=list, description="ZFS datasets to prepare"
+    zfs: ZFSConfig | None = Field(
+        default=None, description="ZFS dataset and snapshot configuration"
+    )
+    btrfs: BtrfsConfig | None = Field(
+        default=None, description="Btrfs subvolume and snapshot configuration"
     )
     healthcheck: HealthcheckConfig | None = Field(
         default=None, description="Healthcheck configuration (enables rollback)"
-    )
-    snapshots: SnapshotConfig = Field(
-        default_factory=SnapshotConfig, description="ZFS snapshot retention settings"
     )
 
     @field_validator("priority")

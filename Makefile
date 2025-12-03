@@ -1,5 +1,5 @@
 .PHONY: dev-build dev-shell test test-typecheck test-unit test-integration clean \
-        vm-test vm-build vm-boot vm-pytest vm-stop vm-shell vm-clean
+        vm-test vm-build vm-boot vm-pytest vm-stop vm-shell vm-clean vm-local
 
 dev-build:
 	docker compose -f docker-compose.dev.yml build
@@ -54,3 +54,8 @@ vm-shell:
 
 vm-clean:
 	./deployer/tests/integration/vm/vm-test.sh --clean-all
+
+# Local VM testing (boots fresh VM, runs tests, cleans up)
+# Requires vm.conf.local configured for your environment
+vm-local:
+	./deployer/tests/integration/vm/vm-local-test.sh

@@ -132,26 +132,28 @@ Deployment configuration:
   "group": "stonefish",
   "priority": 1,
   "services": [],
-  "datasets": [
-    {
-      "name": "fast/myproject",
-      "mountpoint": "/fast/myproject",
-      "owner": "stonefish",
-      "group": "stonefish",
-      "properties": {
-        "compression": "lz4",
-        "quota": "1T"
+  "zfs": {
+    "datasets": [
+      {
+        "name": "fast/myproject",
+        "mountpoint": "/fast/myproject",
+        "owner": "stonefish",
+        "group": "stonefish",
+        "properties": {
+          "compression": "lz4",
+          "quota": "1T"
+        }
       }
+    ],
+    "snapshots": {
+      "keep": 5,
+      "prefix": "deploy"
     }
-  ],
+  },
   "healthcheck": {
     "type": "docker",
     "timeout": 60,
     "interval": 2
-  },
-  "snapshots": {
-    "keep": 5,
-    "prefix": "deploy"
   }
 }
 ```
@@ -170,6 +172,7 @@ See [docs/configuration.md](docs/configuration.md) for all options including hea
 - **`deployer/ssh.py`** - SSH operations with connection multiplexing
 - **`deployer/docker.py`** - Docker Compose operations
 - **`deployer/zfs.py`** - ZFS dataset and snapshot management
+- **`deployer/btrfs.py`** - Btrfs subvolume and snapshot management
 - **`deployer/healthcheck.py`** - Healthcheck runners (docker, container, command, ssh)
 - **`deployer/env_merger.py`** - Environment variable merging
 - **`deployer/validation.py`** - Docker Compose validation

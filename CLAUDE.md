@@ -25,6 +25,7 @@ make clean         # Clean up containers and caches
 - All operations execute via direct SSH commands (no remote scripts)
 - Docker state tracked via `docker compose ps/images --format json`
 - ZFS operations via `sudo zfs list/create` commands
+- Btrfs operations via `sudo btrfs subvolume create/snapshot` commands
 - Tests use pytest with `integration` marker for DinD tests
 
 ## Project Configuration
@@ -40,12 +41,21 @@ Each project has a `deploy.json` file with these fields:
   "group": "group",
   "priority": 1,          // Lower = deploy first (default: 1)
   "services": [],         // Specific services to deploy (default: all)
-  "datasets": [],         // ZFS datasets to create
-  "healthcheck": {},      // Optional healthcheck config (docker, container, command, command-ssh)
-  "snapshots": {          // ZFS snapshot retention (default: keep 5)
-    "keep": 5,
-    "prefix": "deploy"
-  }
+  "zfs": {                // ZFS configuration (optional)
+    "datasets": [],       // ZFS datasets to create
+    "snapshots": {        // Snapshot retention (default: keep 5)
+      "keep": 5,
+      "prefix": "deploy"
+    }
+  },
+  "btrfs": {              // Btrfs configuration (optional, alternative to zfs)
+    "subvolumes": [],     // Btrfs subvolumes to create
+    "snapshots": {        // Snapshot retention (default: keep 5)
+      "keep": 5,
+      "prefix": "deploy"
+    }
+  },
+  "healthcheck": {}       // Optional healthcheck config (docker, container, command, command-ssh)
 }
 ```
 
@@ -58,4 +68,4 @@ Each project has a `deploy.json` file with these fields:
 - Image pulling with project-level control (`"pull": false` in deploy.json)
 - CLI override: `--pull` or `--no-pull` flags override all project configs
 - Priority-based deployment ordering
-- ZFS dataset preparation
+- ZFS dataset and Btrfs subvolume preparation with snapshot-based rollback

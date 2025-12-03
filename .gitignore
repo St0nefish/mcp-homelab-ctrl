@@ -52,3 +52,4 @@ ENV/
 .DS_Store
 Thumbs.db
 deployer/tests/integration/ssh_keys/
+.vm_ssh_keys

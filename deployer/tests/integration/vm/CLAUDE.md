@@ -46,7 +46,50 @@ This is handled automatically by:
 - CI workflow: `options: --network=host` on the container
 - vm-test.sh: Adds `-f docker-compose.vm-local.yml` when `VM_GUEST_ADDR=localhost`
 
-## Running Tests
+## Running Tests Locally
+
+For local development against a remote QEMU host (e.g., charlie), use the convenience wrapper:
+
+```bash
+# Run all VM tests (boots fresh VM, runs tests, cleans up)
+make vm-local
+
+# Or directly:
+./deployer/tests/integration/vm/vm-local-test.sh
+
+# Run specific test file
+./deployer/tests/integration/vm/vm-local-test.sh test_btrfs
+
+# Boot VM and get shell access (for debugging)
+./deployer/tests/integration/vm/vm-local-test.sh --shell
+
+# Keep VM running after tests (skip cleanup)
+./deployer/tests/integration/vm/vm-local-test.sh --no-cleanup
+```
+
+**Prerequisites:**
+1. Create `vm.conf.local` with your environment settings (see vm.conf for template)
+2. SSH access to VM_HOST_ADDR as VM_HOST_USER
+3. Docker running locally
+
+**Example vm.conf.local for charlie:**
+```bash
+VM_HOST_ADDR="charlie-deployer"
+VM_HOST_USER="deployer"
+VM_IMAGE_DIR="/scratch/qemu/images"
+VM_RUN_DIR="/fast/qemu/transient"
+VM_BRIDGE="br-ci0"
+VM_GUEST_ADDR="deployer-vm.local.example.org"
+VM_GUEST_PORT="22"
+VM_EXTRA_SSH_KEY="ssh-ed25519 AAAA... your-key"
+```
+
+The script automatically:
+- Generates ephemeral SSH keys in `.vm_ssh_keys/`
+- Boots a fresh VM with clean ZFS/btrfs disks
+- Waits for SSH to be ready
+- Runs pytest via docker (uses vm-test service)
+- Stops VM and cleans up on exit (or Ctrl+C)
 
 See @ARCHITECTURE.md for full details on container architecture and CI pipeline.
 

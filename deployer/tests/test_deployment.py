@@ -178,16 +178,18 @@ class TestDeploy:
         """Test that ZFS datasets are prepared when configured."""
         root = create_test_configs(tmp_path)
 
-        # Update project config with datasets
+        # Update project config with ZFS datasets
         project_config = root / "nodes" / "testnode" / "testproject" / "deploy.json"
         project_config.write_text(json.dumps({
             "enabled": True,
             "path": "/opt/app",
             "owner": "appuser",
             "group": "appgroup",
-            "datasets": [
-                {"name": "tank/data", "mountpoint": "/tank/data"}
-            ],
+            "zfs": {
+                "datasets": [
+                    {"name": "tank/data", "mountpoint": "/tank/data"}
+                ]
+            },
         }))
 
         with patch("deployer.deployment.SSHClient"):
@@ -201,6 +203,7 @@ class TestDeploy:
                     deployer = Deployer(make_config(root))
 
                     deployer._zfs = MagicMock()
+                    deployer._btrfs = MagicMock()
                     deployer._ssh = MagicMock()
 
                     deployer.deploy()

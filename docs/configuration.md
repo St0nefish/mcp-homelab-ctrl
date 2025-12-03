@@ -81,7 +81,8 @@ Defines deployment settings for a project.
 | `group` | string | Yes | - | Directory group |
 | `priority` | int | No | `1` | Deployment order (lower = earlier) |
 | `services` | string[] | No | `[]` | Services to deploy (empty = all) |
-| `datasets` | DatasetConfig[] | No | `[]` | ZFS datasets to create |
+| `zfs` | ZFSConfig | No | `null` | ZFS dataset and snapshot configuration |
+| `btrfs` | BtrfsConfig | No | `null` | Btrfs subvolume and snapshot configuration |
 
 ### Priority
 
@@ -105,29 +106,42 @@ Deploy only specific services from your compose file:
 
 Empty array (default) deploys all services.
 
-## ZFS Dataset Configuration
+## ZFS Configuration
 
-**Field:** `datasets` in project deploy.json
+**Field:** `zfs` in project deploy.json
 
-Automatically creates ZFS datasets before deployment.
+Automatically creates ZFS datasets before deployment and manages snapshots for rollback.
 
 ```json
 {
-  "datasets": [
-    {
-      "name": "tank/media/movies",
-      "mountpoint": "/tank/media/movies",
-      "owner": "media",
-      "group": "media",
-      "properties": {
-        "compression": "lz4",
-        "quota": "2T",
-        "recordsize": "1M"
+  "zfs": {
+    "datasets": [
+      {
+        "name": "tank/media/movies",
+        "mountpoint": "/tank/media/movies",
+        "owner": "media",
+        "group": "media",
+        "properties": {
+          "compression": "lz4",
+          "quota": "2T",
+          "recordsize": "1M"
+        }
       }
+    ],
+    "snapshots": {
+      "keep": 5,
+      "prefix": "deploy"
     }
-  ]
+  }
 }
 ```
+
+### ZFSConfig Fields
+
+| Field | Type | Required | Default | Description |
+|-------|------|----------|---------|-------------|
+| `datasets` | DatasetConfig[] | No | `[]` | ZFS datasets to create |
+| `snapshots` | SnapshotConfig | No | `{keep: 5, prefix: "deploy"}` | Snapshot retention settings |
 
 ### Dataset Fields
 
@@ -148,6 +162,69 @@ Automatically creates ZFS datasets before deployment.
 | `recordsize` | `128K`, `1M` | Block size (1M for media) |
 | `atime` | `off` | Disable access time updates |
 | `xattr` | `sa` | Store xattrs in inodes |
+
+## Btrfs Configuration
+
+**Field:** `btrfs` in project deploy.json
+
+Automatically creates Btrfs subvolumes before deployment and manages snapshots for rollback.
+
+```json
+{
+  "btrfs": {
+    "subvolumes": [
+      {
+        "path": "/data/myapp",
+        "owner": "app",
+        "group": "app"
+      }
+    ],
+    "snapshots": {
+      "keep": 5,
+      "prefix": "deploy"
+    }
+  }
+}
+```
+
+### BtrfsConfig Fields
+
+| Field | Type | Required | Default | Description |
+|-------|------|----------|---------|-------------|
+| `subvolumes` | SubvolumeConfig[] | No | `[]` | Btrfs subvolumes to create |
+| `snapshots` | SnapshotConfig | No | `{keep: 5, prefix: "deploy"}` | Snapshot retention settings |
+
+### Subvolume Fields
+
+| Field | Type | Required | Default | Description |
+|-------|------|----------|---------|-------------|
+| `path` | string | Yes | - | Subvolume path (e.g., `/data/myapp`) |
+| `owner` | string | No | `root` | Directory owner |
+| `group` | string | No | `root` | Directory group |
+
+### Snapshot Storage
+
+Btrfs snapshots are stored in a `.snapshots` subdirectory within each subvolume:
+
+```
+/data/myapp/
+├── .snapshots/
+│   ├── deploy-abc1234-20250101T120000
+│   └── deploy-def5678-20250102T120000
+└── ... (application data)
+```
+
+## Snapshot Configuration (Shared)
+
+Both ZFS and Btrfs use the same snapshot retention settings:
+
+| Field | Type | Required | Default | Description |
+|-------|------|----------|---------|-------------|
+| `keep` | int | No | `5` | Number of deploy snapshots to retain |
+| `prefix` | string | No | `"deploy"` | Snapshot name prefix |
+
+Snapshots are named: `{prefix}-{git_sha_short}-{timestamp}`
+Example: `deploy-a1b2c3d-20250127T143022`
 
 ## Environment Variables
 
@@ -260,19 +337,40 @@ services:
   "owner": "postgres",
   "group": "postgres",
   "priority": 0,
-  "datasets": [
-    {
-      "name": "tank/postgres/data",
-      "mountpoint": "/tank/postgres/data",
-      "owner": "999",
-      "group": "999",
-      "properties": {
-        "compression": "lz4",
-        "recordsize": "8K",
-        "atime": "off"
+  "zfs": {
+    "datasets": [
+      {
+        "name": "tank/postgres/data",
+        "mountpoint": "/tank/postgres/data",
+        "owner": "999",
+        "group": "999",
+        "properties": {
+          "compression": "lz4",
+          "recordsize": "8K",
+          "atime": "off"
+        }
       }
-    }
-  ]
+    ]
+  }
+}
+```
+
+### Application with Btrfs
+
+```json
+{
+  "path": "/data/docker/myapp",
+  "owner": "app",
+  "group": "app",
+  "btrfs": {
+    "subvolumes": [
+      {
+        "path": "/data/myapp/uploads",
+        "owner": "app",
+        "group": "app"
+      }
+    ]
+  }
 }
 ```
 

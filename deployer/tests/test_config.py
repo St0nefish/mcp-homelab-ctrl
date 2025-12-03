@@ -10,6 +10,7 @@ import pytest
 from pydantic import ValidationError
 
 from deployer.config import (
+    BtrfsConfig,
     CommandHealthcheck,
     CommandSSHHealthcheck,
     ContainerHealthcheck,
@@ -18,6 +19,8 @@ from deployer.config import (
     NodeConfig,
     ProjectConfig,
     SnapshotConfig,
+    SubvolumeConfig,
+    ZFSConfig,
 )
 
 
@@ -85,6 +88,81 @@ class TestDatasetConfig:
         assert config.properties == {}
 
 
+class TestSubvolumeConfig:
+    """Tests for SubvolumeConfig."""
+
+    def test_valid_subvolume_config(self) -> None:
+        """Test creating valid subvolume config."""
+        config = SubvolumeConfig(
+            path="/data/myapp",
+            owner="app",
+            group="app",
+        )
+
+        assert config.path == "/data/myapp"
+        assert config.owner == "app"
+        assert config.group == "app"
+
+    def test_subvolume_defaults(self) -> None:
+        """Test subvolume config defaults."""
+        config = SubvolumeConfig(path="/data/test")
+
+        assert config.owner == "root"
+        assert config.group == "root"
+
+
+class TestZFSConfig:
+    """Tests for ZFSConfig."""
+
+    def test_zfs_config_defaults(self) -> None:
+        """Test ZFSConfig defaults."""
+        config = ZFSConfig()
+
+        assert config.datasets == []
+        assert config.snapshots.keep == 5
+        assert config.snapshots.prefix == "deploy"
+
+    def test_zfs_config_with_datasets(self) -> None:
+        """Test ZFSConfig with datasets."""
+        config = ZFSConfig(
+            datasets=[
+                DatasetConfig(name="tank/data", mountpoint="/tank/data"),
+                DatasetConfig(name="tank/config", mountpoint="/tank/config"),
+            ],
+            snapshots=SnapshotConfig(keep=10),
+        )
+
+        assert len(config.datasets) == 2
+        assert config.snapshots.keep == 10
+
+
+class TestBtrfsConfig:
+    """Tests for BtrfsConfig."""
+
+    def test_btrfs_config_defaults(self) -> None:
+        """Test BtrfsConfig defaults."""
+        config = BtrfsConfig()
+
+        assert config.subvolumes == []
+        assert config.snapshots.keep == 5
+        assert config.snapshots.prefix == "deploy"
+
+    def test_btrfs_config_with_subvolumes(self) -> None:
+        """Test BtrfsConfig with subvolumes."""
+        config = BtrfsConfig(
+            subvolumes=[
+                SubvolumeConfig(path="/data/app1"),
+                SubvolumeConfig(path="/data/app2", owner="app", group="app"),
+            ],
+            snapshots=SnapshotConfig(keep=3, prefix="rollback"),
+        )
+
+        assert len(config.subvolumes) == 2
+        assert config.subvolumes[1].owner == "app"
+        assert config.snapshots.keep == 3
+        assert config.snapshots.prefix == "rollback"
+
+
 class TestProjectConfig:
     """Tests for ProjectConfig."""
 
@@ -97,7 +175,6 @@ class TestProjectConfig:
             group="stonefish",
             priority=1,
             services=["web", "db"],
-            datasets=[],
         )
 
         assert config.enabled is True
@@ -115,7 +192,8 @@ class TestProjectConfig:
         assert config.pull is True
         assert config.priority == 1
         assert config.services == []
-        assert config.datasets == []
+        assert config.zfs is None
+        assert config.btrfs is None
 
     def test_project_config_pull_false(self) -> None:
         """Test project config with pull disabled."""
@@ -172,14 +250,42 @@ class TestProjectConfig:
 
         assert config.healthcheck is None
 
-    def test_project_config_snapshots_default(self) -> None:
-        """Test project config has default snapshot config."""
+    def test_project_config_with_zfs(self) -> None:
+        """Test project config with ZFS configuration."""
         config = ProjectConfig(
-            path="/opt/app", owner="user", group="user"
+            path="/opt/app",
+            owner="user",
+            group="user",
+            zfs=ZFSConfig(
+                datasets=[
+                    DatasetConfig(name="tank/data", mountpoint="/tank/data")
+                ],
+                snapshots=SnapshotConfig(keep=3, prefix="deploy"),
+            ),
         )
 
-        assert config.snapshots.keep == 5
-        assert config.snapshots.prefix == "deploy"
+        assert config.zfs is not None
+        assert len(config.zfs.datasets) == 1
+        assert config.zfs.datasets[0].name == "tank/data"
+        assert config.zfs.snapshots.keep == 3
+
+    def test_project_config_with_btrfs(self) -> None:
+        """Test project config with Btrfs configuration."""
+        config = ProjectConfig(
+            path="/opt/app",
+            owner="user",
+            group="user",
+            btrfs=BtrfsConfig(
+                subvolumes=[
+                    SubvolumeConfig(path="/data/myapp", owner="app", group="app")
+                ],
+            ),
+        )
+
+        assert config.btrfs is not None
+        assert len(config.btrfs.subvolumes) == 1
+        assert config.btrfs.subvolumes[0].path == "/data/myapp"
+        assert config.btrfs.snapshots.keep == 5  # default
 
 
 class TestHealthcheckConfigs:
