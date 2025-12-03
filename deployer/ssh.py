@@ -144,8 +144,11 @@ class SSHClient:
         log_step(f"Syncing files to {self.target}:{destination}")
 
         # Build rsync command with port and multiplexing options
+        # Use --checksum to compare file contents (not just size/mtime)
+        # This ensures files are updated even when timestamps are unreliable
+        # (e.g., git checkout sets all timestamps to checkout time)
         ssh_opts_str = " ".join(self._ssh_opts)
-        rsync_cmd: list[str] = ["rsync", "-a", "-e", f"ssh {ssh_opts_str} -p {self._port}"]
+        rsync_cmd: list[str] = ["rsync", "-a", "--checksum", "-e", f"ssh {ssh_opts_str} -p {self._port}"]
 
         # Add exclusions
         for pattern in exclude or []:
