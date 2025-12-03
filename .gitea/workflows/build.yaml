@@ -9,7 +9,6 @@ on:
       - 'docs/**'
       - '.claude/**'
       - 'deployer/tests/integration/dind/**'
-      - 'deployer/tests/integration/vm/ci-test-image/**'
 
 # Never cancel running builds - cleanup steps must complete
 concurrency:
