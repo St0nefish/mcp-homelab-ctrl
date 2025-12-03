@@ -1,4 +1,5 @@
 # CI Test Runner Image
+# docker-cli provides the CLI, docker.io only has the daemon
 #
 # Pre-built image for running VM integration tests.
 # Includes all dependencies so tests start immediately without apt-get/pip install.
