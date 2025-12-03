@@ -1,15 +1,15 @@
 {
   "enabled": true,
   "pull": true,
-  "path": "/testpool/deployments/testapp",
+  "path": "/testpool/testapp",
   "owner": "deploy",
   "group": "deploy",
   "priority": 1,
   "services": [],
   "datasets": [
     {
-      "name": "testpool/deployments/testapp",
-      "mountpoint": "/testpool/deployments/testapp",
+      "name": "testpool/testapp",
+      "mountpoint": "/testpool/testapp",
       "owner": "deploy",
       "group": "deploy",
       "properties": {
