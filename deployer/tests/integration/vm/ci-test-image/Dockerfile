@@ -16,7 +16,7 @@ FROM python:3.10-slim
 RUN apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         openssh-client \
-        docker.io \
+        docker-cli \
     && rm -rf /var/lib/apt/lists/*
 
 # Set working directory
