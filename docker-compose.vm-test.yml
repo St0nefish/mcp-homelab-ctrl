@@ -29,7 +29,7 @@ services:
     command: ["tail", "-f", "/dev/null"]
 
   ci-test:
-    image: python:3.10-slim
+    image: git.example.org/stonefish/homelab-deployer/ci-test:latest
     container_name: ci-test
     volumes:
       - homelab-deployer:/workspace

@@ -9,6 +9,7 @@ on:
       - 'docs/**'
       - '.claude/**'
       - 'deployer/tests/integration/dind/**'
+      - 'deployer/tests/integration/vm/ci-test-image/**'
 
 # Never cancel running builds - cleanup steps must complete
 concurrency:
@@ -78,9 +79,48 @@ jobs:
             --file ./Dockerfile \
             .
 
+  build-ci-test-image:
+    runs-on: ubuntu-latest
+    container:
+      image: catthehacker/ubuntu:act-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 2  # Need parent commit to check for changes
+
+      - name: Check if ci-test image needs rebuild
+        id: check
+        run: |
+          # Check if relevant files changed in this commit
+          if git diff --name-only HEAD~1 HEAD | grep -qE '^(deployer/tests/integration/vm/ci-test-image/|pyproject.toml)'; then
+            echo "changed=true" >> $GITHUB_OUTPUT
+            echo "CI test image files changed - will rebuild"
+          else
+            echo "changed=false" >> $GITHUB_OUTPUT
+            echo "CI test image files unchanged - skipping build"
+          fi
+
+      - name: Set up Docker Buildx
+        if: steps.check.outputs.changed == 'true'
+        run: docker buildx use default
+
+      - name: Login to Gitea Container Registry
+        if: steps.check.outputs.changed == 'true'
+        run: echo "${{ secrets.PACKAGE_REGISTRY_TOKEN }}" | docker login git.example.org -u ${{ github.actor }} --password-stdin
+
+      - name: Build and push ci-test image
+        if: steps.check.outputs.changed == 'true'
+        run: |
+          docker buildx build \
+            --push \
+            --tag git.example.org/stonefish/homelab-deployer/ci-test:latest \
+            --file deployer/tests/integration/vm/ci-test-image/Dockerfile \
+            .
+
   integration-tests:
     runs-on: ubuntu-latest
-    needs: build
+    needs: [build, build-ci-test-image]
     container:
       image: catthehacker/ubuntu:act-latest
       # Host networking: SSH to localhost reaches Docker host's sshd
@@ -135,13 +175,15 @@ jobs:
         env:
           VM_SSH_PUBKEY: ${{ env.VM_SSH_PUBKEY }}
 
-      # Run SSH wait and image pull in parallel
-      - name: Wait for SSH + Pull deployer image
+      # Run SSH wait and image pulls in parallel
+      - name: Wait for SSH + Pull images
         run: |
           ./deployer/tests/integration/vm/vm-test.sh --wait-ssh &
           SSH_PID=$!
           echo "${{ secrets.PACKAGE_REGISTRY_TOKEN }}" | docker login git.example.org -u ${{ github.actor }} --password-stdin
+          # Pull both images (--pull ensures we get latest even if cached)
           docker pull git.example.org/stonefish/homelab-deployer:${{ needs.build.outputs.short_sha }}
+          docker pull git.example.org/stonefish/homelab-deployer/ci-test:latest
           wait $SSH_PID
         timeout-minutes: 3
         env:
