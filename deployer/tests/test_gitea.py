@@ -296,3 +296,112 @@ class TestGiteaClient:
             client.set_aggregate_status("abc123", "charlie", {})
 
             mock_set.assert_not_called()
+
+
+class TestFindLastSuccessfulSha:
+    """Tests for find_last_successful_sha method."""
+
+    @pytest.fixture
+    def config(self) -> GiteaConfig:
+        """Create a test config."""
+        return GiteaConfig(
+            base_url="https://gitea.example.com",
+            owner="myorg",
+            repo="myrepo",
+            token="secret123",
+        )
+
+    @pytest.fixture
+    def client(self, config: GiteaConfig) -> GiteaClient:
+        """Create a test client."""
+        return GiteaClient(config)
+
+    def test_find_last_successful_sha_returns_first_success(self, client: GiteaClient) -> None:
+        """Test that find_last_successful_sha returns first commit with success status."""
+        with patch("deployer.git.get_parent_sha") as mock_parent:
+            # current -> parent1 -> parent2
+            mock_parent.side_effect = ["parent1", "parent2", "parent3"]
+
+            with patch.object(client, "get_statuses") as mock_statuses:
+                # parent1 has failure, parent2 has success
+                mock_statuses.side_effect = [
+                    {"deploy/charlie/app1": CommitStatus("deploy/charlie/app1", "failure", "Failed")},
+                    {"deploy/charlie/app1": CommitStatus("deploy/charlie/app1", "success", "OK")},
+                ]
+
+                result = client.find_last_successful_sha("deploy/charlie/app1", "current_sha")
+
+                assert result == "parent2"
+
+    def test_find_last_successful_sha_returns_none_when_no_success(self, client: GiteaClient) -> None:
+        """Test that find_last_successful_sha returns None when no success found."""
+        with patch("deployer.git.get_parent_sha") as mock_parent:
+            # Only one parent, then initial commit
+            mock_parent.side_effect = ["parent1", None]
+
+            with patch.object(client, "get_statuses") as mock_statuses:
+                mock_statuses.return_value = {
+                    "deploy/charlie/app1": CommitStatus("deploy/charlie/app1", "failure", "Failed")
+                }
+
+                result = client.find_last_successful_sha("deploy/charlie/app1", "current_sha")
+
+                assert result is None
+
+    def test_find_last_successful_sha_returns_none_for_initial_commit(self, client: GiteaClient) -> None:
+        """Test that find_last_successful_sha returns None if starting at initial commit."""
+        with patch("deployer.git.get_parent_sha") as mock_parent:
+            mock_parent.return_value = None  # No parent (initial commit)
+
+            result = client.find_last_successful_sha("deploy/charlie/app1", "current_sha")
+
+            assert result is None
+
+    def test_find_last_successful_sha_respects_max_commits(self, client: GiteaClient) -> None:
+        """Test that find_last_successful_sha stops after max_commits."""
+        with patch("deployer.git.get_parent_sha") as mock_parent:
+            # Infinite chain of parents
+            mock_parent.side_effect = lambda sha: f"{sha}_parent"
+
+            with patch.object(client, "get_statuses") as mock_statuses:
+                # Never return success
+                mock_statuses.return_value = {}
+
+                result = client.find_last_successful_sha(
+                    "deploy/charlie/app1", "current_sha", max_commits=3
+                )
+
+                assert result is None
+                # Should have checked 3 parents
+                assert mock_parent.call_count == 3
+
+    def test_find_last_successful_sha_continues_on_api_error(self, client: GiteaClient) -> None:
+        """Test that find_last_successful_sha continues searching after API errors."""
+        with patch("deployer.git.get_parent_sha") as mock_parent:
+            mock_parent.side_effect = ["parent1", "parent2", "parent3"]
+
+            with patch.object(client, "get_statuses") as mock_statuses:
+                # First call raises error, second returns success
+                mock_statuses.side_effect = [
+                    GiteaError("API error"),
+                    {"deploy/charlie/app1": CommitStatus("deploy/charlie/app1", "success", "OK")},
+                ]
+
+                result = client.find_last_successful_sha("deploy/charlie/app1", "current_sha")
+
+                assert result == "parent2"
+
+    def test_find_last_successful_sha_ignores_wrong_context(self, client: GiteaClient) -> None:
+        """Test that find_last_successful_sha ignores statuses with wrong context."""
+        with patch("deployer.git.get_parent_sha") as mock_parent:
+            mock_parent.side_effect = ["parent1", "parent2", None]
+
+            with patch.object(client, "get_statuses") as mock_statuses:
+                # Has success for different context
+                mock_statuses.return_value = {
+                    "deploy/charlie/other_app": CommitStatus("deploy/charlie/other_app", "success", "OK")
+                }
+
+                result = client.find_last_successful_sha("deploy/charlie/app1", "current_sha")
+
+                assert result is None

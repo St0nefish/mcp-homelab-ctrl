@@ -244,3 +244,51 @@ class GiteaClient:
             state=state,
             description=description,
         )
+
+    def find_last_successful_sha(
+        self,
+        context: str,
+        starting_sha: str,
+        max_commits: int = 50,
+    ) -> str | None:
+        """
+        Find the most recent commit with a successful status for the given context.
+
+        Walks back through git history starting from starting_sha's parent,
+        checking each commit for a successful deployment status.
+
+        Args:
+            context: Status context to check (e.g., "deploy/charlie/project1")
+            starting_sha: SHA to start searching from (will check its parent first)
+            max_commits: Maximum number of commits to search (default: 50)
+
+        Returns:
+            SHA of the last successful commit, or None if not found
+
+        Raises:
+            GiteaError: If API request fails
+        """
+        from . import git  # Import here to avoid circular dependency
+
+        current_sha: str = starting_sha
+
+        for _ in range(max_commits):
+            # Get parent of current commit
+            parent_sha = git.get_parent_sha(current_sha)
+            if parent_sha is None:
+                # Reached initial commit with no parent
+                return None
+
+            # Check if parent has successful status for this context
+            try:
+                statuses = self.get_statuses(parent_sha)
+                if context in statuses and statuses[context].state == "success":
+                    return parent_sha
+            except GiteaError:
+                # API error - skip this commit and continue searching
+                pass
+
+            current_sha = parent_sha
+
+        # Exhausted max_commits without finding success
+        return None

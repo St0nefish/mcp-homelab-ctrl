@@ -114,6 +114,7 @@ class Deployer:
         pre_deploy_snapshots: list[str] = []
         pre_deploy_digests: list[ImageDigest] = []
         deploy_path = Path(self._project_config.path)
+        current_git_sha: str = ""  # Captured for git-based rollback
 
         try:
             # Step 1: Validate locally (read-only, always run)
@@ -148,16 +149,16 @@ class Deployer:
                 else:
                     self._btrfs.prepare_subvolumes(self._project_config.btrfs.subvolumes)
 
-            # Step 4: Filesystem snapshots (if healthcheck configured and baseline was healthy)
+            # Step 4: Capture git SHA and filesystem snapshots (if healthcheck configured and baseline was healthy)
             if self._project_config.healthcheck and baseline_healthy and not self._config.dry_run:
-                git_sha = self._get_git_sha()
+                current_git_sha = self._get_git_sha()
 
                 # ZFS snapshots
                 if self._project_config.zfs and self._project_config.zfs.datasets:
                     pre_deploy_snapshots = self._zfs.snapshot_datasets(
                         self._project_config.zfs.datasets,
                         prefix=self._project_config.zfs.snapshots.prefix,
-                        git_sha=git_sha,
+                        git_sha=current_git_sha,
                     )
 
                 # Btrfs snapshots
@@ -165,7 +166,7 @@ class Deployer:
                     pre_deploy_snapshots = self._btrfs.snapshot_subvolumes(
                         self._project_config.btrfs.subvolumes,
                         prefix=self._project_config.btrfs.snapshots.prefix,
-                        git_sha=git_sha,
+                        git_sha=current_git_sha,
                     )
 
             # Step 5: Capture image digests (if healthcheck configured and baseline healthy)
@@ -214,11 +215,23 @@ class Deployer:
                 post_result = self._run_configured_healthcheck()
                 if post_result and not post_result.healthy:
                     log_warn("Post-deploy healthcheck FAILED - initiating rollback")
-                    self._execute_rollback(
-                        pre_deploy_snapshots,
-                        pre_deploy_digests,
-                        deploy_path,
-                    )
+
+                    # Choose rollback strategy based on available snapshots
+                    if pre_deploy_snapshots:
+                        # Use filesystem snapshot rollback (ZFS/Btrfs)
+                        self._execute_rollback(
+                            pre_deploy_snapshots,
+                            pre_deploy_digests,
+                            deploy_path,
+                        )
+                    else:
+                        # Fall back to git-based rollback
+                        self._execute_git_rollback(
+                            pre_deploy_digests,
+                            deploy_path,
+                            current_git_sha,
+                        )
+
                     fatal(
                         f"Deployment rolled back: was healthy, now unhealthy\n"
                         f"Reason: {post_result.message}",
@@ -464,3 +477,93 @@ class Deployer:
             return result.stdout.strip()
         except (subprocess.CalledProcessError, FileNotFoundError):
             return "unknown"
+
+    def _execute_git_rollback(
+        self,
+        digests: list[ImageDigest],
+        deploy_path: Path,
+        current_sha: str,
+    ) -> None:
+        """
+        Execute git-based rollback (fallback when no filesystem snapshots).
+
+        This is used for projects without ZFS/Btrfs configured. It:
+        1. Finds the last successful deployment SHA via Gitea API
+        2. Checks out that SHA's version of the project files
+        3. Re-syncs files to remote
+        4. Redeploys with captured image digests
+        5. Restores the working tree to current SHA
+
+        Args:
+            digests: List of image digests to redeploy
+            deploy_path: Path to the compose directory on remote
+            current_sha: Current git SHA (to restore after rollback)
+
+        Raises:
+            DeploymentError: If Gitea is not configured or no successful SHA found
+        """
+        from . import git
+        from .gitea import GiteaClient, GiteaConfig, GiteaError
+
+        log_step("Executing git-based rollback...")
+
+        # Require Gitea integration for git-based rollback
+        # TODO: Add fallback to parent commit when Gitea is not available
+        try:
+            gitea_config = GiteaConfig.from_env()
+            gitea = GiteaClient(gitea_config)
+        except GiteaError as e:
+            raise DeploymentError(
+                f"Git-based rollback requires Gitea integration: {e}"
+            ) from e
+
+        # Find last successful deployment SHA
+        context = f"deploy/{self._node}/{self._project}"
+        rollback_sha = gitea.find_last_successful_sha(context, current_sha)
+
+        if rollback_sha is None:
+            raise DeploymentError(
+                f"Cannot rollback: no previous successful deployment found for {context}"
+            )
+
+        log_info(f"Rolling back to commit {rollback_sha[:8]}")
+
+        # Checkout the project directory at the rollback SHA
+        project_path = f"nodes/{self._node}/{self._project}"
+        try:
+            git.checkout_path(rollback_sha, project_path, cwd=self._root)
+            log_info(f"Restored project files from {rollback_sha[:8]}")
+        except git.GitError as e:
+            raise DeploymentError(f"Failed to checkout rollback files: {e}") from e
+
+        try:
+            # Re-sync files to remote
+            self._sync_files()
+
+            # Re-merge and write env file (in case project.env changed)
+            env_content = self._merge_env_files()
+            self._write_env_file(env_content)
+
+            # Redeploy with previous image digests
+            if digests:
+                docker = DockerComposeClient(self._ssh, deploy_path)
+                try:
+                    docker.deploy_with_digests(
+                        digests,
+                        services=self._project_config.services or None,
+                    )
+                except Exception as e:
+                    log_warn(f"Failed to redeploy previous images: {e}")
+            else:
+                # No digests captured - just do a regular deploy with pulled images
+                docker = DockerComposeClient(self._ssh, deploy_path)
+                docker.up(services=self._project_config.services or None)
+
+        finally:
+            # Always restore working tree to current SHA
+            try:
+                git.checkout_path(current_sha, project_path, cwd=self._root)
+            except git.GitError as e:
+                log_warn(f"Failed to restore working tree: {e}")
+
+        log_info("Git-based rollback complete")

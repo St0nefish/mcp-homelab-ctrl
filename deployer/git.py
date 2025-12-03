@@ -139,3 +139,33 @@ def get_changed_files(from_sha: str, to_sha: str, cwd: Path | None = None) -> li
         raise GitError("git command not found")
     except subprocess.CalledProcessError as e:
         raise GitError(f"git diff --name-only failed: {e.stderr}")
+
+
+def checkout_path(sha: str, path: str, cwd: Path | None = None) -> None:
+    """
+    Checkout a specific path from a commit (sparse checkout for rollback).
+
+    This restores files at the given path to their state at the specified commit,
+    without affecting other files in the working tree.
+
+    Args:
+        sha: Commit SHA to checkout from
+        path: Path to checkout (relative to repo root, e.g., "nodes/charlie/project1")
+        cwd: Working directory (defaults to current directory)
+
+    Raises:
+        GitError: If git command fails
+    """
+    try:
+        result = subprocess.run(
+            ["git", "checkout", sha, "--", path],
+            capture_output=True,
+            text=True,
+            cwd=cwd,
+        )
+        if result.returncode != 0:
+            raise GitError(f"git checkout failed: {result.stderr}")
+    except FileNotFoundError:
+        raise GitError("git command not found")
+    except subprocess.SubprocessError as e:
+        raise GitError(f"git checkout failed: {e}")

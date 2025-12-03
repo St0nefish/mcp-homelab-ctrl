@@ -16,9 +16,7 @@ See `deployer/tests/integration/vm/ARCHITECTURE.md` for full design.
 - ZFS rollback tests (fresh, update, rollback)
 - Btrfs rollback tests (fresh, update, rollback)
 - Local VM testing via `vm-local-test.sh`
-
-## Rollback Implementation
-- [ ] Git-based rollback - Default strategy, checkout prior commit + redeploy
+- Git-based rollback (fallback when no ZFS/Btrfs configured)
 
 ## Features
 - [ ] Web dashboard - Deployment status, history, one-click rollback

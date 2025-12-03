@@ -13,6 +13,7 @@ from deployer.git import (
     get_current_sha,
     get_parent_sha,
     get_changed_files,
+    checkout_path,
     GitError,
 )
 
@@ -180,3 +181,51 @@ class TestGetChangedFiles:
 
             with pytest.raises(GitError):
                 get_changed_files("abc123", "def456")
+
+
+class TestCheckoutPath:
+    """Tests for checkout_path function."""
+
+    def test_checkout_path_calls_git_checkout(self) -> None:
+        """Test that checkout_path calls git checkout with correct args."""
+        with patch("deployer.git.subprocess.run") as mock_run:
+            mock_run.return_value = MagicMock(returncode=0)
+
+            checkout_path("abc123", "nodes/charlie/myapp")
+
+            mock_run.assert_called_once()
+            call_args = mock_run.call_args[0][0]
+            assert call_args == ["git", "checkout", "abc123", "--", "nodes/charlie/myapp"]
+
+    def test_checkout_path_passes_cwd(self) -> None:
+        """Test that checkout_path passes cwd to subprocess."""
+        with patch("deployer.git.subprocess.run") as mock_run:
+            mock_run.return_value = MagicMock(returncode=0)
+            cwd = Path("/some/repo")
+
+            checkout_path("abc123", "nodes/charlie/myapp", cwd=cwd)
+
+            assert mock_run.call_args[1]["cwd"] == cwd
+
+    def test_checkout_path_raises_on_failure(self) -> None:
+        """Test that checkout_path raises GitError on non-zero exit."""
+        with patch("deployer.git.subprocess.run") as mock_run:
+            mock_run.return_value = MagicMock(
+                returncode=1,
+                stderr="error: pathspec 'nodes/charlie/myapp' did not match any file(s)"
+            )
+
+            with pytest.raises(GitError) as exc_info:
+                checkout_path("abc123", "nodes/charlie/myapp")
+
+            assert "git checkout failed" in str(exc_info.value)
+
+    def test_checkout_path_raises_when_git_not_found(self) -> None:
+        """Test that checkout_path raises GitError when git is not installed."""
+        with patch("deployer.git.subprocess.run") as mock_run:
+            mock_run.side_effect = FileNotFoundError()
+
+            with pytest.raises(GitError) as exc_info:
+                checkout_path("abc123", "nodes/charlie/myapp")
+
+            assert "git command not found" in str(exc_info.value)
