@@ -209,9 +209,18 @@ class TestUpdateDeployment:
         result = run_deploy("project-v2", vm_test_node)
         assert result.returncode == 0, f"v2 deploy failed: {result.stderr}\n{result.stdout}"
 
+        # Debug: check what's actually on disk vs served
+        file_result = run_ssh_cmd(vm_test_node, f"cat /{zfs_pool}/testapp/html/index.html")
+        container_result = run_ssh_cmd(vm_test_node, "docker inspect --format='{{.Created}}' testapp-web")
+        curl_result = run_ssh_cmd(vm_test_node, "curl -s http://localhost:8080/")
+
         # Verify content updated
-        result = run_ssh_cmd(vm_test_node, "curl -s http://localhost:8080/")
-        assert "Version 2" in result.stdout, f"Content not updated: {result.stdout}"
+        assert "Version 2" in curl_result.stdout, (
+            f"Content not updated.\n"
+            f"File on disk: {file_result.stdout}\n"
+            f"Container created: {container_result.stdout}\n"
+            f"Curl response: {curl_result.stdout}"
+        )
 
         # Verify API updated
         result = run_ssh_cmd(vm_test_node, "curl -s http://localhost:8081/")
