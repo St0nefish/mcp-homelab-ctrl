@@ -22,50 +22,47 @@ Project-specific volume (avoids collisions on shared Docker host):
 │  ci-test container                  │
 │  - mounts homelab-deployer:/workspace
 │  - mounts /var/run/docker.sock      │
-│  - starts deployer container with   │
-│    tail -f /dev/null entrypoint     │
+│  - runs pytest, execs into deployer │
 └─────────────────────────────────────┘
             │
-            │ docker exec deployer deploy node vm --base-dir /deploy/fixtures/v1
-            │ docker exec deployer deploy node vm --base-dir /deploy/fixtures/v2
-            │ ...
+            │ docker exec deployer-test homelab-deploy deploy project ...
             ▼
 ┌─────────────────────────────────────┐
 │  deployer container (long-running)  │
 │  - mounts homelab-deployer:/deploy  │
 │  - exec'd multiple times per test   │
-│  - rsyncs /deploy/fixtures/* to VM  │
+│  - rsyncs fixtures to VM            │
 │  - runs docker compose on VM        │
 └─────────────────────────────────────┘
 ```
 
 Using a single long-running deployer container with exec avoids container startup overhead for each deployment phase (v1 → v2 → rollback).
 
-### Git Checkout Optimization
+### CI Test Image
 
-```bash
-# In CI, instead of fresh clone each time:
-if [ -d /workspace/.git ]; then
-  git fetch origin
-  git reset --hard origin/$BRANCH
-  git clean -fdx
-else
-  git clone $REPO /workspace
-fi
-```
+The ci-test container uses a pre-built image (`ci-test-image/Dockerfile`) with:
+- Python 3.10 + pytest and dev dependencies
+- `openssh-client` for SSH connections
+- `docker-cli` for exec'ing into the deployer container
+
+The image is rebuilt automatically when `ci-test-image/` or `pyproject.toml` changes.
 
 ## CI Pipeline Flow
 
 ```
-1. Build deployer image
-2. SSH to VM_HOST_ADDR → boot VM via QEMU
-3. Run vm-test.sh which:
-   └─ docker compose -f docker-compose.dev.yml [-f docker-compose.vm-local.yml] run vm-test
-   └─ pytest connects to VM_GUEST_ADDR:VM_GUEST_PORT
-4. Stop VM and cleanup (always, even on failure)
+1. build job: Build deployer image (sha tag)
+2. build-ci-test-image job: Rebuild ci-test image if changed (runs in parallel)
+3. integration-tests job (after both complete):
+   a. Cleanup any leftover VMs/containers
+   b. Boot VM via vm-test.sh --boot
+   c. Pull deployer and ci-test images
+   d. Start compose infrastructure (vm-test.sh --compose-up)
+   e. Run tests (vm-test.sh --compose-test)
+   f. Stop VM and cleanup (always, even on failure)
+4. release job: Add version/latest tags, push git tag
 ```
 
-When `VM_HOST_ADDR=localhost` (default), containers use `--network=host` so SSH to localhost reaches the Docker host.
+When `VM_HOST_ADDR=localhost` (default), the CI container uses `--network=host` so SSH to localhost reaches the Docker host.
 
 ## Test Fixtures
 
