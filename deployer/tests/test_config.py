@@ -189,11 +189,24 @@ class TestProjectConfig:
         )
 
         assert config.enabled is True
+        assert config.sync_only is False
         assert config.pull is True
         assert config.priority == 1
         assert config.services == []
         assert config.zfs is None
         assert config.btrfs is None
+
+    def test_project_config_sync_only(self) -> None:
+        """Test project config with sync_only enabled."""
+        config = ProjectConfig(
+            path="/opt/app",
+            owner="appuser",
+            group="appuser",
+            sync_only=True,
+        )
+
+        assert config.enabled is True
+        assert config.sync_only is True
 
     def test_project_config_pull_false(self) -> None:
         """Test project config with pull disabled."""

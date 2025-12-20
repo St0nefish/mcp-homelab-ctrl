@@ -202,6 +202,14 @@ class Deployer:
             else:
                 self._write_env_file(env_content)
 
+            # Step 9b: Check for sync_only mode
+            if self._project_config.sync_only:
+                if self._config.dry_run:
+                    log_success(f"[DRY RUN] {self._project} files would be synced (sync_only mode)")
+                else:
+                    log_success(f"{self._project} files synced (sync_only mode, containers not restarted)")
+                return {}
+
             # Step 10: Deploy
             result = self._deploy_fast(pull=pull, dry_run=self._config.dry_run)
             container_actions = result.container_actions

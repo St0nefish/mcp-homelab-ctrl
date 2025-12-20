@@ -612,6 +612,136 @@ class TestAggregateSummary:
             assert result == {}
 
 
+class TestSyncOnly:
+    """Tests for sync_only mode."""
+
+    def test_sync_only_skips_docker_compose(self, tmp_path: Path) -> None:
+        """Test that sync_only=True syncs files but skips docker compose up."""
+        root = create_test_configs(tmp_path)
+
+        # Update project config with sync_only
+        project_config = root / "nodes" / "testnode" / "testproject" / "deploy.json"
+        project_config.write_text(json.dumps({
+            "enabled": True,
+            "sync_only": True,
+            "path": "/opt/app",
+            "owner": "appuser",
+            "group": "appgroup",
+        }))
+
+        with patch("deployer.deployment.SSHClient"):
+            with patch("deployer.deployment.ComposeValidator") as mock_validator:
+                with patch("deployer.deployment.DockerComposeClient") as mock_docker:
+                    mock_validator.return_value.validate.return_value = None
+
+                    deployer = Deployer(make_config(root))
+
+                    deployer._ssh = MagicMock()
+
+                    result = deployer.deploy()
+
+                    # Files should be synced
+                    deployer._ssh.rsync.assert_called_once()
+
+                    # .env should be written
+                    deployer._ssh.write_remote_file.assert_called()
+
+                    # Docker compose should NOT be called
+                    mock_docker.return_value.deploy.assert_not_called()
+                    mock_docker.return_value.validate.assert_not_called()
+
+                    # Result should be empty dict
+                    assert result == {}
+
+    def test_sync_only_returns_empty_actions(self, tmp_path: Path) -> None:
+        """Test that sync_only returns empty container actions for aggregation."""
+        root = create_test_configs(tmp_path)
+
+        # Update project config with sync_only
+        project_config = root / "nodes" / "testnode" / "testproject" / "deploy.json"
+        project_config.write_text(json.dumps({
+            "enabled": True,
+            "sync_only": True,
+            "path": "/opt/app",
+            "owner": "appuser",
+            "group": "appgroup",
+        }))
+
+        with patch("deployer.deployment.SSHClient"):
+            with patch("deployer.deployment.ComposeValidator") as mock_validator:
+                mock_validator.return_value.validate.return_value = None
+
+                deployer = Deployer(make_config(root))
+
+                deployer._ssh = MagicMock()
+
+                result = deployer.deploy(aggregate_summary=True)
+
+                assert result == {}
+
+    def test_sync_only_still_prepares_directory(self, tmp_path: Path) -> None:
+        """Test that sync_only still prepares the remote directory."""
+        root = create_test_configs(tmp_path)
+
+        # Update project config with sync_only
+        project_config = root / "nodes" / "testnode" / "testproject" / "deploy.json"
+        project_config.write_text(json.dumps({
+            "enabled": True,
+            "sync_only": True,
+            "path": "/opt/app",
+            "owner": "appuser",
+            "group": "appgroup",
+        }))
+
+        with patch("deployer.deployment.SSHClient"):
+            with patch("deployer.deployment.ComposeValidator") as mock_validator:
+                mock_validator.return_value.validate.return_value = None
+
+                deployer = Deployer(make_config(root))
+
+                deployer._ssh = MagicMock()
+
+                deployer.deploy()
+
+                # Directory should still be prepared
+                deployer._ssh.prepare_directory.assert_called_once_with(
+                    Path("/opt/app"),
+                    "appuser",
+                    "appgroup",
+                )
+
+    def test_sync_only_dry_run(self, tmp_path: Path) -> None:
+        """Test sync_only in dry-run mode."""
+        root = create_test_configs(tmp_path)
+
+        # Update project config with sync_only
+        project_config = root / "nodes" / "testnode" / "testproject" / "deploy.json"
+        project_config.write_text(json.dumps({
+            "enabled": True,
+            "sync_only": True,
+            "path": "/opt/app",
+            "owner": "appuser",
+            "group": "appgroup",
+        }))
+
+        with patch("deployer.deployment.SSHClient"):
+            with patch("deployer.deployment.ComposeValidator") as mock_validator:
+                mock_validator.return_value.validate.return_value = None
+
+                deployer = Deployer(make_config(root, dry_run=True))
+
+                deployer._ssh = MagicMock()
+
+                result = deployer.deploy()
+
+                # In dry-run, nothing should actually be synced
+                deployer._ssh.rsync.assert_not_called()
+                deployer._ssh.write_remote_file.assert_not_called()
+
+                # Result should be empty dict
+                assert result == {}
+
+
 class TestPullOverride:
     """Tests for pull_override via RunConfig."""
 

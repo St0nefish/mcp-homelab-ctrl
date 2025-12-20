@@ -168,6 +168,10 @@ class ProjectConfig(BaseModel):
     enabled: bool = Field(
         default=True, description="Whether project should be deployed"
     )
+    sync_only: bool = Field(
+        default=False,
+        description="Sync files only, don't restart containers (for gitea, etc.)",
+    )
     pull: bool = Field(
         default=True, description="Whether to pull latest images before deploying"
     )

@@ -35,6 +35,7 @@ Each project has a `deploy.json` file with these fields:
 ```json
 {
   "enabled": true,        // Deploy this project (default: true)
+  "sync_only": false,     // Sync files only, skip docker compose up (default: false)
   "pull": true,           // Pull images before deploy (default: true)
   "path": "/path/on/host",
   "owner": "user",
@@ -69,3 +70,4 @@ Each project has a `deploy.json` file with these fields:
 - CLI override: `--pull` or `--no-pull` flags override all project configs
 - Priority-based deployment ordering
 - ZFS dataset and Btrfs subvolume preparation with snapshot-based rollback
+- Sync-only mode (`"sync_only": true`) - sync files/env without restarting containers (for Gitea, etc.)
