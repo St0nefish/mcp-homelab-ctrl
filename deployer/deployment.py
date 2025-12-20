@@ -14,6 +14,7 @@ from .healthcheck import HealthcheckResult, create_healthcheck
 from .output import fatal, log_info, log_step, log_success, log_warn
 from .run_config import RunConfig
 from .ssh import SSHClient
+from .storage import StorageManager
 from .validation import ComposeValidator
 from .zfs import ZFSManager
 
@@ -68,10 +69,29 @@ class Deployer:
             identity_file=config.ssh_identity_file,
             strict_host_checking=config.ssh_strict_host_checking,
         )
-        self._zfs: ZFSManager = ZFSManager(self._ssh)
-        self._btrfs: BtrfsManager = BtrfsManager(self._ssh)
+        self._storage: StorageManager | None = self._create_storage_manager()
         self._validator: ComposeValidator = ComposeValidator(config)
         self._env_merger: EnvMerger = EnvMerger()
+
+    def _create_storage_manager(self) -> StorageManager | None:
+        """Create appropriate storage manager based on project config.
+
+        Returns:
+            StorageManager for ZFS/Btrfs, or None if no storage config
+        """
+        if self._project_config.zfs and self._project_config.zfs.datasets:
+            return ZFSManager(
+                self._ssh,
+                self._project_config.zfs.datasets,
+                self._project_config.zfs.snapshots,
+            )
+        if self._project_config.btrfs and self._project_config.btrfs.subvolumes:
+            return BtrfsManager(
+                self._ssh,
+                self._project_config.btrfs.subvolumes,
+                self._project_config.btrfs.snapshots,
+            )
+        return None
 
     def deploy(
         self,
@@ -129,43 +149,21 @@ class Deployer:
                 else:
                     log_info("Pre-deploy healthcheck: unhealthy (rollback disabled)")
 
-            # Step 3: Prepare ZFS datasets (if any)
-            if self._project_config.zfs and self._project_config.zfs.datasets:
+            # Step 3: Prepare storage (ZFS datasets or Btrfs subvolumes)
+            if self._storage:
                 if self._config.dry_run:
-                    for ds in self._project_config.zfs.datasets:
-                        log_info(f"[DRY RUN] Would create ZFS dataset: {ds.name}")
-                        if ds.properties:
-                            log_info(f"[DRY RUN]   Properties: {ds.properties}")
-                        log_info(f"[DRY RUN]   Owner: {ds.owner}:{ds.group}")
+                    log_info("[DRY RUN] Would prepare storage")
                 else:
-                    self._zfs.prepare_datasets(self._project_config.zfs.datasets)
-
-            # Step 3b: Prepare Btrfs subvolumes (if any)
-            if self._project_config.btrfs and self._project_config.btrfs.subvolumes:
-                if self._config.dry_run:
-                    for sv in self._project_config.btrfs.subvolumes:
-                        log_info(f"[DRY RUN] Would create Btrfs subvolume: {sv.path}")
-                        log_info(f"[DRY RUN]   Owner: {sv.owner}:{sv.group}")
-                else:
-                    self._btrfs.prepare_subvolumes(self._project_config.btrfs.subvolumes)
+                    self._storage.prepare()
 
             # Step 4: Capture git SHA and filesystem snapshots (if healthcheck configured and baseline was healthy)
             if self._project_config.healthcheck and baseline_healthy and not self._config.dry_run:
                 current_git_sha = self._get_git_sha()
 
-                # ZFS snapshots
-                if self._project_config.zfs and self._project_config.zfs.datasets:
-                    pre_deploy_snapshots = self._zfs.snapshot_datasets(
-                        self._project_config.zfs.datasets,
-                        prefix=self._project_config.zfs.snapshots.prefix,
-                        git_sha=current_git_sha,
-                    )
-
-                # Btrfs snapshots
-                if self._project_config.btrfs and self._project_config.btrfs.subvolumes:
-                    pre_deploy_snapshots = self._btrfs.snapshot_subvolumes(
-                        self._project_config.btrfs.subvolumes,
-                        prefix=self._project_config.btrfs.snapshots.prefix,
+                # Create snapshots using storage manager
+                if self._storage and self._storage.supports_snapshots:
+                    pre_deploy_snapshots = self._storage.snapshot(
+                        prefix=self._storage.snapshot_prefix,
                         git_sha=current_git_sha,
                     )
 
@@ -258,26 +256,20 @@ class Deployer:
 
             # Step 13: Cleanup old snapshots
             if self._project_config.healthcheck and not self._config.dry_run:
-                deleted = 0
+                if self._storage and self._storage.supports_snapshots:
+                    # Get keep count from the appropriate config
+                    keep = 5  # default
+                    if self._project_config.zfs:
+                        keep = self._project_config.zfs.snapshots.keep
+                    elif self._project_config.btrfs:
+                        keep = self._project_config.btrfs.snapshots.keep
 
-                # ZFS snapshot cleanup
-                if self._project_config.zfs and self._project_config.zfs.datasets:
-                    deleted += self._zfs.cleanup_snapshots(
-                        self._project_config.zfs.datasets,
-                        prefix=self._project_config.zfs.snapshots.prefix,
-                        keep=self._project_config.zfs.snapshots.keep,
+                    deleted = self._storage.cleanup(
+                        prefix=self._storage.snapshot_prefix,
+                        keep=keep,
                     )
-
-                # Btrfs snapshot cleanup
-                if self._project_config.btrfs and self._project_config.btrfs.subvolumes:
-                    deleted += self._btrfs.cleanup_snapshots(
-                        self._project_config.btrfs.subvolumes,
-                        prefix=self._project_config.btrfs.snapshots.prefix,
-                        keep=self._project_config.btrfs.snapshots.keep,
-                    )
-
-                if deleted > 0:
-                    log_info(f"Cleaned up {deleted} old snapshot(s)")
+                    if deleted > 0:
+                        log_info(f"Cleaned up {deleted} old snapshot(s)")
 
             if self._config.dry_run:
                 log_success(f"[DRY RUN] {self._project} validation complete")
@@ -437,22 +429,19 @@ class Deployer:
         Execute rollback to pre-deployment state.
 
         Args:
-            snapshots: List of filesystem snapshots to rollback (ZFS or Btrfs)
+            snapshots: List of filesystem snapshots to rollback
             digests: List of image digests to redeploy
             deploy_path: Path to the compose directory
         """
         log_step("Executing rollback...")
 
         # Rollback filesystem snapshots (restores data/volumes)
-        for snapshot in snapshots:
-            try:
-                # ZFS snapshots contain "@", Btrfs snapshots are paths
-                if "@" in snapshot:
-                    self._zfs.rollback_snapshot(snapshot)
-                else:
-                    self._btrfs.rollback_snapshot(snapshot)
-            except Exception as e:
-                log_warn(f"Failed to rollback snapshot {snapshot}: {e}")
+        if self._storage:
+            for snapshot in snapshots:
+                try:
+                    self._storage.rollback(snapshot)
+                except Exception as e:
+                    log_warn(f"Failed to rollback snapshot {snapshot}: {e}")
 
         # Redeploy previous images
         if digests:

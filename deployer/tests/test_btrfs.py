@@ -18,9 +18,24 @@ class TestBtrfsManagerInit:
     def test_init_stores_ssh_client(self) -> None:
         """Test that SSH client is stored."""
         mock_ssh = MagicMock()
-        manager = BtrfsManager(ssh=mock_ssh)
+        manager = BtrfsManager(ssh=mock_ssh, subvolumes=[])
 
         assert manager._ssh is mock_ssh
+
+    def test_init_stores_subvolumes(self) -> None:
+        """Test that subvolumes are stored."""
+        mock_ssh = MagicMock()
+        subvolumes = [SubvolumeConfig(path="/data/app")]
+        manager = BtrfsManager(ssh=mock_ssh, subvolumes=subvolumes)
+
+        assert manager._subvolumes == subvolumes
+
+    def test_supports_snapshots(self) -> None:
+        """Test that Btrfs supports snapshots."""
+        mock_ssh = MagicMock()
+        manager = BtrfsManager(ssh=mock_ssh, subvolumes=[])
+
+        assert manager.supports_snapshots is True
 
 
 class TestSubvolumeExists:
@@ -30,7 +45,7 @@ class TestSubvolumeExists:
         """Test that _subvolume_exists returns True when subvolume exists."""
         mock_ssh = MagicMock()
         mock_ssh.run_remote.return_value = "/data/myapp\n  Name: ...\n"
-        manager = BtrfsManager(ssh=mock_ssh)
+        manager = BtrfsManager(ssh=mock_ssh, subvolumes=[])
 
         result = manager._subvolume_exists("/data/myapp")
 
@@ -46,7 +61,7 @@ class TestSubvolumeExists:
         error = subprocess.CalledProcessError(1, "ssh")
         error.stderr = ""
         mock_ssh.run_remote.side_effect = error
-        manager = BtrfsManager(ssh=mock_ssh)
+        manager = BtrfsManager(ssh=mock_ssh, subvolumes=[])
 
         result = manager._subvolume_exists("/data/missing")
 
@@ -59,26 +74,26 @@ class TestSubvolumeExists:
         error = subprocess.CalledProcessError(255, "ssh")
         error.stderr = "Host key verification failed"
         mock_ssh.run_remote.side_effect = error
-        manager = BtrfsManager(ssh=mock_ssh)
+        manager = BtrfsManager(ssh=mock_ssh, subvolumes=[])
 
         with pytest.raises(BtrfsError):
             manager._subvolume_exists("/data/missing")
 
 
-class TestPrepareSubvolumes:
-    """Tests for prepare_subvolumes method."""
+class TestPrepare:
+    """Tests for prepare method."""
 
-    def test_prepare_subvolumes_empty_list(self) -> None:
+    def test_prepare_empty_list(self) -> None:
         """Test that empty subvolume list is a no-op."""
         mock_ssh = MagicMock()
-        manager = BtrfsManager(ssh=mock_ssh)
+        manager = BtrfsManager(ssh=mock_ssh, subvolumes=[])
 
         # Should not call SSH at all
-        manager.prepare_subvolumes([])
+        manager.prepare()
 
         mock_ssh.run_remote.assert_not_called()
 
-    def test_prepare_subvolumes_skips_existing(self) -> None:
+    def test_prepare_skips_existing(self) -> None:
         """Test that existing subvolumes skip creation but still validate."""
         mock_ssh = MagicMock()
 
@@ -90,20 +105,20 @@ class TestPrepareSubvolumes:
             return ""
 
         mock_ssh.run_remote.side_effect = mock_run_remote
-        manager = BtrfsManager(ssh=mock_ssh)
 
         subvolume = SubvolumeConfig(
             path="/data/myapp",
             owner="stonefish",
             group="stonefish",
         )
+        manager = BtrfsManager(ssh=mock_ssh, subvolumes=[subvolume])
 
-        manager.prepare_subvolumes([subvolume])
+        manager.prepare()
 
         # Should call: exists check, then validation (exists check, stat)
         assert mock_ssh.run_remote.call_count == 3
 
-    def test_prepare_subvolumes_creates_new(self) -> None:
+    def test_prepare_creates_new(self) -> None:
         """Test that new subvolumes are created and then validated."""
         mock_ssh = MagicMock()
 
@@ -124,20 +139,20 @@ class TestPrepareSubvolumes:
             return ""
 
         mock_ssh.run_remote.side_effect = mock_run_remote
-        manager = BtrfsManager(ssh=mock_ssh)
 
         subvolume = SubvolumeConfig(
             path="/data/new",
             owner="stonefish",
             group="stonefish",
         )
+        manager = BtrfsManager(ssh=mock_ssh, subvolumes=[subvolume])
 
-        manager.prepare_subvolumes([subvolume])
+        manager.prepare()
 
         # Should have called: exists check, mkdir, create, chown, mkdir snapshots, chown snapshots, validation (exists, stat)
         assert mock_ssh.run_remote.call_count == 8
 
-    def test_prepare_subvolumes_create_command(self) -> None:
+    def test_prepare_create_command(self) -> None:
         """Test that create command is correct."""
         mock_ssh = MagicMock()
 
@@ -160,15 +175,15 @@ class TestPrepareSubvolumes:
             return ""
 
         mock_ssh.run_remote.side_effect = mock_run_remote
-        manager = BtrfsManager(ssh=mock_ssh)
 
         subvolume = SubvolumeConfig(
             path="/data/app",
             owner="app",
             group="app",
         )
+        manager = BtrfsManager(ssh=mock_ssh, subvolumes=[subvolume])
 
-        manager.prepare_subvolumes([subvolume])
+        manager.prepare()
 
         # Check create command (third call, after mkdir)
         create_cmd = calls[2]
@@ -180,7 +195,7 @@ class TestPrepareSubvolumes:
         assert "sudo chown app:app" in chown_cmd
         assert "/data/app" in chown_cmd
 
-    def test_prepare_subvolumes_multiple(self) -> None:
+    def test_prepare_multiple(self) -> None:
         """Test preparing multiple subvolumes."""
         mock_ssh = MagicMock()
 
@@ -192,21 +207,21 @@ class TestPrepareSubvolumes:
             return ""
 
         mock_ssh.run_remote.side_effect = mock_run_remote
-        manager = BtrfsManager(ssh=mock_ssh)
 
         subvolumes = [
             SubvolumeConfig(path="/data/app1"),
             SubvolumeConfig(path="/data/app2"),
             SubvolumeConfig(path="/data/app3"),
         ]
+        manager = BtrfsManager(ssh=mock_ssh, subvolumes=subvolumes)
 
-        manager.prepare_subvolumes(subvolumes)
+        manager.prepare()
 
         # Each subvolume: exists check + validation (exists, stat) = 3 calls
         # 3 subvolumes * 3 = 9 calls
         assert mock_ssh.run_remote.call_count == 9
 
-    def test_prepare_subvolumes_default_owner_group(self) -> None:
+    def test_prepare_default_owner_group(self) -> None:
         """Test that default owner/group (root:root) is used."""
         mock_ssh = MagicMock()
 
@@ -229,17 +244,17 @@ class TestPrepareSubvolumes:
             return ""
 
         mock_ssh.run_remote.side_effect = mock_run_remote
-        manager = BtrfsManager(ssh=mock_ssh)
 
         subvolume = SubvolumeConfig(path="/data/default")
+        manager = BtrfsManager(ssh=mock_ssh, subvolumes=[subvolume])
 
-        manager.prepare_subvolumes([subvolume])
+        manager.prepare()
 
         # Check chown uses root:root
         chown_cmd = calls[3]
         assert "sudo chown root:root" in chown_cmd
 
-    def test_prepare_subvolumes_failure_propagates(self) -> None:
+    def test_prepare_failure_propagates(self) -> None:
         """Test that SSH failure during create propagates."""
         mock_ssh = MagicMock()
 
@@ -256,12 +271,12 @@ class TestPrepareSubvolumes:
             return ""
 
         mock_ssh.run_remote.side_effect = mock_run_remote
-        manager = BtrfsManager(ssh=mock_ssh)
 
         subvolume = SubvolumeConfig(path="/data/fail")
+        manager = BtrfsManager(ssh=mock_ssh, subvolumes=[subvolume])
 
         with pytest.raises(SSHCommandError):
-            manager.prepare_subvolumes([subvolume])
+            manager.prepare()
 
 
 class TestValidation:
@@ -279,16 +294,16 @@ class TestValidation:
             return ""
 
         mock_ssh.run_remote.side_effect = mock_run_remote
-        manager = BtrfsManager(ssh=mock_ssh)
 
         subvolume = SubvolumeConfig(
             path="/data/app",
             owner="app",  # Config wants app
             group="app",
         )
+        manager = BtrfsManager(ssh=mock_ssh, subvolumes=[subvolume])
 
         # Should not raise
-        manager.prepare_subvolumes([subvolume])
+        manager.prepare()
 
         captured = capsys.readouterr()
         assert "Owner mismatch" in captured.out
@@ -317,30 +332,30 @@ class TestValidation:
 
         mock_ssh.run_remote.side_effect = mock_run_remote
         mock_ssh.target = "user@host"
-        manager = BtrfsManager(ssh=mock_ssh)
 
         subvolume = SubvolumeConfig(path="/data/fail")
+        manager = BtrfsManager(ssh=mock_ssh, subvolumes=[subvolume])
 
         # Should raise because validation finds subvolume doesn't exist
         with pytest.raises(BtrfsError):
-            manager.prepare_subvolumes([subvolume])
+            manager.prepare()
 
 
-class TestSnapshotSubvolumes:
-    """Tests for snapshot_subvolumes method."""
+class TestSnapshot:
+    """Tests for snapshot method."""
 
     def test_snapshot_creates_snapshots(self) -> None:
-        """Test that snapshot_subvolumes creates snapshots for each subvolume."""
+        """Test that snapshot creates snapshots for each subvolume."""
         mock_ssh = MagicMock()
         mock_ssh.run_remote.return_value = "/data/app"  # Subvolume exists
-        manager = BtrfsManager(ssh=mock_ssh)
 
         subvolumes = [
             SubvolumeConfig(path="/data/app1"),
             SubvolumeConfig(path="/data/app2"),
         ]
+        manager = BtrfsManager(ssh=mock_ssh, subvolumes=subvolumes)
 
-        snapshots = manager.snapshot_subvolumes(subvolumes, prefix="deploy", git_sha="abc1234def")
+        snapshots = manager.snapshot(prefix="deploy", git_sha="abc1234def")
 
         assert len(snapshots) == 2
         # Snapshot paths should contain prefix, git sha, and be in .snapshots dir
@@ -352,9 +367,9 @@ class TestSnapshotSubvolumes:
     def test_snapshot_empty_list_returns_empty(self) -> None:
         """Test that empty subvolume list returns empty snapshot list."""
         mock_ssh = MagicMock()
-        manager = BtrfsManager(ssh=mock_ssh)
+        manager = BtrfsManager(ssh=mock_ssh, subvolumes=[])
 
-        snapshots = manager.snapshot_subvolumes([], prefix="deploy", git_sha="abc1234")
+        snapshots = manager.snapshot(prefix="deploy", git_sha="abc1234")
 
         assert snapshots == []
         mock_ssh.run_remote.assert_not_called()
@@ -371,11 +386,11 @@ class TestSnapshotSubvolumes:
             return ""
 
         mock_ssh.run_remote.side_effect = mock_run_remote
-        manager = BtrfsManager(ssh=mock_ssh)
 
         subvolumes = [SubvolumeConfig(path="/data/missing")]
+        manager = BtrfsManager(ssh=mock_ssh, subvolumes=subvolumes)
 
-        snapshots = manager.snapshot_subvolumes(subvolumes, prefix="deploy", git_sha="abc1234")
+        snapshots = manager.snapshot(prefix="deploy", git_sha="abc1234")
 
         assert snapshots == []
 
@@ -389,10 +404,10 @@ class TestSnapshotSubvolumes:
             return "/data/app"
 
         mock_ssh.run_remote.side_effect = mock_run_remote
-        manager = BtrfsManager(ssh=mock_ssh)
 
         subvolumes = [SubvolumeConfig(path="/data/app")]
-        manager.snapshot_subvolumes(subvolumes, prefix="deploy", git_sha="abc1234")
+        manager = BtrfsManager(ssh=mock_ssh, subvolumes=subvolumes)
+        manager.snapshot(prefix="deploy", git_sha="abc1234")
 
         # Find the snapshot command
         snapshot_cmd = [c for c in calls if "btrfs subvolume snapshot" in c][0]
@@ -412,7 +427,7 @@ class TestListSnapshots:
             "deploy-def5678-20250102T120000\n"
             "manual-backup\n"
         )
-        manager = BtrfsManager(ssh=mock_ssh)
+        manager = BtrfsManager(ssh=mock_ssh, subvolumes=[])
 
         snapshots = manager.list_snapshots("/data/app", "deploy")
 
@@ -426,18 +441,18 @@ class TestListSnapshots:
         """Test that list_snapshots returns empty list on error."""
         mock_ssh = MagicMock()
         mock_ssh.run_remote.side_effect = subprocess.CalledProcessError(1, "ssh")
-        manager = BtrfsManager(ssh=mock_ssh)
+        manager = BtrfsManager(ssh=mock_ssh, subvolumes=[])
 
         snapshots = manager.list_snapshots("/data/missing", "deploy")
 
         assert snapshots == []
 
 
-class TestRollbackSnapshot:
-    """Tests for rollback_snapshot method."""
+class TestRollback:
+    """Tests for rollback method."""
 
     def test_rollback_replaces_subvolume(self) -> None:
-        """Test that rollback_snapshot replaces subvolume with snapshot."""
+        """Test that rollback replaces subvolume with snapshot."""
         mock_ssh = MagicMock()
         calls: list[str] = []
 
@@ -446,9 +461,9 @@ class TestRollbackSnapshot:
             return ""
 
         mock_ssh.run_remote.side_effect = mock_run_remote
-        manager = BtrfsManager(ssh=mock_ssh)
+        manager = BtrfsManager(ssh=mock_ssh, subvolumes=[])
 
-        manager.rollback_snapshot("/data/app/.snapshots/deploy-abc1234-20250101T120000")
+        manager.rollback("/data/app/.snapshots/deploy-abc1234-20250101T120000")
 
         # Should have 4 commands: mv, snapshot, cleanup nested snapshots, delete old
         assert len(calls) == 4
@@ -474,27 +489,27 @@ class TestRollbackSnapshot:
         assert "/data/app.old" in calls[3]
 
     def test_rollback_raises_on_failure(self) -> None:
-        """Test that rollback_snapshot raises BtrfsError on failure."""
+        """Test that rollback raises BtrfsError on failure."""
         mock_ssh = MagicMock()
         error = subprocess.CalledProcessError(1, "ssh")
         error.stderr = "cannot rollback"
         mock_ssh.run_remote.side_effect = error
-        manager = BtrfsManager(ssh=mock_ssh)
+        manager = BtrfsManager(ssh=mock_ssh, subvolumes=[])
 
         with pytest.raises(BtrfsError):
-            manager.rollback_snapshot("/data/app/.snapshots/deploy-abc1234-20250101T120000")
+            manager.rollback("/data/app/.snapshots/deploy-abc1234-20250101T120000")
 
     def test_rollback_invalid_path_format(self) -> None:
         """Test that rollback raises on invalid snapshot path."""
         mock_ssh = MagicMock()
-        manager = BtrfsManager(ssh=mock_ssh)
+        manager = BtrfsManager(ssh=mock_ssh, subvolumes=[])
 
         with pytest.raises(BtrfsError):
-            manager.rollback_snapshot("/data/app/invalid-path")
+            manager.rollback("/data/app/invalid-path")
 
 
-class TestCleanupSnapshots:
-    """Tests for cleanup_snapshots method."""
+class TestCleanup:
+    """Tests for cleanup method."""
 
     def test_cleanup_keeps_recent_snapshots(self) -> None:
         """Test that cleanup keeps the N most recent snapshots."""
@@ -515,10 +530,10 @@ class TestCleanupSnapshots:
             return ""
 
         mock_ssh.run_remote.side_effect = mock_run_remote
-        manager = BtrfsManager(ssh=mock_ssh)
 
         subvolumes = [SubvolumeConfig(path="/data/app")]
-        deleted = manager.cleanup_snapshots(subvolumes, prefix="deploy", keep=3)
+        manager = BtrfsManager(ssh=mock_ssh, subvolumes=subvolumes)
+        deleted = manager.cleanup(prefix="deploy", keep=3)
 
         # Should delete 2 oldest (aaa, bbb), keep 3 newest (ccc, ddd, eee)
         assert deleted == 2
@@ -534,10 +549,10 @@ class TestCleanupSnapshots:
             "deploy-aaa-20250101T100000\n"
             "deploy-bbb-20250101T110000\n"
         )
-        manager = BtrfsManager(ssh=mock_ssh)
 
         subvolumes = [SubvolumeConfig(path="/data/app")]
-        deleted = manager.cleanup_snapshots(subvolumes, prefix="deploy", keep=5)
+        manager = BtrfsManager(ssh=mock_ssh, subvolumes=subvolumes)
+        deleted = manager.cleanup(prefix="deploy", keep=5)
 
         assert deleted == 0
         # Should only call list, not delete
@@ -546,9 +561,9 @@ class TestCleanupSnapshots:
     def test_cleanup_empty_subvolumes_returns_zero(self) -> None:
         """Test that empty subvolume list returns 0."""
         mock_ssh = MagicMock()
-        manager = BtrfsManager(ssh=mock_ssh)
+        manager = BtrfsManager(ssh=mock_ssh, subvolumes=[])
 
-        deleted = manager.cleanup_snapshots([], prefix="deploy", keep=5)
+        deleted = manager.cleanup(prefix="deploy", keep=5)
 
         assert deleted == 0
         mock_ssh.run_remote.assert_not_called()

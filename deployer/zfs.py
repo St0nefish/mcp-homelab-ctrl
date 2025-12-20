@@ -6,10 +6,11 @@ import shlex
 import subprocess
 from dataclasses import dataclass
 
-from .config import DatasetConfig
+from .config import DatasetConfig, SnapshotConfig
 from .exceptions import ZFSError
 from .output import fatal, log_info, log_step, log_warn
 from .ssh import SSHClient
+from .storage import StorageManager
 
 
 @dataclass
@@ -23,38 +24,54 @@ class DatasetState:
     mountpoint: str | None
 
 
-class ZFSManager:
+class ZFSManager(StorageManager):
     """Manages ZFS datasets on remote hosts via direct SSH commands."""
 
-    def __init__(self, ssh: SSHClient) -> None:
+    def __init__(
+        self,
+        ssh: SSHClient,
+        datasets: list[DatasetConfig],
+        snapshots: SnapshotConfig | None = None,
+    ) -> None:
         """
         Initialize ZFS manager.
 
         Args:
             ssh: SSH client for remote operations
+            datasets: List of dataset configurations to manage
+            snapshots: Snapshot retention settings (optional)
         """
         self._ssh: SSHClient = ssh
+        self._datasets: list[DatasetConfig] = datasets
+        self._snapshots: SnapshotConfig = snapshots or SnapshotConfig()
 
-    def prepare_datasets(self, datasets: list[DatasetConfig]) -> None:
+    @property
+    def supports_snapshots(self) -> bool:
+        """ZFS supports snapshots."""
+        return True
+
+    @property
+    def snapshot_prefix(self) -> str:
+        """Return configured snapshot prefix."""
+        return self._snapshots.prefix
+
+    def prepare(self) -> None:
         """
         Prepare ZFS datasets on remote host.
 
         Creates datasets if they don't exist, sets properties, and ensures
         correct ownership on mountpoints.
 
-        Args:
-            datasets: List of dataset configurations to prepare
-
         Raises:
             SystemExit: If dataset preparation fails
         """
-        if not datasets:
+        if not self._datasets:
             return
 
-        dataset_count: int = len(datasets)
+        dataset_count: int = len(self._datasets)
         log_info(f"Preparing {dataset_count} ZFS dataset(s)...")
 
-        for dataset in datasets:
+        for dataset in self._datasets:
             self._prepare_single_dataset(dataset)
 
         log_step("ZFS datasets prepared")
@@ -240,12 +257,7 @@ class ZFSManager:
         self._validate_dataset(dataset)
         log_info(f"    ✓ Validated")
 
-    def snapshot_datasets(
-        self,
-        datasets: list[DatasetConfig],
-        prefix: str,
-        git_sha: str,
-    ) -> list[str]:
+    def snapshot(self, prefix: str, git_sha: str) -> list[str]:
         """
         Create snapshots of datasets for rollback.
 
@@ -253,7 +265,6 @@ class ZFSManager:
         Example: tank/myapp/data@deploy-a1b2c3d-20250127T143022
 
         Args:
-            datasets: List of dataset configurations to snapshot
             prefix: Snapshot name prefix (e.g., 'deploy')
             git_sha: Git commit SHA (will be truncated to 7 chars)
 
@@ -263,7 +274,7 @@ class ZFSManager:
         Raises:
             SystemExit: If snapshot creation fails
         """
-        if not datasets:
+        if not self._datasets:
             return []
 
         from datetime import datetime
@@ -275,7 +286,7 @@ class ZFSManager:
         created: list[str] = []
         log_step(f"Creating ZFS snapshots ({snapshot_suffix})...")
 
-        for dataset in datasets:
+        for dataset in self._datasets:
             if not self._dataset_exists(dataset.name):
                 log_warn(f"  Dataset {dataset.name} does not exist, skipping snapshot")
                 continue
@@ -329,58 +340,52 @@ class ZFSManager:
 
         return snapshots
 
-    def rollback_snapshot(self, snapshot: str) -> None:
+    def rollback(self, snapshot_id: str) -> None:
         """
         Rollback dataset to a snapshot.
 
         WARNING: This destroys all data created after the snapshot.
 
         Args:
-            snapshot: Full snapshot name (dataset@snapshot)
+            snapshot_id: Full snapshot name (dataset@snapshot)
 
         Raises:
             SystemExit: If rollback fails
         """
-        log_step(f"Rolling back to snapshot {snapshot}...")
-        name_quoted = shlex.quote(snapshot)
+        log_step(f"Rolling back to snapshot {snapshot_id}...")
+        name_quoted = shlex.quote(snapshot_id)
 
         # -r destroys any snapshots more recent than the one specified
         cmd = f"sudo zfs rollback -r {name_quoted}"
 
         try:
             self._ssh.run_remote(cmd, hide_output=True)
-            log_info(f"  ✓ Rolled back to {snapshot}")
+            log_info(f"  ✓ Rolled back to {snapshot_id}")
         except subprocess.CalledProcessError as e:
             fatal(
-                f"Failed to rollback to {snapshot}\n"
+                f"Failed to rollback to {snapshot_id}\n"
                 f"Stderr: {e.stderr}",
                 ZFSError,
             )
 
-    def cleanup_snapshots(
-        self,
-        datasets: list[DatasetConfig],
-        prefix: str,
-        keep: int,
-    ) -> int:
+    def cleanup(self, prefix: str, keep: int) -> int:
         """
         Clean up old deploy snapshots, keeping the N most recent.
 
         Only removes snapshots matching the prefix (won't touch sanoid's autosnap_*, etc.)
 
         Args:
-            datasets: List of dataset configurations
             prefix: Snapshot prefix to filter (e.g., 'deploy')
             keep: Number of most recent snapshots to keep
 
         Returns:
             Number of snapshots deleted
         """
-        if not datasets:
+        if not self._datasets:
             return 0
 
         deleted = 0
-        for dataset in datasets:
+        for dataset in self._datasets:
             snapshots = self.list_snapshots(dataset.name, prefix)
 
             # Keep the most recent N, delete older ones

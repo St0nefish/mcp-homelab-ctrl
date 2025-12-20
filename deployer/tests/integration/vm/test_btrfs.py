@@ -91,20 +91,14 @@ def ssh_client(vm_test_node: VMNodeInfo) -> Iterator[SSHClient]:
     client.close()
 
 
-@pytest.fixture
-def btrfs_manager(ssh_client: SSHClient) -> BtrfsManager:
-    """Create a BtrfsManager instance."""
-    return BtrfsManager(ssh=ssh_client)
-
-
 @pytest.mark.integration
 @pytest.mark.vm
 @pytest.mark.btrfs
-class TestPrepareSubvolumes:
-    """Integration tests for prepare_subvolumes method."""
+class TestPrepare:
+    """Integration tests for prepare method."""
 
     def test_creates_new_subvolume(
-        self, vm_test_node: VMNodeInfo, btrfs_mount: str, btrfs_manager: BtrfsManager
+        self, vm_test_node: VMNodeInfo, btrfs_mount: str, ssh_client: SSHClient
     ) -> None:
         """Test creating a new btrfs subvolume."""
         subvol_path = f"{btrfs_mount}/testdata"
@@ -115,9 +109,11 @@ class TestPrepareSubvolumes:
             group="deploy",
         )
 
+        manager = BtrfsManager(ssh=ssh_client, subvolumes=[subvolume])
+
         try:
             # Create the subvolume
-            btrfs_manager.prepare_subvolumes([subvolume])
+            manager.prepare()
 
             # Verify subvolume exists
             result = run_ssh_cmd(vm_test_node, f"sudo btrfs subvolume show {subvol_path}")
@@ -137,7 +133,7 @@ class TestPrepareSubvolumes:
             run_ssh_cmd(vm_test_node, f"sudo btrfs subvolume delete {subvol_path}")
 
     def test_validates_existing_subvolume(
-        self, vm_test_node: VMNodeInfo, btrfs_mount: str, btrfs_manager: BtrfsManager
+        self, vm_test_node: VMNodeInfo, btrfs_mount: str, ssh_client: SSHClient
     ) -> None:
         """Test that existing subvolumes are validated without recreation."""
         subvol_path = f"{btrfs_mount}/existing"
@@ -148,9 +144,10 @@ class TestPrepareSubvolumes:
 
         try:
             subvolume = SubvolumeConfig(path=subvol_path)
+            manager = BtrfsManager(ssh=ssh_client, subvolumes=[subvolume])
 
             # Should succeed - subvolume exists
-            btrfs_manager.prepare_subvolumes([subvolume])
+            manager.prepare()
 
             # Subvolume should still exist
             result = run_ssh_cmd(vm_test_node, f"sudo btrfs subvolume show {subvol_path}")
@@ -161,7 +158,7 @@ class TestPrepareSubvolumes:
             run_ssh_cmd(vm_test_node, f"sudo btrfs subvolume delete {subvol_path}")
 
     def test_creates_nested_subvolumes(
-        self, vm_test_node: VMNodeInfo, btrfs_mount: str, btrfs_manager: BtrfsManager
+        self, vm_test_node: VMNodeInfo, btrfs_mount: str, ssh_client: SSHClient
     ) -> None:
         """Test creating nested/child subvolumes."""
         parent_path = f"{btrfs_mount}/parent"
@@ -172,8 +169,10 @@ class TestPrepareSubvolumes:
             SubvolumeConfig(path=child_path),
         ]
 
+        manager = BtrfsManager(ssh=ssh_client, subvolumes=subvolumes)
+
         try:
-            btrfs_manager.prepare_subvolumes(subvolumes)
+            manager.prepare()
 
             # Verify both exist
             result = run_ssh_cmd(vm_test_node, f"sudo btrfs subvolume show {parent_path}")
@@ -192,11 +191,11 @@ class TestPrepareSubvolumes:
 @pytest.mark.integration
 @pytest.mark.vm
 @pytest.mark.btrfs
-class TestSnapshotSubvolumes:
+class TestSnapshot:
     """Integration tests for snapshot operations."""
 
     def test_creates_snapshot(
-        self, vm_test_node: VMNodeInfo, btrfs_mount: str, btrfs_manager: BtrfsManager
+        self, vm_test_node: VMNodeInfo, btrfs_mount: str, ssh_client: SSHClient
     ) -> None:
         """Test creating a snapshot of a subvolume."""
         subvol_path = f"{btrfs_mount}/snaptest"
@@ -208,11 +207,10 @@ class TestSnapshotSubvolumes:
 
         try:
             subvolume = SubvolumeConfig(path=subvol_path)
+            manager = BtrfsManager(ssh=ssh_client, subvolumes=[subvolume])
 
             # Create snapshot
-            snapshots = btrfs_manager.snapshot_subvolumes(
-                [subvolume], prefix="deploy", git_sha="abc1234def"
-            )
+            snapshots = manager.snapshot(prefix="deploy", git_sha="abc1234def")
 
             assert len(snapshots) == 1
             assert subvol_path in snapshots[0]
@@ -238,7 +236,7 @@ class TestSnapshotSubvolumes:
             run_ssh_cmd(vm_test_node, f"sudo btrfs subvolume delete {subvol_path}")
 
     def test_list_snapshots_filters_by_prefix(
-        self, vm_test_node: VMNodeInfo, btrfs_mount: str, btrfs_manager: BtrfsManager
+        self, vm_test_node: VMNodeInfo, btrfs_mount: str, ssh_client: SSHClient
     ) -> None:
         """Test that list_snapshots only returns snapshots matching prefix."""
         subvol_path = f"{btrfs_mount}/listtest"
@@ -262,8 +260,10 @@ class TestSnapshotSubvolumes:
                 f"sudo btrfs subvolume snapshot -r {subvol_path} {subvol_path}/.snapshots/manual-backup",
             )
 
+            manager = BtrfsManager(ssh=ssh_client, subvolumes=[])
+
             # List only deploy snapshots
-            snapshots = btrfs_manager.list_snapshots(subvol_path, "deploy")
+            snapshots = manager.list_snapshots(subvol_path, "deploy")
 
             assert len(snapshots) == 2
             assert all("deploy-" in s for s in snapshots)
@@ -282,11 +282,11 @@ class TestSnapshotSubvolumes:
 @pytest.mark.integration
 @pytest.mark.vm
 @pytest.mark.btrfs
-class TestRollbackSnapshot:
+class TestRollback:
     """Integration tests for rollback operations."""
 
     def test_rollback_restores_data(
-        self, vm_test_node: VMNodeInfo, btrfs_mount: str, btrfs_manager: BtrfsManager
+        self, vm_test_node: VMNodeInfo, btrfs_mount: str, ssh_client: SSHClient
     ) -> None:
         """Test that rollback actually restores data to snapshot state."""
         subvol_path = f"{btrfs_mount}/rollbacktest"
@@ -312,8 +312,10 @@ class TestRollbackSnapshot:
             result = run_ssh_cmd(vm_test_node, f"cat {subvol_path}/test.txt")
             assert "modified" in result.stdout
 
+            manager = BtrfsManager(ssh=ssh_client, subvolumes=[])
+
             # Rollback
-            btrfs_manager.rollback_snapshot(snapshot_path)
+            manager.rollback(snapshot_path)
 
             # Verify file was restored
             result = run_ssh_cmd(vm_test_node, f"cat {subvol_path}/test.txt")
@@ -330,11 +332,11 @@ class TestRollbackSnapshot:
 @pytest.mark.integration
 @pytest.mark.vm
 @pytest.mark.btrfs
-class TestCleanupSnapshots:
+class TestCleanup:
     """Integration tests for snapshot cleanup."""
 
     def test_cleanup_keeps_n_most_recent(
-        self, vm_test_node: VMNodeInfo, btrfs_mount: str, btrfs_manager: BtrfsManager
+        self, vm_test_node: VMNodeInfo, btrfs_mount: str, ssh_client: SSHClient
     ) -> None:
         """Test that cleanup keeps only N most recent snapshots."""
         subvol_path = f"{btrfs_mount}/cleanuptest"
@@ -352,14 +354,15 @@ class TestCleanupSnapshots:
                 )
 
             subvolume = SubvolumeConfig(path=subvol_path)
+            manager = BtrfsManager(ssh=ssh_client, subvolumes=[subvolume])
 
             # Cleanup, keeping 2
-            deleted = btrfs_manager.cleanup_snapshots([subvolume], prefix="deploy", keep=2)
+            deleted = manager.cleanup(prefix="deploy", keep=2)
 
             assert deleted == 3  # Should delete 3, keep 2
 
             # Verify only 2 remain
-            snapshots = btrfs_manager.list_snapshots(subvol_path, "deploy")
+            snapshots = manager.list_snapshots(subvol_path, "deploy")
             assert len(snapshots) == 2
 
         finally:
@@ -373,7 +376,7 @@ class TestCleanupSnapshots:
             run_ssh_cmd(vm_test_node, f"sudo btrfs subvolume delete {subvol_path}")
 
     def test_cleanup_ignores_other_prefixes(
-        self, vm_test_node: VMNodeInfo, btrfs_mount: str, btrfs_manager: BtrfsManager
+        self, vm_test_node: VMNodeInfo, btrfs_mount: str, ssh_client: SSHClient
     ) -> None:
         """Test that cleanup doesn't touch snapshots with different prefixes."""
         subvol_path = f"{btrfs_mount}/prefixtest"
@@ -399,9 +402,10 @@ class TestCleanupSnapshots:
             )
 
             subvolume = SubvolumeConfig(path=subvol_path)
+            manager = BtrfsManager(ssh=ssh_client, subvolumes=[subvolume])
 
             # Cleanup deploy snapshots, keep 1
-            btrfs_manager.cleanup_snapshots([subvolume], prefix="deploy", keep=1)
+            manager.cleanup(prefix="deploy", keep=1)
 
             # Verify non-deploy snapshots still exist
             result = run_ssh_cmd(vm_test_node, f"ls {subvol_path}/.snapshots/")

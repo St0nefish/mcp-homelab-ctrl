@@ -18,9 +18,24 @@ class TestZFSManagerInit:
     def test_init_stores_ssh_client(self) -> None:
         """Test that SSH client is stored."""
         mock_ssh = MagicMock()
-        manager = ZFSManager(ssh=mock_ssh)
+        manager = ZFSManager(ssh=mock_ssh, datasets=[])
 
         assert manager._ssh is mock_ssh
+
+    def test_init_stores_datasets(self) -> None:
+        """Test that datasets are stored."""
+        mock_ssh = MagicMock()
+        datasets = [DatasetConfig(name="tank/data", mountpoint="/tank/data")]
+        manager = ZFSManager(ssh=mock_ssh, datasets=datasets)
+
+        assert manager._datasets == datasets
+
+    def test_supports_snapshots(self) -> None:
+        """Test that ZFS supports snapshots."""
+        mock_ssh = MagicMock()
+        manager = ZFSManager(ssh=mock_ssh, datasets=[])
+
+        assert manager.supports_snapshots is True
 
 
 class TestDatasetExists:
@@ -30,7 +45,7 @@ class TestDatasetExists:
         """Test that _dataset_exists returns True when dataset exists."""
         mock_ssh = MagicMock()
         mock_ssh.run_remote.return_value = "fast/media"
-        manager = ZFSManager(ssh=mock_ssh)
+        manager = ZFSManager(ssh=mock_ssh, datasets=[])
 
         result = manager._dataset_exists("fast/media")
 
@@ -46,7 +61,7 @@ class TestDatasetExists:
         error = subprocess.CalledProcessError(1, "ssh")
         error.stderr = ""
         mock_ssh.run_remote.side_effect = error
-        manager = ZFSManager(ssh=mock_ssh)
+        manager = ZFSManager(ssh=mock_ssh, datasets=[])
 
         result = manager._dataset_exists("fast/missing")
 
@@ -59,26 +74,26 @@ class TestDatasetExists:
         error = subprocess.CalledProcessError(255, "ssh")
         error.stderr = "Host key verification failed"
         mock_ssh.run_remote.side_effect = error
-        manager = ZFSManager(ssh=mock_ssh)
+        manager = ZFSManager(ssh=mock_ssh, datasets=[])
 
         with pytest.raises(ZFSError):
             manager._dataset_exists("fast/missing")
 
 
-class TestPrepareDatasets:
-    """Tests for prepare_datasets method."""
+class TestPrepare:
+    """Tests for prepare method."""
 
-    def test_prepare_datasets_empty_list(self) -> None:
+    def test_prepare_empty_list(self) -> None:
         """Test that empty dataset list is a no-op."""
         mock_ssh = MagicMock()
-        manager = ZFSManager(ssh=mock_ssh)
+        manager = ZFSManager(ssh=mock_ssh, datasets=[])
 
         # Should not call SSH at all
-        manager.prepare_datasets([])
+        manager.prepare()
 
         mock_ssh.run_remote.assert_not_called()
 
-    def test_prepare_datasets_skips_existing(self) -> None:
+    def test_prepare_skips_existing(self) -> None:
         """Test that existing datasets skip creation but still validate."""
         mock_ssh = MagicMock()
 
@@ -92,7 +107,6 @@ class TestPrepareDatasets:
             return ""
 
         mock_ssh.run_remote.side_effect = mock_run_remote
-        manager = ZFSManager(ssh=mock_ssh)
 
         dataset = DatasetConfig(
             name="fast/media",
@@ -100,13 +114,14 @@ class TestPrepareDatasets:
             owner="stonefish",
             group="stonefish",
         )
+        manager = ZFSManager(ssh=mock_ssh, datasets=[dataset])
 
-        manager.prepare_datasets([dataset])
+        manager.prepare()
 
         # Should call: exists check, then validation (exists check, zfs get, stat)
         assert mock_ssh.run_remote.call_count == 4
 
-    def test_prepare_datasets_creates_new(self) -> None:
+    def test_prepare_creates_new(self) -> None:
         """Test that new datasets are created and then validated."""
         mock_ssh = MagicMock()
 
@@ -129,7 +144,6 @@ class TestPrepareDatasets:
             return ""
 
         mock_ssh.run_remote.side_effect = mock_run_remote
-        manager = ZFSManager(ssh=mock_ssh)
 
         dataset = DatasetConfig(
             name="fast/new",
@@ -138,13 +152,14 @@ class TestPrepareDatasets:
             group="stonefish",
             properties={"compression": "lz4"},
         )
+        manager = ZFSManager(ssh=mock_ssh, datasets=[dataset])
 
-        manager.prepare_datasets([dataset])
+        manager.prepare()
 
         # Should have called: exists check, create, chown, validation (exists, zfs get, stat)
         assert mock_ssh.run_remote.call_count == 6
 
-    def test_prepare_datasets_create_command(self) -> None:
+    def test_prepare_create_command(self) -> None:
         """Test that create command is correct."""
         mock_ssh = MagicMock()
 
@@ -169,7 +184,6 @@ class TestPrepareDatasets:
             return ""
 
         mock_ssh.run_remote.side_effect = mock_run_remote
-        manager = ZFSManager(ssh=mock_ssh)
 
         dataset = DatasetConfig(
             name="tank/data",
@@ -178,8 +192,9 @@ class TestPrepareDatasets:
             group="app",
             properties={"compression": "zstd", "quota": "1T"},
         )
+        manager = ZFSManager(ssh=mock_ssh, datasets=[dataset])
 
-        manager.prepare_datasets([dataset])
+        manager.prepare()
 
         # Check create command (second call)
         create_cmd = calls[1]
@@ -194,7 +209,7 @@ class TestPrepareDatasets:
         assert "sudo chown app:app" in chown_cmd
         assert "/tank/data" in chown_cmd
 
-    def test_prepare_datasets_multiple(self) -> None:
+    def test_prepare_multiple(self) -> None:
         """Test preparing multiple datasets."""
         mock_ssh = MagicMock()
 
@@ -214,21 +229,21 @@ class TestPrepareDatasets:
             return ""
 
         mock_ssh.run_remote.side_effect = mock_run_remote
-        manager = ZFSManager(ssh=mock_ssh)
 
         datasets = [
             DatasetConfig(name="fast/media", mountpoint="/fast/media"),
             DatasetConfig(name="fast/config", mountpoint="/fast/config"),
             DatasetConfig(name="fast/data", mountpoint="/fast/data"),
         ]
+        manager = ZFSManager(ssh=mock_ssh, datasets=datasets)
 
-        manager.prepare_datasets(datasets)
+        manager.prepare()
 
         # Each dataset: exists check + validation (exists, zfs get, stat) = 4 calls
         # 3 datasets * 4 = 12 calls
         assert mock_ssh.run_remote.call_count == 12
 
-    def test_prepare_datasets_default_owner_group(self) -> None:
+    def test_prepare_default_owner_group(self) -> None:
         """Test that default owner/group (root:root) is used."""
         mock_ssh = MagicMock()
 
@@ -253,20 +268,20 @@ class TestPrepareDatasets:
             return ""
 
         mock_ssh.run_remote.side_effect = mock_run_remote
-        manager = ZFSManager(ssh=mock_ssh)
 
         dataset = DatasetConfig(
             name="tank/default",
             mountpoint="/tank/default",
         )
+        manager = ZFSManager(ssh=mock_ssh, datasets=[dataset])
 
-        manager.prepare_datasets([dataset])
+        manager.prepare()
 
         # Check chown uses root:root
         chown_cmd = calls[2]
         assert "sudo chown root:root" in chown_cmd
 
-    def test_prepare_datasets_failure_propagates(self) -> None:
+    def test_prepare_failure_propagates(self) -> None:
         """Test that SSH failure during create propagates (raises SSHCommandError)."""
         mock_ssh = MagicMock()
 
@@ -283,17 +298,17 @@ class TestPrepareDatasets:
             return ""
 
         mock_ssh.run_remote.side_effect = mock_run_remote
-        manager = ZFSManager(ssh=mock_ssh)
 
         dataset = DatasetConfig(
             name="tank/fail",
             mountpoint="/tank/fail",
         )
+        manager = ZFSManager(ssh=mock_ssh, datasets=[dataset])
 
         with pytest.raises(SSHCommandError):
-            manager.prepare_datasets([dataset])
+            manager.prepare()
 
-    def test_prepare_datasets_hides_output(self) -> None:
+    def test_prepare_hides_output(self) -> None:
         """Test that individual commands hide output."""
         mock_ssh = MagicMock()
 
@@ -307,20 +322,20 @@ class TestPrepareDatasets:
             return ""
 
         mock_ssh.run_remote.side_effect = mock_run_remote
-        manager = ZFSManager(ssh=mock_ssh)
 
         dataset = DatasetConfig(
             name="tank/visible",
             mountpoint="/tank/visible",
         )
+        manager = ZFSManager(ssh=mock_ssh, datasets=[dataset])
 
-        manager.prepare_datasets([dataset])
+        manager.prepare()
 
         # Verify hide_output=True was passed for all calls
         for call in mock_ssh.run_remote.call_args_list:
             assert call[1].get("hide_output") is True
 
-    def test_prepare_datasets_empty_properties(self) -> None:
+    def test_prepare_empty_properties(self) -> None:
         """Test that datasets with no properties work correctly."""
         mock_ssh = MagicMock()
 
@@ -345,14 +360,14 @@ class TestPrepareDatasets:
             return ""
 
         mock_ssh.run_remote.side_effect = mock_run_remote
-        manager = ZFSManager(ssh=mock_ssh)
 
         dataset = DatasetConfig(
             name="tank/simple",
             mountpoint="/tank/simple",
         )
+        manager = ZFSManager(ssh=mock_ssh, datasets=[dataset])
 
-        manager.prepare_datasets([dataset])
+        manager.prepare()
 
         # Create command should still have mountpoint but no other -o options
         create_cmd = calls[1]
@@ -378,15 +393,15 @@ class TestValidation:
             return ""
 
         mock_ssh.run_remote.side_effect = mock_run_remote
-        manager = ZFSManager(ssh=mock_ssh)
 
         dataset = DatasetConfig(
             name="tank/data",
             mountpoint="/tank/data",  # Config says /tank/data
         )
+        manager = ZFSManager(ssh=mock_ssh, datasets=[dataset])
 
         with pytest.raises(ZFSError):
-            manager.prepare_datasets([dataset])
+            manager.prepare()
 
     def test_property_mismatch_logs_warning(self, capsys: pytest.CaptureFixture[str]) -> None:
         """Test that property mismatch logs a warning but doesn't fail."""
@@ -402,16 +417,16 @@ class TestValidation:
             return ""
 
         mock_ssh.run_remote.side_effect = mock_run_remote
-        manager = ZFSManager(ssh=mock_ssh)
 
         dataset = DatasetConfig(
             name="tank/data",
             mountpoint="/tank/data",
             properties={"compression": "zstd"},  # Config wants zstd
         )
+        manager = ZFSManager(ssh=mock_ssh, datasets=[dataset])
 
         # Should not raise
-        manager.prepare_datasets([dataset])
+        manager.prepare()
 
         captured = capsys.readouterr()
         assert "Property mismatch" in captured.out
@@ -432,7 +447,6 @@ class TestValidation:
             return ""
 
         mock_ssh.run_remote.side_effect = mock_run_remote
-        manager = ZFSManager(ssh=mock_ssh)
 
         dataset = DatasetConfig(
             name="tank/data",
@@ -440,9 +454,10 @@ class TestValidation:
             owner="app",  # Config wants app
             group="app",
         )
+        manager = ZFSManager(ssh=mock_ssh, datasets=[dataset])
 
         # Should not raise
-        manager.prepare_datasets([dataset])
+        manager.prepare()
 
         captured = capsys.readouterr()
         assert "Owner mismatch" in captured.out
@@ -471,33 +486,33 @@ class TestValidation:
 
         mock_ssh.run_remote.side_effect = mock_run_remote
         mock_ssh.target = "user@host"
-        manager = ZFSManager(ssh=mock_ssh)
 
         dataset = DatasetConfig(
             name="tank/data",
             mountpoint="/tank/data",
         )
+        manager = ZFSManager(ssh=mock_ssh, datasets=[dataset])
 
         # Should raise because validation finds dataset doesn't exist
         with pytest.raises(ZFSError):
-            manager.prepare_datasets([dataset])
+            manager.prepare()
 
 
-class TestSnapshotDatasets:
-    """Tests for snapshot_datasets method."""
+class TestSnapshot:
+    """Tests for snapshot method."""
 
     def test_snapshot_creates_snapshots(self) -> None:
-        """Test that snapshot_datasets creates snapshots for each dataset."""
+        """Test that snapshot creates snapshots for each dataset."""
         mock_ssh = MagicMock()
         mock_ssh.run_remote.return_value = "tank/data"  # Dataset exists
-        manager = ZFSManager(ssh=mock_ssh)
 
         datasets = [
             DatasetConfig(name="tank/data", mountpoint="/tank/data"),
             DatasetConfig(name="tank/config", mountpoint="/tank/config"),
         ]
+        manager = ZFSManager(ssh=mock_ssh, datasets=datasets)
 
-        snapshots = manager.snapshot_datasets(datasets, prefix="deploy", git_sha="abc1234def")
+        snapshots = manager.snapshot(prefix="deploy", git_sha="abc1234def")
 
         assert len(snapshots) == 2
         # Snapshot names should contain prefix, git sha, and dataset name
@@ -508,9 +523,9 @@ class TestSnapshotDatasets:
     def test_snapshot_empty_list_returns_empty(self) -> None:
         """Test that empty dataset list returns empty snapshot list."""
         mock_ssh = MagicMock()
-        manager = ZFSManager(ssh=mock_ssh)
+        manager = ZFSManager(ssh=mock_ssh, datasets=[])
 
-        snapshots = manager.snapshot_datasets([], prefix="deploy", git_sha="abc1234")
+        snapshots = manager.snapshot(prefix="deploy", git_sha="abc1234")
 
         assert snapshots == []
         mock_ssh.run_remote.assert_not_called()
@@ -527,11 +542,11 @@ class TestSnapshotDatasets:
             return ""
 
         mock_ssh.run_remote.side_effect = mock_run_remote
-        manager = ZFSManager(ssh=mock_ssh)
 
         datasets = [DatasetConfig(name="tank/missing", mountpoint="/tank/missing")]
+        manager = ZFSManager(ssh=mock_ssh, datasets=datasets)
 
-        snapshots = manager.snapshot_datasets(datasets, prefix="deploy", git_sha="abc1234")
+        snapshots = manager.snapshot(prefix="deploy", git_sha="abc1234")
 
         assert snapshots == []
 
@@ -545,10 +560,10 @@ class TestSnapshotDatasets:
             return "tank/data"
 
         mock_ssh.run_remote.side_effect = mock_run_remote
-        manager = ZFSManager(ssh=mock_ssh)
 
         datasets = [DatasetConfig(name="tank/data", mountpoint="/tank/data")]
-        manager.snapshot_datasets(datasets, prefix="deploy", git_sha="abc1234")
+        manager = ZFSManager(ssh=mock_ssh, datasets=datasets)
+        manager.snapshot(prefix="deploy", git_sha="abc1234")
 
         # Find the snapshot command
         snapshot_cmd = [c for c in calls if "zfs snapshot" in c][0]
@@ -567,7 +582,7 @@ class TestListSnapshots:
             "tank/data@deploy-def5678-20250102T120000\n"
             "tank/data@autosnap_2025-01-01_00:00:00_daily\n"
         )
-        manager = ZFSManager(ssh=mock_ssh)
+        manager = ZFSManager(ssh=mock_ssh, datasets=[])
 
         snapshots = manager.list_snapshots("tank/data", "deploy")
 
@@ -581,23 +596,23 @@ class TestListSnapshots:
         """Test that list_snapshots returns empty list on error."""
         mock_ssh = MagicMock()
         mock_ssh.run_remote.side_effect = subprocess.CalledProcessError(1, "ssh")
-        manager = ZFSManager(ssh=mock_ssh)
+        manager = ZFSManager(ssh=mock_ssh, datasets=[])
 
         snapshots = manager.list_snapshots("tank/missing", "deploy")
 
         assert snapshots == []
 
 
-class TestRollbackSnapshot:
-    """Tests for rollback_snapshot method."""
+class TestRollback:
+    """Tests for rollback method."""
 
     def test_rollback_calls_zfs_rollback(self) -> None:
-        """Test that rollback_snapshot calls zfs rollback."""
+        """Test that rollback calls zfs rollback."""
         mock_ssh = MagicMock()
         mock_ssh.run_remote.return_value = ""
-        manager = ZFSManager(ssh=mock_ssh)
+        manager = ZFSManager(ssh=mock_ssh, datasets=[])
 
-        manager.rollback_snapshot("tank/data@deploy-abc1234-20250101T120000")
+        manager.rollback("tank/data@deploy-abc1234-20250101T120000")
 
         mock_ssh.run_remote.assert_called_once()
         call_args = mock_ssh.run_remote.call_args[0][0]
@@ -605,19 +620,19 @@ class TestRollbackSnapshot:
         assert "tank/data@deploy-abc1234-20250101T120000" in call_args
 
     def test_rollback_raises_on_failure(self) -> None:
-        """Test that rollback_snapshot raises ZFSError on failure."""
+        """Test that rollback raises ZFSError on failure."""
         mock_ssh = MagicMock()
         error = subprocess.CalledProcessError(1, "ssh")
         error.stderr = "cannot rollback"
         mock_ssh.run_remote.side_effect = error
-        manager = ZFSManager(ssh=mock_ssh)
+        manager = ZFSManager(ssh=mock_ssh, datasets=[])
 
         with pytest.raises(ZFSError):
-            manager.rollback_snapshot("tank/data@deploy-abc1234-20250101T120000")
+            manager.rollback("tank/data@deploy-abc1234-20250101T120000")
 
 
-class TestCleanupSnapshots:
-    """Tests for cleanup_snapshots method."""
+class TestCleanup:
+    """Tests for cleanup method."""
 
     def test_cleanup_keeps_recent_snapshots(self) -> None:
         """Test that cleanup keeps the N most recent snapshots."""
@@ -638,10 +653,10 @@ class TestCleanupSnapshots:
             return ""
 
         mock_ssh.run_remote.side_effect = mock_run_remote
-        manager = ZFSManager(ssh=mock_ssh)
 
         datasets = [DatasetConfig(name="tank/data", mountpoint="/tank/data")]
-        deleted = manager.cleanup_snapshots(datasets, prefix="deploy", keep=3)
+        manager = ZFSManager(ssh=mock_ssh, datasets=datasets)
+        deleted = manager.cleanup(prefix="deploy", keep=3)
 
         # Should delete 2 oldest (aaa, bbb), keep 3 newest (ccc, ddd, eee)
         assert deleted == 2
@@ -657,10 +672,10 @@ class TestCleanupSnapshots:
             "tank/data@deploy-aaa-20250101T100000\n"
             "tank/data@deploy-bbb-20250101T110000\n"
         )
-        manager = ZFSManager(ssh=mock_ssh)
 
         datasets = [DatasetConfig(name="tank/data", mountpoint="/tank/data")]
-        deleted = manager.cleanup_snapshots(datasets, prefix="deploy", keep=5)
+        manager = ZFSManager(ssh=mock_ssh, datasets=datasets)
+        deleted = manager.cleanup(prefix="deploy", keep=5)
 
         assert deleted == 0
         # Should only call list, not destroy
@@ -669,9 +684,9 @@ class TestCleanupSnapshots:
     def test_cleanup_empty_datasets_returns_zero(self) -> None:
         """Test that empty dataset list returns 0."""
         mock_ssh = MagicMock()
-        manager = ZFSManager(ssh=mock_ssh)
+        manager = ZFSManager(ssh=mock_ssh, datasets=[])
 
-        deleted = manager.cleanup_snapshots([], prefix="deploy", keep=5)
+        deleted = manager.cleanup(prefix="deploy", keep=5)
 
         assert deleted == 0
         mock_ssh.run_remote.assert_not_called()

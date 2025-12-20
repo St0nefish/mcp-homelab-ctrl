@@ -84,6 +84,11 @@ info "Waiting for VM SSH..."
 # Get the actual VM guest address (might be hostname from DHCP)
 info "VM ready at ${VM_GUEST_ADDR}:${VM_GUEST_PORT}"
 
+# Export VM_GUEST_* for docker-compose variable substitution
+export VM_GUEST_ADDR
+export VM_GUEST_PORT
+export VM_GUEST_USER
+
 # If shell only, just provide instructions and wait
 if [[ $SHELL_ONLY -eq 1 ]]; then
     warn "Shell mode - VM is running. Press Ctrl+C to stop."

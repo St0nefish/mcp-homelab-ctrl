@@ -106,7 +106,7 @@ class TestDeployerInit:
             Deployer(make_config(tmp_path, project="nonexistent"))
 
     def test_init_creates_components(self, tmp_path: Path) -> None:
-        """Test that SSH, ZFS, validator, and env merger are created."""
+        """Test that SSH, validator, and env merger are created."""
         root = create_test_configs(tmp_path)
 
         with patch("deployer.deployment.SSHClient") as mock_ssh:
@@ -122,7 +122,6 @@ class TestDeployerInit:
             )
 
             # Other components should exist
-            assert deployer._zfs is not None
             assert deployer._validator is not None
             assert deployer._env_merger is not None
 
@@ -167,15 +166,15 @@ class TestDeploy:
 
                     # Make validator pass
                     mock_validator.return_value.validate.return_value = None
-                    deployer._zfs = MagicMock()
+                    deployer._storage = MagicMock()
                     deployer._ssh = MagicMock()
 
                     deployer.deploy()
 
                     mock_validator.return_value.validate.assert_called_once()
 
-    def test_deploy_prepares_zfs_when_datasets_configured(self, tmp_path: Path) -> None:
-        """Test that ZFS datasets are prepared when configured."""
+    def test_deploy_prepares_storage_when_zfs_configured(self, tmp_path: Path) -> None:
+        """Test that storage is prepared when ZFS datasets configured."""
         root = create_test_configs(tmp_path)
 
         # Update project config with ZFS datasets
@@ -195,27 +194,22 @@ class TestDeploy:
         with patch("deployer.deployment.SSHClient"):
             with patch("deployer.deployment.ComposeValidator") as mock_validator:
                 with patch("deployer.deployment.DockerComposeClient") as mock_docker:
-                    mock_docker.return_value.deploy.return_value = DeployResult(
-                        container_actions={}, images_pulled=[]
-                    )
-                    mock_validator.return_value.validate.return_value = None
+                    with patch("deployer.deployment.ZFSManager") as mock_zfs:
+                        mock_docker.return_value.deploy.return_value = DeployResult(
+                            container_actions={}, images_pulled=[]
+                        )
+                        mock_validator.return_value.validate.return_value = None
 
-                    deployer = Deployer(make_config(root))
+                        deployer = Deployer(make_config(root))
+                        deployer._ssh = MagicMock()
 
-                    deployer._zfs = MagicMock()
-                    deployer._btrfs = MagicMock()
-                    deployer._ssh = MagicMock()
+                        deployer.deploy()
 
-                    deployer.deploy()
+                        # Storage manager should have prepare() called
+                        mock_zfs.return_value.prepare.assert_called_once()
 
-                    deployer._zfs.prepare_datasets.assert_called_once()
-                    # Verify dataset was passed
-                    call_args = deployer._zfs.prepare_datasets.call_args[0][0]
-                    assert len(call_args) == 1
-                    assert call_args[0].name == "tank/data"
-
-    def test_deploy_skips_zfs_when_no_datasets(self, tmp_path: Path) -> None:
-        """Test that ZFS is skipped when no datasets configured."""
+    def test_deploy_skips_storage_when_no_datasets(self, tmp_path: Path) -> None:
+        """Test that storage is None when no datasets configured."""
         root = create_test_configs(tmp_path)
 
         with patch("deployer.deployment.SSHClient"):
@@ -227,13 +221,12 @@ class TestDeploy:
                     mock_validator.return_value.validate.return_value = None
 
                     deployer = Deployer(make_config(root))
-
-                    deployer._zfs = MagicMock()
                     deployer._ssh = MagicMock()
 
-                    deployer.deploy()
+                    # Storage should be None when no datasets
+                    assert deployer._storage is None
 
-                    deployer._zfs.prepare_datasets.assert_not_called()
+                    deployer.deploy()
 
     def test_deploy_prepares_directory(self, tmp_path: Path) -> None:
         """Test that remote directory is prepared."""

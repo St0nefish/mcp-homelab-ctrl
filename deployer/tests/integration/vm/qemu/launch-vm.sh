@@ -201,7 +201,8 @@ QEMU_ARGS=(
     -drive "file=${CLOUD_INIT_ISO},format=raw,if=virtio,readonly=on"
 
     # Network 1: user mode with SSH port forward (reliable, for localhost/CI access)
-    -netdev "user,id=net0,hostfwd=tcp::${VM_GUEST_PORT}-:22"
+    # VM_QEMU_FWD_PORT is for the host port forward, defaults to VM_GUEST_PORT for backward compat
+    -netdev "user,id=net0,hostfwd=tcp::${VM_QEMU_FWD_PORT:-${VM_GUEST_PORT}}-:22"
     -device "virtio-net-pci,netdev=net0,mac=52:54:00:00:00:01"
 
     # Network 2: tap on bridge for external LAN access (depends on external DHCP)

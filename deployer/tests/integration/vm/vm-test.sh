@@ -338,7 +338,7 @@ USERDATA
             -drive 'file=${zfs_disk},format=qcow2,if=virtio' \
             -drive 'file=${btrfs_disk},format=qcow2,if=virtio' \
             -drive 'file=${cloud_init_iso},format=raw,if=virtio,readonly=on' \
-            -netdev 'user,id=net0,hostfwd=tcp::${VM_GUEST_PORT}-:22' \
+            -netdev 'user,id=net0,hostfwd=tcp::${VM_QEMU_FWD_PORT:-${VM_GUEST_PORT}}-:22' \
             -device 'virtio-net-pci,netdev=net0,mac=52:54:00:00:00:01' \
             -netdev 'tap,id=net1,ifname=tap-vm,script=no,downscript=no' \
             -device 'virtio-net-pci,netdev=net1,mac=52:54:00:00:00:02' \

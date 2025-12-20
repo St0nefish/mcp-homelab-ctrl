@@ -6,10 +6,11 @@ import shlex
 import subprocess
 from dataclasses import dataclass
 
-from .config import SubvolumeConfig
+from .config import SnapshotConfig, SubvolumeConfig
 from .exceptions import BtrfsError
 from .output import fatal, log_info, log_step, log_warn
 from .ssh import SSHClient
+from .storage import StorageManager
 
 
 @dataclass
@@ -21,37 +22,53 @@ class SubvolumeState:
     group: str | None
 
 
-class BtrfsManager:
+class BtrfsManager(StorageManager):
     """Manages Btrfs subvolumes on remote hosts via direct SSH commands."""
 
-    def __init__(self, ssh: SSHClient) -> None:
+    def __init__(
+        self,
+        ssh: SSHClient,
+        subvolumes: list[SubvolumeConfig],
+        snapshots: SnapshotConfig | None = None,
+    ) -> None:
         """
         Initialize Btrfs manager.
 
         Args:
             ssh: SSH client for remote operations
+            subvolumes: List of subvolume configurations to manage
+            snapshots: Snapshot retention settings (optional)
         """
         self._ssh: SSHClient = ssh
+        self._subvolumes: list[SubvolumeConfig] = subvolumes
+        self._snapshots: SnapshotConfig = snapshots or SnapshotConfig()
 
-    def prepare_subvolumes(self, subvolumes: list[SubvolumeConfig]) -> None:
+    @property
+    def supports_snapshots(self) -> bool:
+        """Btrfs supports snapshots."""
+        return True
+
+    @property
+    def snapshot_prefix(self) -> str:
+        """Return configured snapshot prefix."""
+        return self._snapshots.prefix
+
+    def prepare(self) -> None:
         """
         Prepare Btrfs subvolumes on remote host.
 
         Creates subvolumes if they don't exist and ensures correct ownership.
 
-        Args:
-            subvolumes: List of subvolume configurations to prepare
-
         Raises:
             SystemExit: If subvolume preparation fails
         """
-        if not subvolumes:
+        if not self._subvolumes:
             return
 
-        subvolume_count: int = len(subvolumes)
+        subvolume_count: int = len(self._subvolumes)
         log_info(f"Preparing {subvolume_count} Btrfs subvolume(s)...")
 
-        for subvolume in subvolumes:
+        for subvolume in self._subvolumes:
             self._prepare_single_subvolume(subvolume)
 
         log_step("Btrfs subvolumes prepared")
@@ -196,12 +213,7 @@ class BtrfsManager:
         self._validate_subvolume(subvolume)
         log_info(f"    Validated")
 
-    def snapshot_subvolumes(
-        self,
-        subvolumes: list[SubvolumeConfig],
-        prefix: str,
-        git_sha: str,
-    ) -> list[str]:
+    def snapshot(self, prefix: str, git_sha: str) -> list[str]:
         """
         Create readonly snapshots of subvolumes for rollback.
 
@@ -209,7 +221,6 @@ class BtrfsManager:
         Example: /data/myapp/.snapshots/deploy-a1b2c3d-20250127T143022
 
         Args:
-            subvolumes: List of subvolume configurations to snapshot
             prefix: Snapshot name prefix (e.g., 'deploy')
             git_sha: Git commit SHA (will be truncated to 7 chars)
 
@@ -219,7 +230,7 @@ class BtrfsManager:
         Raises:
             SystemExit: If snapshot creation fails
         """
-        if not subvolumes:
+        if not self._subvolumes:
             return []
 
         from datetime import datetime
@@ -231,7 +242,7 @@ class BtrfsManager:
         created: list[str] = []
         log_step(f"Creating Btrfs snapshots ({snapshot_suffix})...")
 
-        for subvolume in subvolumes:
+        for subvolume in self._subvolumes:
             if not self._subvolume_exists(subvolume.path):
                 log_warn(f"  Subvolume {subvolume.path} does not exist, skipping snapshot")
                 continue
@@ -287,7 +298,7 @@ class BtrfsManager:
         # Reverse to get oldest first (ls -1t gives newest first)
         return list(reversed(snapshots))
 
-    def rollback_snapshot(self, snapshot_path: str) -> None:
+    def rollback(self, snapshot_id: str) -> None:
         """
         Rollback subvolume to a snapshot.
 
@@ -299,17 +310,17 @@ class BtrfsManager:
         WARNING: This destroys all data created after the snapshot.
 
         Args:
-            snapshot_path: Full path to snapshot (e.g., '/data/myapp/.snapshots/deploy-xxx')
+            snapshot_id: Full path to snapshot (e.g., '/data/myapp/.snapshots/deploy-xxx')
 
         Raises:
             SystemExit: If rollback fails
         """
         # Extract subvolume path from snapshot path
         # /data/myapp/.snapshots/deploy-xxx -> /data/myapp
-        parts = snapshot_path.rsplit("/.snapshots/", 1)
+        parts = snapshot_id.rsplit("/.snapshots/", 1)
         if len(parts) != 2:
             fatal(
-                f"Invalid snapshot path format: {snapshot_path}",
+                f"Invalid snapshot path format: {snapshot_id}",
                 BtrfsError,
             )
 
@@ -355,39 +366,33 @@ class BtrfsManager:
                 hide_output=True,
             )
 
-            log_info(f"  Rolled back to {snapshot_path}")
+            log_info(f"  Rolled back to {snapshot_id}")
 
         except subprocess.CalledProcessError as e:
             fatal(
-                f"Failed to rollback to {snapshot_path}\n"
+                f"Failed to rollback to {snapshot_id}\n"
                 f"Stderr: {e.stderr}",
                 BtrfsError,
             )
 
-    def cleanup_snapshots(
-        self,
-        subvolumes: list[SubvolumeConfig],
-        prefix: str,
-        keep: int,
-    ) -> int:
+    def cleanup(self, prefix: str, keep: int) -> int:
         """
         Clean up old deploy snapshots, keeping the N most recent.
 
         Only removes snapshots matching the prefix.
 
         Args:
-            subvolumes: List of subvolume configurations
             prefix: Snapshot prefix to filter (e.g., 'deploy')
             keep: Number of most recent snapshots to keep
 
         Returns:
             Number of snapshots deleted
         """
-        if not subvolumes:
+        if not self._subvolumes:
             return 0
 
         deleted = 0
-        for subvolume in subvolumes:
+        for subvolume in self._subvolumes:
             snapshots = self.list_snapshots(subvolume.path, prefix)
 
             # Keep the most recent N, delete older ones
