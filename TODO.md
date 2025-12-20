@@ -77,25 +77,26 @@ class StorageManager(ABC):
 
 | Class | File | `supports_snapshots` | Notes |
 |-------|------|---------------------|-------|
-| `ZFSStorageManager` | `deployer/storage_zfs.py` | `True` | Wraps existing ZFSManager |
-| `BtrfsStorageManager` | `deployer/storage_btrfs.py` | `True` | Wraps existing BtrfsManager |
+| `ZFSManager` | `deployer/zfs.py` | `True` | Implements StorageManager directly |
+| `BtrfsManager` | `deployer/btrfs.py` | `True` | Implements StorageManager directly |
 | `DirectoryStorageManager` | `deployer/storage_directory.py` | `False` | Creates dirs, uses git for rollback |
 
 ### Implementation Phases
 
-#### Phase 1: StorageManager Interface (Foundation)
-- [ ] Create `deployer/storage.py` with abstract base class
-- [ ] Create `deployer/storage_zfs.py` wrapping existing ZFSManager
-- [ ] Create `deployer/storage_btrfs.py` wrapping existing BtrfsManager
-- [ ] Add unit tests for interface compliance
-- [ ] Verify existing tests still pass
+#### Phase 1: StorageManager Interface (Foundation) ✓
+Completed - Modified existing managers to implement interface directly (simpler than wrappers):
+- `deployer/storage.py` - Abstract StorageManager base class
+- `deployer/zfs.py` - ZFSManager implements StorageManager
+- `deployer/btrfs.py` - BtrfsManager implements StorageManager
+- `deployer/deployment.py` - Uses unified `_storage` member
 
-#### Phase 2: Directory Implementation
-- [ ] Create `deployer/storage_directory.py`
-- [ ] Add `DirectoryConfig` to config.py
-- [ ] Integrate with deployment.py using factory pattern
-- [ ] Add unit tests
-- [ ] Verify tests pass, ZFS/Btrfs still work
+#### Phase 2: Directory Implementation ✓
+Completed - DirectoryStorageManager for projects without ZFS/Btrfs:
+- `deployer/config.py` - Added DirectoryConfig, DirectoriesConfig
+- `deployer/storage_directory.py` - DirectoryStorageManager (supports_snapshots=False)
+- `deployer/ssh.py` - Added optional mode parameter to prepare_directory()
+- `deployer/deployment.py` - Factory returns DirectoryStorageManager for directories config
+- `deployer/tests/test_storage_directory.py` - Unit tests (12 tests)
 
 #### Phase 3: Rsync Permission Control
 - [ ] Update `ssh.py` rsync() with owner/group/mode params

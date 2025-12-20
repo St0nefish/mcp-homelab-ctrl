@@ -225,9 +225,10 @@ class SSHClient:
 
     def prepare_directory(
         self,
-        path: Path,
+        path: Path | str,
         owner: str,
         group: str,
+        mode: str | None = None,
     ) -> None:
         """
         Prepare deployment directory on remote host.
@@ -236,6 +237,7 @@ class SSHClient:
             path: Directory path
             owner: Directory owner
             group: Directory group
+            mode: Optional directory permissions (octal string, e.g., "755")
 
         Raises:
             SystemExit: If preparation fails
@@ -247,9 +249,16 @@ class SSHClient:
         owner_quoted = shlex.quote(owner)
         group_quoted = shlex.quote(group)
         mkdir_cmd = f"sudo mkdir -p {path_quoted} && sudo chown {owner_quoted}:{group_quoted} {path_quoted}"
+
+        # Add chmod if mode specified
+        if mode:
+            mode_quoted = shlex.quote(mode)
+            mkdir_cmd += f" && sudo chmod {mode_quoted} {path_quoted}"
+
         self.run_remote(mkdir_cmd, hide_output=True)
 
-        log_info(f"Directory prepared: {path} ({owner}:{group})")
+        mode_str = f", mode {mode}" if mode else ""
+        log_info(f"Directory prepared: {path} ({owner}:{group}{mode_str})")
 
     def close(self) -> None:
         """Close SSH ControlMaster connection and clean up socket."""

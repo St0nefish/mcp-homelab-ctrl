@@ -15,6 +15,7 @@ from .output import fatal, log_info, log_step, log_success, log_warn
 from .run_config import RunConfig
 from .ssh import SSHClient
 from .storage import StorageManager
+from .storage_directory import DirectoryStorageManager
 from .validation import ComposeValidator
 from .zfs import ZFSManager
 
@@ -77,7 +78,7 @@ class Deployer:
         """Create appropriate storage manager based on project config.
 
         Returns:
-            StorageManager for ZFS/Btrfs, or None if no storage config
+            StorageManager for ZFS/Btrfs/directories, or None if no storage config
         """
         if self._project_config.zfs and self._project_config.zfs.datasets:
             return ZFSManager(
@@ -90,6 +91,11 @@ class Deployer:
                 self._ssh,
                 self._project_config.btrfs.subvolumes,
                 self._project_config.btrfs.snapshots,
+            )
+        if self._project_config.directories and self._project_config.directories.paths:
+            return DirectoryStorageManager(
+                self._ssh,
+                self._project_config.directories.paths,
             )
         return None
 

@@ -58,6 +58,17 @@ class SubvolumeConfig(BaseModel):
     group: str = Field(default="root", description="Directory group")
 
 
+class DirectoryConfig(BaseModel):
+    """Plain directory configuration (for projects without ZFS/Btrfs)."""
+
+    model_config = ConfigDict(strict=True, frozen=True)
+
+    path: str = Field(..., description="Directory path (e.g., '/opt/myapp')")
+    owner: str = Field(default="root", description="Directory owner")
+    group: str = Field(default="root", description="Directory group")
+    mode: str = Field(default="755", description="Directory permissions (octal)")
+
+
 # Healthcheck configuration types
 class DockerHealthcheck(BaseModel):
     """Use container's built-in HEALTHCHECK."""
@@ -160,6 +171,16 @@ class BtrfsConfig(BaseModel):
     )
 
 
+class DirectoriesConfig(BaseModel):
+    """Plain directories configuration block for a project (no snapshots)."""
+
+    model_config = ConfigDict(strict=True, frozen=True)
+
+    paths: list[DirectoryConfig] = Field(
+        default_factory=list, description="Directories to prepare with ownership"
+    )
+
+
 class ProjectConfig(BaseModel):
     """Project deployment configuration from nodes/{node}/{project}/deploy.json."""
 
@@ -190,6 +211,9 @@ class ProjectConfig(BaseModel):
     )
     btrfs: BtrfsConfig | None = Field(
         default=None, description="Btrfs subvolume and snapshot configuration"
+    )
+    directories: DirectoriesConfig | None = Field(
+        default=None, description="Plain directories configuration (no snapshots)"
     )
     healthcheck: HealthcheckConfig | None = Field(
         default=None, description="Healthcheck configuration (enables rollback)"
