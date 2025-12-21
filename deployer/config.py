@@ -69,6 +69,17 @@ class DirectoryConfig(BaseModel):
     mode: str = Field(default="755", description="Directory permissions (octal)")
 
 
+class FilePermissionConfig(BaseModel):
+    """Per-file permission override configuration."""
+
+    model_config = ConfigDict(strict=True, frozen=True)
+
+    path: str = Field(..., description="Relative path within project (e.g., 'docker-compose.yml')")
+    owner: str | None = Field(default=None, description="File owner (None = use default)")
+    group: str | None = Field(default=None, description="File group (None = use default)")
+    mode: str | None = Field(default=None, description="File permissions (None = use default)")
+
+
 # Healthcheck configuration types
 class DockerHealthcheck(BaseModel):
     """Use container's built-in HEALTHCHECK."""
@@ -214,6 +225,10 @@ class ProjectConfig(BaseModel):
     )
     directories: DirectoriesConfig | None = Field(
         default=None, description="Plain directories configuration (no snapshots)"
+    )
+    files: list[FilePermissionConfig] = Field(
+        default_factory=list,
+        description="Per-file permission overrides (applied after rsync)",
     )
     healthcheck: HealthcheckConfig | None = Field(
         default=None, description="Healthcheck configuration (enables rollback)"

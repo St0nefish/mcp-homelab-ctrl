@@ -332,14 +332,30 @@ class Deployer:
         return merged
 
     def _sync_files(self) -> None:
-        """Sync project files to remote host via rsync."""
+        """Sync project files to remote host via rsync with proper permissions."""
         source: Path = self._root / f"nodes/{self._node}/{self._project}"
         destination: Path = Path(self._project_config.path)
 
         # Exclude files that shouldn't be deployed
         exclude: list[str] = ["project.env", "deploy.json"]
 
+        # Sync files with explicit permissions
         self._ssh.rsync(source, destination, exclude=exclude)
+
+        # Apply default ownership (from project config)
+        self._ssh.apply_ownership(
+            destination,
+            self._project_config.owner,
+            self._project_config.group,
+        )
+
+        # Apply per-file permission overrides
+        if self._project_config.files:
+            file_configs = [
+                (f.path, f.owner, f.group, f.mode)
+                for f in self._project_config.files
+            ]
+            self._ssh.apply_file_permissions(destination, file_configs)
 
     def _write_env_file(self, env_content: str) -> None:
         """Write .env file to remote host."""

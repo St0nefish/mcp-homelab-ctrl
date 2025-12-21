@@ -156,7 +156,7 @@ class TestRsync:
     """Tests for rsync method."""
 
     def test_rsync_basic(self) -> None:
-        """Test basic rsync without exclusions."""
+        """Test basic rsync with default permissions."""
         client = SSHClient(host="example.com", user="testuser")
 
         with patch("deployer.ssh.subprocess.run") as mock_run:
@@ -166,7 +166,9 @@ class TestRsync:
             call_args = mock_run.call_args[0][0]
 
             assert call_args[0] == "rsync"
-            assert "-a" in call_args
+            assert "-rl" in call_args
+            assert "--checksum" in call_args
+            assert "--chmod=D755,F644" in call_args
             assert "-e" in call_args
             # Find the -e argument value
             e_idx = call_args.index("-e")
@@ -176,6 +178,21 @@ class TestRsync:
             assert "ControlMaster=auto" in ssh_cmd
             assert "/local/path/" in call_args
             assert "testuser@example.com:/remote/path/" in call_args
+
+    def test_rsync_custom_permissions(self) -> None:
+        """Test rsync with custom dir/file modes."""
+        client = SSHClient(host="example.com", user="testuser")
+
+        with patch("deployer.ssh.subprocess.run") as mock_run:
+            client.rsync(
+                Path("/local/path"),
+                Path("/remote/path"),
+                dir_mode="750",
+                file_mode="640",
+            )
+
+            call_args = mock_run.call_args[0][0]
+            assert "--chmod=D750,F640" in call_args
 
     def test_rsync_with_exclusions(self) -> None:
         """Test rsync with exclusion patterns."""
@@ -217,6 +234,105 @@ class TestRsync:
         with patch("deployer.ssh.subprocess.run", side_effect=error):
             with pytest.raises(SSHError):
                 client.rsync(Path("/local"), Path("/remote"))
+
+
+class TestApplyOwnership:
+    """Tests for apply_ownership method."""
+
+    def test_apply_ownership_recursive(self) -> None:
+        """Test applying ownership recursively."""
+        client = SSHClient(host="example.com", user="testuser")
+
+        with patch.object(client, "run_remote") as mock_run:
+            client.apply_ownership("/opt/app", "appuser", "appgroup")
+
+            mock_run.assert_called_once()
+            cmd = mock_run.call_args[0][0]
+            assert "sudo chown -R" in cmd
+            assert "appuser:appgroup" in cmd
+            assert "/opt/app" in cmd
+
+    def test_apply_ownership_non_recursive(self) -> None:
+        """Test applying ownership non-recursively."""
+        client = SSHClient(host="example.com", user="testuser")
+
+        with patch.object(client, "run_remote") as mock_run:
+            client.apply_ownership("/opt/app", "appuser", "appgroup", recursive=False)
+
+            cmd = mock_run.call_args[0][0]
+            assert "sudo chown " in cmd
+            assert "-R" not in cmd
+
+
+class TestApplyFilePermissions:
+    """Tests for apply_file_permissions method."""
+
+    def test_apply_file_permissions_empty_list(self) -> None:
+        """Test that empty list does nothing."""
+        client = SSHClient(host="example.com", user="testuser")
+
+        with patch.object(client, "run_remote") as mock_run:
+            client.apply_file_permissions("/opt/app", [])
+
+            mock_run.assert_not_called()
+
+    def test_apply_file_permissions_owner_only(self) -> None:
+        """Test applying only owner change."""
+        client = SSHClient(host="example.com", user="testuser")
+
+        with patch.object(client, "run_remote") as mock_run:
+            client.apply_file_permissions("/opt/app", [
+                ("config.yml", "root", None, None),
+            ])
+
+            assert mock_run.call_count == 1
+            cmd = mock_run.call_args[0][0]
+            assert "sudo chown" in cmd
+            assert "root" in cmd
+            assert "/opt/app/config.yml" in cmd
+
+    def test_apply_file_permissions_mode_only(self) -> None:
+        """Test applying only mode change."""
+        client = SSHClient(host="example.com", user="testuser")
+
+        with patch.object(client, "run_remote") as mock_run:
+            client.apply_file_permissions("/opt/app", [
+                ("secrets.env", None, None, "600"),
+            ])
+
+            assert mock_run.call_count == 1
+            cmd = mock_run.call_args[0][0]
+            assert "sudo chmod" in cmd
+            assert "600" in cmd
+            assert "/opt/app/secrets.env" in cmd
+
+    def test_apply_file_permissions_full(self) -> None:
+        """Test applying owner, group, and mode."""
+        client = SSHClient(host="example.com", user="testuser")
+
+        with patch.object(client, "run_remote") as mock_run:
+            client.apply_file_permissions("/opt/app", [
+                ("docker-compose.yml", "root", "docker", "640"),
+            ])
+
+            # Should have 2 calls: chown and chmod
+            assert mock_run.call_count == 2
+            calls = [call[0][0] for call in mock_run.call_args_list]
+            assert any("chown" in c and "root:docker" in c for c in calls)
+            assert any("chmod" in c and "640" in c for c in calls)
+
+    def test_apply_file_permissions_multiple_files(self) -> None:
+        """Test applying permissions to multiple files."""
+        client = SSHClient(host="example.com", user="testuser")
+
+        with patch.object(client, "run_remote") as mock_run:
+            client.apply_file_permissions("/opt/app", [
+                ("file1.txt", "user1", "group1", None),
+                ("file2.txt", None, None, "600"),
+            ])
+
+            # file1: chown only, file2: chmod only
+            assert mock_run.call_count == 2
 
 
 class TestWriteRemoteFile:

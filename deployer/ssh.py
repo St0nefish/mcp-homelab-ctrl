@@ -129,14 +129,18 @@ class SSHClient:
         source: Path,
         destination: Path,
         exclude: list[str] | None = None,
+        dir_mode: str = "755",
+        file_mode: str = "644",
     ) -> None:
         """
-        Sync files using rsync.
+        Sync files using rsync with explicit permissions.
 
         Args:
             source: Local source path
             destination: Remote destination path
             exclude: List of patterns to exclude
+            dir_mode: Directory permissions (default: "755")
+            file_mode: File permissions (default: "644")
 
         Raises:
             SystemExit: If rsync fails
@@ -144,11 +148,15 @@ class SSHClient:
         log_step(f"Syncing files to {self.target}:{destination}")
 
         # Build rsync command with port and multiplexing options
+        # Use -rl (recursive, links) instead of -a to avoid preserving source permissions
         # Use --checksum to compare file contents (not just size/mtime)
-        # This ensures files are updated even when timestamps are unreliable
-        # (e.g., git checkout sets all timestamps to checkout time)
+        # Use --chmod to set explicit permissions
         ssh_opts_str = " ".join(self._ssh_opts)
-        rsync_cmd: list[str] = ["rsync", "-a", "--checksum", "-e", f"ssh {ssh_opts_str} -p {self._port}"]
+        rsync_cmd: list[str] = [
+            "rsync", "-rl", "--checksum",
+            f"--chmod=D{dir_mode},F{file_mode}",
+            "-e", f"ssh {ssh_opts_str} -p {self._port}",
+        ]
 
         # Add exclusions
         for pattern in exclude or []:
@@ -175,6 +183,70 @@ class SSHClient:
                 f"Stderr: {e.stderr}",
                 SSHError,
             )
+
+    def apply_ownership(
+        self,
+        path: Path | str,
+        owner: str,
+        group: str,
+        recursive: bool = True,
+    ) -> None:
+        """
+        Apply ownership to remote path.
+
+        Args:
+            path: Remote path
+            owner: Owner name
+            group: Group name
+            recursive: Whether to apply recursively (default: True)
+
+        Raises:
+            SystemExit: If chown fails
+        """
+        path_quoted = shlex.quote(str(path))
+        owner_quoted = shlex.quote(owner)
+        group_quoted = shlex.quote(group)
+
+        r_flag = "-R " if recursive else ""
+        cmd = f"sudo chown {r_flag}{owner_quoted}:{group_quoted} {path_quoted}"
+        self.run_remote(cmd, hide_output=True)
+
+    def apply_file_permissions(
+        self,
+        base_path: Path | str,
+        file_configs: list[tuple[str, str | None, str | None, str | None]],
+    ) -> None:
+        """
+        Apply per-file permission overrides.
+
+        Args:
+            base_path: Base deployment path on remote
+            file_configs: List of (relative_path, owner, group, mode) tuples.
+                         None values are skipped.
+
+        Raises:
+            SystemExit: If any chmod/chown fails
+        """
+        if not file_configs:
+            return
+
+        for rel_path, owner, group, mode in file_configs:
+            full_path = f"{base_path}/{rel_path}"
+            path_quoted = shlex.quote(full_path)
+
+            # Apply ownership if specified
+            if owner or group:
+                owner_str = owner or ""
+                group_str = group or ""
+                if owner_str or group_str:
+                    ownership = f"{owner_str}:{group_str}" if group_str else owner_str
+                    cmd = f"sudo chown {shlex.quote(ownership)} {path_quoted}"
+                    self.run_remote(cmd, hide_output=True)
+
+            # Apply mode if specified
+            if mode:
+                cmd = f"sudo chmod {shlex.quote(mode)} {path_quoted}"
+                self.run_remote(cmd, hide_output=True)
 
     def write_remote_file(
         self,
