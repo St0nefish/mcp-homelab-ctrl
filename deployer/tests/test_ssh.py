@@ -224,6 +224,51 @@ class TestRsync:
             ssh_cmd = call_args[e_idx + 1]
             assert "-p 2222" in ssh_cmd
 
+    def test_rsync_with_ownership(self) -> None:
+        """Test rsync with owner and group sets up sudo rsync and --chown."""
+        client = SSHClient(host="example.com", user="testuser")
+
+        with patch("deployer.ssh.subprocess.run") as mock_run:
+            client.rsync(
+                Path("/local/path"),
+                Path("/remote/path"),
+                owner="appuser",
+                group="appgroup",
+            )
+
+            call_args = mock_run.call_args[0][0]
+            assert "--rsync-path=sudo rsync" in call_args
+            assert "--chown=appuser:appgroup" in call_args
+
+    def test_rsync_with_owner_only(self) -> None:
+        """Test rsync with only owner specified."""
+        client = SSHClient(host="example.com", user="testuser")
+
+        with patch("deployer.ssh.subprocess.run") as mock_run:
+            client.rsync(
+                Path("/local/path"),
+                Path("/remote/path"),
+                owner="appuser",
+            )
+
+            call_args = mock_run.call_args[0][0]
+            assert "--rsync-path=sudo rsync" in call_args
+            assert "--chown=appuser:" in call_args
+
+    def test_rsync_without_ownership(self) -> None:
+        """Test rsync without ownership doesn't add sudo rsync or --chown."""
+        client = SSHClient(host="example.com", user="testuser")
+
+        with patch("deployer.ssh.subprocess.run") as mock_run:
+            client.rsync(
+                Path("/local/path"),
+                Path("/remote/path"),
+            )
+
+            call_args = mock_run.call_args[0][0]
+            assert "--rsync-path=sudo rsync" not in call_args
+            assert not any("--chown" in arg for arg in call_args)
+
     def test_rsync_failure_exits(self) -> None:
         """Test that rsync failure raises SystemExit."""
         client = SSHClient(host="example.com", user="testuser")
@@ -407,36 +452,131 @@ class TestWriteRemoteFile:
 class TestPrepareDirectory:
     """Tests for prepare_directory method."""
 
-    def test_prepare_directory_success(self) -> None:
-        """Test successful directory preparation."""
+    def test_prepare_directory_creates_when_missing(self) -> None:
+        """Test that missing directory is created with ownership."""
         client = SSHClient(host="example.com", user="testuser")
 
-        mock_result = MagicMock()
-        mock_result.stdout = ""
+        # First call (stat) fails - directory doesn't exist
+        # Second call (mkdir) succeeds
+        stat_error = subprocess.CalledProcessError(1, "ssh")
+        stat_error.stderr = "No such file"
 
-        with patch("deployer.ssh.subprocess.run", return_value=mock_result) as mock_run:
-            client.prepare_directory(
+        mkdir_result = MagicMock()
+        mkdir_result.stdout = ""
+
+        with patch("deployer.ssh.subprocess.run") as mock_run:
+            mock_run.side_effect = [stat_error, mkdir_result]
+
+            result = client.prepare_directory(
                 path=Path("/opt/app"),
                 owner="appuser",
                 group="appgroup",
             )
 
-            # Should call ssh with mkdir and chown
-            call_args = mock_run.call_args[0][0]
-            assert call_args[0] == "ssh"
-            cmd = call_args[-1]
-            # shlex.quote() only adds quotes when needed (special chars)
+            assert result is True  # Directory was created
+            assert mock_run.call_count == 2
+
+            # Second call should be mkdir + chown
+            mkdir_call = mock_run.call_args_list[1][0][0]
+            cmd = mkdir_call[-1]
             assert "sudo mkdir -p /opt/app" in cmd
             assert "sudo chown appuser:appgroup /opt/app" in cmd
 
-    def test_prepare_directory_failure_exits(self) -> None:
-        """Test that directory prep failure raises SystemExit."""
+    def test_prepare_directory_skips_existing(self) -> None:
+        """Test that existing directory is not modified."""
         client = SSHClient(host="example.com", user="testuser")
 
-        error = subprocess.CalledProcessError(1, "ssh")
-        error.stderr = "Permission denied"
+        # stat succeeds - directory exists with matching ownership
+        stat_result = MagicMock()
+        stat_result.stdout = "appuser\tappgroup\t755\n"
 
-        with patch("deployer.ssh.subprocess.run", side_effect=error):
+        with patch("deployer.ssh.subprocess.run", return_value=stat_result) as mock_run:
+            result = client.prepare_directory(
+                path=Path("/opt/app"),
+                owner="appuser",
+                group="appgroup",
+            )
+
+            assert result is False  # Directory already existed
+            # Only one call (stat), no mkdir
+            assert mock_run.call_count == 1
+
+    def test_prepare_directory_warns_on_owner_mismatch(self, capsys: pytest.CaptureFixture[str]) -> None:
+        """Test that ownership mismatch logs a warning."""
+        client = SSHClient(host="example.com", user="testuser")
+
+        # stat returns different owner
+        stat_result = MagicMock()
+        stat_result.stdout = "otheruser\tappgroup\t755\n"
+
+        with patch("deployer.ssh.subprocess.run", return_value=stat_result):
+            result = client.prepare_directory(
+                path=Path("/opt/app"),
+                owner="appuser",
+                group="appgroup",
+            )
+
+            assert result is False
+            captured = capsys.readouterr()
+            assert "owner mismatch" in captured.out.lower() or "owner mismatch" in captured.err.lower()
+
+    def test_prepare_directory_warns_on_mode_mismatch(self, capsys: pytest.CaptureFixture[str]) -> None:
+        """Test that mode mismatch logs a warning."""
+        client = SSHClient(host="example.com", user="testuser")
+
+        # stat returns different mode
+        stat_result = MagicMock()
+        stat_result.stdout = "appuser\tappgroup\t777\n"
+
+        with patch("deployer.ssh.subprocess.run", return_value=stat_result):
+            result = client.prepare_directory(
+                path=Path("/opt/app"),
+                owner="appuser",
+                group="appgroup",
+                mode="755",
+            )
+
+            assert result is False
+            captured = capsys.readouterr()
+            assert "mode mismatch" in captured.out.lower() or "mode mismatch" in captured.err.lower()
+
+    def test_prepare_directory_creates_with_mode(self) -> None:
+        """Test that new directory is created with specified mode."""
+        client = SSHClient(host="example.com", user="testuser")
+
+        stat_error = subprocess.CalledProcessError(1, "ssh")
+        stat_error.stderr = "No such file"
+
+        mkdir_result = MagicMock()
+        mkdir_result.stdout = ""
+
+        with patch("deployer.ssh.subprocess.run") as mock_run:
+            mock_run.side_effect = [stat_error, mkdir_result]
+
+            client.prepare_directory(
+                path=Path("/opt/app"),
+                owner="appuser",
+                group="appgroup",
+                mode="750",
+            )
+
+            mkdir_call = mock_run.call_args_list[1][0][0]
+            cmd = mkdir_call[-1]
+            assert "sudo chmod 750 /opt/app" in cmd
+
+    def test_prepare_directory_failure_on_create_exits(self) -> None:
+        """Test that mkdir failure raises SystemExit."""
+        client = SSHClient(host="example.com", user="testuser")
+
+        stat_error = subprocess.CalledProcessError(1, "ssh")
+        stat_error.stderr = "No such file"
+
+        mkdir_error = subprocess.CalledProcessError(1, "ssh")
+        mkdir_error.stderr = "Permission denied"
+
+        with patch("deployer.ssh.subprocess.run") as mock_run:
+            mock_run.side_effect = [stat_error, mkdir_error]
+
             with pytest.raises(SSHCommandError):
                 client.prepare_directory(
                     path=Path("/opt/app"),

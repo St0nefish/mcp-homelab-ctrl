@@ -131,9 +131,15 @@ class SSHClient:
         exclude: list[str] | None = None,
         dir_mode: str = "755",
         file_mode: str = "644",
+        owner: str | None = None,
+        group: str | None = None,
     ) -> None:
         """
         Sync files using rsync with explicit permissions.
+
+        Uses sudo rsync on the remote side to allow setting ownership.
+        Only sets ownership on files that rsync actually transfers -
+        pre-existing files (like container data) are not touched.
 
         Args:
             source: Local source path
@@ -141,6 +147,8 @@ class SSHClient:
             exclude: List of patterns to exclude
             dir_mode: Directory permissions (default: "755")
             file_mode: File permissions (default: "644")
+            owner: Owner for synced files (optional, requires sudo rsync)
+            group: Group for synced files (optional, requires sudo rsync)
 
         Raises:
             SystemExit: If rsync fails
@@ -157,6 +165,13 @@ class SSHClient:
             f"--chmod=D{dir_mode},F{file_mode}",
             "-e", f"ssh {ssh_opts_str} -p {self._port}",
         ]
+
+        # If owner/group specified, use sudo rsync on remote and set ownership
+        # This only affects files rsync transfers, not pre-existing container data
+        if owner or group:
+            rsync_cmd.append("--rsync-path=sudo rsync")
+            ownership = f"{owner or ''}:{group or ''}"
+            rsync_cmd.append(f"--chown={ownership}")
 
         # Add exclusions
         for pattern in exclude or []:
@@ -301,9 +316,15 @@ class SSHClient:
         owner: str,
         group: str,
         mode: str | None = None,
-    ) -> None:
+    ) -> bool:
         """
         Prepare deployment directory on remote host.
+
+        If directory exists, validates ownership/mode and logs warnings for
+        any deltas but does NOT modify. This prevents breaking running
+        containers or services that own these directories.
+
+        If directory doesn't exist, creates it with specified ownership/mode.
 
         Args:
             path: Directory path
@@ -311,16 +332,57 @@ class SSHClient:
             group: Directory group
             mode: Optional directory permissions (octal string, e.g., "755")
 
+        Returns:
+            True if directory was created, False if it already existed
+
         Raises:
             SystemExit: If preparation fails
         """
-        log_step(f"Preparing directory {path} on {self.target}")
+        from .output import log_warn
 
-        # Quote all user-provided values to prevent shell injection
         path_quoted = shlex.quote(str(path))
+
+        # Check if directory exists and get current state
+        check_cmd = f"stat -c '%U\\t%G\\t%a' {path_quoted} 2>/dev/null"
+        try:
+            output = self.run_remote(check_cmd, hide_output=True, check=False)
+            # Directory exists - validate but don't modify
+            parts = output.strip().split("\t")
+            if len(parts) == 3:
+                current_owner, current_group, current_mode = parts
+
+                # Log warnings for any mismatches
+                if current_owner != owner:
+                    log_warn(
+                        f"  Directory {path} owner mismatch: "
+                        f"{current_owner} (config: {owner})"
+                    )
+                if current_group != group:
+                    log_warn(
+                        f"  Directory {path} group mismatch: "
+                        f"{current_group} (config: {group})"
+                    )
+                if mode and current_mode != mode:
+                    log_warn(
+                        f"  Directory {path} mode mismatch: "
+                        f"{current_mode} (config: {mode})"
+                    )
+
+                log_info(f"Directory exists: {path} ({current_owner}:{current_group})")
+                return False
+
+        except subprocess.CalledProcessError:
+            # Directory doesn't exist - create it
+            pass
+
+        # Create directory with specified ownership
+        log_step(f"Creating directory {path} on {self.target}")
         owner_quoted = shlex.quote(owner)
         group_quoted = shlex.quote(group)
-        mkdir_cmd = f"sudo mkdir -p {path_quoted} && sudo chown {owner_quoted}:{group_quoted} {path_quoted}"
+        mkdir_cmd = (
+            f"sudo mkdir -p {path_quoted} && "
+            f"sudo chown {owner_quoted}:{group_quoted} {path_quoted}"
+        )
 
         # Add chmod if mode specified
         if mode:
@@ -330,7 +392,8 @@ class SSHClient:
         self.run_remote(mkdir_cmd, hide_output=True)
 
         mode_str = f", mode {mode}" if mode else ""
-        log_info(f"Directory prepared: {path} ({owner}:{group}{mode_str})")
+        log_info(f"Directory created: {path} ({owner}:{group}{mode_str})")
+        return True
 
     def close(self) -> None:
         """Close SSH ControlMaster connection and clean up socket."""

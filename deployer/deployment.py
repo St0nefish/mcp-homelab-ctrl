@@ -334,25 +334,26 @@ class Deployer:
         return merged
 
     def _sync_files(self) -> None:
-        """Sync project files to remote host via rsync with proper permissions."""
+        """Sync project files to remote host via rsync with proper permissions.
+
+        IMPORTANT: Only synced files have ownership applied. Pre-existing files
+        (like container data, databases, logs) are NOT touched. This prevents
+        breaking running containers by changing ownership on their data files.
+        """
         source: Path = self._root / f"nodes/{self._node}/{self._project}"
         destination: Path = Path(self._project_config.path)
 
         # Exclude files that shouldn't be deployed
         exclude: list[str] = ["project.env", "deploy.json"]
 
-        # Sync files with explicit permissions
-        self._ssh.rsync(source, destination, exclude=exclude)
-
-        # Apply default ownership (from storage config)
+        # Get default ownership from storage config
         owner, group = self._project_config.get_default_ownership()
-        self._ssh.apply_ownership(
-            destination,
-            owner,
-            group,
-        )
 
-        # Apply per-file permission overrides
+        # Sync files with explicit permissions AND ownership
+        # rsync --chown only affects files being synced, not pre-existing data
+        self._ssh.rsync(source, destination, exclude=exclude, owner=owner, group=group)
+
+        # Apply per-file permission overrides (for files that need different perms)
         if self._project_config.files:
             file_configs = [
                 (f.path, f.owner, f.group, f.mode)
