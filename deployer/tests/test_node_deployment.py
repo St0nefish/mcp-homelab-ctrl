@@ -455,7 +455,10 @@ class TestShowContainerStatus:
             deployer._show_container_status(["container1", "container2"])
 
             # Verify SSH client was created with correct params
-            mock_ssh_class.assert_called_once_with("test.example.com", "deploy", 22)
+            mock_ssh_class.assert_called_once_with(
+                "test.example.com", "deploy", 22,
+                identity_file=None, strict_host_checking=True
+            )
 
             # Verify docker ps was called with filters
             call_args = mock_ssh.run_remote.call_args

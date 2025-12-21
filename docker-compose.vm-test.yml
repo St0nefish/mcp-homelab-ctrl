@@ -1,21 +1,19 @@
 # VM Integration Test Infrastructure
 #
-# Two containers sharing a persistent named volume:
+# Two containers sharing a named volume:
 # - deployer: the built deployer image, tests exec deployments here
 # - ci-test: runs pytest, has docker socket to exec into deployer
 #
 # The shared volume (ci-workspace-homelab-deployer) contains:
-# - Full repo checkout (including fixtures) - populated by CI checkout step
+# - Full repo checkout (including fixtures) - populated by vm-test.sh
 # - SSH keys at .vm_ssh_keys/
 #
 # Lifecycle (managed by vm-test.sh):
-#   1. compose down (stop containers, volume persists)
-#   2. compose up -d deployer (start long-running deployer)
-#   3. compose run ci-test pytest (run tests)
-#   4. compose down (cleanup containers)
-#
-# The volume is external and persistent - created by the CI checkout step
-# which mounts it into the job container. No tar copy needed.
+#   1. compose down (stop containers)
+#   2. create volume and copy workspace files via tar
+#   3. compose up -d deployer (start long-running deployer)
+#   4. compose run ci-test pytest (run tests)
+#   5. compose down (cleanup containers)
 #
 # For local development, use docker-compose.vm-test.local.yml override
 # which replaces the named volume with bind mounts.
@@ -53,4 +51,5 @@ services:
 
 volumes:
   ci-workspace-homelab-deployer:
+    # Created and populated by vm-test.sh before compose up
     external: true

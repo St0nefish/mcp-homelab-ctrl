@@ -292,7 +292,13 @@ class NodeDeployer:
         # Connect to remote (CLI overrides take precedence)
         ssh_host = self._config.ssh_host or node_config.host
         ssh_port = self._config.ssh_port or node_config.port
-        ssh = SSHClient(ssh_host, node_config.user, ssh_port)
+        ssh = SSHClient(
+            ssh_host,
+            node_config.user,
+            ssh_port,
+            identity_file=self._config.ssh_identity_file,
+            strict_host_checking=self._config.ssh_strict_host_checking,
+        )
         deploy_path = Path(project_config.path)
 
         try:
@@ -530,7 +536,13 @@ class NodeDeployer:
         # CLI overrides take precedence over node config
         ssh_host = self._config.ssh_host or node_config.host
         ssh_port = self._config.ssh_port or node_config.port
-        ssh = SSHClient(ssh_host, node_config.user, ssh_port)
+        ssh = SSHClient(
+            ssh_host,
+            node_config.user,
+            ssh_port,
+            identity_file=self._config.ssh_identity_file,
+            strict_host_checking=self._config.ssh_strict_host_checking,
+        )
 
         try:
             # Build filter for just our containers

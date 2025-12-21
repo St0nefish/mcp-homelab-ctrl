@@ -445,8 +445,15 @@ compose_up() {
     docker compose -p "${COMPOSE_PROJECT}" -f "${COMPOSE_FILE}" down 2>/dev/null || true
     docker rm -f "${CONTAINER_DEPLOYER}" "${CONTAINER_CI_TEST}" 2>/dev/null || true
 
-    # Volume is already populated by CI checkout step (external volume)
-    # No tar copy needed - just start the containers
+    # Populate the volume with workspace contents
+    # Create volume if it doesn't exist, then copy files via tar pipe
+    local volume_name="ci-workspace-homelab-deployer"
+    docker volume create "${volume_name}" 2>/dev/null || true
+
+    echo "  Copying workspace to volume..."
+    # Use tar to copy, excluding .git and __pycache__ for speed
+    tar -cf - --exclude='.git' --exclude='__pycache__' --exclude='*.pyc' -C "${GITHUB_WORKSPACE:-.}" . | \
+        docker run --rm -i -v "${volume_name}:/data" alpine tar -xf - -C /data
 
     # Start long-running deployer container (tests use docker exec)
     echo "  Starting deployer container..."
@@ -460,7 +467,7 @@ compose_test() {
 
     # ci-test image has system deps pre-installed; just install local package
     docker compose -p "${COMPOSE_PROJECT}" -f "${COMPOSE_FILE}" run --rm ci-test \
-        sh -c "pip install -q --root-user-action=ignore --disable-pip-version-check -e . && pytest deployer/tests/integration/vm/ -v"
+        sh -c "pip install -q --root-user-action=ignore --disable-pip-version-check -e . && pytest deployer/tests/integration/vm/ -v --durations=0"
 }
 
 compose_down() {
@@ -491,7 +498,7 @@ run_pytest() {
     export VM_GUEST_USER="${VM_GUEST_USER}"
     export VM_GUEST_SSH_KEY="${ssh_key}"
 
-    pytest deployer/tests/integration/vm/ -v
+    pytest deployer/tests/integration/vm/ -v --durations=0
 }
 
 # ============================================================================

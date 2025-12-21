@@ -15,5 +15,10 @@
         }
       }
     ]
+  },
+  "healthcheck": {
+    "type": "docker",
+    "timeout": 30,
+    "interval": 2
   }
 }
