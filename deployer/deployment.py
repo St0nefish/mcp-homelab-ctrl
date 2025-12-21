@@ -63,10 +63,13 @@ class Deployer:
         )
 
         # Initialize components
+        # CLI overrides take precedence over node config
+        ssh_host = config.ssh_host or self._node_config.host
+        ssh_port = config.ssh_port or self._node_config.port
         self._ssh: SSHClient = SSHClient(
-            self._node_config.host,
+            ssh_host,
             self._node_config.user,
-            self._node_config.port,
+            ssh_port,
             identity_file=config.ssh_identity_file,
             strict_host_checking=config.ssh_strict_host_checking,
         )

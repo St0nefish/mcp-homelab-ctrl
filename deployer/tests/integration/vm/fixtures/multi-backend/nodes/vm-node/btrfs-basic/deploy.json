@@ -1,0 +1,15 @@
+{
+  "enabled": true,
+  "pull": false,
+  "path": "/testbtrfs/btrfs-basic",
+  "priority": 1,
+  "btrfs": {
+    "subvolumes": [
+      {
+        "path": "/testbtrfs/btrfs-basic",
+        "owner": "deploy",
+        "group": "deploy"
+      }
+    ]
+  }
+}

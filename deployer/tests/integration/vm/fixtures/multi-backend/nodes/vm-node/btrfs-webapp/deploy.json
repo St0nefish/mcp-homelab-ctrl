@@ -1,0 +1,29 @@
+{
+  "enabled": true,
+  "pull": false,
+  "path": "/testbtrfs/btrfs-webapp",
+  "priority": 1,
+  "btrfs": {
+    "subvolumes": [
+      {
+        "path": "/testbtrfs/btrfs-webapp",
+        "owner": "deploy",
+        "group": "deploy"
+      },
+      {
+        "path": "/testbtrfs/btrfs-webapp/redis-data",
+        "owner": "999",
+        "group": "999"
+      }
+    ],
+    "snapshots": {
+      "keep": 3,
+      "prefix": "deploy"
+    }
+  },
+  "healthcheck": {
+    "type": "docker",
+    "timeout": 60,
+    "interval": 2
+  }
+}

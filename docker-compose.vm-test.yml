@@ -1,19 +1,24 @@
 # VM Integration Test Infrastructure
 #
-# Two containers sharing a volume:
+# Two containers sharing a persistent named volume:
 # - deployer: the built deployer image, tests exec deployments here
 # - ci-test: runs pytest, has docker socket to exec into deployer
 #
-# The shared volume contains:
-# - Full repo checkout (including fixtures)
+# The shared volume (ci-workspace-homelab-deployer) contains:
+# - Full repo checkout (including fixtures) - populated by CI checkout step
 # - SSH keys at .vm_ssh_keys/
 #
 # Lifecycle (managed by vm-test.sh):
-#   1. compose down -v (clean slate)
-#   2. compose run ci-test tar xf - (populate volume via stdin)
-#   3. compose up -d deployer (start long-running deployer)
-#   4. compose run ci-test pytest (run tests)
-#   5. compose down -v (cleanup)
+#   1. compose down (stop containers, volume persists)
+#   2. compose up -d deployer (start long-running deployer)
+#   3. compose run ci-test pytest (run tests)
+#   4. compose down (cleanup containers)
+#
+# The volume is external and persistent - created by the CI checkout step
+# which mounts it into the job container. No tar copy needed.
+#
+# For local development, use docker-compose.vm-test.local.yml override
+# which replaces the named volume with bind mounts.
 #
 # Environment variables:
 #   DEPLOYER_IMAGE: The deployer image to test (required)
@@ -22,17 +27,19 @@
 services:
   deployer:
     image: ${DEPLOYER_IMAGE:?DEPLOYER_IMAGE is required}
-    container_name: deployer-test
+    # Container name is namespaced to allow parallel CI + local runs
+    container_name: deployer-test-${VM_NAMESPACE:-ci}
     volumes:
-      - homelab-deployer:/deploy:ro
+      - ci-workspace-homelab-deployer:/deploy:ro
     network_mode: host
     command: ["tail", "-f", "/dev/null"]
 
   ci-test:
     image: git.example.org/stonefish/homelab-deployer/ci-test:latest
-    container_name: ci-test
+    # Container name is namespaced to allow parallel CI + local runs
+    container_name: ci-test-${VM_NAMESPACE:-ci}
     volumes:
-      - homelab-deployer:/workspace
+      - ci-workspace-homelab-deployer:/workspace
       - /var/run/docker.sock:/var/run/docker.sock
     working_dir: /workspace
     network_mode: host
@@ -41,8 +48,9 @@ services:
       - VM_GUEST_PORT=${VM_GUEST_PORT:-2222}
       - VM_GUEST_USER=${VM_GUEST_USER:-deploy}
       - VM_GUEST_SSH_KEY=/workspace/.vm_ssh_keys/id_ed25519
+      # Pass namespace to test code so it knows the deployer container name
+      - VM_NAMESPACE=${VM_NAMESPACE:-ci}
 
 volumes:
-  homelab-deployer:
-    # Compose-managed volume (not external)
-    # Created on first use, removed with 'compose down -v'
+  ci-workspace-homelab-deployer:
+    external: true

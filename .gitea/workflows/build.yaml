@@ -19,6 +19,8 @@ jobs:
     runs-on: ubuntu-latest
     container:
       image: catthehacker/ubuntu:act-latest
+      volumes:
+        - ci-workspace-homelab-deployer:/workspace
     outputs:
       version: ${{ steps.version.outputs.version }}
       short_sha: ${{ steps.version.outputs.short_sha }}
@@ -81,6 +83,8 @@ jobs:
     runs-on: ubuntu-latest
     container:
       image: catthehacker/ubuntu:act-latest
+      volumes:
+        - ci-workspace-homelab-deployer:/workspace
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -121,6 +125,8 @@ jobs:
     needs: [build, build-ci-test-image]
     container:
       image: catthehacker/ubuntu:act-latest
+      volumes:
+        - ci-workspace-homelab-deployer:/workspace
       # Host networking: SSH to localhost reaches Docker host's sshd
       options: --network=host
     env:
@@ -221,6 +227,8 @@ jobs:
     needs: [build, integration-tests]
     container:
       image: catthehacker/ubuntu:act-latest
+      volumes:
+        - ci-workspace-homelab-deployer:/workspace
     steps:
       - name: Checkout code
         uses: actions/checkout@v4

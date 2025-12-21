@@ -61,6 +61,18 @@ def deploy() -> None:
     default=False,
     help="Disable SSH strict host key checking (for testing)",
 )
+@click.option(
+    "--host",
+    type=str,
+    default=None,
+    help="Override SSH host from node config",
+)
+@click.option(
+    "--port",
+    type=int,
+    default=None,
+    help="Override SSH port from node config",
+)
 def deploy_project(
     node: str,
     project: str,
@@ -69,6 +81,8 @@ def deploy_project(
     base_dir: Path | None,
     ssh_key: Path | None,
     no_strict_host_check: bool,
+    host: str | None,
+    port: int | None,
 ) -> None:
     """
     Deploy a single project.
@@ -86,6 +100,8 @@ def deploy_project(
         pull_override=pull,
         ssh_identity_file=ssh_key,
         ssh_strict_host_checking=not no_strict_host_check,
+        ssh_host=host,
+        ssh_port=port,
     )
     Deployer(config).deploy()
 
@@ -127,6 +143,18 @@ def deploy_project(
     default=False,
     help="Disable SSH strict host key checking (for testing)",
 )
+@click.option(
+    "--host",
+    type=str,
+    default=None,
+    help="Override SSH host from node config",
+)
+@click.option(
+    "--port",
+    type=int,
+    default=None,
+    help="Override SSH port from node config",
+)
 def deploy_node(
     node: str,
     pull: bool | None,
@@ -135,6 +163,8 @@ def deploy_node(
     base_dir: Path | None,
     ssh_key: Path | None,
     no_strict_host_check: bool,
+    host: str | None,
+    port: int | None,
 ) -> None:
     """
     Deploy all enabled projects on a node.
@@ -166,6 +196,8 @@ def deploy_node(
             pull_override=pull if pull is not None else config.pull_override,
             ssh_identity_file=ssh_key,
             ssh_strict_host_checking=not no_strict_host_check,
+            ssh_host=host,
+            ssh_port=port,
             current_sha=config.current_sha,
             previous_sha=config.previous_sha,
         )
@@ -177,6 +209,8 @@ def deploy_node(
             pull_override=pull,
             ssh_identity_file=ssh_key,
             ssh_strict_host_checking=not no_strict_host_check,
+            ssh_host=host,
+            ssh_port=port,
         )
 
     NodeDeployer(config).deploy_all()

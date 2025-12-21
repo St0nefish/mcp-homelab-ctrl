@@ -1,0 +1,14 @@
+{
+  "enabled": false,
+  "path": "/tmp/test-deploy/disabled-app",
+  "priority": 100,
+  "directories": {
+    "paths": [
+      {
+        "path": "/tmp/test-deploy/disabled-app",
+        "owner": "deploy",
+        "group": "deploy"
+      }
+    ]
+  }
+}
