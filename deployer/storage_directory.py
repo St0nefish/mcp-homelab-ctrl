@@ -50,22 +50,26 @@ class DirectoryStorageManager(StorageManager):
         return ""
 
     def prepare(self) -> None:
-        """Create directories with specified ownership and permissions."""
+        """Prepare directories - create if missing, validate if existing.
+
+        For existing directories, validates ownership/mode matches config
+        and logs warnings for any deltas but does NOT modify them.
+        This prevents breaking running containers or services.
+        """
         if not self._directories:
             return
 
         log_step(f"Preparing {len(self._directories)} directory(s)...")
 
         for dir_config in self._directories:
+            # prepare_directory now handles the check-before-modify logic:
+            # - If exists: validates and logs warnings for deltas, doesn't modify
+            # - If missing: creates with specified ownership/mode
             self._ssh.prepare_directory(
                 path=dir_config.path,
                 owner=dir_config.owner,
                 group=dir_config.group,
                 mode=dir_config.mode,
-            )
-            log_info(
-                f"  {dir_config.path} "
-                f"({dir_config.owner}:{dir_config.group}, mode {dir_config.mode})"
             )
 
     def snapshot(self, prefix: str, git_sha: str) -> list[str]:
