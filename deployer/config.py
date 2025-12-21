@@ -208,8 +208,6 @@ class ProjectConfig(BaseModel):
         default=True, description="Whether to pull latest images before deploying"
     )
     path: str = Field(..., description="Deployment path on target host")
-    owner: str = Field(..., description="Directory owner")
-    group: str = Field(..., description="Directory group")
     priority: int = Field(
         default=1,
         description="Deployment priority (lower = earlier, 0=infrastructure, 1=apps)",
@@ -241,6 +239,41 @@ class ProjectConfig(BaseModel):
         if v < 0:
             raise ValueError("Priority must be non-negative")
         return v
+
+    def get_default_ownership(self) -> tuple[str, str]:
+        """Get default ownership (owner, group) from storage configuration.
+
+        Derives ownership from the first configured storage source:
+        1. First ZFS dataset
+        2. First Btrfs subvolume
+        3. First directories path
+
+        Returns:
+            Tuple of (owner, group)
+
+        Raises:
+            ValueError: If no storage configuration is present
+        """
+        # Check ZFS datasets
+        if self.zfs and self.zfs.datasets:
+            first_dataset = self.zfs.datasets[0]
+            return (first_dataset.owner, first_dataset.group)
+
+        # Check Btrfs subvolumes
+        if self.btrfs and self.btrfs.subvolumes:
+            first_subvol = self.btrfs.subvolumes[0]
+            return (first_subvol.owner, first_subvol.group)
+
+        # Check plain directories
+        if self.directories and self.directories.paths:
+            first_dir = self.directories.paths[0]
+            return (first_dir.owner, first_dir.group)
+
+        raise ValueError(
+            "No storage configuration found. "
+            "Configure zfs.datasets, btrfs.subvolumes, or directories.paths "
+            "to specify ownership."
+        )
 
     @classmethod
     def from_file(cls, path: Path) -> ProjectConfig:

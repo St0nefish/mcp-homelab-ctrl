@@ -2,8 +2,6 @@
   "enabled": true,
   "pull": true,
   "path": "/testpool/testapp",
-  "owner": "deploy",
-  "group": "deploy",
   "priority": 1,
   "services": ["web", "api"],
   "zfs": {

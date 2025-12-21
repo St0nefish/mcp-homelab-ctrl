@@ -86,7 +86,7 @@ class TestDiscoverProjects:
         proj1_dir.mkdir(parents=True)
         (proj1_dir / "docker-compose.yml").write_text("version: '3'")
         (proj1_dir / "deploy.json").write_text(
-            '{"priority": 10, "enabled": true, "path": "/opt/webapp", "owner": "app", "group": "app"}'
+            '{"priority": 10, "enabled": true, "path": "/opt/webapp", "directories": {"paths": [{"path": "/opt/webapp", "owner": "app", "group": "app"}]}}'
         )
 
         # Project 2: valid but disabled
@@ -94,7 +94,7 @@ class TestDiscoverProjects:
         proj2_dir.mkdir(parents=True)
         (proj2_dir / "docker-compose.yml").write_text("version: '3'")
         (proj2_dir / "deploy.json").write_text(
-            '{"priority": 5, "enabled": false, "path": "/opt/db", "owner": "db", "group": "db"}'
+            '{"priority": 5, "enabled": false, "path": "/opt/db", "directories": {"paths": [{"path": "/opt/db", "owner": "db", "group": "db"}]}}'
         )
 
         deployer = NodeDeployer(make_config(tmp_path))
@@ -771,7 +771,7 @@ class TestBaselineProbing:
 
         (node_dir / "deploy.json").write_text('{"host": "testhost", "user": "testuser"}')
         (project_dir / "deploy.json").write_text(
-            '{"enabled": true, "path": "/opt/myapp", "owner": "deploy", "group": "deploy"}'
+            '{"enabled": true, "path": "/opt/myapp", "directories": {"paths": [{"path": "/opt/myapp", "owner": "deploy", "group": "deploy"}]}}'
         )
 
         deployer = NodeDeployer(make_config(tmp_path))
@@ -799,7 +799,7 @@ class TestBaselineProbing:
 
         (node_dir / "deploy.json").write_text('{"host": "testhost", "user": "testuser"}')
         (project_dir / "deploy.json").write_text(
-            '{"enabled": true, "path": "/opt/myapp", "owner": "deploy", "group": "deploy"}'
+            '{"enabled": true, "path": "/opt/myapp", "directories": {"paths": [{"path": "/opt/myapp", "owner": "deploy", "group": "deploy"}]}}'
         )
 
         deployer = NodeDeployer(make_config(tmp_path))
@@ -831,7 +831,7 @@ class TestBaselineProbing:
 
         (node_dir / "deploy.json").write_text('{"host": "testhost", "user": "testuser"}')
         (project_dir / "deploy.json").write_text(
-            '{"enabled": true, "path": "/opt/myapp", "owner": "deploy", "group": "deploy", "healthcheck": {"type": "command-ssh", "command": "true"}}'
+            '{"enabled": true, "path": "/opt/myapp", "directories": {"paths": [{"path": "/opt/myapp", "owner": "deploy", "group": "deploy"}]}, "healthcheck": {"type": "command-ssh", "command": "true"}}'
         )
 
         deployer = NodeDeployer(make_config(tmp_path))
@@ -871,7 +871,7 @@ class TestBaselineProbing:
 
         (node_dir / "deploy.json").write_text('{"host": "testhost", "user": "testuser"}')
         (project_dir / "deploy.json").write_text(
-            '{"enabled": true, "path": "/opt/myapp", "owner": "deploy", "group": "deploy", "healthcheck": {"type": "command-ssh", "command": "false"}}'
+            '{"enabled": true, "path": "/opt/myapp", "directories": {"paths": [{"path": "/opt/myapp", "owner": "deploy", "group": "deploy"}]}, "healthcheck": {"type": "command-ssh", "command": "false"}}'
         )
 
         deployer = NodeDeployer(make_config(tmp_path))

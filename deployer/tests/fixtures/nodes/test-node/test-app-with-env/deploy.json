@@ -1,6 +1,9 @@
 {
   "enabled": true,
   "path": "/opt/homelab/deployments/test-app-with-env",
-  "owner": "deploy",
-  "group": "deploy"
+  "directories": {
+    "paths": [
+      { "path": "/opt/homelab/deployments/test-app-with-env", "owner": "deploy", "group": "deploy" }
+    ]
+  }
 }

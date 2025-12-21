@@ -57,11 +57,13 @@ def create_test_configs(tmp_path: Path, node: str = "testnode", project: str = "
     project_config.write_text(json.dumps({
         "enabled": True,
         "path": "/opt/app",
-        "owner": "appuser",
-        "group": "appgroup",
         "priority": 1,
         "services": [],
-        "datasets": [],
+        "directories": {
+            "paths": [
+                {"path": "/opt/app", "owner": "appuser", "group": "appgroup"}
+            ]
+        },
     }))
 
     # Create compose file for validator
@@ -138,8 +140,9 @@ class TestDeploy:
         project_config.write_text(json.dumps({
             "enabled": False,
             "path": "/opt/app",
-            "owner": "appuser",
-            "group": "appgroup",
+            "directories": {
+                "paths": [{"path": "/opt/app", "owner": "appuser", "group": "appgroup"}]
+            },
         }))
 
         with patch("deployer.deployment.SSHClient") as mock_ssh:
@@ -182,11 +185,9 @@ class TestDeploy:
         project_config.write_text(json.dumps({
             "enabled": True,
             "path": "/opt/app",
-            "owner": "appuser",
-            "group": "appgroup",
             "zfs": {
                 "datasets": [
-                    {"name": "tank/data", "mountpoint": "/tank/data"}
+                    {"name": "tank/data", "mountpoint": "/tank/data", "owner": "appuser", "group": "appgroup"}
                 ]
             },
         }))
@@ -208,8 +209,9 @@ class TestDeploy:
                         # Storage manager should have prepare() called
                         mock_zfs.return_value.prepare.assert_called_once()
 
-    def test_deploy_skips_storage_when_no_datasets(self, tmp_path: Path) -> None:
-        """Test that storage is None when no datasets configured."""
+    def test_deploy_uses_directory_storage_when_directories_configured(self, tmp_path: Path) -> None:
+        """Test that DirectoryStorageManager is used when directories configured."""
+        from deployer.storage_directory import DirectoryStorageManager
         root = create_test_configs(tmp_path)
 
         with patch("deployer.deployment.SSHClient"):
@@ -223,8 +225,8 @@ class TestDeploy:
                     deployer = Deployer(make_config(root))
                     deployer._ssh = MagicMock()
 
-                    # Storage should be None when no datasets
-                    assert deployer._storage is None
+                    # Storage should be DirectoryStorageManager when directories configured
+                    assert isinstance(deployer._storage, DirectoryStorageManager)
 
                     deployer.deploy()
 
@@ -334,8 +336,9 @@ class TestDeploy:
         project_config.write_text(json.dumps({
             "enabled": True,
             "path": "/opt/app",
-            "owner": "appuser",
-            "group": "appgroup",
+            "directories": {
+                "paths": [{"path": "/opt/app", "owner": "appuser", "group": "appgroup"}]
+            },
             "services": ["web", "worker"],
         }))
 
@@ -593,8 +596,9 @@ class TestAggregateSummary:
         project_config.write_text(json.dumps({
             "enabled": False,
             "path": "/opt/app",
-            "owner": "appuser",
-            "group": "appgroup",
+            "directories": {
+                "paths": [{"path": "/opt/app", "owner": "appuser", "group": "appgroup"}]
+            },
         }))
 
         with patch("deployer.deployment.SSHClient"):
@@ -618,8 +622,9 @@ class TestSyncOnly:
             "enabled": True,
             "sync_only": True,
             "path": "/opt/app",
-            "owner": "appuser",
-            "group": "appgroup",
+            "directories": {
+                "paths": [{"path": "/opt/app", "owner": "appuser", "group": "appgroup"}]
+            },
         }))
 
         with patch("deployer.deployment.SSHClient"):
@@ -656,8 +661,9 @@ class TestSyncOnly:
             "enabled": True,
             "sync_only": True,
             "path": "/opt/app",
-            "owner": "appuser",
-            "group": "appgroup",
+            "directories": {
+                "paths": [{"path": "/opt/app", "owner": "appuser", "group": "appgroup"}]
+            },
         }))
 
         with patch("deployer.deployment.SSHClient"):
@@ -682,8 +688,9 @@ class TestSyncOnly:
             "enabled": True,
             "sync_only": True,
             "path": "/opt/app",
-            "owner": "appuser",
-            "group": "appgroup",
+            "directories": {
+                "paths": [{"path": "/opt/app", "owner": "appuser", "group": "appgroup"}]
+            },
         }))
 
         with patch("deployer.deployment.SSHClient"):
@@ -713,8 +720,9 @@ class TestSyncOnly:
             "enabled": True,
             "sync_only": True,
             "path": "/opt/app",
-            "owner": "appuser",
-            "group": "appgroup",
+            "directories": {
+                "paths": [{"path": "/opt/app", "owner": "appuser", "group": "appgroup"}]
+            },
         }))
 
         with patch("deployer.deployment.SSHClient"):
@@ -747,8 +755,9 @@ class TestPullOverride:
         project_config.write_text(json.dumps({
             "enabled": True,
             "path": "/opt/app",
-            "owner": "appuser",
-            "group": "appgroup",
+            "directories": {
+                "paths": [{"path": "/opt/app", "owner": "appuser", "group": "appgroup"}]
+            },
             "pull": False,
         }))
 
@@ -778,8 +787,9 @@ class TestPullOverride:
         project_config.write_text(json.dumps({
             "enabled": True,
             "path": "/opt/app",
-            "owner": "appuser",
-            "group": "appgroup",
+            "directories": {
+                "paths": [{"path": "/opt/app", "owner": "appuser", "group": "appgroup"}]
+            },
             "pull": True,
         }))
 
@@ -809,8 +819,9 @@ class TestPullOverride:
         project_config.write_text(json.dumps({
             "enabled": True,
             "path": "/opt/app",
-            "owner": "appuser",
-            "group": "appgroup",
+            "directories": {
+                "paths": [{"path": "/opt/app", "owner": "appuser", "group": "appgroup"}]
+            },
             "pull": False,
         }))
 

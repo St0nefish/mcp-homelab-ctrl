@@ -1,8 +1,11 @@
 {
   "enabled": true,
   "path": "/opt/homelab/deployments/test-app-healthcheck",
-  "owner": "deploy",
-  "group": "deploy",
+  "directories": {
+    "paths": [
+      { "path": "/opt/homelab/deployments/test-app-healthcheck", "owner": "deploy", "group": "deploy" }
+    ]
+  },
   "healthcheck": {
     "type": "docker",
     "timeout": 30,

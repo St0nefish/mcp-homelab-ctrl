@@ -184,8 +184,9 @@ class Deployer:
 
             # Step 6: Prepare target directory
             if self._config.dry_run:
+                owner, group = self._project_config.get_default_ownership()
                 log_info(f"[DRY RUN] Would prepare directory: {self._project_config.path}")
-                log_info(f"[DRY RUN]   Owner: {self._project_config.owner}:{self._project_config.group}")
+                log_info(f"[DRY RUN]   Owner: {owner}:{group}")
             else:
                 self._prepare_directory()
 
@@ -290,10 +291,11 @@ class Deployer:
     def _prepare_directory(self) -> None:
         """Prepare deployment directory on remote host."""
         deploy_path: Path = Path(self._project_config.path)
+        owner, group = self._project_config.get_default_ownership()
         self._ssh.prepare_directory(
             deploy_path,
-            self._project_config.owner,
-            self._project_config.group,
+            owner,
+            group,
         )
 
     def _merge_env_files(self) -> str:
@@ -342,11 +344,12 @@ class Deployer:
         # Sync files with explicit permissions
         self._ssh.rsync(source, destination, exclude=exclude)
 
-        # Apply default ownership (from project config)
+        # Apply default ownership (from storage config)
+        owner, group = self._project_config.get_default_ownership()
         self._ssh.apply_ownership(
             destination,
-            self._project_config.owner,
-            self._project_config.group,
+            owner,
+            group,
         )
 
         # Apply per-file permission overrides

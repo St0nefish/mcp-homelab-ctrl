@@ -196,8 +196,9 @@ class TestNodeDeployContinuesOnFailure:
         (broken_dir / "deploy.json").write_text(json.dumps({
             "enabled": True,
             "path": "/opt/homelab/deployments/test-app-broken",
-            "owner": "deploy",
-            "group": "deploy",
+            "directories": {
+                "paths": [{"path": "/opt/homelab/deployments/test-app-broken", "owner": "deploy", "group": "deploy"}]
+            },
         }))
 
         # Create invalid compose file

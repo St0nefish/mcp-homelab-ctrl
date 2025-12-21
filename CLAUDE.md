@@ -30,35 +30,68 @@ make clean         # Clean up containers and caches
 
 ## Project Configuration
 
-Each project has a `deploy.json` file with these fields:
+Each project has a `deploy.json` file. Ownership is derived from storage configuration (ZFS datasets, Btrfs subvolumes, or directories).
 
+### For ZFS projects:
 ```json
 {
-  "enabled": true,        // Deploy this project (default: true)
-  "sync_only": false,     // Sync files only, skip docker compose up (default: false)
-  "pull": true,           // Pull images before deploy (default: true)
-  "path": "/path/on/host",
-  "owner": "user",
-  "group": "group",
-  "priority": 1,          // Lower = deploy first (default: 1)
-  "services": [],         // Specific services to deploy (default: all)
-  "zfs": {                // ZFS configuration (optional)
-    "datasets": [],       // ZFS datasets to create
-    "snapshots": {        // Snapshot retention (default: keep 5)
-      "keep": 5,
-      "prefix": "deploy"
-    }
+  "enabled": true,
+  "path": "/data/app",
+  "priority": 1,
+  "zfs": {
+    "datasets": [
+      { "name": "tank/app", "mountpoint": "/data/app", "owner": "appuser", "group": "appgroup" }
+    ],
+    "snapshots": { "keep": 5, "prefix": "deploy" }
   },
-  "btrfs": {              // Btrfs configuration (optional, alternative to zfs)
-    "subvolumes": [],     // Btrfs subvolumes to create
-    "snapshots": {        // Snapshot retention (default: keep 5)
-      "keep": 5,
-      "prefix": "deploy"
-    }
-  },
-  "healthcheck": {}       // Optional healthcheck config (docker, container, command, command-ssh)
+  "files": [
+    { "path": "docker-compose.yml", "owner": "root", "group": "docker" },
+    { "path": "config/secrets.env", "mode": "600" }
+  ],
+  "healthcheck": { "type": "docker", "timeout": 60 }
 }
 ```
+
+### For Btrfs projects:
+```json
+{
+  "enabled": true,
+  "path": "/data/app",
+  "btrfs": {
+    "subvolumes": [
+      { "path": "/data/app", "owner": "appuser", "group": "appgroup" }
+    ],
+    "snapshots": { "keep": 5, "prefix": "deploy" }
+  }
+}
+```
+
+### For plain directory projects (no snapshots):
+```json
+{
+  "enabled": true,
+  "path": "/opt/app",
+  "directories": {
+    "paths": [
+      { "path": "/opt/app", "owner": "appuser", "group": "appgroup" },
+      { "path": "/opt/app/data", "owner": "dbuser", "group": "dbgroup", "mode": "700" }
+    ]
+  }
+}
+```
+
+### All fields:
+- `enabled` (default: true) - Deploy this project
+- `sync_only` (default: false) - Sync files only, skip docker compose up
+- `pull` (default: true) - Pull images before deploy
+- `path` (required) - Deployment path on target host
+- `priority` (default: 1) - Lower = deploy first (0=infrastructure, 1=apps)
+- `services` (default: []) - Specific services to deploy (empty = all)
+- `zfs` - ZFS dataset configuration with snapshots
+- `btrfs` - Btrfs subvolume configuration with snapshots
+- `directories` - Plain directories (no snapshot support, uses git rollback)
+- `files` - Per-file permission overrides (owner, group, mode)
+- `healthcheck` - Healthcheck config (docker, container, command, command-ssh)
 
 ## Key Features
 
@@ -70,4 +103,6 @@ Each project has a `deploy.json` file with these fields:
 - CLI override: `--pull` or `--no-pull` flags override all project configs
 - Priority-based deployment ordering
 - ZFS dataset and Btrfs subvolume preparation with snapshot-based rollback
+- Plain directory support with git-based rollback fallback
+- Per-file permission overrides for fine-grained control
 - Sync-only mode (`"sync_only": true`) - sync files/env without restarting containers (for Gitea, etc.)

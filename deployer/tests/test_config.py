@@ -15,6 +15,8 @@ from deployer.config import (
     CommandSSHHealthcheck,
     ContainerHealthcheck,
     DatasetConfig,
+    DirectoriesConfig,
+    DirectoryConfig,
     DockerHealthcheck,
     NodeConfig,
     ProjectConfig,
@@ -163,6 +165,13 @@ class TestBtrfsConfig:
         assert config.snapshots.prefix == "rollback"
 
 
+def _make_directories(owner: str = "user", group: str = "user") -> DirectoriesConfig:
+    """Helper to create a DirectoriesConfig for testing."""
+    return DirectoriesConfig(
+        paths=[DirectoryConfig(path="/opt/app", owner=owner, group=group)]
+    )
+
+
 class TestProjectConfig:
     """Tests for ProjectConfig."""
 
@@ -171,8 +180,13 @@ class TestProjectConfig:
         config = ProjectConfig(
             enabled=True,
             path="/store/docker/config/test",
-            owner="stonefish",
-            group="stonefish",
+            directories=DirectoriesConfig(
+                paths=[DirectoryConfig(
+                    path="/store/docker/config/test",
+                    owner="stonefish",
+                    group="stonefish",
+                )]
+            ),
             priority=1,
             services=["web", "db"],
         )
@@ -185,7 +199,8 @@ class TestProjectConfig:
     def test_project_config_defaults(self) -> None:
         """Test project config defaults."""
         config = ProjectConfig(
-            path="/opt/app", owner="appuser", group="appuser"
+            path="/opt/app",
+            directories=_make_directories("appuser", "appuser"),
         )
 
         assert config.enabled is True
@@ -200,8 +215,7 @@ class TestProjectConfig:
         """Test project config with sync_only enabled."""
         config = ProjectConfig(
             path="/opt/app",
-            owner="appuser",
-            group="appuser",
+            directories=_make_directories("appuser", "appuser"),
             sync_only=True,
         )
 
@@ -211,7 +225,9 @@ class TestProjectConfig:
     def test_project_config_pull_false(self) -> None:
         """Test project config with pull disabled."""
         config = ProjectConfig(
-            path="/opt/app", owner="appuser", group="appuser", pull=False
+            path="/opt/app",
+            directories=_make_directories("appuser", "appuser"),
+            pull=False,
         )
 
         assert config.enabled is True
@@ -221,22 +237,22 @@ class TestProjectConfig:
         """Test priority must be non-negative."""
         # Valid priorities
         ProjectConfig(
-            path="/opt/app", owner="user", group="user", priority=0
+            path="/opt/app", directories=_make_directories(), priority=0
         )
         ProjectConfig(
-            path="/opt/app", owner="user", group="user", priority=100
+            path="/opt/app", directories=_make_directories(), priority=100
         )
 
         # Invalid priority
         with pytest.raises(ValidationError, match="non-negative"):
             ProjectConfig(
-                path="/opt/app", owner="user", group="user", priority=-1
+                path="/opt/app", directories=_make_directories(), priority=-1
             )
 
     def test_project_config_immutable(self) -> None:
         """Test that configs are frozen (immutable)."""
         config = ProjectConfig(
-            path="/opt/app", owner="user", group="user"
+            path="/opt/app", directories=_make_directories()
         )
 
         # Should not be able to modify
@@ -247,8 +263,7 @@ class TestProjectConfig:
         """Test project config with healthcheck configured."""
         config = ProjectConfig(
             path="/opt/app",
-            owner="user",
-            group="user",
+            directories=_make_directories(),
             healthcheck=DockerHealthcheck(),
         )
 
@@ -258,7 +273,7 @@ class TestProjectConfig:
     def test_project_config_healthcheck_default_none(self) -> None:
         """Test project config defaults to no healthcheck."""
         config = ProjectConfig(
-            path="/opt/app", owner="user", group="user"
+            path="/opt/app", directories=_make_directories()
         )
 
         assert config.healthcheck is None
@@ -267,8 +282,6 @@ class TestProjectConfig:
         """Test project config with ZFS configuration."""
         config = ProjectConfig(
             path="/opt/app",
-            owner="user",
-            group="user",
             zfs=ZFSConfig(
                 datasets=[
                     DatasetConfig(name="tank/data", mountpoint="/tank/data")
@@ -286,8 +299,6 @@ class TestProjectConfig:
         """Test project config with Btrfs configuration."""
         config = ProjectConfig(
             path="/opt/app",
-            owner="user",
-            group="user",
             btrfs=BtrfsConfig(
                 subvolumes=[
                     SubvolumeConfig(path="/data/myapp", owner="app", group="app")
@@ -299,6 +310,96 @@ class TestProjectConfig:
         assert len(config.btrfs.subvolumes) == 1
         assert config.btrfs.subvolumes[0].path == "/data/myapp"
         assert config.btrfs.snapshots.keep == 5  # default
+
+    def test_get_default_ownership_from_zfs(self) -> None:
+        """Test get_default_ownership returns ZFS dataset ownership."""
+        config = ProjectConfig(
+            path="/opt/app",
+            zfs=ZFSConfig(
+                datasets=[
+                    DatasetConfig(
+                        name="tank/data",
+                        mountpoint="/tank/data",
+                        owner="zfsuser",
+                        group="zfsgroup",
+                    )
+                ],
+            ),
+        )
+
+        owner, group = config.get_default_ownership()
+        assert owner == "zfsuser"
+        assert group == "zfsgroup"
+
+    def test_get_default_ownership_from_btrfs(self) -> None:
+        """Test get_default_ownership returns Btrfs subvolume ownership."""
+        config = ProjectConfig(
+            path="/opt/app",
+            btrfs=BtrfsConfig(
+                subvolumes=[
+                    SubvolumeConfig(
+                        path="/data/myapp",
+                        owner="btrfsuser",
+                        group="btrfsgroup",
+                    )
+                ],
+            ),
+        )
+
+        owner, group = config.get_default_ownership()
+        assert owner == "btrfsuser"
+        assert group == "btrfsgroup"
+
+    def test_get_default_ownership_from_directories(self) -> None:
+        """Test get_default_ownership returns directory ownership."""
+        config = ProjectConfig(
+            path="/opt/app",
+            directories=DirectoriesConfig(
+                paths=[
+                    DirectoryConfig(
+                        path="/opt/app",
+                        owner="diruser",
+                        group="dirgroup",
+                    )
+                ]
+            ),
+        )
+
+        owner, group = config.get_default_ownership()
+        assert owner == "diruser"
+        assert group == "dirgroup"
+
+    def test_get_default_ownership_zfs_priority_over_directories(self) -> None:
+        """Test ZFS takes priority over directories for ownership."""
+        config = ProjectConfig(
+            path="/opt/app",
+            zfs=ZFSConfig(
+                datasets=[
+                    DatasetConfig(
+                        name="tank/data",
+                        mountpoint="/tank/data",
+                        owner="zfsuser",
+                        group="zfsgroup",
+                    )
+                ],
+            ),
+            directories=DirectoriesConfig(
+                paths=[
+                    DirectoryConfig(path="/opt/app", owner="diruser", group="dirgroup")
+                ]
+            ),
+        )
+
+        owner, group = config.get_default_ownership()
+        assert owner == "zfsuser"
+        assert group == "zfsgroup"
+
+    def test_get_default_ownership_no_storage_raises(self) -> None:
+        """Test get_default_ownership raises when no storage is configured."""
+        config = ProjectConfig(path="/opt/app")
+
+        with pytest.raises(ValueError, match="No storage configuration found"):
+            config.get_default_ownership()
 
 
 class TestHealthcheckConfigs:
@@ -370,10 +471,11 @@ class TestHealthcheckConfigs:
 
     def test_healthcheck_discriminator(self) -> None:
         """Test that all healthcheck types work with ProjectConfig."""
+        dirs = _make_directories()
+
         docker_config = ProjectConfig(
             path="/opt/app",
-            owner="user",
-            group="user",
+            directories=dirs,
             healthcheck=DockerHealthcheck(timeout=90),
         )
         assert isinstance(docker_config.healthcheck, DockerHealthcheck)
@@ -381,24 +483,21 @@ class TestHealthcheckConfigs:
 
         container_config = ProjectConfig(
             path="/opt/app",
-            owner="user",
-            group="user",
+            directories=dirs,
             healthcheck=ContainerHealthcheck(image="busybox", command="echo ok"),
         )
         assert isinstance(container_config.healthcheck, ContainerHealthcheck)
 
         command_config = ProjectConfig(
             path="/opt/app",
-            owner="user",
-            group="user",
+            directories=dirs,
             healthcheck=CommandHealthcheck(command="echo ok"),
         )
         assert isinstance(command_config.healthcheck, CommandHealthcheck)
 
         ssh_config = ProjectConfig(
             path="/opt/app",
-            owner="user",
-            group="user",
+            directories=dirs,
             healthcheck=CommandSSHHealthcheck(command="echo ok"),
         )
         assert isinstance(ssh_config.healthcheck, CommandSSHHealthcheck)
