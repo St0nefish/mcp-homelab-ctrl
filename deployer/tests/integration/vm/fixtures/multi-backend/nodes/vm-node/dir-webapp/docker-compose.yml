@@ -1,0 +1,37 @@
+services:
+  nginx:
+    image: nginx:1.25-alpine
+    container_name: dir-webapp-nginx
+    restart: unless-stopped
+    ports:
+      - "8310:80"
+    volumes:
+      - ${PROJECT_BASE_PATH}/html:/usr/share/nginx/html:ro
+    environment:
+      - BACKEND_TYPE=directory
+      - GLOBAL_VAR=${GLOBAL_VAR}
+      - NODE_VAR=${NODE_VAR}
+      - PROJECT_VAR=${PROJECT_VAR}
+      - SHARED_VAR=${SHARED_VAR}
+      - CASCADE_TEST=${CASCADE_TEST}
+    depends_on:
+      - redis
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://localhost/"]
+      interval: 5s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+
+  redis:
+    image: redis:7-alpine
+    container_name: dir-webapp-redis
+    restart: unless-stopped
+    volumes:
+      - /tmp/test-deploy/dir-webapp/redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 3
+      start_period: 5s

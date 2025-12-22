@@ -1,6 +1,6 @@
 {
   "enabled": true,
-  "pull": true,
+  "pull": false,
   "path": "/testpool/testapp",
   "priority": 1,
   "services": [],

@@ -1,0 +1,20 @@
+{
+  "enabled": true,
+  "pull": false,
+  "path": "/tmp/test-deploy/dir-basic",
+  "priority": 1,
+  "directories": {
+    "paths": [
+      {
+        "path": "/tmp/test-deploy/dir-basic",
+        "owner": "deploy",
+        "group": "deploy"
+      }
+    ]
+  },
+  "healthcheck": {
+    "type": "docker",
+    "timeout": 30,
+    "interval": 2
+  }
+}

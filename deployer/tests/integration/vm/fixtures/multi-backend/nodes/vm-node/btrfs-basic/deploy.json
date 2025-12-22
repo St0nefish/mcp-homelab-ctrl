@@ -1,0 +1,20 @@
+{
+  "enabled": true,
+  "pull": false,
+  "path": "/testbtrfs/btrfs-basic",
+  "priority": 1,
+  "btrfs": {
+    "subvolumes": [
+      {
+        "path": "/testbtrfs/btrfs-basic",
+        "owner": "deploy",
+        "group": "deploy"
+      }
+    ]
+  },
+  "healthcheck": {
+    "type": "docker",
+    "timeout": 30,
+    "interval": 2
+  }
+}

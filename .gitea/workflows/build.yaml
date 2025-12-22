@@ -19,6 +19,8 @@ jobs:
     runs-on: ubuntu-latest
     container:
       image: catthehacker/ubuntu:act-latest
+      volumes:
+        - ci-workspace-homelab-deployer:/workspace
     outputs:
       version: ${{ steps.version.outputs.version }}
       short_sha: ${{ steps.version.outputs.short_sha }}
@@ -81,6 +83,8 @@ jobs:
     runs-on: ubuntu-latest
     container:
       image: catthehacker/ubuntu:act-latest
+      volumes:
+        - ci-workspace-homelab-deployer:/workspace
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -135,6 +139,8 @@ jobs:
       VM_EXTRA_SSH_KEY: ${{ vars.VM_EXTRA_SSH_KEY }}
       # Debug logging (0=off, 1=debug, 2=verbose)
       VM_DEBUG: ${{ vars.VM_DEBUG || '1' }}
+      # Namespace for container/resource isolation (enables parallel CI runs)
+      VM_NAMESPACE: ci-${{ github.run_id }}
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -196,13 +202,13 @@ jobs:
       - name: Verify deployer container
         run: |
           echo "Fixtures:"
-          docker exec deployer-test ls /deploy/deployer/tests/integration/vm/fixtures/
+          docker exec deployer-test-${VM_NAMESPACE} ls /deploy/deployer/tests/integration/vm/fixtures/
           echo "SSH keys:"
-          docker exec deployer-test ls /deploy/.vm_ssh_keys/
+          docker exec deployer-test-${VM_NAMESPACE} ls /deploy/.vm_ssh_keys/
 
       - name: Run tests
         run: ./deployer/tests/integration/vm/vm-test.sh --compose-test
-        timeout-minutes: 5
+        timeout-minutes: 15
         env:
           DEPLOYER_IMAGE: git.example.org/stonefish/homelab-deployer:${{ needs.build.outputs.short_sha }}
           VM_SSH_PRIVATE_KEY: ${{ github.workspace }}/.vm_ssh_keys/id_ed25519
@@ -221,6 +227,8 @@ jobs:
     needs: [build, integration-tests]
     container:
       image: catthehacker/ubuntu:act-latest
+      volumes:
+        - ci-workspace-homelab-deployer:/workspace
     steps:
       - name: Checkout code
         uses: actions/checkout@v4

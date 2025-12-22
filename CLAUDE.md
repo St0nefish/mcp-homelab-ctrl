@@ -12,6 +12,34 @@ make test-unit         # Run unit tests only (includes typecheck)
 make test-integration  # Run integration tests (DinD)
 ```
 
+### VM Integration Tests
+
+VM tests validate against real ZFS/Btrfs filesystems using a QEMU VM hosted on charlie.
+Uses the same docker-compose infrastructure as CI (docker-compose.vm-test.yml) - builds
+deployer image locally, starts deployer-test container, runs pytest via docker exec.
+
+```bash
+# Run all VM tests (boots fresh VM, builds image, runs tests, cleans up)
+make vm-local
+
+# Run specific test file (with or without test_ prefix)
+./deployer/tests/integration/vm/vm-local-test.sh test_multi_backend
+./deployer/tests/integration/vm/vm-local-test.sh test_zfs
+./deployer/tests/integration/vm/vm-local-test.sh deployment  # also works without test_
+
+# Boot VM and get shell access (for debugging)
+./deployer/tests/integration/vm/vm-local-test.sh --shell
+
+# Keep VM running after tests (skip cleanup)
+./deployer/tests/integration/vm/vm-local-test.sh --no-cleanup
+```
+
+Configuration is in `deployer/tests/integration/vm/vm.conf.local` (already configured for charlie).
+
+Test fixtures are in `deployer/tests/integration/vm/fixtures/`:
+- `project-v1/`, `project-v2/`, `project-v2-broken/` - Deploy/update/rollback flow
+- `multi-backend/` - Comprehensive tests for ZFS, Btrfs, and directory backends
+
 ### Other commands
 ```bash
 make dev-build     # Build dev container

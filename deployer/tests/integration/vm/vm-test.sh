@@ -169,6 +169,15 @@ validate_config() {
 # LogLevel=ERROR suppresses "Warning: Permanently added" messages
 SSH_OPTS="-o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR"
 
+# Namespaced resource names (allows parallel CI + local runs)
+TAP_DEVICE="tap-vm-${VM_NAMESPACE}"
+VM_NAME="${VM_HOSTNAME}-${VM_NAMESPACE}"
+CONTAINER_DEPLOYER="deployer-test-${VM_NAMESPACE}"
+CONTAINER_CI_TEST="ci-test-${VM_NAMESPACE}"
+
+# Export namespace for docker-compose variable substitution
+export VM_NAMESPACE
+
 # Run a command on VM_HOST via SSH
 run_on_host() {
     debug "run_on_host: $*"
@@ -317,19 +326,19 @@ USERDATA
         rm -rf \"\${CLOUD_INIT_DIR}\"
     "
 
-    # Setup tap device
-    echo "  Setting up tap device..."
-    run_on_host "sudo /usr/bin/ip link delete tap-vm 2>/dev/null || true"
-    run_on_host "sudo /usr/bin/ip tuntap add dev tap-vm mode tap user ${VM_HOST_USER}"
-    run_on_host "sudo /usr/bin/ip link set tap-vm master ${VM_BRIDGE}"
-    run_on_host "sudo /usr/bin/ip link set tap-vm up"
+    # Setup tap device (namespaced to allow parallel runs)
+    echo "  Setting up tap device ${TAP_DEVICE}..."
+    run_on_host "sudo /usr/bin/ip link delete ${TAP_DEVICE} 2>/dev/null || true"
+    run_on_host "sudo /usr/bin/ip tuntap add dev ${TAP_DEVICE} mode tap user ${VM_HOST_USER}"
+    run_on_host "sudo /usr/bin/ip link set ${TAP_DEVICE} master ${VM_BRIDGE}"
+    run_on_host "sudo /usr/bin/ip link set ${TAP_DEVICE} up"
 
-    # Boot QEMU
+    # Boot QEMU (namespaced VM name for process identification)
     echo "  Starting QEMU..."
-    local qemu_log="${VM_RUN_DIR}/qemu-console.log"
+    local qemu_log="${VM_RUN_DIR}/qemu-${VM_NAMESPACE}.log"
     run_on_host "
         nohup qemu-system-x86_64 \
-            -name '${VM_HOSTNAME}-${RUN_ID}' \
+            -name '${VM_NAME}-${RUN_ID}' \
             -machine 'type=q35,accel=kvm' \
             -cpu host \
             -m '${VM_QEMU_MEMORY}' \
@@ -340,7 +349,7 @@ USERDATA
             -drive 'file=${cloud_init_iso},format=raw,if=virtio,readonly=on' \
             -netdev 'user,id=net0,hostfwd=tcp::${VM_QEMU_FWD_PORT:-${VM_GUEST_PORT}}-:22' \
             -device 'virtio-net-pci,netdev=net0,mac=52:54:00:00:00:01' \
-            -netdev 'tap,id=net1,ifname=tap-vm,script=no,downscript=no' \
+            -netdev 'tap,id=net1,ifname=${TAP_DEVICE},script=no,downscript=no' \
             -device 'virtio-net-pci,netdev=net1,mac=52:54:00:00:00:02' \
             -nographic \
             -serial mon:stdio \
@@ -351,9 +360,9 @@ USERDATA
     # Verify QEMU process started
     echo "  Verifying QEMU process..."
     sleep 3  # Give it a moment to start
-    if ! run_on_host "pgrep -f 'qemu-system-x86_64.*${VM_HOSTNAME}'" >/dev/null 2>&1; then
+    if ! run_on_host "pgrep -f 'qemu-system-x86_64.*${VM_NAME}'" >/dev/null 2>&1; then
         echo "  ✗ QEMU process not found - VM failed to start"
-        echo "  Check ${VM_RUN_DIR}/qemu-console.log for errors"
+        echo "  Check ${VM_RUN_DIR}/qemu-${VM_NAMESPACE}.log for errors"
         return 1
     fi
     echo "  ✓ QEMU process running"
@@ -397,28 +406,31 @@ wait_for_ssh() {
 }
 
 stop_vm() {
-    echo "==> Stopping VM on ${VM_HOST_ADDR}..."
+    echo "==> Stopping VM on ${VM_HOST_ADDR} (namespace: ${VM_NAMESPACE})..."
 
-    debug "Killing QEMU processes..."
-    run_on_host "pkill -f 'qemu-system-x86_64.*${VM_HOSTNAME}' || true" 2>/dev/null || true
+    debug "Killing QEMU processes matching ${VM_NAME}..."
+    run_on_host "pkill -f 'qemu-system-x86_64.*${VM_NAME}' || true" 2>/dev/null || true
 
     debug "Cleaning ephemeral disks..."
     run_on_host "rm -f '${VM_RUN_DIR}'/overlay-*.qcow2" 2>/dev/null || true
     run_on_host "rm -f '${VM_RUN_DIR}'/zfs-disk-*.qcow2" 2>/dev/null || true
     run_on_host "rm -f '${VM_RUN_DIR}'/btrfs-disk-*.qcow2" 2>/dev/null || true
     run_on_host "rm -f '${VM_RUN_DIR}'/cloud-init-*.iso" 2>/dev/null || true
+    run_on_host "rm -f '${VM_RUN_DIR}'/qemu-${VM_NAMESPACE}.log" 2>/dev/null || true
 
-    debug "Removing tap device..."
-    run_on_host "sudo /usr/bin/ip link delete tap-vm 2>/dev/null || true" 2>/dev/null || true
+    debug "Removing tap device ${TAP_DEVICE}..."
+    run_on_host "sudo /usr/bin/ip link delete ${TAP_DEVICE} 2>/dev/null || true" 2>/dev/null || true
 
     echo "  Done"
 }
 
 # Docker Compose file for VM tests
 COMPOSE_FILE="${PROJECT_ROOT}/docker-compose.vm-test.yml"
+# Use namespace as compose project name for container isolation
+COMPOSE_PROJECT="vm-test-${VM_NAMESPACE}"
 
 compose_up() {
-    echo "==> Starting test infrastructure via docker-compose..."
+    echo "==> Starting test infrastructure via docker-compose (project: ${COMPOSE_PROJECT})..."
 
     local image="${DEPLOYER_IMAGE:-}"
     if [[ -z "${image}" ]]; then
@@ -426,45 +438,46 @@ compose_up() {
         return 1
     fi
 
-    local repo_path="${GITHUB_WORKSPACE:-${PROJECT_ROOT}}"
-
     echo "  Deployer image: ${image}"
-    echo "  Repo path: ${repo_path}"
 
-    # Preemptive cleanup - static names make this reliable
+    # Preemptive cleanup - namespaced project keeps runs isolated
     echo "  Cleaning up previous run..."
-    docker compose -f "${COMPOSE_FILE}" down -v 2>/dev/null || true
-    docker rm -f deployer-test ci-test 2>/dev/null || true
+    docker compose -p "${COMPOSE_PROJECT}" -f "${COMPOSE_FILE}" down 2>/dev/null || true
+    docker rm -f "${CONTAINER_DEPLOYER}" "${CONTAINER_CI_TEST}" 2>/dev/null || true
 
-    # Populate shared volume via compose run
-    # -T disables pseudo-tty so stdin works for tar piping
-    echo "  Copying repo to shared volume..."
-    (cd "${repo_path}" && tar cf - .) | \
-        docker compose -f "${COMPOSE_FILE}" run --rm -T ci-test \
-        tar xf - -C /workspace
+    # Populate the volume with workspace contents
+    # Create volume if it doesn't exist, then copy files via tar pipe
+    local volume_name="ci-workspace-homelab-deployer"
+    docker volume create "${volume_name}" 2>/dev/null || true
+
+    echo "  Copying workspace to volume..."
+    # Use tar to copy, excluding .git and __pycache__ for speed
+    tar -cf - --exclude='.git' --exclude='__pycache__' --exclude='*.pyc' -C "${GITHUB_WORKSPACE:-.}" . | \
+        docker run --rm -i -v "${volume_name}:/data" alpine tar -xf - -C /data
 
     # Start long-running deployer container (tests use docker exec)
     echo "  Starting deployer container..."
-    docker compose -f "${COMPOSE_FILE}" up -d deployer
+    docker compose -p "${COMPOSE_PROJECT}" -f "${COMPOSE_FILE}" up -d deployer
 
     echo "  ✓ Infrastructure ready"
 }
 
 compose_test() {
-    echo "==> Running tests via docker-compose..."
+    echo "==> Running tests via docker-compose (project: ${COMPOSE_PROJECT})..."
 
     # ci-test image has system deps pre-installed; just install local package
-    docker compose -f "${COMPOSE_FILE}" run --rm ci-test \
-        sh -c "pip install -q --root-user-action=ignore --disable-pip-version-check -e . && pytest deployer/tests/integration/vm/ -v"
+    docker compose -p "${COMPOSE_PROJECT}" -f "${COMPOSE_FILE}" run --rm ci-test \
+        sh -c "pip install -q --root-user-action=ignore --disable-pip-version-check -e . && pytest deployer/tests/integration/vm/ -v --durations=0"
 }
 
 compose_down() {
-    echo "==> Stopping test infrastructure..."
+    echo "==> Stopping test infrastructure (project: ${COMPOSE_PROJECT})..."
     # Set dummy image for compose file parsing (actual value doesn't matter for down)
+    # Note: no -v flag - external volume persists for incremental checkouts
     DEPLOYER_IMAGE="${DEPLOYER_IMAGE:-cleanup}" \
-        docker compose -f "${COMPOSE_FILE}" down -v 2>/dev/null || true
-    # Preemptive cleanup of static container names
-    docker rm -f deployer-test ci-test 2>/dev/null || true
+        docker compose -p "${COMPOSE_PROJECT}" -f "${COMPOSE_FILE}" down 2>/dev/null || true
+    # Preemptive cleanup of namespaced container names
+    docker rm -f "${CONTAINER_DEPLOYER}" "${CONTAINER_CI_TEST}" 2>/dev/null || true
     echo "  Done"
 }
 
@@ -485,7 +498,7 @@ run_pytest() {
     export VM_GUEST_USER="${VM_GUEST_USER}"
     export VM_GUEST_SSH_KEY="${ssh_key}"
 
-    pytest deployer/tests/integration/vm/ -v
+    pytest deployer/tests/integration/vm/ -v --durations=0
 }
 
 # ============================================================================

@@ -47,6 +47,8 @@ class RunConfig:
     # SSH settings (override node config)
     ssh_identity_file: Path | None = None  # Path to SSH private key
     ssh_strict_host_checking: bool = True  # Set False for testing
+    ssh_host: str | None = None  # Override node config host
+    ssh_port: int | None = None  # Override node config port
 
     # State tracking (for skipping unchanged projects)
     current_sha: str | None = None
@@ -112,6 +114,8 @@ class RunConfig:
             pull_override=self.pull_override,
             ssh_identity_file=self.ssh_identity_file,
             ssh_strict_host_checking=self.ssh_strict_host_checking,
+            ssh_host=self.ssh_host,
+            ssh_port=self.ssh_port,
             current_sha=self.current_sha,
             previous_sha=self.previous_sha,
         )

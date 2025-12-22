@@ -22,7 +22,9 @@ from .fixtures import VMNodeInfo
 
 
 # Container paths - repo is copied to /deploy via docker cp
-DEPLOYER_CONTAINER = "deployer-test"
+# Container name is namespaced to allow parallel CI + local runs
+VM_NAMESPACE = os.environ.get("VM_NAMESPACE", "ci")
+DEPLOYER_CONTAINER = f"deployer-test-{VM_NAMESPACE}"
 CONTAINER_FIXTURES_DIR = "/deploy/deployer/tests/integration/vm/fixtures"
 CONTAINER_SSH_KEY = "/deploy/.vm_ssh_keys/id_ed25519"
 
@@ -69,6 +71,8 @@ def run_deploy(
             "deploy", "project",
             node, project,
             "--base-dir", container_base_dir,
+            "--host", vm.host,
+            "--port", str(vm.port),
             "--ssh-key", CONTAINER_SSH_KEY,
             "--no-strict-host-check",
         ],
