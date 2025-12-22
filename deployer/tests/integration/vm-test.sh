@@ -447,15 +447,18 @@ compose_up() {
 
     echo "  Deployer image: ${image}"
 
-    # Preemptive cleanup - namespaced project keeps runs isolated
-    echo "  Cleaning up previous run..."
-    docker compose -p "${COMPOSE_PROJECT}" -f "${COMPOSE_FILE}" down 2>/dev/null || true
-    docker rm -f "${CONTAINER_DEPLOYER}" "${CONTAINER_CI_TEST}" 2>/dev/null || true
+    # Namespaced volume - isolated per run, cleaned up after
+    local volume_name="ci-workspace-${VM_NAMESPACE}"
 
-    # Populate the volume with workspace contents
-    # Create volume if it doesn't exist, then copy files via tar pipe
-    local volume_name="ci-workspace-homelab-deployer"
-    docker volume create "${volume_name}" 2>/dev/null || true
+    # Preemptive cleanup - handle failed previous runs
+    echo "  Cleaning up previous run..."
+    docker compose -p "${COMPOSE_PROJECT}" -f "${COMPOSE_FILE}" down -v 2>/dev/null || true
+    docker rm -f "${CONTAINER_DEPLOYER}" "${CONTAINER_CI_TEST}" 2>/dev/null || true
+    docker volume rm "${volume_name}" 2>/dev/null || true
+
+    # Create fresh volume and populate with workspace contents
+    echo "  Creating volume ${volume_name}..."
+    docker volume create "${volume_name}"
 
     echo "  Copying workspace to volume..."
     # Use tar to copy, excluding .git and __pycache__ for speed
@@ -479,12 +482,14 @@ compose_test() {
 
 compose_down() {
     echo "==> Stopping test infrastructure (project: ${COMPOSE_PROJECT})..."
+    local volume_name="ci-workspace-${VM_NAMESPACE}"
+
     # Set dummy image for compose file parsing (actual value doesn't matter for down)
-    # Note: no -v flag - external volume persists for incremental checkouts
     DEPLOYER_IMAGE="${DEPLOYER_IMAGE:-cleanup}" \
-        docker compose -p "${COMPOSE_PROJECT}" -f "${COMPOSE_FILE}" down 2>/dev/null || true
-    # Preemptive cleanup of namespaced container names
+        docker compose -p "${COMPOSE_PROJECT}" -f "${COMPOSE_FILE}" down -v 2>/dev/null || true
+    # Cleanup namespaced resources
     docker rm -f "${CONTAINER_DEPLOYER}" "${CONTAINER_CI_TEST}" 2>/dev/null || true
+    docker volume rm "${volume_name}" 2>/dev/null || true
     echo "  Done"
 }
 
