@@ -6,7 +6,6 @@ on:
       - '**.md'
       - 'docs/**'
       - '.claude/**'
-      - 'deployer/tests/integration/dind/**'
 
 # Never cancel running builds - cleanup steps must complete
 # Per-ref groups so branches don't block each other
@@ -95,7 +94,7 @@ jobs:
         id: check
         run: |
           # Check if relevant files changed in this commit
-          if git diff --name-only HEAD~1 HEAD | grep -qE '^(deployer/tests/integration/vm/ci-test-image/|pyproject.toml)'; then
+          if git diff --name-only HEAD~1 HEAD | grep -qE '^(deployer/tests/integration/ci-test-image/|pyproject.toml)'; then
             echo "changed=true" >> $GITHUB_OUTPUT
             echo "CI test image files changed - will rebuild"
           else
@@ -117,12 +116,88 @@ jobs:
           docker buildx build \
             --push \
             --tag git.example.org/stonefish/homelab-deployer/ci-test:latest \
-            --file deployer/tests/integration/vm/ci-test-image/Dockerfile \
+            --file deployer/tests/integration/ci-test-image/Dockerfile \
             .
+
+  build-vm-base-image:
+    runs-on: ubuntu-latest
+    container:
+      image: catthehacker/ubuntu:act-latest
+      options: --network=host
+    env:
+      VM_HOST_ADDR: ${{ vars.VM_HOST_ADDR || 'localhost' }}
+      VM_HOST_USER: ${{ vars.VM_HOST_USER || 'deployer' }}
+      VM_IMAGE_DIR: ${{ vars.VM_IMAGE_DIR }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Check if packer files changed
+        id: check
+        run: |
+          if git diff --name-only HEAD~1 HEAD | grep -qE '^deployer/tests/integration/packer/'; then
+            echo "changed=true" >> $GITHUB_OUTPUT
+            echo "Packer files changed - will rebuild base image"
+          else
+            echo "changed=false" >> $GITHUB_OUTPUT
+            echo "Packer files unchanged - skipping build"
+          fi
+
+      - name: Setup SSH
+        if: steps.check.outputs.changed == 'true'
+        run: |
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          echo "$VM_HOST_SSH_KEY" > ~/.ssh/id_rsa
+          chmod 600 ~/.ssh/id_rsa
+          ssh-keyscan -H $VM_HOST_ADDR >> ~/.ssh/known_hosts
+        env:
+          VM_HOST_SSH_KEY: ${{ secrets.VM_HOST_SSH_KEY }}
+
+      - name: Calculate image version
+        if: steps.check.outputs.changed == 'true'
+        id: version
+        run: |
+          # Get current max version from existing images
+          CURRENT=$(ssh ${VM_HOST_USER}@${VM_HOST_ADDR} \
+            "ls -1 ${VM_IMAGE_DIR}/base-ubuntu-zfs-*.qcow2 2>/dev/null | sed 's/.*base-ubuntu-zfs-//' | sed 's/.qcow2//' | sort -V | tail -1" || echo "0.1.0")
+          # Increment patch version
+          MAJOR=$(echo $CURRENT | cut -d. -f1)
+          MINOR=$(echo $CURRENT | cut -d. -f2)
+          PATCH=$(echo $CURRENT | cut -d. -f3)
+          NEW_VERSION="${MAJOR}.${MINOR}.$((PATCH + 1))"
+          echo "version=${NEW_VERSION}" >> $GITHUB_OUTPUT
+          echo "New base image version: ${NEW_VERSION}"
+
+      - name: Copy packer files to host
+        if: steps.check.outputs.changed == 'true'
+        run: |
+          ssh ${VM_HOST_USER}@${VM_HOST_ADDR} "mkdir -p ~/packer-build"
+          scp -r deployer/tests/integration/packer/* ${VM_HOST_USER}@${VM_HOST_ADDR}:~/packer-build/
+
+      - name: Build base image with packer
+        if: steps.check.outputs.changed == 'true'
+        timeout-minutes: 30
+        run: |
+          ssh ${VM_HOST_USER}@${VM_HOST_ADDR} "
+            cd ~/packer-build
+            packer init .
+            packer build \
+              -var 'output_directory=${VM_IMAGE_DIR}' \
+              -var 'image_name=base-ubuntu-zfs-${{ steps.version.outputs.version }}' \
+              .
+          "
+
+      - name: Cleanup build files
+        if: always() && steps.check.outputs.changed == 'true'
+        run: |
+          ssh ${VM_HOST_USER}@${VM_HOST_ADDR} "rm -rf ~/packer-build" || true
 
   integration-tests:
     runs-on: ubuntu-latest
-    needs: [build, build-ci-test-image]
+    needs: [build, build-ci-test-image, build-vm-base-image]
     container:
       image: catthehacker/ubuntu:act-latest
       # Host networking: SSH to localhost reaches Docker host's sshd
@@ -141,6 +216,9 @@ jobs:
       VM_DEBUG: ${{ vars.VM_DEBUG || '1' }}
       # Namespace for container/resource isolation (enables parallel CI runs)
       VM_NAMESPACE: ci-${{ github.run_id }}
+      # VM gets DHCP hostname based on namespace (no port forward needed)
+      VM_GUEST_ADDR: deployer-vm-ci-${{ github.run_id }}.local.example.org
+      VM_GUEST_PORT: "22"
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -148,8 +226,8 @@ jobs:
       - name: Cleanup previous run
         run: |
           # Kill any leftover VM and containers from canceled runs
-          ./deployer/tests/integration/vm/vm-test.sh --compose-down || true
-          ./deployer/tests/integration/vm/vm-test.sh --stop || true
+          ./deployer/tests/integration/vm-test.sh --compose-down || true
+          ./deployer/tests/integration/vm-test.sh --stop || true
 
       - name: Setup SSH
         run: |
@@ -174,7 +252,7 @@ jobs:
           echo "VM_SSH_PUBKEY=$(cat ${GITHUB_WORKSPACE}/.vm_ssh_keys/id_ed25519.pub)" >> $GITHUB_ENV
 
       - name: Start VM
-        run: ./deployer/tests/integration/vm/vm-test.sh --boot
+        run: ./deployer/tests/integration/vm-test.sh --boot
         timeout-minutes: 3
         env:
           VM_SSH_PUBKEY: ${{ env.VM_SSH_PUBKEY }}
@@ -182,7 +260,7 @@ jobs:
       # Run SSH wait and image pulls in parallel
       - name: Wait for SSH + Pull images
         run: |
-          ./deployer/tests/integration/vm/vm-test.sh --wait-ssh &
+          ./deployer/tests/integration/vm-test.sh --wait-ssh &
           SSH_PID=$!
           echo "${{ secrets.PACKAGE_REGISTRY_TOKEN }}" | docker login git.example.org -u ${{ github.actor }} --password-stdin
           # Pull both images (--pull ensures we get latest even if cached)
@@ -194,7 +272,7 @@ jobs:
           VM_SSH_PRIVATE_KEY: ${{ github.workspace }}/.vm_ssh_keys/id_ed25519
 
       - name: Start test infrastructure
-        run: ./deployer/tests/integration/vm/vm-test.sh --compose-up
+        run: ./deployer/tests/integration/vm-test.sh --compose-up
         env:
           DEPLOYER_IMAGE: git.example.org/stonefish/homelab-deployer:${{ needs.build.outputs.short_sha }}
           VM_SSH_PRIVATE_KEY: ${{ github.workspace }}/.vm_ssh_keys/id_ed25519
@@ -202,12 +280,12 @@ jobs:
       - name: Verify deployer container
         run: |
           echo "Fixtures:"
-          docker exec deployer-test-${VM_NAMESPACE} ls /deploy/deployer/tests/integration/vm/fixtures/
+          docker exec deployer-test-${VM_NAMESPACE} ls /deploy/deployer/tests/integration/fixtures/
           echo "SSH keys:"
           docker exec deployer-test-${VM_NAMESPACE} ls /deploy/.vm_ssh_keys/
 
       - name: Run tests
-        run: ./deployer/tests/integration/vm/vm-test.sh --compose-test
+        run: ./deployer/tests/integration/vm-test.sh --compose-test
         timeout-minutes: 15
         env:
           DEPLOYER_IMAGE: git.example.org/stonefish/homelab-deployer:${{ needs.build.outputs.short_sha }}
@@ -215,11 +293,11 @@ jobs:
 
       - name: Stop test infrastructure
         if: always()
-        run: ./deployer/tests/integration/vm/vm-test.sh --compose-down
+        run: ./deployer/tests/integration/vm-test.sh --compose-down
 
       - name: Stop VM
         if: always()
-        run: ./deployer/tests/integration/vm/vm-test.sh --stop
+        run: ./deployer/tests/integration/vm-test.sh --stop
 
   release:
     if: github.ref == 'refs/heads/master'
