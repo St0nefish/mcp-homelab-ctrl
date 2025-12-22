@@ -391,3 +391,26 @@ def _validate_vm_infrastructure() -> None:
 def pytest_sessionstart(session: pytest.Session) -> None:
     """Validate VM infrastructure before running any tests."""
     _validate_vm_infrastructure()
+
+
+# Store test durations for inline reporting
+_test_durations: dict[str, float] = {}
+
+
+def pytest_runtest_makereport(item: pytest.Item, call: pytest.CallInfo) -> None:  # type: ignore[type-arg]
+    """Capture test duration after each test phase."""
+    if call.when == "call":
+        _test_durations[item.nodeid] = call.duration
+
+
+def pytest_report_teststatus(
+    report: pytest.TestReport, config: pytest.Config
+) -> tuple[str, str, str] | None:
+    """Add timing to test output."""
+    if report.when == "call" and report.nodeid in _test_durations:
+        duration = _test_durations[report.nodeid]
+        if report.passed:
+            return "passed", ".", f"PASSED ({duration:.1f}s)"
+        elif report.failed:
+            return "failed", "F", f"FAILED ({duration:.1f}s)"
+    return None

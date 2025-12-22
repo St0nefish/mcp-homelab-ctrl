@@ -108,16 +108,6 @@ def zfs_pool(vm_test_node: VMNodeInfo) -> Iterator[str]:
     run_ssh_cmd(vm_test_node, f"sudo zpool destroy -f {pool_name}")
 
 
-@pytest.fixture
-def clean_containers(vm_test_node: VMNodeInfo) -> Iterator[None]:
-    """Ensure containers are cleaned up before/after test."""
-    # Cleanup before
-    run_ssh_cmd(vm_test_node, "docker rm -f testapp-web testapp-api 2>/dev/null || true")
-    yield
-    # Cleanup after
-    run_ssh_cmd(vm_test_node, "docker rm -f testapp-web testapp-api 2>/dev/null || true")
-
-
 @pytest.mark.integration
 @pytest.mark.vm
 @pytest.mark.deployment
@@ -128,7 +118,6 @@ class TestFreshDeployment:
         self,
         vm_test_node: VMNodeInfo,
         zfs_pool: str,
-        clean_containers: None,
     ) -> None:
         """Fresh deployment creates ZFS dataset and healthy containers."""
         # Deploy v1
@@ -192,7 +181,6 @@ class TestUpdateDeployment:
         self,
         vm_test_node: VMNodeInfo,
         zfs_pool: str,
-        clean_containers: None,
     ) -> None:
         """Update deployment changes content and creates new snapshot."""
         # Deploy v1 first
@@ -251,7 +239,6 @@ class TestRollbackDeployment:
         self,
         vm_test_node: VMNodeInfo,
         zfs_pool: str,
-        clean_containers: None,
     ) -> None:
         """Failed healthcheck triggers rollback to previous state."""
         # Deploy v1 (healthy baseline)

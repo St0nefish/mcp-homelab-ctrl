@@ -177,25 +177,6 @@ def dir_base(vm_test_node: VMNodeInfo) -> Iterator[str]:
     run_ssh_cmd(vm_test_node, f"sudo rm -rf {base_path}")
 
 
-@pytest.fixture
-def clean_containers(vm_test_node: VMNodeInfo) -> Iterator[None]:
-    """Ensure containers are cleaned up before/after test."""
-    # Cleanup before - stop all test containers
-    containers = [
-        "zfs-basic-web", "zfs-webapp-nginx", "zfs-webapp-redis",
-        "btrfs-basic-web", "btrfs-webapp-nginx", "btrfs-webapp-redis",
-        "dir-basic-web", "dir-webapp-nginx", "dir-webapp-redis",
-        "service-filter-api", "service-filter-worker", "service-filter-debug",
-        "disabled-shouldnt-run", "healthcheck-ssh-app",
-    ]
-    for container in containers:
-        run_ssh_cmd(vm_test_node, f"docker rm -f {container} 2>/dev/null || true")
-    yield
-    # Cleanup after
-    for container in containers:
-        run_ssh_cmd(vm_test_node, f"docker rm -f {container} 2>/dev/null || true")
-
-
 @pytest.mark.integration
 @pytest.mark.vm
 @pytest.mark.deployment
@@ -208,7 +189,6 @@ class TestMultiBackendDeployment:
         zfs_pool: str,
         btrfs_mount: str,
         dir_base: str,
-        clean_containers: None,
     ) -> None:
         """Deploy all enabled projects across ZFS, Btrfs, and directory backends."""
         # Deploy entire node
@@ -258,7 +238,6 @@ class TestZFSBackend:
         self,
         vm_test_node: VMNodeInfo,
         zfs_pool: str,
-        clean_containers: None,
     ) -> None:
         """Deploy basic ZFS project and verify dataset creation."""
         result = run_deploy_project("multi-backend", vm_test_node, "vm-node", "zfs-basic")
@@ -290,7 +269,6 @@ class TestZFSBackend:
         self,
         vm_test_node: VMNodeInfo,
         zfs_pool: str,
-        clean_containers: None,
     ) -> None:
         """Deploy ZFS webapp with nested datasets and verify hierarchy."""
         result = run_deploy_project("multi-backend", vm_test_node, "vm-node", "zfs-webapp")
@@ -339,7 +317,6 @@ class TestZFSBackend:
         self,
         vm_test_node: VMNodeInfo,
         zfs_pool: str,
-        clean_containers: None,
     ) -> None:
         """Verify ZFS snapshots are created for webapp project."""
         result = run_deploy_project("multi-backend", vm_test_node, "vm-node", "zfs-webapp")
@@ -363,7 +340,6 @@ class TestBtrfsBackend:
         self,
         vm_test_node: VMNodeInfo,
         btrfs_mount: str,
-        clean_containers: None,
     ) -> None:
         """Deploy basic Btrfs project and verify subvolume creation."""
         result = run_deploy_project("multi-backend", vm_test_node, "vm-node", "btrfs-basic")
@@ -391,7 +367,6 @@ class TestBtrfsBackend:
         self,
         vm_test_node: VMNodeInfo,
         btrfs_mount: str,
-        clean_containers: None,
     ) -> None:
         """Deploy Btrfs webapp with nested subvolumes."""
         result = run_deploy_project("multi-backend", vm_test_node, "vm-node", "btrfs-webapp")
@@ -451,7 +426,6 @@ class TestDirectoryBackend:
         self,
         vm_test_node: VMNodeInfo,
         dir_base: str,
-        clean_containers: None,
     ) -> None:
         """Deploy basic directory project."""
         result = run_deploy_project("multi-backend", vm_test_node, "vm-node", "dir-basic")
@@ -476,7 +450,6 @@ class TestDirectoryBackend:
         self,
         vm_test_node: VMNodeInfo,
         dir_base: str,
-        clean_containers: None,
     ) -> None:
         """Deploy directory webapp with nested directories."""
         result = run_deploy_project("multi-backend", vm_test_node, "vm-node", "dir-webapp")
@@ -517,7 +490,6 @@ class TestEnvVarCascade:
         self,
         vm_test_node: VMNodeInfo,
         zfs_pool: str,
-        clean_containers: None,
     ) -> None:
         """Verify environment variables cascade correctly into containers."""
         result = run_deploy_project("multi-backend", vm_test_node, "vm-node", "zfs-basic")
@@ -553,7 +525,6 @@ class TestServiceFiltering:
         self,
         vm_test_node: VMNodeInfo,
         dir_base: str,
-        clean_containers: None,
     ) -> None:
         """Verify only specified services are deployed."""
         result = run_deploy_project("multi-backend", vm_test_node, "vm-node", "service-filter")
@@ -581,18 +552,19 @@ class TestDisabledProjects:
         self,
         vm_test_node: VMNodeInfo,
         dir_base: str,
-        clean_containers: None,
     ) -> None:
-        """Verify disabled project is not deployed."""
-        # Deploy entire node
-        result = run_deploy_node("multi-backend", vm_test_node)
+        """Verify disabled project is skipped gracefully."""
+        # Deploy just the disabled project
+        result = run_deploy_project("multi-backend", vm_test_node, "vm-node", "disabled-app")
 
-        # Check output mentions skipping
-        assert "disabled-app" not in result.stdout or "skip" in result.stdout.lower() or \
-               "disabled" in result.stdout.lower(), \
-            "Disabled project should be mentioned as skipped"
+        # Should succeed (skip is not an error)
+        assert result.returncode == 0, f"Deploy failed: {result.stderr}\n{result.stdout}"
 
-        # Verify container is NOT running
+        # Check output mentions skipping/disabled
+        assert "disabled" in result.stdout.lower() or "skip" in result.stdout.lower(), \
+            f"Should mention disabled/skip: {result.stdout}"
+
+        # Verify container was NOT created
         result = run_ssh_cmd(vm_test_node, "docker ps -a --format '{{.Names}}'")
         assert "disabled-shouldnt-run" not in result.stdout, \
             "Disabled container should not exist"
@@ -607,7 +579,6 @@ class TestSSHHealthcheck:
         self,
         vm_test_node: VMNodeInfo,
         dir_base: str,
-        clean_containers: None,
     ) -> None:
         """Verify SSH healthcheck passes when health file exists."""
         result = run_deploy_project("multi-backend", vm_test_node, "vm-node", "healthcheck-ssh")
