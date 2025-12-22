@@ -105,8 +105,7 @@ export VM_SSH_PRIVATE_KEY="${KEYS_DIR}/id_ed25519"
 info "Booting VM on ${VM_HOST_ADDR}..."
 "${SCRIPT_DIR}/vm-test.sh" --boot
 
-# Step 3: Wait for SSH
-info "Waiting for VM SSH..."
+# Step 3: Wait for SSH (vm-test.sh logs progress)
 "${SCRIPT_DIR}/vm-test.sh" --wait-ssh
 
 # Get the actual VM guest address (might be hostname from DHCP)
