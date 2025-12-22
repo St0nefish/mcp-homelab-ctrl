@@ -30,7 +30,7 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-PROJECT_ROOT="$(cd "${SCRIPT_DIR}/../../../.." && pwd)"
+PROJECT_ROOT="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
 
 # Load config
 source "${SCRIPT_DIR}/vm.conf"
@@ -311,8 +311,8 @@ boot_vm() {
     run_on_host "
         CLOUD_INIT_DIR=\$(mktemp -d)
         cat > \"\${CLOUD_INIT_DIR}/meta-data\" <<METADATA
-instance-id: ${VM_HOSTNAME}-${RUN_ID}
-local-hostname: ${VM_HOSTNAME}
+instance-id: ${VM_HOSTNAME}-${VM_NAMESPACE}-${RUN_ID}
+local-hostname: ${VM_HOSTNAME}-${VM_NAMESPACE}
 METADATA
         cat > \"\${CLOUD_INIT_DIR}/user-data\" <<USERDATA
 #cloud-config
@@ -336,6 +336,13 @@ USERDATA
     # Boot QEMU (namespaced VM name for process identification)
     echo "  Starting QEMU..."
     local qemu_log="${VM_RUN_DIR}/qemu-${VM_NAMESPACE}.log"
+
+    # Build user-mode netdev (with or without port forward)
+    local user_netdev="user,id=net0"
+    if [[ -n "${VM_QEMU_FWD_PORT:-}" ]]; then
+        user_netdev="${user_netdev},hostfwd=tcp::${VM_QEMU_FWD_PORT}-:22"
+    fi
+
     run_on_host "
         nohup qemu-system-x86_64 \
             -name '${VM_NAME}-${RUN_ID}' \
@@ -347,7 +354,7 @@ USERDATA
             -drive 'file=${zfs_disk},format=qcow2,if=virtio' \
             -drive 'file=${btrfs_disk},format=qcow2,if=virtio' \
             -drive 'file=${cloud_init_iso},format=raw,if=virtio,readonly=on' \
-            -netdev 'user,id=net0,hostfwd=tcp::${VM_QEMU_FWD_PORT:-${VM_GUEST_PORT}}-:22' \
+            -netdev '${user_netdev}' \
             -device 'virtio-net-pci,netdev=net0,mac=52:54:00:00:00:01' \
             -netdev 'tap,id=net1,ifname=${TAP_DEVICE},script=no,downscript=no' \
             -device 'virtio-net-pci,netdev=net1,mac=52:54:00:00:00:02' \
@@ -467,7 +474,7 @@ compose_test() {
 
     # ci-test image has system deps pre-installed; just install local package
     docker compose -p "${COMPOSE_PROJECT}" -f "${COMPOSE_FILE}" run --rm ci-test \
-        sh -c "pip install -q --root-user-action=ignore --disable-pip-version-check -e . && pytest deployer/tests/integration/vm/ -v --durations=0"
+        sh -c "pip install -q --root-user-action=ignore --disable-pip-version-check -e . && pytest deployer/tests/integration/ -v --durations=0"
 }
 
 compose_down() {
@@ -498,7 +505,7 @@ run_pytest() {
     export VM_GUEST_USER="${VM_GUEST_USER}"
     export VM_GUEST_SSH_KEY="${ssh_key}"
 
-    pytest deployer/tests/integration/vm/ -v --durations=0
+    pytest deployer/tests/integration/ -v --durations=0
 }
 
 # ============================================================================

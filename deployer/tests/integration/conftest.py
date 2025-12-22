@@ -75,60 +75,37 @@ def test_node() -> Iterator[NodeInfo]:
     """
     Provide test node connection info for integration testing.
 
-    Checks for VM environment variables first (VM_GUEST_ADDR, etc.),
-    then falls back to TEST_NODE_HOST for legacy compatibility.
-
-    When running via 'make vm-pytest', VM env vars are set and tests
-    run against the QEMU VM which has Docker, SSH, ZFS, and btrfs.
+    Requires VM environment variables (VM_GUEST_ADDR, etc.) to be set.
+    When running via 'make vm-local', these are set automatically and tests
+    run against a QEMU VM which has Docker, SSH, ZFS, and btrfs.
     """
-    # Check for VM test environment (preferred - set by vm-test.sh / docker-compose)
     vm_host = os.environ.get("VM_GUEST_ADDR")
     vm_port = os.environ.get("VM_GUEST_PORT")
     vm_user = os.environ.get("VM_GUEST_USER")
     vm_ssh_key = os.environ.get("VM_GUEST_SSH_KEY")
 
-    if all([vm_host, vm_port, vm_user, vm_ssh_key]):
-        ssh_key_path = Path(vm_ssh_key)  # type: ignore[arg-type]
-        if not ssh_key_path.exists():
-            raise RuntimeError(f"VM SSH key not found: {ssh_key_path}")
-
-        node_info = NodeInfo(
-            host=vm_host,  # type: ignore[arg-type]
-            user=vm_user,  # type: ignore[arg-type]
-            port=int(vm_port),  # type: ignore[arg-type]
-            ssh_key_path=ssh_key_path,
+    if not all([vm_host, vm_port, vm_user, vm_ssh_key]):
+        pytest.skip(
+            "No test node configured. Set VM_GUEST_ADDR/VM_GUEST_PORT/VM_GUEST_USER/VM_GUEST_SSH_KEY "
+            "or run via 'make vm-local'."
         )
-        print(f"\nUsing VM test node: {node_info.host}:{node_info.port}")
 
-        if not _wait_for_ssh(node_info.host, node_info.port, ssh_key_path):
-            raise RuntimeError("SSH failed to become available on VM")
+    ssh_key_path = Path(vm_ssh_key)  # type: ignore[arg-type]
+    if not ssh_key_path.exists():
+        raise RuntimeError(f"VM SSH key not found: {ssh_key_path}")
 
-        yield node_info
-        return
-
-    # Legacy: check for external test node (TEST_NODE_HOST)
-    external_host = os.environ.get("TEST_NODE_HOST")
-    if external_host:
-        ssh_key_path = Path(os.environ.get("SSH_KEY_PATH", "/tmp/ssh_keys/id_rsa"))
-        node_info = NodeInfo(
-            host=external_host,
-            user=os.environ.get("TEST_NODE_USER", "deploy"),
-            port=int(os.environ.get("TEST_NODE_PORT", "22")),
-            ssh_key_path=ssh_key_path,
-        )
-        print(f"\nUsing external test node: {node_info.host}:{node_info.port}")
-
-        if not _wait_for_ssh(node_info.host, node_info.port, ssh_key_path):
-            raise RuntimeError("SSH failed to become available on external node")
-
-        yield node_info
-        return
-
-    # No external node configured - skip (DinD fallback removed)
-    pytest.skip(
-        "No test node configured. Set VM_GUEST_ADDR/VM_GUEST_PORT/VM_GUEST_USER/VM_GUEST_SSH_KEY "
-        "or run via 'make vm-pytest'."
+    node_info = NodeInfo(
+        host=vm_host,  # type: ignore[arg-type]
+        user=vm_user,  # type: ignore[arg-type]
+        port=int(vm_port),  # type: ignore[arg-type]
+        ssh_key_path=ssh_key_path,
     )
+    print(f"\nUsing VM test node: {node_info.host}:{node_info.port}")
+
+    if not _wait_for_ssh(node_info.host, node_info.port, ssh_key_path):
+        raise RuntimeError("SSH failed to become available on VM")
+
+    yield node_info
 
 
 @pytest.fixture
@@ -250,15 +227,15 @@ def cleanup_remote_containers(test_node: NodeInfo, ssh_options: list[str]) -> It
 
 
 # =============================================================================
-# VM-based test fixtures (for ZFS/btrfs testing)
+# Additional fixtures for ZFS/btrfs testing
 # =============================================================================
 
-# Import VM fixture for tests that need real filesystems
+# Import fixtures for tests that need real filesystems
 # Usage: @pytest.mark.zfs or @pytest.mark.btrfs tests use vm_test_node
 try:
-    from deployer.tests.integration.vm.fixtures import vm_test_node  # noqa: F401
+    from deployer.tests.integration.fixtures import vm_test_node  # noqa: F401
 except ImportError:
-    # VM fixtures may not be available in all environments (e.g., CI without KVM)
+    # Fixtures may not be available in all environments
     pass
 
 
@@ -266,15 +243,15 @@ def pytest_configure(config: pytest.Config) -> None:
     """Register custom pytest markers."""
     config.addinivalue_line(
         "markers",
-        "zfs: mark test as requiring ZFS filesystem support (runs on VM, not DinD)",
+        "zfs: mark test as requiring ZFS filesystem support",
     )
     config.addinivalue_line(
         "markers",
-        "btrfs: mark test as requiring btrfs filesystem support (runs on VM, not DinD)",
+        "btrfs: mark test as requiring btrfs filesystem support",
     )
     config.addinivalue_line(
         "markers",
-        "vm: mark test as requiring a real VM (not Docker container)",
+        "vm: mark test as requiring a real VM with ZFS/btrfs",
     )
 
 

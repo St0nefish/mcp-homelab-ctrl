@@ -1,1 +1,1 @@
-"""Integration tests for homelab-deployer."""
+"""VM-based integration test infrastructure."""

@@ -231,7 +231,7 @@ make vm-shell          # SSH into VM for debugging
 make vm-clean          # Clean ephemeral VM disks
 ```
 
-See `deployer/tests/integration/vm/` for VM test architecture documentation.
+See `deployer/tests/integration/` for VM test architecture documentation.
 
 ## CI/CD Integration
 

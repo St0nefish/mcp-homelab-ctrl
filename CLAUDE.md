@@ -17,15 +17,12 @@ make dev-build     # Build dev container
 make dev-shell     # Interactive shell in dev container
 
 # Testing
-make test-typecheck    # Type checking only
-make test-unit         # Unit tests (includes typecheck)
-make test-integration  # DinD integration tests
-make test              # All tests (unit + integration)
-
-# VM Tests (real ZFS/Btrfs)
-make vm-local          # Run all VM tests
-make vm-local-shell    # Boot VM and get shell for debugging
-make vm-local-cleanup  # Clean up failed runs
+make test-typecheck        # Type checking only
+make test-unit             # Unit tests (includes typecheck)
+make test                  # Same as test-unit
+make test-integration      # Integration tests (auto-detects CI vs local)
+make test-integration-shell    # Boot VM and get shell for debugging
+make test-integration-cleanup  # Clean up failed runs
 
 # Cleanup
 make clean             # Remove containers and caches

@@ -66,7 +66,7 @@ When `VM_HOST_ADDR=localhost` (default), the CI container uses `--network=host` 
 
 ## Test Fixtures
 
-Source-controlled in `deployer/tests/integration/vm/fixtures/`:
+Source-controlled in `deployer/tests/integration/fixtures/`:
 - `project-v1/` - initial deployment
 - `project-v2/` - update deployment
 - `project-v2-broken/` - triggers rollback
@@ -74,7 +74,7 @@ Source-controlled in `deployer/tests/integration/vm/fixtures/`:
 Fixtures are already in the volume (part of repo checkout). Tests use `--base-dir` to point deployer at the fixture path:
 
 ```bash
-deployer deploy node vm-node --base-dir /deploy/deployer/tests/integration/vm/fixtures/project-v1
+deployer deploy node vm-node --base-dir /deploy/deployer/tests/integration/fixtures/project-v1
 ```
 
 ## QEMU Lifecycle

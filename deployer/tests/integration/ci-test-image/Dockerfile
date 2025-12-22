@@ -6,7 +6,7 @@
 #
 # Build from repo root:
 #   docker build -t git.example.org/stonefish/homelab-deployer/ci-test:latest \
-#     -f deployer/tests/integration/vm/ci-test-image/Dockerfile .
+#     -f deployer/tests/integration/ci-test-image/Dockerfile .
 #
 # Publish:
 #   docker push git.example.org/stonefish/homelab-deployer/ci-test:latest

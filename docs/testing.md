@@ -1,14 +1,14 @@
 # Testing Guide
 
-This project has three test tiers: unit tests, Docker-in-Docker (DinD) integration tests, and VM-based integration tests. **All tests run inside Docker containers.**
+This project has two test tiers: unit tests and integration tests. **All tests run inside Docker containers.**
 
 ## Quick Reference
 
 ```bash
-make test-typecheck    # Run mypy type checking
-make test-unit         # Unit tests (includes typecheck)
-make test-integration  # DinD integration tests
-make test              # All tests (unit + DinD integration)
+make test-typecheck        # Run mypy type checking
+make test-unit             # Unit tests (includes typecheck)
+make test                  # Same as test-unit
+make test-integration      # Integration tests (auto-detects CI vs local)
 ```
 
 ## Unit Tests
@@ -38,83 +38,38 @@ make test-unit
 - Environment variable merging
 - Healthcheck implementations
 
-## DinD Integration Tests
+## Integration Tests
 
-Tests against a Docker-in-Docker container simulating a real deployment target.
+Tests against a QEMU VM with ZFS and Btrfs filesystems.
 
-**Location:** `deployer/tests/integration/test_integration_*.py`
+**Location:** `deployer/tests/integration/`
 
-**Run:**
+### Running Tests
+
+The test runner auto-detects whether you're in CI or local development:
+
 ```bash
-make test-integration
-```
-
-**What it tests:**
-- SSH connectivity and key setup
-- Basic project deployment
-- Environment variable cascade (global → node → project)
-- Docker Compose validation
-- Healthcheck verification (Docker and SSH-based)
-- Multi-container deployments
-- Service filtering
-
-**Infrastructure:**
-- Custom DinD container with SSH server and Docker
-- Orchestrated via `docker-compose.test.yml`
-- Automatic SSH key generation
-- Full cleanup on exit
-
-**Limitations:**
-- No real ZFS/Btrfs filesystems
-- Cannot test snapshot/rollback functionality
-
-## VM Integration Tests
-
-Tests against a QEMU VM with real ZFS and Btrfs filesystems.
-
-**Location:** `deployer/tests/integration/vm/`
-
-### Local Development
-
-**Prerequisites:**
-- `deployer/tests/integration/vm/vm.conf.local` configured (already set up for charlie)
-- SSH access to VM host
-
-**Run all tests:**
-```bash
-make vm-local
-```
-
-**Run specific test:**
-```bash
-make vm-local-test TEST=zfs        # ZFS tests only
-make vm-local-test TEST=btrfs      # Btrfs tests only
-make vm-local-test TEST=multi_backend  # Multi-backend tests
-make vm-local-test TEST=deployment     # Deployment flow tests
+make test-integration              # Run all integration tests
+make test-integration-zfs          # Run ZFS tests only
+make test-integration-btrfs        # Run btrfs tests only
+make test-integration-multi_backend # Run multi-backend tests
 ```
 
 **Debugging:**
 ```bash
-make vm-local-shell        # Boot VM and get shell access
-make vm-local-nocleanup    # Run tests, keep VM for inspection
-make vm-local-cleanup      # Clean up leftover VMs/containers
+make test-integration-shell    # Boot VM and get shell access (local only)
+make test-integration-cleanup  # Clean up leftover VMs/containers
 ```
 
-### CI Pipeline (Gitea Actions)
+### Local Development Prerequisites
 
-CI uses these targets automatically:
-```bash
-make vm-test       # Full cycle: boot, test, cleanup
-make vm-boot       # Just boot VM
-make vm-pytest     # Run pytest (VM must be running)
-make vm-stop       # Stop VM
-make vm-clean      # Full cleanup
-```
+- `deployer/tests/integration/vm.conf.local` configured
+- SSH access to VM host
 
-### What VM Tests Cover
+### What Integration Tests Cover
 
-- **Real ZFS operations**: Pool creation, dataset management, snapshots, rollback
-- **Real Btrfs operations**: Subvolume creation, snapshots, rollback
+- **ZFS operations**: Pool creation, dataset management, snapshots, rollback
+- **Btrfs operations**: Subvolume creation, snapshots, rollback
 - **Directory backend**: Plain directories with git-based rollback
 - **Full deployment lifecycle**: v1 → v2 update → broken → rollback
 - **Multi-backend scenarios**: Mixed storage backends on same node
@@ -123,14 +78,7 @@ make vm-clean      # Full cleanup
 
 ### Test Fixtures
 
-**DinD fixtures:** `deployer/tests/fixtures/nodes/test-node/`
-- `test-app-basic/` - Simple deployment
-- `test-app-with-env/` - Environment variable testing
-- `test-app-disabled/` - Disabled project testing
-- `test-app-healthcheck/` - Docker healthcheck
-- `test-app-healthcheck-ssh/` - SSH healthcheck
-
-**VM fixtures:** `deployer/tests/integration/vm/fixtures/`
+**Fixtures:** `deployer/tests/integration/fixtures/`
 - `project-v1/`, `project-v2/`, `project-v2-broken/` - Update/rollback flow
 - `multi-backend/` - Comprehensive backend testing:
   - `zfs-basic/`, `zfs-webapp/` - ZFS-backed services
@@ -141,7 +89,6 @@ make vm-clean      # Full cleanup
 
 ```python
 @pytest.mark.integration  # All integration tests
-@pytest.mark.dind         # Docker-in-Docker tests
 @pytest.mark.vm           # VM-based tests
 @pytest.mark.zfs          # ZFS-specific tests
 @pytest.mark.btrfs        # Btrfs-specific tests
@@ -187,7 +134,6 @@ testpaths = ["deployer/tests"]
 python_files = "test_*.py"
 markers = [
     "integration: marks tests as integration tests",
-    "dind: marks tests that run against Docker-in-Docker",
     "vm: marks tests that run against QEMU VM",
     "zfs: marks tests that require ZFS filesystem",
     "btrfs: marks tests that require btrfs filesystem",
@@ -197,8 +143,8 @@ markers = [
 
 ### VM Configuration
 
-**Base config:** `deployer/tests/integration/vm/vm.conf`
-**Local overrides:** `deployer/tests/integration/vm/vm.conf.local`
+**Base config:** `deployer/tests/integration/vm.conf`
+**Local overrides:** `deployer/tests/integration/vm.conf.local`
 
 Key variables:
 ```bash
@@ -219,23 +165,16 @@ find . -name "*.egg-info" -type d
 ```
 Delete any found and rebuild dev container: `make dev-build`
 
-### DinD tests hang
-
-Check Docker daemon is running and has enough resources. Try cleanup:
-```bash
-make clean
-```
-
-### VM tests fail to connect
+### Integration tests fail to connect
 
 1. Check VM host is accessible: `ssh $VM_HOST_USER@$VM_HOST_ADDR`
 2. Check `vm.conf.local` exists and is configured
-3. Try manual cleanup: `make vm-local-cleanup`
+3. Try manual cleanup: `make test-integration-cleanup`
 
-### VM tests fail with storage errors
+### Integration tests fail with storage errors
 
 The VM may have residual state. Clean and retry:
 ```bash
-make vm-local-cleanup
-make vm-local
+make test-integration-cleanup
+make test-integration
 ```

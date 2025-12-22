@@ -44,8 +44,7 @@ python_files = "test_*.py"
 python_classes = "Test*"
 python_functions = "test_*"
 markers = [
-    "integration: marks tests as integration tests (require external infrastructure)",
-    "dind: marks tests that run against Docker-in-Docker container",
+    "integration: marks tests as integration tests (require VM infrastructure)",
     "vm: marks tests that run against QEMU VM",
     "zfs: marks tests that require ZFS filesystem",
     "btrfs: marks tests that require btrfs filesystem",
