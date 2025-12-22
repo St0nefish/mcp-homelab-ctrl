@@ -39,18 +39,20 @@ docker run --rm \
 
 ### Local Development
 
+**All development runs inside Docker containers.** Never install dependencies directly.
+
 ```bash
-# Install dependencies
-pip install -e .[dev]
+# Build dev container
+make dev-build
+
+# Interactive shell in dev container
+make dev-shell
 
 # Run type checks
-make typecheck
+make test-typecheck
 
 # Run tests
 make test
-
-# Development shell
-make dev-shell
 ```
 
 ## CLI Commands
@@ -121,15 +123,13 @@ Connection details for the target node:
 
 ### `nodes/{node}/{project}/deploy.json` (Project Config)
 
-Deployment configuration:
+Deployment configuration (ownership derived from storage config):
 
 ```json
 {
   "enabled": true,
   "pull": true,
   "path": "/fast/docker/data/myproject",
-  "owner": "stonefish",
-  "group": "stonefish",
   "priority": 1,
   "services": [],
   "zfs": {

@@ -2,7 +2,7 @@
 
 Complete reference for all configuration files and options.
 
-## File Locations
+## Directory Structure
 
 ```
 your-repo/
@@ -21,10 +21,11 @@ your-repo/
 
 **File:** `nodes/{node}/deploy.json`
 
-Defines SSH connection details for a target node.
+Defines SSH connection details and node-level settings.
 
 ```json
 {
+  "enabled": true,
   "host": "192.168.1.100",
   "user": "deploy",
   "port": 22
@@ -35,6 +36,7 @@ Defines SSH connection details for a target node.
 
 | Field | Type | Required | Default | Description |
 |-------|------|----------|---------|-------------|
+| `enabled` | bool | No | `true` | Deploy to this node (false = skip all deployments) |
 | `host` | string | Yes | - | Target host IP or hostname |
 | `user` | string | Yes | - | SSH user for deployment |
 | `port` | int | No | `22` | SSH port |
@@ -43,46 +45,23 @@ Defines SSH connection details for a target node.
 
 **File:** `nodes/{node}/{project}/deploy.json`
 
-Defines deployment settings for a project.
+Defines deployment settings for a project. **Ownership is derived from storage configuration** (ZFS datasets, Btrfs subvolumes, or directories).
 
-### Minimal Example
-
-```json
-{
-  "path": "/opt/docker/myproject",
-  "owner": "deploy",
-  "group": "deploy"
-}
-```
-
-### Full Example
-
-```json
-{
-  "enabled": true,
-  "pull": true,
-  "path": "/opt/docker/myproject",
-  "owner": "deploy",
-  "group": "deploy",
-  "priority": 1,
-  "services": [],
-  "datasets": []
-}
-```
-
-### Fields
+### Core Fields
 
 | Field | Type | Required | Default | Description |
 |-------|------|----------|---------|-------------|
 | `enabled` | bool | No | `true` | Whether to deploy this project |
+| `sync_only` | bool | No | `false` | Sync files only, skip docker compose up |
 | `pull` | bool | No | `true` | Pull latest images before deploying |
 | `path` | string | Yes | - | Deployment path on target host |
-| `owner` | string | Yes | - | Directory owner |
-| `group` | string | Yes | - | Directory group |
 | `priority` | int | No | `1` | Deployment order (lower = earlier) |
 | `services` | string[] | No | `[]` | Services to deploy (empty = all) |
-| `zfs` | ZFSConfig | No | `null` | ZFS dataset and snapshot configuration |
-| `btrfs` | BtrfsConfig | No | `null` | Btrfs subvolume and snapshot configuration |
+| `zfs` | ZFSConfig | No | - | ZFS dataset configuration |
+| `btrfs` | BtrfsConfig | No | - | Btrfs subvolume configuration |
+| `directories` | DirectoriesConfig | No | - | Plain directory configuration |
+| `files` | FilePermissionConfig[] | No | `[]` | Per-file permission overrides |
+| `healthcheck` | HealthcheckConfig | No | - | Healthcheck configuration |
 
 ### Priority
 
@@ -106,19 +85,34 @@ Deploy only specific services from your compose file:
 
 Empty array (default) deploys all services.
 
-## ZFS Configuration
+### Sync-Only Mode
 
-**Field:** `zfs` in project deploy.json
-
-Automatically creates ZFS datasets before deployment and manages snapshots for rollback.
+For services like Gitea that shouldn't be restarted during config updates:
 
 ```json
 {
+  "sync_only": true
+}
+```
+
+This syncs files and environment variables but skips `docker compose up`.
+
+## Storage Backends
+
+You must configure **one** storage backend per project. Ownership is derived from the first configured storage entry.
+
+### ZFS Configuration
+
+For projects requiring ZFS datasets with snapshot-based rollback:
+
+```json
+{
+  "path": "/tank/docker/media",
   "zfs": {
     "datasets": [
       {
-        "name": "tank/media/movies",
-        "mountpoint": "/tank/media/movies",
+        "name": "tank/media/data",
+        "mountpoint": "/tank/media/data",
         "owner": "media",
         "group": "media",
         "properties": {
@@ -136,24 +130,24 @@ Automatically creates ZFS datasets before deployment and manages snapshots for r
 }
 ```
 
-### ZFSConfig Fields
+#### ZFSConfig Fields
 
 | Field | Type | Required | Default | Description |
 |-------|------|----------|---------|-------------|
 | `datasets` | DatasetConfig[] | No | `[]` | ZFS datasets to create |
-| `snapshots` | SnapshotConfig | No | `{keep: 5, prefix: "deploy"}` | Snapshot retention settings |
+| `snapshots` | SnapshotConfig | No | see below | Snapshot retention settings |
 
-### Dataset Fields
+#### Dataset Fields
 
 | Field | Type | Required | Default | Description |
 |-------|------|----------|---------|-------------|
-| `name` | string | Yes | - | ZFS dataset name |
+| `name` | string | Yes | - | ZFS dataset name (e.g., `tank/media`) |
 | `mountpoint` | string | Yes | - | Mount path |
 | `owner` | string | No | `root` | Mountpoint owner |
 | `group` | string | No | `root` | Mountpoint group |
 | `properties` | object | No | `{}` | ZFS properties |
 
-### Common ZFS Properties
+#### Common ZFS Properties
 
 | Property | Example | Description |
 |----------|---------|-------------|
@@ -163,14 +157,13 @@ Automatically creates ZFS datasets before deployment and manages snapshots for r
 | `atime` | `off` | Disable access time updates |
 | `xattr` | `sa` | Store xattrs in inodes |
 
-## Btrfs Configuration
+### Btrfs Configuration
 
-**Field:** `btrfs` in project deploy.json
-
-Automatically creates Btrfs subvolumes before deployment and manages snapshots for rollback.
+For projects requiring Btrfs subvolumes with snapshot-based rollback:
 
 ```json
 {
+  "path": "/data/docker/myapp",
   "btrfs": {
     "subvolumes": [
       {
@@ -187,14 +180,14 @@ Automatically creates Btrfs subvolumes before deployment and manages snapshots f
 }
 ```
 
-### BtrfsConfig Fields
+#### BtrfsConfig Fields
 
 | Field | Type | Required | Default | Description |
 |-------|------|----------|---------|-------------|
 | `subvolumes` | SubvolumeConfig[] | No | `[]` | Btrfs subvolumes to create |
-| `snapshots` | SnapshotConfig | No | `{keep: 5, prefix: "deploy"}` | Snapshot retention settings |
+| `snapshots` | SnapshotConfig | No | see below | Snapshot retention settings |
 
-### Subvolume Fields
+#### Subvolume Fields
 
 | Field | Type | Required | Default | Description |
 |-------|------|----------|---------|-------------|
@@ -202,7 +195,7 @@ Automatically creates Btrfs subvolumes before deployment and manages snapshots f
 | `owner` | string | No | `root` | Directory owner |
 | `group` | string | No | `root` | Directory group |
 
-### Snapshot Storage
+#### Snapshot Storage
 
 Btrfs snapshots are stored in a `.snapshots` subdirectory within each subvolume:
 
@@ -214,17 +207,161 @@ Btrfs snapshots are stored in a `.snapshots` subdirectory within each subvolume:
 └── ... (application data)
 ```
 
-## Snapshot Configuration (Shared)
+### Directory Configuration
 
-Both ZFS and Btrfs use the same snapshot retention settings:
+For projects without ZFS/Btrfs. **No snapshot support** - uses git-based rollback.
+
+```json
+{
+  "path": "/opt/docker/myapp",
+  "directories": {
+    "paths": [
+      {
+        "path": "/opt/docker/myapp",
+        "owner": "deploy",
+        "group": "deploy"
+      },
+      {
+        "path": "/opt/docker/myapp/data",
+        "owner": "app",
+        "group": "app",
+        "mode": "700"
+      }
+    ]
+  }
+}
+```
+
+#### DirectoriesConfig Fields
+
+| Field | Type | Required | Default | Description |
+|-------|------|----------|---------|-------------|
+| `paths` | DirectoryConfig[] | No | `[]` | Directories to create |
+
+#### Directory Fields
+
+| Field | Type | Required | Default | Description |
+|-------|------|----------|---------|-------------|
+| `path` | string | Yes | - | Directory path |
+| `owner` | string | No | `root` | Directory owner |
+| `group` | string | No | `root` | Directory group |
+| `mode` | string | No | `755` | Directory permissions (octal) |
+
+## Snapshot Configuration
+
+Shared by ZFS and Btrfs backends:
 
 | Field | Type | Required | Default | Description |
 |-------|------|----------|---------|-------------|
 | `keep` | int | No | `5` | Number of deploy snapshots to retain |
-| `prefix` | string | No | `"deploy"` | Snapshot name prefix |
+| `prefix` | string | No | `deploy` | Snapshot name prefix |
 
 Snapshots are named: `{prefix}-{git_sha_short}-{timestamp}`
+
 Example: `deploy-a1b2c3d-20250127T143022`
+
+## File Permission Overrides
+
+Override permissions for specific files after rsync:
+
+```json
+{
+  "files": [
+    { "path": "docker-compose.yml", "owner": "root", "group": "docker" },
+    { "path": "config/secrets.env", "mode": "600" },
+    { "path": "scripts/init.sh", "owner": "root", "mode": "755" }
+  ]
+}
+```
+
+| Field | Type | Required | Default | Description |
+|-------|------|----------|---------|-------------|
+| `path` | string | Yes | - | Relative path within project |
+| `owner` | string | No | - | File owner (null = use default) |
+| `group` | string | No | - | File group (null = use default) |
+| `mode` | string | No | - | File permissions (null = use default) |
+
+## Healthcheck Configuration
+
+Healthchecks enable automatic rollback on deployment failure.
+
+### Docker Healthcheck
+
+Uses the container's built-in `HEALTHCHECK` directive:
+
+```json
+{
+  "healthcheck": {
+    "type": "docker",
+    "timeout": 60,
+    "interval": 2
+  }
+}
+```
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `timeout` | int | `60` | Max seconds to wait for healthy |
+| `interval` | int | `2` | Seconds between health checks |
+
+### Container Healthcheck
+
+Spin up a sidecar container to run healthcheck command:
+
+```json
+{
+  "healthcheck": {
+    "type": "container",
+    "image": "curlimages/curl",
+    "command": "curl -f http://web:8080/health",
+    "network": "myapp_default",
+    "timeout": 30,
+    "retries": 3,
+    "interval": 2,
+    "start_period": 5
+  }
+}
+```
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `image` | string | required | Container image |
+| `command` | string | required | Command to run |
+| `network` | string | null | Docker network to attach to |
+| `timeout` | int | `30` | Max seconds for command |
+| `retries` | int | `1` | Number of attempts |
+| `interval` | int | `2` | Seconds between retries |
+| `start_period` | int | `0` | Seconds to wait before first check |
+
+### Command Healthcheck
+
+Run a local command (from CI environment):
+
+```json
+{
+  "healthcheck": {
+    "type": "command",
+    "command": "curl -f http://myserver:8080/health",
+    "timeout": 30,
+    "retries": 3
+  }
+}
+```
+
+### Command SSH Healthcheck
+
+SSH to remote node and run healthcheck:
+
+```json
+{
+  "healthcheck": {
+    "type": "command-ssh",
+    "command": "docker exec myapp curl -f http://localhost:8080/health",
+    "timeout": 30,
+    "retries": 3
+  }
+}
+```
 
 ## Environment Variables
 
@@ -253,8 +390,6 @@ line2"
 
 ### Auto-Injected Variables
 
-These are automatically added to the merged `.env`:
-
 | Variable | Source | Description |
 |----------|--------|-------------|
 | `PROJECT_BASE_PATH` | deploy.json `path` | Deployment directory |
@@ -270,72 +405,14 @@ All `.env` files can be encrypted:
 
 Set `GIT_CRYPT_KEY` in CI and run `unlock-secrets` before deployment.
 
-## Docker Compose File
+## Complete Examples
 
-**File:** `nodes/{node}/{project}/docker-compose.yml`
-
-Standard Docker Compose format. Reference environment variables with `${VAR}`:
-
-```yaml
-services:
-  app:
-    image: myapp:latest
-    environment:
-      - DATABASE_URL=${DATABASE_URL}
-    volumes:
-      - ${PROJECT_BASE_PATH}/data:/data
-```
-
-### Validation
-
-Compose files are validated before deployment using `docker compose config`. Missing variables referenced with `${VAR}` will cause validation warnings but not failures (they're provided at runtime via `.env`).
-
-## Examples
-
-### Simple Web App
-
-```
-nodes/webserver/webapp/
-├── deploy.json
-├── project.env
-└── docker-compose.yml
-```
-
-**deploy.json:**
-```json
-{
-  "path": "/opt/docker/webapp",
-  "owner": "www-data",
-  "group": "www-data"
-}
-```
-
-**project.env:**
-```bash
-NODE_ENV=production
-PORT=3000
-```
-
-**docker-compose.yml:**
-```yaml
-services:
-  app:
-    image: node:20-alpine
-    working_dir: /app
-    environment:
-      - NODE_ENV=${NODE_ENV}
-      - PORT=${PORT}
-    ports:
-      - "${PORT}:${PORT}"
-```
-
-### Database with ZFS
+### ZFS-backed Database
 
 ```json
 {
+  "enabled": true,
   "path": "/tank/docker/postgres",
-  "owner": "postgres",
-  "group": "postgres",
   "priority": 0,
   "zfs": {
     "datasets": [
@@ -350,41 +427,78 @@ services:
           "atime": "off"
         }
       }
-    ]
+    ],
+    "snapshots": { "keep": 10, "prefix": "deploy" }
+  },
+  "healthcheck": {
+    "type": "command-ssh",
+    "command": "docker exec postgres pg_isready -U postgres",
+    "timeout": 60,
+    "retries": 5,
+    "interval": 5
   }
 }
 ```
 
-### Application with Btrfs
+### Btrfs-backed Web Application
 
 ```json
 {
-  "path": "/data/docker/myapp",
-  "owner": "app",
-  "group": "app",
+  "enabled": true,
+  "path": "/data/docker/webapp",
   "btrfs": {
     "subvolumes": [
       {
-        "path": "/data/myapp/uploads",
-        "owner": "app",
-        "group": "app"
+        "path": "/data/webapp/uploads",
+        "owner": "www-data",
+        "group": "www-data"
+      }
+    ]
+  },
+  "healthcheck": {
+    "type": "docker",
+    "timeout": 120
+  }
+}
+```
+
+### Simple Directory-based Service
+
+```json
+{
+  "enabled": true,
+  "path": "/opt/docker/nginx",
+  "directories": {
+    "paths": [
+      {
+        "path": "/opt/docker/nginx",
+        "owner": "root",
+        "group": "docker"
+      }
+    ]
+  },
+  "files": [
+    { "path": "nginx.conf", "mode": "644" }
+  ]
+}
+```
+
+### Sync-Only Service (Gitea)
+
+```json
+{
+  "enabled": true,
+  "sync_only": true,
+  "path": "/data/docker/gitea",
+  "zfs": {
+    "datasets": [
+      {
+        "name": "tank/gitea",
+        "mountpoint": "/data/gitea",
+        "owner": "git",
+        "group": "git"
       }
     ]
   }
 }
 ```
-
-### Multi-Service with Selection
-
-Deploy only specific services:
-
-```json
-{
-  "path": "/opt/docker/stack",
-  "owner": "deploy",
-  "group": "deploy",
-  "services": ["frontend", "api"]
-}
-```
-
-This deploys only `frontend` and `api` services, skipping others in the compose file.

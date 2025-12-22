@@ -1,6 +1,6 @@
 # CLI Reference
 
-Complete reference for all homelab-deploy commands.
+Complete reference for all `homelab-deploy` commands.
 
 ## Global Options
 
@@ -30,9 +30,13 @@ homelab-deploy deploy project <node> <project> [options]
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `--mode` | `fast` | Deployment mode: `fast` or `blue-green` |
-| `--pull` | from config | Pull latest images before deploying |
-| `--no-pull` | - | Skip image pulling |
+| `--pull / --no-pull` | from config | Pull latest images before deploying |
+| `--dry-run` | false | Show what would be deployed without making changes |
+| `--base-dir PATH` | cwd | Base directory containing `nodes/` |
+| `--ssh-key PATH` | SSH agent | Path to SSH private key file |
+| `--no-strict-host-check` | false | Disable SSH strict host key checking |
+| `--host HOST` | from config | Override SSH host |
+| `--port PORT` | from config | Override SSH port |
 
 **Examples:**
 
@@ -46,8 +50,14 @@ homelab-deploy deploy project myserver nginx --pull
 # Skip pulling (use cached images)
 homelab-deploy deploy project myserver nginx --no-pull
 
-# Blue-green deployment (zero downtime)
-homelab-deploy deploy project myserver nginx --mode blue-green
+# Dry run (preview changes)
+homelab-deploy deploy project myserver nginx --dry-run
+
+# Use specific SSH key
+homelab-deploy deploy project myserver nginx --ssh-key ~/.ssh/deploy_key
+
+# Override host for testing
+homelab-deploy deploy project myserver nginx --host 192.168.1.100 --port 2222
 ```
 
 ### deploy node
@@ -68,8 +78,14 @@ homelab-deploy deploy node <node> [options]
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `--pull` | from config | Pull latest images for all projects |
-| `--no-pull` | - | Skip image pulling for all projects |
+| `--pull / --no-pull` | from config | Pull latest images for all projects |
+| `--dry-run` | false | Show what would be deployed without making changes |
+| `--ci` | false | Enable CI mode with state tracking |
+| `--base-dir PATH` | cwd | Base directory containing `nodes/` |
+| `--ssh-key PATH` | SSH agent | Path to SSH private key file |
+| `--no-strict-host-check` | false | Disable SSH strict host key checking |
+| `--host HOST` | from config | Override SSH host |
+| `--port PORT` | from config | Override SSH port |
 
 **Examples:**
 
@@ -79,22 +95,42 @@ homelab-deploy deploy node myserver
 
 # Deploy all, forcing image pulls
 homelab-deploy deploy node myserver --pull
+
+# CI mode with state tracking
+homelab-deploy deploy node myserver --ci
+
+# Dry run to preview changes
+homelab-deploy deploy node myserver --dry-run
 ```
 
 **Behavior:**
 
 1. Discovers all projects in `nodes/{node}/*/`
-2. Filters to `enabled: true` projects
+2. Filters to `enabled: true` projects (also checks node `enabled`)
 3. Sorts by `priority` (ascending), then alphabetically
 4. Deploys each project sequentially
 5. Stops on first failure
+
+**CI Mode (`--ci`):**
+
+When `--ci` is enabled:
+- Tracks deployment state via Gitea commit statuses
+- Skips projects whose files haven't changed since last successful deploy
+- Propagates previous status forward to new commits
+- Probes baseline health for long-running projects without previous status
+
+Requires environment variables:
+- `GITEA_URL` - Gitea server URL
+- `GITEA_OWNER` - Repository owner
+- `GITEA_REPO` - Repository name
+- `GITEA_TOKEN` - API token with commit status permissions
 
 ### validate
 
 Validate a project's docker-compose.yml syntax.
 
 ```bash
-homelab-deploy validate <node> <project>
+homelab-deploy validate <node> <project> [options]
 ```
 
 **Arguments:**
@@ -104,15 +140,22 @@ homelab-deploy validate <node> <project>
 | `node` | Node name |
 | `project` | Project name |
 
+**Options:**
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `--base-dir PATH` | cwd | Base directory containing `nodes/` |
+
 **Examples:**
 
 ```bash
 homelab-deploy validate myserver nginx
+homelab-deploy validate myserver nginx --base-dir /path/to/config
 ```
 
 **Behavior:**
 
-Runs `docker compose config --quiet` to validate syntax. Missing environment variables show warnings but don't fail validation (they're provided at runtime).
+Runs `docker compose config --quiet` to validate syntax. Missing environment variables show warnings but don't fail validation (they're provided at runtime via `.env`).
 
 ### setup-ssh
 
@@ -209,6 +252,10 @@ git-crypt export-key /tmp/key && base64 < /tmp/key && rm /tmp/key
 | `SSH_KEY` | `setup-ssh` | SSH private key content |
 | `SSH_AUTH_SOCK` | all | SSH agent socket path |
 | `GIT_CRYPT_KEY` | `unlock-secrets` | Base64-encoded git-crypt key |
+| `GITEA_URL` | `deploy node --ci` | Gitea server URL |
+| `GITEA_OWNER` | `deploy node --ci` | Repository owner |
+| `GITEA_REPO` | `deploy node --ci` | Repository name |
+| `GITEA_TOKEN` | `deploy node --ci` | Gitea API token |
 
 ## Docker Usage
 
@@ -236,6 +283,17 @@ docker run --rm \
   -e GIT_CRYPT_KEY="base64..." \
   homelab-deployer:latest \
   homelab-deploy unlock-secrets
+
+# CI mode with Gitea integration
+docker run --rm \
+  -v $PWD:/workspace \
+  -e SSH_KEY="$SSH_KEY" \
+  -e GITEA_URL="$GITEA_URL" \
+  -e GITEA_OWNER="$GITEA_OWNER" \
+  -e GITEA_REPO="$GITEA_REPO" \
+  -e GITEA_TOKEN="$GITEA_TOKEN" \
+  homelab-deployer:latest \
+  homelab-deploy deploy node myserver --ci
 ```
 
 ## Deployment Flow
@@ -243,10 +301,15 @@ docker run --rm \
 When running `deploy project`, the following steps execute:
 
 1. **Validate** - Check docker-compose.yml syntax
-2. **Prepare ZFS** - Create datasets if configured
-3. **Prepare Directory** - Create deployment path with correct ownership
-4. **Sync Files** - rsync project files to target
-5. **Merge Environment** - Combine env files into `.env`
-6. **Deploy** - Run `docker compose up -d`
+2. **Pre-healthcheck** - Establish baseline (if configured)
+3. **Prepare storage** - Create ZFS datasets / Btrfs subvolumes / directories
+4. **Snapshot** - Create pre-deploy snapshot (if healthy and supported)
+5. **Prepare directory** - Create deployment path with ownership
+6. **Merge environment** - Combine env files into `.env`
+7. **Sync files** - rsync project files to target
+8. **Write .env** - Write merged environment file
+9. **Deploy** - Run `docker compose up -d`
+10. **Post-healthcheck** - Verify health, rollback if failed
+11. **Cleanup** - Remove old snapshots
 
 Each step logs progress. Deployment stops on first error.

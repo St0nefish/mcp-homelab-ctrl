@@ -45,15 +45,22 @@ Create `nodes/myserver/nginx/deploy.json`:
 {
   "enabled": true,
   "path": "/opt/docker/nginx",
-  "owner": "deploy",
-  "group": "deploy"
+  "directories": {
+    "paths": [
+      {
+        "path": "/opt/docker/nginx",
+        "owner": "deploy",
+        "group": "deploy"
+      }
+    ]
+  }
 }
 ```
 
 Fields:
 - `enabled`: Set to `false` to skip this project during node deploys
 - `path`: Where files will be deployed on the target server
-- `owner`/`group`: Ownership for the deployment directory
+- `directories.paths`: Directory configuration with ownership (or use `zfs` or `btrfs` for snapshot support)
 
 ## Step 3: Create Docker Compose File
 
@@ -173,9 +180,12 @@ Projects deploy in priority order (lower number = earlier):
 {
   "enabled": true,
   "path": "/opt/docker/database",
-  "owner": "deploy",
-  "group": "deploy",
-  "priority": 0
+  "priority": 0,
+  "directories": {
+    "paths": [
+      { "path": "/opt/docker/database", "owner": "deploy", "group": "deploy" }
+    ]
+  }
 }
 ```
 
@@ -183,30 +193,34 @@ Default priority is 1. Use priority 0 for infrastructure (databases, etc.) that 
 
 ## ZFS Dataset Management
 
-For projects requiring ZFS datasets:
+For projects requiring ZFS datasets with snapshot-based rollback:
 
 ```json
 {
   "enabled": true,
   "path": "/tank/docker/media",
-  "owner": "media",
-  "group": "media",
-  "datasets": [
-    {
-      "name": "tank/media",
-      "mountpoint": "/tank/media",
-      "owner": "media",
-      "group": "media",
-      "properties": {
-        "compression": "lz4",
-        "quota": "1T"
+  "zfs": {
+    "datasets": [
+      {
+        "name": "tank/media",
+        "mountpoint": "/tank/media",
+        "owner": "media",
+        "group": "media",
+        "properties": {
+          "compression": "lz4",
+          "quota": "1T"
+        }
       }
+    ],
+    "snapshots": {
+      "keep": 5,
+      "prefix": "deploy"
     }
-  ]
+  }
 }
 ```
 
-Datasets are created automatically if they don't exist.
+Datasets are created automatically if they don't exist. Snapshots enable automatic rollback on failed deployments.
 
 ## CI/CD Integration
 
@@ -248,3 +262,5 @@ jobs:
 
 - [Configuration Reference](configuration.md) - All deploy.json options
 - [CLI Reference](cli.md) - All commands and flags
+- [Testing Guide](testing.md) - How to run tests
+- [Architecture](architecture.md) - Codebase design and patterns
