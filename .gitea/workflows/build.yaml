@@ -171,29 +171,36 @@ jobs:
           echo "version=${NEW_VERSION}" >> $GITHUB_OUTPUT
           echo "New base image version: ${NEW_VERSION}"
 
-      - name: Copy packer files to host
-        if: steps.check.outputs.changed == 'true'
-        run: |
-          ssh ${VM_HOST_USER}@${VM_HOST_ADDR} "mkdir -p ~/packer-build"
-          scp -r deployer/tests/integration/packer/* ${VM_HOST_USER}@${VM_HOST_ADDR}:~/packer-build/
-
       - name: Build base image with packer
         if: steps.check.outputs.changed == 'true'
         timeout-minutes: 30
         run: |
+          set -euo pipefail
+          IMAGE_NAME="base-ubuntu-zfs-${{ steps.version.outputs.version }}"
+
+          # Create temp build dir on remote host
+          BUILD_DIR=$(ssh ${VM_HOST_USER}@${VM_HOST_ADDR} "mktemp -d")
+          echo "BUILD_DIR=${BUILD_DIR}" >> $GITHUB_ENV
+
+          # Copy packer files
+          scp -r deployer/tests/integration/packer/* ${VM_HOST_USER}@${VM_HOST_ADDR}:${BUILD_DIR}/
+
+          # Build and move to final location
           ssh ${VM_HOST_USER}@${VM_HOST_ADDR} "
-            cd ~/packer-build
+            set -euo pipefail
+            cd ${BUILD_DIR}
             packer init .
             packer build \
-              -var 'output_directory=${VM_IMAGE_DIR}' \
-              -var 'image_name=base-ubuntu-zfs-${{ steps.version.outputs.version }}' \
+              -var 'output_directory=output' \
+              -var 'image_name=${IMAGE_NAME}' \
               .
+            mv output/${IMAGE_NAME}.qcow2 ${VM_IMAGE_DIR}/
           "
 
-      - name: Cleanup build files
+      - name: Cleanup build directory
         if: always() && steps.check.outputs.changed == 'true'
         run: |
-          ssh ${VM_HOST_USER}@${VM_HOST_ADDR} "rm -rf ~/packer-build" || true
+          ssh ${VM_HOST_USER}@${VM_HOST_ADDR} "rm -rf ${BUILD_DIR}" || true
 
   integration-tests:
     runs-on: ubuntu-latest
