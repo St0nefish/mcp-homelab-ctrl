@@ -189,6 +189,36 @@ class TestDeployAll:
         # Should not raise, just warn
         deployer.deploy_all()
 
+    def test_deploy_all_disabled_node(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """Test that deploy_all returns early when node is disabled."""
+        node_dir = tmp_path / "nodes" / "testnode"
+        node_dir.mkdir(parents=True)
+        (node_dir / "deploy.json").write_text(
+            '{"host": "test.example.com", "user": "deploy", "enabled": false}'
+        )
+
+        # Create a project that would normally be deployed
+        proj_dir = node_dir / "webapp"
+        proj_dir.mkdir(parents=True)
+        (proj_dir / "docker-compose.yml").write_text("version: '3'")
+        (proj_dir / "deploy.json").write_text(
+            '{"priority": 10, "enabled": true, "path": "/opt/webapp", '
+            '"directories": {"paths": [{"path": "/opt/webapp", "owner": "app", "group": "app"}]}}'
+        )
+
+        deployer = NodeDeployer(make_config(tmp_path))
+
+        with patch("deployer.node_deployment.Deployer") as mock_deployer_class:
+            deployer.deploy_all()
+            # Deployer should never be called for a disabled node
+            mock_deployer_class.assert_not_called()
+
+        captured = capsys.readouterr()
+        assert "disabled" in captured.out.lower()
+        assert "testnode" in captured.out
+
     def test_deploy_all_skips_disabled(self, tmp_path: Path) -> None:
         """Test that disabled projects are skipped."""
         node_dir = tmp_path / "nodes" / "testnode"

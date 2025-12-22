@@ -21,6 +21,7 @@ class NodeConfig(BaseModel):
 
     model_config = ConfigDict(strict=True, frozen=True)
 
+    enabled: bool = Field(default=True, description="Whether node should be deployed to")
     host: str = Field(..., description="Target host IP or hostname")
     user: str = Field(..., description="SSH user for deployment")
     port: int = Field(default=22, description="SSH port (default: 22)")

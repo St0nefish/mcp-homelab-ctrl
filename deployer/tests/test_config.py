@@ -36,6 +36,18 @@ class TestNodeConfig:
         assert config.host == "198.18.2.10"
         assert config.user == "stonefish"
 
+    def test_node_config_enabled_default(self) -> None:
+        """Test that enabled defaults to True."""
+        config = NodeConfig(host="198.18.2.10", user="stonefish")
+
+        assert config.enabled is True
+
+    def test_node_config_enabled_false(self) -> None:
+        """Test setting enabled to False."""
+        config = NodeConfig(host="198.18.2.10", user="stonefish", enabled=False)
+
+        assert config.enabled is False
+
     def test_node_config_from_file(self) -> None:
         """Test loading node config from JSON file."""
         with tempfile.NamedTemporaryFile(
@@ -48,6 +60,23 @@ class TestNodeConfig:
             config = NodeConfig.from_file(temp_path)
             assert config.host == "198.18.2.20"
             assert config.user == "admin"
+            assert config.enabled is True  # Default
+        finally:
+            temp_path.unlink()
+
+    def test_node_config_from_file_disabled(self) -> None:
+        """Test loading disabled node config from JSON file."""
+        with tempfile.NamedTemporaryFile(
+            mode="w", suffix=".json", delete=False
+        ) as f:
+            json.dump({"host": "198.18.2.20", "user": "admin", "enabled": False}, f)
+            temp_path = Path(f.name)
+
+        try:
+            config = NodeConfig.from_file(temp_path)
+            assert config.host == "198.18.2.20"
+            assert config.user == "admin"
+            assert config.enabled is False
         finally:
             temp_path.unlink()
 

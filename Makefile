@@ -1,5 +1,6 @@
 .PHONY: dev-build dev-shell test test-typecheck test-unit test-integration clean \
-        vm-test vm-build vm-boot vm-pytest vm-stop vm-shell vm-clean vm-local
+        vm-test vm-build vm-boot vm-pytest vm-stop vm-shell vm-clean \
+        vm-local vm-local-test vm-local-shell vm-local-nocleanup vm-local-cleanup
 
 dev-build:
 	docker compose -f docker-compose.dev.yml build
@@ -30,16 +31,17 @@ clean:
 	find . -type d -name __pycache__ -exec rm -rf {} +
 	find . -type f -name "*.pyc" -delete
 
-# VM-based integration tests (for ZFS/btrfs rollback testing)
-# Local: Set VM_HOST=localhost in vm.conf.local (requires KVM access)
-# Remote: Set VM_HOST, VM_USER, VM_SSH_KEY in vm.conf.local
+# =============================================================================
+# CI VM testing (used by Gitea Actions on charlie)
+# These targets are for CI pipeline - use vm-local-* targets for local dev
+# =============================================================================
+
 vm-test:
 	./deployer/tests/integration/vm/vm-test.sh
 
 vm-build:
 	./deployer/tests/integration/vm/vm-test.sh --build-only
 
-# Separate lifecycle steps for debugging
 vm-boot:
 	./deployer/tests/integration/vm/vm-test.sh --boot
 
@@ -55,7 +57,27 @@ vm-shell:
 vm-clean:
 	./deployer/tests/integration/vm/vm-test.sh --clean-all
 
-# Local VM testing (boots fresh VM, runs tests, cleans up)
+# =============================================================================
+# Local VM testing (from any machine that can reach charlie)
 # Requires vm.conf.local configured for your environment
+# =============================================================================
+
+# Run all VM integration tests locally
 vm-local:
 	./deployer/tests/integration/vm/vm-local-test.sh
+
+# Run specific test file: make vm-local-test TEST=multi_backend
+vm-local-test:
+	./deployer/tests/integration/vm/vm-local-test.sh $(TEST)
+
+# Boot VM and get interactive shell (for debugging)
+vm-local-shell:
+	./deployer/tests/integration/vm/vm-local-test.sh --shell
+
+# Keep VM running after tests (for inspection)
+vm-local-nocleanup:
+	./deployer/tests/integration/vm/vm-local-test.sh --no-cleanup
+
+# Clean up any leftover VMs/containers from failed local runs
+vm-local-cleanup:
+	./deployer/tests/integration/vm/vm-local-teardown.sh
