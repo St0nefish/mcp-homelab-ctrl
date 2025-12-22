@@ -80,6 +80,7 @@ rm -f /etc/netplan/50-cloud-init.yaml
 #   eth-lan (MAC 52:54:00:00:00:02): tap+bridge, external LAN DHCP - preferred for routing
 # MACs are hardcoded in vm-test.sh QEMU args.
 # Route metrics: lower = preferred. eth-lan (200) wins over eth-internal (300).
+# Note: networkd requires route-metric in both dhcp4 and dhcp6 overrides.
 cat > /etc/netplan/99-vm-network.yaml << 'EOF'
 network:
   version: 2
@@ -92,6 +93,8 @@ network:
       dhcp-identifier: mac
       dhcp4-overrides:
         route-metric: 300
+      dhcp6-overrides:
+        route-metric: 300
     eth-lan:
       match:
         macaddress: "52:54:00:00:00:02"
@@ -99,6 +102,8 @@ network:
       dhcp4: true
       dhcp-identifier: mac
       dhcp4-overrides:
+        route-metric: 200
+      dhcp6-overrides:
         route-metric: 200
       optional: true
 EOF
