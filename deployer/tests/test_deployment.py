@@ -155,6 +155,38 @@ class TestDeploy:
             mock_ssh.return_value.rsync.assert_not_called()
             mock_ssh.return_value.run_remote.assert_not_called()
 
+    def test_deploy_disabled_node_skips(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """Test that disabled nodes skip deployment."""
+        root = create_test_configs(tmp_path)
+
+        # Update node config to disabled
+        node_config = root / "nodes" / "testnode" / "deploy.json"
+        node_config.write_text(json.dumps({
+            "host": "192.168.1.100",
+            "user": "testuser",
+            "port": 22,
+            "enabled": False,
+        }))
+
+        with patch("deployer.deployment.SSHClient") as mock_ssh:
+            deployer = Deployer(make_config(root))
+
+            # Should not raise, just skip
+            result = deployer.deploy()
+
+            # Should return empty dict
+            assert result == {}
+
+            # SSH should not be used for deployment
+            mock_ssh.return_value.rsync.assert_not_called()
+            mock_ssh.return_value.run_remote.assert_not_called()
+
+        captured = capsys.readouterr()
+        assert "disabled" in captured.out.lower()
+        assert "testnode" in captured.out
+
     def test_deploy_calls_validator(self, tmp_path: Path) -> None:
         """Test that validator is called first."""
         root = create_test_configs(tmp_path)

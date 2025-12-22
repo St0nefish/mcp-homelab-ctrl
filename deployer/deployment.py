@@ -119,6 +119,11 @@ class Deployer:
         Raises:
             SystemExit: If deployment fails at any step
         """
+        if not self._node_config.enabled:
+            log_info(f"Node {self._node} is disabled")
+            log_info("Skipping deployment")
+            return {}
+
         if not self._project_config.enabled:
             log_info(f"Project {self._node}/{self._project} is disabled")
             log_info("Skipping deployment")

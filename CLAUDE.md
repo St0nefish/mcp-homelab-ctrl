@@ -2,41 +2,53 @@
 
 ## Development
 
-All development tasks run inside Docker containers. Never run pytest, mypy, or other tools directly on the host.
+**IMPORTANT: All development runs inside Docker containers. Never install dependencies or run Python tools on the host.**
 
-### Testing
+- No `pip install` on host - all dependencies are in containers
+- No `pytest`, `mypy`, or any Python tools directly on host
+- Use `make` targets which run everything in containers
+- If you see `*.egg-info` directories, delete them - they indicate accidental local installs
+
+### Unit Tests
 ```bash
-make test              # Run all tests (unit + integration)
 make test-typecheck    # Run mypy type checking
-make test-unit         # Run unit tests only (includes typecheck)
-make test-integration  # Run integration tests (DinD)
+make test-unit         # Run unit tests (includes typecheck)
+```
+
+### Integration Tests (DinD)
+
+Basic integration tests using Docker-in-Docker (no real ZFS/Btrfs):
+```bash
+make test-integration  # Run DinD integration tests
+make test              # Run all tests (unit + DinD integration)
 ```
 
 ### VM Integration Tests
 
-VM tests validate against real ZFS/Btrfs filesystems using a QEMU VM hosted on charlie.
-Uses the same docker-compose infrastructure as CI (docker-compose.vm-test.yml) - builds
-deployer image locally, starts deployer-test container, runs pytest via docker exec.
+VM tests validate against real ZFS/Btrfs filesystems using a QEMU VM on charlie.
+Two paths depending on where you're running from:
 
+**Local development (from bravo or any machine with charlie access):**
 ```bash
-# Run all VM tests (boots fresh VM, builds image, runs tests, cleans up)
-make vm-local
-
-# Run specific test file (with or without test_ prefix)
-./deployer/tests/integration/vm/vm-local-test.sh test_multi_backend
-./deployer/tests/integration/vm/vm-local-test.sh test_zfs
-./deployer/tests/integration/vm/vm-local-test.sh deployment  # also works without test_
-
-# Boot VM and get shell access (for debugging)
-./deployer/tests/integration/vm/vm-local-test.sh --shell
-
-# Keep VM running after tests (skip cleanup)
-./deployer/tests/integration/vm/vm-local-test.sh --no-cleanup
+make vm-local                    # Run all VM tests
+make vm-local-test TEST=zfs      # Run specific test (zfs, btrfs, multi_backend, deployment)
+make vm-local-shell              # Boot VM and get shell (for debugging)
+make vm-local-nocleanup          # Run tests but keep VM running after
+make vm-local-cleanup            # Clean up leftover VMs/containers from failed runs
 ```
 
-Configuration is in `deployer/tests/integration/vm/vm.conf.local` (already configured for charlie).
+Requires `deployer/tests/integration/vm/vm.conf.local` configured (already set up for charlie).
 
-Test fixtures are in `deployer/tests/integration/vm/fixtures/`:
+**CI pipeline (runs automatically on charlie via Gitea Actions):**
+```bash
+make vm-test       # Full CI flow (boot, test, cleanup)
+make vm-boot       # Just boot VM
+make vm-pytest     # Just run pytest (VM must be running)
+make vm-stop       # Stop VM
+make vm-clean      # Full cleanup
+```
+
+Test fixtures in `deployer/tests/integration/vm/fixtures/`:
 - `project-v1/`, `project-v2/`, `project-v2-broken/` - Deploy/update/rollback flow
 - `multi-backend/` - Comprehensive tests for ZFS, Btrfs, and directory backends
 
@@ -55,6 +67,25 @@ make clean         # Clean up containers and caches
 - ZFS operations via `sudo zfs list/create` commands
 - Btrfs operations via `sudo btrfs subvolume create/snapshot` commands
 - Tests use pytest with `integration` marker for DinD tests
+
+## Node Configuration
+
+Each node has a `deploy.json` file in `nodes/{node}/deploy.json` with SSH connection settings:
+
+```json
+{
+  "enabled": true,
+  "host": "192.168.1.100",
+  "user": "deploy",
+  "port": 22
+}
+```
+
+### Node fields:
+- `enabled` (default: true) - Deploy to this node (set to false to disable all deployments)
+- `host` (required) - SSH hostname or IP address
+- `user` (required) - SSH username
+- `port` (default: 22) - SSH port
 
 ## Project Configuration
 
@@ -134,3 +165,4 @@ Each project has a `deploy.json` file. Ownership is derived from storage configu
 - Plain directory support with git-based rollback fallback
 - Per-file permission overrides for fine-grained control
 - Sync-only mode (`"sync_only": true`) - sync files/env without restarting containers (for Gitea, etc.)
+- Node-level enable/disable (`"enabled": false` in node deploy.json) - skip all deployments to a node

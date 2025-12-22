@@ -61,6 +61,14 @@ class NodeDeployer:
         Raises:
             SystemExit: If any deployment fails
         """
+        # Check if node is enabled
+        node_config_path = self._root / f"nodes/{self._node}/deploy.json"
+        if node_config_path.exists():
+            node_config = NodeConfig.from_file(node_config_path)
+            if not node_config.enabled:
+                log_info(f"Node {self._node} is disabled, skipping deployment")
+                return
+
         log_info(f"Deploying all enabled projects on {self._node}")
 
         # Find all projects
