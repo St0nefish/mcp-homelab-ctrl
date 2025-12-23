@@ -158,8 +158,8 @@ def test_fixtures_dir(tmp_path: Path) -> Path:
     # Determine source fixtures path
     vm_host = os.environ.get("VM_GUEST_ADDR")
     if vm_host:
-        # Inside container, fixtures are at /app/deployer/tests/fixtures
-        source_fixtures = Path("/app/deployer/tests/fixtures")
+        # Inside container, fixtures are at /app/tests/fixtures
+        source_fixtures = Path("/app/tests/fixtures")
     else:
         source_fixtures = FIXTURES_DIR
 
@@ -233,7 +233,7 @@ def cleanup_remote_containers(test_node: NodeInfo, ssh_options: list[str]) -> It
 # Import fixtures for tests that need real filesystems
 # Usage: @pytest.mark.zfs or @pytest.mark.btrfs tests use vm_test_node
 try:
-    from deployer.tests.integration.fixtures import vm_test_node  # noqa: F401
+    from tests.integration.fixtures import vm_test_node  # noqa: F401
 except ImportError:
     # Fixtures may not be available in all environments
     pass

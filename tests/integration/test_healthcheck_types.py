@@ -24,7 +24,7 @@ from .fixtures import VMNodeInfo
 # Container paths - repo is copied to /deploy via docker cp
 VM_NAMESPACE = os.environ.get("VM_NAMESPACE", "ci")
 DEPLOYER_CONTAINER = f"deployer-test-{VM_NAMESPACE}"
-CONTAINER_FIXTURES_DIR = "/deploy/deployer/tests/integration/fixtures"
+CONTAINER_FIXTURES_DIR = "/deploy/tests/integration/fixtures"
 CONTAINER_SSH_KEY = "/deploy/.vm_ssh_keys/id_ed25519"
 
 

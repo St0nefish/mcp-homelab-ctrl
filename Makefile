@@ -19,19 +19,19 @@ test-unit: test-typecheck
 
 # Integration tests - auto-detects CI vs local environment
 test-integration:
-	./deployer/tests/integration/run-integration-tests.sh
+	./tests/integration/run-integration-tests.sh
 
 # Run specific test: make test-integration TEST=zfs
 test-integration-%:
-	./deployer/tests/integration/run-integration-tests.sh $*
+	./tests/integration/run-integration-tests.sh $*
 
 # Debug shell into VM (local only)
 test-integration-shell:
-	./deployer/tests/integration/run-integration-tests.sh --shell
+	./tests/integration/run-integration-tests.sh --shell
 
 # Cleanup failed integration test runs
 test-integration-cleanup:
-	./deployer/tests/integration/run-integration-tests.sh --cleanup
+	./tests/integration/run-integration-tests.sh --cleanup
 
 # All tests (unit only; integration requires VM infrastructure)
 test: test-unit

@@ -30,7 +30,7 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-PROJECT_ROOT="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
+PROJECT_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 
 # Load config
 source "${SCRIPT_DIR}/vm.conf"
@@ -477,7 +477,7 @@ compose_test() {
 
     # ci-test image has system deps pre-installed; just install local package
     docker compose -p "${COMPOSE_PROJECT}" -f "${COMPOSE_FILE}" run --rm ci-test \
-        sh -c "pip install -q --root-user-action=ignore --disable-pip-version-check -e . && pytest deployer/tests/integration/ -v --durations=0"
+        sh -c "pip install -q --root-user-action=ignore --disable-pip-version-check -e . && pytest tests/integration/ -v --durations=0"
 }
 
 compose_down() {
@@ -510,7 +510,7 @@ run_pytest() {
     export VM_GUEST_USER="${VM_GUEST_USER}"
     export VM_GUEST_SSH_KEY="${ssh_key}"
 
-    pytest deployer/tests/integration/ -v --durations=0
+    pytest tests/integration/ -v --durations=0
 }
 
 # ============================================================================

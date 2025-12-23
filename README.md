@@ -231,7 +231,7 @@ make vm-shell          # SSH into VM for debugging
 make vm-clean          # Clean ephemeral VM disks
 ```
 
-See `deployer/tests/integration/` for VM test architecture documentation.
+See `tests/integration/` for VM test architecture documentation.
 
 ## CI/CD Integration
 
@@ -275,7 +275,7 @@ Must pass with zero errors before committing.
 
 1. Add logic to `deployer/` modules
 2. Run `make typecheck` - must pass
-3. Add tests in `deployer/tests/`
+3. Add tests in `tests/`
 4. Update documentation
 
 ### Code Standards
