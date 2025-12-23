@@ -195,3 +195,78 @@ class TestGiteaProperty:
                 assert mock_from_env.call_count == 1
                 assert result1 is None
                 assert result2 is None
+
+
+class TestSnapshotBuildId:
+    """Tests for snapshot_build_id property."""
+
+    def test_uses_explicit_build_id_when_set(self) -> None:
+        """Test that explicit build_id takes precedence."""
+        config = RunConfig(
+            build_id="42",
+            current_sha="abc123def456",
+        )
+
+        assert config.snapshot_build_id == "42"
+
+    def test_uses_ci_build_number_env(self) -> None:
+        """Test detection of CI_BUILD_NUMBER (Woodpecker/Drone)."""
+        config = RunConfig(current_sha="abc123def456")
+
+        with patch.dict(os.environ, {"CI_BUILD_NUMBER": "123"}, clear=True):
+            assert config.snapshot_build_id == "123"
+
+    def test_uses_github_run_number_env(self) -> None:
+        """Test detection of GITHUB_RUN_NUMBER (GitHub Actions)."""
+        config = RunConfig(current_sha="abc123def456")
+
+        with patch.dict(os.environ, {"GITHUB_RUN_NUMBER": "456"}, clear=True):
+            assert config.snapshot_build_id == "456"
+
+    def test_uses_ci_pipeline_id_env(self) -> None:
+        """Test detection of CI_PIPELINE_ID (GitLab CI)."""
+        config = RunConfig(current_sha="abc123def456")
+
+        with patch.dict(os.environ, {"CI_PIPELINE_ID": "789"}, clear=True):
+            assert config.snapshot_build_id == "789"
+
+    def test_uses_build_number_env(self) -> None:
+        """Test detection of BUILD_NUMBER (Jenkins)."""
+        config = RunConfig(current_sha="abc123def456")
+
+        with patch.dict(os.environ, {"BUILD_NUMBER": "999"}, clear=True):
+            assert config.snapshot_build_id == "999"
+
+    def test_prefers_earlier_env_vars(self) -> None:
+        """Test that CI_BUILD_NUMBER takes precedence over others."""
+        config = RunConfig(current_sha="abc123def456")
+
+        env = {
+            "CI_BUILD_NUMBER": "100",
+            "GITHUB_RUN_NUMBER": "200",
+            "BUILD_NUMBER": "300",
+        }
+        with patch.dict(os.environ, env, clear=True):
+            assert config.snapshot_build_id == "100"
+
+    def test_falls_back_to_git_sha(self) -> None:
+        """Test fallback to git SHA when no CI env vars."""
+        config = RunConfig(current_sha="abc123def456789")
+
+        with patch.dict(os.environ, {}, clear=True):
+            # Should truncate to 7 chars
+            assert config.snapshot_build_id == "abc123d"
+
+    def test_falls_back_to_unknown(self) -> None:
+        """Test fallback to 'unknown' when no build_id or SHA."""
+        config = RunConfig()
+
+        with patch.dict(os.environ, {}, clear=True):
+            assert config.snapshot_build_id == "unknown"
+
+    def test_explicit_build_id_takes_precedence_over_env(self) -> None:
+        """Test that explicit build_id beats environment variables."""
+        config = RunConfig(build_id="explicit-42", current_sha="abc123")
+
+        with patch.dict(os.environ, {"CI_BUILD_NUMBER": "env-99"}, clear=True):
+            assert config.snapshot_build_id == "explicit-42"

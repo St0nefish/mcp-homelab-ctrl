@@ -18,9 +18,11 @@ from deployer.config import (
     DirectoriesConfig,
     DirectoryConfig,
     DockerHealthcheck,
+    GlobalConfig,
     NodeConfig,
     ProjectConfig,
     SnapshotConfig,
+    SnapshotRetentionConfig,
     SubvolumeConfig,
     ZFSConfig,
 )
@@ -88,6 +90,70 @@ class TestNodeConfig:
         # This should fail in strict mode (int instead of str)
         with pytest.raises(ValidationError):
             NodeConfig(host=12345, user="root")  # type: ignore
+
+    def test_node_config_with_snapshots(self) -> None:
+        """Test NodeConfig with snapshot settings."""
+        config = NodeConfig(
+            host="localhost",
+            user="root",
+            snapshots={"keep": 10, "prefix": "backup"},
+        )
+
+        assert config.snapshots is not None
+        assert config.snapshots.keep == 10
+        assert config.snapshots.prefix == "backup"
+
+    def test_node_config_snapshots_defaults_to_none(self) -> None:
+        """Test that snapshots defaults to None."""
+        config = NodeConfig(host="localhost", user="root")
+        assert config.snapshots is None
+
+
+class TestGlobalConfig:
+    """Tests for GlobalConfig."""
+
+    def test_global_config_with_snapshots(self) -> None:
+        """Test GlobalConfig with snapshot settings."""
+        config = GlobalConfig(snapshots={"keep": 20, "prefix": "global-snap"})
+
+        assert config.snapshots is not None
+        assert config.snapshots.keep == 20
+        assert config.snapshots.prefix == "global-snap"
+
+    def test_global_config_snapshots_defaults_to_none(self) -> None:
+        """Test that snapshots defaults to None."""
+        config = GlobalConfig()
+        assert config.snapshots is None
+
+    def test_global_config_from_file(self) -> None:
+        """Test loading global config from JSON file."""
+        with tempfile.NamedTemporaryFile(
+            mode="w", suffix=".json", delete=False
+        ) as f:
+            json.dump({"snapshots": {"keep": 15}}, f)
+            temp_path = Path(f.name)
+
+        try:
+            config = GlobalConfig.from_file(temp_path)
+            assert config.snapshots is not None
+            assert config.snapshots.keep == 15
+            assert config.snapshots.prefix == "deploy"  # default
+        finally:
+            temp_path.unlink()
+
+    def test_global_config_empty_file(self) -> None:
+        """Test loading empty global config."""
+        with tempfile.NamedTemporaryFile(
+            mode="w", suffix=".json", delete=False
+        ) as f:
+            json.dump({}, f)
+            temp_path = Path(f.name)
+
+        try:
+            config = GlobalConfig.from_file(temp_path)
+            assert config.snapshots is None
+        finally:
+            temp_path.unlink()
 
 
 class TestDatasetConfig:

@@ -46,8 +46,8 @@ class TestStorageManagerContract:
             def prepare(self) -> None:
                 pass
 
-            def snapshot(self, prefix: str, git_sha: str) -> list[str]:
-                return [f"{prefix}-{git_sha}"]
+            def snapshot(self, prefix: str, build_id: str) -> list[str]:
+                return [f"{prefix}-{build_id}"]
 
             def rollback(self, snapshot_id: str) -> None:
                 pass
@@ -73,7 +73,7 @@ class TestStorageManagerContract:
             def prepare(self) -> None:
                 pass
 
-            def snapshot(self, prefix: str, git_sha: str) -> list[str]:
+            def snapshot(self, prefix: str, build_id: str) -> list[str]:
                 return []
 
             def rollback(self, snapshot_id: str) -> None:
@@ -101,7 +101,7 @@ class TestStorageManagerContract:
             def prepare(self) -> None:
                 pass
 
-            def snapshot(self, prefix: str, git_sha: str) -> list[str]:
+            def snapshot(self, prefix: str, build_id: str) -> list[str]:
                 return []
 
             def rollback(self, snapshot_id: str) -> None:
@@ -129,8 +129,8 @@ class TestStorageManagerContract:
             def prepare(self) -> None:
                 pass
 
-            def snapshot(self, prefix: str, git_sha: str) -> list[str]:
-                return [f"{prefix}-{git_sha}-1", f"{prefix}-{git_sha}-2"]
+            def snapshot(self, prefix: str, build_id: str) -> list[str]:
+                return [f"{prefix}-{build_id}-1", f"{prefix}-{build_id}-2"]
 
             def rollback(self, snapshot_id: str) -> None:
                 pass
@@ -159,7 +159,7 @@ class TestStorageManagerContract:
             def prepare(self) -> None:
                 pass
 
-            def snapshot(self, prefix: str, git_sha: str) -> list[str]:
+            def snapshot(self, prefix: str, build_id: str) -> list[str]:
                 return []
 
             def rollback(self, snapshot_id: str) -> None:

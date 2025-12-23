@@ -213,16 +213,16 @@ class BtrfsManager(StorageManager):
         self._validate_subvolume(subvolume)
         log_info(f"    Validated")
 
-    def snapshot(self, prefix: str, git_sha: str) -> list[str]:
+    def snapshot(self, prefix: str, build_id: str) -> list[str]:
         """
         Create readonly snapshots of subvolumes for rollback.
 
-        Snapshot naming: {subvolume}/.snapshots/{prefix}-{git_sha_short}-{timestamp}
-        Example: /data/myapp/.snapshots/deploy-a1b2c3d-20250127T143022
+        Snapshot naming: {subvolume}/.snapshots/{prefix}-{build_id}-{timestamp}
+        Example: /data/myapp/.snapshots/deploy-123-20250127T143022
 
         Args:
             prefix: Snapshot name prefix (e.g., 'deploy')
-            git_sha: Git commit SHA (will be truncated to 7 chars)
+            build_id: Build identifier (CI build number or git SHA)
 
         Returns:
             List of created snapshot paths
@@ -236,8 +236,8 @@ class BtrfsManager(StorageManager):
         from datetime import datetime
 
         timestamp = datetime.utcnow().strftime("%Y%m%dT%H%M%S")
-        git_short = git_sha[:7] if git_sha else "unknown"
-        snapshot_suffix = f"{prefix}-{git_short}-{timestamp}"
+        build_id_safe = build_id if build_id else "unknown"
+        snapshot_suffix = f"{prefix}-{build_id_safe}-{timestamp}"
 
         created: list[str] = []
         log_step(f"Creating Btrfs snapshots ({snapshot_suffix})...")

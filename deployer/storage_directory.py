@@ -72,7 +72,7 @@ class DirectoryStorageManager(StorageManager):
                 mode=dir_config.mode,
             )
 
-    def snapshot(self, prefix: str, git_sha: str) -> list[str]:
+    def snapshot(self, prefix: str, build_id: str) -> list[str]:
         """No-op: Directory storage does not support snapshots.
 
         Returns:

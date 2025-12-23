@@ -65,13 +65,6 @@ echo "==> Starting Docker to pre-pull test images..."
 # This eliminates Docker Hub rate limit issues during test runs.
 systemctl start docker
 
-# Use Docker Hub credentials if provided (copied by packer file provisioner)
-if [[ -f /tmp/docker-config.json ]]; then
-    echo "==> Using Docker Hub credentials for authenticated pulls..."
-    mkdir -p /root/.docker
-    cp /tmp/docker-config.json /root/.docker/config.json
-fi
-
 echo "==> Pre-pulling test images..."
 # These images are used by integration test fixtures.
 # Pre-pulling them into the base image means zero network pulls during tests.

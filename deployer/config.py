@@ -16,6 +16,40 @@ ProjectName = NewType("ProjectName", str)
 ZFSProperties = dict[str, str]
 
 
+class SnapshotRetentionConfig(BaseModel):
+    """Snapshot retention defaults (used at global and node level)."""
+
+    model_config = ConfigDict(strict=True, frozen=True)
+
+    keep: int = Field(default=5, description="Number of deploy snapshots to retain")
+    prefix: str = Field(default="deploy", description="Snapshot name prefix")
+
+    @field_validator("keep")
+    @classmethod
+    def validate_keep(cls, v: int) -> int:
+        """Ensure keep is positive."""
+        if v < 1:
+            raise ValueError("keep must be at least 1")
+        return v
+
+
+class GlobalConfig(BaseModel):
+    """Global deployment configuration from deploy.json at repo root."""
+
+    model_config = ConfigDict(strict=True, frozen=True)
+
+    snapshots: SnapshotRetentionConfig | None = Field(
+        default=None, description="Default snapshot retention for all nodes/projects"
+    )
+
+    @classmethod
+    def from_file(cls, path: Path) -> GlobalConfig:
+        """Load global config from JSON file."""
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+            return cls(**data)
+
+
 class NodeConfig(BaseModel):
     """Node deployment configuration from nodes/{node}/deploy.json."""
 
@@ -25,6 +59,9 @@ class NodeConfig(BaseModel):
     host: str = Field(..., description="Target host IP or hostname")
     user: str = Field(..., description="SSH user for deployment")
     port: int = Field(default=22, description="SSH port (default: 22)")
+    snapshots: SnapshotRetentionConfig | None = Field(
+        default=None, description="Default snapshot retention for projects on this node"
+    )
 
     @classmethod
     def from_file(cls, path: Path) -> NodeConfig:
@@ -140,21 +177,8 @@ HealthcheckConfig = Annotated[
 ]
 
 
-class SnapshotConfig(BaseModel):
-    """Snapshot retention configuration for rollback (shared by ZFS and Btrfs)."""
-
-    model_config = ConfigDict(strict=True, frozen=True)
-
-    keep: int = Field(default=5, description="Number of deploy snapshots to retain")
-    prefix: str = Field(default="deploy", description="Snapshot name prefix")
-
-    @field_validator("keep")
-    @classmethod
-    def validate_keep(cls, v: int) -> int:
-        """Ensure keep is positive."""
-        if v < 1:
-            raise ValueError("keep must be at least 1")
-        return v
+# Alias for backward compatibility - SnapshotConfig is used in ZFSConfig/BtrfsConfig
+SnapshotConfig = SnapshotRetentionConfig
 
 
 class ZFSConfig(BaseModel):

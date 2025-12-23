@@ -201,7 +201,9 @@ class TestDeploy:
 
                     # Make validator pass
                     mock_validator.return_value.validate.return_value = None
-                    deployer._storage = MagicMock()
+                    mock_storage = MagicMock()
+                    mock_storage.supports_snapshots = False
+                    deployer._storage = mock_storage
                     deployer._ssh = MagicMock()
 
                     deployer.deploy()
@@ -232,6 +234,10 @@ class TestDeploy:
                             container_actions={}, images_pulled=[]
                         )
                         mock_validator.return_value.validate.return_value = None
+                        mock_zfs.return_value.supports_snapshots = True
+                        mock_zfs.return_value.snapshot_prefix = "deploy"
+                        mock_zfs.return_value.snapshot.return_value = []
+                        mock_zfs.return_value.cleanup.return_value = 0
 
                         deployer = Deployer(make_config(root))
                         deployer._ssh = MagicMock()
@@ -1159,3 +1165,373 @@ class TestGitRollback:
                             checkout_calls = mock_checkout.call_args_list
                             restore_call = checkout_calls[-1]
                             assert restore_call[0][0] == "specific_sha_12345"
+
+
+class TestSnapshotBehavior:
+    """Tests for snapshot creation and cleanup behavior."""
+
+    def test_snapshot_created_without_healthcheck(self, tmp_path: Path) -> None:
+        """Snapshots should be created even without healthcheck configured."""
+        root = create_test_configs(tmp_path)
+
+        # Update project config with ZFS but NO healthcheck
+        project_config = root / "nodes" / "testnode" / "testproject" / "deploy.json"
+        project_config.write_text(json.dumps({
+            "enabled": True,
+            "path": "/opt/app",
+            "zfs": {
+                "datasets": [
+                    {"name": "tank/data", "mountpoint": "/tank/data", "owner": "appuser", "group": "appgroup"}
+                ]
+            },
+        }))
+
+        with patch("deployer.deployment.SSHClient"):
+            with patch("deployer.deployment.ComposeValidator") as mock_validator:
+                with patch("deployer.deployment.DockerComposeClient") as mock_docker:
+                    with patch("deployer.deployment.ZFSManager") as mock_zfs:
+                        mock_docker.return_value.deploy.return_value = DeployResult(
+                            container_actions={}, images_pulled=[]
+                        )
+                        mock_validator.return_value.validate.return_value = None
+
+                        # Configure ZFS mock
+                        mock_zfs.return_value.supports_snapshots = True
+                        mock_zfs.return_value.snapshot_prefix = "deploy"
+                        mock_zfs.return_value.snapshot.return_value = ["tank/data@deploy-123-20250101T000000"]
+                        mock_zfs.return_value.cleanup.return_value = 0
+
+                        deployer = Deployer(make_config(root, build_id="123"))
+                        deployer._ssh = MagicMock()
+
+                        deployer.deploy()
+
+                        # Snapshot should be called even without healthcheck
+                        mock_zfs.return_value.snapshot.assert_called_once_with(
+                            prefix="deploy",
+                            build_id="123",
+                        )
+
+    def test_snapshot_cleanup_runs_without_healthcheck(self, tmp_path: Path) -> None:
+        """Snapshot cleanup should run even without healthcheck configured."""
+        root = create_test_configs(tmp_path)
+
+        # Update project config with ZFS but NO healthcheck
+        project_config = root / "nodes" / "testnode" / "testproject" / "deploy.json"
+        project_config.write_text(json.dumps({
+            "enabled": True,
+            "path": "/opt/app",
+            "zfs": {
+                "datasets": [
+                    {"name": "tank/data", "mountpoint": "/tank/data", "owner": "appuser", "group": "appgroup"}
+                ],
+                "snapshots": {"keep": 3, "prefix": "deploy"},
+            },
+        }))
+
+        with patch("deployer.deployment.SSHClient"):
+            with patch("deployer.deployment.ComposeValidator") as mock_validator:
+                with patch("deployer.deployment.DockerComposeClient") as mock_docker:
+                    with patch("deployer.deployment.ZFSManager") as mock_zfs:
+                        mock_docker.return_value.deploy.return_value = DeployResult(
+                            container_actions={}, images_pulled=[]
+                        )
+                        mock_validator.return_value.validate.return_value = None
+
+                        # Configure ZFS mock
+                        mock_zfs.return_value.supports_snapshots = True
+                        mock_zfs.return_value.snapshot_prefix = "deploy"
+                        mock_zfs.return_value.snapshot.return_value = ["tank/data@deploy-123-20250101T000000"]
+                        mock_zfs.return_value.cleanup.return_value = 2
+
+                        deployer = Deployer(make_config(root))
+                        deployer._ssh = MagicMock()
+
+                        deployer.deploy()
+
+                        # Cleanup should be called even without healthcheck
+                        mock_zfs.return_value.cleanup.assert_called_once_with(
+                            prefix="deploy",
+                            keep=3,
+                        )
+
+    def test_snapshot_uses_build_id_from_config(self, tmp_path: Path) -> None:
+        """Snapshot should use build_id from RunConfig."""
+        root = create_test_configs(tmp_path)
+
+        # Update project config with ZFS
+        project_config = root / "nodes" / "testnode" / "testproject" / "deploy.json"
+        project_config.write_text(json.dumps({
+            "enabled": True,
+            "path": "/opt/app",
+            "zfs": {
+                "datasets": [
+                    {"name": "tank/data", "mountpoint": "/tank/data", "owner": "appuser", "group": "appgroup"}
+                ]
+            },
+        }))
+
+        with patch("deployer.deployment.SSHClient"):
+            with patch("deployer.deployment.ComposeValidator") as mock_validator:
+                with patch("deployer.deployment.DockerComposeClient") as mock_docker:
+                    with patch("deployer.deployment.ZFSManager") as mock_zfs:
+                        mock_docker.return_value.deploy.return_value = DeployResult(
+                            container_actions={}, images_pulled=[]
+                        )
+                        mock_validator.return_value.validate.return_value = None
+
+                        # Configure ZFS mock
+                        mock_zfs.return_value.supports_snapshots = True
+                        mock_zfs.return_value.snapshot_prefix = "deploy"
+                        mock_zfs.return_value.snapshot.return_value = []
+                        mock_zfs.return_value.cleanup.return_value = 0
+
+                        # Use explicit build_id
+                        deployer = Deployer(make_config(root, build_id="build-999"))
+                        deployer._ssh = MagicMock()
+
+                        deployer.deploy()
+
+                        # Should use build_id from config
+                        mock_zfs.return_value.snapshot.assert_called_once_with(
+                            prefix="deploy",
+                            build_id="build-999",
+                        )
+
+    def test_no_snapshot_in_dry_run(self, tmp_path: Path) -> None:
+        """Snapshots should not be created in dry-run mode."""
+        root = create_test_configs(tmp_path)
+
+        # Update project config with ZFS
+        project_config = root / "nodes" / "testnode" / "testproject" / "deploy.json"
+        project_config.write_text(json.dumps({
+            "enabled": True,
+            "path": "/opt/app",
+            "zfs": {
+                "datasets": [
+                    {"name": "tank/data", "mountpoint": "/tank/data", "owner": "appuser", "group": "appgroup"}
+                ]
+            },
+        }))
+
+        with patch("deployer.deployment.SSHClient"):
+            with patch("deployer.deployment.ComposeValidator") as mock_validator:
+                with patch("deployer.deployment.DockerComposeClient") as mock_docker:
+                    with patch("deployer.deployment.ZFSManager") as mock_zfs:
+                        mock_docker.return_value.deploy.return_value = DeployResult(
+                            container_actions={}, images_pulled=[]
+                        )
+                        mock_validator.return_value.validate.return_value = None
+
+                        # Configure ZFS mock
+                        mock_zfs.return_value.supports_snapshots = True
+                        mock_zfs.return_value.snapshot_prefix = "deploy"
+
+                        # Use dry_run=True
+                        deployer = Deployer(make_config(root, dry_run=True))
+                        deployer._ssh = MagicMock()
+
+                        deployer.deploy()
+
+                        # Snapshot should NOT be called in dry-run
+                        mock_zfs.return_value.snapshot.assert_not_called()
+                        mock_zfs.return_value.cleanup.assert_not_called()
+
+    def test_no_snapshot_when_storage_not_configured(self, tmp_path: Path) -> None:
+        """No snapshots when only directories configured (not ZFS/Btrfs)."""
+        root = create_test_configs(tmp_path)
+
+        # Default config uses directories, not ZFS
+
+        with patch("deployer.deployment.SSHClient"):
+            with patch("deployer.deployment.ComposeValidator") as mock_validator:
+                with patch("deployer.deployment.DockerComposeClient") as mock_docker:
+                    mock_docker.return_value.deploy.return_value = DeployResult(
+                        container_actions={}, images_pulled=[]
+                    )
+                    mock_validator.return_value.validate.return_value = None
+
+                    deployer = Deployer(make_config(root))
+                    deployer._ssh = MagicMock()
+
+                    # Storage should be DirectoryStorageManager (no snapshots)
+                    assert deployer._storage is not None
+                    assert deployer._storage.supports_snapshots is False
+
+                    # Should complete without error
+                    deployer.deploy()
+
+
+class TestSnapshotConfigHierarchy:
+    """Tests for hierarchical snapshot config resolution."""
+
+    def test_project_zfs_config_takes_precedence(self, tmp_path: Path) -> None:
+        """Project ZFS config overrides node and global settings."""
+        root = create_test_configs(tmp_path)
+
+        # Create global config with keep=20
+        (root / "deploy.json").write_text(json.dumps({
+            "snapshots": {"keep": 20, "prefix": "global"}
+        }))
+
+        # Node config with keep=15
+        node_config = root / "nodes" / "testnode" / "deploy.json"
+        node_config.write_text(json.dumps({
+            "host": "test.local",
+            "user": "test",
+            "snapshots": {"keep": 15, "prefix": "node"}
+        }))
+
+        # Project config with ZFS and keep=3
+        project_config = root / "nodes" / "testnode" / "testproject" / "deploy.json"
+        project_config.write_text(json.dumps({
+            "enabled": True,
+            "path": "/opt/app",
+            "zfs": {
+                "datasets": [{"name": "tank/data", "mountpoint": "/tank/data"}],
+                "snapshots": {"keep": 3, "prefix": "project"}
+            },
+        }))
+
+        with patch("deployer.deployment.SSHClient"):
+            with patch("deployer.deployment.ComposeValidator") as mock_validator:
+                with patch("deployer.deployment.ZFSManager"):
+                    mock_validator.return_value.validate.return_value = None
+
+                    deployer = Deployer(make_config(root))
+                    snapshot_config = deployer._get_effective_snapshot_config()
+
+                    assert snapshot_config.keep == 3
+                    assert snapshot_config.prefix == "project"
+
+    def test_node_config_used_when_no_project_zfs(self, tmp_path: Path) -> None:
+        """Node config is used when project doesn't have ZFS/Btrfs."""
+        root = create_test_configs(tmp_path)
+
+        # Create global config
+        (root / "deploy.json").write_text(json.dumps({
+            "snapshots": {"keep": 20}
+        }))
+
+        # Node config with snapshots
+        node_config = root / "nodes" / "testnode" / "deploy.json"
+        node_config.write_text(json.dumps({
+            "host": "test.local",
+            "user": "test",
+            "snapshots": {"keep": 10, "prefix": "node-snaps"}
+        }))
+
+        # Project config with directories only (no snapshots)
+        project_config = root / "nodes" / "testnode" / "testproject" / "deploy.json"
+        project_config.write_text(json.dumps({
+            "enabled": True,
+            "path": "/opt/app",
+            "directories": {"paths": [{"path": "/opt/app"}]}
+        }))
+
+        with patch("deployer.deployment.SSHClient"):
+            with patch("deployer.deployment.ComposeValidator") as mock_validator:
+                mock_validator.return_value.validate.return_value = None
+
+                deployer = Deployer(make_config(root))
+                snapshot_config = deployer._get_effective_snapshot_config()
+
+                assert snapshot_config.keep == 10
+                assert snapshot_config.prefix == "node-snaps"
+
+    def test_global_config_used_when_no_node_or_project(self, tmp_path: Path) -> None:
+        """Global config is used when node doesn't have snapshots."""
+        root = create_test_configs(tmp_path)
+
+        # Create global config
+        (root / "deploy.json").write_text(json.dumps({
+            "snapshots": {"keep": 25, "prefix": "global-backup"}
+        }))
+
+        # Node config WITHOUT snapshots
+        node_config = root / "nodes" / "testnode" / "deploy.json"
+        node_config.write_text(json.dumps({
+            "host": "test.local",
+            "user": "test"
+        }))
+
+        # Project config with directories only
+        project_config = root / "nodes" / "testnode" / "testproject" / "deploy.json"
+        project_config.write_text(json.dumps({
+            "enabled": True,
+            "path": "/opt/app",
+            "directories": {"paths": [{"path": "/opt/app"}]}
+        }))
+
+        with patch("deployer.deployment.SSHClient"):
+            with patch("deployer.deployment.ComposeValidator") as mock_validator:
+                mock_validator.return_value.validate.return_value = None
+
+                deployer = Deployer(make_config(root))
+                snapshot_config = deployer._get_effective_snapshot_config()
+
+                assert snapshot_config.keep == 25
+                assert snapshot_config.prefix == "global-backup"
+
+    def test_default_used_when_no_config_anywhere(self, tmp_path: Path) -> None:
+        """Default values used when no snapshot config at any level."""
+        root = create_test_configs(tmp_path)
+
+        # No global config
+
+        # Node config WITHOUT snapshots
+        node_config = root / "nodes" / "testnode" / "deploy.json"
+        node_config.write_text(json.dumps({
+            "host": "test.local",
+            "user": "test"
+        }))
+
+        # Project config with directories only
+        project_config = root / "nodes" / "testnode" / "testproject" / "deploy.json"
+        project_config.write_text(json.dumps({
+            "enabled": True,
+            "path": "/opt/app",
+            "directories": {"paths": [{"path": "/opt/app"}]}
+        }))
+
+        with patch("deployer.deployment.SSHClient"):
+            with patch("deployer.deployment.ComposeValidator") as mock_validator:
+                mock_validator.return_value.validate.return_value = None
+
+                deployer = Deployer(make_config(root))
+                snapshot_config = deployer._get_effective_snapshot_config()
+
+                # Should get defaults
+                assert snapshot_config.keep == 5
+                assert snapshot_config.prefix == "deploy"
+
+    def test_btrfs_config_takes_precedence(self, tmp_path: Path) -> None:
+        """Project Btrfs config overrides node and global settings."""
+        root = create_test_configs(tmp_path)
+
+        # Create global config
+        (root / "deploy.json").write_text(json.dumps({
+            "snapshots": {"keep": 20}
+        }))
+
+        # Project config with Btrfs
+        project_config = root / "nodes" / "testnode" / "testproject" / "deploy.json"
+        project_config.write_text(json.dumps({
+            "enabled": True,
+            "path": "/opt/app",
+            "btrfs": {
+                "subvolumes": [{"path": "/data/app"}],
+                "snapshots": {"keep": 7, "prefix": "btrfs-snap"}
+            },
+        }))
+
+        with patch("deployer.deployment.SSHClient"):
+            with patch("deployer.deployment.ComposeValidator") as mock_validator:
+                with patch("deployer.deployment.BtrfsManager"):
+                    mock_validator.return_value.validate.return_value = None
+
+                    deployer = Deployer(make_config(root))
+                    snapshot_config = deployer._get_effective_snapshot_config()
+
+                    assert snapshot_config.keep == 7
+                    assert snapshot_config.prefix == "btrfs-snap"
