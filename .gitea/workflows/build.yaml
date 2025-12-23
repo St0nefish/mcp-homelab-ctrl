@@ -208,8 +208,8 @@ jobs:
   integration-tests:
     runs-on: ubuntu-latest
     needs: [build, build-ci-test-image, build-vm-base-image]
-    # Run even if build-ci-test-image and build-vm-base-image are skipped (branch builds)
-    if: always() && needs.build.result == 'success'
+    # Only run if all upstream jobs succeeded or were skipped (branch builds skip image jobs)
+    if: ${{ !failure() && !cancelled() }}
     container:
       image: catthehacker/ubuntu:act-latest
       # Host networking: SSH to localhost reaches Docker host's sshd
