@@ -15,7 +15,7 @@ make test-integration      # Integration tests (auto-detects CI vs local)
 
 Fast, mocked tests for individual modules.
 
-**Location:** `deployer/tests/test_*.py`
+**Location:** `tests/unit/test_*.py`
 
 **Run:**
 ```bash
@@ -42,7 +42,7 @@ make test-unit
 
 Tests against a QEMU VM with ZFS and Btrfs filesystems.
 
-**Location:** `deployer/tests/integration/`
+**Location:** `tests/integration/`
 
 ### Running Tests
 
@@ -63,7 +63,7 @@ make test-integration-cleanup  # Clean up leftover VMs/containers
 
 ### Local Development Prerequisites
 
-- `deployer/tests/integration/vm.conf.local` configured
+- `tests/integration/vm.conf.local` configured
 - SSH access to VM host
 
 ### What Integration Tests Cover
@@ -78,7 +78,7 @@ make test-integration-cleanup  # Clean up leftover VMs/containers
 
 ### Test Fixtures
 
-**Fixtures:** `deployer/tests/integration/fixtures/`
+**Fixtures:** `tests/integration/fixtures/`
 - `project-v1/`, `project-v2/`, `project-v2-broken/` - Update/rollback flow
 - `multi-backend/` - Comprehensive backend testing:
   - `zfs-basic/`, `zfs-webapp/` - ZFS-backed services
@@ -130,7 +130,7 @@ Must pass with zero errors before committing.
 
 ```toml
 [tool.pytest.ini_options]
-testpaths = ["deployer/tests"]
+testpaths = ["tests"]
 python_files = "test_*.py"
 markers = [
     "integration: marks tests as integration tests",
@@ -143,8 +143,8 @@ markers = [
 
 ### VM Configuration
 
-**Base config:** `deployer/tests/integration/vm.conf`
-**Local overrides:** `deployer/tests/integration/vm.conf.local`
+**Base config:** `tests/integration/vm.conf`
+**Local overrides:** `tests/integration/vm.conf.local`
 
 Key variables:
 ```bash

@@ -41,7 +41,7 @@ jobs:
       - name: Type check and unit tests
         run: |
           mypy deployer/
-          pytest -v deployer/tests/ -m "not integration"
+          pytest -v tests/ -m "not integration"
 
       - name: Calculate version
         id: version
@@ -94,7 +94,7 @@ jobs:
         id: check
         run: |
           # Check if relevant files changed in this commit
-          if git diff --name-only HEAD~1 HEAD | grep -qE '^(deployer/tests/integration/ci-test-image/|pyproject.toml)'; then
+          if git diff --name-only HEAD~1 HEAD | grep -qE '^(tests/integration/ci-test-image/|pyproject.toml)'; then
             echo "changed=true" >> $GITHUB_OUTPUT
             echo "CI test image files changed - will rebuild"
           else
@@ -116,7 +116,7 @@ jobs:
           docker buildx build \
             --push \
             --tag git.example.org/stonefish/homelab-deployer/ci-test:latest \
-            --file deployer/tests/integration/ci-test-image/Dockerfile \
+            --file tests/integration/ci-test-image/Dockerfile \
             .
 
   build-vm-base-image:
@@ -137,7 +137,7 @@ jobs:
       - name: Check if packer files changed
         id: check
         run: |
-          if git diff --name-only HEAD~1 HEAD | grep -qE '^deployer/tests/integration/packer/'; then
+          if git diff --name-only HEAD~1 HEAD | grep -qE '^tests/integration/packer/'; then
             echo "changed=true" >> $GITHUB_OUTPUT
             echo "Packer files changed - will rebuild base image"
           else
@@ -184,7 +184,7 @@ jobs:
           echo "BUILD_DIR=${BUILD_DIR}" >> $GITHUB_ENV
 
           # Copy packer files
-          scp -r deployer/tests/integration/packer/* ${VM_HOST_USER}@${VM_HOST_ADDR}:${BUILD_DIR}/
+          scp -r tests/integration/packer/* ${VM_HOST_USER}@${VM_HOST_ADDR}:${BUILD_DIR}/
 
           # Build and move to final location
           ssh ${VM_HOST_USER}@${VM_HOST_ADDR} bash -c "'
@@ -234,8 +234,8 @@ jobs:
       - name: Cleanup previous run
         run: |
           # Kill any leftover VM and containers from canceled runs
-          ./deployer/tests/integration/vm-test.sh --compose-down || true
-          ./deployer/tests/integration/vm-test.sh --stop || true
+          ./tests/integration/vm-test.sh --compose-down || true
+          ./tests/integration/vm-test.sh --stop || true
 
       - name: Setup SSH
         run: |
@@ -260,7 +260,7 @@ jobs:
           echo "VM_SSH_PUBKEY=$(cat ${GITHUB_WORKSPACE}/.vm_ssh_keys/id_ed25519.pub)" >> $GITHUB_ENV
 
       - name: Start VM
-        run: ./deployer/tests/integration/vm-test.sh --boot
+        run: ./tests/integration/vm-test.sh --boot
         timeout-minutes: 3
         env:
           VM_SSH_PUBKEY: ${{ env.VM_SSH_PUBKEY }}
@@ -268,7 +268,7 @@ jobs:
       # Run SSH wait and image pulls in parallel
       - name: Wait for SSH + Pull images
         run: |
-          ./deployer/tests/integration/vm-test.sh --wait-ssh &
+          ./tests/integration/vm-test.sh --wait-ssh &
           SSH_PID=$!
           echo "${{ secrets.PACKAGE_REGISTRY_TOKEN }}" | docker login git.example.org -u ${{ github.actor }} --password-stdin
           # Pull both images (--pull ensures we get latest even if cached)
@@ -280,7 +280,7 @@ jobs:
           VM_SSH_PRIVATE_KEY: ${{ github.workspace }}/.vm_ssh_keys/id_ed25519
 
       - name: Start test infrastructure
-        run: ./deployer/tests/integration/vm-test.sh --compose-up
+        run: ./tests/integration/vm-test.sh --compose-up
         env:
           DEPLOYER_IMAGE: git.example.org/stonefish/homelab-deployer:${{ needs.build.outputs.short_sha }}
           VM_SSH_PRIVATE_KEY: ${{ github.workspace }}/.vm_ssh_keys/id_ed25519
@@ -288,12 +288,12 @@ jobs:
       - name: Verify deployer container
         run: |
           echo "Fixtures:"
-          docker exec deployer-test-${VM_NAMESPACE} ls /deploy/deployer/tests/integration/fixtures/
+          docker exec deployer-test-${VM_NAMESPACE} ls /deploy/tests/integration/fixtures/
           echo "SSH keys:"
           docker exec deployer-test-${VM_NAMESPACE} ls /deploy/.vm_ssh_keys/
 
       - name: Run tests
-        run: ./deployer/tests/integration/vm-test.sh --compose-test
+        run: ./tests/integration/vm-test.sh --compose-test
         timeout-minutes: 15
         env:
           DEPLOYER_IMAGE: git.example.org/stonefish/homelab-deployer:${{ needs.build.outputs.short_sha }}
@@ -301,11 +301,11 @@ jobs:
 
       - name: Stop test infrastructure
         if: always()
-        run: ./deployer/tests/integration/vm-test.sh --compose-down
+        run: ./tests/integration/vm-test.sh --compose-down
 
       - name: Stop VM
         if: always()
-        run: ./deployer/tests/integration/vm-test.sh --stop
+        run: ./tests/integration/vm-test.sh --stop
 
   release:
     if: github.ref == 'refs/heads/master'

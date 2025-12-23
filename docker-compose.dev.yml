@@ -7,14 +7,13 @@ services:
     volumes:
       # Mount source code for live editing
       - ./deployer:/app/deployer:ro
-      - ./ci/deployer:/app/ci/deployer:ro
-      - ./ci/tests:/app/ci/tests:ro
+      - ./tests:/app/tests:ro
       - ./pyproject.toml:/app/pyproject.toml:ro
       # Mount SSH directory for actual deployments
       - ~/.ssh:/root/.ssh:ro
     working_dir: /app
     environment:
-      - PYTHONPATH=/app/ci
+      - PYTHONPATH=/app
     command: /bin/bash
     stdin_open: true
     tty: true
@@ -38,4 +37,4 @@ services:
       - VM_GUEST_USER=${VM_GUEST_USER:-deploy}
       - VM_GUEST_SSH_KEY=/vm_ssh_keys/id_rsa
     # Run all integration tests (VM provides Docker, SSH, ZFS, btrfs)
-    command: pytest deployer/tests/integration/ -v
+    command: pytest tests/integration/ -v

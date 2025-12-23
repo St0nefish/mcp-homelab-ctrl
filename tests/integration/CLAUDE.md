@@ -55,16 +55,16 @@ For local development against a remote QEMU host (e.g., charlie), use the conven
 make vm-local
 
 # Or directly:
-./deployer/tests/integration/vm-local-test.sh
+./tests/integration/vm-local-test.sh
 
 # Run specific test file
-./deployer/tests/integration/vm-local-test.sh test_btrfs
+./tests/integration/vm-local-test.sh test_btrfs
 
 # Boot VM and get shell access (for debugging)
-./deployer/tests/integration/vm-local-test.sh --shell
+./tests/integration/vm-local-test.sh --shell
 
 # Keep VM running after tests (skip cleanup)
-./deployer/tests/integration/vm-local-test.sh --no-cleanup
+./tests/integration/vm-local-test.sh --no-cleanup
 ```
 
 **Prerequisites:**

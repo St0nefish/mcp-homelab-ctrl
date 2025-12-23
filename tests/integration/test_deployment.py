@@ -25,7 +25,7 @@ from .fixtures import VMNodeInfo
 # Container name is namespaced to allow parallel CI + local runs
 VM_NAMESPACE = os.environ.get("VM_NAMESPACE", "ci")
 DEPLOYER_CONTAINER = f"deployer-test-{VM_NAMESPACE}"
-CONTAINER_FIXTURES_DIR = "/deploy/deployer/tests/integration/fixtures"
+CONTAINER_FIXTURES_DIR = "/deploy/tests/integration/fixtures"
 CONTAINER_SSH_KEY = "/deploy/.vm_ssh_keys/id_ed25519"
 
 

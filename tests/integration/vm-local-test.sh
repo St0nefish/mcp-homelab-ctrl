@@ -29,7 +29,7 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-PROJECT_ROOT="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
+PROJECT_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 KEYS_DIR="${PROJECT_ROOT}/.vm_ssh_keys"
 COMPOSE_FILE="${PROJECT_ROOT}/docker-compose.vm-test.yml"
 COMPOSE_LOCAL_FILE="${PROJECT_ROOT}/docker-compose.vm-test.local.yml"
@@ -184,7 +184,7 @@ ${COMPOSE_CMD} up -d deployer
 info "Running tests..."
 
 # Build pytest command
-PYTEST_CMD="pytest deployer/tests/integration/ -v"
+PYTEST_CMD="pytest tests/integration/ -v"
 if [[ -n "${TEST_PATTERN}" ]]; then
     # Normalize the pattern - accept both "multi_backend" and "test_multi_backend"
     if [[ "${TEST_PATTERN}" == *.py ]]; then
@@ -197,7 +197,7 @@ if [[ -n "${TEST_PATTERN}" ]]; then
         # Add test_ prefix
         TEST_FILE="test_${TEST_PATTERN}.py"
     fi
-    PYTEST_CMD="pytest deployer/tests/integration/${TEST_FILE} -v"
+    PYTEST_CMD="pytest tests/integration/${TEST_FILE} -v"
 fi
 
 # Run tests via ci-test container (same as CI)
