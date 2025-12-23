@@ -148,7 +148,7 @@ class TestRunRemote:
         error.stderr = "Connection refused"
 
         with patch("deployer.ssh.subprocess.run", side_effect=error):
-            with pytest.raises(SSHCommandError):
+            with pytest.raises(SSHCommandError, match="Remote command failed"):
                 client.run_remote("failing command")
 
 
@@ -277,7 +277,7 @@ class TestRsync:
         error.stderr = "rsync error"
 
         with patch("deployer.ssh.subprocess.run", side_effect=error):
-            with pytest.raises(SSHError):
+            with pytest.raises(SSHError, match="rsync failed"):
                 client.rsync(Path("/local"), Path("/remote"))
 
 
@@ -442,7 +442,7 @@ class TestWriteRemoteFile:
         error.stderr = "write error"
 
         with patch("deployer.ssh.subprocess.run", side_effect=error):
-            with pytest.raises(SSHError):
+            with pytest.raises(SSHError, match="Failed to write"):
                 client.write_remote_file(
                     content="content",
                     remote_path=Path("/remote/file.txt"),
@@ -577,7 +577,7 @@ class TestPrepareDirectory:
         with patch("deployer.ssh.subprocess.run") as mock_run:
             mock_run.side_effect = [stat_error, mkdir_error]
 
-            with pytest.raises(SSHCommandError):
+            with pytest.raises(SSHCommandError, match="Remote command failed"):
                 client.prepare_directory(
                     path=Path("/opt/app"),
                     owner="user",

@@ -90,7 +90,7 @@ class TestDeployerInit:
 
     def test_init_missing_node_config(self, tmp_path: Path) -> None:
         """Test that missing node config raises ConfigError."""
-        with pytest.raises(ConfigError):
+        with pytest.raises(ConfigError, match="Node config not found"):
             Deployer(make_config(tmp_path, node="nonexistent", project="project"))
 
     def test_init_missing_project_config(self, tmp_path: Path) -> None:
@@ -104,7 +104,7 @@ class TestDeployerInit:
             "user": "testuser",
         }))
 
-        with pytest.raises(ConfigError):
+        with pytest.raises(ConfigError, match="Project config not found"):
             Deployer(make_config(tmp_path, project="nonexistent"))
 
     def test_init_creates_components(self, tmp_path: Path) -> None:
@@ -427,7 +427,7 @@ class TestDeploy:
 
                 deployer._ssh = MagicMock()
 
-                with pytest.raises(ValidationError):
+                with pytest.raises(ValidationError, match="test"):
                     deployer.deploy()
 
                 deployer._ssh.close.assert_called_once()
@@ -525,7 +525,7 @@ class TestHealthChecks:
                         error.stderr = "error"
                         mock_run.side_effect = error
 
-                        with pytest.raises(DeploymentError):
+                        with pytest.raises(DeploymentError, match="Health checks failed"):
                             deployer.deploy()
 
 

@@ -76,7 +76,7 @@ class TestSubvolumeExists:
         mock_ssh.run_remote.side_effect = error
         manager = BtrfsManager(ssh=mock_ssh, subvolumes=[])
 
-        with pytest.raises(BtrfsError):
+        with pytest.raises(BtrfsError, match="SSH connection failed"):
             manager._subvolume_exists("/data/missing")
 
 
@@ -275,7 +275,7 @@ class TestPrepare:
         subvolume = SubvolumeConfig(path="/data/fail")
         manager = BtrfsManager(ssh=mock_ssh, subvolumes=[subvolume])
 
-        with pytest.raises(SSHCommandError):
+        with pytest.raises(SSHCommandError, match="Create failed"):
             manager.prepare()
 
 
@@ -337,7 +337,7 @@ class TestValidation:
         manager = BtrfsManager(ssh=mock_ssh, subvolumes=[subvolume])
 
         # Should raise because validation finds subvolume doesn't exist
-        with pytest.raises(BtrfsError):
+        with pytest.raises(BtrfsError, match="does not exist after creation"):
             manager.prepare()
 
 
@@ -496,7 +496,7 @@ class TestRollback:
         mock_ssh.run_remote.side_effect = error
         manager = BtrfsManager(ssh=mock_ssh, subvolumes=[])
 
-        with pytest.raises(BtrfsError):
+        with pytest.raises(BtrfsError, match="Failed to rollback"):
             manager.rollback("/data/app/.snapshots/deploy-abc1234-20250101T120000")
 
     def test_rollback_invalid_path_format(self) -> None:
@@ -504,7 +504,7 @@ class TestRollback:
         mock_ssh = MagicMock()
         manager = BtrfsManager(ssh=mock_ssh, subvolumes=[])
 
-        with pytest.raises(BtrfsError):
+        with pytest.raises(BtrfsError, match="Invalid snapshot path format"):
             manager.rollback("/data/app/invalid-path")
 
 
