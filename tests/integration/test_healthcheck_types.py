@@ -125,7 +125,7 @@ class TestContainerHealthcheck:
         # Verify health endpoint responds by running curl in a separate container on same network
         result = run_ssh_cmd(
             vm_test_node,
-            "docker run --rm --network healthcheck-container_default curlimages/curl:latest "
+            "docker run --rm --network healthcheck-container_default curlimages/curl:8.11.0 "
             "curl -sf http://healthcheck-container-app:8080/health"
         )
         assert result.returncode == 0, f"Health endpoint failed: {result.stderr}"
