@@ -76,7 +76,7 @@ class TestDatasetExists:
         mock_ssh.run_remote.side_effect = error
         manager = ZFSManager(ssh=mock_ssh, datasets=[])
 
-        with pytest.raises(ZFSError):
+        with pytest.raises(ZFSError, match="SSH connection failed"):
             manager._dataset_exists("fast/missing")
 
 
@@ -305,7 +305,7 @@ class TestPrepare:
         )
         manager = ZFSManager(ssh=mock_ssh, datasets=[dataset])
 
-        with pytest.raises(SSHCommandError):
+        with pytest.raises(SSHCommandError, match="Create failed"):
             manager.prepare()
 
     def test_prepare_hides_output(self) -> None:
@@ -400,7 +400,7 @@ class TestValidation:
         )
         manager = ZFSManager(ssh=mock_ssh, datasets=[dataset])
 
-        with pytest.raises(ZFSError):
+        with pytest.raises(ZFSError, match="mountpoint mismatch"):
             manager.prepare()
 
     def test_property_mismatch_logs_warning(self, capsys: pytest.CaptureFixture[str]) -> None:
@@ -494,7 +494,7 @@ class TestValidation:
         manager = ZFSManager(ssh=mock_ssh, datasets=[dataset])
 
         # Should raise because validation finds dataset doesn't exist
-        with pytest.raises(ZFSError):
+        with pytest.raises(ZFSError, match="does not exist after creation"):
             manager.prepare()
 
 
@@ -627,7 +627,7 @@ class TestRollback:
         mock_ssh.run_remote.side_effect = error
         manager = ZFSManager(ssh=mock_ssh, datasets=[])
 
-        with pytest.raises(ZFSError):
+        with pytest.raises(ZFSError, match="Failed to rollback"):
             manager.rollback("tank/data@deploy-abc1234-20250101T120000")
 
 
