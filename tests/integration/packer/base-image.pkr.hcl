@@ -53,6 +53,12 @@ source "qemu" "ubuntu-base" {
 build {
   sources = ["source.qemu.ubuntu-base"]
 
+  # Copy Docker auth config for image pulls (will be removed in cleanup)
+  provisioner "file" {
+    source      = pathexpand("~/.docker/config.json")
+    destination = "/tmp/docker-config.json"
+  }
+
   # Upload and run provisioning script
   provisioner "shell" {
     script = "${path.root}/scripts/provision.sh"
