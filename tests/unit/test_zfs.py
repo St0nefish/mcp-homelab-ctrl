@@ -512,11 +512,11 @@ class TestSnapshot:
         ]
         manager = ZFSManager(ssh=mock_ssh, datasets=datasets)
 
-        snapshots = manager.snapshot(prefix="deploy", git_sha="abc1234def")
+        snapshots = manager.snapshot(prefix="deploy", build_id="123")
 
         assert len(snapshots) == 2
-        # Snapshot names should contain prefix, git sha, and dataset name
-        assert all("deploy-abc1234" in s for s in snapshots)
+        # Snapshot names should contain prefix, build_id, and dataset name
+        assert all("deploy-123" in s for s in snapshots)
         assert any("tank/data@" in s for s in snapshots)
         assert any("tank/config@" in s for s in snapshots)
 
@@ -525,7 +525,7 @@ class TestSnapshot:
         mock_ssh = MagicMock()
         manager = ZFSManager(ssh=mock_ssh, datasets=[])
 
-        snapshots = manager.snapshot(prefix="deploy", git_sha="abc1234")
+        snapshots = manager.snapshot(prefix="deploy", build_id="123")
 
         assert snapshots == []
         mock_ssh.run_remote.assert_not_called()
@@ -546,7 +546,7 @@ class TestSnapshot:
         datasets = [DatasetConfig(name="tank/missing", mountpoint="/tank/missing")]
         manager = ZFSManager(ssh=mock_ssh, datasets=datasets)
 
-        snapshots = manager.snapshot(prefix="deploy", git_sha="abc1234")
+        snapshots = manager.snapshot(prefix="deploy", build_id="123")
 
         assert snapshots == []
 
@@ -563,12 +563,12 @@ class TestSnapshot:
 
         datasets = [DatasetConfig(name="tank/data", mountpoint="/tank/data")]
         manager = ZFSManager(ssh=mock_ssh, datasets=datasets)
-        manager.snapshot(prefix="deploy", git_sha="abc1234")
+        manager.snapshot(prefix="deploy", build_id="456")
 
         # Find the snapshot command
         snapshot_cmd = [c for c in calls if "zfs snapshot" in c][0]
         assert "sudo zfs snapshot" in snapshot_cmd
-        assert "tank/data@deploy-abc1234" in snapshot_cmd
+        assert "tank/data@deploy-456" in snapshot_cmd
 
 
 class TestListSnapshots:

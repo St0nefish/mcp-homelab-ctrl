@@ -114,14 +114,14 @@ class TestSnapshot:
     def test_snapshot_returns_empty_list(self, mock_ssh: MagicMock) -> None:
         """Snapshot always returns empty list (not supported)."""
         manager = DirectoryStorageManager(mock_ssh, [])
-        result = manager.snapshot(prefix="deploy", git_sha="abc123")
+        result = manager.snapshot(prefix="deploy", build_id="123")
         assert result == []
 
     def test_snapshot_with_directories(self, mock_ssh: MagicMock) -> None:
         """Snapshot returns empty list even with directories configured."""
         dirs = [DirectoryConfig(path="/opt/app", owner="app", group="app")]
         manager = DirectoryStorageManager(mock_ssh, dirs)
-        result = manager.snapshot(prefix="deploy", git_sha="abc123")
+        result = manager.snapshot(prefix="deploy", build_id="123")
         assert result == []
 
 

@@ -6,7 +6,14 @@ import subprocess
 from pathlib import Path
 
 from .btrfs import BtrfsManager
-from .config import NodeConfig, NodeName, ProjectConfig, ProjectName
+from .config import (
+    GlobalConfig,
+    NodeConfig,
+    NodeName,
+    ProjectConfig,
+    ProjectName,
+    SnapshotRetentionConfig,
+)
 from .docker import DeployResult, DockerComposeClient, ImageDigest, print_deployment_summary
 from .env_merger import EnvMerger
 from .exceptions import ConfigError, DeploymentError
@@ -48,6 +55,7 @@ class Deployer:
         self._root: Path = config.root_dir
 
         # Load configurations
+        global_config_path: Path = self._root / "deploy.json"
         node_config_path: Path = self._root / f"nodes/{self._node}/deploy.json"
         project_config_path: Path = self._root / f"nodes/{self._node}/{self._project}/deploy.json"
 
@@ -56,6 +64,11 @@ class Deployer:
 
         if not project_config_path.exists():
             fatal(f"Project config not found: {project_config_path}", ConfigError)
+
+        # Global config is optional
+        self._global_config: GlobalConfig | None = None
+        if global_config_path.exists():
+            self._global_config = GlobalConfig.from_file(global_config_path)
 
         self._node_config: NodeConfig = NodeConfig.from_file(node_config_path)
         self._project_config: ProjectConfig = ProjectConfig.from_file(
@@ -102,6 +115,35 @@ class Deployer:
             )
         return None
 
+    def _get_effective_snapshot_config(self) -> SnapshotRetentionConfig:
+        """Get effective snapshot config with hierarchical fallback.
+
+        Priority (highest to lowest):
+        1. Project-level (zfs.snapshots or btrfs.snapshots)
+        2. Node-level (node deploy.json snapshots)
+        3. Global-level (root deploy.json snapshots)
+        4. Default (keep=5, prefix="deploy")
+
+        Returns:
+            SnapshotRetentionConfig with resolved values
+        """
+        # Check project-level first (from ZFS or Btrfs config)
+        if self._project_config.zfs:
+            return self._project_config.zfs.snapshots
+        if self._project_config.btrfs:
+            return self._project_config.btrfs.snapshots
+
+        # Check node-level
+        if self._node_config.snapshots:
+            return self._node_config.snapshots
+
+        # Check global-level
+        if self._global_config and self._global_config.snapshots:
+            return self._global_config.snapshots
+
+        # Return default
+        return SnapshotRetentionConfig()
+
     def deploy(
         self,
         aggregate_summary: bool = False,
@@ -143,12 +185,11 @@ class Deployer:
 
         container_actions: ContainerActions = {}
 
-        # Rollback state - only populated if healthcheck is configured
+        # Rollback state
         baseline_healthy: bool | None = None
         pre_deploy_snapshots: list[str] = []
         pre_deploy_digests: list[ImageDigest] = []
         deploy_path = Path(self._project_config.path)
-        current_git_sha: str = ""  # Captured for git-based rollback
 
         try:
             # Step 1: Validate locally (read-only, always run)
@@ -170,16 +211,13 @@ class Deployer:
                 else:
                     self._storage.prepare()
 
-            # Step 4: Capture git SHA and filesystem snapshots (if healthcheck configured and baseline was healthy)
-            if self._project_config.healthcheck and baseline_healthy and not self._config.dry_run:
-                current_git_sha = self._get_git_sha()
-
-                # Create snapshots using storage manager
-                if self._storage and self._storage.supports_snapshots:
-                    pre_deploy_snapshots = self._storage.snapshot(
-                        prefix=self._storage.snapshot_prefix,
-                        git_sha=current_git_sha,
-                    )
+            # Step 4: Create filesystem snapshots (always, when storage supports it)
+            if self._storage and self._storage.supports_snapshots and not self._config.dry_run:
+                snapshot_config = self._get_effective_snapshot_config()
+                pre_deploy_snapshots = self._storage.snapshot(
+                    prefix=snapshot_config.prefix,
+                    build_id=self._config.snapshot_build_id,
+                )
 
             # Step 5: Capture image digests (if healthcheck configured and baseline healthy)
             if self._project_config.healthcheck and baseline_healthy and not self._config.dry_run:
@@ -250,7 +288,7 @@ class Deployer:
                         self._execute_git_rollback(
                             pre_deploy_digests,
                             deploy_path,
-                            current_git_sha,
+                            self._get_git_sha(),
                         )
 
                     fatal(
@@ -269,22 +307,16 @@ class Deployer:
             else:
                 self._run_health_checks()
 
-            # Step 13: Cleanup old snapshots
-            if self._project_config.healthcheck and not self._config.dry_run:
-                if self._storage and self._storage.supports_snapshots:
-                    # Get keep count from the appropriate config
-                    keep = 5  # default
-                    if self._project_config.zfs:
-                        keep = self._project_config.zfs.snapshots.keep
-                    elif self._project_config.btrfs:
-                        keep = self._project_config.btrfs.snapshots.keep
+            # Step 13: Cleanup old snapshots (always, when storage supports it)
+            if self._storage and self._storage.supports_snapshots and not self._config.dry_run:
+                snapshot_config = self._get_effective_snapshot_config()
 
-                    deleted = self._storage.cleanup(
-                        prefix=self._storage.snapshot_prefix,
-                        keep=keep,
-                    )
-                    if deleted > 0:
-                        log_info(f"Cleaned up {deleted} old snapshot(s)")
+                deleted = self._storage.cleanup(
+                    prefix=snapshot_config.prefix,
+                    keep=snapshot_config.keep,
+                )
+                if deleted > 0:
+                    log_info(f"Cleaned up {deleted} old snapshot(s)")
 
             if self._config.dry_run:
                 log_success(f"[DRY RUN] {self._project} validation complete")

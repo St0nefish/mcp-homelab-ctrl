@@ -22,12 +22,12 @@ class StorageManager(ABC):
         """
 
     @abstractmethod
-    def snapshot(self, prefix: str, git_sha: str) -> list[str]:
+    def snapshot(self, prefix: str, build_id: str) -> list[str]:
         """Create pre-deploy snapshots.
 
         Args:
             prefix: Snapshot name prefix (e.g., 'deploy')
-            git_sha: Git commit SHA for snapshot naming
+            build_id: Build identifier for snapshot naming (CI build number or git SHA)
 
         Returns:
             List of snapshot identifiers (format varies by implementation)

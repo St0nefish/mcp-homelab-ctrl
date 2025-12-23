@@ -15,12 +15,38 @@ Architecture Note:
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import git
 from .config import NodeName, ProjectName
 from .gitea import GiteaClient, GiteaConfig, GiteaError
+
+
+def _detect_build_id() -> str | None:
+    """Detect CI build ID from environment variables.
+
+    Checks common CI systems in order:
+    - Woodpecker/Drone: CI_BUILD_NUMBER
+    - GitHub Actions: GITHUB_RUN_NUMBER
+    - GitLab CI: CI_PIPELINE_ID
+    - Jenkins: BUILD_NUMBER
+
+    Returns:
+        Build ID string if found, None otherwise
+    """
+    ci_env_vars = [
+        "CI_BUILD_NUMBER",  # Woodpecker/Drone
+        "GITHUB_RUN_NUMBER",  # GitHub Actions
+        "CI_PIPELINE_ID",  # GitLab CI
+        "BUILD_NUMBER",  # Jenkins
+    ]
+    for var in ci_env_vars:
+        value = os.environ.get(var)
+        if value:
+            return value
+    return None
 
 
 @dataclass
@@ -54,9 +80,38 @@ class RunConfig:
     current_sha: str | None = None
     previous_sha: str | None = None
 
+    # Build identification (for snapshot naming)
+    # Explicitly set build_id, or None to auto-detect from CI env
+    build_id: str | None = None
+
     # Lazily initialized Gitea client (when state tracking is enabled)
     _gitea: GiteaClient | None = field(default=None, repr=False, compare=False)
     _gitea_initialized: bool = field(default=False, repr=False, compare=False)
+
+    @property
+    def snapshot_build_id(self) -> str:
+        """Get build ID for snapshot naming.
+
+        Priority:
+        1. Explicitly set build_id
+        2. CI environment variable (CI_BUILD_NUMBER, GITHUB_RUN_NUMBER, etc.)
+        3. Git SHA (truncated to 7 chars)
+        4. "unknown" as last resort
+
+        Returns:
+            Build identifier string for use in snapshot names
+        """
+        if self.build_id:
+            return self.build_id
+
+        ci_build_id = _detect_build_id()
+        if ci_build_id:
+            return ci_build_id
+
+        if self.current_sha:
+            return self.current_sha[:7]
+
+        return "unknown"
 
     @property
     def root_dir(self) -> Path:
@@ -118,6 +173,7 @@ class RunConfig:
             ssh_port=self.ssh_port,
             current_sha=self.current_sha,
             previous_sha=self.previous_sha,
+            build_id=self.build_id,
         )
 
     @property

@@ -210,11 +210,11 @@ class TestSnapshot:
             manager = BtrfsManager(ssh=ssh_client, subvolumes=[subvolume])
 
             # Create snapshot
-            snapshots = manager.snapshot(prefix="deploy", git_sha="abc1234def")
+            snapshots = manager.snapshot(prefix="deploy", build_id="123")
 
             assert len(snapshots) == 1
             assert subvol_path in snapshots[0]
-            assert "deploy-abc1234" in snapshots[0]
+            assert "deploy-123" in snapshots[0]
 
             # Verify snapshot exists on VM
             result = run_ssh_cmd(

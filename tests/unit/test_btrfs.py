@@ -355,11 +355,11 @@ class TestSnapshot:
         ]
         manager = BtrfsManager(ssh=mock_ssh, subvolumes=subvolumes)
 
-        snapshots = manager.snapshot(prefix="deploy", git_sha="abc1234def")
+        snapshots = manager.snapshot(prefix="deploy", build_id="123")
 
         assert len(snapshots) == 2
-        # Snapshot paths should contain prefix, git sha, and be in .snapshots dir
-        assert all("deploy-abc1234" in s for s in snapshots)
+        # Snapshot paths should contain prefix, build_id, and be in .snapshots dir
+        assert all("deploy-123" in s for s in snapshots)
         assert all(".snapshots" in s for s in snapshots)
         assert any("/data/app1/.snapshots/" in s for s in snapshots)
         assert any("/data/app2/.snapshots/" in s for s in snapshots)
@@ -369,7 +369,7 @@ class TestSnapshot:
         mock_ssh = MagicMock()
         manager = BtrfsManager(ssh=mock_ssh, subvolumes=[])
 
-        snapshots = manager.snapshot(prefix="deploy", git_sha="abc1234")
+        snapshots = manager.snapshot(prefix="deploy", build_id="123")
 
         assert snapshots == []
         mock_ssh.run_remote.assert_not_called()
@@ -390,7 +390,7 @@ class TestSnapshot:
         subvolumes = [SubvolumeConfig(path="/data/missing")]
         manager = BtrfsManager(ssh=mock_ssh, subvolumes=subvolumes)
 
-        snapshots = manager.snapshot(prefix="deploy", git_sha="abc1234")
+        snapshots = manager.snapshot(prefix="deploy", build_id="123")
 
         assert snapshots == []
 
@@ -407,13 +407,13 @@ class TestSnapshot:
 
         subvolumes = [SubvolumeConfig(path="/data/app")]
         manager = BtrfsManager(ssh=mock_ssh, subvolumes=subvolumes)
-        manager.snapshot(prefix="deploy", git_sha="abc1234")
+        manager.snapshot(prefix="deploy", build_id="456")
 
         # Find the snapshot command
         snapshot_cmd = [c for c in calls if "btrfs subvolume snapshot" in c][0]
         assert "sudo btrfs subvolume snapshot -r" in snapshot_cmd
         assert "/data/app" in snapshot_cmd
-        assert ".snapshots/deploy-abc1234" in snapshot_cmd
+        assert ".snapshots/deploy-456" in snapshot_cmd
 
 
 class TestListSnapshots:
