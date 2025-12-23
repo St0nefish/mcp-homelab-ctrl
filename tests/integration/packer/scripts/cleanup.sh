@@ -3,6 +3,9 @@
 #
 # Removes caches, logs, and temporary files so the qcow2 compresses smaller.
 # These would just be recreated at runtime anyway.
+#
+# NOTE: We intentionally do NOT prune Docker images - they were pre-pulled
+# in provision.sh to avoid Docker Hub rate limits during tests.
 
 set -euo pipefail
 

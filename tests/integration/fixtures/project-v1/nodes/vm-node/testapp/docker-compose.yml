@@ -20,7 +20,7 @@ services:
       start_period: 5s
 
   api:
-    image: busybox:latest
+    image: busybox:1.37
     container_name: testapp-api
     command: ["sh", "-c", "mkdir -p /www && echo 'v1-healthy' > /www/index.html && httpd -f -p 8081 -h /www"]
     ports:
