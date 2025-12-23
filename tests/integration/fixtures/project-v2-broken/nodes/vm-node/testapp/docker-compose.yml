@@ -21,7 +21,7 @@ services:
       start_period: 1s
 
   api:
-    image: busybox:latest
+    image: busybox:1.37
     container_name: testapp-api
     # Broken: httpd not started, just sleep forever
     command: ["sh", "-c", "echo 'v2-broken' && sleep infinity"]

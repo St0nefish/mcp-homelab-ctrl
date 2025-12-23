@@ -60,6 +60,41 @@ systemctl enable docker
 systemctl enable qemu-guest-agent
 systemctl enable ssh
 
+echo "==> Starting Docker to pre-pull test images..."
+# Start Docker now so we can pre-pull images that tests need.
+# This eliminates Docker Hub rate limit issues during test runs.
+systemctl start docker
+
+# Use Docker Hub credentials if provided (copied by packer file provisioner)
+if [[ -f /tmp/docker-config.json ]]; then
+    echo "==> Using Docker Hub credentials for authenticated pulls..."
+    mkdir -p /root/.docker
+    cp /tmp/docker-config.json /root/.docker/config.json
+fi
+
+echo "==> Pre-pulling test images..."
+# These images are used by integration test fixtures.
+# Pre-pulling them into the base image means zero network pulls during tests.
+# If you add new images to test fixtures, add them here too.
+# IMPORTANT: Use pinned versions only - :latest tags defeat caching.
+TEST_IMAGES=(
+    "alpine:3.21"
+    "busybox:1.37"
+    "nginx:1.25-alpine"
+    "nginx:1.26-alpine"
+    "redis:7-alpine"
+    "python:3.11-alpine"
+    "curlimages/curl:8.11.0"
+)
+
+for image in "${TEST_IMAGES[@]}"; do
+    echo "  Pulling $image..."
+    docker pull "$image"
+done
+
+echo "==> Pre-pulled ${#TEST_IMAGES[@]} images"
+docker images
+
 echo "==> Configuring systemd-networkd-wait-online for multi-NIC..."
 # By default, systemd-networkd-wait-online waits for ALL interfaces to be ready.
 # With multiple NICs (macvtap + user-mode), this causes boot hangs.

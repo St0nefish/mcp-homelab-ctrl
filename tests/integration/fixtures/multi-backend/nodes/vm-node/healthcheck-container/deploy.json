@@ -14,7 +14,7 @@
   },
   "healthcheck": {
     "type": "container",
-    "image": "curlimages/curl:latest",
+    "image": "curlimages/curl:8.11.0",
     "command": "curl -sf http://healthcheck-container-app:8080/health",
     "network": "healthcheck-container_default",
     "timeout": 30,

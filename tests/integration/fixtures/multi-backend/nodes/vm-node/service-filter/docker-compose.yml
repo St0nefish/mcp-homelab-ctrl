@@ -17,7 +17,7 @@ services:
       start_period: 5s
 
   worker:
-    image: alpine:latest
+    image: alpine:3.21
     container_name: service-filter-worker
     restart: unless-stopped
     command: ["sh", "-c", "echo 'Worker started'; while true; do sleep 60; done"]
@@ -31,6 +31,6 @@ services:
   debug:
     # This service is NOT in the services array and should NOT be deployed
     # If it runs, it will exit with error (canary test)
-    image: alpine:latest
+    image: alpine:3.21
     container_name: service-filter-debug
     command: ["sh", "-c", "echo 'ERROR: debug service should not run!'; exit 1"]

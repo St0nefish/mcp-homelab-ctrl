@@ -3,6 +3,9 @@
 #
 # Removes caches, logs, and temporary files so the qcow2 compresses smaller.
 # These would just be recreated at runtime anyway.
+#
+# NOTE: We intentionally do NOT prune Docker images - they were pre-pulled
+# in provision.sh to avoid Docker Hub rate limits during tests.
 
 set -euo pipefail
 
@@ -23,6 +26,12 @@ rm -rf /tmp/* /var/tmp/*
 
 echo "==> Clearing bash history..."
 rm -f /root/.bash_history /home/*/.bash_history
+
+echo "==> Removing Docker credentials..."
+# CRITICAL: Remove any Docker Hub credentials used during build
+# These were only needed for authenticated image pulls
+rm -f /tmp/docker-config.json
+rm -rf /root/.docker
 
 echo "==> Zeroing free space for better compression..."
 # Write zeros to free space, then delete - helps qcow2 compression

@@ -4,7 +4,7 @@
 
 services:
   app:
-    image: alpine:latest
+    image: alpine:3.21
     container_name: healthcheck-container-broken-app
     restart: unless-stopped
     environment:

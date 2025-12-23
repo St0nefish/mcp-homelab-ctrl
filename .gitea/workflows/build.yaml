@@ -79,6 +79,7 @@ jobs:
             .
 
   build-ci-test-image:
+    if: github.ref == 'refs/heads/master'
     runs-on: ubuntu-latest
     container:
       image: catthehacker/ubuntu:act-latest
@@ -120,6 +121,7 @@ jobs:
             .
 
   build-vm-base-image:
+    if: github.ref == 'refs/heads/master'
     runs-on: ubuntu-latest
     container:
       image: catthehacker/ubuntu:act-latest
@@ -206,6 +208,8 @@ jobs:
   integration-tests:
     runs-on: ubuntu-latest
     needs: [build, build-ci-test-image, build-vm-base-image]
+    # Run even if build-ci-test-image and build-vm-base-image are skipped (branch builds)
+    if: always() && needs.build.result == 'success'
     container:
       image: catthehacker/ubuntu:act-latest
       # Host networking: SSH to localhost reaches Docker host's sshd
