@@ -1,1 +1,1 @@
-"""Tests for homelab deployer."""
+"""Tests for homelab-deployer."""

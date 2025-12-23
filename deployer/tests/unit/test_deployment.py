@@ -874,3 +874,288 @@ class TestPullOverride:
                     # Should use config value (False)
                     deploy_call = mock_docker.return_value.deploy.call_args
                     assert deploy_call[1]["pull"] is False
+
+
+class TestGitRollback:
+    """Tests for git-based rollback functionality."""
+
+    def test_git_rollback_requires_gitea(self, tmp_path: Path) -> None:
+        """Git rollback raises DeploymentError when Gitea not configured."""
+        from deployer.gitea import GiteaError
+        from deployer.docker import ImageDigest
+
+        root = create_test_configs(tmp_path)
+
+        with patch("deployer.deployment.SSHClient"):
+            deployer = Deployer(make_config(root))
+            deployer._ssh = MagicMock()
+
+            # Make GiteaConfig.from_env raise GiteaError (patch in gitea module)
+            with patch("deployer.gitea.GiteaConfig.from_env") as mock_from_env:
+                mock_from_env.side_effect = GiteaError("not configured")
+
+                with pytest.raises(DeploymentError, match="Gitea integration"):
+                    deployer._execute_git_rollback(
+                        digests=[ImageDigest(service="web", image_ref="nginx", digest="sha256:abc")],
+                        deploy_path=Path("/opt/app"),
+                        current_sha="abc123",
+                    )
+
+    def test_git_rollback_no_previous_sha_raises(self, tmp_path: Path) -> None:
+        """Git rollback raises DeploymentError when no previous successful SHA found."""
+        from deployer.docker import ImageDigest
+
+        root = create_test_configs(tmp_path)
+
+        with patch("deployer.deployment.SSHClient"):
+            deployer = Deployer(make_config(root))
+            deployer._ssh = MagicMock()
+
+            with patch("deployer.gitea.GiteaConfig.from_env") as mock_from_env:
+                with patch("deployer.gitea.GiteaClient") as mock_gitea_client:
+                    mock_from_env.return_value = MagicMock()
+                    # No previous successful deployment found
+                    mock_gitea_client.return_value.find_last_successful_sha.return_value = None
+
+                    with pytest.raises(DeploymentError, match="no previous successful deployment"):
+                        deployer._execute_git_rollback(
+                            digests=[ImageDigest(service="web", image_ref="nginx", digest="sha256:abc")],
+                            deploy_path=Path("/opt/app"),
+                            current_sha="abc123",
+                        )
+
+    def test_git_rollback_calls_git_checkout(self, tmp_path: Path) -> None:
+        """Git rollback calls git.checkout_path with correct SHA and path."""
+        from deployer.docker import ImageDigest
+
+        root = create_test_configs(tmp_path)
+
+        with patch("deployer.deployment.SSHClient"):
+            deployer = Deployer(make_config(root))
+            deployer._ssh = MagicMock()
+
+            with patch("deployer.gitea.GiteaConfig.from_env") as mock_from_env:
+                with patch("deployer.gitea.GiteaClient") as mock_gitea_client:
+                    with patch("deployer.git.checkout_path") as mock_checkout:
+                        with patch("deployer.deployment.DockerComposeClient"):
+                            mock_from_env.return_value = MagicMock()
+                            mock_gitea_client.return_value.find_last_successful_sha.return_value = "rollback123"
+
+                            deployer._execute_git_rollback(
+                                digests=[ImageDigest(service="web", image_ref="nginx", digest="sha256:abc")],
+                                deploy_path=Path("/opt/app"),
+                                current_sha="current456",
+                            )
+
+                            # Should checkout the rollback SHA for the project path
+                            checkout_calls = mock_checkout.call_args_list
+                            assert len(checkout_calls) >= 1
+
+                            # First call should be to checkout rollback SHA
+                            first_call = checkout_calls[0]
+                            assert first_call[0][0] == "rollback123"
+                            assert "testnode/testproject" in first_call[0][1]
+
+    def test_git_rollback_restores_working_tree(self, tmp_path: Path) -> None:
+        """Git rollback restores working tree to current SHA after completion."""
+        from deployer.docker import ImageDigest
+
+        root = create_test_configs(tmp_path)
+
+        with patch("deployer.deployment.SSHClient"):
+            deployer = Deployer(make_config(root))
+            deployer._ssh = MagicMock()
+
+            with patch("deployer.gitea.GiteaConfig.from_env") as mock_from_env:
+                with patch("deployer.gitea.GiteaClient") as mock_gitea_client:
+                    with patch("deployer.git.checkout_path") as mock_checkout:
+                        with patch("deployer.deployment.DockerComposeClient"):
+                            mock_from_env.return_value = MagicMock()
+                            mock_gitea_client.return_value.find_last_successful_sha.return_value = "rollback123"
+
+                            deployer._execute_git_rollback(
+                                digests=[ImageDigest(service="web", image_ref="nginx", digest="sha256:abc")],
+                                deploy_path=Path("/opt/app"),
+                                current_sha="current456",
+                            )
+
+                            # Should restore to current SHA in finally block
+                            checkout_calls = mock_checkout.call_args_list
+                            assert len(checkout_calls) >= 2
+
+                            # Last call should restore current SHA
+                            last_call = checkout_calls[-1]
+                            assert last_call[0][0] == "current456"
+
+    def test_git_rollback_checkout_failure_raises(self, tmp_path: Path) -> None:
+        """Git rollback raises DeploymentError when git checkout fails."""
+        from deployer.git import GitError
+        from deployer.docker import ImageDigest
+
+        root = create_test_configs(tmp_path)
+
+        with patch("deployer.deployment.SSHClient"):
+            deployer = Deployer(make_config(root))
+            deployer._ssh = MagicMock()
+
+            with patch("deployer.gitea.GiteaConfig.from_env") as mock_from_env:
+                with patch("deployer.gitea.GiteaClient") as mock_gitea_client:
+                    with patch("deployer.git.checkout_path") as mock_checkout:
+                        mock_from_env.return_value = MagicMock()
+                        mock_gitea_client.return_value.find_last_successful_sha.return_value = "rollback123"
+                        mock_checkout.side_effect = GitError("checkout failed")
+
+                        with pytest.raises(DeploymentError, match="Failed to checkout rollback"):
+                            deployer._execute_git_rollback(
+                                digests=[ImageDigest(service="web", image_ref="nginx", digest="sha256:abc")],
+                                deploy_path=Path("/opt/app"),
+                                current_sha="current456",
+                            )
+
+    def test_git_rollback_redeploys_with_digests(self, tmp_path: Path) -> None:
+        """Git rollback redeploys using captured image digests."""
+        from deployer.docker import ImageDigest
+
+        root = create_test_configs(tmp_path)
+
+        with patch("deployer.deployment.SSHClient"):
+            deployer = Deployer(make_config(root))
+            deployer._ssh = MagicMock()
+
+            digests = [
+                ImageDigest(service="web", image_ref="nginx", digest="sha256:abc"),
+                ImageDigest(service="api", image_ref="python", digest="sha256:def"),
+            ]
+
+            with patch("deployer.gitea.GiteaConfig.from_env") as mock_from_env:
+                with patch("deployer.gitea.GiteaClient") as mock_gitea_client:
+                    with patch("deployer.git.checkout_path"):
+                        with patch("deployer.deployment.DockerComposeClient") as mock_docker:
+                            mock_from_env.return_value = MagicMock()
+                            mock_gitea_client.return_value.find_last_successful_sha.return_value = "rollback123"
+
+                            deployer._execute_git_rollback(
+                                digests=digests,
+                                deploy_path=Path("/opt/app"),
+                                current_sha="current456",
+                            )
+
+                            # Should create DockerComposeClient and deploy with digests
+                            mock_docker.return_value.deploy_with_digests.assert_called_once()
+                            deploy_call = mock_docker.return_value.deploy_with_digests.call_args
+                            assert deploy_call[0][0] == digests
+
+    def test_git_rollback_without_digests_does_regular_up(self, tmp_path: Path) -> None:
+        """Git rollback without digests does regular docker compose up."""
+        root = create_test_configs(tmp_path)
+
+        with patch("deployer.deployment.SSHClient"):
+            deployer = Deployer(make_config(root))
+            deployer._ssh = MagicMock()
+
+            with patch("deployer.gitea.GiteaConfig.from_env") as mock_from_env:
+                with patch("deployer.gitea.GiteaClient") as mock_gitea_client:
+                    with patch("deployer.git.checkout_path"):
+                        with patch("deployer.deployment.DockerComposeClient") as mock_docker:
+                            mock_from_env.return_value = MagicMock()
+                            mock_gitea_client.return_value.find_last_successful_sha.return_value = "rollback123"
+
+                            deployer._execute_git_rollback(
+                                digests=[],  # No digests
+                                deploy_path=Path("/opt/app"),
+                                current_sha="current456",
+                            )
+
+                            # Should do regular up() instead of deploy_with_digests()
+                            mock_docker.return_value.up.assert_called_once()
+                            mock_docker.return_value.deploy_with_digests.assert_not_called()
+
+    def test_git_rollback_triggered_when_no_snapshots(self, tmp_path: Path) -> None:
+        """Git rollback is triggered when no filesystem snapshots exist.
+
+        This tests the rollback decision logic: when storage doesn't support
+        snapshots (or snapshot list is empty), git rollback should be used.
+        """
+        from deployer.docker import DeployResult, ImageDigest
+        from deployer.healthcheck import HealthcheckResult
+
+        root = create_test_configs(tmp_path)
+
+        # Update project config to have a healthcheck
+        project_config = root / "nodes" / "testnode" / "testproject" / "deploy.json"
+        project_config.write_text(json.dumps({
+            "enabled": True,
+            "path": "/opt/app",
+            "directories": {
+                "paths": [{"path": "/opt/app", "owner": "appuser", "group": "appgroup"}]
+            },
+            "healthcheck": {
+                "type": "docker",
+                "timeout": 30,
+                "interval": 2,
+            },
+        }))
+
+        with patch("deployer.deployment.SSHClient"):
+            with patch("deployer.deployment.ComposeValidator") as mock_validator:
+                with patch("deployer.deployment.DockerComposeClient") as mock_docker:
+                    mock_validator.return_value.validate.return_value = None
+                    mock_docker.return_value.deploy.return_value = DeployResult(
+                        container_actions={"web-1": "Started"}, images_pulled=[]
+                    )
+                    mock_docker.return_value.get_image_digests.return_value = [
+                        ImageDigest(service="web", image_ref="nginx", digest="sha256:abc"),
+                    ]
+
+                    deployer = Deployer(make_config(root))
+                    deployer._ssh = MagicMock()
+
+                    # Storage doesn't support snapshots - mock the storage
+                    mock_storage = MagicMock()
+                    mock_storage.supports_snapshots = False
+                    mock_storage.snapshot.return_value = []
+                    deployer._storage = mock_storage
+
+                    # Set up for git rollback to be called
+                    with patch.object(deployer, "_execute_git_rollback") as mock_git_rollback:
+                        with patch.object(deployer, "_run_configured_healthcheck") as mock_hc:
+                            # First call (pre): healthy, second call (post): unhealthy
+                            mock_hc.side_effect = [
+                                HealthcheckResult(healthy=True, message="ok", duration_seconds=1.0),
+                                HealthcheckResult(healthy=False, message="failed", duration_seconds=1.0),
+                            ]
+
+                            with pytest.raises(DeploymentError, match="rolled back"):
+                                deployer.deploy()
+
+                            # Git rollback should have been called
+                            mock_git_rollback.assert_called_once()
+
+    def test_git_rollback_uses_current_sha(self, tmp_path: Path) -> None:
+        """Git rollback captures current SHA for restoration."""
+        from deployer.docker import ImageDigest
+
+        root = create_test_configs(tmp_path)
+
+        with patch("deployer.deployment.SSHClient"):
+            deployer = Deployer(make_config(root))
+            deployer._ssh = MagicMock()
+
+            with patch("deployer.gitea.GiteaConfig.from_env") as mock_from_env:
+                with patch("deployer.gitea.GiteaClient") as mock_gitea_client:
+                    with patch("deployer.git.checkout_path") as mock_checkout:
+                        with patch("deployer.deployment.DockerComposeClient"):
+                            mock_from_env.return_value = MagicMock()
+                            mock_gitea_client.return_value.find_last_successful_sha.return_value = "rollback123"
+
+                            # Call with specific current SHA
+                            deployer._execute_git_rollback(
+                                digests=[ImageDigest(service="web", image_ref="nginx", digest="sha256:abc")],
+                                deploy_path=Path("/opt/app"),
+                                current_sha="specific_sha_12345",
+                            )
+
+                            # Verify current SHA is used for restoration
+                            checkout_calls = mock_checkout.call_args_list
+                            restore_call = checkout_calls[-1]
+                            assert restore_call[0][0] == "specific_sha_12345"
