@@ -70,6 +70,8 @@ fn draw_project_table(frame: &mut Frame, app: &App, area: Rect) {
                 }
                 ProjectStatus::Failed { exit_code } => format!("exit {}", exit_code),
                 ProjectStatus::Running => "running...".to_string(),
+                ProjectStatus::Waiting => "waiting on deps...".to_string(),
+                ProjectStatus::Skipped => "skipped (dep failed)".to_string(),
                 ProjectStatus::Queued => String::new(),
             };
 

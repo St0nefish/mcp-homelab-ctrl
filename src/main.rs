@@ -229,7 +229,7 @@ async fn run_command(
 ) -> Result<()> {
     let base_path = resolve_base_path(cli_base_path)?;
     let config = load_config(&base_path, config_path)?;
-    let projects = get_projects(&config, &filter);
+    let mut projects = get_projects(&config, &filter);
 
     if projects.is_empty() {
         println!("No projects matched filters.");
@@ -244,10 +244,35 @@ async fn run_command(
         return Ok(());
     }
 
+    // Build dependency graph if needed
+    let use_deps = !filter.no_deps && (cmd.needs_forward_deps() || cmd.needs_reverse_deps());
+    let graph = if use_deps {
+        let g = deps::build_project_graph(&base_path, &config, &filter.include, &filter.exclude)?;
+        let g = if cmd.needs_reverse_deps() {
+            g.reversed()
+        } else {
+            g
+        };
+        // Sort projects by topological order
+        let order = deps::topo_sort(&g)
+            .context("Cannot determine execution order")?;
+        let project_map: std::collections::HashMap<String, PathBuf> =
+            projects.drain(..).collect();
+        projects = order
+            .into_iter()
+            .filter_map(|key| {
+                project_map.get(&key).map(|path| (key, path.clone()))
+            })
+            .collect();
+        Some(g)
+    } else {
+        None
+    };
+
     let use_sequential = filter.sequential || !std::io::IsTerminal::is_terminal(&std::io::stdout());
 
     if use_sequential {
-        let results = run_sequential(projects, cmd.clone(), filter.quiet).await;
+        let results = run_sequential(projects, cmd.clone(), filter.quiet, graph.as_ref()).await;
 
         if !filter.quiet {
             print_summary(&results, &cmd);
@@ -257,7 +282,7 @@ async fn run_command(
             bail!("Some projects failed");
         }
     } else {
-        run_tui(projects, cmd).await?;
+        run_tui(projects, cmd, graph).await?;
     }
 
     Ok(())
@@ -294,7 +319,11 @@ async fn handle_check(
     Ok(())
 }
 
-async fn run_tui(projects: Vec<(String, PathBuf)>, cmd: ComposeCmd) -> Result<()> {
+async fn run_tui(
+    projects: Vec<(String, PathBuf)>,
+    cmd: ComposeCmd,
+    graph: Option<deps::ProjectGraph>,
+) -> Result<()> {
     use crossterm::{
         execute,
         terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
@@ -313,7 +342,7 @@ async fn run_tui(projects: Vec<(String, PathBuf)>, cmd: ComposeCmd) -> Result<()
     let runner = Runner::new(concurrency);
 
     // Spawn runner in background
-    let runner_handle = tokio::spawn(async move { runner.run(projects, cmd, tx).await });
+    let runner_handle = tokio::spawn(async move { runner.run(projects, cmd, tx, graph.as_ref()).await });
 
     // Setup terminal
     enable_raw_mode()?;
@@ -361,8 +390,14 @@ async fn run_tui(projects: Vec<(String, PathBuf)>, cmd: ComposeCmd) -> Result<()
     );
     if failed > 0 {
         for p in &app.projects {
-            if let tui::ProjectStatus::Failed { exit_code } = &p.status {
-                println!("  \u{2717} {} (exit {})", p.key, exit_code);
+            match &p.status {
+                tui::ProjectStatus::Failed { exit_code } => {
+                    println!("  \u{2717} {} (exit {})", p.key, exit_code);
+                }
+                tui::ProjectStatus::Skipped => {
+                    println!("  \u{2298} {} (skipped)", p.key);
+                }
+                _ => {}
             }
         }
         bail!("Some projects failed");

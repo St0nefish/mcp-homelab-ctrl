@@ -85,6 +85,10 @@ pub struct ProjectFilter {
     /// Run sequentially (no parallel execution / no TUI)
     #[arg(long)]
     pub sequential: bool,
+
+    /// Ignore cross-project dependency ordering
+    #[arg(long)]
+    pub no_deps: bool,
 }
 
 #[cfg(test)]
@@ -173,6 +177,7 @@ mod tests {
             assert!(!f.dry_run);
             assert!(!f.quiet);
             assert!(!f.sequential);
+            assert!(!f.no_deps);
         } else {
             panic!("expected Pull");
         }
@@ -227,6 +232,49 @@ mod tests {
     fn test_deps_subcommand() {
         let cli = parse(&["dcc", "deps"]).unwrap();
         assert!(matches!(cli.command, Command::Deps(_)));
+    }
+
+    #[test]
+    fn test_no_deps_flag() {
+        let cli = parse(&["dcc", "up", "--no-deps"]).unwrap();
+        if let Command::Up(f) = cli.command {
+            assert!(f.no_deps);
+        } else {
+            panic!("expected Up");
+        }
+    }
+
+    #[test]
+    fn test_no_deps_default_false() {
+        let cli = parse(&["dcc", "up"]).unwrap();
+        if let Command::Up(f) = cli.command {
+            assert!(!f.no_deps);
+        } else {
+            panic!("expected Up");
+        }
+    }
+
+    #[test]
+    fn test_no_deps_with_other_flags() {
+        let cli = parse(&["dcc", "up", "--no-deps", "--sequential", "--quiet"]).unwrap();
+        if let Command::Up(f) = cli.command {
+            assert!(f.no_deps);
+            assert!(f.sequential);
+            assert!(f.quiet);
+        } else {
+            panic!("expected Up");
+        }
+    }
+
+    #[test]
+    fn test_no_deps_on_all_action_subcommands() {
+        // --no-deps should be accepted on all action subcommands
+        for cmd in &[
+            "pull", "up", "rebuild", "stop", "down", "restart", "rm", "rmi",
+        ] {
+            let result = parse(&["dcc", cmd, "--no-deps"]);
+            assert!(result.is_ok(), "--no-deps should be valid for {}", cmd);
+        }
     }
 
     #[test]

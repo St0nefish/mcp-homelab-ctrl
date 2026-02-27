@@ -15,9 +15,11 @@ pub enum AppMode {
 #[derive(Debug, Clone, PartialEq)]
 pub enum ProjectStatus {
     Queued,
+    Waiting,
     Running,
     Success,
     Failed { exit_code: i32 },
+    Skipped,
 }
 
 #[derive(Debug, Clone)]
@@ -84,7 +86,12 @@ impl App {
         let done = self
             .projects
             .iter()
-            .filter(|p| matches!(p.status, ProjectStatus::Success | ProjectStatus::Failed { .. }))
+            .filter(|p| {
+                matches!(
+                    p.status,
+                    ProjectStatus::Success | ProjectStatus::Failed { .. } | ProjectStatus::Skipped
+                )
+            })
             .count();
         (done, self.projects.len())
     }
@@ -114,6 +121,17 @@ impl App {
                     project.status = ProjectStatus::Running;
                 }
             }
+            RunEvent::Waiting { project_key } => {
+                if let Some(project) = self.find_project_mut(&project_key) {
+                    project.status = ProjectStatus::Waiting;
+                }
+            }
+            RunEvent::Skipped { project_key } => {
+                if let Some(project) = self.find_project_mut(&project_key) {
+                    project.status = ProjectStatus::Skipped;
+                }
+                self.check_all_done();
+            }
             RunEvent::Output {
                 project_key,
                 line,
@@ -139,18 +157,20 @@ impl App {
                     project.duration = Some(result.duration);
                     project.containers_affected = result.containers_affected;
                 }
-
-                // Check if all projects are done
-                let all_done = self.projects.iter().all(|p| {
-                    matches!(
-                        p.status,
-                        ProjectStatus::Success | ProjectStatus::Failed { .. }
-                    )
-                });
-                if all_done {
-                    self.mode = AppMode::Complete;
-                }
+                self.check_all_done();
             }
+        }
+    }
+
+    fn check_all_done(&mut self) {
+        let all_done = self.projects.iter().all(|p| {
+            matches!(
+                p.status,
+                ProjectStatus::Success | ProjectStatus::Failed { .. } | ProjectStatus::Skipped
+            )
+        });
+        if all_done {
+            self.mode = AppMode::Complete;
         }
     }
 
@@ -185,7 +205,7 @@ impl App {
             let idx = (start + i) % self.projects.len();
             if matches!(
                 self.projects[idx].status,
-                ProjectStatus::Running | ProjectStatus::Queued
+                ProjectStatus::Running | ProjectStatus::Queued | ProjectStatus::Waiting
             ) {
                 self.selected_index = idx;
                 self.log_scroll = 0;
@@ -514,6 +534,166 @@ mod tests {
             },
         });
         assert!(app.is_complete());
+    }
+
+    #[test]
+    fn test_handle_waiting_event() {
+        let mut app = make_app(&["a", "b"]);
+        app.handle_docker_event(RunEvent::Waiting {
+            project_key: "b".to_string(),
+        });
+        assert_eq!(app.projects[0].status, ProjectStatus::Queued);
+        assert_eq!(app.projects[1].status, ProjectStatus::Waiting);
+        assert_eq!(app.mode, AppMode::Running); // waiting doesn't complete
+    }
+
+    #[test]
+    fn test_handle_skipped_event() {
+        let mut app = make_app(&["a", "b"]);
+        app.handle_docker_event(RunEvent::Skipped {
+            project_key: "b".to_string(),
+        });
+        assert_eq!(app.projects[1].status, ProjectStatus::Skipped);
+        assert_eq!(app.mode, AppMode::Running); // a still queued
+    }
+
+    #[test]
+    fn test_skipped_counts_as_done_in_progress() {
+        let mut app = make_app(&["a", "b", "c"]);
+        app.projects[0].status = ProjectStatus::Success;
+        app.projects[1].status = ProjectStatus::Skipped;
+        assert_eq!(app.progress(), (2, 3));
+    }
+
+    #[test]
+    fn test_all_skipped_sets_mode_complete() {
+        let mut app = make_app(&["a", "b"]);
+        app.handle_docker_event(RunEvent::Skipped {
+            project_key: "a".to_string(),
+        });
+        assert_eq!(app.mode, AppMode::Running);
+        app.handle_docker_event(RunEvent::Skipped {
+            project_key: "b".to_string(),
+        });
+        assert_eq!(app.mode, AppMode::Complete);
+    }
+
+    #[test]
+    fn test_completed_and_skipped_sets_mode_complete() {
+        let mut app = make_app(&["a", "b"]);
+        app.handle_docker_event(RunEvent::Completed {
+            result: ComposeResult {
+                project_key: "a".to_string(),
+                success: false,
+                exit_code: 1,
+                stdout: String::new(),
+                stderr: "error".to_string(),
+                duration: std::time::Duration::from_secs(1),
+                containers_affected: 0,
+            },
+        });
+        assert_eq!(app.mode, AppMode::Running);
+        app.handle_docker_event(RunEvent::Skipped {
+            project_key: "b".to_string(),
+        });
+        assert_eq!(app.mode, AppMode::Complete);
+    }
+
+    #[test]
+    fn test_select_next_running_includes_waiting() {
+        let mut app = make_app(&["a", "b", "c", "d"]);
+        app.projects[0].status = ProjectStatus::Success;
+        app.projects[1].status = ProjectStatus::Skipped;
+        app.projects[2].status = ProjectStatus::Waiting;
+        app.projects[3].status = ProjectStatus::Running;
+
+        app.selected_index = 0;
+        app.select_next_running();
+        assert_eq!(app.selected_index, 2); // Waiting is active
+
+        app.select_next_running();
+        assert_eq!(app.selected_index, 3); // Running
+
+        app.select_next_running();
+        assert_eq!(app.selected_index, 2); // wraps to Waiting
+    }
+
+    #[test]
+    fn test_select_next_running_skips_skipped() {
+        let mut app = make_app(&["a", "b", "c"]);
+        app.projects[0].status = ProjectStatus::Skipped;
+        app.projects[1].status = ProjectStatus::Skipped;
+        app.projects[2].status = ProjectStatus::Running;
+
+        app.selected_index = 0;
+        app.select_next_running();
+        assert_eq!(app.selected_index, 2); // only Running matches
+    }
+
+    #[test]
+    fn test_handle_waiting_then_started_then_completed() {
+        // Full lifecycle: Queued → Waiting → Running → Success
+        let mut app = make_app(&["a"]);
+        assert_eq!(app.projects[0].status, ProjectStatus::Queued);
+
+        app.handle_docker_event(RunEvent::Waiting {
+            project_key: "a".to_string(),
+        });
+        assert_eq!(app.projects[0].status, ProjectStatus::Waiting);
+
+        app.handle_docker_event(RunEvent::Started {
+            project_key: "a".to_string(),
+        });
+        assert_eq!(app.projects[0].status, ProjectStatus::Running);
+
+        app.handle_docker_event(RunEvent::Completed {
+            result: ComposeResult {
+                project_key: "a".to_string(),
+                success: true,
+                exit_code: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+                duration: std::time::Duration::from_secs(1),
+                containers_affected: 2,
+            },
+        });
+        assert_eq!(app.projects[0].status, ProjectStatus::Success);
+        assert_eq!(app.mode, AppMode::Complete);
+    }
+
+    #[test]
+    fn test_handle_waiting_then_skipped() {
+        // Lifecycle when dep fails: Queued → Waiting → Skipped
+        let mut app = make_app(&["a"]);
+        app.handle_docker_event(RunEvent::Waiting {
+            project_key: "a".to_string(),
+        });
+        assert_eq!(app.projects[0].status, ProjectStatus::Waiting);
+
+        app.handle_docker_event(RunEvent::Skipped {
+            project_key: "a".to_string(),
+        });
+        assert_eq!(app.projects[0].status, ProjectStatus::Skipped);
+        assert_eq!(app.mode, AppMode::Complete);
+    }
+
+    #[test]
+    fn test_handle_waiting_unknown_project_ignored() {
+        let mut app = make_app(&["a"]);
+        app.handle_docker_event(RunEvent::Waiting {
+            project_key: "nonexistent".to_string(),
+        });
+        assert_eq!(app.projects[0].status, ProjectStatus::Queued);
+    }
+
+    #[test]
+    fn test_handle_skipped_unknown_project_ignored() {
+        let mut app = make_app(&["a"]);
+        app.handle_docker_event(RunEvent::Skipped {
+            project_key: "nonexistent".to_string(),
+        });
+        assert_eq!(app.projects[0].status, ProjectStatus::Queued);
+        assert_eq!(app.mode, AppMode::Running); // unknown skip doesn't affect completion
     }
 
     #[test]

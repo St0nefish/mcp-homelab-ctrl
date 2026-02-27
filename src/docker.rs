@@ -31,6 +31,16 @@ impl ComposeCmd {
         }
     }
 
+    /// Commands that need forward dependency ordering (start owner before consumers).
+    pub fn needs_forward_deps(&self) -> bool {
+        matches!(self, ComposeCmd::Up | ComposeCmd::Rebuild | ComposeCmd::Restart)
+    }
+
+    /// Commands that need reverse dependency ordering (stop consumers before owner).
+    pub fn needs_reverse_deps(&self) -> bool {
+        matches!(self, ComposeCmd::Stop | ComposeCmd::Down)
+    }
+
     pub fn label(&self) -> &str {
         match self {
             ComposeCmd::Pull => "pull",
@@ -209,6 +219,30 @@ mod tests {
         assert_eq!(ComposeCmd::Restart.args(), vec!["restart"]);
         assert_eq!(ComposeCmd::Rm.args(), vec!["rm", "-f"]);
         assert_eq!(ComposeCmd::Rmi.args(), vec!["down", "--rmi", "local"]);
+    }
+
+    #[test]
+    fn test_needs_forward_deps() {
+        assert!(!ComposeCmd::Pull.needs_forward_deps());
+        assert!(ComposeCmd::Up.needs_forward_deps());
+        assert!(ComposeCmd::Rebuild.needs_forward_deps());
+        assert!(!ComposeCmd::Stop.needs_forward_deps());
+        assert!(!ComposeCmd::Down.needs_forward_deps());
+        assert!(ComposeCmd::Restart.needs_forward_deps());
+        assert!(!ComposeCmd::Rm.needs_forward_deps());
+        assert!(!ComposeCmd::Rmi.needs_forward_deps());
+    }
+
+    #[test]
+    fn test_needs_reverse_deps() {
+        assert!(!ComposeCmd::Pull.needs_reverse_deps());
+        assert!(!ComposeCmd::Up.needs_reverse_deps());
+        assert!(!ComposeCmd::Rebuild.needs_reverse_deps());
+        assert!(ComposeCmd::Stop.needs_reverse_deps());
+        assert!(ComposeCmd::Down.needs_reverse_deps());
+        assert!(!ComposeCmd::Restart.needs_reverse_deps());
+        assert!(!ComposeCmd::Rm.needs_reverse_deps());
+        assert!(!ComposeCmd::Rmi.needs_reverse_deps());
     }
 
     #[test]

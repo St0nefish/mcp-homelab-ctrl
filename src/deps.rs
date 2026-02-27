@@ -142,6 +142,188 @@ pub struct DepsResult {
     pub shared_resources: Vec<SharedResource>,
 }
 
+/// Dependency graph between projects: project → set of projects it must wait for.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProjectGraph {
+    pub deps: BTreeMap<String, BTreeSet<String>>,
+}
+
+impl ProjectGraph {
+    /// Flip all edges: if A depends on B, reversed graph has B depends on A.
+    /// Used for stop/down ordering (consumers before owners).
+    pub fn reversed(&self) -> ProjectGraph {
+        let mut rev: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        // Ensure all nodes exist in the reversed graph
+        for key in self.deps.keys() {
+            rev.entry(key.clone()).or_default();
+        }
+        for (project, deps) in &self.deps {
+            for dep in deps {
+                rev.entry(dep.clone()).or_default().insert(project.clone());
+            }
+        }
+        ProjectGraph { deps: rev }
+    }
+}
+
+/// Build a project dependency graph based on shared resource ownership.
+///
+/// Ownership model:
+/// - Owner: defines a named network/volume without `external: true`
+/// - Consumer: references it with `external: true` and matching name
+/// - If exactly one owner and 1+ consumers → owner must start before consumers
+/// - If all external → externally managed, no edge
+/// - If multiple owners → warn, no edge
+pub fn build_project_graph(
+    base_path: &Path,
+    config: &Config,
+    include: &[String],
+    exclude: &[String],
+) -> Result<ProjectGraph> {
+    let filtered = filter_projects(&config.projects, include, exclude);
+
+    // resource_name → set of owner project keys
+    let mut resource_owners: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    // resource_name → set of consumer project keys (external: true)
+    let mut resource_consumers: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+
+    let mut deps: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+
+    for (key, project) in &filtered {
+        deps.entry(key.to_string()).or_default();
+
+        let compose_path = base_path.join(&project.path).join(&project.compose_name);
+        let compose = match parse_compose_file(&compose_path) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("Warning: skipping {}: {}", key, e);
+                continue;
+            }
+        };
+
+        // Process networks
+        for (net_key, net_def) in &compose.networks {
+            let def = net_def.as_ref();
+            let is_ext = def.is_some_and(|d| d.external.is_external());
+            let name = external_name(net_key, &def.and_then(|d| d.name.clone()));
+
+            if is_ext {
+                resource_consumers
+                    .entry(name)
+                    .or_default()
+                    .insert(key.to_string());
+            } else if def.is_some() && def.unwrap().name.is_some() {
+                // Non-external with an explicit name → this project owns the resource
+                resource_owners
+                    .entry(name)
+                    .or_default()
+                    .insert(key.to_string());
+            }
+        }
+
+        // Process volumes
+        for (vol_key, vol_def) in &compose.volumes {
+            let def = vol_def.as_ref();
+            let is_ext = def.is_some_and(|d| d.external.is_external());
+            let name = external_name(vol_key, &def.and_then(|d| d.name.clone()));
+
+            if is_ext {
+                resource_consumers
+                    .entry(name)
+                    .or_default()
+                    .insert(key.to_string());
+            } else if def.is_some() && def.unwrap().name.is_some() {
+                resource_owners
+                    .entry(name)
+                    .or_default()
+                    .insert(key.to_string());
+            }
+        }
+    }
+
+    // Build edges: for each resource with exactly one owner and 1+ consumers,
+    // each consumer depends on the owner.
+    for (resource_name, owners) in &resource_owners {
+        if owners.len() == 1 {
+            let owner = owners.iter().next().unwrap();
+            if let Some(consumers) = resource_consumers.get(resource_name) {
+                for consumer in consumers {
+                    if consumer != owner {
+                        deps.entry(consumer.clone())
+                            .or_default()
+                            .insert(owner.clone());
+                    }
+                }
+            }
+        } else {
+            eprintln!(
+                "Warning: multiple projects own resource \"{}\": {}; skipping dependency ordering",
+                resource_name,
+                owners.iter().cloned().collect::<Vec<_>>().join(", ")
+            );
+        }
+    }
+
+    Ok(ProjectGraph { deps })
+}
+
+/// Topological sort using Kahn's algorithm with deterministic (BTreeSet) ordering.
+/// Returns projects in dependency order (dependencies first).
+/// Returns Err if a cycle is detected.
+pub fn topo_sort(graph: &ProjectGraph) -> Result<Vec<String>> {
+    let mut in_degree: BTreeMap<String, usize> = BTreeMap::new();
+    let mut forward: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+
+    // Initialize all nodes
+    for (node, deps) in &graph.deps {
+        in_degree.entry(node.clone()).or_insert(0);
+        for dep in deps {
+            in_degree.entry(dep.clone()).or_insert(0);
+            forward.entry(dep.clone()).or_default().insert(node.clone());
+        }
+        *in_degree.entry(node.clone()).or_insert(0) += deps.len();
+    }
+
+    // Collect nodes with no incoming edges
+    let mut queue: BTreeSet<String> = in_degree
+        .iter()
+        .filter(|(_, deg)| **deg == 0)
+        .map(|(k, _)| k.clone())
+        .collect();
+
+    let mut result = Vec::new();
+
+    while let Some(node) = queue.iter().next().cloned() {
+        queue.remove(&node);
+        result.push(node.clone());
+
+        if let Some(dependents) = forward.get(&node) {
+            for dep in dependents {
+                if let Some(deg) = in_degree.get_mut(dep) {
+                    *deg -= 1;
+                    if *deg == 0 {
+                        queue.insert(dep.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    if result.len() != in_degree.len() {
+        let remaining: Vec<String> = in_degree
+            .iter()
+            .filter(|(_, deg)| **deg > 0)
+            .map(|(k, _)| k.clone())
+            .collect();
+        anyhow::bail!(
+            "Dependency cycle detected among projects: {}",
+            remaining.join(", ")
+        );
+    }
+
+    Ok(result)
+}
+
 /// Analyze dependencies for filtered projects. Returns structured data.
 pub fn analyze_deps(
     base_path: &Path,
@@ -864,6 +1046,241 @@ services:
         let project = &result.project_deps[0];
         let web = project.services.iter().find(|s| s.name == "web").unwrap();
         assert_eq!(web.depends_on, vec!["cache", "db"]);
+    }
+
+    // --- ProjectGraph tests ---
+
+    #[test]
+    fn test_build_graph_owner_and_consumers() {
+        let tmp = TempDir::new().unwrap();
+        // infra owns "shared-net" (non-external, with name)
+        write_compose(
+            tmp.path(),
+            "infra",
+            "docker-compose.yml",
+            r#"
+services:
+  proxy: {}
+networks:
+  backend:
+    name: shared-net
+"#,
+        );
+        // app-a is a consumer (external: true)
+        write_compose(
+            tmp.path(),
+            "app-a",
+            "docker-compose.yml",
+            r#"
+services:
+  web: {}
+networks:
+  backend:
+    external: true
+    name: shared-net
+"#,
+        );
+        // app-b is also a consumer
+        write_compose(
+            tmp.path(),
+            "app-b",
+            "docker-compose.yml",
+            r#"
+services:
+  api: {}
+networks:
+  backend:
+    external: true
+    name: shared-net
+"#,
+        );
+
+        let config = make_config(
+            tmp.path(),
+            vec![
+                ("app-a", "app-a", "docker-compose.yml"),
+                ("app-b", "app-b", "docker-compose.yml"),
+                ("infra", "infra", "docker-compose.yml"),
+            ],
+        );
+
+        let graph = build_project_graph(tmp.path(), &config, &[], &[]).unwrap();
+        // app-a and app-b should depend on infra
+        assert_eq!(graph.deps["app-a"], BTreeSet::from(["infra".to_string()]));
+        assert_eq!(graph.deps["app-b"], BTreeSet::from(["infra".to_string()]));
+        assert!(graph.deps["infra"].is_empty());
+    }
+
+    #[test]
+    fn test_build_graph_all_external_no_edges() {
+        let tmp = TempDir::new().unwrap();
+        write_compose(
+            tmp.path(),
+            "app-a",
+            "docker-compose.yml",
+            r#"
+services:
+  web: {}
+networks:
+  shared:
+    external: true
+"#,
+        );
+        write_compose(
+            tmp.path(),
+            "app-b",
+            "docker-compose.yml",
+            r#"
+services:
+  api: {}
+networks:
+  shared:
+    external: true
+"#,
+        );
+
+        let config = make_config(
+            tmp.path(),
+            vec![
+                ("app-a", "app-a", "docker-compose.yml"),
+                ("app-b", "app-b", "docker-compose.yml"),
+            ],
+        );
+
+        let graph = build_project_graph(tmp.path(), &config, &[], &[]).unwrap();
+        assert!(graph.deps["app-a"].is_empty());
+        assert!(graph.deps["app-b"].is_empty());
+    }
+
+    #[test]
+    fn test_build_graph_volume_ownership() {
+        let tmp = TempDir::new().unwrap();
+        write_compose(
+            tmp.path(),
+            "db",
+            "docker-compose.yml",
+            r#"
+services:
+  postgres: {}
+volumes:
+  pgdata:
+    name: shared-pgdata
+"#,
+        );
+        write_compose(
+            tmp.path(),
+            "backup",
+            "docker-compose.yml",
+            r#"
+services:
+  agent: {}
+volumes:
+  pgdata:
+    external: true
+    name: shared-pgdata
+"#,
+        );
+
+        let config = make_config(
+            tmp.path(),
+            vec![
+                ("backup", "backup", "docker-compose.yml"),
+                ("db", "db", "docker-compose.yml"),
+            ],
+        );
+
+        let graph = build_project_graph(tmp.path(), &config, &[], &[]).unwrap();
+        assert_eq!(graph.deps["backup"], BTreeSet::from(["db".to_string()]));
+        assert!(graph.deps["db"].is_empty());
+    }
+
+    #[test]
+    fn test_topo_sort_linear() {
+        let graph = ProjectGraph {
+            deps: BTreeMap::from([
+                ("a".to_string(), BTreeSet::from(["b".to_string()])),
+                ("b".to_string(), BTreeSet::from(["c".to_string()])),
+                ("c".to_string(), BTreeSet::new()),
+            ]),
+        };
+        let sorted = topo_sort(&graph).unwrap();
+        assert_eq!(sorted, vec!["c", "b", "a"]);
+    }
+
+    #[test]
+    fn test_topo_sort_diamond() {
+        let graph = ProjectGraph {
+            deps: BTreeMap::from([
+                (
+                    "a".to_string(),
+                    BTreeSet::from(["b".to_string(), "c".to_string()]),
+                ),
+                ("b".to_string(), BTreeSet::from(["d".to_string()])),
+                ("c".to_string(), BTreeSet::from(["d".to_string()])),
+                ("d".to_string(), BTreeSet::new()),
+            ]),
+        };
+        let sorted = topo_sort(&graph).unwrap();
+        // d must come first, then b and c (alphabetical), then a
+        assert_eq!(sorted, vec!["d", "b", "c", "a"]);
+    }
+
+    #[test]
+    fn test_topo_sort_no_deps() {
+        let graph = ProjectGraph {
+            deps: BTreeMap::from([
+                ("a".to_string(), BTreeSet::new()),
+                ("b".to_string(), BTreeSet::new()),
+                ("c".to_string(), BTreeSet::new()),
+            ]),
+        };
+        let sorted = topo_sort(&graph).unwrap();
+        assert_eq!(sorted, vec!["a", "b", "c"]);
+    }
+
+    #[test]
+    fn test_topo_sort_cycle_detected() {
+        let graph = ProjectGraph {
+            deps: BTreeMap::from([
+                ("a".to_string(), BTreeSet::from(["b".to_string()])),
+                ("b".to_string(), BTreeSet::from(["a".to_string()])),
+            ]),
+        };
+        let result = topo_sort(&graph);
+        assert!(result.is_err());
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("cycle"), "error should mention cycle: {}", err);
+    }
+
+    #[test]
+    fn test_graph_reversed() {
+        let graph = ProjectGraph {
+            deps: BTreeMap::from([
+                ("app".to_string(), BTreeSet::from(["infra".to_string()])),
+                ("infra".to_string(), BTreeSet::new()),
+            ]),
+        };
+        let rev = graph.reversed();
+        assert!(rev.deps["app"].is_empty());
+        assert_eq!(rev.deps["infra"], BTreeSet::from(["app".to_string()]));
+    }
+
+    #[test]
+    fn test_graph_reversed_complex() {
+        let graph = ProjectGraph {
+            deps: BTreeMap::from([
+                ("a".to_string(), BTreeSet::from(["c".to_string()])),
+                ("b".to_string(), BTreeSet::from(["c".to_string()])),
+                ("c".to_string(), BTreeSet::new()),
+            ]),
+        };
+        let rev = graph.reversed();
+        assert!(rev.deps["a"].is_empty());
+        assert!(rev.deps["b"].is_empty());
+        assert_eq!(
+            rev.deps["c"],
+            BTreeSet::from(["a".to_string(), "b".to_string()])
+        );
     }
 
     #[test]
