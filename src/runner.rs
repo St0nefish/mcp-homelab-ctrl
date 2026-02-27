@@ -99,8 +99,18 @@ pub async fn run_sequential(
                             result.containers_affected,
                             result.duration.as_secs_f64()
                         );
+                        if !result.stdout.is_empty() {
+                            for line in result.stdout.lines() {
+                                println!("      {}", line);
+                            }
+                        }
                     } else {
                         println!("    \u{2717} failed (exit {})", result.exit_code);
+                        if !result.stdout.is_empty() {
+                            for line in result.stdout.lines() {
+                                println!("      {}", line);
+                            }
+                        }
                         if !result.stderr.is_empty() {
                             for line in result.stderr.lines() {
                                 println!("      {}", line);
@@ -144,6 +154,16 @@ pub fn print_summary(results: &[ComposeResult], cmd: &ComposeCmd) {
         println!("Failed:");
         for r in &failed {
             println!("  \u{2717} {} (exit {})", r.project_key, r.exit_code);
+            if !r.stdout.is_empty() {
+                for line in r.stdout.lines() {
+                    println!("    {}", line);
+                }
+            }
+            if !r.stderr.is_empty() {
+                for line in r.stderr.lines() {
+                    println!("    {}", line);
+                }
+            }
         }
     }
 
@@ -214,5 +234,35 @@ mod tests {
     #[test]
     fn test_print_summary_empty() {
         print_summary(&[], &ComposeCmd::Stop);
+    }
+
+    #[test]
+    fn test_print_summary_with_stdout_on_failure() {
+        let results = vec![ComposeResult {
+            project_key: "web".to_string(),
+            success: false,
+            exit_code: 1,
+            stdout: "container output line 1\ncontainer output line 2".to_string(),
+            stderr: "error detail".to_string(),
+            duration: Duration::from_secs(1),
+            containers_affected: 0,
+        }];
+        // Should not panic; stdout and stderr both printed for failed projects
+        print_summary(&results, &ComposeCmd::Up);
+    }
+
+    #[test]
+    fn test_print_summary_with_stdout_only_on_failure() {
+        let results = vec![ComposeResult {
+            project_key: "api".to_string(),
+            success: false,
+            exit_code: 2,
+            stdout: "some output".to_string(),
+            stderr: String::new(),
+            duration: Duration::from_secs(1),
+            containers_affected: 0,
+        }];
+        // Should not panic; stdout printed even when stderr is empty
+        print_summary(&results, &ComposeCmd::Pull);
     }
 }

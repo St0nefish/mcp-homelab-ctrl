@@ -137,6 +137,15 @@ async fn get_inspect_value(target: &str, format: &str) -> Result<String> {
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
+/// Truncate a digest string to `sha256:` prefix + 12 hex chars (19 total).
+fn truncate_digest(digest: &str) -> &str {
+    if digest.len() > 19 {
+        &digest[..19]
+    } else {
+        digest
+    }
+}
+
 /// Run check across all projects in parallel, print results.
 pub async fn run_check(
     projects: Vec<(String, std::path::PathBuf)>,
@@ -187,6 +196,16 @@ pub async fn run_check(
                     "{:<25} {:<20} {:<22} {}",
                     check.project_key, check.service, status, version
                 );
+
+                if check.is_stale {
+                    println!(
+                        "{:25} {:20}   {} \u{2192} {}",
+                        "",
+                        check.container_name,
+                        truncate_digest(&check.container_digest),
+                        truncate_digest(&check.local_digest),
+                    );
+                }
             }
         }
 
@@ -229,6 +248,30 @@ mod tests {
         };
         assert!(check.is_stale);
         assert_ne!(check.container_digest, check.local_digest);
+    }
+
+    #[test]
+    fn test_truncate_digest_long() {
+        let digest = "sha256:abc123def456789abcdef";
+        assert_eq!(truncate_digest(digest), "sha256:abc123def456");
+        assert_eq!(truncate_digest(digest).len(), 19);
+    }
+
+    #[test]
+    fn test_truncate_digest_exact_19() {
+        let digest = "sha256:abc123def456";
+        assert_eq!(truncate_digest(digest), digest);
+    }
+
+    #[test]
+    fn test_truncate_digest_short() {
+        let digest = "sha256:abc";
+        assert_eq!(truncate_digest(digest), digest);
+    }
+
+    #[test]
+    fn test_truncate_digest_empty() {
+        assert_eq!(truncate_digest(""), "");
     }
 
     #[test]

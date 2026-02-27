@@ -8,7 +8,7 @@ use ratatui::widgets::{
 use ratatui::Frame;
 
 use super::widgets::{format_duration, format_progress, status_icon, status_style};
-use super::{App, AppMode, ProjectStatus};
+use super::{App, ProjectStatus};
 
 pub fn draw(frame: &mut Frame, app: &App) {
     let chunks = Layout::default()
@@ -25,23 +25,22 @@ fn draw_project_table(frame: &mut Frame, app: &App, area: Rect) {
     let elapsed = format_duration(app.start_time.elapsed());
     let progress = format_progress(done, total);
 
-    let status_text = match app.mode {
-        AppMode::Running => format!("{} — {} — {}", app.command_label, progress, elapsed),
-        AppMode::Complete => {
-            let succeeded = app.succeeded_count();
-            let failed = app.failed_count();
-            if failed == 0 {
-                format!(
-                    "{} — Complete: all {} succeeded — {}",
-                    app.command_label, succeeded, elapsed
-                )
-            } else {
-                format!(
-                    "{} — Complete: {} succeeded, {} failed — {}",
-                    app.command_label, succeeded, failed, elapsed
-                )
-            }
+    let status_text = if app.is_complete() {
+        let succeeded = app.succeeded_count();
+        let failed = app.failed_count();
+        if failed == 0 {
+            format!(
+                "{} — Complete: all {} succeeded — {}",
+                app.command_label, succeeded, elapsed
+            )
+        } else {
+            format!(
+                "{} — Complete: {} succeeded, {} failed — {}",
+                app.command_label, succeeded, failed, elapsed
+            )
         }
+    } else {
+        format!("{} — {} — {}", app.command_label, progress, elapsed)
     };
 
     let header = Row::new(vec![
@@ -130,13 +129,17 @@ fn draw_log_viewer(frame: &mut Frame, app: &App, area: Rect) {
         .output_lines
         .iter()
         .map(|line| {
+            let relative = line.timestamp.duration_since(app.start_time);
+            let ts = format!("[+{:.1}s] ", relative.as_secs_f64());
+            let ts_span = Span::styled(ts, Style::default().fg(Color::DarkGray));
+
             if line.is_stderr {
-                Line::from(Span::styled(
-                    line.text.clone(),
-                    Style::default().fg(Color::Red),
-                ))
+                Line::from(vec![
+                    ts_span,
+                    Span::styled(line.text.clone(), Style::default().fg(Color::Red)),
+                ])
             } else {
-                Line::from(line.text.clone())
+                Line::from(vec![ts_span, Span::raw(line.text.clone())])
             }
         })
         .collect();

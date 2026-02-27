@@ -467,6 +467,56 @@ mod tests {
     }
 
     #[test]
+    fn test_output_line_timestamp_relative_to_start() {
+        let mut app = make_app(&["a"]);
+        // Simulate some passage of time by recording start
+        let start = app.start_time;
+
+        app.handle_docker_event(RunEvent::Output {
+            project_key: "a".to_string(),
+            line: "hello".to_string(),
+            is_stderr: false,
+        });
+
+        let line = &app.projects[0].output_lines[0];
+        let relative = line.timestamp.duration_since(start);
+        // Timestamp should be very recent (within 1 second of start)
+        assert!(relative.as_secs() < 1);
+    }
+
+    #[test]
+    fn test_is_complete_reflects_all_done() {
+        let mut app = make_app(&["a", "b"]);
+        assert!(!app.is_complete());
+
+        app.handle_docker_event(RunEvent::Completed {
+            result: ComposeResult {
+                project_key: "a".to_string(),
+                success: true,
+                exit_code: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+                duration: std::time::Duration::from_secs(1),
+                containers_affected: 1,
+            },
+        });
+        assert!(!app.is_complete());
+
+        app.handle_docker_event(RunEvent::Completed {
+            result: ComposeResult {
+                project_key: "b".to_string(),
+                success: false,
+                exit_code: 1,
+                stdout: String::new(),
+                stderr: "err".to_string(),
+                duration: std::time::Duration::from_secs(1),
+                containers_affected: 0,
+            },
+        });
+        assert!(app.is_complete());
+    }
+
+    #[test]
     fn test_handle_event_unknown_project_ignored() {
         let mut app = make_app(&["a"]);
         // Should not panic

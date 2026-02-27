@@ -69,4 +69,3 @@ No Makefile, CI config, or shell scripts — plain cargo workflows only.
 ## Known Incomplete Areas
 
 - `dcc deps` command is a `todo!()` stub
-- Compiler warnings: unused fields on `ContainerInfo::container_name`, `ComposeResult::stdout`, `OutputLine::timestamp`

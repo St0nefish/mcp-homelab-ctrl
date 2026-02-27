@@ -200,7 +200,13 @@ fn handle_list(
         );
     }
 
-    println!("\n{} projects", filtered.len());
+    let active_count = config.active_projects().len();
+    let excluded_count = config.projects.len() - active_count;
+    if excluded_count > 0 {
+        println!("\n{} projects ({} excluded)", filtered.len(), excluded_count);
+    } else {
+        println!("\n{} projects", filtered.len());
+    }
     Ok(())
 }
 
