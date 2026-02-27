@@ -25,6 +25,28 @@ pub fn status_style(status: &ProjectStatus) -> Style {
     }
 }
 
+pub fn status_label(status: &ProjectStatus) -> &'static str {
+    match status {
+        ProjectStatus::Queued => "queued",
+        ProjectStatus::Waiting => "waiting",
+        ProjectStatus::Running => "running",
+        ProjectStatus::Success => "done",
+        ProjectStatus::Failed { .. } => "failed",
+        ProjectStatus::Skipped => "skipped",
+    }
+}
+
+/// Heuristic: does this log line look like an actual error?
+/// Docker compose sends most output to stderr, so we can't rely on is_stderr alone.
+pub fn looks_like_error(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    lower.contains("error")
+        || lower.contains("failed")
+        || lower.contains("fatal")
+        || lower.contains("panic")
+        || (lower.contains("exit code") && !lower.contains("exit code 0"))
+}
+
 pub fn format_duration(d: std::time::Duration) -> String {
     let secs = d.as_secs_f64();
     if secs < 60.0 {
@@ -76,7 +98,6 @@ mod tests {
 
     #[test]
     fn test_status_icon_variants() {
-        // Just verify they don't panic and return non-empty spans
         let _ = status_icon(&ProjectStatus::Queued);
         let _ = status_icon(&ProjectStatus::Waiting);
         let _ = status_icon(&ProjectStatus::Running);
@@ -93,5 +114,31 @@ mod tests {
         let _ = status_style(&ProjectStatus::Success);
         let _ = status_style(&ProjectStatus::Failed { exit_code: 1 });
         let _ = status_style(&ProjectStatus::Skipped);
+    }
+
+    #[test]
+    fn test_status_label() {
+        assert_eq!(status_label(&ProjectStatus::Queued), "queued");
+        assert_eq!(status_label(&ProjectStatus::Waiting), "waiting");
+        assert_eq!(status_label(&ProjectStatus::Running), "running");
+        assert_eq!(status_label(&ProjectStatus::Success), "done");
+        assert_eq!(
+            status_label(&ProjectStatus::Failed { exit_code: 1 }),
+            "failed"
+        );
+        assert_eq!(status_label(&ProjectStatus::Skipped), "skipped");
+    }
+
+    #[test]
+    fn test_looks_like_error() {
+        assert!(looks_like_error("Error: something broke"));
+        assert!(looks_like_error("command failed"));
+        assert!(looks_like_error("FATAL: crash"));
+        assert!(looks_like_error("panic: runtime error"));
+        assert!(looks_like_error("exit code 1"));
+        assert!(!looks_like_error("exit code 0"));
+        assert!(!looks_like_error("Pulling image..."));
+        assert!(!looks_like_error("Container started"));
+        assert!(!looks_like_error("")); // empty string
     }
 }

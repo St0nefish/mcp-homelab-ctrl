@@ -9,6 +9,7 @@ mod filter;
 mod notify;
 mod runner;
 mod tui;
+mod user_config;
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
@@ -21,14 +22,16 @@ use config::LayoutConfig;
 use runner::{Runner, print_summary, run_sequential};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use user_config::UserConfig;
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+    let user_config = UserConfig::load();
 
     match cli.command {
         None => {
-            handle_home(cli.base_path, cli.config).await?;
+            handle_home(cli.base_path, cli.config, &user_config).await?;
         }
         Some(Command::Completions { shell }) => {
             completions::generate_completions(shell);
@@ -42,17 +45,17 @@ async fn main() -> Result<()> {
         Some(Command::Deps(filter)) => {
             handle_deps(cli.base_path, cli.config, &filter)?;
         }
-        Some(Command::Pull(f)) => run_command(ComposeCmd::Pull, f, cli.base_path, cli.config).await?,
+        Some(Command::Pull(f)) => run_command(ComposeCmd::Pull, f, cli.base_path, cli.config, &user_config).await?,
         Some(Command::Check(f)) => {
             handle_check(f, cli.base_path, cli.config).await?;
         }
-        Some(Command::Up(f)) => run_command(ComposeCmd::Up, f, cli.base_path, cli.config).await?,
-        Some(Command::Rebuild(f)) => run_command(ComposeCmd::Rebuild, f, cli.base_path, cli.config).await?,
-        Some(Command::Stop(f)) => run_command(ComposeCmd::Stop, f, cli.base_path, cli.config).await?,
-        Some(Command::Down(f)) => run_command(ComposeCmd::Down, f, cli.base_path, cli.config).await?,
-        Some(Command::Restart(f)) => run_command(ComposeCmd::Restart, f, cli.base_path, cli.config).await?,
-        Some(Command::Rm(f)) => run_command(ComposeCmd::Rm, f, cli.base_path, cli.config).await?,
-        Some(Command::Rmi(f)) => run_command(ComposeCmd::Rmi, f, cli.base_path, cli.config).await?,
+        Some(Command::Up(f)) => run_command(ComposeCmd::Up, f, cli.base_path, cli.config, &user_config).await?,
+        Some(Command::Rebuild(f)) => run_command(ComposeCmd::Rebuild, f, cli.base_path, cli.config, &user_config).await?,
+        Some(Command::Stop(f)) => run_command(ComposeCmd::Stop, f, cli.base_path, cli.config, &user_config).await?,
+        Some(Command::Down(f)) => run_command(ComposeCmd::Down, f, cli.base_path, cli.config, &user_config).await?,
+        Some(Command::Restart(f)) => run_command(ComposeCmd::Restart, f, cli.base_path, cli.config, &user_config).await?,
+        Some(Command::Rm(f)) => run_command(ComposeCmd::Rm, f, cli.base_path, cli.config, &user_config).await?,
+        Some(Command::Rmi(f)) => run_command(ComposeCmd::Rmi, f, cli.base_path, cli.config, &user_config).await?,
     }
 
     Ok(())
@@ -231,6 +234,7 @@ async fn run_command(
     filter: ProjectFilter,
     cli_base_path: Option<PathBuf>,
     config_path: Option<PathBuf>,
+    user_config: &UserConfig,
 ) -> Result<()> {
     let base_path = resolve_base_path(cli_base_path)?;
     let config = load_config(&base_path, config_path)?;
@@ -292,7 +296,7 @@ async fn run_command(
             bail!("Some projects failed");
         }
     } else {
-        run_tui(projects, cmd, graph, &config.layout).await?;
+        run_tui(projects, cmd, graph, &config.layout, user_config).await?;
     }
 
     Ok(())
@@ -333,6 +337,7 @@ async fn handle_check(
 async fn handle_home(
     cli_base_path: Option<PathBuf>,
     config_path: Option<PathBuf>,
+    user_config: &UserConfig,
 ) -> Result<()> {
     if !std::io::IsTerminal::is_terminal(&std::io::stdout()) {
         bail!("Homescreen requires a TTY. Use a subcommand (e.g. dcc pull, dcc up) in non-interactive mode.");
@@ -360,7 +365,7 @@ async fn handle_home(
         };
 
         let cmd = selection.action.to_compose_cmd();
-        let back_to_home = run_tui(selection.projects, cmd, None, &config.layout).await?;
+        let back_to_home = run_tui(selection.projects, cmd, None, &config.layout, &user_config).await?;
         if !back_to_home {
             break;
         }
@@ -421,14 +426,16 @@ async fn run_tui(
     cmd: ComposeCmd,
     graph: Option<deps::ProjectGraph>,
     layout: &LayoutConfig,
+    _user_config: &UserConfig,
 ) -> Result<bool> {
     use crossterm::{
+        event::{DisableMouseCapture, EnableMouseCapture},
         execute,
         terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
     };
     use ratatui::backend::CrosstermBackend;
     use ratatui::Terminal;
-    use tui::event::{AppEvent, handle_key, next_event};
+    use tui::event::{AppEvent, handle_key, handle_mouse, next_event};
     use tui::ui::draw;
     use tui::App;
 
@@ -445,7 +452,7 @@ async fn run_tui(
     // Setup terminal
     enable_raw_mode()?;
     let mut stdout = std::io::stdout();
-    execute!(stdout, EnterAlternateScreen)?;
+    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
@@ -462,6 +469,9 @@ async fn run_tui(
                     break Ok(app.mode == tui::AppMode::BackToHome);
                 }
             }
+            AppEvent::Mouse(mouse) => {
+                handle_mouse(&mut app, mouse);
+            }
             AppEvent::Docker(event) => {
                 app.handle_docker_event(event);
             }
@@ -471,7 +481,7 @@ async fn run_tui(
 
     // Cleanup terminal
     disable_raw_mode()?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
+    execute!(terminal.backend_mut(), LeaveAlternateScreen, DisableMouseCapture)?;
     terminal.show_cursor()?;
 
     // Wait for runner to finish

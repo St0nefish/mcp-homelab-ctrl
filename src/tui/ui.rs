@@ -1,24 +1,29 @@
-use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::layout::{Constraint, Layout, Margin, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
     Block, Borders, Cell, Clear, Paragraph, Row, Scrollbar, ScrollbarOrientation, ScrollbarState,
-    Table, TableState,
+    Table,
 };
 use ratatui::Frame;
 
-use super::widgets::{format_duration, format_progress, status_icon, status_style};
-use super::{App, FocusPane, ProjectState, ProjectStatus};
+use super::widgets::{
+    format_duration, format_progress, looks_like_error, status_icon, status_label, status_style,
+};
+use super::{App, AppMode, FocusPane, ProjectState, ProjectStatus};
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Percentage(60), Constraint::Min(5)])
-        .split(frame.area());
+    let chunks = Layout::vertical([
+        Constraint::Percentage(60),
+        Constraint::Min(5),
+        Constraint::Length(1),
+    ])
+    .split(frame.area());
 
     if app.is_complete() {
         let visible_height = chunks[0].height.saturating_sub(2) as usize;
         app.pane_visible_heights[0] = visible_height;
+        app.tui_areas.log_panels = vec![chunks[0]];
         draw_single_log_pane(
             frame,
             app,
@@ -31,6 +36,10 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         draw_log_panes(frame, app, chunks[0]);
     }
     draw_project_table(frame, app, chunks[1]);
+    draw_help_bar(frame, app, chunks[2]);
+
+    // Store summary area for mouse hit-testing
+    app.tui_areas.summary = chunks[1];
 
     if app.show_info {
         draw_info_popup(frame, app);
@@ -45,21 +54,16 @@ fn draw_log_panes(frame: &mut Frame, app: &mut App, area: Rect) {
     let row_constraints: Vec<Constraint> = (0..rows)
         .map(|_| Constraint::Ratio(1, rows as u32))
         .collect();
-    let row_areas = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints(row_constraints)
-        .split(area);
+    let row_areas = Layout::vertical(row_constraints).split(area);
 
     let col_constraints: Vec<Constraint> = (0..cols)
         .map(|_| Constraint::Ratio(1, cols as u32))
         .collect();
 
     let mut pane_idx = 0;
+    let mut pane_rects = Vec::new();
     for row in 0..rows {
-        let col_areas = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints(col_constraints.clone())
-            .split(row_areas[row]);
+        let col_areas = Layout::horizontal(col_constraints.clone()).split(row_areas[row]);
 
         for col in 0..cols {
             let project_index = app.pane_project_index(pane_idx);
@@ -69,6 +73,8 @@ fn draw_log_panes(frame: &mut Frame, app: &mut App, area: Rect) {
             if pane_idx < app.pane_visible_heights.len() {
                 app.pane_visible_heights[pane_idx] = visible_height;
             }
+
+            pane_rects.push(col_areas[col]);
 
             draw_single_log_pane(
                 frame,
@@ -81,6 +87,8 @@ fn draw_log_panes(frame: &mut Frame, app: &mut App, area: Rect) {
             pane_idx += 1;
         }
     }
+
+    app.tui_areas.log_panels = pane_rects;
 }
 
 fn draw_single_log_pane(
@@ -147,7 +155,7 @@ fn draw_single_log_pane(
         let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight);
         frame.render_stateful_widget(
             scrollbar,
-            area.inner(ratatui::layout::Margin {
+            area.inner(Margin {
                 vertical: 1,
                 horizontal: 0,
             }),
@@ -234,7 +242,7 @@ fn build_log_lines<'a>(project: &'a ProjectState, app: &'a App) -> Vec<Line<'a>>
         let ts = format!("[+{:.1}s] ", relative.as_secs_f64());
         let ts_span = Span::styled(ts, Style::default().fg(Color::DarkGray));
 
-        if line.is_stderr {
+        if line.is_stderr || looks_like_error(&line.text) {
             lines.push(Line::from(vec![
                 ts_span,
                 Span::styled(line.text.clone(), Style::default().fg(Color::Red)),
@@ -283,30 +291,28 @@ fn draw_project_table(frame: &mut Frame, app: &App, area: Rect) {
     let elapsed = format_duration(elapsed_duration);
     let progress = format_progress(done, total);
 
-    let status_text = if app.is_complete() {
+    let title = if app.is_complete() {
         let succeeded = app.succeeded_count();
         let failed = app.failed_count();
         if failed == 0 {
             format!(
-                "{} — Complete: all {} succeeded — {} — j/k: navigate  J/K: scroll  Tab: focus  b: back  q: quit",
+                " {} — Complete: all {} succeeded — {} ",
                 app.command_label, succeeded, elapsed
             )
         } else {
             format!(
-                "{} — Complete: {} succeeded, {} failed — {} — j/k: navigate  J/K: scroll  Tab: focus  b: back  q: quit",
+                " {} — Complete: {} succeeded, {} failed — {} ",
                 app.command_label, succeeded, failed, elapsed
             )
         }
     } else {
-        format!(
-            "{} — {} — {} — j/k: navigate  J/K: scroll  Tab: focus  n: next active  q: quit",
-            app.command_label, progress, elapsed
-        )
+        format!(" {} — {} — {} ", app.command_label, progress, elapsed)
     };
 
     let header = Row::new(vec![
         Cell::from("  "),
         Cell::from("PROJECT").style(Style::default().add_modifier(Modifier::BOLD)),
+        Cell::from("STATUS").style(Style::default().add_modifier(Modifier::BOLD)),
         Cell::from("DURATION").style(Style::default().add_modifier(Modifier::BOLD)),
         Cell::from("DETAILS").style(Style::default().add_modifier(Modifier::BOLD)),
     ])
@@ -340,13 +346,28 @@ fn draw_project_table(frame: &mut Frame, app: &App, area: Rect) {
                 ProjectStatus::Failed { exit_code } => {
                     format!("{}exit {}", slot_prefix, exit_code)
                 }
-                ProjectStatus::Running => format!("{}running...", slot_prefix),
+                ProjectStatus::Running => {
+                    // Show last log line, truncated
+                    let last_line = project
+                        .output_lines
+                        .last()
+                        .map(|l| {
+                            if l.text.len() > 30 {
+                                format!("{}...", &l.text[..27])
+                            } else {
+                                l.text.clone()
+                            }
+                        })
+                        .unwrap_or_else(|| "running...".to_string());
+                    format!("{}{}", slot_prefix, last_line)
+                }
                 ProjectStatus::Waiting => "waiting on deps...".to_string(),
                 ProjectStatus::Skipped => "skipped (dep failed)".to_string(),
                 ProjectStatus::Queued => String::new(),
             };
 
-            let row_style = if i == app.selected_index {
+            // Highlight selected row when table is focused
+            let row_style = if i == app.selected_index && app.focus == FocusPane::Table {
                 style.add_modifier(Modifier::REVERSED)
             } else {
                 style
@@ -355,6 +376,7 @@ fn draw_project_table(frame: &mut Frame, app: &App, area: Rect) {
             Row::new(vec![
                 Cell::from(Line::from(icon)),
                 Cell::from(project.key.clone()),
+                Cell::from(status_label(&project.status)),
                 Cell::from(duration_text),
                 Cell::from(details),
             ])
@@ -364,14 +386,15 @@ fn draw_project_table(frame: &mut Frame, app: &App, area: Rect) {
 
     let widths = [
         Constraint::Length(3),
-        Constraint::Min(20),
+        Constraint::Min(15),
+        Constraint::Length(8),
         Constraint::Length(10),
-        Constraint::Length(20),
+        Constraint::Length(30),
     ];
 
     let table = Table::new(rows, widths).header(header).block(
         Block::default()
-            .title(status_text)
+            .title(title)
             .borders(Borders::ALL)
             .border_style(if app.focus == FocusPane::Table {
                 Style::default().fg(Color::Cyan)
@@ -380,9 +403,20 @@ fn draw_project_table(frame: &mut Frame, app: &App, area: Rect) {
             }),
     );
 
-    let mut table_state = TableState::default();
-    table_state.select(Some(app.selected_index));
-    frame.render_stateful_widget(table, area, &mut table_state);
+    frame.render_widget(table, area);
+}
+
+fn draw_help_bar(frame: &mut Frame, app: &App, area: Rect) {
+    let help_text = match app.mode {
+        AppMode::Running => {
+            " q:quit  j/k:select  Tab/Enter:focus  J/K:scroll  PgUp/PgDn:page  n:next active  i:info "
+        }
+        AppMode::Complete => " q:quit  j/k:select  Tab/Enter:focus  J/K:scroll  b:back  i:info ",
+        AppMode::BackToHome => "",
+    };
+
+    let help = Paragraph::new(help_text).style(Style::default().fg(Color::DarkGray));
+    frame.render_widget(help, area);
 }
 
 fn draw_info_popup(frame: &mut Frame, app: &App) {

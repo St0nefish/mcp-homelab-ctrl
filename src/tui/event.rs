@@ -1,10 +1,11 @@
 use crate::runner::RunEvent;
-use crossterm::event::{EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind};
 use futures::{FutureExt, StreamExt};
 use tokio::sync::mpsc;
 
 pub enum AppEvent {
     Key(KeyEvent),
+    Mouse(MouseEvent),
     Tick,
     Docker(RunEvent),
 }
@@ -17,7 +18,15 @@ fn as_key_press(event: &crossterm::event::Event) -> Option<KeyEvent> {
     }
 }
 
-/// Poll for the next event: docker events take priority, then keyboard, then tick.
+/// Extract a mouse event from a crossterm event, if applicable.
+fn as_mouse(event: &crossterm::event::Event) -> Option<MouseEvent> {
+    match event {
+        crossterm::event::Event::Mouse(mouse) => Some(*mouse),
+        _ => None,
+    }
+}
+
+/// Poll for the next event: docker events take priority, then keyboard/mouse, then tick.
 /// When a key event arrives, drains all additional buffered key events and returns
 /// only the last one. This prevents held-key queue buildup from freezing the UI.
 pub async fn next_event(
@@ -31,6 +40,13 @@ pub async fn next_event(
             AppEvent::Docker(docker_event)
         }
         maybe_event = input_stream.next() => {
+            // Check for mouse event first
+            if let Some(Ok(ref evt)) = maybe_event {
+                if let Some(mouse) = as_mouse(evt) {
+                    return AppEvent::Mouse(mouse);
+                }
+            }
+
             let mut last_key = match maybe_event {
                 Some(Ok(ref evt)) => as_key_press(evt),
                 _ => None,
@@ -38,6 +54,11 @@ pub async fn next_event(
             // Drain all buffered events, keeping only the last key press.
             // This coalesces held-key repeats into a single event per frame.
             while let Some(Some(Ok(evt))) = input_stream.next().now_or_never() {
+                if let Some(mouse) = as_mouse(&evt) {
+                    // If we encounter a mouse event while draining, return it
+                    // (key events are coalesced but mouse events are immediate)
+                    return AppEvent::Mouse(mouse);
+                }
                 if let Some(key) = as_key_press(&evt) {
                     last_key = Some(key);
                 }
@@ -50,6 +71,40 @@ pub async fn next_event(
         _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {
             AppEvent::Tick
         }
+    }
+}
+
+/// Handle a mouse event.
+pub fn handle_mouse(app: &mut super::App, mouse: MouseEvent) {
+    match mouse.kind {
+        MouseEventKind::ScrollDown => {
+            if let Some(panel_idx) = app.tui_areas.log_panel_at(mouse.column, mouse.row) {
+                app.scroll_pane_down(panel_idx);
+            } else if app.tui_areas.summary_contains(mouse.column, mouse.row) {
+                app.select_next();
+            }
+        }
+        MouseEventKind::ScrollUp => {
+            if let Some(panel_idx) = app.tui_areas.log_panel_at(mouse.column, mouse.row) {
+                app.scroll_pane_up(panel_idx);
+            } else if app.tui_areas.summary_contains(mouse.column, mouse.row) {
+                app.select_prev();
+            }
+        }
+        MouseEventKind::Down(_) => {
+            if let Some(panel_idx) = app.tui_areas.log_panel_at(mouse.column, mouse.row) {
+                app.focus = super::FocusPane::Log(panel_idx);
+            } else if app.tui_areas.summary_contains(mouse.column, mouse.row) {
+                app.focus = super::FocusPane::Table;
+                // Select row based on click position relative to summary area
+                let row_in_summary = mouse.row.saturating_sub(app.tui_areas.summary.y + 2); // +2 for border + header
+                let idx = row_in_summary as usize;
+                if idx < app.projects.len() {
+                    app.selected_index = idx;
+                }
+            }
+        }
+        _ => {}
     }
 }
 
@@ -184,7 +239,7 @@ mod tests {
     }
 
     #[test]
-    fn test_g_and_shift_g_jump() {
+    fn test_g_and_shift_g() {
         let mut app = make_app(&["a", "b", "c"]);
         handle_key(&mut app, key(KeyCode::Char('G')));
         assert_eq!(app.selected_index, 2);
@@ -193,7 +248,7 @@ mod tests {
     }
 
     #[test]
-    fn test_home_end_jump() {
+    fn test_home_end() {
         let mut app = make_app(&["a", "b", "c"]);
         handle_key(&mut app, key(KeyCode::End));
         assert_eq!(app.selected_index, 2);
@@ -377,4 +432,80 @@ mod tests {
         assert!(quit);
     }
 
+    #[test]
+    fn test_handle_mouse_scroll_in_panel() {
+        let mut app = make_app(&["a"]);
+        app.tui_areas.log_panels = vec![ratatui::layout::Rect::new(0, 0, 40, 10)];
+        app.tui_areas.summary = ratatui::layout::Rect::new(0, 10, 80, 5);
+
+        let scroll_down = MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: 5,
+            row: 5,
+            modifiers: KeyModifiers::NONE,
+        };
+        handle_mouse(&mut app, scroll_down);
+        assert_eq!(app.log_scrolls[0], 3);
+
+        let scroll_up = MouseEvent {
+            kind: MouseEventKind::ScrollUp,
+            column: 5,
+            row: 5,
+            modifiers: KeyModifiers::NONE,
+        };
+        handle_mouse(&mut app, scroll_up);
+        assert_eq!(app.log_scrolls[0], 0);
+    }
+
+    #[test]
+    fn test_handle_mouse_scroll_in_summary() {
+        let mut app = make_app(&["a", "b", "c"]);
+        app.tui_areas.log_panels = vec![];
+        app.tui_areas.summary = ratatui::layout::Rect::new(0, 10, 80, 5);
+
+        let scroll_down = MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: 5,
+            row: 12,
+            modifiers: KeyModifiers::NONE,
+        };
+        handle_mouse(&mut app, scroll_down);
+        assert_eq!(app.selected_index, 1);
+    }
+
+    #[test]
+    fn test_handle_mouse_click_panel_focuses() {
+        let mut app = make_app(&["a"]);
+        app.tui_areas.log_panels = vec![
+            ratatui::layout::Rect::new(0, 0, 40, 10),
+            ratatui::layout::Rect::new(40, 0, 40, 10),
+        ];
+
+        let click = MouseEvent {
+            kind: MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column: 45,
+            row: 5,
+            modifiers: KeyModifiers::NONE,
+        };
+        handle_mouse(&mut app, click);
+        assert_eq!(app.focus, super::super::FocusPane::Log(1));
+    }
+
+    #[test]
+    fn test_handle_mouse_click_summary_unfocuses() {
+        let mut app = make_app(&["a", "b"]);
+        app.focus = super::super::FocusPane::Log(0);
+        app.tui_areas.log_panels = vec![];
+        app.tui_areas.summary = ratatui::layout::Rect::new(0, 10, 80, 5);
+
+        let click = MouseEvent {
+            kind: MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column: 5,
+            row: 12,
+            modifiers: KeyModifiers::NONE,
+        };
+        handle_mouse(&mut app, click);
+        assert_eq!(app.focus, super::super::FocusPane::Table);
+        assert_eq!(app.selected_index, 0);
+    }
 }

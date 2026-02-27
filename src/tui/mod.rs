@@ -5,6 +5,7 @@ pub mod ui;
 pub mod widgets;
 
 use crate::runner::RunEvent;
+use ratatui::layout::Rect;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
@@ -34,6 +35,7 @@ pub enum ProjectStatus {
 #[derive(Debug, Clone)]
 pub struct OutputLine {
     pub text: String,
+    #[allow(dead_code)]
     pub is_stderr: bool,
     pub timestamp: Instant,
 }
@@ -87,6 +89,28 @@ impl ProjectState {
     }
 }
 
+/// Cached layout areas for mouse hit-testing, updated each frame by draw().
+#[derive(Debug, Clone, Default)]
+pub struct TuiAreas {
+    pub log_panels: Vec<Rect>,
+    pub summary: Rect,
+}
+
+impl TuiAreas {
+    /// Return the log panel index at the given terminal position.
+    pub fn log_panel_at(&self, col: u16, row: u16) -> Option<usize> {
+        self.log_panels
+            .iter()
+            .position(|r| col >= r.x && col < r.x + r.width && row >= r.y && row < r.y + r.height)
+    }
+
+    /// Whether the position is inside the summary table area.
+    pub fn summary_contains(&self, col: u16, row: u16) -> bool {
+        let r = &self.summary;
+        col >= r.x && col < r.x + r.width && row >= r.y && row < r.y + r.height
+    }
+}
+
 pub struct App {
     pub mode: AppMode,
     pub projects: Vec<ProjectState>,
@@ -104,6 +128,8 @@ pub struct App {
     pub layout_rows: usize,
     /// Last known visible height per pane (updated each render), used to clamp scroll.
     pub pane_visible_heights: Vec<usize>,
+    /// Cached layout rects, updated each frame
+    pub tui_areas: TuiAreas,
 }
 
 impl App {
@@ -146,6 +172,7 @@ impl App {
             layout_columns,
             layout_rows,
             pane_visible_heights: vec![0; pane_count],
+            tui_areas: TuiAreas::default(),
         }
     }
 
@@ -191,6 +218,11 @@ impl App {
 
     fn project_index(&self, project_key: &str) -> Option<usize> {
         self.projects.iter().position(|p| p.key == project_key)
+    }
+
+    /// Get the key of the currently selected project.
+    pub fn selected_project_key(&self) -> Option<&str> {
+        self.projects.get(self.selected_index).map(|p| p.key.as_str())
     }
 
     fn update_pane_target(&mut self, idx: usize) {
@@ -395,7 +427,7 @@ impl App {
         }
     }
 
-    // Navigation methods
+    // Navigation methods — no longer reset scroll
     pub fn select_next(&mut self) {
         if !self.projects.is_empty() {
             self.selected_index = (self.selected_index + 1).min(self.projects.len() - 1);
@@ -563,6 +595,7 @@ impl App {
             FocusPane::Log(n) => self.scroll_pane_up_page(n),
         }
     }
+
 }
 
 #[cfg(test)]
@@ -589,6 +622,7 @@ mod tests {
         assert!(app.projects.iter().all(|p| p.status == ProjectStatus::Queued));
         assert_eq!(app.mode, AppMode::Running);
         assert_eq!(app.selected_index, 0);
+        assert_eq!(app.pane_count(), 2);
     }
 
     #[test]
@@ -665,13 +699,13 @@ mod tests {
 
         app.selected_index = 0;
         app.select_next_running();
-        assert_eq!(app.selected_index, 2); // first running
+        assert_eq!(app.selected_index, 2);
 
         app.select_next_running();
-        assert_eq!(app.selected_index, 3); // queued counts too
+        assert_eq!(app.selected_index, 3);
 
         app.select_next_running();
-        assert_eq!(app.selected_index, 2); // wraps around
+        assert_eq!(app.selected_index, 2);
     }
 
     #[test]
@@ -680,7 +714,7 @@ mod tests {
         app.projects[0].status = ProjectStatus::Success;
         app.projects[1].status = ProjectStatus::Success;
         app.selected_index = 0;
-        app.select_next_running(); // no running, stays put
+        app.select_next_running();
         assert_eq!(app.selected_index, 0);
     }
 
@@ -809,7 +843,7 @@ mod tests {
     }
 
     #[test]
-    fn test_navigation_resets_log_scroll() {
+    fn test_navigation_does_not_reset_scroll() {
         let mut app = make_app(&["a", "b", "c"]);
         app.log_scrolls[0] = 5;
         app.log_scrolls[1] = 3;
@@ -845,6 +879,7 @@ mod tests {
         });
         assert_eq!(app.projects[0].status, ProjectStatus::Running);
         assert_eq!(app.projects[1].status, ProjectStatus::Queued);
+        assert_eq!(app.projects[0].worker_slot, Some(0));
     }
 
     #[test]
@@ -882,7 +917,10 @@ mod tests {
         });
         assert_eq!(app.projects[0].status, ProjectStatus::Success);
         assert_eq!(app.projects[0].containers_affected, 3);
-        assert_eq!(app.projects[0].duration, Some(std::time::Duration::from_secs(2)));
+        assert_eq!(
+            app.projects[0].duration,
+            Some(std::time::Duration::from_secs(2))
+        );
         assert_eq!(app.mode, AppMode::Running); // b still queued
     }
 
@@ -900,8 +938,11 @@ mod tests {
                 containers_affected: 0,
             },
         });
-        assert_eq!(app.projects[0].status, ProjectStatus::Failed { exit_code: 1 });
-        assert_eq!(app.mode, AppMode::Complete); // only project, so all done
+        assert_eq!(
+            app.projects[0].status,
+            ProjectStatus::Failed { exit_code: 1 }
+        );
+        assert_eq!(app.mode, AppMode::Complete);
     }
 
     #[test]
@@ -937,7 +978,6 @@ mod tests {
     #[test]
     fn test_output_line_timestamp_relative_to_start() {
         let mut app = make_app(&["a"]);
-        // Simulate some passage of time by recording start
         let start = app.start_time;
 
         app.handle_docker_event(RunEvent::Output {
@@ -948,7 +988,6 @@ mod tests {
 
         let line = &app.projects[0].output_lines[0];
         let relative = line.timestamp.duration_since(start);
-        // Timestamp should be very recent (within 1 second of start)
         assert!(relative.as_secs() < 1);
     }
 
@@ -992,7 +1031,7 @@ mod tests {
         });
         assert_eq!(app.projects[0].status, ProjectStatus::Queued);
         assert_eq!(app.projects[1].status, ProjectStatus::Waiting);
-        assert_eq!(app.mode, AppMode::Running); // waiting doesn't complete
+        assert_eq!(app.mode, AppMode::Running);
     }
 
     #[test]
@@ -1057,13 +1096,13 @@ mod tests {
 
         app.selected_index = 0;
         app.select_next_running();
-        assert_eq!(app.selected_index, 2); // Waiting is active
+        assert_eq!(app.selected_index, 2);
 
         app.select_next_running();
-        assert_eq!(app.selected_index, 3); // Running
+        assert_eq!(app.selected_index, 3);
 
         app.select_next_running();
-        assert_eq!(app.selected_index, 2); // wraps to Waiting
+        assert_eq!(app.selected_index, 2);
     }
 
     #[test]
@@ -1075,12 +1114,11 @@ mod tests {
 
         app.selected_index = 0;
         app.select_next_running();
-        assert_eq!(app.selected_index, 2); // only Running matches
+        assert_eq!(app.selected_index, 2);
     }
 
     #[test]
     fn test_handle_waiting_then_started_then_completed() {
-        // Full lifecycle: Queued → Waiting → Running → Success
         let mut app = make_app(&["a"]);
         assert_eq!(app.projects[0].status, ProjectStatus::Queued);
 
@@ -1112,7 +1150,6 @@ mod tests {
 
     #[test]
     fn test_handle_waiting_then_skipped() {
-        // Lifecycle when dep fails: Queued → Waiting → Skipped
         let mut app = make_app(&["a"]);
         app.handle_docker_event(RunEvent::Waiting {
             project_key: "a".to_string(),
@@ -1142,7 +1179,7 @@ mod tests {
             project_key: "nonexistent".to_string(),
         });
         assert_eq!(app.projects[0].status, ProjectStatus::Queued);
-        assert_eq!(app.mode, AppMode::Running); // unknown skip doesn't affect completion
+        assert_eq!(app.mode, AppMode::Running);
     }
 
     // --- update_pane_target branch coverage ---
@@ -1301,7 +1338,6 @@ mod tests {
     #[test]
     fn test_handle_event_unknown_project_ignored() {
         let mut app = make_app(&["a"]);
-        // Should not panic
         app.handle_docker_event(RunEvent::Started {
             project_key: "nonexistent".to_string(),
             worker_slot: 0,
@@ -1312,5 +1348,30 @@ mod tests {
             is_stderr: false,
         });
         assert_eq!(app.projects[0].status, ProjectStatus::Queued);
+    }
+
+    #[test]
+    fn test_tui_areas_log_panel_at() {
+        let areas = TuiAreas {
+            log_panels: vec![
+                Rect::new(0, 0, 40, 10),
+                Rect::new(40, 0, 40, 10),
+            ],
+            summary: Rect::new(0, 10, 80, 5),
+        };
+        assert_eq!(areas.log_panel_at(5, 5), Some(0));
+        assert_eq!(areas.log_panel_at(45, 5), Some(1));
+        assert_eq!(areas.log_panel_at(5, 12), None);
+    }
+
+    #[test]
+    fn test_tui_areas_summary_contains() {
+        let areas = TuiAreas {
+            log_panels: vec![],
+            summary: Rect::new(0, 10, 80, 5),
+        };
+        assert!(areas.summary_contains(5, 12));
+        assert!(!areas.summary_contains(5, 5));
+        assert!(!areas.summary_contains(5, 16)); // outside bottom
     }
 }

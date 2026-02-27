@@ -9,7 +9,7 @@ const COMPOSE_FILENAMES: &[&str] = &[
     "compose.yaml",
 ];
 
-const IGNORE_DIRS: &[&str] = &[".git", "repositories", "archive"];
+const DEFAULT_IGNORE_DIRS: &[&str] = &[".git", "repositories", "archive"];
 
 #[derive(Debug, Clone)]
 pub struct DiscoveredProject {
@@ -18,9 +18,19 @@ pub struct DiscoveredProject {
     pub compose_file: String,
 }
 
+/// Discover compose files using default ignore dirs.
 pub fn discover_compose_files(base_path: &Path) -> Result<Vec<DiscoveredProject>> {
+    let defaults: Vec<String> = DEFAULT_IGNORE_DIRS.iter().map(|s| s.to_string()).collect();
+    discover_compose_files_with_ignores(base_path, &defaults)
+}
+
+/// Discover compose files with a configurable ignore list.
+pub fn discover_compose_files_with_ignores(
+    base_path: &Path,
+    ignore_dirs: &[String],
+) -> Result<Vec<DiscoveredProject>> {
     let mut projects = Vec::new();
-    walk_directory(base_path, base_path, &mut projects)?;
+    walk_directory(base_path, base_path, &mut projects, ignore_dirs)?;
     projects.sort_by(|a, b| a.key.cmp(&b.key));
     Ok(projects)
 }
@@ -29,6 +39,7 @@ fn walk_directory(
     base: &Path,
     current: &Path,
     projects: &mut Vec<DiscoveredProject>,
+    ignore_dirs: &[String],
 ) -> Result<()> {
     let entries = match fs::read_dir(current) {
         Ok(entries) => entries,
@@ -69,11 +80,11 @@ fn walk_directory(
         let name_str = name.to_string_lossy();
 
         // Skip ignored and hidden directories
-        if IGNORE_DIRS.contains(&name_str.as_ref()) || name_str.starts_with('.') {
+        if ignore_dirs.iter().any(|d| d == name_str.as_ref()) || name_str.starts_with('.') {
             continue;
         }
 
-        walk_directory(base, &entry.path(), projects)?;
+        walk_directory(base, &entry.path(), projects, ignore_dirs)?;
     }
 
     Ok(())
