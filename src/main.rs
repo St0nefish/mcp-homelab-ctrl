@@ -6,6 +6,7 @@ mod deps;
 mod discovery;
 mod docker;
 mod filter;
+mod notify;
 mod runner;
 mod tui;
 
@@ -273,6 +274,11 @@ async fn run_command(
 
     if use_sequential {
         let results = run_sequential(projects, cmd.clone(), filter.quiet, graph.as_ref()).await;
+
+        let total = results.len();
+        let succeeded = results.iter().filter(|r| r.success).count();
+        let failed = total - succeeded;
+        notify::send_completion_notification(succeeded, failed, total);
 
         if !filter.quiet {
             print_summary(&results, &cmd);

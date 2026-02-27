@@ -171,6 +171,11 @@ impl App {
         });
         if all_done {
             self.mode = AppMode::Complete;
+            crate::notify::send_completion_notification(
+                self.succeeded_count(),
+                self.failed_count(),
+                self.projects.len(),
+            );
         }
     }
 
