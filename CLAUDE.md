@@ -9,6 +9,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ## Build & Development Commands
 
 ```bash
+cargo install --path .        # build and install to ~/.cargo/bin
 cargo build                   # debug build
 cargo build --release         # release build
 cargo run -- <subcommand>     # e.g. cargo run -- list, cargo run -- pull
@@ -17,6 +18,8 @@ cargo test <module>::         # run tests for one module, e.g. cargo test config
 cargo clippy                  # lint
 cargo check                   # fast compile check
 ```
+
+Prefer `cargo install --path .` for building — it compiles a release build and installs the `dcc` binary to `~/.cargo/bin` in one step.
 
 No Makefile, CI config, or shell scripts — plain cargo workflows only.
 
