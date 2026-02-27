@@ -66,11 +66,3 @@ No Makefile, CI config, or shell scripts — plain cargo workflows only.
   }
 }
 ```
-
-## Future / Nice-to-Have
-
-- Registry digest check (compare local vs remote image digests in `dcc check`)
-- `bollard` crate for native Docker API (instead of shelling out to `docker compose`)
-- Dependency-based execution ordering between projects
-- Desktop notification on completion
-- Homebrew formula / cargo install publishing
