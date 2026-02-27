@@ -1,0 +1,483 @@
+pub mod event;
+pub mod ui;
+pub mod widgets;
+
+use crate::runner::RunEvent;
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum AppMode {
+    Running,
+    Complete,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ProjectStatus {
+    Queued,
+    Running,
+    Success,
+    Failed { exit_code: i32 },
+}
+
+#[derive(Debug, Clone)]
+pub struct OutputLine {
+    pub text: String,
+    pub is_stderr: bool,
+    pub timestamp: Instant,
+}
+
+#[derive(Debug)]
+pub struct ProjectState {
+    pub key: String,
+    pub status: ProjectStatus,
+    pub output_lines: Vec<OutputLine>,
+    pub duration: Option<Duration>,
+    pub containers_affected: usize,
+}
+
+pub struct App {
+    pub mode: AppMode,
+    pub projects: Vec<ProjectState>,
+    pub selected_index: usize,
+    pub log_scroll: usize,
+    pub log_focused: bool,
+    pub command_label: String,
+    pub start_time: Instant,
+    pub event_rx: mpsc::Receiver<RunEvent>,
+}
+
+impl App {
+    pub fn new(
+        project_keys: Vec<String>,
+        command_label: String,
+        event_rx: mpsc::Receiver<RunEvent>,
+    ) -> Self {
+        let projects = project_keys
+            .into_iter()
+            .map(|key| ProjectState {
+                key,
+                status: ProjectStatus::Queued,
+                output_lines: Vec::new(),
+                duration: None,
+                containers_affected: 0,
+            })
+            .collect();
+
+        Self {
+            mode: AppMode::Running,
+            projects,
+            selected_index: 0,
+            log_scroll: 0,
+            log_focused: false,
+            command_label,
+            start_time: Instant::now(),
+            event_rx,
+        }
+    }
+
+    pub fn is_complete(&self) -> bool {
+        self.mode == AppMode::Complete
+    }
+
+    pub fn progress(&self) -> (usize, usize) {
+        let done = self
+            .projects
+            .iter()
+            .filter(|p| matches!(p.status, ProjectStatus::Success | ProjectStatus::Failed { .. }))
+            .count();
+        (done, self.projects.len())
+    }
+
+    pub fn succeeded_count(&self) -> usize {
+        self.projects
+            .iter()
+            .filter(|p| p.status == ProjectStatus::Success)
+            .count()
+    }
+
+    pub fn failed_count(&self) -> usize {
+        self.projects
+            .iter()
+            .filter(|p| matches!(p.status, ProjectStatus::Failed { .. }))
+            .count()
+    }
+
+    pub fn find_project_mut(&mut self, project_key: &str) -> Option<&mut ProjectState> {
+        self.projects.iter_mut().find(|p| p.key == project_key)
+    }
+
+    pub fn handle_docker_event(&mut self, event: RunEvent) {
+        match event {
+            RunEvent::Started { project_key } => {
+                if let Some(project) = self.find_project_mut(&project_key) {
+                    project.status = ProjectStatus::Running;
+                }
+            }
+            RunEvent::Output {
+                project_key,
+                line,
+                is_stderr,
+            } => {
+                if let Some(project) = self.find_project_mut(&project_key) {
+                    project.output_lines.push(OutputLine {
+                        text: line,
+                        is_stderr,
+                        timestamp: Instant::now(),
+                    });
+                }
+            }
+            RunEvent::Completed { result } => {
+                if let Some(project) = self.find_project_mut(&result.project_key) {
+                    project.status = if result.success {
+                        ProjectStatus::Success
+                    } else {
+                        ProjectStatus::Failed {
+                            exit_code: result.exit_code,
+                        }
+                    };
+                    project.duration = Some(result.duration);
+                    project.containers_affected = result.containers_affected;
+                }
+
+                // Check if all projects are done
+                let all_done = self.projects.iter().all(|p| {
+                    matches!(
+                        p.status,
+                        ProjectStatus::Success | ProjectStatus::Failed { .. }
+                    )
+                });
+                if all_done {
+                    self.mode = AppMode::Complete;
+                }
+            }
+        }
+    }
+
+    // Navigation methods
+    pub fn select_next(&mut self) {
+        if !self.projects.is_empty() {
+            self.selected_index = (self.selected_index + 1).min(self.projects.len() - 1);
+            self.log_scroll = 0;
+        }
+    }
+
+    pub fn select_prev(&mut self) {
+        self.selected_index = self.selected_index.saturating_sub(1);
+        self.log_scroll = 0;
+    }
+
+    pub fn select_first(&mut self) {
+        self.selected_index = 0;
+        self.log_scroll = 0;
+    }
+
+    pub fn select_last(&mut self) {
+        if !self.projects.is_empty() {
+            self.selected_index = self.projects.len() - 1;
+            self.log_scroll = 0;
+        }
+    }
+
+    pub fn select_next_running(&mut self) {
+        let start = self.selected_index;
+        for i in 1..self.projects.len() {
+            let idx = (start + i) % self.projects.len();
+            if matches!(
+                self.projects[idx].status,
+                ProjectStatus::Running | ProjectStatus::Queued
+            ) {
+                self.selected_index = idx;
+                self.log_scroll = 0;
+                return;
+            }
+        }
+    }
+
+    pub fn toggle_log_focus(&mut self) {
+        self.log_focused = !self.log_focused;
+    }
+
+    pub fn scroll_log_down(&mut self) {
+        self.log_scroll += 1;
+    }
+
+    pub fn scroll_log_up(&mut self) {
+        self.log_scroll = self.log_scroll.saturating_sub(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::docker::ComposeResult;
+
+    fn make_app(keys: &[&str]) -> App {
+        let (_tx, rx) = tokio::sync::mpsc::channel(16);
+        App::new(
+            keys.iter().map(|k| k.to_string()).collect(),
+            "pull".to_string(),
+            rx,
+        )
+    }
+
+    #[test]
+    fn test_new_initializes_all_queued() {
+        let app = make_app(&["a", "b", "c"]);
+        assert_eq!(app.projects.len(), 3);
+        assert!(app.projects.iter().all(|p| p.status == ProjectStatus::Queued));
+        assert_eq!(app.mode, AppMode::Running);
+        assert_eq!(app.selected_index, 0);
+    }
+
+    #[test]
+    fn test_progress_none_done() {
+        let app = make_app(&["a", "b", "c"]);
+        assert_eq!(app.progress(), (0, 3));
+    }
+
+    #[test]
+    fn test_progress_partial() {
+        let mut app = make_app(&["a", "b", "c"]);
+        app.projects[0].status = ProjectStatus::Success;
+        app.projects[1].status = ProjectStatus::Failed { exit_code: 1 };
+        assert_eq!(app.progress(), (2, 3));
+    }
+
+    #[test]
+    fn test_succeeded_and_failed_counts() {
+        let mut app = make_app(&["a", "b", "c", "d"]);
+        app.projects[0].status = ProjectStatus::Success;
+        app.projects[1].status = ProjectStatus::Success;
+        app.projects[2].status = ProjectStatus::Failed { exit_code: 1 };
+        assert_eq!(app.succeeded_count(), 2);
+        assert_eq!(app.failed_count(), 1);
+    }
+
+    #[test]
+    fn test_is_complete() {
+        let mut app = make_app(&["a"]);
+        assert!(!app.is_complete());
+        app.mode = AppMode::Complete;
+        assert!(app.is_complete());
+    }
+
+    #[test]
+    fn test_select_next_clamps() {
+        let mut app = make_app(&["a", "b", "c"]);
+        assert_eq!(app.selected_index, 0);
+        app.select_next();
+        assert_eq!(app.selected_index, 1);
+        app.select_next();
+        assert_eq!(app.selected_index, 2);
+        app.select_next(); // at end, should stay
+        assert_eq!(app.selected_index, 2);
+    }
+
+    #[test]
+    fn test_select_prev_clamps() {
+        let mut app = make_app(&["a", "b", "c"]);
+        app.selected_index = 1;
+        app.select_prev();
+        assert_eq!(app.selected_index, 0);
+        app.select_prev(); // at start, should stay
+        assert_eq!(app.selected_index, 0);
+    }
+
+    #[test]
+    fn test_select_first_and_last() {
+        let mut app = make_app(&["a", "b", "c"]);
+        app.selected_index = 1;
+        app.select_first();
+        assert_eq!(app.selected_index, 0);
+        app.select_last();
+        assert_eq!(app.selected_index, 2);
+    }
+
+    #[test]
+    fn test_select_next_running_wraps() {
+        let mut app = make_app(&["a", "b", "c", "d"]);
+        app.projects[0].status = ProjectStatus::Success;
+        app.projects[1].status = ProjectStatus::Success;
+        app.projects[2].status = ProjectStatus::Running;
+        app.projects[3].status = ProjectStatus::Queued;
+
+        app.selected_index = 0;
+        app.select_next_running();
+        assert_eq!(app.selected_index, 2); // first running
+
+        app.select_next_running();
+        assert_eq!(app.selected_index, 3); // queued counts too
+
+        app.select_next_running();
+        assert_eq!(app.selected_index, 2); // wraps around
+    }
+
+    #[test]
+    fn test_select_next_running_no_running() {
+        let mut app = make_app(&["a", "b"]);
+        app.projects[0].status = ProjectStatus::Success;
+        app.projects[1].status = ProjectStatus::Success;
+        app.selected_index = 0;
+        app.select_next_running(); // no running, stays put
+        assert_eq!(app.selected_index, 0);
+    }
+
+    #[test]
+    fn test_toggle_log_focus() {
+        let mut app = make_app(&["a"]);
+        assert!(!app.log_focused);
+        app.toggle_log_focus();
+        assert!(app.log_focused);
+        app.toggle_log_focus();
+        assert!(!app.log_focused);
+    }
+
+    #[test]
+    fn test_scroll_log() {
+        let mut app = make_app(&["a"]);
+        assert_eq!(app.log_scroll, 0);
+        app.scroll_log_down();
+        assert_eq!(app.log_scroll, 1);
+        app.scroll_log_down();
+        assert_eq!(app.log_scroll, 2);
+        app.scroll_log_up();
+        assert_eq!(app.log_scroll, 1);
+        app.scroll_log_up();
+        assert_eq!(app.log_scroll, 0);
+        app.scroll_log_up(); // doesn't go below 0
+        assert_eq!(app.log_scroll, 0);
+    }
+
+    #[test]
+    fn test_navigation_resets_log_scroll() {
+        let mut app = make_app(&["a", "b", "c"]);
+        app.log_scroll = 5;
+        app.select_next();
+        assert_eq!(app.log_scroll, 0);
+
+        app.log_scroll = 5;
+        app.select_prev();
+        assert_eq!(app.log_scroll, 0);
+
+        app.log_scroll = 5;
+        app.select_first();
+        assert_eq!(app.log_scroll, 0);
+
+        app.log_scroll = 5;
+        app.select_last();
+        assert_eq!(app.log_scroll, 0);
+    }
+
+    #[test]
+    fn test_handle_started_event() {
+        let mut app = make_app(&["a", "b"]);
+        app.handle_docker_event(RunEvent::Started {
+            project_key: "a".to_string(),
+        });
+        assert_eq!(app.projects[0].status, ProjectStatus::Running);
+        assert_eq!(app.projects[1].status, ProjectStatus::Queued);
+    }
+
+    #[test]
+    fn test_handle_output_event() {
+        let mut app = make_app(&["a"]);
+        app.handle_docker_event(RunEvent::Output {
+            project_key: "a".to_string(),
+            line: "Pulling image...".to_string(),
+            is_stderr: false,
+        });
+        app.handle_docker_event(RunEvent::Output {
+            project_key: "a".to_string(),
+            line: "Warning: slow".to_string(),
+            is_stderr: true,
+        });
+        assert_eq!(app.projects[0].output_lines.len(), 2);
+        assert!(!app.projects[0].output_lines[0].is_stderr);
+        assert!(app.projects[0].output_lines[1].is_stderr);
+        assert_eq!(app.projects[0].output_lines[0].text, "Pulling image...");
+    }
+
+    #[test]
+    fn test_handle_completed_success() {
+        let mut app = make_app(&["a", "b"]);
+        app.handle_docker_event(RunEvent::Completed {
+            result: ComposeResult {
+                project_key: "a".to_string(),
+                success: true,
+                exit_code: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+                duration: std::time::Duration::from_secs(2),
+                containers_affected: 3,
+            },
+        });
+        assert_eq!(app.projects[0].status, ProjectStatus::Success);
+        assert_eq!(app.projects[0].containers_affected, 3);
+        assert_eq!(app.projects[0].duration, Some(std::time::Duration::from_secs(2)));
+        assert_eq!(app.mode, AppMode::Running); // b still queued
+    }
+
+    #[test]
+    fn test_handle_completed_failure() {
+        let mut app = make_app(&["a"]);
+        app.handle_docker_event(RunEvent::Completed {
+            result: ComposeResult {
+                project_key: "a".to_string(),
+                success: false,
+                exit_code: 1,
+                stdout: String::new(),
+                stderr: "error".to_string(),
+                duration: std::time::Duration::from_secs(1),
+                containers_affected: 0,
+            },
+        });
+        assert_eq!(app.projects[0].status, ProjectStatus::Failed { exit_code: 1 });
+        assert_eq!(app.mode, AppMode::Complete); // only project, so all done
+    }
+
+    #[test]
+    fn test_all_completed_sets_mode_complete() {
+        let mut app = make_app(&["a", "b"]);
+        app.handle_docker_event(RunEvent::Completed {
+            result: ComposeResult {
+                project_key: "a".to_string(),
+                success: true,
+                exit_code: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+                duration: std::time::Duration::from_secs(1),
+                containers_affected: 1,
+            },
+        });
+        assert_eq!(app.mode, AppMode::Running);
+
+        app.handle_docker_event(RunEvent::Completed {
+            result: ComposeResult {
+                project_key: "b".to_string(),
+                success: true,
+                exit_code: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+                duration: std::time::Duration::from_secs(1),
+                containers_affected: 1,
+            },
+        });
+        assert_eq!(app.mode, AppMode::Complete);
+    }
+
+    #[test]
+    fn test_handle_event_unknown_project_ignored() {
+        let mut app = make_app(&["a"]);
+        // Should not panic
+        app.handle_docker_event(RunEvent::Started {
+            project_key: "nonexistent".to_string(),
+        });
+        app.handle_docker_event(RunEvent::Output {
+            project_key: "nonexistent".to_string(),
+            line: "test".to_string(),
+            is_stderr: false,
+        });
+        assert_eq!(app.projects[0].status, ProjectStatus::Queued);
+    }
+}

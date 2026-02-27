@@ -1,0 +1,355 @@
+mod checker;
+mod cli;
+mod completions;
+mod config;
+mod discovery;
+mod docker;
+mod filter;
+mod runner;
+mod tui;
+
+use anyhow::{Context, Result, bail};
+use clap::Parser;
+use cli::{Cli, Command, ConfigAction, ProjectFilter};
+use config::{Config, Project, find_config};
+use discovery::discover_compose_files;
+use docker::ComposeCmd;
+use filter::filter_projects;
+use runner::{Runner, default_concurrency, print_summary, run_sequential};
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let cli = Cli::parse();
+
+    match cli.command {
+        Command::Completions { shell } => {
+            completions::generate_completions(shell);
+        }
+        Command::Config { action } => {
+            handle_config(action, cli.base_path).await?;
+        }
+        Command::List(filter) => {
+            handle_list(cli.base_path, cli.config, &filter)?;
+        }
+        Command::Deps => {
+            todo!("deps command")
+        }
+        Command::Pull(f) => run_command(ComposeCmd::Pull, f, cli.base_path, cli.config).await?,
+        Command::Check(f) => {
+            handle_check(f, cli.base_path, cli.config).await?;
+        }
+        Command::Up(f) => run_command(ComposeCmd::Up, f, cli.base_path, cli.config).await?,
+        Command::Rebuild(f) => run_command(ComposeCmd::Rebuild, f, cli.base_path, cli.config).await?,
+        Command::Stop(f) => run_command(ComposeCmd::Stop, f, cli.base_path, cli.config).await?,
+        Command::Down(f) => run_command(ComposeCmd::Down, f, cli.base_path, cli.config).await?,
+        Command::Restart(f) => run_command(ComposeCmd::Restart, f, cli.base_path, cli.config).await?,
+        Command::Rm(f) => run_command(ComposeCmd::Rm, f, cli.base_path, cli.config).await?,
+        Command::Rmi(f) => run_command(ComposeCmd::Rmi, f, cli.base_path, cli.config).await?,
+    }
+
+    Ok(())
+}
+
+/// Resolve base path from CLI arg, env var, or current directory.
+fn resolve_base_path(cli_base_path: Option<PathBuf>) -> Result<PathBuf> {
+    if let Some(path) = cli_base_path {
+        return Ok(path);
+    }
+    if let Ok(path) = std::env::var("DOCKER_DATA_PATH") {
+        return Ok(PathBuf::from(path));
+    }
+    std::env::current_dir().context("Failed to get current directory")
+}
+
+/// Load config from explicit path or find it in base_path.
+fn load_config(base_path: &std::path::Path, config_path: Option<PathBuf>) -> Result<Config> {
+    let path = if let Some(p) = config_path {
+        p
+    } else {
+        find_config(base_path)
+            .ok_or_else(|| anyhow::anyhow!("No config found. Run 'dcc config init' first."))?
+    };
+    Config::load(&path)
+}
+
+/// Get filtered projects as (key, compose_file_path) pairs.
+fn get_projects(
+    config: &Config,
+    filter: &ProjectFilter,
+) -> Vec<(String, PathBuf)> {
+    let filtered = filter_projects(&config.projects, &filter.include, &filter.exclude);
+    filtered
+        .into_iter()
+        .map(|(key, project)| {
+            let compose_path = config.base_path.join(&project.path).join(&project.compose_name);
+            (key.clone(), compose_path)
+        })
+        .collect()
+}
+
+async fn handle_config(action: ConfigAction, cli_base_path: Option<PathBuf>) -> Result<()> {
+    match action {
+        ConfigAction::Init => {
+            let base_path = resolve_base_path(cli_base_path)?;
+            let discovered = discover_compose_files(&base_path)?;
+
+            let mut projects = BTreeMap::new();
+            for d in &discovered {
+                projects.insert(
+                    d.key.clone(),
+                    Project {
+                        path: d.relative_path.clone(),
+                        compose_name: d.compose_file.clone(),
+                        exclude: false,
+                    },
+                );
+            }
+
+            let config = Config {
+                base_path: base_path.clone(),
+                last_scan: chrono::Utc::now().to_rfc3339(),
+                version: "2.0.0".to_string(),
+                projects,
+            };
+
+            config.save()?;
+            println!("Found {} compose projects in {}", discovered.len(), base_path.display());
+        }
+        ConfigAction::Update => {
+            let base_path = resolve_base_path(cli_base_path)?;
+            let config_path = find_config(&base_path)
+                .ok_or_else(|| anyhow::anyhow!("No config found. Run 'dcc config init' first."))?;
+            let mut config = Config::load(&config_path)?;
+
+            let discovered = discover_compose_files(&config.base_path)?;
+            let discovered_keys: std::collections::HashSet<String> =
+                discovered.iter().map(|d| d.key.clone()).collect();
+
+            // Add new projects
+            let mut added = 0;
+            for d in &discovered {
+                if !config.projects.contains_key(&d.key) {
+                    config.projects.insert(
+                        d.key.clone(),
+                        Project {
+                            path: d.relative_path.clone(),
+                            compose_name: d.compose_file.clone(),
+                            exclude: false,
+                        },
+                    );
+                    added += 1;
+                }
+            }
+
+            // Remove projects whose compose files no longer exist
+            let removed_keys: Vec<String> = config
+                .projects
+                .keys()
+                .filter(|k| !discovered_keys.contains(*k))
+                .cloned()
+                .collect();
+            let removed = removed_keys.len();
+            for key in removed_keys {
+                config.projects.remove(&key);
+            }
+
+            config.last_scan = chrono::Utc::now().to_rfc3339();
+            // Save as .dcc-config.json (migrates from legacy)
+            config.base_path = base_path;
+            config.save()?;
+            println!("Added {}, removed {} projects", added, removed);
+        }
+        ConfigAction::Show => {
+            let base_path = resolve_base_path(cli_base_path)?;
+            let config_path = find_config(&base_path)
+                .ok_or_else(|| anyhow::anyhow!("No config found. Run 'dcc config init' first."))?;
+            let config = Config::load(&config_path)?;
+            println!("{}", serde_json::to_string_pretty(&config)?);
+        }
+    }
+    Ok(())
+}
+
+fn handle_list(
+    cli_base_path: Option<PathBuf>,
+    config_path: Option<PathBuf>,
+    filter: &ProjectFilter,
+) -> Result<()> {
+    let base_path = resolve_base_path(cli_base_path)?;
+    let config = load_config(&base_path, config_path)?;
+    let filtered = filter_projects(&config.projects, &filter.include, &filter.exclude);
+
+    if filtered.is_empty() {
+        println!("No projects found matching filters.");
+        return Ok(());
+    }
+
+    // Print table header
+    println!("{:<30} {:<40} {:<25} EXCLUDED", "PROJECT", "PATH", "COMPOSE FILE");
+    println!("{}", "\u{2500}".repeat(100));
+
+    for (key, project) in &filtered {
+        println!(
+            "{:<30} {:<40} {:<25} {}",
+            key,
+            project.path,
+            project.compose_name,
+            if project.exclude { "yes" } else { "no" }
+        );
+    }
+
+    println!("\n{} projects", filtered.len());
+    Ok(())
+}
+
+async fn run_command(
+    cmd: ComposeCmd,
+    filter: ProjectFilter,
+    cli_base_path: Option<PathBuf>,
+    config_path: Option<PathBuf>,
+) -> Result<()> {
+    let base_path = resolve_base_path(cli_base_path)?;
+    let config = load_config(&base_path, config_path)?;
+    let projects = get_projects(&config, &filter);
+
+    if projects.is_empty() {
+        println!("No projects matched filters.");
+        return Ok(());
+    }
+
+    if filter.dry_run {
+        println!("Would run '{}' on {} projects:", cmd.label(), projects.len());
+        for (key, path) in &projects {
+            println!("  {} ({})", key, path.display());
+        }
+        return Ok(());
+    }
+
+    let use_sequential = filter.sequential || !std::io::IsTerminal::is_terminal(&std::io::stdout());
+
+    if use_sequential {
+        let results = run_sequential(projects, cmd.clone(), filter.quiet).await;
+
+        if !filter.quiet {
+            print_summary(&results, &cmd);
+        }
+
+        if results.iter().any(|r| !r.success) {
+            bail!("Some projects failed");
+        }
+    } else {
+        run_tui(projects, cmd).await?;
+    }
+
+    Ok(())
+}
+
+async fn handle_check(
+    filter: ProjectFilter,
+    cli_base_path: Option<PathBuf>,
+    config_path: Option<PathBuf>,
+) -> Result<()> {
+    let base_path = resolve_base_path(cli_base_path)?;
+    let config = load_config(&base_path, config_path)?;
+    let projects = get_projects(&config, &filter);
+
+    if projects.is_empty() {
+        println!("No projects matched filters.");
+        return Ok(());
+    }
+
+    if filter.dry_run {
+        println!("Would check {} projects:", projects.len());
+        for (key, _) in &projects {
+            println!("  {}", key);
+        }
+        return Ok(());
+    }
+
+    let all_current = checker::run_check(projects, filter.quiet).await?;
+
+    if !all_current {
+        bail!("Some containers are stale");
+    }
+
+    Ok(())
+}
+
+async fn run_tui(projects: Vec<(String, PathBuf)>, cmd: ComposeCmd) -> Result<()> {
+    use crossterm::{
+        execute,
+        terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
+    };
+    use ratatui::backend::CrosstermBackend;
+    use ratatui::Terminal;
+    use tui::event::{AppEvent, handle_key, next_event};
+    use tui::ui::draw;
+    use tui::App;
+
+    let (tx, rx) = tokio::sync::mpsc::channel(256);
+    let project_keys: Vec<String> = projects.iter().map(|(k, _)| k.clone()).collect();
+    let command_label = cmd.label().to_string();
+
+    let concurrency = default_concurrency(projects.len());
+    let runner = Runner::new(concurrency);
+
+    // Spawn runner in background
+    let runner_handle = tokio::spawn(async move { runner.run(projects, cmd, tx).await });
+
+    // Setup terminal
+    enable_raw_mode()?;
+    let mut stdout = std::io::stdout();
+    execute!(stdout, EnterAlternateScreen)?;
+    let backend = CrosstermBackend::new(stdout);
+    let mut terminal = Terminal::new(backend)?;
+
+    let mut app = App::new(project_keys, command_label, rx);
+
+    // Main TUI loop
+    let result = loop {
+        terminal.draw(|f| draw(f, &app))?;
+
+        match next_event(&mut app.event_rx).await {
+            AppEvent::Key(key) => {
+                if handle_key(&mut app, key) {
+                    break Ok(());
+                }
+            }
+            AppEvent::Docker(event) => {
+                app.handle_docker_event(event);
+            }
+            AppEvent::Tick => {}
+        }
+    };
+
+    // Cleanup terminal
+    disable_raw_mode()?;
+    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
+    terminal.show_cursor()?;
+
+    // Wait for runner to finish
+    let _ = runner_handle.await;
+
+    // Print final summary
+    let succeeded = app.succeeded_count();
+    let failed = app.failed_count();
+    let total = app.projects.len();
+    println!(
+        "{}: {}/{} projects succeeded",
+        if failed == 0 { "Complete" } else { "Done" },
+        succeeded,
+        total
+    );
+    if failed > 0 {
+        for p in &app.projects {
+            if let tui::ProjectStatus::Failed { exit_code } = &p.status {
+                println!("  \u{2717} {} (exit {})", p.key, exit_code);
+            }
+        }
+        bail!("Some projects failed");
+    }
+
+    result
+}

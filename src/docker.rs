@@ -1,0 +1,286 @@
+use anyhow::Result;
+use std::path::Path;
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::Command;
+use tokio::sync::mpsc;
+
+#[derive(Debug, Clone)]
+pub enum ComposeCmd {
+    Pull,
+    Up,
+    Rebuild,
+    Stop,
+    Down,
+    Restart,
+    Rm,
+    Rmi,
+}
+
+impl ComposeCmd {
+    pub fn args(&self) -> Vec<&str> {
+        match self {
+            ComposeCmd::Pull => vec!["pull"],
+            ComposeCmd::Up => vec!["up", "-d"],
+            ComposeCmd::Rebuild => vec!["up", "-d", "--build"],
+            ComposeCmd::Stop => vec!["stop"],
+            ComposeCmd::Down => vec!["down"],
+            ComposeCmd::Restart => vec!["restart"],
+            ComposeCmd::Rm => vec!["rm", "-f"],
+            ComposeCmd::Rmi => vec!["down", "--rmi", "local"],
+        }
+    }
+
+    pub fn label(&self) -> &str {
+        match self {
+            ComposeCmd::Pull => "pull",
+            ComposeCmd::Up => "up",
+            ComposeCmd::Rebuild => "rebuild",
+            ComposeCmd::Stop => "stop",
+            ComposeCmd::Down => "down",
+            ComposeCmd::Restart => "restart",
+            ComposeCmd::Rm => "rm",
+            ComposeCmd::Rmi => "rmi",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ComposeResult {
+    pub project_key: String,
+    pub success: bool,
+    pub exit_code: i32,
+    pub stdout: String,
+    pub stderr: String,
+    pub duration: Duration,
+    pub containers_affected: usize,
+}
+
+/// Run a compose command, capturing all output at once.
+pub async fn run_compose(
+    project_key: &str,
+    compose_file: &Path,
+    cmd: &ComposeCmd,
+) -> Result<ComposeResult> {
+    let start = Instant::now();
+    let work_dir = compose_file.parent().unwrap();
+    let filename = compose_file
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .to_string();
+
+    let output = Command::new("docker")
+        .args(["compose", "-f", &filename])
+        .args(cmd.args())
+        .current_dir(work_dir)
+        .output()
+        .await?;
+
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    let exit_code = output.status.code().unwrap_or(-1);
+    let containers = parse_affected_containers(&stdout, &stderr, cmd);
+
+    Ok(ComposeResult {
+        project_key: project_key.to_string(),
+        success: output.status.success(),
+        exit_code,
+        stdout,
+        stderr,
+        duration: start.elapsed(),
+        containers_affected: containers,
+    })
+}
+
+/// Run a compose command with streaming line-by-line output via mpsc sender.
+pub async fn run_compose_streaming(
+    project_key: &str,
+    compose_file: &Path,
+    cmd: &ComposeCmd,
+    tx: mpsc::Sender<super::runner::RunEvent>,
+) -> Result<ComposeResult> {
+    let start = Instant::now();
+    let work_dir = compose_file.parent().unwrap();
+    let filename = compose_file
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .to_string();
+
+    let mut child = Command::new("docker")
+        .args(["compose", "-f", &filename])
+        .args(cmd.args())
+        .current_dir(work_dir)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()?;
+
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+
+    let key = project_key.to_string();
+    let tx2 = tx.clone();
+
+    let stdout_handle = tokio::spawn({
+        let key = key.clone();
+        async move {
+            let mut lines = Vec::new();
+            if let Some(stdout) = stdout {
+                let mut reader = BufReader::new(stdout).lines();
+                while let Ok(Some(line)) = reader.next_line().await {
+                    let _ = tx2.send(super::runner::RunEvent::Output {
+                        project_key: key.clone(),
+                        line: line.clone(),
+                        is_stderr: false,
+                    }).await;
+                    lines.push(line);
+                }
+            }
+            lines
+        }
+    });
+
+    let stderr_handle = tokio::spawn({
+        let key = key.clone();
+        async move {
+            let mut lines = Vec::new();
+            if let Some(stderr) = stderr {
+                let mut reader = BufReader::new(stderr).lines();
+                while let Ok(Some(line)) = reader.next_line().await {
+                    let _ = tx.send(super::runner::RunEvent::Output {
+                        project_key: key.clone(),
+                        line: line.clone(),
+                        is_stderr: true,
+                    }).await;
+                    lines.push(line);
+                }
+            }
+            lines
+        }
+    });
+
+    let status = child.wait().await?;
+    let stdout_lines = stdout_handle.await?;
+    let stderr_lines = stderr_handle.await?;
+
+    let stdout_str = stdout_lines.join("\n");
+    let stderr_str = stderr_lines.join("\n");
+    let containers = parse_affected_containers(&stdout_str, &stderr_str, cmd);
+
+    Ok(ComposeResult {
+        project_key: project_key.to_string(),
+        success: status.success(),
+        exit_code: status.code().unwrap_or(-1),
+        stdout: stdout_str,
+        stderr: stderr_str,
+        duration: start.elapsed(),
+        containers_affected: containers,
+    })
+}
+
+fn parse_affected_containers(stdout: &str, stderr: &str, cmd: &ComposeCmd) -> usize {
+    let combined = format!("{}\n{}", stdout, stderr);
+    match cmd {
+        ComposeCmd::Pull => combined.matches("Pull complete").count()
+            + combined.matches("Pulled").count(),
+        ComposeCmd::Up | ComposeCmd::Rebuild => {
+            combined.matches("Started").count() + combined.matches("Created").count()
+        }
+        ComposeCmd::Stop => combined.matches("Stopped").count(),
+        ComposeCmd::Down => combined.matches("Stopped").count() + combined.matches("Removed").count(),
+        ComposeCmd::Restart => combined.matches("Started").count(),
+        ComposeCmd::Rm => combined.matches("Removed").count(),
+        ComposeCmd::Rmi => combined.matches("Removed").count(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_compose_cmd_args() {
+        assert_eq!(ComposeCmd::Pull.args(), vec!["pull"]);
+        assert_eq!(ComposeCmd::Up.args(), vec!["up", "-d"]);
+        assert_eq!(ComposeCmd::Rebuild.args(), vec!["up", "-d", "--build"]);
+        assert_eq!(ComposeCmd::Stop.args(), vec!["stop"]);
+        assert_eq!(ComposeCmd::Down.args(), vec!["down"]);
+        assert_eq!(ComposeCmd::Restart.args(), vec!["restart"]);
+        assert_eq!(ComposeCmd::Rm.args(), vec!["rm", "-f"]);
+        assert_eq!(ComposeCmd::Rmi.args(), vec!["down", "--rmi", "local"]);
+    }
+
+    #[test]
+    fn test_compose_cmd_label_all_variants() {
+        assert_eq!(ComposeCmd::Pull.label(), "pull");
+        assert_eq!(ComposeCmd::Up.label(), "up");
+        assert_eq!(ComposeCmd::Rebuild.label(), "rebuild");
+        assert_eq!(ComposeCmd::Stop.label(), "stop");
+        assert_eq!(ComposeCmd::Down.label(), "down");
+        assert_eq!(ComposeCmd::Restart.label(), "restart");
+        assert_eq!(ComposeCmd::Rm.label(), "rm");
+        assert_eq!(ComposeCmd::Rmi.label(), "rmi");
+    }
+
+    #[test]
+    fn test_parse_affected_containers_pull() {
+        let stdout = "Pulling service1 ... done\nPull complete\nPull complete\n";
+        assert_eq!(parse_affected_containers(stdout, "", &ComposeCmd::Pull), 2);
+    }
+
+    #[test]
+    fn test_parse_affected_containers_pull_new_format() {
+        let stderr = "service1 Pulled\nservice2 Pulled\n";
+        assert_eq!(parse_affected_containers("", stderr, &ComposeCmd::Pull), 2);
+    }
+
+    #[test]
+    fn test_parse_affected_containers_up() {
+        let stderr = "Container app-1  Started\nContainer db-1  Created\n";
+        assert_eq!(parse_affected_containers("", stderr, &ComposeCmd::Up), 2);
+    }
+
+    #[test]
+    fn test_parse_affected_containers_rebuild() {
+        let stderr = "Container app-1  Started\nContainer app-1  Created\n";
+        assert_eq!(parse_affected_containers("", stderr, &ComposeCmd::Rebuild), 2);
+    }
+
+    #[test]
+    fn test_parse_affected_containers_stop() {
+        let stderr = "Container app-1  Stopped\nContainer db-1  Stopped\n";
+        assert_eq!(parse_affected_containers("", stderr, &ComposeCmd::Stop), 2);
+    }
+
+    #[test]
+    fn test_parse_affected_containers_down() {
+        let stderr = "Container app-1  Stopped\nContainer app-1  Removed\n";
+        assert_eq!(parse_affected_containers("", stderr, &ComposeCmd::Down), 2);
+    }
+
+    #[test]
+    fn test_parse_affected_containers_restart() {
+        let stderr = "Container app-1  Started\n";
+        assert_eq!(parse_affected_containers("", stderr, &ComposeCmd::Restart), 1);
+    }
+
+    #[test]
+    fn test_parse_affected_containers_rm() {
+        let stderr = "Container app-1  Removed\nContainer db-1  Removed\n";
+        assert_eq!(parse_affected_containers("", stderr, &ComposeCmd::Rm), 2);
+    }
+
+    #[test]
+    fn test_parse_affected_containers_rmi() {
+        let stderr = "Container app-1  Removed\n";
+        assert_eq!(parse_affected_containers("", stderr, &ComposeCmd::Rmi), 1);
+    }
+
+    #[test]
+    fn test_parse_affected_containers_empty_output() {
+        assert_eq!(parse_affected_containers("", "", &ComposeCmd::Pull), 0);
+        assert_eq!(parse_affected_containers("", "", &ComposeCmd::Up), 0);
+        assert_eq!(parse_affected_containers("", "", &ComposeCmd::Stop), 0);
+    }
+}

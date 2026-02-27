@@ -1,0 +1,241 @@
+use clap::{Parser, Subcommand};
+use std::path::PathBuf;
+
+#[derive(Parser)]
+#[command(name = "dcc", about = "Docker Compose Controller")]
+pub struct Cli {
+    /// Path to config file
+    #[arg(short, long)]
+    pub config: Option<PathBuf>,
+
+    /// Base path for docker compose projects
+    #[arg(short, long)]
+    pub base_path: Option<PathBuf>,
+
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+#[derive(Subcommand)]
+pub enum Command {
+    /// Manage configuration
+    Config {
+        #[command(subcommand)]
+        action: ConfigAction,
+    },
+    /// List discovered projects
+    #[command(alias = "ls")]
+    List(ProjectFilter),
+    /// Pull images for projects
+    Pull(ProjectFilter),
+    /// Check for stale containers
+    Check(ProjectFilter),
+    /// Start projects (docker compose up -d)
+    #[command(alias = "start")]
+    Up(ProjectFilter),
+    /// Rebuild and start projects (docker compose up -d --build)
+    Rebuild(ProjectFilter),
+    /// Stop projects
+    Stop(ProjectFilter),
+    /// Stop and remove projects
+    Down(ProjectFilter),
+    /// Restart projects
+    Restart(ProjectFilter),
+    /// Remove stopped containers
+    Rm(ProjectFilter),
+    /// Remove images for projects
+    Rmi(ProjectFilter),
+    /// Show project dependencies
+    Deps,
+    /// Generate shell completions
+    Completions {
+        /// Shell to generate completions for
+        shell: clap_complete::Shell,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum ConfigAction {
+    /// Initialize configuration by scanning for compose files
+    Init,
+    /// Update configuration (add new, remove missing)
+    Update,
+    /// Show current configuration
+    Show,
+}
+
+#[derive(clap::Args, Clone, Default)]
+pub struct ProjectFilter {
+    /// Include only projects matching these glob patterns
+    #[arg(short, long)]
+    pub include: Vec<String>,
+
+    /// Exclude projects matching these glob patterns
+    #[arg(short, long)]
+    pub exclude: Vec<String>,
+
+    /// Show what would run without executing
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// Suppress output
+    #[arg(short, long)]
+    pub quiet: bool,
+
+    /// Run sequentially (no parallel execution / no TUI)
+    #[arg(long)]
+    pub sequential: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
+        Cli::try_parse_from(args)
+    }
+
+    #[test]
+    fn test_pull_subcommand() {
+        let cli = parse(&["dcc", "pull"]).unwrap();
+        assert!(matches!(cli.command, Command::Pull(_)));
+    }
+
+    #[test]
+    fn test_list_alias_ls() {
+        let cli = parse(&["dcc", "ls"]).unwrap();
+        assert!(matches!(cli.command, Command::List(_)));
+    }
+
+    #[test]
+    fn test_up_alias_start() {
+        let cli = parse(&["dcc", "start"]).unwrap();
+        assert!(matches!(cli.command, Command::Up(_)));
+    }
+
+    #[test]
+    fn test_config_init() {
+        let cli = parse(&["dcc", "config", "init"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Config {
+                action: ConfigAction::Init
+            }
+        ));
+    }
+
+    #[test]
+    fn test_config_update() {
+        let cli = parse(&["dcc", "config", "update"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Config {
+                action: ConfigAction::Update
+            }
+        ));
+    }
+
+    #[test]
+    fn test_config_show() {
+        let cli = parse(&["dcc", "config", "show"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Config {
+                action: ConfigAction::Show
+            }
+        ));
+    }
+
+    #[test]
+    fn test_completions_subcommand() {
+        let cli = parse(&["dcc", "completions", "zsh"]).unwrap();
+        assert!(matches!(cli.command, Command::Completions { .. }));
+    }
+
+    #[test]
+    fn test_global_base_path_flag() {
+        let cli = parse(&["dcc", "--base-path", "/data/docker", "pull"]).unwrap();
+        assert_eq!(cli.base_path, Some(PathBuf::from("/data/docker")));
+    }
+
+    #[test]
+    fn test_global_config_flag() {
+        let cli = parse(&["dcc", "--config", "/path/to/config.json", "list"]).unwrap();
+        assert_eq!(cli.config, Some(PathBuf::from("/path/to/config.json")));
+    }
+
+    #[test]
+    fn test_filter_defaults() {
+        let cli = parse(&["dcc", "pull"]).unwrap();
+        if let Command::Pull(f) = cli.command {
+            assert!(f.include.is_empty());
+            assert!(f.exclude.is_empty());
+            assert!(!f.dry_run);
+            assert!(!f.quiet);
+            assert!(!f.sequential);
+        } else {
+            panic!("expected Pull");
+        }
+    }
+
+    #[test]
+    fn test_filter_flags() {
+        let cli = parse(&[
+            "dcc",
+            "pull",
+            "--include",
+            "web-*",
+            "--exclude",
+            "web-admin",
+            "--dry-run",
+            "--quiet",
+            "--sequential",
+        ])
+        .unwrap();
+        if let Command::Pull(f) = cli.command {
+            assert_eq!(f.include, vec!["web-*"]);
+            assert_eq!(f.exclude, vec!["web-admin"]);
+            assert!(f.dry_run);
+            assert!(f.quiet);
+            assert!(f.sequential);
+        } else {
+            panic!("expected Pull");
+        }
+    }
+
+    #[test]
+    fn test_multiple_include_exclude() {
+        let cli = parse(&["dcc", "stop", "-i", "web-*", "-i", "db-*", "-e", "db-cache"]).unwrap();
+        if let Command::Stop(f) = cli.command {
+            assert_eq!(f.include, vec!["web-*", "db-*"]);
+            assert_eq!(f.exclude, vec!["db-cache"]);
+        } else {
+            panic!("expected Stop");
+        }
+    }
+
+    #[test]
+    fn test_all_execution_subcommands_parse() {
+        for cmd in &[
+            "pull", "check", "up", "rebuild", "stop", "down", "restart", "rm", "rmi",
+        ] {
+            assert!(parse(&["dcc", cmd]).is_ok(), "failed to parse: {}", cmd);
+        }
+    }
+
+    #[test]
+    fn test_deps_subcommand() {
+        let cli = parse(&["dcc", "deps"]).unwrap();
+        assert!(matches!(cli.command, Command::Deps));
+    }
+
+    #[test]
+    fn test_unknown_subcommand_errors() {
+        assert!(parse(&["dcc", "nonexistent"]).is_err());
+    }
+
+    #[test]
+    fn test_no_subcommand_errors() {
+        assert!(parse(&["dcc"]).is_err());
+    }
+}
