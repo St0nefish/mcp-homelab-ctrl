@@ -1,8 +1,7 @@
 # Future / Nice-to-Have
 
+- [x] Dependency-based execution ordering — run projects in topological order based on shared networks/volumes ownership
 - [ ] Registry digest check — compare local vs remote image digests in `dcc check` to detect available updates without pulling
-- [ ] `bollard` crate for native Docker API — replace shelling out to `docker compose` with direct Docker Engine API calls
-- [ ] Dependency-based execution ordering — run projects in topological order based on shared networks/volumes/depends_on
 - [ ] Desktop notification on completion — notify when long-running operations finish
-- [ ] Config migration tool — automatic `dctl` → `dcc` config format conversion
-- [ ] Homebrew formula / `cargo install` publishing
+- [ ] `bollard` crate — could be useful for cleaner info retrieval in specific places, but not replacing `docker compose` wholesale (shelling out is easier and forward-compatible)
+- [ ] Homebrew formula / `cargo install` publishing — needs real-world usage first
