@@ -33,6 +33,7 @@ No Makefile, CI config, or shell scripts — plain cargo workflows only.
 - `filter.rs` — Glob-based include/exclude project filtering.
 - `runner.rs` — Parallel execution with `tokio::sync::Semaphore` (max 4 concurrent). Sends `RunEvent` (Started/Output/Completed) over `mpsc::channel(256)` to the TUI.
 - `checker.rs` — Detects stale containers by comparing running container image digest vs current local image digest.
+- `deps.rs` — Parses compose YAML to extract service `depends_on`, shared external networks/volumes across projects.
 - `completions.rs` — Shell completion generation via `clap_complete`.
 - `tui/mod.rs` — App state machine (`AppMode`, `ProjectState`, `ProjectStatus`).
 - `tui/ui.rs` — Two-panel ratatui layout: project table (top) + scrollable log viewer (bottom).
@@ -66,6 +67,10 @@ No Makefile, CI config, or shell scripts — plain cargo workflows only.
 }
 ```
 
-## Known Incomplete Areas
+## Future / Nice-to-Have
 
-- `dcc deps` command is a `todo!()` stub
+- Registry digest check (compare local vs remote image digests in `dcc check`)
+- `bollard` crate for native Docker API (instead of shelling out to `docker compose`)
+- Dependency-based execution ordering between projects
+- Desktop notification on completion
+- Homebrew formula / cargo install publishing
