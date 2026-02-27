@@ -46,7 +46,7 @@ pub enum Command {
     /// Remove images for projects
     Rmi(ProjectFilter),
     /// Show project dependencies
-    Deps,
+    Deps(ProjectFilter),
     /// Generate shell completions
     Completions {
         /// Shell to generate completions for
@@ -226,7 +226,7 @@ mod tests {
     #[test]
     fn test_deps_subcommand() {
         let cli = parse(&["dcc", "deps"]).unwrap();
-        assert!(matches!(cli.command, Command::Deps));
+        assert!(matches!(cli.command, Command::Deps(_)));
     }
 
     #[test]

@@ -2,6 +2,7 @@ mod checker;
 mod cli;
 mod completions;
 mod config;
+mod deps;
 mod discovery;
 mod docker;
 mod filter;
@@ -33,8 +34,8 @@ async fn main() -> Result<()> {
         Command::List(filter) => {
             handle_list(cli.base_path, cli.config, &filter)?;
         }
-        Command::Deps => {
-            todo!("deps command")
+        Command::Deps(filter) => {
+            handle_deps(cli.base_path, cli.config, &filter)?;
         }
         Command::Pull(f) => run_command(ComposeCmd::Pull, f, cli.base_path, cli.config).await?,
         Command::Check(f) => {
@@ -208,6 +209,16 @@ fn handle_list(
         println!("\n{} projects", filtered.len());
     }
     Ok(())
+}
+
+fn handle_deps(
+    cli_base_path: Option<PathBuf>,
+    config_path: Option<PathBuf>,
+    filter: &ProjectFilter,
+) -> Result<()> {
+    let base_path = resolve_base_path(cli_base_path)?;
+    let config = load_config(&base_path, config_path)?;
+    deps::show_deps(&base_path, &config, &filter.include, &filter.exclude)
 }
 
 async fn run_command(
