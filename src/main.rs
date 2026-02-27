@@ -11,7 +11,7 @@ mod tui;
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
-use cli::{Cli, Command, ConfigAction, ProjectFilter};
+use cli::{CheckFilter, Cli, Command, ConfigAction, ProjectFilter};
 use config::{Config, Project, find_config};
 use discovery::discover_compose_files;
 use docker::ComposeCmd;
@@ -289,20 +289,20 @@ async fn run_command(
 }
 
 async fn handle_check(
-    filter: ProjectFilter,
+    check_filter: CheckFilter,
     cli_base_path: Option<PathBuf>,
     config_path: Option<PathBuf>,
 ) -> Result<()> {
     let base_path = resolve_base_path(cli_base_path)?;
     let config = load_config(&base_path, config_path)?;
-    let projects = get_projects(&config, &filter);
+    let projects = get_projects(&config, &check_filter.filter);
 
     if projects.is_empty() {
         println!("No projects matched filters.");
         return Ok(());
     }
 
-    if filter.dry_run {
+    if check_filter.filter.dry_run {
         println!("Would check {} projects:", projects.len());
         for (key, _) in &projects {
             println!("  {}", key);
@@ -310,7 +310,8 @@ async fn handle_check(
         return Ok(());
     }
 
-    let all_current = checker::run_check(projects, filter.quiet).await?;
+    let all_current =
+        checker::run_check(projects, check_filter.filter.quiet, check_filter.registry).await?;
 
     if !all_current {
         bail!("Some containers are stale");

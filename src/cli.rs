@@ -29,7 +29,7 @@ pub enum Command {
     /// Pull images for projects
     Pull(ProjectFilter),
     /// Check for stale containers
-    Check(ProjectFilter),
+    Check(CheckFilter),
     /// Start projects (docker compose up -d)
     #[command(alias = "start")]
     Up(ProjectFilter),
@@ -62,6 +62,16 @@ pub enum ConfigAction {
     Update,
     /// Show current configuration
     Show,
+}
+
+#[derive(clap::Args, Clone, Default)]
+pub struct CheckFilter {
+    #[command(flatten)]
+    pub filter: ProjectFilter,
+
+    /// Also check the registry for newer images (without pulling)
+    #[arg(long)]
+    pub registry: bool,
 }
 
 #[derive(clap::Args, Clone, Default)]
@@ -274,6 +284,46 @@ mod tests {
         ] {
             let result = parse(&["dcc", cmd, "--no-deps"]);
             assert!(result.is_ok(), "--no-deps should be valid for {}", cmd);
+        }
+    }
+
+    #[test]
+    fn test_check_registry_flag() {
+        let cli = parse(&["dcc", "check", "--registry"]).unwrap();
+        if let Command::Check(f) = cli.command {
+            assert!(f.registry);
+        } else {
+            panic!("expected Check");
+        }
+    }
+
+    #[test]
+    fn test_check_registry_default_false() {
+        let cli = parse(&["dcc", "check"]).unwrap();
+        if let Command::Check(f) = cli.command {
+            assert!(!f.registry);
+        } else {
+            panic!("expected Check");
+        }
+    }
+
+    #[test]
+    fn test_check_registry_with_filters() {
+        let cli = parse(&[
+            "dcc",
+            "check",
+            "--registry",
+            "--include",
+            "web-*",
+            "--quiet",
+        ])
+        .unwrap();
+        if let Command::Check(f) = cli.command {
+            assert!(f.registry);
+            assert_eq!(f.filter.include, vec!["web-*"]);
+            assert!(f.filter.quiet);
+        } else {
+            panic!("expected Check");
         }
     }
 

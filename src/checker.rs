@@ -1,4 +1,5 @@
 use anyhow::Result;
+use std::collections::HashMap;
 use std::path::Path;
 use tokio::process::Command;
 
@@ -12,6 +13,15 @@ pub struct ContainerCheck {
     pub is_stale: bool,
     pub container_version: Option<String>,
     pub image_version: Option<String>,
+    pub image: String,
+    pub registry_digest: Option<String>,
+    pub registry_error: Option<String>,
+    pub update_available: bool,
+}
+
+/// Returns true if the image reference is pinned to a specific digest.
+fn is_digest_pinned(image: &str) -> bool {
+    image.contains("@sha256:")
 }
 
 /// Check a single project for stale containers.
@@ -73,20 +83,14 @@ pub async fn check_project(
         }
 
         // Get container's image digest
-        let container_digest = get_inspect_value(
-            &container_name,
-            "{{.Image}}",
-        )
-        .await
-        .unwrap_or_default();
+        let container_digest = get_inspect_value(&container_name, "{{.Image}}")
+            .await
+            .unwrap_or_default();
 
         // Get local image digest
-        let local_digest = get_inspect_value(
-            &image,
-            "{{.Id}}",
-        )
-        .await
-        .unwrap_or_default();
+        let local_digest = get_inspect_value(&image, "{{.Id}}")
+            .await
+            .unwrap_or_default();
 
         // Get version labels
         let container_version = get_inspect_value(
@@ -118,6 +122,10 @@ pub async fn check_project(
             is_stale,
             container_version,
             image_version,
+            image,
+            registry_digest: None,
+            registry_error: None,
+            update_available: false,
         });
     }
 
@@ -137,6 +145,134 @@ async fn get_inspect_value(target: &str, format: &str) -> Result<String> {
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
+/// Fetch the registry config digest for an image without pulling it.
+///
+/// Returns the image config digest from the registry manifest, which can be
+/// compared directly against the local image ID (`docker inspect --format '{{.Id}}'`).
+///
+/// For manifest lists (multi-platform images), detects the local platform and
+/// fetches the platform-specific manifest.
+async fn get_registry_config_digest(image: &str) -> Result<Option<String>> {
+    // Run docker manifest inspect to get the manifest
+    let output = Command::new("docker")
+        .args(["manifest", "inspect", "--verbose", image])
+        .output()
+        .await?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        anyhow::bail!("docker manifest inspect failed for {}: {}", image, stderr.trim());
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let manifest: serde_json::Value = serde_json::from_str(&stdout)?;
+
+    // Single-platform manifest: object with SchemaV2Manifest.config.digest
+    if let Some(config_digest) = manifest
+        .pointer("/SchemaV2Manifest/config/digest")
+        .and_then(|v| v.as_str())
+    {
+        return Ok(Some(config_digest.to_string()));
+    }
+
+    // Multi-platform manifest list: array of manifests
+    if let Some(manifests) = manifest.as_array() {
+        // Detect local platform from the image
+        let platform = get_inspect_value(image, "{{.Os}}/{{.Architecture}}")
+            .await
+            .unwrap_or_else(|_| "linux/amd64".to_string());
+
+        let (target_os, target_arch) = platform
+            .split_once('/')
+            .unwrap_or(("linux", "amd64"));
+
+        // Find the matching platform entry
+        for entry in manifests {
+            let descriptor = &entry["Descriptor"];
+            let plat = &descriptor["platform"];
+            let os = plat["os"].as_str().unwrap_or_default();
+            let arch = plat["architecture"].as_str().unwrap_or_default();
+
+            if os == target_os && arch == target_arch {
+                // Check if this entry already has the config digest
+                if let Some(config_digest) = entry
+                    .pointer("/SchemaV2Manifest/config/digest")
+                    .and_then(|v| v.as_str())
+                {
+                    return Ok(Some(config_digest.to_string()));
+                }
+
+                // Otherwise fetch the platform-specific manifest by digest
+                if let Some(digest) = descriptor["digest"].as_str() {
+                    let platform_ref = format!("{}@{}", image, digest);
+                    let platform_output = Command::new("docker")
+                        .args(["manifest", "inspect", "--verbose", &platform_ref])
+                        .output()
+                        .await?;
+
+                    if platform_output.status.success() {
+                        let platform_stdout =
+                            String::from_utf8_lossy(&platform_output.stdout);
+                        let platform_manifest: serde_json::Value =
+                            serde_json::from_str(&platform_stdout)?;
+
+                        if let Some(config_digest) = platform_manifest
+                            .pointer("/SchemaV2Manifest/config/digest")
+                            .and_then(|v| v.as_str())
+                        {
+                            return Ok(Some(config_digest.to_string()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(None)
+}
+
+/// Fetch registry digests for all unique images, deduplicating requests.
+async fn fetch_registry_digests(
+    checks: &[ContainerCheck],
+) -> HashMap<String, Result<Option<String>, String>> {
+    let mut unique_images: Vec<String> = checks
+        .iter()
+        .map(|c| c.image.clone())
+        .filter(|img| !is_digest_pinned(img))
+        .collect::<std::collections::HashSet<_>>()
+        .into_iter()
+        .collect();
+    unique_images.sort();
+
+    let mut handles = Vec::new();
+    for image in unique_images {
+        let img = image.clone();
+        let handle = tokio::spawn(async move {
+            let result = get_registry_config_digest(&img).await;
+            (img, result)
+        });
+        handles.push(handle);
+    }
+
+    let mut results = HashMap::new();
+    for handle in handles {
+        match handle.await {
+            Ok((image, Ok(digest))) => {
+                results.insert(image, Ok(digest));
+            }
+            Ok((image, Err(e))) => {
+                results.insert(image, Err(e.to_string()));
+            }
+            Err(e) => {
+                // JoinError — shouldn't happen normally
+                eprintln!("task join error: {}", e);
+            }
+        }
+    }
+
+    results
+}
+
 /// Truncate a digest string to `sha256:` prefix + 12 hex chars (19 total).
 fn truncate_digest(digest: &str) -> &str {
     if digest.len() > 19 {
@@ -146,17 +282,121 @@ fn truncate_digest(digest: &str) -> &str {
     }
 }
 
+fn print_check_results(
+    all_checks: &[ContainerCheck],
+    errors: &[String],
+    check_registry: bool,
+) {
+    if !all_checks.is_empty() {
+        if check_registry {
+            println!(
+                "{:<25} {:<20} {:<12} {:<15} REGISTRY",
+                "PROJECT", "SERVICE", "STATUS", "VERSION"
+            );
+            println!("{}", "\u{2500}".repeat(90));
+        } else {
+            println!(
+                "{:<25} {:<20} {:<12} VERSION",
+                "PROJECT", "SERVICE", "STATUS"
+            );
+            println!("{}", "\u{2500}".repeat(70));
+        }
+
+        for check in all_checks {
+            let status = if check.is_stale {
+                "\x1b[33m\u{2717} Stale\x1b[0m"
+            } else {
+                "\x1b[32m\u{2713} Current\x1b[0m"
+            };
+
+            let version = match (&check.container_version, &check.image_version) {
+                (Some(cv), Some(iv)) if check.is_stale => format!("{} \u{2192} {}", cv, iv),
+                (_, Some(v)) => v.clone(),
+                (Some(v), _) => v.clone(),
+                _ => "-".to_string(),
+            };
+
+            if check_registry {
+                let registry_status = if is_digest_pinned(&check.image) {
+                    "\x1b[90m- Pinned\x1b[0m".to_string()
+                } else if let Some(ref err) = check.registry_error {
+                    format!("\x1b[31m? {}\x1b[0m", truncate_error(err))
+                } else if check.update_available {
+                    "\x1b[36m\u{21e1} Update available\x1b[0m".to_string()
+                } else if check.registry_digest.is_some() {
+                    "\x1b[32m\u{2713} Up to date\x1b[0m".to_string()
+                } else {
+                    "\x1b[90m- Unknown\x1b[0m".to_string()
+                };
+
+                println!(
+                    "{:<25} {:<20} {:<22} {:<15} {}",
+                    check.project_key, check.service, status, version, registry_status
+                );
+            } else {
+                println!(
+                    "{:<25} {:<20} {:<22} {}",
+                    check.project_key, check.service, status, version
+                );
+            }
+
+            if check.is_stale {
+                println!(
+                    "{:25} {:20}   {} \u{2192} {}",
+                    "",
+                    check.container_name,
+                    truncate_digest(&check.container_digest),
+                    truncate_digest(&check.local_digest),
+                );
+            }
+        }
+    }
+
+    for err in errors {
+        eprintln!("\x1b[31merror: {}\x1b[0m", err);
+    }
+
+    let stale_count = all_checks.iter().filter(|c| c.is_stale).count();
+    let update_count = all_checks.iter().filter(|c| c.update_available).count();
+    let total = all_checks.len();
+
+    if check_registry && update_count > 0 {
+        println!(
+            "\nSummary: {}/{} containers have registry updates available (dcc pull)",
+            update_count, total
+        );
+    }
+    if stale_count > 0 {
+        println!(
+            "\nSummary: {}/{} containers need restart (docker compose up -d)",
+            stale_count, total
+        );
+    } else if total > 0 && update_count == 0 {
+        println!("\nAll {} containers are up to date", total);
+    }
+}
+
+/// Truncate an error message for display in the table.
+fn truncate_error(err: &str) -> &str {
+    let max = 30;
+    if err.len() > max {
+        &err[..max]
+    } else {
+        err
+    }
+}
+
 /// Run check across all projects in parallel, print results.
 pub async fn run_check(
     projects: Vec<(String, std::path::PathBuf)>,
     quiet: bool,
+    check_registry: bool,
 ) -> Result<bool> {
     let mut handles = Vec::new();
 
     for (key, compose_file) in projects {
-        let handle = tokio::spawn(async move {
-            check_project(&key, &compose_file).await
-        });
+        let handle =
+            tokio::spawn(async move { check_project(&key, &compose_file).await });
         handles.push(handle);
     }
 
@@ -170,82 +410,74 @@ pub async fn run_check(
         }
     }
 
-    if !quiet {
-        if !all_checks.is_empty() {
-            println!(
-                "{:<25} {:<20} {:<12} VERSION",
-                "PROJECT", "SERVICE", "STATUS"
-            );
-            println!("{}", "\u{2500}".repeat(70));
+    // Phase 2: registry checks
+    if check_registry && !all_checks.is_empty() {
+        let registry_results = fetch_registry_digests(&all_checks).await;
 
-            for check in &all_checks {
-                let status = if check.is_stale {
-                    "\x1b[33m\u{2717} Stale\x1b[0m"
-                } else {
-                    "\x1b[32m\u{2713} Current\x1b[0m"
-                };
-
-                let version = match (&check.container_version, &check.image_version) {
-                    (Some(cv), Some(iv)) if check.is_stale => format!("{} \u{2192} {}", cv, iv),
-                    (_, Some(v)) => v.clone(),
-                    (Some(v), _) => v.clone(),
-                    _ => "-".to_string(),
-                };
-
-                println!(
-                    "{:<25} {:<20} {:<22} {}",
-                    check.project_key, check.service, status, version
-                );
-
-                if check.is_stale {
-                    println!(
-                        "{:25} {:20}   {} \u{2192} {}",
-                        "",
-                        check.container_name,
-                        truncate_digest(&check.container_digest),
-                        truncate_digest(&check.local_digest),
-                    );
+        for check in &mut all_checks {
+            if is_digest_pinned(&check.image) {
+                continue;
+            }
+            if let Some(result) = registry_results.get(&check.image) {
+                match result {
+                    Ok(Some(registry_digest)) => {
+                        check.update_available = !check.local_digest.is_empty()
+                            && *registry_digest != check.local_digest;
+                        check.registry_digest = Some(registry_digest.clone());
+                    }
+                    Ok(None) => {
+                        // Could not determine registry digest
+                    }
+                    Err(e) => {
+                        check.registry_error = Some(e.clone());
+                    }
                 }
             }
         }
+    }
 
-        for err in &errors {
-            eprintln!("\x1b[31merror: {}\x1b[0m", err);
-        }
-
-        let stale_count = all_checks.iter().filter(|c| c.is_stale).count();
-        let total = all_checks.len();
-
-        if stale_count > 0 {
-            println!(
-                "\nSummary: {}/{} containers need update (docker compose up -d)",
-                stale_count, total
-            );
-        } else if total > 0 {
-            println!("\nAll {} containers are up to date", total);
-        }
+    // Phase 3: print results
+    if !quiet {
+        print_check_results(&all_checks, &errors, check_registry);
     }
 
     let any_stale = all_checks.iter().any(|c| c.is_stale);
-    Ok(!any_stale)
+    let any_update = check_registry && all_checks.iter().any(|c| c.update_available);
+    Ok(!any_stale && !any_update)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn test_stale_detection() {
-        let check = ContainerCheck {
+    fn make_check(overrides: impl FnOnce(&mut ContainerCheck)) -> ContainerCheck {
+        let mut check = ContainerCheck {
             project_key: "test".to_string(),
             service: "web".to_string(),
             container_name: "test-web-1".to_string(),
-            container_digest: "sha256:aaa".to_string(),
-            local_digest: "sha256:bbb".to_string(),
-            is_stale: true,
-            container_version: Some("1.0".to_string()),
-            image_version: Some("1.1".to_string()),
+            container_digest: "sha256:abc123".to_string(),
+            local_digest: "sha256:abc123".to_string(),
+            is_stale: false,
+            container_version: None,
+            image_version: None,
+            image: "nginx:latest".to_string(),
+            registry_digest: None,
+            registry_error: None,
+            update_available: false,
         };
+        overrides(&mut check);
+        check
+    }
+
+    #[test]
+    fn test_stale_detection() {
+        let check = make_check(|c| {
+            c.container_digest = "sha256:aaa".to_string();
+            c.local_digest = "sha256:bbb".to_string();
+            c.is_stale = true;
+            c.container_version = Some("1.0".to_string());
+            c.image_version = Some("1.1".to_string());
+        });
         assert!(check.is_stale);
         assert_ne!(check.container_digest, check.local_digest);
     }
@@ -277,16 +509,53 @@ mod tests {
     #[test]
     fn test_current_detection() {
         let digest = "sha256:abc123".to_string();
-        let check = ContainerCheck {
-            project_key: "test".to_string(),
-            service: "web".to_string(),
-            container_name: "test-web-1".to_string(),
-            container_digest: digest.clone(),
-            local_digest: digest,
-            is_stale: false,
-            container_version: Some("1.0".to_string()),
-            image_version: Some("1.0".to_string()),
-        };
+        let check = make_check(|c| {
+            c.container_digest = digest.clone();
+            c.local_digest = digest;
+            c.container_version = Some("1.0".to_string());
+            c.image_version = Some("1.0".to_string());
+        });
         assert!(!check.is_stale);
+    }
+
+    #[test]
+    fn test_is_digest_pinned() {
+        assert!(is_digest_pinned(
+            "nginx@sha256:abc123def456789abcdef0123456789abcdef0123456789abcdef0123456789a"
+        ));
+        assert!(!is_digest_pinned("nginx:latest"));
+        assert!(!is_digest_pinned("nginx:1.25"));
+        assert!(!is_digest_pinned("registry.example.com/app:v1"));
+    }
+
+    #[test]
+    fn test_update_available_flag() {
+        let check = make_check(|c| {
+            c.local_digest = "sha256:aaa".to_string();
+            c.registry_digest = Some("sha256:bbb".to_string());
+            c.update_available = true;
+        });
+        assert!(check.update_available);
+        assert!(!check.is_stale);
+    }
+
+    #[test]
+    fn test_registry_error_flag() {
+        let check = make_check(|c| {
+            c.registry_error = Some("unauthorized".to_string());
+        });
+        assert!(check.registry_error.is_some());
+        assert!(!check.update_available);
+    }
+
+    #[test]
+    fn test_truncate_error_short() {
+        assert_eq!(truncate_error("short"), "short");
+    }
+
+    #[test]
+    fn test_truncate_error_long() {
+        let long = "a]".repeat(20);
+        assert_eq!(truncate_error(&long).len(), 30);
     }
 }
