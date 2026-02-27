@@ -12,7 +12,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 cargo build                   # debug build
 cargo build --release         # release build
 cargo run -- <subcommand>     # e.g. cargo run -- list, cargo run -- pull
-cargo test                    # run all 90+ unit tests
+cargo test                    # run all unit tests
 cargo test <module>::         # run tests for one module, e.g. cargo test config::
 cargo clippy                  # lint
 cargo check                   # fast compile check
