@@ -19,15 +19,18 @@ pub async fn next_event(docker_rx: &mut mpsc::Receiver<RunEvent>) -> AppEvent {
             AppEvent::Docker(docker_event)
         }
         _ = tokio::time::sleep(Duration::from_millis(100)) => {
-            // Check for keyboard input during tick
-            if event::poll(Duration::ZERO).unwrap_or(false) {
+            // Drain all pending input events to prevent queue flooding from
+            // touchpad scroll. Mouse events coalesce (keep last), but key
+            // events break immediately so we never swallow keystrokes.
+            let mut last_event = None;
+            while event::poll(Duration::ZERO).unwrap_or(false) {
                 match event::read() {
-                    Ok(Event::Key(key)) => return AppEvent::Key(key),
-                    Ok(Event::Mouse(mouse)) => return AppEvent::Mouse(mouse),
+                    Ok(Event::Key(key)) => { last_event = Some(AppEvent::Key(key)); break; }
+                    Ok(Event::Mouse(mouse)) => { last_event = Some(AppEvent::Mouse(mouse)); }
                     _ => {}
                 }
             }
-            AppEvent::Tick
+            last_event.unwrap_or(AppEvent::Tick)
         }
     }
 }
