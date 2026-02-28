@@ -136,4 +136,67 @@ mod tests {
         assert_eq!(projects.len(), 1);
         assert_eq!(projects[0].compose_file, "docker-compose.yml");
     }
+
+    #[test]
+    fn test_yaml_vs_yml_priority() {
+        let tmp = TempDir::new().unwrap();
+        let base = tmp.path();
+
+        // docker-compose.yaml should beat compose.yaml (priority order)
+        fs::create_dir_all(base.join("proj")).unwrap();
+        fs::write(base.join("proj/docker-compose.yaml"), "version: '3'").unwrap();
+        fs::write(base.join("proj/compose.yaml"), "version: '3'").unwrap();
+
+        let projects = discover_compose_files(base).unwrap();
+        assert_eq!(projects.len(), 1);
+        assert_eq!(projects[0].compose_file, "docker-compose.yaml");
+    }
+
+    #[test]
+    fn test_deeply_nested_directory_key() {
+        let tmp = TempDir::new().unwrap();
+        let base = tmp.path();
+
+        fs::create_dir_all(base.join("a/b/c")).unwrap();
+        fs::write(base.join("a/b/c/docker-compose.yml"), "version: '3'").unwrap();
+
+        let projects = discover_compose_files(base).unwrap();
+        assert_eq!(projects.len(), 1);
+        assert_eq!(projects[0].key, "a-b-c");
+        assert_eq!(projects[0].relative_path, "a/b/c");
+    }
+
+    #[test]
+    fn test_compose_at_base_path_skipped() {
+        let tmp = TempDir::new().unwrap();
+        let base = tmp.path();
+
+        // Compose file at the base path itself should be skipped (relative path is empty)
+        fs::write(base.join("docker-compose.yml"), "version: '3'").unwrap();
+
+        let projects = discover_compose_files(base).unwrap();
+        assert!(projects.is_empty());
+    }
+
+    #[test]
+    fn test_results_sorted_alphabetically() {
+        let tmp = TempDir::new().unwrap();
+        let base = tmp.path();
+
+        for name in &["zebra", "alpha", "mango"] {
+            fs::create_dir_all(base.join(name)).unwrap();
+            fs::write(base.join(name).join("docker-compose.yml"), "version: '3'").unwrap();
+        }
+
+        let projects = discover_compose_files(base).unwrap();
+        let keys: Vec<&str> = projects.iter().map(|p| p.key.as_str()).collect();
+        assert_eq!(keys, vec!["alpha", "mango", "zebra"]);
+    }
+
+    #[test]
+    fn test_empty_base_directory() {
+        let tmp = TempDir::new().unwrap();
+        let projects = discover_compose_files(tmp.path()).unwrap();
+        assert!(projects.is_empty());
+    }
 }

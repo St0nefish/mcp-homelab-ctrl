@@ -270,34 +270,43 @@ pub async fn run_sequential(
 }
 
 pub fn print_summary(results: &[ComposeResult], cmd: &ComposeCmd) {
+    print_summary_to(results, cmd, &mut std::io::stdout()).unwrap();
+}
+
+fn print_summary_to(
+    results: &[ComposeResult],
+    cmd: &ComposeCmd,
+    w: &mut dyn std::io::Write,
+) -> std::io::Result<()> {
     let succeeded = results.iter().filter(|r| r.success).count();
     let total = results.len();
     let total_containers: usize = results.iter().map(|r| r.containers_affected).sum();
     let total_duration = results.iter().map(|r| r.duration).max().unwrap_or(Duration::ZERO);
 
-    println!("\u{2500}\u{2500}\u{2500} Summary \u{2500}\u{2500}\u{2500}");
-    println!("{}: {}/{} projects succeeded", cmd.label(), succeeded, total);
+    writeln!(w, "\u{2500}\u{2500}\u{2500} Summary \u{2500}\u{2500}\u{2500}")?;
+    writeln!(w, "{}: {}/{} projects succeeded", cmd.label(), succeeded, total)?;
 
     let failed: Vec<&ComposeResult> = results.iter().filter(|r| !r.success).collect();
     if !failed.is_empty() {
-        println!("Failed:");
+        writeln!(w, "Failed:")?;
         for r in &failed {
-            println!("  \u{2717} {} (exit {})", r.project_key, r.exit_code);
+            writeln!(w, "  \u{2717} {} (exit {})", r.project_key, r.exit_code)?;
             if !r.stdout.is_empty() {
                 for line in r.stdout.lines() {
-                    println!("    {}", line);
+                    writeln!(w, "    {}", line)?;
                 }
             }
             if !r.stderr.is_empty() {
                 for line in r.stderr.lines() {
-                    println!("    {}", line);
+                    writeln!(w, "    {}", line)?;
                 }
             }
         }
     }
 
-    println!("Containers affected: {}", total_containers);
-    println!("Total time: {:.1}s", total_duration.as_secs_f64());
+    writeln!(w, "Containers affected: {}", total_containers)?;
+    writeln!(w, "Total time: {:.1}s", total_duration.as_secs_f64())?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -322,14 +331,21 @@ mod tests {
         }
     }
 
+    fn summary_string(results: &[ComposeResult], cmd: &ComposeCmd) -> String {
+        let mut buf = Vec::new();
+        print_summary_to(results, cmd, &mut buf).unwrap();
+        String::from_utf8(buf).unwrap()
+    }
+
     #[test]
     fn test_print_summary_all_success() {
-        // Just verify it doesn't panic — output goes to stdout
         let results = vec![
             make_result("web", true, 0, 3),
             make_result("db", true, 0, 1),
         ];
-        print_summary(&results, &ComposeCmd::Pull);
+        let output = summary_string(&results, &ComposeCmd::Pull);
+        assert!(output.contains("2/2 projects succeeded"));
+        assert!(!output.contains("Failed:"));
     }
 
     #[test]
@@ -338,12 +354,16 @@ mod tests {
             make_result("web", true, 0, 3),
             make_result("db", false, 1, 0),
         ];
-        print_summary(&results, &ComposeCmd::Up);
+        let output = summary_string(&results, &ComposeCmd::Up);
+        assert!(output.contains("1/2 projects succeeded"));
+        assert!(output.contains("Failed:"));
+        assert!(output.contains("db"));
     }
 
     #[test]
     fn test_print_summary_empty() {
-        print_summary(&[], &ComposeCmd::Stop);
+        let output = summary_string(&[], &ComposeCmd::Stop);
+        assert!(output.contains("0/0 projects succeeded"));
     }
 
     #[test]

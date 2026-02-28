@@ -24,6 +24,16 @@ fn is_digest_pinned(image: &str) -> bool {
     image.contains("@sha256:")
 }
 
+/// Pure logic: determine if a container is stale based on digests.
+fn compute_is_stale(container_digest: &str, local_digest: &str) -> bool {
+    !container_digest.is_empty() && !local_digest.is_empty() && container_digest != local_digest
+}
+
+/// Pure logic: determine if an update is available based on digests.
+fn compute_update_available(local_digest: &str, registry_digest: &str) -> bool {
+    !local_digest.is_empty() && registry_digest != local_digest
+}
+
 /// Check a single project for stale containers.
 pub async fn check_project(
     project_key: &str,
@@ -109,9 +119,7 @@ pub async fn check_project(
         .ok()
         .filter(|v| !v.is_empty() && v != "<no value>");
 
-        let is_stale = !container_digest.is_empty()
-            && !local_digest.is_empty()
-            && container_digest != local_digest;
+        let is_stale = compute_is_stale(&container_digest, &local_digest);
 
         checks.push(ContainerCheck {
             project_key: project_key.to_string(),
@@ -421,8 +429,8 @@ pub async fn run_check(
             if let Some(result) = registry_results.get(&check.image) {
                 match result {
                     Ok(Some(registry_digest)) => {
-                        check.update_available = !check.local_digest.is_empty()
-                            && *registry_digest != check.local_digest;
+                        check.update_available =
+                            compute_update_available(&check.local_digest, registry_digest);
                         check.registry_digest = Some(registry_digest.clone());
                     }
                     Ok(None) => {
@@ -557,5 +565,61 @@ mod tests {
     fn test_truncate_error_long() {
         let long = "a]".repeat(20);
         assert_eq!(truncate_error(&long).len(), 30);
+    }
+
+    // --- compute_is_stale tests ---
+
+    #[test]
+    fn test_compute_is_stale_both_empty() {
+        assert!(!compute_is_stale("", ""));
+    }
+
+    #[test]
+    fn test_compute_is_stale_container_empty() {
+        assert!(!compute_is_stale("", "sha256:abc"));
+    }
+
+    #[test]
+    fn test_compute_is_stale_local_empty() {
+        assert!(!compute_is_stale("sha256:abc", ""));
+    }
+
+    #[test]
+    fn test_compute_is_stale_matching() {
+        assert!(!compute_is_stale("sha256:abc", "sha256:abc"));
+    }
+
+    #[test]
+    fn test_compute_is_stale_differing() {
+        assert!(compute_is_stale("sha256:abc", "sha256:def"));
+    }
+
+    // --- compute_update_available tests ---
+
+    #[test]
+    fn test_compute_update_available_empty_local() {
+        assert!(!compute_update_available("", "sha256:abc"));
+    }
+
+    #[test]
+    fn test_compute_update_available_matching() {
+        assert!(!compute_update_available("sha256:abc", "sha256:abc"));
+    }
+
+    #[test]
+    fn test_compute_update_available_differing() {
+        assert!(compute_update_available("sha256:abc", "sha256:def"));
+    }
+
+    // --- is_digest_pinned edge cases ---
+
+    #[test]
+    fn test_is_digest_pinned_empty_string() {
+        assert!(!is_digest_pinned(""));
+    }
+
+    #[test]
+    fn test_is_digest_pinned_at_without_sha256() {
+        assert!(!is_digest_pinned("nginx@md5:abc123"));
     }
 }

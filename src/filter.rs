@@ -107,4 +107,47 @@ mod tests {
         assert!(keys.contains(&"web-app"));
         assert!(keys.contains(&"web-api"));
     }
+
+    #[test]
+    fn test_multiple_include_patterns() {
+        let projects = make_projects(&["web-app", "web-api", "db-main", "db-cache", "redis"]);
+        let result = filter_projects(&projects, &["web-*".to_string(), "db-*".to_string()], &[]);
+        assert_eq!(result.len(), 4);
+        let keys: Vec<&str> = result.iter().map(|(k, _)| k.as_str()).collect();
+        assert!(!keys.contains(&"redis"));
+    }
+
+    #[test]
+    fn test_multiple_exclude_patterns() {
+        let projects = make_projects(&["web-app", "web-api", "db-main", "db-cache", "redis"]);
+        let result = filter_projects(&projects, &[], &["web-*".to_string(), "db-*".to_string()]);
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].0, "redis");
+    }
+
+    #[test]
+    fn test_invalid_glob_pattern_silently_dropped() {
+        let projects = make_projects(&["alpha", "beta"]);
+        // "[invalid" is an invalid glob — should be silently skipped
+        let result = filter_projects(&projects, &["[invalid".to_string()], &[]);
+        // No valid patterns means nothing matches
+        assert!(result.is_empty());
+    }
+
+    #[test]
+    fn test_empty_project_map() {
+        let projects = BTreeMap::new();
+        let result = filter_projects(&projects, &[], &[]);
+        assert!(result.is_empty());
+    }
+
+    #[test]
+    fn test_all_projects_excluded_flag() {
+        let mut projects = make_projects(&["alpha", "beta", "gamma"]);
+        for (_, p) in projects.iter_mut() {
+            p.exclude = true;
+        }
+        let result = filter_projects(&projects, &[], &[]);
+        assert!(result.is_empty());
+    }
 }

@@ -931,6 +931,159 @@ mod tests {
         assert_eq!(app.mode, AppMode::Running); // unknown skip doesn't affect completion
     }
 
+    // --- update_pane_target branch coverage ---
+
+    #[test]
+    fn test_pane_target_selected_project_not_assigned() {
+        // Starting a project at selected_index should NOT assign it to pane 1
+        let mut app = make_app(&["a", "b", "c"]);
+        app.selected_index = 0;
+        app.handle_docker_event(RunEvent::Started {
+            project_key: "a".to_string(),
+            worker_slot: 0,
+        });
+        // Pane targets[1] should remain None (project 0 is already in pane 0 via selected_index)
+        assert_eq!(app.pane_targets[1], None);
+    }
+
+    #[test]
+    fn test_pane_target_non_selected_fills_empty_slot() {
+        let mut app = make_app(&["a", "b", "c"]);
+        app.selected_index = 0;
+        app.handle_docker_event(RunEvent::Started {
+            project_key: "b".to_string(),
+            worker_slot: 1,
+        });
+        // b is index 1, not selected, should fill pane_targets[1]
+        assert_eq!(app.pane_targets[1], Some(1));
+    }
+
+    #[test]
+    fn test_pane_target_already_targeted_no_change() {
+        let mut app = make_app(&["a", "b", "c"]);
+        app.selected_index = 0;
+        // First start assigns b to pane 1
+        app.handle_docker_event(RunEvent::Started {
+            project_key: "b".to_string(),
+            worker_slot: 0,
+        });
+        assert_eq!(app.pane_targets[1], Some(1));
+        // Output event for b — already targeted, no change
+        app.projects[1].status = ProjectStatus::Running;
+        app.handle_docker_event(RunEvent::Output {
+            project_key: "b".to_string(),
+            line: "test".to_string(),
+            is_stderr: false,
+        });
+        assert_eq!(app.pane_targets[1], Some(1));
+    }
+
+    #[test]
+    fn test_pane_target_stale_slot_overwritten() {
+        // With 2 panes (default make_app: 2 columns * 1 row = 2 panes)
+        let mut app = make_app(&["a", "b", "c"]);
+        app.selected_index = 0;
+        // Start b — fills pane 1
+        app.handle_docker_event(RunEvent::Started {
+            project_key: "b".to_string(),
+            worker_slot: 0,
+        });
+        assert_eq!(app.pane_targets[1], Some(1));
+        // Complete b — it's no longer active
+        app.handle_docker_event(RunEvent::Completed {
+            result: ComposeResult {
+                project_key: "b".to_string(),
+                success: true,
+                exit_code: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+                duration: std::time::Duration::from_secs(1),
+                containers_affected: 1,
+            },
+        });
+        // Start c — should overwrite stale pane 1 slot
+        app.handle_docker_event(RunEvent::Started {
+            project_key: "c".to_string(),
+            worker_slot: 1,
+        });
+        assert_eq!(app.pane_targets[1], Some(2));
+    }
+
+    #[test]
+    fn test_pane_target_all_active_last_resort_overwrite() {
+        // Create app with 3 panes (3 columns * 1 row)
+        let (_tx, rx) = tokio::sync::mpsc::channel(16);
+        let mut app = App::new(
+            vec!["a", "b", "c", "d"]
+                .into_iter()
+                .map(|s| s.to_string())
+                .collect(),
+            "pull".to_string(),
+            rx,
+            4,
+            3,
+            1,
+        );
+        app.selected_index = 0;
+        // Start b and c — fills panes 1 and 2
+        app.handle_docker_event(RunEvent::Started {
+            project_key: "b".to_string(),
+            worker_slot: 0,
+        });
+        app.handle_docker_event(RunEvent::Started {
+            project_key: "c".to_string(),
+            worker_slot: 1,
+        });
+        assert_eq!(app.pane_targets[1], Some(1));
+        assert_eq!(app.pane_targets[2], Some(2));
+        // Start d — all slots occupied by active projects, last resort overwrites pane 1
+        app.handle_docker_event(RunEvent::Started {
+            project_key: "d".to_string(),
+            worker_slot: 2,
+        });
+        assert_eq!(app.pane_targets[1], Some(3));
+    }
+
+    // --- check_all_done focus snap ---
+
+    #[test]
+    fn test_focus_snap_log1_to_table_on_complete() {
+        let mut app = make_app(&["a"]);
+        app.focus = FocusPane::Log(1);
+        app.handle_docker_event(RunEvent::Completed {
+            result: ComposeResult {
+                project_key: "a".to_string(),
+                success: true,
+                exit_code: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+                duration: std::time::Duration::from_secs(1),
+                containers_affected: 1,
+            },
+        });
+        assert_eq!(app.mode, AppMode::Complete);
+        assert_eq!(app.focus, FocusPane::Table);
+    }
+
+    #[test]
+    fn test_focus_stays_on_log0_on_complete() {
+        let mut app = make_app(&["a"]);
+        app.focus = FocusPane::Log(0);
+        app.handle_docker_event(RunEvent::Completed {
+            result: ComposeResult {
+                project_key: "a".to_string(),
+                success: true,
+                exit_code: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+                duration: std::time::Duration::from_secs(1),
+                containers_affected: 1,
+            },
+        });
+        assert_eq!(app.mode, AppMode::Complete);
+        assert_eq!(app.focus, FocusPane::Log(0));
+    }
+
     #[test]
     fn test_handle_event_unknown_project_ignored() {
         let mut app = make_app(&["a"]);

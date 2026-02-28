@@ -510,3 +510,107 @@ async fn run_tui(
 
     Ok(back_to_home)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+    use tempfile::TempDir;
+
+    // Serialize env-var-mutating tests to avoid races
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn test_resolve_base_path_cli_arg() {
+        let result = resolve_base_path(Some(PathBuf::from("/some/path"))).unwrap();
+        assert_eq!(result, PathBuf::from("/some/path"));
+    }
+
+    #[test]
+    fn test_resolve_base_path_env_var() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        unsafe { std::env::set_var("DOCKER_DATA_PATH", "/env/path") };
+        let result = resolve_base_path(None).unwrap();
+        unsafe { std::env::remove_var("DOCKER_DATA_PATH") };
+        assert_eq!(result, PathBuf::from("/env/path"));
+    }
+
+    #[test]
+    fn test_resolve_base_path_cli_overrides_env() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        unsafe { std::env::set_var("DOCKER_DATA_PATH", "/env/path") };
+        let result = resolve_base_path(Some(PathBuf::from("/cli/path"))).unwrap();
+        unsafe { std::env::remove_var("DOCKER_DATA_PATH") };
+        assert_eq!(result, PathBuf::from("/cli/path"));
+    }
+
+    #[test]
+    fn test_resolve_base_path_falls_back_to_cwd() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        unsafe { std::env::remove_var("DOCKER_DATA_PATH") };
+        let result = resolve_base_path(None).unwrap();
+        assert_eq!(result, std::env::current_dir().unwrap());
+    }
+
+    #[test]
+    fn test_load_config_valid_path() {
+        let tmp = TempDir::new().unwrap();
+        let config = Config {
+            last_scan: "2024-01-01T00:00:00Z".to_string(),
+            version: "2.0.0".to_string(),
+            projects: BTreeMap::new(),
+            layout: LayoutConfig::default(),
+        };
+        config.save(tmp.path()).unwrap();
+        let loaded = load_config(tmp.path(), None).unwrap();
+        assert_eq!(loaded.version, "2.0.0");
+    }
+
+    #[test]
+    fn test_load_config_explicit_missing_path() {
+        let result = load_config(
+            std::path::Path::new("/nonexistent"),
+            Some(PathBuf::from("/nonexistent/config.json")),
+        );
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_get_projects_builds_tuples() {
+        let tmp = TempDir::new().unwrap();
+        let mut projects = BTreeMap::new();
+        projects.insert(
+            "web-app".to_string(),
+            Project {
+                path: "web/app".to_string(),
+                compose_name: "docker-compose.yml".to_string(),
+                exclude: false,
+            },
+        );
+        projects.insert(
+            "db".to_string(),
+            Project {
+                path: "db".to_string(),
+                compose_name: "compose.yml".to_string(),
+                exclude: false,
+            },
+        );
+        let config = Config {
+            last_scan: "2024-01-01T00:00:00Z".to_string(),
+            version: "2.0.0".to_string(),
+            projects,
+            layout: LayoutConfig::default(),
+        };
+        let filter = ProjectFilter::default();
+        let result = get_projects(tmp.path(), &config, &filter);
+        assert_eq!(result.len(), 2);
+        // BTreeMap ordering: "db" before "web-app"
+        assert_eq!(result[0].0, "db");
+        assert_eq!(result[0].1, tmp.path().join("db").join("compose.yml"));
+        assert_eq!(result[1].0, "web-app");
+        assert_eq!(
+            result[1].1,
+            tmp.path().join("web/app").join("docker-compose.yml")
+        );
+    }
+}

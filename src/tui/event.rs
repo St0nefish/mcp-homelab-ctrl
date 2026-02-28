@@ -257,4 +257,92 @@ mod tests {
         let mut app = make_app(&["a"]);
         assert!(!handle_key(&mut app, key(KeyCode::Char('x'))));
     }
+
+    #[test]
+    fn test_b_sets_back_to_home_when_complete() {
+        let mut app = make_app(&["a"]);
+        app.mode = super::super::AppMode::Complete;
+        let quit = handle_key(&mut app, key(KeyCode::Char('b')));
+        assert!(quit);
+        assert_eq!(app.mode, super::super::AppMode::BackToHome);
+    }
+
+    #[test]
+    fn test_b_is_noop_when_not_complete() {
+        let mut app = make_app(&["a"]);
+        assert_eq!(app.mode, super::super::AppMode::Running);
+        let quit = handle_key(&mut app, key(KeyCode::Char('b')));
+        assert!(!quit);
+        assert_eq!(app.mode, super::super::AppMode::Running);
+    }
+
+    #[test]
+    fn test_i_opens_info_popup() {
+        let mut app = make_app(&["a"]);
+        assert!(!app.show_info);
+        handle_key(&mut app, key(KeyCode::Char('i')));
+        assert!(app.show_info);
+    }
+
+    #[test]
+    fn test_i_closes_info_popup_when_open() {
+        let mut app = make_app(&["a"]);
+        app.show_info = true;
+        handle_key(&mut app, key(KeyCode::Char('i')));
+        assert!(!app.show_info);
+    }
+
+    #[test]
+    fn test_esc_closes_info_popup() {
+        let mut app = make_app(&["a"]);
+        app.show_info = true;
+        handle_key(&mut app, key(KeyCode::Esc));
+        assert!(!app.show_info);
+    }
+
+    #[test]
+    fn test_q_does_not_quit_when_popup_open() {
+        let mut app = make_app(&["a"]);
+        app.show_info = true;
+        let quit = handle_key(&mut app, key(KeyCode::Char('q')));
+        assert!(!quit);
+        // Popup stays open (q is consumed but doesn't close it)
+        assert!(app.show_info);
+    }
+
+    #[test]
+    fn test_ctrl_c_quits_when_popup_open() {
+        let mut app = make_app(&["a"]);
+        app.show_info = true;
+        let quit = handle_key(
+            &mut app,
+            key_with_mods(KeyCode::Char('c'), KeyModifiers::CONTROL),
+        );
+        assert!(quit);
+    }
+
+    fn mouse(kind: MouseEventKind) -> MouseEvent {
+        MouseEvent {
+            kind,
+            column: 0,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn test_mouse_scroll_down_increments() {
+        let mut app = make_app(&["a"]);
+        assert_eq!(app.log_scrolls[0], 0);
+        handle_mouse(&mut app, mouse(MouseEventKind::ScrollDown));
+        assert_eq!(app.log_scrolls[0], 1);
+    }
+
+    #[test]
+    fn test_mouse_scroll_up_doesnt_underflow() {
+        let mut app = make_app(&["a"]);
+        assert_eq!(app.log_scrolls[0], 0);
+        handle_mouse(&mut app, mouse(MouseEventKind::ScrollUp));
+        assert_eq!(app.log_scrolls[0], 0);
+    }
 }

@@ -457,4 +457,61 @@ mod tests {
         assert_eq!(HomeAction::Rm.to_compose_cmd().label(), "rm");
         assert_eq!(HomeAction::Rmi.to_compose_cmd().label(), "rmi");
     }
+
+    #[test]
+    fn test_confirm_with_non_default_action() {
+        let mut app = make_app();
+        app.selected_set.insert(0);
+        app.focused_panel = HomePanel::Actions;
+        // Move action cursor to "Up" (index 1)
+        handle_home_key(&mut app, key(KeyCode::Char('j')));
+        assert_eq!(app.selected_action(), HomeAction::Up);
+        handle_home_key(&mut app, key(KeyCode::Enter));
+        assert!(app.confirmed.is_some());
+        assert_eq!(app.confirmed.as_ref().unwrap().action, HomeAction::Up);
+    }
+
+    #[test]
+    fn test_g_and_shift_g_in_actions_panel() {
+        let mut app = make_app();
+        app.focused_panel = HomePanel::Actions;
+        // Go to end
+        handle_home_key(&mut app, key(KeyCode::Char('G')));
+        assert_eq!(app.action_cursor, HomeAction::all().len() - 1);
+        // Go to start
+        handle_home_key(&mut app, key(KeyCode::Char('g')));
+        assert_eq!(app.action_cursor, 0);
+    }
+
+    #[test]
+    fn test_home_end_in_actions_panel() {
+        let mut app = make_app();
+        app.focused_panel = HomePanel::Actions;
+        handle_home_key(&mut app, key(KeyCode::End));
+        assert_eq!(app.action_cursor, HomeAction::all().len() - 1);
+        handle_home_key(&mut app, key(KeyCode::Home));
+        assert_eq!(app.action_cursor, 0);
+    }
+
+    #[test]
+    fn test_select_all_then_confirm() {
+        let mut app = make_app();
+        handle_home_key(&mut app, key(KeyCode::Char('a')));
+        assert_eq!(app.selected_set.len(), 3);
+        app.focused_panel = HomePanel::Actions;
+        handle_home_key(&mut app, key(KeyCode::Enter));
+        assert!(app.confirmed.is_some());
+        assert_eq!(app.confirmed.as_ref().unwrap().projects.len(), 3);
+    }
+
+    #[test]
+    fn test_a_and_shift_a_key_wiring() {
+        let mut app = make_app();
+        // 'a' selects all
+        handle_home_key(&mut app, key(KeyCode::Char('a')));
+        assert_eq!(app.selected_set.len(), 3);
+        // 'A' deselects all
+        handle_home_key(&mut app, key(KeyCode::Char('A')));
+        assert!(app.selected_set.is_empty());
+    }
 }
