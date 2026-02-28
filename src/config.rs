@@ -5,7 +5,6 @@ use std::path::{Path, PathBuf};
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Config {
-    pub base_path: PathBuf,
     pub last_scan: String,
     pub version: String,
     pub projects: BTreeMap<String, Project>,
@@ -31,8 +30,8 @@ impl Config {
             .with_context(|| format!("Failed to parse {}", path.display()))
     }
 
-    pub fn save(&self) -> Result<()> {
-        let path = Self::config_path(&self.base_path);
+    pub fn save(&self, base_path: &Path) -> Result<()> {
+        let path = Self::config_path(base_path);
         let content = serde_json::to_string_pretty(self)?;
         std::fs::write(&path, content)
             .with_context(|| format!("Failed to write {}", path.display()))?;
@@ -62,7 +61,7 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
 
-    fn make_config(base_path: PathBuf) -> Config {
+    fn make_config() -> Config {
         let mut projects = BTreeMap::new();
         projects.insert(
             "web-app".to_string(),
@@ -89,7 +88,6 @@ mod tests {
             },
         );
         Config {
-            base_path,
             last_scan: "2024-01-15T10:30:00Z".to_string(),
             version: "2.0.0".to_string(),
             projects,
@@ -104,7 +102,7 @@ mod tests {
 
     #[test]
     fn test_active_projects_excludes_flagged() {
-        let config = make_config(PathBuf::from("/tmp"));
+        let config = make_config();
         let active = config.active_projects();
         assert_eq!(active.len(), 2);
         assert!(active.iter().all(|(_, p)| !p.exclude));
@@ -117,8 +115,8 @@ mod tests {
     #[test]
     fn test_save_and_load_roundtrip() {
         let tmp = TempDir::new().unwrap();
-        let config = make_config(tmp.path().to_path_buf());
-        config.save().unwrap();
+        let config = make_config();
+        config.save(tmp.path()).unwrap();
 
         let loaded = Config::load(&Config::config_path(tmp.path())).unwrap();
         assert_eq!(loaded.version, "2.0.0");

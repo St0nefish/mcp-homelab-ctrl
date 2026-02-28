@@ -26,29 +26,32 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
-        Command::Completions { shell } => {
+        None => {
+            handle_home(cli.base_path, cli.config).await?;
+        }
+        Some(Command::Completions { shell }) => {
             completions::generate_completions(shell);
         }
-        Command::Config { action } => {
+        Some(Command::Config { action }) => {
             handle_config(action, cli.base_path).await?;
         }
-        Command::List(filter) => {
+        Some(Command::List(filter)) => {
             handle_list(cli.base_path, cli.config, &filter)?;
         }
-        Command::Deps(filter) => {
+        Some(Command::Deps(filter)) => {
             handle_deps(cli.base_path, cli.config, &filter)?;
         }
-        Command::Pull(f) => run_command(ComposeCmd::Pull, f, cli.base_path, cli.config).await?,
-        Command::Check(f) => {
+        Some(Command::Pull(f)) => run_command(ComposeCmd::Pull, f, cli.base_path, cli.config).await?,
+        Some(Command::Check(f)) => {
             handle_check(f, cli.base_path, cli.config).await?;
         }
-        Command::Up(f) => run_command(ComposeCmd::Up, f, cli.base_path, cli.config).await?,
-        Command::Rebuild(f) => run_command(ComposeCmd::Rebuild, f, cli.base_path, cli.config).await?,
-        Command::Stop(f) => run_command(ComposeCmd::Stop, f, cli.base_path, cli.config).await?,
-        Command::Down(f) => run_command(ComposeCmd::Down, f, cli.base_path, cli.config).await?,
-        Command::Restart(f) => run_command(ComposeCmd::Restart, f, cli.base_path, cli.config).await?,
-        Command::Rm(f) => run_command(ComposeCmd::Rm, f, cli.base_path, cli.config).await?,
-        Command::Rmi(f) => run_command(ComposeCmd::Rmi, f, cli.base_path, cli.config).await?,
+        Some(Command::Up(f)) => run_command(ComposeCmd::Up, f, cli.base_path, cli.config).await?,
+        Some(Command::Rebuild(f)) => run_command(ComposeCmd::Rebuild, f, cli.base_path, cli.config).await?,
+        Some(Command::Stop(f)) => run_command(ComposeCmd::Stop, f, cli.base_path, cli.config).await?,
+        Some(Command::Down(f)) => run_command(ComposeCmd::Down, f, cli.base_path, cli.config).await?,
+        Some(Command::Restart(f)) => run_command(ComposeCmd::Restart, f, cli.base_path, cli.config).await?,
+        Some(Command::Rm(f)) => run_command(ComposeCmd::Rm, f, cli.base_path, cli.config).await?,
+        Some(Command::Rmi(f)) => run_command(ComposeCmd::Rmi, f, cli.base_path, cli.config).await?,
     }
 
     Ok(())
@@ -78,6 +81,7 @@ fn load_config(base_path: &std::path::Path, config_path: Option<PathBuf>) -> Res
 
 /// Get filtered projects as (key, compose_file_path) pairs.
 fn get_projects(
+    base_path: &std::path::Path,
     config: &Config,
     filter: &ProjectFilter,
 ) -> Vec<(String, PathBuf)> {
@@ -85,7 +89,7 @@ fn get_projects(
     filtered
         .into_iter()
         .map(|(key, project)| {
-            let compose_path = config.base_path.join(&project.path).join(&project.compose_name);
+            let compose_path = base_path.join(&project.path).join(&project.compose_name);
             (key.clone(), compose_path)
         })
         .collect()
@@ -110,13 +114,12 @@ async fn handle_config(action: ConfigAction, cli_base_path: Option<PathBuf>) -> 
             }
 
             let config = Config {
-                base_path: base_path.clone(),
                 last_scan: chrono::Utc::now().to_rfc3339(),
                 version: "2.0.0".to_string(),
                 projects,
             };
 
-            config.save()?;
+            config.save(&base_path)?;
             println!("Found {} compose projects in {}", discovered.len(), base_path.display());
         }
         ConfigAction::Update => {
@@ -125,7 +128,7 @@ async fn handle_config(action: ConfigAction, cli_base_path: Option<PathBuf>) -> 
                 .ok_or_else(|| anyhow::anyhow!("No config found. Run 'dcc config init' first."))?;
             let mut config = Config::load(&config_path)?;
 
-            let discovered = discover_compose_files(&config.base_path)?;
+            let discovered = discover_compose_files(&base_path)?;
             let discovered_keys: std::collections::HashSet<String> =
                 discovered.iter().map(|d| d.key.clone()).collect();
 
@@ -159,8 +162,7 @@ async fn handle_config(action: ConfigAction, cli_base_path: Option<PathBuf>) -> 
 
             config.last_scan = chrono::Utc::now().to_rfc3339();
             // Save as .dcc-config.json (migrates from legacy)
-            config.base_path = base_path;
-            config.save()?;
+            config.save(&base_path)?;
             println!("Added {}, removed {} projects", added, removed);
         }
         ConfigAction::Show => {
@@ -230,7 +232,7 @@ async fn run_command(
 ) -> Result<()> {
     let base_path = resolve_base_path(cli_base_path)?;
     let config = load_config(&base_path, config_path)?;
-    let mut projects = get_projects(&config, &filter);
+    let mut projects = get_projects(&base_path, &config, &filter);
 
     if projects.is_empty() {
         println!("No projects matched filters.");
@@ -301,7 +303,7 @@ async fn handle_check(
 ) -> Result<()> {
     let base_path = resolve_base_path(cli_base_path)?;
     let config = load_config(&base_path, config_path)?;
-    let projects = get_projects(&config, &check_filter.filter);
+    let projects = get_projects(&base_path, &config, &check_filter.filter);
 
     if projects.is_empty() {
         println!("No projects matched filters.");
@@ -324,6 +326,83 @@ async fn handle_check(
     }
 
     Ok(())
+}
+
+async fn handle_home(
+    cli_base_path: Option<PathBuf>,
+    config_path: Option<PathBuf>,
+) -> Result<()> {
+    if !std::io::IsTerminal::is_terminal(&std::io::stdout()) {
+        bail!("Homescreen requires a TTY. Use a subcommand (e.g. dcc pull, dcc up) in non-interactive mode.");
+    }
+
+    let base_path = resolve_base_path(cli_base_path.clone())?;
+    let config = load_config(&base_path, config_path.clone())?;
+
+    let active = config.active_projects();
+    if active.is_empty() {
+        bail!("No active projects found. Run 'dcc config init' first.");
+    }
+
+    let projects: Vec<(String, PathBuf)> = active
+        .into_iter()
+        .map(|(key, project)| {
+            let compose_path = base_path.join(&project.path).join(&project.compose_name);
+            (key.clone(), compose_path)
+        })
+        .collect();
+
+    if let Some(selection) = run_home_tui(projects)? {
+        let cmd = selection.action.to_compose_cmd();
+        run_tui(selection.projects, cmd, None).await?;
+    }
+
+    Ok(())
+}
+
+fn run_home_tui(
+    projects: Vec<(String, PathBuf)>,
+) -> Result<Option<tui::home::HomeSelection>> {
+    use crossterm::event::{self, Event};
+    use crossterm::{
+        execute,
+        terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
+    };
+    use ratatui::backend::CrosstermBackend;
+    use ratatui::Terminal;
+    use tui::home::{HomeApp, handle_home_key};
+    use tui::home_ui::draw_home;
+
+    enable_raw_mode()?;
+    let mut stdout = std::io::stdout();
+    execute!(stdout, EnterAlternateScreen)?;
+    let backend = CrosstermBackend::new(stdout);
+    let mut terminal = Terminal::new(backend)?;
+
+    let mut app = HomeApp::new(projects);
+
+    loop {
+        terminal.draw(|f| draw_home(f, &app))?;
+
+        if event::poll(std::time::Duration::from_millis(100))?
+            && let Event::Key(key) = event::read()?
+        {
+            handle_home_key(&mut app, key);
+        }
+
+        if app.quit {
+            break;
+        }
+        if app.confirmed.is_some() {
+            break;
+        }
+    }
+
+    disable_raw_mode()?;
+    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
+    terminal.show_cursor()?;
+
+    Ok(app.confirmed)
 }
 
 async fn run_tui(

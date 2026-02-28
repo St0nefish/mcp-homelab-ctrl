@@ -13,7 +13,7 @@ pub struct Cli {
     pub base_path: Option<PathBuf>,
 
     #[command(subcommand)]
-    pub command: Command,
+    pub command: Option<Command>,
 }
 
 #[derive(Subcommand)]
@@ -112,19 +112,19 @@ mod tests {
     #[test]
     fn test_pull_subcommand() {
         let cli = parse(&["dcc", "pull"]).unwrap();
-        assert!(matches!(cli.command, Command::Pull(_)));
+        assert!(matches!(cli.command, Some(Command::Pull(_))));
     }
 
     #[test]
     fn test_list_alias_ls() {
         let cli = parse(&["dcc", "ls"]).unwrap();
-        assert!(matches!(cli.command, Command::List(_)));
+        assert!(matches!(cli.command, Some(Command::List(_))));
     }
 
     #[test]
     fn test_up_alias_start() {
         let cli = parse(&["dcc", "start"]).unwrap();
-        assert!(matches!(cli.command, Command::Up(_)));
+        assert!(matches!(cli.command, Some(Command::Up(_))));
     }
 
     #[test]
@@ -132,9 +132,9 @@ mod tests {
         let cli = parse(&["dcc", "config", "init"]).unwrap();
         assert!(matches!(
             cli.command,
-            Command::Config {
+            Some(Command::Config {
                 action: ConfigAction::Init
-            }
+            })
         ));
     }
 
@@ -143,9 +143,9 @@ mod tests {
         let cli = parse(&["dcc", "config", "update"]).unwrap();
         assert!(matches!(
             cli.command,
-            Command::Config {
+            Some(Command::Config {
                 action: ConfigAction::Update
-            }
+            })
         ));
     }
 
@@ -154,16 +154,16 @@ mod tests {
         let cli = parse(&["dcc", "config", "show"]).unwrap();
         assert!(matches!(
             cli.command,
-            Command::Config {
+            Some(Command::Config {
                 action: ConfigAction::Show
-            }
+            })
         ));
     }
 
     #[test]
     fn test_completions_subcommand() {
         let cli = parse(&["dcc", "completions", "zsh"]).unwrap();
-        assert!(matches!(cli.command, Command::Completions { .. }));
+        assert!(matches!(cli.command, Some(Command::Completions { .. })));
     }
 
     #[test]
@@ -181,7 +181,7 @@ mod tests {
     #[test]
     fn test_filter_defaults() {
         let cli = parse(&["dcc", "pull"]).unwrap();
-        if let Command::Pull(f) = cli.command {
+        if let Some(Command::Pull(f)) = cli.command {
             assert!(f.include.is_empty());
             assert!(f.exclude.is_empty());
             assert!(!f.dry_run);
@@ -207,7 +207,7 @@ mod tests {
             "--sequential",
         ])
         .unwrap();
-        if let Command::Pull(f) = cli.command {
+        if let Some(Command::Pull(f)) = cli.command {
             assert_eq!(f.include, vec!["web-*"]);
             assert_eq!(f.exclude, vec!["web-admin"]);
             assert!(f.dry_run);
@@ -221,7 +221,7 @@ mod tests {
     #[test]
     fn test_multiple_include_exclude() {
         let cli = parse(&["dcc", "stop", "-i", "web-*", "-i", "db-*", "-e", "db-cache"]).unwrap();
-        if let Command::Stop(f) = cli.command {
+        if let Some(Command::Stop(f)) = cli.command {
             assert_eq!(f.include, vec!["web-*", "db-*"]);
             assert_eq!(f.exclude, vec!["db-cache"]);
         } else {
@@ -241,13 +241,13 @@ mod tests {
     #[test]
     fn test_deps_subcommand() {
         let cli = parse(&["dcc", "deps"]).unwrap();
-        assert!(matches!(cli.command, Command::Deps(_)));
+        assert!(matches!(cli.command, Some(Command::Deps(_))));
     }
 
     #[test]
     fn test_no_deps_flag() {
         let cli = parse(&["dcc", "up", "--no-deps"]).unwrap();
-        if let Command::Up(f) = cli.command {
+        if let Some(Command::Up(f)) = cli.command {
             assert!(f.no_deps);
         } else {
             panic!("expected Up");
@@ -257,7 +257,7 @@ mod tests {
     #[test]
     fn test_no_deps_default_false() {
         let cli = parse(&["dcc", "up"]).unwrap();
-        if let Command::Up(f) = cli.command {
+        if let Some(Command::Up(f)) = cli.command {
             assert!(!f.no_deps);
         } else {
             panic!("expected Up");
@@ -267,7 +267,7 @@ mod tests {
     #[test]
     fn test_no_deps_with_other_flags() {
         let cli = parse(&["dcc", "up", "--no-deps", "--sequential", "--quiet"]).unwrap();
-        if let Command::Up(f) = cli.command {
+        if let Some(Command::Up(f)) = cli.command {
             assert!(f.no_deps);
             assert!(f.sequential);
             assert!(f.quiet);
@@ -290,7 +290,7 @@ mod tests {
     #[test]
     fn test_check_registry_flag() {
         let cli = parse(&["dcc", "check", "--registry"]).unwrap();
-        if let Command::Check(f) = cli.command {
+        if let Some(Command::Check(f)) = cli.command {
             assert!(f.registry);
         } else {
             panic!("expected Check");
@@ -300,7 +300,7 @@ mod tests {
     #[test]
     fn test_check_registry_default_false() {
         let cli = parse(&["dcc", "check"]).unwrap();
-        if let Command::Check(f) = cli.command {
+        if let Some(Command::Check(f)) = cli.command {
             assert!(!f.registry);
         } else {
             panic!("expected Check");
@@ -318,7 +318,7 @@ mod tests {
             "--quiet",
         ])
         .unwrap();
-        if let Command::Check(f) = cli.command {
+        if let Some(Command::Check(f)) = cli.command {
             assert!(f.registry);
             assert_eq!(f.filter.include, vec!["web-*"]);
             assert!(f.filter.quiet);
@@ -333,7 +333,8 @@ mod tests {
     }
 
     #[test]
-    fn test_no_subcommand_errors() {
-        assert!(parse(&["dcc"]).is_err());
+    fn test_no_subcommand_returns_none() {
+        let cli = parse(&["dcc"]).unwrap();
+        assert!(cli.command.is_none());
     }
 }

@@ -1,4 +1,6 @@
 pub mod event;
+pub mod home;
+pub mod home_ui;
 pub mod ui;
 pub mod widgets;
 

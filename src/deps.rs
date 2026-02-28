@@ -615,7 +615,7 @@ services:
     // --- Helpers for integration tests ---
 
     /// Create a Config with projects pointing at subdirectories under `base_path`.
-    fn make_config(base_path: &Path, projects: Vec<(&str, &str, &str)>) -> Config {
+    fn make_config(_base_path: &Path, projects: Vec<(&str, &str, &str)>) -> Config {
         let mut project_map = BTreeMap::new();
         for (key, path, compose_name) in projects {
             project_map.insert(
@@ -628,7 +628,6 @@ services:
             );
         }
         Config {
-            base_path: base_path.to_path_buf(),
             last_scan: "2024-01-01T00:00:00Z".to_string(),
             version: "2.0.0".to_string(),
             projects: project_map,
