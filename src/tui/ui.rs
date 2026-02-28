@@ -8,16 +8,132 @@ use ratatui::widgets::{
 use ratatui::Frame;
 
 use super::widgets::{format_duration, format_progress, status_icon, status_style};
-use super::{App, ProjectStatus};
+use super::{App, FocusPane, ProjectStatus};
 
 pub fn draw(frame: &mut Frame, app: &App) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Min(5), Constraint::Percentage(40)])
+        .constraints([Constraint::Percentage(60), Constraint::Min(5)])
         .split(frame.area());
 
-    draw_project_table(frame, app, chunks[0]);
-    draw_log_viewer(frame, app, chunks[1]);
+    draw_log_panes(frame, app, chunks[0]);
+    draw_project_table(frame, app, chunks[1]);
+}
+
+fn draw_log_panes(frame: &mut Frame, app: &App, area: Rect) {
+    let panes = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+        .split(area);
+
+    draw_single_log_pane(
+        frame,
+        app,
+        panes[0],
+        Some(app.selected_index),
+        app.log_scroll_left,
+        app.focus == FocusPane::LogLeft,
+    );
+
+    let right_index = app.right_pane_index();
+    draw_single_log_pane(
+        frame,
+        app,
+        panes[1],
+        right_index,
+        app.log_scroll_right,
+        app.focus == FocusPane::LogRight,
+    );
+}
+
+fn draw_single_log_pane(
+    frame: &mut Frame,
+    app: &App,
+    area: Rect,
+    project_index: Option<usize>,
+    scroll_pos: usize,
+    is_focused: bool,
+) {
+    let project = project_index.and_then(|idx| app.projects.get(idx));
+
+    let project = match project {
+        Some(p) => p,
+        None => {
+            let empty = Paragraph::new("No active project").block(
+                Block::default()
+                    .title(" Logs ")
+                    .borders(Borders::ALL)
+                    .border_style(if is_focused {
+                        Style::default().fg(Color::Cyan)
+                    } else {
+                        Style::default().fg(Color::DarkGray)
+                    }),
+            );
+            frame.render_widget(empty, area);
+            return;
+        }
+    };
+
+    let title = format!(" {} — logs ", project.key);
+
+    let lines: Vec<Line> = project
+        .output_lines
+        .iter()
+        .map(|line| {
+            let relative = line.timestamp.duration_since(app.start_time);
+            let ts = format!("[+{:.1}s] ", relative.as_secs_f64());
+            let ts_span = Span::styled(ts, Style::default().fg(Color::DarkGray));
+
+            if line.is_stderr {
+                Line::from(vec![
+                    ts_span,
+                    Span::styled(line.text.clone(), Style::default().fg(Color::Red)),
+                ])
+            } else {
+                Line::from(vec![ts_span, Span::raw(line.text.clone())])
+            }
+        })
+        .collect();
+
+    let total_lines = lines.len();
+    let visible_height = area.height.saturating_sub(2) as usize;
+
+    // Auto-scroll for running projects, respect manual scroll otherwise
+    let scroll = if matches!(project.status, ProjectStatus::Running) && scroll_pos == 0 {
+        total_lines.saturating_sub(visible_height)
+    } else {
+        scroll_pos.min(total_lines.saturating_sub(visible_height))
+    };
+
+    let paragraph = Paragraph::new(lines)
+        .block(
+            Block::default()
+                .title(title)
+                .borders(Borders::ALL)
+                .border_style(if is_focused {
+                    Style::default().fg(Color::Cyan)
+                } else {
+                    Style::default().fg(Color::DarkGray)
+                }),
+        )
+        .scroll((scroll as u16, 0));
+
+    frame.render_widget(paragraph, area);
+
+    // Scrollbar
+    if total_lines > visible_height {
+        let mut scrollbar_state =
+            ScrollbarState::new(total_lines.saturating_sub(visible_height)).position(scroll);
+        let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight);
+        frame.render_stateful_widget(
+            scrollbar,
+            area.inner(ratatui::layout::Margin {
+                vertical: 1,
+                horizontal: 0,
+            }),
+            &mut scrollbar_state,
+        );
+    }
 }
 
 fn draw_project_table(frame: &mut Frame, app: &App, area: Rect) {
@@ -102,7 +218,7 @@ fn draw_project_table(frame: &mut Frame, app: &App, area: Rect) {
         Block::default()
             .title(status_text)
             .borders(Borders::ALL)
-            .border_style(if !app.log_focused {
+            .border_style(if app.focus == FocusPane::Table {
                 Style::default().fg(Color::Cyan)
             } else {
                 Style::default().fg(Color::DarkGray)
@@ -112,78 +228,4 @@ fn draw_project_table(frame: &mut Frame, app: &App, area: Rect) {
     let mut table_state = TableState::default();
     table_state.select(Some(app.selected_index));
     frame.render_stateful_widget(table, area, &mut table_state);
-}
-
-fn draw_log_viewer(frame: &mut Frame, app: &App, area: Rect) {
-    let project = match app.projects.get(app.selected_index) {
-        Some(p) => p,
-        None => {
-            let empty = Paragraph::new("No project selected")
-                .block(Block::default().title("Logs").borders(Borders::ALL));
-            frame.render_widget(empty, area);
-            return;
-        }
-    };
-
-    let title = format!(" {} — logs ", project.key);
-
-    let lines: Vec<Line> = project
-        .output_lines
-        .iter()
-        .map(|line| {
-            let relative = line.timestamp.duration_since(app.start_time);
-            let ts = format!("[+{:.1}s] ", relative.as_secs_f64());
-            let ts_span = Span::styled(ts, Style::default().fg(Color::DarkGray));
-
-            if line.is_stderr {
-                Line::from(vec![
-                    ts_span,
-                    Span::styled(line.text.clone(), Style::default().fg(Color::Red)),
-                ])
-            } else {
-                Line::from(vec![ts_span, Span::raw(line.text.clone())])
-            }
-        })
-        .collect();
-
-    let total_lines = lines.len();
-    let visible_height = area.height.saturating_sub(2) as usize; // account for borders
-
-    // Auto-scroll for running projects, respect manual scroll otherwise
-    let scroll = if matches!(project.status, ProjectStatus::Running) && app.log_scroll == 0 {
-        total_lines.saturating_sub(visible_height)
-    } else {
-        app.log_scroll
-            .min(total_lines.saturating_sub(visible_height))
-    };
-
-    let paragraph = Paragraph::new(lines)
-        .block(
-            Block::default()
-                .title(title)
-                .borders(Borders::ALL)
-                .border_style(if app.log_focused {
-                    Style::default().fg(Color::Cyan)
-                } else {
-                    Style::default().fg(Color::DarkGray)
-                }),
-        )
-        .scroll((scroll as u16, 0));
-
-    frame.render_widget(paragraph, area);
-
-    // Scrollbar
-    if total_lines > visible_height {
-        let mut scrollbar_state =
-            ScrollbarState::new(total_lines.saturating_sub(visible_height)).position(scroll);
-        let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight);
-        frame.render_stateful_widget(
-            scrollbar,
-            area.inner(ratatui::layout::Margin {
-                vertical: 1,
-                horizontal: 0,
-            }),
-            &mut scrollbar_state,
-        );
-    }
 }

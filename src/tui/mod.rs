@@ -14,6 +14,13 @@ pub enum AppMode {
     Complete,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum FocusPane {
+    Table,
+    LogLeft,
+    LogRight,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum ProjectStatus {
     Queued,
@@ -44,8 +51,9 @@ pub struct App {
     pub mode: AppMode,
     pub projects: Vec<ProjectState>,
     pub selected_index: usize,
-    pub log_scroll: usize,
-    pub log_focused: bool,
+    pub log_scroll_left: usize,
+    pub log_scroll_right: usize,
+    pub focus: FocusPane,
     pub command_label: String,
     pub start_time: Instant,
     pub event_rx: mpsc::Receiver<RunEvent>,
@@ -72,8 +80,9 @@ impl App {
             mode: AppMode::Running,
             projects,
             selected_index: 0,
-            log_scroll: 0,
-            log_focused: false,
+            log_scroll_left: 0,
+            log_scroll_right: 0,
+            focus: FocusPane::Table,
             command_label,
             start_time: Instant::now(),
             event_rx,
@@ -185,24 +194,24 @@ impl App {
     pub fn select_next(&mut self) {
         if !self.projects.is_empty() {
             self.selected_index = (self.selected_index + 1).min(self.projects.len() - 1);
-            self.log_scroll = 0;
+            self.reset_log_scrolls();
         }
     }
 
     pub fn select_prev(&mut self) {
         self.selected_index = self.selected_index.saturating_sub(1);
-        self.log_scroll = 0;
+        self.reset_log_scrolls();
     }
 
     pub fn select_first(&mut self) {
         self.selected_index = 0;
-        self.log_scroll = 0;
+        self.reset_log_scrolls();
     }
 
     pub fn select_last(&mut self) {
         if !self.projects.is_empty() {
             self.selected_index = self.projects.len() - 1;
-            self.log_scroll = 0;
+            self.reset_log_scrolls();
         }
     }
 
@@ -215,22 +224,74 @@ impl App {
                 ProjectStatus::Running | ProjectStatus::Queued | ProjectStatus::Waiting
             ) {
                 self.selected_index = idx;
-                self.log_scroll = 0;
+                self.reset_log_scrolls();
                 return;
             }
         }
     }
 
-    pub fn toggle_log_focus(&mut self) {
-        self.log_focused = !self.log_focused;
+    fn reset_log_scrolls(&mut self) {
+        self.log_scroll_left = 0;
+        self.log_scroll_right = 0;
     }
 
-    pub fn scroll_log_down(&mut self) {
-        self.log_scroll += 1;
+    pub fn cycle_focus(&mut self) {
+        self.focus = match self.focus {
+            FocusPane::Table => FocusPane::LogLeft,
+            FocusPane::LogLeft => FocusPane::LogRight,
+            FocusPane::LogRight => FocusPane::Table,
+        };
     }
 
-    pub fn scroll_log_up(&mut self) {
-        self.log_scroll = self.log_scroll.saturating_sub(1);
+    /// Returns the index of the next active (Running/Queued/Waiting) project
+    /// after `selected_index`, wrapping around. Returns `None` if no other
+    /// active project exists.
+    pub fn right_pane_index(&self) -> Option<usize> {
+        if self.projects.is_empty() {
+            return None;
+        }
+        for i in 1..self.projects.len() {
+            let idx = (self.selected_index + i) % self.projects.len();
+            if matches!(
+                self.projects[idx].status,
+                ProjectStatus::Running | ProjectStatus::Queued | ProjectStatus::Waiting
+            ) {
+                return Some(idx);
+            }
+        }
+        None
+    }
+
+    pub fn scroll_left_down(&mut self) {
+        self.log_scroll_left += 1;
+    }
+
+    pub fn scroll_left_up(&mut self) {
+        self.log_scroll_left = self.log_scroll_left.saturating_sub(1);
+    }
+
+    pub fn scroll_right_down(&mut self) {
+        self.log_scroll_right += 1;
+    }
+
+    pub fn scroll_right_up(&mut self) {
+        self.log_scroll_right = self.log_scroll_right.saturating_sub(1);
+    }
+
+    pub fn scroll_focused_down(&mut self) {
+        match self.focus {
+            FocusPane::Table => self.scroll_left_down(),
+            FocusPane::LogLeft => self.scroll_left_down(),
+            FocusPane::LogRight => self.scroll_right_down(),
+        }
+    }
+
+    pub fn scroll_focused_up(&mut self) {
+        match self.focus {
+            FocusPane::Table => self.scroll_left_up(),
+            FocusPane::LogLeft => self.scroll_left_up(),
+            FocusPane::LogRight => self.scroll_right_up(),
+        }
     }
 }
 
@@ -351,49 +412,97 @@ mod tests {
     }
 
     #[test]
-    fn test_toggle_log_focus() {
+    fn test_cycle_focus() {
         let mut app = make_app(&["a"]);
-        assert!(!app.log_focused);
-        app.toggle_log_focus();
-        assert!(app.log_focused);
-        app.toggle_log_focus();
-        assert!(!app.log_focused);
+        assert_eq!(app.focus, FocusPane::Table);
+        app.cycle_focus();
+        assert_eq!(app.focus, FocusPane::LogLeft);
+        app.cycle_focus();
+        assert_eq!(app.focus, FocusPane::LogRight);
+        app.cycle_focus();
+        assert_eq!(app.focus, FocusPane::Table);
     }
 
     #[test]
-    fn test_scroll_log() {
+    fn test_right_pane_index() {
+        let mut app = make_app(&["a", "b", "c", "d"]);
+        app.projects[0].status = ProjectStatus::Success;
+        app.projects[1].status = ProjectStatus::Running;
+        app.projects[2].status = ProjectStatus::Success;
+        app.projects[3].status = ProjectStatus::Queued;
+
+        // From selected_index 0, next active is index 1
+        app.selected_index = 0;
+        assert_eq!(app.right_pane_index(), Some(1));
+
+        // From selected_index 1, next active is index 3
+        app.selected_index = 1;
+        assert_eq!(app.right_pane_index(), Some(3));
+
+        // From selected_index 3, wraps to index 1
+        app.selected_index = 3;
+        assert_eq!(app.right_pane_index(), Some(1));
+    }
+
+    #[test]
+    fn test_right_pane_index_none_when_no_active() {
+        let mut app = make_app(&["a", "b"]);
+        app.projects[0].status = ProjectStatus::Success;
+        app.projects[1].status = ProjectStatus::Success;
+        assert_eq!(app.right_pane_index(), None);
+    }
+
+    #[test]
+    fn test_scroll_left_right() {
         let mut app = make_app(&["a"]);
-        assert_eq!(app.log_scroll, 0);
-        app.scroll_log_down();
-        assert_eq!(app.log_scroll, 1);
-        app.scroll_log_down();
-        assert_eq!(app.log_scroll, 2);
-        app.scroll_log_up();
-        assert_eq!(app.log_scroll, 1);
-        app.scroll_log_up();
-        assert_eq!(app.log_scroll, 0);
-        app.scroll_log_up(); // doesn't go below 0
-        assert_eq!(app.log_scroll, 0);
+        assert_eq!(app.log_scroll_left, 0);
+        assert_eq!(app.log_scroll_right, 0);
+
+        app.scroll_left_down();
+        assert_eq!(app.log_scroll_left, 1);
+        app.scroll_left_down();
+        assert_eq!(app.log_scroll_left, 2);
+        app.scroll_left_up();
+        assert_eq!(app.log_scroll_left, 1);
+        app.scroll_left_up();
+        assert_eq!(app.log_scroll_left, 0);
+        app.scroll_left_up(); // doesn't go below 0
+        assert_eq!(app.log_scroll_left, 0);
+
+        app.scroll_right_down();
+        assert_eq!(app.log_scroll_right, 1);
+        app.scroll_right_up();
+        assert_eq!(app.log_scroll_right, 0);
+        app.scroll_right_up();
+        assert_eq!(app.log_scroll_right, 0);
     }
 
     #[test]
     fn test_navigation_resets_log_scroll() {
         let mut app = make_app(&["a", "b", "c"]);
-        app.log_scroll = 5;
+        app.log_scroll_left = 5;
+        app.log_scroll_right = 3;
         app.select_next();
-        assert_eq!(app.log_scroll, 0);
+        assert_eq!(app.log_scroll_left, 0);
+        assert_eq!(app.log_scroll_right, 0);
 
-        app.log_scroll = 5;
+        app.log_scroll_left = 5;
+        app.log_scroll_right = 3;
         app.select_prev();
-        assert_eq!(app.log_scroll, 0);
+        assert_eq!(app.log_scroll_left, 0);
+        assert_eq!(app.log_scroll_right, 0);
 
-        app.log_scroll = 5;
+        app.log_scroll_left = 5;
+        app.log_scroll_right = 3;
         app.select_first();
-        assert_eq!(app.log_scroll, 0);
+        assert_eq!(app.log_scroll_left, 0);
+        assert_eq!(app.log_scroll_right, 0);
 
-        app.log_scroll = 5;
+        app.log_scroll_left = 5;
+        app.log_scroll_right = 3;
         app.select_last();
-        assert_eq!(app.log_scroll, 0);
+        assert_eq!(app.log_scroll_left, 0);
+        assert_eq!(app.log_scroll_right, 0);
     }
 
     #[test]

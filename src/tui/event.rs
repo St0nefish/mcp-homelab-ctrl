@@ -31,6 +31,8 @@ pub async fn next_event(docker_rx: &mut mpsc::Receiver<RunEvent>) -> AppEvent {
 
 /// Handle a key event, returning true if the app should quit.
 pub fn handle_key(app: &mut super::App, key: KeyEvent) -> bool {
+    use super::FocusPane;
+
     // Ctrl-C always quits
     if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
         return true;
@@ -38,26 +40,22 @@ pub fn handle_key(app: &mut super::App, key: KeyEvent) -> bool {
 
     match key.code {
         KeyCode::Char('q') => return true,
-        KeyCode::Char('j') | KeyCode::Down => {
-            if app.log_focused {
-                app.scroll_log_down();
-            } else {
-                app.select_next();
-            }
-        }
-        KeyCode::Char('k') | KeyCode::Up => {
-            if app.log_focused {
-                app.scroll_log_up();
-            } else {
-                app.select_prev();
-            }
-        }
-        KeyCode::Char('J') => app.scroll_log_down(),
-        KeyCode::Char('K') => app.scroll_log_up(),
+        KeyCode::Char('j') | KeyCode::Down => match app.focus {
+            FocusPane::Table => app.select_next(),
+            FocusPane::LogLeft => app.scroll_left_down(),
+            FocusPane::LogRight => app.scroll_right_down(),
+        },
+        KeyCode::Char('k') | KeyCode::Up => match app.focus {
+            FocusPane::Table => app.select_prev(),
+            FocusPane::LogLeft => app.scroll_left_up(),
+            FocusPane::LogRight => app.scroll_right_up(),
+        },
+        KeyCode::Char('J') => app.scroll_focused_down(),
+        KeyCode::Char('K') => app.scroll_focused_up(),
         KeyCode::Char('g') | KeyCode::Home => app.select_first(),
         KeyCode::Char('G') | KeyCode::End => app.select_last(),
-        KeyCode::Tab => app.select_next_running(),
-        KeyCode::Enter => app.toggle_log_focus(),
+        KeyCode::Char('n') => app.select_next_running(),
+        KeyCode::Tab | KeyCode::Enter => app.cycle_focus(),
         _ => {}
     }
 
@@ -154,42 +152,75 @@ mod tests {
     }
 
     #[test]
-    fn test_enter_toggles_focus() {
+    fn test_tab_cycles_focus() {
         let mut app = make_app(&["a"]);
-        assert!(!app.log_focused);
-        handle_key(&mut app, key(KeyCode::Enter));
-        assert!(app.log_focused);
-        handle_key(&mut app, key(KeyCode::Enter));
-        assert!(!app.log_focused);
+        assert_eq!(app.focus, super::super::FocusPane::Table);
+        handle_key(&mut app, key(KeyCode::Tab));
+        assert_eq!(app.focus, super::super::FocusPane::LogLeft);
+        handle_key(&mut app, key(KeyCode::Tab));
+        assert_eq!(app.focus, super::super::FocusPane::LogRight);
+        handle_key(&mut app, key(KeyCode::Tab));
+        assert_eq!(app.focus, super::super::FocusPane::Table);
     }
 
     #[test]
-    fn test_j_k_in_log_focus_scrolls() {
+    fn test_enter_cycles_focus() {
+        let mut app = make_app(&["a"]);
+        assert_eq!(app.focus, super::super::FocusPane::Table);
+        handle_key(&mut app, key(KeyCode::Enter));
+        assert_eq!(app.focus, super::super::FocusPane::LogLeft);
+        handle_key(&mut app, key(KeyCode::Enter));
+        assert_eq!(app.focus, super::super::FocusPane::LogRight);
+        handle_key(&mut app, key(KeyCode::Enter));
+        assert_eq!(app.focus, super::super::FocusPane::Table);
+    }
+
+    #[test]
+    fn test_j_k_in_log_left_scrolls() {
         let mut app = make_app(&["a", "b"]);
-        app.log_focused = true;
+        app.focus = super::super::FocusPane::LogLeft;
         handle_key(&mut app, key(KeyCode::Char('j')));
-        assert_eq!(app.log_scroll, 1);
+        assert_eq!(app.log_scroll_left, 1);
         assert_eq!(app.selected_index, 0); // didn't move selection
         handle_key(&mut app, key(KeyCode::Char('k')));
-        assert_eq!(app.log_scroll, 0);
+        assert_eq!(app.log_scroll_left, 0);
     }
 
     #[test]
-    fn test_shift_j_k_always_scrolls() {
+    fn test_j_k_in_log_right_scrolls() {
         let mut app = make_app(&["a", "b"]);
-        assert!(!app.log_focused);
-        handle_key(&mut app, key(KeyCode::Char('J')));
-        assert_eq!(app.log_scroll, 1);
-        handle_key(&mut app, key(KeyCode::Char('K')));
-        assert_eq!(app.log_scroll, 0);
+        app.focus = super::super::FocusPane::LogRight;
+        handle_key(&mut app, key(KeyCode::Char('j')));
+        assert_eq!(app.log_scroll_right, 1);
+        assert_eq!(app.selected_index, 0);
+        handle_key(&mut app, key(KeyCode::Char('k')));
+        assert_eq!(app.log_scroll_right, 0);
     }
 
     #[test]
-    fn test_tab_selects_next_running() {
+    fn test_shift_j_k_scrolls_focused_pane() {
+        let mut app = make_app(&["a", "b"]);
+        // Table focused: J/K scroll left pane
+        assert_eq!(app.focus, super::super::FocusPane::Table);
+        handle_key(&mut app, key(KeyCode::Char('J')));
+        assert_eq!(app.log_scroll_left, 1);
+        handle_key(&mut app, key(KeyCode::Char('K')));
+        assert_eq!(app.log_scroll_left, 0);
+
+        // LogRight focused: J/K scroll right pane
+        app.focus = super::super::FocusPane::LogRight;
+        handle_key(&mut app, key(KeyCode::Char('J')));
+        assert_eq!(app.log_scroll_right, 1);
+        handle_key(&mut app, key(KeyCode::Char('K')));
+        assert_eq!(app.log_scroll_right, 0);
+    }
+
+    #[test]
+    fn test_n_selects_next_running() {
         let mut app = make_app(&["a", "b", "c"]);
         app.projects[0].status = super::super::ProjectStatus::Success;
         app.projects[1].status = super::super::ProjectStatus::Running;
-        handle_key(&mut app, key(KeyCode::Tab));
+        handle_key(&mut app, key(KeyCode::Char('n')));
         assert_eq!(app.selected_index, 1);
     }
 
