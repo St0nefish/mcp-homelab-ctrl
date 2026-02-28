@@ -338,25 +338,32 @@ async fn handle_home(
         bail!("Homescreen requires a TTY. Use a subcommand (e.g. dcc pull, dcc up) in non-interactive mode.");
     }
 
-    let base_path = resolve_base_path(cli_base_path.clone())?;
-    let config = load_config(&base_path, config_path.clone())?;
+    loop {
+        let base_path = resolve_base_path(cli_base_path.clone())?;
+        let config = load_config(&base_path, config_path.clone())?;
 
-    let active = config.active_projects();
-    if active.is_empty() {
-        bail!("No active projects found. Run 'dcc config init' first.");
-    }
+        let active = config.active_projects();
+        if active.is_empty() {
+            bail!("No active projects found. Run 'dcc config init' first.");
+        }
 
-    let projects: Vec<(String, PathBuf)> = active
-        .into_iter()
-        .map(|(key, project)| {
-            let compose_path = base_path.join(&project.path).join(&project.compose_name);
-            (key.clone(), compose_path)
-        })
-        .collect();
+        let projects: Vec<(String, PathBuf)> = active
+            .into_iter()
+            .map(|(key, project)| {
+                let compose_path = base_path.join(&project.path).join(&project.compose_name);
+                (key.clone(), compose_path)
+            })
+            .collect();
 
-    if let Some(selection) = run_home_tui(projects)? {
+        let Some(selection) = run_home_tui(projects)? else {
+            break;
+        };
+
         let cmd = selection.action.to_compose_cmd();
-        run_tui(selection.projects, cmd, None, &config.layout).await?;
+        let back_to_home = run_tui(selection.projects, cmd, None, &config.layout).await?;
+        if !back_to_home {
+            break;
+        }
     }
 
     Ok(())
@@ -407,12 +414,13 @@ fn run_home_tui(
     Ok(app.confirmed)
 }
 
+/// Run the TUI for a command. Returns `true` if the user wants to go back to the homescreen.
 async fn run_tui(
     projects: Vec<(String, PathBuf)>,
     cmd: ComposeCmd,
     graph: Option<deps::ProjectGraph>,
     layout: &LayoutConfig,
-) -> Result<()> {
+) -> Result<bool> {
     use crossterm::{
         event::{EnableMouseCapture, DisableMouseCapture},
         execute,
@@ -444,13 +452,13 @@ async fn run_tui(
     let mut app = App::new(project_keys, command_label, rx, concurrency, layout.columns, layout.rows);
 
     // Main TUI loop
-    let result = loop {
+    let result: Result<bool> = loop {
         terminal.draw(|f| draw(f, &app))?;
 
         match next_event(&mut app.event_rx).await {
             AppEvent::Key(key) => {
                 if handle_key(&mut app, key) {
-                    break Ok(());
+                    break Ok(app.mode == tui::AppMode::BackToHome);
                 }
             }
             AppEvent::Mouse(mouse) => {
@@ -471,30 +479,34 @@ async fn run_tui(
     // Wait for runner to finish
     let _ = runner_handle.await;
 
-    // Print final summary
-    let succeeded = app.succeeded_count();
-    let failed = app.failed_count();
-    let total = app.projects.len();
-    println!(
-        "{}: {}/{} projects succeeded",
-        if failed == 0 { "Complete" } else { "Done" },
-        succeeded,
-        total
-    );
-    if failed > 0 {
-        for p in &app.projects {
-            match &p.status {
-                tui::ProjectStatus::Failed { exit_code } => {
-                    println!("  \u{2717} {} (exit {})", p.key, exit_code);
+    let back_to_home = result?;
+
+    // Print final summary (skip if going back to homescreen)
+    if !back_to_home {
+        let succeeded = app.succeeded_count();
+        let failed = app.failed_count();
+        let total = app.projects.len();
+        println!(
+            "{}: {}/{} projects succeeded",
+            if failed == 0 { "Complete" } else { "Done" },
+            succeeded,
+            total
+        );
+        if failed > 0 {
+            for p in &app.projects {
+                match &p.status {
+                    tui::ProjectStatus::Failed { exit_code } => {
+                        println!("  \u{2717} {} (exit {})", p.key, exit_code);
+                    }
+                    tui::ProjectStatus::Skipped => {
+                        println!("  \u{2298} {} (skipped)", p.key);
+                    }
+                    _ => {}
                 }
-                tui::ProjectStatus::Skipped => {
-                    println!("  \u{2298} {} (skipped)", p.key);
-                }
-                _ => {}
             }
+            bail!("Some projects failed");
         }
-        bail!("Some projects failed");
     }
 
-    result
+    Ok(back_to_home)
 }

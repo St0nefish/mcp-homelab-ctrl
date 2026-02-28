@@ -62,6 +62,10 @@ pub fn handle_key(app: &mut super::App, key: KeyEvent) -> bool {
 
     match key.code {
         KeyCode::Char('q') => return true,
+        KeyCode::Char('b') if app.is_complete() => {
+            app.mode = super::AppMode::BackToHome;
+            return true;
+        }
         KeyCode::Char('j') | KeyCode::Down => match app.focus {
             FocusPane::Table => app.select_next(),
             FocusPane::Log(n) => app.scroll_pane_down(n),

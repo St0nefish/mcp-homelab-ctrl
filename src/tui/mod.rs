@@ -12,6 +12,7 @@ use tokio::sync::mpsc;
 pub enum AppMode {
     Running,
     Complete,
+    BackToHome,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
