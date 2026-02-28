@@ -2,8 +2,8 @@ use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
-    Block, Borders, Cell, Paragraph, Row, Scrollbar, ScrollbarOrientation, ScrollbarState, Table,
-    TableState,
+    Block, Borders, Cell, Clear, Paragraph, Row, Scrollbar, ScrollbarOrientation, ScrollbarState,
+    Table, TableState,
 };
 use ratatui::Frame;
 
@@ -16,34 +16,65 @@ pub fn draw(frame: &mut Frame, app: &App) {
         .constraints([Constraint::Percentage(60), Constraint::Min(5)])
         .split(frame.area());
 
-    draw_log_panes(frame, app, chunks[0]);
+    if app.is_complete() {
+        draw_single_log_pane(
+            frame,
+            app,
+            chunks[0],
+            Some(app.selected_index),
+            app.log_scrolls[0],
+            app.focus == FocusPane::Log(0),
+        );
+    } else {
+        draw_log_panes(frame, app, chunks[0]);
+    }
     draw_project_table(frame, app, chunks[1]);
+
+    if app.show_info {
+        draw_info_popup(frame, app);
+    }
 }
 
 fn draw_log_panes(frame: &mut Frame, app: &App, area: Rect) {
-    let panes = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+    let rows = app.layout_rows;
+    let cols = app.layout_columns;
+
+    // Split into rows
+    let row_constraints: Vec<Constraint> = (0..rows)
+        .map(|_| Constraint::Ratio(1, rows as u32))
+        .collect();
+    let row_areas = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints(row_constraints)
         .split(area);
 
-    draw_single_log_pane(
-        frame,
-        app,
-        panes[0],
-        Some(app.selected_index),
-        app.log_scroll_left,
-        app.focus == FocusPane::LogLeft,
-    );
+    let col_constraints: Vec<Constraint> = (0..cols)
+        .map(|_| Constraint::Ratio(1, cols as u32))
+        .collect();
 
-    let right_index = app.right_pane_index();
-    draw_single_log_pane(
-        frame,
-        app,
-        panes[1],
-        right_index,
-        app.log_scroll_right,
-        app.focus == FocusPane::LogRight,
-    );
+    let mut pane_idx = 0;
+    for row in 0..rows {
+        let col_areas = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints(col_constraints.clone())
+            .split(row_areas[row]);
+
+        for col in 0..cols {
+            let project_index = app.pane_project_index(pane_idx);
+            let scroll = app.log_scrolls.get(pane_idx).copied().unwrap_or(0);
+            let is_focused = app.focus == FocusPane::Log(pane_idx);
+
+            draw_single_log_pane(
+                frame,
+                app,
+                col_areas[col],
+                project_index,
+                scroll,
+                is_focused,
+            );
+            pane_idx += 1;
+        }
+    }
 }
 
 fn draw_single_log_pane(
@@ -180,12 +211,19 @@ fn draw_project_table(frame: &mut Frame, app: &App, area: Rect) {
                 _ => project.duration.map(format_duration).unwrap_or_default(),
             };
 
+            let slot_prefix = project
+                .worker_slot
+                .map(|s| format!("slot {} — ", s))
+                .unwrap_or_default();
+
             let details = match &project.status {
                 ProjectStatus::Success => {
-                    format!("{} containers", project.containers_affected)
+                    format!("{}{} containers", slot_prefix, project.containers_affected)
                 }
-                ProjectStatus::Failed { exit_code } => format!("exit {}", exit_code),
-                ProjectStatus::Running => "running...".to_string(),
+                ProjectStatus::Failed { exit_code } => {
+                    format!("{}exit {}", slot_prefix, exit_code)
+                }
+                ProjectStatus::Running => format!("{}running...", slot_prefix),
                 ProjectStatus::Waiting => "waiting on deps...".to_string(),
                 ProjectStatus::Skipped => "skipped (dep failed)".to_string(),
                 ProjectStatus::Queued => String::new(),
@@ -228,4 +266,85 @@ fn draw_project_table(frame: &mut Frame, app: &App, area: Rect) {
     let mut table_state = TableState::default();
     table_state.select(Some(app.selected_index));
     frame.render_stateful_widget(table, area, &mut table_state);
+}
+
+fn draw_info_popup(frame: &mut Frame, app: &App) {
+    let project = match app.projects.get(app.selected_index) {
+        Some(p) => p,
+        None => return,
+    };
+
+    let status_text = match &project.status {
+        ProjectStatus::Queued => "Queued".to_string(),
+        ProjectStatus::Waiting => "Waiting on deps".to_string(),
+        ProjectStatus::Running => "Running".to_string(),
+        ProjectStatus::Success => "Success".to_string(),
+        ProjectStatus::Failed { exit_code } => format!("Failed (exit {})", exit_code),
+        ProjectStatus::Skipped => "Skipped".to_string(),
+    };
+
+    let slot_text = match project.worker_slot {
+        Some(s) => format!("Slot {} of {}", s + 1, app.concurrency),
+        None => "—".to_string(),
+    };
+
+    let duration_text = match &project.status {
+        ProjectStatus::Running => {
+            let elapsed = project.started_at.map(|s| s.elapsed()).unwrap_or_default();
+            format_duration(elapsed)
+        }
+        _ => project
+            .duration
+            .map(format_duration)
+            .unwrap_or_else(|| "—".to_string()),
+    };
+
+    let lines = vec![
+        Line::from(vec![
+            Span::styled("  Project:     ", Style::default().fg(Color::DarkGray)),
+            Span::raw(&project.key),
+        ]),
+        Line::from(vec![
+            Span::styled("  Status:      ", Style::default().fg(Color::DarkGray)),
+            Span::raw(&status_text),
+        ]),
+        Line::from(vec![
+            Span::styled("  Worker slot: ", Style::default().fg(Color::DarkGray)),
+            Span::raw(&slot_text),
+        ]),
+        Line::from(vec![
+            Span::styled("  Duration:    ", Style::default().fg(Color::DarkGray)),
+            Span::raw(&duration_text),
+        ]),
+        Line::from(vec![
+            Span::styled("  Containers:  ", Style::default().fg(Color::DarkGray)),
+            Span::raw(project.containers_affected.to_string()),
+        ]),
+        Line::from(vec![
+            Span::styled("  Output:      ", Style::default().fg(Color::DarkGray)),
+            Span::raw(format!("{} lines", project.output_lines.len())),
+        ]),
+    ];
+
+    let popup_width = 40u16;
+    let popup_height = (lines.len() as u16) + 2; // +2 for borders
+    let area = frame.area();
+    let x = area.x + (area.width.saturating_sub(popup_width)) / 2;
+    let y = area.y + (area.height.saturating_sub(popup_height)) / 2;
+    let popup_area = Rect::new(
+        x,
+        y,
+        popup_width.min(area.width),
+        popup_height.min(area.height),
+    );
+
+    frame.render_widget(Clear, popup_area);
+
+    let popup = Paragraph::new(lines).block(
+        Block::default()
+            .title(" Project Info (i to close) ")
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(Color::Cyan)),
+    );
+    frame.render_widget(popup, popup_area);
 }

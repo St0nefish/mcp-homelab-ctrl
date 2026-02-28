@@ -3,12 +3,13 @@ use crate::docker::{run_compose, run_compose_streaming, ComposeCmd, ComposeResul
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::sync::{Semaphore, mpsc, watch};
 
 #[derive(Debug, Clone)]
 pub enum RunEvent {
-    Started { project_key: String },
+    Started { project_key: String, worker_slot: usize },
     Waiting { project_key: String },
     Skipped { project_key: String },
     Output { project_key: String, line: String, is_stderr: bool },
@@ -32,6 +33,8 @@ impl Runner {
         graph: Option<&ProjectGraph>,
     ) -> Vec<ComposeResult> {
         let semaphore = Arc::new(Semaphore::new(self.concurrency));
+        let slot_counter = Arc::new(AtomicUsize::new(0));
+        let concurrency = self.concurrency;
 
         // Create watch channels for dep coordination: None = pending, Some(true) = success, Some(false) = failed
         let mut status_senders: BTreeMap<String, watch::Sender<Option<bool>>> = BTreeMap::new();
@@ -48,6 +51,7 @@ impl Runner {
 
         for (key, compose_file) in projects {
             let sem = semaphore.clone();
+            let slot_ctr = slot_counter.clone();
             let tx = event_tx.clone();
             let cmd = cmd.clone();
             let senders = status_senders.clone();
@@ -127,9 +131,11 @@ impl Runner {
                 }
 
                 let _permit = sem.acquire().await.unwrap();
+                let slot = slot_ctr.fetch_add(1, Ordering::Relaxed) % concurrency;
 
                 let _ = tx.send(RunEvent::Started {
                     project_key: key.clone(),
+                    worker_slot: slot,
                 }).await;
 
                 let result = match run_compose_streaming(&key, &compose_file, &cmd, tx.clone()).await {
@@ -168,11 +174,6 @@ impl Runner {
         }
         results
     }
-}
-
-/// Default concurrency: number of projects capped at 4
-pub fn default_concurrency(project_count: usize) -> usize {
-    project_count.min(4)
 }
 
 pub async fn run_sequential(
@@ -302,25 +303,6 @@ pub fn print_summary(results: &[ComposeResult], cmd: &ComposeCmd) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_default_concurrency_small() {
-        assert_eq!(default_concurrency(1), 1);
-        assert_eq!(default_concurrency(2), 2);
-        assert_eq!(default_concurrency(3), 3);
-    }
-
-    #[test]
-    fn test_default_concurrency_capped_at_4() {
-        assert_eq!(default_concurrency(4), 4);
-        assert_eq!(default_concurrency(5), 4);
-        assert_eq!(default_concurrency(100), 4);
-    }
-
-    #[test]
-    fn test_default_concurrency_zero() {
-        assert_eq!(default_concurrency(0), 0);
-    }
 
     #[test]
     fn test_runner_new() {
@@ -534,7 +516,7 @@ mod tests {
         // Both should have been attempted (Started event sent)
         let mut started = Vec::new();
         while let Ok(event) = rx.try_recv() {
-            if let RunEvent::Started { project_key } = event {
+            if let RunEvent::Started { project_key, .. } = event {
                 started.push(project_key);
             }
         }
@@ -566,7 +548,7 @@ mod tests {
 
         // a should have Started (no deps)
         assert!(
-            events.iter().any(|e| matches!(e, RunEvent::Started { project_key } if project_key == "a")),
+            events.iter().any(|e| matches!(e, RunEvent::Started { project_key, .. } if project_key == "a")),
             "a should have Started"
         );
         // b should have Waiting then Skipped
@@ -580,7 +562,7 @@ mod tests {
         );
         // b should NOT have Started
         assert!(
-            !events.iter().any(|e| matches!(e, RunEvent::Started { project_key } if project_key == "b")),
+            !events.iter().any(|e| matches!(e, RunEvent::Started { project_key, .. } if project_key == "b")),
             "b should not have Started"
         );
     }

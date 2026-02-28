@@ -17,7 +17,8 @@ use config::{Config, Project, find_config};
 use discovery::discover_compose_files;
 use docker::ComposeCmd;
 use filter::filter_projects;
-use runner::{Runner, default_concurrency, print_summary, run_sequential};
+use config::LayoutConfig;
+use runner::{Runner, print_summary, run_sequential};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
@@ -117,6 +118,7 @@ async fn handle_config(action: ConfigAction, cli_base_path: Option<PathBuf>) -> 
                 last_scan: chrono::Utc::now().to_rfc3339(),
                 version: "2.0.0".to_string(),
                 projects,
+                layout: LayoutConfig::default(),
             };
 
             config.save(&base_path)?;
@@ -290,7 +292,7 @@ async fn run_command(
             bail!("Some projects failed");
         }
     } else {
-        run_tui(projects, cmd, graph).await?;
+        run_tui(projects, cmd, graph, &config.layout).await?;
     }
 
     Ok(())
@@ -354,7 +356,7 @@ async fn handle_home(
 
     if let Some(selection) = run_home_tui(projects)? {
         let cmd = selection.action.to_compose_cmd();
-        run_tui(selection.projects, cmd, None).await?;
+        run_tui(selection.projects, cmd, None, &config.layout).await?;
     }
 
     Ok(())
@@ -409,14 +411,16 @@ async fn run_tui(
     projects: Vec<(String, PathBuf)>,
     cmd: ComposeCmd,
     graph: Option<deps::ProjectGraph>,
+    layout: &LayoutConfig,
 ) -> Result<()> {
     use crossterm::{
+        event::{EnableMouseCapture, DisableMouseCapture},
         execute,
         terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
     };
     use ratatui::backend::CrosstermBackend;
     use ratatui::Terminal;
-    use tui::event::{AppEvent, handle_key, next_event};
+    use tui::event::{AppEvent, handle_key, handle_mouse, next_event};
     use tui::ui::draw;
     use tui::App;
 
@@ -424,7 +428,7 @@ async fn run_tui(
     let project_keys: Vec<String> = projects.iter().map(|(k, _)| k.clone()).collect();
     let command_label = cmd.label().to_string();
 
-    let concurrency = default_concurrency(projects.len());
+    let concurrency = layout.panes().min(projects.len()).max(1);
     let runner = Runner::new(concurrency);
 
     // Spawn runner in background
@@ -433,11 +437,11 @@ async fn run_tui(
     // Setup terminal
     enable_raw_mode()?;
     let mut stdout = std::io::stdout();
-    execute!(stdout, EnterAlternateScreen)?;
+    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
-    let mut app = App::new(project_keys, command_label, rx);
+    let mut app = App::new(project_keys, command_label, rx, concurrency, layout.columns, layout.rows);
 
     // Main TUI loop
     let result = loop {
@@ -449,6 +453,9 @@ async fn run_tui(
                     break Ok(());
                 }
             }
+            AppEvent::Mouse(mouse) => {
+                handle_mouse(&mut app, mouse);
+            }
             AppEvent::Docker(event) => {
                 app.handle_docker_event(event);
             }
@@ -458,7 +465,7 @@ async fn run_tui(
 
     // Cleanup terminal
     disable_raw_mode()?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
+    execute!(terminal.backend_mut(), DisableMouseCapture, LeaveAlternateScreen)?;
     terminal.show_cursor()?;
 
     // Wait for runner to finish

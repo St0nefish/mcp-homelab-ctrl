@@ -17,8 +17,7 @@ pub enum AppMode {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum FocusPane {
     Table,
-    LogLeft,
-    LogRight,
+    Log(usize),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -45,18 +44,24 @@ pub struct ProjectState {
     pub output_lines: Vec<OutputLine>,
     pub duration: Option<Duration>,
     pub containers_affected: usize,
+    pub worker_slot: Option<usize>,
+    pub started_at: Option<Instant>,
 }
 
 pub struct App {
     pub mode: AppMode,
     pub projects: Vec<ProjectState>,
     pub selected_index: usize,
-    pub log_scroll_left: usize,
-    pub log_scroll_right: usize,
+    pub log_scrolls: Vec<usize>,
     pub focus: FocusPane,
     pub command_label: String,
     pub start_time: Instant,
     pub event_rx: mpsc::Receiver<RunEvent>,
+    pub show_info: bool,
+    pub concurrency: usize,
+    pub pane_targets: Vec<Option<usize>>,
+    pub layout_columns: usize,
+    pub layout_rows: usize,
 }
 
 impl App {
@@ -64,7 +69,11 @@ impl App {
         project_keys: Vec<String>,
         command_label: String,
         event_rx: mpsc::Receiver<RunEvent>,
+        concurrency: usize,
+        layout_columns: usize,
+        layout_rows: usize,
     ) -> Self {
+        let pane_count = layout_columns * layout_rows;
         let projects = project_keys
             .into_iter()
             .map(|key| ProjectState {
@@ -73,6 +82,8 @@ impl App {
                 output_lines: Vec::new(),
                 duration: None,
                 containers_affected: 0,
+                worker_slot: None,
+                started_at: None,
             })
             .collect();
 
@@ -80,13 +91,21 @@ impl App {
             mode: AppMode::Running,
             projects,
             selected_index: 0,
-            log_scroll_left: 0,
-            log_scroll_right: 0,
+            log_scrolls: vec![0; pane_count],
             focus: FocusPane::Table,
             command_label,
             start_time: Instant::now(),
             event_rx,
+            show_info: false,
+            concurrency,
+            pane_targets: vec![None; pane_count],
+            layout_columns,
+            layout_rows,
         }
+    }
+
+    pub fn pane_count(&self) -> usize {
+        self.layout_columns * self.layout_rows
     }
 
     pub fn is_complete(&self) -> bool {
@@ -125,11 +144,65 @@ impl App {
         self.projects.iter_mut().find(|p| p.key == project_key)
     }
 
+    fn project_index(&self, project_key: &str) -> Option<usize> {
+        self.projects.iter().position(|p| p.key == project_key)
+    }
+
+    fn update_pane_target(&mut self, idx: usize) {
+        if idx == self.selected_index {
+            return;
+        }
+        // Find a pane (1..N) that isn't already showing this project, or pick
+        // the least-recently-assigned one.
+        let pane_count = self.pane_count();
+        if pane_count <= 1 {
+            return;
+        }
+        // Check if already targeted by some pane
+        for p in 1..pane_count {
+            if self.pane_targets[p] == Some(idx) {
+                return;
+            }
+        }
+        // Find an empty pane slot first
+        for p in 1..pane_count {
+            if self.pane_targets[p].is_none() {
+                self.pane_targets[p] = Some(idx);
+                self.log_scrolls[p] = 0;
+                return;
+            }
+        }
+        // All panes occupied — overwrite pane 1 (round-robin could be fancier)
+        // Find the pane whose target is no longer active
+        for p in 1..pane_count {
+            if let Some(target_idx) = self.pane_targets[p]
+                && target_idx < self.projects.len()
+                && !matches!(
+                    self.projects[target_idx].status,
+                    ProjectStatus::Running | ProjectStatus::Queued | ProjectStatus::Waiting
+                )
+            {
+                self.pane_targets[p] = Some(idx);
+                self.log_scrolls[p] = 0;
+                return;
+            }
+        }
+        // Last resort: overwrite pane 1
+        self.pane_targets[1] = Some(idx);
+        self.log_scrolls[1] = 0;
+    }
+
     pub fn handle_docker_event(&mut self, event: RunEvent) {
         match event {
-            RunEvent::Started { project_key } => {
+            RunEvent::Started { project_key, worker_slot } => {
+                let idx = self.project_index(&project_key);
                 if let Some(project) = self.find_project_mut(&project_key) {
                     project.status = ProjectStatus::Running;
+                    project.worker_slot = Some(worker_slot);
+                    project.started_at = Some(Instant::now());
+                }
+                if let Some(idx) = idx {
+                    self.update_pane_target(idx);
                 }
             }
             RunEvent::Waiting { project_key } => {
@@ -148,12 +221,21 @@ impl App {
                 line,
                 is_stderr,
             } => {
+                let idx = self.project_index(&project_key);
+                let is_running = self.projects.iter().any(|p| {
+                    p.key == project_key && p.status == ProjectStatus::Running
+                });
                 if let Some(project) = self.find_project_mut(&project_key) {
                     project.output_lines.push(OutputLine {
                         text: line,
                         is_stderr,
                         timestamp: Instant::now(),
                     });
+                }
+                if let Some(idx) = idx
+                    && is_running
+                {
+                    self.update_pane_target(idx);
                 }
             }
             RunEvent::Completed { result } => {
@@ -182,6 +264,12 @@ impl App {
         });
         if all_done {
             self.mode = AppMode::Complete;
+            // If focused on a non-primary log pane, snap back to table
+            if let FocusPane::Log(n) = self.focus
+                && n > 0
+            {
+                self.focus = FocusPane::Table;
+            }
             crate::notify::send_completion_notification(
                 self.succeeded_count(),
                 self.failed_count(),
@@ -231,66 +319,85 @@ impl App {
     }
 
     fn reset_log_scrolls(&mut self) {
-        self.log_scroll_left = 0;
-        self.log_scroll_right = 0;
+        for s in &mut self.log_scrolls {
+            *s = 0;
+        }
     }
 
     pub fn cycle_focus(&mut self) {
+        let pane_count = self.pane_count();
         self.focus = match self.focus {
-            FocusPane::Table => FocusPane::LogLeft,
-            FocusPane::LogLeft => FocusPane::LogRight,
-            FocusPane::LogRight => FocusPane::Table,
+            FocusPane::Table => FocusPane::Log(0),
+            FocusPane::Log(n) => {
+                let next = n + 1;
+                if next >= pane_count || self.is_complete() {
+                    FocusPane::Table
+                } else {
+                    FocusPane::Log(next)
+                }
+            }
         };
     }
 
-    /// Returns the index of the next active (Running/Queued/Waiting) project
-    /// after `selected_index`, wrapping around. Returns `None` if no other
-    /// active project exists.
-    pub fn right_pane_index(&self) -> Option<usize> {
+    /// Returns the project index to show in pane `pane` (0 = selected project, 1..N = auto-assigned).
+    pub fn pane_project_index(&self, pane: usize) -> Option<usize> {
         if self.projects.is_empty() {
             return None;
         }
+        if pane == 0 {
+            return Some(self.selected_index);
+        }
+        // Use tracked target if still active
+        if let Some(idx) = self.pane_targets.get(pane).copied().flatten()
+            && idx < self.projects.len()
+            && idx != self.selected_index
+            && matches!(
+                self.projects[idx].status,
+                ProjectStatus::Running | ProjectStatus::Queued | ProjectStatus::Waiting
+            )
+        {
+            return Some(idx);
+        }
+        // Fallback: scan for next active project not already shown in other panes
+        let shown: Vec<Option<usize>> = (0..pane)
+            .map(|p| self.pane_project_index(p))
+            .collect();
         for i in 1..self.projects.len() {
             let idx = (self.selected_index + i) % self.projects.len();
             if matches!(
                 self.projects[idx].status,
                 ProjectStatus::Running | ProjectStatus::Queued | ProjectStatus::Waiting
-            ) {
+            ) && !shown.contains(&Some(idx))
+            {
                 return Some(idx);
             }
         }
         None
     }
 
-    pub fn scroll_left_down(&mut self) {
-        self.log_scroll_left += 1;
+    pub fn scroll_pane_down(&mut self, pane: usize) {
+        if let Some(s) = self.log_scrolls.get_mut(pane) {
+            *s += 1;
+        }
     }
 
-    pub fn scroll_left_up(&mut self) {
-        self.log_scroll_left = self.log_scroll_left.saturating_sub(1);
-    }
-
-    pub fn scroll_right_down(&mut self) {
-        self.log_scroll_right += 1;
-    }
-
-    pub fn scroll_right_up(&mut self) {
-        self.log_scroll_right = self.log_scroll_right.saturating_sub(1);
+    pub fn scroll_pane_up(&mut self, pane: usize) {
+        if let Some(s) = self.log_scrolls.get_mut(pane) {
+            *s = s.saturating_sub(1);
+        }
     }
 
     pub fn scroll_focused_down(&mut self) {
         match self.focus {
-            FocusPane::Table => self.scroll_left_down(),
-            FocusPane::LogLeft => self.scroll_left_down(),
-            FocusPane::LogRight => self.scroll_right_down(),
+            FocusPane::Table => self.scroll_pane_down(0),
+            FocusPane::Log(n) => self.scroll_pane_down(n),
         }
     }
 
     pub fn scroll_focused_up(&mut self) {
         match self.focus {
-            FocusPane::Table => self.scroll_left_up(),
-            FocusPane::LogLeft => self.scroll_left_up(),
-            FocusPane::LogRight => self.scroll_right_up(),
+            FocusPane::Table => self.scroll_pane_up(0),
+            FocusPane::Log(n) => self.scroll_pane_up(n),
         }
     }
 }
@@ -306,6 +413,9 @@ mod tests {
             keys.iter().map(|k| k.to_string()).collect(),
             "pull".to_string(),
             rx,
+            2,
+            2,
+            1,
         )
     }
 
@@ -416,93 +526,99 @@ mod tests {
         let mut app = make_app(&["a"]);
         assert_eq!(app.focus, FocusPane::Table);
         app.cycle_focus();
-        assert_eq!(app.focus, FocusPane::LogLeft);
+        assert_eq!(app.focus, FocusPane::Log(0));
         app.cycle_focus();
-        assert_eq!(app.focus, FocusPane::LogRight);
+        assert_eq!(app.focus, FocusPane::Log(1));
         app.cycle_focus();
         assert_eq!(app.focus, FocusPane::Table);
     }
 
     #[test]
-    fn test_right_pane_index() {
+    fn test_pane_project_index() {
         let mut app = make_app(&["a", "b", "c", "d"]);
         app.projects[0].status = ProjectStatus::Success;
         app.projects[1].status = ProjectStatus::Running;
         app.projects[2].status = ProjectStatus::Success;
         app.projects[3].status = ProjectStatus::Queued;
 
-        // From selected_index 0, next active is index 1
+        // Pane 0 always returns selected_index
         app.selected_index = 0;
-        assert_eq!(app.right_pane_index(), Some(1));
+        assert_eq!(app.pane_project_index(0), Some(0));
 
-        // From selected_index 1, next active is index 3
+        // Pane 1: from selected_index 0, next active is index 1
+        assert_eq!(app.pane_project_index(1), Some(1));
+
+        // From selected_index 1, pane 1 next active is index 3
         app.selected_index = 1;
-        assert_eq!(app.right_pane_index(), Some(3));
+        assert_eq!(app.pane_project_index(1), Some(3));
 
         // From selected_index 3, wraps to index 1
         app.selected_index = 3;
-        assert_eq!(app.right_pane_index(), Some(1));
+        assert_eq!(app.pane_project_index(1), Some(1));
     }
 
     #[test]
-    fn test_right_pane_index_none_when_no_active() {
+    fn test_pane_project_index_none_when_no_active() {
         let mut app = make_app(&["a", "b"]);
         app.projects[0].status = ProjectStatus::Success;
         app.projects[1].status = ProjectStatus::Success;
-        assert_eq!(app.right_pane_index(), None);
+        // Pane 0 still returns selected
+        assert_eq!(app.pane_project_index(0), Some(0));
+        // Pane 1 has no active project
+        assert_eq!(app.pane_project_index(1), None);
     }
 
     #[test]
-    fn test_scroll_left_right() {
+    fn test_scroll_panes() {
         let mut app = make_app(&["a"]);
-        assert_eq!(app.log_scroll_left, 0);
-        assert_eq!(app.log_scroll_right, 0);
+        assert_eq!(app.log_scrolls[0], 0);
+        assert_eq!(app.log_scrolls[1], 0);
 
-        app.scroll_left_down();
-        assert_eq!(app.log_scroll_left, 1);
-        app.scroll_left_down();
-        assert_eq!(app.log_scroll_left, 2);
-        app.scroll_left_up();
-        assert_eq!(app.log_scroll_left, 1);
-        app.scroll_left_up();
-        assert_eq!(app.log_scroll_left, 0);
-        app.scroll_left_up(); // doesn't go below 0
-        assert_eq!(app.log_scroll_left, 0);
+        app.scroll_pane_down(0);
+        assert_eq!(app.log_scrolls[0], 1);
+        app.scroll_pane_down(0);
+        assert_eq!(app.log_scrolls[0], 2);
+        app.scroll_pane_up(0);
+        assert_eq!(app.log_scrolls[0], 1);
+        app.scroll_pane_up(0);
+        assert_eq!(app.log_scrolls[0], 0);
+        app.scroll_pane_up(0); // doesn't go below 0
+        assert_eq!(app.log_scrolls[0], 0);
 
-        app.scroll_right_down();
-        assert_eq!(app.log_scroll_right, 1);
-        app.scroll_right_up();
-        assert_eq!(app.log_scroll_right, 0);
-        app.scroll_right_up();
-        assert_eq!(app.log_scroll_right, 0);
+        app.scroll_pane_down(1);
+        assert_eq!(app.log_scrolls[1], 1);
+        app.scroll_pane_up(1);
+        assert_eq!(app.log_scrolls[1], 0);
+        app.scroll_pane_up(1);
+        assert_eq!(app.log_scrolls[1], 0);
     }
 
     #[test]
     fn test_navigation_resets_log_scroll() {
         let mut app = make_app(&["a", "b", "c"]);
-        app.log_scroll_left = 5;
-        app.log_scroll_right = 3;
+        app.log_scrolls[0] = 5;
+        app.log_scrolls[1] = 3;
         app.select_next();
-        assert_eq!(app.log_scroll_left, 0);
-        assert_eq!(app.log_scroll_right, 0);
+        assert_eq!(app.log_scrolls[0], 0);
+        assert_eq!(app.log_scrolls[1], 0);
 
-        app.log_scroll_left = 5;
-        app.log_scroll_right = 3;
+        app.log_scrolls[0] = 5;
+        app.log_scrolls[1] = 3;
         app.select_prev();
-        assert_eq!(app.log_scroll_left, 0);
-        assert_eq!(app.log_scroll_right, 0);
+        assert_eq!(app.log_scrolls[0], 0);
+        assert_eq!(app.log_scrolls[1], 0);
 
-        app.log_scroll_left = 5;
-        app.log_scroll_right = 3;
+        app.log_scrolls[0] = 5;
+        app.log_scrolls[1] = 3;
         app.select_first();
-        assert_eq!(app.log_scroll_left, 0);
-        assert_eq!(app.log_scroll_right, 0);
+        assert_eq!(app.log_scrolls[0], 0);
+        assert_eq!(app.log_scrolls[1], 0);
 
-        app.log_scroll_left = 5;
-        app.log_scroll_right = 3;
+        app.log_scrolls[0] = 5;
+        app.log_scrolls[1] = 3;
         app.select_last();
-        assert_eq!(app.log_scroll_left, 0);
-        assert_eq!(app.log_scroll_right, 0);
+        assert_eq!(app.log_scrolls[0], 0);
+        assert_eq!(app.log_scrolls[1], 0);
     }
 
     #[test]
@@ -510,6 +626,7 @@ mod tests {
         let mut app = make_app(&["a", "b"]);
         app.handle_docker_event(RunEvent::Started {
             project_key: "a".to_string(),
+            worker_slot: 0,
         });
         assert_eq!(app.projects[0].status, ProjectStatus::Running);
         assert_eq!(app.projects[1].status, ProjectStatus::Queued);
@@ -759,6 +876,7 @@ mod tests {
 
         app.handle_docker_event(RunEvent::Started {
             project_key: "a".to_string(),
+            worker_slot: 0,
         });
         assert_eq!(app.projects[0].status, ProjectStatus::Running);
 
@@ -818,6 +936,7 @@ mod tests {
         // Should not panic
         app.handle_docker_event(RunEvent::Started {
             project_key: "nonexistent".to_string(),
+            worker_slot: 0,
         });
         app.handle_docker_event(RunEvent::Output {
             project_key: "nonexistent".to_string(),

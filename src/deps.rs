@@ -631,6 +631,7 @@ services:
             last_scan: "2024-01-01T00:00:00Z".to_string(),
             version: "2.0.0".to_string(),
             projects: project_map,
+            layout: crate::config::LayoutConfig::default(),
         }
     }
 

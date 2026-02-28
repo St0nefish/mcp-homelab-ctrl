@@ -3,11 +3,44 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+fn default_columns() -> usize {
+    2
+}
+
+fn default_rows() -> usize {
+    1
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LayoutConfig {
+    #[serde(default = "default_columns")]
+    pub columns: usize,
+    #[serde(default = "default_rows")]
+    pub rows: usize,
+}
+
+impl Default for LayoutConfig {
+    fn default() -> Self {
+        Self {
+            columns: default_columns(),
+            rows: default_rows(),
+        }
+    }
+}
+
+impl LayoutConfig {
+    pub fn panes(&self) -> usize {
+        self.columns * self.rows
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Config {
     pub last_scan: String,
     pub version: String,
     pub projects: BTreeMap<String, Project>,
+    #[serde(default)]
+    pub layout: LayoutConfig,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -91,6 +124,7 @@ mod tests {
             last_scan: "2024-01-15T10:30:00Z".to_string(),
             version: "2.0.0".to_string(),
             projects,
+            layout: LayoutConfig::default(),
         }
     }
 
@@ -170,5 +204,47 @@ mod tests {
     fn test_find_config_returns_none() {
         let tmp = TempDir::new().unwrap();
         assert!(find_config(tmp.path()).is_none());
+    }
+
+    #[test]
+    fn test_layout_config_defaults() {
+        let layout = LayoutConfig::default();
+        assert_eq!(layout.columns, 2);
+        assert_eq!(layout.rows, 1);
+        assert_eq!(layout.panes(), 2);
+    }
+
+    #[test]
+    fn test_layout_config_panes() {
+        let layout = LayoutConfig {
+            columns: 3,
+            rows: 2,
+        };
+        assert_eq!(layout.panes(), 6);
+    }
+
+    #[test]
+    fn test_config_without_layout_deserializes() {
+        let json = r#"{
+            "last_scan": "2024-01-15T10:30:00Z",
+            "version": "2.0.0",
+            "projects": {}
+        }"#;
+        let config: Config = serde_json::from_str(json).unwrap();
+        assert_eq!(config.layout.columns, 2);
+        assert_eq!(config.layout.rows, 1);
+    }
+
+    #[test]
+    fn test_config_with_layout_deserializes() {
+        let json = r#"{
+            "last_scan": "2024-01-15T10:30:00Z",
+            "version": "2.0.0",
+            "projects": {},
+            "layout": {"columns": 3, "rows": 2}
+        }"#;
+        let config: Config = serde_json::from_str(json).unwrap();
+        assert_eq!(config.layout.columns, 3);
+        assert_eq!(config.layout.rows, 2);
     }
 }
