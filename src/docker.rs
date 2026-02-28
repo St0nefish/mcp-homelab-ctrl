@@ -27,7 +27,7 @@ impl ComposeCmd {
             ComposeCmd::Down => vec!["down"],
             ComposeCmd::Restart => vec!["restart"],
             ComposeCmd::Rm => vec!["rm", "-f"],
-            ComposeCmd::Rmi => vec!["down", "--rmi", "local"],
+            ComposeCmd::Rmi => vec!["down", "--rmi", "all"],
         }
     }
 
@@ -218,7 +218,7 @@ mod tests {
         assert_eq!(ComposeCmd::Down.args(), vec!["down"]);
         assert_eq!(ComposeCmd::Restart.args(), vec!["restart"]);
         assert_eq!(ComposeCmd::Rm.args(), vec!["rm", "-f"]);
-        assert_eq!(ComposeCmd::Rmi.args(), vec!["down", "--rmi", "local"]);
+        assert_eq!(ComposeCmd::Rmi.args(), vec!["down", "--rmi", "all"]);
     }
 
     #[test]
