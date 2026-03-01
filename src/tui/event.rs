@@ -1,6 +1,6 @@
 use crate::runner::RunEvent;
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyModifiers};
-use std::time::Duration;
+use crossterm::event::{EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use futures::StreamExt;
 use tokio::sync::mpsc;
 
 pub enum AppEvent {
@@ -10,26 +10,28 @@ pub enum AppEvent {
 }
 
 /// Poll for the next event: docker events take priority, then keyboard, then tick.
-pub async fn next_event(docker_rx: &mut mpsc::Receiver<RunEvent>) -> AppEvent {
+pub async fn next_event(
+    docker_rx: &mut mpsc::Receiver<RunEvent>,
+    input_stream: &mut EventStream,
+) -> AppEvent {
     tokio::select! {
         biased;
 
         Some(docker_event) = docker_rx.recv() => {
             AppEvent::Docker(docker_event)
         }
-        _ = tokio::time::sleep(Duration::from_millis(100)) => {
-            // Drain all pending input events to prevent queue flooding from
-            // touchpad scroll. Mouse events coalesce (keep last), but key
-            // events break immediately so we never swallow keystrokes.
-            let mut last_event = None;
-            while event::poll(Duration::ZERO).unwrap_or(false) {
-                match event::read() {
-                    Ok(Event::Key(key)) => { last_event = Some(AppEvent::Key(key)); break; }
-                    Ok(Event::Mouse(_)) => { /* ignore mouse events */ }
-                    _ => {}
+        maybe_event = input_stream.next() => {
+            match maybe_event {
+                Some(Ok(crossterm::event::Event::Key(key)))
+                    if key.kind == KeyEventKind::Press =>
+                {
+                    AppEvent::Key(key)
                 }
+                _ => AppEvent::Tick,
             }
-            last_event.unwrap_or(AppEvent::Tick)
+        }
+        _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {
+            AppEvent::Tick
         }
     }
 }
@@ -93,7 +95,7 @@ pub fn handle_key(app: &mut super::App, key: KeyEvent) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crossterm::event::{KeyEventKind, KeyEventState};
+    use crossterm::event::KeyEventState;
 
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent {

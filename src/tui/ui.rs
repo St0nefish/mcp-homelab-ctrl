@@ -10,13 +10,15 @@ use ratatui::Frame;
 use super::widgets::{format_duration, format_progress, status_icon, status_style};
 use super::{App, FocusPane, ProjectStatus};
 
-pub fn draw(frame: &mut Frame, app: &App) {
+pub fn draw(frame: &mut Frame, app: &mut App) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Percentage(60), Constraint::Min(5)])
         .split(frame.area());
 
     if app.is_complete() {
+        let visible_height = chunks[0].height.saturating_sub(2) as usize;
+        app.pane_visible_heights[0] = visible_height;
         draw_single_log_pane(
             frame,
             app,
@@ -35,7 +37,7 @@ pub fn draw(frame: &mut Frame, app: &App) {
     }
 }
 
-fn draw_log_panes(frame: &mut Frame, app: &App, area: Rect) {
+fn draw_log_panes(frame: &mut Frame, app: &mut App, area: Rect) {
     let rows = app.layout_rows;
     let cols = app.layout_columns;
 
@@ -63,6 +65,10 @@ fn draw_log_panes(frame: &mut Frame, app: &App, area: Rect) {
             let project_index = app.pane_project_index(pane_idx);
             let scroll = app.log_scrolls.get(pane_idx).copied().unwrap_or(0);
             let is_focused = app.focus == FocusPane::Log(pane_idx);
+            let visible_height = col_areas[col].height.saturating_sub(2) as usize;
+            if pane_idx < app.pane_visible_heights.len() {
+                app.pane_visible_heights[pane_idx] = visible_height;
+            }
 
             draw_single_log_pane(
                 frame,

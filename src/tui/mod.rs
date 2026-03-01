@@ -63,6 +63,8 @@ pub struct App {
     pub pane_targets: Vec<Option<usize>>,
     pub layout_columns: usize,
     pub layout_rows: usize,
+    /// Last known visible height per pane (updated each render), used to clamp scroll.
+    pub pane_visible_heights: Vec<usize>,
 }
 
 impl App {
@@ -102,6 +104,7 @@ impl App {
             pane_targets: vec![None; pane_count],
             layout_columns,
             layout_rows,
+            pane_visible_heights: vec![0; pane_count],
         }
     }
 
@@ -376,10 +379,29 @@ impl App {
         None
     }
 
+    /// Clamp scroll offset for a pane so it doesn't exceed content.
+    /// Only clamps after the first render (when visible height is known).
+    fn clamp_scroll(&mut self, pane: usize) {
+        let visible = self.pane_visible_heights.get(pane).copied().unwrap_or(0);
+        if visible == 0 {
+            return; // Haven't rendered yet, can't clamp
+        }
+        let project_idx = self.pane_project_index(pane);
+        let total_lines = project_idx
+            .and_then(|i| self.projects.get(i))
+            .map(|p| p.output_lines.len())
+            .unwrap_or(0);
+        let max = total_lines.saturating_sub(visible);
+        if let Some(s) = self.log_scrolls.get_mut(pane) {
+            *s = (*s).min(max);
+        }
+    }
+
     pub fn scroll_pane_down(&mut self, pane: usize) {
         if let Some(s) = self.log_scrolls.get_mut(pane) {
             *s += 3;
         }
+        self.clamp_scroll(pane);
     }
 
     pub fn scroll_pane_up(&mut self, pane: usize) {
@@ -392,6 +414,7 @@ impl App {
         if let Some(s) = self.log_scrolls.get_mut(pane) {
             *s += 15;
         }
+        self.clamp_scroll(pane);
     }
 
     pub fn scroll_pane_up_page(&mut self, pane: usize) {
@@ -633,6 +656,43 @@ mod tests {
         assert_eq!(app.log_scrolls[0], 0);
         app.scroll_pane_up_page(0); // doesn't go below 0
         assert_eq!(app.log_scrolls[0], 0);
+    }
+
+    #[test]
+    fn test_scroll_clamps_at_content_boundary() {
+        let mut app = make_app(&["a"]);
+        // Simulate 10 output lines and a visible height of 5
+        for i in 0..10 {
+            app.projects[0].output_lines.push(OutputLine {
+                text: format!("line {}", i),
+                is_stderr: false,
+                timestamp: Instant::now(),
+            });
+        }
+        app.pane_visible_heights[0] = 5;
+        // max_scroll = 10 - 5 = 5
+        app.scroll_pane_down(0);
+        assert_eq!(app.log_scrolls[0], 3);
+        app.scroll_pane_down(0);
+        assert_eq!(app.log_scrolls[0], 5); // clamped at max, not 6
+        app.scroll_pane_down(0);
+        assert_eq!(app.log_scrolls[0], 5); // stays clamped
+    }
+
+    #[test]
+    fn test_scroll_page_clamps_at_content_boundary() {
+        let mut app = make_app(&["a"]);
+        for i in 0..20 {
+            app.projects[0].output_lines.push(OutputLine {
+                text: format!("line {}", i),
+                is_stderr: false,
+                timestamp: Instant::now(),
+            });
+        }
+        app.pane_visible_heights[0] = 10;
+        // max_scroll = 20 - 10 = 10
+        app.scroll_pane_down_page(0);
+        assert_eq!(app.log_scrolls[0], 10); // clamped at max, not 15
     }
 
     #[test]

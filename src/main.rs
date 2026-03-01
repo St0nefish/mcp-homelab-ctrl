@@ -372,7 +372,7 @@ async fn handle_home(
 fn run_home_tui(
     projects: Vec<(String, PathBuf)>,
 ) -> Result<Option<tui::home::HomeSelection>> {
-    use crossterm::event::{self, Event};
+    use crossterm::event::{self, Event, KeyEventKind};
     use crossterm::{
         execute,
         terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
@@ -395,6 +395,7 @@ fn run_home_tui(
 
         if event::poll(std::time::Duration::from_millis(100))?
             && let Event::Key(key) = event::read()?
+            && key.kind == KeyEventKind::Press
         {
             handle_home_key(&mut app, key);
         }
@@ -449,12 +450,13 @@ async fn run_tui(
     let mut terminal = Terminal::new(backend)?;
 
     let mut app = App::new(project_keys, command_label, rx, concurrency, layout.columns, layout.rows);
+    let mut input_stream = crossterm::event::EventStream::new();
 
     // Main TUI loop
     let result: Result<bool> = loop {
-        terminal.draw(|f| draw(f, &app))?;
+        terminal.draw(|f| draw(f, &mut app))?;
 
-        match next_event(&mut app.event_rx).await {
+        match next_event(&mut app.event_rx, &mut input_stream).await {
             AppEvent::Key(key) => {
                 if handle_key(&mut app, key) {
                     break Ok(app.mode == tui::AppMode::BackToHome);
