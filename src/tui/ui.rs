@@ -177,12 +177,12 @@ fn draw_project_table(frame: &mut Frame, app: &App, area: Rect) {
         let failed = app.failed_count();
         if failed == 0 {
             format!(
-                "{} — Complete: all {} succeeded — {} — j/k: navigate  J/K: scroll  b: back  q: quit",
+                "{} — Complete: all {} succeeded — {} — j/k: navigate  J/K: scroll  Tab: focus  b: back  q: quit",
                 app.command_label, succeeded, elapsed
             )
         } else {
             format!(
-                "{} — Complete: {} succeeded, {} failed — {} — j/k: navigate  J/K: scroll  b: back  q: quit",
+                "{} — Complete: {} succeeded, {} failed — {} — j/k: navigate  J/K: scroll  Tab: focus  b: back  q: quit",
                 app.command_label, succeeded, failed, elapsed
             )
         }
