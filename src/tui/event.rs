@@ -1,11 +1,10 @@
 use crate::runner::RunEvent;
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyModifiers};
 use std::time::Duration;
 use tokio::sync::mpsc;
 
 pub enum AppEvent {
     Key(KeyEvent),
-    Mouse(MouseEvent),
     Tick,
     Docker(RunEvent),
 }
@@ -26,23 +25,13 @@ pub async fn next_event(docker_rx: &mut mpsc::Receiver<RunEvent>) -> AppEvent {
             while event::poll(Duration::ZERO).unwrap_or(false) {
                 match event::read() {
                     Ok(Event::Key(key)) => { last_event = Some(AppEvent::Key(key)); break; }
-                    Ok(Event::Mouse(mouse)) => { last_event = Some(AppEvent::Mouse(mouse)); }
+                    Ok(Event::Mouse(_)) => { /* ignore mouse events */ }
                     _ => {}
                 }
             }
             last_event.unwrap_or(AppEvent::Tick)
         }
     }
-}
-
-/// Handle a mouse event, returning true if the app should quit.
-pub fn handle_mouse(app: &mut super::App, mouse: MouseEvent) -> bool {
-    match mouse.kind {
-        MouseEventKind::ScrollDown => app.scroll_pane_down(0),
-        MouseEventKind::ScrollUp => app.scroll_pane_up(0),
-        _ => {}
-    }
-    false
 }
 
 /// Handle a key event, returning true if the app should quit.
@@ -52,6 +41,15 @@ pub fn handle_key(app: &mut super::App, key: KeyEvent) -> bool {
     // Ctrl-C always quits
     if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
         return true;
+    }
+
+    // Ctrl-d / Ctrl-u for page scroll
+    if key.modifiers.contains(KeyModifiers::CONTROL) {
+        match key.code {
+            KeyCode::Char('d') => { app.scroll_focused_down_page(); return false; }
+            KeyCode::Char('u') => { app.scroll_focused_up_page(); return false; }
+            _ => {}
+        }
     }
 
     // Dismiss info popup on Esc or 'i'
@@ -81,6 +79,8 @@ pub fn handle_key(app: &mut super::App, key: KeyEvent) -> bool {
         KeyCode::Char('K') => app.scroll_focused_up(),
         KeyCode::Char('g') | KeyCode::Home => app.select_first(),
         KeyCode::Char('G') | KeyCode::End => app.select_last(),
+        KeyCode::PageDown => app.scroll_focused_down_page(),
+        KeyCode::PageUp => app.scroll_focused_up_page(),
         KeyCode::Char('n') => app.select_next_running(),
         KeyCode::Char('i') => app.show_info = true,
         KeyCode::Tab | KeyCode::Enter => app.cycle_focus(),
@@ -211,7 +211,7 @@ mod tests {
         let mut app = make_app(&["a", "b"]);
         app.focus = super::super::FocusPane::Log(0);
         handle_key(&mut app, key(KeyCode::Char('j')));
-        assert_eq!(app.log_scrolls[0], 1);
+        assert_eq!(app.log_scrolls[0], 3); // scrolls 3 lines per keystroke
         assert_eq!(app.selected_index, 0); // didn't move selection
         handle_key(&mut app, key(KeyCode::Char('k')));
         assert_eq!(app.log_scrolls[0], 0);
@@ -222,7 +222,7 @@ mod tests {
         let mut app = make_app(&["a", "b"]);
         app.focus = super::super::FocusPane::Log(1);
         handle_key(&mut app, key(KeyCode::Char('j')));
-        assert_eq!(app.log_scrolls[1], 1);
+        assert_eq!(app.log_scrolls[1], 3); // scrolls 3 lines per keystroke
         assert_eq!(app.selected_index, 0);
         handle_key(&mut app, key(KeyCode::Char('k')));
         assert_eq!(app.log_scrolls[1], 0);
@@ -234,16 +234,50 @@ mod tests {
         // Table focused: J/K scroll pane 0
         assert_eq!(app.focus, super::super::FocusPane::Table);
         handle_key(&mut app, key(KeyCode::Char('J')));
-        assert_eq!(app.log_scrolls[0], 1);
+        assert_eq!(app.log_scrolls[0], 3);
         handle_key(&mut app, key(KeyCode::Char('K')));
         assert_eq!(app.log_scrolls[0], 0);
 
         // Log(1) focused: J/K scroll pane 1
         app.focus = super::super::FocusPane::Log(1);
         handle_key(&mut app, key(KeyCode::Char('J')));
-        assert_eq!(app.log_scrolls[1], 1);
+        assert_eq!(app.log_scrolls[1], 3);
         handle_key(&mut app, key(KeyCode::Char('K')));
         assert_eq!(app.log_scrolls[1], 0);
+    }
+
+    #[test]
+    fn test_page_down_scrolls_15() {
+        let mut app = make_app(&["a"]);
+        app.focus = super::super::FocusPane::Log(0);
+        handle_key(&mut app, key(KeyCode::PageDown));
+        assert_eq!(app.log_scrolls[0], 15);
+    }
+
+    #[test]
+    fn test_page_up_scrolls_15() {
+        let mut app = make_app(&["a"]);
+        app.focus = super::super::FocusPane::Log(0);
+        app.log_scrolls[0] = 20;
+        handle_key(&mut app, key(KeyCode::PageUp));
+        assert_eq!(app.log_scrolls[0], 5);
+    }
+
+    #[test]
+    fn test_ctrl_d_scrolls_page_down() {
+        let mut app = make_app(&["a"]);
+        app.focus = super::super::FocusPane::Log(0);
+        handle_key(&mut app, key_with_mods(KeyCode::Char('d'), KeyModifiers::CONTROL));
+        assert_eq!(app.log_scrolls[0], 15);
+    }
+
+    #[test]
+    fn test_ctrl_u_scrolls_page_up() {
+        let mut app = make_app(&["a"]);
+        app.focus = super::super::FocusPane::Log(0);
+        app.log_scrolls[0] = 20;
+        handle_key(&mut app, key_with_mods(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        assert_eq!(app.log_scrolls[0], 5);
     }
 
     #[test]
@@ -324,28 +358,4 @@ mod tests {
         assert!(quit);
     }
 
-    fn mouse(kind: MouseEventKind) -> MouseEvent {
-        MouseEvent {
-            kind,
-            column: 0,
-            row: 0,
-            modifiers: KeyModifiers::NONE,
-        }
-    }
-
-    #[test]
-    fn test_mouse_scroll_down_increments() {
-        let mut app = make_app(&["a"]);
-        assert_eq!(app.log_scrolls[0], 0);
-        handle_mouse(&mut app, mouse(MouseEventKind::ScrollDown));
-        assert_eq!(app.log_scrolls[0], 1);
-    }
-
-    #[test]
-    fn test_mouse_scroll_up_doesnt_underflow() {
-        let mut app = make_app(&["a"]);
-        assert_eq!(app.log_scrolls[0], 0);
-        handle_mouse(&mut app, mouse(MouseEventKind::ScrollUp));
-        assert_eq!(app.log_scrolls[0], 0);
-    }
 }

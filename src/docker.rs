@@ -84,6 +84,8 @@ pub async fn run_compose(
         .args(["compose", "-f", &filename])
         .args(cmd.args())
         .current_dir(work_dir)
+        .env("COMPOSE_PROGRESS", "plain")
+        .env("COMPOSE_ANSI", "never")
         .output()
         .await?;
 
@@ -122,6 +124,8 @@ pub async fn run_compose_streaming(
         .args(["compose", "-f", &filename])
         .args(cmd.args())
         .current_dir(work_dir)
+        .env("COMPOSE_PROGRESS", "plain")
+        .env("COMPOSE_ANSI", "never")
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()?;
@@ -138,7 +142,8 @@ pub async fn run_compose_streaming(
             let mut lines = Vec::new();
             if let Some(stdout) = stdout {
                 let mut reader = BufReader::new(stdout).lines();
-                while let Ok(Some(line)) = reader.next_line().await {
+                while let Ok(Some(raw_line)) = reader.next_line().await {
+                    let line = raw_line.trim_end_matches('\r').to_string();
                     let _ = tx2.send(super::runner::RunEvent::Output {
                         project_key: key.clone(),
                         line: line.clone(),
@@ -157,7 +162,8 @@ pub async fn run_compose_streaming(
             let mut lines = Vec::new();
             if let Some(stderr) = stderr {
                 let mut reader = BufReader::new(stderr).lines();
-                while let Ok(Some(line)) = reader.next_line().await {
+                while let Ok(Some(raw_line)) = reader.next_line().await {
+                    let line = raw_line.trim_end_matches('\r').to_string();
                     let _ = tx.send(super::runner::RunEvent::Output {
                         project_key: key.clone(),
                         line: line.clone(),

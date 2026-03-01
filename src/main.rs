@@ -422,13 +422,12 @@ async fn run_tui(
     layout: &LayoutConfig,
 ) -> Result<bool> {
     use crossterm::{
-        event::{EnableMouseCapture, DisableMouseCapture},
         execute,
         terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
     };
     use ratatui::backend::CrosstermBackend;
     use ratatui::Terminal;
-    use tui::event::{AppEvent, handle_key, handle_mouse, next_event};
+    use tui::event::{AppEvent, handle_key, next_event};
     use tui::ui::draw;
     use tui::App;
 
@@ -445,7 +444,7 @@ async fn run_tui(
     // Setup terminal
     enable_raw_mode()?;
     let mut stdout = std::io::stdout();
-    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
+    execute!(stdout, EnterAlternateScreen)?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
@@ -461,9 +460,6 @@ async fn run_tui(
                     break Ok(app.mode == tui::AppMode::BackToHome);
                 }
             }
-            AppEvent::Mouse(mouse) => {
-                handle_mouse(&mut app, mouse);
-            }
             AppEvent::Docker(event) => {
                 app.handle_docker_event(event);
             }
@@ -473,7 +469,7 @@ async fn run_tui(
 
     // Cleanup terminal
     disable_raw_mode()?;
-    execute!(terminal.backend_mut(), DisableMouseCapture, LeaveAlternateScreen)?;
+    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
     terminal.show_cursor()?;
 
     // Wait for runner to finish

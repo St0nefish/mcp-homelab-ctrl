@@ -378,13 +378,25 @@ impl App {
 
     pub fn scroll_pane_down(&mut self, pane: usize) {
         if let Some(s) = self.log_scrolls.get_mut(pane) {
-            *s += 1;
+            *s += 3;
         }
     }
 
     pub fn scroll_pane_up(&mut self, pane: usize) {
         if let Some(s) = self.log_scrolls.get_mut(pane) {
-            *s = s.saturating_sub(1);
+            *s = s.saturating_sub(3);
+        }
+    }
+
+    pub fn scroll_pane_down_page(&mut self, pane: usize) {
+        if let Some(s) = self.log_scrolls.get_mut(pane) {
+            *s += 15;
+        }
+    }
+
+    pub fn scroll_pane_up_page(&mut self, pane: usize) {
+        if let Some(s) = self.log_scrolls.get_mut(pane) {
+            *s = s.saturating_sub(15);
         }
     }
 
@@ -399,6 +411,20 @@ impl App {
         match self.focus {
             FocusPane::Table => self.scroll_pane_up(0),
             FocusPane::Log(n) => self.scroll_pane_up(n),
+        }
+    }
+
+    pub fn scroll_focused_down_page(&mut self) {
+        match self.focus {
+            FocusPane::Table => self.scroll_pane_down_page(0),
+            FocusPane::Log(n) => self.scroll_pane_down_page(n),
+        }
+    }
+
+    pub fn scroll_focused_up_page(&mut self) {
+        match self.focus {
+            FocusPane::Table => self.scroll_pane_up_page(0),
+            FocusPane::Log(n) => self.scroll_pane_up_page(n),
         }
     }
 }
@@ -576,22 +602,37 @@ mod tests {
         assert_eq!(app.log_scrolls[1], 0);
 
         app.scroll_pane_down(0);
-        assert_eq!(app.log_scrolls[0], 1);
+        assert_eq!(app.log_scrolls[0], 3);
         app.scroll_pane_down(0);
-        assert_eq!(app.log_scrolls[0], 2);
+        assert_eq!(app.log_scrolls[0], 6);
         app.scroll_pane_up(0);
-        assert_eq!(app.log_scrolls[0], 1);
+        assert_eq!(app.log_scrolls[0], 3);
         app.scroll_pane_up(0);
         assert_eq!(app.log_scrolls[0], 0);
         app.scroll_pane_up(0); // doesn't go below 0
         assert_eq!(app.log_scrolls[0], 0);
 
         app.scroll_pane_down(1);
-        assert_eq!(app.log_scrolls[1], 1);
+        assert_eq!(app.log_scrolls[1], 3);
         app.scroll_pane_up(1);
         assert_eq!(app.log_scrolls[1], 0);
         app.scroll_pane_up(1);
         assert_eq!(app.log_scrolls[1], 0);
+    }
+
+    #[test]
+    fn test_scroll_pane_page() {
+        let mut app = make_app(&["a"]);
+        app.scroll_pane_down_page(0);
+        assert_eq!(app.log_scrolls[0], 15);
+        app.scroll_pane_down_page(0);
+        assert_eq!(app.log_scrolls[0], 30);
+        app.scroll_pane_up_page(0);
+        assert_eq!(app.log_scrolls[0], 15);
+        app.scroll_pane_up_page(0);
+        assert_eq!(app.log_scrolls[0], 0);
+        app.scroll_pane_up_page(0); // doesn't go below 0
+        assert_eq!(app.log_scrolls[0], 0);
     }
 
     #[test]
