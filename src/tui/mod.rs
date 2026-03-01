@@ -38,15 +38,53 @@ pub struct OutputLine {
     pub timestamp: Instant,
 }
 
+#[derive(Debug, Clone)]
+pub struct LayerProgress {
+    pub id: String,
+    pub phase: String,
+    pub current: u64,
+    pub total: u64,
+    pub percent: u8,
+    pub done: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ImageProgress {
+    pub image_ref: String,
+    pub layers: Vec<LayerProgress>,
+    pub done: bool,
+    pub phase: String,
+}
+
 #[derive(Debug)]
 pub struct ProjectState {
     pub key: String,
     pub status: ProjectStatus,
     pub output_lines: Vec<OutputLine>,
+    pub image_progress: Vec<ImageProgress>,
     pub duration: Option<Duration>,
     pub containers_affected: usize,
     pub worker_slot: Option<usize>,
     pub started_at: Option<Instant>,
+}
+
+impl ProjectState {
+    /// Total line count for the log/progress view, used for scroll clamping.
+    pub fn progress_line_count(&self) -> usize {
+        if self.image_progress.is_empty() {
+            return self.output_lines.len();
+        }
+        let mut count = 0;
+        for img in &self.image_progress {
+            count += 1; // image header line
+            if !img.done {
+                count += img.layers.len(); // one line per active layer
+            }
+        }
+        // Also count any raw output lines
+        count += self.output_lines.len();
+        count
+    }
 }
 
 pub struct App {
@@ -57,6 +95,7 @@ pub struct App {
     pub focus: FocusPane,
     pub command_label: String,
     pub start_time: Instant,
+    pub completed_at: Option<Instant>,
     pub event_rx: mpsc::Receiver<RunEvent>,
     pub show_info: bool,
     pub concurrency: usize,
@@ -83,6 +122,7 @@ impl App {
                 key,
                 status: ProjectStatus::Queued,
                 output_lines: Vec::new(),
+                image_progress: Vec::new(),
                 duration: None,
                 containers_affected: 0,
                 worker_slot: None,
@@ -98,6 +138,7 @@ impl App {
             focus: FocusPane::Table,
             command_label,
             start_time: Instant::now(),
+            completed_at: None,
             event_rx,
             show_info: false,
             concurrency,
@@ -242,6 +283,77 @@ impl App {
                     self.update_pane_target(idx);
                 }
             }
+            RunEvent::Progress {
+                project_key,
+                id,
+                parent_id,
+                status,
+                text,
+                current,
+                total,
+                percent,
+            } => {
+                if let Some(project) = self.find_project_mut(&project_key) {
+                    let done = status == "Done";
+                    match parent_id {
+                        None => {
+                            // Image/container-level event
+                            if let Some(img) = project
+                                .image_progress
+                                .iter_mut()
+                                .find(|i| i.image_ref == id)
+                            {
+                                img.phase = text;
+                                img.done = done;
+                            } else {
+                                project.image_progress.push(ImageProgress {
+                                    image_ref: id,
+                                    layers: Vec::new(),
+                                    done,
+                                    phase: text,
+                                });
+                            }
+                        }
+                        Some(parent) => {
+                            // Layer-level event — find or create parent image
+                            let img = if let Some(pos) = project
+                                .image_progress
+                                .iter()
+                                .position(|i| i.image_ref == parent)
+                            {
+                                &mut project.image_progress[pos]
+                            } else {
+                                project.image_progress.push(ImageProgress {
+                                    image_ref: parent,
+                                    layers: Vec::new(),
+                                    done: false,
+                                    phase: String::new(),
+                                });
+                                project.image_progress.last_mut().unwrap()
+                            };
+
+                            if let Some(layer) =
+                                img.layers.iter_mut().find(|l| l.id == id)
+                            {
+                                layer.phase = text;
+                                layer.current = current.unwrap_or(layer.current);
+                                layer.total = total.unwrap_or(layer.total);
+                                layer.percent = percent.unwrap_or(layer.percent);
+                                layer.done = done;
+                            } else {
+                                img.layers.push(LayerProgress {
+                                    id,
+                                    phase: text,
+                                    current: current.unwrap_or(0),
+                                    total: total.unwrap_or(0),
+                                    percent: percent.unwrap_or(0),
+                                    done,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
             RunEvent::Completed { result } => {
                 if let Some(project) = self.find_project_mut(&result.project_key) {
                     project.status = if result.success {
@@ -267,6 +379,7 @@ impl App {
             )
         });
         if all_done {
+            self.completed_at = Some(Instant::now());
             self.mode = AppMode::Complete;
             // If focused on a non-primary log pane, snap back to table
             if let FocusPane::Log(n) = self.focus
@@ -389,7 +502,7 @@ impl App {
         let project_idx = self.pane_project_index(pane);
         let total_lines = project_idx
             .and_then(|i| self.projects.get(i))
-            .map(|p| p.output_lines.len())
+            .map(|p| p.progress_line_count())
             .unwrap_or(0);
         let max = total_lines.saturating_sub(visible);
         if let Some(s) = self.log_scrolls.get_mut(pane) {

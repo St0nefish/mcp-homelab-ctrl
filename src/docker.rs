@@ -5,6 +5,28 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::mpsc;
 
+#[derive(serde::Deserialize)]
+struct DockerProgress {
+    id: String,
+    #[serde(default)]
+    parent_id: Option<String>,
+    status: String,
+    text: String,
+    #[serde(default)]
+    current: Option<u64>,
+    #[serde(default)]
+    total: Option<u64>,
+    #[serde(default)]
+    percent: Option<u8>,
+}
+
+#[derive(serde::Deserialize)]
+struct DockerWarning {
+    #[allow(dead_code)]
+    level: String,
+    msg: String,
+}
+
 #[derive(Debug, Clone)]
 pub enum ComposeCmd {
     Pull,
@@ -121,11 +143,9 @@ pub async fn run_compose_streaming(
         .to_string();
 
     let mut child = Command::new("docker")
-        .args(["compose", "-f", &filename])
+        .args(["compose", "--progress", "json", "-f", &filename])
         .args(cmd.args())
         .current_dir(work_dir)
-        .env("COMPOSE_PROGRESS", "plain")
-        .env("COMPOSE_ANSI", "never")
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()?;
@@ -144,11 +164,7 @@ pub async fn run_compose_streaming(
                 let mut reader = BufReader::new(stdout).lines();
                 while let Ok(Some(raw_line)) = reader.next_line().await {
                     let line = raw_line.trim_end_matches('\r').to_string();
-                    let _ = tx2.send(super::runner::RunEvent::Output {
-                        project_key: key.clone(),
-                        line: line.clone(),
-                        is_stderr: false,
-                    }).await;
+                    send_parsed_line(&tx2, &key, &line, false).await;
                     lines.push(line);
                 }
             }
@@ -164,11 +180,7 @@ pub async fn run_compose_streaming(
                 let mut reader = BufReader::new(stderr).lines();
                 while let Ok(Some(raw_line)) = reader.next_line().await {
                     let line = raw_line.trim_end_matches('\r').to_string();
-                    let _ = tx.send(super::runner::RunEvent::Output {
-                        project_key: key.clone(),
-                        line: line.clone(),
-                        is_stderr: true,
-                    }).await;
+                    send_parsed_line(&tx, &key, &line, true).await;
                     lines.push(line);
                 }
             }
@@ -182,7 +194,7 @@ pub async fn run_compose_streaming(
 
     let stdout_str = stdout_lines.join("\n");
     let stderr_str = stderr_lines.join("\n");
-    let containers = parse_affected_containers(&stdout_str, &stderr_str, cmd);
+    let containers = parse_affected_containers_json(&stdout_str, &stderr_str, cmd);
 
     Ok(ComposeResult {
         project_key: project_key.to_string(),
@@ -195,6 +207,71 @@ pub async fn run_compose_streaming(
     })
 }
 
+/// Parse a single line from docker compose output and send as the appropriate RunEvent.
+async fn send_parsed_line(
+    tx: &mpsc::Sender<super::runner::RunEvent>,
+    project_key: &str,
+    line: &str,
+    is_stderr: bool,
+) {
+    if let Ok(progress) = serde_json::from_str::<DockerProgress>(line) {
+        let _ = tx
+            .send(super::runner::RunEvent::Progress {
+                project_key: project_key.to_string(),
+                id: progress.id,
+                parent_id: progress.parent_id,
+                status: progress.status,
+                text: progress.text,
+                current: progress.current,
+                total: progress.total,
+                percent: progress.percent,
+            })
+            .await;
+    } else if let Ok(warning) = serde_json::from_str::<DockerWarning>(line) {
+        let _ = tx
+            .send(super::runner::RunEvent::Output {
+                project_key: project_key.to_string(),
+                line: warning.msg,
+                is_stderr,
+            })
+            .await;
+    } else if !line.is_empty() {
+        let _ = tx
+            .send(super::runner::RunEvent::Output {
+                project_key: project_key.to_string(),
+                line: line.to_string(),
+                is_stderr,
+            })
+            .await;
+    }
+}
+
+/// Parse affected containers from JSON progress output (used by streaming/TUI mode).
+fn parse_affected_containers_json(stdout: &str, stderr: &str, cmd: &ComposeCmd) -> usize {
+    let terminal_texts: &[&str] = match cmd {
+        ComposeCmd::Pull => &["Pulled"],
+        ComposeCmd::Up | ComposeCmd::Rebuild => &["Started", "Created"],
+        ComposeCmd::Stop => &["Stopped"],
+        ComposeCmd::Down => &["Stopped", "Removed"],
+        ComposeCmd::Restart => &["Started"],
+        ComposeCmd::Rm => &["Removed"],
+        ComposeCmd::Rmi => &["Removed"],
+    };
+
+    let mut count = 0;
+    for line in stdout.lines().chain(stderr.lines()) {
+        if let Ok(progress) = serde_json::from_str::<DockerProgress>(line)
+            && progress.status == "Done"
+            && progress.parent_id.is_none()
+            && terminal_texts.contains(&progress.text.as_str())
+        {
+            count += 1;
+        }
+    }
+    count
+}
+
+/// Parse affected containers from plain-text output (used by sequential/non-TUI mode).
 fn parse_affected_containers(stdout: &str, stderr: &str, cmd: &ComposeCmd) -> usize {
     let combined = format!("{}\n{}", stdout, stderr);
     match cmd {

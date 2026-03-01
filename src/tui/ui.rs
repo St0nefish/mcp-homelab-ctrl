@@ -8,7 +8,7 @@ use ratatui::widgets::{
 use ratatui::Frame;
 
 use super::widgets::{format_duration, format_progress, status_icon, status_style};
-use super::{App, FocusPane, ProjectStatus};
+use super::{App, FocusPane, ProjectState, ProjectStatus};
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
     let chunks = Layout::default()
@@ -113,24 +113,7 @@ fn draw_single_log_pane(
 
     let title = format!(" {} — logs ", project.key);
 
-    let lines: Vec<Line> = project
-        .output_lines
-        .iter()
-        .map(|line| {
-            let relative = line.timestamp.duration_since(app.start_time);
-            let ts = format!("[+{:.1}s] ", relative.as_secs_f64());
-            let ts_span = Span::styled(ts, Style::default().fg(Color::DarkGray));
-
-            if line.is_stderr {
-                Line::from(vec![
-                    ts_span,
-                    Span::styled(line.text.clone(), Style::default().fg(Color::Red)),
-                ])
-            } else {
-                Line::from(vec![ts_span, Span::raw(line.text.clone())])
-            }
-        })
-        .collect();
+    let lines = build_log_lines(project, app);
 
     let total_lines = lines.len();
     let visible_height = area.height.saturating_sub(2) as usize;
@@ -173,9 +156,131 @@ fn draw_single_log_pane(
     }
 }
 
+/// Build the display lines for a project's log pane.
+/// If structured progress data is available, render progress gauges; otherwise raw log lines.
+fn build_log_lines<'a>(project: &'a ProjectState, app: &'a App) -> Vec<Line<'a>> {
+    let mut lines: Vec<Line> = Vec::new();
+
+    if !project.image_progress.is_empty() {
+        for img in &project.image_progress {
+            if img.done {
+                // Completed image: single summary line
+                lines.push(Line::from(vec![
+                    Span::styled("  \u{2714} ", Style::default().fg(Color::Green)),
+                    Span::styled(img.image_ref.clone(), Style::default().fg(Color::Green)),
+                    Span::styled(
+                        format!(" — {}", img.phase),
+                        Style::default().fg(Color::DarkGray),
+                    ),
+                ]));
+            } else {
+                // In-progress image: header + per-layer progress
+                lines.push(Line::from(vec![
+                    Span::styled("  \u{25b6} ", Style::default().fg(Color::Yellow)),
+                    Span::styled(
+                        img.image_ref.clone(),
+                        Style::default()
+                            .fg(Color::Yellow)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!(" — {}", img.phase),
+                        Style::default().fg(Color::DarkGray),
+                    ),
+                ]));
+
+                for layer in &img.layers {
+                    if layer.done {
+                        lines.push(Line::from(vec![
+                            Span::styled("    \u{2714} ", Style::default().fg(Color::Green)),
+                            Span::styled(
+                                format!("{}: {}", &layer.id[..layer.id.len().min(12)], layer.phase),
+                                Style::default().fg(Color::DarkGray),
+                            ),
+                        ]));
+                    } else if layer.total > 0 {
+                        let pct = layer.percent.min(100);
+                        let bar = progress_bar(pct, 20);
+                        let size_text = format_bytes(layer.current, layer.total);
+                        lines.push(Line::from(vec![
+                            Span::raw("    "),
+                            Span::styled(
+                                format!("{}: ", &layer.id[..layer.id.len().min(12)]),
+                                Style::default().fg(Color::DarkGray),
+                            ),
+                            Span::styled(bar, Style::default().fg(Color::Cyan)),
+                            Span::styled(
+                                format!(" {:>3}% {}", pct, size_text),
+                                Style::default().fg(Color::White),
+                            ),
+                        ]));
+                    } else {
+                        lines.push(Line::from(vec![
+                            Span::raw("    "),
+                            Span::styled(
+                                format!("{}: {}", &layer.id[..layer.id.len().min(12)], layer.phase),
+                                Style::default().fg(Color::DarkGray),
+                            ),
+                        ]));
+                    }
+                }
+            }
+        }
+    }
+
+    // Append raw output lines
+    for line in &project.output_lines {
+        let relative = line.timestamp.duration_since(app.start_time);
+        let ts = format!("[+{:.1}s] ", relative.as_secs_f64());
+        let ts_span = Span::styled(ts, Style::default().fg(Color::DarkGray));
+
+        if line.is_stderr {
+            lines.push(Line::from(vec![
+                ts_span,
+                Span::styled(line.text.clone(), Style::default().fg(Color::Red)),
+            ]));
+        } else {
+            lines.push(Line::from(vec![ts_span, Span::raw(line.text.clone())]));
+        }
+    }
+
+    lines
+}
+
+/// Render a text-based progress bar of given width.
+fn progress_bar(percent: u8, width: usize) -> String {
+    let filled = (percent as usize * width) / 100;
+    let empty = width.saturating_sub(filled);
+    format!(
+        "[{}{}]",
+        "\u{2588}".repeat(filled),
+        "\u{2591}".repeat(empty)
+    )
+}
+
+/// Format byte sizes for display.
+fn format_bytes(current: u64, total: u64) -> String {
+    fn fmt(bytes: u64) -> String {
+        if bytes >= 1_000_000_000 {
+            format!("{:.1}GB", bytes as f64 / 1_000_000_000.0)
+        } else if bytes >= 1_000_000 {
+            format!("{:.1}MB", bytes as f64 / 1_000_000.0)
+        } else if bytes >= 1_000 {
+            format!("{:.0}KB", bytes as f64 / 1_000.0)
+        } else {
+            format!("{}B", bytes)
+        }
+    }
+    format!("{}/{}", fmt(current), fmt(total))
+}
+
 fn draw_project_table(frame: &mut Frame, app: &App, area: Rect) {
     let (done, total) = app.progress();
-    let elapsed = format_duration(app.start_time.elapsed());
+    let elapsed_duration = app
+        .completed_at
+        .unwrap_or_else(std::time::Instant::now)
+        .duration_since(app.start_time);
+    let elapsed = format_duration(elapsed_duration);
     let progress = format_progress(done, total);
 
     let status_text = if app.is_complete() {
@@ -216,7 +321,10 @@ fn draw_project_table(frame: &mut Frame, app: &App, area: Rect) {
             let style = status_style(&project.status);
 
             let duration_text = match &project.status {
-                ProjectStatus::Running => format_duration(app.start_time.elapsed()),
+                ProjectStatus::Running => {
+                    let elapsed = project.started_at.map(|s| s.elapsed()).unwrap_or_default();
+                    format_duration(elapsed)
+                }
                 _ => project.duration.map(format_duration).unwrap_or_default(),
             };
 

@@ -1,6 +1,6 @@
 use crate::runner::RunEvent;
 use crossterm::event::{EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use futures::StreamExt;
+use futures::{FutureExt, StreamExt};
 use tokio::sync::mpsc;
 
 pub enum AppEvent {
@@ -9,7 +9,17 @@ pub enum AppEvent {
     Docker(RunEvent),
 }
 
+/// Extract a key press from a crossterm event, if applicable.
+fn as_key_press(event: &crossterm::event::Event) -> Option<KeyEvent> {
+    match event {
+        crossterm::event::Event::Key(key) if key.kind == KeyEventKind::Press => Some(*key),
+        _ => None,
+    }
+}
+
 /// Poll for the next event: docker events take priority, then keyboard, then tick.
+/// When a key event arrives, drains all additional buffered key events and returns
+/// only the last one. This prevents held-key queue buildup from freezing the UI.
 pub async fn next_event(
     docker_rx: &mut mpsc::Receiver<RunEvent>,
     input_stream: &mut EventStream,
@@ -21,13 +31,20 @@ pub async fn next_event(
             AppEvent::Docker(docker_event)
         }
         maybe_event = input_stream.next() => {
-            match maybe_event {
-                Some(Ok(crossterm::event::Event::Key(key)))
-                    if key.kind == KeyEventKind::Press =>
-                {
-                    AppEvent::Key(key)
+            let mut last_key = match maybe_event {
+                Some(Ok(ref evt)) => as_key_press(evt),
+                _ => None,
+            };
+            // Drain all buffered events, keeping only the last key press.
+            // This coalesces held-key repeats into a single event per frame.
+            while let Some(Some(Ok(evt))) = input_stream.next().now_or_never() {
+                if let Some(key) = as_key_press(&evt) {
+                    last_key = Some(key);
                 }
-                _ => AppEvent::Tick,
+            }
+            match last_key {
+                Some(key) => AppEvent::Key(key),
+                None => AppEvent::Tick,
             }
         }
         _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {

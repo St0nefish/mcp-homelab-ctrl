@@ -13,6 +13,16 @@ pub enum RunEvent {
     Waiting { project_key: String },
     Skipped { project_key: String },
     Output { project_key: String, line: String, is_stderr: bool },
+    Progress {
+        project_key: String,
+        id: String,
+        parent_id: Option<String>,
+        status: String,
+        text: String,
+        current: Option<u64>,
+        total: Option<u64>,
+        percent: Option<u8>,
+    },
     Completed { result: ComposeResult },
 }
 
