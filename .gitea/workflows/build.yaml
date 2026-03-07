@@ -13,13 +13,15 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: false
 
+env:
+  REGISTRY: git.example.org
+  IMAGE: ${{ github.repository }}
+
 jobs:
   build:
     runs-on: ubuntu-latest
     container:
       image: catthehacker/ubuntu:act-latest
-      volumes:
-        - ci-workspace-homelab-deployer:/workspace
     outputs:
       version: ${{ steps.version.outputs.version }}
       short_sha: ${{ steps.version.outputs.short_sha }}
@@ -30,21 +32,21 @@ jobs:
           fetch-depth: 0
           fetch-tags: true
 
-      - name: Setup Rust cache
-        run: |
-          mkdir -p /workspace/.cargo-cache/registry
-          mkdir -p /workspace/.cargo-cache/git
-          mkdir -p /workspace/.rust-target-cache
-          ln -sf /workspace/.rust-target-cache target
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
 
-      - name: Install Rust
-        run: |
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
-          echo "$HOME/.cargo/bin" >> $GITHUB_PATH
+      - name: Cache cargo registry and build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-
 
-      - name: Build and test
+      - name: Clippy and test
         run: |
-          export CARGO_HOME=/workspace/.cargo-cache
           cargo clippy -- -D warnings
           cargo test
 
@@ -68,40 +70,38 @@ jobs:
           echo "Calculated version: v${VERSION} (${SHORT_SHA})"
 
       - name: Set up Docker Buildx
-        run: docker buildx use default
+        uses: docker/setup-buildx-action@v3
 
-      - name: Login to Gitea Container Registry
-        run: echo "${{ secrets.PACKAGE_REGISTRY_TOKEN }}" | docker login git.example.org -u ${{ github.actor }} --password-stdin
+      - name: Login to container registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.PACKAGE_REGISTRY_TOKEN }}
 
       - name: Build and push Docker image (sha tag only)
-        run: |
-          echo "Building with sha tag only: ${{ steps.version.outputs.short_sha }}"
-          echo "Version and :latest tags will be added after integration tests pass"
-          docker buildx build \
-            --push \
-            --cache-from type=registry,ref=git.example.org/stonefish/homelab-deployer:buildcache \
-            --cache-to type=registry,ref=git.example.org/stonefish/homelab-deployer:buildcache,mode=max \
-            --tag git.example.org/stonefish/homelab-deployer:${{ steps.version.outputs.short_sha }} \
-            --file ./Dockerfile \
-            .
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          push: true
+          tags: ${{ env.REGISTRY }}/${{ env.IMAGE }}:${{ steps.version.outputs.short_sha }}
+          cache-from: type=registry,ref=${{ env.REGISTRY }}/${{ env.IMAGE }}:buildcache
+          cache-to: type=registry,ref=${{ env.REGISTRY }}/${{ env.IMAGE }}:buildcache,mode=max
 
   build-ci-test-image:
     if: github.ref == 'refs/heads/master'
     runs-on: ubuntu-latest
     container:
       image: catthehacker/ubuntu:act-latest
-      volumes:
-        - ci-workspace-homelab-deployer:/workspace
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
         with:
-          fetch-depth: 2  # Need parent commit to check for changes
+          fetch-depth: 2
 
       - name: Check if ci-test image needs rebuild
         id: check
         run: |
-          # Check if relevant files changed in this commit
           if git diff --name-only HEAD~1 HEAD | grep -qE '^(tests/integration/ci-test-image/)'; then
             echo "changed=true" >> $GITHUB_OUTPUT
             echo "CI test image files changed - will rebuild"
@@ -112,22 +112,26 @@ jobs:
 
       - name: Set up Docker Buildx
         if: steps.check.outputs.changed == 'true'
-        run: docker buildx use default
+        uses: docker/setup-buildx-action@v3
 
-      - name: Login to Gitea Container Registry
+      - name: Login to container registry
         if: steps.check.outputs.changed == 'true'
-        run: echo "${{ secrets.PACKAGE_REGISTRY_TOKEN }}" | docker login git.example.org -u ${{ github.actor }} --password-stdin
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.PACKAGE_REGISTRY_TOKEN }}
 
       - name: Build and push ci-test image
         if: steps.check.outputs.changed == 'true'
-        run: |
-          docker buildx build \
-            --push \
-            --cache-from type=registry,ref=git.example.org/stonefish/homelab-deployer/ci-test:buildcache \
-            --cache-to type=registry,ref=git.example.org/stonefish/homelab-deployer/ci-test:buildcache,mode=max \
-            --tag git.example.org/stonefish/homelab-deployer/ci-test:latest \
-            --file tests/integration/ci-test-image/Dockerfile \
-            .
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: tests/integration/ci-test-image/Dockerfile
+          push: true
+          tags: ${{ env.REGISTRY }}/${{ env.IMAGE }}/ci-test:latest
+          cache-from: type=registry,ref=${{ env.REGISTRY }}/${{ env.IMAGE }}/ci-test:buildcache
+          cache-to: type=registry,ref=${{ env.REGISTRY }}/${{ env.IMAGE }}/ci-test:buildcache,mode=max
 
   build-vm-base-image:
     if: github.ref == 'refs/heads/master'
@@ -171,10 +175,8 @@ jobs:
         if: steps.check.outputs.changed == 'true'
         id: version
         run: |
-          # Get current max version from existing images
           CURRENT=$(ssh ${VM_HOST_USER}@${VM_HOST_ADDR} \
             "ls -1 ${VM_IMAGE_DIR}/base-ubuntu-zfs-*.qcow2 2>/dev/null | sed 's/.*base-ubuntu-zfs-//' | sed 's/.qcow2//' | sort -V | tail -1" || echo "0.1.0")
-          # Increment patch version
           MAJOR=$(echo $CURRENT | cut -d. -f1)
           MINOR=$(echo $CURRENT | cut -d. -f2)
           PATCH=$(echo $CURRENT | cut -d. -f3)
@@ -190,14 +192,11 @@ jobs:
           set -euo pipefail
           IMAGE_NAME="base-ubuntu-zfs-${{ steps.version.outputs.version }}"
 
-          # Create temp build dir on remote host
           BUILD_DIR=$(ssh ${VM_HOST_USER}@${VM_HOST_ADDR} "mktemp -d")
           echo "BUILD_DIR=${BUILD_DIR}" >> $GITHUB_ENV
 
-          # Copy packer files
           scp -r tests/integration/packer/* ${VM_HOST_USER}@${VM_HOST_ADDR}:${BUILD_DIR}/
 
-          # Build and move to final location
           ssh ${VM_HOST_USER}@${VM_HOST_ADDR} bash -c "'
             set -euo pipefail
             cd ${BUILD_DIR}
@@ -217,27 +216,19 @@ jobs:
   integration-tests:
     runs-on: ubuntu-latest
     needs: [build, build-ci-test-image, build-vm-base-image]
-    # Only run if all upstream jobs succeeded or were skipped (branch builds skip image jobs)
     if: ${{ !failure() && !cancelled() }}
     container:
       image: catthehacker/ubuntu:act-latest
-      # Host networking: SSH to localhost reaches Docker host's sshd
       options: --network=host
     env:
-      # VM_HOST_* - The hypervisor running QEMU
-      # Default to localhost (CI runner is on same host as QEMU)
       VM_HOST_ADDR: ${{ vars.VM_HOST_ADDR || 'localhost' }}
       VM_HOST_USER: ${{ vars.VM_HOST_USER || 'deployer' }}
-      # QEMU infrastructure paths (on VM_HOST)
       VM_IMAGE_DIR: ${{ vars.VM_IMAGE_DIR }}
       VM_RUN_DIR: ${{ vars.VM_RUN_DIR }}
       VM_BRIDGE: ${{ vars.VM_BRIDGE }}
       VM_EXTRA_SSH_KEY: ${{ vars.VM_EXTRA_SSH_KEY }}
-      # Debug logging (0=off, 1=debug, 2=verbose)
       VM_DEBUG: ${{ vars.VM_DEBUG || '1' }}
-      # Namespace for container/resource isolation (enables parallel CI runs)
       VM_NAMESPACE: ci-${{ github.run_id }}
-      # VM gets DHCP hostname based on namespace (no port forward needed)
       VM_GUEST_ADDR: deployer-vm-ci-${{ github.run_id }}.local.example.org
       VM_GUEST_PORT: "22"
     steps:
@@ -246,13 +237,11 @@ jobs:
 
       - name: Cleanup previous run
         run: |
-          # Kill any leftover VM and containers from canceled runs
           ./tests/integration/vm-test.sh --compose-down || true
           ./tests/integration/vm-test.sh --stop || true
 
       - name: Setup SSH
         run: |
-          # Validate required secret
           if [ -z "$VM_HOST_SSH_KEY" ]; then
             echo "ERROR: VM_HOST_SSH_KEY secret is not set"
             echo "Configure this secret in repository settings"
@@ -278,15 +267,13 @@ jobs:
         env:
           VM_SSH_PUBKEY: ${{ env.VM_SSH_PUBKEY }}
 
-      # Run SSH wait and image pulls in parallel
       - name: Wait for SSH + Pull images
         run: |
           ./tests/integration/vm-test.sh --wait-ssh &
           SSH_PID=$!
-          echo "${{ secrets.PACKAGE_REGISTRY_TOKEN }}" | docker login git.example.org -u ${{ github.actor }} --password-stdin
-          # Pull both images (--pull ensures we get latest even if cached)
-          docker pull git.example.org/stonefish/homelab-deployer:${{ needs.build.outputs.short_sha }}
-          docker pull git.example.org/stonefish/homelab-deployer/ci-test:latest
+          echo "${{ secrets.PACKAGE_REGISTRY_TOKEN }}" | docker login ${{ env.REGISTRY }} -u ${{ github.actor }} --password-stdin
+          docker pull ${{ env.REGISTRY }}/${{ env.IMAGE }}:${{ needs.build.outputs.short_sha }}
+          docker pull ${{ env.REGISTRY }}/${{ env.IMAGE }}/ci-test:latest
           wait $SSH_PID
         timeout-minutes: 3
         env:
@@ -295,7 +282,7 @@ jobs:
       - name: Start test infrastructure
         run: ./tests/integration/vm-test.sh --compose-up
         env:
-          DEPLOYER_IMAGE: git.example.org/stonefish/homelab-deployer:${{ needs.build.outputs.short_sha }}
+          DEPLOYER_IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE }}:${{ needs.build.outputs.short_sha }}
           VM_SSH_PRIVATE_KEY: ${{ github.workspace }}/.vm_ssh_keys/id_ed25519
 
       - name: Verify deployer container
@@ -309,7 +296,7 @@ jobs:
         run: ./tests/integration/vm-test.sh --compose-test
         timeout-minutes: 15
         env:
-          DEPLOYER_IMAGE: git.example.org/stonefish/homelab-deployer:${{ needs.build.outputs.short_sha }}
+          DEPLOYER_IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE }}:${{ needs.build.outputs.short_sha }}
           VM_SSH_PRIVATE_KEY: ${{ github.workspace }}/.vm_ssh_keys/id_ed25519
 
       - name: Stop test infrastructure
@@ -326,8 +313,6 @@ jobs:
     needs: [build, integration-tests]
     container:
       image: catthehacker/ubuntu:act-latest
-      volumes:
-        - ci-workspace-homelab-deployer:/workspace
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -335,11 +320,12 @@ jobs:
           fetch-depth: 0
           fetch-tags: true
 
-      - name: Set up Docker Buildx
-        run: docker buildx use default
-
-      - name: Login to Gitea Container Registry
-        run: echo "${{ secrets.PACKAGE_REGISTRY_TOKEN }}" | docker login git.example.org -u ${{ github.actor }} --password-stdin
+      - name: Login to container registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.PACKAGE_REGISTRY_TOKEN }}
 
       - name: Add version and latest tags
         run: |
@@ -347,18 +333,17 @@ jobs:
           echo "Source: ${{ needs.build.outputs.short_sha }}"
           echo "Adding: ${{ needs.build.outputs.version }}, latest"
 
-          # Add version and latest tags to the already-pushed sha-tagged image
           docker buildx imagetools create \
-            --tag git.example.org/stonefish/homelab-deployer:${{ needs.build.outputs.version }} \
-            --tag git.example.org/stonefish/homelab-deployer:latest \
-            git.example.org/stonefish/homelab-deployer:${{ needs.build.outputs.short_sha }}
+            --tag ${{ env.REGISTRY }}/${{ env.IMAGE }}:${{ needs.build.outputs.version }} \
+            --tag ${{ env.REGISTRY }}/${{ env.IMAGE }}:latest \
+            ${{ env.REGISTRY }}/${{ env.IMAGE }}:${{ needs.build.outputs.short_sha }}
 
       - name: Push git tag
         run: |
           git config user.name "Gitea CI"
           git config user.email "ci@example.org"
           git tag ${{ needs.build.outputs.version }}
-          git push https://stonefish:${{ secrets.GIT_PUSH_TOKEN }}@git.example.org/stonefish/homelab-deployer.git ${{ needs.build.outputs.version }}
+          git push https://stonefish:${{ secrets.GIT_PUSH_TOKEN }}@${{ env.REGISTRY }}/stonefish/homelab-deployer.git ${{ needs.build.outputs.version }}
 
   cleanup-branch-image:
     if: github.ref != 'refs/heads/master'
@@ -368,6 +353,7 @@ jobs:
       - name: Delete branch test image from registry
         run: |
           echo "Deleting branch image: ${{ needs.build.outputs.short_sha }}"
-          curl -X DELETE \
+          REPO_NAME=$(echo "${{ env.IMAGE }}" | cut -d'/' -f2)
+          curl -s -X DELETE \
             -H "Authorization: token ${{ secrets.PACKAGE_REGISTRY_TOKEN }}" \
-            "https://git.example.org/api/v1/packages/stonefish/container/homelab-deployer/${{ needs.build.outputs.short_sha }}"
+            "https://${{ env.REGISTRY }}/api/v1/packages/stonefish/container/${REPO_NAME}/${{ needs.build.outputs.short_sha }}"
