@@ -5,7 +5,7 @@ on:
     branches: [master]
     paths:
       - 'src/**'
-      - 'deployer/**'
+
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'Dockerfile'

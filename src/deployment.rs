@@ -537,7 +537,7 @@ impl Deployer {
             }
         };
 
-        let rollback_sha = match gitea.find_last_successful_sha(&context, &current_sha, 50) {
+        let rollback_sha = match gitea.find_last_successful_sha(&context, &current_sha, 50, None) {
             Ok(Some(sha)) => sha,
             Ok(None) => {
                 output::log_warn(&format!(

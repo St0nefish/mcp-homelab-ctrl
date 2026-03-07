@@ -1,16 +1,17 @@
 # Homelab Deployer
 
-A type-safe, Python-based deployment system for managing Docker Compose stacks across homelab infrastructure.
+A Rust-based deployment system for managing Docker Compose stacks across homelab infrastructure via SSH.
 
 ## Features
 
-- **Full Type Safety**: 100% type hints with mypy strict mode
+- **Type-safe Rust CLI** built with clap
 - **SSH Support**: Both SSH agent (1Password) and explicit keys
 - **Priority Ordering**: Deploy infrastructure projects before applications
-- **ZFS Management**: Automatic dataset creation and configuration
-- **Environment Merging**: Four-level hierarchy (global → node → path → project)
-- **Rich Output**: Colored, formatted console output
-- **Service Selection**: Deploy subset of compose services
+- **Storage Backends**: ZFS datasets, Btrfs subvolumes, and plain directories
+- **Snapshot Rollback**: Automatic snapshots with rollback on failed deploys
+- **Environment Merging**: Three-level hierarchy (global -> node -> project)
+- **Healthchecks**: Docker, container, command, and SSH-based checks
+- **CI Integration**: State tracking via Gitea commit statuses
 
 ## Quick Start
 
@@ -39,20 +40,11 @@ docker run --rm \
 
 ### Local Development
 
-**All development runs inside Docker containers.** Never install dependencies directly.
-
 ```bash
-# Build dev container
-make dev-build
-
-# Interactive shell in dev container
-make dev-shell
-
-# Run type checks
-make test-typecheck
-
-# Run tests
-make test
+make dev-build     # Build dev container
+make dev-shell     # Interactive shell in dev container
+make clippy        # Run clippy lints
+make test          # Run unit tests (cargo test)
 ```
 
 ## CLI Commands
@@ -92,26 +84,15 @@ homelab-deploy deploy node charlie --pull      # Force pull all
 homelab-deploy deploy node charlie --no-pull   # Skip all pulls
 ```
 
-The `--ci` flag enables state tracking via Gitea commit statuses:
-- Tracks deployment status per project at each commit
-- Skips projects whose files haven't changed since last successful deploy
-- Propagates status forward to new commits automatically
-
 ### `homelab-deploy validate <node> <project>`
 
 Validate Docker Compose file syntax.
-
-```bash
-homelab-deploy validate charlie media
-```
 
 ## Configuration
 
 Projects require two configuration files:
 
 ### `nodes/{node}/deploy.json` (Node Config)
-
-Connection details for the target node:
 
 ```json
 {
@@ -122,8 +103,6 @@ Connection details for the target node:
 ```
 
 ### `nodes/{node}/{project}/deploy.json` (Project Config)
-
-Deployment configuration (ownership derived from storage config):
 
 ```json
 {
@@ -162,130 +141,49 @@ See [docs/configuration.md](docs/configuration.md) for all options including hea
 
 ## Architecture
 
-### Core Components
+### Module Structure
 
-- **`deployer/cli.py`** - Click-based CLI interface
-- **`deployer/config.py`** - Pydantic configuration models
-- **`deployer/run_config.py`** - Runtime configuration (single source of truth)
-- **`deployer/deployment.py`** - Single project deployment orchestration
-- **`deployer/node_deployment.py`** - Multi-project node orchestration
-- **`deployer/ssh.py`** - SSH operations with connection multiplexing
-- **`deployer/docker.py`** - Docker Compose operations
-- **`deployer/zfs.py`** - ZFS dataset and snapshot management
-- **`deployer/btrfs.py`** - Btrfs subvolume and snapshot management
-- **`deployer/healthcheck.py`** - Healthcheck runners (docker, container, command, ssh)
-- **`deployer/env_merger.py`** - Environment variable merging
-- **`deployer/validation.py`** - Docker Compose validation
-- **`deployer/git.py`** - Git operations for state tracking
-- **`deployer/gitea.py`** - Gitea commit status API client
-- **`deployer/exceptions.py`** - Exception hierarchy
-- **`deployer/output.py`** - Rich console output
-
-### Type Safety
-
-All code passes mypy strict mode:
-
-```toml
-[tool.mypy]
-python_version = "3.10"
-strict = true
-disallow_any_unimported = true
+```text
+src/
+├── main.rs             # Entry point
+├── lib.rs              # Module declarations
+├── cli.rs              # Clap-based CLI interface
+├── config.rs           # Configuration models (serde)
+├── run_config.rs       # Runtime configuration hub
+├── deployment.rs       # Single project deployment
+├── node_deployment.rs  # Multi-project orchestration
+├── ssh.rs              # SSH operations with multiplexing
+├── docker.rs           # Docker Compose operations
+├── storage/
+│   ├── mod.rs          # StorageManager trait
+│   ├── zfs.rs          # ZFS dataset/snapshot management
+│   ├── btrfs.rs        # Btrfs subvolume/snapshot management
+│   └── directory.rs    # Plain directory support
+├── healthcheck/
+│   ├── mod.rs          # Healthcheck trait + factory
+│   ├── docker_hc.rs    # Docker HEALTHCHECK
+│   ├── container_hc.rs # Sidecar container check
+│   ├── command_hc.rs   # Local command check
+│   └── command_ssh_hc.rs # Remote SSH command check
+├── env_merger.rs       # Environment variable merging
+├── validation.rs       # Docker Compose validation
+├── git.rs              # Git operations
+├── gitea.rs            # Gitea API client
+├── error.rs            # Error types (thiserror)
+└── output.rs           # Colored console output
 ```
 
-Pydantic models use strict validation:
-
-```python
-class ProjectConfig(BaseModel):
-    model_config = ConfigDict(strict=True, frozen=True)
-    enabled: bool
-    path: str
-    owner: str
-    group: str
-    priority: int = Field(default=1)
-```
+See [docs/architecture.md](docs/architecture.md) for design details.
 
 ## Testing
 
-All tests run inside Docker containers. Never run pytest, mypy, or other tools directly on the host.
-
-### Make Targets
-
 ```bash
-make test              # Run all tests (unit + integration)
-make test-typecheck    # Run mypy type checking
-make test-unit         # Run unit tests only (includes typecheck)
-make test-integration  # Run integration tests (DinD)
+make test              # Unit tests (cargo test)
+make clippy            # Lint checks
+make test-integration  # VM-based integration tests
 ```
 
-### VM-Based Integration Tests
-
-For ZFS/btrfs rollback testing, VM-based tests run against real QEMU virtual machines:
-
-```bash
-make vm-test           # Full cycle: boot VM, run tests, stop VM
-make vm-build          # Build base VM image only
-make vm-boot           # Boot VM
-make vm-pytest         # Run pytest against running VM
-make vm-stop           # Stop VM
-make vm-shell          # SSH into VM for debugging
-make vm-clean          # Clean ephemeral VM disks
-```
-
-See `tests/integration/` for VM test architecture documentation.
-
-## CI/CD Integration
-
-Example Gitea Actions workflow:
-
-```yaml
-name: Deploy to Charlie
-
-on:
-  push:
-    branches: [master]
-    paths:
-      - 'nodes/charlie/**'
-
-jobs:
-  deploy:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v3
-
-      - name: Deploy
-        run: |
-          docker run --rm \
-            -v $PWD:/workspace \
-            -e SSH_KEY="${{ secrets.SSH_KEY_CHARLIE }}" \
-            homelab-deployer:latest \
-            homelab-deploy deploy node charlie
-```
-
-## Development
-
-### Type Checking
-
-```bash
-make typecheck
-```
-
-Must pass with zero errors before committing.
-
-### Adding Features
-
-1. Add logic to `deployer/` modules
-2. Run `make typecheck` - must pass
-3. Add tests in `tests/`
-4. Update documentation
-
-### Code Standards
-
-- Full type hints on all functions
-- No `Any` types (use Pydantic for validation)
-- Pydantic models with `ConfigDict(strict=True, frozen=True)`
-- NewType for domain types (NodeName, ProjectName)
-- Rich console for colored output
-- Fail fast on errors
+See [docs/testing.md](docs/testing.md) for the full testing guide.
 
 ## License
 
