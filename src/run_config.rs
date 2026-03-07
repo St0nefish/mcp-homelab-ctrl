@@ -145,19 +145,52 @@ mod tests {
         assert_eq!(config.snapshot_build_id(), "42");
     }
 
+    /// Clear CI env vars, run closure, restore them
+    unsafe fn with_ci_env_cleared<F: FnOnce()>(f: F) {
+        let ci_vars = [
+            "CI_BUILD_NUMBER",
+            "GITHUB_RUN_NUMBER",
+            "CI_PIPELINE_ID",
+            "BUILD_NUMBER",
+        ];
+        let saved: Vec<_> = ci_vars
+            .iter()
+            .map(|v| (*v, std::env::var(v).ok()))
+            .collect();
+        for var in &ci_vars {
+            unsafe { std::env::remove_var(var) };
+        }
+
+        f();
+
+        for (var, val) in &saved {
+            if let Some(v) = val {
+                unsafe { std::env::set_var(var, v) };
+            }
+        }
+    }
+
     #[test]
     fn test_snapshot_build_id_from_sha() {
-        let config = RunConfig {
-            current_sha: Some("abc1234567890".to_string()),
-            ..Default::default()
-        };
-        assert_eq!(config.snapshot_build_id(), "abc1234");
+        unsafe {
+            with_ci_env_cleared(|| {
+                let config = RunConfig {
+                    current_sha: Some("abc1234567890".to_string()),
+                    ..Default::default()
+                };
+                assert_eq!(config.snapshot_build_id(), "abc1234");
+            });
+        }
     }
 
     #[test]
     fn test_snapshot_build_id_unknown() {
-        let config = RunConfig::default();
-        assert_eq!(config.snapshot_build_id(), "unknown");
+        unsafe {
+            with_ci_env_cleared(|| {
+                let config = RunConfig::default();
+                assert_eq!(config.snapshot_build_id(), "unknown");
+            });
+        }
     }
 
     #[test]
