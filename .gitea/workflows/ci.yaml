@@ -58,6 +58,10 @@ jobs:
           cargo clippy -- -D warnings
           cargo test
 
+  merge:
+    needs: ci
+    runs-on: ubuntu-latest
+    steps:
       - name: Merge PR
         env:
           PR_NUM: ${{ github.event.pull_request.number }}
