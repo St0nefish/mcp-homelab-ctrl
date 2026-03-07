@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::env;
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
@@ -288,11 +289,12 @@ impl GiteaClient {
         context: &str,
         starting_sha: &str,
         max_commits: u32,
+        cwd: Option<&Path>,
     ) -> Result<Option<String>, DeployerError> {
         let mut current_sha = starting_sha.to_string();
 
         for _ in 0..max_commits {
-            let parent_sha = match git::get_parent_sha(&current_sha, None)? {
+            let parent_sha = match git::get_parent_sha(&current_sha, cwd)? {
                 Some(sha) => sha,
                 None => return Ok(None),
             };
@@ -741,23 +743,42 @@ mod tests {
 
     // ── find_last_successful_sha ──────────────────────────────────────────────
 
+    /// Create a temp git repo with two commits and return (dir, head_sha, parent_sha).
+    fn make_two_commit_repo() -> (tempfile::TempDir, String, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(p)
+                .output()
+                .unwrap()
+        };
+        git(&["init"]);
+        git(&["config", "user.email", "test@test.com"]);
+        git(&["config", "user.name", "Test"]);
+        std::fs::write(p.join("f.txt"), "v1").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "first"]);
+        let parent_sha = String::from_utf8(git(&["rev-parse", "HEAD"]).stdout)
+            .unwrap()
+            .trim()
+            .to_string();
+
+        std::fs::write(p.join("f.txt"), "v2").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "second"]);
+        let head_sha = String::from_utf8(git(&["rev-parse", "HEAD"]).stdout)
+            .unwrap()
+            .trim()
+            .to_string();
+
+        (dir, head_sha, parent_sha)
+    }
+
     #[test]
     fn find_last_successful_sha_returns_first_parent_with_success() {
-        // Use the real git repo (cwd of the test process).  Resolve HEAD and HEAD^
-        // so we have two real SHAs to work with.
-        let head_sha = std::process::Command::new("git")
-            .args(["rev-parse", "HEAD"])
-            .output()
-            .expect("git rev-parse HEAD")
-            .stdout;
-        let head_sha = String::from_utf8(head_sha).unwrap().trim().to_string();
-
-        let parent_sha = std::process::Command::new("git")
-            .args(["rev-parse", "HEAD^"])
-            .output()
-            .expect("git rev-parse HEAD^")
-            .stdout;
-        let parent_sha = String::from_utf8(parent_sha).unwrap().trim().to_string();
+        let (dir, head_sha, parent_sha) = make_two_commit_repo();
 
         let (rt, server) = start_mock_server();
         let parent_path = format!(
@@ -780,19 +801,14 @@ mod tests {
 
         let client = make_client(&server);
         let result = client
-            .find_last_successful_sha("deploy/node", &head_sha, 5)
+            .find_last_successful_sha("deploy/node", &head_sha, 5, Some(dir.path()))
             .expect("should not error");
         assert_eq!(result, Some(parent_sha));
     }
 
     #[test]
     fn find_last_successful_sha_returns_none_when_no_parent_has_success() {
-        let head_sha = std::process::Command::new("git")
-            .args(["rev-parse", "HEAD"])
-            .output()
-            .expect("git rev-parse HEAD")
-            .stdout;
-        let head_sha = String::from_utf8(head_sha).unwrap().trim().to_string();
+        let (dir, head_sha, _parent_sha) = make_two_commit_repo();
 
         let (rt, server) = start_mock_server();
         rt.block_on(async {
@@ -812,9 +828,8 @@ mod tests {
         });
 
         let client = make_client(&server);
-        // max_commits=2 so we only walk 2 parents at most, avoiding exhausting the repo history
         let result = client
-            .find_last_successful_sha("deploy/node", &head_sha, 2)
+            .find_last_successful_sha("deploy/node", &head_sha, 2, Some(dir.path()))
             .expect("should not error");
         assert_eq!(result, None);
     }
