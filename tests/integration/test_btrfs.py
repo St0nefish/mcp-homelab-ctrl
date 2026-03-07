@@ -84,13 +84,16 @@ def btrfs_rollback(vm: VMNodeInfo, subvol_path: str, snapshot_path: str) -> None
     and deletes .old.
     """
     old_path = f"{subvol_path}.old"
-    # Move current subvolume aside
+    # Move current subvolume aside (snapshot moves with it)
     result = run_ssh_cmd(vm, f"sudo mv {subvol_path} {old_path}")
     assert result.returncode == 0, f"mv to .old failed: {result.stderr}"
 
+    # Snapshot path is now under .old since we moved the parent
+    old_snapshot_path = snapshot_path.replace(subvol_path, old_path, 1)
+
     # Create writable snapshot from the read-only snapshot
     result = run_ssh_cmd(
-        vm, f"sudo btrfs subvolume snapshot {snapshot_path} {subvol_path}"
+        vm, f"sudo btrfs subvolume snapshot {old_snapshot_path} {subvol_path}"
     )
     assert result.returncode == 0, (
         f"btrfs snapshot for rollback failed: {result.stderr}"
