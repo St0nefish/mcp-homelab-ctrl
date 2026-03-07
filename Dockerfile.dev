@@ -1,21 +1,13 @@
-FROM python:3.11-slim
+FROM rust:1-alpine
 
-# Install system dependencies
-RUN apt-get update && apt-get install -y \
-    openssh-client \
-    rsync \
-    docker.io \
-    && rm -rf /var/lib/apt/lists/*
+RUN apk add --no-cache musl-dev openssh-client rsync docker-cli
 
-# Create working directory
 WORKDIR /app
+COPY Cargo.toml Cargo.lock ./
+# Pre-build dependencies (cached layer)
+RUN mkdir src && echo "fn main() {}" > src/main.rs && echo "" > src/lib.rs \
+    && cargo build && cargo build --release \
+    && rm -rf src
 
-# Copy source code structure first
-COPY pyproject.toml /app/
-COPY deployer /app/deployer
-
-# Install Python dependencies
-RUN pip install --no-cache-dir -e '.[dev]'
-
-# Default command
-CMD ["/bin/bash"]
+# Source mounted at runtime for live rebuilds
+CMD ["cargo", "test"]

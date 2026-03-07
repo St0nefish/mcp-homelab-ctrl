@@ -1,40 +1,32 @@
-FROM python:3.10-slim
+# Stage 1: Build static binary with musl
+FROM rust:1-alpine AS builder
+RUN apk add --no-cache musl-dev
+WORKDIR /build
+COPY Cargo.toml Cargo.lock ./
+# Build dependencies first (cached layer)
+RUN mkdir src && echo "fn main() {}" > src/main.rs && echo "" > src/lib.rs && cargo build --release && rm -rf src
+# Build actual source
+COPY src/ src/
+RUN touch src/main.rs src/lib.rs && cargo build --release
 
-WORKDIR /workspace
+# Stage 2: Alpine runtime
+FROM alpine:3.21
 
-# Install system dependencies
-RUN apt-get update && apt-get install -y \
+RUN apk add --no-cache \
     openssh-client \
     rsync \
     git \
     git-crypt \
     curl \
     ca-certificates \
-    nodejs \
-    npm \
-    && rm -rf /var/lib/apt/lists/*
-
-# Install Docker CLI and Compose plugin from official Docker repo
-RUN install -m 0755 -d /etc/apt/keyrings \
-    && curl -fsSL https://download.docker.com/linux/debian/gpg -o /etc/apt/keyrings/docker.asc \
-    && chmod a+r /etc/apt/keyrings/docker.asc \
-    && echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/debian $(. /etc/os-release && echo "$VERSION_CODENAME") stable" > /etc/apt/sources.list.d/docker.list \
-    && apt-get update \
-    && apt-get install -y docker-ce-cli docker-compose-plugin \
-    && rm -rf /var/lib/apt/lists/*
+    docker-cli \
+    docker-cli-compose
 
 # Create .ssh directory for root user
 RUN mkdir -p /root/.ssh && chmod 700 /root/.ssh
 
-# Copy Python package files
-COPY pyproject.toml .
-COPY deployer/ deployer/
+COPY --from=builder /build/target/release/homelab-deploy /usr/local/bin/
 
-# Install Python package (not editable, so it survives /workspace mounts)
-RUN pip install --no-cache-dir .
-
-# Set working directory
 WORKDIR /workspace
 
-# Default command
 CMD ["homelab-deploy", "--help"]

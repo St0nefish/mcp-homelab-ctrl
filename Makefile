@@ -1,5 +1,26 @@
-.PHONY: dev-build dev-shell test test-typecheck test-unit test-integration clean \
-        test-integration-shell test-integration-cleanup
+.PHONY: dev-build dev-shell test test-unit test-integration clean \
+        test-integration-shell test-integration-cleanup \
+        rust-build rust-test rust-clippy rust-dev-shell
+
+# =============================================================================
+# Rust Development (primary)
+# =============================================================================
+
+rust-build:
+	cargo build --release
+
+rust-test:
+	cargo test
+
+rust-clippy:
+	cargo clippy -- -D warnings
+
+rust-dev-shell:
+	docker compose -f docker-compose.dev.yml run --rm deployer-dev
+
+# =============================================================================
+# Docker Development
+# =============================================================================
 
 dev-build:
 	docker compose -f docker-compose.dev.yml build
@@ -11,17 +32,14 @@ dev-shell:
 # Testing
 # =============================================================================
 
-test-typecheck:
-	docker compose -f docker-compose.dev.yml run --rm deployer-dev mypy deployer/
-
-test-unit: test-typecheck
-	docker compose -f docker-compose.dev.yml run --rm deployer-dev pytest -v -m "not integration"
+test-unit:
+	cargo test
 
 # Integration tests - auto-detects CI vs local environment
 test-integration:
 	./tests/integration/run-integration-tests.sh
 
-# Run specific test: make test-integration TEST=zfs
+# Run specific test: make test-integration-TEST=zfs
 test-integration-%:
 	./tests/integration/run-integration-tests.sh $*
 
@@ -38,5 +56,4 @@ test: test-unit
 
 clean:
 	docker compose -f docker-compose.dev.yml down
-	find . -type d -name __pycache__ -exec rm -rf {} +
-	find . -type f -name "*.pyc" -delete
+	cargo clean

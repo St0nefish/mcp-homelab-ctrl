@@ -30,18 +30,23 @@ jobs:
           fetch-depth: 0
           fetch-tags: true
 
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.10'
-
-      - name: Install dependencies
-        run: pip install -e .[dev]
-
-      - name: Type check and unit tests
+      - name: Setup Rust cache
         run: |
-          mypy deployer/
-          pytest -v tests/ -m "not integration"
+          mkdir -p /workspace/.cargo-cache/registry
+          mkdir -p /workspace/.cargo-cache/git
+          mkdir -p /workspace/.rust-target-cache
+          ln -sf /workspace/.rust-target-cache target
+
+      - name: Install Rust
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+          echo "$HOME/.cargo/bin" >> $GITHUB_PATH
+
+      - name: Build and test
+        run: |
+          export CARGO_HOME=/workspace/.cargo-cache
+          cargo clippy -- -D warnings
+          cargo test
 
       - name: Calculate version
         id: version
@@ -74,6 +79,8 @@ jobs:
           echo "Version and :latest tags will be added after integration tests pass"
           docker buildx build \
             --push \
+            --cache-from type=registry,ref=git.example.org/stonefish/homelab-deployer:buildcache \
+            --cache-to type=registry,ref=git.example.org/stonefish/homelab-deployer:buildcache,mode=max \
             --tag git.example.org/stonefish/homelab-deployer:${{ steps.version.outputs.short_sha }} \
             --file ./Dockerfile \
             .
@@ -95,7 +102,7 @@ jobs:
         id: check
         run: |
           # Check if relevant files changed in this commit
-          if git diff --name-only HEAD~1 HEAD | grep -qE '^(tests/integration/ci-test-image/|pyproject.toml)'; then
+          if git diff --name-only HEAD~1 HEAD | grep -qE '^(tests/integration/ci-test-image/)'; then
             echo "changed=true" >> $GITHUB_OUTPUT
             echo "CI test image files changed - will rebuild"
           else
@@ -116,6 +123,8 @@ jobs:
         run: |
           docker buildx build \
             --push \
+            --cache-from type=registry,ref=git.example.org/stonefish/homelab-deployer/ci-test:buildcache \
+            --cache-to type=registry,ref=git.example.org/stonefish/homelab-deployer/ci-test:buildcache,mode=max \
             --tag git.example.org/stonefish/homelab-deployer/ci-test:latest \
             --file tests/integration/ci-test-image/Dockerfile \
             .
