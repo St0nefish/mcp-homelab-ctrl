@@ -68,7 +68,7 @@ jobs:
           PR_TITLE: ${{ github.event.pull_request.title }}
         run: |
           curl --fail-with-body -X POST \
-            -H "Authorization: token ${{ secrets.GITEA_TOKEN }}" \
+            -H "Authorization: token ${{ secrets.GIT_PUSH_TOKEN }}" \
             -H "Content-Type: application/json" \
             -d "{\"Do\":\"merge\",\"MergeTitleField\":\"${PR_TITLE}\",\"delete_branch_after_merge\":true}" \
             "${{ github.server_url }}/api/v1/repos/${{ github.repository }}/pulls/${PR_NUM}/merge"
