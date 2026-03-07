@@ -1,16 +1,22 @@
-name: Build and Push Docker Image
+name: Release
 
 on:
   push:
-    paths-ignore:
-      - '**.md'
-      - 'docs/**'
-      - '.claude/**'
+    branches: [master]
+    paths:
+      - 'src/**'
+      - 'deployer/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'Dockerfile'
+      - 'VERSION'
+      - 'Makefile'
+      - 'tests/**'
+      - 'docker-compose*.yml'
 
 # Never cancel running builds - cleanup steps must complete
-# Per-ref groups so branches don't block each other
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: release
   cancel-in-progress: false
 
 env:
@@ -91,7 +97,6 @@ jobs:
             .
 
   build-ci-test-image:
-    if: github.ref == 'refs/heads/master'
     runs-on: ubuntu-latest
     container:
       image: catthehacker/ubuntu:act-latest
@@ -135,7 +140,6 @@ jobs:
             .
 
   build-vm-base-image:
-    if: github.ref == 'refs/heads/master'
     runs-on: ubuntu-latest
     container:
       image: catthehacker/ubuntu:act-latest
@@ -309,7 +313,6 @@ jobs:
         run: ./tests/integration/vm-test.sh --stop
 
   release:
-    if: github.ref == 'refs/heads/master'
     runs-on: ubuntu-latest
     needs: [build, integration-tests]
     container:
@@ -342,16 +345,3 @@ jobs:
           git config user.email "ci@example.org"
           git tag ${{ needs.build.outputs.version }}
           git push https://stonefish:${{ secrets.GIT_PUSH_TOKEN }}@${{ env.REGISTRY }}/stonefish/homelab-deployer.git ${{ needs.build.outputs.version }}
-
-  cleanup-branch-image:
-    if: github.ref != 'refs/heads/master'
-    runs-on: ubuntu-latest
-    needs: [build, integration-tests]
-    steps:
-      - name: Delete branch test image from registry
-        run: |
-          echo "Deleting branch image: ${{ needs.build.outputs.short_sha }}"
-          REPO_NAME=$(echo "${{ env.IMAGE }}" | cut -d'/' -f2)
-          curl -s -X DELETE \
-            -H "Authorization: token ${{ secrets.PACKAGE_REGISTRY_TOKEN }}" \
-            "https://${{ env.REGISTRY }}/api/v1/packages/stonefish/container/${REPO_NAME}/${{ needs.build.outputs.short_sha }}"
