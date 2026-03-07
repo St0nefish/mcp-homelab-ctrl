@@ -4,8 +4,8 @@ on:
   pull_request:
 
 concurrency:
-  group: ci-${{ github.head_ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.repository }}
+  cancel-in-progress: false
 
 jobs:
   detect-changes:
