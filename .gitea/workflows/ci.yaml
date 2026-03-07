@@ -10,7 +10,7 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  ci:
+  gate:
     runs-on: ubuntu-latest
     container:
       image: catthehacker/ubuntu:act-latest
@@ -59,7 +59,7 @@ jobs:
           cargo test
 
   merge:
-    needs: ci
+    needs: gate
     runs-on: ubuntu-latest
     steps:
       - name: Merge PR
