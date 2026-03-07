@@ -400,7 +400,7 @@ impl Deployer {
         )?;
 
         if !self.project_config.files.is_empty() {
-            let file_configs: Vec<(String, Option<String>, Option<String>, Option<String>)> = self
+            let file_configs: Vec<crate::ssh::FilePermConfig> = self
                 .project_config
                 .files
                 .iter()

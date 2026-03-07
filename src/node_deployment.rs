@@ -421,10 +421,9 @@ impl NodeDeployer {
         // Find docker-compose.yml files
         let mut entries: Vec<_> = std::fs::read_dir(&node_dir)
             .map_err(|e| {
-                DeployerError::Io(std::io::Error::new(
-                    std::io::ErrorKind::Other,
-                    format!("Failed to read node dir: {e}"),
-                ))
+                DeployerError::Io(std::io::Error::other(format!(
+                    "Failed to read node dir: {e}"
+                )))
             })?
             .filter_map(|e| e.ok())
             .filter(|e| e.path().is_dir())

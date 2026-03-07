@@ -4,6 +4,9 @@ use std::process::{Command, Output};
 use crate::error::{DeployerError, SshError};
 use crate::output;
 
+/// (path, owner, group, mode) for file permission configs
+pub type FilePermConfig = (String, Option<String>, Option<String>, Option<String>);
+
 pub trait CommandRunner: Send + Sync {
     fn run(&self, cmd: &mut Command) -> Result<Output, std::io::Error>;
     fn run_with_stdin(&self, cmd: &mut Command, stdin_data: &str)
@@ -182,6 +185,7 @@ impl SshClient {
         Ok(stdout.trim().to_string())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn rsync(
         &self,
         source: &Path,
@@ -258,7 +262,7 @@ impl SshClient {
     pub fn apply_file_permissions(
         &self,
         base_path: &str,
-        file_configs: &[(String, Option<String>, Option<String>, Option<String>)],
+        file_configs: &[FilePermConfig],
     ) -> Result<(), DeployerError> {
         for (rel_path, owner, group, mode) in file_configs {
             let full_path = format!("{base_path}/{rel_path}");
@@ -420,7 +424,7 @@ impl Drop for SshClient {
 
 fn shell_quote(s: &str) -> String {
     shlex::try_quote(s)
-        .unwrap_or_else(|_| std::borrow::Cow::Borrowed(s))
+        .unwrap_or(std::borrow::Cow::Borrowed(s))
         .into_owned()
 }
 

@@ -225,7 +225,7 @@ pub fn run() -> Result<(), DeployerError> {
                     |e| DeployerError::Deployment(format!("Failed to decode base64 key: {e}")),
                 )?;
 
-            let key_file = tempfile::NamedTempFile::new().map_err(|e| DeployerError::Io(e))?;
+            let key_file = tempfile::NamedTempFile::new().map_err(DeployerError::Io)?;
             std::fs::write(key_file.path(), &key_bytes)?;
 
             let result = Command::new("git-crypt")
