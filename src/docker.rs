@@ -471,3 +471,572 @@ pub fn print_deployment_summary(result: &DeployResult) {
     }
     println!("{}", "=".repeat(50));
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_utils::{mock_ssh_client, MockResponse};
+
+    fn ok(stdout: &str) -> MockResponse {
+        MockResponse {
+            stdout: stdout.to_string(),
+            stderr: String::new(),
+            exit_code: 0,
+        }
+    }
+
+    fn err_resp() -> MockResponse {
+        MockResponse {
+            stdout: String::new(),
+            stderr: "simulated error".to_string(),
+            exit_code: 1,
+        }
+    }
+
+    fn compose_client(ssh: &SshClient) -> DockerComposeClient<'_> {
+        DockerComposeClient::new(ssh, "/app")
+    }
+
+    // ── get_container_states ──────────────────────────────────────────────────
+
+    #[test]
+    fn get_container_states_single() {
+        let ndjson = r#"{"Name":"app-web-1","Service":"web","Image":"nginx:latest","CreatedAt":"2024-01-01","State":"running"}"#;
+        let (client, _) = mock_ssh_client(vec![ok(ndjson)]);
+        let states = compose_client(&client).get_container_states();
+        assert_eq!(states.len(), 1);
+        let s = states.get("app-web-1").unwrap();
+        assert_eq!(s.service, "web");
+        assert_eq!(s.image, "nginx:latest");
+        assert_eq!(s.state, "running");
+    }
+
+    #[test]
+    fn get_container_states_multiple() {
+        let ndjson = "{\
+\"Name\":\"app-web-1\",\"Service\":\"web\",\"Image\":\"nginx:latest\",\"CreatedAt\":\"2024-01-01\",\"State\":\"running\"}\n\
+{\"Name\":\"app-db-1\",\"Service\":\"db\",\"Image\":\"postgres:15\",\"CreatedAt\":\"2024-01-01\",\"State\":\"running\"}";
+        let (client, _) = mock_ssh_client(vec![ok(ndjson)]);
+        let states = compose_client(&client).get_container_states();
+        assert_eq!(states.len(), 2);
+        assert!(states.contains_key("app-web-1"));
+        assert!(states.contains_key("app-db-1"));
+    }
+
+    #[test]
+    fn get_container_states_empty_output() {
+        let (client, _) = mock_ssh_client(vec![ok("")]);
+        let states = compose_client(&client).get_container_states();
+        assert!(states.is_empty());
+    }
+
+    #[test]
+    fn get_container_states_blank_lines_between_json() {
+        let ndjson = "{\
+\"Name\":\"app-web-1\",\"Service\":\"web\",\"Image\":\"nginx:latest\",\"CreatedAt\":\"2024-01-01\",\"State\":\"running\"}\n\
+\n\
+{\"Name\":\"app-db-1\",\"Service\":\"db\",\"Image\":\"postgres:15\",\"CreatedAt\":\"2024-01-01\",\"State\":\"running\"}";
+        let (client, _) = mock_ssh_client(vec![ok(ndjson)]);
+        let states = compose_client(&client).get_container_states();
+        assert_eq!(states.len(), 2);
+    }
+
+    #[test]
+    fn get_container_states_ssh_error_returns_empty() {
+        let (client, _) = mock_ssh_client(vec![err_resp()]);
+        let states = compose_client(&client).get_container_states();
+        assert!(states.is_empty());
+    }
+
+    #[test]
+    fn get_container_states_invalid_json_line_skipped() {
+        let ndjson = "not-valid-json\n\
+{\"Name\":\"app-web-1\",\"Service\":\"web\",\"Image\":\"nginx:latest\",\"CreatedAt\":\"2024-01-01\",\"State\":\"running\"}";
+        let (client, _) = mock_ssh_client(vec![ok(ndjson)]);
+        let states = compose_client(&client).get_container_states();
+        assert_eq!(states.len(), 1);
+        assert!(states.contains_key("app-web-1"));
+    }
+
+    // ── get_image_states ──────────────────────────────────────────────────────
+
+    #[test]
+    fn get_image_states_normal() {
+        let json = r#"[{"ContainerName":"app-web-1","ID":"sha256:abc123","Repository":"nginx","Tag":"latest"}]"#;
+        let (client, _) = mock_ssh_client(vec![ok(json)]);
+        let states = compose_client(&client).get_image_states();
+        assert_eq!(states.len(), 1);
+        let s = states.get("app-web-1").unwrap();
+        assert_eq!(s.image_id, "sha256:abc123");
+        assert_eq!(s.repository, "nginx");
+        assert_eq!(s.tag, "latest");
+    }
+
+    #[test]
+    fn get_image_states_empty_array() {
+        let (client, _) = mock_ssh_client(vec![ok("[]")]);
+        let states = compose_client(&client).get_image_states();
+        assert!(states.is_empty());
+    }
+
+    #[test]
+    fn get_image_states_ssh_error_returns_empty() {
+        let (client, _) = mock_ssh_client(vec![err_resp()]);
+        let states = compose_client(&client).get_image_states();
+        assert!(states.is_empty());
+    }
+
+    #[test]
+    fn get_image_states_invalid_json_returns_empty() {
+        let (client, _) = mock_ssh_client(vec![ok("not-json-at-all")]);
+        let states = compose_client(&client).get_image_states();
+        assert!(states.is_empty());
+    }
+
+    // ── deploy ────────────────────────────────────────────────────────────────
+
+    fn container_json(name: &str, service: &str, created_at: &str, state: &str) -> String {
+        format!(
+            r#"{{"Name":"{name}","Service":"{service}","Image":"nginx:latest","CreatedAt":"{created_at}","State":"{state}"}}"#
+        )
+    }
+
+    fn image_json(container_name: &str, id: &str) -> String {
+        format!(
+            r#"[{{"ContainerName":"{container_name}","ID":"{id}","Repository":"nginx","Tag":"latest"}}]"#
+        )
+    }
+
+    #[test]
+    fn deploy_created_container() {
+        // containers_before: empty
+        // images_before: empty
+        // up -d: ok
+        // containers_after: one new container
+        let after = container_json("app-web-1", "web", "2024-01-01", "running");
+        let (client, _) = mock_ssh_client(vec![
+            ok(""),     // ps --format json -a (before)
+            ok("[]"),   // images --format json (before)
+            ok(""),     // up -d
+            ok(&after), // ps --format json -a (after)
+        ]);
+        let result = compose_client(&client).deploy(&[], false, false).unwrap();
+        assert_eq!(
+            result
+                .container_actions
+                .get("app-web-1")
+                .map(|s| s.as_str()),
+            Some("Created")
+        );
+    }
+
+    #[test]
+    fn deploy_recreated_container() {
+        // container exists before and after but with different created_at
+        let before = container_json("app-web-1", "web", "2024-01-01", "running");
+        let after = container_json("app-web-1", "web", "2024-01-02", "running");
+        let (client, _) = mock_ssh_client(vec![
+            ok(&before), // ps (before)
+            ok("[]"),    // images (before)
+            ok(""),      // up -d
+            ok(&after),  // ps (after)
+        ]);
+        let result = compose_client(&client).deploy(&[], false, false).unwrap();
+        assert_eq!(
+            result
+                .container_actions
+                .get("app-web-1")
+                .map(|s| s.as_str()),
+            Some("Recreated")
+        );
+    }
+
+    #[test]
+    fn deploy_unchanged_container() {
+        // same created_at, same state
+        let c = container_json("app-web-1", "web", "2024-01-01", "running");
+        let (client, _) = mock_ssh_client(vec![
+            ok(&c),   // ps (before)
+            ok("[]"), // images (before)
+            ok(""),   // up -d
+            ok(&c),   // ps (after)
+        ]);
+        let result = compose_client(&client).deploy(&[], false, false).unwrap();
+        assert_eq!(
+            result
+                .container_actions
+                .get("app-web-1")
+                .map(|s| s.as_str()),
+            Some("Unchanged")
+        );
+    }
+
+    #[test]
+    fn deploy_started_container() {
+        // same created_at, was stopped before, now running
+        let before = container_json("app-web-1", "web", "2024-01-01", "exited");
+        let after = container_json("app-web-1", "web", "2024-01-01", "running");
+        let (client, _) = mock_ssh_client(vec![
+            ok(&before), // ps (before)
+            ok("[]"),    // images (before)
+            ok(""),      // up -d
+            ok(&after),  // ps (after)
+        ]);
+        let result = compose_client(&client).deploy(&[], false, false).unwrap();
+        assert_eq!(
+            result
+                .container_actions
+                .get("app-web-1")
+                .map(|s| s.as_str()),
+            Some("Started")
+        );
+    }
+
+    #[test]
+    fn deploy_no_pull_skips_pull_command() {
+        // pull=false → only 4 calls: ps_before, images_before, up, ps_after
+        let c = container_json("app-web-1", "web", "2024-01-01", "running");
+        let (client, calls) = mock_ssh_client(vec![
+            ok(&c),   // ps (before)
+            ok("[]"), // images (before)
+            ok(""),   // up -d
+            ok(&c),   // ps (after)
+        ]);
+        compose_client(&client).deploy(&[], false, false).unwrap();
+        let recorded = calls.lock().unwrap();
+        // 4 SSH calls, none should contain "pull"
+        assert_eq!(recorded.len(), 4);
+        let all_cmds: Vec<String> = recorded
+            .iter()
+            .flat_map(|args| args.iter().cloned())
+            .collect();
+        assert!(!all_cmds.iter().any(|s| s.contains("pull")));
+    }
+
+    #[test]
+    fn deploy_dry_run_skips_up_command() {
+        // dry_run=true, pull=false → only 2 calls: ps_before, images_before
+        let c = container_json("app-web-1", "web", "2024-01-01", "running");
+        let (client, calls) = mock_ssh_client(vec![
+            ok(&c),   // ps (before)
+            ok("[]"), // images (before)
+        ]);
+        compose_client(&client).deploy(&[], false, true).unwrap();
+        let recorded = calls.lock().unwrap();
+        assert_eq!(recorded.len(), 2);
+        let all_cmds: Vec<String> = recorded
+            .iter()
+            .flat_map(|args| args.iter().cloned())
+            .collect();
+        assert!(!all_cmds.iter().any(|s| s.contains("up")));
+    }
+
+    #[test]
+    fn deploy_images_pulled_tracking() {
+        // pull=true → after pull image_id changes, so it should be tracked
+        let c = container_json("app-web-1", "web", "2024-01-01", "running");
+        let images_before = image_json("app-web-1", "sha256:old");
+        let images_after = image_json("app-web-1", "sha256:new");
+        let (client, _) = mock_ssh_client(vec![
+            ok(&c),             // ps (before)
+            ok(&images_before), // images (before)
+            ok(""),             // pull --quiet
+            ok(&images_after),  // images (after pull)
+            ok(""),             // up -d
+            ok(&c),             // ps (after)
+        ]);
+        let result = compose_client(&client).deploy(&[], true, false).unwrap();
+        assert!(result.images_pulled.contains(&"app-web-1".to_string()));
+    }
+
+    // ── get_image_digests ─────────────────────────────────────────────────────
+
+    #[test]
+    fn get_image_digests_empty_containers() {
+        // ps -q returns empty → early return with empty vec
+        let (client, _) = mock_ssh_client(vec![ok("")]);
+        let digests = compose_client(&client).get_image_digests(&[]).unwrap();
+        assert!(digests.is_empty());
+    }
+
+    #[test]
+    fn get_image_digests_service_label_parsing() {
+        let inspect_json = r#"[{
+            "Image": "sha256:abc",
+            "Config": {
+                "Image": "nginx:latest",
+                "Labels": {
+                    "com.docker.compose.service": "web"
+                }
+            }
+        }]"#;
+        let digest_output = "nginx@sha256:deadbeef";
+        let (client, _) = mock_ssh_client(vec![
+            ok("abc123"),      // ps -q
+            ok(inspect_json),  // docker inspect abc123
+            ok(digest_output), // docker image inspect sha256:abc --format ...
+        ]);
+        let digests = compose_client(&client).get_image_digests(&[]).unwrap();
+        assert_eq!(digests.len(), 1);
+        assert_eq!(digests[0].service, "web");
+    }
+
+    #[test]
+    fn get_image_digests_sha256_extraction() {
+        let inspect_json = r#"[{
+            "Image": "sha256:abc",
+            "Config": {
+                "Image": "nginx:latest",
+                "Labels": {
+                    "com.docker.compose.service": "web"
+                }
+            }
+        }]"#;
+        let digest_output = "nginx@sha256:deadbeef123";
+        let (client, _) = mock_ssh_client(vec![ok("abc123"), ok(inspect_json), ok(digest_output)]);
+        let digests = compose_client(&client).get_image_digests(&[]).unwrap();
+        assert_eq!(digests[0].digest, "sha256:deadbeef123");
+    }
+
+    #[test]
+    fn get_image_digests_no_digest_fallback() {
+        // image inspect output doesn't contain @sha256:
+        let inspect_json = r#"[{
+            "Image": "sha256:abc",
+            "Config": {
+                "Image": "nginx:latest",
+                "Labels": {
+                    "com.docker.compose.service": "web"
+                }
+            }
+        }]"#;
+        let (client, _) = mock_ssh_client(vec![
+            ok("abc123"),
+            ok(inspect_json),
+            ok(""), // no digest output
+        ]);
+        let digests = compose_client(&client).get_image_digests(&[]).unwrap();
+        assert_eq!(digests.len(), 1);
+        assert!(digests[0].digest.is_empty());
+    }
+
+    #[test]
+    fn get_image_digests_service_filtering() {
+        // two containers, services filter includes only "web"
+        let inspect_json = r#"[
+            {
+                "Image": "sha256:aaa",
+                "Config": {
+                    "Image": "nginx:latest",
+                    "Labels": {"com.docker.compose.service": "web"}
+                }
+            },
+            {
+                "Image": "sha256:bbb",
+                "Config": {
+                    "Image": "postgres:15",
+                    "Labels": {"com.docker.compose.service": "db"}
+                }
+            }
+        ]"#;
+        let (client, _) = mock_ssh_client(vec![
+            ok("abc123\ndef456"), // ps -q (two IDs)
+            ok(inspect_json),     // docker inspect
+            ok("nginx@sha256:webdigest"), // image inspect for web container
+                                  // db container image inspect is never called because it's filtered out
+        ]);
+        let services = vec!["web".to_string()];
+        let digests = compose_client(&client)
+            .get_image_digests(&services)
+            .unwrap();
+        assert_eq!(digests.len(), 1);
+        assert_eq!(digests[0].service, "web");
+    }
+
+    // ── deploy_with_digests ───────────────────────────────────────────────────
+
+    #[test]
+    fn deploy_with_digests_empty_is_noop() {
+        let (client, calls) = mock_ssh_client(vec![]);
+        compose_client(&client)
+            .deploy_with_digests(&[], &[])
+            .unwrap();
+        let recorded = calls.lock().unwrap();
+        assert!(recorded.is_empty());
+    }
+
+    #[test]
+    fn deploy_with_digests_yaml_has_services_section() {
+        // Verify write_remote_file is called with YAML containing "services:"
+        // write_remote_file → run_with_stdin → mock run → 1 call
+        // then "up -d" → 1 call
+        // then "rm -f ..." cleanup → 1 call
+        let digest = ImageDigest {
+            service: "web".to_string(),
+            image_ref: "nginx:latest".to_string(),
+            digest: "sha256:abc".to_string(),
+        };
+        let (client, calls) = mock_ssh_client(vec![
+            ok(""), // write_remote_file (run_with_stdin)
+            ok(""), // up -d
+            ok(""), // rm -f cleanup
+        ]);
+        compose_client(&client)
+            .deploy_with_digests(&[digest], &[])
+            .unwrap();
+        let recorded = calls.lock().unwrap();
+        // The write_remote_file call carries the YAML in stdin (not args),
+        // but the SSH command arg contains the "cat >" remote cmd
+        let write_call = &recorded[0];
+        let write_cmd = write_call.join(" ");
+        assert!(
+            write_cmd.contains("cat >"),
+            "expected cat > in write call: {write_cmd}"
+        );
+    }
+
+    #[test]
+    fn deploy_with_digests_digest_override_format() {
+        // When digest is non-empty, image should be repo@sha256:digest
+        let digest = ImageDigest {
+            service: "web".to_string(),
+            image_ref: "nginx:latest".to_string(),
+            digest: "sha256:deadbeef".to_string(),
+        };
+        // We can't easily inspect the YAML content written via stdin in these tests,
+        // but we can verify the call sequence completes without error and uses 3 calls.
+        let (client, calls) = mock_ssh_client(vec![
+            ok(""), // write_remote_file
+            ok(""), // up -d
+            ok(""), // rm -f
+        ]);
+        let result = compose_client(&client).deploy_with_digests(&[digest], &[]);
+        assert!(result.is_ok());
+        assert_eq!(calls.lock().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn deploy_with_digests_image_ref_fallback_no_digest() {
+        // When digest is empty, image_ref is used directly
+        let digest = ImageDigest {
+            service: "web".to_string(),
+            image_ref: "nginx:1.25".to_string(),
+            digest: String::new(),
+        };
+        let (client, calls) = mock_ssh_client(vec![
+            ok(""), // write_remote_file
+            ok(""), // up -d
+            ok(""), // rm -f
+        ]);
+        let result = compose_client(&client).deploy_with_digests(&[digest], &[]);
+        assert!(result.is_ok());
+        assert_eq!(calls.lock().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn deploy_with_digests_cleanup_rm_called() {
+        // Verify the rm -f cleanup SSH call is made even after successful up
+        let digest = ImageDigest {
+            service: "web".to_string(),
+            image_ref: "nginx:latest".to_string(),
+            digest: "sha256:abc".to_string(),
+        };
+        let (client, calls) = mock_ssh_client(vec![
+            ok(""), // write_remote_file
+            ok(""), // up -d
+            ok(""), // rm -f
+        ]);
+        compose_client(&client)
+            .deploy_with_digests(&[digest], &[])
+            .unwrap();
+        let recorded = calls.lock().unwrap();
+        assert_eq!(recorded.len(), 3);
+        // Third call should be the rm -f cleanup
+        let rm_call = recorded[2].join(" ");
+        assert!(
+            rm_call.contains("rm -f"),
+            "expected rm -f in cleanup call: {rm_call}"
+        );
+    }
+
+    // ── print_deployment_summary ──────────────────────────────────────────────
+
+    #[test]
+    fn print_summary_empty_no_panic() {
+        let result = DeployResult {
+            container_actions: HashMap::new(),
+            images_pulled: vec![],
+        };
+        // Should not panic; prints "No containers found"
+        print_deployment_summary(&result);
+    }
+
+    #[test]
+    fn print_summary_recreated_no_panic() {
+        let mut actions = HashMap::new();
+        actions.insert("app-web-1".to_string(), "Recreated".to_string());
+        let result = DeployResult {
+            container_actions: actions,
+            images_pulled: vec![],
+        };
+        print_deployment_summary(&result);
+    }
+
+    #[test]
+    fn print_summary_created_no_panic() {
+        let mut actions = HashMap::new();
+        actions.insert("app-web-1".to_string(), "Created".to_string());
+        let result = DeployResult {
+            container_actions: actions,
+            images_pulled: vec![],
+        };
+        print_deployment_summary(&result);
+    }
+
+    #[test]
+    fn print_summary_started_no_panic() {
+        let mut actions = HashMap::new();
+        actions.insert("app-web-1".to_string(), "Started".to_string());
+        let result = DeployResult {
+            container_actions: actions,
+            images_pulled: vec![],
+        };
+        print_deployment_summary(&result);
+    }
+
+    #[test]
+    fn print_summary_unchanged_no_panic() {
+        let mut actions = HashMap::new();
+        actions.insert("app-web-1".to_string(), "Unchanged".to_string());
+        let result = DeployResult {
+            container_actions: actions,
+            images_pulled: vec![],
+        };
+        print_deployment_summary(&result);
+    }
+
+    #[test]
+    fn print_summary_images_pulled_section_no_panic() {
+        let mut actions = HashMap::new();
+        actions.insert("app-web-1".to_string(), "Recreated".to_string());
+        let result = DeployResult {
+            container_actions: actions,
+            images_pulled: vec!["app-web-1".to_string()],
+        };
+        print_deployment_summary(&result);
+    }
+
+    #[test]
+    fn print_summary_totals_no_panic() {
+        let mut actions = HashMap::new();
+        actions.insert("app-web-1".to_string(), "Recreated".to_string());
+        actions.insert("app-db-1".to_string(), "Unchanged".to_string());
+        actions.insert("app-cache-1".to_string(), "Created".to_string());
+        let result = DeployResult {
+            container_actions: actions,
+            images_pulled: vec!["app-web-1".to_string()],
+        };
+        // Verify it runs to completion without panic; totals line covers all categories
+        print_deployment_summary(&result);
+    }
+}

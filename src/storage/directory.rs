@@ -59,3 +59,150 @@ impl StorageManager for DirectoryStorageManager<'_> {
         ""
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::DirectoryConfig;
+    use crate::test_utils::{mock_ssh_client, MockResponse};
+
+    fn dir_config(path: &str) -> DirectoryConfig {
+        DirectoryConfig {
+            path: path.into(),
+            owner: "deploy".into(),
+            group: "deploy".into(),
+            mode: "755".into(),
+        }
+    }
+
+    fn stat_ok() -> MockResponse {
+        MockResponse {
+            stdout: "deploy\tdeploy\t755".to_string(),
+            stderr: String::new(),
+            exit_code: 0,
+        }
+    }
+
+    fn stat_fail() -> MockResponse {
+        MockResponse {
+            stdout: String::new(),
+            stderr: String::new(),
+            exit_code: 1,
+        }
+    }
+
+    fn mkdir_ok() -> MockResponse {
+        MockResponse {
+            stdout: String::new(),
+            stderr: String::new(),
+            exit_code: 0,
+        }
+    }
+
+    // --- prepare ---
+
+    #[test]
+    fn test_prepare_empty_directories_is_noop() {
+        let (ssh, calls) = mock_ssh_client(vec![]);
+        let mgr = DirectoryStorageManager::new(&ssh, vec![]);
+        let result = mgr.prepare();
+        assert!(result.is_ok());
+        assert!(calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_prepare_single_directory_creates_when_missing() {
+        // stat fails → mkdir runs
+        let (ssh, calls) = mock_ssh_client(vec![stat_fail(), mkdir_ok()]);
+        let mgr = DirectoryStorageManager::new(&ssh, vec![dir_config("/opt/test")]);
+        mgr.prepare().unwrap();
+        let recorded = calls.lock().unwrap();
+        assert_eq!(recorded.len(), 2, "expected stat + mkdir commands");
+    }
+
+    #[test]
+    fn test_prepare_single_directory_skips_when_exists() {
+        // stat succeeds → no mkdir
+        let (ssh, calls) = mock_ssh_client(vec![stat_ok()]);
+        let mgr = DirectoryStorageManager::new(&ssh, vec![dir_config("/opt/test")]);
+        mgr.prepare().unwrap();
+        let recorded = calls.lock().unwrap();
+        assert_eq!(recorded.len(), 1, "expected only stat command");
+    }
+
+    #[test]
+    fn test_prepare_multiple_directories_calls_prepare_for_each() {
+        // Two dirs, both exist: 2 stat calls
+        let (ssh, calls) = mock_ssh_client(vec![stat_ok(), stat_ok()]);
+        let mgr =
+            DirectoryStorageManager::new(&ssh, vec![dir_config("/opt/a"), dir_config("/opt/b")]);
+        mgr.prepare().unwrap();
+        let recorded = calls.lock().unwrap();
+        assert_eq!(recorded.len(), 2, "expected one stat call per directory");
+    }
+
+    #[test]
+    fn test_prepare_mode_passthrough_to_prepare_directory() {
+        // stat fails → mkdir is called; the mkdir command must contain the mode
+        let custom_mode = "750";
+        let (ssh, calls) = mock_ssh_client(vec![stat_fail(), mkdir_ok()]);
+        let mgr = DirectoryStorageManager::new(
+            &ssh,
+            vec![DirectoryConfig {
+                path: "/opt/test".into(),
+                owner: "deploy".into(),
+                group: "deploy".into(),
+                mode: custom_mode.into(),
+            }],
+        );
+        mgr.prepare().unwrap();
+        let recorded = calls.lock().unwrap();
+        assert_eq!(recorded.len(), 2);
+        let mkdir_cmd = recorded[1].last().unwrap();
+        assert!(
+            mkdir_cmd.contains(custom_mode),
+            "expected mode '{custom_mode}' in mkdir cmd: {mkdir_cmd}"
+        );
+    }
+
+    // --- no-op methods ---
+
+    #[test]
+    fn test_snapshot_returns_empty_vec() {
+        let (ssh, _) = mock_ssh_client(vec![]);
+        let mgr = DirectoryStorageManager::new(&ssh, vec![]);
+        let result = mgr.snapshot("pre", "build-1").unwrap();
+        assert!(result.is_empty());
+    }
+
+    #[test]
+    fn test_rollback_returns_ok() {
+        let (ssh, _) = mock_ssh_client(vec![]);
+        let mgr = DirectoryStorageManager::new(&ssh, vec![]);
+        assert!(mgr.rollback("snap-1").is_ok());
+    }
+
+    #[test]
+    fn test_cleanup_returns_zero() {
+        let (ssh, _) = mock_ssh_client(vec![]);
+        let mgr = DirectoryStorageManager::new(&ssh, vec![]);
+        let count = mgr.cleanup("pre", 5).unwrap();
+        assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn test_supports_snapshots_returns_false() {
+        let (ssh, _) = mock_ssh_client(vec![]);
+        let mgr = DirectoryStorageManager::new(&ssh, vec![]);
+        assert!(!mgr.supports_snapshots());
+    }
+
+    // --- snapshot_prefix ---
+
+    #[test]
+    fn test_snapshot_prefix_returns_empty_string() {
+        let (ssh, _) = mock_ssh_client(vec![]);
+        let mgr = DirectoryStorageManager::new(&ssh, vec![]);
+        assert_eq!(mgr.snapshot_prefix(), "");
+    }
+}

@@ -14,6 +14,28 @@ use crate::validation;
 
 pub type ContainerActions = HashMap<String, String>;
 
+pub(crate) fn effective_snapshot_config(
+    project_config: &ProjectConfig,
+    node_config: &NodeConfig,
+    global_config: Option<&GlobalConfig>,
+) -> SnapshotRetentionConfig {
+    if let Some(ref zfs) = project_config.zfs {
+        return zfs.snapshots.clone();
+    }
+    if let Some(ref btrfs) = project_config.btrfs {
+        return btrfs.snapshots.clone();
+    }
+    if let Some(ref snap) = node_config.snapshots {
+        return snap.clone();
+    }
+    if let Some(global) = global_config {
+        if let Some(ref snap) = global.snapshots {
+            return snap.clone();
+        }
+    }
+    SnapshotRetentionConfig::default()
+}
+
 pub struct Deployer {
     config: RunConfig,
     node: String,
@@ -91,21 +113,11 @@ impl Deployer {
     }
 
     fn get_effective_snapshot_config(&self) -> SnapshotRetentionConfig {
-        if let Some(ref zfs) = self.project_config.zfs {
-            return zfs.snapshots.clone();
-        }
-        if let Some(ref btrfs) = self.project_config.btrfs {
-            return btrfs.snapshots.clone();
-        }
-        if let Some(ref snap) = self.node_config.snapshots {
-            return snap.clone();
-        }
-        if let Some(ref global) = self.global_config {
-            if let Some(ref snap) = global.snapshots {
-                return snap.clone();
-            }
-        }
-        SnapshotRetentionConfig::default()
+        effective_snapshot_config(
+            &self.project_config,
+            &self.node_config,
+            self.global_config.as_ref(),
+        )
     }
 
     pub fn deploy(&self, aggregate_summary: bool) -> Result<ContainerActions, DeployerError> {
@@ -579,5 +591,111 @@ impl Deployer {
         }
 
         output::log_info("Git-based rollback complete");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_project_config(zfs_json: Option<&str>, btrfs_json: Option<&str>) -> ProjectConfig {
+        let zfs_field = zfs_json.map(|v| format!("\"zfs\": {v}"));
+        let btrfs_field = btrfs_json.map(|v| format!("\"btrfs\": {v}"));
+        let fields: Vec<String> = [zfs_field, btrfs_field].into_iter().flatten().collect();
+        let extra = if fields.is_empty() {
+            String::new()
+        } else {
+            format!(", {}", fields.join(", "))
+        };
+        let json = format!(r#"{{ "path": "/srv/test"{extra} }}"#);
+        serde_json::from_str(&json).unwrap()
+    }
+
+    fn make_node_config(snapshots_json: Option<&str>) -> NodeConfig {
+        let snap_field = snapshots_json
+            .map(|v| format!(", \"snapshots\": {v}"))
+            .unwrap_or_default();
+        let json = format!(r#"{{ "host": "node1", "user": "deploy" {} }}"#, snap_field);
+        serde_json::from_str(&json).unwrap()
+    }
+
+    fn make_global_config(snapshots_json: Option<&str>) -> GlobalConfig {
+        let snap_field = snapshots_json
+            .map(|v| format!("\"snapshots\": {v}"))
+            .unwrap_or_default();
+        let json = format!("{{ {} }}", snap_field);
+        serde_json::from_str(&json).unwrap()
+    }
+
+    #[test]
+    fn project_zfs_takes_precedence_over_node_and_global() {
+        let project = make_project_config(
+            Some(r#"{ "snapshots": { "keep": 10, "prefix": "zfs-snap" } }"#),
+            None,
+        );
+        let node = make_node_config(Some(r#"{ "keep": 3, "prefix": "node-snap" }"#));
+        let global = make_global_config(Some(r#"{ "keep": 1, "prefix": "global-snap" }"#));
+
+        let result = effective_snapshot_config(&project, &node, Some(&global));
+        assert_eq!(result.keep, 10);
+        assert_eq!(result.prefix, "zfs-snap");
+    }
+
+    #[test]
+    fn project_btrfs_takes_precedence_over_node() {
+        let project = make_project_config(
+            None,
+            Some(r#"{ "snapshots": { "keep": 7, "prefix": "btrfs-snap" } }"#),
+        );
+        let node = make_node_config(Some(r#"{ "keep": 3, "prefix": "node-snap" }"#));
+
+        let result = effective_snapshot_config(&project, &node, None);
+        assert_eq!(result.keep, 7);
+        assert_eq!(result.prefix, "btrfs-snap");
+    }
+
+    #[test]
+    fn node_snapshots_take_precedence_over_global() {
+        let project = make_project_config(None, None);
+        let node = make_node_config(Some(r#"{ "keep": 4, "prefix": "node-snap" }"#));
+        let global = make_global_config(Some(r#"{ "keep": 1, "prefix": "global-snap" }"#));
+
+        let result = effective_snapshot_config(&project, &node, Some(&global));
+        assert_eq!(result.keep, 4);
+        assert_eq!(result.prefix, "node-snap");
+    }
+
+    #[test]
+    fn global_snapshots_used_when_project_and_node_have_none() {
+        let project = make_project_config(None, None);
+        let node = make_node_config(None);
+        let global = make_global_config(Some(r#"{ "keep": 2, "prefix": "global-snap" }"#));
+
+        let result = effective_snapshot_config(&project, &node, Some(&global));
+        assert_eq!(result.keep, 2);
+        assert_eq!(result.prefix, "global-snap");
+    }
+
+    #[test]
+    fn default_returned_when_nothing_configured() {
+        let project = make_project_config(None, None);
+        let node = make_node_config(None);
+
+        let result = effective_snapshot_config(&project, &node, None);
+        assert_eq!(result.keep, 5);
+        assert_eq!(result.prefix, "deploy");
+    }
+
+    #[test]
+    fn project_zfs_beats_btrfs_when_both_present() {
+        let project = make_project_config(
+            Some(r#"{ "snapshots": { "keep": 10, "prefix": "zfs-snap" } }"#),
+            Some(r#"{ "snapshots": { "keep": 7, "prefix": "btrfs-snap" } }"#),
+        );
+        let node = make_node_config(None);
+
+        let result = effective_snapshot_config(&project, &node, None);
+        assert_eq!(result.keep, 10);
+        assert_eq!(result.prefix, "zfs-snap");
     }
 }

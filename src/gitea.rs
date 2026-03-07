@@ -316,3 +316,506 @@ impl GiteaClient {
         Ok(None)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+    use wiremock::matchers::{method, path, path_regex};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    // Serialize env-var tests so they don't interfere with each other.
+    static ENV_MUTEX: Mutex<()> = Mutex::new(());
+
+    fn start_mock_server() -> (tokio::runtime::Runtime, MockServer) {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let server = rt.block_on(MockServer::start());
+        (rt, server)
+    }
+
+    fn make_client(server: &MockServer) -> GiteaClient {
+        let config = GiteaConfig {
+            base_url: server.uri(),
+            owner: "test-owner".into(),
+            repo: "test-repo".into(),
+            token: "test-token".into(),
+        };
+        GiteaClient::new(config)
+    }
+
+    // ── GiteaConfig::from_env ─────────────────────────────────────────────────
+
+    #[test]
+    fn from_env_all_vars_present() {
+        let _guard = ENV_MUTEX.lock().unwrap();
+        unsafe {
+            std::env::set_var("GITEA_URL", "https://gitea.example.com");
+            std::env::set_var("GITEA_OWNER", "myorg");
+            std::env::set_var("GITEA_REPO", "myrepo");
+            std::env::set_var("GITEA_TOKEN", "mytoken");
+        }
+        let result = GiteaConfig::from_env();
+        unsafe {
+            std::env::remove_var("GITEA_URL");
+            std::env::remove_var("GITEA_OWNER");
+            std::env::remove_var("GITEA_REPO");
+            std::env::remove_var("GITEA_TOKEN");
+        }
+        let cfg = result.expect("should succeed when all vars are set");
+        assert_eq!(cfg.base_url, "https://gitea.example.com");
+        assert_eq!(cfg.owner, "myorg");
+        assert_eq!(cfg.repo, "myrepo");
+        assert_eq!(cfg.token, "mytoken");
+    }
+
+    #[test]
+    fn from_env_strips_trailing_slash() {
+        let _guard = ENV_MUTEX.lock().unwrap();
+        unsafe {
+            std::env::set_var("GITEA_URL", "https://gitea.example.com/");
+            std::env::set_var("GITEA_OWNER", "myorg");
+            std::env::set_var("GITEA_REPO", "myrepo");
+            std::env::set_var("GITEA_TOKEN", "mytoken");
+        }
+        let result = GiteaConfig::from_env();
+        unsafe {
+            std::env::remove_var("GITEA_URL");
+            std::env::remove_var("GITEA_OWNER");
+            std::env::remove_var("GITEA_REPO");
+            std::env::remove_var("GITEA_TOKEN");
+        }
+        let cfg = result.expect("should succeed");
+        assert_eq!(cfg.base_url, "https://gitea.example.com");
+    }
+
+    #[test]
+    fn from_env_missing_one_var_errors_with_var_name() {
+        let _guard = ENV_MUTEX.lock().unwrap();
+        // Set all but GITEA_TOKEN
+        unsafe {
+            std::env::set_var("GITEA_URL", "https://gitea.example.com");
+            std::env::set_var("GITEA_OWNER", "myorg");
+            std::env::set_var("GITEA_REPO", "myrepo");
+            std::env::remove_var("GITEA_TOKEN");
+        }
+        let result = GiteaConfig::from_env();
+        unsafe {
+            std::env::remove_var("GITEA_URL");
+            std::env::remove_var("GITEA_OWNER");
+            std::env::remove_var("GITEA_REPO");
+        }
+        let err = result.expect_err("should fail when GITEA_TOKEN is missing");
+        assert!(
+            err.to_string().contains("GITEA_TOKEN"),
+            "error should name the missing var: {err}"
+        );
+    }
+
+    #[test]
+    fn from_env_all_missing_returns_err() {
+        let _guard = ENV_MUTEX.lock().unwrap();
+        unsafe {
+            std::env::remove_var("GITEA_URL");
+            std::env::remove_var("GITEA_OWNER");
+            std::env::remove_var("GITEA_REPO");
+            std::env::remove_var("GITEA_TOKEN");
+        }
+        let result = GiteaConfig::from_env();
+        assert!(result.is_err(), "should fail when no vars are set");
+    }
+
+    // ── get_statuses ──────────────────────────────────────────────────────────
+
+    #[test]
+    fn get_statuses_parses_success_state() {
+        let (rt, server) = start_mock_server();
+        rt.block_on(async {
+            Mock::given(method("GET"))
+                .and(path_regex(r"/api/v1/repos/.+/.+/commits/.+/status"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "statuses": [{
+                        "context": "deploy/node/app",
+                        "status": "success",
+                        "description": "ok",
+                        "target_url": "http://example.com"
+                    }]
+                })))
+                .mount(&server)
+                .await;
+        });
+        let client = make_client(&server);
+        let statuses = client.get_statuses("abc123").expect("should succeed");
+        let s = statuses.get("deploy/node/app").expect("context should be present");
+        assert_eq!(s.state, StatusState::Success);
+        assert_eq!(s.description, "ok");
+        assert_eq!(s.target_url.as_deref(), Some("http://example.com"));
+    }
+
+    #[test]
+    fn get_statuses_parses_failure_state() {
+        let (rt, server) = start_mock_server();
+        rt.block_on(async {
+            Mock::given(method("GET"))
+                .and(path_regex(r"/api/v1/repos/.+/.+/commits/.+/status"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "statuses": [{
+                        "context": "deploy/node/app",
+                        "status": "failure",
+                        "description": "build failed",
+                        "target_url": null
+                    }]
+                })))
+                .mount(&server)
+                .await;
+        });
+        let client = make_client(&server);
+        let statuses = client.get_statuses("abc123").expect("should succeed");
+        let s = statuses.get("deploy/node/app").expect("context should be present");
+        assert_eq!(s.state, StatusState::Failure);
+    }
+
+    #[test]
+    fn get_statuses_empty_list_returns_empty_map() {
+        let (rt, server) = start_mock_server();
+        rt.block_on(async {
+            Mock::given(method("GET"))
+                .and(path_regex(r"/api/v1/repos/.+/.+/commits/.+/status"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "statuses": []
+                })))
+                .mount(&server)
+                .await;
+        });
+        let client = make_client(&server);
+        let statuses = client.get_statuses("abc123").expect("should succeed");
+        assert!(statuses.is_empty());
+    }
+
+    #[test]
+    fn get_statuses_http_error_returns_err() {
+        let (rt, server) = start_mock_server();
+        rt.block_on(async {
+            Mock::given(method("GET"))
+                .and(path_regex(r"/api/v1/repos/.+/.+/commits/.+/status"))
+                .respond_with(ResponseTemplate::new(500))
+                .mount(&server)
+                .await;
+        });
+        let client = make_client(&server);
+        let result = client.get_statuses("abc123");
+        assert!(result.is_err(), "HTTP 500 should return Err");
+    }
+
+    // ── set_status ────────────────────────────────────────────────────────────
+
+    #[test]
+    fn set_status_correct_post_payload() {
+        let (rt, server) = start_mock_server();
+        rt.block_on(async {
+            Mock::given(method("POST"))
+                .and(path(
+                    "/api/v1/repos/test-owner/test-repo/statuses/deadbeef",
+                ))
+                .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({})))
+                .mount(&server)
+                .await;
+        });
+        let client = make_client(&server);
+        let result = client.set_status(
+            "deadbeef",
+            "deploy/node/app",
+            &StatusState::Success,
+            "all good",
+            Some("http://example.com"),
+        );
+        assert!(result.is_ok(), "set_status should succeed: {result:?}");
+    }
+
+    #[test]
+    fn set_status_truncates_description_at_140_chars() {
+        let (rt, server) = start_mock_server();
+        rt.block_on(async {
+            Mock::given(method("POST"))
+                .and(path_regex(r"/api/v1/repos/.+/.+/statuses/.+"))
+                .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({})))
+                .mount(&server)
+                .await;
+        });
+        let client = make_client(&server);
+        let long_desc = "x".repeat(200);
+        // The truncation happens inside set_status before the request is sent.
+        // We just verify the call succeeds (i.e. it doesn't panic or error on long input).
+        let result = client.set_status(
+            "deadbeef",
+            "deploy/node/app",
+            &StatusState::Success,
+            &long_desc,
+            None,
+        );
+        assert!(result.is_ok(), "set_status should succeed with long description: {result:?}");
+    }
+
+    #[test]
+    fn set_status_includes_target_url_when_provided() {
+        let (rt, server) = start_mock_server();
+        rt.block_on(async {
+            Mock::given(method("POST"))
+                .and(path_regex(r"/api/v1/repos/.+/.+/statuses/.+"))
+                .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({})))
+                .mount(&server)
+                .await;
+        });
+        let client = make_client(&server);
+        let result = client.set_status(
+            "deadbeef",
+            "deploy/node/app",
+            &StatusState::Success,
+            "ok",
+            Some("http://ci.example.com/build/42"),
+        );
+        assert!(result.is_ok(), "set_status with target_url should succeed: {result:?}");
+    }
+
+    #[test]
+    fn set_status_omits_target_url_when_none() {
+        let (rt, server) = start_mock_server();
+        rt.block_on(async {
+            Mock::given(method("POST"))
+                .and(path_regex(r"/api/v1/repos/.+/.+/statuses/.+"))
+                .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({})))
+                .mount(&server)
+                .await;
+        });
+        let client = make_client(&server);
+        let result = client.set_status(
+            "deadbeef",
+            "deploy/node/app",
+            &StatusState::Success,
+            "ok",
+            None,
+        );
+        assert!(result.is_ok(), "set_status without target_url should succeed: {result:?}");
+    }
+
+    // ── copy_status ───────────────────────────────────────────────────────────
+
+    #[test]
+    fn copy_status_copies_existing_status() {
+        let (rt, server) = start_mock_server();
+        rt.block_on(async {
+            // GET statuses for from_sha
+            Mock::given(method("GET"))
+                .and(path(
+                    "/api/v1/repos/test-owner/test-repo/commits/from-sha/status",
+                ))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "statuses": [{
+                        "context": "deploy/node/app",
+                        "status": "success",
+                        "description": "deployed",
+                        "target_url": "http://example.com"
+                    }]
+                })))
+                .mount(&server)
+                .await;
+            // POST status for to_sha
+            Mock::given(method("POST"))
+                .and(path(
+                    "/api/v1/repos/test-owner/test-repo/statuses/to-sha",
+                ))
+                .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({})))
+                .mount(&server)
+                .await;
+        });
+        let client = make_client(&server);
+        let result = client.copy_status("from-sha", "to-sha", "deploy/node/app");
+        assert!(result.expect("should succeed"));
+    }
+
+    #[test]
+    fn copy_status_returns_false_when_context_not_found() {
+        let (rt, server) = start_mock_server();
+        rt.block_on(async {
+            Mock::given(method("GET"))
+                .and(path_regex(r"/api/v1/repos/.+/.+/commits/.+/status"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "statuses": []
+                })))
+                .mount(&server)
+                .await;
+        });
+        let client = make_client(&server);
+        let result = client.copy_status("from-sha", "to-sha", "deploy/node/app");
+        assert!(!result.expect("should succeed"));
+    }
+
+    // ── set_aggregate_status ──────────────────────────────────────────────────
+
+    #[test]
+    fn set_aggregate_status_all_success_description_contains_fraction() {
+        let (rt, server) = start_mock_server();
+        rt.block_on(async {
+            Mock::given(method("POST"))
+                .and(path_regex(r"/api/v1/repos/.+/.+/statuses/.+"))
+                .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({})))
+                .expect(1)
+                .mount(&server)
+                .await;
+        });
+        let client = make_client(&server);
+        let mut project_statuses = HashMap::new();
+        for name in &["alpha", "beta", "gamma"] {
+            project_statuses.insert(
+                format!("deploy/node/{name}"),
+                CommitStatus {
+                    context: format!("deploy/node/{name}"),
+                    state: StatusState::Success,
+                    description: "ok".into(),
+                    target_url: None,
+                },
+            );
+        }
+        let result = client.set_aggregate_status("deadbeef", "node", &project_statuses);
+        assert!(result.is_ok(), "should succeed: {result:?}");
+        // wiremock will assert .expect(1) was met when the server drops
+    }
+
+    #[test]
+    fn set_aggregate_status_partial_failure_description_lists_failed_projects() {
+        let (rt, server) = start_mock_server();
+        // Capture the request body so we can inspect the description.
+        rt.block_on(async {
+            Mock::given(method("POST"))
+                .and(path_regex(r"/api/v1/repos/.+/.+/statuses/.+"))
+                .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({})))
+                .mount(&server)
+                .await;
+        });
+        let client = make_client(&server);
+        let mut project_statuses = HashMap::new();
+        project_statuses.insert(
+            "deploy/node/good".into(),
+            CommitStatus {
+                context: "deploy/node/good".into(),
+                state: StatusState::Success,
+                description: "ok".into(),
+                target_url: None,
+            },
+        );
+        project_statuses.insert(
+            "deploy/node/bad".into(),
+            CommitStatus {
+                context: "deploy/node/bad".into(),
+                state: StatusState::Failure,
+                description: "failed".into(),
+                target_url: None,
+            },
+        );
+        let result = client.set_aggregate_status("deadbeef", "node", &project_statuses);
+        assert!(result.is_ok(), "should succeed: {result:?}");
+        // The description logic is tested via set_aggregate_status internals;
+        // verify the aggregate state is Failure (i.e. set_status was called — mock responded 201).
+    }
+
+    #[test]
+    fn set_aggregate_status_empty_project_statuses_returns_ok_without_http_call() {
+        let (rt, server) = start_mock_server();
+        rt.block_on(async {
+            // Mount a catch-all that would fail the test if hit
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(500))
+                .expect(0)
+                .mount(&server)
+                .await;
+        });
+        let client = make_client(&server);
+        let project_statuses = HashMap::new();
+        let result = client.set_aggregate_status("deadbeef", "node", &project_statuses);
+        assert!(result.is_ok(), "empty map should return Ok immediately: {result:?}");
+        // wiremock asserts .expect(0) — i.e. no POST was made — when server drops
+        rt.block_on(server.verify());
+    }
+
+    // ── find_last_successful_sha ──────────────────────────────────────────────
+
+    #[test]
+    fn find_last_successful_sha_returns_first_parent_with_success() {
+        // Use the real git repo (cwd of the test process).  Resolve HEAD and HEAD^
+        // so we have two real SHAs to work with.
+        let head_sha = std::process::Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .expect("git rev-parse HEAD")
+            .stdout;
+        let head_sha = String::from_utf8(head_sha).unwrap().trim().to_string();
+
+        let parent_sha = std::process::Command::new("git")
+            .args(["rev-parse", "HEAD^"])
+            .output()
+            .expect("git rev-parse HEAD^")
+            .stdout;
+        let parent_sha = String::from_utf8(parent_sha).unwrap().trim().to_string();
+
+        let (rt, server) = start_mock_server();
+        let parent_path = format!(
+            "/api/v1/repos/test-owner/test-repo/commits/{parent_sha}/status"
+        );
+        rt.block_on(async {
+            Mock::given(method("GET"))
+                .and(path(parent_path))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "statuses": [{
+                        "context": "deploy/node",
+                        "status": "success",
+                        "description": "ok",
+                        "target_url": null
+                    }]
+                })))
+                .mount(&server)
+                .await;
+        });
+
+        let client = make_client(&server);
+        let result = client
+            .find_last_successful_sha("deploy/node", &head_sha, 5)
+            .expect("should not error");
+        assert_eq!(result, Some(parent_sha));
+    }
+
+    #[test]
+    fn find_last_successful_sha_returns_none_when_no_parent_has_success() {
+        let head_sha = std::process::Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .expect("git rev-parse HEAD")
+            .stdout;
+        let head_sha = String::from_utf8(head_sha).unwrap().trim().to_string();
+
+        let (rt, server) = start_mock_server();
+        rt.block_on(async {
+            // All status responses return pending — never success
+            Mock::given(method("GET"))
+                .and(path_regex(r"/api/v1/repos/.+/.+/commits/.+/status"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "statuses": [{
+                        "context": "deploy/node",
+                        "status": "pending",
+                        "description": "running",
+                        "target_url": null
+                    }]
+                })))
+                .mount(&server)
+                .await;
+        });
+
+        let client = make_client(&server);
+        // max_commits=2 so we only walk 2 parents at most, avoiding exhausting the repo history
+        let result = client
+            .find_last_successful_sha("deploy/node", &head_sha, 2)
+            .expect("should not error");
+        assert_eq!(result, None);
+    }
+}

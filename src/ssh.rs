@@ -431,67 +431,7 @@ fn shell_quote(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Arc, Mutex};
-
-    #[derive(Clone)]
-    pub struct MockCommandRunner {
-        pub responses: Arc<Mutex<Vec<MockResponse>>>,
-        pub calls: Arc<Mutex<Vec<Vec<String>>>>,
-    }
-
-    pub struct MockResponse {
-        pub stdout: String,
-        pub stderr: String,
-        pub exit_code: i32,
-    }
-
-    impl MockCommandRunner {
-        pub fn new(responses: Vec<MockResponse>) -> Self {
-            Self {
-                responses: Arc::new(Mutex::new(responses)),
-                calls: Arc::new(Mutex::new(Vec::new())),
-            }
-        }
-
-        fn make_output(resp: &MockResponse) -> Output {
-            use std::os::unix::process::ExitStatusExt;
-            Output {
-                status: std::process::ExitStatus::from_raw(resp.exit_code << 8),
-                stdout: resp.stdout.as_bytes().to_vec(),
-                stderr: resp.stderr.as_bytes().to_vec(),
-            }
-        }
-    }
-
-    impl CommandRunner for MockCommandRunner {
-        fn run(&self, cmd: &mut Command) -> Result<Output, std::io::Error> {
-            let args: Vec<String> =
-                std::iter::once(cmd.get_program().to_string_lossy().into_owned())
-                    .chain(cmd.get_args().map(|a| a.to_string_lossy().into_owned()))
-                    .collect();
-            self.calls.lock().unwrap().push(args);
-
-            let mut responses = self.responses.lock().unwrap();
-            if responses.is_empty() {
-                use std::os::unix::process::ExitStatusExt;
-                return Ok(Output {
-                    status: std::process::ExitStatus::from_raw(0),
-                    stdout: Vec::new(),
-                    stderr: Vec::new(),
-                });
-            }
-            let resp = responses.remove(0);
-            Ok(Self::make_output(&resp))
-        }
-
-        fn run_with_stdin(
-            &self,
-            cmd: &mut Command,
-            _stdin_data: &str,
-        ) -> Result<Output, std::io::Error> {
-            self.run(cmd)
-        }
-    }
+    use crate::test_utils::{mock_ssh_client, MockCommandRunner, MockResponse};
 
     #[test]
     fn test_ssh_client_creation() {
@@ -502,13 +442,11 @@ mod tests {
 
     #[test]
     fn test_run_remote_success() {
-        let mock = MockCommandRunner::new(vec![MockResponse {
+        let (client, calls) = mock_ssh_client(vec![MockResponse {
             stdout: "hello world\n".to_string(),
             stderr: String::new(),
             exit_code: 0,
         }]);
-        let calls = mock.calls.clone();
-        let client = SshClient::with_runner("test-host", "deploy", 22, None, true, Box::new(mock));
 
         let result = client.run_remote("echo hello", true, true).unwrap();
         assert_eq!(result, "hello world");
@@ -520,12 +458,11 @@ mod tests {
 
     #[test]
     fn test_run_remote_failure() {
-        let mock = MockCommandRunner::new(vec![MockResponse {
+        let (client, _) = mock_ssh_client(vec![MockResponse {
             stdout: String::new(),
             stderr: "command not found".to_string(),
             exit_code: 127,
         }]);
-        let client = SshClient::with_runner("test-host", "deploy", 22, None, true, Box::new(mock));
 
         let result = client.run_remote("bad-command", true, true);
         assert!(result.is_err());
@@ -556,5 +493,656 @@ mod tests {
         assert!(client
             .ssh_opts
             .contains(&"UserKnownHostsFile=/dev/null".to_string()));
+    }
+
+    // --- run_remote ---
+
+    #[test]
+    fn test_run_remote_exit255_check_true_gives_connection_error() {
+        let (client, _) = mock_ssh_client(vec![MockResponse {
+            stdout: String::new(),
+            stderr: "Connection refused".to_string(),
+            exit_code: 255,
+        }]);
+
+        let result = client.run_remote("echo hi", true, true);
+        assert!(result.is_err());
+        match result.unwrap_err() {
+            crate::error::DeployerError::Ssh(crate::error::SshError::Connection { .. }) => {}
+            other => panic!("expected SshError::Connection, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_run_remote_non255_check_true_gives_command_error() {
+        let (client, _) = mock_ssh_client(vec![MockResponse {
+            stdout: String::new(),
+            stderr: "not found".to_string(),
+            exit_code: 127,
+        }]);
+
+        let result = client.run_remote("bad-cmd", true, true);
+        assert!(result.is_err());
+        match result.unwrap_err() {
+            crate::error::DeployerError::Ssh(crate::error::SshError::Command { .. }) => {}
+            other => panic!("expected SshError::Command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_run_remote_check_false_exit255_gives_command_error_not_connection() {
+        // When check=false, even exit 255 should give SshError::Command (no Connection check).
+        let (client, _) = mock_ssh_client(vec![MockResponse {
+            stdout: String::new(),
+            stderr: "Connection refused".to_string(),
+            exit_code: 255,
+        }]);
+
+        let result = client.run_remote("echo hi", true, false);
+        assert!(result.is_err());
+        match result.unwrap_err() {
+            crate::error::DeployerError::Ssh(crate::error::SshError::Command { .. }) => {}
+            other => panic!("expected SshError::Command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_run_remote_empty_stdout_returns_empty_string() {
+        let (client, _) = mock_ssh_client(vec![MockResponse {
+            stdout: String::new(),
+            stderr: String::new(),
+            exit_code: 0,
+        }]);
+
+        let result = client.run_remote("true", true, true).unwrap();
+        assert_eq!(result, "");
+    }
+
+    // --- rsync ---
+
+    #[test]
+    fn test_rsync_basic_args() {
+        let (client, calls) = mock_ssh_client(vec![MockResponse {
+            stdout: String::new(),
+            stderr: String::new(),
+            exit_code: 0,
+        }]);
+
+        client
+            .rsync(
+                Path::new("/src"),
+                Path::new("/dst"),
+                &[],
+                "755",
+                "644",
+                None,
+                None,
+            )
+            .unwrap();
+
+        let recorded = calls.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        let args = &recorded[0];
+        // program is rsync
+        assert_eq!(args[0], "rsync");
+        // must contain -rl
+        assert!(args.contains(&"-rl".to_string()), "missing -rl in {args:?}");
+        // must contain --checksum
+        assert!(
+            args.contains(&"--checksum".to_string()),
+            "missing --checksum in {args:?}"
+        );
+        // must contain -e
+        assert!(args.contains(&"-e".to_string()), "missing -e in {args:?}");
+    }
+
+    #[test]
+    fn test_rsync_custom_port_in_ssh_arg() {
+        let mock = MockCommandRunner::new(vec![MockResponse {
+            stdout: String::new(),
+            stderr: String::new(),
+            exit_code: 0,
+        }]);
+        let calls = mock.calls.clone();
+        let client =
+            SshClient::with_runner("test-host", "deploy", 2222, None, true, Box::new(mock));
+
+        client
+            .rsync(
+                Path::new("/src"),
+                Path::new("/dst"),
+                &[],
+                "755",
+                "644",
+                None,
+                None,
+            )
+            .unwrap();
+
+        let recorded = calls.lock().unwrap();
+        let args = &recorded[0];
+        // Find the value after -e and check it contains -p 2222
+        let e_pos = args.iter().position(|a| a == "-e").expect("-e not found");
+        let ssh_arg = &args[e_pos + 1];
+        assert!(
+            ssh_arg.contains("-p 2222"),
+            "-p 2222 not found in ssh arg: {ssh_arg}"
+        );
+    }
+
+    #[test]
+    fn test_rsync_owner_and_group_adds_sudo_rsync_and_chown() {
+        let (client, calls) = mock_ssh_client(vec![MockResponse {
+            stdout: String::new(),
+            stderr: String::new(),
+            exit_code: 0,
+        }]);
+
+        client
+            .rsync(
+                Path::new("/src"),
+                Path::new("/dst"),
+                &[],
+                "755",
+                "644",
+                Some("myuser"),
+                Some("mygroup"),
+            )
+            .unwrap();
+
+        let recorded = calls.lock().unwrap();
+        let args = &recorded[0];
+        assert!(
+            args.contains(&"--rsync-path=sudo rsync".to_string()),
+            "--rsync-path=sudo rsync not in {args:?}"
+        );
+        let chown_arg = args.iter().find(|a| a.starts_with("--chown="));
+        assert!(chown_arg.is_some(), "--chown= not in {args:?}");
+        let chown_val = chown_arg.unwrap();
+        assert!(
+            chown_val.contains("myuser") && chown_val.contains("mygroup"),
+            "unexpected chown value: {chown_val}"
+        );
+    }
+
+    #[test]
+    fn test_rsync_owner_only_no_group_chown_has_trailing_colon() {
+        let (client, calls) = mock_ssh_client(vec![MockResponse {
+            stdout: String::new(),
+            stderr: String::new(),
+            exit_code: 0,
+        }]);
+
+        client
+            .rsync(
+                Path::new("/src"),
+                Path::new("/dst"),
+                &[],
+                "755",
+                "644",
+                Some("myuser"),
+                None,
+            )
+            .unwrap();
+
+        let recorded = calls.lock().unwrap();
+        let args = &recorded[0];
+        let chown_arg = args
+            .iter()
+            .find(|a| a.starts_with("--chown="))
+            .expect("--chown= not found");
+        // owner only: format is "owner:" (group defaults to "")
+        assert!(
+            chown_arg.contains("myuser:"),
+            "expected 'myuser:' in {chown_arg}"
+        );
+    }
+
+    #[test]
+    fn test_rsync_no_ownership_no_rsync_path() {
+        let (client, calls) = mock_ssh_client(vec![MockResponse {
+            stdout: String::new(),
+            stderr: String::new(),
+            exit_code: 0,
+        }]);
+
+        client
+            .rsync(
+                Path::new("/src"),
+                Path::new("/dst"),
+                &[],
+                "755",
+                "644",
+                None,
+                None,
+            )
+            .unwrap();
+
+        let recorded = calls.lock().unwrap();
+        let args = &recorded[0];
+        assert!(
+            !args.iter().any(|a| a.starts_with("--rsync-path")),
+            "--rsync-path should not appear when owner and group are None: {args:?}"
+        );
+    }
+
+    #[test]
+    fn test_rsync_excludes_appear_in_args() {
+        let (client, calls) = mock_ssh_client(vec![MockResponse {
+            stdout: String::new(),
+            stderr: String::new(),
+            exit_code: 0,
+        }]);
+
+        client
+            .rsync(
+                Path::new("/src"),
+                Path::new("/dst"),
+                &["*.log", ".git"],
+                "755",
+                "644",
+                None,
+                None,
+            )
+            .unwrap();
+
+        let recorded = calls.lock().unwrap();
+        let args = &recorded[0];
+        let exclude_positions: Vec<usize> = args
+            .iter()
+            .enumerate()
+            .filter_map(|(i, a)| if a == "--exclude" { Some(i) } else { None })
+            .collect();
+        assert_eq!(
+            exclude_positions.len(),
+            2,
+            "expected 2 --exclude flags, got {}: {args:?}",
+            exclude_positions.len()
+        );
+        assert_eq!(args[exclude_positions[0] + 1], "*.log");
+        assert_eq!(args[exclude_positions[1] + 1], ".git");
+    }
+
+    #[test]
+    fn test_rsync_failure_propagates_error() {
+        let (client, _) = mock_ssh_client(vec![MockResponse {
+            stdout: String::new(),
+            stderr: "rsync error".to_string(),
+            exit_code: 23,
+        }]);
+
+        let result = client.rsync(
+            Path::new("/src"),
+            Path::new("/dst"),
+            &[],
+            "755",
+            "644",
+            None,
+            None,
+        );
+        assert!(result.is_err());
+    }
+
+    // --- write_remote_file ---
+
+    #[test]
+    fn test_write_remote_file_command_structure() {
+        let (client, calls) = mock_ssh_client(vec![MockResponse {
+            stdout: String::new(),
+            stderr: String::new(),
+            exit_code: 0,
+        }]);
+
+        client
+            .write_remote_file("content", "/etc/myfile", 0o600)
+            .unwrap();
+
+        let recorded = calls.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        let args = &recorded[0];
+        // The last arg is the remote command string
+        let remote_cmd = args.last().expect("no args");
+        assert!(
+            remote_cmd.contains("cat >"),
+            "expected 'cat >' in: {remote_cmd}"
+        );
+        assert!(
+            remote_cmd.contains("chmod"),
+            "expected 'chmod' in: {remote_cmd}"
+        );
+    }
+
+    #[test]
+    fn test_write_remote_file_default_mode_600() {
+        let (client, calls) = mock_ssh_client(vec![MockResponse {
+            stdout: String::new(),
+            stderr: String::new(),
+            exit_code: 0,
+        }]);
+
+        client
+            .write_remote_file("data", "/tmp/testfile", 0o600)
+            .unwrap();
+
+        let recorded = calls.lock().unwrap();
+        let args = &recorded[0];
+        let remote_cmd = args.last().unwrap();
+        // 0o600 formatted as octal is "600"
+        assert!(
+            remote_cmd.contains("600"),
+            "expected '600' mode in: {remote_cmd}"
+        );
+    }
+
+    #[test]
+    fn test_write_remote_file_failure_returns_error() {
+        let (client, _) = mock_ssh_client(vec![MockResponse {
+            stdout: String::new(),
+            stderr: "permission denied".to_string(),
+            exit_code: 1,
+        }]);
+
+        let result = client.write_remote_file("data", "/etc/protected", 0o600);
+        assert!(result.is_err());
+    }
+
+    // --- prepare_directory ---
+
+    #[test]
+    fn test_prepare_directory_creates_when_stat_fails() {
+        // First response: stat fails (dir doesn't exist) → run_remote returns Err → falls through
+        // Second response: mkdir succeeds
+        let (client, _) = mock_ssh_client(vec![
+            MockResponse {
+                stdout: String::new(),
+                stderr: String::new(),
+                exit_code: 1, // stat failure
+            },
+            MockResponse {
+                stdout: String::new(),
+                stderr: String::new(),
+                exit_code: 0, // mkdir success
+            },
+        ]);
+
+        let result = client
+            .prepare_directory("/srv/app", "deploy", "deploy", None)
+            .unwrap();
+        // returns true when it creates
+        assert!(result);
+    }
+
+    #[test]
+    fn test_prepare_directory_skips_existing_when_stat_succeeds() {
+        let (client, _) = mock_ssh_client(vec![MockResponse {
+            stdout: "deploy\tdeploy\t755".to_string(),
+            stderr: String::new(),
+            exit_code: 0,
+        }]);
+
+        let result = client
+            .prepare_directory("/srv/app", "deploy", "deploy", None)
+            .unwrap();
+        // returns false when it skips
+        assert!(!result);
+    }
+
+    #[test]
+    fn test_prepare_directory_warns_on_owner_mismatch_returns_false() {
+        // stat returns different owner
+        let (client, _) = mock_ssh_client(vec![MockResponse {
+            stdout: "root\tdeploy\t755".to_string(),
+            stderr: String::new(),
+            exit_code: 0,
+        }]);
+
+        let result = client
+            .prepare_directory("/srv/app", "deploy", "deploy", None)
+            .unwrap();
+        assert!(!result);
+    }
+
+    #[test]
+    fn test_prepare_directory_warns_on_group_mismatch_returns_false() {
+        let (client, _) = mock_ssh_client(vec![MockResponse {
+            stdout: "deploy\troot\t755".to_string(),
+            stderr: String::new(),
+            exit_code: 0,
+        }]);
+
+        let result = client
+            .prepare_directory("/srv/app", "deploy", "deploy", None)
+            .unwrap();
+        assert!(!result);
+    }
+
+    #[test]
+    fn test_prepare_directory_warns_on_mode_mismatch_returns_false() {
+        let (client, _) = mock_ssh_client(vec![MockResponse {
+            stdout: "deploy\tdeploy\t700".to_string(),
+            stderr: String::new(),
+            exit_code: 0,
+        }]);
+
+        let result = client
+            .prepare_directory("/srv/app", "deploy", "deploy", Some("755"))
+            .unwrap();
+        assert!(!result);
+    }
+
+    #[test]
+    fn test_prepare_directory_creates_with_mode_param() {
+        // stat fails → create with mode
+        let (client, calls) = mock_ssh_client(vec![
+            MockResponse {
+                stdout: String::new(),
+                stderr: String::new(),
+                exit_code: 1,
+            },
+            MockResponse {
+                stdout: String::new(),
+                stderr: String::new(),
+                exit_code: 0,
+            },
+        ]);
+
+        let result = client
+            .prepare_directory("/srv/app", "deploy", "deploy", Some("750"))
+            .unwrap();
+        assert!(result);
+
+        // The mkdir command (second call) should include chmod with mode 750
+        let recorded = calls.lock().unwrap();
+        assert_eq!(recorded.len(), 2);
+        let mkdir_args = &recorded[1];
+        let mkdir_cmd = mkdir_args.last().unwrap();
+        assert!(
+            mkdir_cmd.contains("750"),
+            "expected mode '750' in mkdir cmd: {mkdir_cmd}"
+        );
+    }
+
+    #[test]
+    fn test_prepare_directory_mkdir_failure_propagates_error() {
+        // stat fails → mkdir also fails → should propagate error
+        let (client, _) = mock_ssh_client(vec![
+            MockResponse {
+                stdout: String::new(),
+                stderr: String::new(),
+                exit_code: 1, // stat failure
+            },
+            MockResponse {
+                stdout: String::new(),
+                stderr: "permission denied".to_string(),
+                exit_code: 1, // mkdir failure
+            },
+        ]);
+
+        let result = client.prepare_directory("/srv/app", "deploy", "deploy", None);
+        assert!(result.is_err());
+    }
+
+    // --- apply_ownership ---
+
+    #[test]
+    fn test_apply_ownership_recursive_flag_present() {
+        let (client, calls) = mock_ssh_client(vec![MockResponse {
+            stdout: String::new(),
+            stderr: String::new(),
+            exit_code: 0,
+        }]);
+
+        client
+            .apply_ownership("/srv/app", "deploy", "deploy", true)
+            .unwrap();
+
+        let recorded = calls.lock().unwrap();
+        let args = &recorded[0];
+        let cmd = args.last().unwrap();
+        assert!(
+            cmd.contains("-R"),
+            "expected '-R' flag in recursive chown: {cmd}"
+        );
+    }
+
+    #[test]
+    fn test_apply_ownership_non_recursive_no_r_flag() {
+        let (client, calls) = mock_ssh_client(vec![MockResponse {
+            stdout: String::new(),
+            stderr: String::new(),
+            exit_code: 0,
+        }]);
+
+        client
+            .apply_ownership("/srv/app", "deploy", "deploy", false)
+            .unwrap();
+
+        let recorded = calls.lock().unwrap();
+        let args = &recorded[0];
+        let cmd = args.last().unwrap();
+        assert!(
+            !cmd.contains("-R"),
+            "expected no '-R' flag in non-recursive chown: {cmd}"
+        );
+    }
+
+    // --- apply_file_permissions ---
+
+    #[test]
+    fn test_apply_file_permissions_empty_list_no_calls() {
+        let (client, calls) = mock_ssh_client(vec![]);
+
+        client.apply_file_permissions("/srv/app", &[]).unwrap();
+
+        let recorded = calls.lock().unwrap();
+        assert_eq!(recorded.len(), 0);
+    }
+
+    #[test]
+    fn test_apply_file_permissions_owner_group_mode_issues_chown_and_chmod() {
+        // Expects 2 calls: chown then chmod
+        let (client, calls) = mock_ssh_client(vec![
+            MockResponse {
+                stdout: String::new(),
+                stderr: String::new(),
+                exit_code: 0,
+            },
+            MockResponse {
+                stdout: String::new(),
+                stderr: String::new(),
+                exit_code: 0,
+            },
+        ]);
+
+        let configs: &[FilePermConfig] = &[(
+            "config.yml".to_string(),
+            Some("deploy".to_string()),
+            Some("deploy".to_string()),
+            Some("640".to_string()),
+        )];
+        client.apply_file_permissions("/srv/app", configs).unwrap();
+
+        let recorded = calls.lock().unwrap();
+        assert_eq!(recorded.len(), 2, "expected chown + chmod calls");
+        let chown_cmd = recorded[0].last().unwrap();
+        assert!(
+            chown_cmd.contains("chown"),
+            "first call should be chown: {chown_cmd}"
+        );
+        let chmod_cmd = recorded[1].last().unwrap();
+        assert!(
+            chmod_cmd.contains("chmod"),
+            "second call should be chmod: {chmod_cmd}"
+        );
+    }
+
+    #[test]
+    fn test_apply_file_permissions_mode_only_no_chown() {
+        // Only mode, no owner or group → only chmod call
+        let (client, calls) = mock_ssh_client(vec![MockResponse {
+            stdout: String::new(),
+            stderr: String::new(),
+            exit_code: 0,
+        }]);
+
+        let configs: &[FilePermConfig] = &[(
+            "secret.key".to_string(),
+            None,
+            None,
+            Some("600".to_string()),
+        )];
+        client.apply_file_permissions("/srv/app", configs).unwrap();
+
+        let recorded = calls.lock().unwrap();
+        assert_eq!(recorded.len(), 1, "expected only chmod call");
+        let cmd = recorded[0].last().unwrap();
+        assert!(cmd.contains("chmod"), "only call should be chmod: {cmd}");
+        assert!(!cmd.contains("chown"), "should not contain chown: {cmd}");
+    }
+
+    #[test]
+    fn test_apply_file_permissions_multiple_files() {
+        // Two files each with owner+group+mode → 4 calls total (2 chown + 2 chmod)
+        let (client, calls) = mock_ssh_client(vec![
+            MockResponse {
+                stdout: String::new(),
+                stderr: String::new(),
+                exit_code: 0,
+            },
+            MockResponse {
+                stdout: String::new(),
+                stderr: String::new(),
+                exit_code: 0,
+            },
+            MockResponse {
+                stdout: String::new(),
+                stderr: String::new(),
+                exit_code: 0,
+            },
+            MockResponse {
+                stdout: String::new(),
+                stderr: String::new(),
+                exit_code: 0,
+            },
+        ]);
+
+        let configs: &[FilePermConfig] = &[
+            (
+                "file1.txt".to_string(),
+                Some("deploy".to_string()),
+                Some("deploy".to_string()),
+                Some("644".to_string()),
+            ),
+            (
+                "file2.txt".to_string(),
+                Some("deploy".to_string()),
+                Some("deploy".to_string()),
+                Some("600".to_string()),
+            ),
+        ];
+        client.apply_file_permissions("/srv/app", configs).unwrap();
+
+        let recorded = calls.lock().unwrap();
+        assert_eq!(recorded.len(), 4, "expected 4 calls (chown+chmod per file)");
     }
 }

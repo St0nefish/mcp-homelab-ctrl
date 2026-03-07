@@ -564,4 +564,255 @@ mod tests {
         assert!(config.files.is_empty());
         assert!(config.healthcheck.is_none());
     }
+
+    // --- Priority validation ---
+
+    #[test]
+    fn test_priority_zero_is_valid() {
+        let json = r#"{ "path": "/opt/test", "priority": 0 }"#;
+        let config: ProjectConfig = serde_json::from_str(json).unwrap();
+        assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn test_priority_negative_is_invalid() {
+        let json = r#"{ "path": "/opt/test", "priority": -1 }"#;
+        let config: ProjectConfig = serde_json::from_str(json).unwrap();
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn test_priority_large_positive_is_valid() {
+        let json = r#"{ "path": "/opt/test", "priority": 1000 }"#;
+        let config: ProjectConfig = serde_json::from_str(json).unwrap();
+        assert!(config.validate().is_ok());
+    }
+
+    // --- get_default_ownership ---
+
+    #[test]
+    fn test_ownership_from_zfs() {
+        let json = r#"{
+            "path": "/pool/app",
+            "zfs": {
+                "datasets": [{ "name": "pool/app", "mountpoint": "/pool/app", "owner": "zfsuser", "group": "zfsgrp" }]
+            }
+        }"#;
+        let config: ProjectConfig = serde_json::from_str(json).unwrap();
+        let (owner, group) = config.get_default_ownership().unwrap();
+        assert_eq!(owner, "zfsuser");
+        assert_eq!(group, "zfsgrp");
+    }
+
+    #[test]
+    fn test_ownership_from_btrfs() {
+        let json = r#"{
+            "path": "/btrfs/app",
+            "btrfs": {
+                "subvolumes": [{ "path": "/btrfs/app", "owner": "btrfsuser", "group": "btrfsgrp" }]
+            }
+        }"#;
+        let config: ProjectConfig = serde_json::from_str(json).unwrap();
+        let (owner, group) = config.get_default_ownership().unwrap();
+        assert_eq!(owner, "btrfsuser");
+        assert_eq!(group, "btrfsgrp");
+    }
+
+    #[test]
+    fn test_ownership_from_directories() {
+        let json = r#"{
+            "path": "/opt/app",
+            "directories": {
+                "paths": [{ "path": "/opt/app", "owner": "diruser", "group": "dirgrp" }]
+            }
+        }"#;
+        let config: ProjectConfig = serde_json::from_str(json).unwrap();
+        let (owner, group) = config.get_default_ownership().unwrap();
+        assert_eq!(owner, "diruser");
+        assert_eq!(group, "dirgrp");
+    }
+
+    #[test]
+    fn test_ownership_no_storage_returns_err() {
+        let json = r#"{ "path": "/opt/app" }"#;
+        let config: ProjectConfig = serde_json::from_str(json).unwrap();
+        assert!(config.get_default_ownership().is_err());
+    }
+
+    #[test]
+    fn test_ownership_zfs_takes_precedence_over_btrfs() {
+        let json = r#"{
+            "path": "/pool/app",
+            "zfs": {
+                "datasets": [{ "name": "pool/app", "mountpoint": "/pool/app", "owner": "zfsuser", "group": "zfsgrp" }]
+            },
+            "btrfs": {
+                "subvolumes": [{ "path": "/btrfs/app", "owner": "btrfsuser", "group": "btrfsgrp" }]
+            }
+        }"#;
+        let config: ProjectConfig = serde_json::from_str(json).unwrap();
+        let (owner, group) = config.get_default_ownership().unwrap();
+        assert_eq!(owner, "zfsuser");
+        assert_eq!(group, "zfsgrp");
+    }
+
+    // --- SnapshotRetentionConfig validation ---
+
+    #[test]
+    fn test_snapshot_keep_zero_fails_validation() {
+        let config = SnapshotRetentionConfig {
+            keep: 0,
+            prefix: "deploy".to_string(),
+        };
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn test_snapshot_keep_one_passes_validation() {
+        let config = SnapshotRetentionConfig {
+            keep: 1,
+            prefix: "deploy".to_string(),
+        };
+        assert!(config.validate().is_ok());
+    }
+
+    // --- Healthcheck discriminator ---
+
+    #[test]
+    fn test_healthcheck_discriminator_docker() {
+        let json = r#"{
+            "path": "/opt/test",
+            "healthcheck": { "type": "docker", "timeout": 10, "interval": 1 }
+        }"#;
+        let config: ProjectConfig = serde_json::from_str(json).unwrap();
+        match config.healthcheck.as_ref().unwrap() {
+            HealthcheckConfig::Docker(hc) => {
+                assert_eq!(hc.timeout, 10);
+                assert_eq!(hc.interval, 1);
+            }
+            _ => panic!("Expected Docker variant"),
+        }
+    }
+
+    #[test]
+    fn test_healthcheck_discriminator_container() {
+        let json = r#"{
+            "path": "/opt/test",
+            "healthcheck": {
+                "type": "container",
+                "image": "alpine:latest",
+                "command": "wget -q http://localhost/health"
+            }
+        }"#;
+        let config: ProjectConfig = serde_json::from_str(json).unwrap();
+        match config.healthcheck.as_ref().unwrap() {
+            HealthcheckConfig::Container(hc) => {
+                assert_eq!(hc.image, "alpine:latest");
+                assert_eq!(hc.command, "wget -q http://localhost/health");
+            }
+            _ => panic!("Expected Container variant"),
+        }
+    }
+
+    #[test]
+    fn test_healthcheck_discriminator_command() {
+        let json = r#"{
+            "path": "/opt/test",
+            "healthcheck": { "type": "command", "command": "true" }
+        }"#;
+        let config: ProjectConfig = serde_json::from_str(json).unwrap();
+        match config.healthcheck.as_ref().unwrap() {
+            HealthcheckConfig::Command(hc) => {
+                assert_eq!(hc.command, "true");
+            }
+            _ => panic!("Expected Command variant"),
+        }
+    }
+
+    #[test]
+    fn test_healthcheck_discriminator_command_ssh() {
+        let json = r#"{
+            "path": "/opt/test",
+            "healthcheck": { "type": "command-ssh", "command": "systemctl is-active myapp" }
+        }"#;
+        let config: ProjectConfig = serde_json::from_str(json).unwrap();
+        match config.healthcheck.as_ref().unwrap() {
+            HealthcheckConfig::CommandSsh(hc) => {
+                assert_eq!(hc.command, "systemctl is-active myapp");
+            }
+            _ => panic!("Expected CommandSsh variant"),
+        }
+    }
+
+    // --- NodeConfig ---
+
+    #[test]
+    fn test_node_config_default_port() {
+        let json = r#"{ "host": "myhost", "user": "admin" }"#;
+        let config: NodeConfig = serde_json::from_str(json).unwrap();
+        assert_eq!(config.port, 22);
+    }
+
+    #[test]
+    fn test_node_config_disabled() {
+        let json = r#"{ "host": "myhost", "user": "admin", "enabled": false }"#;
+        let config: NodeConfig = serde_json::from_str(json).unwrap();
+        assert!(!config.enabled);
+    }
+
+    #[test]
+    fn test_node_config_with_snapshots() {
+        let json = r#"{
+            "host": "myhost",
+            "user": "admin",
+            "snapshots": { "keep": 7, "prefix": "weekly" }
+        }"#;
+        let config: NodeConfig = serde_json::from_str(json).unwrap();
+        let snap = config.snapshots.as_ref().unwrap();
+        assert_eq!(snap.keep, 7);
+        assert_eq!(snap.prefix, "weekly");
+    }
+
+    // --- ProjectConfig ---
+
+    #[test]
+    fn test_project_config_services_list() {
+        let json = r#"{
+            "path": "/opt/test",
+            "services": ["web", "worker"]
+        }"#;
+        let config: ProjectConfig = serde_json::from_str(json).unwrap();
+        assert_eq!(config.services, vec!["web", "worker"]);
+    }
+
+    #[test]
+    fn test_project_config_sync_only() {
+        let json = r#"{ "path": "/opt/test", "sync_only": true }"#;
+        let config: ProjectConfig = serde_json::from_str(json).unwrap();
+        assert!(config.sync_only);
+    }
+
+    #[test]
+    fn test_project_config_pull_false() {
+        let json = r#"{ "path": "/opt/test", "pull": false }"#;
+        let config: ProjectConfig = serde_json::from_str(json).unwrap();
+        assert!(!config.pull);
+    }
+
+    #[test]
+    fn test_command_healthcheck_defaults() {
+        let json = r#"{
+            "path": "/opt/test",
+            "healthcheck": { "type": "command", "command": "ping" }
+        }"#;
+        let config: ProjectConfig = serde_json::from_str(json).unwrap();
+        match config.healthcheck.as_ref().unwrap() {
+            HealthcheckConfig::Command(hc) => {
+                assert_eq!(hc.retries, 1);
+                assert_eq!(hc.interval, 2);
+                assert_eq!(hc.start_period, 0);
+            }
+            _ => panic!("Expected Command variant"),
+        }
+    }
 }

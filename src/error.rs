@@ -66,3 +66,64 @@ pub enum ConfigError {
 }
 
 pub type Result<T> = std::result::Result<T, DeployerError>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_deployer_error_docker_display() {
+        let e = DeployerError::Docker("msg".into());
+        assert!(e.to_string().contains("Docker"));
+    }
+
+    #[test]
+    fn test_deployer_error_zfs_display() {
+        let e = DeployerError::Zfs("msg".into());
+        assert!(e.to_string().contains("ZFS"));
+    }
+
+    #[test]
+    fn test_deployer_error_btrfs_display() {
+        let e = DeployerError::Btrfs("msg".into());
+        assert!(e.to_string().contains("Btrfs"));
+    }
+
+    #[test]
+    fn test_deployer_error_validation_display() {
+        let e = DeployerError::Validation("msg".into());
+        assert!(e.to_string().contains("Validation"));
+    }
+
+    #[test]
+    fn test_deployer_error_git_display() {
+        let e = DeployerError::Git("msg".into());
+        assert!(e.to_string().contains("Git"));
+    }
+
+    #[test]
+    fn test_deployer_error_gitea_display() {
+        let e = DeployerError::Gitea("msg".into());
+        assert!(e.to_string().contains("Gitea"));
+    }
+
+    #[test]
+    fn test_ssh_error_connection_display() {
+        let e = SshError::Connection {
+            message: "conn".into(),
+            returncode: 255,
+            stderr: String::new(),
+        };
+        assert!(e.to_string().to_lowercase().contains("connection"));
+    }
+
+    #[test]
+    fn test_ssh_error_command_display() {
+        let e = SshError::Command {
+            message: "cmd".into(),
+            returncode: 1,
+            stderr: String::new(),
+        };
+        assert!(e.to_string().to_lowercase().contains("command"));
+    }
+}

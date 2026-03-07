@@ -316,3 +316,345 @@ impl StorageManager for BtrfsManager<'_> {
         &self.snapshots.prefix
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::SubvolumeConfig;
+    use crate::test_utils::{mock_ssh_client, MockResponse};
+
+    fn ok(stdout: &str) -> MockResponse {
+        MockResponse {
+            stdout: stdout.to_string(),
+            stderr: String::new(),
+            exit_code: 0,
+        }
+    }
+
+    fn fail(code: i32) -> MockResponse {
+        MockResponse {
+            stdout: String::new(),
+            stderr: String::new(),
+            exit_code: code,
+        }
+    }
+
+    fn subvol() -> SubvolumeConfig {
+        SubvolumeConfig {
+            path: "/data/myapp".into(),
+            owner: "deploy".into(),
+            group: "deploy".into(),
+        }
+    }
+
+    // --- subvolume_exists ---
+
+    #[test]
+    fn test_subvolume_exists_true_on_exit_0() {
+        let (ssh, _) = mock_ssh_client(vec![ok("")]);
+        let mgr = BtrfsManager::new(&ssh, vec![subvol()], None);
+        assert!(mgr.subvolume_exists("/data/myapp").unwrap());
+    }
+
+    #[test]
+    fn test_subvolume_exists_false_on_exit_1() {
+        let (ssh, _) = mock_ssh_client(vec![fail(1)]);
+        let mgr = BtrfsManager::new(&ssh, vec![subvol()], None);
+        assert!(!mgr.subvolume_exists("/data/myapp").unwrap());
+    }
+
+    #[test]
+    fn test_subvolume_exists_false_on_exit_255() {
+        // check=false means exit 255 produces SshError::Command, caught by wildcard => false
+        let (ssh, _) = mock_ssh_client(vec![fail(255)]);
+        let mgr = BtrfsManager::new(&ssh, vec![subvol()], None);
+        assert!(!mgr.subvolume_exists("/data/myapp").unwrap());
+    }
+
+    // --- prepare ---
+
+    #[test]
+    fn test_prepare_empty_subvolumes_no_commands() {
+        let (ssh, calls) = mock_ssh_client(vec![]);
+        let mgr = BtrfsManager::new(&ssh, vec![], None);
+        mgr.prepare().unwrap();
+        assert_eq!(calls.lock().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn test_prepare_creates_when_missing() {
+        // 1: subvolume_exists → exit 1 (doesn't exist)
+        // 2: mkdir -p /data (parent) → exit 0
+        // 3: btrfs subvolume create → exit 0
+        // 4: chown → exit 0
+        // 5: mkdir -p .snapshots → exit 0
+        // 6: chown .snapshots → exit 0
+        // 7: validate subvolume_exists → exit 0
+        // 8: validate stat → exit 0 "deploy\tdeploy"
+        let (ssh, calls) = mock_ssh_client(vec![
+            fail(1),
+            ok(""),
+            ok(""),
+            ok(""),
+            ok(""),
+            ok(""),
+            ok(""),
+            ok("deploy\tdeploy"),
+        ]);
+        let mgr = BtrfsManager::new(&ssh, vec![subvol()], None);
+        mgr.prepare().unwrap();
+        assert_eq!(calls.lock().unwrap().len(), 8);
+    }
+
+    #[test]
+    fn test_prepare_skips_existing_subvolume() {
+        // 1: subvolume_exists → exit 0 (exists, skip creation)
+        // 2: validate subvolume_exists → exit 0
+        // 3: validate stat → exit 0
+        let (ssh, calls) = mock_ssh_client(vec![ok(""), ok(""), ok("deploy\tdeploy")]);
+        let mgr = BtrfsManager::new(&ssh, vec![subvol()], None);
+        mgr.prepare().unwrap();
+        assert_eq!(calls.lock().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn test_prepare_sets_ownership_on_creation() {
+        let (ssh, calls) = mock_ssh_client(vec![
+            fail(1),
+            ok(""),
+            ok(""),
+            ok(""),
+            ok(""),
+            ok(""),
+            ok(""),
+            ok("deploy\tdeploy"),
+        ]);
+        let mgr = BtrfsManager::new(&ssh, vec![subvol()], None);
+        mgr.prepare().unwrap();
+        let recorded = calls.lock().unwrap();
+        // Call index 3 (0-based) is the chown command
+        let chown_cmd = recorded[3].last().unwrap();
+        assert!(
+            chown_cmd.contains("chown"),
+            "expected chown in 4th call: {chown_cmd}"
+        );
+        assert!(
+            chown_cmd.contains("deploy:deploy"),
+            "expected deploy:deploy in chown: {chown_cmd}"
+        );
+    }
+
+    #[test]
+    fn test_prepare_creates_snapshots_directory() {
+        let (ssh, calls) = mock_ssh_client(vec![
+            fail(1),
+            ok(""),
+            ok(""),
+            ok(""),
+            ok(""),
+            ok(""),
+            ok(""),
+            ok("deploy\tdeploy"),
+        ]);
+        let mgr = BtrfsManager::new(&ssh, vec![subvol()], None);
+        mgr.prepare().unwrap();
+        let recorded = calls.lock().unwrap();
+        // Call index 4 is mkdir -p .snapshots
+        let snapshots_mkdir = recorded[4].last().unwrap();
+        assert!(
+            snapshots_mkdir.contains(".snapshots"),
+            "expected .snapshots in mkdir call: {snapshots_mkdir}"
+        );
+    }
+
+    // --- validate_subvolume ---
+
+    #[test]
+    fn test_validate_subvolume_returns_ok_when_exists() {
+        // validate calls subvolume_exists (exit 0) then stat (exit 0 with matching owner/group)
+        let (ssh, _) = mock_ssh_client(vec![ok(""), ok("deploy\tdeploy")]);
+        let mgr = BtrfsManager::new(&ssh, vec![subvol()], None);
+        assert!(mgr.validate_subvolume(&subvol()).is_ok());
+    }
+
+    #[test]
+    fn test_validate_subvolume_owner_mismatch_warns_but_ok() {
+        // subvolume_exists → exit 0, stat returns "root\troot" (mismatch), still Ok
+        let (ssh, _) = mock_ssh_client(vec![ok(""), ok("root\troot")]);
+        let mgr = BtrfsManager::new(&ssh, vec![subvol()], None);
+        assert!(mgr.validate_subvolume(&subvol()).is_ok());
+    }
+
+    // --- snapshot ---
+
+    #[test]
+    fn test_snapshot_empty_subvolumes_returns_empty_vec() {
+        let (ssh, _) = mock_ssh_client(vec![]);
+        let mgr = BtrfsManager::new(&ssh, vec![], None);
+        let result = mgr.snapshot("deploy", "abc123").unwrap();
+        assert!(result.is_empty());
+    }
+
+    #[test]
+    fn test_snapshot_command_contains_readonly_flag() {
+        // subvolume_exists → exit 0, then snapshot cmd → exit 0
+        let (ssh, calls) = mock_ssh_client(vec![ok(""), ok("")]);
+        let mgr = BtrfsManager::new(&ssh, vec![subvol()], None);
+        mgr.snapshot("deploy", "abc123").unwrap();
+        let recorded = calls.lock().unwrap();
+        let snap_cmd = recorded[1].last().unwrap();
+        assert!(
+            snap_cmd.contains("btrfs subvolume snapshot -r"),
+            "expected 'btrfs subvolume snapshot -r' in: {snap_cmd}"
+        );
+    }
+
+    #[test]
+    fn test_snapshot_skips_nonexistent_subvolume() {
+        // subvolume_exists → exit 1 (doesn't exist), should skip and return empty vec
+        let (ssh, _) = mock_ssh_client(vec![fail(1)]);
+        let mgr = BtrfsManager::new(&ssh, vec![subvol()], None);
+        let result = mgr.snapshot("deploy", "abc123").unwrap();
+        assert!(result.is_empty());
+    }
+
+    #[test]
+    fn test_snapshot_returns_created_paths() {
+        // subvolume_exists → exit 0, snapshot → exit 0
+        let (ssh, _) = mock_ssh_client(vec![ok(""), ok("")]);
+        let mgr = BtrfsManager::new(&ssh, vec![subvol()], None);
+        let result = mgr.snapshot("deploy", "abc123").unwrap();
+        assert_eq!(result.len(), 1);
+        assert!(
+            result[0].starts_with("/data/myapp/.snapshots/deploy-abc123-"),
+            "unexpected snapshot path: {}",
+            result[0]
+        );
+    }
+
+    // --- rollback ---
+
+    #[test]
+    fn test_rollback_invalid_path_format_returns_error() {
+        let (ssh, _) = mock_ssh_client(vec![]);
+        let mgr = BtrfsManager::new(&ssh, vec![subvol()], None);
+        let result = mgr.rollback("/data/myapp/deploy-abc123");
+        assert!(result.is_err());
+        match result.unwrap_err() {
+            DeployerError::Btrfs(msg) => {
+                assert!(
+                    msg.contains("Invalid snapshot path format"),
+                    "unexpected: {msg}"
+                )
+            }
+            other => panic!("expected Btrfs error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_rollback_correct_sequence() {
+        // Step 1: mv current → .old (exit 0)
+        // Step 2: btrfs subvolume snapshot .old/.snapshots/name → current (exit 0)
+        // Step 3: find+delete nested snapshots (exit 0, result ignored)
+        // Step 4: btrfs subvolume delete .old (exit 0, result ignored)
+        let (ssh, calls) = mock_ssh_client(vec![ok(""), ok(""), ok(""), ok("")]);
+        let mgr = BtrfsManager::new(&ssh, vec![subvol()], None);
+        mgr.rollback("/data/myapp/.snapshots/deploy-abc123-20240101T000000")
+            .unwrap();
+        let recorded = calls.lock().unwrap();
+        assert_eq!(recorded.len(), 4);
+    }
+
+    #[test]
+    fn test_rollback_mv_command_structure() {
+        let (ssh, calls) = mock_ssh_client(vec![ok(""), ok(""), ok(""), ok("")]);
+        let mgr = BtrfsManager::new(&ssh, vec![subvol()], None);
+        mgr.rollback("/data/myapp/.snapshots/deploy-abc123-20240101T000000")
+            .unwrap();
+        let recorded = calls.lock().unwrap();
+        let mv_cmd = recorded[0].last().unwrap();
+        assert!(mv_cmd.contains("mv"), "first call should be mv: {mv_cmd}");
+        assert!(
+            mv_cmd.contains("/data/myapp"),
+            "mv should reference /data/myapp: {mv_cmd}"
+        );
+        assert!(
+            mv_cmd.contains("/data/myapp.old"),
+            "mv should target /data/myapp.old: {mv_cmd}"
+        );
+    }
+
+    // --- list_snapshots ---
+
+    #[test]
+    fn test_list_snapshots_prefix_filtering_and_oldest_first() {
+        // ls -1t returns newest first: deploy-c, deploy-b, deploy-a, other-x
+        // after filtering by prefix "deploy" and reversing: deploy-a, deploy-b, deploy-c
+        let ls_output = "deploy-c-20240103T000000\ndeploy-b-20240102T000000\ndeploy-a-20240101T000000\nother-x-20240101T000000\n";
+        let (ssh, _) = mock_ssh_client(vec![ok(ls_output)]);
+        let mgr = BtrfsManager::new(&ssh, vec![subvol()], None);
+        let snaps = mgr.list_snapshots("/data/myapp", "deploy");
+        assert_eq!(snaps.len(), 3);
+        assert!(snaps[0].ends_with("deploy-a-20240101T000000"));
+        assert!(snaps[1].ends_with("deploy-b-20240102T000000"));
+        assert!(snaps[2].ends_with("deploy-c-20240103T000000"));
+    }
+
+    #[test]
+    fn test_list_snapshots_returns_empty_on_error() {
+        let (ssh, _) = mock_ssh_client(vec![fail(1)]);
+        let mgr = BtrfsManager::new(&ssh, vec![subvol()], None);
+        let snaps = mgr.list_snapshots("/data/myapp", "deploy");
+        assert!(snaps.is_empty());
+    }
+
+    // --- cleanup ---
+
+    #[test]
+    fn test_cleanup_deletes_oldest_over_keep_limit() {
+        // list_snapshots returns 3 oldest-first; keep=2, so delete the oldest 1
+        // The ls output (newest first) gives 3 entries; after reverse oldest-first:
+        //   [a, b, c] → delete [a], keep [b, c]
+        let ls_output =
+            "deploy-c-20240103T000000\ndeploy-b-20240102T000000\ndeploy-a-20240101T000000\n";
+        let (ssh, calls) = mock_ssh_client(vec![
+            ok(ls_output), // list_snapshots
+            ok(""),        // btrfs subvolume delete (oldest)
+        ]);
+        let mgr = BtrfsManager::new(&ssh, vec![subvol()], None);
+        let deleted = mgr.cleanup("deploy", 2).unwrap();
+        assert_eq!(deleted, 1);
+        let recorded = calls.lock().unwrap();
+        // Second call should be btrfs subvolume delete of the oldest snapshot
+        let del_cmd = recorded[1].last().unwrap();
+        assert!(
+            del_cmd.contains("btrfs subvolume delete"),
+            "expected btrfs subvolume delete: {del_cmd}"
+        );
+        assert!(
+            del_cmd.contains("deploy-a-20240101T000000"),
+            "expected oldest snapshot in delete cmd: {del_cmd}"
+        );
+    }
+
+    #[test]
+    fn test_cleanup_keeps_all_when_under_limit() {
+        // 2 snapshots, keep=3 → no deletions
+        let ls_output = "deploy-b-20240102T000000\ndeploy-a-20240101T000000\n";
+        let (ssh, calls) = mock_ssh_client(vec![ok(ls_output)]);
+        let mgr = BtrfsManager::new(&ssh, vec![subvol()], None);
+        let deleted = mgr.cleanup("deploy", 3).unwrap();
+        assert_eq!(deleted, 0);
+        // Only 1 call (list_snapshots), no delete calls
+        assert_eq!(calls.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn test_cleanup_empty_subvolumes_returns_zero() {
+        let (ssh, calls) = mock_ssh_client(vec![]);
+        let mgr = BtrfsManager::new(&ssh, vec![], None);
+        let deleted = mgr.cleanup("deploy", 5).unwrap();
+        assert_eq!(deleted, 0);
+        assert_eq!(calls.lock().unwrap().len(), 0);
+    }
+}

@@ -344,3 +344,23 @@ fn dirs_or_home() -> PathBuf {
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("/root"))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_resolve_pull_true_false_returns_some_true() {
+        assert_eq!(resolve_pull(true, false), Some(true));
+    }
+
+    #[test]
+    fn test_resolve_pull_false_true_returns_some_false() {
+        assert_eq!(resolve_pull(false, true), Some(false));
+    }
+
+    #[test]
+    fn test_resolve_pull_false_false_returns_none() {
+        assert_eq!(resolve_pull(false, false), None);
+    }
+}

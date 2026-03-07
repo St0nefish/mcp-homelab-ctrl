@@ -587,3 +587,74 @@ fn group_by_priority(projects: &[ProjectInfo]) -> HashMap<i32, Vec<&ProjectInfo>
     }
     grouped
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_project(name: &str, priority: i32, enabled: bool) -> ProjectInfo {
+        ProjectInfo {
+            name: name.to_string(),
+            priority,
+            enabled,
+        }
+    }
+
+    #[test]
+    fn single_group_all_same_priority() {
+        let projects = vec![
+            make_project("alpha", 5, true),
+            make_project("beta", 5, true),
+            make_project("gamma", 5, false),
+        ];
+        let result = group_by_priority(&projects);
+        assert_eq!(result.len(), 1);
+        assert!(result.contains_key(&5));
+    }
+
+    #[test]
+    fn multiple_groups_distinct_priorities() {
+        let projects = vec![
+            make_project("alpha", 1, true),
+            make_project("beta", 2, true),
+            make_project("gamma", 3, true),
+        ];
+        let result = group_by_priority(&projects);
+        assert_eq!(result.len(), 3);
+        assert!(result.contains_key(&1));
+        assert!(result.contains_key(&2));
+        assert!(result.contains_key(&3));
+    }
+
+    #[test]
+    fn empty_list_returns_empty_map() {
+        let projects: Vec<ProjectInfo> = vec![];
+        let result = group_by_priority(&projects);
+        assert!(result.is_empty());
+    }
+
+    #[test]
+    fn all_same_priority_all_in_one_bucket() {
+        let projects = vec![
+            make_project("alpha", 1, true),
+            make_project("beta", 1, false),
+            make_project("gamma", 1, true),
+        ];
+        let result = group_by_priority(&projects);
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[&1].len(), 3);
+    }
+
+    #[test]
+    fn keys_sorted_ascending() {
+        let projects = vec![
+            make_project("c", 30, true),
+            make_project("a", 10, true),
+            make_project("b", 20, true),
+        ];
+        let result = group_by_priority(&projects);
+        let mut keys: Vec<i32> = result.keys().copied().collect();
+        keys.sort();
+        assert_eq!(keys, vec![10, 20, 30]);
+    }
+}

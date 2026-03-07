@@ -47,3 +47,83 @@ pub fn create_storage_manager<'a>(
     }
     None
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::*;
+    use crate::config::{DatasetConfig, SnapshotRetentionConfig, ZfsConfig};
+    use crate::test_utils::mock_ssh_client;
+
+    #[test]
+    fn test_create_storage_manager_directory_only_returns_some() {
+        let config: ProjectConfig = serde_json::from_str(
+            r#"{"path": "/opt/test", "directories": {"paths": [{"path": "/opt/test", "owner": "deploy", "group": "deploy"}]}}"#,
+        )
+        .unwrap();
+        let (ssh, _) = mock_ssh_client(vec![]);
+        let mgr = create_storage_manager(&config, &ssh);
+        assert!(mgr.is_some());
+        let mgr = mgr.unwrap();
+        assert!(!mgr.supports_snapshots());
+    }
+
+    #[test]
+    fn create_storage_manager_zfs_config_returns_some_supports_snapshots() {
+        let (ssh, _) = mock_ssh_client(vec![]);
+
+        let dataset = DatasetConfig {
+            name: "pool/test".into(),
+            mountpoint: "/pool/test".into(),
+            owner: "deploy".into(),
+            group: "deploy".into(),
+            properties: HashMap::new(),
+        };
+        let config = ProjectConfig {
+            enabled: true,
+            sync_only: false,
+            pull: true,
+            path: "/opt/test".into(),
+            priority: 1,
+            services: vec![],
+            zfs: Some(ZfsConfig {
+                datasets: vec![dataset],
+                snapshots: SnapshotRetentionConfig::default(),
+            }),
+            btrfs: None,
+            directories: None,
+            files: vec![],
+            healthcheck: None,
+        };
+
+        let manager = create_storage_manager(&config, &ssh);
+        assert!(
+            manager.is_some(),
+            "expected Some storage manager for ZFS config"
+        );
+        assert!(
+            manager.unwrap().supports_snapshots(),
+            "ZFS manager should support snapshots"
+        );
+    }
+
+    #[test]
+    fn test_create_storage_manager_zfs_takes_precedence_over_directories() {
+        // Config has both ZFS datasets and directories; ZFS should win.
+        let config: ProjectConfig = serde_json::from_str(
+            r#"{
+            "path": "/opt/test",
+            "zfs": {"datasets": [{"name": "tank/app", "mountpoint": "/opt/test"}]},
+            "directories": {"paths": [{"path": "/opt/test", "owner": "deploy", "group": "deploy"}]}
+        }"#,
+        )
+        .unwrap();
+        let (ssh, _) = mock_ssh_client(vec![]);
+        let mgr = create_storage_manager(&config, &ssh);
+        assert!(mgr.is_some());
+        let mgr = mgr.unwrap();
+        // ZfsManager supports snapshots
+        assert!(mgr.supports_snapshots());
+    }
+}

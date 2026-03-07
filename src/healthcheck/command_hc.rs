@@ -77,3 +77,61 @@ impl Healthcheck for CommandHealthcheckRunner {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_config(
+        command: &str,
+        retries: u32,
+        interval: u64,
+        start_period: u64,
+    ) -> CommandHealthcheck {
+        CommandHealthcheck {
+            command: command.to_string(),
+            timeout: 30,
+            retries,
+            interval,
+            start_period,
+        }
+    }
+
+    #[test]
+    fn test_true_command_healthy() {
+        let config = make_config("true", 1, 0, 0);
+        let runner = CommandHealthcheckRunner::new(config);
+        let result = runner.check().unwrap();
+        assert!(result.healthy, "expected healthy, got: {}", result.message);
+    }
+
+    #[test]
+    fn test_false_command_unhealthy() {
+        let config = make_config("false", 1, 0, 0);
+        let runner = CommandHealthcheckRunner::new(config);
+        let result = runner.check().unwrap();
+        assert!(!result.healthy);
+    }
+
+    #[test]
+    fn test_false_retries_message_contains_attempt_count() {
+        let config = make_config("false", 2, 0, 0);
+        let runner = CommandHealthcheckRunner::new(config);
+        let result = runner.check().unwrap();
+        assert!(!result.healthy);
+        assert!(
+            result.message.contains("2 attempts"),
+            "expected '2 attempts' in message, got: {}",
+            result.message
+        );
+    }
+
+    #[test]
+    fn test_start_period_zero_no_sleep() {
+        // start_period: 0 skips the sleep branch; check runs immediately
+        let config = make_config("true", 1, 0, 0);
+        let runner = CommandHealthcheckRunner::new(config);
+        let result = runner.check().unwrap();
+        assert!(result.healthy);
+    }
+}

@@ -123,3 +123,254 @@ pub fn checkout_path(sha: &str, path: &str, cwd: Option<&Path>) -> Result<(), De
 
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_test_repo() -> (tempfile::TempDir, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+
+        let run = |args: &[&str]| {
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(path)
+                .output()
+                .unwrap()
+        };
+
+        run(&["init"]);
+        run(&["config", "user.email", "test@test.com"]);
+        run(&["config", "user.name", "Test"]);
+
+        std::fs::write(path.join("file.txt"), "initial content").unwrap();
+        run(&["add", "file.txt"]);
+        run(&["commit", "-m", "initial"]);
+
+        let output = run(&["rev-parse", "HEAD"]);
+        let sha = String::from_utf8_lossy(&output.stdout).trim().to_string();
+
+        (dir, sha)
+    }
+
+    fn make_second_commit(dir: &tempfile::TempDir) -> String {
+        let path = dir.path();
+        std::fs::write(path.join("file.txt"), "changed content").unwrap();
+        std::process::Command::new("git")
+            .args(["add", "."])
+            .current_dir(path)
+            .output()
+            .unwrap();
+        std::process::Command::new("git")
+            .args(["commit", "-m", "second"])
+            .current_dir(path)
+            .output()
+            .unwrap();
+        let output = std::process::Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(path)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
+
+    // --- get_current_sha ---
+
+    #[test]
+    fn get_current_sha_returns_40_char_hex() {
+        let (dir, _) = make_test_repo();
+        let sha = get_current_sha(Some(dir.path())).unwrap();
+        assert_eq!(sha.len(), 40);
+        assert!(sha.chars().all(|c| c.is_ascii_hexdigit()), "not hex: {sha}");
+    }
+
+    #[test]
+    fn get_current_sha_matches_committed_sha() {
+        let (dir, expected_sha) = make_test_repo();
+        let sha = get_current_sha(Some(dir.path())).unwrap();
+        assert_eq!(sha, expected_sha);
+    }
+
+    #[test]
+    fn get_current_sha_fails_outside_repo() {
+        let dir = tempfile::tempdir().unwrap();
+        let result = get_current_sha(Some(dir.path()));
+        assert!(result.is_err(), "expected error outside git repo");
+    }
+
+    // --- get_parent_sha ---
+
+    #[test]
+    fn get_parent_sha_returns_parent_for_second_commit() {
+        let (dir, sha1) = make_test_repo();
+        let sha2 = make_second_commit(&dir);
+        let parent = get_parent_sha(&sha2, Some(dir.path())).unwrap();
+        assert_eq!(parent, Some(sha1));
+    }
+
+    #[test]
+    fn get_parent_sha_returns_none_for_initial_commit() {
+        let (dir, sha1) = make_test_repo();
+        let parent = get_parent_sha(&sha1, Some(dir.path())).unwrap();
+        assert_eq!(parent, None);
+    }
+
+    // --- tree_changed ---
+
+    #[test]
+    fn tree_changed_true_when_files_differ() {
+        let (dir, sha1) = make_test_repo();
+        let sha2 = make_second_commit(&dir);
+        let changed = tree_changed("file.txt", &sha1, &sha2, Some(dir.path())).unwrap();
+        assert!(changed, "expected tree_changed to be true");
+    }
+
+    #[test]
+    fn tree_changed_false_for_same_sha() {
+        let (dir, sha1) = make_test_repo();
+        let changed = tree_changed("file.txt", &sha1, &sha1, Some(dir.path())).unwrap();
+        assert!(!changed, "expected tree_changed to be false for same SHA");
+    }
+
+    #[test]
+    fn tree_changed_fails_on_bad_sha() {
+        let (dir, _) = make_test_repo();
+        let result = tree_changed("file.txt", "invalid_sha", "invalid_sha2", Some(dir.path()));
+        assert!(result.is_err(), "expected error for invalid SHA");
+    }
+
+    #[test]
+    fn tree_changed_subpath_specific_detection() {
+        let (dir, sha1) = make_test_repo();
+        let path = dir.path();
+
+        // Create a subdir file and commit it as sha1 baseline
+        std::fs::create_dir_all(path.join("subdir")).unwrap();
+        std::fs::write(path.join("subdir/file.txt"), "sub content").unwrap();
+        std::fs::create_dir_all(path.join("otherdir")).unwrap();
+        std::fs::write(path.join("otherdir/file.txt"), "other content").unwrap();
+        std::process::Command::new("git")
+            .args(["add", "."])
+            .current_dir(path)
+            .output()
+            .unwrap();
+        std::process::Command::new("git")
+            .args(["commit", "-m", "add subdirs"])
+            .current_dir(path)
+            .output()
+            .unwrap();
+        let output = std::process::Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(path)
+            .output()
+            .unwrap();
+        let sha_base = String::from_utf8_lossy(&output.stdout).trim().to_string();
+
+        // Now change only subdir/file.txt
+        std::fs::write(path.join("subdir/file.txt"), "modified sub content").unwrap();
+        std::process::Command::new("git")
+            .args(["add", "."])
+            .current_dir(path)
+            .output()
+            .unwrap();
+        std::process::Command::new("git")
+            .args(["commit", "-m", "modify subdir"])
+            .current_dir(path)
+            .output()
+            .unwrap();
+        let output = std::process::Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(path)
+            .output()
+            .unwrap();
+        let sha_new = String::from_utf8_lossy(&output.stdout).trim().to_string();
+
+        // subdir should show as changed
+        let subdir_changed = tree_changed("subdir", &sha_base, &sha_new, Some(path)).unwrap();
+        assert!(subdir_changed, "expected subdir to be changed");
+
+        // otherdir should NOT show as changed
+        let otherdir_changed = tree_changed("otherdir", &sha_base, &sha_new, Some(path)).unwrap();
+        assert!(!otherdir_changed, "expected otherdir to be unchanged");
+
+        // Keep sha1 in scope so it's not dropped early
+        let _ = sha1;
+    }
+
+    // --- get_changed_files ---
+
+    #[test]
+    fn get_changed_files_returns_file_list() {
+        let (dir, sha1) = make_test_repo();
+        let sha2 = make_second_commit(&dir);
+        let files = get_changed_files(&sha1, &sha2, Some(dir.path())).unwrap();
+        assert!(
+            files.contains(&"file.txt".to_string()),
+            "expected file.txt in changed files, got: {files:?}"
+        );
+    }
+
+    #[test]
+    fn get_changed_files_empty_for_same_sha() {
+        let (dir, sha1) = make_test_repo();
+        let files = get_changed_files(&sha1, &sha1, Some(dir.path())).unwrap();
+        assert!(files.is_empty(), "expected no changed files for same SHA");
+    }
+
+    #[test]
+    fn get_changed_files_fails_on_bad_sha() {
+        let (dir, _) = make_test_repo();
+        let result = get_changed_files("invalid_sha", "also_invalid", Some(dir.path()));
+        assert!(result.is_err(), "expected error for invalid SHA");
+    }
+
+    // --- checkout_path ---
+
+    #[test]
+    fn checkout_path_restores_old_file_content() {
+        let (dir, sha1) = make_test_repo();
+        let _sha2 = make_second_commit(&dir);
+        let path = dir.path();
+
+        // After second commit, file.txt has "changed content"
+        // Checkout the old SHA for file.txt
+        checkout_path(&sha1, "file.txt", Some(path)).unwrap();
+
+        let content = std::fs::read_to_string(path.join("file.txt")).unwrap();
+        assert_eq!(content, "initial content");
+    }
+
+    #[test]
+    fn checkout_path_fails_on_bad_sha() {
+        let (dir, _) = make_test_repo();
+        let result = checkout_path("invalid_sha", "file.txt", Some(dir.path()));
+        assert!(result.is_err(), "expected error for invalid SHA");
+    }
+
+    // --- cwd handling ---
+
+    #[test]
+    fn explicit_cwd_works() {
+        let (dir, sha) = make_test_repo();
+        // Pass Some(path) explicitly — this should succeed and return the correct SHA
+        let result = get_current_sha(Some(dir.path())).unwrap();
+        assert_eq!(result, sha);
+    }
+
+    #[test]
+    fn none_cwd_uses_process_cwd() {
+        // The test process cwd may or may not be a git repo.
+        // We just verify the function runs without panicking and either
+        // succeeds (returns a SHA) or fails gracefully with a DeployerError.
+        let result = get_current_sha(None);
+        match result {
+            Ok(sha) => {
+                assert_eq!(sha.len(), 40);
+                assert!(sha.chars().all(|c| c.is_ascii_hexdigit()));
+            }
+            Err(DeployerError::Git(_)) => { /* acceptable: process cwd is not a git repo */ }
+            Err(e) => panic!("unexpected error variant: {e}"),
+        }
+    }
+}

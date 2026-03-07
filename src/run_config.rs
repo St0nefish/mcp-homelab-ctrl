@@ -145,8 +145,13 @@ mod tests {
         assert_eq!(config.snapshot_build_id(), "42");
     }
 
-    /// Clear CI env vars, run closure, restore them
-    unsafe fn with_ci_env_cleared<F: FnOnce()>(f: F) {
+    /// Mutex to serialize tests that mutate environment variables.
+    static ENV_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Clear CI env vars, run closure, restore them. Holds ENV_MUTEX for the
+    /// duration so parallel tests cannot interfere with each other.
+    fn with_ci_env_cleared<F: FnOnce()>(f: F) {
+        let _guard = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let ci_vars = [
             "CI_BUILD_NUMBER",
             "GITHUB_RUN_NUMBER",
@@ -166,31 +171,29 @@ mod tests {
         for (var, val) in &saved {
             if let Some(v) = val {
                 unsafe { std::env::set_var(var, v) };
+            } else {
+                unsafe { std::env::remove_var(var) };
             }
         }
     }
 
     #[test]
     fn test_snapshot_build_id_from_sha() {
-        unsafe {
-            with_ci_env_cleared(|| {
-                let config = RunConfig {
-                    current_sha: Some("abc1234567890".to_string()),
-                    ..Default::default()
-                };
-                assert_eq!(config.snapshot_build_id(), "abc1234");
-            });
-        }
+        with_ci_env_cleared(|| {
+            let config = RunConfig {
+                current_sha: Some("abc1234567890".to_string()),
+                ..Default::default()
+            };
+            assert_eq!(config.snapshot_build_id(), "abc1234");
+        });
     }
 
     #[test]
     fn test_snapshot_build_id_unknown() {
-        unsafe {
-            with_ci_env_cleared(|| {
-                let config = RunConfig::default();
-                assert_eq!(config.snapshot_build_id(), "unknown");
-            });
-        }
+        with_ci_env_cleared(|| {
+            let config = RunConfig::default();
+            assert_eq!(config.snapshot_build_id(), "unknown");
+        });
     }
 
     #[test]
@@ -222,7 +225,7 @@ mod tests {
     fn test_root_dir_default() {
         let config = RunConfig::default();
         let root = config.root_dir();
-        assert!(root.is_absolute() || root == PathBuf::from("."));
+        assert!(root.is_absolute() || root.as_os_str() == ".");
     }
 
     #[test]
@@ -232,5 +235,74 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(config.root_dir(), PathBuf::from("/custom/path"));
+    }
+
+    #[test]
+    fn test_snapshot_build_id_ci_build_number_takes_precedence() {
+        with_ci_env_cleared(|| {
+            unsafe { std::env::set_var("CI_BUILD_NUMBER", "999") };
+            let result = RunConfig::default().snapshot_build_id();
+            unsafe { std::env::remove_var("CI_BUILD_NUMBER") };
+            assert_eq!(result, "999");
+        });
+    }
+
+    #[test]
+    fn test_snapshot_build_id_github_run_number_fallback() {
+        with_ci_env_cleared(|| {
+            unsafe { std::env::set_var("GITHUB_RUN_NUMBER", "42") };
+            let result = RunConfig::default().snapshot_build_id();
+            unsafe { std::env::remove_var("GITHUB_RUN_NUMBER") };
+            assert_eq!(result, "42");
+        });
+    }
+
+    #[test]
+    fn test_snapshot_build_id_ci_pipeline_id_fallback() {
+        with_ci_env_cleared(|| {
+            unsafe { std::env::set_var("CI_PIPELINE_ID", "77") };
+            let result = RunConfig::default().snapshot_build_id();
+            unsafe { std::env::remove_var("CI_PIPELINE_ID") };
+            assert_eq!(result, "77");
+        });
+    }
+
+    #[test]
+    fn test_snapshot_build_id_build_number_fallback() {
+        with_ci_env_cleared(|| {
+            unsafe { std::env::set_var("BUILD_NUMBER", "55") };
+            let result = RunConfig::default().snapshot_build_id();
+            unsafe { std::env::remove_var("BUILD_NUMBER") };
+            assert_eq!(result, "55");
+        });
+    }
+
+    #[test]
+    fn test_snapshot_build_id_sha_exactly_7_chars() {
+        with_ci_env_cleared(|| {
+            let config = RunConfig {
+                current_sha: Some("abcdefg".to_string()),
+                ..Default::default()
+            };
+            assert_eq!(config.snapshot_build_id(), "abcdefg");
+        });
+    }
+
+    #[test]
+    fn test_snapshot_build_id_sha_shorter_than_7_chars() {
+        with_ci_env_cleared(|| {
+            let config = RunConfig {
+                current_sha: Some("abc12".to_string()),
+                ..Default::default()
+            };
+            assert_eq!(config.snapshot_build_id(), "abc12");
+        });
+    }
+
+    #[test]
+    fn test_for_ci_sets_node_and_dry_run() {
+        let config = RunConfig::for_ci("mynode", None, true);
+        assert_eq!(config.node, Some("mynode".to_string()));
+        assert!(config.dry_run);
     }
 }

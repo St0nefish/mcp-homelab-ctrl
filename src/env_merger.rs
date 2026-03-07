@@ -116,4 +116,97 @@ mod tests {
         let result = merge_env(Some(&global), None, None, "/opt/myapp");
         assert!(result.contains("TRIMMED=yes"));
     }
+
+    #[test]
+    fn test_merge_global_and_project_no_node() {
+        let dir = tempfile::tempdir().unwrap();
+        let global = dir.path().join("global.env");
+        let project = dir.path().join("project.env");
+        std::fs::write(&global, "GLOBAL_VAR=1").unwrap();
+        std::fs::write(&project, "PROJECT_VAR=2").unwrap();
+
+        let result = merge_env(Some(&global), None, Some(&project), "/opt/myapp");
+        assert!(result.contains("# Global environment variables"));
+        assert!(result.contains("# Project-specific environment variables"));
+        assert!(!result.contains("# Node-specific environment variables"));
+    }
+
+    #[test]
+    fn test_merge_node_and_project_no_global() {
+        let dir = tempfile::tempdir().unwrap();
+        let node = dir.path().join("node.env");
+        let project = dir.path().join("project.env");
+        std::fs::write(&node, "NODE_VAR=1").unwrap();
+        std::fs::write(&project, "PROJECT_VAR=2").unwrap();
+
+        let result = merge_env(None, Some(&node), Some(&project), "/opt/myapp");
+        assert!(result.contains("# Node-specific environment variables"));
+        assert!(!result.contains("# Global environment variables"));
+    }
+
+    #[test]
+    fn test_merge_section_ordering_global_before_node_before_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let global = dir.path().join("global.env");
+        let node = dir.path().join("node.env");
+        let project = dir.path().join("project.env");
+        std::fs::write(&global, "G=1").unwrap();
+        std::fs::write(&node, "N=1").unwrap();
+        std::fs::write(&project, "P=1").unwrap();
+
+        let result = merge_env(Some(&global), Some(&node), Some(&project), "/opt/myapp");
+        let global_pos = result.find("# Global environment variables").unwrap();
+        let node_pos = result
+            .find("# Node-specific environment variables")
+            .unwrap();
+        let project_pos = result
+            .find("# Project-specific environment variables")
+            .unwrap();
+        assert!(global_pos < node_pos);
+        assert!(node_pos < project_pos);
+    }
+
+    #[test]
+    fn test_project_base_path_always_present_with_all_none() {
+        let result = merge_env(None, None, None, "/some/path");
+        assert!(result.contains("PROJECT_BASE_PATH=/some/path"));
+    }
+
+    #[test]
+    fn test_multi_line_env_file_content_preserved() {
+        let dir = tempfile::tempdir().unwrap();
+        let global = dir.path().join("global.env");
+        std::fs::write(&global, "LINE1=a\nLINE2=b").unwrap();
+
+        let result = merge_env(Some(&global), None, None, "/opt/myapp");
+        assert!(result.contains("LINE1=a"));
+        assert!(result.contains("LINE2=b"));
+    }
+
+    #[test]
+    fn test_merge_global_and_node_no_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let global = dir.path().join("global.env");
+        let node = dir.path().join("node.env");
+        std::fs::write(&global, "G=1").unwrap();
+        std::fs::write(&node, "N=1").unwrap();
+
+        let result = merge_env(Some(&global), Some(&node), None, "/opt/myapp");
+        assert!(result.contains("# Global environment variables"));
+        assert!(result.contains("# Node-specific environment variables"));
+        assert!(!result.contains("# Project-specific environment variables"));
+    }
+
+    #[test]
+    fn test_empty_global_file_with_node_present() {
+        let dir = tempfile::tempdir().unwrap();
+        let global = dir.path().join("global.env");
+        let node = dir.path().join("node.env");
+        std::fs::write(&global, "").unwrap();
+        std::fs::write(&node, "NODE_VAR=1").unwrap();
+
+        let result = merge_env(Some(&global), Some(&node), None, "/opt/myapp");
+        assert!(!result.contains("# Global environment variables"));
+        assert!(result.contains("# Node-specific environment variables"));
+    }
 }
