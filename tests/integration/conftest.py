@@ -8,10 +8,7 @@ import subprocess
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Iterator, TYPE_CHECKING
-
-if TYPE_CHECKING:
-    from deployer.ssh import SSHClient
+from typing import Iterator
 
 import pytest
 
@@ -171,36 +168,9 @@ def test_fixtures_dir(tmp_path: Path) -> Path:
 
 
 @pytest.fixture
-def ssh_client_factory(test_node: NodeInfo) -> Iterator[Callable[[], "SSHClient"]]:
-    """
-    Factory fixture for creating SSHClient instances with proper test configuration.
-
-    Returns a function that creates SSHClient instances configured for the test node.
-    """
-    from deployer.ssh import SSHClient
-
-    clients: list[SSHClient] = []
-
-    def create_client() -> SSHClient:
-        client = SSHClient(
-            test_node.host,
-            test_node.user,
-            test_node.port,
-            identity_file=test_node.ssh_key_path,
-            strict_host_checking=False,
-        )
-        clients.append(client)
-        return client
-
-    yield create_client
-
-    # Clean up all created clients
-    for client in clients:
-        client.close()
-
-
-@pytest.fixture
-def cleanup_remote_containers(test_node: NodeInfo, ssh_options: list[str]) -> Iterator[None]:
+def cleanup_remote_containers(
+    test_node: NodeInfo, ssh_options: list[str]
+) -> Iterator[None]:
     """
     Cleanup any containers created during tests.
 
@@ -297,13 +267,21 @@ def _validate_vm_infrastructure() -> None:
     # Check SSH connection
     print(f"\n[2/4] Connecting to VM at {vm_host}:{port}")
     ssh_cmd = [
-        "ssh", "-i", str(ssh_key_path), "-p", str(port),
-        "-o", "StrictHostKeyChecking=no",
-        "-o", "UserKnownHostsFile=/dev/null",
-        "-o", "ConnectTimeout=30",
-        "-o", "BatchMode=yes",
+        "ssh",
+        "-i",
+        str(ssh_key_path),
+        "-p",
+        str(port),
+        "-o",
+        "StrictHostKeyChecking=no",
+        "-o",
+        "UserKnownHostsFile=/dev/null",
+        "-o",
+        "ConnectTimeout=30",
+        "-o",
+        "BatchMode=yes",
         f"{vm_user}@{vm_host}",
-        "echo ready"
+        "echo ready",
     ]
     try:
         result = subprocess.run(ssh_cmd, capture_output=True, text=True, timeout=15)
@@ -332,7 +310,9 @@ def _validate_vm_infrastructure() -> None:
 
     # Check ZFS is available
     print(f"\n[4/5] Checking ZFS on VM")
-    zfs_cmd = ssh_cmd[:-1] + ["zpool list -H -o name 2>/dev/null || echo 'no pools'; ls /dev/vdb"]
+    zfs_cmd = ssh_cmd[:-1] + [
+        "zpool list -H -o name 2>/dev/null || echo 'no pools'; ls /dev/vdb"
+    ]
     try:
         result = subprocess.run(zfs_cmd, capture_output=True, text=True, timeout=15)
         if result.returncode != 0 or "/dev/vdb" not in result.stdout:

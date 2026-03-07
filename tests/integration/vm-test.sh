@@ -40,34 +40,64 @@ source "${SCRIPT_DIR}/vm.conf"
 VM_DEBUG="${VM_DEBUG:-0}"
 
 debug() {
-    [[ "${VM_DEBUG}" -ge 1 ]] && echo "[DEBUG] $*" >&2 || true
+  [[ "${VM_DEBUG}" -ge 1 ]] && echo "[DEBUG] $*" >&2 || true
 }
 
 debug2() {
-    [[ "${VM_DEBUG}" -ge 2 ]] && echo "[DEBUG2] $*" >&2 || true
+  [[ "${VM_DEBUG}" -ge 2 ]] && echo "[DEBUG2] $*" >&2 || true
 }
 
 ACTION="test"
 
 usage() {
-    sed -n '/^# Usage:/,/^[^#]/p' "$0" | grep '^#' | sed 's/^# //'
-    exit 1
+  sed -n '/^# Usage:/,/^[^#]/p' "$0" | grep '^#' | sed 's/^# //'
+  exit 1
 }
 
 while [[ $# -gt 0 ]]; do
-    case $1 in
-        --boot)          ACTION="boot"; shift ;;
-        --wait-ssh)      ACTION="wait-ssh"; shift ;;
-        --compose-up)    ACTION="compose-up"; shift ;;
-        --compose-test)  ACTION="compose-test"; shift ;;
-        --compose-down)  ACTION="compose-down"; shift ;;
-        --pytest)        ACTION="pytest"; shift ;;
-        --stop)          ACTION="stop"; shift ;;
-        --clean)         ACTION="clean"; shift ;;
-        --clean-all)     ACTION="clean-all"; shift ;;
-        -h|--help)       usage ;;
-        *)               echo "Unknown option: $1"; usage ;;
-    esac
+  case $1 in
+    --boot)
+      ACTION="boot"
+      shift
+      ;;
+    --wait-ssh)
+      ACTION="wait-ssh"
+      shift
+      ;;
+    --compose-up)
+      ACTION="compose-up"
+      shift
+      ;;
+    --compose-test)
+      ACTION="compose-test"
+      shift
+      ;;
+    --compose-down)
+      ACTION="compose-down"
+      shift
+      ;;
+    --pytest)
+      ACTION="pytest"
+      shift
+      ;;
+    --stop)
+      ACTION="stop"
+      shift
+      ;;
+    --clean)
+      ACTION="clean"
+      shift
+      ;;
+    --clean-all)
+      ACTION="clean-all"
+      shift
+      ;;
+    -h | --help) usage ;;
+    *)
+      echo "Unknown option: $1"
+      usage
+      ;;
+  esac
 done
 
 # ============================================================================
@@ -75,90 +105,90 @@ done
 # ============================================================================
 
 validate_config() {
-    local errors=0
+  local errors=0
 
-    echo "==> Validating configuration..."
+  echo "==> Validating configuration..."
 
-    # Required for VM host access
-    if [[ -z "${VM_HOST_ADDR:-}" ]]; then
-        echo "  ERROR: VM_HOST_ADDR not set"
-        errors=$((errors + 1))
-    else
-        echo "  VM_HOST_ADDR: ${VM_HOST_ADDR}"
-    fi
+  # Required for VM host access
+  if [[ -z "${VM_HOST_ADDR:-}" ]]; then
+    echo "  ERROR: VM_HOST_ADDR not set"
+    errors=$((errors + 1))
+  else
+    echo "  VM_HOST_ADDR: ${VM_HOST_ADDR}"
+  fi
 
-    if [[ -z "${VM_HOST_USER:-}" ]]; then
-        echo "  ERROR: VM_HOST_USER not set"
-        errors=$((errors + 1))
-    else
-        echo "  VM_HOST_USER: ${VM_HOST_USER}"
-    fi
+  if [[ -z "${VM_HOST_USER:-}" ]]; then
+    echo "  ERROR: VM_HOST_USER not set"
+    errors=$((errors + 1))
+  else
+    echo "  VM_HOST_USER: ${VM_HOST_USER}"
+  fi
 
-    # Required for guest VM access
-    if [[ -z "${VM_GUEST_ADDR:-}" ]]; then
-        echo "  ERROR: VM_GUEST_ADDR not set"
-        errors=$((errors + 1))
-    else
-        echo "  VM_GUEST_ADDR: ${VM_GUEST_ADDR}"
-    fi
+  # Required for guest VM access
+  if [[ -z "${VM_GUEST_ADDR:-}" ]]; then
+    echo "  ERROR: VM_GUEST_ADDR not set"
+    errors=$((errors + 1))
+  else
+    echo "  VM_GUEST_ADDR: ${VM_GUEST_ADDR}"
+  fi
 
-    if [[ -z "${VM_GUEST_PORT:-}" ]]; then
-        echo "  ERROR: VM_GUEST_PORT not set"
-        errors=$((errors + 1))
-    else
-        echo "  VM_GUEST_PORT: ${VM_GUEST_PORT}"
-    fi
+  if [[ -z "${VM_GUEST_PORT:-}" ]]; then
+    echo "  ERROR: VM_GUEST_PORT not set"
+    errors=$((errors + 1))
+  else
+    echo "  VM_GUEST_PORT: ${VM_GUEST_PORT}"
+  fi
 
-    # Required paths
-    if [[ -z "${VM_IMAGE_DIR:-}" ]]; then
-        echo "  ERROR: VM_IMAGE_DIR not set"
-        errors=$((errors + 1))
-    else
-        echo "  VM_IMAGE_DIR: ${VM_IMAGE_DIR}"
-    fi
+  # Required paths
+  if [[ -z "${VM_IMAGE_DIR:-}" ]]; then
+    echo "  ERROR: VM_IMAGE_DIR not set"
+    errors=$((errors + 1))
+  else
+    echo "  VM_IMAGE_DIR: ${VM_IMAGE_DIR}"
+  fi
 
-    if [[ -z "${VM_RUN_DIR:-}" ]]; then
-        echo "  ERROR: VM_RUN_DIR not set"
-        errors=$((errors + 1))
-    else
-        echo "  VM_RUN_DIR: ${VM_RUN_DIR}"
-    fi
+  if [[ -z "${VM_RUN_DIR:-}" ]]; then
+    echo "  ERROR: VM_RUN_DIR not set"
+    errors=$((errors + 1))
+  else
+    echo "  VM_RUN_DIR: ${VM_RUN_DIR}"
+  fi
 
-    if [[ $errors -gt 0 ]]; then
-        echo ""
-        echo "ERROR: $errors configuration error(s) found"
-        echo "Set variables via environment or vm.conf.local"
-        exit 1
-    fi
-
-    echo "  Configuration OK"
+  if [[ $errors -gt 0 ]]; then
     echo ""
+    echo "ERROR: $errors configuration error(s) found"
+    echo "Set variables via environment or vm.conf.local"
+    exit 1
+  fi
 
-    # Validate SSH connection to VM host
-    echo "==> Testing SSH connection to VM host..."
-    echo "  Target: ${VM_HOST_USER}@${VM_HOST_ADDR}"
+  echo "  Configuration OK"
+  echo ""
 
-    if ! ssh -o BatchMode=yes \
-            -o ConnectTimeout=10 \
-            -o StrictHostKeyChecking=no \
-            -o UserKnownHostsFile=/dev/null \
-            "${VM_HOST_USER}@${VM_HOST_ADDR}" \
-            "echo 'SSH connection OK'" 2>/dev/null; then
-        echo ""
-        echo "ERROR: Cannot SSH to ${VM_HOST_USER}@${VM_HOST_ADDR}"
-        echo ""
-        echo "Possible causes:"
-        echo "  - User '${VM_HOST_USER}' does not exist on ${VM_HOST_ADDR}"
-        echo "  - SSH key not authorized for ${VM_HOST_USER}"
-        echo "  - sshd not running on ${VM_HOST_ADDR}"
-        echo "  - Firewall blocking SSH"
-        echo ""
-        echo "To fix, ensure:"
-        echo "  1. User '${VM_HOST_USER}' exists: sudo useradd -m ${VM_HOST_USER}"
-        echo "  2. SSH key is authorized in ~${VM_HOST_USER}/.ssh/authorized_keys"
-        echo "  3. sshd is running: sudo systemctl start sshd"
-        exit 1
-    fi
+  # Validate SSH connection to VM host
+  echo "==> Testing SSH connection to VM host..."
+  echo "  Target: ${VM_HOST_USER}@${VM_HOST_ADDR}"
+
+  if ! ssh -o BatchMode=yes \
+    -o ConnectTimeout=10 \
+    -o StrictHostKeyChecking=no \
+    -o UserKnownHostsFile=/dev/null \
+    "${VM_HOST_USER}@${VM_HOST_ADDR}" \
+    "echo 'SSH connection OK'" 2>/dev/null; then
+    echo ""
+    echo "ERROR: Cannot SSH to ${VM_HOST_USER}@${VM_HOST_ADDR}"
+    echo ""
+    echo "Possible causes:"
+    echo "  - User '${VM_HOST_USER}' does not exist on ${VM_HOST_ADDR}"
+    echo "  - SSH key not authorized for ${VM_HOST_USER}"
+    echo "  - sshd not running on ${VM_HOST_ADDR}"
+    echo "  - Firewall blocking SSH"
+    echo ""
+    echo "To fix, ensure:"
+    echo "  1. User '${VM_HOST_USER}' exists: sudo useradd -m ${VM_HOST_USER}"
+    echo "  2. SSH key is authorized in ~${VM_HOST_USER}/.ssh/authorized_keys"
+    echo "  3. sshd is running: sudo systemctl start sshd"
+    exit 1
+  fi
 }
 
 # ============================================================================
@@ -180,135 +210,135 @@ export VM_NAMESPACE
 
 # Run a command on VM_HOST via SSH
 run_on_host() {
-    debug "run_on_host: $*"
-    local output
-    if output=$(ssh ${SSH_OPTS} "${VM_HOST_USER}@${VM_HOST_ADDR}" "$@" 2>&1); then
-        debug2 "run_on_host output: ${output}"
-        echo "${output}"
-        return 0
-    else
-        local rc=$?
-        debug "run_on_host FAILED (rc=${rc}): ${output}"
-        echo "${output}"
-        return ${rc}
-    fi
+  debug "run_on_host: $*"
+  local output
+  if output=$(ssh ${SSH_OPTS} "${VM_HOST_USER}@${VM_HOST_ADDR}" "$@" 2>&1); then
+    debug2 "run_on_host output: ${output}"
+    echo "${output}"
+    return 0
+  else
+    local rc=$?
+    debug "run_on_host FAILED (rc=${rc}): ${output}"
+    echo "${output}"
+    return ${rc}
+  fi
 }
 
 # Check dependencies on VM_HOST
 check_host_deps() {
-    echo "==> Checking VM_HOST dependencies..."
-    local errors=0
+  echo "==> Checking VM_HOST dependencies..."
+  local errors=0
 
-    # Check required commands
-    for cmd in qemu-system-x86_64 qemu-img cloud-localds; do
-        debug "Checking for ${cmd}..."
-        if run_on_host "command -v ${cmd}" >/dev/null 2>&1; then
-            echo "  ✓ ${cmd}"
-        else
-            echo "  ✗ ${cmd} not found"
-            errors=$((errors + 1))
-        fi
-    done
-
-    # Check /dev/kvm
-    debug "Checking /dev/kvm..."
-    if run_on_host "test -r /dev/kvm -a -w /dev/kvm" 2>/dev/null; then
-        echo "  ✓ /dev/kvm accessible"
+  # Check required commands
+  for cmd in qemu-system-x86_64 qemu-img cloud-localds; do
+    debug "Checking for ${cmd}..."
+    if run_on_host "command -v ${cmd}" >/dev/null 2>&1; then
+      echo "  ✓ ${cmd}"
     else
-        echo "  ✗ /dev/kvm not accessible (user needs kvm group)"
-        errors=$((errors + 1))
+      echo "  ✗ ${cmd} not found"
+      errors=$((errors + 1))
     fi
+  done
 
-    # Check directories
-    for dir in "${VM_IMAGE_DIR}" "${VM_RUN_DIR}"; do
-        debug "Checking directory ${dir}..."
-        if run_on_host "test -d '${dir}' -a -w '${dir}'" 2>/dev/null; then
-            echo "  ✓ ${dir}"
-        else
-            echo "  ✗ ${dir} not accessible"
-            errors=$((errors + 1))
-        fi
-    done
+  # Check /dev/kvm
+  debug "Checking /dev/kvm..."
+  if run_on_host "test -r /dev/kvm -a -w /dev/kvm" 2>/dev/null; then
+    echo "  ✓ /dev/kvm accessible"
+  else
+    echo "  ✗ /dev/kvm not accessible (user needs kvm group)"
+    errors=$((errors + 1))
+  fi
 
-    # Check bridge exists
-    debug "Checking bridge ${VM_BRIDGE}..."
-    if run_on_host "ip link show '${VM_BRIDGE}'" >/dev/null 2>&1; then
-        echo "  ✓ bridge ${VM_BRIDGE}"
+  # Check directories
+  for dir in "${VM_IMAGE_DIR}" "${VM_RUN_DIR}"; do
+    debug "Checking directory ${dir}..."
+    if run_on_host "test -d '${dir}' -a -w '${dir}'" 2>/dev/null; then
+      echo "  ✓ ${dir}"
     else
-        echo "  ✗ bridge ${VM_BRIDGE} not found"
-        errors=$((errors + 1))
+      echo "  ✗ ${dir} not accessible"
+      errors=$((errors + 1))
     fi
+  done
 
-    if [[ ${errors} -gt 0 ]]; then
-        echo ""
-        echo "ERROR: ${errors} dependency check(s) failed on VM_HOST"
-        return 1
-    fi
-    echo "  All dependencies OK"
+  # Check bridge exists
+  debug "Checking bridge ${VM_BRIDGE}..."
+  if run_on_host "ip link show '${VM_BRIDGE}'" >/dev/null 2>&1; then
+    echo "  ✓ bridge ${VM_BRIDGE}"
+  else
+    echo "  ✗ bridge ${VM_BRIDGE} not found"
+    errors=$((errors + 1))
+  fi
+
+  if [[ ${errors} -gt 0 ]]; then
+    echo ""
+    echo "ERROR: ${errors} dependency check(s) failed on VM_HOST"
+    return 1
+  fi
+  echo "  All dependencies OK"
 }
 
 # Check base image exists on VM_HOST
 check_base_image() {
-    echo "==> Checking base image on VM_HOST..."
+  echo "==> Checking base image on VM_HOST..."
 
-    # Get latest base image path (sorted by modification time)
-    # Image naming: base-ubuntu-zfs-0.1.4.qcow2 (no 'v' prefix)
-    local base_image
-    base_image=$(run_on_host "ls -t '${VM_IMAGE_DIR}/${VM_BASE_IMAGE_NAME}'-*.qcow2 2>/dev/null | head -1" || true)
+  # Get latest base image path (sorted by modification time)
+  # Image naming: base-ubuntu-zfs-0.1.4.qcow2 (no 'v' prefix)
+  local base_image
+  base_image=$(run_on_host "ls -t '${VM_IMAGE_DIR}/${VM_BASE_IMAGE_NAME}'-*.qcow2 2>/dev/null | head -1" || true)
 
-    if [[ -z "${base_image}" ]]; then
-        echo "  ✗ No base image found in ${VM_IMAGE_DIR}"
-        echo "  Expected: ${VM_BASE_IMAGE_NAME}-*.qcow2"
-        return 1
-    fi
+  if [[ -z "${base_image}" ]]; then
+    echo "  ✗ No base image found in ${VM_IMAGE_DIR}"
+    echo "  Expected: ${VM_BASE_IMAGE_NAME}-*.qcow2"
+    return 1
+  fi
 
-    echo "  ✓ Found: ${base_image}"
-    # Export for use in boot_vm
-    VM_BASE_IMAGE="${base_image}"
+  echo "  ✓ Found: ${base_image}"
+  # Export for use in boot_vm
+  VM_BASE_IMAGE="${base_image}"
 }
 
 # Unique run ID for this session
 RUN_ID=""
 
 boot_vm() {
-    echo "==> Booting VM on ${VM_HOST_ADDR}..."
+  echo "==> Booting VM on ${VM_HOST_ADDR}..."
 
-    RUN_ID="$(date +%s)-$$"
-    debug "RUN_ID: ${RUN_ID}"
+  RUN_ID="$(date +%s)-$$"
+  debug "RUN_ID: ${RUN_ID}"
 
-    local overlay_disk="${VM_RUN_DIR}/overlay-${RUN_ID}.qcow2"
-    local zfs_disk="${VM_RUN_DIR}/zfs-disk-${RUN_ID}.qcow2"
-    local btrfs_disk="${VM_RUN_DIR}/btrfs-disk-${RUN_ID}.qcow2"
-    local cloud_init_iso="${VM_RUN_DIR}/cloud-init-${RUN_ID}.iso"
+  local overlay_disk="${VM_RUN_DIR}/overlay-${RUN_ID}.qcow2"
+  local zfs_disk="${VM_RUN_DIR}/zfs-disk-${RUN_ID}.qcow2"
+  local btrfs_disk="${VM_RUN_DIR}/btrfs-disk-${RUN_ID}.qcow2"
+  local cloud_init_iso="${VM_RUN_DIR}/cloud-init-${RUN_ID}.iso"
 
-    debug "overlay_disk: ${overlay_disk}"
-    debug "zfs_disk: ${zfs_disk}"
-    debug "btrfs_disk: ${btrfs_disk}"
-    debug "cloud_init_iso: ${cloud_init_iso}"
+  debug "overlay_disk: ${overlay_disk}"
+  debug "zfs_disk: ${zfs_disk}"
+  debug "btrfs_disk: ${btrfs_disk}"
+  debug "cloud_init_iso: ${cloud_init_iso}"
 
-    # Get SSH public key from environment (generated by CI)
-    local ssh_pubkey="${VM_SSH_PUBKEY:-}"
-    if [[ -z "${ssh_pubkey}" ]]; then
-        echo "  ERROR: VM_SSH_PUBKEY not set"
-        echo "  Generate a key pair and set VM_SSH_PUBKEY to the public key"
-        return 1
-    fi
-    debug "ssh_pubkey: ${ssh_pubkey}"
+  # Get SSH public key from environment (generated by CI)
+  local ssh_pubkey="${VM_SSH_PUBKEY:-}"
+  if [[ -z "${ssh_pubkey}" ]]; then
+    echo "  ERROR: VM_SSH_PUBKEY not set"
+    echo "  Generate a key pair and set VM_SSH_PUBKEY to the public key"
+    return 1
+  fi
+  debug "ssh_pubkey: ${ssh_pubkey}"
 
-    # Create disks
-    echo "  Creating overlay disk..."
-    run_on_host "qemu-img create -f qcow2 -b '${VM_BASE_IMAGE}' -F qcow2 '${overlay_disk}'" >/dev/null
+  # Create disks
+  echo "  Creating overlay disk..."
+  run_on_host "qemu-img create -f qcow2 -b '${VM_BASE_IMAGE}' -F qcow2 '${overlay_disk}'" >/dev/null
 
-    echo "  Creating ZFS test disk (5G)..."
-    run_on_host "qemu-img create -f qcow2 '${zfs_disk}' 5G" >/dev/null
+  echo "  Creating ZFS test disk (5G)..."
+  run_on_host "qemu-img create -f qcow2 '${zfs_disk}' 5G" >/dev/null
 
-    echo "  Creating btrfs test disk (5G)..."
-    run_on_host "qemu-img create -f qcow2 '${btrfs_disk}' 5G" >/dev/null
+  echo "  Creating btrfs test disk (5G)..."
+  run_on_host "qemu-img create -f qcow2 '${btrfs_disk}' 5G" >/dev/null
 
-    # Generate cloud-init
-    echo "  Generating cloud-init ISO..."
-    local extra_key="${VM_EXTRA_SSH_KEY:-}"
-    run_on_host "
+  # Generate cloud-init
+  echo "  Generating cloud-init ISO..."
+  local extra_key="${VM_EXTRA_SSH_KEY:-}"
+  run_on_host "
         CLOUD_INIT_DIR=\$(mktemp -d)
         cat > \"\${CLOUD_INIT_DIR}/meta-data\" <<METADATA
 instance-id: ${VM_HOSTNAME}-${VM_NAMESPACE}-${RUN_ID}
@@ -326,24 +356,24 @@ USERDATA
         rm -rf \"\${CLOUD_INIT_DIR}\"
     "
 
-    # Setup tap device (namespaced to allow parallel runs)
-    echo "  Setting up tap device ${TAP_DEVICE}..."
-    run_on_host "sudo /usr/bin/ip link delete ${TAP_DEVICE} 2>/dev/null || true"
-    run_on_host "sudo /usr/bin/ip tuntap add dev ${TAP_DEVICE} mode tap user ${VM_HOST_USER}"
-    run_on_host "sudo /usr/bin/ip link set ${TAP_DEVICE} master ${VM_BRIDGE}"
-    run_on_host "sudo /usr/bin/ip link set ${TAP_DEVICE} up"
+  # Setup tap device (namespaced to allow parallel runs)
+  echo "  Setting up tap device ${TAP_DEVICE}..."
+  run_on_host "sudo /usr/bin/ip link delete ${TAP_DEVICE} 2>/dev/null || true"
+  run_on_host "sudo /usr/bin/ip tuntap add dev ${TAP_DEVICE} mode tap user ${VM_HOST_USER}"
+  run_on_host "sudo /usr/bin/ip link set ${TAP_DEVICE} master ${VM_BRIDGE}"
+  run_on_host "sudo /usr/bin/ip link set ${TAP_DEVICE} up"
 
-    # Boot QEMU (namespaced VM name for process identification)
-    echo "  Starting QEMU..."
-    local qemu_log="${VM_RUN_DIR}/qemu-${VM_NAMESPACE}.log"
+  # Boot QEMU (namespaced VM name for process identification)
+  echo "  Starting QEMU..."
+  local qemu_log="${VM_RUN_DIR}/qemu-${VM_NAMESPACE}.log"
 
-    # Build user-mode netdev (with or without port forward)
-    local user_netdev="user,id=net0"
-    if [[ -n "${VM_QEMU_FWD_PORT:-}" ]]; then
-        user_netdev="${user_netdev},hostfwd=tcp::${VM_QEMU_FWD_PORT}-:22"
-    fi
+  # Build user-mode netdev (with or without port forward)
+  local user_netdev="user,id=net0"
+  if [[ -n "${VM_QEMU_FWD_PORT:-}" ]]; then
+    user_netdev="${user_netdev},hostfwd=tcp::${VM_QEMU_FWD_PORT}-:22"
+  fi
 
-    run_on_host "
+  run_on_host "
         nohup qemu-system-x86_64 \
             -name '${VM_NAME}-${RUN_ID}' \
             -machine 'type=q35,accel=kvm' \
@@ -364,71 +394,71 @@ USERDATA
         echo \$!
     "
 
-    # Verify QEMU process started
-    echo "  Verifying QEMU process..."
-    sleep 3  # Give it a moment to start
-    if ! run_on_host "pgrep -f 'qemu-system-x86_64.*${VM_NAME}'" >/dev/null 2>&1; then
-        echo "  ✗ QEMU process not found - VM failed to start"
-        echo "  Check ${VM_RUN_DIR}/qemu-${VM_NAMESPACE}.log for errors"
-        return 1
-    fi
-    echo "  ✓ QEMU process running"
+  # Verify QEMU process started
+  echo "  Verifying QEMU process..."
+  sleep 3 # Give it a moment to start
+  if ! run_on_host "pgrep -f 'qemu-system-x86_64.*${VM_NAME}'" >/dev/null 2>&1; then
+    echo "  ✗ QEMU process not found - VM failed to start"
+    echo "  Check ${VM_RUN_DIR}/qemu-${VM_NAMESPACE}.log for errors"
+    return 1
+  fi
+  echo "  ✓ QEMU process running"
 }
 
 wait_for_ssh() {
-    echo "==> Waiting for VM SSH..."
+  echo "==> Waiting for VM SSH..."
 
-    local ssh_key="${VM_SSH_PRIVATE_KEY:-}"
-    if [[ -z "${ssh_key}" ]]; then
-        echo "  ERROR: VM_SSH_PRIVATE_KEY not set"
-        return 1
-    fi
-
-    if [[ ! -f "${ssh_key}" ]]; then
-        echo "  ERROR: SSH key not found: ${ssh_key}"
-        return 1
-    fi
-
-    local max_attempts=30
-    local attempt=0
-    while [[ ${attempt} -lt ${max_attempts} ]]; do
-        if ssh -i "${ssh_key}" \
-               -p "${VM_GUEST_PORT}" \
-               -o StrictHostKeyChecking=no \
-               -o UserKnownHostsFile=/dev/null \
-               -o ConnectTimeout=5 \
-               -o BatchMode=yes \
-               -o LogLevel=ERROR \
-               "${VM_GUEST_USER}@${VM_GUEST_ADDR}" echo "ok" >/dev/null 2>&1; then
-            echo "  ✓ SSH ready"
-            return 0
-        fi
-        attempt=$((attempt + 1))
-        echo "  Attempt ${attempt}/${max_attempts}..."
-        sleep 5
-    done
-
-    echo "  ✗ SSH failed to become ready after ${max_attempts} attempts"
+  local ssh_key="${VM_SSH_PRIVATE_KEY:-}"
+  if [[ -z "${ssh_key}" ]]; then
+    echo "  ERROR: VM_SSH_PRIVATE_KEY not set"
     return 1
+  fi
+
+  if [[ ! -f "${ssh_key}" ]]; then
+    echo "  ERROR: SSH key not found: ${ssh_key}"
+    return 1
+  fi
+
+  local max_attempts=30
+  local attempt=0
+  while [[ ${attempt} -lt ${max_attempts} ]]; do
+    if ssh -i "${ssh_key}" \
+      -p "${VM_GUEST_PORT}" \
+      -o StrictHostKeyChecking=no \
+      -o UserKnownHostsFile=/dev/null \
+      -o ConnectTimeout=5 \
+      -o BatchMode=yes \
+      -o LogLevel=ERROR \
+      "${VM_GUEST_USER}@${VM_GUEST_ADDR}" echo "ok" >/dev/null 2>&1; then
+      echo "  ✓ SSH ready"
+      return 0
+    fi
+    attempt=$((attempt + 1))
+    echo "  Attempt ${attempt}/${max_attempts}..."
+    sleep 5
+  done
+
+  echo "  ✗ SSH failed to become ready after ${max_attempts} attempts"
+  return 1
 }
 
 stop_vm() {
-    echo "==> Stopping VM on ${VM_HOST_ADDR} (namespace: ${VM_NAMESPACE})..."
+  echo "==> Stopping VM on ${VM_HOST_ADDR} (namespace: ${VM_NAMESPACE})..."
 
-    debug "Killing QEMU processes matching ${VM_NAME}..."
-    run_on_host "pkill -f 'qemu-system-x86_64.*${VM_NAME}' || true" 2>/dev/null || true
+  debug "Killing QEMU processes matching ${VM_NAME}..."
+  run_on_host "pkill -f 'qemu-system-x86_64.*${VM_NAME}' || true" 2>/dev/null || true
 
-    debug "Cleaning ephemeral disks..."
-    run_on_host "rm -f '${VM_RUN_DIR}'/overlay-*.qcow2" 2>/dev/null || true
-    run_on_host "rm -f '${VM_RUN_DIR}'/zfs-disk-*.qcow2" 2>/dev/null || true
-    run_on_host "rm -f '${VM_RUN_DIR}'/btrfs-disk-*.qcow2" 2>/dev/null || true
-    run_on_host "rm -f '${VM_RUN_DIR}'/cloud-init-*.iso" 2>/dev/null || true
-    run_on_host "rm -f '${VM_RUN_DIR}'/qemu-${VM_NAMESPACE}.log" 2>/dev/null || true
+  debug "Cleaning ephemeral disks..."
+  run_on_host "rm -f '${VM_RUN_DIR}'/overlay-*.qcow2" 2>/dev/null || true
+  run_on_host "rm -f '${VM_RUN_DIR}'/zfs-disk-*.qcow2" 2>/dev/null || true
+  run_on_host "rm -f '${VM_RUN_DIR}'/btrfs-disk-*.qcow2" 2>/dev/null || true
+  run_on_host "rm -f '${VM_RUN_DIR}'/cloud-init-*.iso" 2>/dev/null || true
+  run_on_host "rm -f '${VM_RUN_DIR}'/qemu-${VM_NAMESPACE}.log" 2>/dev/null || true
 
-    debug "Removing tap device ${TAP_DEVICE}..."
-    run_on_host "sudo /usr/bin/ip link delete ${TAP_DEVICE} 2>/dev/null || true" 2>/dev/null || true
+  debug "Removing tap device ${TAP_DEVICE}..."
+  run_on_host "sudo /usr/bin/ip link delete ${TAP_DEVICE} 2>/dev/null || true" 2>/dev/null || true
 
-    echo "  Done"
+  echo "  Done"
 }
 
 # Docker Compose file for VM tests
@@ -437,80 +467,79 @@ COMPOSE_FILE="${PROJECT_ROOT}/docker-compose.vm-test.yml"
 COMPOSE_PROJECT="vm-test-${VM_NAMESPACE}"
 
 compose_up() {
-    echo "==> Starting test infrastructure via docker-compose (project: ${COMPOSE_PROJECT})..."
+  echo "==> Starting test infrastructure via docker-compose (project: ${COMPOSE_PROJECT})..."
 
-    local image="${DEPLOYER_IMAGE:-}"
-    if [[ -z "${image}" ]]; then
-        echo "  ERROR: DEPLOYER_IMAGE not set"
-        return 1
-    fi
+  local image="${DEPLOYER_IMAGE:-}"
+  if [[ -z "${image}" ]]; then
+    echo "  ERROR: DEPLOYER_IMAGE not set"
+    return 1
+  fi
 
-    echo "  Deployer image: ${image}"
+  echo "  Deployer image: ${image}"
 
-    # Namespaced volume - isolated per run, cleaned up after
-    local volume_name="ci-workspace-${VM_NAMESPACE}"
+  # Namespaced volume - isolated per run, cleaned up after
+  local volume_name="ci-workspace-${VM_NAMESPACE}"
 
-    # Preemptive cleanup - handle failed previous runs
-    echo "  Cleaning up previous run..."
-    docker compose -p "${COMPOSE_PROJECT}" -f "${COMPOSE_FILE}" down -v 2>/dev/null || true
-    docker rm -f "${CONTAINER_DEPLOYER}" "${CONTAINER_CI_TEST}" 2>/dev/null || true
-    docker volume rm "${volume_name}" 2>/dev/null || true
+  # Preemptive cleanup - handle failed previous runs
+  echo "  Cleaning up previous run..."
+  docker compose -p "${COMPOSE_PROJECT}" -f "${COMPOSE_FILE}" down -v 2>/dev/null || true
+  docker rm -f "${CONTAINER_DEPLOYER}" "${CONTAINER_CI_TEST}" 2>/dev/null || true
+  docker volume rm "${volume_name}" 2>/dev/null || true
 
-    # Create fresh volume and populate with workspace contents
-    echo "  Creating volume ${volume_name}..."
-    docker volume create "${volume_name}"
+  # Create fresh volume and populate with workspace contents
+  echo "  Creating volume ${volume_name}..."
+  docker volume create "${volume_name}"
 
-    echo "  Copying workspace to volume..."
-    # Use tar to copy, excluding .git and __pycache__ for speed
-    tar -cf - --exclude='.git' --exclude='__pycache__' --exclude='*.pyc' -C "${GITHUB_WORKSPACE:-.}" . | \
-        docker run --rm -i -v "${volume_name}:/data" alpine tar -xf - -C /data
+  echo "  Copying workspace to volume..."
+  # Use tar to copy, excluding .git and __pycache__ for speed
+  tar -cf - --exclude='.git' --exclude='__pycache__' --exclude='*.pyc' -C "${GITHUB_WORKSPACE:-.}" . |
+    docker run --rm -i -v "${volume_name}:/data" alpine tar -xf - -C /data
 
-    # Start long-running deployer container (tests use docker exec)
-    echo "  Starting deployer container..."
-    docker compose -p "${COMPOSE_PROJECT}" -f "${COMPOSE_FILE}" up -d deployer
+  # Start long-running deployer container (tests use docker exec)
+  echo "  Starting deployer container..."
+  docker compose -p "${COMPOSE_PROJECT}" -f "${COMPOSE_FILE}" up -d deployer
 
-    echo "  ✓ Infrastructure ready"
+  echo "  ✓ Infrastructure ready"
 }
 
 compose_test() {
-    echo "==> Running tests via docker-compose (project: ${COMPOSE_PROJECT})..."
+  echo "==> Running tests via docker-compose (project: ${COMPOSE_PROJECT})..."
 
-    # ci-test image has system deps pre-installed; just install local package
-    docker compose -p "${COMPOSE_PROJECT}" -f "${COMPOSE_FILE}" run --rm ci-test \
-        sh -c "pip install -q --root-user-action=ignore --disable-pip-version-check -e . && pytest tests/integration/ -v --durations=0"
+  docker compose -p "${COMPOSE_PROJECT}" -f "${COMPOSE_FILE}" run --rm ci-test \
+    pytest tests/integration/ -v --durations=0
 }
 
 compose_down() {
-    echo "==> Stopping test infrastructure (project: ${COMPOSE_PROJECT})..."
-    local volume_name="ci-workspace-${VM_NAMESPACE}"
+  echo "==> Stopping test infrastructure (project: ${COMPOSE_PROJECT})..."
+  local volume_name="ci-workspace-${VM_NAMESPACE}"
 
-    # Set dummy image for compose file parsing (actual value doesn't matter for down)
-    DEPLOYER_IMAGE="${DEPLOYER_IMAGE:-cleanup}" \
-        docker compose -p "${COMPOSE_PROJECT}" -f "${COMPOSE_FILE}" down -v 2>/dev/null || true
-    # Cleanup namespaced resources
-    docker rm -f "${CONTAINER_DEPLOYER}" "${CONTAINER_CI_TEST}" 2>/dev/null || true
-    docker volume rm "${volume_name}" 2>/dev/null || true
-    echo "  Done"
+  # Set dummy image for compose file parsing (actual value doesn't matter for down)
+  DEPLOYER_IMAGE="${DEPLOYER_IMAGE:-cleanup}" \
+    docker compose -p "${COMPOSE_PROJECT}" -f "${COMPOSE_FILE}" down -v 2>/dev/null || true
+  # Cleanup namespaced resources
+  docker rm -f "${CONTAINER_DEPLOYER}" "${CONTAINER_CI_TEST}" 2>/dev/null || true
+  docker volume rm "${volume_name}" 2>/dev/null || true
+  echo "  Done"
 }
 
 run_pytest() {
-    echo "==> Running pytest..."
+  echo "==> Running pytest..."
 
-    local ssh_key="${VM_SSH_PRIVATE_KEY:-}"
-    if [[ -z "${ssh_key}" ]]; then
-        echo "  ERROR: VM_SSH_PRIVATE_KEY not set"
-        return 1
-    fi
+  local ssh_key="${VM_SSH_PRIVATE_KEY:-}"
+  if [[ -z "${ssh_key}" ]]; then
+    echo "  ERROR: VM_SSH_PRIVATE_KEY not set"
+    return 1
+  fi
 
-    cd "${PROJECT_ROOT}"
+  cd "${PROJECT_ROOT}"
 
-    # Export env vars for pytest fixtures
-    export VM_GUEST_ADDR="${VM_GUEST_ADDR}"
-    export VM_GUEST_PORT="${VM_GUEST_PORT}"
-    export VM_GUEST_USER="${VM_GUEST_USER}"
-    export VM_GUEST_SSH_KEY="${ssh_key}"
+  # Export env vars for pytest fixtures
+  export VM_GUEST_ADDR="${VM_GUEST_ADDR}"
+  export VM_GUEST_PORT="${VM_GUEST_PORT}"
+  export VM_GUEST_USER="${VM_GUEST_USER}"
+  export VM_GUEST_SSH_KEY="${ssh_key}"
 
-    pytest tests/integration/ -v --durations=0
+  pytest tests/integration/ -v --durations=0
 }
 
 # ============================================================================
@@ -518,65 +547,65 @@ run_pytest() {
 # ============================================================================
 
 case "$ACTION" in
-    test)
-        # Full test cycle - use discrete steps in CI instead
-        # This is for local development convenience only
-        validate_config
-        check_host_deps
-        check_base_image
-        boot_vm
-        wait_for_ssh
-        compose_up
-        compose_test
-        compose_down
-        stop_vm
-        ;;
-    boot)
-        validate_config
-        check_host_deps
-        check_base_image
-        boot_vm
-        echo ""
-        echo "VM started. Next: ./vm-test.sh --wait-ssh"
-        ;;
-    wait-ssh)
-        wait_for_ssh
-        ;;
-    compose-up)
-        compose_up
-        ;;
-    compose-test)
-        compose_test
-        ;;
-    compose-down)
-        compose_down
-        ;;
-    pytest)
-        run_pytest
-        ;;
-    stop)
-        validate_config
-        stop_vm
-        ;;
-    clean)
-        validate_config
-        echo "==> Cleaning ephemeral disks on VM_HOST..."
-        run_on_host "rm -f '${VM_RUN_DIR}'/overlay-*.qcow2"
-        run_on_host "rm -f '${VM_RUN_DIR}'/zfs-disk-*.qcow2"
-        run_on_host "rm -f '${VM_RUN_DIR}'/btrfs-disk-*.qcow2"
-        run_on_host "rm -f '${VM_RUN_DIR}'/cloud-init-*.iso"
-        echo "  Done"
-        ;;
-    clean-all)
-        validate_config
-        echo "==> Cleaning all VM artifacts on VM_HOST..."
-        run_on_host "rm -f '${VM_RUN_DIR}'/overlay-*.qcow2"
-        run_on_host "rm -f '${VM_RUN_DIR}'/zfs-disk-*.qcow2"
-        run_on_host "rm -f '${VM_RUN_DIR}'/btrfs-disk-*.qcow2"
-        run_on_host "rm -f '${VM_RUN_DIR}'/cloud-init-*.iso"
-        run_on_host "rm -f '${VM_IMAGE_DIR}'/*.qcow2"
-        echo "  Done"
-        ;;
+  test)
+    # Full test cycle - use discrete steps in CI instead
+    # This is for local development convenience only
+    validate_config
+    check_host_deps
+    check_base_image
+    boot_vm
+    wait_for_ssh
+    compose_up
+    compose_test
+    compose_down
+    stop_vm
+    ;;
+  boot)
+    validate_config
+    check_host_deps
+    check_base_image
+    boot_vm
+    echo ""
+    echo "VM started. Next: ./vm-test.sh --wait-ssh"
+    ;;
+  wait-ssh)
+    wait_for_ssh
+    ;;
+  compose-up)
+    compose_up
+    ;;
+  compose-test)
+    compose_test
+    ;;
+  compose-down)
+    compose_down
+    ;;
+  pytest)
+    run_pytest
+    ;;
+  stop)
+    validate_config
+    stop_vm
+    ;;
+  clean)
+    validate_config
+    echo "==> Cleaning ephemeral disks on VM_HOST..."
+    run_on_host "rm -f '${VM_RUN_DIR}'/overlay-*.qcow2"
+    run_on_host "rm -f '${VM_RUN_DIR}'/zfs-disk-*.qcow2"
+    run_on_host "rm -f '${VM_RUN_DIR}'/btrfs-disk-*.qcow2"
+    run_on_host "rm -f '${VM_RUN_DIR}'/cloud-init-*.iso"
+    echo "  Done"
+    ;;
+  clean-all)
+    validate_config
+    echo "==> Cleaning all VM artifacts on VM_HOST..."
+    run_on_host "rm -f '${VM_RUN_DIR}'/overlay-*.qcow2"
+    run_on_host "rm -f '${VM_RUN_DIR}'/zfs-disk-*.qcow2"
+    run_on_host "rm -f '${VM_RUN_DIR}'/btrfs-disk-*.qcow2"
+    run_on_host "rm -f '${VM_RUN_DIR}'/cloud-init-*.iso"
+    run_on_host "rm -f '${VM_IMAGE_DIR}'/*.qcow2"
+    echo "  Done"
+    ;;
 esac
 
 echo "==> Done"

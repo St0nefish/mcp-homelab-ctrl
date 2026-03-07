@@ -61,29 +61,41 @@ warn() { echo -e "${YELLOW}==>${NC} $*"; }
 error() { echo -e "${RED}==>${NC} $*" >&2; }
 
 cleanup() {
-    local exit_code=$?
-    if [[ "${SKIP_CLEANUP:-}" != "1" ]]; then
-        info "Cleaning up (namespace: ${VM_NAMESPACE})..."
-        # Stop compose infrastructure (no -v, bind mounts don't need cleanup)
-        DEPLOYER_IMAGE="${DEPLOYER_IMAGE:-cleanup}" \
-            ${COMPOSE_CMD} down 2>/dev/null || true
-        docker rm -f "${CONTAINER_DEPLOYER}" "${CONTAINER_CI_TEST}" 2>/dev/null || true
-        # Stop VM (vm-test.sh uses same namespace from config)
-        "${SCRIPT_DIR}/vm-test.sh" --stop 2>/dev/null || true
-    fi
-    exit $exit_code
+  local exit_code=$?
+  if [[ "${SKIP_CLEANUP:-}" != "1" ]]; then
+    info "Cleaning up (namespace: ${VM_NAMESPACE})..."
+    # Stop compose infrastructure (no -v, bind mounts don't need cleanup)
+    DEPLOYER_IMAGE="${DEPLOYER_IMAGE:-cleanup}" \
+      ${COMPOSE_CMD} down 2>/dev/null || true
+    docker rm -f "${CONTAINER_DEPLOYER}" "${CONTAINER_CI_TEST}" 2>/dev/null || true
+    # Stop VM (vm-test.sh uses same namespace from config)
+    "${SCRIPT_DIR}/vm-test.sh" --stop 2>/dev/null || true
+  fi
+  exit $exit_code
 }
 
 # Parse args
 TEST_PATTERN=""
 SHELL_ONLY=0
 while [[ $# -gt 0 ]]; do
-    case $1 in
-        --shell) SHELL_ONLY=1; shift ;;
-        --no-cleanup) SKIP_CLEANUP=1; shift ;;
-        -*) error "Unknown option: $1"; exit 1 ;;
-        *) TEST_PATTERN="$1"; shift ;;
-    esac
+  case $1 in
+    --shell)
+      SHELL_ONLY=1
+      shift
+      ;;
+    --no-cleanup)
+      SKIP_CLEANUP=1
+      shift
+      ;;
+    -*)
+      error "Unknown option: $1"
+      exit 1
+      ;;
+    *)
+      TEST_PATTERN="$1"
+      shift
+      ;;
+  esac
 done
 
 # Ensure cleanup on exit
@@ -93,7 +105,7 @@ trap cleanup EXIT
 info "Setting up SSH keys..."
 mkdir -p "${KEYS_DIR}"
 if [[ ! -f "${KEYS_DIR}/id_ed25519" ]]; then
-    ssh-keygen -t ed25519 -f "${KEYS_DIR}/id_ed25519" -N "" -C "vm-local-test"
+  ssh-keygen -t ed25519 -f "${KEYS_DIR}/id_ed25519" -N "" -C "vm-local-test"
 fi
 chmod 600 "${KEYS_DIR}/id_ed25519"
 
@@ -118,12 +130,12 @@ export VM_GUEST_USER
 
 # If shell only, just provide instructions and wait
 if [[ $SHELL_ONLY -eq 1 ]]; then
-    warn "Shell mode - VM is running. Press Ctrl+C to stop."
-    echo ""
-    echo "SSH to VM:  ssh -i ${KEYS_DIR}/id_ed25519 -p ${VM_GUEST_PORT} ${VM_GUEST_USER}@${VM_GUEST_ADDR}"
-    echo ""
-    # Wait forever until Ctrl+C
-    while true; do sleep 3600; done
+  warn "Shell mode - VM is running. Press Ctrl+C to stop."
+  echo ""
+  echo "SSH to VM:  ssh -i ${KEYS_DIR}/id_ed25519 -p ${VM_GUEST_PORT} ${VM_GUEST_USER}@${VM_GUEST_ADDR}"
+  echo ""
+  # Wait forever until Ctrl+C
+  while true; do sleep 3600; done
 fi
 
 # Step 4: Build images
@@ -134,33 +146,33 @@ CI_TEST_DOCKERFILE="${SCRIPT_DIR}/ci-test-image/Dockerfile"
 PYPROJECT="${PROJECT_ROOT}/pyproject.toml"
 
 needs_rebuild() {
-    # Rebuild if image doesn't exist locally
-    if ! docker image inspect "${CI_TEST_IMAGE}" >/dev/null 2>&1; then
-        return 0
-    fi
-    # Rebuild if Dockerfile or pyproject.toml are newer than image
-    local image_created
-    image_created=$(docker image inspect "${CI_TEST_IMAGE}" --format '{{.Created}}' 2>/dev/null)
-    local image_ts
-    image_ts=$(date -d "${image_created}" +%s 2>/dev/null || echo 0)
+  # Rebuild if image doesn't exist locally
+  if ! docker image inspect "${CI_TEST_IMAGE}" >/dev/null 2>&1; then
+    return 0
+  fi
+  # Rebuild if Dockerfile or pyproject.toml are newer than image
+  local image_created
+  image_created=$(docker image inspect "${CI_TEST_IMAGE}" --format '{{.Created}}' 2>/dev/null)
+  local image_ts
+  image_ts=$(date -d "${image_created}" +%s 2>/dev/null || echo 0)
 
-    for f in "${CI_TEST_DOCKERFILE}" "${PYPROJECT}"; do
-        if [[ -f "$f" ]]; then
-            local file_ts
-            file_ts=$(stat -c %Y "$f" 2>/dev/null || echo 0)
-            if [[ $file_ts -gt $image_ts ]]; then
-                return 0
-            fi
-        fi
-    done
-    return 1
+  for f in "${CI_TEST_DOCKERFILE}" "${PYPROJECT}"; do
+    if [[ -f "$f" ]]; then
+      local file_ts
+      file_ts=$(stat -c %Y "$f" 2>/dev/null || echo 0)
+      if [[ $file_ts -gt $image_ts ]]; then
+        return 0
+      fi
+    fi
+  done
+  return 1
 }
 
 if needs_rebuild; then
-    info "Building ci-test image..."
-    docker build -t "${CI_TEST_IMAGE}" -f "${CI_TEST_DOCKERFILE}" "${PROJECT_ROOT}"
+  info "Building ci-test image..."
+  docker build -t "${CI_TEST_IMAGE}" -f "${CI_TEST_DOCKERFILE}" "${PROJECT_ROOT}"
 else
-    info "ci-test image up to date"
+  info "ci-test image up to date"
 fi
 
 info "Building deployer image..."
@@ -186,22 +198,22 @@ info "Running tests..."
 # Build pytest command
 PYTEST_CMD="pytest tests/integration/ -v"
 if [[ -n "${TEST_PATTERN}" ]]; then
-    # Normalize the pattern - accept both "multi_backend" and "test_multi_backend"
-    if [[ "${TEST_PATTERN}" == *.py ]]; then
-        # Already has .py extension
-        TEST_FILE="${TEST_PATTERN}"
-    elif [[ "${TEST_PATTERN}" == test_* ]]; then
-        # Already has test_ prefix
-        TEST_FILE="${TEST_PATTERN}.py"
-    else
-        # Add test_ prefix
-        TEST_FILE="test_${TEST_PATTERN}.py"
-    fi
-    PYTEST_CMD="pytest tests/integration/${TEST_FILE} -v"
+  # Normalize the pattern - accept both "multi_backend" and "test_multi_backend"
+  if [[ "${TEST_PATTERN}" == *.py ]]; then
+    # Already has .py extension
+    TEST_FILE="${TEST_PATTERN}"
+  elif [[ "${TEST_PATTERN}" == test_* ]]; then
+    # Already has test_ prefix
+    TEST_FILE="${TEST_PATTERN}.py"
+  else
+    # Add test_ prefix
+    TEST_FILE="test_${TEST_PATTERN}.py"
+  fi
+  PYTEST_CMD="pytest tests/integration/${TEST_FILE} -v"
 fi
 
 # Run tests via ci-test container (same as CI)
 ${COMPOSE_CMD} run --rm ci-test \
-    sh -c "pip install -q --root-user-action=ignore --disable-pip-version-check -e . && ${PYTEST_CMD}"
+  ${PYTEST_CMD}
 
 info "Tests complete!"

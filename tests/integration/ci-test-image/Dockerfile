@@ -23,11 +23,10 @@ RUN apt-get update \
 # Set working directory
 WORKDIR /workspace
 
-# Copy just pyproject.toml first for dependency caching
-COPY pyproject.toml .
-
-# Install Python dependencies (dev extras for pytest etc)
-RUN pip install --no-cache-dir --root-user-action=ignore --disable-pip-version-check -e .[dev] \
+# Install Python test dependencies (no deployer package needed)
+RUN pip install --no-cache-dir --root-user-action=ignore --disable-pip-version-check \
+        pytest>=7.4.0 \
+        pytest-cov>=4.1.0 \
     && rm -rf ~/.cache/pip
 
 # Note: The actual project code is mounted at runtime via volume
