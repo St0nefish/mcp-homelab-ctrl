@@ -2,16 +2,19 @@ name: CI
 
 on:
   pull_request:
+    branches: [master]
+    types: [opened, synchronize, reopened]
 
 concurrency:
-  group: ci-${{ github.repository }}
-  cancel-in-progress: false
+  group: pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
 
 jobs:
-  detect-changes:
+  ci:
     runs-on: ubuntu-latest
-    outputs:
-      source: ${{ steps.check.outputs.source }}
+    container:
+      image: catthehacker/ubuntu:act-latest
+
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -19,7 +22,7 @@ jobs:
           fetch-depth: 0
 
       - name: Detect changed paths
-        id: check
+        id: changes
         run: |
           CHANGED=$(git diff --name-only ${{ github.event.pull_request.base.sha }}..HEAD)
           echo "Changed files:"
@@ -32,22 +35,14 @@ jobs:
             echo "No source changes — skipping tests"
           fi
 
-  test:
-    needs: detect-changes
-    if: needs.detect-changes.outputs.source == 'true'
-    runs-on: ubuntu-latest
-    container:
-      image: catthehacker/ubuntu:act-latest
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
       - name: Install Rust toolchain
+        if: steps.changes.outputs.source == 'true'
         uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
 
       - name: Cache cargo registry and build
+        if: steps.changes.outputs.source == 'true'
         uses: actions/cache@v4
         with:
           path: |
@@ -58,19 +53,18 @@ jobs:
           restore-keys: cargo-
 
       - name: Clippy and test
+        if: steps.changes.outputs.source == 'true'
         run: |
           cargo clippy -- -D warnings
           cargo test
 
-  gate:
-    needs: [detect-changes, test]
-    if: always()
-    runs-on: ubuntu-latest
-    steps:
-      - name: Evaluate results
+      - name: Merge PR
+        env:
+          PR_NUM: ${{ github.event.pull_request.number }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
         run: |
-          if [[ "${{ needs.test.result }}" == "failure" ]]; then
-            echo "Tests failed"
-            exit 1
-          fi
-          echo "Gate passed"
+          curl -sf -X POST \
+            -H "Authorization: token ${{ secrets.GITEA_TOKEN }}" \
+            -H "Content-Type: application/json" \
+            -d "{\"Do\":\"merge\",\"MergeTitleField\":\"${PR_TITLE}\",\"delete_branch_after_merge\":true}" \
+            "${{ github.server_url }}/api/v1/repos/${{ github.repository }}/pulls/${PR_NUM}/merge"
