@@ -24,7 +24,7 @@ jobs:
           CHANGED=$(git diff --name-only ${{ github.event.pull_request.base.sha }}..HEAD)
           echo "Changed files:"
           echo "$CHANGED"
-          if echo "$CHANGED" | grep -qE '^(src/|deployer/|Cargo\.|Dockerfile|tests/|VERSION|Makefile)'; then
+          if echo "$CHANGED" | grep -qE '^(src/|Cargo\.|Dockerfile|tests/|VERSION|Makefile)'; then
             echo "source=true" >> $GITHUB_OUTPUT
             echo "Source changes detected — will run tests"
           else

@@ -1,26 +1,15 @@
-.PHONY: dev-build dev-shell test test-unit test-integration clean \
-        test-integration-shell test-integration-cleanup \
-        rust-build rust-test rust-clippy rust-dev-shell
+.PHONY: build test test-unit clippy dev-build dev-shell \
+        test-integration test-integration-shell test-integration-cleanup clean
 
 # =============================================================================
-# Rust Development (primary)
+# Development
 # =============================================================================
 
-rust-build:
+build:
 	cargo build --release
 
-rust-test:
-	cargo test
-
-rust-clippy:
+clippy:
 	cargo clippy -- -D warnings
-
-rust-dev-shell:
-	docker compose -f docker-compose.dev.yml run --rm deployer-dev
-
-# =============================================================================
-# Docker Development
-# =============================================================================
 
 dev-build:
 	docker compose -f docker-compose.dev.yml build

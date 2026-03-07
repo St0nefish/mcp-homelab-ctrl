@@ -4,106 +4,73 @@ Technical deep-dive into the homelab-deployer codebase design and patterns.
 
 ## Overview
 
-Homelab-deployer is a Python CLI tool for deploying Docker Compose stacks to remote servers via SSH. Key design principles:
+Homelab-deployer is a Rust CLI tool for deploying Docker Compose stacks to remote servers via SSH. Key design principles:
 
 - **No remote scripts**: All operations via direct SSH commands
-- **Type safety**: 100% type hints with mypy strict mode
-- **Storage abstraction**: Unified interface for ZFS, Btrfs, and directories
-- **Configuration validation**: Pydantic models with frozen dataclasses
+- **Type safety**: Rust's type system with serde for config validation
+- **Storage abstraction**: Unified trait for ZFS, Btrfs, and directories
+- **Error handling**: `thiserror`-based error hierarchy
 
 ## Module Structure
 
-```
-deployer/
-├── cli.py              # Click-based CLI interface
-├── config.py           # Pydantic configuration models
-├── run_config.py       # Runtime configuration hub
-├── deployment.py       # Single project deployment
-├── node_deployment.py  # Multi-project orchestration
-├── ssh.py              # SSH operations with multiplexing
-├── docker.py           # Docker Compose operations
-├── zfs.py              # ZFS dataset/snapshot management
-├── btrfs.py            # Btrfs subvolume/snapshot management
-├── storage.py          # Storage abstraction layer
-├── storage_directory.py # Plain directory support
-├── healthcheck.py      # Healthcheck implementations
-├── env_merger.py       # Environment variable merging
-├── validation.py       # Docker Compose validation
-├── git.py              # Git operations
-├── gitea.py            # Gitea API client
-├── exceptions.py       # Exception hierarchy
-└── output.py           # Rich console output
+```text
+src/
+├── main.rs             # Entry point
+├── lib.rs              # Module declarations
+├── cli.rs              # Clap-based CLI interface
+├── config.rs           # Configuration models (serde)
+├── run_config.rs       # Runtime configuration hub
+├── deployment.rs       # Single project deployment
+├── node_deployment.rs  # Multi-project orchestration
+├── ssh.rs              # SSH operations with multiplexing
+├── docker.rs           # Docker Compose operations
+├── storage/
+│   ├── mod.rs          # StorageManager trait
+│   ├── zfs.rs          # ZFS dataset/snapshot management
+│   ├── btrfs.rs        # Btrfs subvolume/snapshot management
+│   └── directory.rs    # Plain directory support
+├── healthcheck/
+│   ├── mod.rs          # Healthcheck trait + factory
+│   ├── docker_hc.rs    # Docker HEALTHCHECK
+│   ├── container_hc.rs # Sidecar container check
+│   ├── command_hc.rs   # Local command check
+│   └── command_ssh_hc.rs # Remote SSH command check
+├── env_merger.rs       # Environment variable merging
+├── validation.rs       # Docker Compose validation
+├── git.rs              # Git operations
+├── gitea.rs            # Gitea API client
+├── error.rs            # Error types (thiserror)
+└── output.rs           # Colored console output
 ```
 
 ## Core Patterns
 
 ### RunConfig Pattern
 
-`RunConfig` is the single source of truth for deployment configuration. Created once by CLI and passed to deployer classes.
-
-```python
-# deployer/run_config.py
-class RunConfig:
-    node_config: NodeConfig
-    project_config: ProjectConfig | None
-    ssh_settings: SSHSettings
-    deployment_flags: DeploymentFlags
-    gitea_client: GiteaClient | None  # Lazy-initialized
-```
+`RunConfig` is the single source of truth for deployment configuration. Created once by CLI and passed to deployer structs.
 
 Benefits:
+
 - Avoids parameter explosion in constructors
 - Single place to modify configuration behavior
 - Supports `with_project()` for per-project copies
 
-### Storage Backend Abstraction
+### Storage Backend Trait
 
-Unified interface for different storage backends:
-
-```python
-# deployer/storage.py
-class StorageManager(ABC):
-    @abstractmethod
-    def prepare(self) -> None: ...
-
-    @abstractmethod
-    def snapshot(self, prefix: str, git_sha: str) -> str | None: ...
-
-    @abstractmethod
-    def rollback(self, snapshot_id: str) -> None: ...
-
-    @abstractmethod
-    def cleanup(self, prefix: str, keep: int) -> None: ...
-
-    @property
-    @abstractmethod
-    def supports_snapshots(self) -> bool: ...
-```
+Unified trait for different storage backends:
 
 Implementations:
-- `ZFSManager` - ZFS datasets with snapshots
+
+- `ZfsManager` - ZFS datasets with snapshots
 - `BtrfsManager` - Btrfs subvolumes with snapshots
 - `DirectoryStorageManager` - Plain directories (no snapshots, git fallback)
 
-### Healthcheck Plugin System
+### Healthcheck System
 
-Discriminated union pattern with factory function:
-
-```python
-# deployer/healthcheck.py
-class BaseHealthcheck(ABC):
-    @abstractmethod
-    def run(self, timeout: int) -> HealthcheckResult: ...
-
-def create_healthcheck(config: HealthcheckConfig) -> BaseHealthcheck:
-    match config.type:
-        case "docker": return DockerHealthcheckRunner(...)
-        case "container": return ContainerHealthcheckRunner(...)
-        case "command": return CommandHealthcheckRunner(...)
-        case "command-ssh": return CommandSSHHealthcheckRunner(...)
-```
+Factory pattern with trait objects:
 
 Types:
+
 - `docker` - Uses container's built-in HEALTHCHECK
 - `container` - Spins up sidecar container
 - `command` - Local command from CI
@@ -113,7 +80,7 @@ Types:
 
 ### Single Project (`Deployer`)
 
-Sequential execution in `deployer/deployment.py`:
+Sequential execution in `deployment.rs`:
 
 1. **Validate** - Local docker-compose syntax check
 2. **Pre-healthcheck** - Establish baseline (if configured)
@@ -121,7 +88,7 @@ Sequential execution in `deployer/deployment.py`:
 4. **Snapshot** - Capture pre-deploy state (if healthy)
 5. **Capture digests** - Store current image digests for rollback
 6. **Prepare directory** - Create deployment path
-7. **Merge environment** - Combine env files (global → node → project)
+7. **Merge environment** - Combine env files (global -> node -> project)
 8. **Sync files** - rsync with explicit permissions
 9. **Write .env** - Single combined environment file
 10. **Docker deploy** - `docker compose up -d` with optional pull
@@ -130,7 +97,7 @@ Sequential execution in `deployer/deployment.py`:
 
 ### Node-Level (`NodeDeployer`)
 
-Multi-project orchestration in `deployer/node_deployment.py`:
+Multi-project orchestration in `node_deployment.rs`:
 
 1. **Project discovery** - Find all `docker-compose.yml` files
 2. **Priority sorting** - Sort by `priority` field (lower first)
@@ -143,11 +110,12 @@ Multi-project orchestration in `deployer/node_deployment.py`:
 
 ## SSH Execution Model
 
-`deployer/ssh.py` - Direct SSH commands, no remote scripts.
+`ssh.rs` - Direct SSH commands, no remote scripts.
 
 **Features:**
+
 - **Connection multiplexing**: ControlMaster sockets persist 60s
-- **Security**: All inputs quoted with `shlex.quote()`
+- **Security**: All inputs quoted with `shlex`
 - **Operations**:
   - `run_remote(command)` - Execute arbitrary command
   - `rsync(source, dest, owner, group)` - Sync files
@@ -155,45 +123,14 @@ Multi-project orchestration in `deployer/node_deployment.py`:
   - `write_remote_file(content, path, mode)` - Write file via pipe
 
 **Design decisions:**
+
 - rsync uses `--checksum` (content comparison, not mtime)
 - Ownership applied only to synced files (not pre-existing data)
 - Directory preparation doesn't modify existing directories
 
-## Configuration Models
-
-Pydantic models in `deployer/config.py`:
-
-```python
-class NodeConfig(BaseModel):
-    model_config = ConfigDict(strict=True, frozen=True)
-    enabled: bool = True
-    host: str
-    user: str
-    port: int = 22
-
-class ProjectConfig(BaseModel):
-    model_config = ConfigDict(strict=True, frozen=True)
-    enabled: bool = True
-    sync_only: bool = False
-    pull: bool = True
-    path: str
-    priority: int = Field(default=1, ge=0)
-    services: list[str] = []
-    zfs: ZFSConfig | None = None
-    btrfs: BtrfsConfig | None = None
-    directories: DirectoriesConfig | None = None
-    files: list[FilePermissionConfig] = []
-    healthcheck: HealthcheckConfig | None = None
-```
-
-**Validation:**
-- Strict mode: No implicit type coercion
-- Frozen: Immutable after creation
-- Ownership derived from first storage config
-
 ## Environment Variable System
 
-`deployer/env_merger.py` - 3-tier hierarchy:
+`env_merger.rs` - 3-tier hierarchy:
 
 1. `global.env` - Global variables
 2. `nodes/{node}/node.env` - Node-specific
@@ -202,51 +139,12 @@ class ProjectConfig(BaseModel):
 
 All files can be git-crypt encrypted.
 
-## Error Handling
-
-`deployer/exceptions.py`:
-
-```
-DeployerError (base)
-├── SSHError
-│   ├── SSHConnectionError
-│   └── SSHCommandError
-├── DockerError
-├── ZFSError
-├── BtrfsError
-├── ConfigError
-├── ValidationError
-└── DeploymentError
-```
-
-## Class Relationships
-
-```
-RunConfig (configuration hub)
-├── NodeConfig
-├── ProjectConfig
-├── GiteaClient (lazy)
-└── SSHClient
-
-Deployer (single project)
-├── SSHClient
-├── StorageManager (polymorphic)
-├── ComposeValidator
-├── EnvMerger
-├── DockerComposeClient
-└── HealthcheckRunner (polymorphic)
-
-NodeDeployer (multi-project)
-├── Creates RunConfig copies
-├── Creates Deployer per project
-└── Aggregates results
-```
-
 ## Design Decisions
 
 ### No remote scripts
 
 All operations via direct SSH commands for:
+
 - Auditability (every command logged)
 - Simplicity (no script management)
 - Security (no remote code execution)
@@ -254,6 +152,7 @@ All operations via direct SSH commands for:
 ### Per-file rsync
 
 Only synced files get ownership changes:
+
 - Pre-existing data untouched
 - Prevents breaking running containers
 - Explicit control over file permissions
@@ -261,22 +160,19 @@ Only synced files get ownership changes:
 ### Snapshot-based rollback with git fallback
 
 Prefer filesystem snapshots (fast, atomic):
+
 - ZFS: `zfs rollback -r`
 - Btrfs: Atomic snapshot replacement
 
 Fall back to git for directories:
+
 - Restore files from previous successful commit
 - Requires Gitea integration
-
-### Discriminated union healthchecks
-
-Type-safe configuration via Pydantic discriminators:
-- Extensible without if/elif chains
-- Each type has its own config schema
 
 ### Priority-based ordering
 
 Projects deploy in configured order:
+
 - `priority: 0` - Infrastructure (databases, etc.)
 - `priority: 1` - Applications (default)
 - Alphabetical within same priority
@@ -284,6 +180,7 @@ Projects deploy in configured order:
 ### State tracking via git
 
 With `--ci` flag:
+
 - Skip unchanged projects (via `git diff`)
 - Import existing deployments by probing health
 - Propagate status forward to new commits
