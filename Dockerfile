@@ -1,5 +1,5 @@
-# --- Chef: base stage with cargo-chef and build tools ---
-FROM rust:1-alpine AS chef
+# --- Builder: compile dependencies then source ---
+FROM rust:1-alpine AS builder
 
 RUN apk add --no-cache \
         musl-dev \
@@ -12,24 +12,21 @@ RUN apk add --no-cache \
 
 ENV RUSTFLAGS="-C link-arg=-fuse-ld=mold"
 
-RUN cargo install cargo-chef
 WORKDIR /build
 
-# --- Planner: capture dependency graph ---
-FROM chef AS planner
-COPY . .
-RUN cargo chef prepare --recipe-path recipe.json
-
-# --- Builder: compile deps then source ---
-FROM chef AS builder
-COPY --from=planner /build/recipe.json recipe.json
+# Cache dependencies
+COPY Cargo.toml Cargo.lock ./
+RUN mkdir src && echo 'fn main() {}' > src/main.rs && echo '' > src/lib.rs
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/build/target \
-    cargo chef cook --release --recipe-path recipe.json
-COPY . .
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/build/target \
+    --mount=type=cache,id=homelab-deployer-target,target=/build/target \
     cargo build --release && \
+    rm -rf src
+
+# Build application
+COPY src/ src/
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,id=homelab-deployer-target,target=/build/target \
+    touch src/main.rs src/lib.rs && cargo build --release && \
     cp target/release/homelab-deploy /usr/local/bin/homelab-deploy
 
 # --- Runtime: minimal Alpine image ---
