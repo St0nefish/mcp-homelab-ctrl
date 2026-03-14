@@ -34,8 +34,8 @@ jobs:
           FUNCTIONAL=$(git diff --name-only "${BASE}..${HEAD}" -- \
             ':!*.md' \
             ':!.gitea/' \
-            ':!CLAUDE.md' \
             ':!LICENSE' \
+            ':!Cargo.lock' \
             | wc -l)
 
           if [ "${FUNCTIONAL}" -eq 0 ]; then
