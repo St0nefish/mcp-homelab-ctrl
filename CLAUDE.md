@@ -21,7 +21,29 @@ cargo check                   # fast compile check
 
 Prefer `cargo install --path .` for building — it compiles a release build and installs the `dcc` binary to `~/.cargo/bin` in one step.
 
-No Makefile, CI config, or shell scripts — plain cargo workflows only.
+Use `--locked` in CI contexts to catch Cargo.lock drift. After changing dependencies, run `cargo check` locally to update Cargo.lock before committing.
+
+## CI/CD Pipeline
+
+Defined in `.gitea/workflows/ci.yaml`. Runs on Gitea Actions (runner on Charlie).
+
+**Jobs:**
+
+| Job | Trigger | Purpose |
+|-----|---------|---------|
+| `test` | Every push and PR | `cargo check --locked`, `cargo clippy --locked`, `cargo test --locked` |
+| `version-check` | PRs only | Fails if functional code changed (src/, Cargo.toml) without a version bump |
+| `auto-merge` | PRs (after test + version-check) | Merges PR via API and deletes branch |
+| `auto-tag` | Push to master | Creates `v{version}` tag from Cargo.toml if it doesn't exist |
+| `publish` | Tag push (`v*`) | Publishes to Gitea Cargo registry at `git.example.org` |
+
+**Release workflow:** bump version in `Cargo.toml` (and run `cargo check` to update `Cargo.lock`) → PR → auto-merge → auto-tag → auto-publish. No manual tagging or publishing needed.
+
+**Branch protection on master:** no direct pushes, required status checks (`test` and `version-check`), block on outdated branches.
+
+**Version bump rules:** any change to files outside `*.md`, `.gitea/`, `LICENSE`, and `Cargo.lock` requires a version bump. The `version-check` job enforces this on PRs.
+
+**Secrets:** uses a single user-level secret `CI_TOKEN` (personal access token with repo write + package write scopes) for merge, tag, and publish operations.
 
 ## Architecture
 
