@@ -52,8 +52,9 @@ docker run --rm \
 
 The tool expects a specific directory structure in your workspace:
 
-```
+```text
 /workspace
+├── deploy.json                       # Optional: global config (snapshot defaults)
 ├── global.env                        # Variables injected into all deployments
 └── nodes/
     └── myserver/
@@ -96,7 +97,7 @@ See [`docs/configuration.md`](docs/configuration.md) for the full configuration 
 
 ## CLI Reference
 
-```
+```text
 homelab-deploy <COMMAND>
 
 Commands:
@@ -164,6 +165,7 @@ make test            # Unit tests
 make test-integration            # Integration tests
 make test-integration-<name>     # Run specific integration test (e.g., zfs)
 make test-integration-shell      # Boot VM and get shell for debugging
+make test-integration-cleanup    # Clean up failed integration test runs
 make clean           # Remove containers and caches
 ```
 

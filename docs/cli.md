@@ -34,7 +34,7 @@ homelab-deploy deploy project <node> <project> [options]
 | `--dry-run` | false | Show what would be deployed without making changes |
 | `--base-dir PATH` | cwd | Base directory containing `nodes/` |
 | `--ssh-key PATH` | SSH agent | Path to SSH private key file |
-| `--no-strict-host-check` | false | Disable SSH strict host key checking |
+| `--no-strict-host-check` | false | Disable SSH strict host key checking (also sets `UserKnownHostsFile=/dev/null`) |
 | `--host HOST` | from config | Override SSH host |
 | `--port PORT` | from config | Override SSH port |
 
@@ -83,7 +83,7 @@ homelab-deploy deploy node <node> [options]
 | `--ci` | false | Enable CI mode with state tracking |
 | `--base-dir PATH` | cwd | Base directory containing `nodes/` |
 | `--ssh-key PATH` | SSH agent | Path to SSH private key file |
-| `--no-strict-host-check` | false | Disable SSH strict host key checking |
+| `--no-strict-host-check` | false | Disable SSH strict host key checking (also sets `UserKnownHostsFile=/dev/null`) |
 | `--host HOST` | from config | Override SSH host |
 | `--port PORT` | from config | Override SSH port |
 
@@ -114,12 +114,14 @@ homelab-deploy deploy node myserver --dry-run
 **CI Mode (`--ci`):**
 
 When `--ci` is enabled:
+
 - Tracks deployment state via Gitea commit statuses
 - Skips projects whose files haven't changed since last successful deploy
 - Propagates previous status forward to new commits
 - Probes baseline health for long-running projects without previous status
 
 Requires environment variables:
+
 - `GITEA_URL` - Gitea server URL
 - `GITEA_OWNER` - Repository owner
 - `GITEA_REPO` - Repository name
@@ -256,6 +258,10 @@ git-crypt export-key /tmp/key && base64 < /tmp/key && rm /tmp/key
 | `GITEA_OWNER` | `deploy node --ci` | Repository owner |
 | `GITEA_REPO` | `deploy node --ci` | Repository name |
 | `GITEA_TOKEN` | `deploy node --ci` | Gitea API token |
+| `CI_BUILD_NUMBER` | `deploy` | Snapshot build ID (highest priority) |
+| `GITHUB_RUN_NUMBER` | `deploy` | Snapshot build ID (second priority) |
+| `CI_PIPELINE_ID` | `deploy` | Snapshot build ID (third priority) |
+| `BUILD_NUMBER` | `deploy` | Snapshot build ID (fourth priority) |
 
 ## Docker Usage
 
@@ -300,16 +306,18 @@ docker run --rm \
 
 When running `deploy project`, the following steps execute:
 
-1. **Validate** - Check docker-compose.yml syntax
+1. **Validate** - Check docker-compose.yml syntax locally
 2. **Pre-healthcheck** - Establish baseline (if configured)
 3. **Prepare storage** - Create ZFS datasets / Btrfs subvolumes / directories
-4. **Snapshot** - Create pre-deploy snapshot (if healthy and supported)
-5. **Prepare directory** - Create deployment path with ownership
-6. **Merge environment** - Combine env files into `.env`
-7. **Sync files** - rsync project files to target
-8. **Write .env** - Write merged environment file
-9. **Deploy** - Run `docker compose up -d`
-10. **Post-healthcheck** - Verify health, rollback if failed
-11. **Cleanup** - Remove old snapshots
+4. **Snapshot** - Create pre-deploy filesystem snapshot (if healthy and supported)
+5. **Capture digests** - Store current image digests for rollback
+6. **Prepare directory** - Create deployment path with ownership
+7. **Merge environment** - Combine env files into `.env`
+8. **Sync files** - rsync project files to target
+9. **Write .env** - Write merged environment file (mode 0600)
+10. **Deploy** - Run `docker compose up -d` (with optional `pull`; skipped if `sync_only`)
+11. **Post-healthcheck** - Verify health, rollback if failed
+12. **Legacy health checks** - Run `ci/tests/{node}-{project}.sh` if present
+13. **Cleanup** - Remove old snapshots
 
 Each step logs progress. Deployment stops on first error.

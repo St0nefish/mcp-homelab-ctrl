@@ -9,7 +9,7 @@
 #   2. Boots a fresh VM on the configured host
 #   3. Builds the deployer image from source
 #   4. Starts test infrastructure with bind mounts (no copy step)
-#   5. Runs pytest via ci-test container
+#   5. Runs Rust integration test binary via ci-test container
 #   6. Stops and cleans up everything
 #
 # Uses docker-compose.vm-test.yml + docker-compose.vm-test.local.yml
@@ -143,28 +143,25 @@ fi
 # Check if ci-test image needs rebuilding
 CI_TEST_IMAGE="git.example.org/stonefish/homelab-deployer/ci-test:latest"
 CI_TEST_DOCKERFILE="${SCRIPT_DIR}/ci-test-image/Dockerfile"
-PYPROJECT="${PROJECT_ROOT}/pyproject.toml"
 
 needs_rebuild() {
   # Rebuild if image doesn't exist locally
   if ! docker image inspect "${CI_TEST_IMAGE}" >/dev/null 2>&1; then
     return 0
   fi
-  # Rebuild if Dockerfile or pyproject.toml are newer than image
+  # Rebuild if Dockerfile is newer than image
   local image_created
   image_created=$(docker image inspect "${CI_TEST_IMAGE}" --format '{{.Created}}' 2>/dev/null)
   local image_ts
   image_ts=$(date -d "${image_created}" +%s 2>/dev/null || echo 0)
 
-  for f in "${CI_TEST_DOCKERFILE}" "${PYPROJECT}"; do
-    if [[ -f "$f" ]]; then
-      local file_ts
-      file_ts=$(stat -c %Y "$f" 2>/dev/null || echo 0)
-      if [[ $file_ts -gt $image_ts ]]; then
-        return 0
-      fi
+  if [[ -f "${CI_TEST_DOCKERFILE}" ]]; then
+    local file_ts
+    file_ts=$(stat -c %Y "${CI_TEST_DOCKERFILE}" 2>/dev/null || echo 0)
+    if [[ $file_ts -gt $image_ts ]]; then
+      return 0
     fi
-  done
+  fi
   return 1
 }
 
@@ -195,25 +192,15 @@ ${COMPOSE_CMD} up -d deployer
 # Step 6: Run tests
 info "Running tests..."
 
-# Build pytest command
-PYTEST_CMD="pytest tests/integration/ -v"
+# Build test command - runs the compiled Rust integration test binary
+TEST_CMD="/workspace/integration --ignored --test-threads=1 --nocapture"
 if [[ -n "${TEST_PATTERN}" ]]; then
-  # Normalize the pattern - accept both "multi_backend" and "test_multi_backend"
-  if [[ "${TEST_PATTERN}" == *.py ]]; then
-    # Already has .py extension
-    TEST_FILE="${TEST_PATTERN}"
-  elif [[ "${TEST_PATTERN}" == test_* ]]; then
-    # Already has test_ prefix
-    TEST_FILE="${TEST_PATTERN}.py"
-  else
-    # Add test_ prefix
-    TEST_FILE="test_${TEST_PATTERN}.py"
-  fi
-  PYTEST_CMD="pytest tests/integration/${TEST_FILE} -v"
+  # Pass pattern as a test name filter (e.g., "multi_backend", "zfs", "btrfs")
+  TEST_CMD="${TEST_CMD} ${TEST_PATTERN}"
 fi
 
 # Run tests via ci-test container (same as CI)
 ${COMPOSE_CMD} run --rm ci-test \
-  ${PYTEST_CMD}
+  ${TEST_CMD}
 
 info "Tests complete!"

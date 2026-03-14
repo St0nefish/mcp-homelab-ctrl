@@ -29,14 +29,15 @@ make clean             # Remove containers and caches
 
 - `src/` - Rust source (entry point: `main.rs`, binary: `homelab-deploy`)
 - `tests/integration/` - VM-based integration tests (Rust, has its own CLAUDE.md)
-- `tests/fixtures/` - Shared test fixtures
-- `ci/` - CI pipeline scripts
+- `tests/fixtures/` - Shared test fixtures (node configs, global.env)
+- `tests/integration/fixtures/` - Integration test fixtures (deployment scenarios)
+- `ci/` - CI pipeline directory
 - `docs/` - Detailed documentation
 
 ## Code Style
 
 - Rust 2021 edition with clippy `-D warnings`
-- Dependencies: clap, serde, reqwest, colored, thiserror
+- Dependencies: clap, serde, serde_json, reqwest, colored, thiserror, chrono, tempfile, shlex, base64
 
 ## Documentation
 

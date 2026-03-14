@@ -4,8 +4,9 @@ Complete reference for all configuration files and options.
 
 ## Directory Structure
 
-```
+```text
 your-repo/
+├── deploy.json                       # Optional: global config (snapshot defaults)
 ├── global.env                        # Global environment variables
 ├── nodes/
 │   └── {node}/
@@ -16,6 +17,27 @@ your-repo/
 │           ├── project.env           # Project environment variables
 │           └── docker-compose.yml    # Docker Compose definition
 ```
+
+## Global Configuration
+
+**File:** `deploy.json` (repository root, optional)
+
+Provides repository-wide defaults for snapshot retention.
+
+```json
+{
+  "snapshots": {
+    "keep": 5,
+    "prefix": "deploy"
+  }
+}
+```
+
+### Fields
+
+| Field | Type | Required | Default | Description |
+|-------|------|----------|---------|-------------|
+| `snapshots` | SnapshotConfig | No | - | Default snapshot retention for all projects |
 
 ## Node Configuration
 
@@ -28,7 +50,11 @@ Defines SSH connection details and node-level settings.
   "enabled": true,
   "host": "192.168.1.100",
   "user": "deploy",
-  "port": 22
+  "port": 22,
+  "snapshots": {
+    "keep": 5,
+    "prefix": "deploy"
+  }
 }
 ```
 
@@ -40,6 +66,7 @@ Defines SSH connection details and node-level settings.
 | `host` | string | Yes | - | Target host IP or hostname |
 | `user` | string | Yes | - | SSH user for deployment |
 | `port` | int | No | `22` | SSH port |
+| `snapshots` | SnapshotConfig | No | - | Node-level snapshot retention defaults |
 
 ## Project Configuration
 
@@ -199,7 +226,7 @@ For projects requiring Btrfs subvolumes with snapshot-based rollback:
 
 Btrfs snapshots are stored in a `.snapshots` subdirectory within each subvolume:
 
-```
+```text
 /data/myapp/
 ├── .snapshots/
 │   ├── deploy-abc1234-20250101T120000
@@ -209,7 +236,7 @@ Btrfs snapshots are stored in a `.snapshots` subdirectory within each subvolume:
 
 ### Directory Configuration
 
-For projects without ZFS/Btrfs. **No snapshot support** - uses git-based rollback.
+For projects without ZFS/Btrfs. **No snapshot support** — falls back to git-based rollback via Gitea integration (requires `GITEA_URL`, `GITEA_OWNER`, `GITEA_REPO`, `GITEA_TOKEN` environment variables). Without Gitea configured, directory-backed projects have no rollback capability.
 
 ```json
 {
@@ -256,9 +283,18 @@ Shared by ZFS and Btrfs backends:
 | `keep` | int | No | `5` | Number of deploy snapshots to retain |
 | `prefix` | string | No | `deploy` | Snapshot name prefix |
 
-Snapshots are named: `{prefix}-{git_sha_short}-{timestamp}`
+Snapshot config is resolved with the following precedence (first match wins):
 
-Example: `deploy-a1b2c3d-20250127T143022`
+1. Project-level ZFS/Btrfs `snapshots` config
+2. Node-level `snapshots` config
+3. Global `deploy.json` `snapshots` config
+4. Defaults (`keep: 5`, `prefix: "deploy"`)
+
+Snapshots are named: `{prefix}-{build_id}-{timestamp}`
+
+The `build_id` is resolved from (in order): CI environment variables (`CI_BUILD_NUMBER`, `GITHUB_RUN_NUMBER`, `CI_PIPELINE_ID`, `BUILD_NUMBER`), then first 7 characters of the current git SHA, then `"unknown"`.
+
+Example: `deploy-42-20250127T143022` (CI) or `deploy-a1b2c3d-20250127T143022` (local)
 
 ## File Permission Overrides
 
@@ -343,10 +379,20 @@ Run a local command (from CI environment):
     "type": "command",
     "command": "curl -f http://myserver:8080/health",
     "timeout": 30,
-    "retries": 3
+    "retries": 3,
+    "interval": 2,
+    "start_period": 0
   }
 }
 ```
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `command` | string | required | Command to run (via `sh -c`) |
+| `timeout` | int | `30` | Max seconds for command |
+| `retries` | int | `1` | Number of attempts |
+| `interval` | int | `2` | Seconds between retries |
+| `start_period` | int | `0` | Seconds to wait before first check |
 
 ### Command SSH Healthcheck
 
@@ -358,10 +404,20 @@ SSH to remote node and run healthcheck:
     "type": "command-ssh",
     "command": "docker exec myapp curl -f http://localhost:8080/health",
     "timeout": 30,
-    "retries": 3
+    "retries": 3,
+    "interval": 2,
+    "start_period": 0
   }
 }
 ```
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `command` | string | required | Command to run on remote node |
+| `timeout` | int | `30` | Max seconds for command |
+| `retries` | int | `1` | Number of attempts |
+| `interval` | int | `2` | Seconds between retries |
+| `start_period` | int | `0` | Seconds to wait before first check |
 
 ## Environment Variables
 
