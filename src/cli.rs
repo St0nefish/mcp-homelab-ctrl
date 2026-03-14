@@ -2,7 +2,7 @@ use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 
 #[derive(Parser)]
-#[command(name = "dcc", about = "Docker Compose Controller")]
+#[command(name = "dcc", about = "Docker Compose Controller", version)]
 pub struct Cli {
     /// Path to config file
     #[arg(short, long)]
