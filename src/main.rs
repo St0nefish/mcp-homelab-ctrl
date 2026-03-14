@@ -365,7 +365,7 @@ async fn handle_home(
         };
 
         let cmd = selection.action.to_compose_cmd();
-        let back_to_home = run_tui(selection.projects, cmd, None, &config.layout, &user_config).await?;
+        let back_to_home = run_tui(selection.projects, cmd, None, &config.layout, user_config).await?;
         if !back_to_home {
             break;
         }
