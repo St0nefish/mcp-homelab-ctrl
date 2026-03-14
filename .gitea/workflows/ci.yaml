@@ -21,19 +21,18 @@ jobs:
 
   auto-merge:
     needs: test
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' || github.event_name == 'pull_request_sync'
     runs-on: ubuntu-latest
     permissions:
       contents: write
       pull-requests: write
     steps:
       - name: Merge PR
+        env:
+          GITEA_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MERGE_URL: ${{ github.server_url }}/api/v1/repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/merge
         run: |
-          curl -sf -X POST \
-            -H "Authorization: token ${{ secrets.GITHUB_TOKEN }}" \
-            -H "Content-Type: application/json" \
-            -d '{"Do":"merge","delete_branch_after_merge":true}' \
-            "${{ github.server_url }}/api/v1/repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/merge"
+          curl -sf -X POST -H "Authorization: token ${GITEA_TOKEN}" -H "Content-Type: application/json" -d '{"Do":"merge","delete_branch_after_merge":true}' "${MERGE_URL}"
 
   publish:
     needs: test
