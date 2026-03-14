@@ -19,8 +19,44 @@ jobs:
       - run: cargo clippy -- -D warnings
       - run: cargo test
 
+  version-check:
+    if: github.event_name == 'pull_request' || github.event_name == 'pull_request_sync'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Check version bump for functional changes
+        run: |
+          BASE="${{ github.event.pull_request.base.sha }}"
+          HEAD="${{ github.event.pull_request.head.sha }}"
+
+          FUNCTIONAL=$(git diff --name-only "${BASE}..${HEAD}" -- \
+            ':!*.md' \
+            ':!.gitea/' \
+            ':!CLAUDE.md' \
+            ':!LICENSE' \
+            | wc -l)
+
+          if [ "${FUNCTIONAL}" -eq 0 ]; then
+            echo "No functional changes, version bump not required"
+            exit 0
+          fi
+
+          echo "Functional files changed: ${FUNCTIONAL}"
+
+          VERSION=$(grep '^version' Cargo.toml | head -1 | sed 's/.*"\(.*\)".*/\1/')
+          TAG="v${VERSION}"
+
+          if git tag -l | grep -qx "${TAG}"; then
+            echo "::error::Version ${VERSION} already published. Bump the version in Cargo.toml."
+            exit 1
+          fi
+
+          echo "Version ${VERSION} is new, OK"
+
   auto-merge:
-    needs: test
+    needs: [test, version-check]
     if: github.event_name == 'pull_request' || github.event_name == 'pull_request_sync'
     runs-on: ubuntu-latest
     steps:
