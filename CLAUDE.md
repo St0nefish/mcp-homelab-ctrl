@@ -28,7 +28,7 @@ make clean             # Remove containers and caches
 ## Project Structure
 
 - `src/` - Rust source (entry point: `main.rs`, binary: `homelab-deploy`)
-- `tests/integration/` - VM-based integration tests (Python/pytest, has its own CLAUDE.md)
+- `tests/integration/` - VM-based integration tests (Rust, has its own CLAUDE.md)
 - `tests/fixtures/` - Shared test fixtures
 - `ci/` - CI pipeline scripts
 - `docs/` - Detailed documentation

@@ -2,7 +2,7 @@
 #
 # Two containers sharing a named volume:
 # - deployer: the built deployer image, tests exec deployments here
-# - ci-test: runs pytest, has docker socket to exec into deployer
+# - ci-test: runs integration tests, has docker socket to exec into deployer
 #
 # The shared volume (ci-workspace-${VM_NAMESPACE}) contains:
 # - Full repo checkout (including fixtures) - populated by vm-test.sh
@@ -12,7 +12,7 @@
 #   1. compose down -v (stop containers, remove volumes)
 #   2. create fresh namespaced volume and copy workspace files via tar
 #   3. compose up -d deployer (start long-running deployer)
-#   4. compose run ci-test pytest (run tests)
+#   4. compose run ci-test (run tests)
 #   5. compose down -v (cleanup containers and volumes)
 #
 # For local development, use docker-compose.vm-test.local.yml override
