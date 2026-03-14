@@ -6,9 +6,9 @@ VM-based integration tests validate the deployer against real ZFS/btrfs filesyst
 
 ## Container Architecture
 
-### Named Volume: `homelab-deployer`
+### Named Volume: `ci-workspace-${VM_NAMESPACE}`
 
-Project-specific volume (avoids collisions on shared Docker host):
+Namespaced volume (avoids collisions on shared Docker host, e.g., `ci-workspace-ci`):
 
 - Persists git checkout between CI runs for faster fetch+reset vs full clone
 - Shared between ci-test and deployer containers
@@ -82,31 +82,33 @@ deployer deploy node vm-node --base-dir /deploy/tests/integration/fixtures/proje
 
 ## QEMU Lifecycle
 
-Separate scripts handle VM boot/stop (run on CI runner, not in container):
+VM lifecycle is managed by `vm-test.sh` (run on CI runner, not in container):
 
-- `vm-boot.sh` - SSH to VM_HOST, run QEMU in background, wait for SSH ready
-- `vm-stop.sh` - SSH to VM_HOST, stop QEMU, cleanup ephemeral disks
+- `vm-test.sh --boot` - SSH to VM_HOST, run QEMU in background
+- `vm-test.sh --wait-ssh` - Wait for VM SSH to be ready
+- `vm-test.sh --stop` - SSH to VM_HOST, stop QEMU, cleanup ephemeral disks
 
 These just need SSH access to VM_HOST.
 
 ## Test Progression
 
-Tests are incremental - simpler cases first:
+Tests are organized by module, simpler cases first:
 
-**Phase 1: Fresh deployments**
+**Smoke tests** (`smoke.rs`): `test_ssh_connectivity`, `test_zfs_available`, `test_btrfs_available`, `test_docker_available`
 
-- `test_deploy_fresh_zfs` - deploy new project to `/testpool/deployments/`
-- `test_deploy_fresh_btrfs` - deploy new project to `/testbtrfs/deployments/`
+**CLI tests** (`cli.rs`): `test_validate_valid_compose`, `test_validate_invalid_compose`, `test_dry_run_no_changes`
 
-**Phase 2: Updates**
+**ZFS tests** (`zfs.rs`): Dataset creation, properties, snapshots, rollback, cleanup
 
-- `test_update_zfs` - deploy v1, then v2, verify update worked
-- `test_update_btrfs` - same on btrfs
+**Btrfs tests** (`btrfs.rs`): Subvolume creation, snapshots, rollback, cleanup
 
-**Phase 3: Rollbacks**
+**Deployment lifecycle** (`deployment.rs`): `test_deployment_lifecycle_zfs` — full v1 → v2 → broken → rollback flow
 
-- `test_rollback_zfs` - deploy v1, deploy v2 (fails), verify rollback to v1
-- `test_rollback_btrfs` - same on btrfs
+**Multi-backend tests** (`multi_backend.rs`): All storage backends, env cascade, service filtering, disabled projects, SSH healthchecks
+
+**Healthcheck types** (`healthcheck_types.rs`): Container and command healthcheck success/failure
+
+**Error scenarios** (`error_scenarios.rs`): Permission denied handling, clear error messages
 
 ## Network Architecture
 

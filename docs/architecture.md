@@ -40,7 +40,8 @@ src/
 ├── git.rs              # Git operations
 ├── gitea.rs            # Gitea API client
 ├── error.rs            # Error types (thiserror)
-└── output.rs           # Colored console output
+├── output.rs           # Colored console output
+└── test_utils.rs       # Test helpers (MockCommandRunner, mock_ssh_client)
 ```
 
 ## Core Patterns
@@ -93,7 +94,8 @@ Sequential execution in `deployment.rs`:
 9. **Write .env** - Single combined environment file
 10. **Docker deploy** - `docker compose up -d` with optional pull
 11. **Post-healthcheck** - Verify health or trigger rollback
-12. **Snapshot cleanup** - Remove old snapshots
+12. **Legacy health checks** - Run `ci/tests/{node}-{project}.sh` if present
+13. **Snapshot cleanup** - Remove old snapshots
 
 ### Node-Level (`NodeDeployer`)
 
@@ -118,9 +120,11 @@ Multi-project orchestration in `node_deployment.rs`:
 - **Security**: All inputs quoted with `shlex`
 - **Operations**:
   - `run_remote(command)` - Execute arbitrary command
-  - `rsync(source, dest, owner, group)` - Sync files
+  - `rsync(source, dest, exclude, dir_mode, file_mode, owner, group)` - Sync files
   - `prepare_directory(path, owner, group)` - Create/validate directory
   - `write_remote_file(content, path, mode)` - Write file via pipe
+  - `apply_ownership(path, owner, group, recursive)` - Set file/directory ownership
+  - `apply_file_permissions(base_path, file_configs)` - Apply per-file permission overrides
 
 **Design decisions:**
 
@@ -130,7 +134,7 @@ Multi-project orchestration in `node_deployment.rs`:
 
 ## Environment Variable System
 
-`env_merger.rs` - 3-tier hierarchy:
+`env_merger.rs` - 4-level hierarchy:
 
 1. `global.env` - Global variables
 2. `nodes/{node}/node.env` - Node-specific

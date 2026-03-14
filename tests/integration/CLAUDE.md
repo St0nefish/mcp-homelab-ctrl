@@ -47,7 +47,7 @@ When `VM_HOST_ADDR=localhost` (the default), the CI container uses `--network=ho
 This is handled automatically by:
 
 - CI workflow: `options: --network=host` on the container
-- vm-test.sh: Adds `-f docker-compose.vm-local.yml` when `VM_GUEST_ADDR=localhost`
+- vm-test.sh: Adds `-f docker-compose.vm-test.local.yml` when `VM_GUEST_ADDR=localhost`
 
 ## Running Tests Locally
 
@@ -55,13 +55,10 @@ For local development against a remote QEMU host (e.g., charlie), use the conven
 
 ```bash
 # Run all VM tests (boots fresh VM, runs tests, cleans up)
-make vm-local
-
-# Or directly:
 ./tests/integration/vm-local-test.sh
 
 # Run specific integration test
-./tests/integration/vm-local-test.sh test_btrfs
+./tests/integration/vm-local-test.sh multi_backend
 
 # Boot VM and get shell access (for debugging)
 ./tests/integration/vm-local-test.sh --shell

@@ -28,7 +28,7 @@ test-unit:
 test-integration:
 	./tests/integration/run-integration-tests.sh
 
-# Run specific test: make test-integration-TEST=zfs
+# Run specific test: make test-integration-zfs
 test-integration-%:
 	./tests/integration/run-integration-tests.sh $*
 

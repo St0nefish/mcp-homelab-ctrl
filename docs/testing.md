@@ -1,6 +1,6 @@
 # Testing Guide
 
-This project has two test tiers: unit tests (Rust) and integration tests (Python/pytest against a QEMU VM).
+This project has two test tiers: unit tests (Rust) and integration tests (Rust, run against a QEMU VM).
 
 ## Quick Reference
 
@@ -41,7 +41,7 @@ make test    # or: cargo test
 
 ## Integration Tests
 
-Python/pytest tests that exercise the compiled Rust binary against a QEMU VM with ZFS and Btrfs filesystems.
+Rust integration tests that exercise the compiled deployer binary against a QEMU VM with ZFS and Btrfs filesystems.
 
 **Location:** `tests/integration/`
 
@@ -75,18 +75,28 @@ make test-integration-cleanup  # Clean up leftover VMs/containers
 - **Directory backend**: Plain directories with git-based rollback
 - **Full deployment lifecycle**: v1 -> v2 update -> broken -> rollback
 - **Multi-backend scenarios**: Mixed storage backends on same node
-- **Environment variable handling**: Full 3-tier cascade
-- **Healthchecks**: Docker and SSH-based health verification
+- **Environment variable handling**: Full 4-level cascade (global → node → auto-injected → project)
+- **Healthchecks**: Docker, container, command, and command-ssh health verification
+- **Error scenarios**: Permission denied, broken healthchecks
+- **CLI validation**: Compose validation, dry-run mode
 
 ### Test Fixtures
 
-**Fixtures:** `tests/integration/fixtures/`
+**Shared fixtures:** `tests/fixtures/` (node configs, `global.env`)
+
+**Integration fixtures:** `tests/integration/fixtures/`
 
 - `project-v1/`, `project-v2/`, `project-v2-broken/` - Update/rollback flow
 - `multi-backend/` - Comprehensive backend testing:
   - `zfs-basic/`, `zfs-webapp/` - ZFS-backed services
   - `btrfs-basic/`, `btrfs-webapp/` - Btrfs-backed services
   - `dir-basic/`, `dir-webapp/` - Directory-backed services
+  - `healthcheck-command/`, `healthcheck-container/`, `healthcheck-ssh/` - Healthcheck types
+  - `service-filter/` - Service array filtering
+  - `disabled-app/` - Disabled project handling
+- `error-scenarios/` - Error handling tests:
+  - `healthcheck-container-broken/` - Broken healthcheck detection
+  - `permission-denied/` - Permission error handling
 
 ## VM Configuration
 
@@ -101,6 +111,12 @@ VM_HOST_USER="deployer"       # SSH user on hypervisor
 VM_GUEST_ADDR="localhost"     # VM address from test perspective
 VM_GUEST_PORT="2222"          # VM SSH port (forwarded)
 VM_GUEST_USER="deploy"        # SSH user inside VM
+VM_NAMESPACE="local"          # Namespace for container/volume isolation
+VM_QEMU_MEMORY="2048"        # VM memory in MB
+VM_QEMU_CPUS="2"             # VM CPU count
+VM_IMAGE_DIR=""               # Directory for VM disk images
+VM_RUN_DIR=""                 # Directory for VM runtime files
+VM_BRIDGE=""                  # Network bridge for LAN access
 ```
 
 ## Troubleshooting

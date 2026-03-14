@@ -12,8 +12,9 @@ This guide walks you through deploying your first Docker Compose project with ho
 
 homelab-deployer expects this structure in your repository:
 
-```
+```text
 your-repo/
+├── deploy.json                   # Optional: global config (snapshot defaults)
 ├── global.env                    # Optional: env vars for all projects
 ├── nodes/
 │   └── {node}/
@@ -58,6 +59,7 @@ Create `nodes/myserver/nginx/deploy.json`:
 ```
 
 Fields:
+
 - `enabled`: Set to `false` to skip this project during node deploys
 - `path`: Where files will be deployed on the target server
 - `directories.paths`: Directory configuration with ownership (or use `zfs` or `btrfs` for snapshot support)
