@@ -41,10 +41,9 @@ pub async fn next_event(
         }
         maybe_event = input_stream.next() => {
             // Check for mouse event first
-            if let Some(Ok(ref evt)) = maybe_event {
-                if let Some(mouse) = as_mouse(evt) {
+            if let Some(Ok(ref evt)) = maybe_event
+                && let Some(mouse) = as_mouse(evt) {
                     return AppEvent::Mouse(mouse);
-                }
             }
 
             let mut last_key = match maybe_event {
