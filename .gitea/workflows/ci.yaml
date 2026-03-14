@@ -32,7 +32,7 @@ jobs:
           GITEA_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           MERGE_URL: ${{ github.server_url }}/api/v1/repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/merge
         run: |
-          curl -sf -X POST -H "Authorization: token ${GITEA_TOKEN}" -H "Content-Type: application/json" -d '{"Do":"merge","delete_branch_after_merge":true}' "${MERGE_URL}"
+          curl -s -X POST -H "Authorization: token ${GITEA_TOKEN}" -H "Content-Type: application/json" -d '{"Do":"merge","delete_branch_after_merge":true}' "${MERGE_URL}" -w "\nHTTP_CODE:%{http_code}\n" -o /tmp/merge_response.txt && cat /tmp/merge_response.txt
 
   publish:
     needs: test
