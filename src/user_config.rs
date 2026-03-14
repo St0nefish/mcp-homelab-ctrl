@@ -29,11 +29,6 @@ impl Default for UserConfig {
 }
 
 impl UserConfig {
-    /// Total number of log panels (and concurrent compose commands)
-    pub fn panel_count(&self) -> usize {
-        self.log_rows * self.log_cols
-    }
-
     /// Load config from ~/.config/dcc/config.yaml, returning defaults if missing or unparseable.
     pub fn load() -> Self {
         let path = match Self::config_path() {
@@ -111,7 +106,7 @@ mod tests {
         let config = UserConfig::default();
         assert_eq!(config.log_rows, 2);
         assert_eq!(config.log_cols, 2);
-        assert_eq!(config.panel_count(), 4);
+        assert_eq!(config.log_rows * config.log_cols, 4);
         assert_eq!(config.summary_height_pct, 25);
         assert_eq!(config.tick_ms, 100);
         assert_eq!(config.ignore_dirs.len(), 3);
@@ -122,7 +117,7 @@ mod tests {
         let mut config = UserConfig::default();
         config.log_rows = 3;
         config.log_cols = 2;
-        assert_eq!(config.panel_count(), 6);
+        assert_eq!(config.log_rows * config.log_cols, 6);
     }
 
     #[test]

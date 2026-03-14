@@ -17,11 +17,34 @@ Built as a successor to `dctl`, a Zsh plugin that used tmux panes for parallelis
 
 ## Installation
 
+### From Gitea Cargo Registry
+
+One-time setup — add the registry to `~/.cargo/config.toml`:
+
+```toml
+[registries.gitea]
+index = "sparse+https://git.example.org/api/packages/stonefish/cargo/"
+```
+
+Then install:
+
+```bash
+cargo install --registry gitea dcc
+```
+
+To update to the latest version:
+
+```bash
+cargo install --registry gitea dcc --force
+```
+
+### From Source
+
 ```bash
 cargo install --path .
 ```
 
-Or build from source:
+Or build manually:
 
 ```bash
 cargo build --release
@@ -153,10 +176,30 @@ dcc completions fish > ~/.config/fish/completions/dcc.fish
 
 ```bash
 cargo build          # debug build
-cargo test           # run all tests (116 tests)
+cargo test           # run all tests
 cargo clippy         # lint
 cargo check          # fast compile check
 ```
+
+## CI/CD
+
+CI runs on every push and PR to `master`. PRs are auto-merged after tests pass and the source branch is deleted.
+
+To close issues automatically, include a keyword in the PR description or commit message:
+
+```text
+Closes #42
+Fixes #17
+```
+
+To publish a release, bump the version in `Cargo.toml`, commit, tag, and push:
+
+```bash
+git tag v0.2.0
+git push --tags
+```
+
+The tag triggers the test suite followed by `cargo publish` to the Gitea registry.
 
 ## License
 

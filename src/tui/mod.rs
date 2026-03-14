@@ -220,11 +220,6 @@ impl App {
         self.projects.iter().position(|p| p.key == project_key)
     }
 
-    /// Get the key of the currently selected project.
-    pub fn selected_project_key(&self) -> Option<&str> {
-        self.projects.get(self.selected_index).map(|p| p.key.as_str())
-    }
-
     fn update_pane_target(&mut self, idx: usize) {
         if idx == self.selected_index {
             return;
