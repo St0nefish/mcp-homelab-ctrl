@@ -8,6 +8,7 @@
 ## CRITICAL: DO NOT TOUCH PRIMARY NETWORK INTERFACES
 
 **NEVER** run commands that modify the host's primary network interfaces:
+
 - **DO NOT** enable promiscuous mode on production interfaces
 - **DO NOT** create bridges using production interfaces as bridge ports
 - **DO NOT** change IP configuration on interfaces the host uses for connectivity
@@ -39,10 +40,12 @@ Where the deployer SSHes to deploy test projects:
 ## Localhost Mode with Host Networking
 
 When `VM_HOST_ADDR=localhost` (the default), the CI container uses `--network=host` so that:
+
 1. SSH to `localhost` reaches the Docker host's sshd (not the container)
-2. The pytest container can reach `localhost:2222` (QEMU's port forward)
+2. The ci-test container can reach `localhost:2222` (QEMU's port forward)
 
 This is handled automatically by:
+
 - CI workflow: `options: --network=host` on the container
 - vm-test.sh: Adds `-f docker-compose.vm-local.yml` when `VM_GUEST_ADDR=localhost`
 
@@ -57,7 +60,7 @@ make vm-local
 # Or directly:
 ./tests/integration/vm-local-test.sh
 
-# Run specific test file
+# Run specific integration test
 ./tests/integration/vm-local-test.sh test_btrfs
 
 # Boot VM and get shell access (for debugging)
@@ -68,11 +71,13 @@ make vm-local
 ```
 
 **Prerequisites:**
+
 1. Create `vm.conf.local` with your environment settings (see vm.conf for template)
 2. SSH access to VM_HOST_ADDR as VM_HOST_USER
 3. Docker running locally
 
 **Example vm.conf.local for charlie:**
+
 ```bash
 VM_HOST_ADDR="charlie-deployer"
 VM_HOST_USER="deployer"
@@ -85,11 +90,18 @@ VM_EXTRA_SSH_KEY="ssh-ed25519 AAAA... your-key"
 ```
 
 The script automatically:
+
 - Generates ephemeral SSH keys in `.vm_ssh_keys/`
 - Boots a fresh VM with clean ZFS/btrfs disks
 - Waits for SSH to be ready
-- Runs pytest via docker (uses vm-test service)
+- Runs integration tests via docker (uses vm-test service)
 - Stops VM and cleans up on exit (or Ctrl+C)
+
+To run integration tests directly (without docker):
+
+```bash
+cargo test --test integration -- --ignored --test-threads=1
+```
 
 See @ARCHITECTURE.md for full details on container architecture and CI pipeline.
 
@@ -98,6 +110,7 @@ See @ARCHITECTURE.md for full details on container architecture and CI pipeline.
 The VM has two network interfaces for different access patterns:
 
 ### NIC 1: User-mode (localhost access)
+
 - **Interface**: `eth-internal`
 - **MAC**: `52:54:00:00:00:01`
 - **Purpose**: Reliable SSH access via port forwarding
@@ -106,6 +119,7 @@ The VM has two network interfaces for different access patterns:
 - **Use case**: CI/CD, tests, primary access path
 
 ### NIC 2: Bridge+tap (LAN access)
+
 - **Interface**: `eth-lan`
 - **MAC**: `52:54:00:00:00:02`
 - **Purpose**: Direct LAN access via host bridge

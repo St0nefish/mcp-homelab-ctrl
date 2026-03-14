@@ -3,7 +3,7 @@
 #
 # This script handles the VM test lifecycle:
 #   1. Boot VM on host (requires KVM)
-#   2. Run pytest in container (connects to VM via VM_GUEST_ADDR:VM_GUEST_PORT)
+#   2. Run integration tests in container (connects to VM via VM_GUEST_ADDR:VM_GUEST_PORT)
 #   3. Stop VM and cleanup
 #
 # Usage:
@@ -13,9 +13,9 @@
 #   --boot            Boot VM (requires VM_SSH_PUBKEY env var)
 #   --wait-ssh        Wait for VM SSH to be ready (requires VM_SSH_PRIVATE_KEY)
 #   --compose-up      Start test infrastructure via docker-compose (requires DEPLOYER_IMAGE)
-#   --compose-test    Run pytest via docker-compose
+#   --compose-test    Run integration tests via docker-compose
 #   --compose-down    Stop and clean up docker-compose infrastructure
-#   --pytest          Run pytest directly (requires VM_SSH_PRIVATE_KEY)
+#   --pytest          Run integration tests directly (requires VM_SSH_PRIVATE_KEY)
 #   --stop            Stop VM and clean ephemeral disks
 #   --clean           Clean up ephemeral disks
 #   --clean-all       Also remove base images
@@ -506,7 +506,7 @@ compose_test() {
   echo "==> Running tests via docker-compose (project: ${COMPOSE_PROJECT})..."
 
   docker compose -p "${COMPOSE_PROJECT}" -f "${COMPOSE_FILE}" run --rm ci-test \
-    pytest tests/integration/ -v --durations=0
+    /workspace/integration --ignored --test-threads=1 --nocapture
 }
 
 compose_down() {
@@ -523,7 +523,7 @@ compose_down() {
 }
 
 run_pytest() {
-  echo "==> Running pytest..."
+  echo "==> Running integration tests..."
 
   local ssh_key="${VM_SSH_PRIVATE_KEY:-}"
   if [[ -z "${ssh_key}" ]]; then
@@ -533,13 +533,13 @@ run_pytest() {
 
   cd "${PROJECT_ROOT}"
 
-  # Export env vars for pytest fixtures
+  # Export env vars for test binary
   export VM_GUEST_ADDR="${VM_GUEST_ADDR}"
   export VM_GUEST_PORT="${VM_GUEST_PORT}"
   export VM_GUEST_USER="${VM_GUEST_USER}"
   export VM_GUEST_SSH_KEY="${ssh_key}"
 
-  pytest tests/integration/ -v --durations=0
+  cargo test --test integration -- --ignored --test-threads=1 --nocapture
 }
 
 # ============================================================================
