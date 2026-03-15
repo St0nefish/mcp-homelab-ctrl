@@ -58,25 +58,6 @@ jobs:
           cargo clippy -- -D warnings
           cargo test
 
-      - name: Package integration test binary
-        run: |
-          # cargo test already compiled the integration test binary (tests are
-          # compiled but #[ignore]d tests don't run). Extract and strip it.
-          BINARY=$(find target/debug/deps -name 'integration-*' ! -name '*.d' -type f -executable | head -1)
-          if [ -z "$BINARY" ]; then
-            echo "ERROR: integration test binary not found in target/debug/deps/"
-            exit 1
-          fi
-          strip "$BINARY" -o integration
-          echo "Integration test binary: $(ls -lh integration)"
-
-      - name: Upload integration test binary
-        uses: actions/upload-artifact@v4
-        with:
-          name: integration-test-binary
-          path: integration
-          retention-days: 1
-
       - name: Calculate version
         id: version
         run: |
@@ -259,15 +240,32 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      - name: Download integration test binary
-        uses: actions/download-artifact@v4
-        with:
-          name: integration-test-binary
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
 
-      - name: Place test binary in workspace
+      - name: Cache cargo registry and build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-integration-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-integration-
+            cargo-
+
+      - name: Build integration test binary
         run: |
+          cargo test --test integration --no-run 2>&1
+          BINARY=$(find target/debug/deps -name 'integration-*' ! -name '*.d' -type f -executable | head -1)
+          if [ -z "$BINARY" ]; then
+            echo "ERROR: integration test binary not found"
+            exit 1
+          fi
+          strip "$BINARY" -o integration
           chmod +x integration
-          echo "Integration test binary ready: $(ls -lh integration)"
+          echo "Integration test binary: $(ls -lh integration)"
 
       - name: Cleanup previous run
         run: |
