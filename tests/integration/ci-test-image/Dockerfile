@@ -8,9 +8,9 @@
 # Uses Debian (glibc) so the test binary built by cargo in the CI build job
 # can run without cross-compilation to musl.
 #
-# The test binary is placed in the workspace volume at /workspace/integration
-# by the CI pipeline (uploaded as artifact from the build job, then copied
-# into the workspace before docker-compose starts).
+# The test binary is built by the integration-tests CI job (cargo test
+# --test integration --no-run) and placed in the workspace volume at
+# /workspace/integration before docker-compose starts.
 #
 # Run with: /workspace/integration --ignored --test-threads=1
 
