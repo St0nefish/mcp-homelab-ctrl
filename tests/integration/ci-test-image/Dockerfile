@@ -1,12 +1,13 @@
 # CI Test Runner Image — runs Rust integration tests
 #
-# Minimal Debian image with:
+# Minimal Ubuntu image with:
 # - openssh-client for SSH connections
 # - docker-cli for exec'ing into the deployer container
 # - curl for healthcheck testing
 #
-# Uses Debian (glibc) so the test binary built by cargo in the CI build job
-# can run without cross-compilation to musl.
+# Uses Ubuntu 24.04 (glibc 2.39) to match the CI build host
+# (catthehacker/ubuntu:act-latest) so the test binary runs without
+# glibc version mismatches.
 #
 # The test binary is built by the integration-tests CI job (cargo test
 # --test integration --no-run) and placed in the workspace volume at
@@ -14,7 +15,7 @@
 #
 # Run with: /workspace/integration --ignored --test-threads=1
 
-FROM debian:bookworm-slim
+FROM ubuntu:24.04
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     openssh-client \
