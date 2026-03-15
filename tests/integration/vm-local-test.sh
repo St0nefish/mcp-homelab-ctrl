@@ -138,7 +138,26 @@ if [[ $SHELL_ONLY -eq 1 ]]; then
   while true; do sleep 3600; done
 fi
 
-# Step 4: Build images
+# Step 4: Build images and test binary
+
+# Build integration test binary (runs in container per dev rules)
+info "Building integration test binary..."
+docker run --rm \
+  -v "${PROJECT_ROOT}:/workspace" \
+  -v "homelab-deployer-cargo-registry:/usr/local/cargo/registry" \
+  -v "homelab-deployer-cargo-git:/usr/local/cargo/git" \
+  -w /workspace \
+  rust:1-bookworm \
+  bash -c '
+    cargo test --test integration --no-run 2>&1
+    BINARY=$(find target/debug/deps -name "integration-*" ! -name "*.d" -type f -executable | head -1)
+    if [ -z "$BINARY" ]; then
+      echo "ERROR: integration test binary not found"
+      exit 1
+    fi
+    strip "$BINARY" -o /workspace/integration
+    echo "Built: integration ($(stat -c %s /workspace/integration) bytes)"
+  '
 
 # Check if ci-test image needs rebuilding
 CI_TEST_IMAGE="git.example.org/stonefish/homelab-deployer/ci-test:latest"

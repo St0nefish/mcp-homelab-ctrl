@@ -15,7 +15,7 @@
 #   --compose-up      Start test infrastructure via docker-compose (requires DEPLOYER_IMAGE)
 #   --compose-test    Run integration tests via docker-compose
 #   --compose-down    Stop and clean up docker-compose infrastructure
-#   --pytest          Run integration tests directly (requires VM_SSH_PRIVATE_KEY)
+#   --test-local      Run integration tests directly via cargo (requires VM_SSH_PRIVATE_KEY)
 #   --stop            Stop VM and clean ephemeral disks
 #   --clean           Clean up ephemeral disks
 #   --clean-all       Also remove base images
@@ -76,8 +76,8 @@ while [[ $# -gt 0 ]]; do
       ACTION="compose-down"
       shift
       ;;
-    --pytest)
-      ACTION="pytest"
+    --test-local)
+      ACTION="test-local"
       shift
       ;;
     --stop)
@@ -522,7 +522,7 @@ compose_down() {
   echo "  Done"
 }
 
-run_pytest() {
+run_test_local() {
   echo "==> Running integration tests..."
 
   local ssh_key="${VM_SSH_PRIVATE_KEY:-}"
@@ -580,8 +580,8 @@ case "$ACTION" in
   compose-down)
     compose_down
     ;;
-  pytest)
-    run_pytest
+  test-local)
+    run_test_local
     ;;
   stop)
     validate_config
