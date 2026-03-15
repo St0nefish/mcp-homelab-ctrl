@@ -2,7 +2,10 @@
 target/
 .cargo/
 
-# Testing (integration tests still use pytest)
+# Integration test binary (built by CI or vm-local-test.sh)
+/integration
+
+# Testing
 .pytest_cache/
 
 # IDEs

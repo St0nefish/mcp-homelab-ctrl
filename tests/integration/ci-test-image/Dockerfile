@@ -1,24 +1,32 @@
 # CI Test Runner Image — runs Rust integration tests
 #
-# Minimal Alpine image with:
-# - Pre-compiled static Rust test binary
+# Minimal Debian image with:
 # - openssh-client for SSH connections
 # - docker-cli for exec'ing into the deployer container
+# - curl for healthcheck testing
 #
-# The test binary is built externally and copied in.
-# Build from repo root:
-#   cargo test --test integration --no-run --release --target x86_64-unknown-linux-musl
-#   docker build -t git.example.org/stonefish/homelab-deployer/ci-test:latest \
-#     -f tests/integration/ci-test-image/Dockerfile .
+# Uses Debian (glibc) so the test binary built by cargo in the CI build job
+# can run without cross-compilation to musl.
+#
+# The test binary is placed in the workspace volume at /workspace/integration
+# by the CI pipeline (uploaded as artifact from the build job, then copied
+# into the workspace before docker-compose starts).
+#
+# Run with: /workspace/integration --ignored --test-threads=1
 
-FROM alpine:3.21
+FROM debian:bookworm-slim
 
-RUN apk add --no-cache \
+RUN apt-get update && apt-get install -y --no-install-recommends \
     openssh-client \
-    docker-cli \
-    curl
+    curl \
+    ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+# Install Docker CLI only (static binary, avoids pulling full docker.io package)
+RUN curl -fsSL https://download.docker.com/linux/static/stable/x86_64/docker-27.5.1.tgz | \
+    tar -xz --strip-components=1 -C /usr/local/bin docker/docker
 
 WORKDIR /workspace
 
-# The test binary is mounted at runtime via volume at /workspace
+# The test binary is copied into the workspace volume at runtime
 # Run with: /workspace/integration --ignored --test-threads=1
