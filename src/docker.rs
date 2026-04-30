@@ -1,8 +1,23 @@
+use std::collections::BTreeMap;
 use std::collections::HashMap;
+
+use serde::Serialize;
 
 use crate::error::DeployerError;
 use crate::output;
 use crate::ssh::SshClient;
+
+// ── Typed structs for serde_yaml digest-override serialization ────────────────
+
+#[derive(Debug, Serialize)]
+struct ServiceOverride {
+    image: String,
+}
+
+#[derive(Debug, Serialize)]
+struct ComposeOverride {
+    services: BTreeMap<String, ServiceOverride>,
+}
 
 #[derive(Debug, Clone)]
 pub struct ContainerState {
@@ -362,12 +377,15 @@ impl<'a> DockerComposeClient<'a> {
             return Ok(());
         }
 
-        let mut yaml_lines = vec!["services:".to_string()];
-        for (service, image) in &overrides {
-            yaml_lines.push(format!("  {service}:"));
-            yaml_lines.push(format!("    image: {image}"));
-        }
-        let override_yaml = yaml_lines.join("\n") + "\n";
+        let compose_override = ComposeOverride {
+            services: overrides
+                .into_iter()
+                .map(|(svc, img)| (svc.to_string(), ServiceOverride { image: img }))
+                .collect(),
+        };
+        let override_yaml = serde_yaml::to_string(&compose_override).map_err(|e| {
+            DeployerError::Docker(format!("Failed to serialize compose override YAML: {e}"))
+        })?;
 
         let override_path = format!("{}/docker-compose.rollback.yml", self.compose_dir);
 
@@ -1038,5 +1056,148 @@ mod tests {
         };
         // Verify it runs to completion without panic; totals line covers all categories
         print_deployment_summary(&result);
+    }
+
+    // ── compose override YAML serialization ───────────────────────────────────
+
+    /// Helper: build a ComposeOverride from a slice of (service, image) pairs
+    /// and serialize it, mirroring the logic in deploy_with_digests.
+    fn build_override_yaml(pairs: &[(&str, &str)]) -> String {
+        let services: BTreeMap<String, ServiceOverride> = pairs
+            .iter()
+            .map(|(svc, img)| {
+                (
+                    svc.to_string(),
+                    ServiceOverride {
+                        image: img.to_string(),
+                    },
+                )
+            })
+            .collect();
+        let co = ComposeOverride { services };
+        serde_yaml::to_string(&co).expect("serde_yaml::to_string must not fail for these inputs")
+    }
+
+    #[test]
+    fn override_yaml_round_trip_canonical() {
+        // Normal service + image: the YAML must parse back to exactly the expected shape.
+        let yaml = build_override_yaml(&[("web", "nginx:latest")]);
+
+        let parsed: serde_yaml::Value =
+            serde_yaml::from_str(&yaml).expect("produced YAML must parse cleanly");
+
+        // Top-level key is "services"
+        let services = parsed
+            .get("services")
+            .expect("must have top-level 'services' key");
+        // Exactly one service
+        let map = services.as_mapping().expect("services must be a mapping");
+        assert_eq!(map.len(), 1, "expected exactly one service");
+        // service key is "web"
+        let svc = services.get("web").expect("must have service key 'web'");
+        // image value is correct
+        let image = svc
+            .get("image")
+            .and_then(|v| v.as_str())
+            .expect("must have image field");
+        assert_eq!(image, "nginx:latest");
+    }
+
+    #[test]
+    fn override_yaml_hostile_service_names_and_images() {
+        // Each pair exercises a YAML-special character in either position.
+        let hostile_pairs: &[(&str, &str)] = &[
+            ("svc:colon", "repo/img:tag"),
+            ("svc\nnewline", "img:v1"),
+            ("svc\"quote", "img:v2"),
+            ("svc#hash", "img:v3"),
+            ("svc'apostrophe", "img:v4"),
+            ("-leading-dash", "img:v5"),
+            (" leading-space", "img:v6"),
+            ("normal", "img@sha256:abc\nnewline-injected: true"),
+        ];
+
+        for (svc, img) in hostile_pairs {
+            let yaml = build_override_yaml(&[(svc, img)]);
+
+            // Must parse cleanly as YAML
+            let parsed: serde_yaml::Value = serde_yaml::from_str(&yaml).unwrap_or_else(|e| {
+                panic!("YAML parse failed for service={svc:?} image={img:?}: {e}\nYAML:\n{yaml}")
+            });
+
+            // No extra top-level keys — only "services"
+            let top = parsed.as_mapping().expect("top level must be a mapping");
+            assert_eq!(
+                top.len(),
+                1,
+                "extra top-level keys injected for service={svc:?} image={img:?}\nYAML:\n{yaml}"
+            );
+            assert!(
+                top.contains_key("services"),
+                "missing 'services' key for service={svc:?}\nYAML:\n{yaml}"
+            );
+
+            // services must contain exactly one entry
+            let services = parsed.get("services").unwrap();
+            let svc_map = services.as_mapping().expect("services must be a mapping");
+            assert_eq!(
+                svc_map.len(),
+                1,
+                "wrong number of service entries for service={svc:?}\nYAML:\n{yaml}"
+            );
+
+            // The service key must round-trip to the original name
+            let (key, val) = svc_map.iter().next().unwrap();
+            let key_str = key.as_str().expect("service key must be a string");
+            assert_eq!(
+                key_str, *svc,
+                "service name round-trip failed for service={svc:?}\nYAML:\n{yaml}"
+            );
+
+            // The image value must round-trip to the original image ref
+            let image_val = val
+                .get("image")
+                .and_then(|v| v.as_str())
+                .unwrap_or_else(|| {
+                    panic!("missing or non-string image for service={svc:?}\nYAML:\n{yaml}")
+                });
+            assert_eq!(
+                image_val, *img,
+                "image ref round-trip failed for service={svc:?}\nYAML:\n{yaml}"
+            );
+        }
+    }
+
+    #[test]
+    fn override_yaml_multi_service() {
+        // Multiple services must all appear with correct image refs.
+        let pairs = &[
+            ("web", "nginx@sha256:aaa"),
+            ("db", "postgres:15"),
+            ("cache", "redis:alpine"),
+        ];
+        let yaml = build_override_yaml(pairs);
+
+        let parsed: serde_yaml::Value =
+            serde_yaml::from_str(&yaml).expect("multi-service YAML must parse cleanly");
+
+        // Only one top-level key
+        let top = parsed.as_mapping().unwrap();
+        assert_eq!(top.len(), 1);
+
+        let services = parsed.get("services").unwrap();
+        let svc_map = services.as_mapping().unwrap();
+        assert_eq!(svc_map.len(), 3, "expected 3 service entries");
+
+        for (svc, img) in pairs {
+            let svc_entry = services
+                .get(*svc)
+                .unwrap_or_else(|| panic!("missing service '{svc}' in YAML:\n{yaml}"));
+            let image_val = svc_entry
+                .get("image")
+                .and_then(|v| v.as_str())
+                .unwrap_or_else(|| panic!("missing image for service '{svc}'\nYAML:\n{yaml}"));
+            assert_eq!(image_val, *img, "image mismatch for service '{svc}'");
+        }
     }
 }
