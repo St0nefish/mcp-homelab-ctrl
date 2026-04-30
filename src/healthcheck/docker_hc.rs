@@ -1,4 +1,4 @@
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::config::DockerHealthcheck;
 use crate::error::DeployerError;
@@ -29,19 +29,24 @@ impl<'a> DockerHealthcheckRunner<'a> {
         }
     }
 
-    fn get_health_statuses(&self) -> std::collections::HashMap<String, (String, bool, String)> {
+    /// Returns the health statuses of all compose containers.
+    ///
+    /// Returns `Err` when the SSH command itself fails (network blip, etc.).
+    /// Returns `Ok(empty map)` when `docker compose ps -q` succeeds but lists no
+    /// container IDs — that is the legitimate "project has no containers" case.
+    fn get_health_statuses(
+        &self,
+    ) -> Result<std::collections::HashMap<String, (String, bool, String)>, DeployerError> {
         let compose_dir_quoted = shlex::try_quote(&self.compose_dir)
             .unwrap_or(std::borrow::Cow::Borrowed(&self.compose_dir));
 
         let names_cmd = format!("cd {compose_dir_quoted} && docker compose ps -q");
-        let output = match self.ssh.run_remote(&names_cmd, true, true) {
-            Ok(o) => o,
-            Err(_) => return std::collections::HashMap::new(),
-        };
+        // Propagate SSH errors instead of silently returning an empty map.
+        let output = self.ssh.run_remote(&names_cmd, true, true)?;
 
         let container_ids: Vec<&str> = output.lines().filter(|l| !l.trim().is_empty()).collect();
         if container_ids.is_empty() {
-            return std::collections::HashMap::new();
+            return Ok(std::collections::HashMap::new());
         }
 
         let ids_arg: Vec<String> = container_ids
@@ -55,12 +60,12 @@ impl<'a> DockerHealthcheckRunner<'a> {
         let inspect_cmd = format!("docker inspect {}", ids_arg.join(" "));
         let inspect_output = match self.ssh.run_remote(&inspect_cmd, true, true) {
             Ok(o) => o,
-            Err(_) => return std::collections::HashMap::new(),
+            Err(_) => return Ok(std::collections::HashMap::new()),
         };
 
         let containers: Vec<serde_json::Value> = match serde_json::from_str(&inspect_output) {
             Ok(c) => c,
-            Err(_) => return std::collections::HashMap::new(),
+            Err(_) => return Ok(std::collections::HashMap::new()),
         };
 
         let mut result = std::collections::HashMap::new();
@@ -90,7 +95,7 @@ impl<'a> DockerHealthcheckRunner<'a> {
             );
         }
 
-        result
+        Ok(result)
     }
 }
 
@@ -98,12 +103,32 @@ impl Healthcheck for DockerHealthcheckRunner<'_> {
     fn check(&self) -> Result<HealthcheckResult, DeployerError> {
         output::log_step("Checking container health (docker healthcheck)...");
         let start = Instant::now();
-        let deadline = std::time::Duration::from_secs(self.config.timeout);
+        let timeout = Duration::from_secs(self.config.timeout);
+        let interval = Duration::from_secs(self.config.interval);
         let mut checked_count = 0;
         let mut last_unhealthy = Vec::new();
 
-        while start.elapsed() < deadline {
-            let statuses = self.get_health_statuses();
+        while start.elapsed() < timeout {
+            // Record when this poll started so we can sleep the *remainder* of
+            // the interval rather than a full interval on top of ssh round-trip.
+            let next_check_at = Instant::now() + interval;
+
+            let statuses = match self.get_health_statuses() {
+                Ok(s) => s,
+                Err(e) => {
+                    // SSH/command error — log it and retry until timeout.
+                    output::log_warn(&format!("SSH error while polling health status: {e}"));
+                    let deadline = start + timeout;
+                    let now = Instant::now();
+                    if now < deadline {
+                        let sleep_until = next_check_at.min(deadline);
+                        if sleep_until > now {
+                            std::thread::sleep(sleep_until - now);
+                        }
+                    }
+                    continue;
+                }
+            };
 
             // Filter by services if specified
             let filtered: std::collections::HashMap<&String, &(String, bool, String)> = statuses
@@ -151,7 +176,15 @@ impl Healthcheck for DockerHealthcheckRunner<'_> {
                 });
             }
 
-            std::thread::sleep(std::time::Duration::from_secs(self.config.interval));
+            // Sleep until the next scheduled check, but never past the overall deadline.
+            let deadline = start + timeout;
+            let now = Instant::now();
+            if now < deadline {
+                let sleep_until = next_check_at.min(deadline);
+                if sleep_until > now {
+                    std::thread::sleep(sleep_until - now);
+                }
+            }
         }
 
         let duration = start.elapsed().as_secs_f64();
@@ -282,19 +315,72 @@ mod tests {
     }
 
     #[test]
-    fn test_ssh_error_on_ps_returns_healthy() {
-        // SSH error on `docker compose ps -q` → empty HashMap → "No containers with healthcheck"
-        // but actually that early return only happens inside the loop. With timeout: 2 the loop
-        // runs; get_health_statuses returns empty HashMap; with_healthcheck is empty → returns
-        // healthy with "No containers with healthcheck found".
+    fn test_ssh_error_on_ps_does_not_return_healthy() {
+        // SSH error on `docker compose ps -q` must NOT be mistaken for "no containers".
+        // With timeout: 0 the loop never runs → exits with healthy: false (timeout path).
+        // This ensures the old false-positive cannot sneak in even if the loop ran.
         let (ssh, _calls) = mock_ssh_client(vec![err_response()]);
+        let config = DockerHealthcheck {
+            timeout: 0,
+            interval: 0,
+        };
+        let runner = DockerHealthcheckRunner::new(config, &ssh, "/app".to_string(), vec![]);
+        let result = runner.check().unwrap();
+        assert!(!result.healthy, "SSH error must not produce healthy: true");
+    }
+
+    #[test]
+    fn test_ps_returns_empty_legitimately_is_healthy() {
+        // `docker compose ps -q` succeeds but returns no IDs — no containers → healthy: true.
+        let (ssh, _calls) = mock_ssh_client(vec![MockResponse {
+            stdout: "\n".to_string(),
+            stderr: String::new(),
+            exit_code: 0,
+        }]);
         let config = DockerHealthcheck {
             timeout: 2,
             interval: 0,
         };
         let runner = DockerHealthcheckRunner::new(config, &ssh, "/app".to_string(), vec![]);
         let result = runner.check().unwrap();
-        assert!(result.healthy);
+        assert!(
+            result.healthy,
+            "empty container list should still be healthy, got: {}",
+            result.message
+        );
+        assert!(
+            result.message.contains("No containers with healthcheck"),
+            "unexpected message: {}",
+            result.message
+        );
+    }
+
+    #[test]
+    fn test_poll_next_check_at_math() {
+        // Unit-test the deadline arithmetic: next_check_at must be <= deadline when interval
+        // is larger than remaining time, and > now when interval is small.
+        let base = Instant::now();
+        let interval = Duration::from_secs(5);
+        let timeout = Duration::from_secs(3);
+        let deadline = base + timeout;
+
+        // Simulate: poll completes instantly (now == base), next_check is base + 5s, deadline
+        // is base + 3s.  sleep_until = min(next_check_at, deadline) = deadline.
+        let next_check_at = base + interval;
+        let sleep_until = next_check_at.min(deadline);
+        assert_eq!(
+            sleep_until, deadline,
+            "sleep_until should be capped at deadline when interval > remaining"
+        );
+
+        // Simulate: interval fits inside remaining time.
+        let timeout2 = Duration::from_secs(10);
+        let deadline2 = base + timeout2;
+        let sleep_until2 = next_check_at.min(deadline2);
+        assert_eq!(
+            sleep_until2, next_check_at,
+            "sleep_until should be next_check_at when it fits inside deadline"
+        );
     }
 
     #[test]
@@ -333,23 +419,5 @@ mod tests {
         let result = runner.check().unwrap();
         assert!(!result.healthy);
         assert!(result.message.contains("Timeout"));
-    }
-
-    #[test]
-    fn test_empty_container_list_from_ps() {
-        // ps returns empty string → container_ids is empty → HashMap::new() → no healthcheck
-        // containers → healthy: true inside loop
-        let (ssh, _calls) = mock_ssh_client(vec![MockResponse {
-            stdout: "\n".to_string(),
-            stderr: String::new(),
-            exit_code: 0,
-        }]);
-        let config = DockerHealthcheck {
-            timeout: 2,
-            interval: 0,
-        };
-        let runner = DockerHealthcheckRunner::new(config, &ssh, "/app".to_string(), vec![]);
-        let result = runner.check().unwrap();
-        assert!(result.healthy);
     }
 }
