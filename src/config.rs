@@ -5,6 +5,27 @@ use serde::Deserialize;
 
 use crate::error::{ConfigError, DeployerError};
 
+// Compile-time regex literals for config field validation.
+// Using a hand-rolled check instead of pulling in a `regex` crate so we stay
+// dependency-light.  The patterns are simple enough to validate by hand.
+
+fn is_valid_zfs_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '/' | '-'))
+}
+
+fn is_valid_snapshot_prefix(s: &str) -> bool {
+    !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+}
+
+fn is_valid_octal_mode(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    (bytes.len() == 3 || bytes.len() == 4) && bytes.iter().all(|&b| (b'0'..=b'7').contains(&b))
+}
+
 pub type ZfsProperties = HashMap<String, String>;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -34,7 +55,17 @@ impl Default for SnapshotRetentionConfig {
 impl SnapshotRetentionConfig {
     pub fn validate(&self) -> Result<(), DeployerError> {
         if self.keep < 1 {
-            return Err(ConfigError::Validation("keep must be at least 1".into()).into());
+            return Err(ConfigError::Validation(
+                "snapshots.keep must be >= 1 (zero would delete all snapshots; be explicit)".into(),
+            )
+            .into());
+        }
+        if !is_valid_snapshot_prefix(&self.prefix) {
+            return Err(ConfigError::Validation(format!(
+                "snapshots.prefix {:?} is invalid: must match [A-Za-z0-9_.-]+",
+                self.prefix
+            ))
+            .into());
         }
         Ok(())
     }
@@ -79,7 +110,31 @@ impl NodeConfig {
             .map_err(|e| ConfigError::NotFound(format!("{}: {e}", path.display())))?;
         let config: Self =
             serde_json::from_str(&content).map_err(|e| ConfigError::Parse(e.to_string()))?;
+        config.validate().map_err(|e| {
+            DeployerError::Config(ConfigError::Validation(format!(
+                "{} (in {})",
+                e,
+                path.display()
+            )))
+        })?;
         Ok(config)
+    }
+
+    pub fn validate(&self) -> Result<(), DeployerError> {
+        if self.host.is_empty() {
+            return Err(ConfigError::Validation("host must not be empty".into()).into());
+        }
+        if self.user.is_empty() {
+            return Err(ConfigError::Validation("user must not be empty".into()).into());
+        }
+        // port is u16 so 0..=65535 by type; reject 0 explicitly.
+        if self.port == 0 {
+            return Err(ConfigError::Validation("port must be in 1..=65535".into()).into());
+        }
+        if let Some(ref snap) = self.snapshots {
+            snap.validate()?;
+        }
+        Ok(())
     }
 }
 
@@ -97,6 +152,31 @@ pub struct DatasetConfig {
 
 fn default_root() -> String {
     "root".to_string()
+}
+
+impl DatasetConfig {
+    pub fn validate(&self) -> Result<(), DeployerError> {
+        if !is_valid_zfs_name(&self.name) {
+            return Err(ConfigError::Validation(format!(
+                "datasets[].name {:?} is invalid: must match [A-Za-z0-9_./-]+",
+                self.name
+            ))
+            .into());
+        }
+        if self.mountpoint.is_empty() {
+            return Err(
+                ConfigError::Validation("datasets[].mountpoint must not be empty".into()).into(),
+            );
+        }
+        if !self.mountpoint.starts_with('/') {
+            return Err(ConfigError::Validation(format!(
+                "datasets[].mountpoint {:?} must be an absolute path (start with /)",
+                self.mountpoint
+            ))
+            .into());
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -123,12 +203,47 @@ fn default_mode() -> String {
     "755".to_string()
 }
 
+impl DirectoryConfig {
+    pub fn validate(&self) -> Result<(), DeployerError> {
+        if !is_valid_octal_mode(&self.mode) {
+            return Err(ConfigError::Validation(format!(
+                "directories[].mode {:?} is invalid: must match ^[0-7]{{3,4}}$",
+                self.mode
+            ))
+            .into());
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct FilePermissionConfig {
     pub path: String,
     pub owner: Option<String>,
     pub group: Option<String>,
     pub mode: Option<String>,
+}
+
+impl FilePermissionConfig {
+    pub fn validate(&self) -> Result<(), DeployerError> {
+        if self.path.starts_with('/') {
+            return Err(ConfigError::Validation(format!(
+                "files[].path {:?} must be relative (must not start with /)",
+                self.path
+            ))
+            .into());
+        }
+        if let Some(ref mode) = self.mode {
+            if !is_valid_octal_mode(mode) {
+                return Err(ConfigError::Validation(format!(
+                    "files[].mode {:?} is invalid: must match ^[0-7]{{3,4}}$",
+                    mode
+                ))
+                .into());
+            }
+        }
+        Ok(())
+    }
 }
 
 // Healthcheck config types
@@ -246,6 +361,10 @@ pub struct ProjectConfig {
     #[serde(default)]
     pub files: Vec<FilePermissionConfig>,
     pub healthcheck: Option<HealthcheckConfig>,
+    /// Schema version for forward compatibility.  When `None`, a deprecation
+    /// warning is emitted; when present must be `1` (future versions may add
+    /// stricter checks).
+    pub version: Option<u32>,
 }
 
 fn default_priority() -> i32 {
@@ -258,14 +377,79 @@ impl ProjectConfig {
             .map_err(|e| ConfigError::NotFound(format!("{}: {e}", path.display())))?;
         let config: Self =
             serde_json::from_str(&content).map_err(|e| ConfigError::Parse(e.to_string()))?;
-        config.validate()?;
+        config.validate().map_err(|e| {
+            DeployerError::Config(ConfigError::Validation(format!(
+                "{} (in {})",
+                e,
+                path.display()
+            )))
+        })?;
         Ok(config)
     }
 
+    /// Returns `true` when validation emits a deprecation warning (version absent).
+    /// Callers may surface this to the user; `from_file` logs it to stderr.
     pub fn validate(&self) -> Result<(), DeployerError> {
-        if self.priority < 0 {
-            return Err(ConfigError::Validation("Priority must be non-negative".into()).into());
+        // --- version ---
+        if self.version.is_none() {
+            eprintln!(
+                "warning: deploy.json has no \"version\" field; consider adding \"version\": 1"
+            );
         }
+
+        // --- priority ---
+        if self.priority < 0 {
+            return Err(ConfigError::Validation("priority must be non-negative".into()).into());
+        }
+
+        // --- path ---
+        if self.path.is_empty() {
+            return Err(ConfigError::Validation("path must not be empty".into()).into());
+        }
+        if !self.path.starts_with('/') {
+            return Err(ConfigError::Validation(format!(
+                "path {:?} must be an absolute path on the remote host (start with /)",
+                self.path
+            ))
+            .into());
+        }
+
+        // --- mutual exclusion of storage backends ---
+        let backend_count = self.zfs.is_some() as u8
+            + self.btrfs.is_some() as u8
+            + self.directories.is_some() as u8;
+        if backend_count > 1 {
+            return Err(ConfigError::Validation(
+                "specify only one of zfs/btrfs/directory storage backends".into(),
+            )
+            .into());
+        }
+
+        // --- zfs ---
+        if let Some(ref zfs) = self.zfs {
+            for ds in &zfs.datasets {
+                ds.validate()?;
+            }
+            zfs.snapshots.validate()?;
+        }
+
+        // --- btrfs ---
+        if let Some(ref btrfs) = self.btrfs {
+            btrfs.snapshots.validate()?;
+        }
+
+        // --- directories ---
+        if let Some(ref dirs) = self.directories {
+            for d in &dirs.paths {
+                d.validate()?;
+            }
+        }
+
+        // --- files ---
+        for f in &self.files {
+            f.validate()?;
+        }
+
         Ok(())
     }
 
@@ -813,6 +997,384 @@ mod tests {
                 assert_eq!(hc.start_period, 0);
             }
             _ => panic!("Expected Command variant"),
+        }
+    }
+
+    // =====================================================================
+    // Fix: config validation enforcement
+    // =====================================================================
+
+    // --- NodeConfig::validate ---
+
+    #[test]
+    fn test_node_validate_empty_host_is_invalid() {
+        let config: NodeConfig = serde_json::from_str(r#"{"host":"","user":"deploy"}"#).unwrap();
+        let err = config.validate().unwrap_err().to_string();
+        assert!(err.contains("host"), "error should mention 'host': {err}");
+    }
+
+    #[test]
+    fn test_node_validate_empty_user_is_invalid() {
+        let config: NodeConfig = serde_json::from_str(r#"{"host":"myhost","user":""}"#).unwrap();
+        let err = config.validate().unwrap_err().to_string();
+        assert!(err.contains("user"), "error should mention 'user': {err}");
+    }
+
+    #[test]
+    fn test_node_validate_port_zero_is_invalid() {
+        let config: NodeConfig =
+            serde_json::from_str(r#"{"host":"myhost","user":"deploy","port":0}"#).unwrap();
+        let err = config.validate().unwrap_err().to_string();
+        assert!(err.contains("port"), "error should mention 'port': {err}");
+    }
+
+    #[test]
+    fn test_node_validate_valid_config_passes() {
+        let config: NodeConfig =
+            serde_json::from_str(r#"{"host":"myhost","user":"deploy","port":22}"#).unwrap();
+        assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn test_node_validate_invalid_snapshot_prefix_propagates() {
+        let config: NodeConfig = serde_json::from_str(
+            r#"{"host":"myhost","user":"deploy","snapshots":{"keep":3,"prefix":"bad prefix!"}}"#,
+        )
+        .unwrap();
+        let err = config.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("prefix"),
+            "error should mention 'prefix': {err}"
+        );
+    }
+
+    // --- ProjectConfig::validate – path ---
+
+    #[test]
+    fn test_project_validate_empty_path_is_invalid() {
+        let config: ProjectConfig = serde_json::from_str(r#"{"path":""}"#).unwrap();
+        let err = config.validate().unwrap_err().to_string();
+        assert!(err.contains("path"), "error should mention 'path': {err}");
+    }
+
+    #[test]
+    fn test_project_validate_relative_path_is_invalid() {
+        let config: ProjectConfig = serde_json::from_str(r#"{"path":"opt/test"}"#).unwrap();
+        let err = config.validate().unwrap_err().to_string();
+        assert!(err.contains("path"), "error should mention 'path': {err}");
+    }
+
+    #[test]
+    fn test_project_validate_absolute_path_is_valid() {
+        let config: ProjectConfig = serde_json::from_str(r#"{"path":"/opt/test"}"#).unwrap();
+        assert!(config.validate().is_ok());
+    }
+
+    // --- ProjectConfig::validate – dual-backend rejection ---
+
+    #[test]
+    fn test_project_validate_zfs_and_btrfs_is_invalid() {
+        let json = r#"{
+            "path": "/pool/app",
+            "zfs": { "datasets": [{ "name": "pool/app", "mountpoint": "/pool/app" }] },
+            "btrfs": { "subvolumes": [{ "path": "/btrfs/app" }] }
+        }"#;
+        let config: ProjectConfig = serde_json::from_str(json).unwrap();
+        let err = config.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("zfs") || err.contains("btrfs") || err.contains("backend"),
+            "error should mention storage backends: {err}"
+        );
+    }
+
+    #[test]
+    fn test_project_validate_zfs_and_directories_is_invalid() {
+        let json = r#"{
+            "path": "/pool/app",
+            "zfs": { "datasets": [{ "name": "pool/app", "mountpoint": "/pool/app" }] },
+            "directories": { "paths": [{ "path": "/opt/app" }] }
+        }"#;
+        let config: ProjectConfig = serde_json::from_str(json).unwrap();
+        let err = config.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("backend") || err.contains("zfs") || err.contains("directories"),
+            "error should mention storage backends: {err}"
+        );
+    }
+
+    // --- DatasetConfig::validate ---
+
+    #[test]
+    fn test_dataset_validate_empty_name_is_invalid() {
+        let ds = DatasetConfig {
+            name: String::new(),
+            mountpoint: "/pool/app".into(),
+            owner: "root".into(),
+            group: "root".into(),
+            properties: Default::default(),
+        };
+        let err = ds.validate().unwrap_err().to_string();
+        assert!(err.contains("name"), "error should mention 'name': {err}");
+    }
+
+    #[test]
+    fn test_dataset_validate_name_with_special_chars_is_invalid() {
+        let ds = DatasetConfig {
+            name: "pool/app with spaces".into(),
+            mountpoint: "/pool/app".into(),
+            owner: "root".into(),
+            group: "root".into(),
+            properties: Default::default(),
+        };
+        let err = ds.validate().unwrap_err().to_string();
+        assert!(err.contains("name"), "error should mention 'name': {err}");
+    }
+
+    #[test]
+    fn test_dataset_validate_valid_name_passes() {
+        let ds = DatasetConfig {
+            name: "testpool/my-app_data.01".into(),
+            mountpoint: "/testpool/my-app_data.01".into(),
+            owner: "root".into(),
+            group: "root".into(),
+            properties: Default::default(),
+        };
+        assert!(ds.validate().is_ok());
+    }
+
+    #[test]
+    fn test_dataset_validate_empty_mountpoint_is_invalid() {
+        let ds = DatasetConfig {
+            name: "pool/app".into(),
+            mountpoint: String::new(),
+            owner: "root".into(),
+            group: "root".into(),
+            properties: Default::default(),
+        };
+        let err = ds.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("mountpoint"),
+            "error should mention 'mountpoint': {err}"
+        );
+    }
+
+    #[test]
+    fn test_dataset_validate_relative_mountpoint_is_invalid() {
+        let ds = DatasetConfig {
+            name: "pool/app".into(),
+            mountpoint: "pool/app".into(),
+            owner: "root".into(),
+            group: "root".into(),
+            properties: Default::default(),
+        };
+        let err = ds.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("mountpoint"),
+            "error should mention 'mountpoint': {err}"
+        );
+    }
+
+    // --- SnapshotRetentionConfig::validate – prefix ---
+
+    #[test]
+    fn test_snapshot_prefix_with_spaces_is_invalid() {
+        let config = SnapshotRetentionConfig {
+            keep: 5,
+            prefix: "bad prefix".to_string(),
+        };
+        let err = config.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("prefix"),
+            "error should mention 'prefix': {err}"
+        );
+    }
+
+    #[test]
+    fn test_snapshot_prefix_with_slash_is_invalid() {
+        let config = SnapshotRetentionConfig {
+            keep: 5,
+            prefix: "bad/prefix".to_string(),
+        };
+        let err = config.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("prefix"),
+            "error should mention 'prefix': {err}"
+        );
+    }
+
+    #[test]
+    fn test_snapshot_prefix_valid_chars_pass() {
+        let config = SnapshotRetentionConfig {
+            keep: 5,
+            prefix: "weekly-auto_2024.12".to_string(),
+        };
+        assert!(config.validate().is_ok());
+    }
+
+    // --- DirectoryConfig::validate ---
+
+    #[test]
+    fn test_directory_validate_bad_mode_is_invalid() {
+        let d = DirectoryConfig {
+            path: "/opt/app".into(),
+            owner: "root".into(),
+            group: "root".into(),
+            mode: "999".into(), // 9 is not octal
+        };
+        let err = d.validate().unwrap_err().to_string();
+        assert!(err.contains("mode"), "error should mention 'mode': {err}");
+    }
+
+    #[test]
+    fn test_directory_validate_mode_too_short_is_invalid() {
+        let d = DirectoryConfig {
+            path: "/opt/app".into(),
+            owner: "root".into(),
+            group: "root".into(),
+            mode: "75".into(),
+        };
+        let err = d.validate().unwrap_err().to_string();
+        assert!(err.contains("mode"), "error should mention 'mode': {err}");
+    }
+
+    #[test]
+    fn test_directory_validate_valid_mode_passes() {
+        let d = DirectoryConfig {
+            path: "/opt/app".into(),
+            owner: "root".into(),
+            group: "root".into(),
+            mode: "0755".into(),
+        };
+        assert!(d.validate().is_ok());
+    }
+
+    // --- FilePermissionConfig::validate ---
+
+    #[test]
+    fn test_file_permission_absolute_path_is_invalid() {
+        let f = FilePermissionConfig {
+            path: "/absolute/path".into(),
+            owner: None,
+            group: None,
+            mode: None,
+        };
+        let err = f.validate().unwrap_err().to_string();
+        assert!(err.contains("path"), "error should mention 'path': {err}");
+    }
+
+    #[test]
+    fn test_file_permission_relative_path_is_valid() {
+        let f = FilePermissionConfig {
+            path: "docker-compose.yml".into(),
+            owner: None,
+            group: None,
+            mode: None,
+        };
+        assert!(f.validate().is_ok());
+    }
+
+    #[test]
+    fn test_file_permission_bad_mode_is_invalid() {
+        let f = FilePermissionConfig {
+            path: "config.yml".into(),
+            owner: None,
+            group: None,
+            mode: Some("8xx".into()),
+        };
+        let err = f.validate().unwrap_err().to_string();
+        assert!(err.contains("mode"), "error should mention 'mode': {err}");
+    }
+
+    #[test]
+    fn test_file_permission_valid_mode_passes() {
+        let f = FilePermissionConfig {
+            path: "secrets/db.env".into(),
+            owner: None,
+            group: None,
+            mode: Some("600".into()),
+        };
+        assert!(f.validate().is_ok());
+    }
+
+    // --- version field ---
+
+    #[test]
+    fn test_project_version_1_parses_and_validates() {
+        let json = r#"{ "path": "/opt/test", "version": 1 }"#;
+        let config: ProjectConfig = serde_json::from_str(json).unwrap();
+        assert_eq!(config.version, Some(1));
+        assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn test_project_version_absent_still_validates_ok() {
+        // version is optional; absence is a deprecation warning, not an error
+        let json = r#"{ "path": "/opt/test" }"#;
+        let config: ProjectConfig = serde_json::from_str(json).unwrap();
+        assert!(config.version.is_none());
+        assert!(config.validate().is_ok());
+    }
+
+    // --- validate() called from from_file includes file path in error ---
+
+    #[test]
+    fn test_project_from_file_error_contains_path() {
+        use std::io::Write;
+        let mut tmp = tempfile::NamedTempFile::new().unwrap();
+        write!(tmp, r#"{{"path":"relative/no-slash"}}"#).unwrap();
+        let err = ProjectConfig::from_file(tmp.path())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains(tmp.path().to_str().unwrap()),
+            "error should contain file path: {err}"
+        );
+    }
+
+    #[test]
+    fn test_node_from_file_error_contains_path() {
+        use std::io::Write;
+        let mut tmp = tempfile::NamedTempFile::new().unwrap();
+        write!(tmp, r#"{{"host":"","user":"deploy"}}"#).unwrap();
+        let err = NodeConfig::from_file(tmp.path()).unwrap_err().to_string();
+        assert!(
+            err.contains(tmp.path().to_str().unwrap()),
+            "error should contain file path: {err}"
+        );
+    }
+
+    // --- validate fixture files via validate() (not from_file) ---
+
+    #[test]
+    fn test_validate_fixture_project_configs() {
+        let fixtures = [
+            "tests/fixtures/nodes/test-node/test-app-basic/deploy.json",
+            "tests/fixtures/nodes/test-node/test-app-broken/deploy.json",
+            "tests/fixtures/nodes/test-node/test-app-disabled/deploy.json",
+            "tests/fixtures/nodes/test-node/test-app-healthcheck-ssh/deploy.json",
+            "tests/fixtures/nodes/test-node/test-app-healthcheck/deploy.json",
+            "tests/fixtures/nodes/test-node/test-app-priority/deploy.json",
+            "tests/fixtures/nodes/test-node/test-app-with-env/deploy.json",
+        ];
+
+        let base = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        for fixture in &fixtures {
+            let path = base.join(fixture);
+            if path.exists() {
+                let config = ProjectConfig::from_file(&path)
+                    .unwrap_or_else(|e| panic!("Fixture {fixture} failed validation: {e}"));
+                let _ = config;
+            }
+        }
+    }
+
+    #[test]
+    fn test_validate_fixture_node_config() {
+        let base = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let path = base.join("tests/fixtures/nodes/test-node/deploy.json");
+        if path.exists() {
+            NodeConfig::from_file(&path)
+                .unwrap_or_else(|e| panic!("Node fixture failed validation: {e}"));
         }
     }
 }

@@ -95,6 +95,7 @@ mod tests {
             directories: None,
             files: vec![],
             healthcheck: None,
+            version: None,
         };
 
         let manager = create_storage_manager(&config, &ssh);

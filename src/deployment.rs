@@ -844,6 +844,7 @@ mod tests {
             path: "/srv/test".to_string(),
             priority: 1,
             services: vec![],
+            version: None,
             zfs: Some(ZfsConfig {
                 datasets,
                 snapshots: SnapshotRetentionConfig::default(),
@@ -1041,6 +1042,7 @@ mod tests {
             path: "/srv/test".to_string(),
             priority: 1,
             services: vec![],
+            version: None,
             zfs: None,
             btrfs: None,
             directories: Some(DirectoriesConfig {
@@ -1133,6 +1135,7 @@ mod tests {
             path: "/srv/test".to_string(),
             priority: 1,
             services: vec![],
+            version: None,
             zfs: Some(ZfsConfig {
                 datasets: vec![simple_dataset()],
                 snapshots: SnapshotRetentionConfig::default(),
@@ -1235,6 +1238,7 @@ mod tests {
             path: "/srv/test".to_string(),
             priority: 1,
             services: vec![],
+            version: None,
             zfs: Some(ZfsConfig {
                 datasets: vec![simple_dataset()],
                 snapshots: SnapshotRetentionConfig::default(),
@@ -1346,6 +1350,7 @@ mod tests {
             path: "/srv/test".to_string(),
             priority: 1,
             services: vec![],
+            version: None,
             zfs: Some(ZfsConfig {
                 datasets: vec![simple_dataset()],
                 snapshots: SnapshotRetentionConfig::default(),
