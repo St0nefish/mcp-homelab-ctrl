@@ -450,7 +450,9 @@ mod tests {
         });
         let client = make_client(&server);
         let statuses = client.get_statuses("abc123").expect("should succeed");
-        let s = statuses.get("deploy/node/app").expect("context should be present");
+        let s = statuses
+            .get("deploy/node/app")
+            .expect("context should be present");
         assert_eq!(s.state, StatusState::Success);
         assert_eq!(s.description, "ok");
         assert_eq!(s.target_url.as_deref(), Some("http://example.com"));
@@ -475,7 +477,9 @@ mod tests {
         });
         let client = make_client(&server);
         let statuses = client.get_statuses("abc123").expect("should succeed");
-        let s = statuses.get("deploy/node/app").expect("context should be present");
+        let s = statuses
+            .get("deploy/node/app")
+            .expect("context should be present");
         assert_eq!(s.state, StatusState::Failure);
     }
 
@@ -518,9 +522,7 @@ mod tests {
         let (rt, server) = start_mock_server();
         rt.block_on(async {
             Mock::given(method("POST"))
-                .and(path(
-                    "/api/v1/repos/test-owner/test-repo/statuses/deadbeef",
-                ))
+                .and(path("/api/v1/repos/test-owner/test-repo/statuses/deadbeef"))
                 .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({})))
                 .mount(&server)
                 .await;
@@ -557,7 +559,10 @@ mod tests {
             &long_desc,
             None,
         );
-        assert!(result.is_ok(), "set_status should succeed with long description: {result:?}");
+        assert!(
+            result.is_ok(),
+            "set_status should succeed with long description: {result:?}"
+        );
     }
 
     #[test]
@@ -578,7 +583,10 @@ mod tests {
             "ok",
             Some("http://ci.example.com/build/42"),
         );
-        assert!(result.is_ok(), "set_status with target_url should succeed: {result:?}");
+        assert!(
+            result.is_ok(),
+            "set_status with target_url should succeed: {result:?}"
+        );
     }
 
     #[test]
@@ -599,7 +607,10 @@ mod tests {
             "ok",
             None,
         );
-        assert!(result.is_ok(), "set_status without target_url should succeed: {result:?}");
+        assert!(
+            result.is_ok(),
+            "set_status without target_url should succeed: {result:?}"
+        );
     }
 
     // ── copy_status ───────────────────────────────────────────────────────────
@@ -625,9 +636,7 @@ mod tests {
                 .await;
             // POST status for to_sha
             Mock::given(method("POST"))
-                .and(path(
-                    "/api/v1/repos/test-owner/test-repo/statuses/to-sha",
-                ))
+                .and(path("/api/v1/repos/test-owner/test-repo/statuses/to-sha"))
                 .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({})))
                 .mount(&server)
                 .await;
@@ -736,7 +745,10 @@ mod tests {
         let client = make_client(&server);
         let project_statuses = HashMap::new();
         let result = client.set_aggregate_status("deadbeef", "node", &project_statuses);
-        assert!(result.is_ok(), "empty map should return Ok immediately: {result:?}");
+        assert!(
+            result.is_ok(),
+            "empty map should return Ok immediately: {result:?}"
+        );
         // wiremock asserts .expect(0) — i.e. no POST was made — when server drops
         rt.block_on(server.verify());
     }
@@ -781,9 +793,7 @@ mod tests {
         let (dir, head_sha, parent_sha) = make_two_commit_repo();
 
         let (rt, server) = start_mock_server();
-        let parent_path = format!(
-            "/api/v1/repos/test-owner/test-repo/commits/{parent_sha}/status"
-        );
+        let parent_path = format!("/api/v1/repos/test-owner/test-repo/commits/{parent_sha}/status");
         rt.block_on(async {
             Mock::given(method("GET"))
                 .and(path(parent_path))
