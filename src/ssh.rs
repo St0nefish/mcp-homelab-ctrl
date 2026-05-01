@@ -1,6 +1,6 @@
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{self, Command, Output};
 
 use sha2::{Digest, Sha256};
 
@@ -93,14 +93,38 @@ impl SshClient {
         strict_host_checking: bool,
         runner: Box<dyn CommandRunner>,
     ) -> Self {
-        // Fix 2: create control dir with 0o700 to prevent world-traversal.
-        let control_dir = PathBuf::from("/tmp/homelab-deployer-ssh");
-        let _ = std::fs::create_dir_all(&control_dir);
-        let _ = std::fs::set_permissions(&control_dir, std::fs::Permissions::from_mode(0o700));
+        // Per-process path: attacker cannot predict the directory name before the
+        // process starts, so pre-creation is not feasible.
+        let pid = process::id();
+        let control_dir = PathBuf::from(format!("/tmp/homelab-deployer-ssh-{pid}"));
+
+        // Atomically create the directory with mode 0o700 via mkdir(2).
+        // DirBuilder::create (without create_all) fails if the directory already
+        // exists (EEXIST), closing the TOCTOU window on the happy path.
+        match std::fs::DirBuilder::new().mode(0o700).create(&control_dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                // Race: directory already exists (e.g. attacker or previous run).
+                // Verify and correct permissions, then warn.
+                let _ =
+                    std::fs::set_permissions(&control_dir, std::fs::Permissions::from_mode(0o700));
+                output::log_verbose(
+                    1,
+                    &format!(
+                        "ControlMaster dir already existed (TOCTOU risk): {}",
+                        control_dir.display()
+                    ),
+                );
+            }
+            Err(_) => {
+                // Cannot create directory; control multiplexing will simply fail
+                // later when ssh tries to use the ControlPath.
+            }
+        }
 
         // Fix 3: hash user@host:port to avoid special chars and ambiguous filenames.
         let hash = control_path_hash(user, host, port);
-        let control_path = control_dir.join(format!("cm-{hash}-{}", std::process::id()));
+        let control_path = control_dir.join(format!("cm-{hash}-{pid}"));
 
         let mut ssh_opts = vec![
             "-o".to_string(),
@@ -163,9 +187,8 @@ impl SshClient {
             let stderr = String::from_utf8_lossy(&output.stderr).to_string();
             let code = output.status.code().unwrap_or(1);
 
-            // Fix 6: user-facing error messages use a generic label; the raw command
-            // is only emitted to stderr at debug level so secrets in commands don't leak.
-            eprintln!("[ssh debug] remote command on {}: {command}", self.target);
+            // Only emit the raw command under -v; it may contain secrets (e.g. -e KEY=VAL).
+            output::log_verbose(1, &format!("remote command on {}: {command}", self.target));
 
             if !check {
                 return Err(DeployerError::Ssh(SshError::Command {
@@ -346,20 +369,37 @@ impl SshClient {
         cmd.arg(&remote_cmd);
 
         let output = self.runner.run_with_stdin(&mut cmd, content).map_err(|e| {
-            DeployerError::Ssh(SshError::General(format!(
-                "Failed to write {remote_path}: {e}"
-            )))
+            // Full path is logged at -v only; the returned error omits it so it
+            // does not leak into aggregate logs where the path may be sensitive.
+            output::log_verbose(
+                1,
+                &format!(
+                    "remote write failed for {remote_path} on {}: {e}",
+                    self.target
+                ),
+            );
+            DeployerError::Ssh(SshError::General(
+                "remote file write failed: ssh spawn error".to_string(),
+            ))
         })?;
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr).to_string();
             let code = output.status.code().unwrap_or(1);
+            output::log_verbose(
+                1,
+                &format!(
+                    "remote write failed for {remote_path} on {}\nExit code: {code}\nStderr: {stderr}",
+                    self.target
+                ),
+            );
             output::log_error(&format!(
-                "Failed to write {remote_path} on {}\nExit code: {code}\nStderr: {stderr}",
+                "Failed to write remote file on {}\nExit code: {code}\nStderr: {stderr}",
                 self.target
             ));
             return Err(DeployerError::Ssh(SshError::General(format!(
-                "Failed to write {remote_path}: {stderr}"
+                "remote file write failed on {}: exit {code}",
+                self.target
             ))));
         }
 
@@ -477,6 +517,10 @@ mod tests {
     use super::*;
     use crate::test_utils::{mock_ssh_client, MockCommandRunner, MockResponse};
 
+    // Serializes tests that touch the per-PID control directory so they don't
+    // race each other when `cargo test` runs them in parallel.
+    static CONTROL_DIR_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn test_ssh_client_creation() {
         let mock = MockCommandRunner::new(vec![]);
@@ -560,25 +604,59 @@ mod tests {
         );
     }
 
-    // Fix 2 test: control dir must be created with mode 0o700.
+    // Fix 2 / #45 test: control dir is created with mode 0o700 via atomic mkdir.
     #[test]
     fn test_control_dir_permissions() {
-        // Build a client so the dir creation code runs.
+        let _guard = CONTROL_DIR_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+
         let mock = MockCommandRunner::new(vec![]);
         let _client = SshClient::with_runner("test-host", "deploy", 22, None, true, Box::new(mock));
 
-        let control_dir = std::path::Path::new("/tmp/homelab-deployer-ssh");
+        // The control dir path is /tmp/homelab-deployer-ssh-<pid>.
+        let control_dir =
+            std::path::PathBuf::from(format!("/tmp/homelab-deployer-ssh-{}", process::id()));
         if control_dir.exists() {
-            let meta = std::fs::metadata(control_dir).expect("metadata");
+            let meta = std::fs::metadata(&control_dir).expect("metadata");
             let mode = meta.permissions().mode() & 0o777;
             assert_eq!(
                 mode, 0o700,
                 "control dir must have mode 0o700, got {mode:o}"
             );
         }
-        // If the dir doesn't exist (e.g. /tmp is read-only in CI), we skip — the
-        // create + set_permissions code path is tested by the assertion above when
-        // the dir can be created.
+        // If the dir doesn't exist (e.g. /tmp is read-only in CI), we skip.
+    }
+
+    // #45 test: when an attacker pre-creates the per-PID control dir with lax
+    // permissions, the client corrects them to 0o700 before using it.
+    #[test]
+    fn test_control_dir_preexisting_wrong_perms_corrected() {
+        use std::fs;
+
+        let _guard = CONTROL_DIR_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+
+        // Construct the path that with_runner will use for this process.
+        let control_dir =
+            std::path::PathBuf::from(format!("/tmp/homelab-deployer-ssh-{}", process::id()));
+
+        // Pre-create with loose permissions (simulating attacker or stale run).
+        let _ = fs::create_dir_all(&control_dir);
+        let _ = fs::set_permissions(&control_dir, fs::Permissions::from_mode(0o755));
+
+        // Constructing the client should detect AlreadyExists and correct permissions.
+        let mock = MockCommandRunner::new(vec![]);
+        let _client = SshClient::with_runner("test-host", "deploy", 22, None, true, Box::new(mock));
+
+        if control_dir.exists() {
+            let mode = fs::metadata(&control_dir)
+                .expect("metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(
+                mode, 0o700,
+                "control dir permissions must be corrected to 0o700, got {mode:o}"
+            );
+        }
     }
 
     // Fix 3 test: ControlPath filename contains no @, :, or other special chars,
@@ -1374,6 +1452,61 @@ mod tests {
 
         let recorded = calls.lock().unwrap();
         assert_eq!(recorded.len(), 4, "expected 4 calls (chown+chmod per file)");
+    }
+
+    // --- #43: log_verbose migration ---
+
+    // Verify that a failed run_remote does not embed the raw command in the
+    // returned error value (secrets in commands must not appear in default logs).
+    #[test]
+    fn test_run_remote_failure_error_excludes_raw_command() {
+        let (client, _) = mock_ssh_client(vec![MockResponse {
+            stdout: String::new(),
+            stderr: "permission denied".to_string(),
+            exit_code: 1,
+        }]);
+
+        let secret_cmd = "docker run -e DB_PASSWORD=s3cr3t myimage";
+        let result = client.run_remote(secret_cmd, true, false);
+        assert!(result.is_err());
+
+        let err_msg = result.unwrap_err().to_string();
+        assert!(
+            !err_msg.contains("s3cr3t"),
+            "#43: error must not contain secret from command; got: {err_msg}"
+        );
+        assert!(
+            !err_msg.contains("DB_PASSWORD"),
+            "#43: error must not contain env var name from command; got: {err_msg}"
+        );
+    }
+
+    // --- #44: path leakage in write_remote_file errors ---
+
+    // Verify that a write_remote_file failure does not embed the remote path
+    // in the returned error value (path may contain sensitive directory names).
+    #[test]
+    fn test_write_remote_file_error_does_not_leak_path() {
+        let (client, _) = mock_ssh_client(vec![MockResponse {
+            stdout: String::new(),
+            stderr: "permission denied".to_string(),
+            exit_code: 1,
+        }]);
+
+        // Path with a secret-ish substring.
+        let secret_path = "/etc/customer-id-ABC123/private.key";
+        let result = client.write_remote_file("content", secret_path, 0o600);
+        assert!(result.is_err());
+
+        let err_msg = result.unwrap_err().to_string();
+        assert!(
+            !err_msg.contains("ABC123"),
+            "#44: error must not contain secret path substring; got: {err_msg}"
+        );
+        assert!(
+            !err_msg.contains(secret_path),
+            "#44: error must not contain full remote path; got: {err_msg}"
+        );
     }
 }
 
