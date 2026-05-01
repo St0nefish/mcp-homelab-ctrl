@@ -1,4 +1,4 @@
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::config::CommandSshHealthcheck;
 use crate::error::{DeployerError, SshError};
@@ -27,16 +27,45 @@ impl Healthcheck for CommandSshHealthcheckRunner<'_> {
         output::log_step(&format!("Running healthcheck on {}...", self.ssh.target()));
         let start = Instant::now();
 
+        // #78: retries=0 would silently skip all attempts. Clamp to at least 1
+        // so the first probe always runs.
+        let retries = if self.config.retries == 0 {
+            output::log_warn(
+                "healthcheck retries=0 is invalid; clamping to 1 to run at least one probe",
+            );
+            1u32
+        } else {
+            self.config.retries
+        };
+
         if self.config.start_period > 0 {
             output::log_info(&format!(
                 "Waiting {}s before first check...",
                 self.config.start_period
             ));
-            std::thread::sleep(std::time::Duration::from_secs(self.config.start_period));
+            std::thread::sleep(Duration::from_secs(self.config.start_period));
         }
 
+        // #110: compute deadline so the retry interval is capped and we never
+        // wait longer than the configured timeout.
+        let timeout = Duration::from_secs(self.config.timeout);
+        let deadline = start + timeout;
+
         let mut last_error = String::new();
-        for attempt in 0..self.config.retries {
+        for attempt in 0..retries {
+            // Check deadline before issuing the probe.
+            if Instant::now() >= deadline {
+                let duration = start.elapsed().as_secs_f64();
+                return Ok(HealthcheckResult {
+                    healthy: false,
+                    message: format!(
+                        "SSH command healthcheck exceeded timeout of {}s",
+                        self.config.timeout
+                    ),
+                    duration_seconds: duration,
+                });
+            }
+
             match self.ssh.run_remote(&self.config.command, true, true) {
                 Ok(_) => {
                     let duration = start.elapsed().as_secs_f64();
@@ -57,26 +86,42 @@ impl Healthcheck for CommandSshHealthcheckRunner<'_> {
                 }
                 Err(e) => {
                     last_error = e.to_string();
-                    if attempt < self.config.retries - 1 {
+                    if attempt < retries - 1 {
                         output::log_info(&format!(
                             "Healthcheck attempt {}/{} failed, retrying in {}s...",
                             attempt + 1,
-                            self.config.retries,
+                            retries,
                             self.config.interval
                         ));
-                        std::thread::sleep(std::time::Duration::from_secs(self.config.interval));
+                        // #110: cap the sleep so we never exceed the overall deadline.
+                        let now = Instant::now();
+                        let sleep_end =
+                            (now + Duration::from_secs(self.config.interval)).min(deadline);
+                        if sleep_end > now {
+                            std::thread::sleep(sleep_end - now);
+                        }
                     }
                 }
             }
         }
 
+        // Post-loop: check whether we hit the deadline or exhausted retries.
+        if Instant::now() >= deadline {
+            let duration = start.elapsed().as_secs_f64();
+            return Ok(HealthcheckResult {
+                healthy: false,
+                message: format!(
+                    "SSH command healthcheck exceeded timeout of {}s",
+                    self.config.timeout
+                ),
+                duration_seconds: duration,
+            });
+        }
+
         let duration = start.elapsed().as_secs_f64();
         Ok(HealthcheckResult {
             healthy: false,
-            message: format!(
-                "SSH command failed after {} attempts: {last_error}",
-                self.config.retries
-            ),
+            message: format!("SSH command failed after {retries} attempts: {last_error}"),
             duration_seconds: duration,
         })
     }
@@ -221,5 +266,86 @@ mod tests {
         );
         let hc = result.unwrap();
         assert!(!hc.healthy);
+    }
+
+    // --- #78: retries=0 must run at least one probe, not silently skip -------
+
+    #[test]
+    fn test_retries_zero_clamped_runs_once_and_reports_unhealthy() {
+        // retries=0 must be clamped to 1; the single probe fails → unhealthy.
+        let (ssh, calls) = mock_ssh_client(vec![err_response()]);
+        let config = make_config("false", 0, 0, 0);
+        let runner = CommandSshHealthcheckRunner::new(config, &ssh);
+        let result = runner.check().unwrap();
+        assert!(
+            !result.healthy,
+            "retries=0 should report unhealthy after one probe, got healthy=true"
+        );
+        assert_eq!(
+            calls.lock().unwrap().len(),
+            1,
+            "exactly one SSH call expected when retries=0 is clamped to 1"
+        );
+    }
+
+    #[test]
+    fn test_retries_zero_clamped_passes_when_command_succeeds() {
+        let (ssh, _calls) = mock_ssh_client(vec![ok_response()]);
+        let config = make_config("true", 0, 0, 0);
+        let runner = CommandSshHealthcheckRunner::new(config, &ssh);
+        let result = runner.check().unwrap();
+        assert!(
+            result.healthy,
+            "retries=0 (clamped to 1) with succeeding command should be healthy"
+        );
+    }
+
+    // --- #110: interval must be capped by overall deadline -------------------
+
+    #[test]
+    fn test_deadline_caps_interval_sleep() {
+        // timeout=1, interval=60: sleep between retries must be capped so the
+        // whole check finishes within ~1s, not 60s.
+        let (ssh, _calls) = mock_ssh_client(vec![err_response(), err_response(), err_response()]);
+        let config = CommandSshHealthcheck {
+            command: "false".to_string(),
+            timeout: 1,
+            retries: 3,
+            interval: 60,
+            start_period: 0,
+        };
+        let wall_start = Instant::now();
+        let runner = CommandSshHealthcheckRunner::new(config, &ssh);
+        let result = runner.check().unwrap();
+        let elapsed = wall_start.elapsed().as_secs_f64();
+
+        assert!(!result.healthy, "should be unhealthy after timeout/retries");
+        // Allow generous headroom (3 s) to avoid flakiness on slow CI.
+        assert!(
+            elapsed < 3.0,
+            "interval=60 should have been capped by timeout=1, took {elapsed:.2}s"
+        );
+    }
+
+    #[test]
+    fn test_timeout_exceeded_message() {
+        // timeout=0 means deadline is already passed before any probe; the
+        // deadline check at loop entry fires immediately.
+        let (ssh, _calls) = mock_ssh_client(vec![]);
+        let config = CommandSshHealthcheck {
+            command: "false".to_string(),
+            timeout: 0,
+            retries: 5,
+            interval: 0,
+            start_period: 0,
+        };
+        let runner = CommandSshHealthcheckRunner::new(config, &ssh);
+        let result = runner.check().unwrap();
+        assert!(!result.healthy, "expected unhealthy on immediate timeout");
+        assert!(
+            result.message.to_lowercase().contains("timeout"),
+            "expected 'timeout' in message, got: {}",
+            result.message
+        );
     }
 }
