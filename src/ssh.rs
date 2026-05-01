@@ -846,6 +846,33 @@ mod tests {
         }
     }
 
+    // #113: probe mode (classify_error=false) must not produce verbose log noise.
+    // We verify that even a stat-style probe that exits non-zero doesn't classify
+    // the error as Connection (which would only happen on the classify_error=true path).
+    // The absence of verbose output is enforced structurally: log_verbose is only
+    // called inside the classify_error=true branch.
+    #[test]
+    fn test_run_remote_probe_does_not_produce_connection_classification() {
+        // Simulate the stat probe used by prepare_directory: exits 1 when dir absent.
+        let (client, _) = mock_ssh_client(vec![MockResponse {
+            stdout: String::new(),
+            stderr: String::new(),
+            exit_code: 1,
+        }]);
+
+        let result = client.run_remote(
+            "stat -c '%U\\t%G\\t%a' /nonexistent 2>/dev/null",
+            true,
+            false,
+        );
+        assert!(result.is_err(), "probe must return Err on non-zero exit");
+        // Must be SshError::Command, never SshError::Connection (no classification in probe mode)
+        match result.unwrap_err() {
+            crate::error::DeployerError::Ssh(crate::error::SshError::Command { .. }) => {}
+            other => panic!("#113: probe mode must return Command not Connection; got {other:?}"),
+        }
+    }
+
     // #89: strict mode (classify_error=true) must classify exit 255 as Connection.
     #[test]
     fn test_run_remote_strict_mode_exit255_classified_as_connection() {
