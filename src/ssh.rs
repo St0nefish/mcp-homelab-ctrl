@@ -165,11 +165,26 @@ impl SshClient {
         &self.target
     }
 
+    /// Run a remote command over SSH.
+    ///
+    /// # Parameters
+    ///
+    /// - `command`: the shell command to execute on the remote host.
+    /// - `hide_output`: when `true`, stdout is not printed to the local terminal.
+    /// - `classify_error`: controls how a non-zero exit is handled:
+    ///   - `false` — "probe" mode.  Returns [`SshError::Command`] for **any** non-zero
+    ///     exit (including exit 255).  No `log_error` is emitted and the verbose
+    ///     command log is suppressed.  Use this when failure is expected (e.g. `stat`
+    ///     probes, existence checks).
+    ///   - `true` — "strict" mode.  Exit 255 is classified as [`SshError::Connection`]
+    ///     (unreachable host) and any other non-zero exit as [`SshError::Command`].
+    ///     `log_error` is called before returning so the error appears in normal output.
+    ///     Use this for every command where failure is unexpected.
     pub fn run_remote(
         &self,
         command: &str,
         hide_output: bool,
-        check: bool,
+        classify_error: bool,
     ) -> Result<String, DeployerError> {
         let mut cmd = Command::new("ssh");
         for opt in &self.ssh_opts {
@@ -187,10 +202,8 @@ impl SshClient {
             let stderr = String::from_utf8_lossy(&output.stderr).to_string();
             let code = output.status.code().unwrap_or(1);
 
-            // Only emit the raw command under -v; it may contain secrets (e.g. -e KEY=VAL).
-            output::log_verbose(1, &format!("remote command on {}: {command}", self.target));
-
-            if !check {
+            if !classify_error {
+                // Probe mode: return a plain Command error, no log, no verbose noise.
                 return Err(DeployerError::Ssh(SshError::Command {
                     message: format!(
                         "Remote command failed on {}\nExit code: {code}\nStderr: {stderr}",
@@ -200,6 +213,9 @@ impl SshClient {
                     stderr,
                 }));
             }
+
+            // Strict mode: log the raw command at -v (may contain secrets).
+            output::log_verbose(1, &format!("remote command on {}: {command}", self.target));
 
             let err = if code == 255 {
                 SshError::Connection {
@@ -805,14 +821,62 @@ mod tests {
 
     // --- run_remote ---
 
+    // #89: probe mode (classify_error=false) must never emit verbose log even on failure.
+    // We can't directly observe the verbose call, but we can confirm the result type is
+    // SshError::Command (not Connection) and that the call returns Err.
     #[test]
-    fn test_run_remote_exit255_check_true_gives_connection_error() {
+    fn test_run_remote_probe_mode_returns_command_error_no_classification() {
+        let (client, _) = mock_ssh_client(vec![MockResponse {
+            stdout: String::new(),
+            stderr: "no such file".to_string(),
+            exit_code: 1,
+        }]);
+
+        // classify_error=false → SshError::Command regardless of exit code
+        let result = client.run_remote("stat /nonexistent", true, false);
+        assert!(result.is_err());
+        match result.unwrap_err() {
+            crate::error::DeployerError::Ssh(crate::error::SshError::Command {
+                returncode,
+                ..
+            }) => {
+                assert_eq!(returncode, 1);
+            }
+            other => panic!("expected SshError::Command in probe mode, got {other:?}"),
+        }
+    }
+
+    // #89: strict mode (classify_error=true) must classify exit 255 as Connection.
+    #[test]
+    fn test_run_remote_strict_mode_exit255_classified_as_connection() {
+        let (client, _) = mock_ssh_client(vec![MockResponse {
+            stdout: String::new(),
+            stderr: "ssh: connect to host test-host port 22: Connection refused".to_string(),
+            exit_code: 255,
+        }]);
+
+        let result = client.run_remote("uptime", true, true);
+        assert!(result.is_err());
+        match result.unwrap_err() {
+            crate::error::DeployerError::Ssh(crate::error::SshError::Connection {
+                returncode,
+                ..
+            }) => {
+                assert_eq!(returncode, 255);
+            }
+            other => panic!("expected SshError::Connection in strict mode, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_run_remote_exit255_classify_error_true_gives_connection_error() {
         let (client, _) = mock_ssh_client(vec![MockResponse {
             stdout: String::new(),
             stderr: "Connection refused".to_string(),
             exit_code: 255,
         }]);
 
+        // classify_error=true (strict mode): exit 255 → SshError::Connection
         let result = client.run_remote("echo hi", true, true);
         assert!(result.is_err());
         match result.unwrap_err() {
@@ -822,13 +886,14 @@ mod tests {
     }
 
     #[test]
-    fn test_run_remote_non255_check_true_gives_command_error() {
+    fn test_run_remote_non255_classify_error_true_gives_command_error() {
         let (client, _) = mock_ssh_client(vec![MockResponse {
             stdout: String::new(),
             stderr: "not found".to_string(),
             exit_code: 127,
         }]);
 
+        // classify_error=true (strict mode): non-255 → SshError::Command
         let result = client.run_remote("bad-cmd", true, true);
         assert!(result.is_err());
         match result.unwrap_err() {
@@ -838,8 +903,8 @@ mod tests {
     }
 
     #[test]
-    fn test_run_remote_check_false_exit255_gives_command_error_not_connection() {
-        // When check=false, even exit 255 should give SshError::Command (no Connection check).
+    fn test_run_remote_classify_error_false_exit255_gives_command_error_not_connection() {
+        // classify_error=false (probe mode): even exit 255 returns SshError::Command (no classification).
         let (client, _) = mock_ssh_client(vec![MockResponse {
             stdout: String::new(),
             stderr: "Connection refused".to_string(),
