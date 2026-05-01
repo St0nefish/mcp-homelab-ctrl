@@ -193,8 +193,15 @@ impl<'a> BtrfsManager<'a> {
             .lines()
             .filter_map(|line| {
                 let line = line.trim();
-                // Extract the last whitespace-separated token (the relative path).
-                let name = line.split_whitespace().last()?;
+                // `btrfs subvolume list` output format:
+                //   ID 258 gen 42 top level 256 path some/path with spaces
+                // We split on the literal token " path " (with surrounding spaces) and
+                // take everything after it.  This correctly handles subvolume paths that
+                // contain spaces, unlike split_whitespace().last() which would only return
+                // the last space-delimited word.
+                //
+                // Fix #157 R1#9: replace split_whitespace().last() with split_once(" path ")
+                let name = line.split_once(" path ").map(|(_, p)| p.trim())?;
                 // Strip any leading directory component (e.g. ".snapshots/")
                 let name = name.rsplit('/').next().unwrap_or(name);
                 if name.starts_with(&expected_prefix) {
@@ -242,10 +249,12 @@ impl<'a> BtrfsManager<'a> {
             .unwrap_or_default();
 
         // Collect nested subvolume paths (relative to the filesystem root).
+        // Use split_once(" path ") instead of split_whitespace().last() so that subvolume
+        // paths containing spaces are captured in full (Fix #157 R1#9).
         let mut nested: Vec<String> = list_output
             .lines()
             .filter_map(|line| {
-                let token = line.split_whitespace().last()?;
+                let token = line.split_once(" path ").map(|(_, p)| p.trim())?;
                 if token.is_empty() {
                     None
                 } else {
@@ -299,6 +308,10 @@ impl<'a> BtrfsManager<'a> {
     ///   4. Delete the old (formerly-live) subvolume tree after the swap succeeds.
     fn rollback_one(&self, snapshot_id: &str) -> Result<(), DeployerError> {
         // Extract subvolume path: /data/myapp/.snapshots/deploy-xxx -> /data/myapp
+        //
+        // Fix #150: this split is unambiguous only when the subvolume path itself does not
+        // contain "/.snapshots".  SubvolumeConfig::validate() enforces that constraint at
+        // config load time, so by the time we reach this point it is guaranteed to hold.
         let parts: Vec<&str> = snapshot_id.rsplitn(2, "/.snapshots/").collect();
         if parts.len() != 2 {
             return Err(DeployerError::Btrfs(format!(
@@ -490,6 +503,26 @@ impl StorageManager for BtrfsManager<'_> {
         Ok(())
     }
 
+    /// Create a single read-only snapshot of `subvolume` using the given `snapshot_suffix`.
+    ///
+    /// Returns the full path of the created snapshot on success.
+    fn snapshot_one(
+        &self,
+        subvolume: &SubvolumeConfig,
+        snapshot_suffix: &str,
+    ) -> Result<String, DeployerError> {
+        let snapshot_path = format!("{}/.snapshots/{}", subvolume.path, snapshot_suffix);
+        let src_quoted = shlex::try_quote(&subvolume.path)
+            .unwrap_or(std::borrow::Cow::Borrowed(&subvolume.path));
+        let dst_quoted =
+            shlex::try_quote(&snapshot_path).unwrap_or(std::borrow::Cow::Borrowed(&snapshot_path));
+        let cmd = format!("sudo btrfs subvolume snapshot -r {src_quoted} {dst_quoted}");
+        self.ssh.run_remote(&cmd, true, true).map_err(|e| {
+            DeployerError::Btrfs(format!("Failed to create snapshot {snapshot_path}: {e}"))
+        })?;
+        Ok(snapshot_path)
+    }
+
     fn snapshot(&self, prefix: &str, build_id: &str) -> Result<Vec<String>, DeployerError> {
         if self.subvolumes.is_empty() {
             return Ok(Vec::new());
@@ -503,31 +536,64 @@ impl StorageManager for BtrfsManager<'_> {
         };
         let snapshot_suffix = format!("{prefix}-{build_id_safe}-{timestamp}");
 
-        let mut created = Vec::new();
         output::log_step(&format!("Creating Btrfs snapshots ({snapshot_suffix})..."));
 
+        // Fix #138: create-all-then-fail strategy for multi-subvolume snapshots.
+        //
+        // Instead of returning early (with `?`) on the first failure — which would orphan
+        // any snapshots already created — we attempt all subvolumes, collect results, and
+        // only then decide whether to succeed or roll back.  On failure we delete every
+        // snapshot that was successfully created (best-effort compensating cleanup) before
+        // returning a single error that names all failing subvolumes and their errors.
+        let mut created: Vec<String> = Vec::new();
+        let mut errors: Vec<(String, String)> = Vec::new();
+
         for subvolume in &self.subvolumes {
-            if !self.subvolume_exists(&subvolume.path)? {
-                output::log_warn(&format!(
-                    "  Subvolume {} does not exist, skipping snapshot",
-                    subvolume.path
-                ));
-                continue;
+            match self.subvolume_exists(&subvolume.path) {
+                Ok(false) => {
+                    output::log_warn(&format!(
+                        "  Subvolume {} does not exist, skipping snapshot",
+                        subvolume.path
+                    ));
+                    continue;
+                }
+                Err(e) => {
+                    errors.push((subvolume.path.clone(), e.to_string()));
+                    continue;
+                }
+                Ok(true) => {}
             }
 
-            let snapshot_path = format!("{}/.snapshots/{}", subvolume.path, snapshot_suffix);
-            let src_quoted = shlex::try_quote(&subvolume.path)
-                .unwrap_or(std::borrow::Cow::Borrowed(&subvolume.path));
-            let dst_quoted = shlex::try_quote(&snapshot_path)
-                .unwrap_or(std::borrow::Cow::Borrowed(&snapshot_path));
-            let cmd = format!("sudo btrfs subvolume snapshot -r {src_quoted} {dst_quoted}");
+            match self.snapshot_one(subvolume, &snapshot_suffix) {
+                Ok(path) => {
+                    output::log_info(&format!("  {path}"));
+                    created.push(path);
+                }
+                Err(e) => {
+                    errors.push((subvolume.path.clone(), e.to_string()));
+                }
+            }
+        }
 
-            self.ssh.run_remote(&cmd, true, true).map_err(|e| {
-                DeployerError::Btrfs(format!("Failed to create snapshot {snapshot_path}: {e}"))
-            })?;
-
-            created.push(snapshot_path.clone());
-            output::log_info(&format!("  {snapshot_path}"));
+        if !errors.is_empty() {
+            // Best-effort: delete snapshots we already created so they are not orphaned.
+            for snap in &created {
+                if let Err(e) = self.delete_subvolume_tree(snap) {
+                    output::log_warn(&format!(
+                        "  Snapshot cleanup failed for {snap} during error rollback: {e}"
+                    ));
+                }
+            }
+            return Err(DeployerError::Btrfs(format!(
+                "Snapshot failed for subvolume(s) [{}]; rolled back created [{}]: {:?}",
+                errors
+                    .iter()
+                    .map(|(p, _)| p.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                created.join(", "),
+                errors,
+            )));
         }
 
         Ok(created)
@@ -1506,5 +1572,91 @@ ID 261 gen 46 top level 256 path data/myapp.old/.snapshots\n";
             }
             other => panic!("expected Btrfs error, got {other:?}"),
         }
+    }
+
+    // --- #157 R1#9: list parsing with spaces in subvolume path ---
+
+    /// Fix #157 R1#9: a `btrfs subvolume list` line whose path component contains spaces
+    /// must be parsed in full — split_whitespace().last() would truncate to the final word.
+    #[test]
+    fn test_list_snapshots_path_with_spaces_parsed_correctly() {
+        // The path after "path " contains a space: "deploy-a 20240101T000000"
+        let btrfs_output = "ID 258 gen 42 top level 256 path .snapshots/deploy-a 20240101T000000\n";
+        let (ssh, _) = mock_ssh_client(vec![ok(btrfs_output)]);
+        let mgr = BtrfsManager::new(&ssh, vec![subvol()], None);
+        let snaps = mgr.list_snapshots("/data/myapp", "deploy");
+        assert_eq!(snaps.len(), 1, "expected one snapshot: {:?}", snaps);
+        assert!(
+            snaps[0].ends_with("deploy-a 20240101T000000"),
+            "full path including space should be captured: {}",
+            snaps[0]
+        );
+    }
+
+    // --- #138: multi-subvolume snapshot atomicity ---
+
+    fn subvol2() -> SubvolumeConfig {
+        SubvolumeConfig {
+            path: "/data/otherapp".into(),
+            owner: "deploy".into(),
+            group: "deploy".into(),
+        }
+    }
+
+    /// Fix #138: when subvol 1 succeeds and subvol 2 fails, the result is Err naming both,
+    /// and the cleanup attempt (delete_subvolume_tree) fires for subvol 1's snapshot.
+    #[test]
+    fn test_snapshot_first_succeeds_second_fails_rolls_back_created() {
+        // Call sequence:
+        //   0: subvolume_exists /data/myapp        → ok (exists)
+        //   1: btrfs subvolume snapshot -r ...     → ok (subvol 1 snapshot created)
+        //   2: subvolume_exists /data/otherapp     → ok (exists)
+        //   3: btrfs subvolume snapshot -r ...     → fail (subvol 2 snapshot fails)
+        //   4: findmnt for cleanup of subvol 1 snapshot (delete_subvolume_tree Fix #93)
+        //   5: btrfs subvolume list -o <snap1>     → empty (no nested)
+        //   6: btrfs subvolume delete <snap1>      → ok (cleanup succeeds)
+        let (ssh, calls) = mock_ssh_client(vec![
+            ok(""),  // subvolume_exists /data/myapp → exists
+            ok(""),  // snapshot /data/myapp → ok
+            ok(""),  // subvolume_exists /data/otherapp → exists
+            fail(1), // snapshot /data/otherapp → fail
+            ok("/"), // findmnt for cleanup (Fix #93)
+            ok(""),  // list nested of snap1 → empty
+            ok(""),  // delete snap1 root → ok
+        ]);
+        let mgr = BtrfsManager::new(&ssh, vec![subvol(), subvol2()], None);
+        let result = mgr.snapshot("deploy", "abc123");
+        assert!(result.is_err(), "should return Err when any subvol fails");
+        let err_msg = match result.unwrap_err() {
+            DeployerError::Btrfs(msg) => msg,
+            other => panic!("expected Btrfs error, got {other:?}"),
+        };
+        // Error must name the failing subvolume
+        assert!(
+            err_msg.contains("/data/otherapp"),
+            "error must name the failing subvolume: {err_msg}"
+        );
+        // Error must name the successfully-created (and now cleaned-up) snapshot
+        assert!(
+            err_msg.contains("/data/myapp"),
+            "error must name the rolled-back snapshot: {err_msg}"
+        );
+        // The cleanup delete must have been issued (7 calls total)
+        let recorded = calls.lock().unwrap();
+        assert_eq!(
+            recorded.len(),
+            7,
+            "expected 7 SSH calls (exists×2, snap×1, fail, findmnt, list, delete): {recorded:?}"
+        );
+        // call[6] must be `btrfs subvolume delete` for the orphaned snapshot
+        let cleanup_cmd = recorded[6].last().unwrap();
+        assert!(
+            cleanup_cmd.contains("btrfs subvolume delete"),
+            "call[6] must be the compensating delete: {cleanup_cmd}"
+        );
+        assert!(
+            cleanup_cmd.contains("/data/myapp/.snapshots/"),
+            "compensating delete must target subvol 1's snapshot: {cleanup_cmd}"
+        );
     }
 }

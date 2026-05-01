@@ -241,6 +241,21 @@ impl SubvolumeConfig {
             ))
             .into());
         }
+        // Fix #150: subvolume paths must not contain "/.snapshots" as a substring.
+        //
+        // The rollback parser uses `rsplitn(2, "/.snapshots/")` to extract the subvolume
+        // path from a snapshot ID.  If the subvolume path itself contains "/.snapshots",
+        // that split becomes ambiguous and the wrong prefix is returned.  Rejecting such
+        // paths at config load time prevents the parse from ever being reached with
+        // ambiguous input.
+        if self.path.contains("/.snapshots") {
+            return Err(ConfigError::Validation(format!(
+                "subvolumes[].path {:?} must not contain '/.snapshots' \
+                 (reserved for snapshot storage; choose a different path)",
+                self.path
+            ))
+            .into());
+        }
         if self.owner.is_empty() {
             return Err(
                 ConfigError::Validation("subvolumes[].owner must not be empty".into()).into(),
@@ -1952,6 +1967,35 @@ mod tests {
             group: "deploy".into(),
         };
         assert!(sv.validate().is_ok());
+    }
+
+    /// Fix #150: a subvolume path that contains "/.snapshots" is invalid because the
+    /// rollback parser uses rsplitn(2, "/.snapshots/") to extract the subvolume path from
+    /// a snapshot ID — if the subvolume path itself contains the delimiter, the split
+    /// becomes ambiguous.
+    #[test]
+    fn test_subvolume_path_containing_snapshots_is_invalid() {
+        let sv = SubvolumeConfig {
+            path: "/data/foo/.snapshots".into(),
+            owner: "deploy".into(),
+            group: "deploy".into(),
+        };
+        let err = sv.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("/.snapshots"),
+            "error should mention the offending component: {err}"
+        );
+    }
+
+    /// Fix #150: a subvolume path with "/.snapshots" in a deeper component is also invalid.
+    #[test]
+    fn test_subvolume_path_with_nested_snapshots_component_is_invalid() {
+        let sv = SubvolumeConfig {
+            path: "/data/foo/.snapshots/bar".into(),
+            owner: "deploy".into(),
+            group: "deploy".into(),
+        };
+        assert!(sv.validate().is_err());
     }
 
     #[test]
