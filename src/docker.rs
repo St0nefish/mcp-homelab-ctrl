@@ -904,12 +904,13 @@ mod tests {
             .unwrap();
         let recorded = calls.lock().unwrap();
         // The write_remote_file call carries the YAML in stdin (not args),
-        // but the SSH command arg contains the "cat >" remote cmd
+        // but the SSH command arg contains the `install -m … /dev/stdin`
+        // remote cmd (#72: atomic create-with-mode replaced cat>+chmod).
         let write_call = &recorded[0];
         let write_cmd = write_call.join(" ");
         assert!(
-            write_cmd.contains("cat >"),
-            "expected cat > in write call: {write_cmd}"
+            write_cmd.contains("install -m") && write_cmd.contains("/dev/stdin"),
+            "expected install -m … /dev/stdin in write call: {write_cmd}"
         );
     }
 
