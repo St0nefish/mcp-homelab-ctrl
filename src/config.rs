@@ -252,6 +252,18 @@ fn default_mode() -> String {
 
 impl DirectoryConfig {
     pub fn validate(&self) -> Result<(), DeployerError> {
+        if self.path.is_empty() {
+            return Err(
+                ConfigError::Validation("directories[].path must not be empty".into()).into(),
+            );
+        }
+        if !self.path.starts_with('/') {
+            return Err(ConfigError::Validation(format!(
+                "directories[].path {:?} must be an absolute path (start with /)",
+                self.path
+            ))
+            .into());
+        }
         if !is_valid_octal_mode(&self.mode) {
             return Err(ConfigError::Validation(format!(
                 "directories[].mode {:?} is invalid: must match ^[0-7]{{3,4}}$",
@@ -378,6 +390,16 @@ pub struct ZfsConfig {
     pub snapshots: SnapshotRetentionConfig,
 }
 
+impl ZfsConfig {
+    pub fn validate(&self) -> Result<(), DeployerError> {
+        for ds in &self.datasets {
+            ds.validate()?;
+        }
+        self.snapshots.validate()?;
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct BtrfsConfig {
     #[serde(default)]
@@ -497,10 +519,7 @@ impl ProjectConfig {
 
         // --- zfs ---
         if let Some(ref zfs) = self.zfs {
-            for ds in &zfs.datasets {
-                ds.validate()?;
-            }
-            zfs.snapshots.validate()?;
+            zfs.validate()?;
         }
 
         // --- btrfs ---
@@ -2008,6 +2027,125 @@ mod tests {
         assert!(
             err.contains(tmp.path().to_str().unwrap()),
             "ProjectConfig parse error should contain file path: {err}"
+        );
+    }
+
+    // =====================================================================
+    // #104 — ZfsConfig::validate() isolates dataset and snapshot validation
+    // =====================================================================
+
+    #[test]
+    fn test_zfs_config_keep_zero_fails_own_validate() {
+        let cfg = ZfsConfig {
+            datasets: vec![DatasetConfig {
+                name: "pool/app".into(),
+                mountpoint: "/pool/app".into(),
+                owner: "root".into(),
+                group: "root".into(),
+                properties: Default::default(),
+            }],
+            snapshots: SnapshotRetentionConfig {
+                keep: 0,
+                prefix: "deploy".to_string(),
+            },
+        };
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("keep") || err.contains("0"),
+            "ZfsConfig::validate should reject keep=0: {err}"
+        );
+    }
+
+    #[test]
+    fn test_zfs_config_invalid_dataset_name_fails_own_validate() {
+        let cfg = ZfsConfig {
+            datasets: vec![DatasetConfig {
+                name: "pool/with spaces".into(),
+                mountpoint: "/pool/app".into(),
+                owner: "root".into(),
+                group: "root".into(),
+                properties: Default::default(),
+            }],
+            snapshots: SnapshotRetentionConfig::default(),
+        };
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("name"),
+            "ZfsConfig::validate should propagate dataset name error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_zfs_config_valid_passes_own_validate() {
+        let cfg = ZfsConfig {
+            datasets: vec![DatasetConfig {
+                name: "pool/app".into(),
+                mountpoint: "/pool/app".into(),
+                owner: "root".into(),
+                group: "root".into(),
+                properties: Default::default(),
+            }],
+            snapshots: SnapshotRetentionConfig::default(),
+        };
+        assert!(cfg.validate().is_ok());
+    }
+
+    // =====================================================================
+    // #111 — DirectoryConfig requires absolute path
+    // =====================================================================
+
+    #[test]
+    fn test_directory_relative_path_is_invalid() {
+        let d = DirectoryConfig {
+            path: "relative/path".into(),
+            owner: "root".into(),
+            group: "root".into(),
+            mode: "755".into(),
+        };
+        let err = d.validate().unwrap_err().to_string();
+        assert!(err.contains("path"), "error should mention 'path': {err}");
+        assert!(
+            err.contains("absolute"),
+            "error should mention 'absolute': {err}"
+        );
+    }
+
+    #[test]
+    fn test_directory_empty_path_is_invalid() {
+        let d = DirectoryConfig {
+            path: String::new(),
+            owner: "root".into(),
+            group: "root".into(),
+            mode: "755".into(),
+        };
+        let err = d.validate().unwrap_err().to_string();
+        assert!(err.contains("path"), "error should mention 'path': {err}");
+    }
+
+    #[test]
+    fn test_directory_absolute_path_passes() {
+        let d = DirectoryConfig {
+            path: "/opt/myapp".into(),
+            owner: "deploy".into(),
+            group: "deploy".into(),
+            mode: "755".into(),
+        };
+        assert!(d.validate().is_ok());
+    }
+
+    #[test]
+    fn test_directory_relative_path_rejected_via_project_validate() {
+        let json = r#"{
+            "path": "/opt/test",
+            "directories": {
+                "paths": [{ "path": "data/myapp", "owner": "root", "group": "root" }]
+            }
+        }"#;
+        let config: ProjectConfig = serde_json::from_str(json).unwrap();
+        let err = config.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("path"),
+            "relative directory path should be rejected with path mention: {err}"
         );
     }
 }
