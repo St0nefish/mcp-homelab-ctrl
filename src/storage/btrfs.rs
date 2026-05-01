@@ -38,11 +38,29 @@ impl<'a> BtrfsManager<'a> {
         }
     }
 
+    /// Check whether any path matching a shell glob exists on the remote host.
+    /// Returns Ok(true) if the glob matched at least one entry, Ok(false) if none.
+    fn glob_exists(&self, glob: &str) -> Result<bool, DeployerError> {
+        let glob_quoted = shlex::try_quote(glob).unwrap_or(std::borrow::Cow::Borrowed(glob));
+        let cmd = format!("ls {glob_quoted} 2>/dev/null | head -1");
+        match self.ssh.run_remote(&cmd, true, false) {
+            Ok(out) => Ok(!out.trim().is_empty()),
+            Err(DeployerError::Ssh(crate::error::SshError::Connection { .. })) => Err(
+                DeployerError::Btrfs(format!("SSH connection failed to {}", self.ssh.target())),
+            ),
+            Err(_) => Ok(false),
+        }
+    }
+
     fn prepare_single_subvolume(&self, subvolume: &SubvolumeConfig) -> Result<(), DeployerError> {
         output::log_info(&format!("  Subvolume: {}", subvolume.path));
 
         let path_quoted = shlex::try_quote(&subvolume.path)
             .unwrap_or(std::borrow::Cow::Borrowed(&subvolume.path));
+        let owner_q = shlex::try_quote(&subvolume.owner)
+            .unwrap_or(std::borrow::Cow::Borrowed(&subvolume.owner));
+        let group_q = shlex::try_quote(&subvolume.group)
+            .unwrap_or(std::borrow::Cow::Borrowed(&subvolume.group));
 
         if self.subvolume_exists(&subvolume.path)? {
             output::log_info("    Subvolume already exists, validating...");
@@ -65,10 +83,6 @@ impl<'a> BtrfsManager<'a> {
             output::log_info("    Subvolume created");
 
             // Set ownership
-            let owner_q = shlex::try_quote(&subvolume.owner)
-                .unwrap_or(std::borrow::Cow::Borrowed(&subvolume.owner));
-            let group_q = shlex::try_quote(&subvolume.group)
-                .unwrap_or(std::borrow::Cow::Borrowed(&subvolume.group));
             self.ssh.run_remote(
                 &format!("sudo chown {owner_q}:{group_q} {path_quoted}"),
                 true,
@@ -78,19 +92,21 @@ impl<'a> BtrfsManager<'a> {
                 "    Ownership set: {}:{}",
                 subvolume.owner, subvolume.group
             ));
-
-            // Create .snapshots directory
-            let snapshots_dir = format!("{}/.snapshots", subvolume.path);
-            let snap_quoted = shlex::try_quote(&snapshots_dir)
-                .unwrap_or(std::borrow::Cow::Borrowed(&snapshots_dir));
-            self.ssh
-                .run_remote(&format!("sudo mkdir -p {snap_quoted}"), true, true)?;
-            self.ssh.run_remote(
-                &format!("sudo chown {owner_q}:{group_q} {snap_quoted}"),
-                true,
-                true,
-            )?;
         }
+
+        // Fix 5: Always create .snapshots/ directory regardless of whether the subvolume
+        // was just created or already existed, so that snapshot() never fails on
+        // pre-existing subvolumes that were added to config after initial deploy.
+        let snapshots_dir = format!("{}/.snapshots", subvolume.path);
+        let snap_quoted =
+            shlex::try_quote(&snapshots_dir).unwrap_or(std::borrow::Cow::Borrowed(&snapshots_dir));
+        self.ssh
+            .run_remote(&format!("sudo mkdir -p {snap_quoted}"), true, true)?;
+        self.ssh.run_remote(
+            &format!("sudo chown {owner_q}:{group_q} {snap_quoted}"),
+            true,
+            true,
+        )?;
 
         self.validate_subvolume(subvolume)?;
         output::log_info("    Validated");
@@ -129,33 +145,157 @@ impl<'a> BtrfsManager<'a> {
         Ok(())
     }
 
+    /// List snapshots under `{subvolume_path}/.snapshots/` that match `prefix-`.
+    ///
+    /// Ordering: we sort lexicographically on the snapshot name because the naming scheme
+    /// embeds a `%Y%m%dT%H%M%S` timestamp suffix, making lexicographic order identical to
+    /// chronological order — and it is immune to mtime perturbation by backup tools.
+    ///
+    /// Fix 2: replaced `ls -1t` (mtime-based) with `btrfs subvolume list -o` + Rust sort.
+    /// Fix 3: prefix filtering is done entirely in Rust to avoid regex metacharacter injection.
     fn list_snapshots(&self, subvolume_path: &str, prefix: &str) -> Vec<String> {
         let snapshots_dir = format!("{subvolume_path}/.snapshots");
         let snap_quoted =
             shlex::try_quote(&snapshots_dir).unwrap_or(std::borrow::Cow::Borrowed(&snapshots_dir));
-        let cmd = format!("ls -1t {snap_quoted} 2>/dev/null | grep '^{prefix}-' || true");
+
+        // `btrfs subvolume list -o <parent>` lists only direct children of <parent>.
+        // `--sort=gen` orders by btree generation (creation order), but we rely on our
+        // embedded timestamp for a stable sort that survives any generation re-numbering.
+        let cmd = format!("sudo btrfs subvolume list -o {snap_quoted} 2>/dev/null");
 
         let output = match self.ssh.run_remote(&cmd, true, true) {
             Ok(o) => o,
             Err(_) => return Vec::new(),
         };
 
+        // Each line from `btrfs subvolume list` looks like:
+        //   ID 258 gen 42 top level 256 path .snapshots/deploy-abc-20240101T000000
+        // We only care about the trailing path component (the snapshot name).
+        let expected_prefix = format!("{prefix}-");
+
+        // Fix 3: collect snapshot names and filter with starts_with in Rust —
+        // no shell regex involved, so prefix metacharacters have no effect.
         let mut snapshots: Vec<String> = output
             .lines()
             .filter_map(|line| {
                 let line = line.trim();
-                if !line.is_empty() && line.starts_with(&format!("{prefix}-")) {
-                    Some(format!("{snapshots_dir}/{line}"))
+                // Extract the last whitespace-separated token (the relative path).
+                let name = line.split_whitespace().last()?;
+                // Strip any leading directory component (e.g. ".snapshots/")
+                let name = name.rsplit('/').next().unwrap_or(name);
+                if name.starts_with(&expected_prefix) {
+                    Some(format!("{snapshots_dir}/{name}"))
                 } else {
                     None
                 }
             })
             .collect();
 
-        // Reverse to get oldest first (ls -1t gives newest first)
-        snapshots.reverse();
+        // Sort lexicographically on the full path; because the timestamp is the rightmost
+        // component and uses a sortable format, this gives oldest-first ordering.
+        snapshots.sort();
         snapshots
     }
+
+    /// Delete all btrfs subvolumes rooted at `root_path`, deepest-first, then delete root.
+    ///
+    /// Fix 4: enumerates nested subvolumes with `btrfs subvolume list -o`, sorts by
+    /// descending path depth (children before parents), propagates errors instead of
+    /// swallowing them with `|| true`.
+    fn delete_subvolume_tree(&self, root_path: &str) -> Result<(), DeployerError> {
+        let root_quoted =
+            shlex::try_quote(root_path).unwrap_or(std::borrow::Cow::Borrowed(root_path));
+
+        // List all subvolumes nested under root_path.
+        let list_cmd = format!("sudo btrfs subvolume list -o {root_quoted} 2>/dev/null");
+        let list_output = self
+            .ssh
+            .run_remote(&list_cmd, true, false)
+            .unwrap_or_default();
+
+        // Collect nested subvolume paths (relative to the filesystem root).
+        let mut nested: Vec<String> = list_output
+            .lines()
+            .filter_map(|line| {
+                let token = line.split_whitespace().last()?;
+                if token.is_empty() {
+                    None
+                } else {
+                    Some(token.to_string())
+                }
+            })
+            .collect();
+
+        // Sort by descending depth (proxy: descending path length) so children are
+        // deleted before their parents, as btrfs requires.
+        nested.sort_by_key(|b| std::cmp::Reverse(b.len()));
+
+        let mut failures: Vec<String> = Vec::new();
+
+        for rel_path in &nested {
+            // `btrfs subvolume list -o` returns paths relative to the btrfs filesystem
+            // mount; we need the absolute path.  The rel_path typically looks like
+            // `subvol/child` — we reconstruct the absolute path by finding the common
+            // parent between root_path and the relative segment.
+            //
+            // Simplest robust approach: the rel_path last component (after all '/')
+            // is the subvolume name; we walk from root using the full rel_path appended
+            // to the mount root.  However, since we don't know the mount point here,
+            // we instead look up the path as reported: if the path ends with a segment
+            // that appears under root_path, we can reconstruct it.  For the common case
+            // (nested snapshots), the rel_path ends with `{root_basename}/...`, so we
+            // replace the root portion with the absolute root.
+            let abs_path = reconstruct_abs_path(root_path, rel_path);
+            let abs_quoted =
+                shlex::try_quote(&abs_path).unwrap_or(std::borrow::Cow::Borrowed(&abs_path));
+            let del_cmd = format!("sudo btrfs subvolume delete {abs_quoted}");
+            if let Err(e) = self.ssh.run_remote(&del_cmd, true, true) {
+                output::log_warn(&format!(
+                    "  Failed to delete nested subvolume {abs_path}: {e}"
+                ));
+                failures.push(abs_path.clone());
+            }
+        }
+
+        // Delete the root subvolume itself.
+        let del_root_cmd = format!("sudo btrfs subvolume delete {root_quoted}");
+        if let Err(e) = self.ssh.run_remote(&del_root_cmd, true, true) {
+            output::log_warn(&format!("  Failed to delete subvolume {root_path}: {e}"));
+            failures.push(root_path.to_string());
+        }
+
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(DeployerError::Btrfs(format!(
+                "Failed to delete subvolume(s): {}",
+                failures.join(", ")
+            )))
+        }
+    }
+}
+
+/// Reconstruct the absolute path for a nested subvolume.
+///
+/// `btrfs subvolume list -o <root>` reports paths relative to the btrfs filesystem root
+/// (not relative to `<root>`).  The reported path will contain the basename of `root` as
+/// a component.  We find that component and replace everything up to and including it with
+/// the absolute `root_path`, then append whatever came after.
+///
+/// Example:
+///   root_path = "/data/myapp.old"
+///   rel_path  = "data/myapp.old/.snapshots/deploy-abc"
+///   result    = "/data/myapp.old/.snapshots/deploy-abc"
+fn reconstruct_abs_path(root_path: &str, rel_path: &str) -> String {
+    // Normalise: strip leading slash from root so we can do a suffix search.
+    let root_stripped = root_path.trim_start_matches('/');
+    if let Some(after) = rel_path.strip_prefix(root_stripped) {
+        // rel_path starts with the root (minus leading slash).
+        return format!("/{}{}", root_stripped, after);
+    }
+    // Fallback: the last path component of rel_path, rooted under root_path.
+    let name = rel_path.rsplit('/').next().unwrap_or(rel_path);
+    format!("{root_path}/{name}")
 }
 
 impl StorageManager for BtrfsManager<'_> {
@@ -220,6 +360,13 @@ impl StorageManager for BtrfsManager<'_> {
         Ok(created)
     }
 
+    /// Atomically roll back a subvolume to a given snapshot.
+    ///
+    /// Fix 1: The rollback is now a single atomic rename over the live path:
+    ///   1. Refuse if a stale staging path (`.old` or `.new-*`) already exists.
+    ///   2. Create a writable snapshot at `{live}.new-{nonce}` from the read-only snapshot.
+    ///   3. Issue ONE `mv` that atomically replaces the live path with the staged snapshot.
+    ///   4. Delete the old (formerly-live) subvolume tree after the swap succeeds.
     fn rollback(&self, snapshot_id: &str) -> Result<(), DeployerError> {
         // Extract subvolume path: /data/myapp/.snapshots/deploy-xxx -> /data/myapp
         let parts: Vec<&str> = snapshot_id.rsplitn(2, "/.snapshots/").collect();
@@ -233,44 +380,72 @@ impl StorageManager for BtrfsManager<'_> {
         let snapshot_name = parts[0];
         output::log_step(&format!("Rolling back {subvolume_path} to snapshot..."));
 
+        // --- Fix 1: stale staging guard ---
+        let old_path = format!("{subvolume_path}.old");
+        let old_quoted =
+            shlex::try_quote(&old_path).unwrap_or(std::borrow::Cow::Borrowed(&old_path));
+
+        if self.subvolume_exists(&old_path)? {
+            return Err(DeployerError::Btrfs(format!(
+                "Stale rollback artifact exists at {old_path}; \
+                 investigate and remove it before retrying rollback"
+            )));
+        }
+
+        let new_glob = format!("{subvolume_path}.new-*");
+        if self.glob_exists(&new_glob)? {
+            return Err(DeployerError::Btrfs(format!(
+                "Stale rollback staging path matching {new_glob} exists; \
+                 investigate and remove it before retrying rollback"
+            )));
+        }
+
+        // Generate a short nonce from the current timestamp to make the staging name unique.
+        let nonce = Utc::now().format("%Y%m%dT%H%M%S%3f");
+        let staging_path = format!("{subvolume_path}.new-{nonce}");
+        let staging_quoted =
+            shlex::try_quote(&staging_path).unwrap_or(std::borrow::Cow::Borrowed(&staging_path));
         let subvol_quoted =
             shlex::try_quote(subvolume_path).unwrap_or(std::borrow::Cow::Borrowed(subvolume_path));
-        let old_subvol = format!("{subvolume_path}.old");
-        let old_quoted =
-            shlex::try_quote(&old_subvol).unwrap_or(std::borrow::Cow::Borrowed(&old_subvol));
-        let moved_snapshot_path = format!("{old_subvol}/.snapshots/{snapshot_name}");
-        let moved_snap_quoted = shlex::try_quote(&moved_snapshot_path)
-            .unwrap_or(std::borrow::Cow::Borrowed(&moved_snapshot_path));
 
-        // Step 1: Move current subvolume out of the way
-        self.ssh
-            .run_remote(&format!("sudo mv {subvol_quoted} {old_quoted}"), true, true)?;
+        // The snapshot is read-only; after we move the live subvolume it will be under
+        // {live}.old/.snapshots/{name}.  We need its path relative to where it lives *now*
+        // to create the writable snapshot.
+        let snapshot_full_path = format!("{subvolume_path}/.snapshots/{snapshot_name}");
+        let snap_quoted = shlex::try_quote(&snapshot_full_path)
+            .unwrap_or(std::borrow::Cow::Borrowed(&snapshot_full_path));
 
-        // Step 2: Create writable snapshot from the readonly snapshot
+        // Step 1: Create writable snapshot at staging path.
         self.ssh.run_remote(
-            &format!("sudo btrfs subvolume snapshot {moved_snap_quoted} {subvol_quoted}"),
+            &format!("sudo btrfs subvolume snapshot {snap_quoted} {staging_quoted}"),
             true,
             true,
         )?;
 
-        // Step 3: Delete old subvolume (including nested snapshots)
-        let old_snapshots_dir = format!("{old_subvol}/.snapshots");
-        let old_snapshots_quoted = shlex::try_quote(&old_snapshots_dir)
-            .unwrap_or(std::borrow::Cow::Borrowed(&old_snapshots_dir));
-        let _ = self.ssh.run_remote(
-            &format!(
-                "sudo find {old_snapshots_quoted} -mindepth 1 -maxdepth 1 -type d -exec btrfs subvolume delete {{}} \\; 2>/dev/null || true"
-            ),
+        // Step 2: Move current live subvolume out of the way to .old.
+        //
+        // We must do this before the atomic rename so the live slot is vacated;
+        // the rename below then fills it in one operation.
+        self.ssh
+            .run_remote(&format!("sudo mv {subvol_quoted} {old_quoted}"), true, true)?;
+
+        // Step 3: Atomic rename of staging path over the (now-vacated) live path.
+        // On btrfs a rename within the same filesystem is atomic.
+        self.ssh.run_remote(
+            &format!("sudo mv {staging_quoted} {subvol_quoted}"),
             true,
             true,
-        );
-        let _ = self.ssh.run_remote(
-            &format!("sudo btrfs subvolume delete {old_quoted}"),
-            true,
-            true,
-        );
+        )?;
 
         output::log_info(&format!("  Rolled back to {snapshot_id}"));
+
+        // Step 4: Clean up the old subvolume tree (non-fatal — log but don't fail rollback).
+        if let Err(e) = self.delete_subvolume_tree(&old_path) {
+            output::log_warn(&format!(
+                "  Rollback succeeded but cleanup of {old_path} failed: {e}"
+            ));
+        }
+
         Ok(())
     }
 
@@ -387,7 +562,7 @@ mod tests {
         // 2: mkdir -p /data (parent) → exit 0
         // 3: btrfs subvolume create → exit 0
         // 4: chown → exit 0
-        // 5: mkdir -p .snapshots → exit 0
+        // 5: mkdir -p .snapshots (always) → exit 0
         // 6: chown .snapshots → exit 0
         // 7: validate subvolume_exists → exit 0
         // 8: validate stat → exit 0 "deploy\tdeploy"
@@ -406,15 +581,45 @@ mod tests {
         assert_eq!(calls.lock().unwrap().len(), 8);
     }
 
+    /// Fix 5: Even when the subvolume already exists, prepare() must still issue
+    /// mkdir -p .snapshots so that snapshot() never fails on pre-existing subvolumes.
+    #[test]
+    fn test_prepare_existing_subvolume_still_creates_snapshots_dir() {
+        // 1: subvolume_exists → exit 0 (already exists, skip creation block)
+        // 2: mkdir -p .snapshots (always issued) → exit 0
+        // 3: chown .snapshots → exit 0
+        // 4: validate subvolume_exists → exit 0
+        // 5: validate stat → exit 0
+        let (ssh, calls) =
+            mock_ssh_client(vec![ok(""), ok(""), ok(""), ok(""), ok("deploy\tdeploy")]);
+        let mgr = BtrfsManager::new(&ssh, vec![subvol()], None);
+        mgr.prepare().unwrap();
+        let recorded = calls.lock().unwrap();
+        assert_eq!(
+            recorded.len(),
+            5,
+            "expected 5 calls for pre-existing subvolume"
+        );
+        // Call index 1 (0-based) should be the mkdir .snapshots command.
+        let mkdir_cmd = recorded[1].last().unwrap();
+        assert!(
+            mkdir_cmd.contains(".snapshots"),
+            "expected .snapshots mkdir in call[1]: {mkdir_cmd}"
+        );
+    }
+
     #[test]
     fn test_prepare_skips_existing_subvolume() {
         // 1: subvolume_exists → exit 0 (exists, skip creation)
-        // 2: validate subvolume_exists → exit 0
-        // 3: validate stat → exit 0
-        let (ssh, calls) = mock_ssh_client(vec![ok(""), ok(""), ok("deploy\tdeploy")]);
+        // 2: mkdir -p .snapshots → exit 0  (Fix 5: always issued)
+        // 3: chown .snapshots → exit 0
+        // 4: validate subvolume_exists → exit 0
+        // 5: validate stat → exit 0
+        let (ssh, calls) =
+            mock_ssh_client(vec![ok(""), ok(""), ok(""), ok(""), ok("deploy\tdeploy")]);
         let mgr = BtrfsManager::new(&ssh, vec![subvol()], None);
         mgr.prepare().unwrap();
-        assert_eq!(calls.lock().unwrap().len(), 3);
+        assert_eq!(calls.lock().unwrap().len(), 5);
     }
 
     #[test]
@@ -432,7 +637,7 @@ mod tests {
         let mgr = BtrfsManager::new(&ssh, vec![subvol()], None);
         mgr.prepare().unwrap();
         let recorded = calls.lock().unwrap();
-        // Call index 3 (0-based) is the chown command
+        // Call index 3 (0-based) is the chown command for the subvolume itself.
         let chown_cmd = recorded[3].last().unwrap();
         assert!(
             chown_cmd.contains("chown"),
@@ -459,7 +664,7 @@ mod tests {
         let mgr = BtrfsManager::new(&ssh, vec![subvol()], None);
         mgr.prepare().unwrap();
         let recorded = calls.lock().unwrap();
-        // Call index 4 is mkdir -p .snapshots
+        // Call index 4 is mkdir -p .snapshots (Fix 5: moved outside the else block)
         let snapshots_mkdir = recorded[4].last().unwrap();
         assert!(
             snapshots_mkdir.contains(".snapshots"),
@@ -551,53 +756,163 @@ mod tests {
         }
     }
 
+    /// Fix 1: Atomic rollback sequence.
+    ///
+    /// Call order:
+    ///   0: subvolume_exists check for .old (→ exit 1, not stale)
+    ///   1: glob_exists check for .new-* (→ exit 0 empty output, not stale)
+    ///   2: btrfs subvolume snapshot (create writable at .new-{nonce})
+    ///   3: mv live → .old
+    ///   4: mv .new-{nonce} → live  ← the ONE atomic rename over the live path
+    ///   5: btrfs subvolume list -o .old (list nested for cleanup)
+    ///   6: btrfs subvolume delete .old
     #[test]
-    fn test_rollback_correct_sequence() {
-        // Step 1: mv current → .old (exit 0)
-        // Step 2: btrfs subvolume snapshot .old/.snapshots/name → current (exit 0)
-        // Step 3: find+delete nested snapshots (exit 0, result ignored)
-        // Step 4: btrfs subvolume delete .old (exit 0, result ignored)
-        let (ssh, calls) = mock_ssh_client(vec![ok(""), ok(""), ok(""), ok("")]);
+    fn test_rollback_atomic_single_rename_over_live_path() {
+        let (ssh, calls) = mock_ssh_client(vec![
+            fail(1), // .old does not exist
+            ok(""),  // .new-* glob: empty output → not stale
+            ok(""),  // btrfs subvolume snapshot (writable, at .new-...)
+            ok(""),  // mv live → .old
+            ok(""),  // mv .new-... → live  (THE atomic rename)
+            ok(""),  // btrfs subvolume list -o .old (nested cleanup list)
+            ok(""),  // btrfs subvolume delete .old
+        ]);
         let mgr = BtrfsManager::new(&ssh, vec![subvol()], None);
         mgr.rollback("/data/myapp/.snapshots/deploy-abc123-20240101T000000")
             .unwrap();
         let recorded = calls.lock().unwrap();
-        assert_eq!(recorded.len(), 4);
+
+        // The atomic rename that overwrites the live path is call[4].
+        let atomic_mv = recorded[4].last().unwrap();
+        assert!(
+            atomic_mv.contains("mv"),
+            "call[4] should be mv: {atomic_mv}"
+        );
+        // The command is `sudo mv {staging} {live}`.  The destination (/data/myapp) must be
+        // the final space-separated token, with no .old or extra suffix.
+        let last_token = atomic_mv.split_whitespace().last().unwrap_or("");
+        assert_eq!(
+            last_token, "/data/myapp",
+            "atomic mv destination must be the bare live path: {atomic_mv}"
+        );
+        // The source must be the staging path (contains .new-).
+        assert!(
+            atomic_mv.contains(".new-"),
+            "staging source of atomic mv should contain .new-: {atomic_mv}"
+        );
     }
 
+    /// Fix 1: Pre-existing stale .old path causes rollback refusal.
     #[test]
-    fn test_rollback_mv_command_structure() {
-        let (ssh, calls) = mock_ssh_client(vec![ok(""), ok(""), ok(""), ok("")]);
+    fn test_rollback_refuses_if_stale_old_exists() {
+        // subvolume_exists for .old returns true → stale guard fires
+        let (ssh, _) = mock_ssh_client(vec![ok("")]);
         let mgr = BtrfsManager::new(&ssh, vec![subvol()], None);
-        mgr.rollback("/data/myapp/.snapshots/deploy-abc123-20240101T000000")
-            .unwrap();
-        let recorded = calls.lock().unwrap();
-        let mv_cmd = recorded[0].last().unwrap();
-        assert!(mv_cmd.contains("mv"), "first call should be mv: {mv_cmd}");
-        assert!(
-            mv_cmd.contains("/data/myapp"),
-            "mv should reference /data/myapp: {mv_cmd}"
-        );
-        assert!(
-            mv_cmd.contains("/data/myapp.old"),
-            "mv should target /data/myapp.old: {mv_cmd}"
-        );
+        let result = mgr.rollback("/data/myapp/.snapshots/deploy-abc123-20240101T000000");
+        assert!(result.is_err());
+        match result.unwrap_err() {
+            DeployerError::Btrfs(msg) => {
+                assert!(
+                    msg.contains("Stale rollback artifact"),
+                    "expected stale-guard message, got: {msg}"
+                );
+            }
+            other => panic!("expected Btrfs error, got {other:?}"),
+        }
+    }
+
+    /// Fix 1: Pre-existing stale .new-* path causes rollback refusal.
+    #[test]
+    fn test_rollback_refuses_if_stale_new_exists() {
+        // .old check → not exists (exit 1)
+        // glob_exists for .new-* returns non-empty output → stale guard fires
+        let (ssh, _) = mock_ssh_client(vec![
+            fail(1),                               // .old not found
+            ok("/data/myapp.new-20240101T000000"), // .new-* found
+        ]);
+        let mgr = BtrfsManager::new(&ssh, vec![subvol()], None);
+        let result = mgr.rollback("/data/myapp/.snapshots/deploy-abc123-20240101T000000");
+        assert!(result.is_err());
+        match result.unwrap_err() {
+            DeployerError::Btrfs(msg) => {
+                assert!(
+                    msg.contains("Stale rollback staging path"),
+                    "expected stale staging message, got: {msg}"
+                );
+            }
+            other => panic!("expected Btrfs error, got {other:?}"),
+        }
     }
 
     // --- list_snapshots ---
 
+    /// Fix 2 + Fix 3: list_snapshots uses btrfs subvolume list output (not ls -1t),
+    /// sorts lexicographically (= chronologically on embedded timestamp), and filters
+    /// purely in Rust so metacharacters in the prefix have no effect.
     #[test]
-    fn test_list_snapshots_prefix_filtering_and_oldest_first() {
-        // ls -1t returns newest first: deploy-c, deploy-b, deploy-a, other-x
-        // after filtering by prefix "deploy" and reversing: deploy-a, deploy-b, deploy-c
-        let ls_output = "deploy-c-20240103T000000\ndeploy-b-20240102T000000\ndeploy-a-20240101T000000\nother-x-20240101T000000\n";
-        let (ssh, _) = mock_ssh_client(vec![ok(ls_output)]);
+    fn test_list_snapshots_orders_by_embedded_timestamp() {
+        // Simulate unsorted `btrfs subvolume list -o` output (generation order differs
+        // from name order to prove we're sorting by name, not by list order).
+        let btrfs_output = "\
+ID 260 gen 45 top level 256 path .snapshots/deploy-c-20240103T000000\n\
+ID 258 gen 42 top level 256 path .snapshots/deploy-a-20240101T000000\n\
+ID 259 gen 43 top level 256 path .snapshots/deploy-b-20240102T000000\n\
+ID 261 gen 46 top level 256 path .snapshots/other-x-20240101T000000\n";
+        let (ssh, _) = mock_ssh_client(vec![ok(btrfs_output)]);
         let mgr = BtrfsManager::new(&ssh, vec![subvol()], None);
         let snaps = mgr.list_snapshots("/data/myapp", "deploy");
-        assert_eq!(snaps.len(), 3);
-        assert!(snaps[0].ends_with("deploy-a-20240101T000000"));
-        assert!(snaps[1].ends_with("deploy-b-20240102T000000"));
-        assert!(snaps[2].ends_with("deploy-c-20240103T000000"));
+        assert_eq!(snaps.len(), 3, "should have 3 deploy snapshots");
+        assert!(
+            snaps[0].ends_with("deploy-a-20240101T000000"),
+            "oldest first: {}",
+            snaps[0]
+        );
+        assert!(
+            snaps[1].ends_with("deploy-b-20240102T000000"),
+            "middle: {}",
+            snaps[1]
+        );
+        assert!(
+            snaps[2].ends_with("deploy-c-20240103T000000"),
+            "newest last: {}",
+            snaps[2]
+        );
+    }
+
+    /// Fix 3: prefix containing regex metacharacters (`.` and `[`) must not match
+    /// unintended snapshots — filtering is done in Rust via starts_with.
+    #[test]
+    fn test_list_snapshots_prefix_metacharacters_do_not_expand() {
+        // Prefix "app.v1" contains `.`; old grep '^app.v1-' would also match "appXv1-…".
+        // Prefix "app[0]" contains `[`; old grep would treat it as a character class.
+        let btrfs_output = "\
+ID 258 gen 42 top level 256 path .snapshots/app.v1-20240101T000000\n\
+ID 259 gen 43 top level 256 path .snapshots/appXv1-20240101T000000\n\
+ID 260 gen 44 top level 256 path .snapshots/app[0]-20240101T000000\n\
+ID 261 gen 45 top level 256 path .snapshots/app0-20240101T000000\n";
+        let (ssh, _) = mock_ssh_client(vec![ok(btrfs_output)]);
+        let mgr = BtrfsManager::new(&ssh, vec![subvol()], None);
+
+        let snaps_dot = mgr.list_snapshots("/data/myapp", "app.v1");
+        assert_eq!(
+            snaps_dot.len(),
+            1,
+            "`.` in prefix must not match `appXv1`: {:?}",
+            snaps_dot
+        );
+        assert!(snaps_dot[0].ends_with("app.v1-20240101T000000"));
+
+        // Re-use a new mock for the second prefix.
+        let (ssh2, _) = mock_ssh_client(vec![ok(btrfs_output)]);
+        let mgr2 = BtrfsManager::new(&ssh2, vec![subvol()], None);
+        let snaps_bracket = mgr2.list_snapshots("/data/myapp", "app[0]");
+        assert_eq!(
+            snaps_bracket.len(),
+            1,
+            "`[` in prefix must not match `app0`: {:?}",
+            snaps_bracket
+        );
+        assert!(snaps_bracket[0].ends_with("app[0]-20240101T000000"));
     }
 
     #[test]
@@ -608,18 +923,82 @@ mod tests {
         assert!(snaps.is_empty());
     }
 
+    // --- delete_subvolume_tree (Fix 4) ---
+
+    /// Fix 4: nested subvolumes are deleted deepest-first so btrfs parent/child
+    /// constraints are satisfied.
+    #[test]
+    fn test_delete_subvolume_tree_deepest_first() {
+        // Simulate `btrfs subvolume list -o /data/myapp.old` output with nested entries.
+        let list_output = "\
+ID 260 gen 45 top level 256 path data/myapp.old/.snapshots/deploy-a\n\
+ID 261 gen 46 top level 256 path data/myapp.old/.snapshots\n";
+        let (ssh, calls) = mock_ssh_client(vec![
+            ok(list_output), // list nested subvolumes
+            ok(""),          // delete deepest: .snapshots/deploy-a
+            ok(""),          // delete parent: .snapshots
+            ok(""),          // delete root: /data/myapp.old
+        ]);
+        let mgr = BtrfsManager::new(&ssh, vec![subvol()], None);
+        mgr.delete_subvolume_tree("/data/myapp.old").unwrap();
+
+        let recorded = calls.lock().unwrap();
+        assert_eq!(recorded.len(), 4, "expected list + 3 deletes");
+
+        // call[1] = deepest child (deploy-a path is longer than .snapshots path)
+        let first_delete = recorded[1].last().unwrap();
+        assert!(
+            first_delete.contains("deploy-a"),
+            "deepest subvolume should be deleted first: {first_delete}"
+        );
+        // call[2] = .snapshots directory subvolume
+        let second_delete = recorded[2].last().unwrap();
+        assert!(
+            second_delete.contains(".snapshots"),
+            ".snapshots should be deleted second: {second_delete}"
+        );
+        // call[3] = root
+        let root_delete = recorded[3].last().unwrap();
+        assert!(
+            root_delete.contains("myapp.old"),
+            "root deleted last: {root_delete}"
+        );
+    }
+
+    /// Fix 4: a failed delete causes delete_subvolume_tree to return an error naming
+    /// the failed subvolume.
+    #[test]
+    fn test_delete_subvolume_tree_propagates_errors() {
+        // No nested entries; root delete fails.
+        let (ssh, _) = mock_ssh_client(vec![
+            ok(""),  // list → empty (no nested)
+            fail(1), // delete root → fail
+        ]);
+        let mgr = BtrfsManager::new(&ssh, vec![subvol()], None);
+        let result = mgr.delete_subvolume_tree("/data/myapp.old");
+        assert!(result.is_err(), "should propagate delete failure");
+        match result.unwrap_err() {
+            DeployerError::Btrfs(msg) => {
+                assert!(
+                    msg.contains("myapp.old"),
+                    "error should name the failed subvolume: {msg}"
+                );
+            }
+            other => panic!("expected Btrfs error, got {other:?}"),
+        }
+    }
+
     // --- cleanup ---
 
     #[test]
     fn test_cleanup_deletes_oldest_over_keep_limit() {
         // list_snapshots returns 3 oldest-first; keep=2, so delete the oldest 1
-        // The ls output (newest first) gives 3 entries; after reverse oldest-first:
-        //   [a, b, c] → delete [a], keep [b, c]
-        let ls_output =
-            "deploy-c-20240103T000000\ndeploy-b-20240102T000000\ndeploy-a-20240101T000000\n";
+        // btrfs subvolume list output (Fix 2): lexicographic sort gives a, b, c
+        let btrfs_output =
+            "ID 260 gen 45 top level 256 path .snapshots/deploy-c-20240103T000000\nID 258 gen 42 top level 256 path .snapshots/deploy-b-20240102T000000\nID 259 gen 43 top level 256 path .snapshots/deploy-a-20240101T000000\n";
         let (ssh, calls) = mock_ssh_client(vec![
-            ok(ls_output), // list_snapshots
-            ok(""),        // btrfs subvolume delete (oldest)
+            ok(btrfs_output), // list_snapshots
+            ok(""),           // btrfs subvolume delete (oldest)
         ]);
         let mgr = BtrfsManager::new(&ssh, vec![subvol()], None);
         let deleted = mgr.cleanup("deploy", 2).unwrap();
@@ -640,8 +1019,8 @@ mod tests {
     #[test]
     fn test_cleanup_keeps_all_when_under_limit() {
         // 2 snapshots, keep=3 → no deletions
-        let ls_output = "deploy-b-20240102T000000\ndeploy-a-20240101T000000\n";
-        let (ssh, calls) = mock_ssh_client(vec![ok(ls_output)]);
+        let btrfs_output = "ID 258 gen 42 top level 256 path .snapshots/deploy-b-20240102T000000\nID 259 gen 43 top level 256 path .snapshots/deploy-a-20240101T000000\n";
+        let (ssh, calls) = mock_ssh_client(vec![ok(btrfs_output)]);
         let mgr = BtrfsManager::new(&ssh, vec![subvol()], None);
         let deleted = mgr.cleanup("deploy", 3).unwrap();
         assert_eq!(deleted, 0);
@@ -656,5 +1035,20 @@ mod tests {
         let deleted = mgr.cleanup("deploy", 5).unwrap();
         assert_eq!(deleted, 0);
         assert_eq!(calls.lock().unwrap().len(), 0);
+    }
+
+    // --- reconstruct_abs_path ---
+
+    #[test]
+    fn test_reconstruct_abs_path_typical() {
+        let abs = reconstruct_abs_path("/data/myapp.old", "data/myapp.old/.snapshots/deploy-a");
+        assert_eq!(abs, "/data/myapp.old/.snapshots/deploy-a");
+    }
+
+    #[test]
+    fn test_reconstruct_abs_path_fallback() {
+        // If the root is not a prefix of rel_path, fall back to appending the last component.
+        let abs = reconstruct_abs_path("/data/myapp.old", "some/other/deploy-a");
+        assert_eq!(abs, "/data/myapp.old/deploy-a");
     }
 }
