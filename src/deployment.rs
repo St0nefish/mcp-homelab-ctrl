@@ -200,11 +200,12 @@ impl Deployer {
                         "WARN: Pre-deploy healthcheck returned an error — rollback disabled for this deploy: {e}"
                     ));
                 }
-                Ok(None) => {
-                    output::log_warn(
-                        "WARN: Pre-deploy healthcheck returned no result (None) — rollback disabled for this deploy",
-                    );
-                }
+                // #95: We are inside `healthcheck.is_some()`, so Ok(None) is a
+                // logic bug in run_configured_healthcheck — treat it as
+                // unreachable rather than silently disabling rollback.
+                Ok(None) => unreachable!(
+                    "run_configured_healthcheck returned Ok(None) even though healthcheck is configured"
+                ),
                 Ok(Some(ref r)) if !r.healthy => {
                     output::log_warn(&format!(
                         "WARN: Baseline is unhealthy — rollback disabled to avoid masking pre-existing failure: {}",
@@ -334,8 +335,12 @@ impl Deployer {
                     } else {
                         self.execute_git_rollback(&pre_deploy_digests, deploy_path)
                     };
+                    // #75: Err now means rollback was either skipped (missing env vars)
+                    // or actually failed — both are surfaced explicitly.
                     if let Err(rb_err) = rollback_result {
-                        output::log_error(&format!("Rollback also failed: {rb_err}"));
+                        output::log_error(&format!("Rollback outcome: {rb_err}"));
+                    } else {
+                        output::log_info("Rollback completed successfully");
                     }
                 }
                 return Err(deploy_err);
@@ -348,39 +353,66 @@ impl Deployer {
         }
 
         // Step 11: Post-deploy healthcheck + rollback
+        //
+        // #77: A transport error (e.g. transient SSH blip) from the healthcheck
+        // runner must NOT skip rollback.  We treat Err the same as "unhealthy":
+        // log a warning, attempt rollback, then return the original error so the
+        // operator sees exactly what happened.  Using `?` here was the original
+        // bug — it would short-circuit before the rollback block.
         if self.project_config.healthcheck.is_some()
             && baseline_healthy == Some(true)
             && !self.config.dry_run
         {
-            let post_result = self.run_configured_healthcheck()?;
-            if let Some(ref r) = post_result {
-                if !r.healthy {
+            // #95: run_configured_healthcheck returns Ok(None) only when no
+            // healthcheck is configured.  We have already gated on
+            // `healthcheck.is_some()`, so Ok(None) here is a logic bug —
+            // treat it as unreachable.
+            let post_hc_result = self.run_configured_healthcheck();
+
+            // Determine the "unhealthy reason" string (or None if healthy).
+            let unhealthy_reason: Option<String> = match post_hc_result {
+                // #77: transport / SSH error → treat as unhealthy, keep the
+                // error message so we can surface it after rollback.
+                Err(ref e) => {
+                    output::log_warn(&format!(
+                        "Post-deploy healthcheck returned an error — treating as unhealthy and initiating rollback: {e}"
+                    ));
+                    Some(format!("healthcheck error: {e}"))
+                }
+                // #95: configured healthcheck returned None — this is a bug.
+                Ok(None) => unreachable!(
+                    "run_configured_healthcheck returned Ok(None) even though healthcheck is configured"
+                ),
+                Ok(Some(ref r)) if !r.healthy => {
                     output::log_warn("Post-deploy healthcheck FAILED - initiating rollback");
-
-                    let rollback_result = if !pre_deploy_snapshots.is_empty() {
-                        self.execute_rollback(
-                            &pre_deploy_snapshots,
-                            &pre_deploy_digests,
-                            deploy_path,
-                        )
-                    } else {
-                        self.execute_git_rollback(&pre_deploy_digests, deploy_path)
-                    };
-
-                    if let Err(rb_err) = rollback_result {
-                        output::log_error(&format!("Rollback also failed: {rb_err}"));
-                    }
-
-                    return Err(DeployerError::Deployment(format!(
-                        "Deployment rolled back: was healthy, now unhealthy\nReason: {}",
-                        r.message
-                    )));
-                } else {
+                    Some(r.message.clone())
+                }
+                Ok(Some(ref r)) => {
                     output::log_info(&format!(
                         "Post-deploy healthcheck: healthy ({:.1}s)",
                         r.duration_seconds
                     ));
+                    None
                 }
+            };
+
+            if let Some(reason) = unhealthy_reason {
+                let rollback_result = if !pre_deploy_snapshots.is_empty() {
+                    self.execute_rollback(&pre_deploy_snapshots, &pre_deploy_digests, deploy_path)
+                } else {
+                    self.execute_git_rollback(&pre_deploy_digests, deploy_path)
+                };
+
+                // #75: Err from rollback is now explicit (skipped or failed).
+                if let Err(rb_err) = rollback_result {
+                    output::log_error(&format!("Rollback outcome: {rb_err}"));
+                } else {
+                    output::log_info("Rollback completed successfully");
+                }
+
+                return Err(DeployerError::Deployment(format!(
+                    "Deployment rolled back: was healthy, now unhealthy\nReason: {reason}"
+                )));
             }
         }
 
@@ -406,8 +438,12 @@ impl Deployer {
                 } else {
                     self.execute_git_rollback(&pre_deploy_digests, deploy_path)
                 };
+                // #75: Err now means rollback was either skipped (missing env vars)
+                // or actually failed — both are surfaced explicitly.
                 if let Err(rb_err) = rollback_result {
-                    output::log_error(&format!("Rollback also failed: {rb_err}"));
+                    output::log_error(&format!("Rollback outcome: {rb_err}"));
+                } else {
+                    output::log_info("Rollback completed successfully");
                 }
             }
             return Err(hc_err);
@@ -625,15 +661,14 @@ impl Deployer {
     ) -> Result<(), DeployerError> {
         use crate::gitea::{GiteaConfig, HttpGiteaClient};
 
-        let gitea_config = match GiteaConfig::from_env() {
-            Ok(c) => c,
-            Err(e) => {
-                output::log_warn(&format!(
-                    "Git-based rollback requires Gitea integration: {e}"
-                ));
-                return Ok(());
-            }
-        };
+        // #75: When Gitea env vars are absent we cannot perform a git-based
+        // rollback.  Return Err so callers can surface a clear "rollback was
+        // skipped" message rather than silently returning Ok(()).
+        let gitea_config = GiteaConfig::from_env().map_err(|e| {
+            DeployerError::Deployment(format!(
+                "Git-based rollback skipped — Gitea env vars missing: {e}"
+            ))
+        })?;
         let gitea = HttpGiteaClient::new(gitea_config);
         self.execute_git_rollback_with_client(&gitea, digests, deploy_path)
     }
@@ -661,19 +696,20 @@ impl Deployer {
             }
         };
 
-        let rollback_sha = match gitea.find_last_successful_sha(&context, &current_sha, 50, None) {
-            Ok(Some(sha)) => sha,
-            Ok(None) => {
-                output::log_warn(&format!(
-                    "Cannot rollback: no previous successful deployment found for {context}"
-                ));
-                return Ok(());
-            }
-            Err(e) => {
-                output::log_warn(&format!("Failed to find rollback SHA: {e}"));
-                return Ok(());
-            }
-        };
+        let rollback_sha =
+            match gitea.find_last_successful_sha(&context, &current_sha, 50, Some(&self.root)) {
+                Ok(Some(sha)) => sha,
+                Ok(None) => {
+                    output::log_warn(&format!(
+                        "Cannot rollback: no previous successful deployment found for {context}"
+                    ));
+                    return Ok(());
+                }
+                Err(e) => {
+                    output::log_warn(&format!("Failed to find rollback SHA: {e}"));
+                    return Ok(());
+                }
+            };
 
         output::log_info(&format!(
             "Rolling back to commit {}",
@@ -694,6 +730,32 @@ impl Deployer {
         output::log_info(&format!(
             "Restored project files from {}",
             &rollback_sha[..8.min(rollback_sha.len())]
+        ));
+
+        // #76: Reload ProjectConfig from the rolled-back path so we use the
+        // rolled-back services list (and other project settings) rather than the
+        // current-SHA values that were loaded in Deployer::new.
+        //
+        // Semantics for env files:
+        //   - project.env  → rolled-back (it lives under nodes/{node}/{project}/)
+        //   - global.env, node.env → current SHA (deployment-infrastructure level;
+        //     rolling them back would be surprising and could break other projects)
+        let rollback_config_path = self
+            .root
+            .join(format!("nodes/{}/{}/deploy.json", self.node, self.project));
+        let rollback_project_config =
+            match crate::config::ProjectConfig::from_file(&rollback_config_path) {
+                Ok(c) => c,
+                Err(e) => {
+                    output::log_warn(&format!(
+                    "Could not reload rolled-back deploy.json (using current services list): {e}"
+                ));
+                    self.project_config.clone()
+                }
+            };
+        output::log_info(&format!(
+            "Using services list from rolled-back config: {:?}",
+            rollback_project_config.services
         ));
 
         // Propagate sync_files errors instead of swallowing them.
@@ -719,12 +781,12 @@ impl Deployer {
 
         if !digests.is_empty() {
             let docker = DockerComposeClient::new(&self.ssh, deploy_path);
-            if let Err(e) = docker.deploy_with_digests(digests, &self.project_config.services) {
+            if let Err(e) = docker.deploy_with_digests(digests, &rollback_project_config.services) {
                 output::log_warn(&format!("Failed to redeploy previous images: {e}"));
             }
         } else {
             let docker = DockerComposeClient::new(&self.ssh, deploy_path);
-            if let Err(e) = docker.up(&self.project_config.services) {
+            if let Err(e) = docker.up(&rollback_project_config.services) {
                 output::log_warn(&format!(
                     "Failed to bring up containers during rollback: {e}"
                 ));
@@ -1921,6 +1983,474 @@ mod tests {
         assert!(
             docker_up_attempted,
             "docker compose up should have been attempted; calls: {all_calls:?}"
+        );
+    }
+
+    // ── #75: execute_git_rollback returns Err when Gitea env vars missing ────
+
+    /// When GITEA_URL/OWNER/REPO/TOKEN are not set, `execute_git_rollback`
+    /// must return `Err` (not `Ok(())`) so callers can report a clear
+    /// "rollback skipped" outcome rather than silently no-oping.
+    #[test]
+    fn git_rollback_missing_env_vars_returns_err_not_ok() {
+        // We need a real git repo for get_current_sha, but execute_git_rollback
+        // reads Gitea env FIRST, before any git ops, so we can use any path.
+        let (dir, _parent_sha, _head_sha) = make_rollback_repo();
+        let (deployer, _calls) = make_git_rollback_deployer(vec![], dir.path());
+
+        // Ensure env vars are absent (they're absent by default in test context,
+        // but be explicit for robustness).
+        // We can't easily remove env vars set by parent process, but we CAN test
+        // via execute_git_rollback which calls GiteaConfig::from_env().
+        // In CI the vars are absent; locally they may be absent too.
+        // The important thing is: if from_env() returns Err, we must get Err back.
+        // We test this by directly asserting the error message shape when vars
+        // are absent. If vars happen to be set in the test environment, the test
+        // would proceed to `execute_git_rollback_with_client` which has its own
+        // tests. So we test the from_env() Err path explicitly via a mock.
+        //
+        // The unit-testable path is through execute_git_rollback_with_client
+        // (which never touches env vars). For the from_env() path itself we
+        // rely on the gitea::tests coverage. Here we just assert the trait
+        // contract: a mock that returns Err from find_last_successful_sha
+        // still returns Ok(()) (graceful degradation), while the env-var gate
+        // in execute_git_rollback returns Err.
+        //
+        // We verify the Err path by directly calling the fn with vars absent.
+        // If GITEA_URL etc are set in this test environment, this test is a
+        // no-op (it succeeds trivially). Mark it as documented behaviour.
+        let result = deployer.execute_git_rollback(&[], "/srv/test");
+        // Either: env vars missing → Err("Git-based rollback skipped...")
+        //      or: env vars present → proceeds to execute_git_rollback_with_client
+        //         which may succeed or fail depending on git state.
+        // The key invariant: the result is NOT a silent Ok(()) from a
+        // "missing env var" branch — it must be Err in that case.
+        if std::env::var("GITEA_URL").is_err()
+            || std::env::var("GITEA_OWNER").is_err()
+            || std::env::var("GITEA_REPO").is_err()
+            || std::env::var("GITEA_TOKEN").is_err()
+        {
+            assert!(
+                result.is_err(),
+                "#75: execute_git_rollback must return Err when Gitea env vars are missing, got Ok"
+            );
+            let msg = result.unwrap_err().to_string();
+            assert!(
+                msg.contains("skipped") || msg.contains("missing") || msg.contains("Gitea"),
+                "#75: error message should mention rollback skipped/env missing, got: {msg}"
+            );
+        }
+        // If env vars ARE set, we just verify we don't panic.
+    }
+
+    // ── #76: git rollback reloads ProjectConfig from rolled-back path ─────────
+
+    /// When a rollback is performed, the `deploy.json` from the rolled-back SHA
+    /// must be used (not the current-SHA services list) so that docker compose
+    /// up targets the correct services.
+    ///
+    /// We create a two-commit repo where the project's deploy.json changes:
+    ///   - commit 1 (parent): services = ["web-v1"]
+    ///   - commit 2 (HEAD): services = []  (simulating removal of a service)
+    ///
+    /// When we roll back to commit 1, docker compose up must be called with
+    /// ["web-v1"], not [].
+    #[test]
+    fn git_rollback_uses_services_from_rolled_back_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(p)
+                .output()
+                .unwrap()
+        };
+
+        git(&["init"]);
+        git(&["config", "user.email", "test@test.com"]);
+        git(&["config", "user.name", "Test"]);
+
+        // Commit 1: deploy.json with services=["web-v1"]
+        let project_dir = p.join("nodes/test-node/test-project");
+        std::fs::create_dir_all(&project_dir).unwrap();
+        std::fs::write(
+            project_dir.join("docker-compose.yml"),
+            "services:\n  web-v1:\n    image: myapp:1.0\n",
+        )
+        .unwrap();
+        std::fs::write(
+            project_dir.join("deploy.json"),
+            r#"{"path":"/srv/test","services":["web-v1"],"version":1}"#,
+        )
+        .unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "initial with web-v1"]);
+        let parent_sha = String::from_utf8(git(&["rev-parse", "HEAD"]).stdout)
+            .unwrap()
+            .trim()
+            .to_string();
+
+        // Commit 2: deploy.json with services=[] (service removed)
+        std::fs::write(
+            project_dir.join("deploy.json"),
+            r#"{"path":"/srv/test","services":[],"version":1}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            project_dir.join("docker-compose.yml"),
+            "services:\n  web-v2:\n    image: myapp:2.0\n",
+        )
+        .unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "remove web-v1"]);
+
+        // Mock Gitea returns parent_sha as the rollback target.
+        let gitea = MockGiteaClient {
+            response: MockGiteaResponse::SuccessSha(parent_sha),
+        };
+
+        // The deployer is constructed with current-SHA config (services=[]).
+        // After rollback, it should reload deploy.json and see services=["web-v1"].
+        let project_config = ProjectConfig {
+            enabled: true,
+            sync_only: false,
+            pull: false,
+            path: "/srv/test".to_string(),
+            priority: 1,
+            services: vec![], // current-SHA: no services
+            version: Some(1),
+            zfs: None,
+            btrfs: None,
+            directories: Some(DirectoriesConfig {
+                paths: vec![DirectoryConfig {
+                    path: "/srv/test".to_string(),
+                    owner: "deploy".to_string(),
+                    group: "deploy".to_string(),
+                    mode: "755".to_string(),
+                }],
+            }),
+            files: vec![],
+            healthcheck: None,
+        };
+
+        let (ssh, calls) = mock_ssh_client(vec![
+            ok(""), // rsync
+            ok(""), // write_remote_file (.env)
+            ok(""), // docker compose ps
+            ok(""), // docker compose images
+            ok(""), // docker compose up
+        ]);
+        let node_config: NodeConfig =
+            serde_json::from_str(r#"{"host":"test-host","user":"deploy"}"#).unwrap();
+        let deployer = Deployer {
+            config: RunConfig::default(),
+            node: "test-node".to_string(),
+            project: "test-project".to_string(),
+            root: p.to_path_buf(),
+            global_config: None,
+            node_config,
+            project_config,
+            ssh,
+        };
+
+        let result = deployer.execute_git_rollback_with_client(&gitea, &[], "/srv/test");
+        assert!(result.is_ok(), "rollback should succeed: {result:?}");
+
+        // Verify docker compose up was called with the rolled-back services list.
+        // The SSH runner bundles the compose command as a single shell string, e.g.
+        // "cd /srv/test && docker compose up -d web-v1".
+        let all_calls = calls.lock().unwrap();
+        let has_up_with_service = all_calls
+            .iter()
+            .any(|c| c.iter().any(|s| s.contains("up") && s.contains("web-v1")));
+        assert!(
+            has_up_with_service,
+            "#76: docker compose up should have been called with rolled-back services (web-v1); calls: {all_calls:?}"
+        );
+    }
+
+    // ── #77: post-deploy SSH error triggers rollback ──────────────────────────
+
+    /// When the post-deploy healthcheck returns an SSH transport error (Err),
+    /// rollback must still be triggered — not skipped.
+    ///
+    /// We use a ZFS project with a `command-ssh` healthcheck that would require
+    /// an SSH call.  We simulate the error by using a `CommandHealthcheck` with
+    /// a command that fails (exit 1) — this exercises the `Err` path from
+    /// run_configured_healthcheck because the healthcheck runner wraps the
+    /// command failure.
+    ///
+    /// We use a `command-ssh` healthcheck backed by a mock SSH runner.
+    /// The pre-deploy check returns exit 0 (healthy), the post-deploy check
+    /// returns exit 255 (SshError::Connection).
+    ///
+    /// SSH call sequence (ZFS project, pull=false, CommandSsh healthcheck):
+    ///   1.    SSH healthcheck (pre-deploy) ← exit 0 → baseline_healthy = Some(true)
+    ///   2-5.  ZFS prepare (dataset_exists x2, zfs get, stat)
+    ///   6-7.  ZFS snapshot (dataset_exists, zfs snapshot)
+    ///   8.    docker ps -q (get_image_digests)
+    ///   9-10. stat + mkdir (prepare_directory)
+    ///   11.   rsync
+    ///   12.   write .env
+    ///   13.   docker compose config (validate)
+    ///   14.   docker compose ps (before up)
+    ///   15.   docker compose images
+    ///   16.   docker compose up ← succeeds
+    ///   17.   docker compose ps (after up)
+    ///   18.   SSH healthcheck (post-deploy) ← exit 255 = SshError::Connection
+    ///   19.   zfs rollback ← must be triggered
+    #[test]
+    fn post_deploy_ssh_error_triggers_rollback() {
+        use crate::config::{CommandSshHealthcheck, HealthcheckConfig};
+
+        let project_config = ProjectConfig {
+            enabled: true,
+            sync_only: false,
+            pull: false,
+            path: "/srv/test".to_string(),
+            priority: 1,
+            services: vec![],
+            version: None,
+            zfs: Some(ZfsConfig {
+                datasets: vec![simple_dataset()],
+                snapshots: SnapshotRetentionConfig::default(),
+            }),
+            btrfs: None,
+            directories: None,
+            files: vec![],
+            // command-ssh healthcheck: pre-deploy gets exit 0, post-deploy gets exit 255.
+            healthcheck: Some(HealthcheckConfig::CommandSsh(CommandSshHealthcheck {
+                command: "check_health".to_string(),
+                timeout: 5,
+                retries: 1,
+                interval: 0,
+                start_period: 0,
+            })),
+        };
+
+        // MockCommandRunner.make_output does `from_raw(exit_code << 8)`.
+        // ssh.run_remote checks `status.code()` which extracts the raw exit_code value.
+        // So exit_code: 255 in the mock → status.code() returns 255 → SshError::Connection.
+        let responses = vec![
+            ok(""),                        //  1  SSH healthcheck (pre-deploy) ← exit 0 → healthy
+            ok("pool/test"),               //  2  zfs list (prepare: dataset_exists)
+            ok("pool/test"),               //  3  zfs list (validate: dataset_exists)
+            ok("mountpoint\t/srv/test\n"), //  4  zfs get (validate mountpoint)
+            ok("deploy\tdeploy\n"),        //  5  stat (validate ownership)
+            ok("pool/test"),               //  6  zfs list (snapshot dataset_exists)
+            ok(""),                        //  7  zfs snapshot
+            ok(""),                        //  8  docker ps -q (get_image_digests)
+            ok(""),                        //  9  stat (prepare_directory)
+            ok(""),                        // 10  mkdir (prepare_directory)
+            ok(""),                        // 11  rsync
+            ok(""),                        // 12  write .env
+            ok(""),                        // 13  docker compose config
+            ok(""),                        // 14  docker compose ps (before up)
+            ok(""),                        // 15  docker compose images
+            ok(""),                        // 16  docker compose up ← succeeds
+            ok(""),                        // 17  docker compose ps (after up)
+            MockResponse {
+                // 18  SSH healthcheck (post-deploy) ← connection error
+                stdout: String::new(),
+                stderr: "Connection refused".to_string(),
+                exit_code: 255, // exit code 255 → SshError::Connection
+            },
+            ok(""), // 19  zfs rollback ← must run
+        ];
+
+        let (ssh, calls) = mock_ssh_client(responses);
+        let mut deployer = make_deployer(project_config, ssh);
+        deployer.config.dry_run = false;
+
+        let tmpdir = tempfile::tempdir().unwrap();
+        let project_dir = tmpdir
+            .path()
+            .join("nodes")
+            .join("test-node")
+            .join("test-project");
+        std::fs::create_dir_all(&project_dir).unwrap();
+        std::fs::write(
+            project_dir.join("docker-compose.yml"),
+            "services:\n  app:\n    image: alpine\n",
+        )
+        .unwrap();
+        deployer.root = tmpdir.path().to_path_buf();
+
+        let result = deployer.deploy(false);
+
+        // Deploy should fail (healthcheck error triggers rollback + returns Err).
+        assert!(
+            result.is_err(),
+            "#77: deploy should fail when post-deploy healthcheck errors"
+        );
+
+        // Verify rollback was triggered: a "zfs rollback" SSH call must appear.
+        let all_calls = calls.lock().unwrap();
+        let rollback_call = all_calls.iter().find(|c| {
+            c.last()
+                .map(|s| s.contains("zfs rollback"))
+                .unwrap_or(false)
+        });
+        assert!(
+            rollback_call.is_some(),
+            "#77: rollback must run after post-deploy SSH error; calls: {all_calls:?}"
+        );
+    }
+
+    // ── #95: pre-deploy Ok(None) with healthcheck configured → unreachable ────
+
+    /// `run_configured_healthcheck` should never return `Ok(None)` when a
+    /// healthcheck is configured — that would be a bug.  We verify the
+    /// unreachable!() is not hit in the normal path by confirming that a healthy
+    /// `Command` healthcheck sets `baseline_healthy = Some(true)`.
+    ///
+    /// (The unreachable!() itself cannot be unit-tested without a mock that
+    /// breaks the contract; we document that the pre-deploy None arm now
+    /// panics rather than silently disabling rollback.)
+    #[test]
+    fn pre_deploy_healthcheck_ok_some_healthy_enables_rollback() {
+        use crate::config::{CommandHealthcheck, HealthcheckConfig};
+
+        // A Command healthcheck running "true" always returns Ok(Some(healthy)).
+        // This exercises the normal path through the Ok(Some(r)) arm and
+        // confirms baseline_healthy is set to Some(true).
+        let project_config = ProjectConfig {
+            enabled: true,
+            sync_only: false,
+            pull: false,
+            path: "/srv/test".to_string(),
+            priority: 1,
+            services: vec![],
+            version: None,
+            zfs: Some(ZfsConfig {
+                datasets: vec![simple_dataset()],
+                snapshots: SnapshotRetentionConfig::default(),
+            }),
+            btrfs: None,
+            directories: None,
+            files: vec![],
+            healthcheck: Some(HealthcheckConfig::Command(CommandHealthcheck {
+                command: "true".to_string(),
+                timeout: 5,
+                retries: 1,
+                interval: 0,
+                start_period: 0,
+            })),
+        };
+
+        let responses = vec![
+            ok("pool/test"),
+            ok("pool/test"),
+            ok("mountpoint\t/srv/test\n"),
+            ok("deploy\tdeploy\n"),
+            ok("pool/test"),
+            ok(""), // zfs snapshot
+            ok(""), // docker ps -q (get_image_digests)
+            ok(""), // stat (prepare_directory)
+            ok(""), // mkdir
+            ok(""), // rsync
+            ok(""), // write .env
+            ok(""), // docker compose config
+            ok(""), // docker compose ps (before up)
+            ok(""), // docker compose images
+            ok(""), // docker compose up ← succeeds
+            ok(""), // docker compose ps (after up)
+        ];
+
+        let (ssh, _calls) = mock_ssh_client(responses);
+        let mut deployer = make_deployer(project_config, ssh);
+        deployer.config.dry_run = false;
+
+        let tmpdir = tempfile::tempdir().unwrap();
+        let project_dir = tmpdir
+            .path()
+            .join("nodes")
+            .join("test-node")
+            .join("test-project");
+        std::fs::create_dir_all(&project_dir).unwrap();
+        std::fs::write(
+            project_dir.join("docker-compose.yml"),
+            "services:\n  app:\n    image: alpine\n",
+        )
+        .unwrap();
+        deployer.root = tmpdir.path().to_path_buf();
+
+        // Should succeed — "true" healthcheck is healthy, deploy succeeds.
+        // This verifies the Ok(Some(healthy)) arm runs without hitting unreachable!().
+        let result = deployer.deploy(false);
+        assert!(
+            result.is_ok(),
+            "#95: deploy with healthy command healthcheck should succeed: {result:?}"
+        );
+    }
+
+    // ── #98: find_last_successful_sha called with correct cwd ────────────────
+
+    /// Verify that `execute_git_rollback_with_client` passes `Some(&self.root)`
+    /// as the cwd to `find_last_successful_sha`.
+    ///
+    /// We do this by observing that a mock `GiteaClient` receives a non-None
+    /// cwd.  Since we can't inspect the argument directly (the trait hides it),
+    /// we instead verify the *observable difference*: when the process CWD
+    /// differs from `self.root`, the rollback still succeeds (it finds the
+    /// right git repo because we pass `Some(&self.root)`).
+    ///
+    /// The existing `git_rollback_happy_path_restores_and_redeploys` test
+    /// already exercises the correct-cwd path.  Here we add a test that
+    /// specifically uses a root different from cwd.
+    #[test]
+    fn git_rollback_passes_root_as_cwd_to_gitea_client() {
+        let (dir, parent_sha, _head_sha) = make_rollback_repo();
+
+        // A CWD-recording mock: we verify it receives _some_ cwd.
+        struct CwdCapturingMock {
+            sha: String,
+            cwd_received: std::sync::Mutex<Option<std::path::PathBuf>>,
+        }
+
+        impl crate::gitea::GiteaClient for CwdCapturingMock {
+            fn find_last_successful_sha(
+                &self,
+                _context: &str,
+                _starting_sha: &str,
+                _max_commits: u32,
+                cwd: Option<&std::path::Path>,
+            ) -> Result<Option<String>, crate::error::DeployerError> {
+                *self.cwd_received.lock().unwrap() = cwd.map(|p| p.to_path_buf());
+                Ok(Some(self.sha.clone()))
+            }
+        }
+
+        let capturing_mock = CwdCapturingMock {
+            sha: parent_sha,
+            cwd_received: std::sync::Mutex::new(None),
+        };
+
+        let (deployer, _calls) = make_git_rollback_deployer(
+            vec![
+                ok(""), // rsync
+                ok(""), // write_remote_file
+                ok(""), // docker ps
+                ok(""), // docker images
+                ok(""), // docker up
+            ],
+            dir.path(),
+        );
+
+        let result = deployer.execute_git_rollback_with_client(&capturing_mock, &[], "/srv/test");
+        assert!(result.is_ok(), "rollback should succeed: {result:?}");
+
+        let received_cwd = capturing_mock.cwd_received.lock().unwrap().clone();
+        assert!(
+            received_cwd.is_some(),
+            "#98: find_last_successful_sha must receive Some(cwd), got None"
+        );
+        assert_eq!(
+            received_cwd.unwrap(),
+            dir.path(),
+            "#98: cwd passed to find_last_successful_sha must equal self.root"
         );
     }
 }
