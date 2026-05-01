@@ -128,8 +128,20 @@ impl Healthcheck for ContainerHealthcheckRunner<'_> {
             name: container_name,
         };
 
+        let timeout = std::time::Duration::from_secs(self.config.timeout);
+        let deadline = start + timeout;
+
         let mut last_error = String::new();
         for attempt in 0..self.config.retries {
+            if Instant::now() >= deadline {
+                let duration = start.elapsed().as_secs_f64();
+                return Ok(HealthcheckResult {
+                    healthy: false,
+                    message: format!("Container healthcheck timeout after {duration:.1}s"),
+                    duration_seconds: duration,
+                });
+            }
+
             match self.ssh.run_remote(&remote_cmd, true, true) {
                 Ok(_) => {
                     let duration = start.elapsed().as_secs_f64();
@@ -149,10 +161,27 @@ impl Healthcheck for ContainerHealthcheckRunner<'_> {
                             self.config.retries,
                             self.config.interval
                         ));
-                        std::thread::sleep(std::time::Duration::from_secs(self.config.interval));
+                        // Sleep the interval but not past the deadline.
+                        let now = Instant::now();
+                        let sleep_end = (now
+                            + std::time::Duration::from_secs(self.config.interval))
+                        .min(deadline);
+                        if sleep_end > now {
+                            std::thread::sleep(sleep_end - now);
+                        }
                     }
                 }
             }
+        }
+
+        // Check if we exhausted retries or hit the deadline mid-loop.
+        if Instant::now() >= deadline {
+            let duration = start.elapsed().as_secs_f64();
+            return Ok(HealthcheckResult {
+                healthy: false,
+                message: format!("Container healthcheck timeout after {duration:.1}s"),
+                duration_seconds: duration,
+            });
         }
 
         let duration = start.elapsed().as_secs_f64();
@@ -374,6 +403,65 @@ mod tests {
         assert!(
             rm_cmd.contains("docker rm -f") || rm_cmd.contains("rm -f"),
             "expected 'docker rm -f' in cleanup command: {rm_cmd}"
+        );
+    }
+
+    #[test]
+    fn test_timeout_enforced_when_deadline_exceeded() {
+        // timeout=0 puts the deadline in the past at loop entry; the deadline check at the
+        // top of the first iteration fires immediately and returns a "timeout" message.
+        // Supply extra responses so the mock never accidentally returns healthy: true.
+        let responses: Vec<MockResponse> = (0..10).map(|_| err_response()).collect();
+        let (ssh, _calls) = mock_ssh_client(responses);
+        let config = ContainerHealthcheck {
+            image: "alpine".to_string(),
+            command: "false".to_string(),
+            network: None,
+            timeout: 0,
+            retries: 100,
+            interval: 0,
+            start_period: 0,
+        };
+        let runner = ContainerHealthcheckRunner::new(config, &ssh, "/app".to_string());
+        let result = runner.check().unwrap();
+        assert!(!result.healthy, "expected unhealthy on timeout");
+        assert!(
+            result.message.to_lowercase().contains("timeout"),
+            "expected 'timeout' in message, got: {}",
+            result.message
+        );
+    }
+
+    #[test]
+    fn test_retries_exhausted_before_timeout_reports_attempts() {
+        // timeout=30, retries=2, interval=0 → retries run out well before the deadline;
+        // message should say "attempts", not "timeout".
+        let (ssh, _calls) = mock_ssh_client(vec![
+            err_response(),
+            err_response(),
+            ok_response(), // guard drop
+        ]);
+        let config = ContainerHealthcheck {
+            image: "alpine".to_string(),
+            command: "false".to_string(),
+            network: None,
+            timeout: 30,
+            retries: 2,
+            interval: 0,
+            start_period: 0,
+        };
+        let runner = ContainerHealthcheckRunner::new(config, &ssh, "/app".to_string());
+        let result = runner.check().unwrap();
+        assert!(!result.healthy);
+        assert!(
+            result.message.contains("2 attempts"),
+            "expected '2 attempts' in message, got: {}",
+            result.message
+        );
+        assert!(
+            !result.message.to_lowercase().contains("timeout"),
+            "expected no 'timeout' in retries-exhausted message, got: {}",
+            result.message
         );
     }
 

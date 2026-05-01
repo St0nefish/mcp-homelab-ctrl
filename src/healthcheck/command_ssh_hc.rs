@@ -1,12 +1,16 @@
 use std::time::Instant;
 
 use crate::config::CommandSshHealthcheck;
-use crate::error::DeployerError;
+use crate::error::{DeployerError, SshError};
 use crate::output;
 use crate::ssh::SshClient;
 
 use super::{Healthcheck, HealthcheckResult};
 
+/// Retry policy: command exit failures (non-zero exit code) are retried up to the
+/// configured `retries` budget. SSH transport errors (`SshError::Connection`) indicate
+/// the remote host is unreachable and are surfaced immediately without consuming the
+/// retry budget — the operator should see "SSH connection lost", not "healthcheck failed".
 pub struct CommandSshHealthcheckRunner<'a> {
     config: CommandSshHealthcheck,
     ssh: &'a SshClient,
@@ -42,6 +46,14 @@ impl Healthcheck for CommandSshHealthcheckRunner<'_> {
                         message: "SSH command healthcheck passed".to_string(),
                         duration_seconds: duration,
                     });
+                }
+                Err(DeployerError::Ssh(SshError::Connection { ref message, .. })) => {
+                    // Transport failure — do not retry; surface immediately.
+                    return Err(DeployerError::Ssh(SshError::Connection {
+                        message: format!("SSH connection lost during healthcheck: {message}"),
+                        returncode: 255,
+                        stderr: String::new(),
+                    }));
                 }
                 Err(e) => {
                     last_error = e.to_string();
@@ -88,6 +100,15 @@ mod tests {
             stdout: String::new(),
             stderr: "command failed".to_string(),
             exit_code: 1,
+        }
+    }
+
+    fn ssh_conn_error_response() -> MockResponse {
+        // exit code 255 with check=true produces SshError::Connection in run_remote.
+        MockResponse {
+            stdout: String::new(),
+            stderr: "Connection refused".to_string(),
+            exit_code: 255,
         }
     }
 
@@ -152,5 +173,53 @@ mod tests {
         let runner = CommandSshHealthcheckRunner::new(config, &ssh);
         let result = runner.check().unwrap();
         assert!(result.healthy);
+    }
+
+    #[test]
+    fn test_ssh_connection_error_propagates_immediately() {
+        // SshError::Connection (exit 255) must return Err immediately, not be retried.
+        let (ssh, calls) = mock_ssh_client(vec![
+            ssh_conn_error_response(),
+            // A second response to detect spurious retries — if retried, mock returns this.
+            ok_response(),
+        ]);
+        let config = make_config("check.sh", 5, 0, 0);
+        let runner = CommandSshHealthcheckRunner::new(config, &ssh);
+        let result = runner.check();
+        assert!(result.is_err(), "expected Err from SSH connection failure");
+        match result.unwrap_err() {
+            crate::error::DeployerError::Ssh(crate::error::SshError::Connection {
+                ref message,
+                ..
+            }) => {
+                assert!(
+                    message.to_lowercase().contains("ssh connection lost"),
+                    "expected 'SSH connection lost' in error message, got: {message}"
+                );
+            }
+            other => panic!("expected SshError::Connection, got {other:?}"),
+        }
+        // Only 1 SSH call — the connection error must not trigger retries.
+        assert_eq!(
+            calls.lock().unwrap().len(),
+            1,
+            "SSH connection error must not be retried"
+        );
+    }
+
+    #[test]
+    fn test_command_exit_failure_is_retried_not_propagated() {
+        // Non-255 exit (command failed) must be retried, not propagated as Err.
+        let (ssh, _calls) = mock_ssh_client(vec![err_response(), err_response()]);
+        let config = make_config("false", 2, 0, 0);
+        let runner = CommandSshHealthcheckRunner::new(config, &ssh);
+        let result = runner.check();
+        // Must be Ok (unhealthy), not Err.
+        assert!(
+            result.is_ok(),
+            "command failure must return Ok(unhealthy), not Err"
+        );
+        let hc = result.unwrap();
+        assert!(!hc.healthy);
     }
 }

@@ -58,15 +58,14 @@ impl<'a> DockerHealthcheckRunner<'a> {
             })
             .collect();
         let inspect_cmd = format!("docker inspect {}", ids_arg.join(" "));
-        let inspect_output = match self.ssh.run_remote(&inspect_cmd, true, true) {
-            Ok(o) => o,
-            Err(_) => return Ok(std::collections::HashMap::new()),
-        };
+        let inspect_output = self.ssh.run_remote(&inspect_cmd, true, true)?;
 
-        let containers: Vec<serde_json::Value> = match serde_json::from_str(&inspect_output) {
-            Ok(c) => c,
-            Err(_) => return Ok(std::collections::HashMap::new()),
-        };
+        let containers: Vec<serde_json::Value> =
+            serde_json::from_str(&inspect_output).map_err(|e| {
+                crate::error::DeployerError::Docker(format!(
+                    "docker inspect produced invalid JSON: {e}"
+                ))
+            })?;
 
         let mut result = std::collections::HashMap::new();
         for container in &containers {
@@ -419,5 +418,49 @@ mod tests {
         let result = runner.check().unwrap();
         assert!(!result.healthy);
         assert!(result.message.contains("Timeout"));
+    }
+
+    #[test]
+    fn test_inspect_failure_returns_err_not_empty_map() {
+        // ps succeeds (returns container IDs) but inspect fails → get_health_statuses
+        // must return Err, not Ok(empty_map). Before the fix it returned Ok(empty_map)
+        // which the poll loop treated as "no healthcheck containers → healthy".
+        let (ssh, _calls) = mock_ssh_client(vec![
+            ps_response("abc123"),
+            err_response(), // inspect fails
+        ]);
+        let config = DockerHealthcheck {
+            timeout: 2,
+            interval: 0,
+        };
+        let runner = DockerHealthcheckRunner::new(config, &ssh, "/app".to_string(), vec![]);
+        let result = runner.get_health_statuses();
+        assert!(
+            result.is_err(),
+            "inspect failure must return Err, not Ok(empty_map)"
+        );
+    }
+
+    #[test]
+    fn test_inspect_json_parse_failure_returns_err_not_empty_map() {
+        // ps succeeds but inspect returns garbage JSON → must return Err, not Ok(empty_map).
+        let (ssh, _calls) = mock_ssh_client(vec![
+            ps_response("abc123"),
+            MockResponse {
+                stdout: "not valid json".to_string(),
+                stderr: String::new(),
+                exit_code: 0,
+            },
+        ]);
+        let config = DockerHealthcheck {
+            timeout: 2,
+            interval: 0,
+        };
+        let runner = DockerHealthcheckRunner::new(config, &ssh, "/app".to_string(), vec![]);
+        let result = runner.get_health_statuses();
+        assert!(
+            result.is_err(),
+            "JSON parse failure must return Err, not Ok(empty_map)"
+        );
     }
 }
