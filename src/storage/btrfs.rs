@@ -216,9 +216,23 @@ impl<'a> BtrfsManager<'a> {
     /// Fix 4: enumerates nested subvolumes with `btrfs subvolume list -o`, sorts by
     /// descending path depth (children before parents), propagates errors instead of
     /// swallowing them with `|| true`.
+    ///
+    /// Fix #93: queries the btrfs filesystem mount point via `findmnt` so that
+    /// `reconstruct_abs_path` strips the correct prefix even when btrfs is mounted at
+    /// a path other than `/`.
     fn delete_subvolume_tree(&self, root_path: &str) -> Result<(), DeployerError> {
         let root_quoted =
             shlex::try_quote(root_path).unwrap_or(std::borrow::Cow::Borrowed(root_path));
+
+        // Fix #93: determine the actual mount point of the btrfs filesystem containing
+        // root_path, so that rel_paths from `btrfs subvolume list` can be correctly
+        // resolved to absolute paths.
+        let findmnt_cmd = format!("findmnt -n -o TARGET --target {root_quoted} 2>/dev/null");
+        let mount_point = self
+            .ssh
+            .run_remote(&findmnt_cmd, true, false)
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
 
         // List all subvolumes nested under root_path.
         let list_cmd = format!("sudo btrfs subvolume list -o {root_quoted} 2>/dev/null");
@@ -247,19 +261,7 @@ impl<'a> BtrfsManager<'a> {
         let mut failures: Vec<String> = Vec::new();
 
         for rel_path in &nested {
-            // `btrfs subvolume list -o` returns paths relative to the btrfs filesystem
-            // mount; we need the absolute path.  The rel_path typically looks like
-            // `subvol/child` — we reconstruct the absolute path by finding the common
-            // parent between root_path and the relative segment.
-            //
-            // Simplest robust approach: the rel_path last component (after all '/')
-            // is the subvolume name; we walk from root using the full rel_path appended
-            // to the mount root.  However, since we don't know the mount point here,
-            // we instead look up the path as reported: if the path ends with a segment
-            // that appears under root_path, we can reconstruct it.  For the common case
-            // (nested snapshots), the rel_path ends with `{root_basename}/...`, so we
-            // replace the root portion with the absolute root.
-            let abs_path = reconstruct_abs_path(root_path, rel_path);
+            let abs_path = reconstruct_abs_path(root_path, rel_path, &mount_point);
             let abs_quoted =
                 shlex::try_quote(&abs_path).unwrap_or(std::borrow::Cow::Borrowed(&abs_path));
             let del_cmd = format!("sudo btrfs subvolume delete {abs_quoted}");
@@ -291,21 +293,48 @@ impl<'a> BtrfsManager<'a> {
 
 /// Reconstruct the absolute path for a nested subvolume.
 ///
-/// `btrfs subvolume list -o <root>` reports paths relative to the btrfs filesystem root
-/// (not relative to `<root>`).  The reported path will contain the basename of `root` as
-/// a component.  We find that component and replace everything up to and including it with
-/// the absolute `root_path`, then append whatever came after.
+/// `btrfs subvolume list -o <root>` reports paths relative to the btrfs **filesystem
+/// mount point**, not relative to `/`.  If the filesystem is mounted at `/mnt/ssd`,
+/// a nested subvolume at `/mnt/ssd/myapp.old/.snapshots/deploy-abc` is reported as
+/// `myapp.old/.snapshots/deploy-abc` (not `mnt/ssd/myapp.old/…`).
 ///
-/// Example:
-///   root_path = "/data/myapp.old"
-///   rel_path  = "data/myapp.old/.snapshots/deploy-abc"
-///   result    = "/data/myapp.old/.snapshots/deploy-abc"
-fn reconstruct_abs_path(root_path: &str, rel_path: &str) -> String {
-    // Normalise: strip leading slash from root so we can do a suffix search.
-    let root_stripped = root_path.trim_start_matches('/');
-    if let Some(after) = rel_path.strip_prefix(root_stripped) {
-        // rel_path starts with the root (minus leading slash).
-        return format!("/{}{}", root_stripped, after);
+/// Fix #93: `mount_point` is the result of `findmnt -n -o TARGET --target {root_path}`.
+/// We strip it from the *absolute* root path to get the part of `root_path` that is
+/// relative to the mount point, then use that stripped component for the prefix match.
+///
+/// Example (filesystem at /mnt/ssd):
+///   root_path   = "/mnt/ssd/myapp.old"
+///   mount_point = "/mnt/ssd"
+///   rel_path    = "myapp.old/.snapshots/deploy-abc"   ← relative to /mnt/ssd
+///   result      = "/mnt/ssd/myapp.old/.snapshots/deploy-abc"
+///
+/// Example (filesystem at /):
+///   root_path   = "/data/myapp.old"
+///   mount_point = "/"  (or empty)
+///   rel_path    = "data/myapp.old/.snapshots/deploy-abc"
+///   result      = "/data/myapp.old/.snapshots/deploy-abc"
+fn reconstruct_abs_path(root_path: &str, rel_path: &str, mount_point: &str) -> String {
+    // Build the path of root relative to the mount point.
+    // e.g. root="/mnt/ssd/myapp.old", mount="/mnt/ssd"  →  root_rel="myapp.old"
+    //      root="/data/myapp.old",    mount="/"          →  root_rel="data/myapp.old"
+    let mount_stripped = mount_point.trim_end_matches('/');
+    let root_rel = if mount_stripped.is_empty() || mount_stripped == "/" {
+        root_path.trim_start_matches('/')
+    } else {
+        root_path
+            .strip_prefix(mount_stripped)
+            .map(|s| s.trim_start_matches('/'))
+            .unwrap_or_else(|| root_path.trim_start_matches('/'))
+    };
+
+    if let Some(after) = rel_path.strip_prefix(root_rel) {
+        // rel_path starts with root_rel; prepend mount_point to get the absolute path.
+        let mount_prefix = if mount_stripped.is_empty() || mount_stripped == "/" {
+            String::from("/")
+        } else {
+            format!("{mount_stripped}/")
+        };
+        return format!("{mount_prefix}{root_rel}{after}");
     }
     // Fallback: the last path component of rel_path, rooted under root_path.
     let name = rel_path.rsplit('/').next().unwrap_or(rel_path);
@@ -792,6 +821,7 @@ mod tests {
             ok(""),  // btrfs subvolume snapshot (writable, at .new-...)
             ok(""),  // mv live → .old
             ok(""),  // mv .new-... → live  (THE atomic rename)
+            ok("/"), // findmnt for .old (Fix #93)
             ok(""),  // btrfs subvolume list -o .old (nested cleanup list)
             ok(""),  // btrfs subvolume delete .old
         ]);
@@ -1015,6 +1045,7 @@ ID 261 gen 45 top level 256 path .snapshots/app0-20240101T000000\n";
 ID 260 gen 45 top level 256 path data/myapp.old/.snapshots/deploy-a\n\
 ID 261 gen 46 top level 256 path data/myapp.old/.snapshots\n";
         let (ssh, calls) = mock_ssh_client(vec![
+            ok("/"),         // findmnt: mount point is /
             ok(list_output), // list nested subvolumes
             ok(""),          // delete deepest: .snapshots/deploy-a
             ok(""),          // delete parent: .snapshots
@@ -1024,22 +1055,22 @@ ID 261 gen 46 top level 256 path data/myapp.old/.snapshots\n";
         mgr.delete_subvolume_tree("/data/myapp.old").unwrap();
 
         let recorded = calls.lock().unwrap();
-        assert_eq!(recorded.len(), 4, "expected list + 3 deletes");
+        assert_eq!(recorded.len(), 5, "expected findmnt + list + 3 deletes");
 
-        // call[1] = deepest child (deploy-a path is longer than .snapshots path)
-        let first_delete = recorded[1].last().unwrap();
+        // call[2] = deepest child (deploy-a path is longer than .snapshots path)
+        let first_delete = recorded[2].last().unwrap();
         assert!(
             first_delete.contains("deploy-a"),
             "deepest subvolume should be deleted first: {first_delete}"
         );
-        // call[2] = .snapshots directory subvolume
-        let second_delete = recorded[2].last().unwrap();
+        // call[3] = .snapshots directory subvolume
+        let second_delete = recorded[3].last().unwrap();
         assert!(
             second_delete.contains(".snapshots"),
             ".snapshots should be deleted second: {second_delete}"
         );
-        // call[3] = root
-        let root_delete = recorded[3].last().unwrap();
+        // call[4] = root
+        let root_delete = recorded[4].last().unwrap();
         assert!(
             root_delete.contains("myapp.old"),
             "root deleted last: {root_delete}"
@@ -1052,6 +1083,7 @@ ID 261 gen 46 top level 256 path data/myapp.old/.snapshots\n";
     fn test_delete_subvolume_tree_propagates_errors() {
         // No nested entries; root delete fails.
         let (ssh, _) = mock_ssh_client(vec![
+            ok("/"), // findmnt: mount point is /
             ok(""),  // list → empty (no nested)
             fail(1), // delete root → fail
         ]);
@@ -1075,12 +1107,14 @@ ID 261 gen 46 top level 256 path data/myapp.old/.snapshots\n";
     fn test_cleanup_deletes_oldest_over_keep_limit() {
         // list_snapshots returns 3 oldest-first; keep=2, so delete the oldest 1.
         // cleanup() now calls delete_subvolume_tree(), which issues:
-        //   call[1]: btrfs subvolume list -o <snapshot>  (list nested children)
-        //   call[2]: btrfs subvolume delete <snapshot>   (delete root)
+        //   call[1]: findmnt (Fix #93)
+        //   call[2]: btrfs subvolume list -o <snapshot>  (list nested children)
+        //   call[3]: btrfs subvolume delete <snapshot>   (delete root)
         let btrfs_output =
             "ID 260 gen 45 top level 256 path .snapshots/deploy-c-20240103T000000\nID 258 gen 42 top level 256 path .snapshots/deploy-b-20240102T000000\nID 259 gen 43 top level 256 path .snapshots/deploy-a-20240101T000000\n";
         let (ssh, calls) = mock_ssh_client(vec![
             ok(btrfs_output), // list_snapshots
+            ok("/"),          // delete_subvolume_tree: findmnt (Fix #93)
             ok(""),           // delete_subvolume_tree: btrfs subvolume list -o (no nested)
             ok(""),           // delete_subvolume_tree: btrfs subvolume delete (root)
         ]);
@@ -1090,11 +1124,11 @@ ID 261 gen 46 top level 256 path data/myapp.old/.snapshots\n";
         let recorded = calls.lock().unwrap();
         assert_eq!(
             recorded.len(),
-            3,
-            "expected list_snapshots + 2 delete_subvolume_tree calls"
+            4,
+            "expected list_snapshots + findmnt + list-nested + delete"
         );
-        // call[2] is the delete of the root snapshot
-        let del_cmd = recorded[2].last().unwrap();
+        // call[3] is the delete of the root snapshot
+        let del_cmd = recorded[3].last().unwrap();
         assert!(
             del_cmd.contains("btrfs subvolume delete"),
             "expected btrfs subvolume delete: {del_cmd}"
@@ -1117,6 +1151,7 @@ ID 261 gen 46 top level 256 path data/myapp.old/.snapshots\n";
             "ID 261 gen 46 top level 256 path data/myapp/.snapshots/deploy-a-20240101T000000/nested\n";
         let (ssh, calls) = mock_ssh_client(vec![
             ok(list_snapshots_output), // list_snapshots
+            ok("/"),                   // delete_subvolume_tree: findmnt (Fix #93)
             ok(nested_list_output),    // delete_subvolume_tree: list nested
             ok(""),                    // delete_subvolume_tree: delete nested child
             ok(""),                    // delete_subvolume_tree: delete root snapshot
@@ -1125,14 +1160,18 @@ ID 261 gen 46 top level 256 path data/myapp.old/.snapshots\n";
         let deleted = mgr.cleanup("deploy", 0).unwrap();
         assert_eq!(deleted, 1, "one snapshot should be reported deleted");
         let recorded = calls.lock().unwrap();
-        assert_eq!(recorded.len(), 4, "expected list + list-nested + 2 deletes");
+        assert_eq!(
+            recorded.len(),
+            5,
+            "expected list_snapshots + findmnt + list-nested + 2 deletes"
+        );
         // Nested child deleted before root (deepest-first order from delete_subvolume_tree).
-        let nested_del = recorded[2].last().unwrap();
+        let nested_del = recorded[3].last().unwrap();
         assert!(
             nested_del.contains("nested"),
             "nested child should be deleted first: {nested_del}"
         );
-        let root_del = recorded[3].last().unwrap();
+        let root_del = recorded[4].last().unwrap();
         assert!(
             root_del.contains("deploy-a-20240101T000000"),
             "root snapshot deleted last: {root_del}"
@@ -1162,16 +1201,62 @@ ID 261 gen 46 top level 256 path data/myapp.old/.snapshots\n";
 
     // --- reconstruct_abs_path ---
 
+    /// Filesystem mounted at `/` (or empty mount_point) — the original behaviour.
     #[test]
     fn test_reconstruct_abs_path_typical() {
-        let abs = reconstruct_abs_path("/data/myapp.old", "data/myapp.old/.snapshots/deploy-a");
+        let abs =
+            reconstruct_abs_path("/data/myapp.old", "data/myapp.old/.snapshots/deploy-a", "/");
+        assert_eq!(abs, "/data/myapp.old/.snapshots/deploy-a");
+    }
+
+    /// Empty string mount_point behaves the same as "/".
+    #[test]
+    fn test_reconstruct_abs_path_empty_mount() {
+        let abs = reconstruct_abs_path("/data/myapp.old", "data/myapp.old/.snapshots/deploy-a", "");
         assert_eq!(abs, "/data/myapp.old/.snapshots/deploy-a");
     }
 
     #[test]
     fn test_reconstruct_abs_path_fallback() {
         // If the root is not a prefix of rel_path, fall back to appending the last component.
-        let abs = reconstruct_abs_path("/data/myapp.old", "some/other/deploy-a");
+        let abs = reconstruct_abs_path("/data/myapp.old", "some/other/deploy-a", "/");
         assert_eq!(abs, "/data/myapp.old/deploy-a");
+    }
+
+    /// Fix #93: filesystem mounted at /mnt/ssd — rel_path is relative to mount point,
+    /// not to filesystem root.  The prefix match must strip the mount point first.
+    #[test]
+    fn test_reconstruct_abs_path_non_root_mount() {
+        // btrfs mounted at /mnt/ssd
+        // root_path = /mnt/ssd/myapp.old
+        // rel_path as reported by `btrfs subvolume list` = "myapp.old/.snapshots/deploy-abc"
+        let abs = reconstruct_abs_path(
+            "/mnt/ssd/myapp.old",
+            "myapp.old/.snapshots/deploy-abc",
+            "/mnt/ssd",
+        );
+        assert_eq!(abs, "/mnt/ssd/myapp.old/.snapshots/deploy-abc");
+    }
+
+    /// Fix #93: mount point with trailing slash is normalised correctly.
+    #[test]
+    fn test_reconstruct_abs_path_non_root_mount_trailing_slash() {
+        let abs = reconstruct_abs_path(
+            "/mnt/ssd/myapp.old",
+            "myapp.old/.snapshots/deploy-abc",
+            "/mnt/ssd/",
+        );
+        assert_eq!(abs, "/mnt/ssd/myapp.old/.snapshots/deploy-abc");
+    }
+
+    /// Fix #93: deeper mount point (/mnt/storage/btrfs).
+    #[test]
+    fn test_reconstruct_abs_path_deep_mount() {
+        let abs = reconstruct_abs_path(
+            "/mnt/storage/btrfs/myapp.old",
+            "myapp.old/.snapshots/snap-1",
+            "/mnt/storage/btrfs",
+        );
+        assert_eq!(abs, "/mnt/storage/btrfs/myapp.old/.snapshots/snap-1");
     }
 }
