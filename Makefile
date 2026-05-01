@@ -1,4 +1,4 @@
-.PHONY: build test test-unit clippy dev-build dev-shell \
+.PHONY: build test test-unit clippy ci-quick dev-build dev-shell \
         test-integration test-integration-shell test-integration-cleanup clean
 
 # =============================================================================
@@ -22,7 +22,13 @@ dev-shell:
 # =============================================================================
 
 test-unit:
-	cargo test
+	cargo test --lib
+
+# Fast CI gate: clippy + unit tests + integration compile-check (no VM)
+ci-quick:
+	cargo clippy -- -D warnings
+	cargo test --lib
+	cargo test --test integration --no-run
 
 # Integration tests - auto-detects CI vs local environment
 test-integration:

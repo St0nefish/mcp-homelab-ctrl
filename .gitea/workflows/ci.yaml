@@ -1,5 +1,13 @@
 name: CI
 
+# Gating strategy:
+#   PR gate  = fast (clippy + unit tests + integration compile-check)
+#              Runs on every PR; catches broken integration-test code without
+#              the cost of booting a VM.
+#   Release  = full integration (see release.yaml)
+#              Runs on merge to master; boots QEMU VM, deploys fixtures,
+#              asserts outcomes. Blocks the Docker image tag promotion.
+
 on:
   pull_request:
     branches: [master]
@@ -53,11 +61,16 @@ jobs:
           key: cargo-${{ hashFiles('Cargo.lock') }}
           restore-keys: cargo-
 
-      - name: Clippy and test
+      - name: Clippy and unit tests
         if: steps.changes.outputs.source == 'true'
         run: |
           cargo clippy -- -D warnings
-          cargo test
+          cargo test --lib
+
+      - name: Compile-check integration tests
+        if: steps.changes.outputs.source == 'true'
+        run: |
+          cargo test --test integration --no-run
 
   merge:
     needs: gate

@@ -162,7 +162,8 @@ make dev-build       # Build dev container
 make dev-shell       # Interactive shell in dev container
 make clippy          # Lint (clippy -D warnings)
 make test            # Unit tests
-make test-integration            # Integration tests
+make ci-quick        # Fast PR-gate check: clippy + unit tests + integration compile-check
+make test-integration            # Integration tests (requires VM infrastructure)
 make test-integration-<name>     # Run specific integration test (e.g., zfs)
 make test-integration-shell      # Boot VM and get shell for debugging
 make test-integration-cleanup    # Clean up failed integration test runs
