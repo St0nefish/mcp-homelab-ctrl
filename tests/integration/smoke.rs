@@ -1,4 +1,11 @@
+use serial_test::serial;
+
 use crate::common::ssh::ssh;
+
+// NOTE: --test-threads=1 is required when running integration tests directly
+// (e.g. `cargo test --test integration -- --ignored --test-threads=1`).
+// The #[serial] markers below are the code-level guarantee: they prevent
+// concurrent ZFS/btrfs teardown races if the thread count is ever raised.
 
 #[test]
 #[ignore]
@@ -15,6 +22,7 @@ fn test_ssh_connectivity() {
 
 #[test]
 #[ignore]
+#[serial(zfs)]
 fn test_zfs_available() {
     let vm = crate::common::vm::vm_node();
     let out = ssh(vm, "zpool list && ls -la /dev/vdb");
@@ -28,6 +36,7 @@ fn test_zfs_available() {
 
 #[test]
 #[ignore]
+#[serial(btrfs)]
 fn test_btrfs_available() {
     let vm = crate::common::vm::vm_node();
     let out = ssh(vm, "btrfs --version && ls -la /dev/vdc");
