@@ -5,6 +5,11 @@ use serde::Deserialize;
 
 use crate::error::{ConfigError, DeployerError};
 
+/// Maximum schema version this binary understands.  Configs with a higher
+/// `version` field were written for a future binary and must be rejected so
+/// the operator knows they need to upgrade.
+const MAX_SUPPORTED_VERSION: u32 = 1;
+
 // Compile-time regex literals for config field validation.
 // Using a hand-rolled check instead of pulling in a `regex` crate so we stay
 // dependency-light.  The patterns are simple enough to validate by hand.
@@ -446,10 +451,20 @@ impl ProjectConfig {
     /// Callers may surface this to the user; `from_file` logs it to stderr.
     pub fn validate(&self) -> Result<(), DeployerError> {
         // --- version ---
-        if self.version.is_none() {
-            eprintln!(
-                "warning: deploy.json has no \"version\" field; consider adding \"version\": 1"
-            );
+        match self.version {
+            None => {
+                eprintln!(
+                    "warning: deploy.json has no \"version\" field; consider adding \"version\": 1"
+                );
+            }
+            Some(v) if v > MAX_SUPPORTED_VERSION => {
+                return Err(ConfigError::Validation(format!(
+                    "unsupported config version {v}: this binary supports up to version \
+                     {MAX_SUPPORTED_VERSION}; upgrade homelab-deploy to use this config"
+                ))
+                .into());
+            }
+            Some(_) => {}
         }
 
         // --- priority ---
@@ -1396,6 +1411,50 @@ mod tests {
         let config: ProjectConfig = serde_json::from_str(json).unwrap();
         assert!(config.version.is_none());
         assert!(config.validate().is_ok());
+    }
+
+    // #82 — future/unknown version must be rejected
+    #[test]
+    fn test_project_version_99_is_rejected() {
+        let json = r#"{ "path": "/opt/test", "version": 99 }"#;
+        let config: ProjectConfig = serde_json::from_str(json).unwrap();
+        let err = config.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("unsupported") || err.contains("version"),
+            "error should mention unsupported version: {err}"
+        );
+        assert!(
+            err.contains("99"),
+            "error should mention the bad version number 99: {err}"
+        );
+    }
+
+    #[test]
+    fn test_project_version_2_is_rejected() {
+        let config: ProjectConfig =
+            serde_json::from_str(r#"{"path": "/opt/test", "version": 2}"#).unwrap();
+        assert!(
+            config.validate().is_err(),
+            "version 2 should be rejected when MAX_SUPPORTED_VERSION is 1"
+        );
+    }
+
+    #[test]
+    fn test_project_version_99_rejected_via_from_file() {
+        use std::io::Write;
+        let mut tmp = tempfile::NamedTempFile::new().unwrap();
+        write!(tmp, r#"{{"path": "/opt/test", "version": 99}}"#).unwrap();
+        let err = ProjectConfig::from_file(tmp.path())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("unsupported") || err.contains("version"),
+            "from_file error should mention unsupported version: {err}"
+        );
+        assert!(
+            err.contains("99"),
+            "from_file error should mention the bad version number: {err}"
+        );
     }
 
     // --- validate() called from from_file includes file path in error ---
