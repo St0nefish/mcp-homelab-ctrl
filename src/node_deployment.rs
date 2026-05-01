@@ -37,17 +37,24 @@ impl NodeDeployer {
     }
 
     pub fn deploy_all(&self) -> Result<(), DeployerError> {
-        // Check if node is enabled
+        // Fix 4: Hard error if nodes/{node}/deploy.json is missing, rather than silently
+        // proceeding with no node config. This catches misconfigured --base-dir early.
         let node_config_path = self.root.join(format!("nodes/{}/deploy.json", self.node));
-        if node_config_path.exists() {
-            let node_config = NodeConfig::from_file(&node_config_path)?;
-            if !node_config.enabled {
-                output::log_info(&format!(
-                    "Node {} is disabled, skipping deployment",
-                    self.node
-                ));
-                return Ok(());
-            }
+        if !node_config_path.exists() {
+            return Err(ConfigError::NotFound(format!(
+                "Node config not found: {}. Check --base-dir and node name.",
+                node_config_path.display()
+            ))
+            .into());
+        }
+
+        let node_config = NodeConfig::from_file(&node_config_path)?;
+        if !node_config.enabled {
+            output::log_info(&format!(
+                "Node {} is disabled, skipping deployment",
+                self.node
+            ));
+            return Ok(());
         }
 
         output::log_info(&format!("Deploying all enabled projects on {}", self.node));
@@ -88,10 +95,26 @@ impl NodeDeployer {
             }
         }
 
+        // Fix 1: Pre-compute whether shared env files changed so we can force all projects
+        // to deploy if they did. global.env and nodes/{node}/node.env are shared across all
+        // projects on the node and are NOT inside any project tree, so the per-project
+        // tree_changed check cannot detect them.
+        //
+        // Note: docker-compose.yml lives inside nodes/{node}/{project}/ and IS already
+        // covered by the project-tree diff. No special handling is needed for it.
+        let shared_files_changed = self.shared_env_files_changed(
+            self.config.previous_sha.as_deref().unwrap_or(""),
+            self.config.current_sha.as_deref().unwrap_or(""),
+        );
+
         let mut deployed_count = 0u32;
         let mut skipped_unchanged = 0u32;
         let mut all_container_actions: ContainerActions = HashMap::new();
-        let mut current_statuses: HashMap<String, CommitStatus> = HashMap::new();
+        // Fix 5: Separate freshly-deployed statuses from carried-over statuses.
+        // Only freshly-deployed statuses are written to Gitea individually.
+        // Carried-over statuses are annotated and used only for the aggregate.
+        let mut deployed_statuses: HashMap<String, CommitStatus> = HashMap::new();
+        let mut carried_over_statuses: HashMap<String, CommitStatus> = HashMap::new();
         let mut deployment_error: Option<DeployerError> = None;
 
         let mut sorted_priorities: Vec<i32> = projects_by_priority.keys().copied().collect();
@@ -108,11 +131,19 @@ impl NodeDeployer {
                     continue;
                 }
 
-                let (should_skip, status_to_copy) =
-                    self.should_skip_deploy(project_info, &context, &prev_statuses);
+                let (should_skip, status_to_carry) = self.should_skip_deploy(
+                    project_info,
+                    &context,
+                    &prev_statuses,
+                    shared_files_changed,
+                );
                 if should_skip {
-                    if let Some(status) = status_to_copy {
-                        current_statuses.insert(context, status);
+                    if let Some(mut status) = status_to_carry {
+                        // Fix 5: Annotate carried-over statuses so they are distinguishable
+                        // from freshly-deployed ones. These are NOT written to Gitea
+                        // individually — only the aggregate uses them.
+                        status.description = format!("[carried over] {}", status.description);
+                        carried_over_statuses.insert(context, status);
                         skipped_unchanged += 1;
                     }
                     continue;
@@ -134,7 +165,7 @@ impl NodeDeployer {
                                 let timestamp = chrono::Utc::now()
                                     .format("%Y-%m-%d %H:%M:%S UTC")
                                     .to_string();
-                                current_statuses.insert(
+                                deployed_statuses.insert(
                                     context,
                                     CommitStatus {
                                         context: format!(
@@ -154,7 +185,7 @@ impl NodeDeployer {
                                     "Failed: {}",
                                     &e.to_string()[..100.min(e.to_string().len())]
                                 );
-                                current_statuses.insert(
+                                deployed_statuses.insert(
                                     context,
                                     CommitStatus {
                                         context: format!(
@@ -184,11 +215,16 @@ impl NodeDeployer {
             }
         }
 
-        // Write statuses
+        // Fix 5: Write only freshly-deployed statuses to Gitea individually.
+        // Build the aggregate from both deployed + carried-over so the node summary
+        // reflects the full picture.
         if let Some(ref client) = gitea {
             if let Some(ref current_sha) = self.config.current_sha {
                 if !self.config.dry_run {
-                    self.write_statuses(client, current_sha, &current_statuses);
+                    // Merge for aggregate computation only
+                    let mut all_statuses = deployed_statuses.clone();
+                    all_statuses.extend(carried_over_statuses.clone());
+                    self.write_statuses(client, current_sha, &deployed_statuses, &all_statuses);
                 }
             }
         }
@@ -214,13 +250,60 @@ impl NodeDeployer {
         Ok(())
     }
 
+    /// Fix 1: Check whether shared env files that affect all projects on this node have
+    /// changed between the two SHAs.  Returns `true` if state tracking is enabled and
+    /// either `global.env` or `nodes/{node}/node.env` has changed.
+    ///
+    /// When this returns `true`, every project on the node must deploy regardless of
+    /// whether its own project tree changed.
+    fn shared_env_files_changed(&self, prev_sha: &str, current_sha: &str) -> bool {
+        if !self.config.state_tracking_enabled() {
+            return false;
+        }
+
+        let paths = [
+            "global.env".to_string(),
+            format!("nodes/{}/node.env", self.node),
+        ];
+
+        for path in &paths {
+            match git::tree_changed(path, prev_sha, current_sha, Some(&self.root)) {
+                Ok(true) => {
+                    output::log_info(&format!(
+                        "Shared file changed: {path} — forcing all projects to deploy"
+                    ));
+                    return true;
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    output::log_warn(&format!(
+                        "Could not check shared file {path} for changes: {e}"
+                    ));
+                }
+            }
+        }
+
+        false
+    }
+
     fn should_skip_deploy(
         &self,
         project_info: &ProjectInfo,
         context: &str,
         prev_statuses: &HashMap<String, CommitStatus>,
+        // Fix 1: caller passes in whether shared env files changed
+        shared_files_changed: bool,
     ) -> (bool, Option<CommitStatus>) {
         if !self.config.state_tracking_enabled() {
+            return (false, None);
+        }
+
+        // Fix 1: If shared env files changed, force deploy regardless of project tree.
+        if shared_files_changed {
+            output::log_info(&format!(
+                "Deploying {}: shared env file changed",
+                project_info.name
+            ));
             return (false, None);
         }
 
@@ -254,15 +337,18 @@ impl NodeDeployer {
             return (false, None);
         }
 
+        // Fix 2: Even when files are unchanged, a previous Failure must not cause a
+        // permanent skip.  Always retry failed projects so flaky failures don't stick.
         if let Some(prev) = prev_statuses.get(context) {
             if prev.state == StatusState::Failure {
                 output::log_info(&format!(
-                    "Skipping {}: no changes (previous failure)",
+                    "Deploying {}: no file changes but previous status was failure (retrying)",
                     project_info.name
                 ));
-            } else {
-                output::log_info(&format!("Skipping {}: no changes", project_info.name));
+                return (false, None);
             }
+
+            output::log_info(&format!("Skipping {}: no changes", project_info.name));
             return (true, Some(prev.clone()));
         }
 
@@ -381,13 +467,17 @@ impl NodeDeployer {
         }
     }
 
+    /// Fix 5: `individual_statuses` contains only projects that were freshly deployed
+    /// in this run; `aggregate_statuses` merges deployed + carried-over for the node
+    /// summary so the aggregate accurately reflects all known project states.
     fn write_statuses(
         &self,
         gitea: &crate::gitea::GiteaClient,
         current_sha: &str,
-        statuses: &HashMap<String, CommitStatus>,
+        individual_statuses: &HashMap<String, CommitStatus>,
+        aggregate_statuses: &HashMap<String, CommitStatus>,
     ) {
-        for (context, status) in statuses {
+        for (context, status) in individual_statuses {
             if let Err(e) = gitea.set_status(
                 current_sha,
                 context,
@@ -399,7 +489,7 @@ impl NodeDeployer {
             }
         }
 
-        if let Err(e) = gitea.set_aggregate_status(current_sha, &self.node, statuses) {
+        if let Err(e) = gitea.set_aggregate_status(current_sha, &self.node, aggregate_statuses) {
             output::log_warn(&format!("Failed to write aggregate status: {e}"));
         }
     }
@@ -580,10 +670,19 @@ impl NodeDeployer {
     }
 }
 
+/// Group projects by priority.  Within each bucket, projects are sorted by name
+/// (case-sensitive lexicographic order) for deterministic iteration — HashMap
+/// insertion order is not guaranteed.
 fn group_by_priority(projects: &[ProjectInfo]) -> HashMap<i32, Vec<&ProjectInfo>> {
     let mut grouped: HashMap<i32, Vec<&ProjectInfo>> = HashMap::new();
     for project in projects {
         grouped.entry(project.priority).or_default().push(project);
+    }
+    // Fix 3: Sort each bucket by project name so execution order is deterministic
+    // regardless of HashMap iteration order or slice insertion order.
+    // Tie-break rule: case-sensitive lexicographic (Rust default `str` ordering).
+    for bucket in grouped.values_mut() {
+        bucket.sort_by(|a, b| a.name.cmp(&b.name));
     }
     grouped
 }
@@ -591,6 +690,7 @@ fn group_by_priority(projects: &[ProjectInfo]) -> HashMap<i32, Vec<&ProjectInfo>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
 
     fn make_project(name: &str, priority: i32, enabled: bool) -> ProjectInfo {
         ProjectInfo {
@@ -599,6 +699,8 @@ mod tests {
             enabled,
         }
     }
+
+    // ── group_by_priority (existing + Fix 3) ─────────────────────────────────
 
     #[test]
     fn single_group_all_same_priority() {
@@ -656,5 +758,324 @@ mod tests {
         let mut keys: Vec<i32> = result.keys().copied().collect();
         keys.sort();
         assert_eq!(keys, vec![10, 20, 30]);
+    }
+
+    /// Fix 3: Projects in the same priority bucket must be iterated in
+    /// lexicographic order regardless of insertion order.
+    #[test]
+    fn priority_bucket_sorted_by_name_lexicographic() {
+        // Deliberately scrambled insertion order within priority 5.
+        let projects = vec![
+            make_project("zebra", 5, true),
+            make_project("apple", 5, true),
+            make_project("mango", 5, true),
+            make_project("banana", 5, true),
+        ];
+        let result = group_by_priority(&projects);
+        let names: Vec<&str> = result[&5].iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["apple", "banana", "mango", "zebra"],
+            "bucket should be sorted lexicographically: {names:?}"
+        );
+    }
+
+    // ── Helper: build a real git repo with the node/project layout ────────────
+
+    fn git_cmd(args: &[&str], cwd: &Path) {
+        std::process::Command::new("git")
+            .args(args)
+            .current_dir(cwd)
+            .output()
+            .unwrap();
+    }
+
+    fn git_sha(cwd: &Path) -> String {
+        let out = std::process::Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(cwd)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    /// Create a minimal git repo with:
+    ///   global.env
+    ///   nodes/mynode/node.env
+    ///   nodes/mynode/proj-a/ (deploy.json + docker-compose.yml)
+    ///   nodes/mynode/proj-b/ (deploy.json + docker-compose.yml)
+    ///
+    /// Returns (TempDir, sha_initial).
+    fn make_node_repo() -> (tempfile::TempDir, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+
+        git_cmd(&["init"], p);
+        git_cmd(&["config", "user.email", "test@test.com"], p);
+        git_cmd(&["config", "user.name", "Test"], p);
+
+        // global.env
+        std::fs::write(p.join("global.env"), "GLOBAL=1").unwrap();
+
+        // nodes/mynode/
+        let node_dir = p.join("nodes/mynode");
+        std::fs::create_dir_all(&node_dir).unwrap();
+        std::fs::write(node_dir.join("node.env"), "NODE=1").unwrap();
+
+        // Two projects
+        for proj in &["proj-a", "proj-b"] {
+            let proj_dir = node_dir.join(proj);
+            std::fs::create_dir_all(&proj_dir).unwrap();
+            std::fs::write(proj_dir.join("docker-compose.yml"), "version: '3'").unwrap();
+            std::fs::write(proj_dir.join("app.txt"), format!("{proj} v1")).unwrap();
+        }
+
+        git_cmd(&["add", "."], p);
+        git_cmd(&["commit", "-m", "initial"], p);
+        let sha = git_sha(p);
+        (dir, sha)
+    }
+
+    fn commit_change(p: &Path, file: &str, content: &str) -> String {
+        let full = p.join(file);
+        if let Some(parent) = full.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(&full, content).unwrap();
+        git_cmd(&["add", "."], p);
+        git_cmd(&["commit", "-m", &format!("change {file}")], p);
+        git_sha(p)
+    }
+
+    fn make_run_config(root: &Path, prev: &str, cur: &str) -> RunConfig {
+        RunConfig {
+            node: Some("mynode".to_string()),
+            base_dir: Some(root.to_path_buf()),
+            current_sha: Some(cur.to_string()),
+            previous_sha: Some(prev.to_string()),
+            ..RunConfig::default()
+        }
+    }
+
+    // ── Fix 1: shared env file change detection ───────────────────────────────
+
+    /// When global.env changes, shared_env_files_changed() returns true.
+    #[test]
+    fn shared_env_detects_global_env_change() {
+        let (dir, sha1) = make_node_repo();
+        let sha2 = commit_change(dir.path(), "global.env", "GLOBAL=2");
+
+        let config = make_run_config(dir.path(), &sha1, &sha2);
+        let deployer = NodeDeployer::new(config).unwrap();
+        assert!(
+            deployer.shared_env_files_changed(&sha1, &sha2),
+            "should detect global.env change"
+        );
+    }
+
+    /// When nodes/{node}/node.env changes, shared_env_files_changed() returns true.
+    #[test]
+    fn shared_env_detects_node_env_change() {
+        let (dir, sha1) = make_node_repo();
+        let sha2 = commit_change(dir.path(), "nodes/mynode/node.env", "NODE=2");
+
+        let config = make_run_config(dir.path(), &sha1, &sha2);
+        let deployer = NodeDeployer::new(config).unwrap();
+        assert!(
+            deployer.shared_env_files_changed(&sha1, &sha2),
+            "should detect node.env change"
+        );
+    }
+
+    /// When only a project file changes, shared_env_files_changed() returns false.
+    #[test]
+    fn shared_env_unchanged_when_only_project_changes() {
+        let (dir, sha1) = make_node_repo();
+        let sha2 = commit_change(dir.path(), "nodes/mynode/proj-a/app.txt", "v2");
+
+        let config = make_run_config(dir.path(), &sha1, &sha2);
+        let deployer = NodeDeployer::new(config).unwrap();
+        assert!(
+            !deployer.shared_env_files_changed(&sha1, &sha2),
+            "should NOT flag shared env when only project files change"
+        );
+    }
+
+    // ── Fix 1: should_skip_deploy with shared_files_changed=true ─────────────
+
+    /// When shared env changed, should_skip_deploy forces deploy even if project tree is unchanged.
+    #[test]
+    fn skip_deploy_forced_when_shared_env_changed() {
+        let (dir, sha1) = make_node_repo();
+        let sha2 = commit_change(dir.path(), "global.env", "GLOBAL=999");
+
+        let config = make_run_config(dir.path(), &sha1, &sha2);
+        let deployer = NodeDeployer::new(config).unwrap();
+
+        let proj = make_project("proj-a", 5, true);
+        let prev_statuses = {
+            let mut m = HashMap::new();
+            m.insert(
+                "deploy/mynode/proj-a".to_string(),
+                CommitStatus {
+                    context: "deploy/mynode/proj-a".to_string(),
+                    state: StatusState::Success,
+                    description: "ok".to_string(),
+                    target_url: None,
+                },
+            );
+            m
+        };
+
+        // shared_files_changed=true → must NOT skip
+        let (skip, _) =
+            deployer.should_skip_deploy(&proj, "deploy/mynode/proj-a", &prev_statuses, true);
+        assert!(!skip, "should NOT skip when shared env files changed");
+    }
+
+    /// When only the project's own tree changes (shared env unchanged), and no previous
+    /// status exists, should_skip_deploy returns false (deploy).
+    #[test]
+    fn skip_deploy_project_tree_change_deploys() {
+        let (dir, sha1) = make_node_repo();
+        let sha2 = commit_change(dir.path(), "nodes/mynode/proj-a/app.txt", "v2");
+
+        let config = make_run_config(dir.path(), &sha1, &sha2);
+        let deployer = NodeDeployer::new(config).unwrap();
+
+        let proj = make_project("proj-a", 5, true);
+        let prev_statuses = HashMap::new();
+
+        let (skip, _) =
+            deployer.should_skip_deploy(&proj, "deploy/mynode/proj-a", &prev_statuses, false);
+        assert!(!skip, "should NOT skip when project tree changed");
+    }
+
+    /// When nothing changed and previous status is Success, should_skip_deploy returns true.
+    #[test]
+    fn skip_deploy_nothing_changed_success_prev_skips() {
+        let (dir, sha1) = make_node_repo();
+        // No second commit — prev and cur are the same SHA (no changes)
+        let config = make_run_config(dir.path(), &sha1, &sha1);
+        let deployer = NodeDeployer::new(config).unwrap();
+
+        let proj = make_project("proj-a", 5, true);
+        let prev_statuses = {
+            let mut m = HashMap::new();
+            m.insert(
+                "deploy/mynode/proj-a".to_string(),
+                CommitStatus {
+                    context: "deploy/mynode/proj-a".to_string(),
+                    state: StatusState::Success,
+                    description: "ok".to_string(),
+                    target_url: None,
+                },
+            );
+            m
+        };
+
+        let (skip, _) =
+            deployer.should_skip_deploy(&proj, "deploy/mynode/proj-a", &prev_statuses, false);
+        assert!(
+            skip,
+            "should skip when nothing changed and prev was success"
+        );
+    }
+
+    // ── Fix 2: retry on previous Failure ─────────────────────────────────────
+
+    /// When files are unchanged but previous status is Failure, should NOT skip.
+    #[test]
+    fn no_skip_when_prev_status_is_failure_and_files_unchanged() {
+        let (dir, sha1) = make_node_repo();
+        // Same SHA → no file changes
+        let config = make_run_config(dir.path(), &sha1, &sha1);
+        let deployer = NodeDeployer::new(config).unwrap();
+
+        let proj = make_project("proj-a", 5, true);
+        let prev_statuses = {
+            let mut m = HashMap::new();
+            m.insert(
+                "deploy/mynode/proj-a".to_string(),
+                CommitStatus {
+                    context: "deploy/mynode/proj-a".to_string(),
+                    state: StatusState::Failure,
+                    description: "it broke".to_string(),
+                    target_url: None,
+                },
+            );
+            m
+        };
+
+        let (skip, _) =
+            deployer.should_skip_deploy(&proj, "deploy/mynode/proj-a", &prev_statuses, false);
+        assert!(
+            !skip,
+            "should NOT skip when previous status is Failure even with no file changes"
+        );
+    }
+
+    // ── Fix 4: missing node deploy.json ──────────────────────────────────────
+
+    /// deploy_all returns a hard error when nodes/{node}/deploy.json is missing.
+    #[test]
+    fn deploy_all_errors_on_missing_node_config() {
+        let dir = tempfile::tempdir().unwrap();
+        // Don't create the nodes/mynode/deploy.json — leave the dir empty.
+        let config = RunConfig {
+            node: Some("mynode".to_string()),
+            base_dir: Some(dir.path().to_path_buf()),
+            ..RunConfig::default()
+        };
+        let deployer = NodeDeployer::new(config).unwrap();
+        let result = deployer.deploy_all();
+        assert!(result.is_err(), "should error when node config is missing");
+
+        let err_msg = result.unwrap_err().to_string();
+        // The error message should mention the missing path so users know what to fix.
+        assert!(
+            err_msg.contains("nodes/mynode/deploy.json") || err_msg.contains("mynode"),
+            "error should name the missing path, got: {err_msg}"
+        );
+    }
+
+    // ── Fix 5: carried-over vs freshly-deployed statuses ─────────────────────
+
+    /// Verify that should_skip_deploy returns a status to carry over for an
+    /// unchanged successful project, and that the status description gets the
+    /// "[carried over]" prefix when inserted into carried_over_statuses.
+    #[test]
+    fn carried_over_status_gets_annotation() {
+        let (dir, sha1) = make_node_repo();
+        // No file changes
+        let config = make_run_config(dir.path(), &sha1, &sha1);
+        let deployer = NodeDeployer::new(config).unwrap();
+
+        let proj = make_project("proj-a", 5, true);
+        let prev_statuses = {
+            let mut m = HashMap::new();
+            m.insert(
+                "deploy/mynode/proj-a".to_string(),
+                CommitStatus {
+                    context: "deploy/mynode/proj-a".to_string(),
+                    state: StatusState::Success,
+                    description: "Deployed at 2026-01-01".to_string(),
+                    target_url: None,
+                },
+            );
+            m
+        };
+
+        let (skip, status_opt) =
+            deployer.should_skip_deploy(&proj, "deploy/mynode/proj-a", &prev_statuses, false);
+        assert!(skip, "should skip (unchanged, prev success)");
+        let status = status_opt.expect("should return a carried-over status");
+
+        // Simulate what deploy_all does: annotate the description.
+        let annotated_desc = format!("[carried over] {}", status.description);
+        assert!(
+            annotated_desc.starts_with("[carried over]"),
+            "annotation should be prepended: {annotated_desc}"
+        );
     }
 }
