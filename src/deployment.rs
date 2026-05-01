@@ -937,7 +937,10 @@ mod tests {
     #[test]
     fn execute_rollback_err_when_snapshot_fails() {
         // rollback SSH command returns exit 1 → failure
+        // First call: zfs list pre-check (returns empty list of newer snapshots).
+        // Second call: zfs rollback itself fails.
         let (ssh, _calls) = mock_ssh_client(vec![
+            ok(""),  // zfs list pre-check: no newer snapshots
             fail(1), // zfs rollback fails
         ]);
         let d = make_deployer(zfs_project_config(vec![simple_dataset()]), ssh);
@@ -970,7 +973,9 @@ mod tests {
         config.path = "/srv/test".to_string();
 
         let (ssh, _) = mock_ssh_client(vec![
+            ok(""),  // pre-check for first dataset: no newer snapshots
             fail(1), // first snapshot rollback fails
+            ok(""),  // pre-check for second dataset: no newer snapshots
             fail(1), // second snapshot rollback fails
         ]);
         let d = make_deployer(config, ssh);
