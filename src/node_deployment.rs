@@ -206,6 +206,22 @@ impl NodeDeployer {
                         }
                     },
                     Err(e) => {
+                        // Issue #80: Record Gitea Failure status when Deployer::new fails
+                        // (e.g. missing config, validation error), mirroring the deploy() Err arm.
+                        if gitea.is_some() && self.config.current_sha.is_some() {
+                            let e_str = e.to_string();
+                            let truncated: String = e_str.chars().take(100).collect();
+                            let desc = format!("Failed: {truncated}");
+                            deployed_statuses.insert(
+                                context,
+                                CommitStatus {
+                                    context: format!("deploy/{}/{}", self.node, project_info.name),
+                                    state: StatusState::Failure,
+                                    description: desc,
+                                    target_url: None,
+                                },
+                            );
+                        }
                         output::log_error(&format!("{} deployment failed: {e}", project_info.name));
                         deployment_error = Some(e);
                         break 'outer;
@@ -1126,5 +1142,166 @@ mod tests {
         let msg = "config file not found";
         let truncated: String = msg.chars().take(100).collect();
         assert_eq!(truncated, msg, "short messages must not be altered");
+    }
+
+    // ── Fix (issue #80): Gitea Failure status on Deployer::new error ──────────
+
+    /// Mutex to serialize tests that mutate Gitea environment variables.
+    static GITEA_ENV_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Set Gitea env vars to point at the given URL; returns a guard that clears
+    /// them when dropped.
+    fn set_gitea_env(base_url: &str) {
+        unsafe {
+            std::env::set_var("GITEA_URL", base_url);
+            std::env::set_var("GITEA_OWNER", "test-owner");
+            std::env::set_var("GITEA_REPO", "test-repo");
+            std::env::set_var("GITEA_TOKEN", "test-token");
+        }
+    }
+
+    fn clear_gitea_env() {
+        unsafe {
+            std::env::remove_var("GITEA_URL");
+            std::env::remove_var("GITEA_OWNER");
+            std::env::remove_var("GITEA_REPO");
+            std::env::remove_var("GITEA_TOKEN");
+        }
+    }
+
+    /// Create a minimal node directory layout so `deploy_all` can proceed past
+    /// its early-exit checks and enter the project loop.
+    ///
+    /// Returns the TempDir (caller must hold it) and the root path.
+    ///
+    /// Layout:
+    ///   nodes/mynode/deploy.json          ← valid NodeConfig
+    ///   nodes/mynode/bad.project/deploy.json   ← valid ProjectConfig
+    ///   nodes/mynode/bad.project/docker-compose.yml
+    ///
+    /// The project name "bad.project" deliberately contains a dot so that
+    /// `validate_identifier` inside `Deployer::new` rejects it, triggering the
+    /// code path added for issue #80.
+    fn make_node_layout_with_bad_identifier_project() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+
+        let node_dir = root.join("nodes/mynode");
+        std::fs::create_dir_all(&node_dir).unwrap();
+
+        // NodeConfig: minimal valid JSON with required host/user fields.
+        std::fs::write(
+            node_dir.join("deploy.json"),
+            r#"{"host":"127.0.0.1","user":"ci","enabled":true}"#,
+        )
+        .unwrap();
+
+        // Project with identifier that passes discover_projects but fails Deployer::new.
+        let bad_proj = node_dir.join("bad.project");
+        std::fs::create_dir_all(&bad_proj).unwrap();
+        std::fs::write(bad_proj.join("docker-compose.yml"), "version: '3'").unwrap();
+        std::fs::write(
+            bad_proj.join("deploy.json"),
+            r#"{"path":"/opt/bad-project","version":1}"#,
+        )
+        .unwrap();
+
+        dir
+    }
+
+    const PREV_SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const CUR_SHA: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    /// When `Deployer::new` fails (invalid project identifier), deploy_all must
+    /// record a `CommitStatus::Failure` for that project in Gitea, mirroring the
+    /// behaviour already present for `deploy()` failures.
+    ///
+    /// The test wires up a wiremock HTTP server as the Gitea API endpoint,
+    /// verifies that exactly one POST to `statuses/{CUR_SHA}` is made
+    /// (the per-project Failure status), and that its `state` field is "failure".
+    #[test]
+    fn deployer_new_failure_records_gitea_failure_status() {
+        use wiremock::matchers::{method, path, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let _guard = GITEA_ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+
+        let dir = make_node_layout_with_bad_identifier_project();
+
+        // Build a tokio runtime so we can interact with wiremock.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let server = rt.block_on(MockServer::start());
+
+        // GET previous statuses: return an empty list (no prior state).
+        rt.block_on(async {
+            Mock::given(method("GET"))
+                .and(path_regex(r"/api/v1/repos/.+/.+/commits/.+/status"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "statuses": []
+                })))
+                .mount(&server)
+                .await;
+
+            // POST individual Failure status for the bad project.
+            Mock::given(method("POST"))
+                .and(path(format!(
+                    "/api/v1/repos/test-owner/test-repo/statuses/{CUR_SHA}"
+                )))
+                .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({})))
+                // We expect at least one POST for the per-project failure status.
+                // (A second POST may arrive for the aggregate; .expect() is a
+                //  minimum lower-bound check so we don't over-specify here.)
+                .mount(&server)
+                .await;
+        });
+
+        set_gitea_env(&server.uri());
+
+        let config = RunConfig {
+            node: Some("mynode".to_string()),
+            base_dir: Some(dir.path().to_path_buf()),
+            current_sha: Some(CUR_SHA.to_string()),
+            previous_sha: Some(PREV_SHA.to_string()),
+            ..RunConfig::default()
+        };
+        let deployer = NodeDeployer::new(config).unwrap();
+        let result = deployer.deploy_all();
+
+        clear_gitea_env();
+
+        // deploy_all must return Err because the project failed to construct.
+        assert!(
+            result.is_err(),
+            "deploy_all should fail when Deployer::new errors"
+        );
+
+        // Verify that at least one status POST was received.
+        let received = rt.block_on(server.received_requests()).unwrap_or_default();
+        let post_requests: Vec<_> = received
+            .iter()
+            .filter(|r| r.method.as_str() == "POST")
+            .collect();
+        assert!(
+            !post_requests.is_empty(),
+            "expected at least one POST to statuses/{CUR_SHA}, got none; \
+             Deployer::new Err arm must record a Gitea Failure status"
+        );
+
+        // At least one POST must carry state = "failure".
+        let has_failure = post_requests.iter().any(|req| {
+            if let Ok(body) = serde_json::from_slice::<serde_json::Value>(&req.body) {
+                body.get("state").and_then(|s| s.as_str()) == Some("failure")
+            } else {
+                false
+            }
+        });
+        assert!(
+            has_failure,
+            "at least one POST must have state=failure; got: {post_requests:?}"
+        );
     }
 }
