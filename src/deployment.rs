@@ -2266,7 +2266,8 @@ mod tests {
                 stderr: "Connection refused".to_string(),
                 exit_code: 255, // exit code 255 → SshError::Connection
             },
-            ok(""), // 19  zfs rollback ← must run
+            ok(""), // 19  zfs list (rollback pre-check from PR #122)
+            ok(""), // 20  zfs rollback -r ← must run
         ];
 
         let (ssh, calls) = mock_ssh_client(responses);
@@ -2366,6 +2367,7 @@ mod tests {
             ok(""), // docker compose images
             ok(""), // docker compose up ← succeeds
             ok(""), // docker compose ps (after up)
+            ok(""), // list_snapshots (cleanup retention path runs after deploy succeeds)
         ];
 
         let (ssh, _calls) = mock_ssh_client(responses);
