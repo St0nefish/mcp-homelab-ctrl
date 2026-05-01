@@ -24,6 +24,7 @@ base64 = "0.22"
 sha2 = "0.10"
 
 [dev-dependencies]
+proptest = "1"
 assert_cmd = "2"
 predicates = "3"
 wiremock = "0.6"

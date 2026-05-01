@@ -105,6 +105,110 @@ pub fn merge_env(
 }
 
 #[cfg(test)]
+mod prop_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    // Strategy that generates valid project paths: no \n, \r, =, or \0.
+    fn valid_path_strategy() -> impl Strategy<Value = String> {
+        "[a-zA-Z0-9/_\\-.]{1,64}".prop_map(|s| format!("/{s}"))
+    }
+
+    // Strategy that generates arbitrary env file lines.
+    // Values avoid leading/trailing whitespace because read_env_file calls .trim()
+    // on the whole file content; a trailing space on the last line would be stripped.
+    // No null bytes (filesystem) or newlines within the line.
+    fn env_line_strategy() -> impl Strategy<Value = String> {
+        "[A-Z_][A-Z0-9_]{0,15}=[a-zA-Z0-9_\\-/\\.@:]{1,32}"
+    }
+
+    proptest! {
+        // For any valid path (no forbidden chars), PROJECT_BASE_PATH is always in output.
+        #[test]
+        fn prop_project_base_path_always_present(path in valid_path_strategy()) {
+            let result = merge_env(None, None, None, &path)
+                .expect("valid path must not fail");
+            prop_assert!(
+                result.contains(&format!("PROJECT_BASE_PATH={path}")),
+                "PROJECT_BASE_PATH missing for path={path:?}; output={result:?}"
+            );
+        }
+
+        // Paths containing \n are always rejected.
+        #[test]
+        fn prop_newline_in_path_always_rejected(
+            prefix in "[a-z/]{1,16}",
+            suffix in "[a-z/]{1,16}"
+        ) {
+            let path = format!("{prefix}\n{suffix}");
+            let result = merge_env(None, None, None, &path);
+            prop_assert!(result.is_err(), "path with \\n must be rejected");
+        }
+
+        // Paths containing '=' are always rejected.
+        #[test]
+        fn prop_equals_in_path_always_rejected(
+            prefix in "[a-z/]{1,16}",
+            suffix in "[a-z/]{1,16}"
+        ) {
+            let path = format!("{prefix}={suffix}");
+            let result = merge_env(None, None, None, &path);
+            prop_assert!(result.is_err(), "path with '=' must be rejected");
+        }
+
+        // Any env file content that is a valid KEY=VALUE line (no null byte) survives
+        // merge_env unchanged — the merger must not alter the content it reads.
+        #[test]
+        fn prop_env_content_preserved_verbatim(line in env_line_strategy()) {
+            let dir = tempfile::tempdir().unwrap();
+            let project = dir.path().join("project.env");
+            std::fs::write(&project, &line).unwrap();
+
+            let result = merge_env(None, None, Some(&project), "/opt/app")
+                .expect("merge must succeed");
+            prop_assert!(
+                result.contains(&line),
+                "env content not preserved: expected {line:?} in {result:?}"
+            );
+        }
+
+        // When the same key appears in both global and project env files, the project
+        // section always appears later in the merged output (positional override semantics).
+        // Values are fixed-length hex strings to ensure neither is a prefix of the other.
+        #[test]
+        fn prop_project_section_after_global_section(
+            key in "[A-Z_][A-Z0-9_]{0,15}",
+            global_suffix in "[a-f0-9]{8}",
+            project_suffix in "[a-f0-9]{8}"
+        ) {
+            // Ensure distinctly tagged values so `find` cannot confuse them.
+            let global_val = format!("gbl{global_suffix}");
+            let project_val = format!("prj{project_suffix}");
+
+            let dir = tempfile::tempdir().unwrap();
+            let global = dir.path().join("global.env");
+            let project = dir.path().join("project.env");
+
+            let global_line = format!("{key}={global_val}");
+            let project_line = format!("{key}={project_val}");
+            std::fs::write(&global, &global_line).unwrap();
+            std::fs::write(&project, &project_line).unwrap();
+
+            let result = merge_env(Some(&global), None, Some(&project), "/opt/app")
+                .expect("merge must succeed");
+
+            let gpos = result.find(&global_line).expect("global line must be present");
+            let ppos = result.find(&project_line).expect("project line must be present");
+            prop_assert!(
+                ppos > gpos,
+                "project section must follow global section for positional override; \
+                 global_pos={gpos} project_pos={ppos}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::io::Write;

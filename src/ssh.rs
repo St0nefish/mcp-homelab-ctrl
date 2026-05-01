@@ -1376,3 +1376,109 @@ mod tests {
         assert_eq!(recorded.len(), 4, "expected 4 calls (chown+chmod per file)");
     }
 }
+
+#[cfg(test)]
+mod prop_tests {
+    use super::shell_quote;
+    use proptest::prelude::*;
+
+    // Strategy: arbitrary Unicode strings that contain no null byte.
+    // Null bytes are the only class shlex::try_quote cannot handle; they are
+    // intentionally excluded here because they are invalid in POSIX paths and
+    // env values — a separate test covers that rejection.
+    fn no_null_strategy() -> impl Strategy<Value = String> {
+        // Any Unicode scalar that is not NUL (\x00).
+        proptest::string::string_regex("[^\x00]{0,64}").unwrap()
+    }
+
+    // Strategy biased toward shell metacharacters to stress-test quoting.
+    fn shell_meta_strategy() -> impl Strategy<Value = String> {
+        proptest::string::string_regex(
+            "[a-zA-Z0-9 \\t!@#$%^&*()\\-_+=\\[\\]{}|;:',.<>?/~`\\\\\"]{0,64}",
+        )
+        .unwrap()
+    }
+
+    proptest! {
+        // shell_quote succeeds for every string that contains no null byte.
+        #[test]
+        fn prop_shell_quote_succeeds_without_null(s in no_null_strategy()) {
+            let result = shell_quote(&s);
+            prop_assert!(
+                result.is_ok(),
+                "shell_quote must succeed for null-free input {:?}, got {:?}",
+                s, result
+            );
+        }
+
+        // Round-trip: shell_quote(s) → shlex::split → single token == s.
+        // This verifies no injection: the quoted value parses back to exactly one
+        // token that equals the original string.
+        #[test]
+        fn prop_shell_quote_round_trips(s in no_null_strategy()) {
+            let Ok(quoted) = shell_quote(&s) else { return Ok(()); };
+            let tokens = shlex::split(&quoted);
+            prop_assert!(
+                tokens.is_some(),
+                "shlex::split must succeed on shell_quote output for input; got None"
+            );
+            let tokens = tokens.unwrap();
+            let n = tokens.len();
+            prop_assert!(
+                n == 1,
+                "shell_quote must produce exactly one token; got {} tokens",
+                n
+            );
+            let got = tokens.into_iter().next().unwrap();
+            prop_assert!(
+                got == s,
+                "round-tripped token must equal original"
+            );
+        }
+
+        // When embedded as the second argument of a two-word command, the quoted
+        // string splits into exactly ["cmd", original_value] — no injection.
+        #[test]
+        fn prop_shell_quote_no_injection(s in shell_meta_strategy()) {
+            let Ok(quoted) = shell_quote(&s) else { return Ok(()); };
+            let cmd = format!("cmd {quoted}");
+            let tokens = shlex::split(&cmd);
+            prop_assert!(
+                tokens.is_some(),
+                "shlex::split must succeed on constructed command"
+            );
+            let tokens = tokens.unwrap();
+            prop_assert!(
+                !tokens.is_empty(),
+                "constructed command must parse to at least one token"
+            );
+            prop_assert!(
+                tokens[0] == "cmd",
+                "first token must be 'cmd'"
+            );
+            if tokens.len() > 1 {
+                let got = tokens[1].clone();
+                prop_assert!(
+                    got == s,
+                    "second token must equal original"
+                );
+            }
+        }
+
+        // shell_quote always returns Err for strings containing a null byte.
+        // Null bytes: excluded in no_null_strategy above, explicitly tested here.
+        #[test]
+        fn prop_shell_quote_rejects_null_byte(
+            prefix in "[a-z]{0,16}",
+            suffix in "[a-z]{0,16}"
+        ) {
+            let s = format!("{prefix}\x00{suffix}");
+            let result = shell_quote(&s);
+            prop_assert!(
+                result.is_err(),
+                "shell_quote must return Err for null-byte input {:?}",
+                s
+            );
+        }
+    }
+}
