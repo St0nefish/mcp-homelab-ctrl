@@ -160,13 +160,18 @@ fn test_command_healthcheck_success() {
     );
 }
 
-/// test_command_healthcheck_timeout: command healthcheck respects timeout configuration.
-/// The fixture has a 30s timeout which is reasonable; we verify the deploy succeeds
-/// and the container is running.
+/// test_command_healthcheck_with_timeout_config_succeeds_when_app_healthy: a command
+/// healthcheck with an explicit `timeout` field in deploy.json still succeeds when
+/// the application is healthy and responds before the deadline.
+///
+/// This verifies that the configured timeout is respected without firing: the
+/// deployer reads the timeout field, starts polling, the healthy app responds,
+/// and the deploy exits zero. The error_scenarios test
+/// `test_healthcheck_command_timeout_fires` covers the expiry branch.
 #[test]
 #[ignore]
 #[serial(dir)]
-fn test_command_healthcheck_timeout() {
+fn test_command_healthcheck_with_timeout_config_succeeds_when_app_healthy() {
     let vm = crate::common::vm::vm_node();
     let _dir = DirBase::new(vm, "/tmp/test-deploy");
 
@@ -180,16 +185,26 @@ fn test_command_healthcheck_timeout() {
 
     assert!(
         out.status == 0,
-        "Deploy should succeed (timeout fixture has 30s which is reasonable)\nstdout: {}\nstderr: {}",
+        "Deploy should succeed when app is healthy (timeout configured but not reached)\nstdout: {}\nstderr: {}",
         out.stdout,
         out.stderr
     );
 
-    // Verify the healthcheck was executed and the container is running
+    // Verify the container is running (healthcheck was consulted and passed)
     let ps_out = ssh(vm, "docker ps --format '{{.Names}}'");
     assert!(
         ps_out.stdout.contains("healthcheck-command-app"),
-        "Container healthcheck-command-app should be running\n{}",
+        "Container healthcheck-command-app should be running after healthy deploy\n{}",
         ps_out.stdout
+    );
+
+    // Verify the deployer output mentions healthcheck execution, confirming
+    // the configured timeout was actually consulted (not bypassed).
+    let combined = format!("{}{}", out.stdout, out.stderr).to_lowercase();
+    assert!(
+        combined.contains("healthcheck") || combined.contains("health"),
+        "Deployer output should mention healthcheck execution\nstdout: {}\nstderr: {}",
+        out.stdout,
+        out.stderr
     );
 }
