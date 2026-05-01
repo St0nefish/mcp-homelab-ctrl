@@ -81,6 +81,38 @@ impl GiteaConfig {
     }
 }
 
+/// Validate that `sha` is a lowercase hex SHA-1 (exactly 40 chars, `[0-9a-f]{40}`).
+///
+/// This is called before embedding a SHA into a URL path so that corrupted or
+/// unexpected `git rev-parse HEAD` output (e.g. containing `..` or newlines)
+/// cannot produce path-traversal-like URLs such as
+/// `commits/../admin/status`.
+fn validate_sha(sha: &str) -> Result<(), DeployerError> {
+    if sha.len() == 40
+        && sha
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        Ok(())
+    } else {
+        Err(DeployerError::Gitea(format!(
+            "Invalid SHA: expected 40 lowercase hex characters, got {:?}",
+            sha
+        )))
+    }
+}
+
+/// Truncate `s` to at most `max_chars` Unicode scalar values.
+///
+/// Unlike a byte-slice (`&s[..n]`), this never panics on multibyte UTF-8
+/// because it uses `char_indices` to find the correct byte boundary.
+fn truncate_at_chars(s: &str, max_chars: usize) -> &str {
+    match s.char_indices().nth(max_chars) {
+        Some((byte_idx, _)) => &s[..byte_idx],
+        None => s,
+    }
+}
+
 pub struct GiteaClient {
     config: GiteaConfig,
     client: reqwest::blocking::Client,
@@ -99,6 +131,16 @@ impl GiteaClient {
             reqwest::header::HeaderValue::from_static("application/json"),
         );
 
+        // TLS / custom CA: reqwest is built with the system's native-tls or rustls
+        // feature, which honours the OS trust store on most platforms. For a
+        // self-hosted Gitea instance using a self-signed certificate:
+        //   • Add the CA certificate to the OS trust store (recommended), OR
+        //   • Set SSL_CERT_FILE=/path/to/ca.pem before running homelab-deploy so
+        //     that OpenSSL (native-tls) picks up the extra CA, OR
+        //   • Set REQUESTS_CA_BUNDLE (same effect for some builds), OR
+        //   • Pass --danger-accept-invalid-certs if the binary ever exposes that
+        //     flag (not currently).
+        // There is intentionally no `danger_accept_invalid_certs(true)` call here.
         let client = reqwest::blocking::Client::builder()
             .default_headers(headers)
             .timeout(std::time::Duration::from_secs(30))
@@ -116,6 +158,7 @@ impl GiteaClient {
     }
 
     pub fn get_statuses(&self, sha: &str) -> Result<HashMap<String, CommitStatus>, DeployerError> {
+        validate_sha(sha)?;
         let url = self.api_url(&format!("commits/{sha}/status"));
 
         let response = self
@@ -186,13 +229,10 @@ impl GiteaClient {
         description: &str,
         target_url: Option<&str>,
     ) -> Result<(), DeployerError> {
+        validate_sha(sha)?;
         let url = self.api_url(&format!("statuses/{sha}"));
 
-        let truncated_desc = if description.len() > 140 {
-            &description[..140]
-        } else {
-            description
-        };
+        let truncated_desc = truncate_at_chars(description, 140);
 
         let mut payload = serde_json::json!({
             "context": context,
@@ -449,7 +489,9 @@ mod tests {
                 .await;
         });
         let client = make_client(&server);
-        let statuses = client.get_statuses("abc123").expect("should succeed");
+        let statuses = client
+            .get_statuses("aabbccddeeff00112233445566778899aabbccdd")
+            .expect("should succeed");
         let s = statuses
             .get("deploy/node/app")
             .expect("context should be present");
@@ -476,7 +518,9 @@ mod tests {
                 .await;
         });
         let client = make_client(&server);
-        let statuses = client.get_statuses("abc123").expect("should succeed");
+        let statuses = client
+            .get_statuses("aabbccddeeff00112233445566778899aabbccdd")
+            .expect("should succeed");
         let s = statuses
             .get("deploy/node/app")
             .expect("context should be present");
@@ -496,7 +540,9 @@ mod tests {
                 .await;
         });
         let client = make_client(&server);
-        let statuses = client.get_statuses("abc123").expect("should succeed");
+        let statuses = client
+            .get_statuses("aabbccddeeff00112233445566778899aabbccdd")
+            .expect("should succeed");
         assert!(statuses.is_empty());
     }
 
@@ -511,25 +557,30 @@ mod tests {
                 .await;
         });
         let client = make_client(&server);
-        let result = client.get_statuses("abc123");
+        let result = client.get_statuses("aabbccddeeff00112233445566778899aabbccdd");
         assert!(result.is_err(), "HTTP 500 should return Err");
     }
 
     // ── set_status ────────────────────────────────────────────────────────────
+
+    // A valid 40-char hex SHA used across set_status / set_aggregate_status tests.
+    const TEST_SHA: &str = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
 
     #[test]
     fn set_status_correct_post_payload() {
         let (rt, server) = start_mock_server();
         rt.block_on(async {
             Mock::given(method("POST"))
-                .and(path("/api/v1/repos/test-owner/test-repo/statuses/deadbeef"))
+                .and(path(
+                    "/api/v1/repos/test-owner/test-repo/statuses/deadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
+                ))
                 .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({})))
                 .mount(&server)
                 .await;
         });
         let client = make_client(&server);
         let result = client.set_status(
-            "deadbeef",
+            TEST_SHA,
             "deploy/node/app",
             &StatusState::Success,
             "all good",
@@ -553,7 +604,7 @@ mod tests {
         // The truncation happens inside set_status before the request is sent.
         // We just verify the call succeeds (i.e. it doesn't panic or error on long input).
         let result = client.set_status(
-            "deadbeef",
+            TEST_SHA,
             "deploy/node/app",
             &StatusState::Success,
             &long_desc,
@@ -577,7 +628,7 @@ mod tests {
         });
         let client = make_client(&server);
         let result = client.set_status(
-            "deadbeef",
+            TEST_SHA,
             "deploy/node/app",
             &StatusState::Success,
             "ok",
@@ -601,7 +652,7 @@ mod tests {
         });
         let client = make_client(&server);
         let result = client.set_status(
-            "deadbeef",
+            TEST_SHA,
             "deploy/node/app",
             &StatusState::Success,
             "ok",
@@ -615,6 +666,10 @@ mod tests {
 
     // ── copy_status ───────────────────────────────────────────────────────────
 
+    // Two valid 40-char hex SHAs for copy_status tests.
+    const FROM_SHA: &str = "1111111111111111111111111111111111111111";
+    const TO_SHA: &str = "2222222222222222222222222222222222222222";
+
     #[test]
     fn copy_status_copies_existing_status() {
         let (rt, server) = start_mock_server();
@@ -622,7 +677,7 @@ mod tests {
             // GET statuses for from_sha
             Mock::given(method("GET"))
                 .and(path(
-                    "/api/v1/repos/test-owner/test-repo/commits/from-sha/status",
+                    "/api/v1/repos/test-owner/test-repo/commits/1111111111111111111111111111111111111111/status",
                 ))
                 .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                     "statuses": [{
@@ -636,13 +691,15 @@ mod tests {
                 .await;
             // POST status for to_sha
             Mock::given(method("POST"))
-                .and(path("/api/v1/repos/test-owner/test-repo/statuses/to-sha"))
+                .and(path(
+                    "/api/v1/repos/test-owner/test-repo/statuses/2222222222222222222222222222222222222222",
+                ))
                 .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({})))
                 .mount(&server)
                 .await;
         });
         let client = make_client(&server);
-        let result = client.copy_status("from-sha", "to-sha", "deploy/node/app");
+        let result = client.copy_status(FROM_SHA, TO_SHA, "deploy/node/app");
         assert!(result.expect("should succeed"));
     }
 
@@ -659,7 +716,7 @@ mod tests {
                 .await;
         });
         let client = make_client(&server);
-        let result = client.copy_status("from-sha", "to-sha", "deploy/node/app");
+        let result = client.copy_status(FROM_SHA, TO_SHA, "deploy/node/app");
         assert!(!result.expect("should succeed"));
     }
 
@@ -689,7 +746,7 @@ mod tests {
                 },
             );
         }
-        let result = client.set_aggregate_status("deadbeef", "node", &project_statuses);
+        let result = client.set_aggregate_status(TEST_SHA, "node", &project_statuses);
         assert!(result.is_ok(), "should succeed: {result:?}");
         // wiremock will assert .expect(1) was met when the server drops
     }
@@ -725,7 +782,7 @@ mod tests {
                 target_url: None,
             },
         );
-        let result = client.set_aggregate_status("deadbeef", "node", &project_statuses);
+        let result = client.set_aggregate_status(TEST_SHA, "node", &project_statuses);
         assert!(result.is_ok(), "should succeed: {result:?}");
         // The description logic is tested via set_aggregate_status internals;
         // verify the aggregate state is Failure (i.e. set_status was called — mock responded 201).
@@ -744,7 +801,7 @@ mod tests {
         });
         let client = make_client(&server);
         let project_statuses = HashMap::new();
-        let result = client.set_aggregate_status("deadbeef", "node", &project_statuses);
+        let result = client.set_aggregate_status(TEST_SHA, "node", &project_statuses);
         assert!(
             result.is_ok(),
             "empty map should return Ok immediately: {result:?}"
@@ -842,5 +899,143 @@ mod tests {
             .find_last_successful_sha("deploy/node", &head_sha, 2, Some(dir.path()))
             .expect("should not error");
         assert_eq!(result, None);
+    }
+
+    // ── validate_sha ──────────────────────────────────────────────────────────
+
+    #[test]
+    fn validate_sha_accepts_valid_40_char_hex() {
+        // A valid lowercase 40-char hex SHA-1 must pass.
+        assert!(
+            validate_sha("aabbccddeeff00112233445566778899aabbccdd").is_ok(),
+            "valid SHA should be accepted"
+        );
+        assert!(
+            validate_sha("0000000000000000000000000000000000000000").is_ok(),
+            "all-zero SHA should be accepted"
+        );
+        assert!(
+            validate_sha("ffffffffffffffffffffffffffffffffffffffff").is_ok(),
+            "all-f SHA should be accepted"
+        );
+    }
+
+    #[test]
+    fn validate_sha_rejects_not_a_sha() {
+        let err = validate_sha("not-a-sha").expect_err("should be rejected");
+        assert!(
+            err.to_string().contains("Invalid SHA"),
+            "error should mention Invalid SHA: {err}"
+        );
+    }
+
+    #[test]
+    fn validate_sha_rejects_empty_string() {
+        let err = validate_sha("").expect_err("empty string should be rejected");
+        assert!(
+            err.to_string().contains("Invalid SHA"),
+            "error should mention Invalid SHA: {err}"
+        );
+    }
+
+    #[test]
+    fn validate_sha_rejects_path_traversal() {
+        // A string containing path-traversal segments must be rejected.
+        let err = validate_sha("../admin").expect_err("path traversal should be rejected");
+        assert!(
+            err.to_string().contains("Invalid SHA"),
+            "error should mention Invalid SHA: {err}"
+        );
+    }
+
+    #[test]
+    fn validate_sha_rejects_uppercase_hex() {
+        // SHA-1 hex must be lowercase; uppercase should fail.
+        let err = validate_sha("AABBCCDDEEFF00112233445566778899AABBCCDD")
+            .expect_err("uppercase hex should be rejected");
+        assert!(
+            err.to_string().contains("Invalid SHA"),
+            "error should mention Invalid SHA: {err}"
+        );
+    }
+
+    #[test]
+    fn validate_sha_rejects_39_char_sha() {
+        // One char short — must fail.
+        let err = validate_sha("aabbccddeeff00112233445566778899aabbccd")
+            .expect_err("39-char string should be rejected");
+        assert!(
+            err.to_string().contains("Invalid SHA"),
+            "error should mention Invalid SHA: {err}"
+        );
+    }
+
+    #[test]
+    fn validate_sha_rejects_41_char_sha() {
+        // One char too long — must fail.
+        let err = validate_sha("aabbccddeeff00112233445566778899aabbccdde")
+            .expect_err("41-char string should be rejected");
+        assert!(
+            err.to_string().contains("Invalid SHA"),
+            "error should mention Invalid SHA: {err}"
+        );
+    }
+
+    // ── truncate_at_chars ─────────────────────────────────────────────────────
+
+    #[test]
+    fn truncate_at_chars_ascii_under_limit_unchanged() {
+        let s = "hello";
+        assert_eq!(truncate_at_chars(s, 140), "hello");
+    }
+
+    #[test]
+    fn truncate_at_chars_ascii_over_limit_truncated() {
+        let s = "x".repeat(200);
+        let result = truncate_at_chars(&s, 140);
+        assert_eq!(result.len(), 140);
+        assert!(std::str::from_utf8(result.as_bytes()).is_ok());
+    }
+
+    #[test]
+    fn truncate_at_chars_multibyte_emoji_no_panic() {
+        // Build a string: 130 ASCII chars + emoji repeated so total chars > 140.
+        // Each emoji is 4 bytes; a naive byte-slice at 140 would land mid-codepoint.
+        let prefix = "a".repeat(130);
+        let emoji_suffix = "🚀".repeat(20); // 20 × 4 bytes = 80 bytes
+        let s = format!("{prefix}{emoji_suffix}");
+        assert!(s.len() > 140, "test string must exceed 140 bytes");
+
+        let result = truncate_at_chars(&s, 140);
+        // Must be valid UTF-8 (no panic, no corrupt slice).
+        assert!(
+            std::str::from_utf8(result.as_bytes()).is_ok(),
+            "result must be valid UTF-8"
+        );
+        // Must contain exactly 140 chars.
+        assert_eq!(
+            result.chars().count(),
+            140,
+            "result must be exactly 140 chars"
+        );
+        // The first 130 ASCII chars must be preserved.
+        assert!(result.starts_with(&prefix));
+    }
+
+    #[test]
+    fn truncate_at_chars_multibyte_exactly_at_boundary_no_panic() {
+        // A string of exactly 140 multi-byte chars must be returned unchanged.
+        let s = "é".repeat(140); // 'é' is 2 bytes, so 280 bytes total
+        let result = truncate_at_chars(&s, 140);
+        assert_eq!(result, s.as_str());
+    }
+
+    #[test]
+    fn truncate_at_chars_multibyte_one_past_boundary() {
+        // 141 'é' chars — only the first 140 must be returned.
+        let s = "é".repeat(141);
+        let result = truncate_at_chars(&s, 140);
+        assert_eq!(result.chars().count(), 140);
+        assert!(std::str::from_utf8(result.as_bytes()).is_ok());
     }
 }
