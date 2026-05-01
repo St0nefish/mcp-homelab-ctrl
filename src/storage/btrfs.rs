@@ -39,10 +39,24 @@ impl<'a> BtrfsManager<'a> {
     }
 
     /// Check whether any path matching a shell glob exists on the remote host.
+    ///
+    /// Uses `find <dir> -maxdepth 1 -name <pattern>` so the directory is shell-quoted
+    /// safely while the glob pattern is passed as a separate `-name` argument — `find`
+    /// performs its own pattern matching, bypassing shell glob expansion entirely.
+    /// This is safe even when the directory path contains shell metacharacters.
+    ///
     /// Returns Ok(true) if the glob matched at least one entry, Ok(false) if none.
     fn glob_exists(&self, glob: &str) -> Result<bool, DeployerError> {
-        let glob_quoted = shlex::try_quote(glob).unwrap_or(std::borrow::Cow::Borrowed(glob));
-        let cmd = format!("ls {glob_quoted} 2>/dev/null | head -1");
+        // Split glob into the parent directory and the filename pattern.
+        let (dir, pattern) = match glob.rfind('/') {
+            Some(pos) => (&glob[..pos], &glob[pos + 1..]),
+            None => (".", glob),
+        };
+        let dir_quoted = shlex::try_quote(dir).unwrap_or(std::borrow::Cow::Borrowed(dir));
+        let pattern_quoted =
+            shlex::try_quote(pattern).unwrap_or(std::borrow::Cow::Borrowed(pattern));
+        let cmd =
+            format!("find {dir_quoted} -maxdepth 1 -name {pattern_quoted} 2>/dev/null | head -1");
         match self.ssh.run_remote(&cmd, true, false) {
             Ok(out) => Ok(!out.trim().is_empty()),
             Err(DeployerError::Ssh(crate::error::SshError::Connection { .. })) => Err(
@@ -465,16 +479,13 @@ impl StorageManager for BtrfsManager<'_> {
             };
 
             for snapshot in to_delete {
-                let snap_quoted =
-                    shlex::try_quote(snapshot).unwrap_or(std::borrow::Cow::Borrowed(snapshot));
-                let cmd = format!("sudo btrfs subvolume delete {snap_quoted}");
-                match self.ssh.run_remote(&cmd, true, true) {
-                    Ok(_) => {
+                match self.delete_subvolume_tree(snapshot) {
+                    Ok(()) => {
                         output::log_info(&format!("  Cleaned up old snapshot: {snapshot}"));
                         deleted += 1;
                     }
-                    Err(_) => {
-                        output::log_warn(&format!("  Failed to delete snapshot: {snapshot}"));
+                    Err(e) => {
+                        output::log_warn(&format!("  Failed to delete snapshot {snapshot}: {e}"));
                     }
                 }
             }
@@ -844,6 +855,69 @@ mod tests {
         }
     }
 
+    // --- glob_exists (#51) ---
+
+    /// #51: glob_exists sends `find <dir> -maxdepth 1 -name <pattern>` so that the
+    /// glob is NOT subject to shell expansion — the directory is quoted and the
+    /// pattern is a separate quoted argument to find.
+    #[test]
+    fn test_glob_exists_uses_find_with_separate_pattern_arg() {
+        let (ssh, calls) = mock_ssh_client(vec![ok("")]);
+        let mgr = BtrfsManager::new(&ssh, vec![subvol()], None);
+        // glob_exists returns false (empty output), but we care about the command shape.
+        let _ = mgr.glob_exists("/data/myapp.new-*");
+        let recorded = calls.lock().unwrap();
+        assert_eq!(recorded.len(), 1, "expected exactly one SSH call");
+        let cmd = recorded[0].last().unwrap();
+        assert!(cmd.contains("find"), "command should use find, got: {cmd}");
+        assert!(
+            cmd.contains("-maxdepth 1"),
+            "command should limit depth to 1: {cmd}"
+        );
+        assert!(
+            cmd.contains("-name"),
+            "command should use -name for the pattern: {cmd}"
+        );
+        // The directory (/data) and pattern (myapp.new-*) must appear separately —
+        // the whole glob must NOT appear as a single shell-expanded argument.
+        assert!(
+            !cmd.contains("/data/myapp.new-*"),
+            "full glob must not appear verbatim (would break quoting): {cmd}"
+        );
+    }
+
+    /// #51: glob_exists returns true when find produces output.
+    #[test]
+    fn test_glob_exists_returns_true_when_find_has_output() {
+        let (ssh, _) = mock_ssh_client(vec![ok("/data/myapp.new-20240101T000000")]);
+        let mgr = BtrfsManager::new(&ssh, vec![subvol()], None);
+        assert!(mgr.glob_exists("/data/myapp.new-*").unwrap());
+    }
+
+    /// #51: glob_exists returns false when find produces no output.
+    #[test]
+    fn test_glob_exists_returns_false_when_find_has_no_output() {
+        let (ssh, _) = mock_ssh_client(vec![ok("")]);
+        let mgr = BtrfsManager::new(&ssh, vec![subvol()], None);
+        assert!(!mgr.glob_exists("/data/myapp.new-*").unwrap());
+    }
+
+    /// #51: directory component containing a space (shell metacharacter) is quoted
+    /// so find still receives the correct path.
+    #[test]
+    fn test_glob_exists_dir_with_space_is_quoted() {
+        let (ssh, calls) = mock_ssh_client(vec![ok("")]);
+        let mgr = BtrfsManager::new(&ssh, vec![subvol()], None);
+        let _ = mgr.glob_exists("/data/my app/.new-*");
+        let recorded = calls.lock().unwrap();
+        let cmd = recorded[0].last().unwrap();
+        // shlex single-quotes the dir; the space must be inside quotes.
+        assert!(
+            cmd.contains("'") || cmd.contains("\\"),
+            "dir with space should be quoted in: {cmd}"
+        );
+    }
+
     // --- list_snapshots ---
 
     /// Fix 2 + Fix 3: list_snapshots uses btrfs subvolume list output (not ls -1t),
@@ -992,20 +1066,28 @@ ID 261 gen 46 top level 256 path data/myapp.old/.snapshots\n";
 
     #[test]
     fn test_cleanup_deletes_oldest_over_keep_limit() {
-        // list_snapshots returns 3 oldest-first; keep=2, so delete the oldest 1
-        // btrfs subvolume list output (Fix 2): lexicographic sort gives a, b, c
+        // list_snapshots returns 3 oldest-first; keep=2, so delete the oldest 1.
+        // cleanup() now calls delete_subvolume_tree(), which issues:
+        //   call[1]: btrfs subvolume list -o <snapshot>  (list nested children)
+        //   call[2]: btrfs subvolume delete <snapshot>   (delete root)
         let btrfs_output =
             "ID 260 gen 45 top level 256 path .snapshots/deploy-c-20240103T000000\nID 258 gen 42 top level 256 path .snapshots/deploy-b-20240102T000000\nID 259 gen 43 top level 256 path .snapshots/deploy-a-20240101T000000\n";
         let (ssh, calls) = mock_ssh_client(vec![
             ok(btrfs_output), // list_snapshots
-            ok(""),           // btrfs subvolume delete (oldest)
+            ok(""),           // delete_subvolume_tree: btrfs subvolume list -o (no nested)
+            ok(""),           // delete_subvolume_tree: btrfs subvolume delete (root)
         ]);
         let mgr = BtrfsManager::new(&ssh, vec![subvol()], None);
         let deleted = mgr.cleanup("deploy", 2).unwrap();
         assert_eq!(deleted, 1);
         let recorded = calls.lock().unwrap();
-        // Second call should be btrfs subvolume delete of the oldest snapshot
-        let del_cmd = recorded[1].last().unwrap();
+        assert_eq!(
+            recorded.len(),
+            3,
+            "expected list_snapshots + 2 delete_subvolume_tree calls"
+        );
+        // call[2] is the delete of the root snapshot
+        let del_cmd = recorded[2].last().unwrap();
         assert!(
             del_cmd.contains("btrfs subvolume delete"),
             "expected btrfs subvolume delete: {del_cmd}"
@@ -1013,6 +1095,40 @@ ID 261 gen 46 top level 256 path data/myapp.old/.snapshots\n";
         assert!(
             del_cmd.contains("deploy-a-20240101T000000"),
             "expected oldest snapshot in delete cmd: {del_cmd}"
+        );
+    }
+
+    /// #50: cleanup() with nested subvolumes inside a snapshot uses delete_subvolume_tree,
+    /// which deletes children before the parent so btrfs does not reject the delete.
+    #[test]
+    fn test_cleanup_uses_delete_subvolume_tree_for_nested_snapshots() {
+        // One snapshot to prune; it contains a nested subvolume.
+        let list_snapshots_output =
+            "ID 260 gen 45 top level 256 path .snapshots/deploy-a-20240101T000000\n";
+        // delete_subvolume_tree: nested list returns one child subvolume
+        let nested_list_output =
+            "ID 261 gen 46 top level 256 path data/myapp/.snapshots/deploy-a-20240101T000000/nested\n";
+        let (ssh, calls) = mock_ssh_client(vec![
+            ok(list_snapshots_output), // list_snapshots
+            ok(nested_list_output),    // delete_subvolume_tree: list nested
+            ok(""),                    // delete_subvolume_tree: delete nested child
+            ok(""),                    // delete_subvolume_tree: delete root snapshot
+        ]);
+        let mgr = BtrfsManager::new(&ssh, vec![subvol()], None);
+        let deleted = mgr.cleanup("deploy", 0).unwrap();
+        assert_eq!(deleted, 1, "one snapshot should be reported deleted");
+        let recorded = calls.lock().unwrap();
+        assert_eq!(recorded.len(), 4, "expected list + list-nested + 2 deletes");
+        // Nested child deleted before root (deepest-first order from delete_subvolume_tree).
+        let nested_del = recorded[2].last().unwrap();
+        assert!(
+            nested_del.contains("nested"),
+            "nested child should be deleted first: {nested_del}"
+        );
+        let root_del = recorded[3].last().unwrap();
+        assert!(
+            root_del.contains("deploy-a-20240101T000000"),
+            "root snapshot deleted last: {root_del}"
         );
     }
 
