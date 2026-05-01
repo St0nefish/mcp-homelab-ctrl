@@ -15,6 +15,10 @@ target/
 *.swo
 *~
 
+# Agent / tooling state
+.claude/
+.serena/
+
 # Environment
 .env
 
