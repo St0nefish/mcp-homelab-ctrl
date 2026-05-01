@@ -275,17 +275,16 @@ impl SshClient {
             destination.display()
         ));
 
-        // Fix 4: individually shell-quote each SSH option so that values containing
+        // Fix 4 / #90: individually shell-quote each SSH option so that values containing
         // spaces (e.g. a ControlPath with spaces) do not break rsync's -e parsing.
+        // Use ? propagation instead of unwrap_or_else so that a pathological value
+        // (e.g. a null byte in an identity-file path) produces a hard error rather than
+        // silently injecting raw content into the shell string rsync passes to /bin/sh.
         let ssh_opts_str = self
             .ssh_opts
             .iter()
-            .map(|opt| {
-                shlex::try_quote(opt)
-                    .map(|s| s.into_owned())
-                    .unwrap_or_else(|_| opt.clone())
-            })
-            .collect::<Vec<_>>()
+            .map(|opt| shell_quote(opt))
+            .collect::<Result<Vec<_>, _>>()?
             .join(" ");
 
         let mut cmd = Command::new("rsync");
@@ -820,6 +819,36 @@ mod tests {
         assert!(
             ssh_arg.contains("'ControlPath=/tmp/path with spaces/cm'"),
             "space-containing opt should be quoted in -e arg; got: {ssh_arg}"
+        );
+    }
+
+    // #90: if an ssh_opt contains a null byte, rsync() must return Err instead of
+    // silently injecting the unquoted value into the -e shell string.
+    #[test]
+    fn test_rsync_null_byte_in_ssh_opt_returns_err() {
+        let mock = MockCommandRunner::new(vec![MockResponse {
+            stdout: String::new(),
+            stderr: String::new(),
+            exit_code: 0,
+        }]);
+        let mut client =
+            SshClient::with_runner("test-host", "deploy", 22, None, true, Box::new(mock));
+        // Inject a pathological SSH option with a null byte (e.g. a corrupt identity-file path).
+        client.ssh_opts.push("-i".to_string());
+        client.ssh_opts.push("path/with\x00null".to_string());
+
+        let result = client.rsync(
+            Path::new("/src"),
+            Path::new("/dst"),
+            &[],
+            "755",
+            "644",
+            None,
+            None,
+        );
+        assert!(
+            result.is_err(),
+            "#90: rsync must return Err when an ssh_opt contains a null byte"
         );
     }
 
