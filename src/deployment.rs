@@ -11,6 +11,7 @@ use crate::run_config::RunConfig;
 use crate::ssh::SshClient;
 use crate::storage::{self, StorageManager};
 use crate::validation;
+use shlex;
 
 pub type ContainerActions = HashMap<String, String>;
 
@@ -184,6 +185,18 @@ impl Deployer {
         let mut pre_deploy_digests: Vec<ImageDigest> = Vec::new();
         let deploy_path = &self.project_config.path;
 
+        // Step 0: Acquire remote deploy lock.
+        // Node and project names have already been validated to [A-Za-z0-9_-]
+        // in Deployer::new, so this path is shell-safe without further quoting.
+        // v1: prevents concurrent same-node+project deploys; not safe across
+        // multiple deployer hosts.
+        let lock_path = format!("/tmp/homelab-deploy-{}-{}.lock", self.node, self.project);
+        let _lock_guard = if !self.config.dry_run {
+            Some(DeployLockGuard::acquire(&self.ssh, &lock_path)?)
+        } else {
+            None
+        };
+
         // Step 1: Validate locally
         let compose_file = self.root.join(format!(
             "nodes/{}/{}/docker-compose.yml",
@@ -333,7 +346,7 @@ impl Deployer {
                             deploy_path,
                         )
                     } else {
-                        self.execute_git_rollback(&pre_deploy_digests, deploy_path)
+                        self.execute_git_rollback(&pre_deploy_digests)
                     };
                     // #75: Err now means rollback was either skipped (missing env vars)
                     // or actually failed — both are surfaced explicitly.
@@ -400,7 +413,7 @@ impl Deployer {
                 let rollback_result = if !pre_deploy_snapshots.is_empty() {
                     self.execute_rollback(&pre_deploy_snapshots, &pre_deploy_digests, deploy_path)
                 } else {
-                    self.execute_git_rollback(&pre_deploy_digests, deploy_path)
+                    self.execute_git_rollback(&pre_deploy_digests)
                 };
 
                 // #75: Err from rollback is now explicit (skipped or failed).
@@ -436,7 +449,7 @@ impl Deployer {
                 let rollback_result = if !pre_deploy_snapshots.is_empty() {
                     self.execute_rollback(&pre_deploy_snapshots, &pre_deploy_digests, deploy_path)
                 } else {
-                    self.execute_git_rollback(&pre_deploy_digests, deploy_path)
+                    self.execute_git_rollback(&pre_deploy_digests)
                 };
                 // #75: Err now means rollback was either skipped (missing env vars)
                 // or actually failed — both are surfaced explicitly.
@@ -449,13 +462,18 @@ impl Deployer {
             return Err(hc_err);
         }
 
-        // Step 13: Cleanup old snapshots
-        if let Some(ref sm) = storage {
-            if sm.supports_snapshots() && !self.config.dry_run {
-                let snapshot_config = self.get_effective_snapshot_config();
-                let deleted = sm.cleanup(&snapshot_config.prefix, snapshot_config.keep)?;
-                if deleted > 0 {
-                    output::log_info(&format!("Cleaned up {deleted} old snapshot(s)"));
+        // Step 13: Cleanup old snapshots.
+        // Only prune when baseline_healthy == Some(true): if baseline was already
+        // broken (or unknown), keep old snapshots so the operator retains their
+        // last-known-good for manual recovery.
+        if baseline_healthy == Some(true) {
+            if let Some(ref sm) = storage {
+                if sm.supports_snapshots() && !self.config.dry_run {
+                    let snapshot_config = self.get_effective_snapshot_config();
+                    let deleted = sm.cleanup(&snapshot_config.prefix, snapshot_config.keep)?;
+                    if deleted > 0 {
+                        output::log_info(&format!("Cleaned up {deleted} old snapshot(s)"));
+                    }
                 }
             }
         }
@@ -513,13 +531,27 @@ impl Deployer {
     }
 
     fn sync_files(&self) -> Result<(), DeployerError> {
+        self.sync_files_with_config(&self.project_config, &self.project_config.path)
+    }
+
+    /// Sync project files to `dest_path` using ownership and file-permission
+    /// overrides from `config`.
+    ///
+    /// The `dest_path` override allows callers (e.g. git rollback) to target a
+    /// different deploy directory than `self.project_config.path` when the path
+    /// has changed between the current SHA and the rolled-back SHA (#157 R2#10).
+    fn sync_files_with_config(
+        &self,
+        config: &ProjectConfig,
+        dest_path: &str,
+    ) -> Result<(), DeployerError> {
         let source = self
             .root
             .join(format!("nodes/{}/{}", self.node, self.project));
-        let destination = std::path::PathBuf::from(&self.project_config.path);
+        let destination = std::path::PathBuf::from(dest_path);
         let exclude = vec!["project.env", "deploy.json"];
 
-        let (owner, group) = self.project_config.get_default_ownership()?;
+        let (owner, group) = config.get_default_ownership()?;
 
         self.ssh.rsync(
             &source,
@@ -531,9 +563,8 @@ impl Deployer {
             Some(group),
         )?;
 
-        if !self.project_config.files.is_empty() {
-            let file_configs: Vec<crate::ssh::FilePermConfig> = self
-                .project_config
+        if !config.files.is_empty() {
+            let file_configs: Vec<crate::ssh::FilePermConfig> = config
                 .files
                 .iter()
                 .map(|f| {
@@ -545,8 +576,7 @@ impl Deployer {
                     )
                 })
                 .collect();
-            self.ssh
-                .apply_file_permissions(&self.project_config.path, &file_configs)?;
+            self.ssh.apply_file_permissions(dest_path, &file_configs)?;
         }
 
         Ok(())
@@ -654,11 +684,7 @@ impl Deployer {
         Ok(())
     }
 
-    fn execute_git_rollback(
-        &self,
-        digests: &[ImageDigest],
-        deploy_path: &str,
-    ) -> Result<(), DeployerError> {
+    fn execute_git_rollback(&self, digests: &[ImageDigest]) -> Result<(), DeployerError> {
         use crate::gitea::{GiteaConfig, HttpGiteaClient};
 
         // #75: When Gitea env vars are absent we cannot perform a git-based
@@ -670,7 +696,7 @@ impl Deployer {
             ))
         })?;
         let gitea = HttpGiteaClient::new(gitea_config);
-        self.execute_git_rollback_with_client(&gitea, digests, deploy_path)
+        self.execute_git_rollback_with_client(&gitea, digests)
     }
 
     /// Inner rollback logic that accepts any `GiteaClient` implementation.
@@ -681,7 +707,6 @@ impl Deployer {
         &self,
         gitea: &dyn crate::gitea::GiteaClient,
         digests: &[ImageDigest],
-        deploy_path: &str,
     ) -> Result<(), DeployerError> {
         use crate::git;
 
@@ -690,9 +715,10 @@ impl Deployer {
         let context = format!("deploy/{}/{}", self.node, self.project);
         let current_sha = match git::get_current_sha(Some(&self.root)) {
             Ok(sha) => sha,
-            Err(_) => {
-                output::log_warn("Failed to get current SHA for rollback");
-                return Ok(());
+            Err(e) => {
+                return Err(DeployerError::Deployment(format!(
+                    "Rollback skipped: could not get current SHA: {e}"
+                )));
             }
         };
 
@@ -758,8 +784,16 @@ impl Deployer {
             rollback_project_config.services
         ));
 
+        // Use the rolled-back project config's path for all targets below.
+        // If the deploy path changed between the current SHA and the rollback SHA
+        // (issue #157 R2#10), this ensures we write to and restart the correct
+        // directory rather than the current-SHA path.
+        let rollback_deploy_path = &rollback_project_config.path;
+
         // Propagate sync_files errors instead of swallowing them.
-        if let Err(e) = self.sync_files() {
+        // Use self.project_config for ownership (it has directories/zfs wiring),
+        // but rollback_deploy_path as the destination (#157 R2#10).
+        if let Err(e) = self.sync_files_with_config(&self.project_config, rollback_deploy_path) {
             output::log_error(&format!("Failed to sync rollback files: {e}"));
             return Err(e);
         }
@@ -771,7 +805,7 @@ impl Deployer {
                 return Err(e);
             }
         };
-        let env_file_path = format!("{deploy_path}/.env");
+        let env_file_path = format!("{rollback_deploy_path}/.env");
         if let Err(e) = self
             .ssh
             .write_remote_file(&env_content, &env_file_path, 0o600)
@@ -780,12 +814,12 @@ impl Deployer {
         }
 
         if !digests.is_empty() {
-            let docker = DockerComposeClient::new(&self.ssh, deploy_path);
+            let docker = DockerComposeClient::new(&self.ssh, rollback_deploy_path);
             if let Err(e) = docker.deploy_with_digests(digests, &rollback_project_config.services) {
                 output::log_warn(&format!("Failed to redeploy previous images: {e}"));
             }
         } else {
-            let docker = DockerComposeClient::new(&self.ssh, deploy_path);
+            let docker = DockerComposeClient::new(&self.ssh, rollback_deploy_path);
             if let Err(e) = docker.up(&rollback_project_config.services) {
                 output::log_warn(&format!(
                     "Failed to bring up containers during rollback: {e}"
@@ -828,6 +862,48 @@ impl Drop for WorkingTreeGuard<'_> {
                 &self.restore_sha[..8.min(self.restore_sha.len())]
             ));
         }
+    }
+}
+
+/// RAII guard that holds a `mkdir`-based lock on the remote host and removes it
+/// when dropped.
+///
+/// v1: prevents concurrent same-node+project deploys from a single deployer
+/// host.  Not safe across multiple deployer hosts (no distributed lock).
+struct DeployLockGuard<'a> {
+    ssh: &'a SshClient,
+    lock_path: String,
+}
+
+impl<'a> DeployLockGuard<'a> {
+    /// Attempt to acquire the lock.  Returns `Err` if the lock directory already
+    /// exists (another deploy is in progress) or if the SSH call fails.
+    fn acquire(ssh: &'a SshClient, lock_path: &str) -> Result<Self, DeployerError> {
+        // lock_path is built from validated identifiers ([A-Za-z0-9_-]) so
+        // try_quote will always succeed.
+        let quoted = shlex::try_quote(lock_path).expect("lock_path contains only safe characters");
+        let cmd = format!("mkdir {quoted}");
+        ssh.run_remote(&cmd, false, true).map_err(|_| {
+            DeployerError::Deployment(format!(
+                "Another deploy is in progress for this node+project (lock: {lock_path})"
+            ))
+        })?;
+        Ok(Self {
+            ssh,
+            lock_path: lock_path.to_string(),
+        })
+    }
+}
+
+impl Drop for DeployLockGuard<'_> {
+    fn drop(&mut self) {
+        let quoted = match shlex::try_quote(&self.lock_path) {
+            Ok(q) => q,
+            Err(_) => return, // should never happen for validated paths
+        };
+        let cmd = format!("rmdir {quoted}");
+        // Best-effort release; ignore errors so Drop never panics.
+        let _ = self.ssh.run_remote(&cmd, false, true);
     }
 }
 
@@ -1140,16 +1216,18 @@ mod tests {
         };
 
         let responses = vec![
-            ok(""),  // 1 stat (DirectoryStorageManager prepare check)
-            ok(""),  // 2 mkdir+chown+chmod (DirectoryStorageManager prepare create)
-            ok(""),  // 3 stat (Deployer prepare_directory check)
-            ok(""),  // 4 mkdir+chown (Deployer prepare_directory create)
-            ok(""),  // 5 rsync
-            ok(""),  // 6 write_remote_file (.env)
-            ok(""),  // 7 docker compose config (validate)
-            ok(""),  // 8 docker compose ps (get_container_states)
-            ok(""),  // 9 docker compose images (get_image_states)
-            fail(1), // 10 docker compose up  ← deploy_fast fails here
+            ok(""),  // 1  mkdir (deploy lock acquire)
+            ok(""),  // 2  stat (DirectoryStorageManager prepare check)
+            ok(""),  // 3  mkdir+chown+chmod (DirectoryStorageManager prepare create)
+            ok(""),  // 4  stat (Deployer prepare_directory check)
+            ok(""),  // 5  mkdir+chown (Deployer prepare_directory create)
+            ok(""),  // 6  rsync
+            ok(""),  // 7  write_remote_file (.env)
+            ok(""),  // 8  docker compose config (validate)
+            ok(""),  // 9  docker compose ps (get_container_states)
+            ok(""),  // 10 docker compose images (get_image_states)
+            fail(1), // 11 docker compose up  ← deploy_fast fails here
+            ok(""),  // 12 rmdir (deploy lock release on drop)
         ];
 
         let (ssh, calls) = mock_ssh_client(responses);
@@ -1177,11 +1255,11 @@ mod tests {
         );
 
         // No rollback should have been attempted (baseline_healthy is None).
-        // The call count should be exactly 10 — no extra rollback calls.
+        // The call count should be exactly 12 — lock acquire + 10 ops + lock release.
         let n = calls.lock().unwrap().len();
         assert_eq!(
-            n, 10,
-            "expected exactly 10 SSH calls (no rollback); got {n}"
+            n, 12,
+            "expected exactly 12 SSH calls (lock + no rollback + unlock); got {n}"
         );
     }
 
@@ -1239,23 +1317,25 @@ mod tests {
         // once inside validate_dataset), so ZFS prepare = 4 SSH calls not 3.
         // ZFS rollback impl does a `zfs list` pre-check before the actual rollback.
         let responses = vec![
-            ok("pool/test"),               // 1  zfs list (prepare: dataset_exists check)
-            ok("pool/test"), // 2  zfs list (validate: dataset_exists inside validate_dataset)
-            ok("mountpoint\t/srv/test\n"), // 3  zfs get (validate mountpoint)
-            ok("deploy\tdeploy\n"), // 4  stat (validate ownership)
-            ok("pool/test"), // 5  zfs list (snapshot dataset_exists)
-            ok(""),          // 6  zfs snapshot
-            ok(""),          // 7  docker ps -q (get_image_digests → empty)
-            ok(""),          // 8  stat (prepare_directory check)
-            ok(""),          // 9  mkdir (prepare_directory create)
-            ok(""),          // 10 rsync
-            ok(""),          // 11 write .env
-            ok(""),          // 12 docker compose config (validate)
-            ok(""),          // 13 docker compose ps (get_container_states)
-            ok(""),          // 14 docker compose images (get_image_states)
-            fail(1),         // 15 docker compose up ← FAIL
-            ok(""),          // 16 zfs list (rollback pre-check: list newer snapshots)
-            ok(""),          // 17 zfs rollback -r
+            ok(""),                        //  1  mkdir (deploy lock acquire)
+            ok("pool/test"),               //  2  zfs list (prepare: dataset_exists check)
+            ok("pool/test"), //  3  zfs list (validate: dataset_exists inside validate_dataset)
+            ok("mountpoint\t/srv/test\n"), //  4  zfs get (validate mountpoint)
+            ok("deploy\tdeploy\n"), //  5  stat (validate ownership)
+            ok("pool/test"), //  6  zfs list (snapshot dataset_exists)
+            ok(""),          //  7  zfs snapshot
+            ok(""),          //  8  docker ps -q (get_image_digests → empty)
+            ok(""),          //  9  stat (prepare_directory check)
+            ok(""),          // 10  mkdir (prepare_directory create)
+            ok(""),          // 11  rsync
+            ok(""),          // 12  write .env
+            ok(""),          // 13  docker compose config (validate)
+            ok(""),          // 14  docker compose ps (get_container_states)
+            ok(""),          // 15  docker compose images (get_image_states)
+            fail(1),         // 16  docker compose up ← FAIL
+            ok(""),          // 17  zfs list (rollback pre-check: list newer snapshots)
+            ok(""),          // 18  zfs rollback -r
+            ok(""),          // 19  rmdir (deploy lock release on drop)
         ];
 
         let (ssh, calls) = mock_ssh_client(responses);
@@ -1281,11 +1361,11 @@ mod tests {
         // Original deploy error must be propagated.
         assert!(result.is_err(), "expected deploy to fail");
 
-        // Verify that rollback was attempted (calls 16-17: zfs list pre-check + zfs rollback).
+        // Verify that rollback was attempted (calls 17-18: zfs list pre-check + zfs rollback).
         let all_calls = calls.lock().unwrap();
         assert!(
-            all_calls.len() >= 17,
-            "expected at least 17 SSH calls (including rollback pre-check + rollback); got {}",
+            all_calls.len() >= 18,
+            "expected at least 18 SSH calls (lock + deploy + rollback + unlock); got {}",
             all_calls.len()
         );
         let rollback_call = all_calls.iter().find(|c| {
@@ -1342,24 +1422,26 @@ mod tests {
         // Note: ZfsManager.prepare calls dataset_exists TWICE.
         // ZFS rollback impl does a `zfs list` pre-check before the actual rollback.
         let responses = vec![
-            ok("pool/test"),               // 1  zfs list (prepare: dataset_exists)
-            ok("pool/test"), // 2  zfs list (validate: dataset_exists inside validate_dataset)
-            ok("mountpoint\t/srv/test\n"), // 3  zfs get (validate mountpoint)
-            ok("deploy\tdeploy\n"), // 4  stat (validate ownership)
-            ok("pool/test"), // 5  zfs list (snapshot dataset_exists)
-            ok(""),          // 6  zfs snapshot
-            ok(""),          // 7  docker ps -q (get_image_digests → empty)
-            ok(""),          // 8  stat (prepare_directory check)
-            ok(""),          // 9  mkdir (prepare_directory create)
-            ok(""),          // 10 rsync
-            ok(""),          // 11 write .env
-            ok(""),          // 12 docker compose config (validate)
-            ok(""),          // 13 docker compose ps (before up)
-            ok(""),          // 14 docker compose images (get_image_states)
-            ok(""),          // 15 docker compose up  ← succeeds
-            ok(""),          // 16 docker compose ps (after up)
-            ok(""),          // 17 zfs list (rollback pre-check: list newer snapshots)
-            ok(""),          // 18 zfs rollback -r (triggered by legacy HC failure)
+            ok(""),                        //  1  mkdir (deploy lock acquire)
+            ok("pool/test"),               //  2  zfs list (prepare: dataset_exists)
+            ok("pool/test"), //  3  zfs list (validate: dataset_exists inside validate_dataset)
+            ok("mountpoint\t/srv/test\n"), //  4  zfs get (validate mountpoint)
+            ok("deploy\tdeploy\n"), //  5  stat (validate ownership)
+            ok("pool/test"), //  6  zfs list (snapshot dataset_exists)
+            ok(""),          //  7  zfs snapshot
+            ok(""),          //  8  docker ps -q (get_image_digests → empty)
+            ok(""),          //  9  stat (prepare_directory check)
+            ok(""),          // 10  mkdir (prepare_directory create)
+            ok(""),          // 11  rsync
+            ok(""),          // 12  write .env
+            ok(""),          // 13  docker compose config (validate)
+            ok(""),          // 14  docker compose ps (before up)
+            ok(""),          // 15  docker compose images (get_image_states)
+            ok(""),          // 16  docker compose up  ← succeeds
+            ok(""),          // 17  docker compose ps (after up)
+            ok(""),          // 18  zfs list (rollback pre-check: list newer snapshots)
+            ok(""),          // 19  zfs rollback -r (triggered by legacy HC failure)
+            ok(""),          // 20  rmdir (deploy lock release on drop)
         ];
 
         let (ssh, calls) = mock_ssh_client(responses);
@@ -1457,32 +1539,33 @@ mod tests {
         // Snapshot IS taken regardless of baseline_healthy.
         // Image digests are NOT captured (baseline_healthy != Some(true)).
         // Post-deploy HC is NOT run (baseline_healthy != Some(true)).
+        // Step 13 cleanup is SKIPPED when baseline_healthy != Some(true) (#145).
         //
         // ZFS prepare for an existing dataset makes 4 SSH calls:
         //   1. dataset_exists (prepare_single_dataset)
         //   2. dataset_exists (validate_dataset)
         //   3. zfs get        (validate mountpoint)
         //   4. stat           (validate ownership)
-        // After a successful deploy, step 13 runs cleanup_old_snapshots which
-        // calls list_snapshots (one `zfs list -t snapshot` per dataset).
         let responses = vec![
-            ok("pool/test"),               // 1  zfs list (prepare: dataset_exists)
-            ok("pool/test"), // 2  zfs list (validate: dataset_exists inside validate_dataset)
-            ok("mountpoint\t/srv/test\n"), // 3  zfs get (validate mountpoint)
-            ok("deploy\tdeploy\n"), // 4  stat (validate ownership)
-            ok("pool/test"), // 5  zfs list (snapshot dataset_exists)
-            ok(""),          // 6  zfs snapshot
+            ok(""),                        //  1  mkdir (deploy lock acquire)
+            ok("pool/test"),               //  2  zfs list (prepare: dataset_exists)
+            ok("pool/test"), //  3  zfs list (validate: dataset_exists inside validate_dataset)
+            ok("mountpoint\t/srv/test\n"), //  4  zfs get (validate mountpoint)
+            ok("deploy\tdeploy\n"), //  5  stat (validate ownership)
+            ok("pool/test"), //  6  zfs list (snapshot dataset_exists)
+            ok(""),          //  7  zfs snapshot
             // No get_image_digests (baseline_healthy != Some(true))
-            ok(""), // 7  stat (prepare_directory check)
-            ok(""), // 8  mkdir (prepare_directory create)
-            ok(""), // 9  rsync
-            ok(""), // 10 write .env
-            ok(""), // 11 docker compose config
-            ok(""), // 12 docker compose ps (before up)
-            ok(""), // 13 docker compose images (get_image_states)
-            ok(""), // 14 docker compose up ← succeeds
-            ok(""), // 15 docker compose ps (after up)
-            ok(""), // 16 zfs list (cleanup: list_snapshots for old snapshot pruning)
+            ok(""), //  8  stat (prepare_directory check)
+            ok(""), //  9  mkdir (prepare_directory create)
+            ok(""), // 10  rsync
+            ok(""), // 11  write .env
+            ok(""), // 12  docker compose config
+            ok(""), // 13  docker compose ps (before up)
+            ok(""), // 14  docker compose images (get_image_states)
+            ok(""), // 15  docker compose up ← succeeds
+            ok(""), // 16  docker compose ps (after up)
+            // No cleanup (baseline_healthy != Some(true) → step 13 skipped)
+            ok(""), // 17  rmdir (deploy lock release on drop)
         ];
 
         let (ssh, calls) = mock_ssh_client(responses);
@@ -1895,7 +1978,7 @@ mod tests {
             dir.path(),
         );
 
-        let result = deployer.execute_git_rollback_with_client(&gitea, &[], "/srv/test");
+        let result = deployer.execute_git_rollback_with_client(&gitea, &[]);
         assert!(result.is_ok(), "happy path should return Ok: {result:?}");
 
         let all_calls = calls.lock().unwrap();
@@ -1923,7 +2006,7 @@ mod tests {
 
         let (deployer, calls) = make_git_rollback_deployer(vec![], dir.path());
 
-        let result = deployer.execute_git_rollback_with_client(&gitea, &[], "/srv/test");
+        let result = deployer.execute_git_rollback_with_client(&gitea, &[]);
         assert!(
             result.is_ok(),
             "no-parent should return Ok gracefully: {result:?}"
@@ -1946,7 +2029,7 @@ mod tests {
 
         let (deployer, calls) = make_git_rollback_deployer(vec![], dir.path());
 
-        let result = deployer.execute_git_rollback_with_client(&gitea, &[], "/srv/test");
+        let result = deployer.execute_git_rollback_with_client(&gitea, &[]);
         assert!(
             result.is_ok(),
             "gitea error should return Ok gracefully: {result:?}"
@@ -1970,7 +2053,7 @@ mod tests {
         // rsync fails
         let (deployer, _calls) = make_git_rollback_deployer(vec![fail(1)], dir.path());
 
-        let result = deployer.execute_git_rollback_with_client(&gitea, &[], "/srv/test");
+        let result = deployer.execute_git_rollback_with_client(&gitea, &[]);
         assert!(
             result.is_err(),
             "sync_files failure should propagate as Err: {result:?}"
@@ -2000,7 +2083,7 @@ mod tests {
             dir.path(),
         );
 
-        let result = deployer.execute_git_rollback_with_client(&gitea, &[], "/srv/test");
+        let result = deployer.execute_git_rollback_with_client(&gitea, &[]);
         assert!(
             result.is_ok(),
             "redeploy failure should be logged but return Ok: {result:?}"
@@ -2048,7 +2131,7 @@ mod tests {
         // We verify the Err path by directly calling the fn with vars absent.
         // If GITEA_URL etc are set in this test environment, this test is a
         // no-op (it succeeds trivially). Mark it as documented behaviour.
-        let result = deployer.execute_git_rollback(&[], "/srv/test");
+        let result = deployer.execute_git_rollback(&[]);
         // Either: env vars missing → Err("Git-based rollback skipped...")
         //      or: env vars present → proceeds to execute_git_rollback_with_client
         //         which may succeed or fail depending on git state.
@@ -2184,7 +2267,7 @@ mod tests {
             ssh,
         };
 
-        let result = deployer.execute_git_rollback_with_client(&gitea, &[], "/srv/test");
+        let result = deployer.execute_git_rollback_with_client(&gitea, &[]);
         assert!(result.is_ok(), "rollback should succeed: {result:?}");
 
         // Verify docker compose up was called with the rolled-back services list.
@@ -2263,31 +2346,33 @@ mod tests {
         // ssh.run_remote checks `status.code()` which extracts the raw exit_code value.
         // So exit_code: 255 in the mock → status.code() returns 255 → SshError::Connection.
         let responses = vec![
-            ok(""),                        //  1  SSH healthcheck (pre-deploy) ← exit 0 → healthy
-            ok("pool/test"),               //  2  zfs list (prepare: dataset_exists)
-            ok("pool/test"),               //  3  zfs list (validate: dataset_exists)
-            ok("mountpoint\t/srv/test\n"), //  4  zfs get (validate mountpoint)
-            ok("deploy\tdeploy\n"),        //  5  stat (validate ownership)
-            ok("pool/test"),               //  6  zfs list (snapshot dataset_exists)
-            ok(""),                        //  7  zfs snapshot
-            ok(""),                        //  8  docker ps -q (get_image_digests)
-            ok(""),                        //  9  stat (prepare_directory)
-            ok(""),                        // 10  mkdir (prepare_directory)
-            ok(""),                        // 11  rsync
-            ok(""),                        // 12  write .env
-            ok(""),                        // 13  docker compose config
-            ok(""),                        // 14  docker compose ps (before up)
-            ok(""),                        // 15  docker compose images
-            ok(""),                        // 16  docker compose up ← succeeds
-            ok(""),                        // 17  docker compose ps (after up)
+            ok(""),                        //  1  mkdir (deploy lock acquire)
+            ok(""),                        //  2  SSH healthcheck (pre-deploy) ← exit 0 → healthy
+            ok("pool/test"),               //  3  zfs list (prepare: dataset_exists)
+            ok("pool/test"),               //  4  zfs list (validate: dataset_exists)
+            ok("mountpoint\t/srv/test\n"), //  5  zfs get (validate mountpoint)
+            ok("deploy\tdeploy\n"),        //  6  stat (validate ownership)
+            ok("pool/test"),               //  7  zfs list (snapshot dataset_exists)
+            ok(""),                        //  8  zfs snapshot
+            ok(""),                        //  9  docker ps -q (get_image_digests)
+            ok(""),                        // 10  stat (prepare_directory)
+            ok(""),                        // 11  mkdir (prepare_directory)
+            ok(""),                        // 12  rsync
+            ok(""),                        // 13  write .env
+            ok(""),                        // 14  docker compose config
+            ok(""),                        // 15  docker compose ps (before up)
+            ok(""),                        // 16  docker compose images
+            ok(""),                        // 17  docker compose up ← succeeds
+            ok(""),                        // 18  docker compose ps (after up)
             MockResponse {
-                // 18  SSH healthcheck (post-deploy) ← connection error
+                // 19  SSH healthcheck (post-deploy) ← connection error
                 stdout: String::new(),
                 stderr: "Connection refused".to_string(),
                 exit_code: 255, // exit code 255 → SshError::Connection
             },
-            ok(""), // 19  zfs list (rollback pre-check from PR #122)
-            ok(""), // 20  zfs rollback -r ← must run
+            ok(""), // 20  zfs list (rollback pre-check from PR #122)
+            ok(""), // 21  zfs rollback -r ← must run
+            ok(""), // 22  rmdir (deploy lock release on drop)
         ];
 
         let (ssh, calls) = mock_ssh_client(responses);
@@ -2371,23 +2456,25 @@ mod tests {
         };
 
         let responses = vec![
-            ok("pool/test"),
-            ok("pool/test"),
-            ok("mountpoint\t/srv/test\n"),
-            ok("deploy\tdeploy\n"),
-            ok("pool/test"),
-            ok(""), // zfs snapshot
-            ok(""), // docker ps -q (get_image_digests)
-            ok(""), // stat (prepare_directory)
-            ok(""), // mkdir
-            ok(""), // rsync
-            ok(""), // write .env
-            ok(""), // docker compose config
-            ok(""), // docker compose ps (before up)
-            ok(""), // docker compose images
-            ok(""), // docker compose up ← succeeds
-            ok(""), // docker compose ps (after up)
-            ok(""), // list_snapshots (cleanup retention path runs after deploy succeeds)
+            ok(""),                        //  1  mkdir (deploy lock acquire)
+            ok("pool/test"),               //  2  zfs list (prepare: dataset_exists)
+            ok("pool/test"),               //  3  zfs list (validate: dataset_exists)
+            ok("mountpoint\t/srv/test\n"), //  4  zfs get (validate mountpoint)
+            ok("deploy\tdeploy\n"),        //  5  stat (validate ownership)
+            ok("pool/test"),               //  6  zfs list (snapshot dataset_exists)
+            ok(""),                        //  7  zfs snapshot
+            ok(""),                        //  8  docker ps -q (get_image_digests)
+            ok(""),                        //  9  stat (prepare_directory)
+            ok(""),                        // 10  mkdir
+            ok(""),                        // 11  rsync
+            ok(""),                        // 12  write .env
+            ok(""),                        // 13  docker compose config
+            ok(""),                        // 14  docker compose ps (before up)
+            ok(""),                        // 15  docker compose images
+            ok(""),                        // 16  docker compose up ← succeeds
+            ok(""),                        // 17  docker compose ps (after up)
+            ok(""), // 18  list_snapshots (cleanup runs: baseline_healthy == Some(true))
+            ok(""), // 19  rmdir (deploy lock release on drop)
         ];
 
         let (ssh, _calls) = mock_ssh_client(responses);
@@ -2490,7 +2577,7 @@ mod tests {
             dir.path(),
         );
 
-        let result = deployer.execute_git_rollback_with_client(&capturing_mock, &[], "/srv/test");
+        let result = deployer.execute_git_rollback_with_client(&capturing_mock, &[]);
         assert!(result.is_ok(), "rollback should succeed: {result:?}");
 
         let received_cwd = capturing_mock.cwd_received.lock().unwrap().clone();
@@ -2502,6 +2589,425 @@ mod tests {
             received_cwd.unwrap(),
             dir.path(),
             "#98: cwd passed to find_last_successful_sha must equal self.root"
+        );
+    }
+
+    // ── #135: get_current_sha failure returns Err ─────────────────────────────
+
+    /// When `git::get_current_sha` fails, `execute_git_rollback_with_client`
+    /// must return `Err` with a useful message — not silently return `Ok(())`.
+    #[test]
+    fn git_rollback_get_sha_failure_returns_err_not_ok() {
+        // A repo dir that is NOT a git repo — get_current_sha will fail.
+        let dir = tempfile::tempdir().unwrap();
+
+        let gitea = MockGiteaClient {
+            response: MockGiteaResponse::SuccessSha("deadbeef".to_string()),
+        };
+
+        let (deployer, _calls) = make_git_rollback_deployer(vec![], dir.path());
+
+        let result = deployer.execute_git_rollback_with_client(&gitea, &[]);
+        assert!(
+            result.is_err(),
+            "#135: get_current_sha failure must return Err, got Ok"
+        );
+        let msg = result.unwrap_err().to_string();
+        assert!(
+            msg.contains("Rollback skipped") || msg.contains("current SHA"),
+            "#135: error message should describe why rollback was skipped: {msg}"
+        );
+    }
+
+    // ── #145: snapshot cleanup gated on baseline_healthy == Some(true) ────────
+
+    /// When `baseline_healthy == Some(false)`, step 13 cleanup must NOT call
+    /// `sm.cleanup()`.  We verify this by observing that no `zfs list` cleanup
+    /// call appears after a successful deploy with an unhealthy baseline.
+    ///
+    /// This test is the canonical regression test for #145.
+    #[test]
+    fn snapshot_cleanup_skipped_when_baseline_was_not_healthy() {
+        use crate::config::{CommandHealthcheck, HealthcheckConfig};
+
+        let project_config = ProjectConfig {
+            enabled: true,
+            sync_only: false,
+            pull: false,
+            path: "/srv/test".to_string(),
+            priority: 1,
+            services: vec![],
+            version: None,
+            zfs: Some(ZfsConfig {
+                datasets: vec![simple_dataset()],
+                snapshots: SnapshotRetentionConfig::default(),
+            }),
+            btrfs: None,
+            directories: None,
+            files: vec![],
+            // "false" → pre-deploy healthcheck returns unhealthy → baseline_healthy = Some(false)
+            healthcheck: Some(HealthcheckConfig::Command(CommandHealthcheck {
+                command: "false".to_string(),
+                timeout: 5,
+                retries: 1,
+                interval: 0,
+                start_period: 0,
+            })),
+        };
+
+        // Exact call sequence when baseline_healthy = Some(false):
+        //   1.  mkdir   (deploy lock)
+        //   2.  zfs list (prepare: dataset_exists)
+        //   3.  zfs list (validate: dataset_exists)
+        //   4.  zfs get  (validate mountpoint)
+        //   5.  stat     (validate ownership)
+        //   6.  zfs list (snapshot dataset_exists)
+        //   7.  zfs snapshot
+        //   8.  stat     (prepare_directory)
+        //   9.  mkdir    (prepare_directory)
+        //   10. rsync
+        //   11. write .env
+        //   12. docker compose config
+        //   13. docker compose ps (before up)
+        //   14. docker compose images
+        //   15. docker compose up
+        //   16. docker compose ps (after up)
+        //   NO cleanup call (baseline_healthy != Some(true))
+        //   17. rmdir   (deploy lock release)
+        let responses = vec![
+            ok(""),                        //  1  mkdir (deploy lock)
+            ok("pool/test"),               //  2  zfs list (prepare: dataset_exists)
+            ok("pool/test"),               //  3  zfs list (validate)
+            ok("mountpoint\t/srv/test\n"), //  4  zfs get
+            ok("deploy\tdeploy\n"),        //  5  stat
+            ok("pool/test"),               //  6  zfs list (snapshot dataset_exists)
+            ok(""),                        //  7  zfs snapshot
+            ok(""),                        //  8  stat (prepare_directory)
+            ok(""),                        //  9  mkdir (prepare_directory)
+            ok(""),                        // 10  rsync
+            ok(""),                        // 11  write .env
+            ok(""),                        // 12  docker compose config
+            ok(""),                        // 13  docker compose ps (before up)
+            ok(""),                        // 14  docker compose images
+            ok(""),                        // 15  docker compose up
+            ok(""),                        // 16  docker compose ps (after up)
+            ok(""),                        // 17  rmdir (deploy lock release)
+        ];
+
+        let (ssh, calls) = mock_ssh_client(responses);
+        let mut deployer = make_deployer(project_config, ssh);
+        deployer.config.dry_run = false;
+
+        let tmpdir = tempfile::tempdir().unwrap();
+        let project_dir = tmpdir
+            .path()
+            .join("nodes")
+            .join("test-node")
+            .join("test-project");
+        std::fs::create_dir_all(&project_dir).unwrap();
+        std::fs::write(
+            project_dir.join("docker-compose.yml"),
+            "services:\n  app:\n    image: alpine\n",
+        )
+        .unwrap();
+        deployer.root = tmpdir.path().to_path_buf();
+
+        let result = deployer.deploy(false);
+        assert!(result.is_ok(), "#145: deploy should succeed: {result:?}");
+
+        // Verify no `zfs list -t snapshot` (cleanup) call was made.
+        let all_calls = calls.lock().unwrap();
+        let has_cleanup = all_calls.iter().any(|c| {
+            c.iter()
+                .any(|s| s.contains("zfs list") && s.contains("snapshot"))
+                || c.last()
+                    .map_or(false, |s| s.contains("zfs list") && s.contains("snapshot"))
+        });
+        // The `zfs list` calls above are for `dataset_exists` and `snapshot pre-check`,
+        // not cleanup (cleanup calls `zfs list -t snapshot -H -o name pool/test`).
+        // We verify no cleanup by checking the total call count matches exactly 17.
+        assert_eq!(
+            all_calls.len(),
+            17,
+            "#145: expected exactly 17 SSH calls (no cleanup); got {}; has_cleanup check: {}",
+            all_calls.len(),
+            has_cleanup
+        );
+    }
+
+    // ── #144: concurrent-deploy locking ──────────────────────────────────────
+
+    /// The lock `mkdir` must be the first SSH call in a non-dry-run deploy.
+    #[test]
+    fn deploy_lock_acquired_before_deploy_sequence() {
+        let project_config = ProjectConfig {
+            enabled: true,
+            sync_only: false,
+            pull: false,
+            path: "/srv/test".to_string(),
+            priority: 1,
+            services: vec![],
+            version: None,
+            zfs: None,
+            btrfs: None,
+            directories: Some(DirectoriesConfig {
+                paths: vec![DirectoryConfig {
+                    path: "/srv/test".to_string(),
+                    owner: "deploy".to_string(),
+                    group: "deploy".to_string(),
+                    mode: "755".to_string(),
+                }],
+            }),
+            files: vec![],
+            healthcheck: None,
+        };
+
+        let responses = vec![
+            ok(""), //  1  mkdir (lock)
+            ok(""), //  2  stat (DirectoryStorageManager prepare)
+            ok(""), //  3  mkdir+chown (DirectoryStorageManager prepare)
+            ok(""), //  4  stat (Deployer prepare_directory)
+            ok(""), //  5  mkdir+chown (Deployer prepare_directory)
+            ok(""), //  6  rsync
+            ok(""), //  7  write .env
+            ok(""), //  8  docker compose config
+            ok(""), //  9  docker compose ps
+            ok(""), // 10  docker compose images
+            ok(""), // 11  docker compose up ← succeeds
+            ok(""), // 12  docker compose ps (after up)
+            ok(""), // 13  rmdir (lock release)
+        ];
+
+        let (ssh, calls) = mock_ssh_client(responses);
+        let mut deployer = make_deployer(project_config, ssh);
+        deployer.config.dry_run = false;
+
+        let tmpdir = tempfile::tempdir().unwrap();
+        let project_dir = tmpdir
+            .path()
+            .join("nodes")
+            .join("test-node")
+            .join("test-project");
+        std::fs::create_dir_all(&project_dir).unwrap();
+        std::fs::write(
+            project_dir.join("docker-compose.yml"),
+            "services:\n  app:\n    image: alpine\n",
+        )
+        .unwrap();
+        deployer.root = tmpdir.path().to_path_buf();
+
+        let result = deployer.deploy(false);
+        assert!(result.is_ok(), "#144: deploy should succeed: {result:?}");
+
+        let all_calls = calls.lock().unwrap();
+        // First call must be the lock mkdir.
+        let first = all_calls.first().expect("expected SSH calls");
+        let empty = String::new();
+        let first_cmd = first.last().unwrap_or(&empty);
+        assert!(
+            first_cmd.contains("mkdir") && first_cmd.contains("homelab-deploy-"),
+            "#144: first SSH call must be lock mkdir; got: {first_cmd}"
+        );
+        // Last call must be the lock rmdir.
+        let last = all_calls.last().expect("expected SSH calls");
+        let last_cmd = last.last().unwrap_or(&empty);
+        assert!(
+            last_cmd.contains("rmdir") && last_cmd.contains("homelab-deploy-"),
+            "#144: last SSH call must be lock rmdir; got: {last_cmd}"
+        );
+    }
+
+    /// When the lock `mkdir` fails (exit 1), deploy returns a friendly
+    /// "another deploy in progress" error.
+    #[test]
+    fn deploy_lock_held_returns_friendly_error() {
+        let project_config = ProjectConfig {
+            enabled: true,
+            sync_only: false,
+            pull: false,
+            path: "/srv/test".to_string(),
+            priority: 1,
+            services: vec![],
+            version: None,
+            zfs: None,
+            btrfs: None,
+            directories: None,
+            files: vec![],
+            healthcheck: None,
+        };
+
+        // mkdir fails → lock is held → no further SSH calls.
+        let responses = vec![fail(1)]; // mkdir fails
+
+        let (ssh, calls) = mock_ssh_client(responses);
+        let mut deployer = make_deployer(project_config, ssh);
+        deployer.config.dry_run = false;
+
+        let tmpdir = tempfile::tempdir().unwrap();
+        let project_dir = tmpdir
+            .path()
+            .join("nodes")
+            .join("test-node")
+            .join("test-project");
+        std::fs::create_dir_all(&project_dir).unwrap();
+        std::fs::write(
+            project_dir.join("docker-compose.yml"),
+            "services:\n  app:\n    image: alpine\n",
+        )
+        .unwrap();
+        deployer.root = tmpdir.path().to_path_buf();
+
+        let result = deployer.deploy(false);
+        assert!(result.is_err(), "#144: deploy must fail when lock is held");
+        let msg = result.unwrap_err().to_string();
+        assert!(
+            msg.contains("Another deploy") || msg.contains("in progress"),
+            "#144: error message should mention concurrent deploy: {msg}"
+        );
+
+        // Only the single failing mkdir call should have been made.
+        let n = calls.lock().unwrap().len();
+        assert_eq!(
+            n, 1,
+            "#144: exactly 1 SSH call (failed lock) expected; got {n}"
+        );
+    }
+
+    // ── #157 R2#10: git rollback uses rollback_project_config.path ────────────
+
+    /// When the deploy path changes between SHAs (e.g. project moved from
+    /// /srv/old to /srv/new), git rollback must use the rolled-back config's
+    /// path for sync, .env write, and DockerCompose — not the current-SHA path.
+    #[test]
+    fn git_rollback_uses_path_from_rolled_back_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(p)
+                .output()
+                .unwrap()
+        };
+
+        git(&["init"]);
+        git(&["config", "user.email", "test@test.com"]);
+        git(&["config", "user.name", "Test"]);
+
+        // Commit 1: deploy.json with path="/srv/old"
+        let project_dir = p.join("nodes/test-node/test-project");
+        std::fs::create_dir_all(&project_dir).unwrap();
+        std::fs::write(
+            project_dir.join("docker-compose.yml"),
+            "services:\n  app:\n    image: myapp:1.0\n",
+        )
+        .unwrap();
+        std::fs::write(
+            project_dir.join("deploy.json"),
+            r#"{"path":"/srv/old","services":["app"],"owner":"deploy","group":"deploy"}"#,
+        )
+        .unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "initial at /srv/old"]);
+        let parent_sha = String::from_utf8(git(&["rev-parse", "HEAD"]).stdout)
+            .unwrap()
+            .trim()
+            .to_string();
+
+        // Commit 2: deploy.json with path="/srv/new"
+        std::fs::write(
+            project_dir.join("deploy.json"),
+            r#"{"path":"/srv/new","services":["app"],"owner":"deploy","group":"deploy"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            project_dir.join("docker-compose.yml"),
+            "services:\n  app:\n    image: myapp:2.0\n",
+        )
+        .unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "moved to /srv/new"]);
+
+        let gitea = MockGiteaClient {
+            response: MockGiteaResponse::SuccessSha(parent_sha),
+        };
+
+        // The deployer is constructed with current-SHA config (path="/srv/new").
+        // Rollback should use path="/srv/old" from the rolled-back deploy.json.
+        let project_config = ProjectConfig {
+            enabled: true,
+            sync_only: false,
+            pull: false,
+            path: "/srv/new".to_string(), // current SHA path
+            priority: 1,
+            services: vec!["app".to_string()],
+            version: None,
+            zfs: None,
+            btrfs: None,
+            directories: Some(DirectoriesConfig {
+                paths: vec![
+                    DirectoryConfig {
+                        path: "/srv/old".to_string(),
+                        owner: "deploy".to_string(),
+                        group: "deploy".to_string(),
+                        mode: "755".to_string(),
+                    },
+                    DirectoryConfig {
+                        path: "/srv/new".to_string(),
+                        owner: "deploy".to_string(),
+                        group: "deploy".to_string(),
+                        mode: "755".to_string(),
+                    },
+                ],
+            }),
+            files: vec![],
+            healthcheck: None,
+        };
+
+        let (ssh, calls) = mock_ssh_client(vec![
+            ok(""), // rsync
+            ok(""), // write_remote_file (.env) → must go to /srv/old
+            ok(""), // docker compose ps
+            ok(""), // docker compose images
+            ok(""), // docker compose up → must be in /srv/old context
+        ]);
+        let node_config: NodeConfig =
+            serde_json::from_str(r#"{"host":"test-host","user":"deploy"}"#).unwrap();
+        let deployer = Deployer {
+            config: RunConfig::default(),
+            node: "test-node".to_string(),
+            project: "test-project".to_string(),
+            root: p.to_path_buf(),
+            global_config: None,
+            node_config,
+            project_config,
+            ssh,
+        };
+
+        let result = deployer.execute_git_rollback_with_client(&gitea, &[]);
+        assert!(
+            result.is_ok(),
+            "#157 R2#10: rollback should succeed: {result:?}"
+        );
+
+        // Verify the .env write went to /srv/old, not /srv/new.
+        let all_calls = calls.lock().unwrap();
+        let env_write_to_old = all_calls.iter().any(|c| {
+            c.iter()
+                .any(|s| s.contains("/srv/old") && s.contains(".env"))
+        });
+        assert!(
+            env_write_to_old,
+            "#157 R2#10: .env must be written to /srv/old (rolled-back path); calls: {all_calls:?}"
+        );
+        // Verify no call targeted /srv/new.
+        let any_new_path = all_calls
+            .iter()
+            .any(|c| c.iter().any(|s| s.contains("/srv/new")));
+        assert!(
+            !any_new_path,
+            "#157 R2#10: no SSH call should target /srv/new (current-SHA path); calls: {all_calls:?}"
         );
     }
 }
