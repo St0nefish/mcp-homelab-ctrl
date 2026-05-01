@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 use crate::error::DeployerError;
 use crate::git;
-use crate::gitea::{GiteaClient, GiteaConfig};
+use crate::gitea::{GiteaConfig, HttpGiteaClient};
 use crate::output::log_warn;
 
 fn detect_build_id() -> Option<String> {
@@ -154,12 +154,12 @@ impl RunConfig {
         self.current_sha.is_some() && self.previous_sha.is_some()
     }
 
-    pub fn make_gitea_client(&self) -> Option<GiteaClient> {
+    pub fn make_gitea_client(&self) -> Option<HttpGiteaClient> {
         if !self.state_tracking_enabled() {
             return None;
         }
         match GiteaConfig::from_env() {
-            Ok(config) => Some(GiteaClient::new(config)),
+            Ok(config) => Some(HttpGiteaClient::new(config)),
             Err(_) => None,
         }
     }

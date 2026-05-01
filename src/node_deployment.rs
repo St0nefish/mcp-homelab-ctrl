@@ -472,7 +472,7 @@ impl NodeDeployer {
     /// summary so the aggregate accurately reflects all known project states.
     fn write_statuses(
         &self,
-        gitea: &crate::gitea::GiteaClient,
+        gitea: &crate::gitea::HttpGiteaClient,
         current_sha: &str,
         individual_statuses: &HashMap<String, CommitStatus>,
         aggregate_statuses: &HashMap<String, CommitStatus>,

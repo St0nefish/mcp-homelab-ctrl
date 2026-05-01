@@ -113,12 +113,27 @@ fn truncate_at_chars(s: &str, max_chars: usize) -> &str {
     }
 }
 
-pub struct GiteaClient {
+/// Minimal interface used by `execute_git_rollback`.
+///
+/// Only the method actually called by that function is included here.
+/// Keeping the surface small means mocks stay simple and the trait is
+/// not accidentally widened to cover unrelated functionality.
+pub trait GiteaClient {
+    fn find_last_successful_sha(
+        &self,
+        context: &str,
+        starting_sha: &str,
+        max_commits: u32,
+        cwd: Option<&std::path::Path>,
+    ) -> Result<Option<String>, DeployerError>;
+}
+
+pub struct HttpGiteaClient {
     config: GiteaConfig,
     client: reqwest::blocking::Client,
 }
 
-impl GiteaClient {
+impl HttpGiteaClient {
     pub fn new(config: GiteaConfig) -> Self {
         let mut headers = reqwest::header::HeaderMap::new();
         headers.insert(
@@ -359,6 +374,18 @@ impl GiteaClient {
     }
 }
 
+impl GiteaClient for HttpGiteaClient {
+    fn find_last_successful_sha(
+        &self,
+        context: &str,
+        starting_sha: &str,
+        max_commits: u32,
+        cwd: Option<&std::path::Path>,
+    ) -> Result<Option<String>, DeployerError> {
+        self.find_last_successful_sha(context, starting_sha, max_commits, cwd)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -378,14 +405,14 @@ mod tests {
         (rt, server)
     }
 
-    fn make_client(server: &MockServer) -> GiteaClient {
+    fn make_client(server: &MockServer) -> HttpGiteaClient {
         let config = GiteaConfig {
             base_url: server.uri(),
             owner: "test-owner".into(),
             repo: "test-repo".into(),
             token: "test-token".into(),
         };
-        GiteaClient::new(config)
+        HttpGiteaClient::new(config)
     }
 
     // ── GiteaConfig::from_env ─────────────────────────────────────────────────

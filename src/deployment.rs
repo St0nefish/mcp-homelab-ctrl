@@ -623,10 +623,7 @@ impl Deployer {
         digests: &[ImageDigest],
         deploy_path: &str,
     ) -> Result<(), DeployerError> {
-        use crate::git;
-        use crate::gitea::{GiteaClient, GiteaConfig};
-
-        output::log_step("Executing git-based rollback...");
+        use crate::gitea::{GiteaConfig, HttpGiteaClient};
 
         let gitea_config = match GiteaConfig::from_env() {
             Ok(c) => c,
@@ -637,7 +634,23 @@ impl Deployer {
                 return Ok(());
             }
         };
-        let gitea = GiteaClient::new(gitea_config);
+        let gitea = HttpGiteaClient::new(gitea_config);
+        self.execute_git_rollback_with_client(&gitea, digests, deploy_path)
+    }
+
+    /// Inner rollback logic that accepts any `GiteaClient` implementation.
+    ///
+    /// Separated from `execute_git_rollback` so unit tests can inject a mock
+    /// without standing up a live Gitea instance or reading env variables.
+    fn execute_git_rollback_with_client(
+        &self,
+        gitea: &dyn crate::gitea::GiteaClient,
+        digests: &[ImageDigest],
+        deploy_path: &str,
+    ) -> Result<(), DeployerError> {
+        use crate::git;
+
+        output::log_step("Executing git-based rollback...");
 
         let context = format!("deploy/{}/{}", self.node, self.project);
         let current_sha = match git::get_current_sha(Some(&self.root)) {
@@ -1629,6 +1642,285 @@ mod tests {
             std::fs::read_to_string(path.join("file.txt")).unwrap(),
             "v2 content",
             "guard should restore to sha2 after happy-path drop"
+        );
+    }
+
+    // ── execute_git_rollback_with_client (unit tests via MockGiteaClient) ─────
+
+    /// Programmed responses for the `GiteaClient` trait during unit tests.
+    enum MockGiteaResponse {
+        /// Return `Ok(Some(sha))`
+        SuccessSha(String),
+        /// Return `Ok(None)` — no previous successful deployment found
+        NoneFound,
+        /// Return `Err(...)` — simulates an unreachable / erroring Gitea
+        Error(String),
+    }
+
+    struct MockGiteaClient {
+        response: MockGiteaResponse,
+    }
+
+    impl crate::gitea::GiteaClient for MockGiteaClient {
+        fn find_last_successful_sha(
+            &self,
+            _context: &str,
+            _starting_sha: &str,
+            _max_commits: u32,
+            _cwd: Option<&std::path::Path>,
+        ) -> Result<Option<String>, crate::error::DeployerError> {
+            match &self.response {
+                MockGiteaResponse::SuccessSha(sha) => Ok(Some(sha.clone())),
+                MockGiteaResponse::NoneFound => Ok(None),
+                MockGiteaResponse::Error(msg) => {
+                    Err(crate::error::DeployerError::Gitea(msg.clone()))
+                }
+            }
+        }
+    }
+
+    /// Build a two-commit git repo under a tempdir and return everything needed
+    /// to wire up a Deployer whose root is at that repo.
+    ///
+    /// The repo has a subdirectory `nodes/test-node/test-project/` with a
+    /// `docker-compose.yml` so `sync_files` and `merge_env_files` can run.
+    ///
+    /// Returns `(tmpdir, parent_sha, head_sha)`.
+    fn make_rollback_repo() -> (tempfile::TempDir, String, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(p)
+                .output()
+                .unwrap()
+        };
+
+        git(&["init"]);
+        git(&["config", "user.email", "test@test.com"]);
+        git(&["config", "user.name", "Test"]);
+
+        // Create the project directory so git has something to track.
+        let project_dir = p.join("nodes/test-node/test-project");
+        std::fs::create_dir_all(&project_dir).unwrap();
+        std::fs::write(
+            project_dir.join("docker-compose.yml"),
+            "services:\n  app:\n    image: alpine\n",
+        )
+        .unwrap();
+
+        git(&["add", "."]);
+        git(&["commit", "-m", "initial"]);
+        let parent_sha = String::from_utf8(git(&["rev-parse", "HEAD"]).stdout)
+            .unwrap()
+            .trim()
+            .to_string();
+
+        // Second commit — this is HEAD when rollback is triggered.
+        std::fs::write(
+            project_dir.join("docker-compose.yml"),
+            "services:\n  app:\n    image: alpine:latest\n",
+        )
+        .unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "update image"]);
+        let head_sha = String::from_utf8(git(&["rev-parse", "HEAD"]).stdout)
+            .unwrap()
+            .trim()
+            .to_string();
+
+        (dir, parent_sha, head_sha)
+    }
+
+    /// Build a minimal Deployer wired to a mock SSH client and a temp git repo.
+    fn make_git_rollback_deployer(
+        ssh_responses: Vec<MockResponse>,
+        repo_dir: &std::path::Path,
+    ) -> (Deployer, std::sync::Arc<std::sync::Mutex<Vec<Vec<String>>>>) {
+        let project_config = ProjectConfig {
+            enabled: true,
+            sync_only: false,
+            pull: false,
+            path: "/srv/test".to_string(),
+            priority: 1,
+            services: vec![],
+            version: None,
+            zfs: None,
+            btrfs: None,
+            // A directories entry is required so `get_default_ownership` can
+            // return an owner/group when `sync_files` is called during rollback.
+            directories: Some(DirectoriesConfig {
+                paths: vec![DirectoryConfig {
+                    path: "/srv/test".to_string(),
+                    owner: "deploy".to_string(),
+                    group: "deploy".to_string(),
+                    mode: "755".to_string(),
+                }],
+            }),
+            files: vec![],
+            healthcheck: None,
+        };
+        let (ssh, calls) = mock_ssh_client(ssh_responses);
+        let node_config: NodeConfig =
+            serde_json::from_str(r#"{"host":"test-host","user":"deploy"}"#).unwrap();
+        let deployer = Deployer {
+            config: RunConfig::default(),
+            node: "test-node".to_string(),
+            project: "test-project".to_string(),
+            root: repo_dir.to_path_buf(),
+            global_config: None,
+            node_config,
+            project_config,
+            ssh,
+        };
+        (deployer, calls)
+    }
+
+    /// Happy path: mock returns a parent SHA, git checkout succeeds, SSH
+    /// calls for sync/env/docker-up all succeed.
+    ///
+    /// Expected SSH sequence:
+    ///   1. rsync          (sync_files)
+    ///   2. ssh cat>.env   (write_remote_file)
+    ///   3. docker compose up  (docker.up — no digests)
+    #[test]
+    fn git_rollback_happy_path_restores_and_redeploys() {
+        let (dir, parent_sha, _head_sha) = make_rollback_repo();
+
+        let gitea = MockGiteaClient {
+            response: MockGiteaResponse::SuccessSha(parent_sha),
+        };
+
+        let (deployer, calls) = make_git_rollback_deployer(
+            vec![
+                ok(""), // rsync
+                ok(""), // write_remote_file (.env)
+                ok(""), // docker compose ps (get_container_states)
+                ok(""), // docker compose images (get_image_states)
+                ok(""), // docker compose up
+            ],
+            dir.path(),
+        );
+
+        let result = deployer.execute_git_rollback_with_client(&gitea, &[], "/srv/test");
+        assert!(result.is_ok(), "happy path should return Ok: {result:?}");
+
+        let all_calls = calls.lock().unwrap();
+        assert!(
+            !all_calls.is_empty(),
+            "expected SSH calls in happy path; got none"
+        );
+        let has_docker_up = all_calls.iter().any(|c| c.iter().any(|s| s.contains("up")));
+        assert!(
+            has_docker_up,
+            "expected a docker compose up call; calls: {all_calls:?}"
+        );
+    }
+
+    /// No parent commit found: `find_last_successful_sha` returns `Ok(None)`.
+    /// `execute_git_rollback_with_client` should log a warning and return `Ok(())`
+    /// without making any SSH calls.
+    #[test]
+    fn git_rollback_no_parent_returns_ok_without_ssh_calls() {
+        let (dir, _parent_sha, _head_sha) = make_rollback_repo();
+
+        let gitea = MockGiteaClient {
+            response: MockGiteaResponse::NoneFound,
+        };
+
+        let (deployer, calls) = make_git_rollback_deployer(vec![], dir.path());
+
+        let result = deployer.execute_git_rollback_with_client(&gitea, &[], "/srv/test");
+        assert!(
+            result.is_ok(),
+            "no-parent should return Ok gracefully: {result:?}"
+        );
+        assert!(
+            calls.lock().unwrap().is_empty(),
+            "no SSH calls expected when no rollback SHA found"
+        );
+    }
+
+    /// Gitea unreachable: `find_last_successful_sha` returns `Err`.
+    /// Should log a warning and return `Ok(())` — rollback skipped gracefully.
+    #[test]
+    fn git_rollback_gitea_error_returns_ok_gracefully() {
+        let (dir, _parent_sha, _head_sha) = make_rollback_repo();
+
+        let gitea = MockGiteaClient {
+            response: MockGiteaResponse::Error("connection refused".to_string()),
+        };
+
+        let (deployer, calls) = make_git_rollback_deployer(vec![], dir.path());
+
+        let result = deployer.execute_git_rollback_with_client(&gitea, &[], "/srv/test");
+        assert!(
+            result.is_ok(),
+            "gitea error should return Ok gracefully: {result:?}"
+        );
+        assert!(
+            calls.lock().unwrap().is_empty(),
+            "no SSH calls expected when gitea is unreachable"
+        );
+    }
+
+    /// sync_files fails after files are restored.
+    /// `execute_git_rollback_with_client` should propagate the error.
+    #[test]
+    fn git_rollback_sync_files_failure_propagates_error() {
+        let (dir, parent_sha, _head_sha) = make_rollback_repo();
+
+        let gitea = MockGiteaClient {
+            response: MockGiteaResponse::SuccessSha(parent_sha),
+        };
+
+        // rsync fails
+        let (deployer, _calls) = make_git_rollback_deployer(vec![fail(1)], dir.path());
+
+        let result = deployer.execute_git_rollback_with_client(&gitea, &[], "/srv/test");
+        assert!(
+            result.is_err(),
+            "sync_files failure should propagate as Err: {result:?}"
+        );
+    }
+
+    /// Redeploy (docker compose up) fails after files are restored and synced.
+    /// Per existing behaviour the warning is logged but `Ok(())` is returned —
+    /// a best-effort rollback that got the files back is still considered a
+    /// partial success at this layer.
+    #[test]
+    fn git_rollback_redeploy_failure_returns_ok_with_warning() {
+        let (dir, parent_sha, _head_sha) = make_rollback_repo();
+
+        let gitea = MockGiteaClient {
+            response: MockGiteaResponse::SuccessSha(parent_sha),
+        };
+
+        let (deployer, calls) = make_git_rollback_deployer(
+            vec![
+                ok(""),  // rsync
+                ok(""),  // write_remote_file (.env)
+                ok(""),  // docker compose ps (get_container_states)
+                ok(""),  // docker compose images (get_image_states)
+                fail(1), // docker compose up ← fails
+            ],
+            dir.path(),
+        );
+
+        let result = deployer.execute_git_rollback_with_client(&gitea, &[], "/srv/test");
+        assert!(
+            result.is_ok(),
+            "redeploy failure should be logged but return Ok: {result:?}"
+        );
+
+        // Verify docker up was attempted
+        let all_calls = calls.lock().unwrap();
+        let docker_up_attempted = all_calls.iter().any(|c| c.iter().any(|s| s.contains("up")));
+        assert!(
+            docker_up_attempted,
+            "docker compose up should have been attempted; calls: {all_calls:?}"
         );
     }
 }
