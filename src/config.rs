@@ -20,6 +20,15 @@ fn is_valid_zfs_name(s: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '/' | '-'))
 }
 
+/// ZFS property names must match `^[a-zA-Z0-9:._-]+$`.
+/// A colon is the namespace separator for user-defined properties (e.g. `org.freebsd:swap`).
+/// A dot separates domain components in the property namespace (e.g. `com.sun:auto-snapshot`).
+fn is_valid_zfs_property_key(s: &str) -> bool {
+    !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '.' | '_' | '-'))
+}
+
 fn is_valid_snapshot_prefix(s: &str) -> bool {
     !s.is_empty()
         && s.chars()
@@ -193,6 +202,17 @@ impl DatasetConfig {
                 self.mountpoint
             ))
             .into());
+        }
+        // #137: validate property keys — they are interpolated into shell commands at
+        // runtime, so restrict to the set ZFS accepts: [a-zA-Z0-9:_-]+.
+        for key in self.properties.keys() {
+            if !is_valid_zfs_property_key(key) {
+                return Err(ConfigError::Validation(format!(
+                    "datasets[].properties key {:?} is invalid: must match [a-zA-Z0-9:_-]+",
+                    key
+                ))
+                .into());
+            }
         }
         Ok(())
     }
@@ -2146,6 +2166,92 @@ mod tests {
         assert!(
             err.contains("path"),
             "relative directory path should be rejected with path mention: {err}"
+        );
+    }
+
+    // ── #137: ZFS property key validation ────────────────────────────────────
+
+    #[test]
+    fn test_dataset_property_key_with_space_is_invalid() {
+        let mut props = HashMap::new();
+        props.insert("foo bar".to_string(), "val".to_string());
+        let ds = DatasetConfig {
+            name: "tank/app".into(),
+            mountpoint: "/app".into(),
+            owner: "root".into(),
+            group: "root".into(),
+            properties: props,
+        };
+        let err = ds.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("foo bar") || err.contains("properties key"),
+            "error should mention the bad key: {err}"
+        );
+    }
+
+    #[test]
+    fn test_dataset_property_key_with_semicolon_is_invalid() {
+        let mut props = HashMap::new();
+        props.insert("foo;rm".to_string(), "val".to_string());
+        let ds = DatasetConfig {
+            name: "tank/app".into(),
+            mountpoint: "/app".into(),
+            owner: "root".into(),
+            group: "root".into(),
+            properties: props,
+        };
+        let result = ds.validate();
+        assert!(
+            result.is_err(),
+            "semicolon in property key must produce a validation error"
+        );
+        let err = result.unwrap_err().to_string();
+        assert!(
+            err.contains("foo;rm") || err.contains("properties key"),
+            "error should mention the bad key: {err}"
+        );
+    }
+
+    #[test]
+    fn test_dataset_property_key_valid_with_colon_and_hyphen() {
+        // ZFS user-defined property namespacing uses colons; hyphens and underscores
+        // are also valid.
+        let mut props = HashMap::new();
+        props.insert("org.freebsd:swap".to_string(), "off".to_string());
+        props.insert("recordsize-hint".to_string(), "4K".to_string());
+        let ds = DatasetConfig {
+            name: "tank/app".into(),
+            mountpoint: "/app".into(),
+            owner: "root".into(),
+            group: "root".into(),
+            properties: props,
+        };
+        assert!(
+            ds.validate().is_ok(),
+            "valid property keys (colon/hyphen) must pass validation"
+        );
+    }
+
+    #[test]
+    fn test_dataset_property_key_validation_propagates_through_project_validate() {
+        // Property key with a shell metacharacter must be rejected when validating a
+        // full ProjectConfig (via DatasetConfig::validate → ZfsConfig::validate →
+        // ProjectConfig::validate).
+        let json = r#"{
+            "path": "/opt/app",
+            "zfs": {
+                "datasets": [{
+                    "name": "tank/app",
+                    "mountpoint": "/opt/app",
+                    "properties": { "key with space": "val" }
+                }]
+            }
+        }"#;
+        let config: ProjectConfig = serde_json::from_str(json).unwrap();
+        let err = config.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("properties key") || err.contains("key with space"),
+            "project validate should surface bad property key: {err}"
         );
     }
 }

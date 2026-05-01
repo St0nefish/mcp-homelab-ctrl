@@ -718,7 +718,7 @@ pub fn run() -> Result<(), DeployerError> {
 
             let _ = node_config; // used for SSH construction
             if let Some(sm) = storage {
-                sm.rollback(&snapshot_id)?;
+                sm.rollback(std::slice::from_ref(&snapshot_id))?;
             } else {
                 return Err(DeployerError::Deployment(format!(
                     "No snapshot storage configured for {node}/{project}"

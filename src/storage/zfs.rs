@@ -1,9 +1,9 @@
 use chrono::Utc;
 
 use crate::config::{DatasetConfig, SnapshotRetentionConfig};
-use crate::error::DeployerError;
+use crate::error::{DeployerError, SshError};
 use crate::output;
-use crate::ssh::SshClient;
+use crate::ssh::{shell_quote, SshClient};
 
 use super::StorageManager;
 
@@ -27,7 +27,7 @@ impl<'a> ZfsManager<'a> {
     }
 
     fn dataset_exists(&self, name: &str) -> Result<bool, DeployerError> {
-        let quoted = shlex::try_quote(name).unwrap_or(std::borrow::Cow::Borrowed(name));
+        let quoted = shell_quote(name)?;
         let cmd = format!("sudo zfs list -H -o name {quoted} 2>/dev/null");
         match self.ssh.run_remote(&cmd, true, false) {
             Ok(_) => Ok(true),
@@ -48,31 +48,27 @@ impl<'a> ZfsManager<'a> {
             output::log_info("    Dataset already exists, validating...");
         } else {
             let mut cmd_parts = vec!["sudo".to_string(), "zfs".to_string(), "create".to_string()];
-            let mp_quoted = shlex::try_quote(&dataset.mountpoint)
-                .unwrap_or(std::borrow::Cow::Borrowed(&dataset.mountpoint));
+            let mp_quoted = shell_quote(&dataset.mountpoint)?;
             cmd_parts.push("-o".to_string());
             cmd_parts.push(format!("mountpoint={mp_quoted}"));
 
             for (key, value) in &dataset.properties {
-                let k = shlex::try_quote(key).unwrap_or(std::borrow::Cow::Borrowed(key));
-                let v = shlex::try_quote(value).unwrap_or(std::borrow::Cow::Borrowed(value));
+                let k = shell_quote(key)?;
+                let v = shell_quote(value)?;
                 cmd_parts.push("-o".to_string());
                 cmd_parts.push(format!("{k}={v}"));
             }
 
-            let name_quoted = shlex::try_quote(&dataset.name)
-                .unwrap_or(std::borrow::Cow::Borrowed(&dataset.name));
-            cmd_parts.push(name_quoted.into_owned());
+            let name_quoted = shell_quote(&dataset.name)?;
+            cmd_parts.push(name_quoted);
 
             output::log_info("    Creating dataset...");
             self.ssh.run_remote(&cmd_parts.join(" "), true, true)?;
             output::log_info("    Dataset created");
 
             // Set ownership
-            let owner_q = shlex::try_quote(&dataset.owner)
-                .unwrap_or(std::borrow::Cow::Borrowed(&dataset.owner));
-            let group_q = shlex::try_quote(&dataset.group)
-                .unwrap_or(std::borrow::Cow::Borrowed(&dataset.group));
+            let owner_q = shell_quote(&dataset.owner)?;
+            let group_q = shell_quote(&dataset.group)?;
             let chown_cmd = format!("sudo chown {owner_q}:{group_q} {mp_quoted}");
             self.ssh.run_remote(&chown_cmd, true, true)?;
             output::log_info(&format!(
@@ -87,8 +83,7 @@ impl<'a> ZfsManager<'a> {
     }
 
     fn validate_dataset(&self, dataset: &DatasetConfig) -> Result<(), DeployerError> {
-        let name_quoted =
-            shlex::try_quote(&dataset.name).unwrap_or(std::borrow::Cow::Borrowed(&dataset.name));
+        let name_quoted = shell_quote(&dataset.name)?;
 
         if !self.dataset_exists(&dataset.name)? {
             return Err(DeployerError::Zfs(format!(
@@ -148,8 +143,7 @@ impl<'a> ZfsManager<'a> {
         }
 
         // Check ownership
-        let mp_quoted = shlex::try_quote(&dataset.mountpoint)
-            .unwrap_or(std::borrow::Cow::Borrowed(&dataset.mountpoint));
+        let mp_quoted = shell_quote(&dataset.mountpoint)?;
         let stat_cmd = format!("stat -c '%U\\t%G' {mp_quoted} 2>/dev/null");
         if let Ok(output) = self.ssh.run_remote(&stat_cmd, true, true) {
             let parts: Vec<&str> = output.trim().split('\t').collect();
@@ -172,8 +166,112 @@ impl<'a> ZfsManager<'a> {
         Ok(())
     }
 
+    /// Perform a single ZFS dataset rollback with pre-check safety guard.
+    ///
+    /// Before issuing `zfs rollback -r`, enumerate snapshots that would be
+    /// destroyed (those newer than the target). Refuse if any have a foreign prefix.
+    ///
+    /// #149: the pre-check SSH call matches the `dataset_exists` pattern: an SSH
+    /// connection error propagates as `Err` (aborting the rollback), while a
+    /// non-zero exit (dataset has no snapshots yet) is treated as empty output.
+    fn rollback_one(&self, snapshot_id: &str) -> Result<(), DeployerError> {
+        output::log_step(&format!("Rolling back to snapshot {snapshot_id}..."));
+
+        let (dataset, target_snap_suffix) = snapshot_id.split_once('@').ok_or_else(|| {
+            DeployerError::Zfs(format!(
+                "Invalid snapshot identifier (missing '@'): {snapshot_id}"
+            ))
+        })?;
+
+        let prefix = &self.snapshots.prefix;
+
+        // List snapshots for the exact target dataset only (oldest-first via -s creation).
+        // Do NOT use -r: that would recurse into child datasets and include their snapshots,
+        // which are irrelevant to `zfs rollback -r` (which only destroys intermediate
+        // snapshots of the same dataset, never child-dataset snapshots).
+        //
+        // #149: match the `dataset_exists` pattern — propagate connection errors; treat
+        // non-zero exit (no snapshots on that dataset yet) as empty output.
+        let name_quoted = shell_quote(dataset)?;
+        let list_cmd = format!("sudo zfs list -t snapshot -H -o name -s creation {name_quoted}");
+        let list_output = match self.ssh.run_remote(&list_cmd, true, true) {
+            Ok(out) => out,
+            Err(DeployerError::Ssh(SshError::Connection { .. })) => {
+                return Err(DeployerError::Zfs(format!(
+                    "SSH connection failed during rollback pre-check for {dataset}: \
+                     aborting rollback to avoid split-state"
+                )));
+            }
+            Err(_) => {
+                // Non-zero exit typically means the dataset has no snapshots yet.
+                String::new()
+            }
+        };
+
+        // Filter to exact target dataset in case ZFS returns unrelated lines.
+        let target_dataset_prefix = format!("{dataset}@");
+        let all_snapshots: Vec<&str> = list_output
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && l.starts_with(target_dataset_prefix.as_str()))
+            .collect();
+
+        // Find snapshots that appear *after* the target — these are the ones `-r` will destroy.
+        let newer_snapshots: Vec<&str> = all_snapshots
+            .iter()
+            .skip_while(|&&s| s != snapshot_id)
+            .skip(1) // skip the target itself
+            .copied()
+            .collect();
+
+        if !newer_snapshots.is_empty() {
+            let expected_prefix = format!("{prefix}-");
+            let foreign: Vec<&str> = newer_snapshots
+                .iter()
+                .copied()
+                .filter(|&s| {
+                    s.split_once('@')
+                        .map(|(_, sfx)| !sfx.starts_with(&expected_prefix))
+                        .unwrap_or(true)
+                })
+                .collect();
+
+            if !foreign.is_empty() {
+                return Err(DeployerError::Zfs(format!(
+                    "Rollback to {snapshot_id} refused: `zfs rollback -r` would destroy \
+                     snapshot(s) with a foreign prefix (not '{prefix}-'): {}",
+                    foreign.join(", ")
+                )));
+            }
+
+            output::log_warn(&format!(
+                "  rollback -r will destroy {} snapshot(s): {}",
+                newer_snapshots.len(),
+                newer_snapshots.join(", ")
+            ));
+        }
+
+        // Validate target snapshot suffix uses our prefix (sanity check).
+        let expected_prefix = format!("{prefix}-");
+        if !target_snap_suffix.starts_with(&expected_prefix) {
+            output::log_warn(&format!(
+                "  Rolling back to snapshot with non-standard prefix: {snapshot_id}"
+            ));
+        }
+
+        let snap_quoted = shell_quote(snapshot_id)?;
+        let cmd = format!("sudo zfs rollback -r {snap_quoted}");
+
+        self.ssh
+            .run_remote(&cmd, true, true)
+            .map_err(|e| DeployerError::Zfs(format!("Failed to rollback to {snapshot_id}: {e}")))?;
+
+        output::log_info(&format!("  Rolled back to {snapshot_id}"));
+        Ok(())
+    }
+
     fn list_snapshots(&self, dataset: &str, prefix: &str) -> Vec<String> {
-        let name_quoted = shlex::try_quote(dataset).unwrap_or(std::borrow::Cow::Borrowed(dataset));
+        let name_quoted = shell_quote(dataset).unwrap_or_else(|_| dataset.to_owned());
         let cmd =
             format!("sudo zfs list -t snapshot -H -o name -s creation {name_quoted} 2>/dev/null");
 
@@ -255,12 +353,8 @@ impl StorageManager for ZfsManager<'_> {
         // are snapshotted atomically (crash-consistent).
         let quoted_args: Vec<String> = snapshot_args
             .iter()
-            .map(|s| {
-                shlex::try_quote(s)
-                    .unwrap_or(std::borrow::Cow::Borrowed(s))
-                    .into_owned()
-            })
-            .collect();
+            .map(|s| shell_quote(s))
+            .collect::<Result<Vec<_>, _>>()?;
         let cmd = format!("sudo zfs snapshot {}", quoted_args.join(" "));
 
         self.ssh.run_remote(&cmd, true, true).map_err(|e| {
@@ -277,95 +371,38 @@ impl StorageManager for ZfsManager<'_> {
         Ok(snapshot_args)
     }
 
-    fn rollback(&self, snapshot_id: &str) -> Result<(), DeployerError> {
-        output::log_step(&format!("Rolling back to snapshot {snapshot_id}..."));
+    fn rollback(&self, snapshot_ids: &[String]) -> Result<(), DeployerError> {
+        // #92: Accept a slice so all datasets are handled in one call.  ZFS has no
+        // atomic multi-dataset rollback primitive; we collect all results and report
+        // which datasets succeeded and which failed rather than stopping on first error.
+        let mut succeeded: Vec<String> = Vec::new();
+        let mut errors: Vec<String> = Vec::new();
 
-        // Fix 1: before issuing `zfs rollback -r`, enumerate snapshots that would be
-        // destroyed (those newer than the target). Refuse if any have a foreign prefix.
-        let (dataset, target_snap_suffix) = snapshot_id.split_once('@').ok_or_else(|| {
-            DeployerError::Zfs(format!(
-                "Invalid snapshot identifier (missing '@'): {snapshot_id}"
-            ))
-        })?;
-
-        let prefix = &self.snapshots.prefix;
-
-        // List snapshots for the exact target dataset only (oldest-first via -s creation).
-        // Do NOT use -r: that would recurse into child datasets and include their snapshots,
-        // which are irrelevant to `zfs rollback -r` (which only destroys intermediate
-        // snapshots of the same dataset, never child-dataset snapshots).
-        let name_quoted = shlex::try_quote(dataset).unwrap_or(std::borrow::Cow::Borrowed(dataset));
-        let list_cmd = format!("sudo zfs list -t snapshot -H -o name -s creation {name_quoted}");
-        let list_output = self
-            .ssh
-            .run_remote(&list_cmd, true, true)
-            .unwrap_or_default();
-
-        // Filter to exact target dataset in case ZFS returns unrelated lines.
-        let target_dataset_prefix = format!("{dataset}@");
-        let all_snapshots: Vec<&str> = list_output
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty() && l.starts_with(target_dataset_prefix.as_str()))
-            .collect();
-
-        // Find snapshots that appear *after* the target — these are the ones `-r` will destroy.
-        let target_full = snapshot_id;
-        let newer_snapshots: Vec<&str> = all_snapshots
-            .iter()
-            .skip_while(|&&s| s != target_full)
-            .skip(1) // skip the target itself
-            .copied()
-            .collect();
-
-        if !newer_snapshots.is_empty() {
-            // Check for foreign-prefix snapshots among those that will be destroyed.
-            let expected_prefix = format!("{prefix}-");
-            let foreign: Vec<&str> = newer_snapshots
-                .iter()
-                .copied()
-                .filter(|&s| {
-                    // suffix is the part after '@'
-                    s.split_once('@')
-                        .map(|(_, sfx)| !sfx.starts_with(&expected_prefix))
-                        .unwrap_or(true)
-                })
-                .collect();
-
-            if !foreign.is_empty() {
-                return Err(DeployerError::Zfs(format!(
-                    "Rollback to {snapshot_id} refused: `zfs rollback -r` would destroy \
-                     snapshot(s) with a foreign prefix (not '{prefix}-'): {}",
-                    foreign.join(", ")
-                )));
+        for snapshot_id in snapshot_ids {
+            match self.rollback_one(snapshot_id) {
+                Ok(()) => succeeded.push(snapshot_id.clone()),
+                Err(e) => {
+                    let detail = format!("{snapshot_id}: {e}");
+                    output::log_warn(&format!("  ZFS rollback failed for {detail}"));
+                    errors.push(detail);
+                }
             }
-
-            // All newer snapshots match our prefix — warn and proceed.
-            output::log_warn(&format!(
-                "  rollback -r will destroy {} snapshot(s): {}",
-                newer_snapshots.len(),
-                newer_snapshots.join(", ")
-            ));
         }
 
-        // Validate target snapshot suffix uses our prefix (sanity check).
-        let expected_prefix = format!("{prefix}-");
-        if !target_snap_suffix.starts_with(&expected_prefix) {
-            output::log_warn(&format!(
-                "  Rolling back to snapshot with non-standard prefix: {snapshot_id}"
-            ));
+        if errors.is_empty() {
+            return Ok(());
         }
 
-        let snap_quoted =
-            shlex::try_quote(snapshot_id).unwrap_or(std::borrow::Cow::Borrowed(snapshot_id));
-        let cmd = format!("sudo zfs rollback -r {snap_quoted}");
-
-        self.ssh
-            .run_remote(&cmd, true, true)
-            .map_err(|e| DeployerError::Zfs(format!("Failed to rollback to {snapshot_id}: {e}")))?;
-
-        output::log_info(&format!("  Rolled back to {snapshot_id}"));
-        Ok(())
+        let succeeded_msg = if succeeded.is_empty() {
+            "none".to_string()
+        } else {
+            succeeded.join(", ")
+        };
+        Err(DeployerError::Zfs(format!(
+            "ZFS rollback partial failure — succeeded: [{}]; failed: [{}]",
+            succeeded_msg,
+            errors.join("; ")
+        )))
     }
 
     fn cleanup(&self, prefix: &str, keep: u32) -> Result<u32, DeployerError> {
@@ -384,8 +421,7 @@ impl StorageManager for ZfsManager<'_> {
             };
 
             for snapshot in to_delete {
-                let name_quoted =
-                    shlex::try_quote(snapshot).unwrap_or(std::borrow::Cow::Borrowed(snapshot));
+                let name_quoted = shell_quote(snapshot)?;
                 let cmd = format!("sudo zfs destroy {name_quoted}");
                 // Fix 2: capture stderr/exit-code from failed destroy and surface it as a
                 // structured WARN naming both the snapshot and the ZFS error message.
@@ -738,7 +774,7 @@ mod tests {
             ok(""), // zfs rollback -r
         ]);
         let mgr = ZfsManager::new(&ssh, vec![], None);
-        mgr.rollback("pool/test@deploy-abc-20240101T000000")
+        mgr.rollback(&["pool/test@deploy-abc-20240101T000000".to_string()])
             .unwrap();
 
         let recorded = calls.lock().unwrap();
@@ -764,11 +800,78 @@ mod tests {
             fail(1), // zfs rollback -r fails
         ]);
         let mgr = ZfsManager::new(&ssh, vec![], None);
-        let result = mgr.rollback("pool/test@deploy-snap-20240101T000000");
+        let result = mgr.rollback(&["pool/test@deploy-snap-20240101T000000".to_string()]);
         assert!(result.is_err());
         assert!(
             matches!(result.unwrap_err(), DeployerError::Zfs(_)),
             "expected DeployerError::Zfs"
+        );
+    }
+
+    #[test]
+    fn rollback_precheck_ssh_connection_error_aborts_rollback() {
+        // #149: exit code 255 on the pre-check list command (classify_error=true) is
+        // classified as SshError::Connection and must propagate as Err rather than
+        // being swallowed by the old unwrap_or_default() call.
+        // Only one response loaded — if the rollback command were issued, the mock
+        // would panic on the second call.
+        let (ssh, calls) = mock_ssh_client(vec![
+            fail(255), // pre-check: SSH connection lost → SshError::Connection
+        ]);
+        let mgr = ZfsManager::new(&ssh, vec![], None);
+        let result = mgr.rollback(&["pool/test@deploy-abc-20240101T000000".to_string()]);
+        assert!(
+            result.is_err(),
+            "SSH connection error on pre-check must abort rollback"
+        );
+        let err_msg = result.unwrap_err().to_string();
+        assert!(
+            err_msg.contains("SSH connection") || err_msg.contains("connection"),
+            "error should mention SSH connection failure: {err_msg}"
+        );
+        // Only the pre-check list was issued; no rollback command.
+        assert_eq!(
+            calls.lock().unwrap().len(),
+            1,
+            "rollback command must NOT be issued after connection failure"
+        );
+    }
+
+    #[test]
+    fn rollback_multi_snapshot_partial_failure_names_both_succeeded_and_failed() {
+        // #92: with three datasets, the second snapshot fails; the returned error
+        // must name both the succeeded dataset and the failed one.
+        // Call sequence:
+        //   snap1: pre-check list → ok, zfs rollback -r → ok   (succeeds)
+        //   snap2: pre-check list → ok, zfs rollback -r → fail  (fails)
+        //   snap3: pre-check list → ok, zfs rollback -r → ok   (succeeds)
+        let (ssh, _) = mock_ssh_client(vec![
+            ok(""),  // snap1 pre-check
+            ok(""),  // snap1 rollback → ok
+            ok(""),  // snap2 pre-check
+            fail(1), // snap2 rollback → fails
+            ok(""),  // snap3 pre-check
+            ok(""),  // snap3 rollback → ok
+        ]);
+        let mgr = ZfsManager::new(&ssh, vec![], None);
+        let result = mgr.rollback(&[
+            "pool/ds1@deploy-abc-20240101T000000".to_string(),
+            "pool/ds2@deploy-abc-20240101T000000".to_string(),
+            "pool/ds3@deploy-abc-20240101T000000".to_string(),
+        ]);
+        assert!(result.is_err(), "partial failure must return Err");
+        let err_msg = result.unwrap_err().to_string();
+        assert!(
+            err_msg.contains("pool/ds2"),
+            "error must name the failed dataset: {err_msg}"
+        );
+        assert!(
+            err_msg.contains("pool/ds1") || err_msg.contains("succeeded"),
+            "error must name succeeded datasets: {err_msg}"
+        );
+        assert!(
+            err_msg.contains("partial failure"),
+            "error should indicate partial failure: {err_msg}"
         );
     }
 
@@ -882,7 +985,7 @@ mod tests {
         ]);
         let mgr = ZfsManager::new(&ssh, vec![], None);
         // Target is the middle snapshot; the newest one will be destroyed by -r.
-        let result = mgr.rollback("pool/ds@deploy-abc-20240102T000000");
+        let result = mgr.rollback(&["pool/ds@deploy-abc-20240102T000000".to_string()]);
         assert!(
             result.is_ok(),
             "same-prefix newer snapshots should allow rollback: {result:?}"
@@ -906,7 +1009,7 @@ mod tests {
                              // No second response — rollback must NOT be issued.
         ]);
         let mgr = ZfsManager::new(&ssh, vec![], None);
-        let result = mgr.rollback("pool/ds@deploy-abc-20240101T000000");
+        let result = mgr.rollback(&["pool/ds@deploy-abc-20240101T000000".to_string()]);
         assert!(
             result.is_err(),
             "foreign-prefix newer snapshot must cause refusal"
@@ -957,7 +1060,7 @@ mod tests {
         ]);
         let mgr = ZfsManager::new(&ssh, vec![], None);
         // Target is the only pool/app snapshot; the child line must not block it.
-        let result = mgr.rollback("pool/app@deploy-abc-20240101T000000");
+        let result = mgr.rollback(&["pool/app@deploy-abc-20240101T000000".to_string()]);
         assert!(
             result.is_ok(),
             "child-dataset foreign-prefix snapshot must not block rollback: {result:?}"
@@ -1117,6 +1220,56 @@ mod tests {
         assert!(
             snap_cmd.contains("zfs snapshot") && snap_cmd.contains("pool/a@"),
             "single-dataset snapshot must still work: {snap_cmd}"
+        );
+    }
+
+    #[test]
+    fn snapshot_one_dataset_exists_one_missing_only_snapshots_existing() {
+        // #157 R1#8: two datasets configured; first exists, second does not.
+        // Only the existing dataset must appear in the snapshot command; the result
+        // vec must contain exactly one snapshot name (for pool/a).
+        // Call sequence:
+        //   1. dataset_exists pool/a → exit 0 (exists)
+        //   2. dataset_exists pool/b → exit 1 (missing)
+        //   3. zfs snapshot pool/a@... (only pool/a)
+        let (ssh, calls) = mock_ssh_client(vec![
+            ok("pool/a\n"), // dataset_exists pool/a → exists
+            fail(1),        // dataset_exists pool/b → missing
+            ok(""),         // zfs snapshot pool/a@...
+        ]);
+        let mgr = ZfsManager::new(
+            &ssh,
+            vec![dataset("pool/a", "/pool/a"), dataset("pool/b", "/pool/b")],
+            None,
+        );
+        let result = mgr.snapshot("deploy", "build1").unwrap();
+        assert_eq!(
+            result.len(),
+            1,
+            "only the existing dataset should be snapshotted"
+        );
+        assert!(
+            result[0].starts_with("pool/a@"),
+            "snapshot name should be for pool/a: {}",
+            result[0]
+        );
+
+        let recorded = calls.lock().unwrap();
+        // 2 dataset_exists checks + 1 snapshot command = 3 calls
+        assert_eq!(
+            recorded.len(),
+            3,
+            "expected 2 exists-checks + 1 snapshot command: got {}",
+            recorded.len()
+        );
+        let snap_cmd = recorded[2].last().unwrap();
+        assert!(
+            snap_cmd.contains("pool/a@"),
+            "snapshot command must include pool/a: {snap_cmd}"
+        );
+        assert!(
+            !snap_cmd.contains("pool/b@"),
+            "snapshot command must NOT include missing pool/b: {snap_cmd}"
         );
     }
 }

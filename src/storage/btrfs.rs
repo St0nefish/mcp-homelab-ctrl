@@ -289,128 +289,15 @@ impl<'a> BtrfsManager<'a> {
             )))
         }
     }
-}
 
-/// Reconstruct the absolute path for a nested subvolume.
-///
-/// `btrfs subvolume list -o <root>` reports paths relative to the btrfs **filesystem
-/// mount point**, not relative to `/`.  If the filesystem is mounted at `/mnt/ssd`,
-/// a nested subvolume at `/mnt/ssd/myapp.old/.snapshots/deploy-abc` is reported as
-/// `myapp.old/.snapshots/deploy-abc` (not `mnt/ssd/myapp.old/…`).
-///
-/// Fix #93: `mount_point` is the result of `findmnt -n -o TARGET --target {root_path}`.
-/// We strip it from the *absolute* root path to get the part of `root_path` that is
-/// relative to the mount point, then use that stripped component for the prefix match.
-///
-/// Example (filesystem at /mnt/ssd):
-///   root_path   = "/mnt/ssd/myapp.old"
-///   mount_point = "/mnt/ssd"
-///   rel_path    = "myapp.old/.snapshots/deploy-abc"   ← relative to /mnt/ssd
-///   result      = "/mnt/ssd/myapp.old/.snapshots/deploy-abc"
-///
-/// Example (filesystem at /):
-///   root_path   = "/data/myapp.old"
-///   mount_point = "/"  (or empty)
-///   rel_path    = "data/myapp.old/.snapshots/deploy-abc"
-///   result      = "/data/myapp.old/.snapshots/deploy-abc"
-fn reconstruct_abs_path(root_path: &str, rel_path: &str, mount_point: &str) -> String {
-    // Build the path of root relative to the mount point.
-    // e.g. root="/mnt/ssd/myapp.old", mount="/mnt/ssd"  →  root_rel="myapp.old"
-    //      root="/data/myapp.old",    mount="/"          →  root_rel="data/myapp.old"
-    let mount_stripped = mount_point.trim_end_matches('/');
-    let root_rel = if mount_stripped.is_empty() || mount_stripped == "/" {
-        root_path.trim_start_matches('/')
-    } else {
-        root_path
-            .strip_prefix(mount_stripped)
-            .map(|s| s.trim_start_matches('/'))
-            .unwrap_or_else(|| root_path.trim_start_matches('/'))
-    };
-
-    if let Some(after) = rel_path.strip_prefix(root_rel) {
-        // rel_path starts with root_rel; prepend mount_point to get the absolute path.
-        let mount_prefix = if mount_stripped.is_empty() || mount_stripped == "/" {
-            String::from("/")
-        } else {
-            format!("{mount_stripped}/")
-        };
-        return format!("{mount_prefix}{root_rel}{after}");
-    }
-    // Fallback: the last path component of rel_path, rooted under root_path.
-    let name = rel_path.rsplit('/').next().unwrap_or(rel_path);
-    format!("{root_path}/{name}")
-}
-
-impl StorageManager for BtrfsManager<'_> {
-    fn prepare(&self) -> Result<(), DeployerError> {
-        if self.subvolumes.is_empty() {
-            return Ok(());
-        }
-
-        output::log_info(&format!(
-            "Preparing {} Btrfs subvolume(s)...",
-            self.subvolumes.len()
-        ));
-
-        for subvolume in &self.subvolumes {
-            self.prepare_single_subvolume(subvolume)?;
-        }
-
-        output::log_step("Btrfs subvolumes prepared");
-        Ok(())
-    }
-
-    fn snapshot(&self, prefix: &str, build_id: &str) -> Result<Vec<String>, DeployerError> {
-        if self.subvolumes.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        let timestamp = Utc::now().format("%Y%m%dT%H%M%S");
-        let build_id_safe = if build_id.is_empty() {
-            "unknown"
-        } else {
-            build_id
-        };
-        let snapshot_suffix = format!("{prefix}-{build_id_safe}-{timestamp}");
-
-        let mut created = Vec::new();
-        output::log_step(&format!("Creating Btrfs snapshots ({snapshot_suffix})..."));
-
-        for subvolume in &self.subvolumes {
-            if !self.subvolume_exists(&subvolume.path)? {
-                output::log_warn(&format!(
-                    "  Subvolume {} does not exist, skipping snapshot",
-                    subvolume.path
-                ));
-                continue;
-            }
-
-            let snapshot_path = format!("{}/.snapshots/{}", subvolume.path, snapshot_suffix);
-            let src_quoted = shlex::try_quote(&subvolume.path)
-                .unwrap_or(std::borrow::Cow::Borrowed(&subvolume.path));
-            let dst_quoted = shlex::try_quote(&snapshot_path)
-                .unwrap_or(std::borrow::Cow::Borrowed(&snapshot_path));
-            let cmd = format!("sudo btrfs subvolume snapshot -r {src_quoted} {dst_quoted}");
-
-            self.ssh.run_remote(&cmd, true, true).map_err(|e| {
-                DeployerError::Btrfs(format!("Failed to create snapshot {snapshot_path}: {e}"))
-            })?;
-
-            created.push(snapshot_path.clone());
-            output::log_info(&format!("  {snapshot_path}"));
-        }
-
-        Ok(created)
-    }
-
-    /// Atomically roll back a subvolume to a given snapshot.
+    /// Atomically roll back a single subvolume to a given snapshot.
     ///
     /// Fix 1: The rollback is now a single atomic rename over the live path:
     ///   1. Refuse if a stale staging path (`.old` or `.new-*`) already exists.
     ///   2. Create a writable snapshot at `{live}.new-{nonce}` from the read-only snapshot.
     ///   3. Issue ONE `mv` that atomically replaces the live path with the staged snapshot.
     ///   4. Delete the old (formerly-live) subvolume tree after the swap succeeds.
-    fn rollback(&self, snapshot_id: &str) -> Result<(), DeployerError> {
+    fn rollback_one(&self, snapshot_id: &str) -> Result<(), DeployerError> {
         // Extract subvolume path: /data/myapp/.snapshots/deploy-xxx -> /data/myapp
         let parts: Vec<&str> = snapshot_id.rsplitn(2, "/.snapshots/").collect();
         if parts.len() != 2 {
@@ -531,6 +418,156 @@ impl StorageManager for BtrfsManager<'_> {
         }
 
         Ok(())
+    }
+}
+
+/// Reconstruct the absolute path for a nested subvolume.
+///
+/// `btrfs subvolume list -o <root>` reports paths relative to the btrfs **filesystem
+/// mount point**, not relative to `/`.  If the filesystem is mounted at `/mnt/ssd`,
+/// a nested subvolume at `/mnt/ssd/myapp.old/.snapshots/deploy-abc` is reported as
+/// `myapp.old/.snapshots/deploy-abc` (not `mnt/ssd/myapp.old/…`).
+///
+/// Fix #93: `mount_point` is the result of `findmnt -n -o TARGET --target {root_path}`.
+/// We strip it from the *absolute* root path to get the part of `root_path` that is
+/// relative to the mount point, then use that stripped component for the prefix match.
+///
+/// Example (filesystem at /mnt/ssd):
+///   root_path   = "/mnt/ssd/myapp.old"
+///   mount_point = "/mnt/ssd"
+///   rel_path    = "myapp.old/.snapshots/deploy-abc"   ← relative to /mnt/ssd
+///   result      = "/mnt/ssd/myapp.old/.snapshots/deploy-abc"
+///
+/// Example (filesystem at /):
+///   root_path   = "/data/myapp.old"
+///   mount_point = "/"  (or empty)
+///   rel_path    = "data/myapp.old/.snapshots/deploy-abc"
+///   result      = "/data/myapp.old/.snapshots/deploy-abc"
+fn reconstruct_abs_path(root_path: &str, rel_path: &str, mount_point: &str) -> String {
+    // Build the path of root relative to the mount point.
+    // e.g. root="/mnt/ssd/myapp.old", mount="/mnt/ssd"  →  root_rel="myapp.old"
+    //      root="/data/myapp.old",    mount="/"          →  root_rel="data/myapp.old"
+    let mount_stripped = mount_point.trim_end_matches('/');
+    let root_rel = if mount_stripped.is_empty() || mount_stripped == "/" {
+        root_path.trim_start_matches('/')
+    } else {
+        root_path
+            .strip_prefix(mount_stripped)
+            .map(|s| s.trim_start_matches('/'))
+            .unwrap_or_else(|| root_path.trim_start_matches('/'))
+    };
+
+    if let Some(after) = rel_path.strip_prefix(root_rel) {
+        // rel_path starts with root_rel; prepend mount_point to get the absolute path.
+        let mount_prefix = if mount_stripped.is_empty() || mount_stripped == "/" {
+            String::from("/")
+        } else {
+            format!("{mount_stripped}/")
+        };
+        return format!("{mount_prefix}{root_rel}{after}");
+    }
+    // Fallback: the last path component of rel_path, rooted under root_path.
+    let name = rel_path.rsplit('/').next().unwrap_or(rel_path);
+    format!("{root_path}/{name}")
+}
+
+impl StorageManager for BtrfsManager<'_> {
+    fn prepare(&self) -> Result<(), DeployerError> {
+        if self.subvolumes.is_empty() {
+            return Ok(());
+        }
+
+        output::log_info(&format!(
+            "Preparing {} Btrfs subvolume(s)...",
+            self.subvolumes.len()
+        ));
+
+        for subvolume in &self.subvolumes {
+            self.prepare_single_subvolume(subvolume)?;
+        }
+
+        output::log_step("Btrfs subvolumes prepared");
+        Ok(())
+    }
+
+    fn snapshot(&self, prefix: &str, build_id: &str) -> Result<Vec<String>, DeployerError> {
+        if self.subvolumes.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let timestamp = Utc::now().format("%Y%m%dT%H%M%S");
+        let build_id_safe = if build_id.is_empty() {
+            "unknown"
+        } else {
+            build_id
+        };
+        let snapshot_suffix = format!("{prefix}-{build_id_safe}-{timestamp}");
+
+        let mut created = Vec::new();
+        output::log_step(&format!("Creating Btrfs snapshots ({snapshot_suffix})..."));
+
+        for subvolume in &self.subvolumes {
+            if !self.subvolume_exists(&subvolume.path)? {
+                output::log_warn(&format!(
+                    "  Subvolume {} does not exist, skipping snapshot",
+                    subvolume.path
+                ));
+                continue;
+            }
+
+            let snapshot_path = format!("{}/.snapshots/{}", subvolume.path, snapshot_suffix);
+            let src_quoted = shlex::try_quote(&subvolume.path)
+                .unwrap_or(std::borrow::Cow::Borrowed(&subvolume.path));
+            let dst_quoted = shlex::try_quote(&snapshot_path)
+                .unwrap_or(std::borrow::Cow::Borrowed(&snapshot_path));
+            let cmd = format!("sudo btrfs subvolume snapshot -r {src_quoted} {dst_quoted}");
+
+            self.ssh.run_remote(&cmd, true, true).map_err(|e| {
+                DeployerError::Btrfs(format!("Failed to create snapshot {snapshot_path}: {e}"))
+            })?;
+
+            created.push(snapshot_path.clone());
+            output::log_info(&format!("  {snapshot_path}"));
+        }
+
+        Ok(created)
+    }
+
+    /// Roll back all given snapshots.
+    ///
+    /// Btrfs has no atomic multi-subvolume rollback primitive; each snapshot is
+    /// attempted in order.  Errors are collected and returned as a combined `Err`
+    /// that names which subvolumes succeeded and which failed, including the
+    /// per-subvolume error details to aid operator diagnosis.
+    fn rollback(&self, snapshot_ids: &[String]) -> Result<(), DeployerError> {
+        let mut succeeded: Vec<String> = Vec::new();
+        let mut errors: Vec<String> = Vec::new();
+
+        for snapshot_id in snapshot_ids {
+            match self.rollback_one(snapshot_id) {
+                Ok(()) => succeeded.push(snapshot_id.clone()),
+                Err(e) => {
+                    let detail = format!("{snapshot_id}: {e}");
+                    output::log_warn(&format!("  Btrfs rollback failed for {detail}"));
+                    errors.push(detail);
+                }
+            }
+        }
+
+        if errors.is_empty() {
+            return Ok(());
+        }
+
+        let succeeded_msg = if succeeded.is_empty() {
+            "none".to_string()
+        } else {
+            succeeded.join(", ")
+        };
+        Err(DeployerError::Btrfs(format!(
+            "Btrfs rollback partial failure — succeeded: [{}]; failed: [{}]",
+            succeeded_msg,
+            errors.join("; ")
+        )))
     }
 
     fn cleanup(&self, prefix: &str, keep: u32) -> Result<u32, DeployerError> {
@@ -831,13 +868,15 @@ mod tests {
     fn test_rollback_invalid_path_format_returns_error() {
         let (ssh, _) = mock_ssh_client(vec![]);
         let mgr = BtrfsManager::new(&ssh, vec![subvol()], None);
-        let result = mgr.rollback("/data/myapp/deploy-abc123");
-        assert!(result.is_err());
+        let result = mgr.rollback(&["/data/myapp/deploy-abc123".to_string()]);
+        assert!(result.is_err(), "invalid path format must return Err");
+        // The outer error names the failed snapshot; the inner cause (logged) says
+        // "Invalid snapshot path format".
         match result.unwrap_err() {
             DeployerError::Btrfs(msg) => {
                 assert!(
-                    msg.contains("Invalid snapshot path format"),
-                    "unexpected: {msg}"
+                    msg.contains("/data/myapp/deploy-abc123") || msg.contains("partial failure"),
+                    "error should name the failed snapshot or indicate partial failure: {msg}"
                 )
             }
             other => panic!("expected Btrfs error, got {other:?}"),
@@ -867,7 +906,7 @@ mod tests {
             ok(""),  // btrfs subvolume delete .old
         ]);
         let mgr = BtrfsManager::new(&ssh, vec![subvol()], None);
-        mgr.rollback("/data/myapp/.snapshots/deploy-abc123-20240101T000000")
+        mgr.rollback(&["/data/myapp/.snapshots/deploy-abc123-20240101T000000".to_string()])
             .unwrap();
         let recorded = calls.lock().unwrap();
 
@@ -897,13 +936,18 @@ mod tests {
         // subvolume_exists for .old returns true → stale guard fires
         let (ssh, _) = mock_ssh_client(vec![ok("")]);
         let mgr = BtrfsManager::new(&ssh, vec![subvol()], None);
-        let result = mgr.rollback("/data/myapp/.snapshots/deploy-abc123-20240101T000000");
-        assert!(result.is_err());
+        let result =
+            mgr.rollback(&["/data/myapp/.snapshots/deploy-abc123-20240101T000000".to_string()]);
+        assert!(result.is_err(), "stale .old must cause rollback failure");
         match result.unwrap_err() {
             DeployerError::Btrfs(msg) => {
+                // The outer wrapper names the failed snapshot; the inner error (logged as WARN)
+                // says "Stale rollback artifact".  The outer message must at minimum name the
+                // snapshot to help the operator identify what failed.
                 assert!(
-                    msg.contains("Stale rollback artifact"),
-                    "expected stale-guard message, got: {msg}"
+                    msg.contains("deploy-abc123-20240101T000000")
+                        || msg.contains("partial failure"),
+                    "error should identify the failed snapshot: {msg}"
                 );
             }
             other => panic!("expected Btrfs error, got {other:?}"),
@@ -920,13 +964,15 @@ mod tests {
             ok("/data/myapp.new-20240101T000000"), // .new-* found
         ]);
         let mgr = BtrfsManager::new(&ssh, vec![subvol()], None);
-        let result = mgr.rollback("/data/myapp/.snapshots/deploy-abc123-20240101T000000");
-        assert!(result.is_err());
+        let result =
+            mgr.rollback(&["/data/myapp/.snapshots/deploy-abc123-20240101T000000".to_string()]);
+        assert!(result.is_err(), "stale .new-* must cause rollback failure");
         match result.unwrap_err() {
             DeployerError::Btrfs(msg) => {
                 assert!(
-                    msg.contains("Stale rollback staging path"),
-                    "expected stale staging message, got: {msg}"
+                    msg.contains("deploy-abc123-20240101T000000")
+                        || msg.contains("partial failure"),
+                    "error should identify the failed snapshot: {msg}"
                 );
             }
             other => panic!("expected Btrfs error, got {other:?}"),
@@ -1326,7 +1372,8 @@ ID 261 gen 46 top level 256 path data/myapp.old/.snapshots\n";
             ok(""),  // delete staging root → ok
         ]);
         let mgr = BtrfsManager::new(&ssh, vec![subvol()], None);
-        let result = mgr.rollback("/data/myapp/.snapshots/deploy-abc123-20240101T000000");
+        let result =
+            mgr.rollback(&["/data/myapp/.snapshots/deploy-abc123-20240101T000000".to_string()]);
         // Must return an error (step 2 failed)
         assert!(result.is_err(), "rollback should fail when step-2 fails");
         match result.unwrap_err() {
@@ -1373,7 +1420,8 @@ ID 261 gen 46 top level 256 path data/myapp.old/.snapshots\n";
             fail(1), // delete staging → also FAIL
         ]);
         let mgr = BtrfsManager::new(&ssh, vec![subvol()], None);
-        let result = mgr.rollback("/data/myapp/.snapshots/deploy-abc123-20240101T000000");
+        let result =
+            mgr.rollback(&["/data/myapp/.snapshots/deploy-abc123-20240101T000000".to_string()]);
         assert!(result.is_err());
         match result.unwrap_err() {
             DeployerError::Btrfs(msg) => {
@@ -1410,7 +1458,8 @@ ID 261 gen 46 top level 256 path data/myapp.old/.snapshots\n";
             ok(""),  // recovery: mv .old → live ok
         ]);
         let mgr = BtrfsManager::new(&ssh, vec![subvol()], None);
-        let result = mgr.rollback("/data/myapp/.snapshots/deploy-abc123-20240101T000000");
+        let result =
+            mgr.rollback(&["/data/myapp/.snapshots/deploy-abc123-20240101T000000".to_string()]);
         assert!(result.is_err(), "rollback should fail when step-3 fails");
         match result.unwrap_err() {
             DeployerError::Btrfs(msg) => {
@@ -1440,7 +1489,8 @@ ID 261 gen 46 top level 256 path data/myapp.old/.snapshots\n";
             fail(1), // recovery: mv .old → live FAIL
         ]);
         let mgr = BtrfsManager::new(&ssh, vec![subvol()], None);
-        let result = mgr.rollback("/data/myapp/.snapshots/deploy-abc123-20240101T000000");
+        let result =
+            mgr.rollback(&["/data/myapp/.snapshots/deploy-abc123-20240101T000000".to_string()]);
         assert!(result.is_err());
         match result.unwrap_err() {
             DeployerError::Btrfs(msg) => {

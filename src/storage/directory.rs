@@ -43,7 +43,7 @@ impl StorageManager for DirectoryStorageManager<'_> {
         Ok(Vec::new())
     }
 
-    fn rollback(&self, _snapshot_id: &str) -> Result<(), DeployerError> {
+    fn rollback(&self, _snapshot_ids: &[String]) -> Result<(), DeployerError> {
         let paths: Vec<&str> = self.directories.iter().map(|d| d.path.as_str()).collect();
         let path_list = if paths.is_empty() {
             "(no directories configured)".to_string()
@@ -191,7 +191,7 @@ mod tests {
     fn test_rollback_returns_err_with_no_directories() {
         let (ssh, _) = mock_ssh_client(vec![]);
         let mgr = DirectoryStorageManager::new(&ssh, vec![]);
-        let err = mgr.rollback("snap-1").unwrap_err();
+        let err = mgr.rollback(&[]).unwrap_err();
         let msg = err.to_string();
         assert!(
             msg.contains("no rollback capability"),
@@ -203,7 +203,7 @@ mod tests {
     fn test_rollback_returns_err_with_directory_path() {
         let (ssh, _) = mock_ssh_client(vec![]);
         let mgr = DirectoryStorageManager::new(&ssh, vec![dir_config("/opt/myapp")]);
-        let err = mgr.rollback("snap-1").unwrap_err();
+        let err = mgr.rollback(&["snap-1".to_string()]).unwrap_err();
         let msg = err.to_string();
         assert!(
             msg.contains("/opt/myapp"),

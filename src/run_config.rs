@@ -6,6 +6,41 @@ use crate::git;
 use crate::gitea::{GiteaConfig, HttpGiteaClient};
 use crate::output::log_warn;
 
+/// Validate a `build_id` string for safe use in ZFS/Btrfs snapshot names.
+///
+/// Snapshot names are composed of `{prefix}-{build_id}-{timestamp}` and passed
+/// directly to `zfs snapshot` and `btrfs subvolume snapshot`.  Only characters
+/// that are safe as ZFS/Btrfs component names are accepted: `[a-zA-Z0-9_-]`,
+/// max 64 characters.
+///
+/// Sequences like `..`, `;`, spaces, and `/` would allow path traversal or
+/// shell injection so they are rejected here at construction time rather than
+/// at each call site.
+pub fn validate_build_id(id: &str) -> Result<(), DeployerError> {
+    if id.is_empty() {
+        return Err(DeployerError::Validation(
+            "build_id must not be empty".into(),
+        ));
+    }
+    if id.len() > 64 {
+        return Err(DeployerError::Validation(format!(
+            "build_id {:?} is too long ({} chars); maximum is 64",
+            id,
+            id.len()
+        )));
+    }
+    if !id
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return Err(DeployerError::Validation(format!(
+            "build_id {:?} contains invalid characters (allowed: [a-zA-Z0-9_-])",
+            id
+        )));
+    }
+    Ok(())
+}
+
 fn detect_build_id() -> Option<String> {
     let ci_env_vars = [
         "CI_BUILD_NUMBER",
@@ -63,17 +98,40 @@ impl Default for RunConfig {
 }
 
 impl RunConfig {
-    pub fn snapshot_build_id(&self) -> String {
+    /// Return a validated build ID suitable for use in snapshot names.
+    ///
+    /// Precedence (highest first):
+    ///   1. Explicit `build_id` field — validated against `[a-zA-Z0-9_-]{1,64}`.
+    ///   2. CI env vars (`CI_BUILD_NUMBER`, etc.) — validated the same way.
+    ///   3. Current SHA truncated to 7 hex chars — always safe.
+    ///   4. Literal `"unknown"` — always safe.
+    ///
+    /// Returns `Err` only when an explicit value is present but invalid.  Auto-detected
+    /// values that fail validation fall through to the next option so a rogue CI env var
+    /// does not block a deploy entirely.
+    pub fn snapshot_build_id(&self) -> Result<String, DeployerError> {
+        // 1. Explicit field — must validate; Err propagates to the caller.
         if let Some(ref id) = self.build_id {
-            return id.clone();
+            validate_build_id(id)?;
+            return Ok(id.clone());
         }
+        // 2. CI env vars — validate but fall through on failure rather than hard-erroring.
         if let Some(ci_id) = detect_build_id() {
-            return ci_id;
+            if validate_build_id(&ci_id).is_ok() {
+                return Ok(ci_id);
+            }
+            log_warn(&format!(
+                "CI-detected build_id {:?} contains invalid characters; \
+                 falling back to SHA/unknown for snapshot name",
+                ci_id
+            ));
         }
+        // 3. SHA truncated to 7 hex chars — hex is always [a-f0-9], safe.
         if let Some(ref sha) = self.current_sha {
-            return sha[..std::cmp::min(7, sha.len())].to_string();
+            return Ok(sha[..std::cmp::min(7, sha.len())].to_string());
         }
-        "unknown".to_string()
+        // 4. Fallback.
+        Ok("unknown".to_string())
     }
 
     pub fn root_dir(&self) -> PathBuf {
@@ -185,7 +243,7 @@ mod tests {
             build_id: Some("42".to_string()),
             ..Default::default()
         };
-        assert_eq!(config.snapshot_build_id(), "42");
+        assert_eq!(config.snapshot_build_id().unwrap(), "42");
     }
 
     /// Mutex to serialize tests that mutate environment variables.
@@ -227,7 +285,7 @@ mod tests {
                 current_sha: Some("abc1234567890".to_string()),
                 ..Default::default()
             };
-            assert_eq!(config.snapshot_build_id(), "abc1234");
+            assert_eq!(config.snapshot_build_id().unwrap(), "abc1234");
         });
     }
 
@@ -235,7 +293,7 @@ mod tests {
     fn test_snapshot_build_id_unknown() {
         with_ci_env_cleared(|| {
             let config = RunConfig::default();
-            assert_eq!(config.snapshot_build_id(), "unknown");
+            assert_eq!(config.snapshot_build_id().unwrap(), "unknown");
         });
     }
 
@@ -284,7 +342,7 @@ mod tests {
     fn test_snapshot_build_id_ci_build_number_takes_precedence() {
         with_ci_env_cleared(|| {
             unsafe { std::env::set_var("CI_BUILD_NUMBER", "999") };
-            let result = RunConfig::default().snapshot_build_id();
+            let result = RunConfig::default().snapshot_build_id().unwrap();
             unsafe { std::env::remove_var("CI_BUILD_NUMBER") };
             assert_eq!(result, "999");
         });
@@ -294,7 +352,7 @@ mod tests {
     fn test_snapshot_build_id_github_run_number_fallback() {
         with_ci_env_cleared(|| {
             unsafe { std::env::set_var("GITHUB_RUN_NUMBER", "42") };
-            let result = RunConfig::default().snapshot_build_id();
+            let result = RunConfig::default().snapshot_build_id().unwrap();
             unsafe { std::env::remove_var("GITHUB_RUN_NUMBER") };
             assert_eq!(result, "42");
         });
@@ -304,7 +362,7 @@ mod tests {
     fn test_snapshot_build_id_ci_pipeline_id_fallback() {
         with_ci_env_cleared(|| {
             unsafe { std::env::set_var("CI_PIPELINE_ID", "77") };
-            let result = RunConfig::default().snapshot_build_id();
+            let result = RunConfig::default().snapshot_build_id().unwrap();
             unsafe { std::env::remove_var("CI_PIPELINE_ID") };
             assert_eq!(result, "77");
         });
@@ -314,7 +372,7 @@ mod tests {
     fn test_snapshot_build_id_build_number_fallback() {
         with_ci_env_cleared(|| {
             unsafe { std::env::set_var("BUILD_NUMBER", "55") };
-            let result = RunConfig::default().snapshot_build_id();
+            let result = RunConfig::default().snapshot_build_id().unwrap();
             unsafe { std::env::remove_var("BUILD_NUMBER") };
             assert_eq!(result, "55");
         });
@@ -327,7 +385,7 @@ mod tests {
                 current_sha: Some("abcdefg".to_string()),
                 ..Default::default()
             };
-            assert_eq!(config.snapshot_build_id(), "abcdefg");
+            assert_eq!(config.snapshot_build_id().unwrap(), "abcdefg");
         });
     }
 
@@ -338,7 +396,7 @@ mod tests {
                 current_sha: Some("abc12".to_string()),
                 ..Default::default()
             };
-            assert_eq!(config.snapshot_build_id(), "abc12");
+            assert_eq!(config.snapshot_build_id().unwrap(), "abc12");
         });
     }
 
@@ -415,6 +473,71 @@ mod tests {
         assert!(
             msg.contains("DEPLOY_PREV_SHA"),
             "error message should name DEPLOY_PREV_SHA, got: {msg}"
+        );
+    }
+
+    // ── #114: validate_build_id ───────────────────────────────────────────────
+
+    #[test]
+    fn test_validate_build_id_valid() {
+        assert!(validate_build_id("abc123").is_ok());
+        assert!(validate_build_id("build-42").is_ok());
+        assert!(validate_build_id("my_build").is_ok());
+        assert!(validate_build_id("A").is_ok());
+        // exactly 64 chars
+        assert!(validate_build_id(&"a".repeat(64)).is_ok());
+    }
+
+    #[test]
+    fn test_validate_build_id_dotdot_is_invalid() {
+        let err = validate_build_id("foo..bar").unwrap_err();
+        assert!(
+            err.to_string().contains("invalid characters"),
+            "dotdot should fail: {err}"
+        );
+    }
+
+    #[test]
+    fn test_validate_build_id_semicolon_is_invalid() {
+        let err = validate_build_id("foo;rm").unwrap_err();
+        assert!(
+            err.to_string().contains("invalid characters"),
+            "semicolon should fail: {err}"
+        );
+    }
+
+    #[test]
+    fn test_validate_build_id_space_is_invalid() {
+        let err = validate_build_id("my build").unwrap_err();
+        assert!(
+            err.to_string().contains("invalid characters"),
+            "space should fail: {err}"
+        );
+    }
+
+    #[test]
+    fn test_validate_build_id_too_long_is_invalid() {
+        // 65 characters
+        let err = validate_build_id(&"a".repeat(65)).unwrap_err();
+        assert!(
+            err.to_string().contains("too long"),
+            "65-char build_id should fail: {err}"
+        );
+    }
+
+    #[test]
+    fn test_snapshot_build_id_invalid_explicit_returns_err() {
+        // Explicit build_id with a bad character must propagate Err.
+        let config = RunConfig {
+            build_id: Some("bad;value".to_string()),
+            ..Default::default()
+        };
+        let result = config.snapshot_build_id();
+        assert!(result.is_err(), "explicit invalid build_id must return Err");
+        let msg = result.unwrap_err().to_string();
+        assert!(
+            msg.contains("invalid characters") || msg.contains("build_id"),
+            "error should mention build_id: {msg}"
         );
     }
 }

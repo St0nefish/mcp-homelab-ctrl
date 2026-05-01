@@ -9,7 +9,13 @@ use crate::ssh::SshClient;
 pub trait StorageManager {
     fn prepare(&self) -> Result<(), DeployerError>;
     fn snapshot(&self, prefix: &str, build_id: &str) -> Result<Vec<String>, DeployerError>;
-    fn rollback(&self, snapshot_id: &str) -> Result<(), DeployerError>;
+    /// Roll back to the given set of snapshots.
+    ///
+    /// All snapshots are attempted; errors are collected and returned as a
+    /// single `Err` that names which datasets succeeded and which failed.
+    /// ZFS has no atomic multi-dataset rollback primitive — collecting all
+    /// results is the practical bound rather than stopping on first failure.
+    fn rollback(&self, snapshot_ids: &[String]) -> Result<(), DeployerError>;
     fn cleanup(&self, prefix: &str, keep: u32) -> Result<u32, DeployerError>;
     fn supports_snapshots(&self) -> bool;
     fn snapshot_prefix(&self) -> &str;

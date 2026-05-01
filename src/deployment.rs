@@ -252,7 +252,7 @@ impl Deployer {
             if sm.supports_snapshots() && !self.config.dry_run {
                 let snapshot_config = self.get_effective_snapshot_config();
                 pre_deploy_snapshots =
-                    sm.snapshot(&snapshot_config.prefix, &self.config.snapshot_build_id())?;
+                    sm.snapshot(&snapshot_config.prefix, &self.config.snapshot_build_id()?)?;
             }
         }
 
@@ -646,10 +646,10 @@ impl Deployer {
 
     /// Execute a filesystem-snapshot-based rollback.
     ///
-    /// Iterates every snapshot and every image digest redeploy.  Collects all
-    /// failures; returns `Err` naming every target that failed so the caller
-    /// knows the rollback was partial.  Never returns `Ok` when any target
-    /// failed.
+    /// Passes the full slice of snapshots to the storage manager in a single call
+    /// (#92: avoids per-snapshot loop in the caller).  The storage manager collects
+    /// all results and reports partial failures.  Returns `Err` naming every target
+    /// that failed so the caller knows the rollback was partial.
     fn execute_rollback(
         &self,
         snapshots: &[String],
@@ -661,10 +661,12 @@ impl Deployer {
         let mut failures: Vec<String> = Vec::new();
 
         if let Some(sm) = self.get_storage() {
-            for snapshot in snapshots {
-                if let Err(e) = sm.rollback(snapshot) {
-                    output::log_warn(&format!("Failed to rollback snapshot {snapshot}: {e}"));
-                    failures.push(snapshot.clone());
+            if !snapshots.is_empty() {
+                if let Err(e) = sm.rollback(snapshots) {
+                    output::log_warn(&format!("Storage rollback failed: {e}"));
+                    // Push each snapshot name that failed so the caller's error message
+                    // names the individual datasets that were not rolled back.
+                    failures.extend(snapshots.iter().cloned());
                 }
             }
         }
