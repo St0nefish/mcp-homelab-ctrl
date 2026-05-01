@@ -32,6 +32,13 @@ services:
       - ci-workspace:/deploy:ro
     network_mode: host
     command: ["tail", "-f", "/dev/null"]
+    environment:
+      # Optional Gitea credentials — required only for git-rollback integration test.
+      # When unset the deployer gracefully skips git-based rollback.
+      - GITEA_URL=${GITEA_URL:-}
+      - GITEA_OWNER=${GITEA_OWNER:-}
+      - GITEA_REPO=${GITEA_REPO:-}
+      - GITEA_TOKEN=${GITEA_TOKEN:-}
 
   ci-test:
     image: git.example.org/stonefish/homelab-deployer/ci-test:latest

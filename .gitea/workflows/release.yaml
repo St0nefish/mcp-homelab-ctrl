@@ -236,6 +236,12 @@ jobs:
       VM_NAMESPACE: ci-${{ github.run_id }}
       VM_GUEST_ADDR: deployer-vm-ci-${{ github.run_id }}.local.example.org
       VM_GUEST_PORT: "22"
+      # Gitea credentials forwarded to the deployer container via docker-compose
+      # so the git-rollback integration test can exercise the full rollback path.
+      GITEA_URL: ${{ env.REGISTRY }}
+      GITEA_OWNER: ${{ github.repository_owner }}
+      GITEA_REPO: homelab-deployer
+      GITEA_TOKEN: ${{ secrets.GIT_PUSH_TOKEN }}
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
