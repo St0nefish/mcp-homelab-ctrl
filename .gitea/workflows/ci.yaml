@@ -50,6 +50,11 @@ jobs:
             fi
           done < <(find tests -name 'deploy.json' -print0)
           echo "=== Validating workflow YAML ==="
+          # PyYAML is not preinstalled in catthehacker:act-latest; install on
+          # demand. Tolerate PEP 668 (externally-managed) Python via the flag.
+          python3 -c 'import yaml' 2>/dev/null || \
+            pip3 install --quiet --break-system-packages pyyaml 2>/dev/null || \
+            pip3 install --quiet --user pyyaml
           python3 -c "
           import sys, yaml
           failed = False
