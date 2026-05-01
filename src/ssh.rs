@@ -536,6 +536,13 @@ impl SshClient {
             let _ = self.runner.run(&mut cmd);
             let _ = std::fs::remove_file(&self.control_path);
         }
+        // #112: remove the per-process control directory after removing the socket.
+        // remove_dir only succeeds if the directory is empty, so we call it
+        // unconditionally; a non-empty directory (e.g. multiple simultaneous clients
+        // for different hosts sharing one PID) simply returns ENOTEMPTY and we ignore it.
+        if let Some(control_dir) = self.control_path.parent() {
+            let _ = std::fs::remove_dir(control_dir);
+        }
     }
 }
 
@@ -670,6 +677,39 @@ mod tests {
             !client.ssh_opts.iter().any(|o| o.contains("/dev/null")),
             "strict mode opts must not contain /dev/null: {:?}",
             client.ssh_opts
+        );
+    }
+
+    // #112: close() must remove the per-process control directory, not just the socket file.
+    #[test]
+    fn test_close_removes_control_dir() {
+        use std::fs;
+
+        let _guard = CONTROL_DIR_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+
+        let control_dir =
+            std::path::PathBuf::from(format!("/tmp/homelab-deployer-ssh-{}", process::id()));
+
+        // Clean up any pre-existing dir from a previous test run.
+        let _ = fs::remove_dir_all(&control_dir);
+
+        let mock = MockCommandRunner::new(vec![]);
+        let client = SshClient::with_runner("test-host", "deploy", 22, None, true, Box::new(mock));
+
+        // The control dir was created during with_runner.
+        if !control_dir.exists() {
+            // /tmp is not writable in this environment; skip gracefully.
+            return;
+        }
+
+        // Call close(); the socket file won't exist (no real SSH was run), but
+        // close() must still attempt to remove the directory.
+        client.close();
+
+        assert!(
+            !control_dir.exists(),
+            "#112: control_dir must be removed after close(); still exists: {}",
+            control_dir.display()
         );
     }
 
