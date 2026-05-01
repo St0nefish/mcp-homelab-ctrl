@@ -268,6 +268,9 @@ pub struct FilePermissionConfig {
 
 impl FilePermissionConfig {
     pub fn validate(&self) -> Result<(), DeployerError> {
+        if self.path.is_empty() {
+            return Err(ConfigError::Validation("files[].path must not be empty".into()).into());
+        }
         if self.path.starts_with('/') {
             return Err(ConfigError::Validation(format!(
                 "files[].path {:?} must be relative (must not start with /)",
@@ -1346,6 +1349,34 @@ mod tests {
             mode: Some("600".into()),
         };
         assert!(f.validate().is_ok());
+    }
+
+    // #81 — empty path in FilePermissionConfig must be rejected
+    #[test]
+    fn test_file_permission_empty_path_is_invalid() {
+        let f = FilePermissionConfig {
+            path: String::new(),
+            owner: None,
+            group: None,
+            mode: None,
+        };
+        let err = f.validate().unwrap_err().to_string();
+        assert!(err.contains("path"), "error should mention 'path': {err}");
+    }
+
+    #[test]
+    fn test_file_permission_empty_path_rejected_via_project_validate() {
+        let json = r#"{
+            "path": "/opt/test",
+            "directories": { "paths": [{ "path": "/opt/test", "owner": "root", "group": "root" }] },
+            "files": [{ "path": "" }]
+        }"#;
+        let config: ProjectConfig = serde_json::from_str(json).unwrap();
+        let err = config.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("path"),
+            "empty files[].path should be rejected with path mention: {err}"
+        );
     }
 
     // --- version field ---
