@@ -371,4 +371,121 @@ mod tests {
             result.unwrap_err()
         );
     }
+
+    // =====================================================================
+    // Unit-test gap closure: env value round-trip and special character handling
+    // =====================================================================
+
+    // 9. Value containing `=` is preserved literally in the merged output
+    #[test]
+    fn test_env_value_with_equals_sign() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project.env");
+        // KEY=VAL=WITH=EQUALS — only the first `=` is the separator; the rest
+        // are part of the value and must survive the merge unchanged.
+        std::fs::write(&project, "KEY=VAL=WITH=EQUALS").unwrap();
+
+        let result = merge_env(None, None, Some(&project), "/opt/app").unwrap();
+        assert!(
+            result.contains("KEY=VAL=WITH=EQUALS"),
+            "value with `=` should be preserved literally: {result}"
+        );
+    }
+
+    // 10. Value containing spaces is preserved literally (no quoting added or removed)
+    #[test]
+    fn test_env_value_with_spaces() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project.env");
+        std::fs::write(&project, "KEY=value with spaces").unwrap();
+
+        let result = merge_env(None, None, Some(&project), "/opt/app").unwrap();
+        assert!(
+            result.contains("KEY=value with spaces"),
+            "value with spaces should be preserved literally: {result}"
+        );
+        // Must not gain wrapping quotes
+        assert!(
+            !result.contains("KEY=\"value with spaces\""),
+            "merger must not add double-quotes: {result}"
+        );
+    }
+
+    // 11. Value containing double quotes is preserved literally
+    #[test]
+    fn test_env_value_with_double_quotes() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project.env");
+        std::fs::write(&project, r#"KEY=value "with" quotes"#).unwrap();
+
+        let result = merge_env(None, None, Some(&project), "/opt/app").unwrap();
+        assert!(
+            result.contains(r#"KEY=value "with" quotes"#),
+            "value with double quotes should survive intact: {result}"
+        );
+    }
+
+    // 12. Value containing `$` is preserved literally — merger does NOT expand variables
+    #[test]
+    fn test_env_value_with_dollar_sign() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project.env");
+        std::fs::write(&project, "KEY=$NOT_INTERPOLATED").unwrap();
+
+        let result = merge_env(None, None, Some(&project), "/opt/app").unwrap();
+        assert!(
+            result.contains("KEY=$NOT_INTERPOLATED"),
+            "$ must not be expanded by the merger: {result}"
+        );
+    }
+
+    // 13. Project env overrides global env for keys with underscores and digits
+    //     Precedence is positional (later section wins in most parsers), and the
+    //     merged file preserves both entries; we verify the project value appears.
+    #[test]
+    fn test_env_merger_precedence_with_special_chars_in_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let global = dir.path().join("global.env");
+        let project = dir.path().join("project.env");
+        std::fs::write(&global, "DB_HOST_1=global-db").unwrap();
+        std::fs::write(&project, "DB_HOST_1=project-db").unwrap();
+
+        let result = merge_env(Some(&global), None, Some(&project), "/opt/app").unwrap();
+
+        // Both sections are present in the output
+        assert!(
+            result.contains("DB_HOST_1=global-db"),
+            "global value should be present: {result}"
+        );
+        assert!(
+            result.contains("DB_HOST_1=project-db"),
+            "project override should be present: {result}"
+        );
+
+        // The project section appears after the global section (later wins in shell-source order)
+        let global_pos = result.find("DB_HOST_1=global-db").unwrap();
+        let project_pos = result.find("DB_HOST_1=project-db").unwrap();
+        assert!(
+            project_pos > global_pos,
+            "project override must appear after global entry so it takes precedence when sourced: {result}"
+        );
+    }
+
+    // 14. PROJECT_BASE_PATH with a newline is rejected; the error propagates to the
+    //     caller of merge_env (not silently swallowed or panicking)
+    #[test]
+    fn test_project_base_path_with_newline_rejected_propagates() {
+        // Uses the same validation path introduced in #37.
+        // Verifying the Err is actually returned to the caller (not panic / unwrap inside).
+        let result = merge_env(None, None, None, "/opt/my\napp");
+        assert!(
+            result.is_err(),
+            "merge_env must return Err when PROJECT_BASE_PATH contains a newline"
+        );
+        let msg = result.unwrap_err().to_string();
+        assert!(
+            msg.contains("newline") || msg.contains("PROJECT_BASE_PATH"),
+            "error message should describe the problem: {msg}"
+        );
+    }
 }

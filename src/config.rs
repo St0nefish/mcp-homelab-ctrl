@@ -1377,4 +1377,251 @@ mod tests {
                 .unwrap_or_else(|e| panic!("Node fixture failed validation: {e}"));
         }
     }
+
+    // =====================================================================
+    // Unit-test gap closure: config validation and env merging (#30, #37)
+    // =====================================================================
+
+    // 1. Missing required `path` field produces a clear error naming "path".
+    //
+    // NOTE: `from_file` only appends the file path to *validation* errors;
+    // serde parse errors (like missing required fields) do not currently include
+    // the file path.  This is a known limitation — see bug report filed in the
+    // agent final report.  We assert the field name is present; the file-path
+    // assertion is intentionally omitted.
+    #[test]
+    fn test_project_missing_required_path_field_clear_error() {
+        use std::io::Write;
+        let mut tmp = tempfile::NamedTempFile::new().unwrap();
+        // `path` is a required (non-optional) String field; omitting it yields
+        // a serde parse error that must name the missing field.
+        write!(tmp, r#"{{"enabled": true}}"#).unwrap();
+        let err = ProjectConfig::from_file(tmp.path())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.to_lowercase().contains("path"),
+            "error should name the missing 'path' field: {err}"
+        );
+        // Verify it actually fails (i.e., is_err is true – redundant but explicit)
+        assert!(
+            err.to_lowercase().contains("parse") || err.to_lowercase().contains("missing"),
+            "error should indicate a parse/missing-field problem: {err}"
+        );
+    }
+
+    // 2. ZFS datasets[0] missing `name` field → parse error that names the field
+    #[test]
+    fn test_project_zfs_missing_pool_clear_error() {
+        use std::io::Write;
+        let mut tmp = tempfile::NamedTempFile::new().unwrap();
+        write!(
+            tmp,
+            r#"{{
+                "path": "/pool/app",
+                "zfs": {{
+                    "datasets": [{{ "mountpoint": "/pool/app" }}]
+                }}
+            }}"#
+        )
+        .unwrap();
+        let err = ProjectConfig::from_file(tmp.path())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.to_lowercase().contains("name"),
+            "error should name the missing 'name' field: {err}"
+        );
+    }
+
+    // 3. NodeConfig with empty `host` via from_file → validation error names "host"
+    #[test]
+    fn test_node_missing_host_clear_error() {
+        use std::io::Write;
+        let mut tmp = tempfile::NamedTempFile::new().unwrap();
+        write!(tmp, r#"{{"host": "", "user": "deploy"}}"#).unwrap();
+        let err = NodeConfig::from_file(tmp.path()).unwrap_err().to_string();
+        assert!(
+            err.to_lowercase().contains("host"),
+            "error should name the 'host' field: {err}"
+        );
+        assert!(
+            err.contains(tmp.path().to_str().unwrap()),
+            "error should include the file path: {err}"
+        );
+    }
+
+    // 4. Dataset names with spaces and glob characters fail with helpful messages
+    #[test]
+    fn test_dataset_invalid_name_chars() {
+        let space_ds = DatasetConfig {
+            name: "pool/with spaces".into(),
+            mountpoint: "/pool/app".into(),
+            owner: "root".into(),
+            group: "root".into(),
+            properties: Default::default(),
+        };
+        let err = space_ds.validate().unwrap_err().to_string();
+        assert!(
+            err.to_lowercase().contains("name"),
+            "space error should mention 'name': {err}"
+        );
+        assert!(
+            err.contains("pool/with spaces"),
+            "space error should quote the invalid value: {err}"
+        );
+
+        let glob_ds = DatasetConfig {
+            name: "pool/with*glob".into(),
+            mountpoint: "/pool/app".into(),
+            owner: "root".into(),
+            group: "root".into(),
+            properties: Default::default(),
+        };
+        let err = glob_ds.validate().unwrap_err().to_string();
+        assert!(
+            err.to_lowercase().contains("name"),
+            "glob error should mention 'name': {err}"
+        );
+        assert!(
+            err.contains("pool/with*glob"),
+            "glob error should quote the invalid value: {err}"
+        );
+    }
+
+    // 5. keep: 0 is rejected both via direct validate() and via from_file
+    #[test]
+    fn test_snapshot_keep_zero_rejected() {
+        // via direct validate()
+        let config = SnapshotRetentionConfig {
+            keep: 0,
+            prefix: "deploy".to_string(),
+        };
+        let err = config.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("keep") || err.contains("0"),
+            "error should mention keep=0: {err}"
+        );
+
+        // via from_file – embedded in a ZFS project config
+        use std::io::Write;
+        let mut tmp = tempfile::NamedTempFile::new().unwrap();
+        write!(
+            tmp,
+            r#"{{
+                "path": "/pool/app",
+                "zfs": {{
+                    "datasets": [{{"name": "pool/app", "mountpoint": "/pool/app"}}],
+                    "snapshots": {{"keep": 0, "prefix": "deploy"}}
+                }}
+            }}"#
+        )
+        .unwrap();
+        let err = ProjectConfig::from_file(tmp.path())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("keep") || err.contains("0"),
+            "from_file error should mention keep=0: {err}"
+        );
+    }
+
+    // 6. DirectoryConfig mode validation: invalid values fail, valid values pass
+    #[test]
+    fn test_directory_invalid_mode_rejected() {
+        let invalid_modes = ["rwx", "9999", "abc"];
+        for bad in &invalid_modes {
+            let d = DirectoryConfig {
+                path: "/opt/app".into(),
+                owner: "root".into(),
+                group: "root".into(),
+                mode: (*bad).into(),
+            };
+            let result = d.validate();
+            assert!(
+                result.is_err(),
+                "mode {bad:?} should fail validation but passed"
+            );
+            let err = result.unwrap_err().to_string();
+            assert!(
+                err.to_lowercase().contains("mode"),
+                "error for {bad:?} should mention 'mode': {err}"
+            );
+        }
+
+        let valid_modes = ["755", "0644"];
+        for good in &valid_modes {
+            let d = DirectoryConfig {
+                path: "/opt/app".into(),
+                owner: "root".into(),
+                group: "root".into(),
+                mode: (*good).into(),
+            };
+            assert!(d.validate().is_ok(), "mode {good:?} should be valid");
+        }
+    }
+
+    // 7. Config with both `zfs` and `btrfs` blocks is rejected with conflict error
+    #[test]
+    fn test_project_both_zfs_and_btrfs_rejected() {
+        use std::io::Write;
+        let mut tmp = tempfile::NamedTempFile::new().unwrap();
+        write!(
+            tmp,
+            r#"{{
+                "path": "/pool/app",
+                "version": 1,
+                "zfs": {{
+                    "datasets": [{{"name": "pool/app", "mountpoint": "/pool/app"}}]
+                }},
+                "btrfs": {{
+                    "subvolumes": [{{"path": "/btrfs/app"}}]
+                }}
+            }}"#
+        )
+        .unwrap();
+        let err = ProjectConfig::from_file(tmp.path())
+            .unwrap_err()
+            .to_string();
+        // The conflict-detection error from #30 says "specify only one of zfs/btrfs/directory"
+        assert!(
+            err.contains("one of")
+                || err.contains("backend")
+                || err.contains("zfs")
+                || err.contains("btrfs"),
+            "error should name the conflicting backends: {err}"
+        );
+    }
+
+    // 8. `version` field: absent → warning emitted but no error; present → no warning
+    //
+    // Stderr capture is not reliable in parallel unit tests.  We instead verify
+    // the observable contract: validate() returns Ok in both cases, and the
+    // `version` field is correctly deserialized as Some(1) / None.
+    #[test]
+    fn test_project_version_field_optional_with_warning() {
+        // Without version: parses fine, version is None, validate() succeeds
+        let no_ver: ProjectConfig = serde_json::from_str(r#"{"path": "/opt/test"}"#).unwrap();
+        assert!(
+            no_ver.version.is_none(),
+            "version should be None when absent"
+        );
+        assert!(
+            no_ver.validate().is_ok(),
+            "missing version should not cause an error"
+        );
+
+        // With version: 1 — parses fine, version is Some(1), validate() succeeds
+        let with_ver: ProjectConfig =
+            serde_json::from_str(r#"{"path": "/opt/test", "version": 1}"#).unwrap();
+        assert_eq!(
+            with_ver.version,
+            Some(1),
+            "version should be Some(1) when present"
+        );
+        assert!(
+            with_ver.validate().is_ok(),
+            "version: 1 should not cause an error"
+        );
+    }
 }
