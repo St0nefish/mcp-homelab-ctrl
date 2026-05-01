@@ -268,6 +268,10 @@ impl Deployer {
                     "Captured {} image digest(s) for rollback",
                     pre_deploy_digests.len()
                 ));
+            } else {
+                output::log_warn(
+                    "get_image_digests returned empty: image-layer rollback will be incomplete",
+                );
             }
         }
 

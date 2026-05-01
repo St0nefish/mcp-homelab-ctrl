@@ -5,7 +5,7 @@ use serde::Serialize;
 
 use crate::error::DeployerError;
 use crate::output;
-use crate::ssh::SshClient;
+use crate::ssh::{self, SshClient};
 
 // ── Typed structs for serde_yaml digest-override serialization ────────────────
 
@@ -63,8 +63,7 @@ impl<'a> DockerComposeClient<'a> {
     }
 
     fn run(&self, cmd: &str, hide_output: bool) -> Result<String, DeployerError> {
-        let compose_dir_quoted = shlex::try_quote(&self.compose_dir)
-            .unwrap_or(std::borrow::Cow::Borrowed(&self.compose_dir));
+        let compose_dir_quoted = ssh::shell_quote(&self.compose_dir)?;
         let full_cmd = format!("cd {compose_dir_quoted} && docker compose {cmd}");
         self.ssh.run_remote(&full_cmd, hide_output, true)
     }
@@ -167,7 +166,7 @@ impl<'a> DockerComposeClient<'a> {
         output::log_step("Pulling latest images...");
         let mut cmd = "pull --quiet".to_string();
         for s in services {
-            let quoted = shlex::try_quote(s).unwrap_or(std::borrow::Cow::Borrowed(s));
+            let quoted = ssh::shell_quote(s)?;
             cmd.push(' ');
             cmd.push_str(&quoted);
         }
@@ -180,7 +179,7 @@ impl<'a> DockerComposeClient<'a> {
         output::log_step("Deploying with docker compose...");
         let mut cmd = "up -d".to_string();
         for s in services {
-            let quoted = shlex::try_quote(s).unwrap_or(std::borrow::Cow::Borrowed(s));
+            let quoted = ssh::shell_quote(s)?;
             cmd.push(' ');
             cmd.push_str(&quoted);
         }
@@ -270,10 +269,9 @@ impl<'a> DockerComposeClient<'a> {
         &self,
         services: &[String],
     ) -> Result<Vec<ImageDigest>, DeployerError> {
-        let output = match self.run("ps -q", true) {
-            Ok(o) => o,
-            Err(_) => return Ok(Vec::new()),
-        };
+        // Propagate SSH/exec errors: an SSH failure here is unambiguous and
+        // should abort rather than silently returning empty results.
+        let output = self.run("ps -q", true)?;
 
         let container_ids: Vec<&str> = output.lines().filter(|l| !l.trim().is_empty()).collect();
         if container_ids.is_empty() {
@@ -282,12 +280,8 @@ impl<'a> DockerComposeClient<'a> {
 
         let ids_arg: Vec<String> = container_ids
             .iter()
-            .map(|id| {
-                shlex::try_quote(id.trim())
-                    .unwrap_or(std::borrow::Cow::Borrowed(id.trim()))
-                    .into_owned()
-            })
-            .collect();
+            .map(|id| ssh::shell_quote(id.trim()))
+            .collect::<Result<Vec<_>, _>>()?;
         let inspect_cmd = format!("docker inspect {}", ids_arg.join(" "));
 
         let inspect_output = match self.ssh.run_remote(&inspect_cmd, true, true) {
@@ -297,7 +291,12 @@ impl<'a> DockerComposeClient<'a> {
 
         let containers: Vec<serde_json::Value> = match serde_json::from_str(&inspect_output) {
             Ok(c) => c,
-            Err(_) => return Ok(Vec::new()),
+            Err(e) => {
+                output::log_warn(&format!(
+                    "get_image_digests: failed to parse docker inspect output: {e}"
+                ));
+                return Ok(Vec::new());
+            }
         };
 
         let mut result = Vec::new();
@@ -324,8 +323,7 @@ impl<'a> DockerComposeClient<'a> {
 
             let mut digest = String::new();
             if !image_id.is_empty() {
-                let id_quoted =
-                    shlex::try_quote(image_id).unwrap_or(std::borrow::Cow::Borrowed(image_id));
+                let id_quoted = ssh::shell_quote(image_id)?;
                 let img_cmd = format!(
                     "docker image inspect {id_quoted} --format '{{{{index .RepoDigests 0}}}}'"
                 );
@@ -365,7 +363,7 @@ impl<'a> DockerComposeClient<'a> {
                 continue;
             }
             if !d.digest.is_empty() {
-                let repo = d.image_ref.split(':').next().unwrap_or(&d.image_ref);
+                let repo = strip_tag(&d.image_ref);
                 overrides.insert(&d.service, format!("{repo}@{}", d.digest));
             } else {
                 overrides.insert(&d.service, d.image_ref.clone());
@@ -387,24 +385,54 @@ impl<'a> DockerComposeClient<'a> {
             DeployerError::Docker(format!("Failed to serialize compose override YAML: {e}"))
         })?;
 
-        let override_path = format!("{}/docker-compose.rollback.yml", self.compose_dir);
+        // Use a per-process unique filename to avoid collisions and stale-state confusion.
+        // Aborted runs may leave residue (e.g. .docker-compose.rollback.<old-pid>.yml), but
+        // the unique name prevents collisions with concurrent or future runs.
+        // Future runs can probe for and warn about any leftover .docker-compose.rollback.*.yml files.
+        let pid = std::process::id();
+        let override_filename = format!(".docker-compose.rollback.{pid}.yml");
+        let override_path = format!("{}/{override_filename}", self.compose_dir);
 
         self.ssh
             .write_remote_file(&override_yaml, &override_path, 0o644)?;
 
         let result = self.run(
-            "-f docker-compose.yml -f docker-compose.rollback.yml up -d",
+            &format!("-f docker-compose.yml -f {override_filename} up -d"),
             true,
         );
 
-        // Clean up override file regardless
-        let rm_path =
-            shlex::try_quote(&override_path).unwrap_or(std::borrow::Cow::Borrowed(&override_path));
+        // Clean up the specific per-process override file regardless of success/failure.
+        let rm_path = ssh::shell_quote(&override_path)?;
         let _ = self.ssh.run_remote(&format!("rm -f {rm_path}"), true, true);
 
         result?;
         output::log_info("Redeployed with previous images");
         Ok(())
+    }
+}
+
+/// Strip the `:tag` suffix from an image reference, handling registries with ports.
+///
+/// The tag separator is the last `:` that occurs after the last `/` in the reference.
+/// This means `registry:5000/image:tag` → `registry:5000/image`, not `registry`.
+///
+/// Examples:
+///   `"image:tag"`                        → `"image"`
+///   `"registry/image:tag"`               → `"registry/image"`
+///   `"registry:5000/image:tag"`          → `"registry:5000/image"`
+///   `"registry:5000/path/image:tag"`     → `"registry:5000/path/image"`
+///   `"image@sha256:abc"`                 → `"image@sha256:abc"` (digest-pinned, unchanged)
+///   `"image"`                            → `"image"`
+fn strip_tag(image_ref: &str) -> &str {
+    if image_ref.contains('@') {
+        return image_ref; // already digest-pinned
+    }
+    let last_slash = image_ref.rfind('/').map(|i| i + 1).unwrap_or(0);
+    let name_part = &image_ref[last_slash..];
+    if let Some(colon_in_name) = name_part.rfind(':') {
+        &image_ref[..last_slash + colon_in_name]
+    } else {
+        image_ref
     }
 }
 
@@ -493,7 +521,7 @@ pub fn print_deployment_summary(result: &DeployResult) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_utils::{mock_ssh_client, MockResponse};
+    use crate::test_utils::{mock_ssh_client, MockCommandRunner, MockResponse};
 
     fn ok(stdout: &str) -> MockResponse {
         MockResponse {
@@ -1200,5 +1228,138 @@ mod tests {
                 .unwrap_or_else(|| panic!("missing image for service '{svc}'\nYAML:\n{yaml}"));
             assert_eq!(image_val, *img, "image mismatch for service '{svc}'");
         }
+    }
+
+    // ── #147: get_image_digests error propagation ─────────────────────────────
+
+    #[test]
+    fn get_image_digests_propagates_ssh_error_on_ps_q() {
+        // ps -q SSH failure must propagate as Err, not silently return empty vec.
+        let (client, _) = mock_ssh_client(vec![err_resp()]);
+        let result = compose_client(&client).get_image_digests(&[]);
+        assert!(
+            result.is_err(),
+            "#147: ps -q SSH error must propagate as Err, not Ok(Vec::new())"
+        );
+    }
+
+    // ── #146: strip_tag unit tests ────────────────────────────────────────────
+
+    #[test]
+    fn strip_tag_plain_image_with_tag() {
+        assert_eq!(strip_tag("image:tag"), "image");
+    }
+
+    #[test]
+    fn strip_tag_registry_slash_image_with_tag() {
+        assert_eq!(strip_tag("registry/image:tag"), "registry/image");
+    }
+
+    #[test]
+    fn strip_tag_registry_port_image_with_tag() {
+        assert_eq!(strip_tag("registry:5000/image:tag"), "registry:5000/image");
+    }
+
+    #[test]
+    fn strip_tag_registry_port_path_image_with_tag() {
+        assert_eq!(
+            strip_tag("registry:5000/path/image:tag"),
+            "registry:5000/path/image"
+        );
+    }
+
+    #[test]
+    fn strip_tag_digest_pinned_unchanged() {
+        // Digest-pinned references must be returned unchanged.
+        assert_eq!(strip_tag("image@sha256:abc"), "image@sha256:abc");
+    }
+
+    #[test]
+    fn strip_tag_no_tag_unchanged() {
+        assert_eq!(strip_tag("image"), "image");
+    }
+
+    // ── #157 R3#7: deploy_with_digests filename includes PID ─────────────────
+
+    #[test]
+    fn deploy_with_digests_filename_includes_pid() {
+        // The override file written and removed must both contain the current PID.
+        let pid = std::process::id();
+        let digest = ImageDigest {
+            service: "web".to_string(),
+            image_ref: "nginx:latest".to_string(),
+            digest: "sha256:abc".to_string(),
+        };
+        let (client, calls) = mock_ssh_client(vec![
+            ok(""), // write_remote_file
+            ok(""), // up -d
+            ok(""), // rm -f cleanup
+        ]);
+        compose_client(&client)
+            .deploy_with_digests(&[digest], &[])
+            .unwrap();
+        let recorded = calls.lock().unwrap();
+        // write_remote_file (call 0): path in SSH command must include the PID
+        let write_cmd = recorded[0].join(" ");
+        assert!(
+            write_cmd.contains(&pid.to_string()),
+            "write path must include PID {pid}; got: {write_cmd}"
+        );
+        // rm -f (call 2): path must also include the PID
+        let rm_cmd = recorded[2].join(" ");
+        assert!(
+            rm_cmd.contains(&pid.to_string()),
+            "rm path must include PID {pid}; got: {rm_cmd}"
+        );
+    }
+
+    // ── #157 R3#8: stdin YAML contains services block ─────────────────────────
+
+    #[test]
+    fn deploy_with_digests_stdin_yaml_contains_services_block() {
+        // Verify that the YAML piped into install -m /dev/stdin contains the expected
+        // services: block with the correct image@digest entry.
+        let digest = ImageDigest {
+            service: "web".to_string(),
+            image_ref: "nginx:latest".to_string(),
+            digest: "sha256:deadbeef".to_string(),
+        };
+        let mock = MockCommandRunner::new(vec![
+            MockResponse {
+                stdout: String::new(),
+                stderr: String::new(),
+                exit_code: 0,
+            }, // write
+            MockResponse {
+                stdout: String::new(),
+                stderr: String::new(),
+                exit_code: 0,
+            }, // up -d
+            MockResponse {
+                stdout: String::new(),
+                stderr: String::new(),
+                exit_code: 0,
+            }, // rm -f
+        ]);
+        let stdin_calls = mock.stdin_calls.clone();
+        let client = SshClient::with_runner("test-host", "deploy", 22, None, true, Box::new(mock));
+        DockerComposeClient::new(&client, "/app")
+            .deploy_with_digests(&[digest], &[])
+            .unwrap();
+        let recorded_stdin = stdin_calls.lock().unwrap();
+        assert!(
+            !recorded_stdin.is_empty(),
+            "expected at least one stdin call (the YAML write)"
+        );
+        let yaml = &recorded_stdin[0];
+        assert!(
+            yaml.contains("services:"),
+            "YAML must contain 'services:' block; got:\n{yaml}"
+        );
+        // strip_tag("nginx:latest") = "nginx", so image should be "nginx@sha256:deadbeef"
+        assert!(
+            yaml.contains("nginx@sha256:deadbeef"),
+            "YAML must contain 'nginx@sha256:deadbeef'; got:\n{yaml}"
+        );
     }
 }

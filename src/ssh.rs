@@ -557,7 +557,7 @@ impl Drop for SshClient {
 /// Returns `Err(SshError::General)` if `s` contains a null byte or any other
 /// value that `shlex` refuses to quote — instead of silently falling back to
 /// the unquoted input (which could cause injection or misbehaviour).
-fn shell_quote(s: &str) -> Result<String, DeployerError> {
+pub(crate) fn shell_quote(s: &str) -> Result<String, DeployerError> {
     shlex::try_quote(s)
         .map(|cow| cow.into_owned())
         .map_err(|e| {
