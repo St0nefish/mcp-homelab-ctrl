@@ -140,3 +140,125 @@ fn test_dry_run_no_changes() {
         dir_check.stdout
     );
 }
+
+/// test_setup_ssh_live_keyscan: `setup-ssh vm-node` runs ssh-keyscan against the
+/// live VM, appends the host key to known_hosts, and exits zero.
+///
+/// Uses `--ssh-dir /tmp/test-setup-ssh-<pid>` inside the deployer container so
+/// we don't pollute the real `~/.ssh` directory and the temp dir is isolated
+/// per run. This exercises the live keyscan → fingerprint parse → known_hosts
+/// append path end-to-end.
+#[test]
+#[ignore]
+#[serial(cli)]
+fn test_setup_ssh_live_keyscan() {
+    // Unique temp SSH dir inside the deployer container for this test run.
+    let ssh_dir = format!("/tmp/test-setup-ssh-{}", std::process::id());
+    let container_base_dir = format!("{CONTAINER_FIXTURES_DIR}/multi-backend");
+
+    // Run setup-ssh against vm-node (host: localhost, port: 2222 in the fixture).
+    // --ssh-dir writes known_hosts there without touching ~/.ssh.
+    let result = Command::new("docker")
+        .args([
+            "exec",
+            &deployer_container(),
+            "homelab-deploy",
+            "setup-ssh",
+            "vm-node",
+            "--base-dir",
+            &container_base_dir,
+            "--ssh-dir",
+            &ssh_dir,
+        ])
+        .output()
+        .expect("failed to exec docker for setup-ssh");
+
+    let status = result.status.code().unwrap_or(-1);
+    let stdout = String::from_utf8_lossy(&result.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&result.stderr).into_owned();
+
+    assert!(
+        status == 0,
+        "setup-ssh should succeed against live VM\nstdout: {stdout}\nstderr: {stderr}"
+    );
+
+    // The output must mention successful SSH setup.
+    let combined_lower = format!("{stdout}{stderr}").to_lowercase();
+    assert!(
+        combined_lower.contains("ssh") || combined_lower.contains("configured"),
+        "Expected SSH setup confirmation in output\nstdout: {stdout}\nstderr: {stderr}"
+    );
+
+    // known_hosts must have been written and must be non-empty.
+    let kh_check = Command::new("docker")
+        .args([
+            "exec",
+            &deployer_container(),
+            "sh",
+            "-c",
+            &format!("test -s {ssh_dir}/known_hosts && echo nonempty || echo empty"),
+        ])
+        .output()
+        .expect("failed to check known_hosts");
+    let kh_output = String::from_utf8_lossy(&kh_check.stdout).into_owned();
+    assert!(
+        kh_output.trim() == "nonempty",
+        "known_hosts should be non-empty after setup-ssh\ngot: {kh_output}"
+    );
+
+    // Clean up the temp ssh dir inside the deployer container.
+    let _ = Command::new("docker")
+        .args(["exec", &deployer_container(), "rm", "-rf", &ssh_dir])
+        .output();
+}
+
+/// test_setup_ssh_fingerprint_mismatch_aborts: when `--expected-fingerprint` is
+/// provided but does not match the live VM's key, setup-ssh must exit non-zero
+/// and mention "fingerprint" or "mismatch" in the output.
+#[test]
+#[ignore]
+#[serial(cli)]
+fn test_setup_ssh_fingerprint_mismatch_aborts() {
+    let ssh_dir = format!("/tmp/test-setup-ssh-mismatch-{}", std::process::id());
+    let container_base_dir = format!("{CONTAINER_FIXTURES_DIR}/multi-backend");
+
+    // Use a deliberately wrong fingerprint.
+    let wrong_fp = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+
+    let result = Command::new("docker")
+        .args([
+            "exec",
+            &deployer_container(),
+            "homelab-deploy",
+            "setup-ssh",
+            "vm-node",
+            "--base-dir",
+            &container_base_dir,
+            "--ssh-dir",
+            &ssh_dir,
+            "--expected-fingerprint",
+            wrong_fp,
+        ])
+        .output()
+        .expect("failed to exec docker for setup-ssh fingerprint mismatch");
+
+    let status = result.status.code().unwrap_or(-1);
+    let stdout = String::from_utf8_lossy(&result.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&result.stderr).into_owned();
+
+    assert!(
+        status != 0,
+        "setup-ssh with wrong fingerprint should fail\nstdout: {stdout}\nstderr: {stderr}"
+    );
+
+    let combined_lower = format!("{stdout}{stderr}").to_lowercase();
+    assert!(
+        combined_lower.contains("fingerprint") || combined_lower.contains("mismatch"),
+        "Output should mention fingerprint mismatch\nstdout: {stdout}\nstderr: {stderr}"
+    );
+
+    // Clean up
+    let _ = Command::new("docker")
+        .args(["exec", &deployer_container(), "rm", "-rf", &ssh_dir])
+        .output();
+}
