@@ -26,16 +26,8 @@ pub fn validate_compose(compose_file: &Path) -> Result<(), DeployerError> {
     {
         Ok(result) => {
             let stderr = String::from_utf8_lossy(&result.stderr);
-            let critical_errors: Vec<&str> = stderr
-                .lines()
-                .filter(|line| {
-                    !line.is_empty()
-                        && !line.to_lowercase().contains("variable is not set")
-                        && ["error", "invalid", "unknown", "deprecated"]
-                            .iter()
-                            .any(|kw| line.to_lowercase().contains(kw))
-                })
-                .collect();
+            let lines: Vec<&str> = stderr.lines().collect();
+            let critical_errors = filter_critical_stderr(&lines);
 
             if !result.status.success() || !critical_errors.is_empty() {
                 let error_msg = if critical_errors.is_empty() {
