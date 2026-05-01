@@ -1,5 +1,6 @@
 use serial_test::serial;
 
+use crate::common::deploy::run_deploy_project;
 use crate::common::fixtures::ZfsPool;
 use crate::common::ssh::{ssh, ssh_check};
 use crate::common::vm::VmNode;
@@ -456,5 +457,103 @@ fn test_cleanup_ignores_other_prefixes() {
         out.stdout.contains("manual-backup"),
         "manual-backup should still exist: {}",
         out.stdout
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Tests: E2E snapshot retention via deployer (issue #119)
+// ---------------------------------------------------------------------------
+
+/// test_zfs_snapshot_retention_via_deployer: deploy the same project 3 times
+/// with `snapshots.keep: 2` and assert that exactly 2 deploy-prefix snapshots
+/// remain on the pool after the third deploy.
+///
+/// Unlike the unit-style `test_cleanup_keeps_n_most_recent` above (which issues
+/// `zfs destroy` directly), this test drives the deployer end-to-end so that the
+/// real `src/storage/zfs.rs` cleanup code is exercised against live ZFS responses.
+///
+/// Also verifies that foreign-prefix snapshots (simulating sanoid or manual
+/// backups) are left untouched.
+#[test]
+#[ignore]
+#[serial(zfs)]
+fn test_zfs_snapshot_retention_via_deployer() {
+    let vm = crate::common::vm::vm_node();
+    let pool = ZfsPool::new(vm, "testpool");
+
+    // Create a "foreign" snapshot on the retention-app-data dataset before any
+    // deploy runs. After three deploys the deployer must not have touched it.
+    // The dataset does not yet exist, so we create it here purely for this
+    // out-of-band snapshot, then the deployer will manage it.
+    // Strategy: plant the foreign snapshot after the first deploy (so the
+    // dataset exists) but before we count final snapshots.
+
+    // -------------------------------------------------------------------------
+    // Deploy 1
+    // -------------------------------------------------------------------------
+    let r1 = run_deploy_project("zfs-retention", vm, "vm-node", "retention-app");
+    assert!(
+        r1.status == 0,
+        "First deploy failed: {}\n{}",
+        r1.stderr,
+        r1.stdout
+    );
+
+    // Plant a foreign-prefix snapshot to verify isolation.
+    ssh_check(
+        vm,
+        &format!(
+            "sudo zfs snapshot {}/retention-app-data@autosnap-manual-001",
+            pool.name
+        ),
+    );
+
+    // -------------------------------------------------------------------------
+    // Deploy 2
+    // -------------------------------------------------------------------------
+    let r2 = run_deploy_project("zfs-retention", vm, "vm-node", "retention-app");
+    assert!(
+        r2.status == 0,
+        "Second deploy failed: {}\n{}",
+        r2.stderr,
+        r2.stdout
+    );
+
+    // -------------------------------------------------------------------------
+    // Deploy 3 — this deploy triggers retention enforcement (keep=2 → delete oldest)
+    // -------------------------------------------------------------------------
+    let r3 = run_deploy_project("zfs-retention", vm, "vm-node", "retention-app");
+    assert!(
+        r3.status == 0,
+        "Third deploy failed: {}\n{}",
+        r3.stderr,
+        r3.stdout
+    );
+
+    // -------------------------------------------------------------------------
+    // Assert: exactly 2 deploy-prefix snapshots remain on retention-app-data
+    // -------------------------------------------------------------------------
+    let dataset = format!("{}/retention-app-data", pool.name);
+    let deploy_snaps = zfs_list_snapshots(vm, &dataset, "deploy");
+    assert_eq!(
+        deploy_snaps.len(),
+        2,
+        "Expected exactly 2 deploy-prefix snapshots after keep=2 enforced by deployer, \
+         got {}: {:?}",
+        deploy_snaps.len(),
+        deploy_snaps
+    );
+
+    // -------------------------------------------------------------------------
+    // Assert: the foreign snapshot was NOT deleted
+    // -------------------------------------------------------------------------
+    let all_snaps = ssh_check(
+        vm,
+        &format!("sudo zfs list -t snapshot -H -o name {dataset}"),
+    );
+    assert!(
+        all_snaps.stdout.contains("autosnap-manual-001"),
+        "Foreign snapshot autosnap-manual-001 should be untouched by deployer cleanup\n{}",
+        all_snaps.stdout
     );
 }
