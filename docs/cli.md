@@ -367,10 +367,13 @@ homelab-deploy list-deployments myserver myapp --limit 10
 
 ## Exit Codes
 
-| Code | Meaning |
-|------|---------|
-| `0` | Success |
-| `1` | Error (check stderr for details) |
+| Code | Meaning | Retryable? |
+|------|---------|------------|
+| `0` | Success | — |
+| `1` | Configuration or validation error (bad config, missing file, invalid compose) | No — fix the config |
+| `2` | Runtime / infrastructure error (SSH unreachable, Docker failure, IO error) | Possibly — transient infra issue |
+
+CI pipelines can use these codes to differentiate non-retryable developer mistakes (exit 1) from potentially transient infrastructure failures (exit 2) and alert or retry accordingly.
 
 ## Environment Variables
 
