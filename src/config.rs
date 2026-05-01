@@ -80,9 +80,23 @@ impl GlobalConfig {
     pub fn from_file(path: &Path) -> Result<Self, DeployerError> {
         let content = std::fs::read_to_string(path)
             .map_err(|e| ConfigError::NotFound(format!("{}: {e}", path.display())))?;
-        let config: Self =
-            serde_json::from_str(&content).map_err(|e| ConfigError::Parse(e.to_string()))?;
+        let config: Self = serde_json::from_str(&content)
+            .map_err(|e| ConfigError::Parse(format!("{} (in {})", e, path.display())))?;
+        config.validate().map_err(|e| {
+            DeployerError::Config(ConfigError::Validation(format!(
+                "{} (in {})",
+                e,
+                path.display()
+            )))
+        })?;
         Ok(config)
+    }
+
+    pub fn validate(&self) -> Result<(), DeployerError> {
+        if let Some(ref snap) = self.snapshots {
+            snap.validate()?;
+        }
+        Ok(())
     }
 }
 
@@ -108,8 +122,8 @@ impl NodeConfig {
     pub fn from_file(path: &Path) -> Result<Self, DeployerError> {
         let content = std::fs::read_to_string(path)
             .map_err(|e| ConfigError::NotFound(format!("{}: {e}", path.display())))?;
-        let config: Self =
-            serde_json::from_str(&content).map_err(|e| ConfigError::Parse(e.to_string()))?;
+        let config: Self = serde_json::from_str(&content)
+            .map_err(|e| ConfigError::Parse(format!("{} (in {})", e, path.display())))?;
         config.validate().map_err(|e| {
             DeployerError::Config(ConfigError::Validation(format!(
                 "{} (in {})",
@@ -186,6 +200,34 @@ pub struct SubvolumeConfig {
     pub owner: String,
     #[serde(default = "default_root")]
     pub group: String,
+}
+
+impl SubvolumeConfig {
+    pub fn validate(&self) -> Result<(), DeployerError> {
+        if self.path.is_empty() {
+            return Err(
+                ConfigError::Validation("subvolumes[].path must not be empty".into()).into(),
+            );
+        }
+        if !self.path.starts_with('/') {
+            return Err(ConfigError::Validation(format!(
+                "subvolumes[].path {:?} must be an absolute path (start with /)",
+                self.path
+            ))
+            .into());
+        }
+        if self.owner.is_empty() {
+            return Err(
+                ConfigError::Validation("subvolumes[].owner must not be empty".into()).into(),
+            );
+        }
+        if self.group.is_empty() {
+            return Err(
+                ConfigError::Validation("subvolumes[].group must not be empty".into()).into(),
+            );
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -336,6 +378,16 @@ pub struct BtrfsConfig {
     pub snapshots: SnapshotRetentionConfig,
 }
 
+impl BtrfsConfig {
+    pub fn validate(&self) -> Result<(), DeployerError> {
+        for sv in &self.subvolumes {
+            sv.validate()?;
+        }
+        self.snapshots.validate()?;
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct DirectoriesConfig {
     #[serde(default)]
@@ -375,8 +427,8 @@ impl ProjectConfig {
     pub fn from_file(path: &Path) -> Result<Self, DeployerError> {
         let content = std::fs::read_to_string(path)
             .map_err(|e| ConfigError::NotFound(format!("{}: {e}", path.display())))?;
-        let config: Self =
-            serde_json::from_str(&content).map_err(|e| ConfigError::Parse(e.to_string()))?;
+        let config: Self = serde_json::from_str(&content)
+            .map_err(|e| ConfigError::Parse(format!("{} (in {})", e, path.display())))?;
         config.validate().map_err(|e| {
             DeployerError::Config(ConfigError::Validation(format!(
                 "{} (in {})",
@@ -435,7 +487,7 @@ impl ProjectConfig {
 
         // --- btrfs ---
         if let Some(ref btrfs) = self.btrfs {
-            btrfs.snapshots.validate()?;
+            btrfs.validate()?;
         }
 
         // --- directories ---
@@ -1382,13 +1434,7 @@ mod tests {
     // Unit-test gap closure: config validation and env merging (#30, #37)
     // =====================================================================
 
-    // 1. Missing required `path` field produces a clear error naming "path".
-    //
-    // NOTE: `from_file` only appends the file path to *validation* errors;
-    // serde parse errors (like missing required fields) do not currently include
-    // the file path.  This is a known limitation — see bug report filed in the
-    // agent final report.  We assert the field name is present; the file-path
-    // assertion is intentionally omitted.
+    // 1. Missing required `path` field produces a clear error naming "path" and the file path.
     #[test]
     fn test_project_missing_required_path_field_clear_error() {
         use std::io::Write;
@@ -1403,10 +1449,13 @@ mod tests {
             err.to_lowercase().contains("path"),
             "error should name the missing 'path' field: {err}"
         );
-        // Verify it actually fails (i.e., is_err is true – redundant but explicit)
         assert!(
             err.to_lowercase().contains("parse") || err.to_lowercase().contains("missing"),
             "error should indicate a parse/missing-field problem: {err}"
+        );
+        assert!(
+            err.contains(tmp.path().to_str().unwrap()),
+            "parse error should contain file path (#54): {err}"
         );
     }
 
@@ -1622,6 +1671,253 @@ mod tests {
         assert!(
             with_ver.validate().is_ok(),
             "version: 1 should not cause an error"
+        );
+    }
+
+    // =====================================================================
+    // #52 — GlobalConfig::from_file calls validate()
+    // =====================================================================
+
+    #[test]
+    fn test_global_config_validate_keep_zero_fails() {
+        // snapshots.keep = 0 must fail at load time now that from_file calls validate()
+        let config = GlobalConfig {
+            snapshots: Some(SnapshotRetentionConfig {
+                keep: 0,
+                prefix: "deploy".to_string(),
+            }),
+        };
+        let err = config.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("keep") || err.contains("0"),
+            "error should mention keep=0: {err}"
+        );
+    }
+
+    #[test]
+    fn test_global_from_file_invalid_keep_zero_fails_at_load() {
+        use std::io::Write;
+        let mut tmp = tempfile::NamedTempFile::new().unwrap();
+        write!(tmp, r#"{{"snapshots": {{"keep": 0, "prefix": "deploy"}}}}"#).unwrap();
+        let err = GlobalConfig::from_file(tmp.path()).unwrap_err().to_string();
+        assert!(
+            err.contains("keep") || err.contains("0"),
+            "from_file error should mention keep=0: {err}"
+        );
+        assert!(
+            err.contains(tmp.path().to_str().unwrap()),
+            "from_file validation error should contain file path: {err}"
+        );
+    }
+
+    #[test]
+    fn test_global_from_file_valid_config_loads() {
+        use std::io::Write;
+        let mut tmp = tempfile::NamedTempFile::new().unwrap();
+        write!(tmp, r#"{{"snapshots": {{"keep": 3, "prefix": "deploy"}}}}"#).unwrap();
+        let config = GlobalConfig::from_file(tmp.path()).unwrap();
+        let snap = config.snapshots.unwrap();
+        assert_eq!(snap.keep, 3);
+    }
+
+    #[test]
+    fn test_global_from_file_parse_error_contains_path() {
+        use std::io::Write;
+        let mut tmp = tempfile::NamedTempFile::new().unwrap();
+        write!(tmp, r#"not json at all"#).unwrap();
+        let err = GlobalConfig::from_file(tmp.path()).unwrap_err().to_string();
+        assert!(
+            err.contains(tmp.path().to_str().unwrap()),
+            "parse error should contain file path (#54): {err}"
+        );
+    }
+
+    // =====================================================================
+    // #53 — BtrfsConfig subvolume path constraints
+    // =====================================================================
+
+    #[test]
+    fn test_subvolume_empty_path_is_invalid() {
+        let sv = SubvolumeConfig {
+            path: String::new(),
+            owner: "root".into(),
+            group: "root".into(),
+        };
+        let err = sv.validate().unwrap_err().to_string();
+        assert!(err.contains("path"), "error should mention 'path': {err}");
+    }
+
+    #[test]
+    fn test_subvolume_relative_path_is_invalid() {
+        let sv = SubvolumeConfig {
+            path: "relative/path".into(),
+            owner: "root".into(),
+            group: "root".into(),
+        };
+        let err = sv.validate().unwrap_err().to_string();
+        assert!(err.contains("path"), "error should mention 'path': {err}");
+        assert!(
+            err.contains("absolute"),
+            "error should mention 'absolute': {err}"
+        );
+    }
+
+    #[test]
+    fn test_subvolume_dotdot_path_is_invalid() {
+        // paths containing ".." are caught by the absolute-path check because
+        // they would still start with "/" — the real danger is a relative dotdot
+        // like "../escape" which the non-slash-prefix check catches
+        let sv = SubvolumeConfig {
+            path: "../escape".into(),
+            owner: "root".into(),
+            group: "root".into(),
+        };
+        let err = sv.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("path"),
+            "relative dotdot path should be rejected: {err}"
+        );
+    }
+
+    #[test]
+    fn test_subvolume_whitespace_only_path_is_invalid() {
+        let sv = SubvolumeConfig {
+            path: "   ".into(),
+            owner: "root".into(),
+            group: "root".into(),
+        };
+        let err = sv.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("path"),
+            "whitespace-only path should be rejected: {err}"
+        );
+    }
+
+    #[test]
+    fn test_subvolume_empty_owner_is_invalid() {
+        let sv = SubvolumeConfig {
+            path: "/btrfs/app".into(),
+            owner: String::new(),
+            group: "root".into(),
+        };
+        let err = sv.validate().unwrap_err().to_string();
+        assert!(err.contains("owner"), "error should mention 'owner': {err}");
+    }
+
+    #[test]
+    fn test_subvolume_empty_group_is_invalid() {
+        let sv = SubvolumeConfig {
+            path: "/btrfs/app".into(),
+            owner: "root".into(),
+            group: String::new(),
+        };
+        let err = sv.validate().unwrap_err().to_string();
+        assert!(err.contains("group"), "error should mention 'group': {err}");
+    }
+
+    #[test]
+    fn test_subvolume_valid_absolute_path_passes() {
+        let sv = SubvolumeConfig {
+            path: "/btrfs/app".into(),
+            owner: "deploy".into(),
+            group: "deploy".into(),
+        };
+        assert!(sv.validate().is_ok());
+    }
+
+    #[test]
+    fn test_btrfs_validate_propagates_subvolume_errors() {
+        let cfg = BtrfsConfig {
+            subvolumes: vec![SubvolumeConfig {
+                path: "relative/bad".into(),
+                owner: "root".into(),
+                group: "root".into(),
+            }],
+            snapshots: SnapshotRetentionConfig::default(),
+        };
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("path"),
+            "BtrfsConfig::validate should propagate subvolume path error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_project_btrfs_relative_subvolume_path_rejected_via_from_file() {
+        use std::io::Write;
+        let mut tmp = tempfile::NamedTempFile::new().unwrap();
+        write!(
+            tmp,
+            r#"{{
+                "path": "/btrfs/app",
+                "version": 1,
+                "btrfs": {{
+                    "subvolumes": [{{"path": "relative/bad"}}]
+                }}
+            }}"#
+        )
+        .unwrap();
+        let err = ProjectConfig::from_file(tmp.path())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("path"),
+            "relative subvolume path should be rejected: {err}"
+        );
+    }
+
+    #[test]
+    fn test_project_btrfs_empty_subvolume_path_rejected_via_from_file() {
+        use std::io::Write;
+        let mut tmp = tempfile::NamedTempFile::new().unwrap();
+        write!(
+            tmp,
+            r#"{{
+                "path": "/btrfs/app",
+                "version": 1,
+                "btrfs": {{
+                    "subvolumes": [{{"path": ""}}]
+                }}
+            }}"#
+        )
+        .unwrap();
+        let err = ProjectConfig::from_file(tmp.path())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("path"),
+            "empty subvolume path should be rejected: {err}"
+        );
+    }
+
+    // =====================================================================
+    // #54 — parse errors include file path
+    // =====================================================================
+
+    #[test]
+    fn test_node_parse_error_contains_path() {
+        use std::io::Write;
+        let mut tmp = tempfile::NamedTempFile::new().unwrap();
+        // `host` and `user` are required fields; omitting them yields a parse error
+        write!(tmp, r#"{{"port": 22}}"#).unwrap();
+        let err = NodeConfig::from_file(tmp.path()).unwrap_err().to_string();
+        assert!(
+            err.contains(tmp.path().to_str().unwrap()),
+            "NodeConfig parse error should contain file path: {err}"
+        );
+    }
+
+    #[test]
+    fn test_project_parse_error_contains_path() {
+        use std::io::Write;
+        let mut tmp = tempfile::NamedTempFile::new().unwrap();
+        write!(tmp, r#"{{totally: invalid json}}"#).unwrap();
+        let err = ProjectConfig::from_file(tmp.path())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains(tmp.path().to_str().unwrap()),
+            "ProjectConfig parse error should contain file path: {err}"
         );
     }
 }
