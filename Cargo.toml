@@ -20,6 +20,7 @@ chrono = { version = "0.4", features = ["serde"] }
 tempfile = "3"
 shlex = "1"
 base64 = "0.22"
+sha2 = "0.10"
 
 [dev-dependencies]
 assert_cmd = "2"
