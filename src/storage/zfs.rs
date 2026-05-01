@@ -290,18 +290,23 @@ impl StorageManager for ZfsManager<'_> {
 
         let prefix = &self.snapshots.prefix;
 
-        // List ALL snapshots for this dataset (oldest-first via -s creation).
+        // List snapshots for the exact target dataset only (oldest-first via -s creation).
+        // Do NOT use -r: that would recurse into child datasets and include their snapshots,
+        // which are irrelevant to `zfs rollback -r` (which only destroys intermediate
+        // snapshots of the same dataset, never child-dataset snapshots).
         let name_quoted = shlex::try_quote(dataset).unwrap_or(std::borrow::Cow::Borrowed(dataset));
-        let list_cmd = format!("sudo zfs list -t snapshot -H -o name -s creation -r {name_quoted}");
+        let list_cmd = format!("sudo zfs list -t snapshot -H -o name -s creation {name_quoted}");
         let list_output = self
             .ssh
             .run_remote(&list_cmd, true, true)
             .unwrap_or_default();
 
+        // Filter to exact target dataset in case ZFS returns unrelated lines.
+        let target_dataset_prefix = format!("{dataset}@");
         let all_snapshots: Vec<&str> = list_output
             .lines()
             .map(str::trim)
-            .filter(|l| !l.is_empty())
+            .filter(|l| !l.is_empty() && l.starts_with(target_dataset_prefix.as_str()))
             .collect();
 
         // Find snapshots that appear *after* the target — these are the ones `-r` will destroy.
@@ -922,6 +927,59 @@ mod tests {
         assert!(
             list_cmd.contains("zfs list"),
             "first call should be the list pre-check: {list_cmd}"
+        );
+    }
+
+    // ── Issue #74: pre-check must ignore child-dataset snapshots ─────────────
+
+    #[test]
+    fn rollback_precheck_ignores_child_dataset_snapshots() {
+        // Scenario: pool/app has one snapshot (our target). A child dataset
+        // pool/app/uploads has a newer snapshot with a foreign prefix. Without the
+        // fix the old -r flag would include pool/app/uploads@backup-daily-... in
+        // the pre-check output, trip the foreign-prefix guard, and refuse a
+        // perfectly valid rollback.
+        //
+        // With the fix: no -r on the list command, and we filter by `pool/app@`
+        // prefix, so child-dataset lines are excluded even if a buggy ZFS leaks
+        // them into the output.
+        //
+        // The mock output deliberately contains a child-dataset snapshot to verify
+        // the filter is in place.
+        let list_output = concat!(
+            "pool/app@deploy-abc-20240101T000000\n",
+            // child dataset snapshot with foreign prefix — must be ignored:
+            "pool/app/uploads@backup-daily-20240102T000000\n",
+        );
+        let (ssh, calls) = mock_ssh_client(vec![
+            ok(list_output), // pre-check (no -r, but mock simulates old leaky output)
+            ok(""),          // zfs rollback -r
+        ]);
+        let mgr = ZfsManager::new(&ssh, vec![], None);
+        // Target is the only pool/app snapshot; the child line must not block it.
+        let result = mgr.rollback("pool/app@deploy-abc-20240101T000000");
+        assert!(
+            result.is_ok(),
+            "child-dataset foreign-prefix snapshot must not block rollback: {result:?}"
+        );
+        let recorded = calls.lock().unwrap();
+        // pre-check list + rollback = 2 calls
+        assert_eq!(
+            recorded.len(),
+            2,
+            "expected 2 calls (pre-check + rollback): got {}",
+            recorded.len()
+        );
+        // Verify the list command does NOT contain -r
+        let list_cmd = recorded[0].last().unwrap();
+        assert!(
+            !list_cmd.contains(" -r ") && !list_cmd.ends_with(" -r"),
+            "pre-check list command must not use -r flag: {list_cmd}"
+        );
+        let rollback_cmd = recorded[1].last().unwrap();
+        assert!(
+            rollback_cmd.contains("zfs rollback -r"),
+            "rollback command should still use -r: {rollback_cmd}"
         );
     }
 
