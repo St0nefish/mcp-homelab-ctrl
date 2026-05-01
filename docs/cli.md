@@ -240,6 +240,131 @@ homelab-deploy unlock-secrets --key "base64..."
 git-crypt export-key /tmp/key && base64 < /tmp/key && rm /tmp/key
 ```
 
+### rollback
+
+Roll back a project to its previous snapshot.
+
+```bash
+homelab-deploy rollback <node> <project> [options]
+```
+
+**Arguments:**
+
+| Argument | Description |
+|----------|-------------|
+| `node` | Node name |
+| `project` | Project name |
+
+**Options:**
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `--to SNAPSHOT` | most recent | Specific snapshot identifier to roll back to |
+| `--list` | false | List available snapshots and exit (no rollback) |
+| `--dry-run` | false | Show what would be done without making changes |
+| `--yes` | false | Skip the confirmation prompt |
+| `--ssh-key PATH` | SSH agent | Path to SSH private key file |
+| `--no-strict-host-check` | false | Disable SSH strict host key checking |
+| `--base-dir PATH` | cwd | Base directory containing `nodes/` |
+
+**Examples:**
+
+```bash
+# Roll back myapp to its most recent snapshot
+homelab-deploy rollback myserver myapp
+
+# Roll back to a specific snapshot
+homelab-deploy rollback myserver myapp --to pool/srv@deploy-abc-20260430T150000
+
+# List available snapshots
+homelab-deploy rollback myserver myapp --list
+
+# Dry run (preview only)
+homelab-deploy rollback myserver myapp --dry-run
+
+# Skip confirmation
+homelab-deploy rollback myserver myapp --yes
+```
+
+### status
+
+Show deployment status (container health) for one or all projects on a node.
+
+```bash
+homelab-deploy status <node> [project] [options]
+```
+
+**Arguments:**
+
+| Argument | Description |
+|----------|-------------|
+| `node` | Node name |
+| `project` | (optional) Project name; omit for all projects |
+
+**Options:**
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `--json` | false | Emit JSON output |
+| `--ssh-key PATH` | SSH agent | Path to SSH private key file |
+| `--no-strict-host-check` | false | Disable SSH strict host key checking |
+| `--base-dir PATH` | cwd | Base directory containing `nodes/` |
+
+**Examples:**
+
+```bash
+# Show all projects on a node
+homelab-deploy status myserver
+
+# Show one project
+homelab-deploy status myserver myapp
+
+# JSON output for CI/scripts
+homelab-deploy status myserver --json
+```
+
+**Output (text):**
+
+```text
+node: myserver
+  myapp                healthy    3/3
+  postgres             unhealthy  0/1
+```
+
+### list-deployments
+
+List deployment snapshots for a project.
+
+```bash
+homelab-deploy list-deployments <node> <project> [options]
+```
+
+**Arguments:**
+
+| Argument | Description |
+|----------|-------------|
+| `node` | Node name |
+| `project` | Project name |
+
+**Options:**
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `--limit N` | all | Maximum number of entries to show (newest first) |
+| `--ssh-key PATH` | SSH agent | Path to SSH private key file |
+| `--no-strict-host-check` | false | Disable SSH strict host key checking |
+| `--base-dir PATH` | cwd | Base directory containing `nodes/` |
+
+**Examples:**
+
+```bash
+# List all snapshots
+homelab-deploy list-deployments myserver myapp
+
+# Show the 10 most recent
+homelab-deploy list-deployments myserver myapp --limit 10
+```
+
 ## Exit Codes
 
 | Code | Meaning |
@@ -251,6 +376,7 @@ git-crypt export-key /tmp/key && base64 < /tmp/key && rm /tmp/key
 
 | Variable | Command | Description |
 |----------|---------|-------------|
+| `NO_COLOR` | all | Set to any non-empty value to disable colored output (per [no-color.org](https://no-color.org/)) |
 | `SSH_KEY` | `setup-ssh` | SSH private key content |
 | `SSH_AUTH_SOCK` | all | SSH agent socket path |
 | `GIT_CRYPT_KEY` | `unlock-secrets` | Base64-encoded git-crypt key |

@@ -66,6 +66,10 @@ impl StorageManager for DirectoryStorageManager<'_> {
     fn snapshot_prefix(&self) -> &str {
         ""
     }
+
+    fn list_snapshots_for_prefix(&self, _prefix: &str) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 #[cfg(test)]

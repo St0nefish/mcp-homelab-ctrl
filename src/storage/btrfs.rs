@@ -501,6 +501,13 @@ impl StorageManager for BtrfsManager<'_> {
     fn snapshot_prefix(&self) -> &str {
         &self.snapshots.prefix
     }
+
+    fn list_snapshots_for_prefix(&self, prefix: &str) -> Vec<String> {
+        self.subvolumes
+            .iter()
+            .flat_map(|sv| self.list_snapshots(&sv.path, prefix))
+            .collect()
+    }
 }
 
 #[cfg(test)]

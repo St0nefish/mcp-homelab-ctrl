@@ -8,6 +8,7 @@ use crate::error::DeployerError;
 use crate::node_deployment::NodeDeployer;
 use crate::output;
 use crate::run_config::RunConfig;
+use crate::ssh::SshClient;
 use crate::validation;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -20,13 +21,8 @@ pub struct Cli {
     #[arg(short = 'v', long = "verbose", action = clap::ArgAction::Count, global = true)]
     pub verbose: u8,
 
-    /// Disable colored output (also honoured via NO_COLOR env var).
-    #[arg(
-        long = "no-color",
-        global = true,
-        env = "NO_COLOR",
-        default_value_t = false
-    )]
+    /// Disable colored output (also honoured via NO_COLOR env var with any non-empty value).
+    #[arg(long = "no-color", global = true, default_value_t = false)]
     pub no_color: bool,
 
     #[command(subcommand)]
@@ -81,6 +77,73 @@ pub enum Commands {
         #[arg(long, hide = true)]
         ssh_dir: Option<PathBuf>,
         /// Base directory containing nodes/ (used to locate deploy.json files)
+        #[arg(long, value_name = "DIR")]
+        base_dir: Option<PathBuf>,
+    },
+    /// Roll back a project to its previous snapshot
+    Rollback {
+        /// Node name
+        node: String,
+        /// Project name
+        project: String,
+        /// Roll back to a specific snapshot (default: most recent)
+        #[arg(long, value_name = "SNAPSHOT")]
+        to: Option<String>,
+        /// List available snapshots without rolling back
+        #[arg(long)]
+        list: bool,
+        /// Show what would be done without making changes
+        #[arg(long)]
+        dry_run: bool,
+        /// Skip confirmation prompt
+        #[arg(long)]
+        yes: bool,
+        /// Path to SSH private key file
+        #[arg(long = "ssh-key", value_name = "FILE")]
+        ssh_key: Option<PathBuf>,
+        /// Disable SSH strict host key checking
+        #[arg(long = "no-strict-host-check")]
+        no_strict_host_check: bool,
+        /// Base directory containing nodes/
+        #[arg(long, value_name = "DIR")]
+        base_dir: Option<PathBuf>,
+    },
+    /// Show deployment status (container health) for a project or all projects on a node
+    Status {
+        /// Node name
+        node: String,
+        /// Project name (omit to show all projects on the node)
+        project: Option<String>,
+        /// Emit JSON output suitable for CI/scripts
+        #[arg(long)]
+        json: bool,
+        /// Path to SSH private key file
+        #[arg(long = "ssh-key", value_name = "FILE")]
+        ssh_key: Option<PathBuf>,
+        /// Disable SSH strict host key checking
+        #[arg(long = "no-strict-host-check")]
+        no_strict_host_check: bool,
+        /// Base directory containing nodes/
+        #[arg(long, value_name = "DIR")]
+        base_dir: Option<PathBuf>,
+    },
+    /// List deployment snapshots for a project
+    #[command(name = "list-deployments")]
+    ListDeployments {
+        /// Node name
+        node: String,
+        /// Project name
+        project: String,
+        /// Maximum number of entries to show (default: all)
+        #[arg(long, value_name = "N")]
+        limit: Option<usize>,
+        /// Path to SSH private key file
+        #[arg(long = "ssh-key", value_name = "FILE")]
+        ssh_key: Option<PathBuf>,
+        /// Disable SSH strict host key checking
+        #[arg(long = "no-strict-host-check")]
+        no_strict_host_check: bool,
+        /// Base directory containing nodes/
         #[arg(long, value_name = "DIR")]
         base_dir: Option<PathBuf>,
     },
@@ -167,11 +230,18 @@ fn resolve_pull(pull: bool, no_pull: bool) -> Option<bool> {
 }
 
 pub fn run() -> Result<(), DeployerError> {
+    // Check NO_COLOR before clap parses argv. The NO_COLOR convention treats any
+    // non-empty value as "disable color", so we cannot use clap's env binding
+    // (which would try to parse the value as a bool and fail for "1" or "yes").
+    let no_color_from_env = std::env::var("NO_COLOR")
+        .map(|v| !v.is_empty())
+        .unwrap_or(false);
+
     let cli = Cli::parse();
 
     // Apply global flags before doing any work.
     output::set_verbosity(cli.verbose);
-    output::init_color(cli.no_color);
+    output::init_color(cli.no_color || no_color_from_env);
 
     match cli.command {
         Commands::Deploy { command } => match command {
@@ -542,7 +612,310 @@ pub fn run() -> Result<(), DeployerError> {
             output::log_success(&format!("SSH setup complete for {} node(s)", nodes.len()));
             Ok(())
         }
+        Commands::Rollback {
+            node,
+            project,
+            to,
+            list,
+            dry_run,
+            yes,
+            ssh_key,
+            no_strict_host_check,
+            base_dir,
+        } => {
+            let (ssh, node_config, project_config) = build_ssh_client(
+                &node,
+                &project,
+                base_dir.as_deref(),
+                ssh_key.as_deref(),
+                !no_strict_host_check,
+            )?;
+
+            let storage = crate::storage::create_storage_manager(&project_config, &ssh);
+
+            let prefix = storage
+                .as_ref()
+                .map(|s| s.snapshot_prefix().to_string())
+                .unwrap_or_else(|| "deploy".to_string());
+
+            if list {
+                let snapshots = storage
+                    .as_ref()
+                    .map(|s| s.list_snapshots_for_prefix(&prefix))
+                    .unwrap_or_default();
+                if snapshots.is_empty() {
+                    output::log_info(&format!("No snapshots found for {node}/{project}"));
+                } else {
+                    for snap in &snapshots {
+                        println!("{snap}");
+                    }
+                }
+                return Ok(());
+            }
+
+            let snapshots = storage
+                .as_ref()
+                .map(|s| s.list_snapshots_for_prefix(&prefix))
+                .unwrap_or_default();
+
+            let snapshot_id = if let Some(id) = to {
+                id
+            } else {
+                match snapshots.last() {
+                    Some(s) => s.clone(),
+                    None => {
+                        return Err(DeployerError::Deployment(format!(
+                            "No snapshots found for {node}/{project} (prefix: {prefix})"
+                        )));
+                    }
+                }
+            };
+
+            if dry_run {
+                output::log_info(&format!(
+                    "[DRY RUN] Would roll back {node}/{project} to snapshot: {snapshot_id}"
+                ));
+                return Ok(());
+            }
+
+            if !yes {
+                eprint!("Roll back {}/{} to {}? [y/N] ", node, project, snapshot_id);
+                let mut input = String::new();
+                std::io::stdin()
+                    .read_line(&mut input)
+                    .map_err(DeployerError::Io)?;
+                if !input.trim().eq_ignore_ascii_case("y") {
+                    output::log_info("Rollback cancelled");
+                    return Ok(());
+                }
+            }
+
+            output::log_step(&format!(
+                "Rolling back {node}/{project} to {snapshot_id}..."
+            ));
+
+            let _ = node_config; // used for SSH construction
+            if let Some(sm) = storage {
+                sm.rollback(&snapshot_id)?;
+            } else {
+                return Err(DeployerError::Deployment(format!(
+                    "No snapshot storage configured for {node}/{project}"
+                )));
+            }
+
+            let deploy_path = &project_config.path;
+            let docker = crate::docker::DockerComposeClient::new(&ssh, deploy_path);
+            docker.up(&project_config.services)?;
+
+            output::log_success(&format!(
+                "Rollback complete: {node}/{project} is now at {snapshot_id}"
+            ));
+            Ok(())
+        }
+        Commands::Status {
+            node,
+            project,
+            json,
+            ssh_key,
+            no_strict_host_check,
+            base_dir,
+        } => {
+            let root = base_dir
+                .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+
+            let node_config_path = root.join(format!("nodes/{node}/deploy.json"));
+            if !node_config_path.exists() {
+                return Err(DeployerError::Deployment(format!(
+                    "Node config not found: {}",
+                    node_config_path.display()
+                )));
+            }
+            let node_config = crate::config::NodeConfig::from_file(&node_config_path)?;
+            let ssh_host = node_config.host.as_str();
+            let ssh = SshClient::new(
+                ssh_host,
+                &node_config.user,
+                node_config.port,
+                ssh_key.as_deref(),
+                !no_strict_host_check,
+            );
+
+            let projects_to_query: Vec<String> = if let Some(ref p) = project {
+                vec![p.clone()]
+            } else {
+                discover_projects(&root, &node)
+            };
+
+            let mut rows: Vec<StatusRow> = Vec::new();
+
+            for proj in &projects_to_query {
+                let project_config_path = root.join(format!("nodes/{node}/{proj}/deploy.json"));
+                let deploy_path = if project_config_path.exists() {
+                    crate::config::ProjectConfig::from_file(&project_config_path)
+                        .map(|c| c.path)
+                        .unwrap_or_else(|_| format!("/srv/{proj}"))
+                } else {
+                    format!("/srv/{proj}")
+                };
+
+                let docker = crate::docker::DockerComposeClient::new(&ssh, &deploy_path);
+                let states = docker.get_container_states();
+
+                let total = states.len();
+                let running = states.values().filter(|c| c.state == "running").count();
+                let health = if total == 0 {
+                    "no containers".to_string()
+                } else if running == total {
+                    "healthy".to_string()
+                } else {
+                    "unhealthy".to_string()
+                };
+
+                rows.push(StatusRow {
+                    node: node.clone(),
+                    project: proj.clone(),
+                    health,
+                    running,
+                    total,
+                });
+            }
+
+            if json {
+                let json_val = serde_json::to_string_pretty(&rows).map_err(|e| {
+                    DeployerError::Deployment(format!("JSON serialization failed: {e}"))
+                })?;
+                println!("{json_val}");
+            } else {
+                println!("node: {node}");
+                for row in &rows {
+                    println!(
+                        "  {:<20} {:<10} {}/{}",
+                        row.project, row.health, row.running, row.total
+                    );
+                }
+            }
+            Ok(())
+        }
+        Commands::ListDeployments {
+            node,
+            project,
+            limit,
+            ssh_key,
+            no_strict_host_check,
+            base_dir,
+        } => {
+            let (ssh, _node_config, project_config) = build_ssh_client(
+                &node,
+                &project,
+                base_dir.as_deref(),
+                ssh_key.as_deref(),
+                !no_strict_host_check,
+            )?;
+
+            let storage = crate::storage::create_storage_manager(&project_config, &ssh);
+            let prefix = storage
+                .as_ref()
+                .map(|s| s.snapshot_prefix().to_string())
+                .unwrap_or_else(|| "deploy".to_string());
+
+            let mut snapshots: Vec<String> = storage
+                .as_ref()
+                .map(|s| s.list_snapshots_for_prefix(&prefix))
+                .unwrap_or_default();
+
+            // Newest first
+            snapshots.reverse();
+
+            if let Some(n) = limit {
+                snapshots.truncate(n);
+            }
+
+            if snapshots.is_empty() {
+                output::log_info(&format!(
+                    "No deployments found for {node}/{project} (prefix: {prefix})"
+                ));
+            } else {
+                for snap in &snapshots {
+                    println!("{snap}");
+                }
+            }
+            Ok(())
+        }
     }
+}
+
+#[derive(serde::Serialize)]
+struct StatusRow {
+    node: String,
+    project: String,
+    health: String,
+    running: usize,
+    total: usize,
+}
+
+/// Build an SSH client and load node/project configs from disk.
+fn build_ssh_client(
+    node: &str,
+    project: &str,
+    base_dir: Option<&std::path::Path>,
+    ssh_key: Option<&std::path::Path>,
+    strict_host_checking: bool,
+) -> Result<
+    (
+        SshClient,
+        crate::config::NodeConfig,
+        crate::config::ProjectConfig,
+    ),
+    DeployerError,
+> {
+    let root = base_dir
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+
+    let node_config_path = root.join(format!("nodes/{node}/deploy.json"));
+    if !node_config_path.exists() {
+        return Err(DeployerError::Deployment(format!(
+            "Node config not found: {}",
+            node_config_path.display()
+        )));
+    }
+    let project_config_path = root.join(format!("nodes/{node}/{project}/deploy.json"));
+    if !project_config_path.exists() {
+        return Err(DeployerError::Deployment(format!(
+            "Project config not found: {}",
+            project_config_path.display()
+        )));
+    }
+
+    let node_config = crate::config::NodeConfig::from_file(&node_config_path)?;
+    let project_config = crate::config::ProjectConfig::from_file(&project_config_path)?;
+
+    let ssh = SshClient::new(
+        &node_config.host,
+        &node_config.user,
+        node_config.port,
+        ssh_key,
+        strict_host_checking,
+    );
+    Ok((ssh, node_config, project_config))
+}
+
+/// Discover project names under `nodes/{node}/`.
+fn discover_projects(root: &std::path::Path, node: &str) -> Vec<String> {
+    let node_dir = root.join(format!("nodes/{node}"));
+    let mut projects = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(&node_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() && path.join("deploy.json").exists() {
+                if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                    projects.push(name.to_string());
+                }
+            }
+        }
+    }
+    projects.sort();
+    projects
 }
 
 fn dirs_or_home() -> PathBuf {
@@ -850,6 +1223,284 @@ mod tests {
         match cli.command {
             Commands::UnlockSecrets => {}
             _ => panic!("expected UnlockSecrets"),
+        }
+    }
+
+    // =========================================================================
+    // #46: NO_COLOR env semantics
+    // =========================================================================
+
+    /// The helper inline that mirrors what run() does for NO_COLOR.
+    fn no_color_from_env_var(value: Option<&str>) -> bool {
+        match value {
+            Some(v) => !v.is_empty(),
+            None => false,
+        }
+    }
+
+    #[test]
+    fn no_color_env_nonempty_disables_color() {
+        assert!(no_color_from_env_var(Some("1")));
+        assert!(no_color_from_env_var(Some("true")));
+        assert!(no_color_from_env_var(Some("anything")));
+        assert!(no_color_from_env_var(Some("0")));
+    }
+
+    #[test]
+    fn no_color_env_empty_does_not_disable_color() {
+        assert!(!no_color_from_env_var(Some("")));
+    }
+
+    #[test]
+    fn no_color_env_absent_does_not_disable_color() {
+        assert!(!no_color_from_env_var(None));
+    }
+
+    /// The clap --no-color flag parses cleanly even when NO_COLOR=1 is set in
+    /// the environment (because we removed the env binding).
+    #[test]
+    fn no_color_env_value_1_does_not_break_clap_parse() {
+        use clap::Parser;
+        unsafe { std::env::set_var("NO_COLOR", "1") };
+        let result = Cli::try_parse_from(["homelab-deploy", "validate", "n", "p"]);
+        unsafe { std::env::remove_var("NO_COLOR") };
+        assert!(
+            result.is_ok(),
+            "NO_COLOR=1 must not cause clap parse failure"
+        );
+        // The flag itself is false because the env binding was removed; the
+        // env-based disable is done separately in run().
+        assert!(!result.unwrap().no_color);
+    }
+
+    #[test]
+    fn no_color_flag_explicit_overrides_env_absent() {
+        use clap::Parser;
+        let cli = Cli::try_parse_from([
+            "homelab-deploy",
+            "--no-color",
+            "validate",
+            "mynode",
+            "myproject",
+        ])
+        .expect("parse");
+        assert!(cli.no_color, "--no-color flag must set no_color=true");
+    }
+
+    // =========================================================================
+    // #55: rollback subcommand arg parsing
+    // =========================================================================
+
+    #[test]
+    fn rollback_basic_args_parse() {
+        use clap::Parser;
+        let cli = Cli::try_parse_from(["homelab-deploy", "rollback", "mynode", "myproject"])
+            .expect("parse rollback");
+        match cli.command {
+            Commands::Rollback {
+                node,
+                project,
+                to,
+                list,
+                dry_run,
+                yes,
+                ..
+            } => {
+                assert_eq!(node, "mynode");
+                assert_eq!(project, "myproject");
+                assert!(to.is_none());
+                assert!(!list);
+                assert!(!dry_run);
+                assert!(!yes);
+            }
+            _ => panic!("expected Rollback"),
+        }
+    }
+
+    #[test]
+    fn rollback_to_flag_parses() {
+        use clap::Parser;
+        let cli = Cli::try_parse_from([
+            "homelab-deploy",
+            "rollback",
+            "mynode",
+            "myproject",
+            "--to",
+            "pool/test@deploy-abc-20260101T000000",
+        ])
+        .expect("parse rollback --to");
+        match cli.command {
+            Commands::Rollback { to, .. } => {
+                assert_eq!(to.as_deref(), Some("pool/test@deploy-abc-20260101T000000"));
+            }
+            _ => panic!("expected Rollback"),
+        }
+    }
+
+    #[test]
+    fn rollback_list_flag_parses() {
+        use clap::Parser;
+        let cli = Cli::try_parse_from([
+            "homelab-deploy",
+            "rollback",
+            "mynode",
+            "myproject",
+            "--list",
+        ])
+        .expect("parse rollback --list");
+        match cli.command {
+            Commands::Rollback { list, .. } => assert!(list),
+            _ => panic!("expected Rollback"),
+        }
+    }
+
+    #[test]
+    fn rollback_dry_run_and_yes_flags_parse() {
+        use clap::Parser;
+        let cli = Cli::try_parse_from([
+            "homelab-deploy",
+            "rollback",
+            "mynode",
+            "myproject",
+            "--dry-run",
+            "--yes",
+        ])
+        .expect("parse rollback --dry-run --yes");
+        match cli.command {
+            Commands::Rollback { dry_run, yes, .. } => {
+                assert!(dry_run);
+                assert!(yes);
+            }
+            _ => panic!("expected Rollback"),
+        }
+    }
+
+    // =========================================================================
+    // #56: status subcommand arg parsing and status output formatting
+    // =========================================================================
+
+    #[test]
+    fn status_basic_args_parse() {
+        use clap::Parser;
+        let cli =
+            Cli::try_parse_from(["homelab-deploy", "status", "mynode"]).expect("parse status");
+        match cli.command {
+            Commands::Status {
+                node,
+                project,
+                json,
+                ..
+            } => {
+                assert_eq!(node, "mynode");
+                assert!(project.is_none());
+                assert!(!json);
+            }
+            _ => panic!("expected Status"),
+        }
+    }
+
+    #[test]
+    fn status_with_project_parses() {
+        use clap::Parser;
+        let cli = Cli::try_parse_from(["homelab-deploy", "status", "mynode", "myproject"])
+            .expect("parse status with project");
+        match cli.command {
+            Commands::Status { node, project, .. } => {
+                assert_eq!(node, "mynode");
+                assert_eq!(project.as_deref(), Some("myproject"));
+            }
+            _ => panic!("expected Status"),
+        }
+    }
+
+    #[test]
+    fn status_json_flag_parses() {
+        use clap::Parser;
+        let cli = Cli::try_parse_from(["homelab-deploy", "status", "mynode", "--json"])
+            .expect("parse status --json");
+        match cli.command {
+            Commands::Status { json, .. } => assert!(json),
+            _ => panic!("expected Status"),
+        }
+    }
+
+    /// Verify StatusRow serializes to the expected JSON shape.
+    #[test]
+    fn status_row_json_shape() {
+        let row = StatusRow {
+            node: "bravo".to_string(),
+            project: "myapp".to_string(),
+            health: "healthy".to_string(),
+            running: 3,
+            total: 3,
+        };
+        let json = serde_json::to_string(&row).unwrap();
+        assert!(json.contains("\"node\":\"bravo\""), "{json}");
+        assert!(json.contains("\"project\":\"myapp\""), "{json}");
+        assert!(json.contains("\"health\":\"healthy\""), "{json}");
+        assert!(json.contains("\"running\":3"), "{json}");
+        assert!(json.contains("\"total\":3"), "{json}");
+    }
+
+    /// discover_projects returns sorted project names that have a deploy.json.
+    #[test]
+    fn discover_projects_returns_sorted_project_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for proj in ["zebra", "alpha", "beta"] {
+            let proj_dir = root.join(format!("nodes/mynode/{proj}"));
+            std::fs::create_dir_all(&proj_dir).unwrap();
+            std::fs::write(proj_dir.join("deploy.json"), r#"{"path":"/srv/test"}"#).unwrap();
+        }
+        // This dir has no deploy.json — should be excluded.
+        std::fs::create_dir_all(root.join("nodes/mynode/nodeploy")).unwrap();
+
+        let found = discover_projects(root, "mynode");
+        assert_eq!(found, vec!["alpha", "beta", "zebra"]);
+    }
+
+    // =========================================================================
+    // #57: list-deployments subcommand arg parsing
+    // =========================================================================
+
+    #[test]
+    fn list_deployments_basic_args_parse() {
+        use clap::Parser;
+        let cli =
+            Cli::try_parse_from(["homelab-deploy", "list-deployments", "mynode", "myproject"])
+                .expect("parse list-deployments");
+        match cli.command {
+            Commands::ListDeployments {
+                node,
+                project,
+                limit,
+                ..
+            } => {
+                assert_eq!(node, "mynode");
+                assert_eq!(project, "myproject");
+                assert!(limit.is_none());
+            }
+            _ => panic!("expected ListDeployments"),
+        }
+    }
+
+    #[test]
+    fn list_deployments_limit_flag_parses() {
+        use clap::Parser;
+        let cli = Cli::try_parse_from([
+            "homelab-deploy",
+            "list-deployments",
+            "mynode",
+            "myproject",
+            "--limit",
+            "5",
+        ])
+        .expect("parse list-deployments --limit 5");
+        match cli.command {
+            Commands::ListDeployments { limit, .. } => {
+                assert_eq!(limit, Some(5));
+            }
+            _ => panic!("expected ListDeployments"),
         }
     }
 }

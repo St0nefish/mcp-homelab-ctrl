@@ -13,6 +13,8 @@ pub trait StorageManager {
     fn cleanup(&self, prefix: &str, keep: u32) -> Result<u32, DeployerError>;
     fn supports_snapshots(&self) -> bool;
     fn snapshot_prefix(&self) -> &str;
+    /// List snapshot identifiers for the given prefix, oldest-first.
+    fn list_snapshots_for_prefix(&self, prefix: &str) -> Vec<String>;
 }
 
 pub fn create_storage_manager<'a>(

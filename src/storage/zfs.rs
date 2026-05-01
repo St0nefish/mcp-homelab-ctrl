@@ -416,6 +416,13 @@ impl StorageManager for ZfsManager<'_> {
     fn snapshot_prefix(&self) -> &str {
         &self.snapshots.prefix
     }
+
+    fn list_snapshots_for_prefix(&self, prefix: &str) -> Vec<String> {
+        self.datasets
+            .iter()
+            .flat_map(|ds| self.list_snapshots(&ds.name, prefix))
+            .collect()
+    }
 }
 
 #[cfg(test)]
