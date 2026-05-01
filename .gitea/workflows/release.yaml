@@ -221,7 +221,16 @@ jobs:
   integration-tests:
     runs-on: ubuntu-latest
     needs: [build, build-ci-test-image, build-vm-base-image]
-    if: ${{ !failure() && !cancelled() }}
+    # Allow build-vm-base-image to be skipped (packer files unchanged) but not failed.
+    # Using !failure() && !cancelled() would silently skip when build-vm-base-image fails,
+    # making diagnosis harder. This condition surfaces base-image failures clearly.
+    if: >-
+      ${{
+        needs.build.result == 'success' &&
+        needs.build-ci-test-image.result != 'failure' &&
+        needs.build-vm-base-image.result != 'failure' &&
+        !cancelled()
+      }}
     container:
       image: catthehacker/ubuntu:act-latest
       options: --network=host
