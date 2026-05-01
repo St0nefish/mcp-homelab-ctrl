@@ -2,7 +2,6 @@ use std::io;
 use std::path::Path;
 
 use crate::error::DeployerError;
-use crate::output;
 
 const GLOBAL_HEADER: &str = "# Global environment variables";
 const NODE_HEADER: &str = "# Node-specific environment variables";
@@ -59,10 +58,7 @@ pub fn merge_env(
             }
             Ok(_) => {}
             Err(e) => {
-                output::log_warn(&format!(
-                    "Cannot read global env file {}: {e}",
-                    path.display()
-                ));
+                return Err(DeployerError::Io(e));
             }
         }
     }
@@ -74,10 +70,7 @@ pub fn merge_env(
             }
             Ok(_) => {}
             Err(e) => {
-                output::log_warn(&format!(
-                    "Cannot read node env file {}: {e}",
-                    path.display()
-                ));
+                return Err(DeployerError::Io(e));
             }
         }
     }
@@ -93,10 +86,7 @@ pub fn merge_env(
             }
             Ok(_) => {}
             Err(e) => {
-                output::log_warn(&format!(
-                    "Cannot read project env file {}: {e}",
-                    path.display()
-                ));
+                return Err(DeployerError::Io(e));
             }
         }
     }
@@ -405,11 +395,9 @@ mod tests {
     }
 
     #[test]
-    fn test_merge_env_with_unreadable_file_emits_warn_and_omits_section() {
-        // When a file exists but is unreadable, merge_env should:
-        // - not panic
-        // - omit the section from the output (treats as empty after warning)
-        // - still include the PROJECT_BASE_PATH section
+    fn test_merge_env_with_unreadable_file_returns_err() {
+        // When a file exists but is unreadable (permission denied), merge_env must
+        // return Err — not silently skip the file and produce a half-configured .env.
         let dir = tempfile::tempdir().unwrap();
         let global = dir.path().join("global.env");
         std::fs::write(&global, "GLOBAL_VAR=hello").unwrap();
@@ -420,14 +408,44 @@ mod tests {
             return;
         }
 
-        let result = merge_env(Some(&global), None, None, "/opt/myapp").unwrap();
-        // Section is omitted because the file could not be read
+        let result = merge_env(Some(&global), None, None, "/opt/myapp");
         assert!(
-            !result.contains("# Global environment variables"),
-            "unreadable file section should be omitted"
+            result.is_err(),
+            "unreadable env file must abort merge with Err, not produce partial output"
         );
-        // Project path is still present
-        assert!(result.contains("PROJECT_BASE_PATH=/opt/myapp"));
+    }
+
+    #[test]
+    fn test_merge_env_unreadable_node_env_returns_err() {
+        let dir = tempfile::tempdir().unwrap();
+        let node = dir.path().join("node.env");
+        std::fs::write(&node, "NODE_VAR=secret").unwrap();
+        std::fs::set_permissions(&node, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        if std::fs::read_to_string(&node).is_ok() {
+            return;
+        }
+
+        let result = merge_env(None, Some(&node), None, "/opt/myapp");
+        assert!(result.is_err(), "unreadable node env file must return Err");
+    }
+
+    #[test]
+    fn test_merge_env_unreadable_project_env_returns_err() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project.env");
+        std::fs::write(&project, "PROJECT_VAR=secret").unwrap();
+        std::fs::set_permissions(&project, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        if std::fs::read_to_string(&project).is_ok() {
+            return;
+        }
+
+        let result = merge_env(None, None, Some(&project), "/opt/myapp");
+        assert!(
+            result.is_err(),
+            "unreadable project env file must return Err"
+        );
     }
 
     // --- fix: validate PROJECT_BASE_PATH ---
