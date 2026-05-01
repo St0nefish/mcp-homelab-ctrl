@@ -33,6 +33,10 @@ services:
     network_mode: host
     command: ["tail", "-f", "/dev/null"]
     environment:
+      # SHA of the last successfully deployed commit. Used by homelab-deploy
+      # to compute the diff window (which projects changed since last deploy).
+      # Resolved from the Gitea API before compose-up; left empty on first run.
+      - DEPLOY_PREV_SHA=${DEPLOY_PREV_SHA:-}
       # Optional Gitea credentials — required only for git-rollback integration test.
       # When unset the deployer gracefully skips git-based rollback.
       - GITEA_URL=${GITEA_URL:-}

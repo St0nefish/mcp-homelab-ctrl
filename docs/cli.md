@@ -262,6 +262,7 @@ git-crypt export-key /tmp/key && base64 < /tmp/key && rm /tmp/key
 | `GITHUB_RUN_NUMBER` | `deploy` | Snapshot build ID (second priority) |
 | `CI_PIPELINE_ID` | `deploy` | Snapshot build ID (third priority) |
 | `BUILD_NUMBER` | `deploy` | Snapshot build ID (fourth priority) |
+| `DEPLOY_PREV_SHA` | `deploy` | SHA of the last successfully deployed commit. Used to compute the diff window (which projects changed since last deploy). Must be a 40-character hex SHA-1. When unset, falls back to `HEAD~1` with a warning — set this in CI to ensure correct skip-unchanged behaviour. In `release.yaml`, this is resolved automatically from the Gitea API before each deploy. |
 
 ## Docker Usage
 
