@@ -181,10 +181,9 @@ impl NodeDeployer {
                         }
                         Err(e) => {
                             if gitea.is_some() && self.config.current_sha.is_some() {
-                                let desc = format!(
-                                    "Failed: {}",
-                                    &e.to_string()[..100.min(e.to_string().len())]
-                                );
+                                let e_str = e.to_string();
+                                let truncated: String = e_str.chars().take(100).collect();
+                                let desc = format!("Failed: {truncated}");
                                 deployed_statuses.insert(
                                     context,
                                     CommitStatus {
@@ -445,7 +444,7 @@ impl NodeDeployer {
                             state: StatusState::Failure,
                             description: format!(
                                 "Baseline unhealthy: {}",
-                                &result.message[..80.min(result.message.len())]
+                                result.message.chars().take(80).collect::<String>()
                             ),
                             target_url: None,
                         })
@@ -1077,5 +1076,55 @@ mod tests {
             annotated_desc.starts_with("[carried over]"),
             "annotation should be prepended: {annotated_desc}"
         );
+    }
+
+    // ── Fix (issue #96): UTF-8 safe error truncation ──────────────────────────
+
+    /// Verify that truncating an error message via chars().take() never panics
+    /// on input whose 100-byte mark falls in the middle of a multi-byte codepoint.
+    ///
+    /// This mirrors the pattern used at the `Deployer::new` and `deploy()` Err
+    /// arms to produce the "Failed: …" Gitea status description.
+    #[test]
+    fn error_truncation_no_panic_multibyte_at_byte_boundary_100() {
+        // Build a string where byte 100 lands inside a 3-byte UTF-8 sequence.
+        // 'é' = U+00E9 = 2 bytes.  After 50 'é' chars we have 100 bytes; the
+        // next char starts at byte 100 so the boundary is clean, but adding a
+        // 4-byte emoji makes the *next* boundary non-trivial.
+        //
+        // Use: 98 ASCII chars + one 3-byte '€' (U+20AC). Bytes 0–97 are ASCII
+        // (1 byte each), bytes 98–100 are the 3 bytes of '€', so a naïve
+        // `&s[..100]` would split the euro sign right in the middle → panic.
+        // chars().take(100) stops at the 100th codepoint boundary, which is
+        // safe.
+        let prefix = "x".repeat(98);
+        let euro_suffix = "€".repeat(20); // each '€' is 3 bytes
+        let err_string = format!("{prefix}{euro_suffix}");
+        // Confirm the test vector: byte index 100 is mid-codepoint.
+        assert!(err_string.len() > 100, "test string must exceed 100 bytes");
+        // This is the exact expression used in the fix — must not panic.
+        let truncated: String = err_string.chars().take(100).collect();
+        assert!(
+            std::str::from_utf8(truncated.as_bytes()).is_ok(),
+            "truncated string must be valid UTF-8"
+        );
+        assert_eq!(
+            truncated.chars().count(),
+            100,
+            "should contain exactly 100 chars"
+        );
+        // The first 98 ASCII chars must be preserved verbatim.
+        assert!(truncated.starts_with(&prefix));
+        // The description wrapper must not panic either.
+        let desc = format!("Failed: {truncated}");
+        assert!(desc.starts_with("Failed: "));
+    }
+
+    /// Verify that a short error message (under 100 chars) is kept in full.
+    #[test]
+    fn error_truncation_short_message_kept_intact() {
+        let msg = "config file not found";
+        let truncated: String = msg.chars().take(100).collect();
+        assert_eq!(truncated, msg, "short messages must not be altered");
     }
 }
