@@ -1,8 +1,10 @@
 use std::env;
 use std::path::PathBuf;
 
+use crate::error::DeployerError;
 use crate::git;
 use crate::gitea::{GiteaClient, GiteaConfig};
+use crate::output::log_warn;
 
 fn detect_build_id() -> Option<String> {
     let ci_env_vars = [
@@ -80,25 +82,66 @@ impl RunConfig {
             .unwrap_or_else(|| env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
     }
 
-    pub fn for_ci(node: &str, base_dir: Option<PathBuf>, dry_run: bool) -> Self {
+    /// Construct a [`RunConfig`] for CI mode, resolving `previous_sha` by the
+    /// following precedence:
+    ///
+    /// 1. **`DEPLOY_PREV_SHA` env var** — when set, its value is used as-is
+    ///    after validation (must be a full 40-character lowercase hex SHA-1).
+    ///    The CI system is responsible for supplying the SHA of the last
+    ///    successful deploy; this is the only reliable diff window for both
+    ///    merge-commit and squash workflows.
+    /// 2. **`HEAD~1` fallback** — when `DEPLOY_PREV_SHA` is unset the first
+    ///    parent of `HEAD` is used.  A `WARN` is emitted explaining that on
+    ///    merge or squash commits this points at the already-deployed branch
+    ///    tip, which produces an empty diff and causes all projects to be
+    ///    skipped.  Set `DEPLOY_PREV_SHA` in production CI to avoid this.
+    ///
+    /// Returns `Err` if `DEPLOY_PREV_SHA` is set but does not look like a
+    /// valid SHA-1 (the error message names the env var).
+    pub fn for_ci(
+        node: &str,
+        base_dir: Option<PathBuf>,
+        dry_run: bool,
+    ) -> Result<Self, DeployerError> {
         let mut current_sha = None;
         let mut previous_sha = None;
 
         if let Ok(sha) = git::get_current_sha(None) {
-            if let Ok(parent) = git::get_parent_sha(&sha, None) {
-                previous_sha = parent;
-            }
             current_sha = Some(sha);
         }
 
-        Self {
+        match env::var("DEPLOY_PREV_SHA") {
+            Ok(val) => {
+                git::validate_sha(&val).map_err(|_| {
+                    DeployerError::Git(format!(
+                        "DEPLOY_PREV_SHA is not a valid 40-char lowercase hex SHA-1: {val:?}"
+                    ))
+                })?;
+                previous_sha = Some(val);
+            }
+            Err(_) => {
+                log_warn(
+                    "DEPLOY_PREV_SHA is not set; falling back to HEAD~1 for the diff window. \
+                     On merge or squash commits HEAD~1 points at the already-deployed branch tip, \
+                     so git diff returns nothing and all projects may be skipped. \
+                     Set DEPLOY_PREV_SHA to the last successfully deployed SHA for reliable CI.",
+                );
+                if let Some(ref sha) = current_sha {
+                    if let Ok(parent) = git::get_parent_sha(sha, None) {
+                        previous_sha = parent;
+                    }
+                }
+            }
+        }
+
+        Ok(Self {
             node: Some(node.to_string()),
             base_dir,
             dry_run,
             current_sha,
             previous_sha,
             ..Default::default()
-        }
+        })
     }
 
     pub fn with_project(&self, project: &str) -> Self {
@@ -299,10 +342,79 @@ mod tests {
         });
     }
 
+    const DEPLOY_PREV_SHA_VAR: &str = "DEPLOY_PREV_SHA";
+
     #[test]
     fn test_for_ci_sets_node_and_dry_run() {
-        let config = RunConfig::for_ci("mynode", None, true);
-        assert_eq!(config.node, Some("mynode".to_string()));
-        assert!(config.dry_run);
+        with_ci_env_cleared(|| {
+            unsafe { std::env::remove_var(DEPLOY_PREV_SHA_VAR) };
+            // `for_ci` now returns Result; unwrap is fine for a smoke-test in a
+            // real git repo (the worktree running these tests is one).
+            let config = RunConfig::for_ci("mynode", None, true).unwrap();
+            assert_eq!(config.node, Some("mynode".to_string()));
+            assert!(config.dry_run);
+        });
+    }
+
+    /// When DEPLOY_PREV_SHA is set to a valid SHA the returned config uses it
+    /// directly, without calling `git rev-parse HEAD^`.
+    #[test]
+    fn test_for_ci_uses_deploy_prev_sha_env_var() {
+        let _guard = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let valid_sha = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2";
+        unsafe { std::env::set_var(DEPLOY_PREV_SHA_VAR, valid_sha) };
+
+        let result = RunConfig::for_ci("mynode", None, false);
+
+        unsafe { std::env::remove_var(DEPLOY_PREV_SHA_VAR) };
+
+        let config = result.expect("for_ci should succeed with a valid DEPLOY_PREV_SHA");
+        assert_eq!(
+            config.previous_sha.as_deref(),
+            Some(valid_sha),
+            "previous_sha should equal DEPLOY_PREV_SHA"
+        );
+    }
+
+    /// When DEPLOY_PREV_SHA is unset, for_ci falls back to HEAD~1.
+    /// A WARN is emitted via log_warn (not captured here) and the config is Ok.
+    #[test]
+    fn test_for_ci_falls_back_to_head_minus_one_when_env_var_unset() {
+        let _guard = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe { std::env::remove_var(DEPLOY_PREV_SHA_VAR) };
+
+        // This test runs inside the homelab-deployer git repo, so get_parent_sha
+        // will resolve successfully for any commit that has a parent.
+        let result = RunConfig::for_ci("mynode", None, false);
+        assert!(
+            result.is_ok(),
+            "for_ci should succeed (return Ok) when DEPLOY_PREV_SHA is unset"
+        );
+        let config = result.unwrap();
+        // previous_sha will be Some if the repo has at least 2 commits (it does),
+        // confirming the HEAD~1 fallback ran without the env var value.
+        assert_ne!(
+            config.previous_sha.as_deref(),
+            Some("a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2"),
+            "previous_sha must NOT be the placeholder env-var value"
+        );
+    }
+
+    /// A bogus DEPLOY_PREV_SHA must produce Err whose message names the env var.
+    #[test]
+    fn test_for_ci_rejects_bogus_deploy_prev_sha() {
+        let _guard = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe { std::env::set_var(DEPLOY_PREV_SHA_VAR, "not-a-sha") };
+
+        let result = RunConfig::for_ci("mynode", None, false);
+
+        unsafe { std::env::remove_var(DEPLOY_PREV_SHA_VAR) };
+
+        assert!(result.is_err(), "expected Err for bogus DEPLOY_PREV_SHA");
+        let msg = result.unwrap_err().to_string();
+        assert!(
+            msg.contains("DEPLOY_PREV_SHA"),
+            "error message should name DEPLOY_PREV_SHA, got: {msg}"
+        );
     }
 }

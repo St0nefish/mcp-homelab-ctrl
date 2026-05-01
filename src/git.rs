@@ -3,6 +3,21 @@ use std::process::Command;
 
 use crate::error::DeployerError;
 
+/// Validate that `sha` is a full 40-character lowercase hex SHA-1.
+///
+/// Returns `Ok(())` when valid, or a [`DeployerError::Git`] whose message
+/// names the value so callers can surface it in user-facing errors.
+pub fn validate_sha(sha: &str) -> Result<(), DeployerError> {
+    let valid = sha.len() == 40 && sha.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f'));
+    if valid {
+        Ok(())
+    } else {
+        Err(DeployerError::Git(format!(
+            "invalid SHA-1 (must be 40 lowercase hex chars): {sha:?}"
+        )))
+    }
+}
+
 pub fn tree_changed(
     path: &str,
     from_sha: &str,
@@ -346,6 +361,48 @@ mod tests {
         let (dir, _) = make_test_repo();
         let result = checkout_path("invalid_sha", "file.txt", Some(dir.path()));
         assert!(result.is_err(), "expected error for invalid SHA");
+    }
+
+    // --- validate_sha ---
+
+    #[test]
+    fn validate_sha_accepts_valid_40_char_hex() {
+        assert!(validate_sha("a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2").is_ok());
+        assert!(validate_sha("0000000000000000000000000000000000000000").is_ok());
+        assert!(validate_sha("ffffffffffffffffffffffffffffffffffffffff").is_ok());
+    }
+
+    #[test]
+    fn validate_sha_rejects_too_short() {
+        let result = validate_sha("abc123");
+        assert!(result.is_err(), "expected error for short SHA");
+        let msg = result.unwrap_err().to_string();
+        assert!(msg.contains("abc123"), "error should name the bad value");
+    }
+
+    #[test]
+    fn validate_sha_rejects_too_long() {
+        let long = "a".repeat(41);
+        let result = validate_sha(&long);
+        assert!(result.is_err(), "expected error for long SHA");
+    }
+
+    #[test]
+    fn validate_sha_rejects_uppercase() {
+        let result = validate_sha("A1B2C3D4E5F6A1B2C3D4E5F6A1B2C3D4E5F6A1B2");
+        assert!(result.is_err(), "expected error for uppercase SHA");
+    }
+
+    #[test]
+    fn validate_sha_rejects_non_hex_chars() {
+        let result = validate_sha("g1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2");
+        assert!(result.is_err(), "expected error for non-hex character");
+    }
+
+    #[test]
+    fn validate_sha_rejects_empty_string() {
+        let result = validate_sha("");
+        assert!(result.is_err(), "expected error for empty string");
     }
 
     // --- cwd handling ---

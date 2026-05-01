@@ -181,7 +181,7 @@ pub fn run() -> Result<(), DeployerError> {
                 port,
             } => {
                 let config = if ci {
-                    let mut ci_config = RunConfig::for_ci(&node, base_dir.clone(), dry_run);
+                    let mut ci_config = RunConfig::for_ci(&node, base_dir.clone(), dry_run)?;
                     ci_config.pull_override = resolve_pull(pull, no_pull);
                     ci_config.ssh_identity_file = ssh_key;
                     ci_config.ssh_strict_host_checking = !no_strict_host_check;
