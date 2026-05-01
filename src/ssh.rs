@@ -465,8 +465,24 @@ impl SshClient {
                     return Ok(false);
                 }
             }
-            Err(_) => {
-                // Directory doesn't exist - fall through to create
+            Err(e) => {
+                // Probe ran with classify_error=false, so exit 255 (unreachable host) comes
+                // back as SshError::Command { returncode: 255 }.  Re-classify it to
+                // SshError::Connection so callers see a diagnostic error instead of silently
+                // falling through to an equally confusing "mkdir failed" message.
+                if let DeployerError::Ssh(SshError::Command {
+                    returncode: 255,
+                    ref message,
+                    ref stderr,
+                }) = e
+                {
+                    return Err(DeployerError::Ssh(SshError::Connection {
+                        message: message.clone(),
+                        returncode: 255,
+                        stderr: stderr.clone(),
+                    }));
+                }
+                // Any other non-zero exit: directory doesn't exist — fall through to create.
             }
         }
 
@@ -1380,6 +1396,61 @@ mod tests {
 
         let result = client.prepare_directory("/srv/app", "deploy", "deploy", None);
         assert!(result.is_err());
+    }
+
+    // #91: stat probe returning exit 255 must surface as SshError::Connection,
+    // not fall through to a confusing "mkdir failed" error.
+    #[test]
+    fn test_prepare_directory_connection_failure_propagates_as_connection_error() {
+        // The stat probe exits 255 (simulating an unreachable host).
+        // With classify_error=false, run_remote returns SshError::Command { returncode: 255 }.
+        // prepare_directory must detect this and re-raise as SshError::Connection.
+        let (client, _) = mock_ssh_client(vec![MockResponse {
+            stdout: String::new(),
+            stderr: "ssh: connect to host test-host port 22: Connection refused".to_string(),
+            exit_code: 255,
+        }]);
+
+        let result = client.prepare_directory("/srv/app", "deploy", "deploy", None);
+        assert!(
+            result.is_err(),
+            "connection failure must propagate as error"
+        );
+        match result.unwrap_err() {
+            crate::error::DeployerError::Ssh(crate::error::SshError::Connection {
+                returncode,
+                ..
+            }) => {
+                assert_eq!(returncode, 255, "returncode must be 255");
+            }
+            other => {
+                panic!("#91: stat exit-255 must surface as SshError::Connection, got {other:?}")
+            }
+        }
+    }
+
+    // #91: non-255 stat failure (dir absent) must still fall through to create.
+    #[test]
+    fn test_prepare_directory_stat_non255_failure_falls_through_to_create() {
+        let (client, _) = mock_ssh_client(vec![
+            MockResponse {
+                stdout: String::new(),
+                stderr: String::new(),
+                exit_code: 1, // stat: no such file (non-255)
+            },
+            MockResponse {
+                stdout: String::new(),
+                stderr: String::new(),
+                exit_code: 0, // mkdir succeeds
+            },
+        ]);
+
+        let result = client.prepare_directory("/srv/app", "deploy", "deploy", None);
+        assert!(
+            result.is_ok(),
+            "non-255 stat failure must fall through to mkdir"
+        );
+        assert!(result.unwrap(), "should return true (created)");
     }
 
     // --- apply_ownership ---
