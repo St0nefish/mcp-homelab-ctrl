@@ -383,7 +383,14 @@ impl SshClient {
 
         let path_quoted = shell_quote(remote_path)?;
         let mode_str = format!("{mode:o}");
-        let remote_cmd = format!("cat > {path_quoted} && chmod {mode_str} {path_quoted}");
+        // #72: use `install -m <mode> /dev/stdin <path>` so the file is created with the
+        // target permissions in a single atomic operation.  The old two-step
+        //   cat > path && chmod mode path
+        // left a race window where the file existed with the SSH user's umask permissions
+        // (typically 0644) before chmod ran, briefly exposing secret content to local users
+        // on the remote host.  `install` creates the file and sets the mode atomically via
+        // open(O_CREAT) + fchmod, closing the window entirely.
+        let remote_cmd = format!("install -m {mode_str} /dev/stdin {path_quoted}");
 
         let mut cmd = Command::new("ssh");
         for opt in &self.ssh_opts {
@@ -1261,6 +1268,44 @@ mod tests {
 
     // --- write_remote_file ---
 
+    // #72: write_remote_file must use `install` for atomic creation, NOT `cat > && chmod`.
+    #[test]
+    fn test_write_remote_file_uses_install_not_cat_chmod() {
+        let (client, calls) = mock_ssh_client(vec![MockResponse {
+            stdout: String::new(),
+            stderr: String::new(),
+            exit_code: 0,
+        }]);
+
+        client
+            .write_remote_file("content", "/etc/myfile", 0o600)
+            .unwrap();
+
+        let recorded = calls.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        let args = &recorded[0];
+        // The last arg is the remote command string
+        let remote_cmd = args.last().expect("no args");
+        // Must use install for atomic create-with-mode
+        assert!(
+            remote_cmd.contains("install"),
+            "#72: must use 'install' for atomic create-with-mode; got: {remote_cmd}"
+        );
+        assert!(
+            remote_cmd.contains("/dev/stdin"),
+            "#72: must pipe from /dev/stdin via install; got: {remote_cmd}"
+        );
+        // Must NOT use the racy two-step pattern
+        assert!(
+            !remote_cmd.contains("cat >"),
+            "#72: must not use 'cat >' (racy); got: {remote_cmd}"
+        );
+        assert!(
+            !remote_cmd.contains("chmod"),
+            "#72: must not use separate chmod (racy); got: {remote_cmd}"
+        );
+    }
+
     #[test]
     fn test_write_remote_file_command_structure() {
         let (client, calls) = mock_ssh_client(vec![MockResponse {
@@ -1279,12 +1324,8 @@ mod tests {
         // The last arg is the remote command string
         let remote_cmd = args.last().expect("no args");
         assert!(
-            remote_cmd.contains("cat >"),
-            "expected 'cat >' in: {remote_cmd}"
-        );
-        assert!(
-            remote_cmd.contains("chmod"),
-            "expected 'chmod' in: {remote_cmd}"
+            remote_cmd.contains("install"),
+            "expected 'install' in: {remote_cmd}"
         );
     }
 
