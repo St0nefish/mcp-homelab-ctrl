@@ -993,8 +993,10 @@ mod tests {
     #[test]
     fn execute_rollback_ok_when_all_snapshots_succeed() {
         // One ZFS dataset; rollback SSH command returns exit 0.
+        // ZFS rollback impl: (1) zfs list pre-check, (2) zfs rollback -r
         let (ssh, _calls) = mock_ssh_client(vec![
-            ok(""), // zfs rollback
+            ok(""), // 1  zfs list (pre-check: list newer snapshots)
+            ok(""), // 2  zfs rollback -r
         ]);
         let d = make_deployer(zfs_project_config(vec![simple_dataset()]), ssh);
 
@@ -1235,6 +1237,7 @@ mod tests {
 
         // Note: ZfsManager.prepare calls dataset_exists TWICE (once to check,
         // once inside validate_dataset), so ZFS prepare = 4 SSH calls not 3.
+        // ZFS rollback impl does a `zfs list` pre-check before the actual rollback.
         let responses = vec![
             ok("pool/test"),               // 1  zfs list (prepare: dataset_exists check)
             ok("pool/test"), // 2  zfs list (validate: dataset_exists inside validate_dataset)
@@ -1251,7 +1254,8 @@ mod tests {
             ok(""),          // 13 docker compose ps (get_container_states)
             ok(""),          // 14 docker compose images (get_image_states)
             fail(1),         // 15 docker compose up ← FAIL
-            ok(""),          // 16 zfs rollback
+            ok(""),          // 16 zfs list (rollback pre-check: list newer snapshots)
+            ok(""),          // 17 zfs rollback -r
         ];
 
         let (ssh, calls) = mock_ssh_client(responses);
@@ -1277,11 +1281,11 @@ mod tests {
         // Original deploy error must be propagated.
         assert!(result.is_err(), "expected deploy to fail");
 
-        // Verify that rollback was attempted: call 16 should contain "zfs rollback".
+        // Verify that rollback was attempted (calls 16-17: zfs list pre-check + zfs rollback).
         let all_calls = calls.lock().unwrap();
         assert!(
-            all_calls.len() >= 16,
-            "expected at least 16 SSH calls (including rollback); got {}",
+            all_calls.len() >= 17,
+            "expected at least 17 SSH calls (including rollback pre-check + rollback); got {}",
             all_calls.len()
         );
         let rollback_call = all_calls.iter().find(|c| {
@@ -1336,6 +1340,7 @@ mod tests {
         };
 
         // Note: ZfsManager.prepare calls dataset_exists TWICE.
+        // ZFS rollback impl does a `zfs list` pre-check before the actual rollback.
         let responses = vec![
             ok("pool/test"),               // 1  zfs list (prepare: dataset_exists)
             ok("pool/test"), // 2  zfs list (validate: dataset_exists inside validate_dataset)
@@ -1353,7 +1358,8 @@ mod tests {
             ok(""),          // 14 docker compose images (get_image_states)
             ok(""),          // 15 docker compose up  ← succeeds
             ok(""),          // 16 docker compose ps (after up)
-            ok(""),          // 17 zfs rollback (triggered by legacy HC failure)
+            ok(""),          // 17 zfs list (rollback pre-check: list newer snapshots)
+            ok(""),          // 18 zfs rollback -r (triggered by legacy HC failure)
         ];
 
         let (ssh, calls) = mock_ssh_client(responses);
@@ -1457,6 +1463,8 @@ mod tests {
         //   2. dataset_exists (validate_dataset)
         //   3. zfs get        (validate mountpoint)
         //   4. stat           (validate ownership)
+        // After a successful deploy, step 13 runs cleanup_old_snapshots which
+        // calls list_snapshots (one `zfs list -t snapshot` per dataset).
         let responses = vec![
             ok("pool/test"),               // 1  zfs list (prepare: dataset_exists)
             ok("pool/test"), // 2  zfs list (validate: dataset_exists inside validate_dataset)
@@ -1474,6 +1482,7 @@ mod tests {
             ok(""), // 13 docker compose images (get_image_states)
             ok(""), // 14 docker compose up ← succeeds
             ok(""), // 15 docker compose ps (after up)
+            ok(""), // 16 zfs list (cleanup: list_snapshots for old snapshot pruning)
         ];
 
         let (ssh, calls) = mock_ssh_client(responses);
