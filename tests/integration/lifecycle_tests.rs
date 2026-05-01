@@ -2,7 +2,7 @@ use serial_test::serial;
 
 use crate::common::deploy::{run_deploy_node, run_deploy_project};
 use crate::common::fixtures::{BtrfsMount, DirBase, ZfsPool};
-use crate::common::ssh::ssh;
+use crate::common::ssh::{poll_until, ssh};
 
 // ---------------------------------------------------------------------------
 // test_git_rollback_lifecycle (Directory backend)
@@ -129,8 +129,14 @@ fn test_git_rollback_lifecycle() {
         result.stderr
     );
 
-    // Give the deployer a moment to finish.
-    std::thread::sleep(std::time::Duration::from_secs(2));
+    // Poll until git-rollback-web is either gone (rolled-back) or still running
+    // so Phase 3 assertions start on a settled state (up to 15s).
+    poll_until(
+        vm,
+        "docker inspect git-rollback-web --format='{{.State.Status}}' 2>/dev/null || echo gone",
+        |o| o.stdout.trim() != "restarting",
+        15,
+    );
 
     // -------------------------------------------------------------------------
     // Phase 3: Verify rollback outcome
@@ -319,17 +325,19 @@ fn test_btrfs_rollback_lifecycle() {
         result.stdout
     );
 
-    // Give the deployer a moment to finish the rollback.
-    std::thread::sleep(std::time::Duration::from_secs(2));
-
     // -------------------------------------------------------------------------
     // Phase 3: Verify v1 state restored
     // -------------------------------------------------------------------------
-    // Marker file must have been restored to the pre-v2 state.
-    let r = ssh(
+    // Poll until the marker file shows v1 content again (up to 15s).
+    // This replaces a hard sleep: fast on well-provisioned hosts, tolerant on slow CI.
+    let r = poll_until(
         vm,
         &format!("cat {}/btrfs-webapp-rollback/marker.txt", btrfs.path),
+        |o| o.stdout.contains("v1-marker"),
+        15,
     );
+
+    // Marker file must have been restored to the pre-v2 state.
     assert!(
         r.stdout.contains("v1-marker"),
         "Marker file not restored after rollback: {}",
@@ -337,7 +345,12 @@ fn test_btrfs_rollback_lifecycle() {
     );
 
     // Container must serve v1 content again.
-    let r = ssh(vm, "curl -s http://localhost:8230/");
+    let r = poll_until(
+        vm,
+        "curl -s http://localhost:8230/",
+        |o| o.stdout.contains("Version 1"),
+        15,
+    );
     assert!(
         r.stdout.contains("Version 1"),
         "Content not rolled back to v1: {}",
@@ -438,14 +451,20 @@ fn test_ssh_healthcheck_failure_triggers_rollback() {
         result.stdout
     );
 
-    // Give the deployer a moment to finish the ZFS rollback.
-    std::thread::sleep(std::time::Duration::from_secs(2));
-
     // -------------------------------------------------------------------------
     // Phase 3: Verify v1 state restored via ZFS rollback
     // -------------------------------------------------------------------------
+    // Poll until the health file contains "ok" (up to 15s).
+    // This replaces a hard sleep: the ZFS rollback is complete when deploy()
+    // returns but the container restart may take a moment.
+    let r = poll_until(
+        vm,
+        &format!("cat /{}/ssh-hc-app-data/health", pool.name),
+        |o| o.stdout.trim() == "ok",
+        15,
+    );
+
     // After ZFS rollback the health file must contain "ok" (v1 state) again.
-    let r = ssh(vm, &format!("cat /{}/ssh-hc-app-data/health", pool.name));
     assert!(
         r.stdout.trim() == "ok",
         "Health file should contain 'ok' after ZFS rollback, got: {}",

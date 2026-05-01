@@ -1,4 +1,6 @@
 use std::process::Command;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use super::vm::VmNode;
 
@@ -54,4 +56,29 @@ pub fn ssh_check(vm: &VmNode, cmd: &str) -> SshOutput {
         out.stderr
     );
     out
+}
+
+/// Poll `cmd` on the VM until `predicate` returns `true` for the output, or
+/// until `timeout_secs` elapses.
+///
+/// Returns the last `SshOutput` seen regardless of whether the predicate was
+/// satisfied — callers must assert on the returned value.
+///
+/// Use this instead of `thread::sleep` after rollback/deploy operations: it
+/// returns as soon as the condition is met (fast on well-provisioned hosts)
+/// while still tolerating slow CI by waiting up to `timeout_secs`.
+pub fn poll_until<F>(vm: &VmNode, cmd: &str, predicate: F, timeout_secs: u64) -> SshOutput
+where
+    F: Fn(&SshOutput) -> bool,
+{
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    let mut last = ssh(vm, cmd);
+    while Instant::now() < deadline {
+        if predicate(&last) {
+            return last;
+        }
+        thread::sleep(Duration::from_millis(500));
+        last = ssh(vm, cmd);
+    }
+    last
 }

@@ -1,6 +1,6 @@
 use crate::common::deploy::run_deploy_project;
 use crate::common::fixtures::ZfsPool;
-use crate::common::ssh::ssh;
+use crate::common::ssh::{poll_until, ssh};
 use serial_test::serial;
 
 /// Full deployment lifecycle test: fresh deploy → update → rollback.
@@ -236,11 +236,17 @@ fn test_deployment_lifecycle_zfs() {
         result.stdout
     );
 
-    // Give the deployer a moment to complete the ZFS rollback.
-    std::thread::sleep(std::time::Duration::from_secs(2));
+    // Poll until the web container serves v1 content (up to 15s).
+    // deploy() is synchronous but the ZFS rollback + docker compose up can take
+    // a moment before the new container is accepting connections.
+    let r = poll_until(
+        vm,
+        "curl -s http://localhost:8080/",
+        |o| o.stdout.contains("Version 1"),
+        15,
+    );
 
     // After rollback the web container must serve v1 content again.
-    let r = ssh(vm, "curl -s http://localhost:8080/");
     assert!(
         r.stdout.contains("Version 1"),
         "Content not rolled back to v1: {}",
