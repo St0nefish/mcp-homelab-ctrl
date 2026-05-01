@@ -1,5 +1,5 @@
-use std::process::Command;
-use std::time::Instant;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
 
 use crate::config::CommandHealthcheck;
 use crate::error::DeployerError;
@@ -17,62 +17,117 @@ impl CommandHealthcheckRunner {
     }
 }
 
+/// Run a shell command with a hard wall-clock timeout.
+///
+/// Spawns `sh -c <command>`, waits up to `timeout`, kills the child if it
+/// does not finish in time, and returns `Ok(Some(exit_code))` on normal exit
+/// or `Ok(None)` when the timeout fires.
+fn run_with_timeout(command: &str, timeout: Duration) -> Result<Option<i32>, std::io::Error> {
+    let mut child: Child = Command::new("sh")
+        .arg("-c")
+        .arg(command)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+
+    let deadline = Instant::now() + timeout;
+    let poll_interval = Duration::from_millis(50);
+
+    loop {
+        match child.try_wait()? {
+            Some(status) => {
+                return Ok(Some(status.code().unwrap_or(-1)));
+            }
+            None => {
+                if Instant::now() >= deadline {
+                    // Timeout: kill the child (best-effort) and signal caller.
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Ok(None);
+                }
+                // Sleep a short interval, but never past the deadline.
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                std::thread::sleep(poll_interval.min(remaining));
+            }
+        }
+    }
+}
+
 impl Healthcheck for CommandHealthcheckRunner {
     fn check(&self) -> Result<HealthcheckResult, DeployerError> {
         output::log_step("Running local healthcheck command...");
         let start = Instant::now();
+
+        // #78: retries=0 would silently skip all attempts. Clamp to at least 1
+        // so the first probe always runs. Config validation (A7) is the
+        // authoritative gate; this is a defence-in-depth safeguard.
+        let retries = if self.config.retries == 0 {
+            output::log_warn(
+                "healthcheck retries=0 is invalid; clamping to 1 to run at least one probe",
+            );
+            1u32
+        } else {
+            self.config.retries
+        };
 
         if self.config.start_period > 0 {
             output::log_info(&format!(
                 "Waiting {}s before first check...",
                 self.config.start_period
             ));
-            std::thread::sleep(std::time::Duration::from_secs(self.config.start_period));
+            std::thread::sleep(Duration::from_secs(self.config.start_period));
         }
 
+        let timeout = Duration::from_secs(self.config.timeout);
+
         let mut last_error = String::new();
-        for attempt in 0..self.config.retries {
-            match Command::new("sh")
-                .arg("-c")
-                .arg(&self.config.command)
-                .output()
-            {
-                Ok(result) => {
-                    if result.status.success() {
-                        let duration = start.elapsed().as_secs_f64();
-                        output::log_info(&format!("Healthcheck passed in {duration:.1}s"));
-                        return Ok(HealthcheckResult {
-                            healthy: true,
-                            message: "Command healthcheck passed".to_string(),
-                            duration_seconds: duration,
-                        });
-                    }
-                    let stderr = String::from_utf8_lossy(&result.stderr);
-                    last_error = format!(
-                        "Command failed with exit code {}: {stderr}",
-                        result.status.code().unwrap_or(-1)
-                    );
+        for attempt in 0..retries {
+            // #79: enforce the per-probe timeout so a hung command can't block forever.
+            match run_with_timeout(&self.config.command, timeout) {
+                Ok(Some(0)) => {
+                    let duration = start.elapsed().as_secs_f64();
+                    output::log_info(&format!("Healthcheck passed in {duration:.1}s"));
+                    return Ok(HealthcheckResult {
+                        healthy: true,
+                        message: "Command healthcheck passed".to_string(),
+                        duration_seconds: duration,
+                    });
+                }
+                Ok(None) => {
+                    // Timeout fired.
+                    let duration = start.elapsed().as_secs_f64();
+                    return Ok(HealthcheckResult {
+                        healthy: false,
+                        message: format!(
+                            "Command healthcheck timed out after {:.0}s",
+                            self.config.timeout
+                        ),
+                        duration_seconds: duration,
+                    });
+                }
+                Ok(Some(code)) => {
+                    last_error = format!("Command failed with exit code {code}");
                 }
                 Err(e) => {
                     last_error = format!("Command failed: {e}");
                 }
             }
 
-            if attempt < self.config.retries - 1 {
+            if attempt < retries - 1 {
                 output::log_info(&format!(
                     "Healthcheck attempt {}/{} failed, retrying in {}s...",
                     attempt + 1,
-                    self.config.retries,
+                    retries,
                     self.config.interval
                 ));
-                std::thread::sleep(std::time::Duration::from_secs(self.config.interval));
+                std::thread::sleep(Duration::from_secs(self.config.interval));
             }
         }
 
         let duration = start.elapsed().as_secs_f64();
         Ok(HealthcheckResult {
             healthy: false,
-            message: format!("{last_error} (after {} attempts)", self.config.retries),
+            message: format!("{last_error} (after {retries} attempts)"),
             duration_seconds: duration,
         })
     }
@@ -133,5 +188,64 @@ mod tests {
         let runner = CommandHealthcheckRunner::new(config);
         let result = runner.check().unwrap();
         assert!(result.healthy);
+    }
+
+    // --- #78: retries=0 must run at least one probe, not silently skip -------
+
+    #[test]
+    fn test_retries_zero_clamped_runs_once_and_reports_unhealthy() {
+        // retries=0 must not silently report healthy; clamp to 1 → probe runs and fails.
+        let config = make_config("false", 0, 0, 0);
+        let runner = CommandHealthcheckRunner::new(config);
+        let result = runner.check().unwrap();
+        assert!(
+            !result.healthy,
+            "retries=0 should run at least once and report unhealthy, got healthy=true"
+        );
+    }
+
+    #[test]
+    fn test_retries_zero_clamped_passes_when_command_succeeds() {
+        // retries=0 clamped to 1 — if command succeeds it must be reported healthy.
+        let config = make_config("true", 0, 0, 0);
+        let runner = CommandHealthcheckRunner::new(config);
+        let result = runner.check().unwrap();
+        assert!(
+            result.healthy,
+            "retries=0 (clamped to 1) with succeeding command should be healthy"
+        );
+    }
+
+    // --- #79: timeout must be enforced per probe ----------------------------
+
+    #[test]
+    fn test_timeout_fires_before_command_finishes() {
+        // `sleep 60` takes 60 s but timeout=1 should cut it off in ~1 s.
+        let config = CommandHealthcheck {
+            command: "sleep 60".to_string(),
+            timeout: 1,
+            retries: 1,
+            interval: 0,
+            start_period: 0,
+        };
+        let runner = CommandHealthcheckRunner::new(config);
+        let wall_start = Instant::now();
+        let result = runner.check().unwrap();
+        let elapsed = wall_start.elapsed().as_secs_f64();
+
+        assert!(
+            !result.healthy,
+            "timed-out command must be unhealthy, got healthy=true"
+        );
+        assert!(
+            result.message.to_lowercase().contains("timed out"),
+            "expected 'timed out' in message, got: {}",
+            result.message
+        );
+        // Allow generous headroom (3 s) to avoid flakiness on slow CI.
+        assert!(
+            elapsed < 3.0,
+            "timeout should have fired within ~1s, but took {elapsed:.2}s"
+        );
     }
 }
