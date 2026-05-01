@@ -14,6 +14,8 @@ pub struct MockResponse {
 pub struct MockCommandRunner {
     pub responses: Arc<Mutex<Vec<MockResponse>>>,
     pub calls: Arc<Mutex<Vec<Vec<String>>>>,
+    /// Stdin data passed to each `run_with_stdin` call, in order.
+    pub stdin_calls: Arc<Mutex<Vec<String>>>,
 }
 
 impl MockCommandRunner {
@@ -21,6 +23,7 @@ impl MockCommandRunner {
         Self {
             responses: Arc::new(Mutex::new(responses)),
             calls: Arc::new(Mutex::new(Vec::new())),
+            stdin_calls: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -32,6 +35,23 @@ impl MockCommandRunner {
             stderr: resp.stderr.as_bytes().to_vec(),
         }
     }
+
+    /// Consume the next pre-loaded response or panic if none remain.
+    ///
+    /// Panicking is intentional: if a test loads N responses and the code
+    /// under test makes N+1 calls the test would previously succeed silently
+    /// (returning exit_code=0 with empty output).  A panic surfaces the
+    /// mismatch immediately.
+    fn next_response(&self, args: &[String]) -> MockResponse {
+        let mut responses = self.responses.lock().unwrap();
+        if responses.is_empty() {
+            panic!(
+                "MockCommandRunner: no responses remaining for command: {:?}",
+                args
+            );
+        }
+        responses.remove(0)
+    }
 }
 
 impl CommandRunner for MockCommandRunner {
@@ -39,26 +59,17 @@ impl CommandRunner for MockCommandRunner {
         let args: Vec<String> = std::iter::once(cmd.get_program().to_string_lossy().into_owned())
             .chain(cmd.get_args().map(|a| a.to_string_lossy().into_owned()))
             .collect();
-        self.calls.lock().unwrap().push(args);
-
-        let mut responses = self.responses.lock().unwrap();
-        if responses.is_empty() {
-            use std::os::unix::process::ExitStatusExt;
-            return Ok(Output {
-                status: std::process::ExitStatus::from_raw(0),
-                stdout: Vec::new(),
-                stderr: Vec::new(),
-            });
-        }
-        let resp = responses.remove(0);
+        self.calls.lock().unwrap().push(args.clone());
+        let resp = self.next_response(&args);
         Ok(Self::make_output(&resp))
     }
 
     fn run_with_stdin(
         &self,
         cmd: &mut Command,
-        _stdin_data: &str,
+        stdin_data: &str,
     ) -> Result<Output, std::io::Error> {
+        self.stdin_calls.lock().unwrap().push(stdin_data.to_owned());
         self.run(cmd)
     }
 }
@@ -70,4 +81,107 @@ pub fn mock_ssh_client(responses: Vec<MockResponse>) -> (SshClient, Arc<Mutex<Ve
     let calls = mock.calls.clone();
     let client = SshClient::with_runner("test-host", "deploy", 22, None, true, Box::new(mock));
     (client, calls)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_response(exit_code: i32, stdout: &str) -> MockResponse {
+        MockResponse {
+            stdout: stdout.to_owned(),
+            stderr: String::new(),
+            exit_code,
+        }
+    }
+
+    #[test]
+    fn test_responses_consumed_in_order() {
+        let mock =
+            MockCommandRunner::new(vec![make_response(0, "first"), make_response(1, "second")]);
+        let mut cmd = Command::new("echo");
+
+        let out1 = mock.run(&mut cmd).unwrap();
+        assert_eq!(out1.stdout, b"first");
+
+        let out2 = mock.run(&mut cmd).unwrap();
+        assert_eq!(out2.stdout, b"second");
+        assert!(!out2.status.success());
+    }
+
+    #[test]
+    #[should_panic(expected = "no responses remaining")]
+    fn test_panics_on_exhausted_responses() {
+        let mock = MockCommandRunner::new(vec![make_response(0, "only one")]);
+        let mut cmd = Command::new("echo");
+
+        let _ = mock.run(&mut cmd).unwrap(); // consumes the single response
+        let _ = mock.run(&mut cmd).unwrap(); // must panic
+    }
+
+    #[test]
+    fn test_run_records_call() {
+        let mock = MockCommandRunner::new(vec![make_response(0, "ok")]);
+        let mut cmd = Command::new("ssh");
+        cmd.arg("host");
+
+        let _ = mock.run(&mut cmd).unwrap();
+
+        let calls = mock.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0], vec!["ssh", "host"]);
+    }
+
+    #[test]
+    fn test_run_with_stdin_records_stdin_data() {
+        let mock = MockCommandRunner::new(vec![make_response(0, "ok")]);
+        let mut cmd = Command::new("ssh");
+
+        let _ = mock.run_with_stdin(&mut cmd, "file contents\n").unwrap();
+
+        let stdin_calls = mock.stdin_calls.lock().unwrap();
+        assert_eq!(stdin_calls.len(), 1);
+        assert_eq!(stdin_calls[0], "file contents\n");
+    }
+
+    #[test]
+    fn test_run_with_stdin_records_call_and_stdin() {
+        let mock = MockCommandRunner::new(vec![make_response(0, "out1"), make_response(0, "out2")]);
+        let mut cmd = Command::new("scp");
+        cmd.arg("remote");
+
+        let _ = mock.run_with_stdin(&mut cmd, "payload1").unwrap();
+        let _ = mock.run_with_stdin(&mut cmd, "payload2").unwrap();
+
+        let calls = mock.calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+
+        let stdin_calls = mock.stdin_calls.lock().unwrap();
+        assert_eq!(stdin_calls, &["payload1", "payload2"]);
+    }
+
+    #[test]
+    fn test_run_does_not_record_stdin() {
+        // run() (no stdin) should not append to stdin_calls
+        let mock = MockCommandRunner::new(vec![make_response(0, "ok")]);
+        let mut cmd = Command::new("echo");
+
+        let _ = mock.run(&mut cmd).unwrap();
+
+        let stdin_calls = mock.stdin_calls.lock().unwrap();
+        assert!(
+            stdin_calls.is_empty(),
+            "run() must not record stdin: {stdin_calls:?}"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "no responses remaining")]
+    fn test_panics_on_exhausted_via_run_with_stdin() {
+        let mock = MockCommandRunner::new(vec![make_response(0, "only one")]);
+        let mut cmd = Command::new("echo");
+
+        let _ = mock.run_with_stdin(&mut cmd, "data1").unwrap();
+        let _ = mock.run_with_stdin(&mut cmd, "data2").unwrap(); // must panic
+    }
 }
