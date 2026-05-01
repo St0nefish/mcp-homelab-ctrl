@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use crate::config::ContainerHealthcheck;
@@ -6,6 +7,10 @@ use crate::output;
 use crate::ssh::SshClient;
 
 use super::{Healthcheck, HealthcheckResult};
+
+/// Process-global counter so successive calls within the same millisecond still
+/// produce different container names.
+static SIDECAR_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// RAII guard that removes a named Docker container on drop (best-effort).
 ///
@@ -31,10 +36,12 @@ impl Drop for SidecarGuard<'_> {
     }
 }
 
-/// Generate a deterministic, unique container name for a healthcheck sidecar.
+/// Generate a unique container name for a healthcheck sidecar.
 ///
-/// Format: `hc-<slug>-<unix_ms>-<nonce>` where `<slug>` is the image name
-/// with non-alphanumeric characters replaced by hyphens (max 30 chars).
+/// Format: `hc-<slug>-<unix_ms>-<seq>` where `<slug>` is the image name with
+/// non-alphanumeric characters replaced by hyphens (max 30 chars) and `<seq>`
+/// is a process-global monotonic counter that guarantees uniqueness even when
+/// two names are generated within the same millisecond.
 fn sidecar_container_name(image: &str) -> String {
     let slug: String = image
         .chars()
@@ -49,11 +56,10 @@ fn sidecar_container_name(image: &str) -> String {
         .unwrap_or_default()
         .as_millis();
 
-    // Short nonce from the thread-local pseudo-random mix of pid + time.
-    let pid = std::process::id();
-    let nonce = (now_ms as u64 ^ (u64::from(pid) << 17)) & 0xFFFF;
+    // Monotonic counter ensures uniqueness within the same millisecond.
+    let seq = SIDECAR_COUNTER.fetch_add(1, Ordering::Relaxed);
 
-    format!("hc-{slug}-{now_ms}-{nonce:04x}")
+    format!("hc-{slug}-{now_ms}-{seq:04x}")
 }
 
 #[allow(dead_code)]
@@ -81,6 +87,16 @@ impl Healthcheck for ContainerHealthcheckRunner<'_> {
         ));
         let start = Instant::now();
 
+        // #78: retries=0 would silently skip all attempts. Clamp to at least 1.
+        let retries = if self.config.retries == 0 {
+            output::log_warn(
+                "healthcheck retries=0 is invalid; clamping to 1 to run at least one probe",
+            );
+            1u32
+        } else {
+            self.config.retries
+        };
+
         if self.config.start_period > 0 {
             output::log_info(&format!(
                 "Waiting {}s before first check...",
@@ -89,50 +105,11 @@ impl Healthcheck for ContainerHealthcheckRunner<'_> {
             std::thread::sleep(std::time::Duration::from_secs(self.config.start_period));
         }
 
-        let container_name = sidecar_container_name(&self.config.image);
-
-        let mut docker_cmd = vec![
-            "docker".to_string(),
-            "run".to_string(),
-            "--rm".to_string(),
-            "--name".to_string(),
-            container_name.clone(),
-            "--stop-timeout".to_string(),
-            "10".to_string(),
-        ];
-
-        if let Some(ref network) = self.config.network {
-            docker_cmd.push("--network".to_string());
-            docker_cmd.push(network.clone());
-        }
-
-        docker_cmd.push(self.config.image.clone());
-        docker_cmd.push("sh".to_string());
-        docker_cmd.push("-c".to_string());
-        docker_cmd.push(self.config.command.clone());
-
-        let remote_cmd: String = docker_cmd
-            .iter()
-            .map(|arg| {
-                shlex::try_quote(arg)
-                    .unwrap_or(std::borrow::Cow::Borrowed(arg))
-                    .into_owned()
-            })
-            .collect::<Vec<_>>()
-            .join(" ");
-
-        // The guard runs `docker rm -f <name>` on drop, covering both the happy
-        // path and any error/panic path.
-        let _guard = SidecarGuard {
-            ssh: self.ssh,
-            name: container_name,
-        };
-
         let timeout = std::time::Duration::from_secs(self.config.timeout);
         let deadline = start + timeout;
 
         let mut last_error = String::new();
-        for attempt in 0..self.config.retries {
+        for attempt in 0..retries {
             if Instant::now() >= deadline {
                 let duration = start.elapsed().as_secs_f64();
                 return Ok(HealthcheckResult {
@@ -141,6 +118,48 @@ impl Healthcheck for ContainerHealthcheckRunner<'_> {
                     duration_seconds: duration,
                 });
             }
+
+            // #100: generate a fresh container name per attempt so that if the
+            // previous sidecar hasn't been fully removed yet, the new `docker run`
+            // doesn't collide on the same --name.
+            let container_name = sidecar_container_name(&self.config.image);
+
+            let mut docker_cmd = vec![
+                "docker".to_string(),
+                "run".to_string(),
+                "--rm".to_string(),
+                "--name".to_string(),
+                container_name.clone(),
+                "--stop-timeout".to_string(),
+                "10".to_string(),
+            ];
+
+            if let Some(ref network) = self.config.network {
+                docker_cmd.push("--network".to_string());
+                docker_cmd.push(network.clone());
+            }
+
+            docker_cmd.push(self.config.image.clone());
+            docker_cmd.push("sh".to_string());
+            docker_cmd.push("-c".to_string());
+            docker_cmd.push(self.config.command.clone());
+
+            let remote_cmd: String = docker_cmd
+                .iter()
+                .map(|arg| {
+                    shlex::try_quote(arg)
+                        .unwrap_or(std::borrow::Cow::Borrowed(arg))
+                        .into_owned()
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+
+            // The guard runs `docker rm -f <name>` on drop, covering both the
+            // happy path and any error/panic path (including retries).
+            let _guard = SidecarGuard {
+                ssh: self.ssh,
+                name: container_name,
+            };
 
             match self.ssh.run_remote(&remote_cmd, true, true) {
                 Ok(_) => {
@@ -154,11 +173,11 @@ impl Healthcheck for ContainerHealthcheckRunner<'_> {
                 }
                 Err(e) => {
                     last_error = e.to_string();
-                    if attempt < self.config.retries - 1 {
+                    if attempt < retries - 1 {
                         output::log_info(&format!(
                             "Healthcheck attempt {}/{} failed, retrying in {}s...",
                             attempt + 1,
-                            self.config.retries,
+                            retries,
                             self.config.interval
                         ));
                         // Sleep the interval but not past the deadline.
@@ -172,6 +191,8 @@ impl Healthcheck for ContainerHealthcheckRunner<'_> {
                     }
                 }
             }
+            // _guard drops here → `docker rm -f <container_name>` is issued before
+            // the next iteration starts a new sidecar with a fresh name.
         }
 
         // Check if we exhausted retries or hit the deadline mid-loop.
@@ -187,10 +208,7 @@ impl Healthcheck for ContainerHealthcheckRunner<'_> {
         let duration = start.elapsed().as_secs_f64();
         Ok(HealthcheckResult {
             healthy: false,
-            message: format!(
-                "Container healthcheck failed after {} attempts: {last_error}",
-                self.config.retries
-            ),
+            message: format!("Container healthcheck failed after {retries} attempts: {last_error}"),
             duration_seconds: duration,
         })
     }
@@ -248,12 +266,15 @@ mod tests {
 
     #[test]
     fn test_unhealthy_after_retries() {
-        // 3 docker run failures + 1 docker rm -f (guard drop).
+        // With retries=3 and name-per-attempt: 3 docker run failures, each followed
+        // by its own docker rm -f (guard drop) = 6 SSH calls total.
         let (ssh, _calls) = mock_ssh_client(vec![
-            err_response(),
-            err_response(),
-            err_response(),
-            ok_response(),
+            err_response(), // attempt 1: docker run
+            ok_response(),  // attempt 1: docker rm -f (guard)
+            err_response(), // attempt 2: docker run
+            ok_response(),  // attempt 2: docker rm -f (guard)
+            err_response(), // attempt 3: docker run
+            ok_response(),  // attempt 3: docker rm -f (guard)
         ]);
         let config = make_config("alpine", "false", None, 3, 0, 0);
         let runner = ContainerHealthcheckRunner::new(config, &ssh, "/app".to_string());
@@ -268,8 +289,14 @@ mod tests {
 
     #[test]
     fn test_retry_succeeds_on_second_attempt() {
-        // err + ok (docker run) + ok (guard drop).
-        let (ssh, _calls) = mock_ssh_client(vec![err_response(), ok_response(), ok_response()]);
+        // attempt 1: docker run (err) + docker rm -f (guard ok)
+        // attempt 2: docker run (ok) + docker rm -f (guard ok)
+        let (ssh, _calls) = mock_ssh_client(vec![
+            err_response(), // attempt 1: run fails
+            ok_response(),  // attempt 1: rm guard
+            ok_response(),  // attempt 2: run succeeds
+            ok_response(),  // attempt 2: rm guard
+        ]);
         let config = make_config("alpine", "check.sh", None, 2, 0, 0);
         let runner = ContainerHealthcheckRunner::new(config, &ssh, "/app".to_string());
         let result = runner.check().unwrap();
@@ -363,7 +390,8 @@ mod tests {
 
     #[test]
     fn test_docker_rm_f_called_on_error() {
-        // docker run fails → check returns unhealthy → guard drop must issue docker rm -f.
+        // docker run fails (retries=1) → guard drop must issue docker rm -f.
+        // With name-per-attempt: 1 docker run + 1 docker rm -f = 2 SSH calls.
         let (ssh, calls) = mock_ssh_client(vec![err_response(), ok_response()]);
         let config = make_config("alpine", "false", None, 1, 0, 0);
         let runner = ContainerHealthcheckRunner::new(config, &ssh, "/app".to_string());
@@ -436,10 +464,12 @@ mod tests {
     fn test_retries_exhausted_before_timeout_reports_attempts() {
         // timeout=30, retries=2, interval=0 → retries run out well before the deadline;
         // message should say "attempts", not "timeout".
+        // With name-per-attempt: 2 docker run + 2 docker rm-f = 4 SSH calls.
         let (ssh, _calls) = mock_ssh_client(vec![
-            err_response(),
-            err_response(),
-            ok_response(), // guard drop
+            err_response(), // attempt 1: docker run
+            ok_response(),  // attempt 1: docker rm -f (guard)
+            err_response(), // attempt 2: docker run
+            ok_response(),  // attempt 2: docker rm -f (guard)
         ]);
         let config = ContainerHealthcheck {
             image: "alpine".to_string(),
@@ -476,6 +506,74 @@ mod tests {
         assert!(
             name.chars().all(|c| c.is_alphanumeric() || c == '-'),
             "name contains unexpected characters: {name}"
+        );
+    }
+
+    // --- #78: retries=0 must run at least one probe -------------------------
+
+    #[test]
+    fn test_retries_zero_clamped_runs_once_unhealthy() {
+        // retries=0 clamped to 1: 1 docker run (err) + 1 docker rm-f (guard).
+        let (ssh, calls) = mock_ssh_client(vec![err_response(), ok_response()]);
+        let config = make_config("alpine", "false", None, 0, 0, 0);
+        let runner = ContainerHealthcheckRunner::new(config, &ssh, "/app".to_string());
+        let result = runner.check().unwrap();
+        assert!(
+            !result.healthy,
+            "retries=0 should report unhealthy after one probe, got healthy=true"
+        );
+        assert_eq!(
+            calls.lock().unwrap().len(),
+            2,
+            "expected 2 SSH calls (1 docker run + 1 docker rm-f) when retries=0 is clamped"
+        );
+    }
+
+    // --- #100: each retry uses a fresh container name to avoid collision -----
+
+    #[test]
+    fn test_each_retry_uses_unique_container_name() {
+        // retries=2: two docker run calls should each reference a different --name value.
+        // SSH call order: run (fail), rm-f, run (fail), rm-f
+        let (ssh, calls) = mock_ssh_client(vec![
+            err_response(), // attempt 1: docker run
+            ok_response(),  // attempt 1: docker rm -f
+            err_response(), // attempt 2: docker run
+            ok_response(),  // attempt 2: docker rm -f
+        ]);
+        let config = make_config("alpine", "false", None, 2, 0, 0);
+        let runner = ContainerHealthcheckRunner::new(config, &ssh, "/app".to_string());
+        runner.check().unwrap();
+
+        let recorded = calls.lock().unwrap();
+        // calls[0] = attempt 1 docker run, calls[2] = attempt 2 docker run.
+        let run1 = recorded[0].join(" ");
+        let run2 = recorded[2].join(" ");
+
+        // Both commands must include --name.
+        assert!(
+            run1.contains("--name"),
+            "attempt 1 run missing --name: {run1}"
+        );
+        assert!(
+            run2.contains("--name"),
+            "attempt 2 run missing --name: {run2}"
+        );
+
+        // Extract the name argument following "--name" in each command.
+        fn extract_name(cmd: &str) -> Option<&str> {
+            let parts: Vec<&str> = cmd.split_whitespace().collect();
+            parts
+                .iter()
+                .position(|&p| p == "--name")
+                .and_then(|i| parts.get(i + 1))
+                .copied()
+        }
+        let name1 = extract_name(&run1).expect("no --name in attempt 1");
+        let name2 = extract_name(&run2).expect("no --name in attempt 2");
+        assert_ne!(
+            name1, name2,
+            "retry attempts must use different container names to avoid collision, got same: {name1}"
         );
     }
 }
