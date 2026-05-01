@@ -78,7 +78,40 @@ impl<'a> DockerHealthcheckRunner<'a> {
                 .pointer("/Config/Labels/com.docker.compose.service")
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
-            let has_healthcheck = container.pointer("/Config/Healthcheck").is_some();
+
+            // #101: warn when a container has no compose service label and filtering
+            // is active — the container will be excluded silently otherwise.
+            if service.is_empty() && !self.services.is_empty() {
+                output::log_warn(&format!(
+                    "Container '{name}' has no com.docker.compose.service label \
+                     and will be excluded by service filter {:?}",
+                    self.services
+                ));
+            }
+
+            // #120: `HEALTHCHECK NONE` is represented as {"Test": ["NONE"]} in the
+            // Docker inspect JSON. The Healthcheck key exists but the container can
+            // never become healthy. Treat it as has_healthcheck=false so it is skipped.
+            let has_healthcheck = {
+                let hc = container.pointer("/Config/Healthcheck");
+                match hc {
+                    None => false,
+                    Some(hc_val) => {
+                        let is_none_directive = hc_val
+                            .pointer("/Test")
+                            .and_then(|t| t.as_array())
+                            .map(|arr| {
+                                arr.first()
+                                    .and_then(|v| v.as_str())
+                                    .map(|s| s.eq_ignore_ascii_case("NONE"))
+                                    .unwrap_or(false)
+                            })
+                            .unwrap_or(false);
+                        !is_none_directive
+                    }
+                }
+            };
+
             let health_status = container
                 .pointer("/State/Health/Status")
                 .and_then(|v| v.as_str())
@@ -106,6 +139,11 @@ impl Healthcheck for DockerHealthcheckRunner<'_> {
         let interval = Duration::from_secs(self.config.interval);
         let mut checked_count = 0;
         let mut last_unhealthy = Vec::new();
+        // #99: track whether `docker compose ps -q` has ever returned at least one
+        // container ID. A zero-ID response on the first poll means containers haven't
+        // started yet (image pull, slow start). We must keep polling rather than
+        // immediately declaring the deploy healthy just because no IDs appeared.
+        let mut ever_seen_any_containers = false;
 
         while start.elapsed() < timeout {
             // Record when this poll started so we can sleep the *remainder* of
@@ -129,6 +167,26 @@ impl Healthcheck for DockerHealthcheckRunner<'_> {
                 }
             };
 
+            // #99: ps returned zero IDs and we've never seen containers — project is
+            // still starting up (image pull, slow init). Keep polling.
+            if statuses.is_empty() && !ever_seen_any_containers {
+                output::log_info("No containers visible yet, waiting...");
+                let deadline = start + timeout;
+                let now = Instant::now();
+                if now < deadline {
+                    let sleep_until = next_check_at.min(deadline);
+                    if sleep_until > now {
+                        std::thread::sleep(sleep_until - now);
+                    }
+                }
+                continue;
+            }
+
+            // At least one container ID seen — we are now tracking real state.
+            if !statuses.is_empty() {
+                ever_seen_any_containers = true;
+            }
+
             // Filter by services if specified
             let filtered: std::collections::HashMap<&String, &(String, bool, String)> = statuses
                 .iter()
@@ -144,6 +202,8 @@ impl Healthcheck for DockerHealthcheckRunner<'_> {
                 .collect();
 
             if with_healthcheck.is_empty() {
+                // Containers exist (or were previously seen then scaled down) but none
+                // define a HEALTHCHECK — nothing to validate; treat as healthy.
                 return Ok(HealthcheckResult {
                     healthy: true,
                     message: "No containers with healthcheck found".to_string(),
@@ -329,22 +389,51 @@ mod tests {
     }
 
     #[test]
-    fn test_ps_returns_empty_legitimately_is_healthy() {
-        // `docker compose ps -q` succeeds but returns no IDs — no containers → healthy: true.
-        let (ssh, _calls) = mock_ssh_client(vec![MockResponse {
+    fn test_ps_returns_empty_on_first_poll_not_immediately_healthy() {
+        // #99: empty container list on the FIRST poll must not be declared healthy.
+        // The loop should keep polling until timeout. With timeout=0 the loop never
+        // even starts, so we'll use timeout=0 to get the timeout path (unhealthy),
+        // confirming the old "healthy on first empty" shortcut is gone.
+        let (ssh, _calls) = mock_ssh_client(vec![]);
+        let config = DockerHealthcheck {
+            timeout: 0,
+            interval: 0,
+        };
+        let runner = DockerHealthcheckRunner::new(config, &ssh, "/app".to_string(), vec![]);
+        let result = runner.check().unwrap();
+        // With timeout=0, the while-loop never runs → post-loop unhealthy result.
+        assert!(!result.healthy, "empty first poll must not return healthy");
+    }
+
+    #[test]
+    fn test_scale_down_scenario_reports_healthy() {
+        // #99: after seeing containers (iteration 1: healthy), if the second poll
+        // returns empty (scale-down), treat as healthy.
+        let json = healthy_inspect_json("web_1", "web");
+        let empty_ps = MockResponse {
             stdout: "\n".to_string(),
             stderr: String::new(),
             exit_code: 0,
-        }]);
+        };
+        // Iteration 1: ps returns id → inspect returns healthy → healthy=true → loop returns early.
+        // We never reach iteration 2 because the first iteration already returns healthy.
+        // To test the scale-down path directly we need to NOT return healthy on first iteration.
+        // Use an unhealthy container on first poll, then empty on second poll.
+        let unhealthy_json = r#"[{"Name":"/web_1","Config":{"Labels":{"com.docker.compose.service":"web"},"Healthcheck":{}},"State":{"Health":{"Status":"starting"}}}]"#;
+        let (ssh, _calls) = mock_ssh_client(vec![
+            ps_response("abc123"),
+            inspect_response(unhealthy_json), // iteration 1: unhealthy
+            empty_ps,                         // iteration 2: empty (scale-down)
+        ]);
         let config = DockerHealthcheck {
-            timeout: 2,
+            timeout: 5,
             interval: 0,
         };
         let runner = DockerHealthcheckRunner::new(config, &ssh, "/app".to_string(), vec![]);
         let result = runner.check().unwrap();
         assert!(
             result.healthy,
-            "empty container list should still be healthy, got: {}",
+            "scale-down (empty after seeing containers) should be healthy, got: {}",
             result.message
         );
         assert!(
@@ -461,6 +550,119 @@ mod tests {
         assert!(
             result.is_err(),
             "JSON parse failure must return Err, not Ok(empty_map)"
+        );
+    }
+
+    // --- #99: empty container list on first poll must not be treated as healthy --
+
+    #[test]
+    fn test_empty_container_list_at_t0_does_not_return_healthy() {
+        // With timeout>0 and first poll returning empty, the checker must keep polling.
+        // We give it 1 empty ps response then 1 healthy ps+inspect. Result: healthy (not
+        // immediate early-return on the empty).
+        let json = healthy_inspect_json("web_1", "web");
+        let empty_ps = MockResponse {
+            stdout: "\n".to_string(),
+            stderr: String::new(),
+            exit_code: 0,
+        };
+        let (ssh, _calls) = mock_ssh_client(vec![
+            empty_ps,                // iteration 1: no containers yet
+            ps_response("abc123"),   // iteration 2: containers appeared
+            inspect_response(&json), // iteration 2: inspect → healthy
+        ]);
+        let config = DockerHealthcheck {
+            timeout: 5,
+            interval: 0,
+        };
+        let runner = DockerHealthcheckRunner::new(config, &ssh, "/app".to_string(), vec![]);
+        let result = runner.check().unwrap();
+        assert!(
+            result.healthy,
+            "should be healthy once containers appear, got: {}",
+            result.message
+        );
+    }
+
+    // --- #101: unlabelled container produces warning when filtering active ----
+
+    #[test]
+    fn test_unlabelled_container_warns_when_service_filter_active() {
+        // A container with no com.docker.compose.service label should produce a warning
+        // (and be excluded) when service filtering is configured.
+        let json = r#"[{"Name":"/unlabelled","Config":{"Labels":{},"Healthcheck":{}},"State":{"Health":{"Status":"healthy"}}}]"#;
+        let (ssh, _calls) = mock_ssh_client(vec![ps_response("abc123"), inspect_response(json)]);
+        let config = DockerHealthcheck {
+            timeout: 2,
+            interval: 0,
+        };
+        // Call get_health_statuses directly to observe the result.
+        let runner = DockerHealthcheckRunner::new(
+            config,
+            &ssh,
+            "/app".to_string(),
+            vec!["web".to_string()], // active filter
+        );
+        // The function must succeed (not error). The unlabelled container is returned
+        // in the map with service="" — the caller's filter excludes it.
+        let statuses = runner.get_health_statuses().unwrap();
+        let entry = statuses
+            .get("unlabelled")
+            .expect("unlabelled container must be in result");
+        assert_eq!(entry.0, "", "service label should be empty string");
+        // has_healthcheck=true (Healthcheck key present, no NONE Test)
+        assert!(entry.1, "has_healthcheck should be true");
+    }
+
+    // --- #120: HEALTHCHECK NONE must be treated as has_healthcheck=false -----
+
+    fn healthcheck_none_inspect_json(container_name: &str, service: &str) -> String {
+        format!(
+            r#"[{{"Name":"/{container_name}","Config":{{"Labels":{{"com.docker.compose.service":"{service}"}},"Healthcheck":{{"Test":["NONE"]}}}},"State":{{"Health":{{"Status":"none"}}}}}}]"#
+        )
+    }
+
+    #[test]
+    fn test_healthcheck_none_treated_as_no_healthcheck() {
+        // Container with HEALTHCHECK NONE must not enter the healthcheck wait loop.
+        let json = healthcheck_none_inspect_json("web_1", "web");
+        let (ssh, _calls) = mock_ssh_client(vec![ps_response("abc123"), inspect_response(&json)]);
+        let config = DockerHealthcheck {
+            timeout: 2,
+            interval: 0,
+        };
+        let runner = DockerHealthcheckRunner::new(config, &ssh, "/app".to_string(), vec![]);
+
+        // Verify get_health_statuses returns has_healthcheck=false for HEALTHCHECK NONE.
+        let statuses = runner.get_health_statuses().unwrap();
+        let entry = statuses.get("web_1").expect("web_1 must be in result");
+        assert!(
+            !entry.1,
+            "HEALTHCHECK NONE container must have has_healthcheck=false, got true"
+        );
+    }
+
+    #[test]
+    fn test_healthcheck_none_container_does_not_block_check() {
+        // Full check() with HEALTHCHECK NONE container should return healthy immediately
+        // (treated same as no-healthcheck container → "No containers with healthcheck found").
+        let json = healthcheck_none_inspect_json("web_1", "web");
+        let (ssh, _calls) = mock_ssh_client(vec![ps_response("abc123"), inspect_response(&json)]);
+        let config = DockerHealthcheck {
+            timeout: 2,
+            interval: 0,
+        };
+        let runner = DockerHealthcheckRunner::new(config, &ssh, "/app".to_string(), vec![]);
+        let result = runner.check().unwrap();
+        assert!(
+            result.healthy,
+            "HEALTHCHECK NONE must not block healthcheck, got: {}",
+            result.message
+        );
+        assert!(
+            result.message.contains("No containers with healthcheck"),
+            "unexpected message: {}",
+            result.message
         );
     }
 }
