@@ -34,6 +34,9 @@ jobs:
         # Runs unconditionally — ensures non-source PRs (docs, fixtures, workflows)
         # still have at least one required check that must pass before merge.
         # Catches malformed deploy.json fixtures and invalid workflow YAML.
+        # Uses bash so process substitution (`< <(find ...)`) works; the
+        # default `sh` (dash) in the act runner does not support it.
+        shell: bash
         run: |
           echo "=== Validating deploy.json fixtures ==="
           FAILED=0
