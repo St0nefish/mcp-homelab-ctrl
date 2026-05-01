@@ -113,11 +113,42 @@ fn truncate_at_chars(s: &str, max_chars: usize) -> &str {
     }
 }
 
-/// Minimal interface used by `execute_git_rollback`.
+/// Execute `f`, retrying up to 3 total attempts on transient failures.
 ///
-/// Only the method actually called by that function is included here.
-/// Keeping the surface small means mocks stay simple and the trait is
-/// not accidentally widened to cover unrelated functionality.
+/// Retried conditions: 5xx HTTP status codes and connect/timeout errors.
+/// 4xx responses are returned immediately (auth/validation won't self-heal).
+/// Waits 1 s before the second attempt and 2 s before the third.
+fn with_retry<T, F>(mut f: F) -> Result<T, DeployerError>
+where
+    F: FnMut() -> Result<T, DeployerError>,
+{
+    const MAX_ATTEMPTS: u32 = 3;
+    let mut last_err = None;
+    for attempt in 0..MAX_ATTEMPTS {
+        match f() {
+            Ok(v) => return Ok(v),
+            Err(e) => {
+                let retryable = match &e {
+                    DeployerError::Gitea(msg) => {
+                        msg.contains("HTTP 5")
+                            || msg.contains("connection")
+                            || msg.contains("timed out")
+                    }
+                    _ => false,
+                };
+                if !retryable || attempt + 1 == MAX_ATTEMPTS {
+                    return Err(e);
+                }
+                std::thread::sleep(std::time::Duration::from_secs(
+                    1u64 << attempt, // 1 s, 2 s
+                ));
+                last_err = Some(e);
+            }
+        }
+    }
+    Err(last_err.unwrap())
+}
+
 pub trait GiteaClient {
     fn find_last_successful_sha(
         &self,
@@ -126,6 +157,22 @@ pub trait GiteaClient {
         max_commits: u32,
         cwd: Option<&std::path::Path>,
     ) -> Result<Option<String>, DeployerError>;
+
+    fn set_status(
+        &self,
+        sha: &str,
+        context: &str,
+        state: &StatusState,
+        description: &str,
+        target_url: Option<&str>,
+    ) -> Result<(), DeployerError>;
+
+    fn set_aggregate_status(
+        &self,
+        sha: &str,
+        node: &str,
+        project_statuses: &HashMap<String, CommitStatus>,
+    ) -> Result<(), DeployerError>;
 }
 
 pub struct HttpGiteaClient {
@@ -176,64 +223,66 @@ impl HttpGiteaClient {
         validate_sha(sha)?;
         let url = self.api_url(&format!("commits/{sha}/status"));
 
-        let response = self
-            .client
-            .get(&url)
-            .send()
-            .map_err(|e| DeployerError::Gitea(format!("Failed to get commit statuses: {e}")))?;
+        with_retry(|| {
+            let response =
+                self.client.get(&url).send().map_err(|e| {
+                    DeployerError::Gitea(format!("Failed to get commit statuses: {e}"))
+                })?;
 
-        if !response.status().is_success() {
-            return Err(DeployerError::Gitea(format!(
-                "Failed to get commit statuses: HTTP {}",
-                response.status()
-            )));
-        }
+            if !response.status().is_success() {
+                return Err(DeployerError::Gitea(format!(
+                    "Failed to get commit statuses: HTTP {}",
+                    response.status()
+                )));
+            }
 
-        let data: serde_json::Value = response
-            .json()
-            .map_err(|e| DeployerError::Gitea(format!("Failed to parse response: {e}")))?;
+            let data: serde_json::Value = response
+                .json()
+                .map_err(|e| DeployerError::Gitea(format!("Failed to parse response: {e}")))?;
 
-        let mut statuses = HashMap::new();
-        if let Some(status_array) = data.get("statuses").and_then(|s| s.as_array()) {
-            for status in status_array {
-                let context = status
-                    .get("context")
-                    .and_then(|c| c.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                if !context.is_empty() {
-                    let state_str = status
-                        .get("status")
-                        .and_then(|s| s.as_str())
-                        .unwrap_or("pending");
-                    let state = match state_str {
-                        "success" => StatusState::Success,
-                        "failure" => StatusState::Failure,
-                        "error" => StatusState::Error,
-                        _ => StatusState::Pending,
-                    };
+            // Gitea returns statuses newest-first; or_insert_with keeps the first
+            // (newest) occurrence when a context appears more than once.
+            let mut statuses = HashMap::new();
+            if let Some(status_array) = data.get("statuses").and_then(|s| s.as_array()) {
+                for status in status_array {
+                    let context = status
+                        .get("context")
+                        .and_then(|c| c.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    if !context.is_empty() {
+                        let state_str = status
+                            .get("state")
+                            .and_then(|s| s.as_str())
+                            .unwrap_or("pending");
+                        let state = match state_str {
+                            "success" => StatusState::Success,
+                            "failure" => StatusState::Failure,
+                            "error" => StatusState::Error,
+                            _ => StatusState::Pending,
+                        };
 
-                    statuses.insert(
-                        context.clone(),
-                        CommitStatus {
-                            context,
-                            state,
-                            description: status
-                                .get("description")
-                                .and_then(|d| d.as_str())
-                                .unwrap_or("")
-                                .to_string(),
-                            target_url: status
-                                .get("target_url")
-                                .and_then(|u| u.as_str())
-                                .map(|s| s.to_string()),
-                        },
-                    );
+                        statuses
+                            .entry(context.clone())
+                            .or_insert_with(|| CommitStatus {
+                                context,
+                                state,
+                                description: status
+                                    .get("description")
+                                    .and_then(|d| d.as_str())
+                                    .unwrap_or("")
+                                    .to_string(),
+                                target_url: status
+                                    .get("target_url")
+                                    .and_then(|u| u.as_str())
+                                    .map(|s| s.to_string()),
+                            });
+                    }
                 }
             }
-        }
 
-        Ok(statuses)
+            Ok(statuses)
+        })
     }
 
     pub fn set_status(
@@ -259,21 +308,21 @@ impl HttpGiteaClient {
             payload["target_url"] = serde_json::json!(url_val);
         }
 
-        let response = self
-            .client
-            .post(&url)
-            .json(&payload)
-            .send()
-            .map_err(|e| DeployerError::Gitea(format!("Failed to set commit status: {e}")))?;
+        with_retry(|| {
+            let response =
+                self.client.post(&url).json(&payload).send().map_err(|e| {
+                    DeployerError::Gitea(format!("Failed to set commit status: {e}"))
+                })?;
 
-        if !response.status().is_success() {
-            return Err(DeployerError::Gitea(format!(
-                "Failed to set commit status: HTTP {}",
-                response.status()
-            )));
-        }
+            if !response.status().is_success() {
+                return Err(DeployerError::Gitea(format!(
+                    "Failed to set commit status: HTTP {}",
+                    response.status()
+                )));
+            }
 
-        Ok(())
+            Ok(())
+        })
     }
 
     pub fn copy_status(
@@ -384,13 +433,33 @@ impl GiteaClient for HttpGiteaClient {
     ) -> Result<Option<String>, DeployerError> {
         self.find_last_successful_sha(context, starting_sha, max_commits, cwd)
     }
+
+    fn set_status(
+        &self,
+        sha: &str,
+        context: &str,
+        state: &StatusState,
+        description: &str,
+        target_url: Option<&str>,
+    ) -> Result<(), DeployerError> {
+        self.set_status(sha, context, state, description, target_url)
+    }
+
+    fn set_aggregate_status(
+        &self,
+        sha: &str,
+        node: &str,
+        project_statuses: &HashMap<String, CommitStatus>,
+    ) -> Result<(), DeployerError> {
+        self.set_aggregate_status(sha, node, project_statuses)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::Mutex;
-    use wiremock::matchers::{method, path, path_regex};
+    use wiremock::matchers::{body_json, method, path, path_regex};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     // Serialize env-var tests so they don't interfere with each other.
@@ -507,7 +576,7 @@ mod tests {
                 .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                     "statuses": [{
                         "context": "deploy/node/app",
-                        "status": "success",
+                        "state": "success",
                         "description": "ok",
                         "target_url": "http://example.com"
                     }]
@@ -536,7 +605,7 @@ mod tests {
                 .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                     "statuses": [{
                         "context": "deploy/node/app",
-                        "status": "failure",
+                        "state": "failure",
                         "description": "build failed",
                         "target_url": null
                     }]
@@ -601,6 +670,12 @@ mod tests {
                 .and(path(
                     "/api/v1/repos/test-owner/test-repo/statuses/deadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
                 ))
+                .and(body_json(serde_json::json!({
+                    "state": "success",
+                    "context": "deploy/node/app",
+                    "description": "all good",
+                    "target_url": "http://example.com"
+                })))
                 .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({})))
                 .mount(&server)
                 .await;
@@ -649,6 +724,12 @@ mod tests {
         rt.block_on(async {
             Mock::given(method("POST"))
                 .and(path_regex(r"/api/v1/repos/.+/.+/statuses/.+"))
+                .and(body_json(serde_json::json!({
+                    "state": "success",
+                    "context": "deploy/node/app",
+                    "description": "ok",
+                    "target_url": "http://ci.example.com/build/42"
+                })))
                 .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({})))
                 .mount(&server)
                 .await;
@@ -673,6 +754,11 @@ mod tests {
         rt.block_on(async {
             Mock::given(method("POST"))
                 .and(path_regex(r"/api/v1/repos/.+/.+/statuses/.+"))
+                .and(body_json(serde_json::json!({
+                    "state": "success",
+                    "context": "deploy/node/app",
+                    "description": "ok"
+                })))
                 .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({})))
                 .mount(&server)
                 .await;
@@ -709,7 +795,7 @@ mod tests {
                 .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                     "statuses": [{
                         "context": "deploy/node/app",
-                        "status": "success",
+                        "state": "success",
                         "description": "deployed",
                         "target_url": "http://example.com"
                     }]
@@ -884,7 +970,7 @@ mod tests {
                 .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                     "statuses": [{
                         "context": "deploy/node",
-                        "status": "success",
+                        "state": "success",
                         "description": "ok",
                         "target_url": null
                     }]
@@ -912,7 +998,7 @@ mod tests {
                 .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                     "statuses": [{
                         "context": "deploy/node",
-                        "status": "pending",
+                        "state": "pending",
                         "description": "running",
                         "target_url": null
                     }]

@@ -1748,6 +1748,26 @@ mod tests {
                 }
             }
         }
+
+        fn set_status(
+            &self,
+            _sha: &str,
+            _context: &str,
+            _state: &crate::gitea::StatusState,
+            _description: &str,
+            _target_url: Option<&str>,
+        ) -> Result<(), crate::error::DeployerError> {
+            Ok(())
+        }
+
+        fn set_aggregate_status(
+            &self,
+            _sha: &str,
+            _node: &str,
+            _project_statuses: &std::collections::HashMap<String, crate::gitea::CommitStatus>,
+        ) -> Result<(), crate::error::DeployerError> {
+            Ok(())
+        }
     }
 
     /// Build a two-commit git repo under a tempdir and return everything needed
@@ -2431,6 +2451,26 @@ mod tests {
             ) -> Result<Option<String>, crate::error::DeployerError> {
                 *self.cwd_received.lock().unwrap() = cwd.map(|p| p.to_path_buf());
                 Ok(Some(self.sha.clone()))
+            }
+
+            fn set_status(
+                &self,
+                _sha: &str,
+                _context: &str,
+                _state: &crate::gitea::StatusState,
+                _description: &str,
+                _target_url: Option<&str>,
+            ) -> Result<(), crate::error::DeployerError> {
+                Ok(())
+            }
+
+            fn set_aggregate_status(
+                &self,
+                _sha: &str,
+                _node: &str,
+                _project_statuses: &std::collections::HashMap<String, crate::gitea::CommitStatus>,
+            ) -> Result<(), crate::error::DeployerError> {
+                Ok(())
             }
         }
 
