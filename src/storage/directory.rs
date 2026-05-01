@@ -44,7 +44,15 @@ impl StorageManager for DirectoryStorageManager<'_> {
     }
 
     fn rollback(&self, _snapshot_id: &str) -> Result<(), DeployerError> {
-        Ok(())
+        let paths: Vec<&str> = self.directories.iter().map(|d| d.path.as_str()).collect();
+        let path_list = if paths.is_empty() {
+            "(no directories configured)".to_string()
+        } else {
+            paths.join(", ")
+        };
+        Err(DeployerError::Deployment(format!(
+            "directory backend has no rollback capability; manual intervention required at: {path_list}"
+        )))
     }
 
     fn cleanup(&self, _prefix: &str, _keep: u32) -> Result<u32, DeployerError> {
@@ -176,10 +184,31 @@ mod tests {
     }
 
     #[test]
-    fn test_rollback_returns_ok() {
+    fn test_rollback_returns_err_with_no_directories() {
         let (ssh, _) = mock_ssh_client(vec![]);
         let mgr = DirectoryStorageManager::new(&ssh, vec![]);
-        assert!(mgr.rollback("snap-1").is_ok());
+        let err = mgr.rollback("snap-1").unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("no rollback capability"),
+            "expected 'no rollback capability' in: {msg}"
+        );
+    }
+
+    #[test]
+    fn test_rollback_returns_err_with_directory_path() {
+        let (ssh, _) = mock_ssh_client(vec![]);
+        let mgr = DirectoryStorageManager::new(&ssh, vec![dir_config("/opt/myapp")]);
+        let err = mgr.rollback("snap-1").unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("/opt/myapp"),
+            "expected path '/opt/myapp' in error message: {msg}"
+        );
+        assert!(
+            msg.contains("no rollback capability"),
+            "expected 'no rollback capability' in: {msg}"
+        );
     }
 
     #[test]

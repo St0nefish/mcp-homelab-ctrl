@@ -271,7 +271,7 @@ impl Deployer {
         }
 
         // Step 7: Merge environment files
-        let env_content = self.merge_env_files();
+        let env_content = self.merge_env_files()?;
 
         // Step 8: Sync files
         if self.config.dry_run {
@@ -440,7 +440,7 @@ impl Deployer {
         Ok(())
     }
 
-    fn merge_env_files(&self) -> String {
+    fn merge_env_files(&self) -> Result<String, DeployerError> {
         output::log_step("Merging environment variables...");
 
         let global_env = self.root.join("global.env");
@@ -470,10 +470,10 @@ impl Deployer {
             node_path.as_deref(),
             project_path.as_deref(),
             &self.project_config.path,
-        );
+        )?;
 
         output::log_info("Environment variables merged");
-        merged
+        Ok(merged)
     }
 
     fn sync_files(&self) -> Result<(), DeployerError> {
@@ -683,13 +683,19 @@ impl Deployer {
             &rollback_sha[..8.min(rollback_sha.len())]
         ));
 
-        // Fix 6: propagate sync_files errors instead of swallowing them.
+        // Propagate sync_files errors instead of swallowing them.
         if let Err(e) = self.sync_files() {
             output::log_error(&format!("Failed to sync rollback files: {e}"));
             return Err(e);
         }
 
-        let env_content = self.merge_env_files();
+        let env_content = match self.merge_env_files() {
+            Ok(c) => c,
+            Err(e) => {
+                output::log_error(&format!("Failed to merge env files during rollback: {e}"));
+                return Err(e);
+            }
+        };
         let env_file_path = format!("{deploy_path}/.env");
         if let Err(e) = self
             .ssh
