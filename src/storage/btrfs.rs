@@ -469,8 +469,26 @@ impl StorageManager for BtrfsManager<'_> {
         //
         // We must do this before the atomic rename so the live slot is vacated;
         // the rename below then fills it in one operation.
-        self.ssh
-            .run_remote(&format!("sudo mv {subvol_quoted} {old_quoted}"), true, true)?;
+        //
+        // Fix #94: if step 2 fails the staging subvolume is left on disk; clean it
+        // up proactively so the next retry can proceed without hitting the stale
+        // .new-* guard.
+        if let Err(step2_err) =
+            self.ssh
+                .run_remote(&format!("sudo mv {subvol_quoted} {old_quoted}"), true, true)
+        {
+            // Attempt to remove the staging subvolume we created in step 1.
+            if let Err(cleanup_err) = self.delete_subvolume_tree(&staging_path) {
+                return Err(DeployerError::Btrfs(format!(
+                    "Rollback step-2 failed ({step2_err}); \
+                     also failed to clean up staging subvolume at {staging_path}: {cleanup_err}"
+                )));
+            }
+            return Err(DeployerError::Btrfs(format!(
+                "Rollback step-2 failed ({step2_err}); \
+                 staging subvolume {staging_path} has been cleaned up — safe to retry"
+            )));
+        }
 
         // Step 3: Atomic rename of staging path over the (now-vacated) live path.
         // On btrfs a rename within the same filesystem is atomic.
@@ -1258,5 +1276,91 @@ ID 261 gen 46 top level 256 path data/myapp.old/.snapshots\n";
             "/mnt/storage/btrfs",
         );
         assert_eq!(abs, "/mnt/storage/btrfs/myapp.old/.snapshots/snap-1");
+    }
+
+    // --- fix #94: step-2 failure cleans up staging subvolume ---
+
+    /// Fix #94: when mv live→.old fails (step 2), the staging subvolume created in
+    /// step 1 must be deleted so the next rollback attempt is not blocked by the
+    /// stale .new-* guard.
+    #[test]
+    fn test_rollback_step2_failure_cleans_up_staging() {
+        // Call sequence:
+        //   0: subvolume_exists .old → not found
+        //   1: glob_exists .new-* → not found
+        //   2: btrfs subvolume snapshot (step 1, staging created) → ok
+        //   3: mv live → .old (step 2) → FAIL
+        //   4: findmnt for staging (delete_subvolume_tree Fix #93)
+        //   5: btrfs subvolume list -o staging (nested, empty)
+        //   6: btrfs subvolume delete staging (cleanup)
+        let (ssh, calls) = mock_ssh_client(vec![
+            fail(1), // .old not found
+            ok(""),  // .new-* not found
+            ok(""),  // step 1: snapshot → ok
+            fail(1), // step 2: mv live → .old → FAIL
+            ok("/"), // findmnt for staging cleanup (Fix #93)
+            ok(""),  // list nested of staging → empty
+            ok(""),  // delete staging root → ok
+        ]);
+        let mgr = BtrfsManager::new(&ssh, vec![subvol()], None);
+        let result = mgr.rollback("/data/myapp/.snapshots/deploy-abc123-20240101T000000");
+        // Must return an error (step 2 failed)
+        assert!(result.is_err(), "rollback should fail when step-2 fails");
+        match result.unwrap_err() {
+            DeployerError::Btrfs(msg) => {
+                assert!(msg.contains("step-2"), "error should mention step-2: {msg}");
+                // Cleanup succeeded → should say safe to retry
+                assert!(
+                    msg.contains("safe to retry"),
+                    "error should indicate cleanup succeeded: {msg}"
+                );
+            }
+            other => panic!("expected Btrfs error, got {other:?}"),
+        }
+        // Verify that the staging delete was actually issued (calls 4-6).
+        let recorded = calls.lock().unwrap();
+        assert_eq!(
+            recorded.len(),
+            7,
+            "expected 7 SSH calls total: {recorded:?}"
+        );
+        // call[6] must be the staging subvolume delete
+        let del_cmd = recorded[6].last().unwrap();
+        assert!(
+            del_cmd.contains("btrfs subvolume delete"),
+            "call[6] should delete staging: {del_cmd}"
+        );
+        assert!(
+            del_cmd.contains(".new-"),
+            "staging path contains .new-: {del_cmd}"
+        );
+    }
+
+    /// Fix #94: when step-2 fails AND cleanup of staging also fails, error message
+    /// must include the staging path name so the operator can find the orphan.
+    #[test]
+    fn test_rollback_step2_failure_names_staging_on_cleanup_fail() {
+        let (ssh, _) = mock_ssh_client(vec![
+            fail(1), // .old not found
+            ok(""),  // .new-* not found
+            ok(""),  // step 1: snapshot → ok
+            fail(1), // step 2: mv → FAIL
+            ok("/"), // findmnt (Fix #93)
+            ok(""),  // list nested of staging → empty
+            fail(1), // delete staging → also FAIL
+        ]);
+        let mgr = BtrfsManager::new(&ssh, vec![subvol()], None);
+        let result = mgr.rollback("/data/myapp/.snapshots/deploy-abc123-20240101T000000");
+        assert!(result.is_err());
+        match result.unwrap_err() {
+            DeployerError::Btrfs(msg) => {
+                assert!(
+                    msg.contains(".new-"),
+                    "error must name the staging path: {msg}"
+                );
+                assert!(msg.contains("step-2"), "error must mention step-2: {msg}");
+            }
+            other => panic!("expected Btrfs error, got {other:?}"),
+        }
     }
 }
