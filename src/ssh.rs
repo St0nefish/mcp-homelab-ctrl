@@ -133,6 +133,16 @@ impl SshClient {
             format!("ControlPath={}", control_path.display()),
             "-o".to_string(),
             "ControlPersist=60".to_string(),
+            // #88: bound the initial TCP handshake so packet-dropping firewalls do not
+            // stall the deploy process forever.
+            "-o".to_string(),
+            "ConnectTimeout=30".to_string(),
+            // #88: detect a silently-dropped connection mid-session via keepalives.
+            // After 3 missed responses (3 × 15 s = 45 s) the client exits with code 255.
+            "-o".to_string(),
+            "ServerAliveInterval=15".to_string(),
+            "-o".to_string(),
+            "ServerAliveCountMax=3".to_string(),
         ];
 
         if let Some(key) = identity_file {
@@ -586,6 +596,27 @@ mod tests {
 
         let result = client.run_remote("bad-command", true, true);
         assert!(result.is_err());
+    }
+
+    // #88: SSH options must include ConnectTimeout, ServerAliveInterval, ServerAliveCountMax.
+    #[test]
+    fn test_ssh_opts_contain_timeout_and_keepalive() {
+        let mock = MockCommandRunner::new(vec![]);
+        let client = SshClient::with_runner("test-host", "deploy", 22, None, true, Box::new(mock));
+
+        let opts_str = client.ssh_opts.join(" ");
+        assert!(
+            opts_str.contains("ConnectTimeout=30"),
+            "ssh_opts must contain ConnectTimeout=30; got: {opts_str}"
+        );
+        assert!(
+            opts_str.contains("ServerAliveInterval=15"),
+            "ssh_opts must contain ServerAliveInterval=15; got: {opts_str}"
+        );
+        assert!(
+            opts_str.contains("ServerAliveCountMax=3"),
+            "ssh_opts must contain ServerAliveCountMax=3; got: {opts_str}"
+        );
     }
 
     #[test]
