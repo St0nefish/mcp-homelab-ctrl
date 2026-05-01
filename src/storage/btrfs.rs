@@ -492,11 +492,34 @@ impl StorageManager for BtrfsManager<'_> {
 
         // Step 3: Atomic rename of staging path over the (now-vacated) live path.
         // On btrfs a rename within the same filesystem is atomic.
-        self.ssh.run_remote(
+        //
+        // Fix #73: if step 3 fails, live is gone (it was moved to .old in step 2).
+        // Attempt to undo step 2 by moving .old back to live so the service can
+        // resume; this leaves a clear recoverable state instead of permanent downtime.
+        if let Err(step3_err) = self.ssh.run_remote(
             &format!("sudo mv {staging_quoted} {subvol_quoted}"),
             true,
             true,
-        )?;
+        ) {
+            // Attempt to restore: mv .old → live
+            if let Err(restore_err) =
+                self.ssh
+                    .run_remote(&format!("sudo mv {old_quoted} {subvol_quoted}"), true, true)
+            {
+                return Err(DeployerError::Btrfs(format!(
+                    "Rollback step-3 failed ({step3_err}); \
+                     recovery (mv {old_path} → {subvolume_path}) also failed ({restore_err}). \
+                     Service is DOWN. Live slot is vacant; staging subvolume is at \
+                     {staging_path}. Manual intervention required."
+                )));
+            }
+            return Err(DeployerError::Btrfs(format!(
+                "Rollback step-3 failed ({step3_err}); \
+                 the original live subvolume has been restored from {old_path} — \
+                 service is running again. Staging subvolume at {staging_path} \
+                 was NOT cleaned up. Remove it manually and retry rollback."
+            )));
+        }
 
         output::log_info(&format!("  Rolled back to {snapshot_id}"));
 
@@ -1359,6 +1382,77 @@ ID 261 gen 46 top level 256 path data/myapp.old/.snapshots\n";
                     "error must name the staging path: {msg}"
                 );
                 assert!(msg.contains("step-2"), "error must mention step-2: {msg}");
+            }
+            other => panic!("expected Btrfs error, got {other:?}"),
+        }
+    }
+
+    // --- fix #73: step-3 failure restores live from .old ---
+
+    /// Fix #73: when mv .new→live fails (step 3), attempt to restore live by
+    /// moving .old back.  If restoration succeeds, return a recoverable error
+    /// that says service is running and provides the staging path.
+    #[test]
+    fn test_rollback_step3_failure_restores_service() {
+        // Call sequence:
+        //   0: subvolume_exists .old → not found
+        //   1: glob_exists .new-* → not found
+        //   2: btrfs subvolume snapshot (step 1) → ok
+        //   3: mv live → .old (step 2) → ok
+        //   4: mv .new → live (step 3) → FAIL
+        //   5: mv .old → live (recovery) → ok
+        let (ssh, _) = mock_ssh_client(vec![
+            fail(1), // .old not found
+            ok(""),  // .new-* not found
+            ok(""),  // step 1: snapshot ok
+            ok(""),  // step 2: mv live → .old ok
+            fail(1), // step 3: mv .new → live FAIL
+            ok(""),  // recovery: mv .old → live ok
+        ]);
+        let mgr = BtrfsManager::new(&ssh, vec![subvol()], None);
+        let result = mgr.rollback("/data/myapp/.snapshots/deploy-abc123-20240101T000000");
+        assert!(result.is_err(), "rollback should fail when step-3 fails");
+        match result.unwrap_err() {
+            DeployerError::Btrfs(msg) => {
+                assert!(msg.contains("step-3"), "error must mention step-3: {msg}");
+                // Restoration succeeded → service is back up; message should say so
+                assert!(
+                    msg.contains("service is running") || msg.contains("restored"),
+                    "error must confirm service restoration: {msg}"
+                );
+                // Must tell operator to remove the staging subvolume
+                assert!(msg.contains(".new-"), "error must name staging path: {msg}");
+            }
+            other => panic!("expected Btrfs error, got {other:?}"),
+        }
+    }
+
+    /// Fix #73: when step-3 fails AND the recovery mv also fails, error message must
+    /// name BOTH stranded paths (.old and staging) and declare service DOWN.
+    #[test]
+    fn test_rollback_step3_failure_with_failed_recovery_names_both_paths() {
+        let (ssh, _) = mock_ssh_client(vec![
+            fail(1), // .old not found
+            ok(""),  // .new-* not found
+            ok(""),  // step 1: snapshot ok
+            ok(""),  // step 2: mv live → .old ok
+            fail(1), // step 3: mv .new → live FAIL
+            fail(1), // recovery: mv .old → live FAIL
+        ]);
+        let mgr = BtrfsManager::new(&ssh, vec![subvol()], None);
+        let result = mgr.rollback("/data/myapp/.snapshots/deploy-abc123-20240101T000000");
+        assert!(result.is_err());
+        match result.unwrap_err() {
+            DeployerError::Btrfs(msg) => {
+                assert!(msg.contains("step-3"), "error must mention step-3: {msg}");
+                // Both stranded paths must be named
+                assert!(msg.contains(".old"), "error must name .old path: {msg}");
+                assert!(msg.contains(".new-"), "error must name staging path: {msg}");
+                // Must declare service down
+                assert!(
+                    msg.contains("DOWN") || msg.contains("Manual intervention"),
+                    "error must declare service down: {msg}"
+                );
             }
             other => panic!("expected Btrfs error, got {other:?}"),
         }
