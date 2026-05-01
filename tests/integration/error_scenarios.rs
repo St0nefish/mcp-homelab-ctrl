@@ -4,16 +4,21 @@ use crate::common::deploy::run_deploy_project;
 use crate::common::fixtures::DirBase;
 use crate::common::ssh::ssh;
 
-/// test_permission_denied_on_directory_create: deployment fails gracefully when
-/// directory creation is denied (the permission-denied project tries to write to /root/).
+/// test_permission_denied: deployment fails gracefully when directory creation is
+/// denied (the permission-denied project tries to write to /root/).
+///
+/// Asserts all properties of the failure in a single deploy to avoid paying the
+/// VM deploy cost twice for the same fixture (merged from the original
+/// test_permission_denied_on_directory_create and test_permission_denied_clear_error_message).
 #[test]
 #[ignore]
 #[serial(dir)]
-fn test_permission_denied_on_directory_create() {
+fn test_permission_denied() {
     let vm = crate::common::vm::vm_node();
 
     let out = run_deploy_project("error-scenarios", vm, "vm-node", "permission-denied");
 
+    // Deploy must exit non-zero.
     assert!(
         out.status != 0,
         "Deploy should fail with permission denied\nstdout: {}\nstderr: {}",
@@ -21,7 +26,7 @@ fn test_permission_denied_on_directory_create() {
         out.stderr
     );
 
-    // Verify no container was started
+    // No container must have been started.
     let container_check = ssh(
         vm,
         "docker ps -a --format '{{.Names}}' | grep permission-denied || true",
@@ -31,25 +36,8 @@ fn test_permission_denied_on_directory_create() {
         "Container permission-denied-app should not be created when directory creation fails\n{}",
         container_check.stdout
     );
-}
 
-/// test_permission_denied_clear_error_message: error message clearly indicates
-/// a permission problem.
-#[test]
-#[ignore]
-#[serial(dir)]
-fn test_permission_denied_clear_error_message() {
-    let vm = crate::common::vm::vm_node();
-
-    let out = run_deploy_project("error-scenarios", vm, "vm-node", "permission-denied");
-
-    assert!(
-        out.status != 0,
-        "Deploy should fail with permission denied\nstdout: {}\nstderr: {}",
-        out.stdout,
-        out.stderr
-    );
-
+    // The error message must clearly indicate a permission problem.
     let combined = format!("{}{}", out.stdout, out.stderr).to_lowercase();
 
     let permission_indicators = [
