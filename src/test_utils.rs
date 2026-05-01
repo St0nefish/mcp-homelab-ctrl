@@ -157,7 +157,7 @@ mod tests {
         assert_eq!(calls.len(), 2);
 
         let stdin_calls = mock.stdin_calls.lock().unwrap();
-        assert_eq!(stdin_calls, &["payload1", "payload2"]);
+        assert_eq!(*stdin_calls, ["payload1", "payload2"]);
     }
 
     #[test]
