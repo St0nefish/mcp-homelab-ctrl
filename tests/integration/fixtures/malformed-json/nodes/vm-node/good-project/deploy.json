@@ -1,0 +1,6 @@
+{
+  "enabled": true,
+  "pull": false,
+  "path": "/tmp/test-deploy/good-project",
+  "priority": 10
+}

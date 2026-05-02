@@ -3202,4 +3202,47 @@ mod tests {
             "error should include rollback failure; got: {msg}"
         );
     }
+
+    // ── #182: host unreachable mid-rollback surfaces SshError::Connection ────────
+
+    /// execute_rollback must propagate a connection-refused SSH error (exit 255 →
+    /// SshError::Connection) as a deployment Err, not silently succeed.
+    ///
+    /// This covers scenario #2 from issue #182: the existing rollback unit tests
+    /// only exercise exit-1 (SshError::Command); this test specifically exercises
+    /// the SshError::Connection variant that arises when the host becomes
+    /// unreachable mid-rollback (e.g. VM rebooted or network dropped).
+    ///
+    /// ZFS rollback SSH call sequence (one dataset):
+    ///   1. zfs list (pre-check: list newer snapshots) ← exit 0
+    ///   2. zfs rollback -r                            ← exit 255 = SshError::Connection
+    #[test]
+    fn execute_rollback_connection_error_is_err() {
+        let (ssh, _calls) = mock_ssh_client(vec![
+            ok(""), // 1  zfs list (pre-check: no newer snapshots)
+            MockResponse {
+                stdout: String::new(),
+                stderr: "Connection refused".to_string(),
+                exit_code: 255, // exit 255 → SshError::Connection
+            },
+        ]);
+        let d = make_deployer(zfs_project_config(vec![simple_dataset()]), ssh);
+
+        let result = d.execute_rollback(
+            &["pool/test@deploy-abc-20240101T000000".to_string()],
+            &[],
+            "/srv/test",
+        );
+
+        assert!(
+            result.is_err(),
+            "#182: execute_rollback must return Err when SSH returns connection error; got Ok"
+        );
+        // The error message must mention the snapshot so operators know what failed.
+        let msg = result.unwrap_err().to_string();
+        assert!(
+            msg.contains("pool/test@deploy-abc-20240101T000000"),
+            "#182: error should name the failed snapshot: {msg}"
+        );
+    }
 }
