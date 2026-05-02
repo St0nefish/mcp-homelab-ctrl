@@ -109,7 +109,13 @@ jobs:
       - name: Check if ci-test image needs rebuild
         id: check
         run: |
-          if git diff --name-only HEAD~1 HEAD | grep -qE '^(tests/integration/ci-test-image/)'; then
+          BASE="${{ github.event.before }}"
+          HEAD_SHA="${{ github.sha }}"
+          if [ "$BASE" = "0000000000000000000000000000000000000000" ] || [ -z "$BASE" ]; then
+            # First push or unknown base; rebuild unconditionally
+            echo "changed=true" >> $GITHUB_OUTPUT
+            echo "First push or unknown base — rebuilding ci-test image unconditionally"
+          elif git diff --name-only "$BASE" "$HEAD_SHA" -- 'tests/integration/ci-test-image/' | grep -qE '^tests/integration/ci-test-image/'; then
             echo "changed=true" >> $GITHUB_OUTPUT
             echo "CI test image files changed - will rebuild"
           else
@@ -157,7 +163,13 @@ jobs:
       - name: Check if packer files changed
         id: check
         run: |
-          if git diff --name-only HEAD~1 HEAD | grep -qE '^tests/integration/packer/'; then
+          BASE="${{ github.event.before }}"
+          HEAD_SHA="${{ github.sha }}"
+          if [ "$BASE" = "0000000000000000000000000000000000000000" ] || [ -z "$BASE" ]; then
+            # First push or unknown base; rebuild unconditionally
+            echo "changed=true" >> $GITHUB_OUTPUT
+            echo "First push or unknown base — rebuilding VM base image unconditionally"
+          elif git diff --name-only "$BASE" "$HEAD_SHA" -- 'tests/integration/packer/' | grep -qE '^tests/integration/packer/'; then
             echo "changed=true" >> $GITHUB_OUTPUT
             echo "Packer files changed - will rebuild base image"
           else
@@ -326,21 +338,38 @@ jobs:
         env:
           VM_SSH_PRIVATE_KEY: ${{ github.workspace }}/.vm_ssh_keys/id_ed25519
 
+      - name: Debug Gitea workflow-runs API (one-time validation)
+        run: |
+          # Echoes raw API response for shape validation; harmless to keep.
+          # If the shape changes in a future Gitea version the jq step below
+          # will produce empty and fall back to HEAD~1 — this log line is the
+          # signal to iterate. See issue #140.
+          curl -sf \
+            -H "Authorization: token ${{ secrets.GIT_PUSH_TOKEN }}" \
+            "${{ github.server_url }}/api/v1/repos/${{ github.repository }}/actions/runs?limit=5" \
+            | jq '.' || echo "(API call failed or returned non-JSON)"
+
       - name: Resolve DEPLOY_PREV_SHA
         run: |
           set -euo pipefail
-          # Query Gitea for the most recent successful 'release' job on master,
-          # excluding the current commit (which is the run being built right now).
-          # The 'release' job only succeeds when the entire release pipeline passed,
+          # Query Gitea for the most recent successful 'release' workflow run on
+          # master, excluding the current commit (which is the run being built
+          # right now). Gitea exposes workflow runs at /actions/runs (not /actions/tasks).
+          # The 'release' workflow only succeeds when the entire pipeline passed,
           # so its head_sha is the last known-good deployed SHA.
+          #
+          # Response shape (Gitea >= 1.21):
+          #   { "workflow_runs": [ { "name": "Release", "head_sha": "...",
+          #                          "status": "completed", "conclusion": "success",
+          #                          "run_number": N }, ... ] }
           CURRENT_SHA="${{ github.sha }}"
-          API_URL="${{ github.server_url }}/api/v1/repos/${{ github.repository }}/actions/tasks"
+          API_URL="${{ github.server_url }}/api/v1/repos/${{ github.repository }}/actions/runs"
           PREV_SHA=$(curl -sf \
             -H "Authorization: token ${{ secrets.GIT_PUSH_TOKEN }}" \
             "${API_URL}?workflow_name=release.yaml&status=success&branch=master&limit=50" \
             | jq -r --arg cur "$CURRENT_SHA" '
                 .workflow_runs
-                | map(select(.name == "release" and .head_sha != $cur))
+                | map(select(.conclusion == "success" and .head_sha != $cur))
                 | sort_by(.run_number)
                 | reverse
                 | .[0].head_sha // empty

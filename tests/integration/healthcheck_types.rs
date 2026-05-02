@@ -94,6 +94,14 @@ fn test_container_healthcheck_detects_failure() {
         "healthcheck-container-broken",
     );
 
+    // Deploy should exit non-zero when the container healthcheck fails
+    assert!(
+        out.status != 0,
+        "Deploy should exit non-zero when container healthcheck fails\nstdout: {}\nstderr: {}",
+        out.stdout,
+        out.stderr
+    );
+
     let combined = format!("{}{}", out.stdout, out.stderr);
     let combined_lower = combined.to_lowercase();
 

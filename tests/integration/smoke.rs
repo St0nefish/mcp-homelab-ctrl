@@ -9,6 +9,7 @@ use crate::common::ssh::ssh;
 
 #[test]
 #[ignore]
+#[serial(vm)]
 fn test_ssh_connectivity() {
     let vm = crate::common::vm::vm_node();
     let out = ssh(vm, "echo 'hello from VM'");
@@ -50,6 +51,7 @@ fn test_btrfs_available() {
 
 #[test]
 #[ignore]
+#[serial(vm)]
 fn test_docker_available() {
     let vm = crate::common::vm::vm_node();
     let out = ssh(vm, "docker info --format '{{.ServerVersion}}'");

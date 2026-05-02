@@ -2,7 +2,12 @@
         test-integration test-integration-shell test-integration-cleanup clean
 
 # =============================================================================
-# Development
+# CI-only escape hatches: these targets invoke `cargo` directly on the host
+# and are intended to be called from inside a CI runner that already provides
+# a Rust toolchain (e.g. the `gate` job in .gitea/workflows/ci.yaml).
+# For local development, ALWAYS use `make dev-shell` first; the `dev-*` targets
+# wrap their commands in the dev container.
+# (#157 R6#10)
 # =============================================================================
 
 build:

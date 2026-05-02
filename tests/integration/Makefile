@@ -86,7 +86,12 @@ check-base-image:
 
 test: check-base-image
 	@echo "==> Running VM-based integration tests..."
-	USE_VM_TESTS=1 pytest $(VM_DIR)/../ -m "zfs or btrfs" -v
+	@echo "The Python/pytest harness has been removed. Use the parent Makefile:"
+	@echo "  make test-integration          # auto-detects CI vs local"
+	@echo "  make test-integration-<name>   # run a specific test"
+	@echo "Or call vm-test.sh directly:"
+	@echo "  ./vm-test.sh --compose-test"
+	@exit 1
 
 # ============================================================================
 # Development / debugging

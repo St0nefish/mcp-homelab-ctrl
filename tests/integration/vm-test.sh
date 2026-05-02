@@ -306,6 +306,18 @@ boot_vm() {
   RUN_ID="$(date +%s)-$$"
   debug "RUN_ID: ${RUN_ID}"
 
+  # Persist RUN_ID so stop_vm (called in a separate invocation) can clean up
+  # the exact disks belonging to this run rather than using bare globs that
+  # collide with concurrent runs (#155).
+  local run_id_file="${SCRIPT_DIR}/.run_id_${VM_NAMESPACE}"
+  echo "${RUN_ID}" >"${run_id_file}"
+  debug "Persisted RUN_ID to ${run_id_file}"
+  # Also export to GITHUB_ENV when running in CI
+  if [[ -n "${GITHUB_ENV:-}" ]]; then
+    echo "RUN_ID=${RUN_ID}" >>"${GITHUB_ENV}"
+    debug "Exported RUN_ID to GITHUB_ENV"
+  fi
+
   local overlay_disk="${VM_RUN_DIR}/overlay-${RUN_ID}.qcow2"
   local zfs_disk="${VM_RUN_DIR}/zfs-disk-${RUN_ID}.qcow2"
   local btrfs_disk="${VM_RUN_DIR}/btrfs-disk-${RUN_ID}.qcow2"
@@ -448,11 +460,35 @@ stop_vm() {
   debug "Killing QEMU processes matching ${VM_NAME}..."
   run_on_host "pkill -f 'qemu-system-x86_64.*${VM_NAME}' || true" 2>/dev/null || true
 
+  # Load the RUN_ID that was persisted by boot_vm so that we clean up only
+  # the exact disks belonging to this run, not disks from concurrent runs
+  # (issue #155 — bare * globs risk collision on shared VM_RUN_DIR).
+  local run_id_file="${SCRIPT_DIR}/.run_id_${VM_NAMESPACE}"
+  local stored_run_id=""
+  if [[ -f "${run_id_file}" ]]; then
+    stored_run_id=$(cat "${run_id_file}")
+    debug "Loaded RUN_ID=${stored_run_id} from ${run_id_file}"
+  elif [[ -n "${RUN_ID:-}" ]]; then
+    stored_run_id="${RUN_ID}"
+    debug "Using in-process RUN_ID=${stored_run_id}"
+  fi
+
   debug "Cleaning ephemeral disks..."
-  run_on_host "rm -f '${VM_RUN_DIR}'/overlay-*.qcow2" 2>/dev/null || true
-  run_on_host "rm -f '${VM_RUN_DIR}'/zfs-disk-*.qcow2" 2>/dev/null || true
-  run_on_host "rm -f '${VM_RUN_DIR}'/btrfs-disk-*.qcow2" 2>/dev/null || true
-  run_on_host "rm -f '${VM_RUN_DIR}'/cloud-init-*.iso" 2>/dev/null || true
+  if [[ -n "${stored_run_id}" ]]; then
+    run_on_host "rm -f '${VM_RUN_DIR}/overlay-${stored_run_id}.qcow2'" 2>/dev/null || true
+    run_on_host "rm -f '${VM_RUN_DIR}/zfs-disk-${stored_run_id}.qcow2'" 2>/dev/null || true
+    run_on_host "rm -f '${VM_RUN_DIR}/btrfs-disk-${stored_run_id}.qcow2'" 2>/dev/null || true
+    run_on_host "rm -f '${VM_RUN_DIR}/cloud-init-${stored_run_id}.iso'" 2>/dev/null || true
+    rm -f "${run_id_file}" 2>/dev/null || true
+  else
+    # Fallback when RUN_ID is unknown (e.g. manual cleanup after a crash).
+    # Still delete by glob, but warn so the operator knows this is imprecise.
+    echo "  WARNING: RUN_ID unknown — falling back to glob cleanup (may affect concurrent runs)"
+    run_on_host "rm -f '${VM_RUN_DIR}'/overlay-*.qcow2" 2>/dev/null || true
+    run_on_host "rm -f '${VM_RUN_DIR}'/zfs-disk-*.qcow2" 2>/dev/null || true
+    run_on_host "rm -f '${VM_RUN_DIR}'/btrfs-disk-*.qcow2" 2>/dev/null || true
+    run_on_host "rm -f '${VM_RUN_DIR}'/cloud-init-*.iso" 2>/dev/null || true
+  fi
   run_on_host "rm -f '${VM_RUN_DIR}'/qemu-${VM_NAMESPACE}.log" 2>/dev/null || true
 
   debug "Removing tap device ${TAP_DEVICE}..."
