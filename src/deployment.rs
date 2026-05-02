@@ -841,14 +841,26 @@ impl Deployer {
                 return Err(e);
             }
         };
+        // #187: Propagate .env write errors instead of swallowing them.
+        // Restarting containers with a stale or missing .env produces silent
+        // partial failures that are hard to diagnose.
         let env_file_path = format!("{rollback_deploy_path}/.env");
         if let Err(e) = self
             .ssh
             .write_remote_file(&env_content, &env_file_path, 0o600)
         {
-            output::log_warn(&format!("Failed to write .env during rollback: {e}"));
+            return Err(DeployerError::Deployment(format!(
+                "env file write to {env_file_path} failed: {e}; rollback aborted to avoid \
+                restarting containers with stale env. \
+                Run `homelab-deploy rollback {} {}` to retry the rollback, \
+                or `homelab-deploy status {}` to inspect current state.",
+                self.node, self.project, self.node
+            )));
         }
 
+        // #199: Only restart containers when ALL preceding steps succeeded.
+        // If storage rollback, git checkout, rsync, or .env write failed we
+        // must not restart containers against an inconsistent state.
         if !digests.is_empty() {
             let docker = DockerComposeClient::new(&self.ssh, rollback_deploy_path);
             if let Err(e) = docker.deploy_with_digests(digests, &rollback_project_config.services) {
@@ -2115,6 +2127,84 @@ mod tests {
         assert!(
             result.is_err(),
             "sync_files failure should propagate as Err: {result:?}"
+        );
+    }
+
+    /// #187: `.env` write fails after rsync succeeds.
+    /// `execute_git_rollback_with_client` should return `Err` (not `Ok`) and
+    /// must NOT invoke `docker.up` — containers must not be restarted with a
+    /// stale or missing `.env`.
+    #[test]
+    fn git_rollback_env_write_failure_returns_err_and_skips_docker_up() {
+        let (dir, parent_sha, _head_sha) = make_rollback_repo();
+
+        let gitea = MockGiteaClient {
+            response: MockGiteaResponse::SuccessSha(parent_sha),
+        };
+
+        // rsync succeeds, then write_remote_file (.env) fails
+        let (deployer, calls) = make_git_rollback_deployer(
+            vec![
+                ok(""),  // rsync (sync_files)
+                fail(1), // write_remote_file (.env) ← fails
+            ],
+            dir.path(),
+        );
+
+        let result = deployer.execute_git_rollback_with_client(&gitea, &[]);
+        assert!(
+            result.is_err(),
+            "env write failure should propagate as Err: {result:?}"
+        );
+
+        // The error message must identify the failed resource and carry a
+        // recovery hint so the operator knows what to do.
+        let err_msg = format!("{result:?}");
+        assert!(
+            err_msg.contains(".env"),
+            "error should mention .env: {err_msg}"
+        );
+        assert!(
+            err_msg.contains("homelab-deploy rollback"),
+            "error should contain recovery hint 'homelab-deploy rollback': {err_msg}"
+        );
+
+        // docker.up must NOT have been called
+        let all_calls = calls.lock().unwrap();
+        let docker_up_called = all_calls.iter().any(|c| c.iter().any(|s| s.contains("up")));
+        assert!(
+            !docker_up_called,
+            "docker compose up must not be called when .env write failed; calls: {all_calls:?}"
+        );
+    }
+
+    /// #199: storage/rsync step fails (rsync returns non-zero exit).
+    /// `execute_git_rollback_with_client` should return `Err` and must NOT
+    /// invoke `docker.up` — containers must not be restarted against an
+    /// inconsistent filesystem state.
+    #[test]
+    fn git_rollback_rsync_failure_does_not_call_docker_up() {
+        let (dir, parent_sha, _head_sha) = make_rollback_repo();
+
+        let gitea = MockGiteaClient {
+            response: MockGiteaResponse::SuccessSha(parent_sha),
+        };
+
+        // rsync fails immediately — no further SSH calls expected
+        let (deployer, calls) = make_git_rollback_deployer(vec![fail(1)], dir.path());
+
+        let result = deployer.execute_git_rollback_with_client(&gitea, &[]);
+        assert!(
+            result.is_err(),
+            "rsync failure should propagate as Err: {result:?}"
+        );
+
+        // docker.up must NOT have been called
+        let all_calls = calls.lock().unwrap();
+        let docker_up_called = all_calls.iter().any(|c| c.iter().any(|s| s.contains("up")));
+        assert!(
+            !docker_up_called,
+            "docker compose up must not be called after rsync failure; calls: {all_calls:?}"
         );
     }
 
