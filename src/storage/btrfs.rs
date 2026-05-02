@@ -26,6 +26,26 @@ impl<'a> BtrfsManager<'a> {
         }
     }
 
+    /// Create a single read-only snapshot of `subvolume` using the given `snapshot_suffix`.
+    ///
+    /// Returns the full path of the created snapshot on success.
+    fn snapshot_one(
+        &self,
+        subvolume: &SubvolumeConfig,
+        snapshot_suffix: &str,
+    ) -> Result<String, DeployerError> {
+        let snapshot_path = format!("{}/.snapshots/{}", subvolume.path, snapshot_suffix);
+        let src_quoted = shlex::try_quote(&subvolume.path)
+            .unwrap_or(std::borrow::Cow::Borrowed(&subvolume.path));
+        let dst_quoted =
+            shlex::try_quote(&snapshot_path).unwrap_or(std::borrow::Cow::Borrowed(&snapshot_path));
+        let cmd = format!("sudo btrfs subvolume snapshot -r {src_quoted} {dst_quoted}");
+        self.ssh.run_remote(&cmd, true, true).map_err(|e| {
+            DeployerError::Btrfs(format!("Failed to create snapshot {snapshot_path}: {e}"))
+        })?;
+        Ok(snapshot_path)
+    }
+
     fn subvolume_exists(&self, path: &str) -> Result<bool, DeployerError> {
         let path_quoted = shlex::try_quote(path).unwrap_or(std::borrow::Cow::Borrowed(path));
         let cmd = format!("sudo btrfs subvolume show {path_quoted} 2>/dev/null");
@@ -501,26 +521,6 @@ impl StorageManager for BtrfsManager<'_> {
 
         output::log_step("Btrfs subvolumes prepared");
         Ok(())
-    }
-
-    /// Create a single read-only snapshot of `subvolume` using the given `snapshot_suffix`.
-    ///
-    /// Returns the full path of the created snapshot on success.
-    fn snapshot_one(
-        &self,
-        subvolume: &SubvolumeConfig,
-        snapshot_suffix: &str,
-    ) -> Result<String, DeployerError> {
-        let snapshot_path = format!("{}/.snapshots/{}", subvolume.path, snapshot_suffix);
-        let src_quoted = shlex::try_quote(&subvolume.path)
-            .unwrap_or(std::borrow::Cow::Borrowed(&subvolume.path));
-        let dst_quoted =
-            shlex::try_quote(&snapshot_path).unwrap_or(std::borrow::Cow::Borrowed(&snapshot_path));
-        let cmd = format!("sudo btrfs subvolume snapshot -r {src_quoted} {dst_quoted}");
-        self.ssh.run_remote(&cmd, true, true).map_err(|e| {
-            DeployerError::Btrfs(format!("Failed to create snapshot {snapshot_path}: {e}"))
-        })?;
-        Ok(snapshot_path)
     }
 
     fn snapshot(&self, prefix: &str, build_id: &str) -> Result<Vec<String>, DeployerError> {
