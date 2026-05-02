@@ -214,11 +214,14 @@ impl Deployer {
                     ));
                 }
                 // #95: We are inside `healthcheck.is_some()`, so Ok(None) is a
-                // logic bug in run_configured_healthcheck — treat it as
-                // unreachable rather than silently disabling rollback.
-                Ok(None) => unreachable!(
-                    "run_configured_healthcheck returned Ok(None) even though healthcheck is configured"
-                ),
+                // logic bug in run_configured_healthcheck — return Err rather
+                // than panicking so callers get a clear diagnostic.
+                Ok(None) => {
+                    return Err(DeployerError::Deployment(
+                        "internal: healthcheck runner returned None for configured healthcheck"
+                            .into(),
+                    ));
+                }
                 Ok(Some(ref r)) if !r.healthy => {
                     output::log_warn(&format!(
                         "WARN: Baseline is unhealthy — rollback disabled to avoid masking pre-existing failure: {}",
@@ -396,10 +399,14 @@ impl Deployer {
                     ));
                     Some(format!("healthcheck error: {e}"))
                 }
-                // #95: configured healthcheck returned None — this is a bug.
-                Ok(None) => unreachable!(
-                    "run_configured_healthcheck returned Ok(None) even though healthcheck is configured"
-                ),
+                // #95: configured healthcheck returned None — this is a bug;
+                // return Err rather than panicking so callers get a clear diagnostic.
+                Ok(None) => {
+                    return Err(DeployerError::Deployment(
+                        "internal: healthcheck runner returned None for configured healthcheck"
+                            .into(),
+                    ));
+                }
                 Ok(Some(ref r)) if !r.healthy => {
                     output::log_warn("Post-deploy healthcheck FAILED - initiating rollback");
                     Some(r.message.clone())
