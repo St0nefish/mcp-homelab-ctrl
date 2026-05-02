@@ -175,7 +175,12 @@ impl SshClient {
         &self.target
     }
 
-    /// Run a remote command over SSH.
+    /// Run a remote command over SSH and return its stdout, trimmed of leading/trailing whitespace.
+    ///
+    /// Almost every caller treats the return value as a single identifier, line list, or
+    /// tab-separated token — all of which benefit from stripping the trailing newline that SSH
+    /// always appends.  Callers that need the exact bytes (binary data, content preservation)
+    /// should use [`Self::run_remote_raw`] instead.
     ///
     /// # Parameters
     ///
@@ -258,6 +263,77 @@ impl SshClient {
         Ok(stdout.trim().to_string())
     }
 
+    /// Like [`Self::run_remote`] but returns the raw, untrimmed stdout bytes.
+    ///
+    /// Use this when the exact output matters (e.g. content that may have meaningful
+    /// leading/trailing whitespace, or binary-adjacent payloads).
+    pub fn run_remote_raw(
+        &self,
+        command: &str,
+        hide_output: bool,
+        classify_error: bool,
+    ) -> Result<String, DeployerError> {
+        let mut cmd = Command::new("ssh");
+        for opt in &self.ssh_opts {
+            cmd.arg(opt);
+        }
+        cmd.arg("-p").arg(self.port.to_string());
+        cmd.arg(&self.target);
+        cmd.arg(command);
+
+        let output = self.runner.run(&mut cmd).map_err(|e| {
+            DeployerError::Ssh(SshError::General(format!("Failed to execute ssh: {e}")))
+        })?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+            let code = output.status.code().unwrap_or(1);
+
+            if !classify_error {
+                return Err(DeployerError::Ssh(SshError::Command {
+                    message: format!(
+                        "Remote command failed on {}\nExit code: {code}\nStderr: {stderr}",
+                        self.target
+                    ),
+                    returncode: code,
+                    stderr,
+                }));
+            }
+
+            output::log_verbose(1, &format!("remote command on {}: {command}", self.target));
+
+            let err = if code == 255 {
+                SshError::Connection {
+                    message: format!(
+                        "Remote command failed on {}\nExit code: {code}\nStderr: {stderr}",
+                        self.target
+                    ),
+                    returncode: code,
+                    stderr,
+                }
+            } else {
+                SshError::Command {
+                    message: format!(
+                        "Remote command failed on {}\nExit code: {code}\nStderr: {stderr}",
+                        self.target
+                    ),
+                    returncode: code,
+                    stderr,
+                }
+            };
+
+            output::log_error(&err.to_string());
+            return Err(DeployerError::Ssh(err));
+        }
+
+        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+        if !hide_output && !stdout.is_empty() {
+            print!("{stdout}");
+        }
+        // Return bytes exactly as received — no trimming.
+        Ok(stdout)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn rsync(
         &self,
@@ -288,11 +364,14 @@ impl SshClient {
             .join(" ");
 
         let mut cmd = Command::new("rsync");
+        // self.port is u16 (1..=65535), so port_str is always 1–5 ASCII digits —
+        // no shell metacharacters possible, no quoting needed.
+        let port_str = self.port.to_string();
         cmd.arg("-rl")
             .arg("--checksum")
             .arg(format!("--chmod=D{dir_mode},F{file_mode}"))
             .arg("-e")
-            .arg(format!("ssh {ssh_opts_str} -p {}", self.port));
+            .arg(format!("ssh {ssh_opts_str} -p {port_str}"));
 
         if owner.is_some() || group.is_some() {
             cmd.arg("--rsync-path=sudo rsync");
@@ -383,6 +462,17 @@ impl SshClient {
 
         let path_quoted = shell_quote(remote_path)?;
         let mode_str = format!("{mode:o}");
+        // Defense-in-depth: `mode` is u32 so mode_str cannot contain shell metacharacters
+        // today, but validate before shell interpolation to make the invariant explicit.
+        debug_assert!(
+            mode_str.bytes().all(|b| b.is_ascii_digit() && b < b'8'),
+            "mode_str must be octal digits only, got: {mode_str}"
+        );
+        if !mode_str.bytes().all(|b| b.is_ascii_digit() && b < b'8') {
+            return Err(DeployerError::Ssh(SshError::General(format!(
+                "write_remote_file: invalid octal mode string: {mode_str}"
+            ))));
+        }
         // #72: use `install -m <mode> /dev/stdin <path>` so the file is created with the
         // target permissions in a single atomic operation.  The old two-step
         //   cat > path && chmod mode path
@@ -1081,6 +1171,40 @@ mod tests {
         assert_eq!(result, "");
     }
 
+    // #157 R3#5: run_remote trims; run_remote_raw preserves exact bytes.
+    #[test]
+    fn test_run_remote_raw_preserves_leading_trailing_whitespace() {
+        let (client, _) = mock_ssh_client(vec![MockResponse {
+            // Payload with a leading space, embedded newline, and trailing newline —
+            // a binary-ish payload that run_remote would corrupt.
+            stdout: " hello\nworld\n".to_string(),
+            stderr: String::new(),
+            exit_code: 0,
+        }]);
+
+        let result = client.run_remote_raw("cat payload", true, true).unwrap();
+        assert_eq!(
+            result, " hello\nworld\n",
+            "run_remote_raw must return bytes exactly as received; got: {result:?}"
+        );
+    }
+
+    // Contrast: run_remote strips that same payload.
+    #[test]
+    fn test_run_remote_trims_whitespace() {
+        let (client, _) = mock_ssh_client(vec![MockResponse {
+            stdout: " hello\nworld\n".to_string(),
+            stderr: String::new(),
+            exit_code: 0,
+        }]);
+
+        let result = client.run_remote("cat payload", true, true).unwrap();
+        assert_eq!(
+            result, "hello\nworld",
+            "run_remote must trim leading/trailing whitespace; got: {result:?}"
+        );
+    }
+
     // --- rsync ---
 
     #[test]
@@ -1401,6 +1525,21 @@ mod tests {
 
         let result = client.write_remote_file("data", "/etc/protected", 0o600);
         assert!(result.is_err());
+    }
+
+    // #157 R3#2: mode_str must be all octal digits; valid u32 modes always pass.
+    #[test]
+    fn test_write_remote_file_valid_modes_succeed() {
+        for &mode in &[0o600u32, 0o644, 0o755, 0o700, 0o777] {
+            let (client, _) = mock_ssh_client(vec![MockResponse {
+                stdout: String::new(),
+                stderr: String::new(),
+                exit_code: 0,
+            }]);
+            client
+                .write_remote_file("content", "/tmp/testfile", mode)
+                .unwrap_or_else(|e| panic!("mode {mode:o} should succeed, got: {e}"));
+        }
     }
 
     // --- prepare_directory ---
