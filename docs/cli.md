@@ -208,23 +208,21 @@ homelab-deploy setup-ssh myserver --key "$(cat ~/.ssh/id_rsa)"
 Decrypt git-crypt encrypted files.
 
 ```bash
-homelab-deploy unlock-secrets [options]
+homelab-deploy unlock-secrets
 ```
 
-**Options:**
+**Key supply:** The key must be supplied via the `GIT_CRYPT_KEY` environment variable
+(base64-encoded). There is no `--key` CLI flag — it is intentionally omitted to prevent
+the key from appearing in `ps aux` output.
 
-| Option | Env Var | Required | Description |
-|--------|---------|----------|-------------|
-| `--key` | `GIT_CRYPT_KEY` | Yes | Base64-encoded git-crypt key |
+| Env Var | Required | Description |
+|---------|----------|-------------|
+| `GIT_CRYPT_KEY` | Yes | Base64-encoded git-crypt key |
 
-**Examples:**
+**Example:**
 
 ```bash
-# Using environment variable
 GIT_CRYPT_KEY="base64..." homelab-deploy unlock-secrets
-
-# Using option
-homelab-deploy unlock-secrets --key "base64..."
 ```
 
 **Behavior:**
