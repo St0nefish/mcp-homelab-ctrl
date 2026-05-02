@@ -455,6 +455,85 @@ impl GiteaClient for HttpGiteaClient {
     }
 }
 
+/// A `GiteaClient` implementation for tests that records every `set_status`
+/// call in order.  Use `recorded_calls()` to inspect what was written.
+///
+/// `find_last_successful_sha` always returns `Ok(None)`.
+/// `set_aggregate_status` is recorded as individual `set_status`-style entries
+/// with the aggregate context key.
+#[cfg(test)]
+pub struct RecordingMockGiteaClient {
+    calls: std::sync::Arc<std::sync::Mutex<Vec<RecordedStatus>>>,
+}
+
+/// One `set_status` call recorded by [`RecordingMockGiteaClient`].
+#[cfg(test)]
+#[derive(Debug, Clone)]
+pub struct RecordedStatus {
+    pub sha: String,
+    pub context: String,
+    pub state: StatusState,
+    pub description: String,
+}
+
+#[cfg(test)]
+impl RecordingMockGiteaClient {
+    pub fn new() -> Self {
+        Self {
+            calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+        }
+    }
+
+    pub fn recorded_calls(&self) -> Vec<RecordedStatus> {
+        self.calls.lock().unwrap().clone()
+    }
+}
+
+#[cfg(test)]
+impl GiteaClient for RecordingMockGiteaClient {
+    fn find_last_successful_sha(
+        &self,
+        _context: &str,
+        _starting_sha: &str,
+        _max_commits: u32,
+        _cwd: Option<&std::path::Path>,
+    ) -> Result<Option<String>, crate::error::DeployerError> {
+        Ok(None)
+    }
+
+    fn set_status(
+        &self,
+        sha: &str,
+        context: &str,
+        state: &StatusState,
+        description: &str,
+        _target_url: Option<&str>,
+    ) -> Result<(), crate::error::DeployerError> {
+        self.calls.lock().unwrap().push(RecordedStatus {
+            sha: sha.to_string(),
+            context: context.to_string(),
+            state: state.clone(),
+            description: description.to_string(),
+        });
+        Ok(())
+    }
+
+    fn set_aggregate_status(
+        &self,
+        sha: &str,
+        node: &str,
+        _project_statuses: &HashMap<String, CommitStatus>,
+    ) -> Result<(), crate::error::DeployerError> {
+        self.calls.lock().unwrap().push(RecordedStatus {
+            sha: sha.to_string(),
+            context: format!("deploy/{node}"),
+            state: StatusState::Success,
+            description: "aggregate".to_string(),
+        });
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -59,8 +59,9 @@ impl NodeDeployer {
 
         output::log_info(&format!("Deploying all enabled projects on {}", self.node));
 
-        let projects = self.discover_projects()?;
-        if projects.is_empty() {
+        // Issue #157 R2#9: discover_projects now returns parse-failed count too.
+        let (projects, parse_error_count) = self.discover_projects()?;
+        if projects.is_empty() && parse_error_count == 0 {
             output::log_warn(&format!("No projects found for {}", self.node));
             return Ok(());
         }
@@ -95,6 +96,39 @@ impl NodeDeployer {
             }
         }
 
+        // Issue #153: Write Pending status for every enabled project before deployment
+        // starts. Best-effort — log warnings on failure but don't abort.
+        if let Some(ref client) = gitea {
+            if let Some(ref current_sha) = self.config.current_sha {
+                if !self.config.dry_run {
+                    for project_info in projects.iter().filter(|p| p.enabled) {
+                        let context = format!("deploy/{}/{}", self.node, project_info.name);
+                        if let Err(e) = client.set_status(
+                            current_sha,
+                            &context,
+                            &crate::gitea::StatusState::Pending,
+                            "Deployment in progress",
+                            None,
+                        ) {
+                            output::log_warn(&format!(
+                                "Failed to write pending status for {context}: {e}"
+                            ));
+                        }
+                    }
+                    // Also write aggregate Pending for the node context.
+                    if let Err(e) = client.set_status(
+                        current_sha,
+                        &format!("deploy/{}", self.node),
+                        &crate::gitea::StatusState::Pending,
+                        "Deployment in progress",
+                        None,
+                    ) {
+                        output::log_warn(&format!("Failed to write pending aggregate status: {e}"));
+                    }
+                }
+            }
+        }
+
         // Fix 1: Pre-compute whether shared env files changed so we can force all projects
         // to deploy if they did. global.env and nodes/{node}/node.env are shared across all
         // projects on the node and are NOT inside any project tree, so the per-project
@@ -105,6 +139,17 @@ impl NodeDeployer {
         let shared_files_changed = self.shared_env_files_changed(
             self.config.previous_sha.as_deref().unwrap_or(""),
             self.config.current_sha.as_deref().unwrap_or(""),
+        );
+
+        // Issue #157 R2#8: Build the SSH client once from the node config so
+        // probe_baseline_status reuses it instead of opening a second connection.
+        let ssh_host = self.config.ssh_host.as_deref().unwrap_or(&node_config.host);
+        let ssh_client = SshClient::new(
+            ssh_host,
+            &node_config.user,
+            self.config.ssh_port.unwrap_or(node_config.port),
+            self.config.ssh_identity_file.as_deref(),
+            self.config.ssh_strict_host_checking,
         );
 
         let mut deployed_count = 0u32;
@@ -136,6 +181,7 @@ impl NodeDeployer {
                     &context,
                     &prev_statuses,
                     shared_files_changed,
+                    &ssh_client,
                 );
                 if should_skip {
                     if let Some(mut status) = status_to_carry {
@@ -252,9 +298,17 @@ impl NodeDeployer {
         }
 
         output::log_success(&format!("Deployment complete for {}", self.node));
-        if skipped_unchanged > 0 {
+        if skipped_unchanged > 0 && parse_error_count > 0 {
+            output::log_info(&format!(
+                "Deployed: {deployed_count}, Unchanged: {skipped_unchanged}, Disabled: {skipped_count}, Parse errors: {parse_error_count} (see warnings above)"
+            ));
+        } else if skipped_unchanged > 0 {
             output::log_info(&format!(
                 "Deployed: {deployed_count}, Unchanged: {skipped_unchanged}, Disabled: {skipped_count}"
+            ));
+        } else if parse_error_count > 0 {
+            output::log_info(&format!(
+                "Deployed: {deployed_count}, Skipped: {skipped_count}, Parse errors: {parse_error_count} (see warnings above)"
             ));
         } else {
             output::log_info(&format!(
@@ -308,6 +362,8 @@ impl NodeDeployer {
         prev_statuses: &HashMap<String, CommitStatus>,
         // Fix 1: caller passes in whether shared env files changed
         shared_files_changed: bool,
+        // Issue #157 R2#8: reuse the caller-provided SSH client for baseline probing
+        ssh: &SshClient,
     ) -> (bool, Option<CommitStatus>) {
         if !self.config.state_tracking_enabled() {
             return (false, None);
@@ -368,7 +424,7 @@ impl NodeDeployer {
         }
 
         // Probe baseline
-        if let Some(baseline) = self.probe_baseline_status(project_info, context) {
+        if let Some(baseline) = self.probe_baseline_status(project_info, context, ssh) {
             if baseline.state == StatusState::Success {
                 output::log_info(&format!(
                     "Skipping {}: no changes (baseline healthy)",
@@ -390,10 +446,14 @@ impl NodeDeployer {
         (false, None)
     }
 
+    /// Issue #157 R2#8: accepts the already-constructed `SshClient` from the caller
+    /// (deploy_all) so probe and deploy reuse the same client instead of opening a
+    /// second SSH connection per project.
     fn probe_baseline_status(
         &self,
         project_info: &ProjectInfo,
         context: &str,
+        ssh: &SshClient,
     ) -> Option<CommitStatus> {
         let project_config_path = self.root.join(format!(
             "nodes/{}/{}/deploy.json",
@@ -404,18 +464,6 @@ impl NodeDeployer {
         }
 
         let project_config = ProjectConfig::from_file(&project_config_path).ok()?;
-        let node_config_path = self.root.join(format!("nodes/{}/deploy.json", self.node));
-        let node_config = NodeConfig::from_file(&node_config_path).ok()?;
-
-        let ssh_host = self.config.ssh_host.as_deref().unwrap_or(&node_config.host);
-        let ssh_port = self.config.ssh_port.unwrap_or(node_config.port);
-        let ssh = SshClient::new(
-            ssh_host,
-            &node_config.user,
-            ssh_port,
-            self.config.ssh_identity_file.as_deref(),
-            self.config.ssh_strict_host_checking,
-        );
 
         let deploy_path = &project_config.path;
 
@@ -441,7 +489,7 @@ impl NodeDeployer {
             ));
             let runner = healthcheck::create_healthcheck(
                 hc_config,
-                &ssh,
+                ssh,
                 deploy_path,
                 &project_config.services,
             );
@@ -487,7 +535,7 @@ impl NodeDeployer {
     /// summary so the aggregate accurately reflects all known project states.
     fn write_statuses(
         &self,
-        gitea: &crate::gitea::HttpGiteaClient,
+        gitea: &dyn crate::gitea::GiteaClient,
         current_sha: &str,
         individual_statuses: &HashMap<String, CommitStatus>,
         aggregate_statuses: &HashMap<String, CommitStatus>,
@@ -509,7 +557,9 @@ impl NodeDeployer {
         }
     }
 
-    fn discover_projects(&self) -> Result<Vec<ProjectInfo>, DeployerError> {
+    /// Issue #157 R2#9: Returns `(projects, parse_error_count)` so the caller can
+    /// surface parse failures in the deployment summary.
+    fn discover_projects(&self) -> Result<(Vec<ProjectInfo>, usize), DeployerError> {
         output::log_step(&format!("Finding projects for {}...", self.node));
 
         let node_dir = self.root.join(format!("nodes/{}", self.node));
@@ -522,6 +572,7 @@ impl NodeDeployer {
         }
 
         let mut projects = Vec::new();
+        let mut parse_error_count: usize = 0;
 
         // Find docker-compose.yml files
         let mut entries: Vec<_> = std::fs::read_dir(&node_dir)
@@ -566,6 +617,7 @@ impl NodeDeployer {
                     output::log_warn(&format!(
                         "Skipping {project_name}: failed to load deploy.json ({e})"
                     ));
+                    parse_error_count += 1;
                 }
             }
         }
@@ -575,7 +627,7 @@ impl NodeDeployer {
             projects.len()
         ));
 
-        Ok(projects)
+        Ok((projects, parse_error_count))
     }
 
     fn print_deployment_summary(&self, actions: &ContainerActions) {
@@ -795,6 +847,14 @@ mod tests {
         );
     }
 
+    // ── Helper: dummy SshClient for tests that don't reach probe_baseline_status ──
+
+    /// Build a dummy SshClient that won't actually be called (tests return before
+    /// reaching probe_baseline_status when prev_statuses are populated or files changed).
+    fn dummy_ssh() -> SshClient {
+        SshClient::new("127.0.0.1", "test", 22, None, false)
+    }
+
     // ── Helper: build a real git repo with the node/project layout ────────────
 
     fn git_cmd(args: &[&str], cwd: &Path) {
@@ -943,8 +1003,13 @@ mod tests {
         };
 
         // shared_files_changed=true → must NOT skip
-        let (skip, _) =
-            deployer.should_skip_deploy(&proj, "deploy/mynode/proj-a", &prev_statuses, true);
+        let (skip, _) = deployer.should_skip_deploy(
+            &proj,
+            "deploy/mynode/proj-a",
+            &prev_statuses,
+            true,
+            &dummy_ssh(),
+        );
         assert!(!skip, "should NOT skip when shared env files changed");
     }
 
@@ -961,8 +1026,13 @@ mod tests {
         let proj = make_project("proj-a", 5, true);
         let prev_statuses = HashMap::new();
 
-        let (skip, _) =
-            deployer.should_skip_deploy(&proj, "deploy/mynode/proj-a", &prev_statuses, false);
+        let (skip, _) = deployer.should_skip_deploy(
+            &proj,
+            "deploy/mynode/proj-a",
+            &prev_statuses,
+            false,
+            &dummy_ssh(),
+        );
         assert!(!skip, "should NOT skip when project tree changed");
     }
 
@@ -989,8 +1059,13 @@ mod tests {
             m
         };
 
-        let (skip, _) =
-            deployer.should_skip_deploy(&proj, "deploy/mynode/proj-a", &prev_statuses, false);
+        let (skip, _) = deployer.should_skip_deploy(
+            &proj,
+            "deploy/mynode/proj-a",
+            &prev_statuses,
+            false,
+            &dummy_ssh(),
+        );
         assert!(
             skip,
             "should skip when nothing changed and prev was success"
@@ -1022,8 +1097,13 @@ mod tests {
             m
         };
 
-        let (skip, _) =
-            deployer.should_skip_deploy(&proj, "deploy/mynode/proj-a", &prev_statuses, false);
+        let (skip, _) = deployer.should_skip_deploy(
+            &proj,
+            "deploy/mynode/proj-a",
+            &prev_statuses,
+            false,
+            &dummy_ssh(),
+        );
         assert!(
             !skip,
             "should NOT skip when previous status is Failure even with no file changes"
@@ -1081,8 +1161,13 @@ mod tests {
             m
         };
 
-        let (skip, status_opt) =
-            deployer.should_skip_deploy(&proj, "deploy/mynode/proj-a", &prev_statuses, false);
+        let (skip, status_opt) = deployer.should_skip_deploy(
+            &proj,
+            "deploy/mynode/proj-a",
+            &prev_statuses,
+            false,
+            &dummy_ssh(),
+        );
         assert!(skip, "should skip (unchanged, prev success)");
         let status = status_opt.expect("should return a carried-over status");
 
@@ -1302,6 +1387,241 @@ mod tests {
         assert!(
             has_failure,
             "at least one POST must have state=failure; got: {post_requests:?}"
+        );
+    }
+
+    // ── Issue #153: Pending status written before terminal status ─────────────
+
+    /// Verify that `write_statuses` calls `set_status` for every project in
+    /// individual_statuses using `RecordingMockGiteaClient`.  This is a direct
+    /// unit test of the function signature change (trait object param).
+    #[test]
+    fn write_statuses_calls_trait_set_status() {
+        use crate::gitea::RecordingMockGiteaClient;
+
+        let config = RunConfig {
+            node: Some("mynode".to_string()),
+            base_dir: Some(std::path::PathBuf::from("/tmp")),
+            ..RunConfig::default()
+        };
+        let deployer = NodeDeployer::new(config).unwrap();
+        let recorder = RecordingMockGiteaClient::new();
+
+        let mut individual = HashMap::new();
+        individual.insert(
+            "deploy/mynode/proj-a".to_string(),
+            CommitStatus {
+                context: "deploy/mynode/proj-a".to_string(),
+                state: StatusState::Success,
+                description: "deployed".to_string(),
+                target_url: None,
+            },
+        );
+        let aggregate = individual.clone();
+
+        deployer.write_statuses(&recorder, CUR_SHA, &individual, &aggregate);
+
+        let calls = recorder.recorded_calls();
+        // At least one call for the project status + one for the aggregate.
+        assert!(
+            calls.len() >= 2,
+            "expected at least 2 recorded calls, got {}: {:?}",
+            calls.len(),
+            calls
+        );
+        let has_project_success = calls
+            .iter()
+            .any(|c| c.context == "deploy/mynode/proj-a" && c.state == StatusState::Success);
+        assert!(
+            has_project_success,
+            "should have recorded a Success for proj-a: {calls:?}"
+        );
+    }
+
+    /// Verify via wiremock that a `pending` POST arrives before any `success`/`failure`
+    /// POST for the same project context.  Uses the bad-identifier project fixture so
+    /// the deploy fails fast (no SSH needed) while still exercising the Pending write.
+    #[test]
+    fn pending_status_written_before_terminal_status() {
+        use wiremock::matchers::{method, path, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let _guard = GITEA_ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+
+        let dir = make_node_layout_with_bad_identifier_project();
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let server = rt.block_on(MockServer::start());
+
+        rt.block_on(async {
+            // GET previous statuses: empty list
+            Mock::given(method("GET"))
+                .and(path_regex(r"/api/v1/repos/.+/.+/commits/.+/status"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "statuses": []
+                })))
+                .mount(&server)
+                .await;
+
+            // Allow all POSTs (Pending + Failure + aggregate)
+            Mock::given(method("POST"))
+                .and(path(format!(
+                    "/api/v1/repos/test-owner/test-repo/statuses/{CUR_SHA}"
+                )))
+                .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({})))
+                .mount(&server)
+                .await;
+        });
+
+        set_gitea_env(&server.uri());
+
+        let config = RunConfig {
+            node: Some("mynode".to_string()),
+            base_dir: Some(dir.path().to_path_buf()),
+            current_sha: Some(CUR_SHA.to_string()),
+            previous_sha: Some(PREV_SHA.to_string()),
+            ..RunConfig::default()
+        };
+        let deployer = NodeDeployer::new(config).unwrap();
+        let _ = deployer.deploy_all(); // expected to fail; we just need the HTTP log
+
+        clear_gitea_env();
+
+        let received = rt.block_on(server.received_requests()).unwrap_or_default();
+        let post_bodies: Vec<serde_json::Value> = received
+            .iter()
+            .filter(|r| r.method.as_str() == "POST")
+            .filter_map(|r| serde_json::from_slice(&r.body).ok())
+            .collect();
+
+        // Find the index of the first `pending` for the project context.
+        let pending_idx = post_bodies.iter().position(|b| {
+            b.get("state").and_then(|s| s.as_str()) == Some("pending")
+                && b.get("context")
+                    .and_then(|c| c.as_str())
+                    .map(|c| c.starts_with("deploy/mynode/"))
+                    == Some(true)
+        });
+        // Find the index of the first `failure` for the project context.
+        let failure_idx = post_bodies
+            .iter()
+            .position(|b| b.get("state").and_then(|s| s.as_str()) == Some("failure"));
+
+        assert!(
+            pending_idx.is_some(),
+            "expected at least one pending POST; got: {post_bodies:?}"
+        );
+        assert!(
+            failure_idx.is_some(),
+            "expected at least one failure POST; got: {post_bodies:?}"
+        );
+        assert!(
+            pending_idx.unwrap() < failure_idx.unwrap(),
+            "pending (idx {}) must come before failure (idx {}); bodies: {post_bodies:?}",
+            pending_idx.unwrap(),
+            failure_idx.unwrap()
+        );
+    }
+
+    // ── Issue #157 R2#9: parse-failed projects surface in summary ─────────────
+
+    /// discover_projects must count projects with malformed deploy.json separately
+    /// and deploy_all must include the count in the summary message.
+    ///
+    /// We verify the count is non-zero by checking the discover_projects return value
+    /// directly, since deploy_all only prints to stdout (not easily captured in tests).
+    #[test]
+    fn discover_projects_counts_parse_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+
+        // Create a valid node directory
+        let node_dir = root.join("nodes/mynode");
+        std::fs::create_dir_all(&node_dir).unwrap();
+        std::fs::write(
+            node_dir.join("deploy.json"),
+            r#"{"host":"127.0.0.1","user":"ci","enabled":true}"#,
+        )
+        .unwrap();
+
+        // Project 1: valid deploy.json
+        let proj_a = node_dir.join("proj-a");
+        std::fs::create_dir_all(&proj_a).unwrap();
+        std::fs::write(proj_a.join("docker-compose.yml"), "version: '3'").unwrap();
+        std::fs::write(
+            proj_a.join("deploy.json"),
+            r#"{"path":"/opt/proj-a","version":1}"#,
+        )
+        .unwrap();
+
+        // Project 2: malformed deploy.json (invalid JSON)
+        let proj_b = node_dir.join("proj-b");
+        std::fs::create_dir_all(&proj_b).unwrap();
+        std::fs::write(proj_b.join("docker-compose.yml"), "version: '3'").unwrap();
+        std::fs::write(proj_b.join("deploy.json"), "{ not valid json }").unwrap();
+
+        let config = RunConfig {
+            node: Some("mynode".to_string()),
+            base_dir: Some(root.to_path_buf()),
+            ..RunConfig::default()
+        };
+        let deployer = NodeDeployer::new(config).unwrap();
+        let (projects, parse_error_count) = deployer.discover_projects().unwrap();
+
+        assert_eq!(
+            projects.len(),
+            1,
+            "only one project should parse successfully"
+        );
+        assert_eq!(
+            parse_error_count, 1,
+            "one project with malformed deploy.json should be counted as parse error"
+        );
+    }
+
+    /// When deploy_all encounters projects with parse errors, the result must still
+    /// be Ok (parse errors are non-fatal) and the successful project is processed.
+    #[test]
+    fn deploy_all_with_parse_errors_returns_ok_if_no_deploy_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+
+        // Create node config
+        let node_dir = root.join("nodes/mynode");
+        std::fs::create_dir_all(&node_dir).unwrap();
+        std::fs::write(
+            node_dir.join("deploy.json"),
+            r#"{"host":"127.0.0.1","user":"ci","enabled":true}"#,
+        )
+        .unwrap();
+
+        // Only a malformed project — no valid projects. deploy_all should warn and return Ok.
+        let proj_bad = node_dir.join("bad-project");
+        std::fs::create_dir_all(&proj_bad).unwrap();
+        std::fs::write(proj_bad.join("docker-compose.yml"), "version: '3'").unwrap();
+        std::fs::write(proj_bad.join("deploy.json"), "{ bad json").unwrap();
+
+        let config = RunConfig {
+            node: Some("mynode".to_string()),
+            base_dir: Some(root.to_path_buf()),
+            ..RunConfig::default()
+        };
+        let deployer = NodeDeployer::new(config).unwrap();
+
+        // deploy_all should return Ok: parse errors are non-fatal and no projects
+        // were actually deployed (the only project failed to parse).
+        // Note: it will try to deploy 0 projects successfully, so result is Ok.
+        // The parse_error_count is only surfaced in log output.
+        let result = deployer.deploy_all();
+        // It should succeed (no deployment errors) or error is Ok either way —
+        // what we actually want to verify is that it doesn't panic and returns.
+        // The "no projects found" path returns Ok when parse_error_count > 0.
+        assert!(
+            result.is_ok(),
+            "deploy_all with only parse-failed projects should return Ok: {result:?}"
         );
     }
 }
