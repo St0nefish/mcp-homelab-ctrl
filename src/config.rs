@@ -349,6 +349,16 @@ impl FilePermissionConfig {
             ))
             .into());
         }
+        if Path::new(&self.path)
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+        {
+            return Err(ConfigError::Validation(format!(
+                "files[].path {:?} must not contain '..' components",
+                self.path
+            ))
+            .into());
+        }
         if let Some(ref mode) = self.mode {
             if !is_valid_octal_mode(mode) {
                 return Err(ConfigError::Validation(format!(
@@ -1554,6 +1564,68 @@ mod tests {
             err.contains("path"),
             "empty files[].path should be rejected with path mention: {err}"
         );
+    }
+
+    // #171 — dot-dot path traversal in FilePermissionConfig must be rejected
+    #[test]
+    fn test_file_permission_leading_dotdot_is_invalid() {
+        let f = FilePermissionConfig {
+            path: "../foo".into(),
+            owner: None,
+            group: None,
+            mode: None,
+        };
+        let err = f.validate().unwrap_err().to_string();
+        assert!(err.contains("path"), "error should mention 'path': {err}");
+        assert!(err.contains(".."), "error should mention '..': {err}");
+    }
+
+    #[test]
+    fn test_file_permission_mid_dotdot_is_invalid() {
+        let f = FilePermissionConfig {
+            path: "a/../../etc/passwd".into(),
+            owner: None,
+            group: None,
+            mode: None,
+        };
+        let err = f.validate().unwrap_err().to_string();
+        assert!(err.contains("path"), "error should mention 'path': {err}");
+        assert!(err.contains(".."), "error should mention '..': {err}");
+    }
+
+    #[test]
+    fn test_file_permission_trailing_dotdot_is_invalid() {
+        let f = FilePermissionConfig {
+            path: "./..".into(),
+            owner: None,
+            group: None,
+            mode: None,
+        };
+        let err = f.validate().unwrap_err().to_string();
+        assert!(err.contains("path"), "error should mention 'path': {err}");
+        assert!(err.contains(".."), "error should mention '..': {err}");
+    }
+
+    #[test]
+    fn test_file_permission_valid_nested_path_passes() {
+        let f = FilePermissionConfig {
+            path: "a/b/c.txt".into(),
+            owner: None,
+            group: None,
+            mode: None,
+        };
+        assert!(f.validate().is_ok());
+    }
+
+    #[test]
+    fn test_file_permission_etc_relative_path_passes() {
+        let f = FilePermissionConfig {
+            path: "etc/myapp.conf".into(),
+            owner: None,
+            group: None,
+            mode: None,
+        };
+        assert!(f.validate().is_ok());
     }
 
     // --- version field ---
