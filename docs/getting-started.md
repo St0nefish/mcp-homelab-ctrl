@@ -47,15 +47,18 @@ taken directly from the source:
 Create `/etc/sudoers.d/homelab-deploy` on the **target host**. Use `visudo -f` or your config
 management tool — never write this file by hand without syntax checking.
 
+> **Note:** Binary paths vary by distribution. Run `which zfs btrfs rsync chown chmod mkdir mv`
+> on your remote host and adjust the paths in the snippets below to match.
+
 #### All backends (required in every setup)
 
 ```sudoers
 # /etc/sudoers.d/homelab-deploy
 # Required for all storage backends
-deploy ALL=(root) NOPASSWD: /usr/bin/rsync, \
-                             /bin/chown, \
-                             /bin/chmod, \
-                             /bin/mkdir
+deploy ALL=(root) NOPASSWD: /usr/bin/rsync *, \
+                             /usr/bin/chown *, \
+                             /usr/bin/chmod *, \
+                             /usr/bin/mkdir *
 ```
 
 > **Note:** `rsync` is invoked with `--rsync-path=sudo rsync` so the remote rsync process runs as
@@ -66,15 +69,15 @@ deploy ALL=(root) NOPASSWD: /usr/bin/rsync, \
 
 ```sudoers
 # ZFS dataset and snapshot management
-deploy ALL=(root) NOPASSWD: /sbin/zfs
+deploy ALL=(root) NOPASSWD: /usr/sbin/zfs *
 ```
 
 #### Btrfs backend (add when using `"btrfs"` in deploy.json)
 
 ```sudoers
 # Btrfs subvolume and snapshot management
-deploy ALL=(root) NOPASSWD: /sbin/btrfs, \
-                             /bin/mv
+deploy ALL=(root) NOPASSWD: /usr/bin/btrfs *, \
+                             /usr/bin/mv *
 ```
 
 #### Combined example (all backends)
@@ -84,17 +87,46 @@ deploy ALL=(root) NOPASSWD: /sbin/btrfs, \
 # homelab-deployer — passwordless sudo for the deploy user
 # See: https://github.com/your-org/homelab-deployer/issues/173
 
-deploy ALL=(root) NOPASSWD: /usr/bin/rsync, \
-                             /bin/chown, \
-                             /bin/chmod, \
-                             /bin/mkdir, \
-                             /sbin/zfs, \
-                             /sbin/btrfs, \
-                             /bin/mv
+deploy ALL=(root) NOPASSWD: /usr/bin/rsync *, \
+                             /usr/bin/chown *, \
+                             /usr/bin/chmod *, \
+                             /usr/bin/mkdir *, \
+                             /usr/sbin/zfs *, \
+                             /usr/bin/btrfs *, \
+                             /usr/bin/mv *
 ```
 
-Binary paths vary by distribution. Check with `which zfs`, `which btrfs`, `which rsync` on the
-target host and adjust the paths accordingly.
+#### Tighter alternative (per-subcommand profile)
+
+The snippets above permit any arguments to each binary. If you prefer a stricter policy that
+allows only the subcommands homelab-deployer actually issues, use the following instead.
+The subcommand list is cross-referenced against `src/storage/zfs.rs` and `src/storage/btrfs.rs`.
+
+```sudoers
+# /etc/sudoers.d/homelab-deploy  (tighter per-subcommand variant)
+
+# All backends
+deploy ALL=(root) NOPASSWD: /usr/bin/rsync *, \
+                             /usr/bin/chown *, \
+                             /usr/bin/chmod *, \
+                             /usr/bin/mkdir *
+
+# ZFS backend — subcommands used: list, create, get, snapshot, rollback, destroy
+deploy ALL=(root) NOPASSWD: /usr/sbin/zfs list *, \
+                             /usr/sbin/zfs create *, \
+                             /usr/sbin/zfs get *, \
+                             /usr/sbin/zfs snapshot *, \
+                             /usr/sbin/zfs rollback *, \
+                             /usr/sbin/zfs destroy *
+
+# Btrfs backend — subcommands used: subvolume create, snapshot, show, list, delete
+deploy ALL=(root) NOPASSWD: /usr/bin/btrfs subvolume create *, \
+                             /usr/bin/btrfs subvolume snapshot *, \
+                             /usr/bin/btrfs subvolume show *, \
+                             /usr/bin/btrfs subvolume list *, \
+                             /usr/bin/btrfs subvolume delete *, \
+                             /usr/bin/mv *
+```
 
 ### Directory ownership
 
