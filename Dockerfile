@@ -24,10 +24,13 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     rm -rf src
 
 # Build application
+ARG HOMELAB_DEPLOY_GIT_SHA=unknown
+ENV HOMELAB_DEPLOY_GIT_SHA=${HOMELAB_DEPLOY_GIT_SHA}
 COPY src/ src/
+COPY build.rs ./
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,id=homelab-deployer-target,target=/build/target \
-    touch src/main.rs src/lib.rs && cargo build --release && \
+    touch src/main.rs src/lib.rs build.rs && cargo build --release && \
     cp target/release/homelab-deploy /usr/local/bin/homelab-deploy
 
 # --- Runtime: minimal Alpine image ---

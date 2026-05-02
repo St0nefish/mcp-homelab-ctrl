@@ -11,7 +11,12 @@ use crate::run_config::RunConfig;
 use crate::ssh::SshClient;
 use crate::validation;
 
-const VERSION: &str = env!("CARGO_PKG_VERSION");
+const VERSION: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    " (",
+    env!("HOMELAB_DEPLOY_GIT_SHA"),
+    ")"
+);
 
 #[derive(Parser)]
 #[command(name = "homelab-deploy", version = VERSION, about = "Homelab deployment tools")]
@@ -2049,5 +2054,48 @@ mod tests {
     fn build_ssh_client_accepts_valid_identifiers() {
         assert!(simulate_build_ssh_client_ids("mynode", "myproject").is_ok());
         assert!(simulate_build_ssh_client_ids("prod-1", "app_v2").is_ok());
+    }
+
+    // =========================================================================
+    // VERSION string format
+    // =========================================================================
+
+    #[test]
+    fn version_contains_semver_and_sha() {
+        // Must contain the semver from CARGO_PKG_VERSION (e.g. "0.4.0")
+        let semver = env!("CARGO_PKG_VERSION");
+        assert!(
+            VERSION.contains(semver),
+            "VERSION must contain the semver from CARGO_PKG_VERSION; got: {VERSION}"
+        );
+
+        // Must contain a parenthesised SHA (7–12 lowercase hex chars) or the
+        // "unknown" fallback — format: "(<sha>)" or "(unknown)"
+        fn has_sha_or_unknown(s: &str) -> bool {
+            if s.contains("(unknown)") {
+                return true;
+            }
+            // Look for a '(' followed by 7..=12 hex chars followed by ')'
+            let bytes = s.as_bytes();
+            for i in 0..bytes.len() {
+                if bytes[i] == b'(' {
+                    let rest = &s[i + 1..];
+                    // Accept lowercase hex digits only (git short SHA format)
+                    let hex_len = rest
+                        .bytes()
+                        .take_while(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+                        .count();
+                    if (7..=12).contains(&hex_len) && rest.as_bytes().get(hex_len) == Some(&b')') {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+
+        assert!(
+            has_sha_or_unknown(VERSION),
+            "VERSION must contain a parenthesised git SHA or '(unknown)'; got: {VERSION}"
+        );
     }
 }

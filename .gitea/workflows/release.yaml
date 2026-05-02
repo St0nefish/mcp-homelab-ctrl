@@ -8,6 +8,7 @@ on:
 
       - 'Cargo.toml'
       - 'Cargo.lock'
+      - 'build.rs'
       - 'Dockerfile'
       - 'VERSION'
       - 'Makefile'
@@ -87,12 +88,14 @@ jobs:
 
       - name: Build and push Docker image (sha tag only)
         run: |
+          SHORT_SHA=$(echo "${{ github.sha }}" | cut -c1-7)
           docker buildx build \
             --builder ci-builder \
             --push \
             --cache-from type=registry,ref=${{ env.REGISTRY }}/${{ env.IMAGE }}:buildcache \
             --cache-to type=registry,ref=${{ env.REGISTRY }}/${{ env.IMAGE }}:buildcache,mode=max \
             --tag ${{ env.REGISTRY }}/${{ env.IMAGE }}:${{ steps.version.outputs.short_sha }} \
+            --build-arg HOMELAB_DEPLOY_GIT_SHA=${SHORT_SHA} \
             --file ./Dockerfile \
             .
 
