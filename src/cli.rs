@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use clap::{Parser, Subcommand};
@@ -615,6 +615,9 @@ pub fn run() -> Result<(), DeployerError> {
                 }
 
                 let known_hosts = ssh_dir.join("known_hosts");
+                // Remove any stale entries for this host so repeat invocations
+                // don't grow known_hosts unboundedly (fixes #188).
+                dedupe_known_hosts(&known_hosts, host, node_config.port)?;
                 use std::io::Write;
                 let mut f = std::fs::OpenOptions::new()
                     .create(true)
@@ -1011,6 +1014,33 @@ fn dirs_or_home() -> PathBuf {
         .unwrap_or_else(|_| PathBuf::from("/root"))
 }
 
+/// Remove all existing entries for `host` (and the given `port`) from the
+/// `known_hosts` file at `path` by running `ssh-keygen -R`.  If `port` is
+/// non-standard (not 22) the bracketed form `[host]:port` is used, which is
+/// what OpenSSH stores and recognises.
+///
+/// A non-zero exit from `ssh-keygen` (e.g. the host was not present) is
+/// treated as success — the file just stays unchanged.
+fn dedupe_known_hosts(path: &Path, host: &str, port: u16) -> Result<(), DeployerError> {
+    // ssh-keygen -R requires the file to exist; create it if absent.
+    if !path.exists() {
+        return Ok(());
+    }
+    let keygen_host = if port == 22 {
+        host.to_string()
+    } else {
+        format!("[{host}]:{port}")
+    };
+    // -f is required when the path isn't the default ~/.ssh/known_hosts.
+    let _ = Command::new("ssh-keygen")
+        .args(["-R", &keygen_host, "-f"])
+        .arg(path)
+        .output()
+        .map_err(|e| DeployerError::Deployment(format!("ssh-keygen -R failed: {e}")))?;
+    // Non-zero exit (host not found) is fine — we ignore the status.
+    Ok(())
+}
+
 /// Returns `true` if `git-crypt status` output indicates the repo is already
 /// unlocked (i.e. no files are reported as "encrypted" without being decrypted).
 /// Any error running git-crypt is treated as "not yet unlocked" so the normal
@@ -1192,6 +1222,62 @@ mod tests {
             std::env::var("SSH_KEY").is_err(),
             "SSH_KEY should be removed from the environment after reading"
         );
+    }
+
+    // =========================================================================
+    // setup-ssh: dedupe_known_hosts removes stale entries (#188)
+    // =========================================================================
+
+    /// Pre-populate a temp known_hosts with two identical entries for the same
+    /// host, call dedupe_known_hosts, and assert both are removed (leaving only
+    /// what ssh-keygen spares, i.e. a clean slate ready for a fresh append).
+    #[test]
+    fn test_dedupe_known_hosts_removes_existing_entries() {
+        use std::io::Write;
+        use tempfile::NamedTempFile;
+
+        let mut tmp = NamedTempFile::new().expect("tempfile");
+        // Two duplicate entries for "myhost" plus one for an unrelated host.
+        writeln!(
+            tmp,
+            "myhost ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAB fake-key-1"
+        )
+        .unwrap();
+        writeln!(
+            tmp,
+            "myhost ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAB fake-key-1"
+        )
+        .unwrap();
+        writeln!(
+            tmp,
+            "otherhost ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAB fake-key-2"
+        )
+        .unwrap();
+
+        dedupe_known_hosts(tmp.path(), "myhost", 22).expect("dedupe_known_hosts");
+
+        let content = std::fs::read_to_string(tmp.path()).expect("read");
+        // All myhost entries must be gone.
+        assert!(
+            !content.contains("myhost"),
+            "myhost entries should be removed, got:\n{content}"
+        );
+        // The unrelated host must be preserved.
+        assert!(
+            content.contains("otherhost"),
+            "otherhost entry should be preserved, got:\n{content}"
+        );
+    }
+
+    /// Calling dedupe_known_hosts on a non-existent file is a no-op (no error).
+    #[test]
+    fn test_dedupe_known_hosts_noop_when_file_absent() {
+        let path = std::path::Path::new("/tmp/homelab-test-nonexistent-known-hosts-99999");
+        assert!(
+            !path.exists(),
+            "test precondition: file must not exist at {path:?}"
+        );
+        dedupe_known_hosts(path, "myhost", 22).expect("should be a no-op");
     }
 
     // =========================================================================
