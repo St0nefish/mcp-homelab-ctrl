@@ -31,6 +31,9 @@ pub enum DeployerError {
 
     #[error("IO: {0}")]
     Io(#[from] io::Error),
+
+    #[error("Operation not supported: {0}")]
+    NotSupported(String),
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -105,6 +108,20 @@ mod tests {
     fn test_deployer_error_gitea_display() {
         let e = DeployerError::Gitea("msg".into());
         assert!(e.to_string().contains("Gitea"));
+    }
+
+    #[test]
+    fn test_deployer_error_not_supported_display() {
+        let e = DeployerError::NotSupported("rollback".into());
+        let msg = e.to_string();
+        assert!(
+            msg.contains("not supported") || msg.contains("Operation not supported"),
+            "NotSupported display should mention 'not supported': {msg}"
+        );
+        assert!(
+            msg.contains("rollback"),
+            "should include the message: {msg}"
+        );
     }
 
     #[test]

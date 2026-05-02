@@ -24,6 +24,9 @@ pub fn tree_changed(
     to_sha: &str,
     cwd: Option<&Path>,
 ) -> Result<bool, DeployerError> {
+    // Reject invalid SHAs before spawning any subprocess.
+    validate_sha(from_sha)?;
+    validate_sha(to_sha)?;
     let mut cmd = Command::new("git");
     cmd.args(["diff", "--quiet", from_sha, to_sha, "--", path]);
     if let Some(dir) = cwd {
@@ -71,6 +74,8 @@ pub fn get_current_sha(cwd: Option<&Path>) -> Result<String, DeployerError> {
 }
 
 pub fn get_parent_sha(sha: &str, cwd: Option<&Path>) -> Result<Option<String>, DeployerError> {
+    // Reject invalid SHAs before spawning any subprocess.
+    validate_sha(sha)?;
     let mut cmd = Command::new("git");
     cmd.args(["rev-parse", &format!("{sha}^")]);
     if let Some(dir) = cwd {
@@ -86,7 +91,18 @@ pub fn get_parent_sha(sha: &str, cwd: Option<&Path>) -> Result<Option<String>, D
             String::from_utf8_lossy(&output.stdout).trim().to_string(),
         ))
     } else {
-        Ok(None)
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        // Exit 128 with "unknown revision" or "bad revision" in stderr means
+        // the commit has no parent (e.g. initial commit) — that is Ok(None).
+        // Any other failure (network issues, corrupted repo, etc.) is a real
+        // error that we must not swallow.
+        if stderr.contains("unknown revision") || stderr.contains("bad revision") {
+            Ok(None)
+        } else {
+            Err(DeployerError::Git(format!(
+                "git rev-parse failed: {stderr}"
+            )))
+        }
     }
 }
 
@@ -95,6 +111,9 @@ pub fn get_changed_files(
     to_sha: &str,
     cwd: Option<&Path>,
 ) -> Result<Vec<String>, DeployerError> {
+    // Reject invalid SHAs before spawning any subprocess.
+    validate_sha(from_sha)?;
+    validate_sha(to_sha)?;
     let mut cmd = Command::new("git");
     cmd.args(["diff", "--name-only", from_sha, to_sha]);
     if let Some(dir) = cwd {
@@ -121,6 +140,8 @@ pub fn get_changed_files(
 }
 
 pub fn checkout_path(sha: &str, path: &str, cwd: Option<&Path>) -> Result<(), DeployerError> {
+    // Reject invalid SHAs before spawning any subprocess.
+    validate_sha(sha)?;
     let mut cmd = Command::new("git");
     cmd.args(["checkout", sha, "--", path]);
     if let Some(dir) = cwd {
@@ -229,6 +250,30 @@ mod tests {
         let (dir, sha1) = make_test_repo();
         let parent = get_parent_sha(&sha1, Some(dir.path())).unwrap();
         assert_eq!(parent, None);
+    }
+
+    /// #154 — get_parent_sha must return Err on a non-"unknown revision" git
+    /// failure (e.g. running outside a git repository), not Ok(None).
+    #[test]
+    fn get_parent_sha_returns_err_on_non_git_repo_error() {
+        // A temporary directory with no .git/ yields:
+        //   "fatal: not a git repository …"
+        // which does NOT contain "unknown revision" or "bad revision", so the
+        // improved implementation must surface it as Err rather than swallowing
+        // it silently as Ok(None).
+        let non_repo = tempfile::tempdir().unwrap();
+        // Use a syntactically valid (but fake) SHA so git attempts the lookup.
+        let fake_sha = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2";
+        let result = get_parent_sha(fake_sha, Some(non_repo.path()));
+        assert!(
+            result.is_err(),
+            "expected Err when git is run outside a repository, got: {result:?}"
+        );
+        let msg = result.unwrap_err().to_string();
+        assert!(
+            msg.contains("git rev-parse failed"),
+            "error message should mention failure: {msg}"
+        );
     }
 
     // --- tree_changed ---
@@ -340,6 +385,27 @@ mod tests {
         assert!(result.is_err(), "expected error for invalid SHA");
     }
 
+    /// #157 R4#7 — get_changed_files validates SHA before spawning subprocess.
+    /// Metacharacters, short strings, and empty inputs must all return Git Err.
+    #[test]
+    fn get_changed_files_rejects_invalid_sha_before_subprocess() {
+        let bad_shas: &[&str] = &[
+            "not-a-sha",
+            "abc",
+            "",
+            "../etc/passwd/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "$(id)aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        ];
+        for sha in bad_shas {
+            let result = get_changed_files(sha, "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2", None);
+            assert!(result.is_err(), "expected Err for sha {sha:?}");
+            match result.unwrap_err() {
+                DeployerError::Git(_) => {}
+                e => panic!("expected Git variant for sha {sha:?}, got: {e}"),
+            }
+        }
+    }
+
     // --- checkout_path ---
 
     #[test]
@@ -361,6 +427,67 @@ mod tests {
         let (dir, _) = make_test_repo();
         let result = checkout_path("invalid_sha", "file.txt", Some(dir.path()));
         assert!(result.is_err(), "expected error for invalid SHA");
+    }
+
+    /// #157 R4#7 — checkout_path validates SHA before spawning subprocess.
+    #[test]
+    fn checkout_path_rejects_invalid_sha_before_subprocess() {
+        let bad_shas = [
+            "not-a-sha",
+            "abc",
+            "",
+            "$(rm -rf /)aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        ];
+        for sha in &bad_shas {
+            let result = checkout_path(sha, "file.txt", None);
+            assert!(result.is_err(), "expected Err for sha {sha:?}");
+            match result.unwrap_err() {
+                DeployerError::Git(_) => {}
+                e => panic!("expected Git variant for sha {sha:?}, got: {e}"),
+            }
+        }
+    }
+
+    /// #157 R4#7 — tree_changed validates both SHAs before spawning subprocess.
+    #[test]
+    fn tree_changed_rejects_invalid_sha_before_subprocess() {
+        let valid = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2";
+        let bad_shas = [
+            "not-a-sha",
+            "abc",
+            "",
+            ";evil aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        ];
+        for sha in &bad_shas {
+            // Invalid from_sha
+            let result = tree_changed(".", sha, valid, None);
+            assert!(result.is_err(), "from_sha {sha:?} should fail");
+            // Invalid to_sha
+            let result = tree_changed(".", valid, sha, None);
+            assert!(result.is_err(), "to_sha {sha:?} should fail");
+            // Both invalid
+            let result = tree_changed(".", sha, sha, None);
+            assert!(result.is_err(), "both invalid {sha:?} should fail");
+        }
+    }
+
+    /// #157 R4#7 — get_parent_sha validates SHA before spawning subprocess.
+    #[test]
+    fn get_parent_sha_rejects_invalid_sha_before_subprocess() {
+        let bad_shas = [
+            "not-a-sha",
+            "abc",
+            "",
+            "$(evil)aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        ];
+        for sha in &bad_shas {
+            let result = get_parent_sha(sha, None);
+            assert!(result.is_err(), "expected Err for sha {sha:?}");
+            match result.unwrap_err() {
+                DeployerError::Git(_) => {}
+                e => panic!("expected Git variant for sha {sha:?}, got: {e}"),
+            }
+        }
     }
 
     // --- validate_sha ---

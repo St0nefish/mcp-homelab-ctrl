@@ -304,6 +304,17 @@ pub fn run() -> Result<(), DeployerError> {
                     ci_config.ssh_strict_host_checking = !no_strict_host_check;
                     ci_config.ssh_host = host;
                     ci_config.ssh_port = port;
+                    // #157 R5#10 — warn when --ci is used but state tracking is
+                    // disabled (current SHA could not be resolved).  Gitea status
+                    // reporting will be silently skipped in this case.
+                    if !ci_config.state_tracking_enabled() {
+                        output::log_warn(
+                            "--ci mode: state tracking is disabled because the current SHA \
+                             could not be resolved. Gitea deployment-status reporting will be \
+                             skipped. To enable it, either run inside a git working tree or \
+                             set the CURRENT_SHA environment variable.",
+                        );
+                    }
                     ci_config
                 } else {
                     RunConfig {
@@ -664,6 +675,14 @@ pub fn run() -> Result<(), DeployerError> {
             let snapshot_id = if let Some(id) = to {
                 // Validate that the requested snapshot exists in the known list
                 // before attempting the rollback (#83).
+                //
+                // TOCTOU note (#157 R5#8): this check is inherently racy.  A
+                // concurrent process could delete the snapshot between this
+                // validation and the actual `sm.rollback()` call below.  We
+                // cannot prevent that at this layer.  The per-backend rollback
+                // implementations (ZFS/Btrfs/directory) will return a clear
+                // error if the snapshot is absent at rollback time, so the
+                // failure will be surfaced rather than silently mis-applied.
                 if !snapshots.contains(&id) {
                     let available = if snapshots.is_empty() {
                         "  (none)".to_string()

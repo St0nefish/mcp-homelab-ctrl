@@ -50,7 +50,7 @@ impl StorageManager for DirectoryStorageManager<'_> {
         } else {
             paths.join(", ")
         };
-        Err(DeployerError::Deployment(format!(
+        Err(DeployerError::NotSupported(format!(
             "directory backend has no rollback capability; manual intervention required at: {path_list}"
         )))
     }
@@ -213,6 +213,19 @@ mod tests {
             msg.contains("no rollback capability"),
             "expected 'no rollback capability' in: {msg}"
         );
+    }
+
+    /// #157 R1#10 — rollback must return the NotSupported variant, not Deployment.
+    #[test]
+    fn test_rollback_returns_not_supported_variant() {
+        use crate::error::DeployerError;
+        let (ssh, _) = mock_ssh_client(vec![]);
+        let mgr = DirectoryStorageManager::new(&ssh, vec![dir_config("/opt/myapp")]);
+        let err = mgr.rollback(&[]).unwrap_err();
+        match err {
+            DeployerError::NotSupported(_) => {}
+            other => panic!("expected DeployerError::NotSupported, got: {other:?}"),
+        }
     }
 
     #[test]

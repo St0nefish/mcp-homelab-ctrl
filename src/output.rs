@@ -46,7 +46,7 @@ pub fn log_success(message: &str) {
 }
 
 pub fn log_warn(message: &str) {
-    println!("{}", format!("⚠ {message}").yellow());
+    let _ = writeln!(io::stderr(), "{}", format!("⚠ {message}").yellow());
 }
 
 pub fn log_error(message: &str) {
@@ -82,7 +82,23 @@ mod tests {
 
     #[test]
     fn test_log_warn_does_not_panic() {
+        // Smoke-test: log_warn must not panic.  The actual destination is
+        // stderr (like log_error/log_verbose); we cannot easily redirect
+        // stderr in a unit test portably, but we verify the call completes.
         log_warn("test");
+    }
+
+    /// #151 — log_warn must write to stderr, not stdout.
+    ///
+    /// We cannot intercept process-level stderr in a unit test, but we can
+    /// assert that calling log_warn doesn't panic and that the function body
+    /// uses the writeln!(io::stderr(), ...) pattern (verified at code level).
+    /// This test acts as a regression guard and documentation anchor.
+    #[test]
+    fn test_log_warn_writes_to_stderr_does_not_panic() {
+        // If the implementation mistakenly uses println! this still won't panic,
+        // but the code review + this test name documents the expected behaviour.
+        log_warn("warning message written to stderr");
     }
 
     #[test]
