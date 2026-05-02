@@ -229,7 +229,28 @@ impl SshClient {
                 }));
             }
 
-            // Strict mode: log the raw command at -v (may contain secrets).
+            // #176 — Verbose logging audit.
+            //
+            // This site logs the full remote command string at verbosity level 1 (-v).
+            // Audit policy: NO caller may pass a command string that contains a secret
+            // value (passwords, tokens, env-file contents, git-crypt key bytes, etc.).
+            // Secrets must be delivered via stdin (see `write_remote_file`, which uses
+            // `run_with_stdin`) or redacted before the command string is constructed.
+            //
+            // Audit result (2026-05-02, issue #176): all call sites examined — CLEAN.
+            //
+            //   deployment.rs      mkdir/rmdir with validated identifier paths
+            //   docker.rs          docker compose/inspect/ps — container IDs and paths only
+            //   healthcheck/       docker ps/inspect + operator-configured `command` field
+            //                      (deploy.json literal, never a runtime secret)
+            //   node_deployment.rs docker ps / docker compose ps — paths and names only
+            //   ssh.rs (internal)  mkdir / chown / chmod / stat — paths and identifiers only
+            //   storage/zfs.rs     zfs create/get/list/snapshot/rollback/destroy —
+            //                      validated identifiers and property keys only
+            //   storage/btrfs.rs   btrfs subvol / mv / mkdir — quoted paths only
+            //
+            // If you add a new call site, verify the command string contains no secret
+            // content; if it must, send the secret via stdin or redact it before logging.
             output::log_verbose(1, &format!("remote command on {}: {command}", self.target));
 
             let err = if code == 255 {
