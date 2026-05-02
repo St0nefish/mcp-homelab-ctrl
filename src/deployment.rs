@@ -18,7 +18,7 @@ pub type ContainerActions = HashMap<String, String>;
 /// Validate that an identifier (node name or project name) only contains
 /// characters safe for use as filesystem path components and shell arguments.
 /// Rejects empty strings and any character outside `[A-Za-z0-9_-]`.
-fn validate_identifier(value: &str, label: &str) -> Result<(), DeployerError> {
+pub(crate) fn validate_identifier(value: &str, label: &str) -> Result<(), DeployerError> {
     if value.is_empty() {
         return Err(DeployerError::Validation(format!(
             "{label} must not be empty"

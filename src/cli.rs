@@ -339,6 +339,11 @@ pub fn run() -> Result<(), DeployerError> {
             project,
             base_dir,
         } => {
+            // Defense-in-depth: reject dangerous identifiers before constructing
+            // any filesystem paths (mirrors the guard in Deployer::new).
+            crate::deployment::validate_identifier(&node, "node")?;
+            crate::deployment::validate_identifier(&project, "project")?;
+
             let root = base_dir
                 .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
 
@@ -945,6 +950,11 @@ fn build_ssh_client(
     ),
     DeployerError,
 > {
+    // Defense-in-depth: reject dangerous identifiers before constructing
+    // any filesystem paths (mirrors the guard in Deployer::new).
+    crate::deployment::validate_identifier(node, "node")?;
+    crate::deployment::validate_identifier(project, "project")?;
+
     let root = base_dir
         .map(|p| p.to_path_buf())
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
@@ -1861,5 +1871,97 @@ mod tests {
             msg.contains("homelab-deploy deploy project"),
             "error must name the redeploy command: {msg}"
         );
+    }
+
+    // =========================================================================
+    // #184: validate_identifier guards at validate subcommand and build_ssh_client
+    // =========================================================================
+
+    /// Helper that simulates only the identifier-validation portion of the
+    /// `Commands::Validate` handler so we can test it without touching the
+    /// filesystem.
+    fn simulate_validate_handler(node: &str, project: &str) -> Result<(), DeployerError> {
+        crate::deployment::validate_identifier(node, "node")?;
+        crate::deployment::validate_identifier(project, "project")?;
+        Ok(())
+    }
+
+    /// Helper that simulates only the identifier-validation portion of
+    /// `build_ssh_client` so we can test it without needing SSH or real configs.
+    fn simulate_build_ssh_client_ids(node: &str, project: &str) -> Result<(), DeployerError> {
+        crate::deployment::validate_identifier(node, "node")?;
+        crate::deployment::validate_identifier(project, "project")?;
+        Ok(())
+    }
+
+    // -- validate subcommand --------------------------------------------------
+
+    #[test]
+    fn validate_handler_rejects_dotdot_node() {
+        let err = simulate_validate_handler("..", "myproject").unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("node"),
+            "error must name the 'node' label, got: {msg}"
+        );
+        assert!(
+            msg.contains("invalid characters") || msg.contains("must not be empty"),
+            "error must describe the problem, got: {msg}"
+        );
+    }
+
+    #[test]
+    fn validate_handler_rejects_slash_in_node() {
+        let err = simulate_validate_handler("../bad", "myproject").unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("node"),
+            "error must name the 'node' label, got: {msg}"
+        );
+    }
+
+    #[test]
+    fn validate_handler_rejects_dotdot_project() {
+        let err = simulate_validate_handler("mynode", "foo/bar").unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("project"),
+            "error must name the 'project' label, got: {msg}"
+        );
+    }
+
+    #[test]
+    fn validate_handler_accepts_valid_identifiers() {
+        assert!(simulate_validate_handler("mynode", "myproject").is_ok());
+        assert!(simulate_validate_handler("node-1", "proj_2").is_ok());
+        assert!(simulate_validate_handler("Node123", "App-v2").is_ok());
+    }
+
+    // -- build_ssh_client -----------------------------------------------------
+
+    #[test]
+    fn build_ssh_client_rejects_dotdot_node() {
+        let err = simulate_build_ssh_client_ids("..", "myproject").unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("node"),
+            "error must name the 'node' label, got: {msg}"
+        );
+    }
+
+    #[test]
+    fn build_ssh_client_rejects_slash_in_project() {
+        let err = simulate_build_ssh_client_ids("mynode", "foo/bar").unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("project"),
+            "error must name the 'project' label, got: {msg}"
+        );
+    }
+
+    #[test]
+    fn build_ssh_client_accepts_valid_identifiers() {
+        assert!(simulate_build_ssh_client_ids("mynode", "myproject").is_ok());
+        assert!(simulate_build_ssh_client_ids("prod-1", "app_v2").is_ok());
     }
 }
