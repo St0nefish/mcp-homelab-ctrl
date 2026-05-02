@@ -161,6 +161,7 @@ Where `GIT_CRYPT_KEY` is a base64-encoded git-crypt symmetric key.
 | [`docs/cli.md`](docs/cli.md) | Full CLI reference |
 | [`docs/architecture.md`](docs/architecture.md) | Codebase design and deployment lifecycle |
 | [`docs/testing.md`](docs/testing.md) | Unit and VM-based integration tests |
+| [`docs/troubleshooting.md`](docs/troubleshooting.md) | Diagnosing failed deploys, rollback, SSH errors, exit codes |
 
 ## Development
 

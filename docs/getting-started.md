@@ -410,5 +410,6 @@ To enable Gitea commit-status tracking (skip unchanged projects, `pending`/`succ
 
 - [Configuration Reference](configuration.md) - All deploy.json options
 - [CLI Reference](cli.md) - All commands and flags
+- [Troubleshooting Guide](troubleshooting.md) - Diagnosing failed deploys, SSH errors, rollback, exit codes
 - [Testing Guide](testing.md) - How to run tests
 - [Architecture](architecture.md) - Codebase design and patterns
