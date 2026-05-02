@@ -1229,6 +1229,145 @@ mod tests {
         assert_eq!(truncated, msg, "short messages must not be altered");
     }
 
+    /// Regression test for issue #96: the Deployer::new Err arm (line ~259) truncates
+    /// the error description via `chars().take(100)` before writing it to Gitea.
+    ///
+    /// This test exercises that production path end-to-end:
+    ///   1. A project directory whose name contains 4-byte crab emoji (🦀) is created.
+    ///   2. `validate_identifier` rejects it and produces a long error message whose
+    ///      byte-100 boundary falls in the middle of a crab codepoint.
+    ///   3. deploy_all posts the truncated description to the mock Gitea server.
+    ///   4. We assert the `description` field in the POST body is valid UTF-8 and
+    ///      its char count does not exceed 108 (len("Failed: ") + 100).
+    ///
+    /// A byte-slice truncation (`&s[..100]`) would panic here; `chars().take(100)`
+    /// must not.
+    #[test]
+    fn deploy_all_truncates_multibyte_error_description_safely() {
+        use wiremock::matchers::{method, path, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let _guard = GITEA_ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+
+        // Build a project directory whose name has 85 ASCII chars + 5 crab emojis.
+        // validate_identifier will produce an error like:
+        //   "Validation: project 'xxxxxxxx...🦀🦀🦀🦀🦀' contains invalid characters ..."
+        // The "Validation: project '" prefix is ~20 chars, so char index ~100 lands
+        // inside the crab emoji span — a byte-level slice would panic there.
+        let bad_name = format!("{}{}", "x".repeat(85), "🦀".repeat(5));
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let node_dir = root.join("nodes/mynode");
+        std::fs::create_dir_all(&node_dir).unwrap();
+
+        std::fs::write(
+            node_dir.join("deploy.json"),
+            r#"{"host":"127.0.0.1","user":"ci","enabled":true}"#,
+        )
+        .unwrap();
+
+        // Create the project directory with the multi-byte name.
+        let proj_dir = node_dir.join(&bad_name);
+        std::fs::create_dir_all(&proj_dir).unwrap();
+        std::fs::write(proj_dir.join("docker-compose.yml"), "version: '3'").unwrap();
+        std::fs::write(
+            proj_dir.join("deploy.json"),
+            r#"{"path":"/opt/test","version":1}"#,
+        )
+        .unwrap();
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let server = rt.block_on(MockServer::start());
+
+        rt.block_on(async {
+            Mock::given(method("GET"))
+                .and(path_regex(r"/api/v1/repos/.+/.+/commits/.+/status"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "statuses": []
+                })))
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .and(path(format!(
+                    "/api/v1/repos/test-owner/test-repo/statuses/{CUR_SHA}"
+                )))
+                .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({})))
+                .mount(&server)
+                .await;
+        });
+
+        set_gitea_env(&server.uri());
+
+        let config = RunConfig {
+            node: Some("mynode".to_string()),
+            base_dir: Some(root.to_path_buf()),
+            current_sha: Some(CUR_SHA.to_string()),
+            previous_sha: Some(PREV_SHA.to_string()),
+            ..RunConfig::default()
+        };
+        let deployer = NodeDeployer::new(config).unwrap();
+        // Must not panic — that's the core regression assertion.
+        let _ = deployer.deploy_all();
+
+        clear_gitea_env();
+
+        // Inspect per-project failure POST bodies (context = "deploy/mynode/<project>").
+        // The aggregate node status ("deploy/mynode") uses a different code path that
+        // lists project names directly — only the per-project description goes through
+        // the chars().take(100) truncation we are testing here.
+        let received = rt.block_on(server.received_requests()).unwrap_or_default();
+        let per_project_failure_bodies: Vec<serde_json::Value> = received
+            .iter()
+            .filter(|r| r.method.as_str() == "POST")
+            .filter_map(|r| serde_json::from_slice(&r.body).ok())
+            .filter(|b: &serde_json::Value| {
+                b.get("state").and_then(|s| s.as_str()) == Some("failure")
+                    && b.get("context")
+                        .and_then(|c| c.as_str())
+                        // Aggregate context is exactly "deploy/mynode"; per-project has
+                        // a third segment so it will contain a second '/' after "mynode".
+                        .map(|c| c.matches('/').count() >= 2)
+                        == Some(true)
+            })
+            .collect();
+
+        assert!(
+            !per_project_failure_bodies.is_empty(),
+            "expected at least one per-project failure POST; got none. \
+             All received POSTs: {:?}",
+            received
+                .iter()
+                .filter(|r| r.method.as_str() == "POST")
+                .filter_map(|r| serde_json::from_slice::<serde_json::Value>(&r.body).ok())
+                .collect::<Vec<_>>()
+        );
+
+        for body in &per_project_failure_bodies {
+            let desc = body
+                .get("description")
+                .and_then(|d| d.as_str())
+                .expect("per-project failure status must have a description field");
+
+            // Must be valid UTF-8 (serde_json would reject invalid UTF-8 strings, but
+            // this assertion documents the invariant explicitly for the regression test).
+            assert!(
+                std::str::from_utf8(desc.as_bytes()).is_ok(),
+                "description must be valid UTF-8: {desc:?}"
+            );
+
+            // "Failed: " prefix (8 chars) + at most 100 chars of error = 108 chars max.
+            assert!(
+                desc.chars().count() <= 108,
+                "description char count must be <= 108, got {} for: {desc:?}",
+                desc.chars().count()
+            );
+        }
+    }
+
     // ── Fix (issue #80): Gitea Failure status on Deployer::new error ──────────
 
     /// Mutex to serialize tests that mutate Gitea environment variables.
