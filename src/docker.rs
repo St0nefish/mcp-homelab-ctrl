@@ -396,10 +396,7 @@ impl<'a> DockerComposeClient<'a> {
         self.ssh
             .write_remote_file(&override_yaml, &override_path, 0o644)?;
 
-        let result = self.run(
-            &format!("-f docker-compose.yml -f {override_filename} up -d"),
-            true,
-        );
+        let result = self.run(&Self::build_override_up_cmd(&override_filename)?, true);
 
         // Clean up the specific per-process override file regardless of success/failure.
         let rm_path = ssh::shell_quote(&override_path)?;
@@ -408,6 +405,15 @@ impl<'a> DockerComposeClient<'a> {
         result?;
         output::log_info("Redeployed with previous images");
         Ok(())
+    }
+
+    /// Build the `docker compose` sub-command string for a digest-override up.
+    ///
+    /// The filename is shell-quoted so that future changes to how the name is
+    /// derived cannot introduce shell injection.
+    pub(crate) fn build_override_up_cmd(override_filename: &str) -> Result<String, DeployerError> {
+        let quoted = ssh::shell_quote(override_filename)?;
+        Ok(format!("-f docker-compose.yml -f {quoted} up -d"))
     }
 }
 
@@ -1360,6 +1366,54 @@ mod tests {
         assert!(
             yaml.contains("nginx@sha256:deadbeef"),
             "YAML must contain 'nginx@sha256:deadbeef'; got:\n{yaml}"
+        );
+    }
+
+    // ── #174: build_override_up_cmd shell-quotes the filename ────────────────
+
+    #[test]
+    fn build_override_up_cmd_quotes_metachar_filename() {
+        // A filename with shell metacharacters must be shell-quoted in the output
+        // so that it cannot be interpreted as shell syntax.
+        let hostile = "'; touch /tmp/pwn; #";
+        let cmd = DockerComposeClient::build_override_up_cmd(hostile).unwrap();
+        // The command must still reference the two compose files and end with up -d.
+        assert!(cmd.starts_with("-f docker-compose.yml -f "), "got: {cmd}");
+        assert!(cmd.ends_with(" up -d"), "got: {cmd}");
+        // Extract the quoted filename token (everything between the second -f and " up -d").
+        let prefix = "-f docker-compose.yml -f ";
+        let suffix = " up -d";
+        let quoted_token = &cmd[prefix.len()..cmd.len() - suffix.len()];
+        // The token must be enclosed in shell quotes (single or double), never raw.
+        let is_single_quoted = quoted_token.starts_with('\'') && quoted_token.ends_with('\'');
+        let is_double_quoted = quoted_token.starts_with('"') && quoted_token.ends_with('"');
+        assert!(
+            is_single_quoted || is_double_quoted,
+            "filename token must be shell-quoted (single or double); token was: {quoted_token:?}"
+        );
+        // The shell-quoted token, when parsed by shlex, must round-trip to the original value.
+        let parsed =
+            shlex::split(quoted_token).expect("shell-quoted token must be parseable by shlex");
+        assert_eq!(
+            parsed,
+            vec![hostile],
+            "shell-quoted filename must round-trip to original value"
+        );
+    }
+
+    #[test]
+    fn build_override_up_cmd_plain_filename_unquoted() {
+        // A plain alphanumeric filename (like the PID-based default) needs no quoting
+        // but shlex may still wrap it in single quotes; either way, the value must
+        // round-trip cleanly and the command structure must be correct.
+        let plain = ".docker-compose.rollback.12345.yml";
+        let cmd = DockerComposeClient::build_override_up_cmd(plain).unwrap();
+        assert!(cmd.starts_with("-f docker-compose.yml -f "), "got: {cmd}");
+        assert!(cmd.ends_with(" up -d"), "got: {cmd}");
+        // The plain filename (possibly quoted) must appear somewhere in the command.
+        assert!(
+            cmd.contains(plain) || cmd.contains(&format!("'{plain}'")),
+            "plain filename must appear in command; got: {cmd}"
         );
     }
 }
