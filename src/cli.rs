@@ -737,7 +737,25 @@ pub fn run() -> Result<(), DeployerError> {
 
             let _ = node_config; // used for SSH construction
             if let Some(sm) = storage {
-                sm.rollback(std::slice::from_ref(&snapshot_id))?;
+                // Gate docker.up() on full rollback success (#175).
+                // If sm.rollback() returns Err, the filesystem is in an
+                // inconsistent state — do NOT restart containers.  Surface a
+                // clear recovery message and exit non-zero so the operator
+                // knows exactly what to do next.
+                if let Err(rb_err) = sm.rollback(std::slice::from_ref(&snapshot_id)) {
+                    output::log_error(&format!("Storage rollback failed: {rb_err}"));
+                    return Err(DeployerError::Deployment(
+                        "Rollback failed for one or more storage backends. \
+                        Containers were NOT restarted because the filesystem state is inconsistent. \
+                        Manual intervention is required:\n  \
+                          1. Resolve the underlying storage issue (check the rollback errors above).\n  \
+                          2. Run `homelab-deploy rollback <node> <project>` again, \
+                        or restore from a known-good snapshot manually.\n  \
+                          3. Once filesystem state is consistent, \
+                        run `homelab-deploy deploy project ...` to redeploy."
+                            .to_string(),
+                    ));
+                }
             } else {
                 return Err(DeployerError::Deployment(format!(
                     "No snapshot storage configured for {node}/{project}"
@@ -1718,5 +1736,130 @@ mod tests {
         // eprintln!("Rollback cancelled") instead of output::log_info (stdout).
         // This is verified by code inspection — there is no log_info("Rollback cancelled")
         // in the rollback handler after the fix.
+    }
+
+    // =========================================================================
+    // #175: gate docker.up() on full rollback success
+    // =========================================================================
+
+    /// Minimal test-only StorageManager that returns a preset result from rollback().
+    struct MockStorageManager {
+        rollback_result: Result<(), DeployerError>,
+    }
+
+    impl crate::storage::StorageManager for MockStorageManager {
+        fn prepare(&self) -> Result<(), DeployerError> {
+            Ok(())
+        }
+        fn snapshot(&self, _prefix: &str, _build_id: &str) -> Result<Vec<String>, DeployerError> {
+            Ok(vec![])
+        }
+        fn rollback(&self, _snapshot_ids: &[String]) -> Result<(), DeployerError> {
+            // Clone the inner error by re-constructing it; DeployerError does not
+            // implement Clone, so we re-build from the Display representation.
+            match &self.rollback_result {
+                Ok(()) => Ok(()),
+                Err(e) => Err(DeployerError::Deployment(e.to_string())),
+            }
+        }
+        fn cleanup(&self, _prefix: &str, _keep: u32) -> Result<u32, DeployerError> {
+            Ok(0)
+        }
+        fn supports_snapshots(&self) -> bool {
+            true
+        }
+        fn snapshot_prefix(&self) -> &str {
+            "deploy"
+        }
+        fn list_snapshots_for_prefix(&self, _prefix: &str) -> Vec<String> {
+            vec![]
+        }
+    }
+
+    /// Mirrors the gate logic from the rollback handler so it can be tested
+    /// without spinning up real SSH / filesystem state.
+    ///
+    /// Returns (docker_up_called, handler_result).
+    fn simulate_rollback_handler(
+        rollback_result: Result<(), DeployerError>,
+    ) -> (bool, Result<(), DeployerError>) {
+        let sm: Box<dyn crate::storage::StorageManager> =
+            Box::new(MockStorageManager { rollback_result });
+
+        let snapshot_id = "pool/test@deploy-abc-20260101T000000".to_string();
+        let mut docker_up_called = false;
+
+        let result = (|| -> Result<(), DeployerError> {
+            if let Err(rb_err) = sm.rollback(std::slice::from_ref(&snapshot_id)) {
+                output::log_error(&format!("Storage rollback failed: {rb_err}"));
+                return Err(DeployerError::Deployment(
+                    "Rollback failed for one or more storage backends. \
+                    Containers were NOT restarted because the filesystem state is inconsistent. \
+                    Manual intervention is required:\n  \
+                      1. Resolve the underlying storage issue (check the rollback errors above).\n  \
+                      2. Run `homelab-deploy rollback <node> <project>` again, \
+                    or restore from a known-good snapshot manually.\n  \
+                      3. Once filesystem state is consistent, \
+                    run `homelab-deploy deploy project ...` to redeploy."
+                        .to_string(),
+                ));
+            }
+            // Only reached when rollback succeeded.
+            docker_up_called = true;
+            Ok(())
+        })();
+
+        (docker_up_called, result)
+    }
+
+    /// When sm.rollback() succeeds, docker.up() MUST be called.
+    #[test]
+    fn rollback_success_calls_docker_up() {
+        let (docker_up_called, result) = simulate_rollback_handler(Ok(()));
+        assert!(
+            result.is_ok(),
+            "expected Ok on successful rollback: {result:?}"
+        );
+        assert!(
+            docker_up_called,
+            "docker.up() must be called after a successful rollback"
+        );
+    }
+
+    /// When sm.rollback() returns Err, docker.up() must NOT be called and the
+    /// returned error must contain the recovery hint (#175).
+    #[test]
+    fn rollback_failure_does_not_call_docker_up_and_error_contains_recovery_hint() {
+        let rb_err = DeployerError::Deployment("pool/test@snap1: zfs rollback failed".to_string());
+        let (docker_up_called, result) = simulate_rollback_handler(Err(rb_err));
+
+        assert!(
+            !docker_up_called,
+            "docker.up() must NOT be called when rollback fails"
+        );
+
+        let err = result.unwrap_err();
+        let msg = err.to_string();
+
+        // The error must name that containers were not restarted.
+        assert!(
+            msg.contains("Containers were NOT restarted"),
+            "error must mention containers were not restarted: {msg}"
+        );
+        // The error must include manual-intervention steps.
+        assert!(
+            msg.contains("Manual intervention is required"),
+            "error must include recovery guidance: {msg}"
+        );
+        // Step 2 must name the retry command.
+        assert!(
+            msg.contains("homelab-deploy rollback"),
+            "error must name the retry command: {msg}"
+        );
+        // Step 3 must name the redeploy command.
+        assert!(
+            msg.contains("homelab-deploy deploy project"),
+            "error must name the redeploy command: {msg}"
+        );
     }
 }
