@@ -357,8 +357,15 @@ impl Deployer {
                     };
                     // #75: Err now means rollback was either skipped (missing env vars)
                     // or actually failed — both are surfaced explicitly.
+                    // #180: when rollback itself fails, return a combined error with
+                    // both failure details and a recovery hint.
                     if let Err(rb_err) = rollback_result {
-                        output::log_error(&format!("Rollback outcome: {rb_err}"));
+                        return Err(format_deploy_with_failed_rollback(
+                            &self.node,
+                            &self.project,
+                            &deploy_err.to_string(),
+                            &rb_err.to_string(),
+                        ));
                     } else {
                         output::log_info("Rollback completed successfully");
                     }
@@ -428,8 +435,17 @@ impl Deployer {
                 };
 
                 // #75: Err from rollback is now explicit (skipped or failed).
+                // #180: when rollback itself fails, return a combined error with
+                // both failure details and a recovery hint.
                 if let Err(rb_err) = rollback_result {
-                    output::log_error(&format!("Rollback outcome: {rb_err}"));
+                    return Err(format_deploy_with_failed_rollback(
+                        &self.node,
+                        &self.project,
+                        &format!(
+                            "Deployment rolled back: was healthy, now unhealthy\nReason: {reason}"
+                        ),
+                        &rb_err.to_string(),
+                    ));
                 } else {
                     output::log_info("Rollback completed successfully");
                 }
@@ -464,8 +480,15 @@ impl Deployer {
                 };
                 // #75: Err now means rollback was either skipped (missing env vars)
                 // or actually failed — both are surfaced explicitly.
+                // #180: when rollback itself fails, return a combined error with
+                // both failure details and a recovery hint.
                 if let Err(rb_err) = rollback_result {
-                    output::log_error(&format!("Rollback outcome: {rb_err}"));
+                    return Err(format_deploy_with_failed_rollback(
+                        &self.node,
+                        &self.project,
+                        &hc_err.to_string(),
+                        &rb_err.to_string(),
+                    ));
                 } else {
                     output::log_info("Rollback completed successfully");
                 }
@@ -918,6 +941,28 @@ impl Drop for DeployLockGuard<'_> {
         // Best-effort release; ignore errors so Drop never panics.
         let _ = self.ssh.run_remote(&cmd, false, true);
     }
+}
+
+/// Build the combined error returned when an auto-rollback (triggered inside
+/// `deploy()`) itself fails.  Both the original deploy failure and the rollback
+/// failure are included in the message, along with a concrete recovery hint so
+/// the operator knows what to do next.
+///
+/// Extracted as a standalone helper so it can be unit-tested without needing a
+/// full `Deployer` fixture.
+fn format_deploy_with_failed_rollback(
+    node: &str,
+    project: &str,
+    deploy_err: &str,
+    rb_err: &str,
+) -> DeployerError {
+    DeployerError::Deployment(format!(
+        "Stack may be in an inconsistent state. \
+Run `homelab-deploy rollback {node} {project}` to retry the rollback, \
+or `homelab-deploy status {node}` to inspect current state. \
+Original deploy failure: {deploy_err}. \
+Rollback failure: {rb_err}."
+    ))
 }
 
 #[cfg(test)]
@@ -3021,6 +3066,50 @@ mod tests {
         assert!(
             !any_new_path,
             "#157 R2#10: no SSH call should target /srv/new (current-SHA path); calls: {all_calls:?}"
+        );
+    }
+
+    // ── #180: format_deploy_with_failed_rollback ──────────────────────────────
+
+    #[test]
+    fn failed_rollback_error_contains_recovery_hint() {
+        let err = format_deploy_with_failed_rollback(
+            "my-node",
+            "my-project",
+            "healthcheck timed out",
+            "zfs snapshot not found",
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.contains("inconsistent state"),
+            "error should mention inconsistent state; got: {msg}"
+        );
+        assert!(
+            msg.contains("homelab-deploy rollback my-node my-project"),
+            "error should contain rollback command hint; got: {msg}"
+        );
+        assert!(
+            msg.contains("homelab-deploy status my-node"),
+            "error should contain status command hint; got: {msg}"
+        );
+    }
+
+    #[test]
+    fn failed_rollback_error_surfaces_both_failures() {
+        let err = format_deploy_with_failed_rollback(
+            "node1",
+            "proj1",
+            "deploy error: image pull failed",
+            "rollback error: SSH connection refused",
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.contains("deploy error: image pull failed"),
+            "error should include original deploy failure; got: {msg}"
+        );
+        assert!(
+            msg.contains("rollback error: SSH connection refused"),
+            "error should include rollback failure; got: {msg}"
         );
     }
 }
