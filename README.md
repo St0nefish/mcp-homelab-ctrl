@@ -15,6 +15,12 @@ A Rust-based CLI tool for deploying Docker Compose stacks to remote homelab serv
 - **Dry-run mode** — preview what would change without touching anything
 - **4-level environment variables** — global → node → auto-injected → project
 
+## Prerequisites
+
+The SSH user on each target host (typically `deploy`) needs passwordless `sudo` for several
+commands. See [Remote host setup](docs/getting-started.md#remote-host-setup) in the getting-started
+guide for the required `/etc/sudoers.d/homelab-deploy` entries per storage backend.
+
 ## Quick Start
 
 ### Docker (recommended)

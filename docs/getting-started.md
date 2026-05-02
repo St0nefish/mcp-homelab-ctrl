@@ -8,6 +8,105 @@ This guide walks you through deploying your first Docker Compose project with ho
 - SSH access to the target server (key-based auth)
 - Docker on your local machine (to run homelab-deployer)
 
+## Remote host setup
+
+homelab-deployer SSHes into each target node as a dedicated user (typically `deploy`) and runs
+privileged commands via `sudo`. Without the right sudoers entries those commands fail silently —
+you'll see a non-zero exit code but no useful error message.
+
+### What needs sudo
+
+Every storage backend issues its own set of privileged commands. The table below lists each one,
+taken directly from the source:
+
+| File | Lines | Command | Backend |
+|------|-------|---------|---------|
+| `src/ssh.rs` | 377 | `rsync` (via `--rsync-path=sudo rsync`) | All backends (file sync) |
+| `src/ssh.rs` | 419, 442 | `chown` | All backends (ownership fix-up) |
+| `src/ssh.rs` | 448 | `chmod` | All backends (permission fix-up) |
+| `src/ssh.rs` | 600, 605 | `mkdir -p`, `chown`, `chmod` | Directory backend |
+| `src/storage/zfs.rs` | 31, 276 | `zfs list` | ZFS |
+| `src/storage/zfs.rs` | 50 | `zfs create` | ZFS |
+| `src/storage/zfs.rs` | 72 | `chown` | ZFS |
+| `src/storage/zfs.rs` | 100 | `zfs get` | ZFS |
+| `src/storage/zfs.rs` | 196 | `zfs list -t snapshot` | ZFS |
+| `src/storage/zfs.rs` | 263 | `zfs rollback` | ZFS |
+| `src/storage/zfs.rs` | 358 | `zfs snapshot` | ZFS |
+| `src/storage/zfs.rs` | 425 | `zfs destroy` | ZFS |
+| `src/storage/btrfs.rs` | 42 | `btrfs subvolume snapshot` | Btrfs |
+| `src/storage/btrfs.rs` | 51 | `btrfs subvolume show` | Btrfs |
+| `src/storage/btrfs.rs` | 107, 138 | `mkdir -p` | Btrfs |
+| `src/storage/btrfs.rs` | 113, 383 | `btrfs subvolume create/snapshot` | Btrfs |
+| `src/storage/btrfs.rs` | 121, 140 | `chown` | Btrfs |
+| `src/storage/btrfs.rs` | 198, 265 | `btrfs subvolume list` | Btrfs |
+| `src/storage/btrfs.rs` | 296, 306 | `btrfs subvolume delete` | Btrfs |
+| `src/storage/btrfs.rs` | 398, 420, 427 | `mv` | Btrfs (atomic swap) |
+
+### Recommended sudoers drop-in
+
+Create `/etc/sudoers.d/homelab-deploy` on the **target host**. Use `visudo -f` or your config
+management tool — never write this file by hand without syntax checking.
+
+#### All backends (required in every setup)
+
+```sudoers
+# /etc/sudoers.d/homelab-deploy
+# Required for all storage backends
+deploy ALL=(root) NOPASSWD: /usr/bin/rsync, \
+                             /bin/chown, \
+                             /bin/chmod, \
+                             /bin/mkdir
+```
+
+> **Note:** `rsync` is invoked with `--rsync-path=sudo rsync` so the remote rsync process runs as
+> root. This is intentional — it lets homelab-deployer write files owned by users other than
+> `deploy` without a separate privilege-escalation step after the transfer.
+
+#### ZFS backend (add when using `"zfs"` in deploy.json)
+
+```sudoers
+# ZFS dataset and snapshot management
+deploy ALL=(root) NOPASSWD: /sbin/zfs
+```
+
+#### Btrfs backend (add when using `"btrfs"` in deploy.json)
+
+```sudoers
+# Btrfs subvolume and snapshot management
+deploy ALL=(root) NOPASSWD: /sbin/btrfs, \
+                             /bin/mv
+```
+
+#### Combined example (all backends)
+
+```sudoers
+# /etc/sudoers.d/homelab-deploy
+# homelab-deployer — passwordless sudo for the deploy user
+# See: https://github.com/your-org/homelab-deployer/issues/173
+
+deploy ALL=(root) NOPASSWD: /usr/bin/rsync, \
+                             /bin/chown, \
+                             /bin/chmod, \
+                             /bin/mkdir, \
+                             /sbin/zfs, \
+                             /sbin/btrfs, \
+                             /bin/mv
+```
+
+Binary paths vary by distribution. Check with `which zfs`, `which btrfs`, `which rsync` on the
+target host and adjust the paths accordingly.
+
+### Directory ownership
+
+- **Directory backend** — The `deploy` user does not need to own the target directory in advance;
+  `mkdir -p` + `chown` via sudo will create and set ownership. The owner/group you specify in
+  `directories.paths[].owner` and `.group` must be a valid user/group on the target host.
+- **ZFS backend** — The `deploy` user needs no dataset pre-created; `zfs create` runs as root via
+  sudo. The `owner`/`group` on each dataset entry controls the mountpoint ownership after creation.
+- **Btrfs backend** — Similarly, subvolumes and snapshots are created by root via sudo. The parent
+  directory of each subvolume must exist and be writable by root (which it will be, since mkdir
+  also runs via sudo).
+
 ## Directory Structure
 
 homelab-deployer expects this structure in your repository:
