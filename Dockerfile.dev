@@ -1,6 +1,4 @@
-# TODO(#157 R6#7): pin to digest, last verified 2026-05-01
 # Floating tag: rust:1-alpine pulls the latest Rust 1.x on Alpine.
-# To pin: docker pull rust:1-alpine && docker inspect --format='{{index .RepoDigests 0}}' rust:1-alpine
 FROM rust:1-alpine
 
 RUN apk add --no-cache musl-dev openssh-client rsync docker-cli

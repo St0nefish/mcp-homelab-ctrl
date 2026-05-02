@@ -1,7 +1,5 @@
 # --- Builder: compile dependencies then source ---
-# TODO(#157 R6#7): pin to digest, last verified 2026-05-01
 # Floating tag: rust:1-alpine pulls the latest Rust 1.x on Alpine.
-# To pin: docker pull rust:1-alpine && docker inspect --format='{{index .RepoDigests 0}}' rust:1-alpine
 FROM rust:1-alpine AS builder
 
 RUN apk add --no-cache \
@@ -33,9 +31,8 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     cp target/release/homelab-deploy /usr/local/bin/homelab-deploy
 
 # --- Runtime: minimal Alpine image ---
-# TODO(#157 R6#7): pin to digest, last verified 2026-05-01
-# Floating tag: alpine:3.21 may pull patch updates silently over time.
-# To pin: docker pull alpine:3.21 && docker inspect --format='{{index .RepoDigests 0}}' alpine:3.21
+# Floating tag: alpine:3.21 picks up patch updates on each build (intentional —
+# we prioritize upstream CVE fixes over digest-pin reproducibility).
 FROM alpine:3.21
 
 RUN apk add --no-cache \
