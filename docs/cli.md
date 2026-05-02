@@ -377,6 +377,62 @@ homelab-deploy list-deployments myserver myapp
 homelab-deploy list-deployments myserver myapp --limit 10
 ```
 
+### clear-lock
+
+Remove a stranded remote deploy lock left behind when a previous deploy was
+SIGKILL'd or OOM-killed (RAII Drop never ran).
+
+```bash
+homelab-deploy clear-lock <node> <project> [options]
+```
+
+**Arguments:**
+
+| Argument | Description |
+|----------|-------------|
+| `node` | Node name |
+| `project` | Project name |
+
+**Options:**
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `--ssh-key PATH` | SSH agent | Path to SSH private key file |
+| `--no-strict-host-check` | false | Disable SSH strict host key checking |
+| `--base-dir PATH` | cwd | Base directory containing `nodes/` |
+
+**Examples:**
+
+```bash
+# Remove a stranded lock after a SIGKILL'd deploy
+homelab-deploy clear-lock myserver myapp
+
+# With an explicit SSH key
+homelab-deploy clear-lock myserver myapp --ssh-key ~/.ssh/deploy_key
+```
+
+**Behavior:**
+
+The deploy lock is a directory at `/tmp/homelab-deploy-{node}-{project}.lock` on
+the remote host, created atomically with `mkdir` and normally removed by the
+deployer's RAII guard on exit. When the deployer is killed with SIGKILL or
+OOM-killed the guard's `Drop` implementation never runs, leaving the directory
+behind. All subsequent deploys for that node/project fail immediately with
+"Another deploy is in progress".
+
+`clear-lock` runs `rmdir` on the lock path over SSH and handles three cases:
+
+| Outcome | Exit code | Message |
+|---------|-----------|---------|
+| Lock removed | 0 | "Deploy lock cleared: ... has been removed" |
+| No lock present (ENOENT) | 0 | "No lock present at ... — nothing to clear" |
+| Lock in use (EBUSY) | non-zero | Warning that original process may still be alive |
+| Other remote error | non-zero | Error with the underlying stderr message |
+
+**Before running** verify that no deploy is actively in progress for the
+node/project (e.g. check `ps aux` or your CI runner). Removing the lock while a
+live deploy holds it will corrupt the mutual-exclusion guarantee.
+
 ## Exit Codes
 
 | Code | Meaning | Retryable? |

@@ -152,6 +152,28 @@ pub enum Commands {
         #[arg(long, value_name = "DIR")]
         base_dir: Option<PathBuf>,
     },
+    /// Remove a stranded remote deploy lock left behind when a previous deploy
+    /// was SIGKILL'd or OOM-killed (RAII Drop never ran).
+    ///
+    /// The lock is a directory at /tmp/homelab-deploy-{node}-{project}.lock on
+    /// the remote host. Use this command to unblock future deploys after
+    /// verifying that the original deployer process is no longer running.
+    #[command(name = "clear-lock")]
+    ClearLock {
+        /// Node name
+        node: String,
+        /// Project name
+        project: String,
+        /// Path to SSH private key file
+        #[arg(long = "ssh-key", value_name = "FILE")]
+        ssh_key: Option<PathBuf>,
+        /// Disable SSH strict host key checking
+        #[arg(long = "no-strict-host-check")]
+        no_strict_host_check: bool,
+        /// Base directory containing nodes/
+        #[arg(long, value_name = "DIR")]
+        base_dir: Option<PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -931,6 +953,42 @@ pub fn run() -> Result<(), DeployerError> {
             }
             Ok(())
         }
+        Commands::ClearLock {
+            node,
+            project,
+            ssh_key,
+            no_strict_host_check,
+            base_dir,
+        } => {
+            // Defense-in-depth: reject dangerous identifiers before constructing
+            // the lock path or any SSH commands.
+            crate::deployment::validate_identifier(&node, "node")?;
+            crate::deployment::validate_identifier(&project, "project")?;
+
+            let root = base_dir
+                .map(|p| p.to_path_buf())
+                .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+
+            let node_config_path = root.join(format!("nodes/{node}/deploy.json"));
+            if !node_config_path.exists() {
+                return Err(DeployerError::Deployment(format!(
+                    "Node config not found: {}",
+                    node_config_path.display()
+                )));
+            }
+            let node_config = crate::config::NodeConfig::from_file(&node_config_path)?;
+            let ssh = SshClient::new(
+                &node_config.host,
+                &node_config.user,
+                node_config.port,
+                ssh_key.as_deref(),
+                !no_strict_host_check,
+            );
+
+            // Use the exact same lock path format as DeployLockGuard::acquire.
+            let lock_path = format!("/tmp/homelab-deploy-{node}-{project}.lock");
+            clear_remote_lock(&ssh, &lock_path)
+        }
     }
 }
 
@@ -993,6 +1051,63 @@ fn build_ssh_client(
         strict_host_checking,
     );
     Ok((ssh, node_config, project_config))
+}
+
+/// Attempt to remove a remote deploy lock directory at `lock_path` via SSH.
+///
+/// The lock is a bare directory created by `mkdir` in `DeployLockGuard::acquire`.
+/// Removing it with `rmdir` is safe because `rmdir` only succeeds when the
+/// directory is empty — a non-empty directory (EBUSY) indicates something
+/// unexpectedly wrote into the lock directory, which we surface as a warning.
+///
+/// Return values:
+/// - `Ok(())` — lock removed successfully, or no lock was present (ENOENT).
+/// - `Err` — lock could not be removed (EBUSY, or other SSH/remote error).
+fn clear_remote_lock(ssh: &SshClient, lock_path: &str) -> Result<(), DeployerError> {
+    // lock_path is built from validated identifiers so try_quote will always succeed.
+    let quoted = shlex::try_quote(lock_path).expect("lock_path contains only safe characters");
+    let cmd = format!("rmdir {quoted}");
+
+    // Use probe mode (classify_error=false) so we can inspect the error
+    // ourselves without run_remote calling log_error prematurely.
+    match ssh.run_remote(&cmd, false, false) {
+        Ok(_) => {
+            output::log_success(&format!(
+                "Deploy lock cleared: {lock_path} has been removed"
+            ));
+            Ok(())
+        }
+        Err(DeployerError::Ssh(crate::error::SshError::Command { stderr, .. })) => {
+            if stderr.contains("No such file or directory") {
+                // ENOENT — lock was not present; treat as success with an
+                // informational message so the command is idempotent.
+                output::log_info(&format!(
+                    "No lock present at {lock_path} — nothing to clear"
+                ));
+                Ok(())
+            } else if stderr.contains("Device or resource busy") {
+                // EBUSY — the directory is not empty; the lock may still
+                // be held by a live process.
+                output::log_warn(&format!(
+                    "Lock at {lock_path} could not be removed (device or resource busy). \
+                     The original deploy process may still be running. \
+                     Verify that no deploy is in progress before retrying."
+                ));
+                Err(DeployerError::Deployment(format!(
+                    "Failed to clear lock {lock_path}: lock may still be in use"
+                )))
+            } else {
+                output::log_error(&format!("Failed to remove lock {lock_path}: {stderr}"));
+                Err(DeployerError::Deployment(format!(
+                    "Failed to clear lock {lock_path}: {stderr}"
+                )))
+            }
+        }
+        Err(e) => {
+            output::log_error(&format!("Failed to clear lock {lock_path}: {e}"));
+            Err(e)
+        }
+    }
 }
 
 /// Discover project names under `nodes/{node}/`.
@@ -2096,6 +2211,88 @@ mod tests {
         assert!(
             has_sha_or_unknown(VERSION),
             "VERSION must contain a parenthesised git SHA or '(unknown)'; got: {VERSION}"
+        );
+    }
+
+    // =========================================================================
+    // clear_remote_lock
+    // =========================================================================
+
+    use crate::test_utils::{mock_ssh_client, MockResponse};
+
+    fn resp(exit_code: i32, stderr: &str) -> MockResponse {
+        MockResponse {
+            stdout: String::new(),
+            stderr: stderr.to_owned(),
+            exit_code,
+        }
+    }
+
+    /// rmdir succeeds → Ok(())
+    #[test]
+    fn test_clear_remote_lock_success() {
+        let (ssh, calls) = mock_ssh_client(vec![resp(0, "")]);
+        let result = clear_remote_lock(&ssh, "/tmp/homelab-deploy-mynode-myproject.lock");
+        assert!(result.is_ok(), "expected Ok on successful rmdir");
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        let cmd_args = calls[0].join(" ");
+        assert!(
+            cmd_args.contains("rmdir"),
+            "must issue rmdir command, got: {cmd_args}"
+        );
+        assert!(
+            cmd_args.contains("/tmp/homelab-deploy-mynode-myproject.lock"),
+            "must target the correct lock path, got: {cmd_args}"
+        );
+    }
+
+    /// rmdir exits non-zero with ENOENT stderr → Ok(()) (idempotent — no lock present)
+    #[test]
+    fn test_clear_remote_lock_enoent_is_ok() {
+        let (ssh, _) = mock_ssh_client(vec![resp(
+            1,
+            "rmdir: failed to remove '/tmp/homelab-deploy-mynode-myproject.lock': \
+             No such file or directory",
+        )]);
+        let result = clear_remote_lock(&ssh, "/tmp/homelab-deploy-mynode-myproject.lock");
+        assert!(
+            result.is_ok(),
+            "ENOENT should be treated as success (no lock present)"
+        );
+    }
+
+    /// rmdir exits non-zero with EBUSY stderr → Err with informative message
+    #[test]
+    fn test_clear_remote_lock_ebusy_is_err() {
+        let (ssh, _) = mock_ssh_client(vec![resp(
+            1,
+            "rmdir: failed to remove '/tmp/homelab-deploy-mynode-myproject.lock': \
+             Device or resource busy",
+        )]);
+        let result = clear_remote_lock(&ssh, "/tmp/homelab-deploy-mynode-myproject.lock");
+        assert!(result.is_err(), "EBUSY should return Err");
+        let msg = result.unwrap_err().to_string();
+        assert!(
+            msg.contains("may still be in use"),
+            "error should mention the lock may still be in use, got: {msg}"
+        );
+    }
+
+    /// rmdir exits non-zero with some other stderr → Err with stderr in message
+    #[test]
+    fn test_clear_remote_lock_other_error_is_err() {
+        let (ssh, _) = mock_ssh_client(vec![resp(
+            1,
+            "rmdir: failed to remove '/tmp/homelab-deploy-mynode-myproject.lock': \
+             Permission denied",
+        )]);
+        let result = clear_remote_lock(&ssh, "/tmp/homelab-deploy-mynode-myproject.lock");
+        assert!(result.is_err(), "other errors should return Err");
+        let msg = result.unwrap_err().to_string();
+        assert!(
+            msg.contains("Permission denied"),
+            "error should include the stderr text, got: {msg}"
         );
     }
 }
