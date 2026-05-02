@@ -2,8 +2,8 @@ use std::process::Command;
 
 use serial_test::serial;
 
-use crate::common::deploy::run_deployer_cmd;
-use crate::common::fixtures::DirBase;
+use crate::common::deploy::{run_deploy_node_with_args, run_deployer_cmd};
+use crate::common::fixtures::{BtrfsMount, DirBase, ZfsPool};
 use crate::common::ssh::ssh;
 
 const CONTAINER_FIXTURES_DIR: &str = "/deploy/tests/integration/fixtures";
@@ -261,4 +261,189 @@ fn test_setup_ssh_fingerprint_mismatch_aborts() {
     let _ = Command::new("docker")
         .args(["exec", &deployer_container(), "rm", "-rf", &ssh_dir])
         .output();
+}
+
+// ---------------------------------------------------------------------------
+// test_deploy_node_dry_run_no_state_changes
+// ---------------------------------------------------------------------------
+
+/// `deploy node --dry-run` must make no state changes across any storage backend.
+///
+/// Uses the multi-backend fixture (ZFS + Btrfs + directory projects) and runs
+/// `homelab-deploy deploy node vm-node --dry-run`.  Asserts:
+///   1. The command exits zero.
+///   2. The output mentions dry-run behaviour.
+///   3. No containers were created (docker ps -a shows nothing for any of the
+///      project stack names).
+///   4. No ZFS datasets were created under testpool.
+///   5. No Btrfs subvolumes were created under /testbtrfs.
+///   6. No directory was created under /tmp/test-deploy.
+///
+/// This test catches any `if !self.config.dry_run` guard that is missing in
+/// `NodeDeployer::deploy_all`, which would cause real side effects during a
+/// multi-project dry-run.
+#[test]
+#[ignore]
+#[serial(zfs)]
+fn test_deploy_node_dry_run_no_state_changes() {
+    let vm = crate::common::vm::vm_node();
+    // Set up clean backing stores so we can assert their absence after the dry-run.
+    let pool = ZfsPool::new(vm, "testpool");
+    let btrfs = BtrfsMount::new(vm, "/testbtrfs");
+    let _dir = DirBase::new(vm, "/tmp/test-deploy");
+
+    // Remove any leftover containers from previous runs.
+    ssh(vm, "docker rm -f $(docker ps -aq) 2>/dev/null || true");
+
+    let result = run_deploy_node_with_args("multi-backend", vm, "vm-node", &["--dry-run"]);
+
+    let stdout = &result.stdout;
+    let stderr = &result.stderr;
+
+    // 1. Command must exit zero.
+    assert!(
+        result.status == 0,
+        "deploy node --dry-run should succeed\nstdout: {stdout}\nstderr: {stderr}"
+    );
+
+    // 2. Output must indicate dry-run mode.
+    let output_lower = format!("{stdout}{stderr}").to_lowercase();
+    assert!(
+        output_lower.contains("dry") || output_lower.contains("would"),
+        "Expected dry-run indication in output\nstdout: {stdout}\nstderr: {stderr}"
+    );
+
+    // 3. No containers must have been created.
+    let ps = ssh(vm, "docker ps -a --format '{{.Names}}'");
+    let containers = &ps.stdout;
+    for name in &[
+        "zfs-basic-web",
+        "zfs-webapp-nginx",
+        "btrfs-basic-web",
+        "btrfs-webapp-nginx",
+        "dir-basic-web",
+        "dir-webapp-nginx",
+    ] {
+        assert!(
+            !containers.contains(name),
+            "Container {name} must not exist after dry-run\n{containers}"
+        );
+    }
+
+    // 4. No ZFS datasets must have been created under testpool.
+    let zfs_list = ssh(
+        vm,
+        &format!(
+            "sudo zfs list -r -H -o name {} 2>/dev/null || true",
+            pool.name
+        ),
+    );
+    // After pool creation the only entry is the pool root itself.
+    let dataset_lines: Vec<&str> = zfs_list
+        .stdout
+        .lines()
+        .filter(|l| !l.trim().is_empty() && l.trim() != pool.name)
+        .collect();
+    assert!(
+        dataset_lines.is_empty(),
+        "ZFS datasets must not be created during dry-run: {:?}",
+        dataset_lines
+    );
+
+    // 5. No Btrfs subvolumes must have been created under /testbtrfs.
+    let btrfs_list = ssh(
+        vm,
+        &format!(
+            "sudo btrfs subvolume list {} 2>/dev/null || true",
+            btrfs.path
+        ),
+    );
+    assert!(
+        btrfs_list.stdout.trim().is_empty(),
+        "Btrfs subvolumes must not be created during dry-run: {}",
+        btrfs_list.stdout
+    );
+
+    // 6. No directory must have been created under /tmp/test-deploy.
+    let dir_check = ssh(
+        vm,
+        "ls /tmp/test-deploy/ 2>/dev/null | head -5 || echo empty",
+    );
+    assert!(
+        dir_check.stdout.trim() == "empty" || dir_check.stdout.trim().is_empty(),
+        "Directories under /tmp/test-deploy must not be created during dry-run: {}",
+        dir_check.stdout
+    );
+}
+
+// ---------------------------------------------------------------------------
+// test_deploy_node_abort_names_skipped_projects
+// ---------------------------------------------------------------------------
+
+/// When a node deploy aborts because project A fails, project B (lower
+/// priority, not yet started) must be reported as skipped in the output.
+///
+/// Uses the `node-abort` fixture:
+///   - `abort-project-a` (priority 1): targets `/root/abort-test-project-a`,
+///     which the `deploy` user cannot write to, so the deploy fails early.
+///   - `abort-project-b` (priority 10): a valid directory-backed project that
+///     would succeed if reached.
+///
+/// Asserts:
+///   1. The `deploy node` command exits non-zero.
+///   2. The output names `abort-project-b` as a project that was not attempted
+///      (the #178 "skipped due to earlier failure" warning).
+///   3. No container for `abort-project-b` is running or exists.
+///
+/// Note: the Gitea status-flip branch (setting Pending → Failure for B) runs
+/// only when `GITEA_URL`/`GITEA_TOKEN` are configured in the deployer container.
+/// When they are absent the output still names the skipped project, so the test
+/// is meaningful in both CI configurations.
+#[test]
+#[ignore]
+#[serial(dir)]
+fn test_deploy_node_abort_names_skipped_projects() {
+    let vm = crate::common::vm::vm_node();
+    // Create the base directory that abort-project-b would use if it ran.
+    let _dir = DirBase::new(vm, "/tmp/node-abort-test");
+
+    // Ensure no leftover containers from previous runs.
+    ssh(
+        vm,
+        "docker rm -f abort-project-a-app abort-project-b-app 2>/dev/null || true",
+    );
+
+    let result = run_deploy_node_with_args("node-abort", vm, "vm-node", &[]);
+
+    let stdout = &result.stdout;
+    let stderr = &result.stderr;
+
+    // 1. Node deploy must fail because abort-project-a fails.
+    assert!(
+        result.status != 0,
+        "deploy node should fail when abort-project-a cannot create its directory\n\
+         stdout: {stdout}\nstderr: {stderr}"
+    );
+
+    // 2. The output must name abort-project-b as not attempted / skipped.
+    let combined = format!("{stdout}{stderr}").to_lowercase();
+    assert!(
+        combined.contains("abort-project-b"),
+        "Output must mention abort-project-b as skipped/not-attempted\n\
+         stdout: {stdout}\nstderr: {stderr}"
+    );
+    // The #178 warning uses "not attempted" or "skipped".
+    assert!(
+        combined.contains("not attempted") || combined.contains("skipped"),
+        "Output must say projects were not attempted / skipped\n\
+         stdout: {stdout}\nstderr: {stderr}"
+    );
+
+    // 3. abort-project-b container must not have been created.
+    let ps = ssh(vm, "docker ps -a --format '{{.Names}}'");
+    assert!(
+        !ps.stdout.contains("abort-project-b-app"),
+        "abort-project-b-app container must not exist when node deploy aborts\n{}",
+        ps.stdout
+    );
 }

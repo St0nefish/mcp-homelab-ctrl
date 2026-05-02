@@ -47,25 +47,45 @@ pub fn run_deploy_project(fixture_name: &str, vm: &VmNode, node: &str, project: 
 
 /// Run `homelab-deploy deploy node <node>` inside the deployer container.
 pub fn run_deploy_node(fixture_name: &str, vm: &VmNode, node: &str) -> SshOutput {
+    run_deploy_node_with_args(fixture_name, vm, node, &[])
+}
+
+/// Run `homelab-deploy deploy node <node>` with extra flags inside the deployer container.
+///
+/// `extra_args` is appended after the standard flags.  Pass e.g. `&["--dry-run"]`
+/// to exercise the dry-run path without having to hand-build the docker exec command.
+pub fn run_deploy_node_with_args(
+    fixture_name: &str,
+    vm: &VmNode,
+    node: &str,
+    extra_args: &[&str],
+) -> SshOutput {
+    // Keep owned Strings alive for the duration of the args slice.
+    let container = deployer_container();
     let base_dir = format!("{CONTAINER_FIXTURES_DIR}/{fixture_name}");
+    let port_str = vm.port.to_string();
+
+    let mut args: Vec<&str> = vec![
+        "exec",
+        &container,
+        "homelab-deploy",
+        "deploy",
+        "node",
+        node,
+        "--base-dir",
+        &base_dir,
+        "--ssh-key",
+        CONTAINER_SSH_KEY,
+        "--no-strict-host-check",
+        "--host",
+        &vm.host,
+        "--port",
+        &port_str,
+    ];
+    args.extend_from_slice(extra_args);
+
     let result = Command::new("docker")
-        .args([
-            "exec",
-            &deployer_container(),
-            "homelab-deploy",
-            "deploy",
-            "node",
-            node,
-            "--base-dir",
-            &base_dir,
-            "--ssh-key",
-            CONTAINER_SSH_KEY,
-            "--no-strict-host-check",
-            "--host",
-            &vm.host,
-            "--port",
-            &vm.port.to_string(),
-        ])
+        .args(&args)
         .output()
         .expect("failed to exec docker");
 
