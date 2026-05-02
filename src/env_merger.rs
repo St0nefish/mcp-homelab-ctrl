@@ -11,6 +11,20 @@ const PROJECT_HEADER: &str = "# Project-specific environment variables";
 /// Read an env file, distinguishing "does not exist" (silent OK) from
 /// "exists but unreadable" (returns `Err` with the underlying IO error,
 /// so callers can emit a WARN rather than silently dropping variables).
+///
+/// # Line-whitespace contract
+///
+/// File-level leading and trailing whitespace (including newlines) is stripped
+/// with `.trim()` before returning.  Individual lines are returned **verbatim**
+/// — per-line trailing or leading spaces are **not** removed.
+///
+/// This means:
+/// - `KEY=value  ` (trailing spaces) is preserved as `KEY=value  `.
+///   Most `dotenv`-style parsers accept this, but be aware the trailing spaces
+///   are part of the value.
+/// - `  KEY=value` (leading spaces) produces a key that starts with spaces.
+///   Such a key will NOT match any normally-exported shell variable and is
+///   effectively a footgun.  Operators should avoid leading spaces in env files.
 fn read_env_file(path: &Path) -> Result<String, io::Error> {
     match std::fs::read_to_string(path) {
         Ok(content) => Ok(content.trim().to_string()),
@@ -608,6 +622,64 @@ mod tests {
         assert!(
             msg.contains("newline") || msg.contains("PROJECT_BASE_PATH"),
             "error message should describe the problem: {msg}"
+        );
+    }
+
+    // =====================================================================
+    // #157 R5#9 — read_env_file line-whitespace contract
+    // =====================================================================
+
+    /// Trailing spaces on a line are preserved verbatim by read_env_file.
+    /// Most dotenv parsers accept this (spaces become part of the value),
+    /// but operators should be aware.
+    #[test]
+    fn test_read_env_file_trailing_spaces_preserved() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("project.env");
+        // Write a line with explicit trailing spaces.
+        std::fs::write(&path, "KEY=value  \nOTHER=ok").unwrap();
+
+        let content = read_env_file(&path).unwrap();
+        // The trailing-space line must be preserved exactly (file-level trim
+        // only removes the surrounding newlines, not per-line spaces).
+        assert!(
+            content.contains("KEY=value  "),
+            "trailing spaces on a line must be preserved: {content:?}"
+        );
+        assert!(
+            content.contains("OTHER=ok"),
+            "other lines must survive unchanged: {content:?}"
+        );
+    }
+
+    /// Leading spaces on a line are preserved verbatim — this is a documented footgun:
+    /// `  KEY=value` produces a key that starts with spaces, which will NOT match any
+    /// normally-exported shell variable.  The test documents this behavior so operators
+    /// know to avoid leading spaces in env files.
+    ///
+    /// Note: `.trim()` strips file-level leading/trailing whitespace, but NOT per-line
+    /// interior spaces.  A line in the middle of the file that starts with spaces will
+    /// have those spaces preserved.
+    #[test]
+    fn test_read_env_file_leading_spaces_preserved_footgun() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("global.env");
+        // Put NORMAL= first so the file doesn't start with spaces (which file-level
+        // trim() would strip).  The indented line appears in the middle.
+        std::fs::write(&path, "NORMAL=ok\n  INDENTED_KEY=value").unwrap();
+
+        let content = read_env_file(&path).unwrap();
+
+        // The interior leading-space line is preserved verbatim — the key "  INDENTED_KEY"
+        // is NOT the same as "INDENTED_KEY" and will not match exported shell variables.
+        // This is the documented footgun: leading spaces are not stripped per-line.
+        assert!(
+            content.contains("  INDENTED_KEY=value"),
+            "leading spaces on an interior line must be preserved (footgun): {content:?}"
+        );
+        assert!(
+            content.contains("NORMAL=ok"),
+            "normal lines must be unaffected: {content:?}"
         );
     }
 }

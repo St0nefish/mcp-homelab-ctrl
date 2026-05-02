@@ -27,7 +27,19 @@ impl MockCommandRunner {
         }
     }
 
+    /// Convert a `MockResponse` into a real `std::process::Output`.
+    ///
+    /// `exit_code` must be in `0..=255`.  On Unix, `ExitStatus::from_raw`
+    /// uses the raw waitpid(2) status word, where a normal exit is encoded
+    /// as `exit_code << 8`.  Negative values or values > 255 produce
+    /// confusing results because the high bit or the low byte would collide
+    /// with the signal-number bits of the status word.
     fn make_output(resp: &MockResponse) -> Output {
+        debug_assert!(
+            (0..=255).contains(&resp.exit_code),
+            "MockResponse exit_code must be 0..=255, got {}",
+            resp.exit_code
+        );
         use std::os::unix::process::ExitStatusExt;
         Output {
             status: std::process::ExitStatus::from_raw(resp.exit_code << 8),

@@ -43,6 +43,7 @@ fn is_valid_octal_mode(s: &str) -> bool {
 pub type ZfsProperties = HashMap<String, String>;
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SnapshotRetentionConfig {
     #[serde(default = "default_keep")]
     pub keep: u32,
@@ -86,6 +87,7 @@ impl SnapshotRetentionConfig {
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct GlobalConfig {
     pub snapshots: Option<SnapshotRetentionConfig>,
 }
@@ -115,6 +117,7 @@ impl GlobalConfig {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NodeConfig {
     #[serde(default = "default_true")]
     pub enabled: bool,
@@ -167,6 +170,7 @@ impl NodeConfig {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DatasetConfig {
     pub name: String,
     pub mountpoint: String,
@@ -203,6 +207,18 @@ impl DatasetConfig {
             ))
             .into());
         }
+        // Mirror SubvolumeConfig: owner/group must not be empty (empty strings
+        // produce silent `chown :` commands that silently succeed on some systems).
+        if self.owner.is_empty() {
+            return Err(
+                ConfigError::Validation("datasets[].owner must not be empty".into()).into(),
+            );
+        }
+        if self.group.is_empty() {
+            return Err(
+                ConfigError::Validation("datasets[].group must not be empty".into()).into(),
+            );
+        }
         // #137: validate property keys — they are interpolated into shell commands at
         // runtime, so restrict to the set ZFS accepts: [a-zA-Z0-9:_-]+.
         for key in self.properties.keys() {
@@ -219,6 +235,7 @@ impl DatasetConfig {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SubvolumeConfig {
     pub path: String,
     #[serde(default = "default_root")]
@@ -271,6 +288,7 @@ impl SubvolumeConfig {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DirectoryConfig {
     pub path: String,
     #[serde(default = "default_root")]
@@ -311,6 +329,7 @@ impl DirectoryConfig {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FilePermissionConfig {
     pub path: String,
     pub owner: Option<String>,
@@ -346,6 +365,7 @@ impl FilePermissionConfig {
 // Healthcheck config types
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DockerHealthcheck {
     #[serde(default = "default_timeout_60")]
     pub timeout: u64,
@@ -361,6 +381,7 @@ fn default_interval_2() -> u64 {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ContainerHealthcheck {
     pub image: String,
     pub command: String,
@@ -383,6 +404,7 @@ fn default_retries_1() -> u32 {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CommandHealthcheck {
     pub command: String,
     #[serde(default = "default_timeout_30")]
@@ -396,6 +418,7 @@ pub struct CommandHealthcheck {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CommandSshHealthcheck {
     pub command: String,
     #[serde(default = "default_timeout_30")]
@@ -494,6 +517,7 @@ impl HealthcheckConfig {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ZfsConfig {
     #[serde(default)]
     pub datasets: Vec<DatasetConfig>,
@@ -512,6 +536,7 @@ impl ZfsConfig {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BtrfsConfig {
     #[serde(default)]
     pub subvolumes: Vec<SubvolumeConfig>,
@@ -530,12 +555,14 @@ impl BtrfsConfig {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DirectoriesConfig {
     #[serde(default)]
     pub paths: Vec<DirectoryConfig>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProjectConfig {
     #[serde(default = "default_true")]
     pub enabled: bool,
@@ -586,8 +613,8 @@ impl ProjectConfig {
         // --- version ---
         match self.version {
             None => {
-                eprintln!(
-                    "warning: deploy.json has no \"version\" field; consider adding \"version\": 1"
+                crate::output::log_warn(
+                    "deploy.json has no \"version\" field; consider adding \"version\": 1",
                 );
             }
             Some(v) if v > MAX_SUPPORTED_VERSION => {
@@ -2571,5 +2598,112 @@ mod tests {
             err.contains("interval"),
             "project validate should surface healthcheck interval=0: {err}"
         );
+    }
+
+    // =====================================================================
+    // #152 — deny_unknown_fields: typo'd keys are rejected
+    // =====================================================================
+
+    /// A deploy.json with a typo'd top-level key ("healtcheck") must fail to
+    /// parse and the error message must name the unknown field.
+    #[test]
+    fn test_project_config_unknown_field_healtcheck_rejected() {
+        let json = r#"{
+            "path": "/opt/test",
+            "healtcheck": { "type": "docker", "timeout": 30, "interval": 2 }
+        }"#;
+        let err = serde_json::from_str::<ProjectConfig>(json)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("unknown field") || err.contains("healtcheck"),
+            "typo'd key 'healtcheck' should produce 'unknown field' error: {err}"
+        );
+    }
+
+    /// A deploy.json with a typo'd key inside the `directories` block is also rejected.
+    #[test]
+    fn test_directory_config_unknown_field_rejected() {
+        let json = r#"{
+            "path": "/opt/test",
+            "directories": {
+                "paths": [{ "path": "/opt/test", "owner": "root", "grup": "root" }]
+            }
+        }"#;
+        let err = serde_json::from_str::<ProjectConfig>(json)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("unknown field") || err.contains("grup"),
+            "typo'd key 'grup' in DirectoryConfig should be rejected: {err}"
+        );
+    }
+
+    /// A SnapshotRetentionConfig with a typo'd key ("keeps") is rejected.
+    #[test]
+    fn test_snapshot_retention_config_unknown_field_rejected() {
+        let json = r#"{ "keeps": 5, "prefix": "deploy" }"#;
+        let err = serde_json::from_str::<SnapshotRetentionConfig>(json)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("unknown field") || err.contains("keeps"),
+            "typo'd key 'keeps' in SnapshotRetentionConfig should be rejected: {err}"
+        );
+    }
+
+    /// A SubvolumeConfig with an unknown field is rejected.
+    #[test]
+    fn test_subvolume_config_unknown_field_rejected() {
+        let json = r#"{ "path": "/btrfs/app", "owner": "deploy", "group": "deploy", "snapshots_enabled": true }"#;
+        let err = serde_json::from_str::<SubvolumeConfig>(json)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("unknown field") || err.contains("snapshots_enabled"),
+            "unknown field in SubvolumeConfig should be rejected: {err}"
+        );
+    }
+
+    // =====================================================================
+    // #157 R5#4 — DatasetConfig::validate owner/group emptiness
+    // =====================================================================
+
+    #[test]
+    fn test_dataset_validate_empty_owner_is_invalid() {
+        let ds = DatasetConfig {
+            name: "pool/app".into(),
+            mountpoint: "/pool/app".into(),
+            owner: String::new(),
+            group: "root".into(),
+            properties: Default::default(),
+        };
+        let err = ds.validate().unwrap_err().to_string();
+        assert!(err.contains("owner"), "error should mention 'owner': {err}");
+    }
+
+    #[test]
+    fn test_dataset_validate_empty_group_is_invalid() {
+        let ds = DatasetConfig {
+            name: "pool/app".into(),
+            mountpoint: "/pool/app".into(),
+            owner: "root".into(),
+            group: String::new(),
+            properties: Default::default(),
+        };
+        let err = ds.validate().unwrap_err().to_string();
+        assert!(err.contains("group"), "error should mention 'group': {err}");
+    }
+
+    #[test]
+    fn test_dataset_validate_non_empty_owner_and_group_passes() {
+        let ds = DatasetConfig {
+            name: "pool/app".into(),
+            mountpoint: "/pool/app".into(),
+            owner: "deploy".into(),
+            group: "deploy".into(),
+            properties: Default::default(),
+        };
+        assert!(ds.validate().is_ok());
     }
 }

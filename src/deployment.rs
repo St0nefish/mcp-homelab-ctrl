@@ -2911,7 +2911,7 @@ mod tests {
         .unwrap();
         std::fs::write(
             project_dir.join("deploy.json"),
-            r#"{"path":"/srv/old","services":["app"],"owner":"deploy","group":"deploy"}"#,
+            r#"{"path":"/srv/old","services":["app"]}"#,
         )
         .unwrap();
         git(&["add", "."]);
@@ -2924,7 +2924,7 @@ mod tests {
         // Commit 2: deploy.json with path="/srv/new"
         std::fs::write(
             project_dir.join("deploy.json"),
-            r#"{"path":"/srv/new","services":["app"],"owner":"deploy","group":"deploy"}"#,
+            r#"{"path":"/srv/new","services":["app"]}"#,
         )
         .unwrap();
         std::fs::write(

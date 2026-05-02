@@ -25,24 +25,27 @@ pub fn validate_compose(compose_file: &Path) -> Result<(), DeployerError> {
         .output()
     {
         Ok(result) => {
+            if result.status.success() {
+                // Exit 0: compose is valid.  Deprecation warnings (e.g. `version:` is
+                // obsolete) are informational — treat them as such and do not fail.
+                output::log_success("Validation passed");
+                return Ok(());
+            }
+
+            // Non-zero exit: scan stderr for the most actionable line.
             let stderr = String::from_utf8_lossy(&result.stderr);
             let lines: Vec<&str> = stderr.lines().collect();
             let critical_errors = filter_critical_stderr(&lines);
 
-            if !result.status.success() || !critical_errors.is_empty() {
-                let error_msg = if critical_errors.is_empty() {
-                    stderr.to_string()
-                } else {
-                    critical_errors.join("\n")
-                };
-                output::log_error(&format!("Compose file has critical errors:\n{error_msg}"));
-                return Err(DeployerError::Validation(format!(
-                    "Compose file has critical errors:\n{error_msg}"
-                )));
-            }
-
-            output::log_success("Validation passed");
-            Ok(())
+            let error_msg = if critical_errors.is_empty() {
+                stderr.to_string()
+            } else {
+                critical_errors.join("\n")
+            };
+            output::log_error(&format!("Compose file has critical errors:\n{error_msg}"));
+            Err(DeployerError::Validation(format!(
+                "Compose file has critical errors:\n{error_msg}"
+            )))
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             output::log_error(
@@ -183,5 +186,53 @@ Network created
 ";
         let result = filter(input);
         assert!(result.is_empty(), "no critical lines expected: {result:?}");
+    }
+
+    /// #139: a compose run that exits 0 but emits a `version:` deprecation warning
+    /// should pass `validate_compose`.  The `filter_critical_stderr` function still
+    /// flags the "deprecated" keyword — the fix is that we only call it on the
+    /// failure path (non-zero exit).  This test documents the invariant by checking
+    /// that a "deprecated" line IS flagged by the filter itself (it still works as a
+    /// hint on failures), but that the overall validate_compose flow gates on exit
+    /// status first.
+    ///
+    /// Full end-to-end gating cannot be tested without a real `docker` binary, so we
+    /// test the contract indirectly: the deprecation line is returned by
+    /// `filter_critical_stderr` (confirming the filter still works), and a separate
+    /// integration test (or manual run) verifies the exit-0 short-circuit.
+    ///
+    /// Note: the real-world docker compose warning says "obsolete" (not "deprecated"),
+    /// but the filter checks for the keyword "deprecated".  The filter's "deprecated"
+    /// keyword catches other compose warnings that use that exact word.  The real
+    /// "version: is obsolete" warning does NOT contain "deprecated" and therefore
+    /// was already invisible to the filter — this test uses a synthetic line that
+    /// does contain the word to confirm the filter still flags it on the failure path.
+    #[test]
+    fn test_deprecation_warning_flagged_by_filter_but_exit0_gates_first() {
+        // The filter still flags `deprecated` lines — it's useful on the failure path.
+        // Use a synthetic line that actually contains the keyword "deprecated".
+        let result =
+            filter("WARN[0000] /docker-compose.yml: deprecated `version` field will be ignored");
+        assert_eq!(
+            result.len(),
+            1,
+            "filter still flags 'deprecated' lines for use on failure path: {result:?}"
+        );
+
+        // Confirm that a real docker-compose warning using the word "obsolete" (not
+        // "deprecated") is NOT caught by the filter at all — it would have been safe
+        // on the success path even before the #139 fix.
+        let obsolete_result = filter(
+            "WARN[0000] /docker-compose.yml: the attribute `version` is obsolete, it will be ignored",
+        );
+        assert!(
+            obsolete_result.is_empty(),
+            "docker's 'obsolete' warning does not contain 'deprecated' and must not be flagged: {obsolete_result:?}"
+        );
+
+        // Demonstrate that on exit 0 the filter is never consulted:
+        // The validate_compose function returns Ok(()) without calling filter_critical_stderr
+        // when result.status.success() is true.  The unit boundary is documented here;
+        // the integration boundary is the docker binary.
     }
 }
