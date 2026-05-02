@@ -28,6 +28,15 @@ pub fn validate_compose(compose_file: &Path) -> Result<(), DeployerError> {
             if result.status.success() {
                 // Exit 0: compose is valid.  Deprecation warnings (e.g. `version:` is
                 // obsolete) are informational — treat them as such and do not fail.
+
+                // Even on success, docker compose config may have emitted "variable is
+                // not set" warnings for env vars that are only available on the remote
+                // host.  Surface them so operators know what to expect at deploy time.
+                let stderr = String::from_utf8_lossy(&result.stderr);
+                let lines: Vec<&str> = stderr.lines().collect();
+                let filtered = filter_critical_stderr(&lines);
+                print_unset_var_warnings(&filtered.unset_vars);
+
                 output::log_success("Validation passed");
                 return Ok(());
             }
@@ -35,12 +44,16 @@ pub fn validate_compose(compose_file: &Path) -> Result<(), DeployerError> {
             // Non-zero exit: scan stderr for the most actionable line.
             let stderr = String::from_utf8_lossy(&result.stderr);
             let lines: Vec<&str> = stderr.lines().collect();
-            let critical_errors = filter_critical_stderr(&lines);
+            let filtered = filter_critical_stderr(&lines);
 
-            let error_msg = if critical_errors.is_empty() {
+            // Surface unset-var warnings even on the failure path so operators
+            // see the full picture before the error message.
+            print_unset_var_warnings(&filtered.unset_vars);
+
+            let error_msg = if filtered.critical.is_empty() {
                 stderr.to_string()
             } else {
-                critical_errors.join("\n")
+                filtered.critical.join("\n")
             };
             output::log_error(&format!("Compose file has critical errors:\n{error_msg}"));
             Err(DeployerError::Validation(format!(
@@ -60,82 +73,160 @@ pub fn validate_compose(compose_file: &Path) -> Result<(), DeployerError> {
     }
 }
 
+/// Print a clearly-labeled warning section for env vars that are not set locally.
+fn print_unset_var_warnings(unset_vars: &[String]) {
+    if unset_vars.is_empty() {
+        return;
+    }
+    let var_list = unset_vars
+        .iter()
+        .map(|v| format!("  - {v}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    output::log_warn(&format!(
+        "The following environment variables are referenced but not available locally:\n\
+         {var_list}\n\
+         These will be substituted on the remote host. If they are also not set there, \
+         the deploy will fail. Use `homelab-deploy validate --strict` to fail validation \
+         on missing vars (TODO)."
+    ));
+}
+
+/// The result of filtering docker compose stderr output.
+pub(crate) struct FilteredStderr<'a> {
+    /// Lines that are considered actionable errors (contain `error`, `invalid`,
+    /// `unknown`, or `deprecated` but do NOT contain `"variable is not set"`).
+    pub critical: Vec<&'a str>,
+    /// Variable names extracted from `"variable is not set"` lines.
+    pub unset_vars: Vec<String>,
+}
+
 /// Extract the stderr filter logic so it can be tested without spawning Docker.
 ///
-/// Returns the subset of `stderr_lines` that are considered critical errors:
-/// lines that contain one of the keywords (`error`, `invalid`, `unknown`,
-/// `deprecated`) but do NOT contain `"variable is not set"`.
-pub(crate) fn filter_critical_stderr<'a>(lines: &[&'a str]) -> Vec<&'a str> {
-    lines
-        .iter()
-        .copied()
-        .filter(|line| {
-            !line.is_empty()
-                && !line.to_lowercase().contains("variable is not set")
-                && ["error", "invalid", "unknown", "deprecated"]
-                    .iter()
-                    .any(|kw| line.to_lowercase().contains(kw))
-        })
-        .collect()
+/// Returns a [`FilteredStderr`] with:
+/// - `critical`: lines that contain one of the keywords (`error`, `invalid`,
+///   `unknown`, `deprecated`) but do NOT contain `"variable is not set"`.
+/// - `unset_vars`: variable names parsed from `"variable is not set"` lines,
+///   which are no longer silently dropped — callers should surface them as
+///   prominent warnings so operators know about remote-only env vars.
+pub(crate) fn filter_critical_stderr<'a>(lines: &[&'a str]) -> FilteredStderr<'a> {
+    let mut critical = Vec::new();
+    let mut unset_vars = Vec::new();
+
+    for &line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        let lower = line.to_lowercase();
+        if lower.contains("variable is not set") {
+            // Extract the variable name from patterns like:
+            //   WARN: variable is not set: VAR_NAME
+            //   error: variable is not set: VAR_NAME
+            //   variable is not set: VAR_NAME
+            let var_name = line
+                .split("variable is not set")
+                .nth(1)
+                .map(|s| s.trim_start_matches(':').trim())
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| line.to_string());
+            unset_vars.push(var_name);
+        } else if ["error", "invalid", "unknown", "deprecated"]
+            .iter()
+            .any(|kw| lower.contains(kw))
+        {
+            critical.push(line);
+        }
+    }
+
+    FilteredStderr {
+        critical,
+        unset_vars,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    // Helper: run filter on newline-separated string for ergonomic test input.
-    fn filter(input: &str) -> Vec<&str> {
+    // Helper: run filter on newline-separated string; returns only the critical errors.
+    fn filter_critical(input: &str) -> Vec<&str> {
         let lines: Vec<&str> = input.lines().collect();
-        filter_critical_stderr(&lines)
+        filter_critical_stderr(&lines).critical
+    }
+
+    // Helper: run filter on newline-separated string; returns only the unset var names.
+    fn filter_unset(input: &str) -> Vec<String> {
+        let lines: Vec<&str> = input.lines().collect();
+        filter_critical_stderr(&lines).unset_vars
     }
 
     #[test]
     fn test_error_keyword_is_flagged() {
-        let result = filter("some error occurred in service web");
+        let result = filter_critical("some error occurred in service web");
         assert_eq!(result, vec!["some error occurred in service web"]);
     }
 
     #[test]
     fn test_invalid_keyword_is_flagged() {
-        let result = filter("invalid configuration for service db");
+        let result = filter_critical("invalid configuration for service db");
         assert_eq!(result, vec!["invalid configuration for service db"]);
     }
 
     #[test]
     fn test_unknown_keyword_is_flagged() {
-        let result = filter("unknown key 'replicas' in service app");
+        let result = filter_critical("unknown key 'replicas' in service app");
         assert_eq!(result, vec!["unknown key 'replicas' in service app"]);
     }
 
     #[test]
     fn test_deprecated_keyword_is_flagged() {
-        let result = filter("deprecated: 'links' is no longer recommended");
+        let result = filter_critical("deprecated: 'links' is no longer recommended");
         assert_eq!(result, vec!["deprecated: 'links' is no longer recommended"]);
     }
 
+    /// #179: "variable is not set" lines must no longer be silently dropped.
+    /// They must NOT appear in `critical` errors.
     #[test]
-    fn test_variable_is_not_set_suppressed() {
-        let result = filter("WARN: variable is not set: DB_PASSWORD");
+    fn test_variable_is_not_set_not_in_critical() {
+        let result = filter_critical("WARN: variable is not set: DB_PASSWORD");
         assert!(
             result.is_empty(),
-            "\"variable is not set\" lines must be suppressed, got: {result:?}"
+            "\"variable is not set\" lines must not appear in critical errors, got: {result:?}"
+        );
+    }
+
+    /// #179: "variable is not set" lines must be captured in `unset_vars`.
+    #[test]
+    fn test_variable_is_not_set_captured_in_unset_vars() {
+        let result = filter_unset("WARN: variable is not set: DB_PASSWORD");
+        assert_eq!(
+            result,
+            vec!["DB_PASSWORD"],
+            "variable name must be extracted into unset_vars: {result:?}"
         );
     }
 
     #[test]
-    fn test_variable_is_not_set_with_error_keyword_suppressed() {
-        // Even if the line contains "error" it must be suppressed when it also
-        // contains "variable is not set".
-        let result = filter("error: variable is not set: MY_VAR");
+    fn test_variable_is_not_set_with_error_keyword_goes_to_unset_vars() {
+        // Even if the line contains "error" it must go to unset_vars (not critical)
+        // when it also contains "variable is not set".
+        let critical = filter_critical("error: variable is not set: MY_VAR");
         assert!(
-            result.is_empty(),
-            "line with both 'error' and 'variable is not set' must be suppressed: {result:?}"
+            critical.is_empty(),
+            "line with both 'error' and 'variable is not set' must not be in critical: {critical:?}"
+        );
+        let unset = filter_unset("error: variable is not set: MY_VAR");
+        assert_eq!(
+            unset,
+            vec!["MY_VAR"],
+            "variable name must be captured in unset_vars: {unset:?}"
         );
     }
 
     #[test]
     fn test_plain_info_line_ignored() {
-        let result = filter("Validating compose file...");
+        let result = filter_critical("Validating compose file...");
         assert!(
             result.is_empty(),
             "plain info lines must be ignored: {result:?}"
@@ -144,7 +235,7 @@ mod tests {
 
     #[test]
     fn test_empty_line_ignored() {
-        let result = filter("");
+        let result = filter_critical("");
         assert!(result.is_empty(), "empty lines must be ignored: {result:?}");
     }
 
@@ -157,7 +248,7 @@ error: service web has no image or build
 Parsing network default
 deprecated: version field is obsolete
 ";
-        let result = filter(input);
+        let result = filter_critical(input);
         assert_eq!(
             result,
             vec![
@@ -170,10 +261,10 @@ deprecated: version field is obsolete
 
     #[test]
     fn test_keyword_match_is_case_insensitive() {
-        let result = filter("ERROR: something went wrong");
+        let result = filter_critical("ERROR: something went wrong");
         assert_eq!(result, vec!["ERROR: something went wrong"]);
 
-        let result2 = filter("DEPRECATED usage of volumes_from");
+        let result2 = filter_critical("DEPRECATED usage of volumes_from");
         assert_eq!(result2, vec!["DEPRECATED usage of volumes_from"]);
     }
 
@@ -184,8 +275,47 @@ Starting service web
 Pulling image nginx:latest
 Network created
 ";
-        let result = filter(input);
+        let result = filter_critical(input);
         assert!(result.is_empty(), "no critical lines expected: {result:?}");
+    }
+
+    /// #179: primary regression test — verify that "variable is not set" lines are
+    /// collected in `unset_vars` (with names extracted) while critical errors in the
+    /// same stderr stream are unaffected.
+    ///
+    /// Asserts:
+    /// - `critical` contains only genuine errors/deprecations.
+    /// - `unset_vars` contains extracted variable names (not raw lines).
+    /// - No cross-contamination between the two channels.
+    #[test]
+    fn test_unset_vars_separated_from_critical_errors() {
+        let input = "\
+Validating compose file...
+WARN: variable is not set: VAR_A
+error: service web has no image or build
+WARN: variable is not set: VAR_B
+deprecated: version field is obsolete
+error: variable is not set: ALSO_UNSET
+";
+        let lines: Vec<&str> = input.lines().collect();
+        let filtered = filter_critical_stderr(&lines);
+
+        assert_eq!(
+            filtered.critical,
+            vec![
+                "error: service web has no image or build",
+                "deprecated: version field is obsolete",
+            ],
+            "critical must contain only genuine errors: {:?}",
+            filtered.critical
+        );
+
+        assert_eq!(
+            filtered.unset_vars,
+            vec!["VAR_A", "VAR_B", "ALSO_UNSET"],
+            "unset_vars must list extracted variable names: {:?}",
+            filtered.unset_vars
+        );
     }
 
     /// #139: a compose run that exits 0 but emits a `version:` deprecation warning
@@ -211,8 +341,9 @@ Network created
     fn test_deprecation_warning_flagged_by_filter_but_exit0_gates_first() {
         // The filter still flags `deprecated` lines — it's useful on the failure path.
         // Use a synthetic line that actually contains the keyword "deprecated".
-        let result =
-            filter("WARN[0000] /docker-compose.yml: deprecated `version` field will be ignored");
+        let result = filter_critical(
+            "WARN[0000] /docker-compose.yml: deprecated `version` field will be ignored",
+        );
         assert_eq!(
             result.len(),
             1,
@@ -222,7 +353,7 @@ Network created
         // Confirm that a real docker-compose warning using the word "obsolete" (not
         // "deprecated") is NOT caught by the filter at all — it would have been safe
         // on the success path even before the #139 fix.
-        let obsolete_result = filter(
+        let obsolete_result = filter_critical(
             "WARN[0000] /docker-compose.yml: the attribute `version` is obsolete, it will be ignored",
         );
         assert!(

@@ -157,7 +157,7 @@ homelab-deploy validate myserver nginx --base-dir /path/to/config
 
 **Behavior:**
 
-Runs `docker compose config --quiet` to validate syntax. Missing environment variables show warnings but don't fail validation (they're provided at runtime via `.env`).
+Runs `docker compose config` locally to validate syntax. Environment variables that are only available on the remote host (e.g. secrets injected at deploy time) are printed as a clearly-labeled warning section rather than silently suppressed — validation still exits 0, but operators can see exactly which vars are missing locally. Run `validate` against a representative `.env` to suppress these warnings.
 
 ### setup-ssh
 
