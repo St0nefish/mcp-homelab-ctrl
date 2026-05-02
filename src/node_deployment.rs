@@ -161,6 +161,11 @@ impl NodeDeployer {
         let mut deployed_statuses: HashMap<String, CommitStatus> = HashMap::new();
         let mut carried_over_statuses: HashMap<String, CommitStatus> = HashMap::new();
         let mut deployment_error: Option<DeployerError> = None;
+        // Issue #178: track which enabled projects were actually attempted so we can
+        // identify and report projects that were skipped due to an earlier failure.
+        let mut attempted_projects: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        let mut failed_project_name: Option<String> = None;
 
         let mut sorted_priorities: Vec<i32> = projects_by_priority.keys().copied().collect();
         sorted_priorities.sort();
@@ -199,6 +204,9 @@ impl NodeDeployer {
                     "Deploying {} (priority {})...",
                     project_info.name, project_info.priority
                 ));
+
+                // Issue #178: mark this project as attempted before we try to deploy it.
+                attempted_projects.insert(project_info.name.clone());
 
                 let project_config = self.config.with_project(&project_info.name);
                 match Deployer::new(project_config) {
@@ -247,6 +255,8 @@ impl NodeDeployer {
                                 "{} deployment failed: {e}",
                                 project_info.name
                             ));
+                            // Issue #178: record which project caused the abort.
+                            failed_project_name = Some(project_info.name.clone());
                             deployment_error = Some(e);
                             break 'outer;
                         }
@@ -269,8 +279,56 @@ impl NodeDeployer {
                             );
                         }
                         output::log_error(&format!("{} deployment failed: {e}", project_info.name));
+                        // Issue #178: record which project caused the abort.
+                        failed_project_name = Some(project_info.name.clone());
                         deployment_error = Some(e);
                         break 'outer;
+                    }
+                }
+            }
+        }
+
+        // Issue #178: If deployment was aborted (deployment_error is set), identify
+        // projects that were never attempted and report them.  A project is "skipped"
+        // if it is enabled AND was not inserted into attempted_projects before the abort.
+        // Also flip their Pending Gitea context to Failure so they don't stay "in progress".
+        if deployment_error.is_some() {
+            let abort_cause = failed_project_name.as_deref().unwrap_or("unknown");
+            let mut not_attempted: Vec<&str> = projects
+                .iter()
+                .filter(|p| p.enabled && !attempted_projects.contains(&p.name))
+                .map(|p| p.name.as_str())
+                .collect();
+            not_attempted.sort();
+
+            if !not_attempted.is_empty() {
+                output::log_warn(&format!(
+                    "The following projects were not attempted due to earlier failure in {}: {}",
+                    abort_cause,
+                    not_attempted.join(", ")
+                ));
+
+                // Flip each unattempted project's Pending Gitea status to Failure.
+                if let Some(ref client) = gitea {
+                    if let Some(ref current_sha) = self.config.current_sha {
+                        if !self.config.dry_run {
+                            for proj_name in &not_attempted {
+                                let context = format!("deploy/{}/{}", self.node, proj_name);
+                                let desc =
+                                    format!("aborted due to earlier failure in {}", abort_cause);
+                                if let Err(e) = client.set_status(
+                                    current_sha,
+                                    &context,
+                                    &StatusState::Failure,
+                                    &desc,
+                                    None,
+                                ) {
+                                    output::log_warn(&format!(
+                                        "Failed to flip pending status for {context}: {e}"
+                                    ));
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1761,6 +1819,145 @@ mod tests {
         assert!(
             result.is_ok(),
             "deploy_all with only parse-failed projects should return Ok: {result:?}"
+        );
+    }
+
+    // ── Issue #178: skipped projects named + Pending Gitea flipped to Failure ─
+
+    /// When deploy_all aborts on the first project failure:
+    ///   (a) projects that were not attempted must have their Gitea status flipped
+    ///       from Pending to Failure with a message containing "aborted due to earlier
+    ///       failure in <failed-project>".
+    ///   (b) The POST for the skipped project's context must use state = "failure"
+    ///       and a description that mentions the failed project name.
+    ///
+    /// Fixture layout:
+    ///   nodes/mynode/bad.project/   ← fails Deployer::new (identifier check), sorts first
+    ///   nodes/mynode/proj-b/        ← valid project, never attempted (skipped)
+    ///
+    /// Since both projects have the same default priority, bucket is sorted lexicographically:
+    /// "bad.project" < "proj-b", so bad.project runs first and triggers the abort.
+    #[test]
+    fn deploy_node_abort_flips_skipped_project_pending_to_failure() {
+        use wiremock::matchers::{method, path, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let _guard = GITEA_ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+
+        // Build node layout: bad.project (fails fast) + proj-b (never attempted).
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let node_dir = root.join("nodes/mynode");
+        std::fs::create_dir_all(&node_dir).unwrap();
+
+        std::fs::write(
+            node_dir.join("deploy.json"),
+            r#"{"host":"127.0.0.1","user":"ci","enabled":true}"#,
+        )
+        .unwrap();
+
+        // bad.project: valid ProjectConfig so discover_projects picks it up, but the
+        // name contains a dot which make Deployer::new reject it via validate_identifier.
+        let bad_proj = node_dir.join("bad.project");
+        std::fs::create_dir_all(&bad_proj).unwrap();
+        std::fs::write(bad_proj.join("docker-compose.yml"), "version: '3'").unwrap();
+        std::fs::write(
+            bad_proj.join("deploy.json"),
+            r#"{"path":"/opt/bad-project","version":1}"#,
+        )
+        .unwrap();
+
+        // proj-b: a fully valid project that will be alphabetically after bad.project
+        // and therefore never attempted when the abort fires.
+        let proj_b = node_dir.join("proj-b");
+        std::fs::create_dir_all(&proj_b).unwrap();
+        std::fs::write(proj_b.join("docker-compose.yml"), "version: '3'").unwrap();
+        std::fs::write(
+            proj_b.join("deploy.json"),
+            r#"{"path":"/opt/proj-b","version":1}"#,
+        )
+        .unwrap();
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let server = rt.block_on(MockServer::start());
+
+        rt.block_on(async {
+            // GET previous statuses: empty list (state tracking irrelevant here).
+            Mock::given(method("GET"))
+                .and(path_regex(r"/api/v1/repos/.+/.+/commits/.+/status"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "statuses": []
+                })))
+                .mount(&server)
+                .await;
+
+            // Allow all POSTs (Pending × 2 + Failure for bad.project + Failure for
+            // proj-b abort flip + aggregate).
+            Mock::given(method("POST"))
+                .and(path(format!(
+                    "/api/v1/repos/test-owner/test-repo/statuses/{CUR_SHA}"
+                )))
+                .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({})))
+                .mount(&server)
+                .await;
+        });
+
+        set_gitea_env(&server.uri());
+
+        let config = RunConfig {
+            node: Some("mynode".to_string()),
+            base_dir: Some(root.to_path_buf()),
+            current_sha: Some(CUR_SHA.to_string()),
+            previous_sha: Some(PREV_SHA.to_string()),
+            ..RunConfig::default()
+        };
+        let deployer = NodeDeployer::new(config).unwrap();
+        let result = deployer.deploy_all();
+
+        clear_gitea_env();
+
+        // (a) deploy_all must return Err because bad.project failed.
+        assert!(
+            result.is_err(),
+            "deploy_all should fail when the first project errors"
+        );
+
+        let received = rt.block_on(server.received_requests()).unwrap_or_default();
+        let post_bodies: Vec<serde_json::Value> = received
+            .iter()
+            .filter(|r| r.method.as_str() == "POST")
+            .filter_map(|r| serde_json::from_slice(&r.body).ok())
+            .collect();
+
+        // (b) There must be a Failure POST for proj-b's context (the skipped project).
+        let proj_b_context = "deploy/mynode/proj-b";
+        let proj_b_failure = post_bodies.iter().find(|b| {
+            b.get("context").and_then(|c| c.as_str()) == Some(proj_b_context)
+                && b.get("state").and_then(|s| s.as_str()) == Some("failure")
+        });
+
+        assert!(
+            proj_b_failure.is_some(),
+            "expected a failure POST for {proj_b_context} (skipped project), \
+             got POSTs: {post_bodies:?}"
+        );
+
+        // (c) The description must mention the failed project that caused the abort.
+        let desc = proj_b_failure
+            .unwrap()
+            .get("description")
+            .and_then(|d| d.as_str())
+            .unwrap_or("");
+        assert!(
+            desc.contains("aborted due to earlier failure in"),
+            "description for skipped project must mention abort cause, got: {desc:?}"
+        );
+        assert!(
+            desc.contains("bad.project"),
+            "description must name the failed project 'bad.project', got: {desc:?}"
         );
     }
 }
