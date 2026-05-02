@@ -391,6 +391,21 @@ jobs:
         run: homelab-deploy deploy node myserver
 ```
 
+To enable Gitea commit-status tracking (skip unchanged projects, `pending`/`success`/`failure` per project), add `--ci` and the four `GITEA_*` variables:
+
+```yaml
+      - name: Deploy (CI mode with Gitea status tracking)
+        env:
+          # Required for --ci state tracking
+          GITEA_URL: ${{ secrets.GITEA_URL }}
+          GITEA_OWNER: ${{ gitea.repository_owner }}
+          GITEA_REPO: ${{ gitea.event.repository.name }}
+          GITEA_TOKEN: ${{ secrets.GITEA_TOKEN }}
+          # SHA of the current commit; enables per-project skip-unchanged logic
+          CURRENT_SHA: ${{ gitea.sha }}
+        run: homelab-deploy deploy node myserver --ci
+```
+
 ## Next Steps
 
 - [Configuration Reference](configuration.md) - All deploy.json options

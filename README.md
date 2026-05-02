@@ -107,11 +107,14 @@ See [`docs/configuration.md`](docs/configuration.md) for the full configuration 
 homelab-deploy <COMMAND>
 
 Commands:
-  deploy node <node>              Deploy all enabled projects on a node
-  deploy project <node> <project> Deploy a single project
-  validate <node> <project>       Validate docker-compose syntax
-  setup-ssh <nodes...>            Configure SSH known_hosts
-  unlock-secrets --key <key>      Decrypt git-crypt encrypted secrets
+  deploy node <node>                    Deploy all enabled projects on a node
+  deploy project <node> <project>       Deploy a single project
+  validate <node> <project>             Validate docker-compose syntax
+  setup-ssh <nodes...>                  Configure SSH known_hosts
+  unlock-secrets                        Decrypt git-crypt encrypted secrets
+  rollback <node> <project>             Roll back a project to its previous snapshot
+  status <node> [project]               Show container health for one or all projects
+  list-deployments <node> <project>     List deployment snapshots for a project
 ```
 
 Key options for `deploy`:

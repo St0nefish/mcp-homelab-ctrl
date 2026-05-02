@@ -78,6 +78,7 @@ Defines deployment settings for a project. **Ownership is derived from storage c
 
 | Field | Type | Required | Default | Description |
 |-------|------|----------|---------|-------------|
+| `version` | int | No | `null` | Schema version for forward compatibility. Recommended value is `1`. When absent a deprecation warning is emitted; when present must be `1` (higher values are reserved for future binary versions). |
 | `enabled` | bool | No | `true` | Whether to deploy this project |
 | `sync_only` | bool | No | `false` | Sync files only, skip docker compose up |
 | `pull` | bool | No | `true` | Pull latest images before deploying |
@@ -238,6 +239,8 @@ Btrfs snapshots are stored in a `.snapshots` subdirectory within each subvolume:
 
 For projects without ZFS/Btrfs. **No snapshot support** — falls back to git-based rollback via Gitea integration (requires `GITEA_URL`, `GITEA_OWNER`, `GITEA_REPO`, `GITEA_TOKEN` environment variables). Without Gitea configured, directory-backed projects have no rollback capability.
 
+When a directory-backed deployment fails and Gitea integration is configured, the git-rollback mechanism locates the most recent successful deployment SHA by scanning Gitea commit statuses for the project's context (`deploy/{node}/{project}`). It then uses `git checkout` to restore the project files at that SHA, rsyncs them to the remote host, rewrites the `.env` file from the rolled-back environment, and only then restarts the containers. Container restart is gated on every preceding step succeeding — if the `.env` write fails, rollback is aborted and an error is surfaced rather than starting containers with a stale or missing environment.
+
 ```json
 {
   "path": "/opt/docker/myapp",
@@ -280,7 +283,7 @@ Shared by ZFS and Btrfs backends:
 
 | Field | Type | Required | Default | Description |
 |-------|------|----------|---------|-------------|
-| `keep` | int | No | `5` | Number of deploy snapshots to retain |
+| `keep` | int | No | `5` | Number of deploy snapshots to retain. **Minimum value is `1`** — setting `keep: 0` is rejected at validation time to prevent accidentally deleting all snapshots. |
 | `prefix` | string | No | `deploy` | Snapshot name prefix |
 
 Snapshot config is resolved with the following precedence (first match wins):

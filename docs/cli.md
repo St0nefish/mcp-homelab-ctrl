@@ -9,6 +9,15 @@ homelab-deploy --version  # Show version
 homelab-deploy --help     # Show help
 ```
 
+### Global Flags
+
+These flags are accepted by every subcommand and can be placed before or after the subcommand name.
+
+| Flag | Short | Default | Description |
+|------|-------|---------|-------------|
+| `--verbose` | `-v` / `-vv` | off | Increase output verbosity. `-v` enables debug output (SSH commands, raw stderr); `-vv` enables trace output. |
+| `--no-color` | - | false | Disable colored output. Also honoured via the `NO_COLOR` environment variable (any non-empty value). |
+
 ## Commands
 
 ### deploy project
@@ -111,6 +120,8 @@ homelab-deploy deploy node myserver --dry-run
 4. Deploys each project sequentially
 5. Stops on first failure
 
+On partial failure the command exits non-zero, the failed project is named in the error message, and any remaining enabled projects are skipped (not attempted). When Gitea integration is active, skipped projects that already had a `pending` commit status are flipped to `failure` so they do not remain stuck in progress.
+
 **CI Mode (`--ci`):**
 
 When `--ci` is enabled:
@@ -178,6 +189,9 @@ homelab-deploy setup-ssh <nodes...> [options]
 | Option | Env Var | Description |
 |--------|---------|-------------|
 | `--key` | `SSH_KEY` | SSH private key content |
+| `--force` | - | Overwrite an existing `~/.ssh/id_rsa` without prompting |
+| `--expected-fingerprint FINGERPRINT` | - | Expected SSH host key fingerprint (SHA256 format, e.g. `SHA256:abc...`). When provided, aborts if the fingerprint returned by ssh-keyscan does not match. When omitted, a TOFU warning is printed. |
+| `--base-dir PATH` | - | Base directory containing `nodes/` (used to locate deploy.json files) |
 
 **Examples:**
 
@@ -390,6 +404,7 @@ CI pipelines can use these codes to differentiate non-retryable developer mistak
 | `CI_PIPELINE_ID` | `deploy` | Snapshot build ID (third priority) |
 | `BUILD_NUMBER` | `deploy` | Snapshot build ID (fourth priority) |
 | `DEPLOY_PREV_SHA` | `deploy` | SHA of the last successfully deployed commit. Used to compute the diff window (which projects changed since last deploy). Must be a 40-character hex SHA-1. When unset, falls back to `HEAD~1` with a warning — set this in CI to ensure correct skip-unchanged behaviour. In `release.yaml`, this is resolved automatically from the Gitea API before each deploy. |
+| `CURRENT_SHA` | `deploy node --ci` | The git SHA of the commit being deployed. When set, enables Gitea commit-status state tracking in `--ci` mode. When unset with `--ci`, a warning is printed and state tracking is disabled for the run. |
 
 ## Docker Usage
 
