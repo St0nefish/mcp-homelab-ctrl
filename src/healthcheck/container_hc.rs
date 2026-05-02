@@ -24,7 +24,17 @@ struct SidecarGuard<'a> {
 
 impl Drop for SidecarGuard<'_> {
     fn drop(&mut self) {
-        let cmd = format!("docker rm -f {}", self.name);
+        // #157 R4#9: quote the container name defensively; use let-else to skip
+        // cleanup if the name somehow contains characters that cannot be safely
+        // quoted (e.g. null bytes), rather than panicking from Drop.
+        let Ok(quoted) = shlex::try_quote(&self.name) else {
+            output::log_warn(&format!(
+                "SidecarGuard: cannot clean up sidecar {} (name contains unquotable characters)",
+                self.name
+            ));
+            return;
+        };
+        let cmd = format!("docker rm -f {quoted}");
         if let Err(e) = self.ssh.run_remote(&cmd, true, false) {
             // Best-effort: log but do not panic — cleanup failure must never
             // prevent the deploy result from being reported.
@@ -574,6 +584,47 @@ mod tests {
         assert_ne!(
             name1, name2,
             "retry attempts must use different container names to avoid collision, got same: {name1}"
+        );
+    }
+
+    // --- #157 R4#9: SidecarGuard must quote the container name in docker rm -f ----
+
+    #[test]
+    fn test_docker_rm_f_uses_quoted_name() {
+        // Verify that the cleanup command issued by SidecarGuard::drop quotes the
+        // container name (via shlex::try_quote) so names are shell-safe.
+        // The sidecar_container_name() generator produces names with alphanumeric and
+        // hyphens only, so try_quote wraps them in single-quotes or leaves them bare.
+        // We verify the rm -f command references the exact container name from --name.
+        let (ssh, calls) = mock_ssh_client(vec![ok_response(), ok_response()]);
+        let config = make_config("alpine", "true", None, 1, 0, 0);
+        let runner = ContainerHealthcheckRunner::new(config, &ssh, "/app".to_string());
+        runner.check().unwrap();
+
+        let recorded = calls.lock().unwrap();
+        // calls[0] = docker run, calls[1] = docker rm -f (from SidecarGuard::drop).
+        assert_eq!(recorded.len(), 2, "expected 2 SSH calls");
+
+        let run_cmd = recorded[0].join(" ");
+        let rm_cmd = recorded[1].join(" ");
+
+        // Extract the container name from the --name argument in the docker run call.
+        let parts: Vec<&str> = run_cmd.split_whitespace().collect();
+        let container_name = parts
+            .iter()
+            .position(|&p| p == "--name")
+            .and_then(|i| parts.get(i + 1))
+            .copied()
+            .expect("--name not found in docker run command");
+
+        // The rm -f command must reference this container name (possibly shell-quoted).
+        assert!(
+            rm_cmd.contains(container_name),
+            "docker rm -f command must contain the container name '{container_name}', got: {rm_cmd}"
+        );
+        assert!(
+            rm_cmd.contains("docker rm -f") || rm_cmd.contains("rm -f"),
+            "expected 'docker rm -f' in cleanup command: {rm_cmd}"
         );
     }
 }

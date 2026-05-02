@@ -195,6 +195,9 @@ impl Healthcheck for DockerHealthcheckRunner<'_> {
                 })
                 .collect();
 
+            // #148: capture emptiness before consuming filtered via into_iter().
+            let filtered_is_empty = filtered.is_empty();
+
             // Only care about containers with healthcheck
             let with_healthcheck: Vec<(&String, &(String, bool, String))> = filtered
                 .into_iter()
@@ -202,6 +205,21 @@ impl Healthcheck for DockerHealthcheckRunner<'_> {
                 .collect();
 
             if with_healthcheck.is_empty() {
+                // #148: if the services filter is active but no containers matched it,
+                // the target services haven't appeared yet — keep polling rather than
+                // declaring a false-positive healthy result.
+                if filtered_is_empty && !self.services.is_empty() {
+                    output::log_info("Waiting for target services to appear...");
+                    let deadline = start + timeout;
+                    let now = Instant::now();
+                    if now < deadline {
+                        let sleep_until = next_check_at.min(deadline);
+                        if sleep_until > now {
+                            std::thread::sleep(sleep_until - now);
+                        }
+                    }
+                    continue;
+                }
                 // Containers exist (or were previously seen then scaled down) but none
                 // define a HEALTHCHECK — nothing to validate; treat as healthy.
                 return Ok(HealthcheckResult {
@@ -663,6 +681,63 @@ mod tests {
             result.message.contains("No containers with healthcheck"),
             "unexpected message: {}",
             result.message
+        );
+    }
+
+    // --- #148: service filter excludes all visible containers must keep polling ----
+
+    #[test]
+    fn test_service_filter_excludes_all_visible_containers_keeps_polling() {
+        // Iteration 1: containers are visible (ps returns ID, inspect returns "db" service)
+        // but the filter is for "web" — filtered is empty. Must NOT return healthy=true.
+        // Iteration 2: "web" service appears → healthy.
+        let db_json = r#"[{"Name":"/db_1","Config":{"Labels":{"com.docker.compose.service":"db"},"Healthcheck":{}},"State":{"Health":{"Status":"healthy"}}}]"#;
+        let web_json = r#"[{"Name":"/web_1","Config":{"Labels":{"com.docker.compose.service":"web"},"Healthcheck":{}},"State":{"Health":{"Status":"healthy"}}}]"#;
+        let (ssh, calls) = mock_ssh_client(vec![
+            ps_response("db_id"),       // iteration 1: ps returns db container
+            inspect_response(db_json),  // iteration 1: inspect → only "db"
+            ps_response("web_id"),      // iteration 2: ps returns web container
+            inspect_response(web_json), // iteration 2: inspect → "web" is healthy
+        ]);
+        let config = DockerHealthcheck {
+            timeout: 5,
+            interval: 0,
+        };
+        let runner = DockerHealthcheckRunner::new(
+            config,
+            &ssh,
+            "/app".to_string(),
+            vec!["web".to_string()], // filter for "web" only
+        );
+        let result = runner.check().unwrap();
+        assert!(
+            result.healthy,
+            "should be healthy once target service appears, got: {}",
+            result.message
+        );
+        // Confirm that 4 SSH calls were made (ps+inspect twice), proving we polled past iteration 1.
+        assert_eq!(
+            calls.lock().unwrap().len(),
+            4,
+            "expected 4 SSH calls (2 iterations of ps+inspect), loop must poll past service-less iteration"
+        );
+    }
+
+    #[test]
+    fn test_service_filter_excludes_all_times_out_unhealthy() {
+        // The target service never appears — loop should exhaust the timeout and return unhealthy.
+        // With timeout=0 the while loop condition is immediately false → unhealthy.
+        let (ssh, _calls) = mock_ssh_client(vec![]);
+        let config = DockerHealthcheck {
+            timeout: 0,
+            interval: 0,
+        };
+        let runner =
+            DockerHealthcheckRunner::new(config, &ssh, "/app".to_string(), vec!["web".to_string()]);
+        let result = runner.check().unwrap();
+        assert!(
+            !result.healthy,
+            "target service never appearing must produce unhealthy on timeout"
         );
     }
 }

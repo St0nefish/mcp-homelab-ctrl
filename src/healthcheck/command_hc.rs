@@ -78,12 +78,31 @@ impl Healthcheck for CommandHealthcheckRunner {
             std::thread::sleep(Duration::from_secs(self.config.start_period));
         }
 
-        let timeout = Duration::from_secs(self.config.timeout);
+        // #157 R4#8: `timeout` is the *total* budget across all retries, not a per-probe
+        // timeout. The field name (not `per_probe_timeout`) implies a wall-clock budget.
+        // Mirror the cumulative-deadline pattern from CommandSshHealthcheckRunner.
+        let total_timeout = Duration::from_secs(self.config.timeout);
+        let deadline = start + total_timeout;
 
         let mut last_error = String::new();
         for attempt in 0..retries {
-            // #79: enforce the per-probe timeout so a hung command can't block forever.
-            match run_with_timeout(&self.config.command, timeout) {
+            // Check cumulative deadline before issuing the probe.
+            if Instant::now() >= deadline {
+                let duration = start.elapsed().as_secs_f64();
+                return Ok(HealthcheckResult {
+                    healthy: false,
+                    message: format!(
+                        "Command healthcheck timed out after {:.0}s",
+                        self.config.timeout
+                    ),
+                    duration_seconds: duration,
+                });
+            }
+
+            // Per-probe timeout: cap each individual probe at the remaining budget so
+            // a single hung probe can never overshoot the overall deadline.
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match run_with_timeout(&self.config.command, remaining) {
                 Ok(Some(0)) => {
                     let duration = start.elapsed().as_secs_f64();
                     output::log_info(&format!("Healthcheck passed in {duration:.1}s"));
@@ -94,7 +113,7 @@ impl Healthcheck for CommandHealthcheckRunner {
                     });
                 }
                 Ok(None) => {
-                    // Timeout fired.
+                    // Probe timed out (remaining budget exhausted).
                     let duration = start.elapsed().as_secs_f64();
                     return Ok(HealthcheckResult {
                         healthy: false,
@@ -120,7 +139,12 @@ impl Healthcheck for CommandHealthcheckRunner {
                     retries,
                     self.config.interval
                 ));
-                std::thread::sleep(Duration::from_secs(self.config.interval));
+                // Cap the interval sleep at the remaining budget.
+                let now = Instant::now();
+                let sleep_end = (now + Duration::from_secs(self.config.interval)).min(deadline);
+                if sleep_end > now {
+                    std::thread::sleep(sleep_end - now);
+                }
             }
         }
 
@@ -246,6 +270,48 @@ mod tests {
         assert!(
             elapsed < 3.0,
             "timeout should have fired within ~1s, but took {elapsed:.2}s"
+        );
+    }
+
+    // --- #157 R4#8: timeout is the total budget across retries ---------------
+
+    #[test]
+    fn test_cumulative_timeout_stops_before_all_retries_complete() {
+        // timeout=2, retries=5, interval=0.
+        // `false` exits immediately (no sleep), so 5 iterations would complete in <1s
+        // if unconstrained. But with timeout=2 as a *total* budget the deadline check
+        // still fires after ~2s. Because `false` completes quickly the loop will
+        // exhaust retries before the deadline in this case — that is fine. The important
+        // property is that when each probe takes ~1s (sleep 1), only ~2 probes run before
+        // the deadline fires, not all 5.
+        let config = CommandHealthcheck {
+            command: "sleep 1; false".to_string(),
+            timeout: 2,
+            retries: 5,
+            interval: 0,
+            start_period: 0,
+        };
+        let runner = CommandHealthcheckRunner::new(config);
+        let wall_start = Instant::now();
+        let result = runner.check().unwrap();
+        let elapsed = wall_start.elapsed().as_secs_f64();
+
+        assert!(
+            !result.healthy,
+            "expected unhealthy after cumulative timeout, got healthy=true"
+        );
+        // With timeout=2 and each probe taking ~1s the loop should fire the deadline
+        // check after ~2 probes, well before completing all 5 retries.
+        // Allow generous headroom (5 s) to avoid flakiness on slow CI.
+        assert!(
+            elapsed < 5.0,
+            "cumulative timeout=2 should have stopped the loop, but took {elapsed:.2}s"
+        );
+        assert!(
+            result.message.to_lowercase().contains("timed out")
+                || result.message.contains("attempts"),
+            "unexpected message: {}",
+            result.message
         );
     }
 }

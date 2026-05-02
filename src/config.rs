@@ -417,6 +417,82 @@ pub enum HealthcheckConfig {
     CommandSsh(CommandSshHealthcheck),
 }
 
+impl HealthcheckConfig {
+    /// Validate that timing fields are at least 1 (zero values cause busy-poll or instant-fail).
+    pub fn validate(&self) -> Result<(), DeployerError> {
+        match self {
+            HealthcheckConfig::Docker(hc) => {
+                if hc.interval < 1 {
+                    return Err(ConfigError::Validation(
+                        "healthcheck.interval must be >= 1".into(),
+                    )
+                    .into());
+                }
+                if hc.timeout < 1 {
+                    return Err(
+                        ConfigError::Validation("healthcheck.timeout must be >= 1".into()).into(),
+                    );
+                }
+            }
+            HealthcheckConfig::Container(hc) => {
+                if hc.interval < 1 {
+                    return Err(ConfigError::Validation(
+                        "healthcheck.interval must be >= 1".into(),
+                    )
+                    .into());
+                }
+                if hc.timeout < 1 {
+                    return Err(
+                        ConfigError::Validation("healthcheck.timeout must be >= 1".into()).into(),
+                    );
+                }
+                if hc.retries < 1 {
+                    return Err(
+                        ConfigError::Validation("healthcheck.retries must be >= 1".into()).into(),
+                    );
+                }
+            }
+            HealthcheckConfig::Command(hc) => {
+                if hc.interval < 1 {
+                    return Err(ConfigError::Validation(
+                        "healthcheck.interval must be >= 1".into(),
+                    )
+                    .into());
+                }
+                if hc.timeout < 1 {
+                    return Err(
+                        ConfigError::Validation("healthcheck.timeout must be >= 1".into()).into(),
+                    );
+                }
+                if hc.retries < 1 {
+                    return Err(
+                        ConfigError::Validation("healthcheck.retries must be >= 1".into()).into(),
+                    );
+                }
+            }
+            HealthcheckConfig::CommandSsh(hc) => {
+                if hc.interval < 1 {
+                    return Err(ConfigError::Validation(
+                        "healthcheck.interval must be >= 1".into(),
+                    )
+                    .into());
+                }
+                if hc.timeout < 1 {
+                    return Err(
+                        ConfigError::Validation("healthcheck.timeout must be >= 1".into()).into(),
+                    );
+                }
+                if hc.retries < 1 {
+                    return Err(
+                        ConfigError::Validation("healthcheck.retries must be >= 1".into()).into(),
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct ZfsConfig {
     #[serde(default)]
@@ -572,6 +648,11 @@ impl ProjectConfig {
         // --- files ---
         for f in &self.files {
             f.validate()?;
+        }
+
+        // --- healthcheck ---
+        if let Some(ref hc) = self.healthcheck {
+            hc.validate()?;
         }
 
         Ok(())
@@ -2296,6 +2377,199 @@ mod tests {
         assert!(
             err.contains("properties key") || err.contains("key with space"),
             "project validate should surface bad property key: {err}"
+        );
+    }
+
+    // --- #142: HealthcheckConfig::validate — zero values are rejected --------
+
+    #[test]
+    fn test_healthcheck_docker_interval_zero_is_invalid() {
+        let hc = HealthcheckConfig::Docker(DockerHealthcheck {
+            timeout: 60,
+            interval: 0,
+        });
+        let err = hc.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("interval"),
+            "error should mention 'interval': {err}"
+        );
+    }
+
+    #[test]
+    fn test_healthcheck_docker_timeout_zero_is_invalid() {
+        let hc = HealthcheckConfig::Docker(DockerHealthcheck {
+            timeout: 0,
+            interval: 2,
+        });
+        let err = hc.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("timeout"),
+            "error should mention 'timeout': {err}"
+        );
+    }
+
+    #[test]
+    fn test_healthcheck_container_interval_zero_is_invalid() {
+        let hc = HealthcheckConfig::Container(ContainerHealthcheck {
+            image: "alpine".to_string(),
+            command: "true".to_string(),
+            network: None,
+            timeout: 30,
+            retries: 1,
+            interval: 0,
+            start_period: 0,
+        });
+        let err = hc.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("interval"),
+            "error should mention 'interval': {err}"
+        );
+    }
+
+    #[test]
+    fn test_healthcheck_container_timeout_zero_is_invalid() {
+        let hc = HealthcheckConfig::Container(ContainerHealthcheck {
+            image: "alpine".to_string(),
+            command: "true".to_string(),
+            network: None,
+            timeout: 0,
+            retries: 1,
+            interval: 2,
+            start_period: 0,
+        });
+        let err = hc.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("timeout"),
+            "error should mention 'timeout': {err}"
+        );
+    }
+
+    #[test]
+    fn test_healthcheck_container_retries_zero_is_invalid() {
+        let hc = HealthcheckConfig::Container(ContainerHealthcheck {
+            image: "alpine".to_string(),
+            command: "true".to_string(),
+            network: None,
+            timeout: 30,
+            retries: 0,
+            interval: 2,
+            start_period: 0,
+        });
+        let err = hc.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("retries"),
+            "error should mention 'retries': {err}"
+        );
+    }
+
+    #[test]
+    fn test_healthcheck_command_interval_zero_is_invalid() {
+        let hc = HealthcheckConfig::Command(CommandHealthcheck {
+            command: "true".to_string(),
+            timeout: 30,
+            retries: 1,
+            interval: 0,
+            start_period: 0,
+        });
+        let err = hc.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("interval"),
+            "error should mention 'interval': {err}"
+        );
+    }
+
+    #[test]
+    fn test_healthcheck_command_timeout_zero_is_invalid() {
+        let hc = HealthcheckConfig::Command(CommandHealthcheck {
+            command: "true".to_string(),
+            timeout: 0,
+            retries: 1,
+            interval: 2,
+            start_period: 0,
+        });
+        let err = hc.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("timeout"),
+            "error should mention 'timeout': {err}"
+        );
+    }
+
+    #[test]
+    fn test_healthcheck_command_retries_zero_is_invalid() {
+        let hc = HealthcheckConfig::Command(CommandHealthcheck {
+            command: "true".to_string(),
+            timeout: 30,
+            retries: 0,
+            interval: 2,
+            start_period: 0,
+        });
+        let err = hc.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("retries"),
+            "error should mention 'retries': {err}"
+        );
+    }
+
+    #[test]
+    fn test_healthcheck_command_ssh_interval_zero_is_invalid() {
+        let hc = HealthcheckConfig::CommandSsh(CommandSshHealthcheck {
+            command: "true".to_string(),
+            timeout: 30,
+            retries: 1,
+            interval: 0,
+            start_period: 0,
+        });
+        let err = hc.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("interval"),
+            "error should mention 'interval': {err}"
+        );
+    }
+
+    #[test]
+    fn test_healthcheck_command_ssh_timeout_zero_is_invalid() {
+        let hc = HealthcheckConfig::CommandSsh(CommandSshHealthcheck {
+            command: "true".to_string(),
+            timeout: 0,
+            retries: 1,
+            interval: 2,
+            start_period: 0,
+        });
+        let err = hc.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("timeout"),
+            "error should mention 'timeout': {err}"
+        );
+    }
+
+    #[test]
+    fn test_healthcheck_command_ssh_retries_zero_is_invalid() {
+        let hc = HealthcheckConfig::CommandSsh(CommandSshHealthcheck {
+            command: "true".to_string(),
+            timeout: 30,
+            retries: 0,
+            interval: 2,
+            start_period: 0,
+        });
+        let err = hc.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("retries"),
+            "error should mention 'retries': {err}"
+        );
+    }
+
+    #[test]
+    fn test_healthcheck_validation_propagates_through_project_validate() {
+        // interval=0 in a docker healthcheck must be caught by ProjectConfig::validate.
+        let json = r#"{
+            "path": "/opt/test",
+            "healthcheck": { "type": "docker", "timeout": 60, "interval": 0 }
+        }"#;
+        let config: ProjectConfig = serde_json::from_str(json).unwrap();
+        let err = config.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("interval"),
+            "project validate should surface healthcheck interval=0: {err}"
         );
     }
 }
