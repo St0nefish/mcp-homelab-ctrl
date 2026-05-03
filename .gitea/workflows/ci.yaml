@@ -111,13 +111,12 @@ jobs:
         run: |
           cargo test --test integration --no-run
 
-  merge:
-    # Skipping the `if: ${{ !github.event.pull_request.merged }}` guard that
-    # used to be here: Gitea sometimes caches `pull_request.merged=true` in
-    # the event payload for an open PR, which silently skipped this job and
-    # left the PR open with passing CI but no merge. The merge step itself
-    # handles the already-merged case (HTTP 405 with "already merged" body),
-    # so the guard is redundant.
+  auto-merge:
+    # Renamed from `merge` to dodge a Gitea per-PR "skipped" state cache: any PR
+    # that had this job skipped (when it was previously gated by `if: !merged`)
+    # would silently keep skipping the job forever, even after the guard was
+    # removed and the workflow re-pushed. A fresh job name forces Gitea to
+    # treat this as a new job and dispatch it normally.
     needs: gate
     runs-on: ubuntu-latest
     steps:
