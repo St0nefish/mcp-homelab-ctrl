@@ -48,7 +48,7 @@ jobs:
               jq . "$f" || true
               FAILED=1
             fi
-          done < <(find tests -name 'deploy.json' -print0)
+          done < <(find tests -name 'deploy.json' -not -path '*/malformed-json/*' -print0)
           echo "=== Validating workflow YAML ==="
           # PyYAML is not preinstalled in catthehacker:act-latest; install on
           # demand. Tolerate PEP 668 (externally-managed) Python via the flag.
