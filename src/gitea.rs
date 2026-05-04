@@ -83,6 +83,9 @@ impl GiteaConfig {
             )));
         }
 
+        validate_identifier("GITEA_OWNER", &owner)?;
+        validate_identifier("GITEA_REPO", &repo)?;
+
         Ok(Self {
             base_url: base_url.trim_end_matches('/').to_string(),
             owner,
@@ -109,6 +112,27 @@ fn validate_sha(sha: &str) -> Result<(), DeployerError> {
         Err(DeployerError::Gitea(format!(
             "Invalid SHA: expected 40 lowercase hex characters, got {:?}",
             sha
+        )))
+    }
+}
+
+/// Validate that `value` matches `^[a-zA-Z0-9_.-]+$` (Gitea owner/repo names).
+///
+/// This prevents path-traversal-style values such as `"../../../admin"` from
+/// being interpolated into URL paths.  The `var_name` parameter is used only
+/// for the error message.
+fn validate_identifier(var_name: &str, value: &str) -> Result<(), DeployerError> {
+    if !value.is_empty()
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.' || b == b'-')
+    {
+        Ok(())
+    } else {
+        Err(DeployerError::Gitea(format!(
+            "Invalid {var_name}: value {:?} contains disallowed characters \
+             (only [a-zA-Z0-9_.-] are permitted)",
+            value
         )))
     }
 }
@@ -1260,6 +1284,128 @@ mod tests {
         assert!(
             debug_output.contains("***"),
             "Debug output must contain redaction marker '***'; got: {debug_output}"
+        );
+    }
+
+    // ── validate_identifier ───────────────────────────────────────────────────
+
+    #[test]
+    fn validate_identifier_accepts_simple_username() {
+        assert!(
+            validate_identifier("GITEA_OWNER", "stonefish").is_ok(),
+            "simple alphanumeric name should be accepted"
+        );
+    }
+
+    #[test]
+    fn validate_identifier_accepts_repo_with_hyphen() {
+        assert!(
+            validate_identifier("GITEA_REPO", "homelab-deployer").is_ok(),
+            "name with hyphens should be accepted"
+        );
+    }
+
+    #[test]
+    fn validate_identifier_accepts_name_with_dot() {
+        assert!(
+            validate_identifier("GITEA_OWNER", "my.org").is_ok(),
+            "name with dot should be accepted"
+        );
+    }
+
+    #[test]
+    fn validate_identifier_rejects_path_traversal() {
+        let err = validate_identifier("GITEA_OWNER", "../etc")
+            .expect_err("path traversal should be rejected");
+        assert!(
+            err.to_string().contains("GITEA_OWNER"),
+            "error should mention the variable name: {err}"
+        );
+    }
+
+    #[test]
+    fn validate_identifier_rejects_empty_string() {
+        let err =
+            validate_identifier("GITEA_REPO", "").expect_err("empty string should be rejected");
+        assert!(
+            err.to_string().contains("GITEA_REPO"),
+            "error should mention the variable name: {err}"
+        );
+    }
+
+    #[test]
+    fn validate_identifier_rejects_slash() {
+        let err =
+            validate_identifier("GITEA_REPO", "foo/bar").expect_err("slash should be rejected");
+        assert!(
+            err.to_string().contains("GITEA_REPO"),
+            "error should mention the variable name: {err}"
+        );
+    }
+
+    #[test]
+    fn validate_identifier_rejects_space() {
+        let err =
+            validate_identifier("GITEA_OWNER", "with space").expect_err("space should be rejected");
+        assert!(
+            err.to_string().contains("GITEA_OWNER"),
+            "error should mention the variable name: {err}"
+        );
+    }
+
+    #[test]
+    fn validate_identifier_rejects_newline() {
+        let err = validate_identifier("GITEA_OWNER", "with\nnewline")
+            .expect_err("newline should be rejected");
+        assert!(
+            err.to_string().contains("GITEA_OWNER"),
+            "error should mention the variable name: {err}"
+        );
+    }
+
+    #[test]
+    fn from_env_rejects_owner_with_traversal() {
+        let _guard = ENV_MUTEX.lock().unwrap();
+        unsafe {
+            std::env::set_var("GITEA_URL", "https://gitea.example.com");
+            std::env::set_var("GITEA_OWNER", "../../../admin");
+            std::env::set_var("GITEA_REPO", "myrepo");
+            std::env::set_var("GITEA_TOKEN", "mytoken");
+        }
+        let result = GiteaConfig::from_env();
+        unsafe {
+            std::env::remove_var("GITEA_URL");
+            std::env::remove_var("GITEA_OWNER");
+            std::env::remove_var("GITEA_REPO");
+            std::env::remove_var("GITEA_TOKEN");
+        }
+        let err = result.expect_err("traversal-style GITEA_OWNER should be rejected");
+        assert!(
+            err.to_string().contains("GITEA_OWNER"),
+            "error should mention GITEA_OWNER: {err}"
+        );
+    }
+
+    #[test]
+    fn from_env_rejects_repo_with_traversal() {
+        let _guard = ENV_MUTEX.lock().unwrap();
+        unsafe {
+            std::env::set_var("GITEA_URL", "https://gitea.example.com");
+            std::env::set_var("GITEA_OWNER", "stonefish");
+            std::env::set_var("GITEA_REPO", "../../../admin");
+            std::env::set_var("GITEA_TOKEN", "mytoken");
+        }
+        let result = GiteaConfig::from_env();
+        unsafe {
+            std::env::remove_var("GITEA_URL");
+            std::env::remove_var("GITEA_OWNER");
+            std::env::remove_var("GITEA_REPO");
+            std::env::remove_var("GITEA_TOKEN");
+        }
+        let err = result.expect_err("traversal-style GITEA_REPO should be rejected");
+        assert!(
+            err.to_string().contains("GITEA_REPO"),
+            "error should mention GITEA_REPO: {err}"
         );
     }
 }
