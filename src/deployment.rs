@@ -194,7 +194,12 @@ impl Deployer {
         // multiple deployer hosts.
         let lock_path = format!("/tmp/homelab-deploy-{}-{}.lock", self.node, self.project);
         let _lock_guard = if !self.config.dry_run {
-            Some(DeployLockGuard::acquire(&self.ssh, &lock_path)?)
+            Some(DeployLockGuard::acquire(
+                &self.ssh,
+                &lock_path,
+                &self.node,
+                &self.project,
+            )?)
         } else {
             None
         };
@@ -934,6 +939,63 @@ impl Drop for WorkingTreeGuard<'_> {
     }
 }
 
+/// Format a lock age in seconds as a human-friendly string.
+///
+/// Thresholds: < 60 min → "N minutes ago", < 48 h → "Nh Mm ago",
+/// else → "Nd Hh ago".  Zero seconds is rendered as "0 minutes ago".
+///
+/// Extracted as a standalone function so it can be unit-tested without SSH.
+fn format_lock_age(age_secs: u64) -> String {
+    const MINUTE: u64 = 60;
+    const HOUR: u64 = 60 * MINUTE;
+    const DAY: u64 = 24 * HOUR;
+
+    if age_secs < 48 * HOUR {
+        let hours = age_secs / HOUR;
+        let mins = (age_secs % HOUR) / MINUTE;
+        if hours == 0 {
+            let label = if mins == 1 { "minute" } else { "minutes" };
+            format!("{mins} {label} ago")
+        } else {
+            format!("{hours}h {mins}m ago")
+        }
+    } else {
+        let days = age_secs / DAY;
+        let hours = (age_secs % DAY) / HOUR;
+        format!("{days}d {hours}h ago")
+    }
+}
+
+/// Attempt to fetch the mtime of the lock directory via `stat -c %Y` over SSH
+/// (probe mode, uses the `SshClient`'s default `ConnectTimeout=30` — a stat
+/// that hangs will block lock-conflict-error reporting for up to 30 s).
+///
+/// Returns `", created <age>"` on success, or an empty string if the stat
+/// fails (lock cleared in the meantime, network blip, etc.).
+fn fetch_lock_age(ssh: &SshClient, lock_path: &str) -> String {
+    let quoted = match shlex::try_quote(lock_path) {
+        Ok(q) => q,
+        Err(_) => return String::new(),
+    };
+    let stat_cmd = format!("stat -c %Y {quoted}");
+    // Probe mode (classify_error=false): any non-zero exit returns Err silently.
+    match ssh.run_remote(&stat_cmd, true, false) {
+        Ok(output) => {
+            let mtime: u64 = match output.trim().parse() {
+                Ok(v) => v,
+                Err(_) => return String::new(),
+            };
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            let age_secs = now.saturating_sub(mtime);
+            format!(", created {}", format_lock_age(age_secs))
+        }
+        Err(_) => String::new(),
+    }
+}
+
 /// RAII guard that holds a `mkdir`-based lock on the remote host and removes it
 /// when dropped.
 ///
@@ -947,16 +1009,26 @@ struct DeployLockGuard<'a> {
 impl<'a> DeployLockGuard<'a> {
     /// Attempt to acquire the lock.  Returns `Err` if the lock directory already
     /// exists (another deploy is in progress) or if the SSH call fails.
-    fn acquire(ssh: &'a SshClient, lock_path: &str) -> Result<Self, DeployerError> {
+    fn acquire(
+        ssh: &'a SshClient,
+        lock_path: &str,
+        node: &str,
+        project: &str,
+    ) -> Result<Self, DeployerError> {
         // lock_path is built from validated identifiers ([A-Za-z0-9_-]) so
         // try_quote will always succeed.
         let quoted = shlex::try_quote(lock_path).expect("lock_path contains only safe characters");
         let cmd = format!("mkdir {quoted}");
-        ssh.run_remote(&cmd, false, true).map_err(|_| {
-            DeployerError::Deployment(format!(
-                "Another deploy is in progress for this node+project (lock: {lock_path})"
-            ))
-        })?;
+        if let Err(_mkdir_err) = ssh.run_remote(&cmd, false, true) {
+            // mkdir failed: the lock directory already exists (or an SSH error
+            // occurred).  Try to fetch the lock's mtime so the operator can tell
+            // a live deploy from a stale one at a glance.
+            let age_suffix = fetch_lock_age(ssh, lock_path);
+            return Err(DeployerError::Deployment(format!(
+                "Another deploy is in progress (lock: {lock_path}{age_suffix}).\n\
+                 If stale, run: homelab-deploy clear-lock {node} {project}"
+            )));
+        }
 
         // TTL watchdog: if this process is killed hard (SIGKILL, power loss, etc.)
         // before Drop fires, the lock would be stranded indefinitely.  Spawn a
@@ -3021,8 +3093,12 @@ mod tests {
             healthcheck: None,
         };
 
-        // mkdir fails → lock is held → no further SSH calls.
-        let responses = vec![fail(1)]; // mkdir fails
+        // mkdir fails → lock is held → stat is attempted (best-effort) → no
+        // further SSH calls.
+        let responses = vec![
+            fail(1), // 1  mkdir fails (lock held)
+            fail(1), // 2  stat probe (lock already gone / best-effort)
+        ];
 
         let (ssh, calls) = mock_ssh_client(responses);
         let mut deployer = make_deployer(project_config, ssh);
@@ -3050,11 +3126,11 @@ mod tests {
             "#144: error message should mention concurrent deploy: {msg}"
         );
 
-        // Only the single failing mkdir call should have been made.
+        // mkdir + stat (best-effort age probe) = 2 SSH calls.
         let n = calls.lock().unwrap().len();
         assert_eq!(
-            n, 1,
-            "#144: exactly 1 SSH call (failed lock) expected; got {n}"
+            n, 2,
+            "#144: expected 2 SSH calls (failed mkdir + stat probe); got {n}"
         );
     }
 
@@ -3385,5 +3461,31 @@ mod tests {
         write_script(&script_path, "exit 0");
         let d = make_deployer_with_root(tmp.path().to_path_buf(), "mynode", "myproject");
         assert!(d.run_health_checks().is_ok());
+    }
+
+    // ── #242: format_lock_age ─────────────────────────────────────────────────
+
+    #[test]
+    fn format_lock_age_minutes() {
+        // Under 60 minutes renders as "N minutes ago"
+        assert_eq!(format_lock_age(0), "0 minutes ago");
+        assert_eq!(format_lock_age(59), "0 minutes ago");
+        assert_eq!(format_lock_age(60), "1 minute ago");
+        assert_eq!(format_lock_age(7 * 60 + 30), "7 minutes ago");
+        assert_eq!(format_lock_age(59 * 60 + 59), "59 minutes ago");
+    }
+
+    #[test]
+    fn format_lock_age_hours_and_days() {
+        // 1 h 0 m
+        assert_eq!(format_lock_age(3600), "1h 0m ago");
+        // 2 h 30 m
+        assert_eq!(format_lock_age(2 * 3600 + 30 * 60), "2h 30m ago");
+        // Just under 48 h — still renders as hours
+        assert_eq!(format_lock_age(47 * 3600 + 59 * 60), "47h 59m ago");
+        // 48 h exactly switches to days
+        assert_eq!(format_lock_age(48 * 3600), "2d 0h ago");
+        // 3 days 5 hours
+        assert_eq!(format_lock_age(3 * 24 * 3600 + 5 * 3600), "3d 5h ago");
     }
 }
