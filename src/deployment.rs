@@ -936,6 +936,14 @@ impl<'a> DeployLockGuard<'a> {
                 "Another deploy is in progress for this node+project (lock: {lock_path})"
             ))
         })?;
+
+        // TTL watchdog: if this process is killed hard (SIGKILL, power loss, etc.)
+        // before Drop fires, the lock would be stranded indefinitely.  Spawn a
+        // background process on the remote that removes the lock after 3600s so it
+        // self-clears within an hour.  Best-effort; failure is non-fatal.
+        let watchdog = format!("( sleep 3600; rmdir {quoted} 2>/dev/null ) &");
+        let _ = ssh.run_remote(&watchdog, false, true);
+
         Ok(Self {
             ssh,
             lock_path: lock_path.to_string(),
@@ -1287,17 +1295,18 @@ mod tests {
 
         let responses = vec![
             ok(""),  // 1  mkdir (deploy lock acquire)
-            ok(""),  // 2  stat (DirectoryStorageManager prepare check)
-            ok(""),  // 3  mkdir+chown+chmod (DirectoryStorageManager prepare create)
-            ok(""),  // 4  stat (Deployer prepare_directory check)
-            ok(""),  // 5  mkdir+chown (Deployer prepare_directory create)
-            ok(""),  // 6  rsync
-            ok(""),  // 7  write_remote_file (.env)
-            ok(""),  // 8  docker compose config (validate)
-            ok(""),  // 9  docker compose ps (get_container_states)
-            ok(""),  // 10 docker compose images (get_image_states)
-            fail(1), // 11 docker compose up  ← deploy_fast fails here
-            ok(""),  // 12 rmdir (deploy lock release on drop)
+            ok(""),  // 2  watchdog TTL background process (lock self-expiry)
+            ok(""),  // 3  stat (DirectoryStorageManager prepare check)
+            ok(""),  // 4  mkdir+chown+chmod (DirectoryStorageManager prepare create)
+            ok(""),  // 5  stat (Deployer prepare_directory check)
+            ok(""),  // 6  mkdir+chown (Deployer prepare_directory create)
+            ok(""),  // 7  rsync
+            ok(""),  // 8  write_remote_file (.env)
+            ok(""),  // 9  docker compose config (validate)
+            ok(""),  // 10 docker compose ps (get_container_states)
+            ok(""),  // 11 docker compose images (get_image_states)
+            fail(1), // 12 docker compose up  ← deploy_fast fails here
+            ok(""),  // 13 rmdir (deploy lock release on drop)
         ];
 
         let (ssh, calls) = mock_ssh_client(responses);
@@ -1325,11 +1334,11 @@ mod tests {
         );
 
         // No rollback should have been attempted (baseline_healthy is None).
-        // The call count should be exactly 12 — lock acquire + 10 ops + lock release.
+        // The call count should be exactly 13 — lock acquire + watchdog + 10 ops + lock release.
         let n = calls.lock().unwrap().len();
         assert_eq!(
-            n, 12,
-            "expected exactly 12 SSH calls (lock + no rollback + unlock); got {n}"
+            n, 13,
+            "expected exactly 13 SSH calls (lock + watchdog + no rollback + unlock); got {n}"
         );
     }
 
@@ -1388,24 +1397,25 @@ mod tests {
         // ZFS rollback impl does a `zfs list` pre-check before the actual rollback.
         let responses = vec![
             ok(""),                        //  1  mkdir (deploy lock acquire)
-            ok("pool/test"),               //  2  zfs list (prepare: dataset_exists check)
-            ok("pool/test"), //  3  zfs list (validate: dataset_exists inside validate_dataset)
-            ok("mountpoint\t/srv/test\n"), //  4  zfs get (validate mountpoint)
-            ok("deploy\tdeploy\n"), //  5  stat (validate ownership)
-            ok("pool/test"), //  6  zfs list (snapshot dataset_exists)
-            ok(""),          //  7  zfs snapshot
-            ok(""),          //  8  docker ps -q (get_image_digests → empty)
-            ok(""),          //  9  stat (prepare_directory check)
-            ok(""),          // 10  mkdir (prepare_directory create)
-            ok(""),          // 11  rsync
-            ok(""),          // 12  write .env
-            ok(""),          // 13  docker compose config (validate)
-            ok(""),          // 14  docker compose ps (get_container_states)
-            ok(""),          // 15  docker compose images (get_image_states)
-            fail(1),         // 16  docker compose up ← FAIL
-            ok(""),          // 17  zfs list (rollback pre-check: list newer snapshots)
-            ok(""),          // 18  zfs rollback -r
-            ok(""),          // 19  rmdir (deploy lock release on drop)
+            ok(""),                        //  2  watchdog TTL background process (lock self-expiry)
+            ok("pool/test"),               //  3  zfs list (prepare: dataset_exists check)
+            ok("pool/test"), //  4  zfs list (validate: dataset_exists inside validate_dataset)
+            ok("mountpoint\t/srv/test\n"), //  5  zfs get (validate mountpoint)
+            ok("deploy\tdeploy\n"), //  6  stat (validate ownership)
+            ok("pool/test"), //  7  zfs list (snapshot dataset_exists)
+            ok(""),          //  8  zfs snapshot
+            ok(""),          //  9  docker ps -q (get_image_digests → empty)
+            ok(""),          // 10  stat (prepare_directory check)
+            ok(""),          // 11  mkdir (prepare_directory create)
+            ok(""),          // 12  rsync
+            ok(""),          // 13  write .env
+            ok(""),          // 14  docker compose config (validate)
+            ok(""),          // 15  docker compose ps (get_container_states)
+            ok(""),          // 16  docker compose images (get_image_states)
+            fail(1),         // 17  docker compose up ← FAIL
+            ok(""),          // 18  zfs list (rollback pre-check: list newer snapshots)
+            ok(""),          // 19  zfs rollback -r
+            ok(""),          // 20  rmdir (deploy lock release on drop)
         ];
 
         let (ssh, calls) = mock_ssh_client(responses);
@@ -1431,11 +1441,11 @@ mod tests {
         // Original deploy error must be propagated.
         assert!(result.is_err(), "expected deploy to fail");
 
-        // Verify that rollback was attempted (calls 17-18: zfs list pre-check + zfs rollback).
+        // Verify that rollback was attempted (calls 18-19: zfs list pre-check + zfs rollback).
         let all_calls = calls.lock().unwrap();
         assert!(
-            all_calls.len() >= 18,
-            "expected at least 18 SSH calls (lock + deploy + rollback + unlock); got {}",
+            all_calls.len() >= 19,
+            "expected at least 19 SSH calls (lock + watchdog + deploy + rollback + unlock); got {}",
             all_calls.len()
         );
         let rollback_call = all_calls.iter().find(|c| {
@@ -1493,25 +1503,26 @@ mod tests {
         // ZFS rollback impl does a `zfs list` pre-check before the actual rollback.
         let responses = vec![
             ok(""),                        //  1  mkdir (deploy lock acquire)
-            ok("pool/test"),               //  2  zfs list (prepare: dataset_exists)
-            ok("pool/test"), //  3  zfs list (validate: dataset_exists inside validate_dataset)
-            ok("mountpoint\t/srv/test\n"), //  4  zfs get (validate mountpoint)
-            ok("deploy\tdeploy\n"), //  5  stat (validate ownership)
-            ok("pool/test"), //  6  zfs list (snapshot dataset_exists)
-            ok(""),          //  7  zfs snapshot
-            ok(""),          //  8  docker ps -q (get_image_digests → empty)
-            ok(""),          //  9  stat (prepare_directory check)
-            ok(""),          // 10  mkdir (prepare_directory create)
-            ok(""),          // 11  rsync
-            ok(""),          // 12  write .env
-            ok(""),          // 13  docker compose config (validate)
-            ok(""),          // 14  docker compose ps (before up)
-            ok(""),          // 15  docker compose images (get_image_states)
-            ok(""),          // 16  docker compose up  ← succeeds
-            ok(""),          // 17  docker compose ps (after up)
-            ok(""),          // 18  zfs list (rollback pre-check: list newer snapshots)
-            ok(""),          // 19  zfs rollback -r (triggered by legacy HC failure)
-            ok(""),          // 20  rmdir (deploy lock release on drop)
+            ok(""),                        //  2  watchdog TTL background process (lock self-expiry)
+            ok("pool/test"),               //  3  zfs list (prepare: dataset_exists)
+            ok("pool/test"), //  4  zfs list (validate: dataset_exists inside validate_dataset)
+            ok("mountpoint\t/srv/test\n"), //  5  zfs get (validate mountpoint)
+            ok("deploy\tdeploy\n"), //  6  stat (validate ownership)
+            ok("pool/test"), //  7  zfs list (snapshot dataset_exists)
+            ok(""),          //  8  zfs snapshot
+            ok(""),          //  9  docker ps -q (get_image_digests → empty)
+            ok(""),          // 10  stat (prepare_directory check)
+            ok(""),          // 11  mkdir (prepare_directory create)
+            ok(""),          // 12  rsync
+            ok(""),          // 13  write .env
+            ok(""),          // 14  docker compose config (validate)
+            ok(""),          // 15  docker compose ps (before up)
+            ok(""),          // 16  docker compose images (get_image_states)
+            ok(""),          // 17  docker compose up  ← succeeds
+            ok(""),          // 18  docker compose ps (after up)
+            ok(""),          // 19  zfs list (rollback pre-check: list newer snapshots)
+            ok(""),          // 20  zfs rollback -r (triggered by legacy HC failure)
+            ok(""),          // 21  rmdir (deploy lock release on drop)
         ];
 
         let (ssh, calls) = mock_ssh_client(responses);
@@ -1618,24 +1629,25 @@ mod tests {
         //   4. stat           (validate ownership)
         let responses = vec![
             ok(""),                        //  1  mkdir (deploy lock acquire)
-            ok("pool/test"),               //  2  zfs list (prepare: dataset_exists)
-            ok("pool/test"), //  3  zfs list (validate: dataset_exists inside validate_dataset)
-            ok("mountpoint\t/srv/test\n"), //  4  zfs get (validate mountpoint)
-            ok("deploy\tdeploy\n"), //  5  stat (validate ownership)
-            ok("pool/test"), //  6  zfs list (snapshot dataset_exists)
-            ok(""),          //  7  zfs snapshot
+            ok(""),                        //  2  watchdog TTL background process (lock self-expiry)
+            ok("pool/test"),               //  3  zfs list (prepare: dataset_exists)
+            ok("pool/test"), //  4  zfs list (validate: dataset_exists inside validate_dataset)
+            ok("mountpoint\t/srv/test\n"), //  5  zfs get (validate mountpoint)
+            ok("deploy\tdeploy\n"), //  6  stat (validate ownership)
+            ok("pool/test"), //  7  zfs list (snapshot dataset_exists)
+            ok(""),          //  8  zfs snapshot
             // No get_image_digests (baseline_healthy != Some(true))
-            ok(""), //  8  stat (prepare_directory check)
-            ok(""), //  9  mkdir (prepare_directory create)
-            ok(""), // 10  rsync
-            ok(""), // 11  write .env
-            ok(""), // 12  docker compose config
-            ok(""), // 13  docker compose ps (before up)
-            ok(""), // 14  docker compose images (get_image_states)
-            ok(""), // 15  docker compose up ← succeeds
-            ok(""), // 16  docker compose ps (after up)
+            ok(""), //  9  stat (prepare_directory check)
+            ok(""), // 10  mkdir (prepare_directory create)
+            ok(""), // 11  rsync
+            ok(""), // 12  write .env
+            ok(""), // 13  docker compose config
+            ok(""), // 14  docker compose ps (before up)
+            ok(""), // 15  docker compose images (get_image_states)
+            ok(""), // 16  docker compose up ← succeeds
+            ok(""), // 17  docker compose ps (after up)
             // No cleanup (baseline_healthy != Some(true) → step 13 skipped)
-            ok(""), // 17  rmdir (deploy lock release on drop)
+            ok(""), // 18  rmdir (deploy lock release on drop)
         ];
 
         let (ssh, calls) = mock_ssh_client(responses);
@@ -2495,32 +2507,33 @@ mod tests {
         // So exit_code: 255 in the mock → status.code() returns 255 → SshError::Connection.
         let responses = vec![
             ok(""),                        //  1  mkdir (deploy lock acquire)
-            ok(""),                        //  2  SSH healthcheck (pre-deploy) ← exit 0 → healthy
-            ok("pool/test"),               //  3  zfs list (prepare: dataset_exists)
-            ok("pool/test"),               //  4  zfs list (validate: dataset_exists)
-            ok("mountpoint\t/srv/test\n"), //  5  zfs get (validate mountpoint)
-            ok("deploy\tdeploy\n"),        //  6  stat (validate ownership)
-            ok("pool/test"),               //  7  zfs list (snapshot dataset_exists)
-            ok(""),                        //  8  zfs snapshot
-            ok(""),                        //  9  docker ps -q (get_image_digests)
-            ok(""),                        // 10  stat (prepare_directory)
-            ok(""),                        // 11  mkdir (prepare_directory)
-            ok(""),                        // 12  rsync
-            ok(""),                        // 13  write .env
-            ok(""),                        // 14  docker compose config
-            ok(""),                        // 15  docker compose ps (before up)
-            ok(""),                        // 16  docker compose images
-            ok(""),                        // 17  docker compose up ← succeeds
-            ok(""),                        // 18  docker compose ps (after up)
+            ok(""),                        //  2  watchdog TTL background process (lock self-expiry)
+            ok(""),                        //  3  SSH healthcheck (pre-deploy) ← exit 0 → healthy
+            ok("pool/test"),               //  4  zfs list (prepare: dataset_exists)
+            ok("pool/test"),               //  5  zfs list (validate: dataset_exists)
+            ok("mountpoint\t/srv/test\n"), //  6  zfs get (validate mountpoint)
+            ok("deploy\tdeploy\n"),        //  7  stat (validate ownership)
+            ok("pool/test"),               //  8  zfs list (snapshot dataset_exists)
+            ok(""),                        //  9  zfs snapshot
+            ok(""),                        // 10  docker ps -q (get_image_digests)
+            ok(""),                        // 11  stat (prepare_directory)
+            ok(""),                        // 12  mkdir (prepare_directory)
+            ok(""),                        // 13  rsync
+            ok(""),                        // 14  write .env
+            ok(""),                        // 15  docker compose config
+            ok(""),                        // 16  docker compose ps (before up)
+            ok(""),                        // 17  docker compose images
+            ok(""),                        // 18  docker compose up ← succeeds
+            ok(""),                        // 19  docker compose ps (after up)
             MockResponse {
-                // 19  SSH healthcheck (post-deploy) ← connection error
+                // 20  SSH healthcheck (post-deploy) ← connection error
                 stdout: String::new(),
                 stderr: "Connection refused".to_string(),
                 exit_code: 255, // exit code 255 → SshError::Connection
             },
-            ok(""), // 20  zfs list (rollback pre-check from PR #122)
-            ok(""), // 21  zfs rollback -r ← must run
-            ok(""), // 22  rmdir (deploy lock release on drop)
+            ok(""), // 21  zfs list (rollback pre-check from PR #122)
+            ok(""), // 22  zfs rollback -r ← must run
+            ok(""), // 23  rmdir (deploy lock release on drop)
         ];
 
         let (ssh, calls) = mock_ssh_client(responses);
@@ -2605,24 +2618,25 @@ mod tests {
 
         let responses = vec![
             ok(""),                        //  1  mkdir (deploy lock acquire)
-            ok("pool/test"),               //  2  zfs list (prepare: dataset_exists)
-            ok("pool/test"),               //  3  zfs list (validate: dataset_exists)
-            ok("mountpoint\t/srv/test\n"), //  4  zfs get (validate mountpoint)
-            ok("deploy\tdeploy\n"),        //  5  stat (validate ownership)
-            ok("pool/test"),               //  6  zfs list (snapshot dataset_exists)
-            ok(""),                        //  7  zfs snapshot
-            ok(""),                        //  8  docker ps -q (get_image_digests)
-            ok(""),                        //  9  stat (prepare_directory)
-            ok(""),                        // 10  mkdir
-            ok(""),                        // 11  rsync
-            ok(""),                        // 12  write .env
-            ok(""),                        // 13  docker compose config
-            ok(""),                        // 14  docker compose ps (before up)
-            ok(""),                        // 15  docker compose images
-            ok(""),                        // 16  docker compose up ← succeeds
-            ok(""),                        // 17  docker compose ps (after up)
-            ok(""), // 18  list_snapshots (cleanup runs: baseline_healthy == Some(true))
-            ok(""), // 19  rmdir (deploy lock release on drop)
+            ok(""),                        //  2  watchdog TTL background process (lock self-expiry)
+            ok("pool/test"),               //  3  zfs list (prepare: dataset_exists)
+            ok("pool/test"),               //  4  zfs list (validate: dataset_exists)
+            ok("mountpoint\t/srv/test\n"), //  5  zfs get (validate mountpoint)
+            ok("deploy\tdeploy\n"),        //  6  stat (validate ownership)
+            ok("pool/test"),               //  7  zfs list (snapshot dataset_exists)
+            ok(""),                        //  8  zfs snapshot
+            ok(""),                        //  9  docker ps -q (get_image_digests)
+            ok(""),                        // 10  stat (prepare_directory)
+            ok(""),                        // 11  mkdir
+            ok(""),                        // 12  rsync
+            ok(""),                        // 13  write .env
+            ok(""),                        // 14  docker compose config
+            ok(""),                        // 15  docker compose ps (before up)
+            ok(""),                        // 16  docker compose images
+            ok(""),                        // 17  docker compose up ← succeeds
+            ok(""),                        // 18  docker compose ps (after up)
+            ok(""), // 19  list_snapshots (cleanup runs: baseline_healthy == Some(true))
+            ok(""), // 20  rmdir (deploy lock release on drop)
         ];
 
         let (ssh, _calls) = mock_ssh_client(responses);
@@ -2824,22 +2838,23 @@ mod tests {
         //   17. rmdir   (deploy lock release)
         let responses = vec![
             ok(""),                        //  1  mkdir (deploy lock)
-            ok("pool/test"),               //  2  zfs list (prepare: dataset_exists)
-            ok("pool/test"),               //  3  zfs list (validate)
-            ok("mountpoint\t/srv/test\n"), //  4  zfs get
-            ok("deploy\tdeploy\n"),        //  5  stat
-            ok("pool/test"),               //  6  zfs list (snapshot dataset_exists)
-            ok(""),                        //  7  zfs snapshot
-            ok(""),                        //  8  stat (prepare_directory)
-            ok(""),                        //  9  mkdir (prepare_directory)
-            ok(""),                        // 10  rsync
-            ok(""),                        // 11  write .env
-            ok(""),                        // 12  docker compose config
-            ok(""),                        // 13  docker compose ps (before up)
-            ok(""),                        // 14  docker compose images
-            ok(""),                        // 15  docker compose up
-            ok(""),                        // 16  docker compose ps (after up)
-            ok(""),                        // 17  rmdir (deploy lock release)
+            ok(""),                        //  2  watchdog TTL background process (lock self-expiry)
+            ok("pool/test"),               //  3  zfs list (prepare: dataset_exists)
+            ok("pool/test"),               //  4  zfs list (validate)
+            ok("mountpoint\t/srv/test\n"), //  5  zfs get
+            ok("deploy\tdeploy\n"),        //  6  stat
+            ok("pool/test"),               //  7  zfs list (snapshot dataset_exists)
+            ok(""),                        //  8  zfs snapshot
+            ok(""),                        //  9  stat (prepare_directory)
+            ok(""),                        // 10  mkdir (prepare_directory)
+            ok(""),                        // 11  rsync
+            ok(""),                        // 12  write .env
+            ok(""),                        // 13  docker compose config
+            ok(""),                        // 14  docker compose ps (before up)
+            ok(""),                        // 15  docker compose images
+            ok(""),                        // 16  docker compose up
+            ok(""),                        // 17  docker compose ps (after up)
+            ok(""),                        // 18  rmdir (deploy lock release)
         ];
 
         let (ssh, calls) = mock_ssh_client(responses);
@@ -2876,8 +2891,8 @@ mod tests {
         // We verify no cleanup by checking the total call count matches exactly 17.
         assert_eq!(
             all_calls.len(),
-            17,
-            "#145: expected exactly 17 SSH calls (no cleanup); got {}; has_cleanup check: {}",
+            18,
+            "#145: expected exactly 18 SSH calls (no cleanup); got {}; has_cleanup check: {}",
             all_calls.len(),
             has_cleanup
         );
@@ -2912,18 +2927,19 @@ mod tests {
 
         let responses = vec![
             ok(""), //  1  mkdir (lock)
-            ok(""), //  2  stat (DirectoryStorageManager prepare)
-            ok(""), //  3  mkdir+chown (DirectoryStorageManager prepare)
-            ok(""), //  4  stat (Deployer prepare_directory)
-            ok(""), //  5  mkdir+chown (Deployer prepare_directory)
-            ok(""), //  6  rsync
-            ok(""), //  7  write .env
-            ok(""), //  8  docker compose config
-            ok(""), //  9  docker compose ps
-            ok(""), // 10  docker compose images
-            ok(""), // 11  docker compose up ← succeeds
-            ok(""), // 12  docker compose ps (after up)
-            ok(""), // 13  rmdir (lock release)
+            ok(""), //  2  watchdog TTL background process (lock self-expiry)
+            ok(""), //  3  stat (DirectoryStorageManager prepare)
+            ok(""), //  4  mkdir+chown (DirectoryStorageManager prepare)
+            ok(""), //  5  stat (Deployer prepare_directory)
+            ok(""), //  6  mkdir+chown (Deployer prepare_directory)
+            ok(""), //  7  rsync
+            ok(""), //  8  write .env
+            ok(""), //  9  docker compose config
+            ok(""), // 10  docker compose ps
+            ok(""), // 11  docker compose images
+            ok(""), // 12  docker compose up ← succeeds
+            ok(""), // 13  docker compose ps (after up)
+            ok(""), // 14  rmdir (lock release)
         ];
 
         let (ssh, calls) = mock_ssh_client(responses);

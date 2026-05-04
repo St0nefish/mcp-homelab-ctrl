@@ -16,6 +16,18 @@ pub fn exit_code_for(err: &DeployerError) -> i32 {
 }
 
 fn main() {
+    // Register a signal handler for Ctrl-C (SIGINT) and SIGTERM so that
+    // std::process::exit() is called on interrupt.  This causes Rust to run all
+    // Drop impls — including SshClient::drop (closes ControlMaster) and
+    // DeployLockGuard::drop (removes the remote lock directory) — preventing
+    // orphaned SSH sockets and stale locks that would block the next deploy for
+    // up to 60 seconds.  See issue #233.
+    ctrlc::set_handler(|| {
+        eprintln!("\nReceived interrupt; cleaning up...");
+        std::process::exit(130); // 128 + SIGINT(2)
+    })
+    .expect("failed to set Ctrl-C handler");
+
     if let Err(e) = cli::run() {
         output::log_error(&e.to_string());
         std::process::exit(exit_code_for(&e));

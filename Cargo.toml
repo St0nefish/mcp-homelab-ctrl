@@ -23,6 +23,7 @@ shlex = "1"
 base64 = "0.22"
 sha2 = "0.10"
 libc = "0.2"
+ctrlc = "3"
 
 [dev-dependencies]
 proptest = "1"
