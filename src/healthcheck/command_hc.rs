@@ -84,19 +84,24 @@ impl Healthcheck for CommandHealthcheckRunner {
             self.config.retries
         };
 
+        // #232: compute the deadline *before* the start_period sleep so that the
+        // sleep is bounded by the overall timeout. A misconfigured start_period that
+        // equals or exceeds timeout would otherwise push the deadline into the past,
+        // causing every probe to fail at the deadline check without ever running.
+        // Config validation already rejects start_period >= timeout; this cap is a
+        // defence-in-depth safeguard.
+        let total_timeout = Duration::from_secs(self.config.timeout);
+        let deadline = start + total_timeout;
+
         if self.config.start_period > 0 {
             output::log_info(&format!(
                 "Waiting {}s before first check...",
                 self.config.start_period
             ));
-            std::thread::sleep(Duration::from_secs(self.config.start_period));
+            let start_period_dur = Duration::from_secs(self.config.start_period);
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            std::thread::sleep(start_period_dur.min(remaining));
         }
-
-        // #157 R4#8: `timeout` is the *total* budget across all retries, not a per-probe
-        // timeout. The field name (not `per_probe_timeout`) implies a wall-clock budget.
-        // Mirror the cumulative-deadline pattern from CommandSshHealthcheckRunner.
-        let total_timeout = Duration::from_secs(self.config.timeout);
-        let deadline = start + total_timeout;
 
         let mut last_error = String::new();
         for attempt in 0..retries {
@@ -336,4 +341,29 @@ mod tests {
     // (process_group(0) + libc::killpg) is correct and verified locally.
     // Follow-up issue tracks reintroducing this test with a CI-friendly
     // pattern.
+
+    // --- #232: start_period sleep must be capped at the remaining budget ------
+
+    #[test]
+    fn test_start_period_capped_at_timeout() {
+        // start_period=60 with timeout=1: the sleep must be capped so the whole
+        // check finishes in ~1s, not 60s.
+        let config = CommandHealthcheck {
+            command: "true".to_string(),
+            timeout: 1,
+            retries: 1,
+            interval: 0,
+            start_period: 60,
+        };
+        let runner = CommandHealthcheckRunner::new(config);
+        let wall_start = Instant::now();
+        let _result = runner.check().unwrap();
+        let elapsed = wall_start.elapsed().as_secs_f64();
+
+        // Allow generous headroom (3 s) to avoid flakiness on slow CI.
+        assert!(
+            elapsed < 3.0,
+            "start_period=60 should have been capped by timeout=1, took {elapsed:.2}s"
+        );
+    }
 }

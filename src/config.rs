@@ -519,6 +519,16 @@ impl HealthcheckConfig {
                         ConfigError::Validation("healthcheck.retries must be >= 1".into()).into(),
                     );
                 }
+                // #232: start_period must be strictly less than timeout; otherwise the
+                // deadline expires before the first probe can run.
+                if hc.start_period >= hc.timeout {
+                    return Err(ConfigError::Validation(format!(
+                        "healthcheck start_period ({}s) must be less than timeout ({}s) \
+                         — otherwise the deadline expires before the first probe.",
+                        hc.start_period, hc.timeout
+                    ))
+                    .into());
+                }
             }
             HealthcheckConfig::Command(hc) => {
                 if hc.interval < 1 {
@@ -537,6 +547,16 @@ impl HealthcheckConfig {
                         ConfigError::Validation("healthcheck.retries must be >= 1".into()).into(),
                     );
                 }
+                // #232: start_period must be strictly less than timeout; otherwise the
+                // deadline expires before the first probe can run.
+                if hc.start_period >= hc.timeout {
+                    return Err(ConfigError::Validation(format!(
+                        "healthcheck start_period ({}s) must be less than timeout ({}s) \
+                         — otherwise the deadline expires before the first probe.",
+                        hc.start_period, hc.timeout
+                    ))
+                    .into());
+                }
             }
             HealthcheckConfig::CommandSsh(hc) => {
                 if hc.interval < 1 {
@@ -554,6 +574,16 @@ impl HealthcheckConfig {
                     return Err(
                         ConfigError::Validation("healthcheck.retries must be >= 1".into()).into(),
                     );
+                }
+                // #232: start_period must be strictly less than timeout; otherwise the
+                // deadline expires before the first probe can run.
+                if hc.start_period >= hc.timeout {
+                    return Err(ConfigError::Validation(format!(
+                        "healthcheck start_period ({}s) must be less than timeout ({}s) \
+                         — otherwise the deadline expires before the first probe.",
+                        hc.start_period, hc.timeout
+                    ))
+                    .into());
                 }
             }
         }
@@ -2870,5 +2900,97 @@ mod tests {
         };
         let err = dir.validate().unwrap_err().to_string();
         assert!(err.contains(".."), "error should mention '..': {err}");
+    }
+
+    // --- #232: start_period must be < timeout for non-Docker healthchecks ----
+
+    #[test]
+    fn test_command_hc_start_period_equal_timeout_is_invalid() {
+        let hc = HealthcheckConfig::Command(CommandHealthcheck {
+            command: "true".into(),
+            timeout: 30,
+            retries: 1,
+            interval: 1,
+            start_period: 30,
+        });
+        let err = hc.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("start_period"),
+            "error should mention 'start_period': {err}"
+        );
+        assert!(
+            err.contains("timeout"),
+            "error should mention 'timeout': {err}"
+        );
+    }
+
+    #[test]
+    fn test_command_hc_start_period_greater_than_timeout_is_invalid() {
+        let hc = HealthcheckConfig::Command(CommandHealthcheck {
+            command: "true".into(),
+            timeout: 30,
+            retries: 1,
+            interval: 1,
+            start_period: 60,
+        });
+        assert!(hc.validate().is_err());
+    }
+
+    #[test]
+    fn test_command_hc_start_period_less_than_timeout_is_valid() {
+        let hc = HealthcheckConfig::Command(CommandHealthcheck {
+            command: "true".into(),
+            timeout: 30,
+            retries: 1,
+            interval: 1,
+            start_period: 5,
+        });
+        assert!(hc.validate().is_ok());
+    }
+
+    #[test]
+    fn test_command_hc_start_period_zero_is_valid() {
+        let hc = HealthcheckConfig::Command(CommandHealthcheck {
+            command: "true".into(),
+            timeout: 30,
+            retries: 1,
+            interval: 1,
+            start_period: 0,
+        });
+        assert!(hc.validate().is_ok());
+    }
+
+    #[test]
+    fn test_container_hc_start_period_equal_timeout_is_invalid() {
+        let hc = HealthcheckConfig::Container(ContainerHealthcheck {
+            image: "alpine".into(),
+            command: "true".into(),
+            network: None,
+            timeout: 30,
+            retries: 1,
+            interval: 1,
+            start_period: 30,
+        });
+        let err = hc.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("start_period"),
+            "error should mention 'start_period': {err}"
+        );
+    }
+
+    #[test]
+    fn test_command_ssh_hc_start_period_equal_timeout_is_invalid() {
+        let hc = HealthcheckConfig::CommandSsh(CommandSshHealthcheck {
+            command: "true".into(),
+            timeout: 30,
+            retries: 1,
+            interval: 1,
+            start_period: 30,
+        });
+        let err = hc.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("start_period"),
+            "error should mention 'start_period': {err}"
+        );
     }
 }

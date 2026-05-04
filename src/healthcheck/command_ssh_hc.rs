@@ -38,18 +38,21 @@ impl Healthcheck for CommandSshHealthcheckRunner<'_> {
             self.config.retries
         };
 
+        // #232: compute the deadline *before* the start_period sleep so that the
+        // sleep is bounded by the overall timeout. Config validation rejects
+        // start_period >= timeout; this cap is a defence-in-depth safeguard.
+        let timeout = Duration::from_secs(self.config.timeout);
+        let deadline = start + timeout;
+
         if self.config.start_period > 0 {
             output::log_info(&format!(
                 "Waiting {}s before first check...",
                 self.config.start_period
             ));
-            std::thread::sleep(Duration::from_secs(self.config.start_period));
+            let start_period_dur = Duration::from_secs(self.config.start_period);
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            std::thread::sleep(start_period_dur.min(remaining));
         }
-
-        // #110: compute deadline so the retry interval is capped and we never
-        // wait longer than the configured timeout.
-        let timeout = Duration::from_secs(self.config.timeout);
-        let deadline = start + timeout;
 
         let mut last_error = String::new();
         for attempt in 0..retries {
@@ -346,6 +349,32 @@ mod tests {
             result.message.to_lowercase().contains("timeout"),
             "expected 'timeout' in message, got: {}",
             result.message
+        );
+    }
+
+    // --- #232: start_period sleep must be capped at the remaining budget ------
+
+    #[test]
+    fn test_start_period_capped_at_timeout() {
+        // start_period=60 with timeout=1: the sleep must be capped so the whole
+        // check finishes in ~1s, not 60s.
+        let (ssh, _calls) = mock_ssh_client(vec![ok_response()]);
+        let config = CommandSshHealthcheck {
+            command: "true".to_string(),
+            timeout: 1,
+            retries: 1,
+            interval: 0,
+            start_period: 60,
+        };
+        let runner = CommandSshHealthcheckRunner::new(config, &ssh);
+        let wall_start = Instant::now();
+        let _result = runner.check().unwrap();
+        let elapsed = wall_start.elapsed().as_secs_f64();
+
+        // Allow generous headroom (3 s) to avoid flakiness on slow CI.
+        assert!(
+            elapsed < 3.0,
+            "start_period=60 should have been capped by timeout=1, took {elapsed:.2}s"
         );
     }
 }

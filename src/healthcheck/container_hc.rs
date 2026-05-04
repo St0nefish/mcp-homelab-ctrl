@@ -107,16 +107,21 @@ impl Healthcheck for ContainerHealthcheckRunner<'_> {
             self.config.retries
         };
 
+        // #232: compute the deadline *before* the start_period sleep so that the
+        // sleep is bounded by the overall timeout. Config validation rejects
+        // start_period >= timeout; this cap is a defence-in-depth safeguard.
+        let timeout = std::time::Duration::from_secs(self.config.timeout);
+        let deadline = start + timeout;
+
         if self.config.start_period > 0 {
             output::log_info(&format!(
                 "Waiting {}s before first check...",
                 self.config.start_period
             ));
-            std::thread::sleep(std::time::Duration::from_secs(self.config.start_period));
+            let start_period_dur = std::time::Duration::from_secs(self.config.start_period);
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            std::thread::sleep(start_period_dur.min(remaining));
         }
-
-        let timeout = std::time::Duration::from_secs(self.config.timeout);
-        let deadline = start + timeout;
 
         let mut last_error = String::new();
         for attempt in 0..retries {
@@ -625,6 +630,35 @@ mod tests {
         assert!(
             rm_cmd.contains("docker rm -f") || rm_cmd.contains("rm -f"),
             "expected 'docker rm -f' in cleanup command: {rm_cmd}"
+        );
+    }
+
+    // --- #232: start_period sleep must be capped at the remaining budget ------
+
+    #[test]
+    fn test_start_period_capped_at_timeout() {
+        // start_period=60 with timeout=1: the sleep must be capped so the whole
+        // check finishes in ~1s, not 60s.
+        // Two responses: docker run (ok) + docker rm -f (ok via guard drop).
+        let (ssh, _calls) = mock_ssh_client(vec![ok_response(), ok_response()]);
+        let config = ContainerHealthcheck {
+            image: "alpine".to_string(),
+            command: "true".to_string(),
+            network: None,
+            timeout: 1,
+            retries: 1,
+            interval: 0,
+            start_period: 60,
+        };
+        let runner = ContainerHealthcheckRunner::new(config, &ssh, "/app".to_string());
+        let wall_start = std::time::Instant::now();
+        let _result = runner.check().unwrap();
+        let elapsed = wall_start.elapsed().as_secs_f64();
+
+        // Allow generous headroom (3 s) to avoid flakiness on slow CI.
+        assert!(
+            elapsed < 3.0,
+            "start_period=60 should have been capped by timeout=1, took {elapsed:.2}s"
         );
     }
 }
