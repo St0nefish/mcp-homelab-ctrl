@@ -35,12 +35,23 @@ pub struct CommitStatus {
     pub target_url: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct GiteaConfig {
     pub base_url: String,
     pub owner: String,
     pub repo: String,
     pub token: String,
+}
+
+impl std::fmt::Debug for GiteaConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GiteaConfig")
+            .field("base_url", &self.base_url)
+            .field("owner", &self.owner)
+            .field("repo", &self.repo)
+            .field("token", &"***")
+            .finish()
+    }
 }
 
 impl GiteaConfig {
@@ -1229,5 +1240,26 @@ mod tests {
         let result = truncate_at_chars(&s, 140);
         assert_eq!(result.chars().count(), 140);
         assert!(std::str::from_utf8(result.as_bytes()).is_ok());
+    }
+
+    // ── GiteaConfig Debug redaction ───────────────────────────────────────────
+
+    #[test]
+    fn gitea_config_debug_redacts_token() {
+        let config = GiteaConfig {
+            base_url: "https://gitea.example.com".into(),
+            owner: "myorg".into(),
+            repo: "myrepo".into(),
+            token: "supersecrettoken".into(),
+        };
+        let debug_output = format!("{:?}", config);
+        assert!(
+            !debug_output.contains("supersecrettoken"),
+            "Debug output must not contain the raw token; got: {debug_output}"
+        );
+        assert!(
+            debug_output.contains("***"),
+            "Debug output must contain redaction marker '***'; got: {debug_output}"
+        );
     }
 }
