@@ -7,6 +7,17 @@ use crate::ssh::SshClient;
 
 use super::StorageManager;
 
+/// Shell-quote `s` for safe inclusion in a shell command.
+///
+/// Returns `Err(DeployerError::Btrfs)` if `s` contains a null byte or any other
+/// value that `shlex` refuses to quote — instead of silently falling back to
+/// the unquoted input (which could cause injection or misbehaviour).
+fn shell_quote(s: &str) -> Result<String, DeployerError> {
+    shlex::try_quote(s)
+        .map(|cow| cow.into_owned())
+        .map_err(|e| DeployerError::Btrfs(format!("shell_quote: cannot safely quote value: {e}")))
+}
+
 pub struct BtrfsManager<'a> {
     ssh: &'a SshClient,
     subvolumes: Vec<SubvolumeConfig>,
@@ -35,10 +46,8 @@ impl<'a> BtrfsManager<'a> {
         snapshot_suffix: &str,
     ) -> Result<String, DeployerError> {
         let snapshot_path = format!("{}/.snapshots/{}", subvolume.path, snapshot_suffix);
-        let src_quoted = shlex::try_quote(&subvolume.path)
-            .unwrap_or(std::borrow::Cow::Borrowed(&subvolume.path));
-        let dst_quoted =
-            shlex::try_quote(&snapshot_path).unwrap_or(std::borrow::Cow::Borrowed(&snapshot_path));
+        let src_quoted = shell_quote(&subvolume.path)?;
+        let dst_quoted = shell_quote(&snapshot_path)?;
         let cmd = format!("sudo btrfs subvolume snapshot -r {src_quoted} {dst_quoted}");
         self.ssh.run_remote(&cmd, true, true).map_err(|e| {
             DeployerError::Btrfs(format!("Failed to create snapshot {snapshot_path}: {e}"))
@@ -47,7 +56,7 @@ impl<'a> BtrfsManager<'a> {
     }
 
     fn subvolume_exists(&self, path: &str) -> Result<bool, DeployerError> {
-        let path_quoted = shlex::try_quote(path).unwrap_or(std::borrow::Cow::Borrowed(path));
+        let path_quoted = shell_quote(path)?;
         let cmd = format!("sudo btrfs subvolume show {path_quoted} 2>/dev/null");
         match self.ssh.run_remote(&cmd, true, false) {
             Ok(_) => Ok(true),
@@ -72,9 +81,8 @@ impl<'a> BtrfsManager<'a> {
             Some(pos) => (&glob[..pos], &glob[pos + 1..]),
             None => (".", glob),
         };
-        let dir_quoted = shlex::try_quote(dir).unwrap_or(std::borrow::Cow::Borrowed(dir));
-        let pattern_quoted =
-            shlex::try_quote(pattern).unwrap_or(std::borrow::Cow::Borrowed(pattern));
+        let dir_quoted = shell_quote(dir)?;
+        let pattern_quoted = shell_quote(pattern)?;
         let cmd =
             format!("find {dir_quoted} -maxdepth 1 -name {pattern_quoted} 2>/dev/null | head -1");
         match self.ssh.run_remote(&cmd, true, false) {
@@ -89,20 +97,16 @@ impl<'a> BtrfsManager<'a> {
     fn prepare_single_subvolume(&self, subvolume: &SubvolumeConfig) -> Result<(), DeployerError> {
         output::log_info(&format!("  Subvolume: {}", subvolume.path));
 
-        let path_quoted = shlex::try_quote(&subvolume.path)
-            .unwrap_or(std::borrow::Cow::Borrowed(&subvolume.path));
-        let owner_q = shlex::try_quote(&subvolume.owner)
-            .unwrap_or(std::borrow::Cow::Borrowed(&subvolume.owner));
-        let group_q = shlex::try_quote(&subvolume.group)
-            .unwrap_or(std::borrow::Cow::Borrowed(&subvolume.group));
+        let path_quoted = shell_quote(&subvolume.path)?;
+        let owner_q = shell_quote(&subvolume.owner)?;
+        let group_q = shell_quote(&subvolume.group)?;
 
         if self.subvolume_exists(&subvolume.path)? {
             output::log_info("    Subvolume already exists, validating...");
         } else {
             // Create parent directory
             if let Some(parent) = subvolume.path.rsplit_once('/') {
-                let parent_quoted =
-                    shlex::try_quote(parent.0).unwrap_or(std::borrow::Cow::Borrowed(parent.0));
+                let parent_quoted = shell_quote(parent.0)?;
                 self.ssh
                     .run_remote(&format!("sudo mkdir -p {parent_quoted}"), true, true)?;
             }
@@ -132,8 +136,7 @@ impl<'a> BtrfsManager<'a> {
         // was just created or already existed, so that snapshot() never fails on
         // pre-existing subvolumes that were added to config after initial deploy.
         let snapshots_dir = format!("{}/.snapshots", subvolume.path);
-        let snap_quoted =
-            shlex::try_quote(&snapshots_dir).unwrap_or(std::borrow::Cow::Borrowed(&snapshots_dir));
+        let snap_quoted = shell_quote(&snapshots_dir)?;
         self.ssh
             .run_remote(&format!("sudo mkdir -p {snap_quoted}"), true, true)?;
         self.ssh.run_remote(
@@ -155,8 +158,7 @@ impl<'a> BtrfsManager<'a> {
             )));
         }
 
-        let path_quoted = shlex::try_quote(&subvolume.path)
-            .unwrap_or(std::borrow::Cow::Borrowed(&subvolume.path));
+        let path_quoted = shell_quote(&subvolume.path)?;
         let cmd = format!("stat -c '%U\\t%G' {path_quoted} 2>/dev/null");
         if let Ok(output) = self.ssh.run_remote(&cmd, true, true) {
             let parts: Vec<&str> = output.trim().split('\t').collect();
@@ -189,8 +191,10 @@ impl<'a> BtrfsManager<'a> {
     /// Fix 3: prefix filtering is done entirely in Rust to avoid regex metacharacter injection.
     fn list_snapshots(&self, subvolume_path: &str, prefix: &str) -> Vec<String> {
         let snapshots_dir = format!("{subvolume_path}/.snapshots");
-        let snap_quoted =
-            shlex::try_quote(&snapshots_dir).unwrap_or(std::borrow::Cow::Borrowed(&snapshots_dir));
+        let snap_quoted = match shell_quote(&snapshots_dir) {
+            Ok(q) => q,
+            Err(_) => return Vec::new(),
+        };
 
         // `btrfs subvolume list -o <parent>` lists only direct children of <parent>.
         // `--sort=gen` orders by btree generation (creation order), but we rely on our
@@ -248,8 +252,7 @@ impl<'a> BtrfsManager<'a> {
     /// `reconstruct_abs_path` strips the correct prefix even when btrfs is mounted at
     /// a path other than `/`.
     fn delete_subvolume_tree(&self, root_path: &str) -> Result<(), DeployerError> {
-        let root_quoted =
-            shlex::try_quote(root_path).unwrap_or(std::borrow::Cow::Borrowed(root_path));
+        let root_quoted = shell_quote(root_path)?;
 
         // Fix #93: determine the actual mount point of the btrfs filesystem containing
         // root_path, so that rel_paths from `btrfs subvolume list` can be correctly
@@ -291,8 +294,7 @@ impl<'a> BtrfsManager<'a> {
 
         for rel_path in &nested {
             let abs_path = reconstruct_abs_path(root_path, rel_path, &mount_point);
-            let abs_quoted =
-                shlex::try_quote(&abs_path).unwrap_or(std::borrow::Cow::Borrowed(&abs_path));
+            let abs_quoted = shell_quote(&abs_path)?;
             let del_cmd = format!("sudo btrfs subvolume delete {abs_quoted}");
             if let Err(e) = self.ssh.run_remote(&del_cmd, true, true) {
                 output::log_warn(&format!(
@@ -345,8 +347,7 @@ impl<'a> BtrfsManager<'a> {
 
         // --- Fix 1: stale staging guard ---
         let old_path = format!("{subvolume_path}.old");
-        let old_quoted =
-            shlex::try_quote(&old_path).unwrap_or(std::borrow::Cow::Borrowed(&old_path));
+        let old_quoted = shell_quote(&old_path)?;
 
         if self.subvolume_exists(&old_path)? {
             return Err(DeployerError::Btrfs(format!(
@@ -366,17 +367,14 @@ impl<'a> BtrfsManager<'a> {
         // Generate a short nonce from the current timestamp to make the staging name unique.
         let nonce = Utc::now().format("%Y%m%dT%H%M%S%3f");
         let staging_path = format!("{subvolume_path}.new-{nonce}");
-        let staging_quoted =
-            shlex::try_quote(&staging_path).unwrap_or(std::borrow::Cow::Borrowed(&staging_path));
-        let subvol_quoted =
-            shlex::try_quote(subvolume_path).unwrap_or(std::borrow::Cow::Borrowed(subvolume_path));
+        let staging_quoted = shell_quote(&staging_path)?;
+        let subvol_quoted = shell_quote(subvolume_path)?;
 
         // The snapshot is read-only; after we move the live subvolume it will be under
         // {live}.old/.snapshots/{name}.  We need its path relative to where it lives *now*
         // to create the writable snapshot.
         let snapshot_full_path = format!("{subvolume_path}/.snapshots/{snapshot_name}");
-        let snap_quoted = shlex::try_quote(&snapshot_full_path)
-            .unwrap_or(std::borrow::Cow::Borrowed(&snapshot_full_path));
+        let snap_quoted = shell_quote(&snapshot_full_path)?;
 
         // Step 1: Create writable snapshot at staging path.
         self.ssh.run_remote(
@@ -1657,6 +1655,34 @@ ID 261 gen 46 top level 256 path data/myapp.old/.snapshots\n";
         assert!(
             cleanup_cmd.contains("/data/myapp/.snapshots/"),
             "compensating delete must target subvol 1's snapshot: {cleanup_cmd}"
+        );
+    }
+
+    // --- shell_quote ---
+
+    #[test]
+    fn test_shell_quote_null_byte_returns_err() {
+        let s = "path\x00with-null";
+        let result = shell_quote(s);
+        assert!(
+            result.is_err(),
+            "shell_quote must return Err for null-byte input, got: {result:?}"
+        );
+        let msg = result.unwrap_err().to_string();
+        assert!(
+            msg.contains("shell_quote"),
+            "error message should mention shell_quote: {msg}"
+        );
+    }
+
+    #[test]
+    fn test_shell_quote_normal_value_succeeds() {
+        let result = shell_quote("/data/my app/path");
+        assert!(result.is_ok(), "shell_quote must succeed for normal input");
+        let quoted = result.unwrap();
+        assert!(
+            quoted.contains("my app"),
+            "quoted output must preserve the value: {quoted}"
         );
     }
 }
