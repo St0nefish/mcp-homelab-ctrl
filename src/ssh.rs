@@ -37,12 +37,24 @@ impl CommandRunner for SystemCommandRunner {
             .stderr(Stdio::piped())
             .spawn()?;
 
-        if let Some(ref mut stdin) = child.stdin {
-            stdin.write_all(stdin_data.as_bytes())?;
-        }
-        drop(child.stdin.take());
+        // Spawn a thread to write stdin concurrently with wait_with_output's
+        // stdout/stderr drain.  Writing all data synchronously before calling
+        // wait_with_output can deadlock when the stdin pipe buffer fills before
+        // the reader threads start (issue #262).
+        let mut stdin = child.stdin.take().expect("stdin pipe");
+        let data_clone = stdin_data.as_bytes().to_vec();
+        let writer = std::thread::spawn(move || {
+            // stdin handle is dropped at end of closure, signalling EOF to the child
+            stdin.write_all(&data_clone)
+        });
 
-        child.wait_with_output()
+        let output = child.wait_with_output()?;
+
+        writer
+            .join()
+            .map_err(|_| std::io::Error::other("stdin writer thread panicked"))??;
+
+        Ok(output)
     }
 }
 
@@ -1991,6 +2003,32 @@ mod tests {
         assert!(
             !err_msg.contains(secret_path),
             "#44: error must not contain full remote path; got: {err_msg}"
+        );
+    }
+
+    // Issue #262: run_with_stdin must not deadlock when stdin data exceeds the
+    // pipe buffer.  Write 1 MB through a slow consumer to exercise concurrent
+    // drain of stdout/stderr and the stdin writer thread.
+    #[test]
+    #[cfg(unix)]
+    fn test_run_with_stdin_large_payload_no_deadlock() {
+        let runner = SystemCommandRunner;
+        let payload = "A".repeat(1024 * 1024); // 1 MB
+
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "sleep 0.1; cat > /dev/null"]);
+
+        let result = runner.run_with_stdin(&mut cmd, &payload);
+        assert!(
+            result.is_ok(),
+            "run_with_stdin deadlocked or errored on large payload: {:?}",
+            result.err()
+        );
+        let output = result.unwrap();
+        assert!(
+            output.status.success(),
+            "child process exited non-zero: {:?}",
+            output.status
         );
     }
 }
