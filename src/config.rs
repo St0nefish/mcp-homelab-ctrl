@@ -20,13 +20,24 @@ fn is_valid_zfs_name(s: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '/' | '-'))
 }
 
-/// ZFS property names must match `^[a-zA-Z0-9:._-]+$`.
-/// A colon is the namespace separator for user-defined properties (e.g. `org.freebsd:swap`).
-/// A dot separates domain components in the property namespace (e.g. `com.sun:auto-snapshot`).
+/// ZFS property names must match `^[a-zA-Z0-9][a-zA-Z0-9:._-]*$`.
+///
+/// The first character is restricted to `[a-zA-Z0-9]` so that a key cannot
+/// begin with `-` or `:`.  A leading `-` would be interpreted as a flag by
+/// `zfs get` when the key is interpolated into the command line; a leading `:`
+/// has no valid meaning in the ZFS property namespace.
+///
+/// Subsequent characters allow `:` (namespace separator, e.g. `org.freebsd:swap`),
+/// `.` (domain component separator, e.g. `com.sun:auto-snapshot`), `_`, and `-`.
 fn is_valid_zfs_property_key(s: &str) -> bool {
-    !s.is_empty()
-        && s.chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '.' | '_' | '-'))
+    let mut chars = s.chars();
+    match chars.next() {
+        None => false,
+        Some(first) => {
+            first.is_ascii_alphanumeric()
+                && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '.' | '_' | '-'))
+        }
+    }
 }
 
 fn is_valid_snapshot_prefix(s: &str) -> bool {
@@ -2992,5 +3003,55 @@ mod tests {
             err.contains("start_period"),
             "error should mention 'start_period': {err}"
         );
+    }
+
+    // --- is_valid_zfs_property_key ---
+
+    #[test]
+    fn test_zfs_property_key_empty_is_rejected() {
+        assert!(!is_valid_zfs_property_key(""));
+    }
+
+    #[test]
+    fn test_zfs_property_key_leading_dash_is_rejected() {
+        assert!(!is_valid_zfs_property_key("-H"));
+        assert!(!is_valid_zfs_property_key("-mountpoint"));
+        assert!(!is_valid_zfs_property_key("-"));
+    }
+
+    #[test]
+    fn test_zfs_property_key_leading_colon_is_rejected() {
+        assert!(!is_valid_zfs_property_key(":custom"));
+        assert!(!is_valid_zfs_property_key(":org.example:prop"));
+    }
+
+    #[test]
+    fn test_zfs_property_key_valid_builtin() {
+        assert!(is_valid_zfs_property_key("mountpoint"));
+        assert!(is_valid_zfs_property_key("compression"));
+        assert!(is_valid_zfs_property_key("quota"));
+    }
+
+    #[test]
+    fn test_zfs_property_key_valid_with_dash_suffix() {
+        assert!(is_valid_zfs_property_key("mountpoint-suffix"));
+        assert!(is_valid_zfs_property_key("com.sun:auto-snapshot"));
+    }
+
+    #[test]
+    fn test_zfs_property_key_valid_user_namespace() {
+        assert!(is_valid_zfs_property_key("org.freebsd:swap"));
+        assert!(is_valid_zfs_property_key("org.example:my_prop"));
+    }
+
+    #[test]
+    fn leading_dot_is_rejected() {
+        assert!(!is_valid_zfs_property_key(".prop"));
+    }
+
+    #[test]
+    fn single_alphanumeric_is_accepted() {
+        assert!(is_valid_zfs_property_key("a"));
+        assert!(is_valid_zfs_property_key("7"));
     }
 }
