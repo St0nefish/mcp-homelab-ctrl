@@ -394,7 +394,7 @@ impl<'a> DockerComposeClient<'a> {
         let override_path = format!("{}/{override_filename}", self.compose_dir);
 
         self.ssh
-            .write_remote_file(&override_yaml, &override_path, 0o644)?;
+            .write_remote_file(&override_yaml, &override_path, 0o600)?;
 
         let result = self.run(&Self::build_override_up_cmd(&override_filename)?, true);
 
@@ -945,6 +945,34 @@ mod tests {
         assert!(
             write_cmd.contains("install -m") && write_cmd.contains("/dev/stdin"),
             "expected install -m … /dev/stdin in write call: {write_cmd}"
+        );
+    }
+
+    // ── #249: rollback override file must be written owner-only (0o600) ─────────
+
+    #[test]
+    fn deploy_with_digests_override_file_written_mode_600() {
+        // The rollback compose-override file contains image refs and registry URLs
+        // that should not be world-readable.  Verify the `install -m` call uses 600,
+        // not 644.
+        let digest = ImageDigest {
+            service: "web".to_string(),
+            image_ref: "nginx:latest".to_string(),
+            digest: "sha256:abc".to_string(),
+        };
+        let (client, calls) = mock_ssh_client(vec![
+            ok(""), // write_remote_file
+            ok(""), // up -d
+            ok(""), // rm -f cleanup
+        ]);
+        compose_client(&client)
+            .deploy_with_digests(&[digest], &[])
+            .unwrap();
+        let recorded = calls.lock().unwrap();
+        let write_cmd = recorded[0].join(" ");
+        assert!(
+            write_cmd.contains("install -m 600"),
+            "rollback override must be written with mode 600; got: {write_cmd}"
         );
     }
 
