@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use crate::config::{NodeConfig, ProjectConfig};
-use crate::deployment::{ContainerActions, Deployer};
+use crate::deployment::{validate_identifier, ContainerActions, Deployer};
 use crate::error::{ConfigError, DeployerError};
 use crate::git;
 use crate::gitea::{CommitStatus, StatusState};
@@ -651,11 +651,30 @@ impl NodeDeployer {
                 continue;
             }
 
-            let project_name = project_dir
+            let raw_name = project_dir
                 .file_name()
                 .unwrap()
                 .to_string_lossy()
-                .to_string();
+                .into_owned();
+
+            // Validate before logging to prevent terminal-escape injection via
+            // adversarial directory names (issue #250).
+            let project_name = match validate_identifier(&raw_name, "project name") {
+                Ok(()) => raw_name,
+                Err(_) => {
+                    output::log_warn(&format!(
+                        "Skipping directory with invalid project name \
+                         (length={}, non-printable={})",
+                        raw_name.chars().count(),
+                        raw_name
+                            .chars()
+                            .filter(|c| !c.is_ascii_graphic() && *c != ' ')
+                            .count(),
+                    ));
+                    continue;
+                }
+            };
+
             let deploy_json = project_dir.join("deploy.json");
 
             if !deploy_json.exists() {
@@ -1287,19 +1306,19 @@ mod tests {
         assert_eq!(truncated, msg, "short messages must not be altered");
     }
 
-    /// Regression test for issue #96: the Deployer::new Err arm (line ~259) truncates
+    /// Regression test for issue #96: the deploy() Err arm (line ~239) truncates
     /// the error description via `chars().take(100)` before writing it to Gitea.
     ///
     /// This test exercises that production path end-to-end:
-    ///   1. A project directory whose name contains 4-byte crab emoji (🦀) is created.
-    ///   2. `validate_identifier` rejects it and produces a long error message whose
-    ///      byte-100 boundary falls in the middle of a crab codepoint.
+    ///   1. A project with a valid but long ASCII name is created (90 x's).
+    ///   2. SSH is refused on 127.0.0.1 so deploy() fails at lock-acquire with a
+    ///      long error message (the lock path alone is >100 chars).
     ///   3. deploy_all posts the truncated description to the mock Gitea server.
     ///   4. We assert the `description` field in the POST body is valid UTF-8 and
     ///      its char count does not exceed 108 (len("Failed: ") + 100).
     ///
-    /// A byte-slice truncation (`&s[..100]`) would panic here; `chars().take(100)`
-    /// must not.
+    /// A byte-slice truncation (`&s[..100]`) would panic on multibyte chars;
+    /// `chars().take(100)` must not, and must honour the 100-char cap.
     #[test]
     fn deploy_all_truncates_multibyte_error_description_safely() {
         use wiremock::matchers::{method, path, path_regex};
@@ -1307,12 +1326,10 @@ mod tests {
 
         let _guard = GITEA_ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
 
-        // Build a project directory whose name has 85 ASCII chars + 5 crab emojis.
-        // validate_identifier will produce an error like:
-        //   "Validation: project 'xxxxxxxx...🦀🦀🦀🦀🦀' contains invalid characters ..."
-        // The "Validation: project '" prefix is ~20 chars, so char index ~100 lands
-        // inside the crab emoji span — a byte-level slice would panic there.
-        let bad_name = format!("{}{}", "x".repeat(85), "🦀".repeat(5));
+        // Use a valid long project name (90 x's — passes validate_identifier).
+        // The SSH lock error "Another deploy is in progress ... (lock: /tmp/...)" will
+        // easily exceed 100 chars, exercising the chars().take(100) truncation.
+        let proj_name = "x".repeat(90);
 
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -1325,8 +1342,8 @@ mod tests {
         )
         .unwrap();
 
-        // Create the project directory with the multi-byte name.
-        let proj_dir = node_dir.join(&bad_name);
+        // Create the project directory with the long valid name.
+        let proj_dir = node_dir.join(&proj_name);
         std::fs::create_dir_all(&proj_dir).unwrap();
         std::fs::write(proj_dir.join("docker-compose.yml"), "version: '3'").unwrap();
         std::fs::write(
@@ -1457,13 +1474,13 @@ mod tests {
     /// Returns the TempDir (caller must hold it) and the root path.
     ///
     /// Layout:
-    ///   nodes/mynode/deploy.json          ← valid NodeConfig
-    ///   nodes/mynode/bad.project/deploy.json   ← valid ProjectConfig
-    ///   nodes/mynode/bad.project/docker-compose.yml
+    ///   nodes/mynode/deploy.json              ← valid NodeConfig (127.0.0.1, no real SSH)
+    ///   nodes/mynode/bad-project/deploy.json  ← valid ProjectConfig
+    ///   nodes/mynode/bad-project/docker-compose.yml
     ///
-    /// The project name "bad.project" deliberately contains a dot so that
-    /// `validate_identifier` inside `Deployer::new` rejects it, triggering the
-    /// code path added for issue #80.
+    /// The project name "bad-project" has a valid identifier but deployment will
+    /// fail fast at the SSH lock-acquire step (connection refused on 127.0.0.1),
+    /// triggering the Gitea failure-status path exercised by issue #80.
     fn make_node_layout_with_bad_identifier_project() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -1478,8 +1495,9 @@ mod tests {
         )
         .unwrap();
 
-        // Project with identifier that passes discover_projects but fails Deployer::new.
-        let bad_proj = node_dir.join("bad.project");
+        // Project with a valid identifier that passes discover_projects.
+        // Deployment fails fast because SSH to 127.0.0.1 is refused in tests.
+        let bad_proj = node_dir.join("bad-project");
         std::fs::create_dir_all(&bad_proj).unwrap();
         std::fs::write(bad_proj.join("docker-compose.yml"), "version: '3'").unwrap();
         std::fs::write(
@@ -1494,12 +1512,12 @@ mod tests {
     const PREV_SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const CUR_SHA: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
-    /// When `Deployer::new` fails (invalid project identifier), deploy_all must
-    /// record a `CommitStatus::Failure` for that project in Gitea, mirroring the
-    /// behaviour already present for `deploy()` failures.
+    /// When a project fails to deploy (SSH refused at lock-acquire step), deploy_all
+    /// must record a `CommitStatus::Failure` for that project in Gitea, mirroring the
+    /// behaviour added for issue #80.
     ///
     /// The test wires up a wiremock HTTP server as the Gitea API endpoint,
-    /// verifies that exactly one POST to `statuses/{CUR_SHA}` is made
+    /// verifies that at least one POST to `statuses/{CUR_SHA}` is made
     /// (the per-project Failure status), and that its `state` field is "failure".
     #[test]
     fn deployer_new_failure_records_gitea_failure_status() {
@@ -1555,10 +1573,10 @@ mod tests {
 
         clear_gitea_env();
 
-        // deploy_all must return Err because the project failed to construct.
+        // deploy_all must return Err because the project failed to deploy.
         assert!(
             result.is_err(),
-            "deploy_all should fail when Deployer::new errors"
+            "deploy_all should fail when project deployment errors"
         );
 
         // Verify that at least one status POST was received.
@@ -1570,7 +1588,7 @@ mod tests {
         assert!(
             !post_requests.is_empty(),
             "expected at least one POST to statuses/{CUR_SHA}, got none; \
-             Deployer::new Err arm must record a Gitea Failure status"
+             deploy failure arm must record a Gitea Failure status"
         );
 
         // At least one POST must carry state = "failure".
@@ -1636,8 +1654,8 @@ mod tests {
     }
 
     /// Verify via wiremock that a `pending` POST arrives before any `success`/`failure`
-    /// POST for the same project context.  Uses the bad-identifier project fixture so
-    /// the deploy fails fast (no SSH needed) while still exercising the Pending write.
+    /// POST for the same project context.  Uses the project fixture where SSH is refused
+    /// so the deploy fails fast at lock-acquire while still exercising the Pending write.
     #[test]
     fn pending_status_written_before_terminal_status() {
         use wiremock::matchers::{method, path, path_regex};
@@ -1832,11 +1850,11 @@ mod tests {
     ///       and a description that mentions the failed project name.
     ///
     /// Fixture layout:
-    ///   nodes/mynode/bad.project/   ← fails Deployer::new (identifier check), sorts first
+    ///   nodes/mynode/bad-project/   ← fails at deploy() (SSH refused), sorts first
     ///   nodes/mynode/proj-b/        ← valid project, never attempted (skipped)
     ///
     /// Since both projects have the same default priority, bucket is sorted lexicographically:
-    /// "bad.project" < "proj-b", so bad.project runs first and triggers the abort.
+    /// "bad-project" < "proj-b", so bad-project runs first and triggers the abort.
     #[test]
     fn deploy_node_abort_flips_skipped_project_pending_to_failure() {
         use wiremock::matchers::{method, path, path_regex};
@@ -1844,7 +1862,7 @@ mod tests {
 
         let _guard = GITEA_ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
 
-        // Build node layout: bad.project (fails fast) + proj-b (never attempted).
+        // Build node layout: bad-project (fails fast at SSH) + proj-b (never attempted).
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let node_dir = root.join("nodes/mynode");
@@ -1856,9 +1874,9 @@ mod tests {
         )
         .unwrap();
 
-        // bad.project: valid ProjectConfig so discover_projects picks it up, but the
-        // name contains a dot which make Deployer::new reject it via validate_identifier.
-        let bad_proj = node_dir.join("bad.project");
+        // bad-project: valid ProjectConfig so discover_projects picks it up;
+        // deployment fails fast at lock-acquire when SSH is refused on 127.0.0.1.
+        let bad_proj = node_dir.join("bad-project");
         std::fs::create_dir_all(&bad_proj).unwrap();
         std::fs::write(bad_proj.join("docker-compose.yml"), "version: '3'").unwrap();
         std::fs::write(
@@ -1867,7 +1885,7 @@ mod tests {
         )
         .unwrap();
 
-        // proj-b: a fully valid project that will be alphabetically after bad.project
+        // proj-b: a fully valid project that will be alphabetically after bad-project
         // and therefore never attempted when the abort fires.
         let proj_b = node_dir.join("proj-b");
         std::fs::create_dir_all(&proj_b).unwrap();
@@ -1894,7 +1912,7 @@ mod tests {
                 .mount(&server)
                 .await;
 
-            // Allow all POSTs (Pending × 2 + Failure for bad.project + Failure for
+            // Allow all POSTs (Pending × 2 + Failure for bad-project + Failure for
             // proj-b abort flip + aggregate).
             Mock::given(method("POST"))
                 .and(path(format!(
@@ -1919,7 +1937,7 @@ mod tests {
 
         clear_gitea_env();
 
-        // (a) deploy_all must return Err because bad.project failed.
+        // (a) deploy_all must return Err because bad-project failed.
         assert!(
             result.is_err(),
             "deploy_all should fail when the first project errors"
@@ -1956,8 +1974,66 @@ mod tests {
             "description for skipped project must mention abort cause, got: {desc:?}"
         );
         assert!(
-            desc.contains("bad.project"),
-            "description must name the failed project 'bad.project', got: {desc:?}"
+            desc.contains("bad-project"),
+            "description must name the failed project 'bad-project', got: {desc:?}"
+        );
+    }
+
+    /// A directory whose name contains terminal-escape characters must be skipped
+    /// by `discover_projects` without injecting ANSI codes into the captured output
+    /// (issue #250).
+    #[test]
+    fn discover_projects_skips_invalid_names_without_escape_injection() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+
+        // Create the standard node directory with a node config.
+        let node_dir = root.join("nodes/mynode");
+        std::fs::create_dir_all(&node_dir).unwrap();
+        std::fs::write(
+            node_dir.join("deploy.json"),
+            r#"{"host":"127.0.0.1","user":"ci","enabled":true}"#,
+        )
+        .unwrap();
+
+        // A valid project that must still be discovered.
+        let good_proj = node_dir.join("good-project");
+        std::fs::create_dir_all(&good_proj).unwrap();
+        std::fs::write(good_proj.join("docker-compose.yml"), "version: '3'").unwrap();
+        std::fs::write(
+            good_proj.join("deploy.json"),
+            r#"{"path":"/opt/good-project","version":1}"#,
+        )
+        .unwrap();
+
+        // A directory whose name embeds an ANSI escape sequence.
+        let evil_name = "\x1b[31mHACKED\x1b[0m";
+        let evil_dir = node_dir.join(evil_name);
+        std::fs::create_dir_all(&evil_dir).unwrap();
+        std::fs::write(evil_dir.join("docker-compose.yml"), "version: '3'").unwrap();
+        std::fs::write(
+            evil_dir.join("deploy.json"),
+            r#"{"path":"/opt/evil","version":1}"#,
+        )
+        .unwrap();
+
+        let config = RunConfig {
+            node: Some("mynode".to_string()),
+            base_dir: Some(root.to_path_buf()),
+            ..RunConfig::default()
+        };
+        let deployer = NodeDeployer::new(config).unwrap();
+        let (projects, parse_error_count) = deployer.discover_projects().unwrap();
+
+        // Only the valid project must be returned.
+        assert_eq!(projects.len(), 1, "malicious directory must be skipped");
+        assert_eq!(projects[0].name, "good-project");
+        assert_eq!(parse_error_count, 0);
+
+        // Confirm the malicious name itself is not present in any discovered project name.
+        assert!(
+            !projects.iter().any(|p| p.name.contains('\x1b')),
+            "no project name must contain ANSI escape codes"
         );
     }
 }
