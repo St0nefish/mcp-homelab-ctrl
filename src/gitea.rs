@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::DeployerError;
 use crate::git;
+use crate::output;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -256,68 +257,102 @@ impl HttpGiteaClient {
 
     pub fn get_statuses(&self, sha: &str) -> Result<HashMap<String, CommitStatus>, DeployerError> {
         validate_sha(sha)?;
-        let url = self.api_url(&format!("commits/{sha}/status"));
+        let base_url = self.api_url(&format!("commits/{sha}/status"));
 
-        with_retry(|| {
-            let response =
-                self.client.get(&url).send().map_err(|e| {
+        // Gitea paginates commit statuses with a default limit of 20.  We
+        // paginate with limit=50 until the server returns fewer items than the
+        // limit, indicating there are no more pages.
+        const PAGE_LIMIT: usize = 50;
+        // 20 pages × 50 items = 1 000 status contexts.  No real project should
+        // ever approach this; hitting the cap almost certainly indicates a bug
+        // or a runaway loop, so we warn loudly and stop.
+        const MAX_PAGES: u32 = 20;
+
+        // Gitea returns statuses newest-first; or_insert keeps the first
+        // (newest) occurrence when a context appears more than once across pages.
+        let mut statuses: HashMap<String, CommitStatus> = HashMap::new();
+        let mut page: u32 = 1;
+
+        loop {
+            if page > MAX_PAGES {
+                output::log_warn(&format!(
+                    "get_statuses: reached MAX_PAGES ({MAX_PAGES}) for SHA {sha}; \
+                     stopping pagination early — this is unexpectedly large and may \
+                     indicate a problem"
+                ));
+                break;
+            }
+            let url = format!("{base_url}?limit={PAGE_LIMIT}&page={page}");
+            let page_items = with_retry(|| {
+                let response = self.client.get(&url).send().map_err(|e| {
                     DeployerError::Gitea(format!("Failed to get commit statuses: {e}"))
                 })?;
 
-            if !response.status().is_success() {
-                return Err(DeployerError::Gitea(format!(
-                    "Failed to get commit statuses: HTTP {}",
-                    response.status()
-                )));
-            }
+                if !response.status().is_success() {
+                    return Err(DeployerError::Gitea(format!(
+                        "Failed to get commit statuses: HTTP {}",
+                        response.status()
+                    )));
+                }
 
-            let data: serde_json::Value = response
-                .json()
-                .map_err(|e| DeployerError::Gitea(format!("Failed to parse response: {e}")))?;
+                let data: serde_json::Value = response
+                    .json()
+                    .map_err(|e| DeployerError::Gitea(format!("Failed to parse response: {e}")))?;
 
-            // Gitea returns statuses newest-first; or_insert_with keeps the first
-            // (newest) occurrence when a context appears more than once.
-            let mut statuses = HashMap::new();
-            if let Some(status_array) = data.get("statuses").and_then(|s| s.as_array()) {
-                for status in status_array {
-                    let context = status
-                        .get("context")
-                        .and_then(|c| c.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    if !context.is_empty() {
-                        let state_str = status
-                            .get("state")
-                            .and_then(|s| s.as_str())
-                            .unwrap_or("pending");
-                        let state = match state_str {
-                            "success" => StatusState::Success,
-                            "failure" => StatusState::Failure,
-                            "error" => StatusState::Error,
-                            _ => StatusState::Pending,
-                        };
-
-                        statuses
-                            .entry(context.clone())
-                            .or_insert_with(|| CommitStatus {
-                                context,
-                                state,
-                                description: status
-                                    .get("description")
-                                    .and_then(|d| d.as_str())
-                                    .unwrap_or("")
-                                    .to_string(),
-                                target_url: status
-                                    .get("target_url")
-                                    .and_then(|u| u.as_str())
-                                    .map(|s| s.to_string()),
-                            });
+                let mut page_statuses: Vec<(String, CommitStatus)> = Vec::new();
+                if let Some(status_array) = data.get("statuses").and_then(|s| s.as_array()) {
+                    for status in status_array {
+                        let context = status
+                            .get("context")
+                            .and_then(|c| c.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        if !context.is_empty() {
+                            let state_str = status
+                                .get("state")
+                                .and_then(|s| s.as_str())
+                                .unwrap_or("pending");
+                            let state = match state_str {
+                                "success" => StatusState::Success,
+                                "failure" => StatusState::Failure,
+                                "error" => StatusState::Error,
+                                _ => StatusState::Pending,
+                            };
+                            page_statuses.push((
+                                context.clone(),
+                                CommitStatus {
+                                    context,
+                                    state,
+                                    description: status
+                                        .get("description")
+                                        .and_then(|d| d.as_str())
+                                        .unwrap_or("")
+                                        .to_string(),
+                                    target_url: status
+                                        .get("target_url")
+                                        .and_then(|u| u.as_str())
+                                        .map(|s| s.to_string()),
+                                },
+                            ));
+                        }
                     }
                 }
+                Ok(page_statuses)
+            })?;
+
+            let item_count = page_items.len();
+            for (ctx, cs) in page_items {
+                statuses.entry(ctx).or_insert(cs);
             }
 
-            Ok(statuses)
-        })
+            // Fewer items than the limit means this was the last page.
+            if item_count < PAGE_LIMIT {
+                break;
+            }
+            page += 1;
+        }
+
+        Ok(statuses)
     }
 
     pub fn set_status(
@@ -431,6 +466,10 @@ impl HttpGiteaClient {
         cwd: Option<&Path>,
     ) -> Result<Option<String>, DeployerError> {
         let mut current_sha = starting_sha.to_string();
+        // Track consecutive API errors so we bail early instead of hammering a
+        // broken/misconfigured endpoint for the full max_commits budget.
+        let mut consecutive_errors: u32 = 0;
+        const MAX_CONSECUTIVE_ERRORS: u32 = 3;
 
         for _ in 0..max_commits {
             let parent_sha = match git::get_parent_sha(&current_sha, cwd)? {
@@ -440,14 +479,26 @@ impl HttpGiteaClient {
 
             match self.get_statuses(&parent_sha) {
                 Ok(statuses) => {
+                    consecutive_errors = 0;
                     if let Some(status) = statuses.get(context) {
                         if status.state == StatusState::Success {
                             return Ok(Some(parent_sha));
                         }
                     }
                 }
-                Err(_) => {
-                    // API error - skip and continue
+                Err(e) => {
+                    consecutive_errors += 1;
+                    output::log_warn(&format!(
+                        "Gitea API error fetching status for {parent_sha}: {e} \
+                        (consecutive errors: {consecutive_errors}/{MAX_CONSECUTIVE_ERRORS})"
+                    ));
+                    if consecutive_errors >= MAX_CONSECUTIVE_ERRORS {
+                        output::log_warn(
+                            "Aborting rollback target search: too many consecutive Gitea API \
+                            errors — check GITEA_TOKEN and GITEA_URL",
+                        );
+                        return Ok(None);
+                    }
                 }
             }
 
@@ -1264,6 +1315,221 @@ mod tests {
         let result = truncate_at_chars(&s, 140);
         assert_eq!(result.chars().count(), 140);
         assert!(std::str::from_utf8(result.as_bytes()).is_ok());
+    }
+
+    // ── get_statuses pagination (#236) ───────────────────────────────────────
+
+    /// Build a JSON status object for use in pagination tests.
+    fn make_status_json(context: &str) -> serde_json::Value {
+        serde_json::json!({
+            "context": context,
+            "state": "success",
+            "description": "ok",
+            "target_url": null
+        })
+    }
+
+    #[test]
+    fn get_statuses_paginates_when_first_page_is_full() {
+        // Arrange: page 1 returns exactly 50 items (PAGE_LIMIT), page 2 returns 1.
+        // The combined result must contain all 51 unique contexts.
+        use wiremock::matchers::query_param;
+
+        let (rt, server) = start_mock_server();
+        let sha = "aabbccddeeff00112233445566778899aabbccdd";
+        let status_path = format!("/api/v1/repos/test-owner/test-repo/commits/{sha}/status");
+
+        // Build 50 unique context names for page 1 and 1 for page 2.
+        let page1_statuses: Vec<_> = (0..50)
+            .map(|i| make_status_json(&format!("deploy/node/svc{i:02}")))
+            .collect();
+        let page2_statuses: Vec<_> = vec![make_status_json("deploy/node/svc_extra")];
+
+        rt.block_on(async {
+            // Page 1: exactly PAGE_LIMIT items → triggers a second request.
+            Mock::given(method("GET"))
+                .and(path(&status_path))
+                .and(query_param("page", "1"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({ "statuses": page1_statuses })),
+                )
+                .mount(&server)
+                .await;
+
+            // Page 2: fewer than PAGE_LIMIT items → stops pagination.
+            Mock::given(method("GET"))
+                .and(path(&status_path))
+                .and(query_param("page", "2"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({ "statuses": page2_statuses })),
+                )
+                .mount(&server)
+                .await;
+        });
+
+        let client = make_client(&server);
+        let statuses = client.get_statuses(sha).expect("should succeed");
+
+        assert_eq!(
+            statuses.len(),
+            51,
+            "must collect all 50+1 statuses across pages"
+        );
+        assert!(
+            statuses.contains_key("deploy/node/svc_extra"),
+            "second-page context must be present"
+        );
+        assert!(
+            statuses.contains_key("deploy/node/svc00"),
+            "first-page context must be present"
+        );
+    }
+
+    #[test]
+    fn get_statuses_does_not_paginate_when_first_page_is_partial() {
+        // A page with fewer than 50 items must not trigger a second request.
+        let (rt, server) = start_mock_server();
+        let sha = "aabbccddeeff00112233445566778899aabbccdd";
+
+        rt.block_on(async {
+            Mock::given(method("GET"))
+                .and(path_regex(r"/api/v1/repos/.+/.+/commits/.+/status"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "statuses": [make_status_json("deploy/node/only")]
+                })))
+                .expect(1) // exactly one request
+                .mount(&server)
+                .await;
+        });
+
+        let client = make_client(&server);
+        let statuses = client.get_statuses(sha).expect("should succeed");
+        assert_eq!(statuses.len(), 1);
+        rt.block_on(server.verify());
+    }
+
+    // ── find_last_successful_sha error handling (#237) ────────────────────────
+
+    /// Create a temp git repo with `n` commits and return (dir, vec_of_shas)
+    /// where vec_of_shas[0] is HEAD and vec_of_shas[n-1] is the oldest.
+    fn make_multi_commit_repo(n: usize) -> (tempfile::TempDir, Vec<String>) {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(p)
+                .output()
+                .unwrap()
+        };
+        git(&["init"]);
+        git(&["config", "user.email", "test@test.com"]);
+        git(&["config", "user.name", "Test"]);
+
+        let mut shas = Vec::new();
+        for i in 0..n {
+            std::fs::write(p.join("f.txt"), format!("v{i}")).unwrap();
+            git(&["add", "."]);
+            git(&[
+                "commit",
+                "--allow-empty-message",
+                "-m",
+                &format!("commit {i}"),
+            ]);
+            let sha = String::from_utf8(git(&["rev-parse", "HEAD"]).stdout)
+                .unwrap()
+                .trim()
+                .to_string();
+            shas.push(sha);
+        }
+        // Reverse so index 0 is HEAD (newest).
+        shas.reverse();
+        (dir, shas)
+    }
+
+    #[test]
+    fn find_last_successful_sha_bails_after_3_consecutive_errors() {
+        // Arrange: server always returns 401 — every get_statuses call fails.
+        // After 3 consecutive errors the function must return Ok(None) rather
+        // than exhausting all commits.
+        let (dir, shas) = make_multi_commit_repo(5);
+        let head_sha = &shas[0];
+
+        let (rt, server) = start_mock_server();
+        rt.block_on(async {
+            Mock::given(method("GET"))
+                .and(path_regex(r"/api/v1/repos/.+/.+/commits/.+/status"))
+                .respond_with(ResponseTemplate::new(401))
+                // Exactly 3 requests are expected: one per SHA lookup until the
+                // consecutive-error bail-out.  `with_retry` does NOT retry 4xx
+                // responses (only 5xx / connection errors), so each 401 produces
+                // exactly one HTTP request with no multiplier from retry logic.
+                .expect(3)
+                .mount(&server)
+                .await;
+        });
+
+        let client = make_client(&server);
+        let result = client
+            .find_last_successful_sha("deploy/node", head_sha, 10, Some(dir.path()))
+            .expect("should return Ok(None), not Err");
+
+        assert_eq!(
+            result, None,
+            "should bail out with None after 3 consecutive errors"
+        );
+        rt.block_on(server.verify());
+    }
+
+    #[test]
+    fn find_last_successful_sha_resets_error_counter_on_success() {
+        // One error on shas[1], then success on shas[2] — must return Some(shas[2]).
+        // Uses .with_priority(1) on the specific success mock so it takes
+        // precedence over the lower-priority (5) catch-all 401 mock.
+        let (dir, shas) = make_multi_commit_repo(4);
+        let head_sha = &shas[0];
+        // Query order: get_statuses(shas[1]) → 401, get_statuses(shas[2]) → success.
+
+        let (rt, server) = start_mock_server();
+        let success_path = format!(
+            "/api/v1/repos/test-owner/test-repo/commits/{}/status",
+            shas[2]
+        );
+        rt.block_on(async {
+            // Catch-all: default priority 5 — lowest precedence.
+            Mock::given(method("GET"))
+                .and(path_regex(r"/api/v1/repos/.+/.+/commits/.+/status"))
+                .respond_with(ResponseTemplate::new(401))
+                .mount(&server)
+                .await;
+            // Specific success mock: priority 1 — highest precedence.
+            Mock::given(method("GET"))
+                .and(path(&success_path))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "statuses": [{
+                        "context": "deploy/node",
+                        "state": "success",
+                        "description": "ok",
+                        "target_url": null
+                    }]
+                })))
+                .with_priority(1)
+                .mount(&server)
+                .await;
+        });
+
+        let client = make_client(&server);
+        let result = client
+            .find_last_successful_sha("deploy/node", head_sha, 10, Some(dir.path()))
+            .expect("should return Ok");
+
+        assert_eq!(
+            result,
+            Some(shas[2].clone()),
+            "should find the successful SHA after recovering from errors"
+        );
     }
 
     // ── GiteaConfig Debug redaction ───────────────────────────────────────────
