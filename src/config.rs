@@ -51,6 +51,25 @@ fn is_valid_octal_mode(s: &str) -> bool {
     (bytes.len() == 3 || bytes.len() == 4) && bytes.iter().all(|&b| (b'0'..=b'7').contains(&b))
 }
 
+/// Validate a Unix username or group name.
+///
+/// Accepts the POSIX portable character set for user names (`[A-Za-z0-9._-]`)
+/// plus a maximum length of 32 characters (the Linux `useradd` default limit).
+///
+/// Leading dots are rejected because `useradd` refuses them and they would
+/// create hidden-file-like entries in `/home`.  Colons are explicitly excluded
+/// so that `"root:backdoor"` is caught before being interpolated into `chown`.
+fn is_valid_unix_username(s: &str) -> bool {
+    if s.is_empty() || s.len() > 32 {
+        return false;
+    }
+    if s.starts_with('.') {
+        return false;
+    }
+    s.chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+}
+
 /// Returns `true` if the path contains any `..` (`Component::ParentDir`) components.
 ///
 /// Used by every absolute-path validator to block traversal attacks such as
@@ -237,17 +256,25 @@ impl DatasetConfig {
             ))
             .into());
         }
-        // Mirror SubvolumeConfig: owner/group must not be empty (empty strings
-        // produce silent `chown :` commands that silently succeed on some systems).
-        if self.owner.is_empty() {
-            return Err(
-                ConfigError::Validation("datasets[].owner must not be empty".into()).into(),
-            );
+        // Fix #245: owner/group must match the POSIX portable user-name character
+        // set.  This catches "root:backdoor", unicode homoglyphs, and other inputs
+        // that would either produce a misleading chown error at runtime or silently
+        // target the wrong account.
+        if !is_valid_unix_username(&self.owner) {
+            return Err(ConfigError::Validation(format!(
+                "datasets[].owner {:?} is invalid: must match [A-Za-z0-9._-]+ \
+                 (max 32 chars, no leading dot)",
+                self.owner
+            ))
+            .into());
         }
-        if self.group.is_empty() {
-            return Err(
-                ConfigError::Validation("datasets[].group must not be empty".into()).into(),
-            );
+        if !is_valid_unix_username(&self.group) {
+            return Err(ConfigError::Validation(format!(
+                "datasets[].group {:?} is invalid: must match [A-Za-z0-9._-]+ \
+                 (max 32 chars, no leading dot)",
+                self.group
+            ))
+            .into());
         }
         // #137: validate property keys — they are interpolated into shell commands at
         // runtime, so restrict to the set ZFS accepts: [a-zA-Z0-9:_-]+.
@@ -311,15 +338,22 @@ impl SubvolumeConfig {
             ))
             .into());
         }
-        if self.owner.is_empty() {
-            return Err(
-                ConfigError::Validation("subvolumes[].owner must not be empty".into()).into(),
-            );
+        // Fix #245: owner/group character-class validation.
+        if !is_valid_unix_username(&self.owner) {
+            return Err(ConfigError::Validation(format!(
+                "subvolumes[].owner {:?} is invalid: must match [A-Za-z0-9._-]+ \
+                 (max 32 chars, no leading dot)",
+                self.owner
+            ))
+            .into());
         }
-        if self.group.is_empty() {
-            return Err(
-                ConfigError::Validation("subvolumes[].group must not be empty".into()).into(),
-            );
+        if !is_valid_unix_username(&self.group) {
+            return Err(ConfigError::Validation(format!(
+                "subvolumes[].group {:?} is invalid: must match [A-Za-z0-9._-]+ \
+                 (max 32 chars, no leading dot)",
+                self.group
+            ))
+            .into());
         }
         Ok(())
     }
@@ -367,6 +401,23 @@ impl DirectoryConfig {
             return Err(ConfigError::Validation(format!(
                 "directories[].mode {:?} is invalid: must match ^[0-7]{{3,4}}$",
                 self.mode
+            ))
+            .into());
+        }
+        // Fix #245: owner/group character-class validation.
+        if !is_valid_unix_username(&self.owner) {
+            return Err(ConfigError::Validation(format!(
+                "directories[].owner {:?} is invalid: must match [A-Za-z0-9._-]+ \
+                 (max 32 chars, no leading dot)",
+                self.owner
+            ))
+            .into());
+        }
+        if !is_valid_unix_username(&self.group) {
+            return Err(ConfigError::Validation(format!(
+                "directories[].group {:?} is invalid: must match [A-Za-z0-9._-]+ \
+                 (max 32 chars, no leading dot)",
+                self.group
             ))
             .into());
         }
@@ -3053,5 +3104,373 @@ mod tests {
     fn single_alphanumeric_is_accepted() {
         assert!(is_valid_zfs_property_key("a"));
         assert!(is_valid_zfs_property_key("7"));
+    }
+
+    // =====================================================================
+    // #245 — owner/group character-class validation
+    // =====================================================================
+
+    // --- is_valid_unix_username unit tests ---
+
+    #[test]
+    fn test_unix_username_simple_name_is_valid() {
+        assert!(is_valid_unix_username("deploy"));
+    }
+
+    #[test]
+    fn test_unix_username_alphanumeric_underscore_dot_is_valid() {
+        assert!(is_valid_unix_username("dep_loy.123"));
+    }
+
+    #[test]
+    fn test_unix_username_numeric_uid_is_valid() {
+        // Numeric UIDs like "999" are common for container service accounts.
+        assert!(is_valid_unix_username("999"));
+    }
+
+    #[test]
+    fn test_unix_username_root_is_valid() {
+        assert!(is_valid_unix_username("root"));
+    }
+
+    #[test]
+    fn test_unix_username_hyphen_is_valid() {
+        assert!(is_valid_unix_username("www-data"));
+    }
+
+    #[test]
+    fn test_unix_username_empty_is_invalid() {
+        assert!(!is_valid_unix_username(""));
+    }
+
+    #[test]
+    fn test_unix_username_colon_injection_is_invalid() {
+        // "root:backdoor" must be rejected — colon is the chown group separator.
+        assert!(!is_valid_unix_username("root:backdoor"));
+    }
+
+    #[test]
+    fn test_unix_username_space_is_invalid() {
+        assert!(!is_valid_unix_username("bad user"));
+    }
+
+    #[test]
+    fn test_unix_username_leading_dot_is_invalid() {
+        // useradd rejects leading dots; we do the same.
+        assert!(!is_valid_unix_username(".hidden"));
+    }
+
+    #[test]
+    fn test_unix_username_unicode_homoglyph_is_invalid() {
+        // Cyrillic 'а' (U+0430) looks like ASCII 'a' but is not ASCII-alphanumeric.
+        assert!(!is_valid_unix_username("rоot")); // contains U+043E (Cyrillic о)
+    }
+
+    #[test]
+    fn test_unix_username_oversized_is_invalid() {
+        // 33-char name exceeds the 32-char Linux limit.
+        let long = "a".repeat(33);
+        assert!(!is_valid_unix_username(&long));
+    }
+
+    #[test]
+    fn test_unix_username_max_length_is_valid() {
+        let exactly_32 = "a".repeat(32);
+        assert!(is_valid_unix_username(&exactly_32));
+    }
+
+    // --- DatasetConfig owner/group charset validation ---
+
+    #[test]
+    fn test_dataset_owner_colon_injection_is_invalid() {
+        let ds = DatasetConfig {
+            name: "pool/app".into(),
+            mountpoint: "/pool/app".into(),
+            owner: "root:backdoor".into(),
+            group: "root".into(),
+            properties: Default::default(),
+        };
+        let err = ds.validate().unwrap_err().to_string();
+        assert!(err.contains("owner"), "error should mention 'owner': {err}");
+        assert!(
+            err.contains("root:backdoor"),
+            "error should quote the bad value: {err}"
+        );
+    }
+
+    #[test]
+    fn test_dataset_group_colon_injection_is_invalid() {
+        let ds = DatasetConfig {
+            name: "pool/app".into(),
+            mountpoint: "/pool/app".into(),
+            owner: "root".into(),
+            group: "root:backdoor".into(),
+            properties: Default::default(),
+        };
+        let err = ds.validate().unwrap_err().to_string();
+        assert!(err.contains("group"), "error should mention 'group': {err}");
+    }
+
+    #[test]
+    fn test_dataset_owner_unicode_is_invalid() {
+        let ds = DatasetConfig {
+            name: "pool/app".into(),
+            mountpoint: "/pool/app".into(),
+            owner: "rоot".into(), // Cyrillic о
+            group: "root".into(),
+            properties: Default::default(),
+        };
+        let err = ds.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("owner"),
+            "unicode homoglyph in owner should be rejected: {err}"
+        );
+    }
+
+    #[test]
+    fn test_dataset_owner_leading_dot_is_invalid() {
+        let ds = DatasetConfig {
+            name: "pool/app".into(),
+            mountpoint: "/pool/app".into(),
+            owner: ".hidden".into(),
+            group: "root".into(),
+            properties: Default::default(),
+        };
+        let err = ds.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("owner"),
+            "leading-dot owner should be rejected: {err}"
+        );
+    }
+
+    #[test]
+    fn test_dataset_owner_oversized_is_invalid() {
+        let ds = DatasetConfig {
+            name: "pool/app".into(),
+            mountpoint: "/pool/app".into(),
+            owner: "a".repeat(33),
+            group: "root".into(),
+            properties: Default::default(),
+        };
+        let err = ds.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("owner"),
+            "oversized owner should be rejected: {err}"
+        );
+    }
+
+    #[test]
+    fn test_dataset_valid_owner_and_group_pass() {
+        let ds = DatasetConfig {
+            name: "pool/app".into(),
+            mountpoint: "/pool/app".into(),
+            owner: "dep_loy.123".into(),
+            group: "www-data".into(),
+            properties: Default::default(),
+        };
+        assert!(ds.validate().is_ok());
+    }
+
+    // --- SubvolumeConfig owner/group charset validation ---
+
+    #[test]
+    fn test_subvolume_owner_colon_injection_is_invalid() {
+        let sv = SubvolumeConfig {
+            path: "/btrfs/app".into(),
+            owner: "root:backdoor".into(),
+            group: "root".into(),
+        };
+        let err = sv.validate().unwrap_err().to_string();
+        assert!(err.contains("owner"), "error should mention 'owner': {err}");
+    }
+
+    #[test]
+    fn test_subvolume_group_colon_injection_is_invalid() {
+        let sv = SubvolumeConfig {
+            path: "/btrfs/app".into(),
+            owner: "root".into(),
+            group: "root:backdoor".into(),
+        };
+        let err = sv.validate().unwrap_err().to_string();
+        assert!(err.contains("group"), "error should mention 'group': {err}");
+    }
+
+    #[test]
+    fn test_subvolume_owner_unicode_is_invalid() {
+        let sv = SubvolumeConfig {
+            path: "/btrfs/app".into(),
+            owner: "rоot".into(), // Cyrillic о
+            group: "root".into(),
+        };
+        let err = sv.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("owner"),
+            "unicode homoglyph in subvolume owner should be rejected: {err}"
+        );
+    }
+
+    #[test]
+    fn test_subvolume_owner_oversized_is_invalid() {
+        let sv = SubvolumeConfig {
+            path: "/btrfs/app".into(),
+            owner: "a".repeat(33),
+            group: "root".into(),
+        };
+        let err = sv.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("owner"),
+            "oversized subvolume owner should be rejected: {err}"
+        );
+    }
+
+    #[test]
+    fn test_subvolume_valid_owner_and_group_pass() {
+        let sv = SubvolumeConfig {
+            path: "/btrfs/app".into(),
+            owner: "dep_loy.123".into(),
+            group: "www-data".into(),
+        };
+        assert!(sv.validate().is_ok());
+    }
+
+    // --- DirectoryConfig owner/group charset validation ---
+
+    #[test]
+    fn test_directory_owner_colon_injection_is_invalid() {
+        let d = DirectoryConfig {
+            path: "/opt/app".into(),
+            owner: "root:backdoor".into(),
+            group: "root".into(),
+            mode: "755".into(),
+        };
+        let err = d.validate().unwrap_err().to_string();
+        assert!(err.contains("owner"), "error should mention 'owner': {err}");
+    }
+
+    #[test]
+    fn test_directory_group_colon_injection_is_invalid() {
+        let d = DirectoryConfig {
+            path: "/opt/app".into(),
+            owner: "root".into(),
+            group: "root:backdoor".into(),
+            mode: "755".into(),
+        };
+        let err = d.validate().unwrap_err().to_string();
+        assert!(err.contains("group"), "error should mention 'group': {err}");
+    }
+
+    #[test]
+    fn test_directory_owner_unicode_is_invalid() {
+        let d = DirectoryConfig {
+            path: "/opt/app".into(),
+            owner: "rоot".into(), // Cyrillic о
+            group: "root".into(),
+            mode: "755".into(),
+        };
+        let err = d.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("owner"),
+            "unicode homoglyph in directory owner should be rejected: {err}"
+        );
+    }
+
+    #[test]
+    fn test_directory_owner_leading_dot_is_invalid() {
+        let d = DirectoryConfig {
+            path: "/opt/app".into(),
+            owner: ".hidden".into(),
+            group: "root".into(),
+            mode: "755".into(),
+        };
+        let err = d.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("owner"),
+            "leading-dot directory owner should be rejected: {err}"
+        );
+    }
+
+    #[test]
+    fn test_directory_owner_oversized_is_invalid() {
+        let d = DirectoryConfig {
+            path: "/opt/app".into(),
+            owner: "a".repeat(33),
+            group: "root".into(),
+            mode: "755".into(),
+        };
+        let err = d.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("owner"),
+            "oversized directory owner should be rejected: {err}"
+        );
+    }
+
+    #[test]
+    fn test_directory_valid_owner_and_group_pass() {
+        let d = DirectoryConfig {
+            path: "/opt/app".into(),
+            owner: "dep_loy.123".into(),
+            group: "www-data".into(),
+            mode: "755".into(),
+        };
+        assert!(d.validate().is_ok());
+    }
+
+    // --- propagation through ProjectConfig::validate ---
+
+    #[test]
+    fn test_project_validate_rejects_dataset_owner_with_colon() {
+        let json = r#"{
+            "path": "/pool/app",
+            "zfs": {
+                "datasets": [{
+                    "name": "pool/app",
+                    "mountpoint": "/pool/app",
+                    "owner": "root:backdoor",
+                    "group": "root"
+                }]
+            }
+        }"#;
+        let config: ProjectConfig = serde_json::from_str(json).unwrap();
+        let err = config.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("owner"),
+            "project validate should surface dataset owner error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_project_validate_rejects_subvolume_group_with_colon() {
+        let json = r#"{
+            "path": "/btrfs/app",
+            "btrfs": {
+                "subvolumes": [{
+                    "path": "/btrfs/app",
+                    "owner": "root",
+                    "group": "root:backdoor"
+                }]
+            }
+        }"#;
+        let config: ProjectConfig = serde_json::from_str(json).unwrap();
+        let err = config.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("group"),
+            "project validate should surface subvolume group error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_project_validate_rejects_directory_owner_with_colon() {
+        let json = r#"{
+            "path": "/opt/app",
+            "directories": {
+                "paths": [{ "path": "/opt/app", "owner": "root:backdoor", "group": "root" }]
+            }
+        }"#;
+        let config: ProjectConfig = serde_json::from_str(json).unwrap();
+        let err = config.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("owner"),
+            "project validate should surface directory owner error: {err}"
+        );
     }
 }
