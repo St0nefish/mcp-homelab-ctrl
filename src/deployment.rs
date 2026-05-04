@@ -366,15 +366,25 @@ impl Deployer {
                     // or actually failed — both are surfaced explicitly.
                     // #180: when rollback itself fails, return a combined error with
                     // both failure details and a recovery hint.
-                    if let Err(rb_err) = rollback_result {
-                        return Err(format_deploy_with_failed_rollback(
-                            &self.node,
-                            &self.project,
-                            &deploy_err.to_string(),
-                            &rb_err.to_string(),
-                        ));
-                    } else {
-                        output::log_info("Rollback completed successfully");
+                    // #241: RollbackNotConfigured means nothing was attempted — use a
+                    // distinct message that doesn't imply a failure occurred.
+                    match rollback_result {
+                        Err(DeployerError::RollbackNotConfigured(_)) => {
+                            return Err(format_deploy_rollback_not_attempted(
+                                &deploy_err.to_string(),
+                            ));
+                        }
+                        Err(rb_err) => {
+                            return Err(format_deploy_with_failed_rollback(
+                                &self.node,
+                                &self.project,
+                                &deploy_err.to_string(),
+                                &rb_err.to_string(),
+                            ));
+                        }
+                        Ok(()) => {
+                            output::log_info("Rollback completed successfully");
+                        }
                     }
                 }
                 return Err(deploy_err);
@@ -444,17 +454,24 @@ impl Deployer {
                 // #75: Err from rollback is now explicit (skipped or failed).
                 // #180: when rollback itself fails, return a combined error with
                 // both failure details and a recovery hint.
-                if let Err(rb_err) = rollback_result {
-                    return Err(format_deploy_with_failed_rollback(
-                        &self.node,
-                        &self.project,
-                        &format!(
-                            "Deployment rolled back: was healthy, now unhealthy\nReason: {reason}"
-                        ),
-                        &rb_err.to_string(),
-                    ));
-                } else {
-                    output::log_info("Rollback completed successfully");
+                // #241: RollbackNotConfigured means nothing was attempted.
+                let deploy_failure_msg =
+                    format!("Deployment rolled back: was healthy, now unhealthy\nReason: {reason}");
+                match rollback_result {
+                    Err(DeployerError::RollbackNotConfigured(_)) => {
+                        return Err(format_deploy_rollback_not_attempted(&deploy_failure_msg));
+                    }
+                    Err(rb_err) => {
+                        return Err(format_deploy_with_failed_rollback(
+                            &self.node,
+                            &self.project,
+                            &deploy_failure_msg,
+                            &rb_err.to_string(),
+                        ));
+                    }
+                    Ok(()) => {
+                        output::log_info("Rollback completed successfully");
+                    }
                 }
 
                 return Err(DeployerError::Deployment(format!(
@@ -489,15 +506,22 @@ impl Deployer {
                 // or actually failed — both are surfaced explicitly.
                 // #180: when rollback itself fails, return a combined error with
                 // both failure details and a recovery hint.
-                if let Err(rb_err) = rollback_result {
-                    return Err(format_deploy_with_failed_rollback(
-                        &self.node,
-                        &self.project,
-                        &hc_err.to_string(),
-                        &rb_err.to_string(),
-                    ));
-                } else {
-                    output::log_info("Rollback completed successfully");
+                // #241: RollbackNotConfigured means nothing was attempted.
+                match rollback_result {
+                    Err(DeployerError::RollbackNotConfigured(_)) => {
+                        return Err(format_deploy_rollback_not_attempted(&hc_err.to_string()));
+                    }
+                    Err(rb_err) => {
+                        return Err(format_deploy_with_failed_rollback(
+                            &self.node,
+                            &self.project,
+                            &hc_err.to_string(),
+                            &rb_err.to_string(),
+                        ));
+                    }
+                    Ok(()) => {
+                        output::log_info("Rollback completed successfully");
+                    }
                 }
             }
             return Err(hc_err);
@@ -750,12 +774,10 @@ impl Deployer {
         use crate::gitea::{GiteaConfig, HttpGiteaClient};
 
         // #75: When Gitea env vars are absent we cannot perform a git-based
-        // rollback.  Return Err so callers can surface a clear "rollback was
-        // skipped" message rather than silently returning Ok(()).
+        // rollback.  Return RollbackNotConfigured so callers can distinguish
+        // "never attempted" from "attempted and failed".
         let gitea_config = GiteaConfig::from_env().map_err(|e| {
-            DeployerError::Deployment(format!(
-                "Git-based rollback skipped — Gitea env vars missing: {e}"
-            ))
+            DeployerError::RollbackNotConfigured(format!("Gitea env vars missing: {e}"))
         })?;
         let gitea = HttpGiteaClient::new(gitea_config);
         self.execute_git_rollback_with_client(&gitea, digests)
@@ -1075,6 +1097,17 @@ Run `homelab-deploy rollback {node} {project}` to retry the rollback, \
 or `homelab-deploy status {node}` to inspect current state. \
 Original deploy failure: {deploy_err}. \
 Rollback failure: {rb_err}."
+    ))
+}
+
+/// Build the error returned when auto-rollback was *never attempted* because
+/// no recovery mechanism is configured (no filesystem snapshots and no Gitea
+/// credentials).  The message avoids implying anything was tried.
+fn format_deploy_rollback_not_attempted(deploy_err: &str) -> DeployerError {
+    DeployerError::Deployment(format!(
+        "{deploy_err}. \
+Auto-rollback was not attempted — no recovery mechanism is configured \
+(no filesystem snapshots and no Gitea credentials). Manual recovery required."
     ))
 }
 
@@ -3487,5 +3520,59 @@ mod tests {
         assert_eq!(format_lock_age(48 * 3600), "2d 0h ago");
         // 3 days 5 hours
         assert_eq!(format_lock_age(3 * 24 * 3600 + 5 * 3600), "3d 5h ago");
+    }
+
+    // ── #241: not-configured rollback path emits "not attempted" message ──────
+
+    /// When no recovery mechanism is configured (RollbackNotConfigured),
+    /// `format_deploy_rollback_not_attempted` must emit "not attempted" in the
+    /// message and must NOT contain the "inconsistent state" framing that
+    /// implies a rollback was tried.
+    #[test]
+    fn rollback_not_configured_message_says_not_attempted() {
+        let err = format_deploy_rollback_not_attempted("healthcheck failed");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("not attempted"),
+            "#241: message should say 'not attempted'; got: {msg}"
+        );
+        assert!(
+            msg.contains("no Gitea credentials"),
+            "#241: message should mention missing Gitea credentials; got: {msg}"
+        );
+        assert!(
+            msg.contains("no filesystem snapshots"),
+            "#241: message should mention missing filesystem snapshots; got: {msg}"
+        );
+        assert!(
+            msg.contains("Manual recovery required"),
+            "#241: message should direct operator to manual recovery; got: {msg}"
+        );
+        // Must NOT imply a rollback was attempted.
+        assert!(
+            !msg.contains("inconsistent state"),
+            "#241: 'not attempted' path must not say 'inconsistent state'; got: {msg}"
+        );
+    }
+
+    /// When an actual rollback API failure occurs, `format_deploy_with_failed_rollback`
+    /// keeps the existing "inconsistent state" framing unchanged.
+    #[test]
+    fn actual_rollback_failure_keeps_inconsistent_state_message() {
+        let err = format_deploy_with_failed_rollback(
+            "my-node",
+            "my-project",
+            "healthcheck failed",
+            "SSH connection refused",
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.contains("inconsistent state"),
+            "#241: actual rollback failure should still say 'inconsistent state'; got: {msg}"
+        );
+        assert!(
+            !msg.contains("not attempted"),
+            "#241: actual rollback failure must not say 'not attempted'; got: {msg}"
+        );
     }
 }

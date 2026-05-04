@@ -34,6 +34,11 @@ pub enum DeployerError {
 
     #[error("Operation not supported: {0}")]
     NotSupported(String),
+
+    /// Rollback was not attempted because no recovery mechanism is configured
+    /// (no filesystem snapshots and no Gitea credentials).
+    #[error("Rollback not configured: {0}")]
+    RollbackNotConfigured(String),
 }
 
 #[derive(Debug, thiserror::Error)]
