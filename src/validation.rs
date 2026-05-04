@@ -4,7 +4,7 @@ use std::process::Command;
 use crate::error::DeployerError;
 use crate::output;
 
-pub fn validate_compose(compose_file: &Path) -> Result<(), DeployerError> {
+pub fn validate_compose(compose_file: &Path, strict: bool) -> Result<(), DeployerError> {
     output::log_step(&format!("Validating {}", compose_file.display()));
 
     if !compose_file.exists() {
@@ -35,7 +35,7 @@ pub fn validate_compose(compose_file: &Path) -> Result<(), DeployerError> {
                 let stderr = String::from_utf8_lossy(&result.stderr);
                 let lines: Vec<&str> = stderr.lines().collect();
                 let filtered = filter_critical_stderr(&lines);
-                print_unset_var_warnings(&filtered.unset_vars);
+                print_unset_var_warnings(&filtered.unset_vars, strict)?;
 
                 output::log_success("Validation passed");
                 return Ok(());
@@ -48,7 +48,9 @@ pub fn validate_compose(compose_file: &Path) -> Result<(), DeployerError> {
 
             // Surface unset-var warnings even on the failure path so operators
             // see the full picture before the error message.
-            print_unset_var_warnings(&filtered.unset_vars);
+            // Ignore the strict-mode error here — the compose error below takes
+            // precedence.
+            let _ = print_unset_var_warnings(&filtered.unset_vars, strict);
 
             let error_msg = if filtered.critical.is_empty() {
                 stderr.to_string()
@@ -74,22 +76,39 @@ pub fn validate_compose(compose_file: &Path) -> Result<(), DeployerError> {
 }
 
 /// Print a clearly-labeled warning section for env vars that are not set locally.
-fn print_unset_var_warnings(unset_vars: &[String]) {
+///
+/// When `strict` is `true`, missing vars are treated as a hard error and the
+/// function returns `Err`.  Otherwise it logs a warning and returns `Ok(())`.
+fn print_unset_var_warnings(unset_vars: &[String], strict: bool) -> Result<(), DeployerError> {
     if unset_vars.is_empty() {
-        return;
+        return Ok(());
     }
     let var_list = unset_vars
         .iter()
         .map(|v| format!("  - {v}"))
         .collect::<Vec<_>>()
         .join("\n");
+    if strict {
+        output::log_error(&format!(
+            "The following environment variables are referenced but not set locally \
+             (--strict mode):\n\
+             {var_list}\n\
+             Set the missing vars locally or remove --strict to allow them to be \
+             substituted on the remote host."
+        ));
+        return Err(DeployerError::Validation(format!(
+            "Missing env vars in strict mode: {}",
+            unset_vars.join(", ")
+        )));
+    }
     output::log_warn(&format!(
         "The following environment variables are referenced but not available locally:\n\
          {var_list}\n\
          These will be substituted on the remote host. If they are also not set there, \
-         the deploy will fail. Use `homelab-deploy validate --strict` to fail validation \
-         on missing vars (TODO)."
+         the deploy will fail. Run `homelab-deploy validate --strict` to treat missing \
+         vars as an error."
     ));
+    Ok(())
 }
 
 /// The result of filtering docker compose stderr output.
@@ -365,5 +384,58 @@ error: variable is not set: ALSO_UNSET
         // The validate_compose function returns Ok(()) without calling filter_critical_stderr
         // when result.status.success() is true.  The unit boundary is documented here;
         // the integration boundary is the docker binary.
+    }
+
+    // ── #235: --strict flag tests ────────────────────────────────────────────
+
+    /// Non-strict mode with missing vars should warn and return Ok.
+    #[test]
+    fn test_print_unset_var_warnings_non_strict_returns_ok() {
+        let vars = vec!["DB_PASSWORD".to_string(), "SMTP_KEY".to_string()];
+        let result = print_unset_var_warnings(&vars, false);
+        assert!(
+            result.is_ok(),
+            "non-strict mode must return Ok for missing vars, got: {result:?}"
+        );
+    }
+
+    /// Non-strict mode with no vars returns Ok without printing anything.
+    #[test]
+    fn test_print_unset_var_warnings_non_strict_empty_returns_ok() {
+        let result = print_unset_var_warnings(&[], false);
+        assert!(result.is_ok(), "empty vars must always return Ok");
+    }
+
+    /// Strict mode with missing vars must return Err.
+    #[test]
+    fn test_print_unset_var_warnings_strict_returns_err() {
+        let vars = vec!["DB_PASSWORD".to_string()];
+        let result = print_unset_var_warnings(&vars, true);
+        assert!(
+            result.is_err(),
+            "strict mode must return Err for missing vars, got: {result:?}"
+        );
+    }
+
+    /// Strict mode error message must name the missing variables.
+    #[test]
+    fn test_print_unset_var_warnings_strict_err_names_vars() {
+        let vars = vec!["VAR_A".to_string(), "VAR_B".to_string()];
+        let err = print_unset_var_warnings(&vars, true).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("VAR_A") && msg.contains("VAR_B"),
+            "error message must name each missing variable, got: {msg}"
+        );
+    }
+
+    /// Strict mode with no vars returns Ok (nothing to fail on).
+    #[test]
+    fn test_print_unset_var_warnings_strict_empty_returns_ok() {
+        let result = print_unset_var_warnings(&[], true);
+        assert!(
+            result.is_ok(),
+            "strict mode with no missing vars must return Ok"
+        );
     }
 }

@@ -248,8 +248,8 @@ If Docker reports `variable is not set` for those vars, the deployer surfaces th
   - DB_PASSWORD
   - SMTP_API_KEY
   These will be substituted on the remote host. If they are also not set there,
-  the deploy will fail. Use `homelab-deploy validate --strict` to fail validation
-  on missing vars (TODO).
+  the deploy will fail. Run `homelab-deploy validate --strict` to treat missing
+  vars as an error.
 ```
 
 Validation still exits 0 when only these warnings are present. They are not compose errors — they are normal for variables whose values live on the target node.

@@ -157,6 +157,7 @@ homelab-deploy validate <node> <project> [options]
 
 | Option | Default | Description |
 |--------|---------|-------------|
+| `--strict` | false | Treat missing env-var warnings as errors (exit non-zero) |
 | `--base-dir PATH` | cwd | Base directory containing `nodes/` |
 
 **Examples:**
@@ -168,7 +169,7 @@ homelab-deploy validate myserver nginx --base-dir /path/to/config
 
 **Behavior:**
 
-Runs `docker compose config` locally to validate syntax. Environment variables that are only available on the remote host (e.g. secrets injected at deploy time) are printed as a clearly-labeled warning section rather than silently suppressed — validation still exits 0, but operators can see exactly which vars are missing locally. Run `validate` against a representative `.env` to suppress these warnings.
+Runs `docker compose config` locally to validate syntax. Environment variables that are only available on the remote host (e.g. secrets injected at deploy time) are printed as a clearly-labeled warning section rather than silently suppressed — validation still exits 0, but operators can see exactly which vars are missing locally. Pass `--strict` to exit non-zero when any env vars are missing locally. Run `validate` against a representative `.env` to suppress these warnings.
 
 ### setup-ssh
 

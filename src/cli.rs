@@ -47,6 +47,9 @@ pub enum Commands {
         node: String,
         /// Project name
         project: String,
+        /// Treat missing env-var warnings as errors (exit non-zero)
+        #[arg(long)]
+        strict: bool,
         /// Base directory containing nodes/
         #[arg(long, value_name = "DIR")]
         base_dir: Option<PathBuf>,
@@ -364,6 +367,7 @@ pub fn run() -> Result<(), DeployerError> {
         Commands::Validate {
             node,
             project,
+            strict,
             base_dir,
         } => {
             // Defense-in-depth: reject dangerous identifiers before constructing
@@ -376,7 +380,7 @@ pub fn run() -> Result<(), DeployerError> {
 
             // 1. Validate docker-compose.yml (existing behaviour).
             let compose_file = root.join(format!("nodes/{node}/{project}/docker-compose.yml"));
-            let compose_result = validation::validate_compose(&compose_file);
+            let compose_result = validation::validate_compose(&compose_file, strict);
 
             // 2. Validate node deploy.json.
             let node_config_path = root.join(format!("nodes/{node}/deploy.json"));

@@ -202,7 +202,7 @@ impl Deployer {
             "nodes/{}/{}/docker-compose.yml",
             self.node, self.project
         ));
-        validation::validate_compose(&compose_file)?;
+        validation::validate_compose(&compose_file, false)?;
 
         // Step 2: Pre-deploy healthcheck
         // Fix 5: log a clear WARN explaining exactly why rollback is disabled
