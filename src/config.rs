@@ -40,6 +40,17 @@ fn is_valid_octal_mode(s: &str) -> bool {
     (bytes.len() == 3 || bytes.len() == 4) && bytes.iter().all(|&b| (b'0'..=b'7').contains(&b))
 }
 
+/// Returns `true` if the path contains any `..` (`Component::ParentDir`) components.
+///
+/// Used by every absolute-path validator to block traversal attacks such as
+/// `/opt/app/../../etc/cron.d`, which could otherwise escape the project root
+/// under `sudo`-elevated remote operations.
+fn has_parent_dir_component(path: &str) -> bool {
+    Path::new(path)
+        .components()
+        .any(|c| c == std::path::Component::ParentDir)
+}
+
 pub type ZfsProperties = HashMap<String, String>;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -207,6 +218,14 @@ impl DatasetConfig {
             ))
             .into());
         }
+        // Fix #229: reject `..` to prevent path traversal under sudo operations.
+        if has_parent_dir_component(&self.mountpoint) {
+            return Err(ConfigError::Validation(format!(
+                "datasets[].mountpoint {:?} must not contain '..' components",
+                self.mountpoint
+            ))
+            .into());
+        }
         // Mirror SubvolumeConfig: owner/group must not be empty (empty strings
         // produce silent `chown :` commands that silently succeed on some systems).
         if self.owner.is_empty() {
@@ -254,6 +273,14 @@ impl SubvolumeConfig {
         if !self.path.starts_with('/') {
             return Err(ConfigError::Validation(format!(
                 "subvolumes[].path {:?} must be an absolute path (start with /)",
+                self.path
+            ))
+            .into());
+        }
+        // Fix #229: reject `..` to prevent path traversal under sudo operations.
+        if has_parent_dir_component(&self.path) {
+            return Err(ConfigError::Validation(format!(
+                "subvolumes[].path {:?} must not contain '..' components",
                 self.path
             ))
             .into());
@@ -313,6 +340,14 @@ impl DirectoryConfig {
         if !self.path.starts_with('/') {
             return Err(ConfigError::Validation(format!(
                 "directories[].path {:?} must be an absolute path (start with /)",
+                self.path
+            ))
+            .into());
+        }
+        // Fix #229: reject `..` to prevent path traversal under sudo operations.
+        if has_parent_dir_component(&self.path) {
+            return Err(ConfigError::Validation(format!(
+                "directories[].path {:?} must not contain '..' components",
                 self.path
             ))
             .into());
@@ -649,6 +684,14 @@ impl ProjectConfig {
         if !self.path.starts_with('/') {
             return Err(ConfigError::Validation(format!(
                 "path {:?} must be an absolute path on the remote host (start with /)",
+                self.path
+            ))
+            .into());
+        }
+        // Fix #229: reject `..` to prevent path traversal under sudo operations.
+        if has_parent_dir_component(&self.path) {
+            return Err(ConfigError::Validation(format!(
+                "path {:?} must not contain '..' components",
                 self.path
             ))
             .into());
@@ -2777,5 +2820,55 @@ mod tests {
             properties: Default::default(),
         };
         assert!(ds.validate().is_ok());
+    }
+
+    // --- Fix #229: path traversal rejection tests ---
+
+    #[test]
+    fn test_project_config_rejects_parent_dir_component() {
+        let json = r#"{
+            "enabled": true,
+            "path": "/opt/app/../../etc/cron.d",
+            "directories": { "paths": [{ "path": "/opt/app", "owner": "root", "group": "root" }] }
+        }"#;
+        let config: ProjectConfig = serde_json::from_str(json).unwrap();
+        let err = config.validate().unwrap_err().to_string();
+        assert!(err.contains(".."), "error should mention '..': {err}");
+    }
+
+    #[test]
+    fn test_dataset_mountpoint_rejects_parent_dir_component() {
+        let ds = DatasetConfig {
+            name: "pool/app".into(),
+            mountpoint: "/pool/app/../../etc/passwd".into(),
+            owner: "root".into(),
+            group: "root".into(),
+            properties: Default::default(),
+        };
+        let err = ds.validate().unwrap_err().to_string();
+        assert!(err.contains(".."), "error should mention '..': {err}");
+    }
+
+    #[test]
+    fn test_subvolume_path_rejects_parent_dir_component() {
+        let sv = SubvolumeConfig {
+            path: "/data/app/../../etc/cron.d".into(),
+            owner: "root".into(),
+            group: "root".into(),
+        };
+        let err = sv.validate().unwrap_err().to_string();
+        assert!(err.contains(".."), "error should mention '..': {err}");
+    }
+
+    #[test]
+    fn test_directory_path_rejects_parent_dir_component() {
+        let dir = DirectoryConfig {
+            path: "/opt/app/../../etc/sudoers.d".into(),
+            owner: "root".into(),
+            group: "root".into(),
+            mode: "755".into(),
+        };
+        let err = dir.validate().unwrap_err().to_string();
+        assert!(err.contains(".."), "error should mention '..': {err}");
     }
 }
