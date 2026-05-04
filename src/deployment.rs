@@ -210,7 +210,7 @@ impl Deployer {
             match self.run_configured_healthcheck() {
                 Err(e) => {
                     output::log_warn(&format!(
-                        "WARN: Pre-deploy healthcheck returned an error — rollback disabled for this deploy: {e}"
+                        "Pre-deploy healthcheck returned an error — rollback disabled for this deploy: {e}"
                     ));
                 }
                 // #95: We are inside `healthcheck.is_some()`, so Ok(None) is a
@@ -224,7 +224,7 @@ impl Deployer {
                 }
                 Ok(Some(ref r)) if !r.healthy => {
                     output::log_warn(&format!(
-                        "WARN: Baseline is unhealthy — rollback disabled to avoid masking pre-existing failure: {}",
+                        "Baseline is unhealthy — rollback disabled to avoid masking pre-existing failure: {}",
                         r.message
                     ));
                     baseline_healthy = Some(false);
