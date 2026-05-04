@@ -188,12 +188,12 @@ impl SshClient {
     /// - `hide_output`: when `true`, stdout is not printed to the local terminal.
     /// - `classify_error`: controls how a non-zero exit is handled:
     ///   - `false` — "probe" mode.  Returns [`SshError::Command`] for **any** non-zero
-    ///     exit (including exit 255).  No `log_error` is emitted and the verbose
+    ///     exit (including exit 255).  No log output is emitted and the verbose
     ///     command log is suppressed.  Use this when failure is expected (e.g. `stat`
     ///     probes, existence checks).
     ///   - `true` — "strict" mode.  Exit 255 is classified as [`SshError::Connection`]
     ///     (unreachable host) and any other non-zero exit as [`SshError::Command`].
-    ///     `log_error` is called before returning so the error appears in normal output.
+    ///     The error is returned to the caller; top-level `main()` renders it once.
     ///     Use this for every command where failure is unexpected.
     pub fn run_remote(
         &self,
@@ -278,7 +278,6 @@ impl SshClient {
                 }
             };
 
-            output::log_error(&err.to_string());
             return Err(DeployerError::Ssh(err));
         }
 
@@ -352,7 +351,6 @@ impl SshClient {
                 }
             };
 
-            output::log_error(&err.to_string());
             return Err(DeployerError::Ssh(err));
         }
 
