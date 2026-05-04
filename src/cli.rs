@@ -445,6 +445,10 @@ pub fn run() -> Result<(), DeployerError> {
                 )
             })?;
 
+            // Clear GIT_CRYPT_KEY from the environment immediately after reading
+            // to avoid leaking the key via /proc/self/environ.
+            unsafe { std::env::remove_var("GIT_CRYPT_KEY") };
+
             let key_bytes =
                 base64::Engine::decode(&base64::engine::general_purpose::STANDARD, &key).map_err(
                     |e| {
