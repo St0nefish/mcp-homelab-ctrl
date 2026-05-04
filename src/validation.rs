@@ -1,8 +1,10 @@
 use std::path::Path;
 use std::process::Command;
+use std::time::Duration;
 
 use crate::error::DeployerError;
 use crate::output;
+use crate::util::{run_command_with_timeout, TimedOutput};
 
 pub fn validate_compose(compose_file: &Path, strict: bool) -> Result<(), DeployerError> {
     output::log_step(&format!("Validating {}", compose_file.display()));
@@ -18,61 +20,81 @@ pub fn validate_compose(compose_file: &Path, strict: bool) -> Result<(), Deploye
         )));
     }
 
-    match Command::new("docker")
-        .args(["compose", "-f"])
-        .arg(compose_file)
-        .arg("config")
-        .output()
-    {
-        Ok(result) => {
-            if result.status.success() {
-                // Exit 0: compose is valid.  Deprecation warnings (e.g. `version:` is
-                // obsolete) are informational — treat them as such and do not fail.
+    // 30 s is the timeout for `docker compose config`. On a healthy host the
+    // command completes in under a second; 30 s is enough to tolerate a
+    // momentarily slow Docker daemon while still bounding the hang that occurs
+    // when the daemon is completely unresponsive (e.g. after a host reboot in
+    // CI — issue #231).
+    let timeout = Duration::from_secs(30);
+    let timed = run_command_with_timeout(
+        Command::new("docker")
+            .args(["compose", "-f"])
+            .arg(compose_file)
+            .arg("config"),
+        timeout,
+    );
 
-                // Even on success, docker compose config may have emitted "variable is
-                // not set" warnings for env vars that are only available on the remote
-                // host.  Surface them so operators know what to expect at deploy time.
-                let stderr = String::from_utf8_lossy(&result.stderr);
-                let lines: Vec<&str> = stderr.lines().collect();
-                let filtered = filter_critical_stderr(&lines);
-                print_unset_var_warnings(&filtered.unset_vars, strict)?;
-
-                output::log_success("Validation passed");
-                return Ok(());
-            }
-
-            // Non-zero exit: scan stderr for the most actionable line.
-            let stderr = String::from_utf8_lossy(&result.stderr);
-            let lines: Vec<&str> = stderr.lines().collect();
-            let filtered = filter_critical_stderr(&lines);
-
-            // Surface unset-var warnings even on the failure path so operators
-            // see the full picture before the error message.
-            // Ignore the strict-mode error here — the compose error below takes
-            // precedence.
-            let _ = print_unset_var_warnings(&filtered.unset_vars, strict);
-
-            let error_msg = if filtered.critical.is_empty() {
-                stderr.to_string()
-            } else {
-                filtered.critical.join("\n")
-            };
-            output::log_error(&format!("Compose file has critical errors:\n{error_msg}"));
-            Err(DeployerError::Validation(format!(
-                "Compose file has critical errors:\n{error_msg}"
-            )))
+    let result = match timed {
+        Ok(TimedOutput::Exited(out)) => out,
+        Ok(TimedOutput::TimedOut { stderr, .. }) => {
+            let stderr_str = String::from_utf8_lossy(&stderr);
+            output::log_error(&format!(
+                "docker compose config timed out after {}s\n{stderr_str}",
+                timeout.as_secs()
+            ));
+            return Err(DeployerError::Validation(format!(
+                "docker compose config timed out after {}s",
+                timeout.as_secs()
+            )));
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             output::log_error(
                 "docker command not found. Is Docker installed?\nValidation requires docker to be available locally.",
             );
-            Err(DeployerError::Validation("docker command not found".into()))
+            return Err(DeployerError::Validation("docker command not found".into()));
         }
         Err(e) => {
             output::log_error(&format!("Validation failed: {e}"));
-            Err(DeployerError::Validation(format!("Validation failed: {e}")))
+            return Err(DeployerError::Validation(format!("Validation failed: {e}")));
         }
+    };
+
+    if result.status.success() {
+        // Exit 0: compose is valid.  Deprecation warnings (e.g. `version:` is
+        // obsolete) are informational — treat them as such and do not fail.
+
+        // Even on success, docker compose config may have emitted "variable is
+        // not set" warnings for env vars that are only available on the remote
+        // host.  Surface them so operators know what to expect at deploy time.
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        let lines: Vec<&str> = stderr.lines().collect();
+        let filtered = filter_critical_stderr(&lines);
+        print_unset_var_warnings(&filtered.unset_vars, strict)?;
+
+        output::log_success("Validation passed");
+        return Ok(());
     }
+
+    // Non-zero exit: scan stderr for the most actionable line.
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    let lines: Vec<&str> = stderr.lines().collect();
+    let filtered = filter_critical_stderr(&lines);
+
+    // Surface unset-var warnings even on the failure path so operators
+    // see the full picture before the error message.
+    // Ignore the strict-mode error here — the compose error below takes
+    // precedence.
+    let _ = print_unset_var_warnings(&filtered.unset_vars, strict);
+
+    let error_msg = if filtered.critical.is_empty() {
+        stderr.to_string()
+    } else {
+        filtered.critical.join("\n")
+    };
+    output::log_error(&format!("Compose file has critical errors:\n{error_msg}"));
+    Err(DeployerError::Validation(format!(
+        "Compose file has critical errors:\n{error_msg}"
+    )))
 }
 
 /// Print a clearly-labeled warning section for env vars that are not set locally.

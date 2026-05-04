@@ -12,6 +12,7 @@ pub mod output;
 pub mod run_config;
 pub mod ssh;
 pub mod storage;
+pub mod util;
 pub mod validation;
 
 #[cfg(test)]

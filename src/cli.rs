@@ -576,8 +576,13 @@ pub fn run() -> Result<(), DeployerError> {
 
                 output::log_info(&format!("Adding host key for {node} ({host})..."));
 
+                // -T 10: per-connection timeout in seconds. ssh-keyscan probes
+                // each key algorithm in sequence; without a timeout, a
+                // packet-dropping firewall can make wall time exceed minutes
+                // (issue #231). 10 s is enough to tolerate slow networks while
+                // still bounding a hung scan.
                 let scan_result = Command::new("ssh-keyscan")
-                    .args(["-H", host])
+                    .args(["-T", "10", "-H", host])
                     .output()
                     .map_err(|e| DeployerError::Deployment(format!("ssh-keyscan failed: {e}")))?;
 

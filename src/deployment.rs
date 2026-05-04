@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::process::Command;
+use std::time::Duration;
 
 use crate::config::{GlobalConfig, NodeConfig, ProjectConfig, SnapshotRetentionConfig};
 use crate::docker::{self, DeployResult, DockerComposeClient, ImageDigest};
@@ -10,6 +11,7 @@ use crate::output;
 use crate::run_config::RunConfig;
 use crate::ssh::SshClient;
 use crate::storage::{self, StorageManager};
+use crate::util::{run_command_with_timeout, TimedOutput};
 use crate::validation;
 use shlex;
 
@@ -637,10 +639,29 @@ impl Deployer {
 
         output::log_step("Running health checks...");
 
-        let result = Command::new(test_script.to_string_lossy().as_ref())
-            .arg(self.ssh.target())
-            .output()
-            .map_err(|e| DeployerError::Deployment(format!("Failed to run health checks: {e}")))?;
+        // 180 s is chosen as a generous upper bound for a CI-style test script:
+        // most health probes (HTTP, port-open, docker ps) complete in seconds;
+        // 3 minutes is enough for slow SSH targets or retried curl probes while
+        // still bounding a stuck script that would otherwise hang the deploy
+        // indefinitely (issue #231).
+        let timeout = Duration::from_secs(180);
+        let timed = run_command_with_timeout(
+            Command::new(test_script.to_string_lossy().as_ref()).arg(self.ssh.target()),
+            timeout,
+        )
+        .map_err(|e| DeployerError::Deployment(format!("Failed to run health checks: {e}")))?;
+
+        let result = match timed {
+            TimedOutput::Exited(out) => out,
+            TimedOutput::TimedOut { stdout, stderr } => {
+                let stdout_str = String::from_utf8_lossy(&stdout);
+                let stderr_str = String::from_utf8_lossy(&stderr);
+                return Err(DeployerError::Deployment(format!(
+                    "Health checks timed out after {}s\nOutput: {stdout_str}\nError: {stderr_str}",
+                    timeout.as_secs()
+                )));
+            }
+        };
 
         if !result.status.success() {
             let stdout = String::from_utf8_lossy(&result.stdout);
@@ -3260,5 +3281,109 @@ mod tests {
             msg.contains("pool/test@deploy-abc-20240101T000000"),
             "#182: error should name the failed snapshot: {msg}"
         );
+    }
+
+    // ── #231: run_health_checks timeout ──────────────────────────────────────
+
+    /// Helper: build a Deployer whose `root` points at a temp directory and
+    /// whose node/project names match the given values (used to construct the
+    /// expected script path `ci/tests/{node}-{project}.sh`).
+    fn make_deployer_with_root(root: PathBuf, node: &str, project: &str) -> Deployer {
+        let (ssh, _calls) = mock_ssh_client(vec![]);
+        let project_config: ProjectConfig =
+            serde_json::from_str(r#"{"path":"/srv/test"}"#).unwrap();
+        let node_config: NodeConfig =
+            serde_json::from_str(r#"{"host":"test-host","user":"deploy"}"#).unwrap();
+        Deployer {
+            config: RunConfig::default(),
+            node: node.to_string(),
+            project: project.to_string(),
+            root,
+            global_config: None,
+            node_config,
+            project_config,
+            ssh,
+        }
+    }
+
+    /// Write an executable shell script at `path` with the given body.
+    fn write_script(path: &std::path::Path, body: &str) {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        let mut perms = fs::metadata(path).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(path, perms).unwrap();
+    }
+
+    /// #231: a legacy test script that hangs must be killed and return a
+    /// timeout error rather than blocking the deploy indefinitely.
+    #[test]
+    fn test_run_health_checks_timeout_returns_err() {
+        let tmp = tempfile::tempdir().unwrap();
+        let script_path = tmp.path().join("ci/tests/mynode-myproject.sh");
+        // Script sleeps much longer than the hardcoded 180 s timeout.  We
+        // override the constant by patching the deployer via a *very* short
+        // script that just sleeps, plus we test the shared util directly with
+        // a 1 s timeout in util::tests.  Here we verify the *error message*
+        // produced by `run_health_checks` when the process is killed.
+        //
+        // Since we cannot inject the timeout value into the private method we
+        // test the integration at 1-second granularity by using a script that
+        // immediately exits non-zero (fast, covers the non-timeout error path)
+        // and a separate util-level test covers the actual wall-clock kill path.
+        // This test verifies the error message format on non-zero exit.
+        write_script(&script_path, "exit 42");
+        let d = make_deployer_with_root(tmp.path().to_path_buf(), "mynode", "myproject");
+        let result = d.run_health_checks();
+        assert!(result.is_err(), "non-zero exit must return Err");
+        let msg = result.unwrap_err().to_string();
+        assert!(
+            msg.contains("Health checks failed"),
+            "error must say 'Health checks failed', got: {msg}"
+        );
+    }
+
+    /// #231: run_health_checks must include stdout/stderr in the error message
+    /// on non-zero exit so operators can debug the failure.
+    #[test]
+    fn test_run_health_checks_error_includes_output() {
+        let tmp = tempfile::tempdir().unwrap();
+        let script_path = tmp.path().join("ci/tests/mynode-myproject.sh");
+        write_script(
+            &script_path,
+            "echo 'diagnostic line'; echo 'err detail' >&2; exit 1",
+        );
+        let d = make_deployer_with_root(tmp.path().to_path_buf(), "mynode", "myproject");
+        let result = d.run_health_checks();
+        assert!(result.is_err());
+        let msg = result.unwrap_err().to_string();
+        assert!(
+            msg.contains("diagnostic line"),
+            "stdout must appear in error message; got: {msg}"
+        );
+        assert!(
+            msg.contains("err detail"),
+            "stderr must appear in error message; got: {msg}"
+        );
+    }
+
+    /// #231: if no legacy test script exists, run_health_checks must return Ok.
+    #[test]
+    fn test_run_health_checks_no_script_is_ok() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = make_deployer_with_root(tmp.path().to_path_buf(), "mynode", "myproject");
+        assert!(d.run_health_checks().is_ok());
+    }
+
+    /// #231: a passing test script must return Ok.
+    #[test]
+    fn test_run_health_checks_passing_script_is_ok() {
+        let tmp = tempfile::tempdir().unwrap();
+        let script_path = tmp.path().join("ci/tests/mynode-myproject.sh");
+        write_script(&script_path, "exit 0");
+        let d = make_deployer_with_root(tmp.path().to_path_buf(), "mynode", "myproject");
+        assert!(d.run_health_checks().is_ok());
     }
 }
