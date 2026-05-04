@@ -57,15 +57,21 @@ impl<'a> DockerHealthcheckRunner<'a> {
                     .into_owned()
             })
             .collect();
-        let inspect_cmd = format!("docker inspect {}", ids_arg.join(" "));
-        let inspect_output = self.ssh.run_remote(&inspect_cmd, true, true)?;
 
-        let containers: Vec<serde_json::Value> =
-            serde_json::from_str(&inspect_output).map_err(|e| {
-                crate::error::DeployerError::Docker(format!(
-                    "docker inspect produced invalid JSON: {e}"
-                ))
-            })?;
+        // #238: chunk into groups of 20 to avoid ARG_MAX on large stacks.
+        const INSPECT_CHUNK_SIZE: usize = 20;
+        let mut containers: Vec<serde_json::Value> = Vec::new();
+        for chunk in ids_arg.chunks(INSPECT_CHUNK_SIZE) {
+            let inspect_cmd = format!("docker inspect {}", chunk.join(" "));
+            let inspect_output = self.ssh.run_remote(&inspect_cmd, true, true)?;
+            let chunk_containers: Vec<serde_json::Value> = serde_json::from_str(&inspect_output)
+                .map_err(|e| {
+                    crate::error::DeployerError::Docker(format!(
+                        "docker inspect produced invalid JSON: {e}"
+                    ))
+                })?;
+            containers.extend(chunk_containers);
+        }
 
         let mut result = std::collections::HashMap::new();
         for container in &containers {
@@ -738,6 +744,147 @@ mod tests {
         assert!(
             !result.healthy,
             "target service never appearing must produce unhealthy on timeout"
+        );
+    }
+
+    // --- #238: docker inspect chunking for large stacks (> 20 containers) ----
+
+    /// Build the JSON object for a single container (not wrapped in an array).
+    fn single_container_json(n: usize, status: &str) -> String {
+        format!(
+            r#"{{"Name":"/web_{n}","Config":{{"Labels":{{"com.docker.compose.service":"web"}},"Healthcheck":{{}}}},"State":{{"Health":{{"Status":"{status}"}}}}}}"#
+        )
+    }
+
+    /// Wrap a list of per-container JSON objects into a JSON array string.
+    fn wrap_array(objects: &[String]) -> String {
+        format!("[{}]", objects.join(","))
+    }
+
+    #[test]
+    fn test_inspect_chunked_for_large_stack() {
+        // Build 25 container IDs. The chunking code should split them into two
+        // docker inspect calls: chunk of 20 then chunk of 5. Both chunks return
+        // healthy containers. The merged result must contain all 25 containers
+        // and get_health_statuses must succeed.
+        let n_containers: usize = 25;
+        let ids: Vec<String> = (0..n_containers).map(|i| format!("id{i:04}")).collect();
+        let ps_stdout = ids.join("\n") + "\n";
+
+        // chunk 1: containers 0..20
+        let chunk1_json: Vec<String> = (0..20)
+            .map(|i| single_container_json(i, "healthy"))
+            .collect();
+        let chunk1_response = inspect_response(&wrap_array(&chunk1_json));
+
+        // chunk 2: containers 20..25
+        let chunk2_json: Vec<String> = (20..n_containers)
+            .map(|i| single_container_json(i, "healthy"))
+            .collect();
+        let chunk2_response = inspect_response(&wrap_array(&chunk2_json));
+
+        let ps_resp = MockResponse {
+            stdout: ps_stdout,
+            stderr: String::new(),
+            exit_code: 0,
+        };
+
+        let (ssh, calls) = mock_ssh_client(vec![ps_resp, chunk1_response, chunk2_response]);
+        let config = DockerHealthcheck {
+            timeout: 2,
+            interval: 0,
+        };
+        let runner = DockerHealthcheckRunner::new(config, &ssh, "/app".to_string(), vec![]);
+        let statuses = runner.get_health_statuses().unwrap();
+
+        // All 25 containers must be present in the result map.
+        assert_eq!(
+            statuses.len(),
+            n_containers,
+            "expected {n_containers} entries, got {}",
+            statuses.len()
+        );
+
+        // Verify 3 SSH calls were made: 1 for ps, 2 for the two inspect chunks.
+        assert_eq!(
+            calls.lock().unwrap().len(),
+            3,
+            "expected 3 SSH calls (1 ps + 2 inspect chunks)"
+        );
+
+        // All containers must be healthy.
+        for (name, (_svc, _has_hc, health)) in &statuses {
+            assert_eq!(
+                health, "healthy",
+                "container {name} expected healthy, got {health}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_inspect_exactly_20_containers_single_chunk() {
+        // Exactly 20 containers → exactly 1 inspect call (no extra chunk needed).
+        let n_containers: usize = 20;
+        let ids: Vec<String> = (0..n_containers).map(|i| format!("id{i:04}")).collect();
+        let ps_stdout = ids.join("\n") + "\n";
+
+        let chunk_json: Vec<String> = (0..n_containers)
+            .map(|i| single_container_json(i, "healthy"))
+            .collect();
+        let chunk_response = inspect_response(&wrap_array(&chunk_json));
+
+        let ps_resp = MockResponse {
+            stdout: ps_stdout,
+            stderr: String::new(),
+            exit_code: 0,
+        };
+
+        let (ssh, calls) = mock_ssh_client(vec![ps_resp, chunk_response]);
+        let config = DockerHealthcheck {
+            timeout: 2,
+            interval: 0,
+        };
+        let runner = DockerHealthcheckRunner::new(config, &ssh, "/app".to_string(), vec![]);
+        let statuses = runner.get_health_statuses().unwrap();
+
+        assert_eq!(statuses.len(), n_containers);
+        // 1 ps call + 1 inspect call = 2 total.
+        assert_eq!(
+            calls.lock().unwrap().len(),
+            2,
+            "expected exactly 2 SSH calls for exactly-20 containers"
+        );
+    }
+
+    #[test]
+    fn test_inspect_chunked_second_chunk_failure_propagates_err() {
+        // If the second inspect chunk fails, get_health_statuses must return Err.
+        let n_containers: usize = 25;
+        let ids: Vec<String> = (0..n_containers).map(|i| format!("id{i:04}")).collect();
+        let ps_stdout = ids.join("\n") + "\n";
+
+        let chunk1_json: Vec<String> = (0..20)
+            .map(|i| single_container_json(i, "healthy"))
+            .collect();
+        let chunk1_response = inspect_response(&wrap_array(&chunk1_json));
+
+        let ps_resp = MockResponse {
+            stdout: ps_stdout,
+            stderr: String::new(),
+            exit_code: 0,
+        };
+
+        // chunk 2 fails (SSH/exit-code error)
+        let (ssh, _calls) = mock_ssh_client(vec![ps_resp, chunk1_response, err_response()]);
+        let config = DockerHealthcheck {
+            timeout: 2,
+            interval: 0,
+        };
+        let runner = DockerHealthcheckRunner::new(config, &ssh, "/app".to_string(), vec![]);
+        let result = runner.get_health_statuses();
+        assert!(
+            result.is_err(),
+            "failure in second inspect chunk must propagate as Err"
         );
     }
 }
