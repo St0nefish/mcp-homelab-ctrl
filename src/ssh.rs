@@ -213,6 +213,35 @@ impl SshClient {
             DeployerError::Ssh(SshError::General(format!("Failed to execute ssh: {e}")))
         })?;
 
+        // #176 — Verbose logging audit.
+        //
+        // This site logs the full remote command string at verbosity level 1 (-v).
+        // Audit policy: NO caller may pass a command string that contains a secret
+        // value (passwords, tokens, env-file contents, git-crypt key bytes, etc.).
+        // Secrets must be delivered via stdin (see `write_remote_file`, which uses
+        // `run_with_stdin`) or redacted before the command string is constructed.
+        //
+        // Audit result (2026-05-02, issue #176): all call sites examined — CLEAN.
+        //
+        //   deployment.rs      mkdir/rmdir with validated identifier paths
+        //   docker.rs          docker compose/inspect/ps — container IDs and paths only
+        //   healthcheck/       docker ps/inspect + operator-configured `command` field
+        //                      (deploy.json literal, never a runtime secret)
+        //   node_deployment.rs docker ps / docker compose ps — paths and names only
+        //   ssh.rs (internal)  mkdir / chown / chmod / stat — paths and identifiers only
+        //   storage/zfs.rs     zfs create/get/list/snapshot/rollback/destroy —
+        //                      validated identifiers and property keys only
+        //   storage/btrfs.rs   btrfs subvol / mv / mkdir — quoted paths only
+        //
+        // If you add a new call site, verify the command string contains no secret
+        // content; if it must, send the secret via stdin or redact it before logging.
+        //
+        // #234 — Log on success too, not just failure, so -v shows every command sent.
+        // Probe mode (classify_error=false) still suppresses the log intentionally.
+        if classify_error {
+            output::log_verbose(1, &format!("remote command on {}: {command}", self.target));
+        }
+
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr).to_string();
             let code = output.status.code().unwrap_or(1);
@@ -228,30 +257,6 @@ impl SshClient {
                     stderr,
                 }));
             }
-
-            // #176 — Verbose logging audit.
-            //
-            // This site logs the full remote command string at verbosity level 1 (-v).
-            // Audit policy: NO caller may pass a command string that contains a secret
-            // value (passwords, tokens, env-file contents, git-crypt key bytes, etc.).
-            // Secrets must be delivered via stdin (see `write_remote_file`, which uses
-            // `run_with_stdin`) or redacted before the command string is constructed.
-            //
-            // Audit result (2026-05-02, issue #176): all call sites examined — CLEAN.
-            //
-            //   deployment.rs      mkdir/rmdir with validated identifier paths
-            //   docker.rs          docker compose/inspect/ps — container IDs and paths only
-            //   healthcheck/       docker ps/inspect + operator-configured `command` field
-            //                      (deploy.json literal, never a runtime secret)
-            //   node_deployment.rs docker ps / docker compose ps — paths and names only
-            //   ssh.rs (internal)  mkdir / chown / chmod / stat — paths and identifiers only
-            //   storage/zfs.rs     zfs create/get/list/snapshot/rollback/destroy —
-            //                      validated identifiers and property keys only
-            //   storage/btrfs.rs   btrfs subvol / mv / mkdir — quoted paths only
-            //
-            // If you add a new call site, verify the command string contains no secret
-            // content; if it must, send the secret via stdin or redact it before logging.
-            output::log_verbose(1, &format!("remote command on {}: {command}", self.target));
 
             let err = if code == 255 {
                 SshError::Connection {
@@ -306,6 +311,12 @@ impl SshClient {
             DeployerError::Ssh(SshError::General(format!("Failed to execute ssh: {e}")))
         })?;
 
+        // See audit comment in run_remote.  Same policy applies here.
+        // #234 — Log on success too; probe mode (classify_error=false) still suppressed.
+        if classify_error {
+            output::log_verbose(1, &format!("remote command on {}: {command}", self.target));
+        }
+
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr).to_string();
             let code = output.status.code().unwrap_or(1);
@@ -320,8 +331,6 @@ impl SshClient {
                     stderr,
                 }));
             }
-
-            output::log_verbose(1, &format!("remote command on {}: {command}", self.target));
 
             let err = if code == 255 {
                 SshError::Connection {
@@ -406,6 +415,20 @@ impl SshClient {
 
         cmd.arg(format!("{}/", source.display()));
         cmd.arg(format!("{}:{}/", self.target, destination.display()));
+
+        // #234 — Log the full rsync invocation at -v so operators can see what was synced.
+        // argv only; no file contents are logged.
+        output::log_verbose(
+            1,
+            &format!(
+                "rsync invocation: {}",
+                std::iter::once(std::ffi::OsStr::new("rsync"))
+                    .chain(cmd.get_args())
+                    .map(|a| a.to_string_lossy())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            ),
+        );
 
         let output = self.runner.run(&mut cmd).map_err(|e| {
             DeployerError::Ssh(SshError::General(format!("Failed to execute rsync: {e}")))
