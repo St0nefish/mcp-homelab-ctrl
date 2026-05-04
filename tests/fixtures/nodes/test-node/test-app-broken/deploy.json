@@ -1,4 +1,5 @@
 {
+  "version": 1,
   "enabled": false,
   "path": "/opt/homelab/deployments/test-app-broken",
   "directories": {

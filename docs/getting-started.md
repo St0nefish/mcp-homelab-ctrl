@@ -11,8 +11,9 @@ This guide walks you through deploying your first Docker Compose project with ho
 ## Remote host setup
 
 homelab-deployer SSHes into each target node as a dedicated user (typically `deploy`) and runs
-privileged commands via `sudo`. Without the right sudoers entries those commands fail silently —
-you'll see a non-zero exit code but no useful error message.
+privileged commands via `sudo`. Without the right sudoers entries those commands fail with a
+non-obvious sudo error — see the [Common SSH/sudo errors](troubleshooting.md#common-sshsudo-errors-and-remedies)
+section of the troubleshooting guide for what those errors look like and how to resolve them.
 
 ### What needs sudo
 
@@ -157,6 +158,9 @@ your-repo/
 │           └── docker-compose.yml
 ```
 
+> **Naming:** Node and project names must use only `A–Z`, `a–z`, `0–9`, `_`, and `-`. Dots,
+> slashes, and other characters are rejected at validation time.
+
 ## Step 1: Create Node Configuration
 
 Create `nodes/myserver/deploy.json` with your server's connection details:
@@ -175,6 +179,7 @@ Create `nodes/myserver/nginx/deploy.json`:
 
 ```json
 {
+  "version": 1,
   "enabled": true,
   "path": "/opt/docker/nginx",
   "directories": {
@@ -311,6 +316,7 @@ Projects deploy in priority order (lower number = earlier):
 
 ```json
 {
+  "version": 1,
   "enabled": true,
   "path": "/opt/docker/database",
   "priority": 0,
@@ -330,6 +336,7 @@ For projects requiring ZFS datasets with snapshot-based rollback:
 
 ```json
 {
+  "version": 1,
   "enabled": true,
   "path": "/tank/docker/media",
   "zfs": {

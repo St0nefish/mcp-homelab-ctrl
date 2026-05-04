@@ -41,9 +41,10 @@ homelab-deploy deploy project <node> <project> [options]
 |--------|---------|-------------|
 | `--pull / --no-pull` | from config | Pull latest images before deploying |
 | `--dry-run` | false | Show what would be deployed without making changes |
+| `--ci` | false | Enable CI mode with state tracking (requires `GITEA_URL`, `GITEA_OWNER`, `GITEA_REPO`, `GITEA_TOKEN`) |
 | `--base-dir PATH` | cwd | Base directory containing `nodes/` |
 | `--ssh-key PATH` | SSH agent | Path to SSH private key file |
-| `--no-strict-host-check` | false | Disable SSH strict host key checking (also sets `UserKnownHostsFile=/dev/null`) |
+| `--no-strict-host-check` | false | Disable SSH strict host key checking |
 | `--host HOST` | from config | Override SSH host |
 | `--port PORT` | from config | Override SSH port |
 
@@ -92,7 +93,7 @@ homelab-deploy deploy node <node> [options]
 | `--ci` | false | Enable CI mode with state tracking |
 | `--base-dir PATH` | cwd | Base directory containing `nodes/` |
 | `--ssh-key PATH` | SSH agent | Path to SSH private key file |
-| `--no-strict-host-check` | false | Disable SSH strict host key checking (also sets `UserKnownHostsFile=/dev/null`) |
+| `--no-strict-host-check` | false | Disable SSH strict host key checking |
 | `--host HOST` | from config | Override SSH host |
 | `--port PORT` | from config | Override SSH port |
 
@@ -344,6 +345,40 @@ node: myserver
   postgres             unhealthy  0/1
 ```
 
+**Output (JSON):**
+
+When `--json` is passed, the command emits a JSON array — one object per project — on stdout.
+Each object has the following fields:
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `node` | string | Node name |
+| `project` | string | Project name |
+| `health` | string | `"healthy"`, `"unhealthy"`, or `"no containers"` |
+| `running` | number | Number of running containers |
+| `total` | number | Total number of containers |
+
+Example:
+
+```json
+[
+  {
+    "node": "myserver",
+    "project": "myapp",
+    "health": "healthy",
+    "running": 3,
+    "total": 3
+  },
+  {
+    "node": "myserver",
+    "project": "postgres",
+    "health": "unhealthy",
+    "running": 0,
+    "total": 1
+  }
+]
+```
+
 ### list-deployments
 
 List deployment snapshots for a project.
@@ -452,16 +487,16 @@ CI pipelines can use these codes to differentiate non-retryable developer mistak
 | `SSH_KEY` | `setup-ssh` | SSH private key content |
 | `SSH_AUTH_SOCK` | all | SSH agent socket path |
 | `GIT_CRYPT_KEY` | `unlock-secrets` | Base64-encoded git-crypt key |
-| `GITEA_URL` | `deploy node --ci` | Gitea server URL |
-| `GITEA_OWNER` | `deploy node --ci` | Repository owner |
-| `GITEA_REPO` | `deploy node --ci` | Repository name |
-| `GITEA_TOKEN` | `deploy node --ci` | Gitea API token |
+| `GITEA_URL` | `deploy node --ci`, `deploy project --ci` | Gitea server URL |
+| `GITEA_OWNER` | `deploy node --ci`, `deploy project --ci` | Repository owner |
+| `GITEA_REPO` | `deploy node --ci`, `deploy project --ci` | Repository name |
+| `GITEA_TOKEN` | `deploy node --ci`, `deploy project --ci` | Gitea API token |
 | `CI_BUILD_NUMBER` | `deploy` | Snapshot build ID (highest priority) |
 | `GITHUB_RUN_NUMBER` | `deploy` | Snapshot build ID (second priority) |
 | `CI_PIPELINE_ID` | `deploy` | Snapshot build ID (third priority) |
 | `BUILD_NUMBER` | `deploy` | Snapshot build ID (fourth priority) |
 | `DEPLOY_PREV_SHA` | `deploy` | SHA of the last successfully deployed commit. Used to compute the diff window (which projects changed since last deploy). Must be a 40-character hex SHA-1. When unset, falls back to `HEAD~1` with a warning — set this in CI to ensure correct skip-unchanged behaviour. In `release.yaml`, this is resolved automatically from the Gitea API before each deploy. |
-| `CURRENT_SHA` | `deploy node --ci` | The git SHA of the commit being deployed. When set, enables Gitea commit-status state tracking in `--ci` mode. When unset with `--ci`, a warning is printed and state tracking is disabled for the run. |
+| `CURRENT_SHA` | `deploy node --ci`, `deploy project --ci` | The git SHA of the commit being deployed. When set, enables Gitea commit-status state tracking in `--ci` mode. When unset with `--ci`, a warning is printed and state tracking is disabled for the run. |
 
 ## Docker Usage
 

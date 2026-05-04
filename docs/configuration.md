@@ -18,6 +18,9 @@ your-repo/
 │           └── docker-compose.yml    # Docker Compose definition
 ```
 
+> **Naming:** Node and project names must use only `A–Z`, `a–z`, `0–9`, `_`, and `-`. Dots,
+> slashes, and other characters are rejected at validation time with a clear error message.
+
 ## Global Configuration
 
 **File:** `deploy.json` (repository root, optional)
@@ -135,6 +138,7 @@ For projects requiring ZFS datasets with snapshot-based rollback:
 
 ```json
 {
+  "version": 1,
   "path": "/tank/docker/media",
   "zfs": {
     "datasets": [
@@ -191,6 +195,7 @@ For projects requiring Btrfs subvolumes with snapshot-based rollback:
 
 ```json
 {
+  "version": 1,
   "path": "/data/docker/myapp",
   "btrfs": {
     "subvolumes": [
@@ -243,6 +248,7 @@ When a directory-backed deployment fails and Gitea integration is configured, th
 
 ```json
 {
+  "version": 1,
   "path": "/opt/docker/myapp",
   "directories": {
     "paths": [
@@ -470,6 +476,7 @@ Set `GIT_CRYPT_KEY` in CI and run `unlock-secrets` before deployment.
 
 ```json
 {
+  "version": 1,
   "enabled": true,
   "path": "/tank/docker/postgres",
   "priority": 0,
@@ -503,6 +510,7 @@ Set `GIT_CRYPT_KEY` in CI and run `unlock-secrets` before deployment.
 
 ```json
 {
+  "version": 1,
   "enabled": true,
   "path": "/data/docker/webapp",
   "btrfs": {
@@ -525,6 +533,7 @@ Set `GIT_CRYPT_KEY` in CI and run `unlock-secrets` before deployment.
 
 ```json
 {
+  "version": 1,
   "enabled": true,
   "path": "/opt/docker/nginx",
   "directories": {
@@ -546,6 +555,7 @@ Set `GIT_CRYPT_KEY` in CI and run `unlock-secrets` before deployment.
 
 ```json
 {
+  "version": 1,
   "enabled": true,
   "sync_only": true,
   "path": "/data/docker/gitea",
@@ -561,3 +571,56 @@ Set `GIT_CRYPT_KEY` in CI and run `unlock-secrets` before deployment.
   }
 }
 ```
+
+## Custom Health Checks (Legacy)
+
+In addition to the declarative `healthcheck` field in `deploy.json`, homelab-deployer supports
+a legacy shell-script hook for custom post-deploy validation.
+
+### Naming convention
+
+Place the script at:
+
+```text
+ci/tests/{node}-{project}.sh
+```
+
+Where `{node}` and `{project}` match the node and project names exactly (case-sensitive). For
+example, a project deployed as `deploy project myserver webapp` would use
+`ci/tests/myserver-webapp.sh`.
+
+### Execution
+
+The script is run **on the deploy host** (not the remote node) after `docker compose up -d`
+succeeds and after the declarative post-deploy healthcheck passes (step 12 in the deployment flow).
+The SSH target string (`user@host:port`) is passed as the first argument (`$1`), which scripts
+can use to run remote commands.
+
+### Exit codes
+
+| Exit code | Meaning |
+|-----------|---------|
+| `0` | Health check passed — deployment continues normally |
+| Non-zero | Health check failed — rollback is triggered (if baseline was healthy) |
+
+Failure semantics are identical to a declarative healthcheck failure: if a pre-deploy baseline
+was established (baseline was healthy), the deployer initiates automatic rollback to the
+pre-deploy snapshot. See [When automatic rollback fires vs not](troubleshooting.md#when-automatic-rollback-fires-vs-not).
+
+### Recommended pattern
+
+Keep scripts idempotent and self-contained. A minimal example:
+
+```bash
+#!/usr/bin/env bash
+set -euo pipefail
+
+SSH_TARGET="$1"  # e.g. deploy@192.168.1.100:22
+
+# Run a check on the remote host
+ssh "$SSH_TARGET" 'curl -sf http://localhost:8080/health'
+```
+
+> **Note:** This hook is a legacy mechanism for use cases not covered by the declarative
+> `healthcheck` types (`docker`, `container`, `command`, `command-ssh`). For new projects,
+> prefer the declarative `healthcheck` field in `deploy.json`.

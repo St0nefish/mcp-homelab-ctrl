@@ -1,4 +1,5 @@
 {
+  "version": 1,
   "enabled": true,
   "path": "/opt/homelab/deployments/test-app-basic",
   "directories": {

@@ -19,7 +19,7 @@ const VERSION: &str = concat!(
 );
 
 #[derive(Parser)]
-#[command(name = "homelab-deploy", version = VERSION, about = "Homelab deployment tools")]
+#[command(name = "homelab-deploy", version = VERSION, about = "Deploy Docker Compose stacks to remote nodes over SSH (ZFS/Btrfs snapshots, rollback, healthchecks)")]
 pub struct Cli {
     /// Increase output verbosity (-v = debug, -vv = trace).
     /// When set, SSH commands and raw stderr are printed.

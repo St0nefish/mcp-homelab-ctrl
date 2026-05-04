@@ -87,6 +87,7 @@ The tool expects a specific directory structure in your workspace:
 
 ```json
 {
+  "version": 1,
   "enabled": true,
   "path": "/opt/docker/myapp",
   "priority": 1,
@@ -109,7 +110,7 @@ homelab-deploy <COMMAND>
 Commands:
   deploy node <node>                    Deploy all enabled projects on a node
   deploy project <node> <project>       Deploy a single project
-  validate <node> <project>             Validate docker-compose syntax
+  validate <node> <project>             Validate config files (deploy.json, docker-compose, env-var references)
   setup-ssh <nodes...>                  Configure SSH known_hosts
   unlock-secrets                        Decrypt git-crypt encrypted secrets
   rollback <node> <project>             Roll back a project to its previous snapshot

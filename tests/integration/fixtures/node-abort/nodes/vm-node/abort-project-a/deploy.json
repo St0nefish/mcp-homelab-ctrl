@@ -1,4 +1,5 @@
 {
+  "version": 1,
   "enabled": true,
   "pull": false,
   "path": "/root/abort-test-project-a",

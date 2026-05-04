@@ -1,4 +1,5 @@
 {
+  "version": 1,
   "enabled": true,
   "pull": false,
   "path": "/tmp/test-deploy/healthcheck-ssh",
