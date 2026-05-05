@@ -49,6 +49,19 @@ pub struct DeployResult {
     pub images_pulled: Vec<String>,
 }
 
+/// Per-container health information gathered from `docker inspect`.
+///
+/// `health_status` holds the Docker HEALTHCHECK state (`"healthy"`, `"unhealthy"`,
+/// `"starting"`) or `None` when the container has no HEALTHCHECK defined.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ContainerHealthInfo {
+    pub name: String,
+    /// Whether the container process is running.
+    pub running: bool,
+    /// `Some(status)` when the container has a HEALTHCHECK, `None` when it does not.
+    pub health_status: Option<String>,
+}
+
 pub struct DockerComposeClient<'a> {
     ssh: &'a SshClient,
     compose_dir: String,
@@ -119,6 +132,119 @@ impl<'a> DockerComposeClient<'a> {
             }
         }
         states
+    }
+
+    /// Query `docker inspect` for all containers in this compose project and return
+    /// per-container health information.
+    ///
+    /// - Containers with a HEALTHCHECK (other than `HEALTHCHECK NONE`) populate
+    ///   `health_status` with the Docker-reported value (`"healthy"`, `"unhealthy"`,
+    ///   `"starting"`).
+    /// - Containers without a HEALTHCHECK have `health_status = None`; their
+    ///   contribution to project health is determined by `running` alone.
+    ///
+    /// On SSH or JSON-parse failure the method returns an empty `Vec` rather than
+    /// propagating the error, matching the best-effort semantics of `get_container_states`.
+    pub fn get_container_health_infos(&self) -> Vec<ContainerHealthInfo> {
+        let compose_dir_quoted = match ssh::shell_quote(&self.compose_dir) {
+            Ok(q) => q,
+            Err(_) => return Vec::new(),
+        };
+
+        let names_cmd = format!("cd {compose_dir_quoted} && docker compose ps -q");
+        let ps_output = match self.ssh.run_remote(&names_cmd, true, true) {
+            Ok(o) => o,
+            Err(_) => return Vec::new(),
+        };
+
+        let container_ids: Vec<&str> = ps_output.lines().filter(|l| !l.trim().is_empty()).collect();
+        if container_ids.is_empty() {
+            return Vec::new();
+        }
+
+        let ids_arg: Vec<String> = container_ids
+            .iter()
+            .map(|id| {
+                shlex::try_quote(id.trim())
+                    .unwrap_or(std::borrow::Cow::Borrowed(id.trim()))
+                    .into_owned()
+            })
+            .collect();
+
+        // Chunk into groups of 20 to avoid ARG_MAX on large stacks (#238).
+        const INSPECT_CHUNK_SIZE: usize = 20;
+        let mut containers: Vec<serde_json::Value> = Vec::new();
+        for chunk in ids_arg.chunks(INSPECT_CHUNK_SIZE) {
+            let inspect_cmd = format!("docker inspect {}", chunk.join(" "));
+            let inspect_output = match self.ssh.run_remote(&inspect_cmd, true, true) {
+                Ok(o) => o,
+                Err(_) => return Vec::new(),
+            };
+            let chunk_containers: Vec<serde_json::Value> =
+                match serde_json::from_str(&inspect_output) {
+                    Ok(c) => c,
+                    Err(_) => return Vec::new(),
+                };
+            containers.extend(chunk_containers);
+        }
+
+        containers
+            .iter()
+            .filter_map(|container| {
+                let name = container
+                    .get("Name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim_start_matches('/');
+                if name.is_empty() {
+                    return None;
+                }
+
+                let running = container
+                    .pointer("/State/Running")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+
+                // #120: `HEALTHCHECK NONE` → {"Test":["NONE"]} means no real healthcheck.
+                let has_healthcheck = {
+                    let hc = container.pointer("/Config/Healthcheck");
+                    match hc {
+                        None => false,
+                        Some(hc_val) => {
+                            let is_none_directive = hc_val
+                                .pointer("/Test")
+                                .and_then(|t| t.as_array())
+                                .map(|arr| {
+                                    arr.first()
+                                        .and_then(|v| v.as_str())
+                                        .map(|s| s.eq_ignore_ascii_case("NONE"))
+                                        .unwrap_or(false)
+                                })
+                                .unwrap_or(false);
+                            !is_none_directive
+                        }
+                    }
+                };
+
+                let health_status = if has_healthcheck {
+                    Some(
+                        container
+                            .pointer("/State/Health/Status")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("unknown")
+                            .to_string(),
+                    )
+                } else {
+                    None
+                };
+
+                Some(ContainerHealthInfo {
+                    name: name.to_string(),
+                    running,
+                    health_status,
+                })
+            })
+            .collect()
     }
 
     pub fn get_image_states(&self) -> HashMap<String, ImageState> {
@@ -1442,6 +1568,171 @@ mod tests {
         assert!(
             cmd.contains(plain) || cmd.contains(&format!("'{plain}'")),
             "plain filename must appear in command; got: {cmd}"
+        );
+    }
+
+    // ── #239: get_container_health_infos ─────────────────────────────────────
+
+    fn inspect_health_response(json: &str) -> MockResponse {
+        MockResponse {
+            stdout: json.to_string(),
+            stderr: String::new(),
+            exit_code: 0,
+        }
+    }
+
+    #[test]
+    fn get_container_health_infos_healthy_container() {
+        // Container with HEALTHCHECK=healthy must return has health_status=Some("healthy").
+        let ps_resp = ok("abc123");
+        let inspect_json = r#"[{"Name":"/web_1","Config":{"Healthcheck":{}},"State":{"Running":true,"Health":{"Status":"healthy"}}}]"#;
+        let (client, _) = mock_ssh_client(vec![ps_resp, inspect_health_response(inspect_json)]);
+        let infos = compose_client(&client).get_container_health_infos();
+        assert_eq!(infos.len(), 1, "expected 1 container");
+        let info = &infos[0];
+        assert_eq!(info.name, "web_1");
+        assert!(info.running);
+        assert_eq!(info.health_status.as_deref(), Some("healthy"));
+    }
+
+    #[test]
+    fn get_container_health_infos_unhealthy_container() {
+        // Container with HEALTHCHECK=unhealthy must surface health_status=Some("unhealthy").
+        let ps_resp = ok("abc123");
+        let inspect_json = r#"[{"Name":"/web_1","Config":{"Healthcheck":{}},"State":{"Running":true,"Health":{"Status":"unhealthy"}}}]"#;
+        let (client, _) = mock_ssh_client(vec![ps_resp, inspect_health_response(inspect_json)]);
+        let infos = compose_client(&client).get_container_health_infos();
+        assert_eq!(infos.len(), 1);
+        assert_eq!(infos[0].health_status.as_deref(), Some("unhealthy"));
+    }
+
+    #[test]
+    fn get_container_health_infos_starting_container() {
+        // HEALTHCHECK in "starting" state must be surfaced as Some("starting").
+        let ps_resp = ok("abc123");
+        let inspect_json = r#"[{"Name":"/web_1","Config":{"Healthcheck":{}},"State":{"Running":true,"Health":{"Status":"starting"}}}]"#;
+        let (client, _) = mock_ssh_client(vec![ps_resp, inspect_health_response(inspect_json)]);
+        let infos = compose_client(&client).get_container_health_infos();
+        assert_eq!(infos[0].health_status.as_deref(), Some("starting"));
+    }
+
+    #[test]
+    fn get_container_health_infos_no_healthcheck_container() {
+        // Container with no Healthcheck key → health_status=None.
+        let ps_resp = ok("abc123");
+        let inspect_json = r#"[{"Name":"/web_1","Config":{},"State":{"Running":true}}]"#;
+        let (client, _) = mock_ssh_client(vec![ps_resp, inspect_health_response(inspect_json)]);
+        let infos = compose_client(&client).get_container_health_infos();
+        assert_eq!(infos.len(), 1);
+        assert!(
+            infos[0].health_status.is_none(),
+            "container without HEALTHCHECK must have health_status=None"
+        );
+    }
+
+    #[test]
+    fn get_container_health_infos_healthcheck_none_directive() {
+        // Container with HEALTHCHECK NONE → Test:["NONE"] → health_status=None.
+        let ps_resp = ok("abc123");
+        let inspect_json = r#"[{"Name":"/web_1","Config":{"Healthcheck":{"Test":["NONE"]}},"State":{"Running":true}}]"#;
+        let (client, _) = mock_ssh_client(vec![ps_resp, inspect_health_response(inspect_json)]);
+        let infos = compose_client(&client).get_container_health_infos();
+        assert_eq!(infos.len(), 1);
+        assert!(
+            infos[0].health_status.is_none(),
+            "HEALTHCHECK NONE must produce health_status=None"
+        );
+    }
+
+    #[test]
+    fn get_container_health_infos_stopped_container() {
+        // Container with Running=false must report running=false.
+        let ps_resp = ok("abc123");
+        let inspect_json = r#"[{"Name":"/web_1","Config":{},"State":{"Running":false}}]"#;
+        let (client, _) = mock_ssh_client(vec![ps_resp, inspect_health_response(inspect_json)]);
+        let infos = compose_client(&client).get_container_health_infos();
+        assert_eq!(infos.len(), 1);
+        assert!(
+            !infos[0].running,
+            "stopped container must report running=false"
+        );
+    }
+
+    #[test]
+    fn get_container_health_infos_mixed_containers() {
+        // Mixed: healthy container + stopped container + starting container.
+        let ps_resp = ok("id1\nid2\nid3");
+        let inspect_json = r#"[
+            {"Name":"/web_1","Config":{"Healthcheck":{}},"State":{"Running":true,"Health":{"Status":"healthy"}}},
+            {"Name":"/db_1","Config":{},"State":{"Running":false}},
+            {"Name":"/cache_1","Config":{"Healthcheck":{}},"State":{"Running":true,"Health":{"Status":"starting"}}}
+        ]"#;
+        let (client, _) = mock_ssh_client(vec![ps_resp, inspect_health_response(inspect_json)]);
+        let mut infos = compose_client(&client).get_container_health_infos();
+        infos.sort_by(|a, b| a.name.cmp(&b.name));
+        assert_eq!(infos.len(), 3);
+
+        let cache = infos.iter().find(|c| c.name == "cache_1").unwrap();
+        assert_eq!(cache.health_status.as_deref(), Some("starting"));
+
+        let db = infos.iter().find(|c| c.name == "db_1").unwrap();
+        assert!(!db.running);
+        assert!(db.health_status.is_none());
+
+        let web = infos.iter().find(|c| c.name == "web_1").unwrap();
+        assert_eq!(web.health_status.as_deref(), Some("healthy"));
+    }
+
+    #[test]
+    fn get_container_health_infos_ps_error_returns_empty() {
+        // SSH failure on ps -q must return empty vec (best-effort).
+        let (client, _) = mock_ssh_client(vec![err_resp()]);
+        let infos = compose_client(&client).get_container_health_infos();
+        assert!(infos.is_empty(), "ps error must return empty vec");
+    }
+
+    #[test]
+    fn get_container_health_infos_inspect_error_returns_empty() {
+        // SSH failure on docker inspect must return empty vec (best-effort).
+        let (client, _) = mock_ssh_client(vec![ok("abc123"), err_resp()]);
+        let infos = compose_client(&client).get_container_health_infos();
+        assert!(infos.is_empty(), "inspect error must return empty vec");
+    }
+
+    #[test]
+    fn get_container_health_infos_chunked_for_large_stack() {
+        // 25 containers should produce 1 ps call + 2 inspect chunks.
+        let n = 25usize;
+        let ids: Vec<String> = (0..n).map(|i| format!("id{i:04}")).collect();
+        let ps_resp = MockResponse {
+            stdout: ids.join("\n") + "\n",
+            stderr: String::new(),
+            exit_code: 0,
+        };
+
+        fn mk_container(i: usize) -> String {
+            format!(r#"{{"Name":"/web_{i}","Config":{{}},"State":{{"Running":true}}}}"#)
+        }
+        let chunk1: String = format!(
+            "[{}]",
+            (0..20).map(mk_container).collect::<Vec<_>>().join(",")
+        );
+        let chunk2: String = format!(
+            "[{}]",
+            (20..n).map(mk_container).collect::<Vec<_>>().join(",")
+        );
+
+        let (client, calls) = mock_ssh_client(vec![
+            ps_resp,
+            inspect_health_response(&chunk1),
+            inspect_health_response(&chunk2),
+        ]);
+        let infos = compose_client(&client).get_container_health_infos();
+        assert_eq!(infos.len(), n, "expected {n} containers");
+        assert_eq!(
+            calls.lock().unwrap().len(),
+            3,
+            "expected 3 SSH calls: 1 ps + 2 inspect chunks"
         );
     }
 }

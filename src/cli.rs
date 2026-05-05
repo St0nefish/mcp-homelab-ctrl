@@ -882,17 +882,38 @@ pub fn run() -> Result<(), DeployerError> {
                 };
 
                 let docker = crate::docker::DockerComposeClient::new(&ssh, &deploy_path);
-                let states = docker.get_container_states();
+                let health_infos = docker.get_container_health_infos();
 
-                let total = states.len();
-                let running = states.values().filter(|c| c.state == "running").count();
-                let health = if total == 0 {
-                    "no containers".to_string()
-                } else if running == total {
-                    "healthy".to_string()
+                // Build per-container health entries from docker inspect output.
+                // Fall back to running-state-only entries (from `docker compose ps`)
+                // when inspect returns nothing.
+                let containers: Vec<ContainerHealthEntry> = if health_infos.is_empty() {
+                    let states = docker.get_container_states();
+                    states
+                        .values()
+                        .map(|c| ContainerHealthEntry {
+                            name: c.name.clone(),
+                            running: c.state == "running",
+                            health_status: None,
+                        })
+                        .collect()
                 } else {
-                    "unhealthy".to_string()
+                    health_infos
+                        .iter()
+                        .map(|h| ContainerHealthEntry {
+                            name: h.name.clone(),
+                            running: h.running,
+                            health_status: h.health_status.clone(),
+                        })
+                        .collect()
                 };
+
+                // Derive counts from the same `containers` vec used for health logic
+                // so both paths stay consistent.
+                let total = containers.len();
+                let running = containers.iter().filter(|c| c.running).count();
+
+                let health = compute_status_health(&containers);
 
                 rows.push(StatusRow {
                     node: node.clone(),
@@ -900,6 +921,7 @@ pub fn run() -> Result<(), DeployerError> {
                     health,
                     running,
                     total,
+                    containers,
                 });
             }
 
@@ -915,6 +937,18 @@ pub fn run() -> Result<(), DeployerError> {
                         "  {:<20} {:<10} {}/{}",
                         row.project, row.health, row.running, row.total
                     );
+                    // Surface per-container health when any container has a HEALTHCHECK.
+                    let has_any_hc = row.containers.iter().any(|c| c.health_status.is_some());
+                    if has_any_hc {
+                        let mut sorted = row.containers.clone();
+                        sorted.sort_by(|a, b| a.name.cmp(&b.name));
+                        for c in &sorted {
+                            let hc_str: String =
+                                c.health_status.as_deref().unwrap_or("-").to_string();
+                            let running_str = if c.running { "running" } else { "stopped" };
+                            println!("    {:<30} {:<10} hc: {}", c.name, running_str, hc_str);
+                        }
+                    }
                 }
             }
             Ok(())
@@ -1005,13 +1039,64 @@ pub fn run() -> Result<(), DeployerError> {
     }
 }
 
+/// Per-container health entry surfaced in `StatusRow`.
+#[derive(Clone, serde::Serialize)]
+struct ContainerHealthEntry {
+    name: String,
+    running: bool,
+    /// Docker HEALTHCHECK state, or `null` when no HEALTHCHECK is defined.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    health_status: Option<String>,
+}
+
 #[derive(serde::Serialize)]
 struct StatusRow {
     node: String,
     project: String,
+    /// Overall project health: `"healthy"`, `"degraded"`, `"unhealthy"`, or `"no containers"`.
     health: String,
     running: usize,
     total: usize,
+    /// Per-container health detail (populated from `docker inspect`).
+    containers: Vec<ContainerHealthEntry>,
+}
+
+/// Compute the 3-state health label for a project given its container list.
+///
+/// Returns one of:
+/// - `"no containers"` when the slice is empty
+/// - `"unhealthy"` when any container is not running, or any HEALTHCHECK-bearing
+///   container reports `"unhealthy"`
+/// - `"degraded"` when all containers are running but a HEALTHCHECK-bearing
+///   container is in a non-healthy, non-unhealthy state (e.g. `"starting"`)
+/// - `"healthy"` when all containers are running and every HEALTHCHECK-bearing
+///   container reports `"healthy"` (containers without HEALTHCHECK contribute
+///   only their running state)
+fn compute_status_health(containers: &[ContainerHealthEntry]) -> String {
+    if containers.is_empty() {
+        return "no containers".to_string();
+    }
+    let total = containers.len();
+    let running = containers.iter().filter(|c| c.running).count();
+    let any_hc_unhealthy = containers.iter().any(|c| {
+        c.health_status
+            .as_deref()
+            .map(|s| s == "unhealthy")
+            .unwrap_or(false)
+    });
+    let any_hc_not_healthy = containers.iter().any(|c| {
+        c.health_status
+            .as_deref()
+            .map(|s| s != "healthy")
+            .unwrap_or(false)
+    });
+    if running < total || any_hc_unhealthy {
+        "unhealthy".to_string()
+    } else if any_hc_not_healthy {
+        "degraded".to_string()
+    } else {
+        "healthy".to_string()
+    }
 }
 
 /// Build an SSH client and load node/project configs from disk.
@@ -1739,6 +1824,7 @@ mod tests {
             health: "healthy".to_string(),
             running: 3,
             total: 3,
+            containers: vec![],
         };
         let json = serde_json::to_string(&row).unwrap();
         assert!(json.contains("\"node\":\"bravo\""), "{json}");
@@ -1746,6 +1832,193 @@ mod tests {
         assert!(json.contains("\"health\":\"healthy\""), "{json}");
         assert!(json.contains("\"running\":3"), "{json}");
         assert!(json.contains("\"total\":3"), "{json}");
+    }
+
+    // =========================================================================
+    // #239: 3-state health logic for status command
+    // Tests call the real production `compute_status_health` function directly.
+    // =========================================================================
+
+    #[test]
+    fn health_no_containers_label() {
+        assert_eq!(compute_status_health(&[]), "no containers");
+    }
+
+    #[test]
+    fn health_all_running_no_healthcheck_is_healthy() {
+        let containers = vec![
+            ContainerHealthEntry {
+                name: "web_1".to_string(),
+                running: true,
+                health_status: None,
+            },
+            ContainerHealthEntry {
+                name: "db_1".to_string(),
+                running: true,
+                health_status: None,
+            },
+        ];
+        assert_eq!(compute_status_health(&containers), "healthy");
+    }
+
+    #[test]
+    fn health_stopped_container_is_unhealthy() {
+        let containers = vec![
+            ContainerHealthEntry {
+                name: "web_1".to_string(),
+                running: false,
+                health_status: None,
+            },
+            ContainerHealthEntry {
+                name: "db_1".to_string(),
+                running: true,
+                health_status: None,
+            },
+        ];
+        assert_eq!(compute_status_health(&containers), "unhealthy");
+    }
+
+    #[test]
+    fn health_all_running_all_hc_healthy_is_healthy() {
+        let containers = vec![
+            ContainerHealthEntry {
+                name: "web_1".to_string(),
+                running: true,
+                health_status: Some("healthy".to_string()),
+            },
+            ContainerHealthEntry {
+                name: "db_1".to_string(),
+                running: true,
+                health_status: Some("healthy".to_string()),
+            },
+        ];
+        assert_eq!(compute_status_health(&containers), "healthy");
+    }
+
+    #[test]
+    fn health_hc_unhealthy_reports_unhealthy() {
+        let containers = vec![
+            ContainerHealthEntry {
+                name: "web_1".to_string(),
+                running: true,
+                health_status: Some("unhealthy".to_string()),
+            },
+            ContainerHealthEntry {
+                name: "db_1".to_string(),
+                running: true,
+                health_status: Some("healthy".to_string()),
+            },
+        ];
+        assert_eq!(compute_status_health(&containers), "unhealthy");
+    }
+
+    #[test]
+    fn health_hc_starting_reports_degraded() {
+        let containers = vec![
+            ContainerHealthEntry {
+                name: "web_1".to_string(),
+                running: true,
+                health_status: Some("starting".to_string()),
+            },
+            ContainerHealthEntry {
+                name: "db_1".to_string(),
+                running: true,
+                health_status: Some("healthy".to_string()),
+            },
+        ];
+        assert_eq!(compute_status_health(&containers), "degraded");
+    }
+
+    #[test]
+    fn health_mixed_hc_and_no_hc_all_healthy_running() {
+        // One container with HEALTHCHECK=healthy, one without HEALTHCHECK (running).
+        // Both contribute: should be healthy.
+        let containers = vec![
+            ContainerHealthEntry {
+                name: "web_1".to_string(),
+                running: true,
+                health_status: Some("healthy".to_string()),
+            },
+            ContainerHealthEntry {
+                name: "sidecar_1".to_string(),
+                running: true,
+                health_status: None,
+            },
+        ];
+        assert_eq!(compute_status_health(&containers), "healthy");
+    }
+
+    #[test]
+    fn health_no_hc_container_stopped_is_unhealthy() {
+        // Container without HEALTHCHECK but stopped → unhealthy regardless of HC state.
+        let containers = vec![
+            ContainerHealthEntry {
+                name: "web_1".to_string(),
+                running: true,
+                health_status: Some("healthy".to_string()),
+            },
+            ContainerHealthEntry {
+                name: "sidecar_1".to_string(),
+                running: false,
+                health_status: None,
+            },
+        ];
+        assert_eq!(compute_status_health(&containers), "unhealthy");
+    }
+
+    #[test]
+    fn health_hc_unknown_status_reports_degraded() {
+        // A healthcheck-bearing container with an unrecognised status (not "healthy")
+        // should be degraded, not healthy.
+        let containers = vec![ContainerHealthEntry {
+            name: "web_1".to_string(),
+            running: true,
+            health_status: Some("unknown_state".to_string()),
+        }];
+        assert_eq!(compute_status_health(&containers), "degraded");
+    }
+
+    #[test]
+    fn status_row_json_includes_containers_field() {
+        let row = StatusRow {
+            node: "mynode".to_string(),
+            project: "myapp".to_string(),
+            health: "healthy".to_string(),
+            running: 1,
+            total: 1,
+            containers: vec![ContainerHealthEntry {
+                name: "web_1".to_string(),
+                running: true,
+                health_status: Some("healthy".to_string()),
+            }],
+        };
+        let json = serde_json::to_string(&row).unwrap();
+        assert!(json.contains("\"containers\""), "{json}");
+        assert!(json.contains("\"web_1\""), "{json}");
+        assert!(json.contains("\"health_status\":\"healthy\""), "{json}");
+    }
+
+    #[test]
+    fn status_row_json_no_hc_omits_health_status_field() {
+        // Containers without HEALTHCHECK must have `health_status` omitted (not null).
+        let row = StatusRow {
+            node: "mynode".to_string(),
+            project: "myapp".to_string(),
+            health: "healthy".to_string(),
+            running: 1,
+            total: 1,
+            containers: vec![ContainerHealthEntry {
+                name: "web_1".to_string(),
+                running: true,
+                health_status: None,
+            }],
+        };
+        let json = serde_json::to_string(&row).unwrap();
+        // `skip_serializing_if = "Option::is_none"` means the key must be absent, not null.
+        assert!(
+            !json.contains("\"health_status\""),
+            "health_status must be absent when None; got: {json}"
+        );
     }
 
     /// discover_projects returns sorted project names that have a deploy.json.
@@ -1923,6 +2196,7 @@ mod tests {
             health: "healthy".to_string(),
             running: 2,
             total: 2,
+            containers: vec![],
         }];
         let json_str = serde_json::to_string_pretty(&rows).expect("serialize");
         // Must parse back cleanly — no leading text.
