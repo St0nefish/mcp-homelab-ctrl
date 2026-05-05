@@ -1412,7 +1412,7 @@ mod tests {
                 .await;
         });
 
-        let client = make_client(&server);
+        let (_guard, client) = make_client(&server);
         let statuses = client.get_statuses(sha).expect("should succeed");
 
         assert_eq!(
@@ -1447,7 +1447,7 @@ mod tests {
                 .await;
         });
 
-        let client = make_client(&server);
+        let (_guard, client) = make_client(&server);
         let statuses = client.get_statuses(sha).expect("should succeed");
         assert_eq!(statuses.len(), 1);
         rt.block_on(server.verify());
@@ -1514,7 +1514,7 @@ mod tests {
                 .await;
         });
 
-        let client = make_client(&server);
+        let (_guard, client) = make_client(&server);
         let result = client
             .find_last_successful_sha("deploy/node", head_sha, 10, Some(dir.path()))
             .expect("should return Ok(None), not Err");
@@ -1563,7 +1563,7 @@ mod tests {
                 .await;
         });
 
-        let client = make_client(&server);
+        let (_guard, client) = make_client(&server);
         let result = client
             .find_last_successful_sha("deploy/node", head_sha, 10, Some(dir.path()))
             .expect("should return Ok");

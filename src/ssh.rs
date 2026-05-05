@@ -1605,10 +1605,15 @@ mod tests {
 
     // --- #253: rsync --info=progress2 at verbose >= 1 ---
 
+    // Serializes tests that mutate the global VERBOSITY so they don't race
+    // each other when `cargo test` runs them in parallel.
+    static VERBOSITY_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// At default verbosity (0), rsync must NOT include --info=progress2.
     #[test]
     fn test_rsync_no_progress2_at_default_verbosity() {
         use crate::output;
+        let _vlock = VERBOSITY_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let orig = output::verbosity();
         output::set_verbosity(0);
 
@@ -1642,6 +1647,7 @@ mod tests {
     #[test]
     fn test_rsync_progress2_at_verbosity_1() {
         use crate::output;
+        let _vlock = VERBOSITY_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let orig = output::verbosity();
         output::set_verbosity(1);
 
@@ -1675,6 +1681,7 @@ mod tests {
     #[test]
     fn test_rsync_progress2_at_verbosity_2() {
         use crate::output;
+        let _vlock = VERBOSITY_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let orig = output::verbosity();
         output::set_verbosity(2);
 
