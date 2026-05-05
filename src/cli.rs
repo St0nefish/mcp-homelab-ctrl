@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use chrono::Utc;
 use clap::{Parser, Subcommand};
 
 use crate::deployment::Deployer;
@@ -763,6 +764,16 @@ pub fn run() -> Result<(), DeployerError> {
                 }
             };
 
+            // Build the snapshot context block (newest-first) for display
+            // before any confirmation or dry-run output (#257).  Print once
+            // here so it appears for all paths: dry-run, --yes, and
+            // interactive.
+            let mut snapshots_newest_first = snapshots.clone();
+            snapshots_newest_first.reverse();
+            let context_block =
+                format_rollback_context(&snapshots_newest_first, &snapshot_id, Utc::now());
+            eprintln!("{context_block}");
+
             if dry_run {
                 output::log_info(&format!(
                     "[DRY RUN] Would roll back {node}/{project} to snapshot: {snapshot_id}"
@@ -1282,6 +1293,87 @@ fn is_git_crypt_already_unlocked() -> bool {
     !stdout
         .lines()
         .any(|l| l.to_lowercase().contains("not decrypted"))
+}
+
+/// Parse the timestamp embedded in a snapshot ID of the form
+/// `<anything>-YYYYMMDDTHHmmSS`.  Returns `None` when the suffix is absent
+/// or unparseable (graceful degradation — we still show the snapshot, just
+/// without age info).
+fn parse_snapshot_timestamp(snapshot_id: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    // The timestamp is always the last `-YYYYMMDDTHHMMSS` component.
+    // It may be part of the snapshot name or the dataset path; we only
+    // care about the very last token after the last `-`.
+    let name_part = snapshot_id.split('@').next_back().unwrap_or(snapshot_id);
+    // The timestamp is 15 chars: YYYYMMDDTHHMMSS
+    let raw = name_part.split('-').next_back()?;
+    if raw.len() != 15 {
+        return None;
+    }
+    chrono::NaiveDateTime::parse_from_str(raw, "%Y%m%dT%H%M%S")
+        .ok()
+        .map(|ndt| chrono::DateTime::<chrono::Utc>::from_naive_utc_and_offset(ndt, chrono::Utc))
+}
+
+/// Format a human-readable duration like "4h 12m", "1d 7h", "32s", etc.
+fn format_age(secs: i64) -> String {
+    if secs < 0 {
+        return "just now".to_string();
+    }
+    let s = secs as u64;
+    if s < 60 {
+        return format!("{s}s");
+    }
+    let m = s / 60;
+    if m < 60 {
+        return format!("{m}m");
+    }
+    let h = m / 60;
+    let rem_m = m % 60;
+    if h < 24 {
+        if rem_m > 0 {
+            return format!("{h}h {rem_m}m");
+        }
+        return format!("{h}h");
+    }
+    let d = h / 24;
+    let rem_h = h % 24;
+    if rem_h > 0 {
+        return format!("{d}d {rem_h}h");
+    }
+    format!("{d}d")
+}
+
+/// Build the snapshot context block that is printed before the rollback
+/// confirmation prompt (issue #257).
+///
+/// `snapshots_newest_first` must already be sorted newest-first.
+/// `target` is the snapshot that would be rolled back to.
+/// `now` is used to compute ages; pass `chrono::Utc::now()` in production.
+fn format_rollback_context(
+    snapshots_newest_first: &[String],
+    target: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> String {
+    let total = snapshots_newest_first.len();
+    let mut lines: Vec<String> = Vec::with_capacity(total + 1);
+    lines.push("Available snapshots (newest first):".to_string());
+    for (i, snap) in snapshots_newest_first.iter().enumerate() {
+        // "deploys ago" rank: the newest is 1 deploy ago, etc.
+        let rank = i + 1;
+        let age_str = parse_snapshot_timestamp(snap)
+            .map(|ts| {
+                let secs = (now - ts).num_seconds();
+                format_age(secs)
+            })
+            .unwrap_or_else(|| "?".to_string());
+        let marker = if snap == target { "→" } else { " " };
+        let target_note = if snap == target { " (target)" } else { "" };
+        lines.push(format!(
+            "  {marker} {snap}   ({rank} deploy{} ago, {age_str}{target_note})",
+            if rank == 1 { "" } else { "s" },
+        ));
+    }
+    lines.join("\n")
 }
 
 #[cfg(test)]
@@ -2183,6 +2275,143 @@ mod tests {
         snapshots.reverse(); // same logic as the handler
         assert_eq!(snapshots[0], "pool/app@deploy-20260102T000000");
         assert_eq!(snapshots[1], "pool/app@deploy-20260101T000000");
+    }
+
+    // =========================================================================
+    // #257: rollback confirmation prompt shows snapshot context
+    // =========================================================================
+
+    /// parse_snapshot_timestamp extracts a valid UTC timestamp from a well-formed
+    /// snapshot ID.
+    #[test]
+    fn parse_snapshot_timestamp_well_formed() {
+        let snap = "pool/data@deploy-a1b2c3d-20260501T134500";
+        let ts = parse_snapshot_timestamp(snap).expect("should parse");
+        assert_eq!(ts.format("%Y%m%dT%H%M%S").to_string(), "20260501T134500");
+    }
+
+    /// parse_snapshot_timestamp returns None for IDs without a timestamp suffix.
+    #[test]
+    fn parse_snapshot_timestamp_missing_returns_none() {
+        assert!(parse_snapshot_timestamp("pool/data@deploy-abc").is_none());
+        assert!(parse_snapshot_timestamp("pool/data@deploy-abc-notdate").is_none());
+        assert!(parse_snapshot_timestamp("pool/data@plain").is_none());
+    }
+
+    /// format_age renders seconds, minutes, hours and days correctly.
+    #[test]
+    fn format_age_variants() {
+        assert_eq!(format_age(45), "45s");
+        assert_eq!(format_age(90), "1m");
+        assert_eq!(format_age(3661), "1h 1m");
+        assert_eq!(format_age(3600), "1h");
+        assert_eq!(format_age(86400), "1d");
+        assert_eq!(format_age(90061), "1d 1h");
+        assert_eq!(format_age(-5), "just now");
+    }
+
+    /// format_rollback_context marks the target with '→', includes age info,
+    /// and lists snapshots newest-first (#257).
+    #[test]
+    fn rollback_context_contains_target_marker_age_and_newest_first_order() {
+        use chrono::TimeZone;
+        // Fix 'now' to a known value so ages are deterministic.
+        // Snapshots: newer one is the target (1 deploy ago, 1h old),
+        //            older one is 2 deploys ago, 2h old.
+        let now = chrono::Utc.with_ymd_and_hms(2026, 5, 1, 14, 0, 0).unwrap();
+        let snapshots = vec![
+            // newest first
+            "pool/data@deploy-a1b2c3d-20260501T130000".to_string(), // 1h ago
+            "pool/data@deploy-9f8e7d6-20260501T120000".to_string(), // 2h ago
+        ];
+        let target = "pool/data@deploy-a1b2c3d-20260501T130000";
+        let output = format_rollback_context(&snapshots, target, now);
+
+        // Target row must be marked with '→'.
+        assert!(
+            output.contains("→ pool/data@deploy-a1b2c3d-20260501T130000"),
+            "target must be marked with →:\n{output}"
+        );
+        // Non-target row must NOT have the marker.
+        assert!(
+            output.contains("   pool/data@deploy-9f8e7d6-20260501T120000"),
+            "non-target row should have space marker:\n{output}"
+        );
+        // Target row shows "1 deploy ago".
+        assert!(
+            output.contains("1 deploy ago"),
+            "target row must show '1 deploy ago':\n{output}"
+        );
+        // Second snapshot shows "2 deploys ago".
+        assert!(
+            output.contains("2 deploys ago"),
+            "second row must show '2 deploys ago':\n{output}"
+        );
+        // Age info present (at least the hour-based ones).
+        assert!(
+            output.contains("1h"),
+            "output must contain age info:\n{output}"
+        );
+        // Newer snapshot must appear before older snapshot in the string.
+        let pos_newer = output
+            .find("deploy-a1b2c3d-20260501T130000")
+            .expect("newer snap must appear");
+        let pos_older = output
+            .find("deploy-9f8e7d6-20260501T120000")
+            .expect("older snap must appear");
+        assert!(
+            pos_newer < pos_older,
+            "newest snapshot must appear before older one (newest-first order)"
+        );
+    }
+
+    /// When there is only one snapshot and it is the target, the output still
+    /// renders correctly.
+    #[test]
+    fn rollback_context_single_snapshot_is_target() {
+        use chrono::TimeZone;
+        let now = chrono::Utc.with_ymd_and_hms(2026, 5, 1, 14, 0, 0).unwrap();
+        let snapshots = vec!["pool/data@deploy-aabbccdd-20260501T130000".to_string()];
+        let target = "pool/data@deploy-aabbccdd-20260501T130000";
+        let output = format_rollback_context(&snapshots, target, now);
+
+        assert!(
+            output.contains("→"),
+            "single snapshot must be marked as target"
+        );
+        assert!(
+            output.contains("1 deploy ago"),
+            "single snapshot must show 1 deploy ago"
+        );
+    }
+
+    /// --yes path: context block is always non-empty so the unconditional
+    /// eprintln! before any branch provides a real audit trail (#257).
+    /// The block must contain the target marker so operators can identify
+    /// which snapshot was selected even in non-interactive runs.
+    #[test]
+    fn rollback_context_block_nonempty_for_yes_path() {
+        use chrono::TimeZone;
+        let now = chrono::Utc.with_ymd_and_hms(2026, 5, 1, 14, 0, 0).unwrap();
+        let snapshots = vec![
+            "pool/data@deploy-a1b2c3d-20260501T130000".to_string(),
+            "pool/data@deploy-9f8e7d6-20260501T120000".to_string(),
+        ];
+        let target = "pool/data@deploy-a1b2c3d-20260501T130000";
+        // Simulate what the handler does for --yes (no interactive branch).
+        let output = format_rollback_context(&snapshots, target, now);
+        assert!(
+            !output.is_empty(),
+            "context block must be non-empty so --yes audit trail is printed"
+        );
+        assert!(
+            output.contains("→"),
+            "context block must mark the target with → for --yes audit trail"
+        );
+        assert!(
+            output.contains(target),
+            "context block must include the target snapshot ID"
+        );
     }
 
     // =========================================================================
