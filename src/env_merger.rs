@@ -55,6 +55,34 @@ fn validate_project_base_path(path: &str) -> Result<(), DeployerError> {
     Ok(())
 }
 
+/// Extract env variable names from merged `.env` content, sorted alphabetically.
+///
+/// Lines that are comments (`#`-prefixed), blank, or do not contain `=` are
+/// silently skipped.  Only the portion before the first `=` is returned as the
+/// key name.
+pub fn env_var_names(content: &str) -> Vec<String> {
+    let mut names: Vec<String> = content
+        .lines()
+        .filter_map(|line| {
+            let line = line.trim_start();
+            if line.starts_with('#') || line.is_empty() {
+                return None;
+            }
+            // Only process lines that contain `=`; lines without it (e.g. bare
+            // section headers that slipped through) are silently skipped.
+            let eq_pos = line.find('=')?;
+            let key = &line[..eq_pos];
+            if key.is_empty() {
+                return None;
+            }
+            Some(key.to_string())
+        })
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
 pub fn merge_env(
     global_env: Option<&Path>,
     node_env: Option<&Path>,
@@ -681,5 +709,80 @@ mod tests {
             content.contains("NORMAL=ok"),
             "normal lines must be unaffected: {content:?}"
         );
+    }
+
+    // ── #243: env_var_names ───────────────────────────────────────────────────
+
+    /// Names are returned sorted alphabetically.
+    #[test]
+    fn test_env_var_names_sorted() {
+        let content = "ZEBRA=1\nAPPLE=2\nMIDDLE=3";
+        let names = env_var_names(content);
+        assert_eq!(names, vec!["APPLE", "MIDDLE", "ZEBRA"]);
+    }
+
+    /// Comment lines and blank lines are skipped.
+    #[test]
+    fn test_env_var_names_skips_comments_and_blanks() {
+        let content = "# This is a comment\n\nKEY_A=value\n# another comment\nKEY_B=value2";
+        let names = env_var_names(content);
+        assert_eq!(names, vec!["KEY_A", "KEY_B"]);
+    }
+
+    /// Only the portion before the first `=` is returned as the key.
+    #[test]
+    fn test_env_var_names_key_before_first_equals() {
+        let content = "COMPLEX=val=with=equals";
+        let names = env_var_names(content);
+        assert_eq!(names, vec!["COMPLEX"]);
+    }
+
+    /// Lines without `=` (e.g. headers without assignment) are skipped.
+    #[test]
+    fn test_env_var_names_skips_lines_without_equals() {
+        let content = "VALID=ok\nNO_EQUALS_HERE\nANOTHER=good";
+        let names = env_var_names(content);
+        assert_eq!(names, vec!["ANOTHER", "VALID"]);
+    }
+
+    /// Duplicate keys appear only once in the output.
+    #[test]
+    fn test_env_var_names_deduplicates() {
+        let content = "KEY=first\nKEY=second";
+        let names = env_var_names(content);
+        assert_eq!(names, vec!["KEY"]);
+    }
+
+    /// Empty content returns an empty list.
+    #[test]
+    fn test_env_var_names_empty_content() {
+        let names = env_var_names("");
+        assert!(names.is_empty());
+    }
+
+    /// Full merge_env output: names extracted correctly and sorted.
+    #[test]
+    fn test_env_var_names_from_merged_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let global = dir.path().join("global.env");
+        let node = dir.path().join("node.env");
+        let project = dir.path().join("project.env");
+        std::fs::write(&global, "GLOBAL_VAR=hello").unwrap();
+        std::fs::write(&node, "NODE_VAR=world").unwrap();
+        std::fs::write(&project, "PROJECT_VAR=foo").unwrap();
+
+        let merged = merge_env(Some(&global), Some(&node), Some(&project), "/opt/myapp").unwrap();
+        let names = env_var_names(&merged);
+
+        // Must contain all four keys (including the injected PROJECT_BASE_PATH)
+        assert!(names.contains(&"GLOBAL_VAR".to_string()));
+        assert!(names.contains(&"NODE_VAR".to_string()));
+        assert!(names.contains(&"PROJECT_BASE_PATH".to_string()));
+        assert!(names.contains(&"PROJECT_VAR".to_string()));
+
+        // Must be sorted
+        let mut sorted = names.clone();
+        sorted.sort();
+        assert_eq!(names, sorted, "env_var_names must return sorted output");
     }
 }

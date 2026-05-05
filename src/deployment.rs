@@ -321,6 +321,21 @@ impl Deployer {
                 "[DRY RUN] Would write .env file to {}/.env",
                 self.project_config.path
             ));
+            if self.config.show_env_values {
+                output::log_info("[DRY RUN] Merged .env content (KEY=VALUE):");
+                for line in env_content.lines() {
+                    output::log_info(&format!("[DRY RUN]   {line}"));
+                }
+            } else {
+                let names = env_merger::env_var_names(&env_content);
+                output::log_info(&format!(
+                    "[DRY RUN] Env vars that would be set ({} total, use --show-env-values to see values):",
+                    names.len()
+                ));
+                for name in &names {
+                    output::log_info(&format!("[DRY RUN]   {name}"));
+                }
+            }
         } else {
             let env_file_path = format!("{}/.env", self.project_config.path);
             self.ssh
@@ -3573,6 +3588,141 @@ mod tests {
         assert!(
             !msg.contains("not attempted"),
             "#241: actual rollback failure must not say 'not attempted'; got: {msg}"
+        );
+    }
+
+    // ── #243: dry-run env preview ─────────────────────────────────────────────
+
+    /// Helper: write env files into a tempdir tree and return a Deployer whose
+    /// `root` points at it.  The Deployer uses `dry_run = true` so that
+    /// `merge_env_files` can be called without needing a live SSH connection.
+    fn make_deployer_for_env_test(
+        global_content: Option<&str>,
+        node_content: Option<&str>,
+        project_content: Option<&str>,
+    ) -> (Deployer, tempfile::TempDir) {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
+
+        if let Some(c) = global_content {
+            std::fs::write(root.join("global.env"), c).unwrap();
+        }
+        let node_dir = root.join("nodes/mynode");
+        std::fs::create_dir_all(node_dir.join("myproject")).unwrap();
+        if let Some(c) = node_content {
+            std::fs::write(node_dir.join("node.env"), c).unwrap();
+        }
+        if let Some(c) = project_content {
+            std::fs::write(node_dir.join("myproject/project.env"), c).unwrap();
+        }
+        // Write a minimal docker-compose.yml so sync_files-path exists
+        std::fs::write(
+            node_dir.join("myproject/docker-compose.yml"),
+            "version: '3'\n",
+        )
+        .unwrap();
+
+        let (ssh, _) = mock_ssh_client(vec![]);
+        let project_config: ProjectConfig =
+            serde_json::from_str(r#"{"path":"/srv/myapp"}"#).unwrap();
+        let node_config: NodeConfig =
+            serde_json::from_str(r#"{"host":"test-host","user":"deploy"}"#).unwrap();
+        let deployer = Deployer {
+            config: RunConfig {
+                dry_run: true,
+                ..Default::default()
+            },
+            node: "mynode".to_string(),
+            project: "myproject".to_string(),
+            root,
+            global_config: None,
+            node_config,
+            project_config,
+            ssh,
+        };
+        (deployer, tmp)
+    }
+
+    /// #243: dry-run without --show-env-values: env_var_names returns names only (no values).
+    #[test]
+    fn dry_run_env_preview_names_only_no_values() {
+        let (deployer, _tmp) = make_deployer_for_env_test(
+            Some("GLOBAL_SECRET=supersecret"),
+            Some("NODE_VAR=nodevalue"),
+            Some("PROJECT_VAR=projvalue"),
+        );
+        let env_content = deployer.merge_env_files().unwrap();
+        let names = env_merger::env_var_names(&env_content);
+
+        // Names must be present
+        assert!(
+            names.contains(&"GLOBAL_SECRET".to_string()),
+            "GLOBAL_SECRET must be in names: {names:?}"
+        );
+        assert!(
+            names.contains(&"NODE_VAR".to_string()),
+            "NODE_VAR must be in names: {names:?}"
+        );
+        assert!(
+            names.contains(&"PROJECT_VAR".to_string()),
+            "PROJECT_VAR must be in names: {names:?}"
+        );
+        assert!(
+            names.contains(&"PROJECT_BASE_PATH".to_string()),
+            "PROJECT_BASE_PATH must be in names: {names:?}"
+        );
+
+        // Values must NOT be in the names list
+        for name in &names {
+            assert!(
+                !name.contains("supersecret"),
+                "secret value must not appear in names list: {name}"
+            );
+            assert!(
+                !name.contains("nodevalue"),
+                "node value must not appear in names list: {name}"
+            );
+        }
+    }
+
+    /// #243: dry-run with --show-env-values: env_content contains both keys and values.
+    #[test]
+    fn dry_run_env_preview_with_show_values_includes_key_equals_value() {
+        let (deployer, _tmp) = make_deployer_for_env_test(
+            Some("GLOBAL_SECRET=supersecret"),
+            Some("NODE_VAR=nodevalue"),
+            Some("PROJECT_VAR=projvalue"),
+        );
+        let env_content = deployer.merge_env_files().unwrap();
+
+        // With show_env_values the raw env_content is emitted — verify it contains KEY=VALUE
+        assert!(
+            env_content.contains("GLOBAL_SECRET=supersecret"),
+            "env_content must contain GLOBAL_SECRET=supersecret: {env_content}"
+        );
+        assert!(
+            env_content.contains("NODE_VAR=nodevalue"),
+            "env_content must contain NODE_VAR=nodevalue: {env_content}"
+        );
+        assert!(
+            env_content.contains("PROJECT_VAR=projvalue"),
+            "env_content must contain PROJECT_VAR=projvalue: {env_content}"
+        );
+    }
+
+    /// #243: env_var_names output is sorted alphabetically (deterministic output).
+    #[test]
+    fn dry_run_env_preview_names_are_sorted() {
+        let (deployer, _tmp) =
+            make_deployer_for_env_test(Some("ZEBRA=1"), Some("APPLE=2"), Some("MIDDLE=3"));
+        let env_content = deployer.merge_env_files().unwrap();
+        let names = env_merger::env_var_names(&env_content);
+
+        let mut sorted = names.clone();
+        sorted.sort();
+        assert_eq!(
+            names, sorted,
+            "#243: env_var_names must return sorted output for deterministic dry-run display"
         );
     }
 }

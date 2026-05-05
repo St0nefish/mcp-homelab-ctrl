@@ -65,6 +65,7 @@ pub struct RunConfig {
     pub base_dir: Option<PathBuf>,
 
     pub dry_run: bool,
+    pub show_env_values: bool,
     pub pull_override: Option<bool>,
 
     pub ssh_identity_file: Option<PathBuf>,
@@ -85,6 +86,7 @@ impl Default for RunConfig {
             project: None,
             base_dir: None,
             dry_run: false,
+            show_env_values: false,
             pull_override: None,
             ssh_identity_file: None,
             ssh_strict_host_checking: true,

@@ -197,6 +197,9 @@ pub enum DeployCommands {
         /// Show what would be deployed without making changes
         #[arg(long)]
         dry_run: bool,
+        /// When combined with --dry-run, also print env var values (may expose secrets)
+        #[arg(long, requires = "dry_run")]
+        show_env_values: bool,
         /// Enable CI mode: auto-detect git SHAs for state tracking
         #[arg(long)]
         ci: bool,
@@ -234,6 +237,9 @@ a single project without affecting others, use `deploy project <node> <project>`
         /// Show what would be deployed without making changes
         #[arg(long)]
         dry_run: bool,
+        /// When combined with --dry-run, also print env var values (may expose secrets)
+        #[arg(long, requires = "dry_run")]
+        show_env_values: bool,
         /// Enable CI mode: auto-detect git SHAs for state tracking
         #[arg(long)]
         ci: bool,
@@ -287,6 +293,7 @@ pub fn run() -> Result<(), DeployerError> {
                 pull,
                 no_pull,
                 dry_run,
+                show_env_values,
                 ci,
                 base_dir,
                 ssh_key,
@@ -298,6 +305,7 @@ pub fn run() -> Result<(), DeployerError> {
                     let mut ci_config = RunConfig::for_ci(&node, base_dir.clone(), dry_run)?;
                     ci_config.project = Some(project);
                     ci_config.pull_override = resolve_pull(pull, no_pull);
+                    ci_config.show_env_values = show_env_values;
                     ci_config.ssh_identity_file = ssh_key;
                     ci_config.ssh_strict_host_checking = !no_strict_host_check;
                     ci_config.ssh_host = host;
@@ -309,6 +317,7 @@ pub fn run() -> Result<(), DeployerError> {
                         project: Some(project),
                         base_dir,
                         dry_run,
+                        show_env_values,
                         pull_override: resolve_pull(pull, no_pull),
                         ssh_identity_file: ssh_key,
                         ssh_strict_host_checking: !no_strict_host_check,
@@ -326,6 +335,7 @@ pub fn run() -> Result<(), DeployerError> {
                 pull,
                 no_pull,
                 dry_run,
+                show_env_values,
                 ci,
                 base_dir,
                 ssh_key,
@@ -336,6 +346,7 @@ pub fn run() -> Result<(), DeployerError> {
                 let config = if ci {
                     let mut ci_config = RunConfig::for_ci(&node, base_dir.clone(), dry_run)?;
                     ci_config.pull_override = resolve_pull(pull, no_pull);
+                    ci_config.show_env_values = show_env_values;
                     ci_config.ssh_identity_file = ssh_key;
                     ci_config.ssh_strict_host_checking = !no_strict_host_check;
                     ci_config.ssh_host = host;
@@ -357,6 +368,7 @@ pub fn run() -> Result<(), DeployerError> {
                         node: Some(node),
                         base_dir,
                         dry_run,
+                        show_env_values,
                         pull_override: resolve_pull(pull, no_pull),
                         ssh_identity_file: ssh_key,
                         ssh_strict_host_checking: !no_strict_host_check,
