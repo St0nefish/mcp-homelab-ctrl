@@ -1,9 +1,10 @@
 use std::env;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use crate::error::DeployerError;
 use crate::git;
-use crate::gitea::{GiteaConfig, HttpGiteaClient};
+use crate::gitea::{GiteaClient, GiteaConfig, HttpGiteaClient};
 use crate::output::log_warn;
 
 /// Validate a `build_id` string for safe use in ZFS/Btrfs snapshot names.
@@ -58,7 +59,7 @@ fn detect_build_id() -> Option<String> {
     None
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct RunConfig {
     pub node: Option<String>,
     pub project: Option<String>,
@@ -77,6 +78,33 @@ pub struct RunConfig {
     pub previous_sha: Option<String>,
 
     pub build_id: Option<String>,
+
+    /// A pre-constructed Gitea client shared across the entire node deployment.
+    /// `None` when Gitea env vars are absent or state tracking is disabled.
+    pub gitea_client: Option<Arc<dyn GiteaClient>>,
+}
+
+impl std::fmt::Debug for RunConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RunConfig")
+            .field("node", &self.node)
+            .field("project", &self.project)
+            .field("base_dir", &self.base_dir)
+            .field("dry_run", &self.dry_run)
+            .field("pull_override", &self.pull_override)
+            .field("ssh_identity_file", &self.ssh_identity_file)
+            .field("ssh_strict_host_checking", &self.ssh_strict_host_checking)
+            .field("ssh_host", &self.ssh_host)
+            .field("ssh_port", &self.ssh_port)
+            .field("current_sha", &self.current_sha)
+            .field("previous_sha", &self.previous_sha)
+            .field("build_id", &self.build_id)
+            .field(
+                "gitea_client",
+                &self.gitea_client.as_ref().map(|_| "<GiteaClient>"),
+            )
+            .finish()
+    }
 }
 
 impl Default for RunConfig {
@@ -95,6 +123,7 @@ impl Default for RunConfig {
             current_sha: None,
             previous_sha: None,
             build_id: None,
+            gitea_client: None,
         }
     }
 }
@@ -214,12 +243,46 @@ impl RunConfig {
         self.current_sha.is_some() && self.previous_sha.is_some()
     }
 
-    pub fn make_gitea_client(&self) -> Option<HttpGiteaClient> {
+    /// Return the shared Gitea client stored on this config.
+    ///
+    /// The client is constructed once (in `cli.rs` via `build_gitea_client`)
+    /// and cloned cheaply (Arc bump) here.  Returns `None` when state tracking
+    /// is disabled or Gitea env vars were absent at construction time.
+    pub fn gitea_client(&self) -> Option<Arc<dyn GiteaClient>> {
+        self.gitea_client.clone()
+    }
+
+    /// Construct a Gitea client from the environment and store it on this config.
+    ///
+    /// Call this once at the top level (e.g. in `cli.rs`) before passing the
+    /// `RunConfig` down into `NodeDeployer` / `Deployer`.  Every `with_project`
+    /// clone then inherits the same `Arc` without an extra `HttpGiteaClient::new`
+    /// call.
+    pub fn build_gitea_client(&mut self) {
+        if !self.state_tracking_enabled() {
+            return;
+        }
+        if let Ok(config) = GiteaConfig::from_env() {
+            self.gitea_client = Some(Arc::new(HttpGiteaClient::new(config)));
+        }
+    }
+
+    /// Return the stored Gitea client if present, or construct one from env vars
+    /// as a fallback.  The fallback path exists so that callers that construct
+    /// `RunConfig` directly (e.g. tests) still get a client without needing to
+    /// call `build_gitea_client` first.
+    ///
+    /// Callers that go through `cli.rs` will have `build_gitea_client` called
+    /// once, so the fallback is never triggered in production.
+    pub fn resolve_gitea_client(&self) -> Option<Arc<dyn GiteaClient>> {
+        if let Some(ref client) = self.gitea_client {
+            return Some(client.clone());
+        }
         if !self.state_tracking_enabled() {
             return None;
         }
         match GiteaConfig::from_env() {
-            Ok(config) => Some(HttpGiteaClient::new(config)),
+            Ok(config) => Some(Arc::new(HttpGiteaClient::new(config))),
             Err(_) => None,
         }
     }

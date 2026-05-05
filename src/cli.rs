@@ -301,7 +301,7 @@ pub fn run() -> Result<(), DeployerError> {
                 host,
                 port,
             } => {
-                let config = if ci {
+                let mut config = if ci {
                     let mut ci_config = RunConfig::for_ci(&node, base_dir.clone(), dry_run)?;
                     ci_config.project = Some(project);
                     ci_config.pull_override = resolve_pull(pull, no_pull);
@@ -326,6 +326,7 @@ pub fn run() -> Result<(), DeployerError> {
                         ..Default::default()
                     }
                 };
+                config.build_gitea_client();
                 let deployer = Deployer::new(config)?;
                 deployer.deploy(false)?;
                 Ok(())
@@ -343,7 +344,7 @@ pub fn run() -> Result<(), DeployerError> {
                 host,
                 port,
             } => {
-                let config = if ci {
+                let mut config = if ci {
                     let mut ci_config = RunConfig::for_ci(&node, base_dir.clone(), dry_run)?;
                     ci_config.pull_override = resolve_pull(pull, no_pull);
                     ci_config.show_env_values = show_env_values;
@@ -377,6 +378,9 @@ pub fn run() -> Result<(), DeployerError> {
                         ..Default::default()
                     }
                 };
+                // Construct the Gitea client once here; all per-project RunConfig
+                // clones (via with_project) share this Arc cheaply.
+                config.build_gitea_client();
                 let deployer = NodeDeployer::new(config)?;
                 deployer.deploy_all()?;
                 Ok(())

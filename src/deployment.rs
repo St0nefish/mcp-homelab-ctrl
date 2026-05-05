@@ -786,16 +786,19 @@ impl Deployer {
     }
 
     fn execute_git_rollback(&self, digests: &[ImageDigest]) -> Result<(), DeployerError> {
-        use crate::gitea::{GiteaConfig, HttpGiteaClient};
-
+        // Prefer the pre-built shared client stored on the RunConfig (constructed
+        // once at the CLI level).  resolve_gitea_client() falls back to env vars
+        // for callers that do not call build_gitea_client first.
+        //
         // #75: When Gitea env vars are absent we cannot perform a git-based
         // rollback.  Return RollbackNotConfigured so callers can distinguish
         // "never attempted" from "attempted and failed".
-        let gitea_config = GiteaConfig::from_env().map_err(|e| {
-            DeployerError::RollbackNotConfigured(format!("Gitea env vars missing: {e}"))
+        let client = self.config.resolve_gitea_client().ok_or_else(|| {
+            DeployerError::RollbackNotConfigured(
+                "Gitea env vars missing or state tracking disabled".to_string(),
+            )
         })?;
-        let gitea = HttpGiteaClient::new(gitea_config);
-        self.execute_git_rollback_with_client(&gitea, digests)
+        self.execute_git_rollback_with_client(client.as_ref(), digests)
     }
 
     /// Inner rollback logic that accepts any `GiteaClient` implementation.
@@ -2025,6 +2028,7 @@ mod tests {
     // ── execute_git_rollback_with_client (unit tests via MockGiteaClient) ─────
 
     /// Programmed responses for the `GiteaClient` trait during unit tests.
+    #[derive(Debug)]
     enum MockGiteaResponse {
         /// Return `Ok(Some(sha))`
         SuccessSha(String),
@@ -2034,6 +2038,7 @@ mod tests {
         Error(String),
     }
 
+    #[derive(Debug)]
     struct MockGiteaClient {
         response: MockGiteaResponse,
     }
@@ -2073,6 +2078,16 @@ mod tests {
             _project_statuses: &std::collections::HashMap<String, crate::gitea::CommitStatus>,
         ) -> Result<(), crate::error::DeployerError> {
             Ok(())
+        }
+
+        fn get_statuses(
+            &self,
+            _sha: &str,
+        ) -> Result<
+            std::collections::HashMap<String, crate::gitea::CommitStatus>,
+            crate::error::DeployerError,
+        > {
+            Ok(std::collections::HashMap::new())
         }
     }
 
@@ -2826,6 +2841,7 @@ mod tests {
         let (dir, parent_sha, _head_sha) = make_rollback_repo();
 
         // A CWD-recording mock: we verify it receives _some_ cwd.
+        #[derive(Debug)]
         struct CwdCapturingMock {
             sha: String,
             cwd_received: std::sync::Mutex<Option<std::path::PathBuf>>,
@@ -2861,6 +2877,16 @@ mod tests {
                 _project_statuses: &std::collections::HashMap<String, crate::gitea::CommitStatus>,
             ) -> Result<(), crate::error::DeployerError> {
                 Ok(())
+            }
+
+            fn get_statuses(
+                &self,
+                _sha: &str,
+            ) -> Result<
+                std::collections::HashMap<String, crate::gitea::CommitStatus>,
+                crate::error::DeployerError,
+            > {
+                Ok(std::collections::HashMap::new())
             }
         }
 

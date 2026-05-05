@@ -185,7 +185,7 @@ where
     Err(last_err.unwrap())
 }
 
-pub trait GiteaClient {
+pub trait GiteaClient: std::fmt::Debug + Send + Sync {
     fn find_last_successful_sha(
         &self,
         context: &str,
@@ -209,6 +209,8 @@ pub trait GiteaClient {
         node: &str,
         project_statuses: &HashMap<String, CommitStatus>,
     ) -> Result<(), DeployerError>;
+
+    fn get_statuses(&self, sha: &str) -> Result<HashMap<String, CommitStatus>, DeployerError>;
 }
 
 pub struct HttpGiteaClient {
@@ -216,8 +218,31 @@ pub struct HttpGiteaClient {
     client: reqwest::blocking::Client,
 }
 
+impl std::fmt::Debug for HttpGiteaClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HttpGiteaClient")
+            .field("config", &self.config)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Counts how many times `HttpGiteaClient::new` has been called.
+/// Used in tests to verify the client is constructed only once per node deploy.
+#[cfg(test)]
+pub static NEW_CALL_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Mutex held by any test that calls `HttpGiteaClient::new` (directly or via
+/// `make_client` / `resolve_gitea_client`).  The counter-accuracy test
+/// (`build_gitea_client_constructs_client_exactly_once`) acquires this lock for
+/// its entire duration so that parallel test threads cannot inflate the delta.
+#[cfg(test)]
+pub(crate) static TEST_NEW_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 impl HttpGiteaClient {
     pub fn new(config: GiteaConfig) -> Self {
+        #[cfg(test)]
+        NEW_CALL_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
         let mut headers = reqwest::header::HeaderMap::new();
         headers.insert(
             "Authorization",
@@ -539,6 +564,10 @@ impl GiteaClient for HttpGiteaClient {
     ) -> Result<(), DeployerError> {
         self.set_aggregate_status(sha, node, project_statuses)
     }
+
+    fn get_statuses(&self, sha: &str) -> Result<HashMap<String, CommitStatus>, DeployerError> {
+        self.get_statuses(sha)
+    }
 }
 
 /// A `GiteaClient` implementation for tests that records every `set_status`
@@ -548,6 +577,7 @@ impl GiteaClient for HttpGiteaClient {
 /// `set_aggregate_status` is recorded as individual `set_status`-style entries
 /// with the aggregate context key.
 #[cfg(test)]
+#[derive(Debug)]
 pub struct RecordingMockGiteaClient {
     calls: std::sync::Arc<std::sync::Mutex<Vec<RecordedStatus>>>,
 }
@@ -618,6 +648,13 @@ impl GiteaClient for RecordingMockGiteaClient {
         });
         Ok(())
     }
+
+    fn get_statuses(
+        &self,
+        _sha: &str,
+    ) -> Result<HashMap<String, CommitStatus>, crate::error::DeployerError> {
+        Ok(HashMap::new())
+    }
 }
 
 #[cfg(test)]
@@ -639,14 +676,20 @@ mod tests {
         (rt, server)
     }
 
-    fn make_client(server: &MockServer) -> HttpGiteaClient {
+    /// Returns a lock guard (held for the test's lifetime) plus the client.
+    /// Holding the guard serializes all `make_client` callers against
+    /// `build_gitea_client_constructs_client_exactly_once`, which needs an
+    /// accurate `NEW_CALL_COUNT` delta.
+    fn make_client(server: &MockServer) -> (std::sync::MutexGuard<'static, ()>, HttpGiteaClient) {
+        let guard = TEST_NEW_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let config = GiteaConfig {
             base_url: server.uri(),
             owner: "test-owner".into(),
             repo: "test-repo".into(),
             token: "test-token".into(),
         };
-        HttpGiteaClient::new(config)
+        let client = HttpGiteaClient::new(config);
+        (guard, client)
     }
 
     // ── GiteaConfig::from_env ─────────────────────────────────────────────────
@@ -749,7 +792,7 @@ mod tests {
                 .mount(&server)
                 .await;
         });
-        let client = make_client(&server);
+        let (_guard, client) = make_client(&server);
         let statuses = client
             .get_statuses("aabbccddeeff00112233445566778899aabbccdd")
             .expect("should succeed");
@@ -778,7 +821,7 @@ mod tests {
                 .mount(&server)
                 .await;
         });
-        let client = make_client(&server);
+        let (_guard, client) = make_client(&server);
         let statuses = client
             .get_statuses("aabbccddeeff00112233445566778899aabbccdd")
             .expect("should succeed");
@@ -800,7 +843,7 @@ mod tests {
                 .mount(&server)
                 .await;
         });
-        let client = make_client(&server);
+        let (_guard, client) = make_client(&server);
         let statuses = client
             .get_statuses("aabbccddeeff00112233445566778899aabbccdd")
             .expect("should succeed");
@@ -817,7 +860,7 @@ mod tests {
                 .mount(&server)
                 .await;
         });
-        let client = make_client(&server);
+        let (_guard, client) = make_client(&server);
         let result = client.get_statuses("aabbccddeeff00112233445566778899aabbccdd");
         assert!(result.is_err(), "HTTP 500 should return Err");
     }
@@ -845,7 +888,7 @@ mod tests {
                 .mount(&server)
                 .await;
         });
-        let client = make_client(&server);
+        let (_guard, client) = make_client(&server);
         let result = client.set_status(
             TEST_SHA,
             "deploy/node/app",
@@ -866,7 +909,7 @@ mod tests {
                 .mount(&server)
                 .await;
         });
-        let client = make_client(&server);
+        let (_guard, client) = make_client(&server);
         let long_desc = "x".repeat(200);
         // The truncation happens inside set_status before the request is sent.
         // We just verify the call succeeds (i.e. it doesn't panic or error on long input).
@@ -899,7 +942,7 @@ mod tests {
                 .mount(&server)
                 .await;
         });
-        let client = make_client(&server);
+        let (_guard, client) = make_client(&server);
         let result = client.set_status(
             TEST_SHA,
             "deploy/node/app",
@@ -928,7 +971,7 @@ mod tests {
                 .mount(&server)
                 .await;
         });
-        let client = make_client(&server);
+        let (_guard, client) = make_client(&server);
         let result = client.set_status(
             TEST_SHA,
             "deploy/node/app",
@@ -976,7 +1019,7 @@ mod tests {
                 .mount(&server)
                 .await;
         });
-        let client = make_client(&server);
+        let (_guard, client) = make_client(&server);
         let result = client.copy_status(FROM_SHA, TO_SHA, "deploy/node/app");
         assert!(result.expect("should succeed"));
     }
@@ -993,7 +1036,7 @@ mod tests {
                 .mount(&server)
                 .await;
         });
-        let client = make_client(&server);
+        let (_guard, client) = make_client(&server);
         let result = client.copy_status(FROM_SHA, TO_SHA, "deploy/node/app");
         assert!(!result.expect("should succeed"));
     }
@@ -1011,7 +1054,7 @@ mod tests {
                 .mount(&server)
                 .await;
         });
-        let client = make_client(&server);
+        let (_guard, client) = make_client(&server);
         let mut project_statuses = HashMap::new();
         for name in &["alpha", "beta", "gamma"] {
             project_statuses.insert(
@@ -1040,7 +1083,7 @@ mod tests {
                 .mount(&server)
                 .await;
         });
-        let client = make_client(&server);
+        let (_guard, client) = make_client(&server);
         let mut project_statuses = HashMap::new();
         project_statuses.insert(
             "deploy/node/good".into(),
@@ -1077,7 +1120,7 @@ mod tests {
                 .mount(&server)
                 .await;
         });
-        let client = make_client(&server);
+        let (_guard, client) = make_client(&server);
         let project_statuses = HashMap::new();
         let result = client.set_aggregate_status(TEST_SHA, "node", &project_statuses);
         assert!(
@@ -1144,7 +1187,7 @@ mod tests {
                 .await;
         });
 
-        let client = make_client(&server);
+        let (_guard, client) = make_client(&server);
         let result = client
             .find_last_successful_sha("deploy/node", &head_sha, 5, Some(dir.path()))
             .expect("should not error");
@@ -1172,7 +1215,7 @@ mod tests {
                 .await;
         });
 
-        let client = make_client(&server);
+        let (_guard, client) = make_client(&server);
         let result = client
             .find_last_successful_sha("deploy/node", &head_sha, 2, Some(dir.path()))
             .expect("should not error");

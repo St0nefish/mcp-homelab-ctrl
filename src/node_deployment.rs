@@ -76,8 +76,9 @@ impl NodeDeployer {
             "Found {total_count} project(s): {enabled_count} enabled, {skipped_count} disabled"
         ));
 
-        // Get previous statuses
-        let gitea = self.config.make_gitea_client();
+        // Reuse the shared Arc built once in cli.rs; fall back to constructing
+        // from env vars for callers that set up RunConfig directly (e.g. tests).
+        let gitea = self.config.resolve_gitea_client();
         let mut prev_statuses: HashMap<String, CommitStatus> = HashMap::new();
         if let Some(ref client) = gitea {
             if let Some(ref prev_sha) = self.config.previous_sha {
@@ -343,7 +344,12 @@ impl NodeDeployer {
                     // Merge for aggregate computation only
                     let mut all_statuses = deployed_statuses.clone();
                     all_statuses.extend(carried_over_statuses.clone());
-                    self.write_statuses(client, current_sha, &deployed_statuses, &all_statuses);
+                    self.write_statuses(
+                        client.as_ref(),
+                        current_sha,
+                        &deployed_statuses,
+                        &all_statuses,
+                    );
                 }
             }
         }
@@ -1321,9 +1327,11 @@ mod tests {
     /// `chars().take(100)` must not, and must honour the 100-char cap.
     #[test]
     fn deploy_all_truncates_multibyte_error_description_safely() {
+        use crate::gitea::TEST_NEW_LOCK;
         use wiremock::matchers::{method, path, path_regex};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
+        let _new_lock = TEST_NEW_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _guard = GITEA_ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
 
         // Use a valid long project name (90 x's — passes validate_identifier).
@@ -1521,9 +1529,11 @@ mod tests {
     /// (the per-project Failure status), and that its `state` field is "failure".
     #[test]
     fn deployer_new_failure_records_gitea_failure_status() {
+        use crate::gitea::TEST_NEW_LOCK;
         use wiremock::matchers::{method, path, path_regex};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
+        let _new_lock = TEST_NEW_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _guard = GITEA_ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
 
         let dir = make_node_layout_with_bad_identifier_project();
@@ -1658,9 +1668,11 @@ mod tests {
     /// so the deploy fails fast at lock-acquire while still exercising the Pending write.
     #[test]
     fn pending_status_written_before_terminal_status() {
+        use crate::gitea::TEST_NEW_LOCK;
         use wiremock::matchers::{method, path, path_regex};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
+        let _new_lock = TEST_NEW_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _guard = GITEA_ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
 
         let dir = make_node_layout_with_bad_identifier_project();
@@ -1857,9 +1869,11 @@ mod tests {
     /// "bad-project" < "proj-b", so bad-project runs first and triggers the abort.
     #[test]
     fn deploy_node_abort_flips_skipped_project_pending_to_failure() {
+        use crate::gitea::TEST_NEW_LOCK;
         use wiremock::matchers::{method, path, path_regex};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
+        let _new_lock = TEST_NEW_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _guard = GITEA_ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
 
         // Build node layout: bad-project (fails fast at SSH) + proj-b (never attempted).
@@ -1976,6 +1990,149 @@ mod tests {
         assert!(
             desc.contains("bad-project"),
             "description must name the failed project 'bad-project', got: {desc:?}"
+        );
+    }
+
+    // ── Issue #263: HttpGiteaClient constructed only once per node deploy ────────
+
+    /// `deploy_all` with N>1 projects must call `HttpGiteaClient::new` exactly
+    /// once, regardless of how many `with_project` clones are created internally.
+    ///
+    /// The test acquires `TEST_NEW_LOCK` for its entire duration to serialise
+    /// against the 14+ other tests in `gitea.rs` that also call
+    /// `HttpGiteaClient::new` (via `make_client`), which would otherwise inflate
+    /// the counter delta and cause spurious failures.
+    #[test]
+    fn build_gitea_client_constructs_client_exactly_once() {
+        use crate::gitea::{NEW_CALL_COUNT, TEST_NEW_LOCK};
+        use std::sync::atomic::Ordering;
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        // Hold TEST_NEW_LOCK for the entire test so no other test can call
+        // HttpGiteaClient::new concurrently and skew the delta.
+        let _new_lock = TEST_NEW_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // Also hold the env mutex so the Gitea vars are stable.
+        let _env_guard = GITEA_ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+
+        // Build a node layout with 3 projects.  They all fail fast at the SSH
+        // lock-acquire step (127.0.0.1 refused), but that's fine — what matters
+        // is that `deploy_all` entered the project loop, which exercises the
+        // `with_project` path and the shared-Arc invariant.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let node_dir = root.join("nodes/mynode");
+        std::fs::create_dir_all(&node_dir).unwrap();
+        std::fs::write(
+            node_dir.join("deploy.json"),
+            r#"{"host":"127.0.0.1","user":"ci","enabled":true}"#,
+        )
+        .unwrap();
+        for proj in &["alpha", "beta", "gamma"] {
+            let p = node_dir.join(proj);
+            std::fs::create_dir_all(&p).unwrap();
+            std::fs::write(p.join("docker-compose.yml"), "version: '3'").unwrap();
+            std::fs::write(
+                p.join("deploy.json"),
+                &format!(r#"{{"path":"/opt/{proj}","version":1}}"#),
+            )
+            .unwrap();
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let server = rt.block_on(MockServer::start());
+
+        rt.block_on(async {
+            // Absorb all GET/POST calls (projects fail at SSH, not at Gitea API).
+            Mock::given(method("GET"))
+                .and(path_regex(r"/api/v1/repos/.+/.+/commits/.+/status"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "statuses": []
+                })))
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .and(path_regex(r"/api/v1/repos/.+/.+/statuses/.+"))
+                .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({})))
+                .mount(&server)
+                .await;
+        });
+
+        set_gitea_env(&server.uri());
+
+        let before = NEW_CALL_COUNT.load(Ordering::Relaxed);
+
+        let mut config = RunConfig {
+            node: Some("mynode".to_string()),
+            base_dir: Some(root.to_path_buf()),
+            current_sha: Some(CUR_SHA.to_string()),
+            previous_sha: Some(PREV_SHA.to_string()),
+            ..RunConfig::default()
+        };
+        // build_gitea_client is called once here, mirroring what cli.rs does.
+        config.build_gitea_client();
+
+        let after_build = NEW_CALL_COUNT.load(Ordering::Relaxed);
+        assert_eq!(
+            after_build - before,
+            1,
+            "build_gitea_client must call HttpGiteaClient::new exactly once"
+        );
+
+        // deploy_all drives with_project internally for each discovered project.
+        // The Arc must be cloned cheaply without any additional constructor call.
+        let deployer = NodeDeployer::new(config).unwrap();
+        let _ = deployer.deploy_all(); // expected to fail at SSH; that's OK
+
+        let after_deploy = NEW_CALL_COUNT.load(Ordering::Relaxed);
+        assert_eq!(
+            after_deploy - before,
+            1,
+            "deploy_all must NOT call HttpGiteaClient::new again for each project \
+             (expected 1 total, got {})",
+            after_deploy - before
+        );
+
+        clear_gitea_env();
+    }
+
+    /// `resolve_gitea_client` falls back to constructing from env vars when no
+    /// pre-built client is stored (covers the test/direct-caller path).
+    #[test]
+    fn resolve_gitea_client_falls_back_to_env_when_not_prebuilt() {
+        use crate::gitea::TEST_NEW_LOCK;
+
+        // Acquiring TEST_NEW_LOCK serialises this call to HttpGiteaClient::new
+        // against the counter-accuracy test above.
+        let _new_lock = TEST_NEW_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = GITEA_ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+
+        set_gitea_env("https://gitea.example.com");
+
+        let config = RunConfig {
+            node: Some("mynode".to_string()),
+            current_sha: Some("a".repeat(40)),
+            previous_sha: Some("b".repeat(40)),
+            ..RunConfig::default()
+        };
+
+        // No `build_gitea_client` call — should still return Some via env fallback.
+        let client = config.resolve_gitea_client();
+        assert!(
+            client.is_some(),
+            "resolve_gitea_client should return Some when env vars are set"
+        );
+
+        clear_gitea_env();
+
+        // With env vars absent, resolve_gitea_client should return None.
+        let client_no_env = config.resolve_gitea_client();
+        assert!(
+            client_no_env.is_none(),
+            "resolve_gitea_client should return None when env vars are absent"
         );
     }
 
