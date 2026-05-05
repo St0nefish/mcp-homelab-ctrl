@@ -49,12 +49,15 @@ jobs:
         run: |
           set -euo pipefail
 
-          # Opt-out: if the head commit message contains "[skip rebase]", exit
-          # early.  Checked here in shell rather than a job-level `if:` because
-          # Gitea Actions does not reliably populate head_commit.message in the
+          # Opt-out: if the head commit *subject line* contains "[skip rebase]",
+          # exit early.  Only the subject (first line) is checked so that commit
+          # bodies documenting the feature don't accidentally suppress runs.
+          # Checked here in shell rather than a job-level `if:` because Gitea
+          # Actions does not reliably populate head_commit.message in the
           # expression context.
-          if [[ "${HEAD_COMMIT_MSG}" == *"[skip rebase]"* ]]; then
-            echo "::notice::Skipping auto-rebase — commit message contains [skip rebase]"
+          HEAD_COMMIT_SUBJECT="${HEAD_COMMIT_MSG%%$'\n'*}"
+          if [[ "${HEAD_COMMIT_SUBJECT}" == *"[skip rebase]"* ]]; then
+            echo "::notice::Skipping auto-rebase — commit subject contains [skip rebase]"
             exit 0
           fi
 
