@@ -13,12 +13,14 @@ name: Auto-Rebase
 #
 # Loop-prevention reasoning:
 #   The force-push below produces a `push` event on the PR branch, NOT on
-#   master, so it cannot re-trigger this workflow directly.  However, if the
-#   rebase somehow commits a message containing "[skip rebase]" (e.g. a future
-#   release tooling commit), the loop guard at the job level still suppresses
-#   the run.  Additionally, PRs authored by "auto-rebase-bot" are skipped so
-#   that a dedicated bot account can update infrastructure branches without
-#   creating a recursive rebase chain.
+#   master, so it cannot re-trigger this workflow directly.  The `on: push:
+#   branches: [master]` filter already limits triggering to master pushes.
+#   An opt-out marker "[skip rebase]" in the head commit message is checked
+#   via a shell early-exit at the start of the rebase step — this is more
+#   resilient than a job-level `if:` because Gitea Actions does not always
+#   populate `github.event.head_commit.message`.  Additionally, PRs authored
+#   by "auto-rebase-bot" are skipped so that a dedicated bot account can
+#   update infrastructure branches without creating a recursive rebase chain.
 
 on:
   push:
@@ -32,9 +34,6 @@ concurrency:
 
 jobs:
   rebase-open-prs:
-    # Loop guard: skip if the commit that just landed on master opted out, or
-    # if this is somehow not a real master push (belt-and-suspenders).
-    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' && !contains(github.event.head_commit.message, '[skip rebase]') }}
     runs-on: ubuntu-latest
     container:
       image: catthehacker/ubuntu:act-latest
@@ -46,8 +45,18 @@ jobs:
           REPO: ${{ github.repository }}
           SERVER_URL: ${{ github.server_url }}
           GIT_PUSH_TOKEN: ${{ secrets.GIT_PUSH_TOKEN }}
+          HEAD_COMMIT_MSG: ${{ github.event.head_commit.message || '' }}
         run: |
           set -euo pipefail
+
+          # Opt-out: if the head commit message contains "[skip rebase]", exit
+          # early.  Checked here in shell rather than a job-level `if:` because
+          # Gitea Actions does not reliably populate head_commit.message in the
+          # expression context.
+          if [[ "${HEAD_COMMIT_MSG}" == *"[skip rebase]"* ]]; then
+            echo "::notice::Skipping auto-rebase — commit message contains [skip rebase]"
+            exit 0
+          fi
 
           API="${SERVER_URL}/api/v1"
           AUTH_HEADER="Authorization: token ${GIT_PUSH_TOKEN}"
