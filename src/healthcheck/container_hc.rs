@@ -6,7 +6,7 @@ use crate::error::DeployerError;
 use crate::output;
 use crate::ssh::SshClient;
 
-use super::{Healthcheck, HealthcheckResult};
+use super::{probe_stderr, timeout_message, Healthcheck, HealthcheckResult};
 
 /// Process-global counter so successive calls within the same millisecond still
 /// produce different container names.
@@ -127,9 +127,14 @@ impl Healthcheck for ContainerHealthcheckRunner<'_> {
         for attempt in 0..retries {
             if Instant::now() >= deadline {
                 let duration = start.elapsed().as_secs_f64();
+                // #240: include the last probe stderr in the timeout message.
+                let message = timeout_message(
+                    &format!("Container healthcheck timeout after {duration:.1}s"),
+                    &last_error,
+                );
                 return Ok(HealthcheckResult {
                     healthy: false,
-                    message: format!("Container healthcheck timeout after {duration:.1}s"),
+                    message,
                     duration_seconds: duration,
                 });
             }
@@ -187,7 +192,8 @@ impl Healthcheck for ContainerHealthcheckRunner<'_> {
                     });
                 }
                 Err(e) => {
-                    last_error = e.to_string();
+                    // #240: capture probe stderr for inclusion in the failure message.
+                    last_error = probe_stderr(&e);
                     if attempt < retries - 1 {
                         output::log_info(&format!(
                             "Healthcheck attempt {}/{} failed, retrying in {}s...",
@@ -213,9 +219,14 @@ impl Healthcheck for ContainerHealthcheckRunner<'_> {
         // Check if we exhausted retries or hit the deadline mid-loop.
         if Instant::now() >= deadline {
             let duration = start.elapsed().as_secs_f64();
+            // #240: include the last probe stderr in the timeout message.
+            let message = timeout_message(
+                &format!("Container healthcheck timeout after {duration:.1}s"),
+                &last_error,
+            );
             return Ok(HealthcheckResult {
                 healthy: false,
-                message: format!("Container healthcheck timeout after {duration:.1}s"),
+                message,
                 duration_seconds: duration,
             });
         }
@@ -659,6 +670,55 @@ mod tests {
         assert!(
             elapsed < 3.0,
             "start_period=60 should have been capped by timeout=1, took {elapsed:.2}s"
+        );
+    }
+
+    // --- #240: last probe stderr must appear in failure messages ---------------
+
+    #[test]
+    fn test_retries_exhausted_includes_stderr_in_message() {
+        // err_response has stderr="healthcheck failed". After all retries are
+        // exhausted the failure message must contain that text.
+        // SSH calls: run (err) + rm-f (ok), run (err) + rm-f (ok) = 4 total.
+        let (ssh, _calls) = mock_ssh_client(vec![
+            err_response(), // attempt 1: docker run
+            ok_response(),  // attempt 1: docker rm -f
+            err_response(), // attempt 2: docker run
+            ok_response(),  // attempt 2: docker rm -f
+        ]);
+        let config = make_config("alpine", "false", None, 2, 0, 0);
+        let runner = ContainerHealthcheckRunner::new(config, &ssh, "/app".to_string());
+        let result = runner.check().unwrap();
+        assert!(!result.healthy);
+        assert!(
+            result.message.contains("healthcheck failed"),
+            "expected stderr 'healthcheck failed' in message, got: {}",
+            result.message
+        );
+    }
+
+    #[test]
+    fn test_timeout_no_prior_probe_plain_message() {
+        // timeout=0: deadline is already past before the first iteration runs.
+        // last_error is empty so the message is just the base timeout string.
+        let responses: Vec<MockResponse> = (0..10).map(|_| err_response()).collect();
+        let (ssh, _calls) = mock_ssh_client(responses);
+        let config = ContainerHealthcheck {
+            image: "alpine".to_string(),
+            command: "false".to_string(),
+            network: None,
+            timeout: 0,
+            retries: 100,
+            interval: 0,
+            start_period: 0,
+        };
+        let runner = ContainerHealthcheckRunner::new(config, &ssh, "/app".to_string());
+        let result = runner.check().unwrap();
+        assert!(!result.healthy);
+        assert!(
+            result.message.to_lowercase().contains("timeout"),
+            "expected 'timeout' in message, got: {}",
+            result.message
         );
     }
 }

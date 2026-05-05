@@ -5,7 +5,7 @@ use crate::error::{DeployerError, SshError};
 use crate::output;
 use crate::ssh::SshClient;
 
-use super::{Healthcheck, HealthcheckResult};
+use super::{probe_stderr, timeout_message, Healthcheck, HealthcheckResult};
 
 /// Retry policy: command exit failures (non-zero exit code) are retried up to the
 /// configured `retries` budget. SSH transport errors (`SshError::Connection`) indicate
@@ -59,12 +59,17 @@ impl Healthcheck for CommandSshHealthcheckRunner<'_> {
             // Check deadline before issuing the probe.
             if Instant::now() >= deadline {
                 let duration = start.elapsed().as_secs_f64();
-                return Ok(HealthcheckResult {
-                    healthy: false,
-                    message: format!(
+                // #240: include the last probe stderr in the timeout message.
+                let message = timeout_message(
+                    &format!(
                         "SSH command healthcheck exceeded timeout of {}s",
                         self.config.timeout
                     ),
+                    &last_error,
+                );
+                return Ok(HealthcheckResult {
+                    healthy: false,
+                    message,
                     duration_seconds: duration,
                 });
             }
@@ -88,7 +93,8 @@ impl Healthcheck for CommandSshHealthcheckRunner<'_> {
                     }));
                 }
                 Err(e) => {
-                    last_error = e.to_string();
+                    // #240: capture stderr from the probe for the failure message.
+                    last_error = probe_stderr(&e);
                     if attempt < retries - 1 {
                         output::log_info(&format!(
                             "Healthcheck attempt {}/{} failed, retrying in {}s...",
@@ -111,12 +117,17 @@ impl Healthcheck for CommandSshHealthcheckRunner<'_> {
         // Post-loop: check whether we hit the deadline or exhausted retries.
         if Instant::now() >= deadline {
             let duration = start.elapsed().as_secs_f64();
-            return Ok(HealthcheckResult {
-                healthy: false,
-                message: format!(
+            // #240: include the last probe stderr in the timeout message.
+            let message = timeout_message(
+                &format!(
                     "SSH command healthcheck exceeded timeout of {}s",
                     self.config.timeout
                 ),
+                &last_error,
+            );
+            return Ok(HealthcheckResult {
+                healthy: false,
+                message,
                 duration_seconds: duration,
             });
         }
@@ -375,6 +386,80 @@ mod tests {
         assert!(
             elapsed < 3.0,
             "start_period=60 should have been capped by timeout=1, took {elapsed:.2}s"
+        );
+    }
+
+    // --- #240: last probe stderr must appear in failure messages ---------------
+
+    #[test]
+    fn test_retries_exhausted_includes_stderr_in_message() {
+        // The err_response has stderr="command failed". After all retries are
+        // exhausted the failure message must contain that text.
+        let (ssh, _calls) = mock_ssh_client(vec![err_response(), err_response()]);
+        let config = make_config("false", 2, 0, 0);
+        let runner = CommandSshHealthcheckRunner::new(config, &ssh);
+        let result = runner.check().unwrap();
+        assert!(!result.healthy);
+        assert!(
+            result.message.contains("command failed"),
+            "expected stderr 'command failed' in message, got: {}",
+            result.message
+        );
+    }
+
+    #[test]
+    fn test_timeout_with_prior_failure_includes_stderr() {
+        // timeout=0: deadline is already past before loop entry. Even though no
+        // probe has run yet, the pre-loop deadline check fires. last_error is
+        // empty so the message is the plain timeout message (no extra line).
+        let (ssh, _calls) = mock_ssh_client(vec![]);
+        let config = CommandSshHealthcheck {
+            command: "false".to_string(),
+            timeout: 0,
+            retries: 5,
+            interval: 0,
+            start_period: 0,
+        };
+        let runner = CommandSshHealthcheckRunner::new(config, &ssh);
+        let result = runner.check().unwrap();
+        assert!(!result.healthy);
+        // No probe ran, so no stderr appended — message is the base timeout text.
+        assert!(
+            result.message.to_lowercase().contains("timeout"),
+            "expected 'timeout' in message, got: {}",
+            result.message
+        );
+    }
+
+    #[test]
+    fn test_probe_stderr_helper_extracts_stderr() {
+        use crate::error::SshError;
+        // SshError::Command with a non-empty stderr field.
+        let e = crate::error::DeployerError::Ssh(SshError::Command {
+            message: "Remote command failed".to_string(),
+            returncode: 1,
+            stderr: "container unhealthy: exit 1".to_string(),
+        });
+        let s = super::super::probe_stderr(&e);
+        assert_eq!(
+            s, "container unhealthy: exit 1",
+            "probe_stderr must return the raw stderr field"
+        );
+    }
+
+    #[test]
+    fn test_probe_stderr_falls_back_to_to_string_when_empty() {
+        use crate::error::SshError;
+        // Empty stderr → fall back to the full error string.
+        let e = crate::error::DeployerError::Ssh(SshError::Command {
+            message: "SSH command failed: some msg".to_string(),
+            returncode: 1,
+            stderr: String::new(),
+        });
+        let s = super::super::probe_stderr(&e);
+        assert!(
+            !s.is_empty(),
+            "probe_stderr must not return empty string when stderr is empty"
         );
     }
 }

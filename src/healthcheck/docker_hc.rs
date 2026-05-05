@@ -29,6 +29,64 @@ impl<'a> DockerHealthcheckRunner<'a> {
         }
     }
 
+    /// Fetch the last health-probe output for each container in `names`.
+    ///
+    /// Runs `docker inspect --format='{{json .State.Health}}' <name>` on the
+    /// remote host, extracts `Health.Log[last].Output`, and returns a
+    /// human-readable multi-line snippet (one line per container, truncated to
+    /// 512 bytes per entry). Returns an empty string on any error so that a
+    /// transient SSH failure never masks the primary timeout message.
+    fn fetch_last_probe_output(&self, names: &[String]) -> String {
+        if names.is_empty() {
+            return String::new();
+        }
+
+        let mut lines = Vec::new();
+        for name in names {
+            let Ok(quoted) = shlex::try_quote(name) else {
+                continue;
+            };
+            let cmd = format!("docker inspect --format='{{{{json .State.Health}}}}' {quoted}");
+            let Ok(output) = self.ssh.run_remote(&cmd, true, false) else {
+                continue;
+            };
+            // Parse {"Status":...,"Log":[{"Output":"..."},...]}
+            let health: serde_json::Value = match serde_json::from_str(&output) {
+                Ok(v) => v,
+                Err(_) => continue,
+            };
+            let last_output = health
+                .pointer("/Log")
+                .and_then(|v| v.as_array())
+                .and_then(|arr| arr.last())
+                .and_then(|entry| entry.get("Output"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+
+            if last_output.is_empty() {
+                continue;
+            }
+
+            // Truncate to 512 bytes (character boundary).
+            const MAX_BYTES: usize = 512;
+            let truncated = if last_output.len() > MAX_BYTES {
+                // Find a valid UTF-8 boundary at or before MAX_BYTES.
+                let mut end = MAX_BYTES;
+                while end > 0 && !last_output.is_char_boundary(end) {
+                    end -= 1;
+                }
+                format!("{}… (truncated)", &last_output[..end])
+            } else {
+                last_output.to_string()
+            };
+
+            lines.push(format!("  [{name}] {truncated}"));
+        }
+
+        lines.join("\n")
+    }
+
     /// Returns the health statuses of all compose containers.
     ///
     /// Returns `Err` when the SSH command itself fails (network blip, etc.).
@@ -57,7 +115,6 @@ impl<'a> DockerHealthcheckRunner<'a> {
                     .into_owned()
             })
             .collect();
-
         // #238: chunk into groups of 20 to avoid ARG_MAX on large stacks.
         const INSPECT_CHUNK_SIZE: usize = 20;
         let mut containers: Vec<serde_json::Value> = Vec::new();
@@ -145,6 +202,9 @@ impl Healthcheck for DockerHealthcheckRunner<'_> {
         let interval = Duration::from_secs(self.config.interval);
         let mut checked_count = 0;
         let mut last_unhealthy = Vec::new();
+        // #240: names of containers that were unhealthy on the last poll, used to
+        // fetch probe output when we time out.
+        let mut last_unhealthy_names: Vec<String> = Vec::new();
         // #99: track whether `docker compose ps -q` has ever returned at least one
         // container ID. A zero-ID response on the first poll means containers haven't
         // started yet (image pull, slow start). We must keep polling rather than
@@ -249,6 +309,13 @@ impl Healthcheck for DockerHealthcheckRunner<'_> {
                 .map(|(name, (_, _, status))| format!("{name}={status}"))
                 .collect();
 
+            // #240: track container names for probe-output fetch on timeout.
+            last_unhealthy_names = with_healthcheck
+                .iter()
+                .filter(|(_, (_, _, status))| status != "healthy")
+                .map(|(name, _)| (*name).clone())
+                .collect();
+
             if last_unhealthy.is_empty() {
                 let duration = start.elapsed().as_secs_f64();
                 output::log_info(&format!("All containers healthy after {duration:.1}s"));
@@ -271,12 +338,26 @@ impl Healthcheck for DockerHealthcheckRunner<'_> {
         }
 
         let duration = start.elapsed().as_secs_f64();
-        Ok(HealthcheckResult {
-            healthy: false,
-            message: format!(
+
+        // #240: fetch the last probe output for each unhealthy container so the
+        // operator can diagnose without manually SSH-ing in.
+        let probe_snippet = self.fetch_last_probe_output(&last_unhealthy_names);
+
+        let message = if probe_snippet.is_empty() {
+            format!(
                 "Timeout after {duration:.1}s, unhealthy: {}",
                 last_unhealthy.join(", ")
-            ),
+            )
+        } else {
+            format!(
+                "Timeout after {duration:.1}s, unhealthy: {}\nLast probe output:\n{probe_snippet}",
+                last_unhealthy.join(", ")
+            )
+        };
+
+        Ok(HealthcheckResult {
+            healthy: false,
+            message,
             duration_seconds: duration,
         })
     }
@@ -744,6 +825,136 @@ mod tests {
         assert!(
             !result.healthy,
             "target service never appearing must produce unhealthy on timeout"
+        );
+    }
+
+    // --- #240: Docker HC timeout must include last probe output ----------------
+
+    fn unhealthy_inspect_json(container_name: &str, service: &str) -> String {
+        format!(
+            r#"[{{"Name":"/{container_name}","Config":{{"Labels":{{"com.docker.compose.service":"{service}"}},"Healthcheck":{{}}}},"State":{{"Health":{{"Status":"unhealthy"}}}}}}]"#
+        )
+    }
+
+    fn health_log_json(output_text: &str) -> String {
+        // Returned by `docker inspect --format='{{json .State.Health}}' <name>`
+        format!(
+            r#"{{"Status":"unhealthy","FailingStreak":3,"Log":[{{"Start":"2026-01-01T00:00:00Z","End":"2026-01-01T00:00:01Z","ExitCode":1,"Output":"{output_text}"}}]}}"#
+        )
+    }
+
+    #[test]
+    fn test_timeout_includes_last_probe_output() {
+        // Test fetch_last_probe_output directly: supply a mock health-log JSON
+        // response and confirm the extracted Output text appears in the snippet.
+        let health_log = health_log_json("Error response from daemon: unhealthy probe exit 1");
+        let (ssh, _calls) = mock_ssh_client(vec![MockResponse {
+            stdout: health_log,
+            stderr: String::new(),
+            exit_code: 0,
+        }]);
+        let config = DockerHealthcheck {
+            timeout: 2,
+            interval: 0,
+        };
+        let runner = DockerHealthcheckRunner::new(config, &ssh, "/app".to_string(), vec![]);
+        let snippet = runner.fetch_last_probe_output(&["web_1".to_string()]);
+        assert!(
+            snippet.contains("unhealthy probe exit 1"),
+            "expected probe output in snippet, got: {snippet}"
+        );
+        assert!(
+            snippet.contains("[web_1]"),
+            "expected container name label in snippet, got: {snippet}"
+        );
+    }
+
+    #[test]
+    fn test_timeout_with_empty_probe_log_no_extra_line() {
+        // When fetch_last_probe_output returns empty (SSH fails or no log entries),
+        // the message must be the plain "Timeout after ..." string.
+        let (ssh, _calls) = mock_ssh_client(vec![]);
+        let config = DockerHealthcheck {
+            timeout: 0,
+            interval: 0,
+        };
+        let runner = DockerHealthcheckRunner::new(config, &ssh, "/app".to_string(), vec![]);
+        let result = runner.check().unwrap();
+        assert!(!result.healthy);
+        // No probe was fetched (loop never ran, no SSH calls); message is plain.
+        assert!(
+            result.message.contains("Timeout"),
+            "expected 'Timeout' in message, got: {}",
+            result.message
+        );
+        assert!(
+            !result.message.contains("Last probe output"),
+            "expected no 'Last probe output' when log is empty, got: {}",
+            result.message
+        );
+    }
+
+    #[test]
+    fn test_fetch_last_probe_output_truncates_long_output() {
+        // Build a probe output string longer than 512 bytes.
+        let long_output = "x".repeat(600);
+        let health_log = format!(
+            r#"{{"Status":"unhealthy","FailingStreak":1,"Log":[{{"ExitCode":1,"Output":"{long_output}"}}]}}"#
+        );
+        let (ssh, _calls) = mock_ssh_client(vec![MockResponse {
+            stdout: health_log,
+            stderr: String::new(),
+            exit_code: 0,
+        }]);
+        let config = DockerHealthcheck {
+            timeout: 2,
+            interval: 0,
+        };
+        let runner = DockerHealthcheckRunner::new(config, &ssh, "/app".to_string(), vec![]);
+        let snippet = runner.fetch_last_probe_output(&["web_1".to_string()]);
+        // The snippet must contain the truncation marker.
+        assert!(
+            snippet.contains("truncated"),
+            "expected '(truncated)' in snippet, got: {snippet}"
+        );
+        // The snippet must not contain the full 600-char string.
+        assert!(
+            snippet.len() < 600,
+            "snippet must be shorter than the original 600-char string, got len={}",
+            snippet.len()
+        );
+    }
+
+    #[test]
+    fn test_fetch_last_probe_output_empty_when_no_names() {
+        let (ssh, _calls) = mock_ssh_client(vec![]);
+        let config = DockerHealthcheck {
+            timeout: 2,
+            interval: 0,
+        };
+        let runner = DockerHealthcheckRunner::new(config, &ssh, "/app".to_string(), vec![]);
+        let snippet = runner.fetch_last_probe_output(&[]);
+        assert!(
+            snippet.is_empty(),
+            "expected empty snippet for empty names list, got: {snippet}"
+        );
+    }
+
+    #[test]
+    fn test_fetch_last_probe_output_skips_ssh_error() {
+        // If the docker inspect command fails, fetch_last_probe_output must return
+        // empty (and not panic or propagate the error).
+        let (ssh, _calls) = mock_ssh_client(vec![err_response()]);
+        let config = DockerHealthcheck {
+            timeout: 2,
+            interval: 0,
+        };
+        let runner = DockerHealthcheckRunner::new(config, &ssh, "/app".to_string(), vec![]);
+        let snippet = runner.fetch_last_probe_output(&["web_1".to_string()]);
+        // SSH error → inspect skipped → empty output.
+        assert!(
+            snippet.is_empty(),
+            "expected empty snippet on SSH error, got: {snippet}"
         );
     }
 
