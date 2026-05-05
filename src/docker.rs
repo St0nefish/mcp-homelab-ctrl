@@ -1,10 +1,12 @@
 use std::collections::BTreeMap;
 use std::collections::HashMap;
+use std::time::Duration;
 
 use serde::Serialize;
 
 use crate::error::DeployerError;
 use crate::output;
+use crate::progress::HeartbeatGuard;
 use crate::ssh::{self, SshClient};
 
 // ── Typed structs for serde_yaml digest-override serialization ────────────────
@@ -290,13 +292,19 @@ impl<'a> DockerComposeClient<'a> {
 
     pub fn pull(&self, services: &[String]) -> Result<(), DeployerError> {
         output::log_step("Pulling latest images...");
-        let mut cmd = "pull --quiet".to_string();
+        let mut cmd = "pull".to_string();
         for s in services {
             let quoted = ssh::shell_quote(s)?;
             cmd.push(' ');
             cmd.push_str(&quoted);
         }
-        self.run(&cmd, true)?;
+        // #253: stream Docker's own pull progress to the terminal and print a
+        // periodic heartbeat so the operator knows the pull hasn't hung.
+        // `hide_output=false` lets Docker's buffered output print at completion;
+        // the heartbeat covers the silence during the transfer itself.
+        let heartbeat = HeartbeatGuard::start("pulling images", Duration::from_secs(30));
+        self.run(&cmd, false)?;
+        drop(heartbeat);
         output::log_info("Images pulled");
         Ok(())
     }
@@ -309,7 +317,10 @@ impl<'a> DockerComposeClient<'a> {
             cmd.push(' ');
             cmd.push_str(&quoted);
         }
-        self.run(&cmd, true)?;
+        // #253: stream Docker's startup output and keep the terminal alive.
+        let heartbeat = HeartbeatGuard::start("starting containers", Duration::from_secs(30));
+        self.run(&cmd, false)?;
+        drop(heartbeat);
         output::log_info("Containers started");
         Ok(())
     }

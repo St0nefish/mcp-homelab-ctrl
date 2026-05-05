@@ -9,6 +9,7 @@ pub mod gitea;
 pub mod healthcheck;
 pub mod node_deployment;
 pub mod output;
+pub mod progress;
 pub mod run_config;
 pub mod ssh;
 pub mod storage;

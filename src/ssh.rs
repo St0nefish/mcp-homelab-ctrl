@@ -1,11 +1,14 @@
+use std::io::{BufRead, BufReader};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::{self, Command, Output};
+use std::process::{self, Command, Output, Stdio};
+use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 
 use crate::error::{DeployerError, SshError};
 use crate::output;
+use crate::progress::HeartbeatGuard;
 
 /// (path, owner, group, mode) for file permission configs
 pub type FilePermConfig = (String, Option<String>, Option<String>, Option<String>);
@@ -14,6 +17,16 @@ pub trait CommandRunner: Send + Sync {
     fn run(&self, cmd: &mut Command) -> Result<Output, std::io::Error>;
     fn run_with_stdin(&self, cmd: &mut Command, stdin_data: &str)
         -> Result<Output, std::io::Error>;
+    /// Stream stdout and stderr of `cmd` to the terminal in real time, line
+    /// by line, writing each line with the given `stderr_prefix` on stderr.
+    /// Returns the final captured stdout as bytes (for error reporting) and
+    /// the exit status as a synthesised `Output`.
+    ///
+    /// The default implementation falls back to [`Self::run`] so that
+    /// mock runners in tests continue to work unmodified.
+    fn run_streaming(&self, cmd: &mut Command) -> Result<Output, std::io::Error> {
+        self.run(cmd)
+    }
 }
 
 pub struct SystemCommandRunner;
@@ -21,6 +34,76 @@ pub struct SystemCommandRunner;
 impl CommandRunner for SystemCommandRunner {
     fn run(&self, cmd: &mut Command) -> Result<Output, std::io::Error> {
         cmd.output()
+    }
+
+    /// Stream both stdout and stderr to the terminal in real time.
+    ///
+    /// stdout lines are written to stdout; stderr lines are written to
+    /// stderr.  Both streams are also captured and returned in the
+    /// `Output` so that callers can include them in error messages.
+    fn run_streaming(&self, cmd: &mut Command) -> Result<Output, std::io::Error> {
+        use std::io::Write;
+
+        let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+
+        let child_stdout = child.stdout.take().expect("stdout piped");
+        let child_stderr = child.stderr.take().expect("stderr piped");
+
+        // Captured bytes for the returned Output.
+        let captured_stdout = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let captured_stderr = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+
+        let cap_stdout = std::sync::Arc::clone(&captured_stdout);
+        let cap_stderr_clone = std::sync::Arc::clone(&captured_stderr);
+
+        // Thread to drain stdout and echo to terminal.
+        let stdout_thread = std::thread::spawn(move || {
+            let reader = BufReader::new(child_stdout);
+            for line in reader.lines() {
+                match line {
+                    Ok(l) => {
+                        let mut bytes = cap_stdout.lock().unwrap();
+                        bytes.extend_from_slice(l.as_bytes());
+                        bytes.push(b'\n');
+                        drop(bytes);
+                        println!("{l}");
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        // Thread to drain stderr and echo to terminal.
+        let stderr_thread = std::thread::spawn(move || {
+            let reader = BufReader::new(child_stderr);
+            let stderr_out = std::io::stderr();
+            for line in reader.lines() {
+                match line {
+                    Ok(l) => {
+                        let mut bytes = cap_stderr_clone.lock().unwrap();
+                        bytes.extend_from_slice(l.as_bytes());
+                        bytes.push(b'\n');
+                        drop(bytes);
+                        let mut handle = stderr_out.lock();
+                        let _ = writeln!(handle, "{l}");
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let status = child.wait()?;
+        let _ = stdout_thread.join();
+        let _ = stderr_thread.join();
+
+        let stdout = captured_stdout.lock().unwrap().clone();
+        let stderr = captured_stderr.lock().unwrap().clone();
+
+        Ok(Output {
+            status,
+            stdout,
+            stderr,
+        })
     }
 
     fn run_with_stdin(
@@ -413,6 +496,15 @@ impl SshClient {
             .arg("-e")
             .arg(format!("ssh {ssh_opts_str} -p {port_str}"));
 
+        // #253: at verbosity >= 1 (-v flag), add rsync's incremental progress so
+        // operators see real-time transfer stats instead of silence.
+        // `--info=progress2` emits a single updating line with bytes, speed, and
+        // ETA — all to stderr — without per-file verbosity noise.
+        let verbose = output::is_verbose(1);
+        if verbose {
+            cmd.arg("--info=progress2");
+        }
+
         if owner.is_some() || group.is_some() {
             cmd.arg("--rsync-path=sudo rsync");
             let ownership = format!("{}:{}", owner.unwrap_or(""), group.unwrap_or(""));
@@ -440,9 +532,36 @@ impl SshClient {
             ),
         );
 
-        let output = self.runner.run(&mut cmd).map_err(|e| {
+        // #253: keep the terminal alive during long syncs.
+        //
+        // • verbose mode  → rsync's own --info=progress2 output is streamed in
+        //   real time via run_streaming(), so no separate heartbeat is needed.
+        //
+        // • default verbosity → we print a periodic "Still syncing..." line every
+        //   30 s so operators know the process hasn't hung.
+        let _heartbeat: Option<HeartbeatGuard> = if verbose {
+            None
+        } else {
+            Some(HeartbeatGuard::start(
+                "syncing files",
+                Duration::from_secs(30),
+            ))
+        };
+
+        // Use streaming execution in verbose mode so rsync's progress output
+        // (written to stderr) appears in real time.  In quiet mode, buffered
+        // execution is fine; the heartbeat covers the silence.
+        let output = if verbose {
+            self.runner.run_streaming(&mut cmd)
+        } else {
+            self.runner.run(&mut cmd)
+        }
+        .map_err(|e| {
             DeployerError::Ssh(SshError::General(format!("Failed to execute rsync: {e}")))
         })?;
+
+        // _heartbeat is dropped here — this stops the background thread cleanly
+        // before the success/failure message is printed.
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr).to_string();
@@ -1482,6 +1601,107 @@ mod tests {
             None,
         );
         assert!(result.is_err());
+    }
+
+    // --- #253: rsync --info=progress2 at verbose >= 1 ---
+
+    /// At default verbosity (0), rsync must NOT include --info=progress2.
+    #[test]
+    fn test_rsync_no_progress2_at_default_verbosity() {
+        use crate::output;
+        let orig = output::verbosity();
+        output::set_verbosity(0);
+
+        let (client, calls) = mock_ssh_client(vec![MockResponse {
+            stdout: String::new(),
+            stderr: String::new(),
+            exit_code: 0,
+        }]);
+        client
+            .rsync(
+                Path::new("/src"),
+                Path::new("/dst"),
+                &[],
+                "755",
+                "644",
+                None,
+                None,
+            )
+            .unwrap();
+        output::set_verbosity(orig);
+
+        let recorded = calls.lock().unwrap();
+        let args = &recorded[0];
+        assert!(
+            !args.iter().any(|a| a.contains("progress2")),
+            "#253: --info=progress2 must NOT appear at default verbosity; args: {args:?}"
+        );
+    }
+
+    /// At verbosity 1 (-v), rsync must include --info=progress2.
+    #[test]
+    fn test_rsync_progress2_at_verbosity_1() {
+        use crate::output;
+        let orig = output::verbosity();
+        output::set_verbosity(1);
+
+        let (client, calls) = mock_ssh_client(vec![MockResponse {
+            stdout: String::new(),
+            stderr: String::new(),
+            exit_code: 0,
+        }]);
+        client
+            .rsync(
+                Path::new("/src"),
+                Path::new("/dst"),
+                &[],
+                "755",
+                "644",
+                None,
+                None,
+            )
+            .unwrap();
+        output::set_verbosity(orig);
+
+        let recorded = calls.lock().unwrap();
+        let args = &recorded[0];
+        assert!(
+            args.iter().any(|a| a.contains("progress2")),
+            "#253: --info=progress2 must appear at verbosity 1; args: {args:?}"
+        );
+    }
+
+    /// At verbosity 2 (-vv), rsync must also include --info=progress2.
+    #[test]
+    fn test_rsync_progress2_at_verbosity_2() {
+        use crate::output;
+        let orig = output::verbosity();
+        output::set_verbosity(2);
+
+        let (client, calls) = mock_ssh_client(vec![MockResponse {
+            stdout: String::new(),
+            stderr: String::new(),
+            exit_code: 0,
+        }]);
+        client
+            .rsync(
+                Path::new("/src"),
+                Path::new("/dst"),
+                &[],
+                "755",
+                "644",
+                None,
+                None,
+            )
+            .unwrap();
+        output::set_verbosity(orig);
+
+        let recorded = calls.lock().unwrap();
+        let args = &recorded[0];
+        assert!(
+            args.iter().any(|a| a.contains("progress2")),
+            "#253: --info=progress2 must appear at verbosity 2; args: {args:?}"
+        );
     }
 
     // --- write_remote_file ---

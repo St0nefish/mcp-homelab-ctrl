@@ -53,6 +53,15 @@ pub fn log_error(message: &str) {
     let _ = writeln!(io::stderr(), "{}", format!("✗ {message}").red().bold());
 }
 
+/// Print a progress/heartbeat message to **stderr**.
+///
+/// Unlike [`log_info`] (which writes to stdout), this is safe to use in
+/// background threads where stdout may carry machine-readable output (e.g.
+/// `--json` mode or piped consumers).
+pub fn log_progress(message: &str) {
+    let _ = writeln!(io::stderr(), "{}", format!("ℹ {message}").blue());
+}
+
 /// Print a debug message to stderr, but only when verbosity >= `level`.
 /// Use `level = 1` for `-v` messages and `level = 2` for `-vv` messages.
 pub fn log_verbose(level: u8, message: &str) {
