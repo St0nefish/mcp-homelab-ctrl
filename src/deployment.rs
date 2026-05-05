@@ -2,6 +2,8 @@ use std::collections::HashMap;
 use std::process::Command;
 use std::time::Duration;
 
+use chrono::Utc;
+
 use crate::config::{GlobalConfig, NodeConfig, ProjectConfig, SnapshotRetentionConfig};
 use crate::docker::{self, DeployResult, DockerComposeClient, ImageDigest};
 use crate::env_merger;
@@ -558,6 +560,11 @@ impl Deployer {
             }
         }
 
+        // Step 14: Write DEPLOY_INFO — best-effort, never fails the deploy.
+        if !self.config.dry_run {
+            self.write_deploy_info();
+        }
+
         if self.config.dry_run {
             output::log_success(&format!("[DRY RUN] {} validation complete", self.project));
         } else {
@@ -944,6 +951,55 @@ impl Deployer {
         output::log_info("Git-based rollback complete");
         Ok(())
     }
+
+    /// Write a `DEPLOY_INFO` file to `{project_path}/DEPLOY_INFO` on the remote
+    /// host so operators can quickly see what is deployed without consulting
+    /// Gitea, snapshots, or the secret `.env` file (issue #260).
+    ///
+    /// The write is best-effort: a failure logs a warning but does not fail the
+    /// deploy.  Mode 0644 (world-readable) is intentional — the file contains no
+    /// secrets.
+    fn write_deploy_info(&self) {
+        let deployed_at = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        let sha = self
+            .config
+            .current_sha
+            .as_deref()
+            .map(|s| s[..s.len().min(7)].to_string())
+            .unwrap_or_else(|| "Unknown".to_string());
+
+        let content = build_deploy_info_content(
+            &deployed_at,
+            &sha,
+            env!("CARGO_PKG_VERSION"),
+            &self.node,
+            &self.project,
+        );
+
+        let path = format!("{}/DEPLOY_INFO", self.project_config.path);
+        if let Err(e) = self.ssh.write_remote_file(&content, &path, 0o644) {
+            output::log_warn(&format!(
+                "DEPLOY_INFO write to {path} failed (non-fatal): {e}"
+            ));
+        }
+    }
+}
+
+/// Build the plain-text content for a `DEPLOY_INFO` file.
+///
+/// Fields are listed in sorted (alphabetical) order for predictability.
+/// The format is `key: value\n` — simple enough to read with `cat` or `grep`.
+pub(crate) fn build_deploy_info_content(
+    deployed_at: &str,
+    sha: &str,
+    deployer_version: &str,
+    node: &str,
+    project: &str,
+) -> String {
+    // Fields in sorted order: deployed_at, deployer_version, node, project, sha
+    format!(
+        "deployed_at: {deployed_at}\ndeployer_version: {deployer_version}\nnode: {node}\nproject: {project}\nsha: {sha}\n"
+    )
 }
 
 /// RAII guard that restores the git working tree to `restore_sha` when dropped.
@@ -1791,7 +1847,8 @@ mod tests {
             ok(""), // 16  docker compose up ← succeeds
             ok(""), // 17  docker compose ps (after up)
             // No cleanup (baseline_healthy != Some(true) → step 13 skipped)
-            ok(""), // 18  rmdir (deploy lock release on drop)
+            ok(""), // 18  write DEPLOY_INFO (step 14)
+            ok(""), // 19  rmdir (deploy lock release on drop)
         ];
 
         let (ssh, calls) = mock_ssh_client(responses);
@@ -2792,7 +2849,8 @@ mod tests {
             ok(""),                        // 17  docker compose up ← succeeds
             ok(""),                        // 18  docker compose ps (after up)
             ok(""), // 19  list_snapshots (cleanup runs: baseline_healthy == Some(true))
-            ok(""), // 20  rmdir (deploy lock release on drop)
+            ok(""), // 20  write DEPLOY_INFO (step 14)
+            ok(""), // 21  rmdir (deploy lock release on drop)
         ];
 
         let (ssh, _calls) = mock_ssh_client(responses);
@@ -3021,7 +3079,8 @@ mod tests {
             ok(""),                        // 15  docker compose images
             ok(""),                        // 16  docker compose up
             ok(""),                        // 17  docker compose ps (after up)
-            ok(""),                        // 18  rmdir (deploy lock release)
+            ok(""),                        // 18  write DEPLOY_INFO (step 14)
+            ok(""),                        // 19  rmdir (deploy lock release)
         ];
 
         let (ssh, calls) = mock_ssh_client(responses);
@@ -3055,11 +3114,12 @@ mod tests {
         });
         // The `zfs list` calls above are for `dataset_exists` and `snapshot pre-check`,
         // not cleanup (cleanup calls `zfs list -t snapshot -H -o name pool/test`).
-        // We verify no cleanup by checking the total call count matches exactly 17.
+        // We verify no cleanup by checking the total call count matches exactly 19
+        // (lock + watchdog + deploy steps + DEPLOY_INFO write + lock release).
         assert_eq!(
             all_calls.len(),
-            18,
-            "#145: expected exactly 18 SSH calls (no cleanup); got {}; has_cleanup check: {}",
+            19,
+            "#145: expected exactly 19 SSH calls (no cleanup); got {}; has_cleanup check: {}",
             all_calls.len(),
             has_cleanup
         );
@@ -3106,7 +3166,8 @@ mod tests {
             ok(""), // 11  docker compose images
             ok(""), // 12  docker compose up ← succeeds
             ok(""), // 13  docker compose ps (after up)
-            ok(""), // 14  rmdir (lock release)
+            ok(""), // 14  write DEPLOY_INFO (step 14)
+            ok(""), // 15  rmdir (lock release)
         ];
 
         let (ssh, calls) = mock_ssh_client(responses);
@@ -3749,6 +3810,227 @@ mod tests {
         assert_eq!(
             names, sorted,
             "#243: env_var_names must return sorted output for deterministic dry-run display"
+        );
+    }
+
+    // ── #260: DEPLOY_INFO file ────────────────────────────────────────────────
+
+    /// #260: build_deploy_info_content produces all 5 fields in sorted order.
+    #[test]
+    fn deploy_info_content_has_all_fields_sorted() {
+        let content = build_deploy_info_content(
+            "2026-05-04T10:30:15Z",
+            "a1b2c3d",
+            "0.5.0",
+            "myserver",
+            "myapp",
+        );
+
+        // Verify all 5 fields are present.
+        assert!(
+            content.contains("deployed_at: 2026-05-04T10:30:15Z"),
+            "must contain deployed_at: {content}"
+        );
+        assert!(
+            content.contains("deployer_version: 0.5.0"),
+            "must contain deployer_version: {content}"
+        );
+        assert!(
+            content.contains("node: myserver"),
+            "must contain node: {content}"
+        );
+        assert!(
+            content.contains("project: myapp"),
+            "must contain project: {content}"
+        );
+        assert!(
+            content.contains("sha: a1b2c3d"),
+            "must contain sha: {content}"
+        );
+
+        // Verify sorted/predictable order: deployed_at < deployer_version < node < project < sha.
+        let lines: Vec<&str> = content.lines().collect();
+        assert_eq!(lines.len(), 5, "must have exactly 5 lines: {content}");
+        assert!(
+            lines[0].starts_with("deployed_at:"),
+            "first field must be deployed_at: {content}"
+        );
+        assert!(
+            lines[1].starts_with("deployer_version:"),
+            "second field must be deployer_version: {content}"
+        );
+        assert!(
+            lines[2].starts_with("node:"),
+            "third field must be node: {content}"
+        );
+        assert!(
+            lines[3].starts_with("project:"),
+            "fourth field must be project: {content}"
+        );
+        assert!(
+            lines[4].starts_with("sha:"),
+            "fifth field must be sha: {content}"
+        );
+    }
+
+    /// #260: when current_sha is None the sha field in the written DEPLOY_INFO
+    /// payload falls back to "Unknown".
+    ///
+    /// This test drives `write_deploy_info` via the full `deploy()` path with a
+    /// mock SSH client that records stdin payloads, then asserts the captured
+    /// DEPLOY_INFO payload contains `sha: Unknown`.  It exercises the production
+    /// `None`-branch in `write_deploy_info` rather than calling the formatter
+    /// directly with a hard-coded string.
+    #[test]
+    fn deploy_info_sha_falls_back_to_unknown_when_not_set() {
+        use crate::test_utils::MockCommandRunner;
+
+        let project_config = ProjectConfig {
+            enabled: true,
+            sync_only: false,
+            pull: false,
+            path: "/srv/test".to_string(),
+            priority: 1,
+            services: vec![],
+            version: None,
+            zfs: None,
+            btrfs: None,
+            directories: Some(DirectoriesConfig {
+                paths: vec![DirectoryConfig {
+                    path: "/srv/test".to_string(),
+                    owner: "deploy".to_string(),
+                    group: "deploy".to_string(),
+                    mode: "755".to_string(),
+                }],
+            }),
+            files: vec![],
+            healthcheck: None,
+        };
+
+        let responses = vec![
+            ok(""), //  1  mkdir (deploy lock acquire)
+            ok(""), //  2  watchdog TTL background process (lock self-expiry)
+            ok(""), //  3  stat (DirectoryStorageManager prepare check)
+            ok(""), //  4  mkdir+chown+chmod (DirectoryStorageManager prepare create)
+            ok(""), //  5  stat (Deployer prepare_directory check)
+            ok(""), //  6  mkdir+chown (Deployer prepare_directory create)
+            ok(""), //  7  rsync
+            ok(""), //  8  write_remote_file (.env)   ← stdin_calls[0]
+            ok(""), //  9  docker compose config (validate)
+            ok(""), // 10  docker compose ps (get_container_states)
+            ok(""), // 11  docker compose images (get_image_states)
+            ok(""), // 12  docker compose up
+            ok(""), // 13  docker compose ps (after up)
+            ok(""), // 14  write DEPLOY_INFO            ← stdin_calls[1]
+            ok(""), // 15  rmdir (deploy lock release on drop)
+        ];
+
+        let mock = MockCommandRunner::new(responses);
+        let stdin_calls = mock.stdin_calls.clone();
+        let ssh = SshClient::with_runner("test-host", "deploy", 22, None, true, Box::new(mock));
+
+        let mut deployer = make_deployer(project_config, ssh);
+        // current_sha is None by default — that is the branch under test.
+        deployer.config.dry_run = false;
+
+        let tmpdir = tempfile::tempdir().unwrap();
+        let project_dir = tmpdir
+            .path()
+            .join("nodes")
+            .join("test-node")
+            .join("test-project");
+        std::fs::create_dir_all(&project_dir).unwrap();
+        std::fs::write(
+            project_dir.join("docker-compose.yml"),
+            "services:\n  app:\n    image: alpine\n",
+        )
+        .unwrap();
+        deployer.root = tmpdir.path().to_path_buf();
+
+        deployer.deploy(false).expect("#260: deploy must succeed");
+
+        let captured = stdin_calls.lock().unwrap();
+        // stdin_calls[1] is the DEPLOY_INFO payload (index 0 is the .env file).
+        assert!(
+            captured.len() >= 2,
+            "#260: expected at least 2 stdin calls (.env + DEPLOY_INFO), got {}",
+            captured.len()
+        );
+        let deploy_info_payload = &captured[1];
+        assert!(
+            deploy_info_payload.contains("sha: Unknown"),
+            "#260: sha must be 'Unknown' when current_sha is None: {deploy_info_payload}"
+        );
+    }
+
+    /// #260: a DEPLOY_INFO write error must not fail the deploy.
+    ///
+    /// The mock returns a failure for the write_remote_file call that carries
+    /// the DEPLOY_INFO content.  The deploy must still return Ok.
+    #[test]
+    fn deploy_info_write_error_does_not_fail_deploy() {
+        let project_config = ProjectConfig {
+            enabled: true,
+            sync_only: false,
+            pull: false,
+            path: "/srv/test".to_string(),
+            priority: 1,
+            services: vec![],
+            version: None,
+            zfs: None,
+            btrfs: None,
+            directories: Some(DirectoriesConfig {
+                paths: vec![DirectoryConfig {
+                    path: "/srv/test".to_string(),
+                    owner: "deploy".to_string(),
+                    group: "deploy".to_string(),
+                    mode: "755".to_string(),
+                }],
+            }),
+            files: vec![],
+            healthcheck: None,
+        };
+
+        let responses = vec![
+            ok(""),  //  1  mkdir (deploy lock acquire)
+            ok(""),  //  2  watchdog TTL background process (lock self-expiry)
+            ok(""),  //  3  stat (DirectoryStorageManager prepare check)
+            ok(""),  //  4  mkdir+chown+chmod (DirectoryStorageManager prepare create)
+            ok(""),  //  5  stat (Deployer prepare_directory check)
+            ok(""),  //  6  mkdir+chown (Deployer prepare_directory create)
+            ok(""),  //  7  rsync
+            ok(""),  //  8  write_remote_file (.env)
+            ok(""),  //  9  docker compose config (validate)
+            ok(""),  // 10  docker compose ps (get_container_states)
+            ok(""),  // 11  docker compose images (get_image_states)
+            ok(""),  // 12  docker compose up ← succeeds
+            ok(""),  // 13  docker compose ps (after up)
+            fail(1), // 14  write DEPLOY_INFO ← fails (best-effort, must not fail deploy)
+            ok(""),  // 15  rmdir (deploy lock release on drop)
+        ];
+
+        let (ssh, _calls) = mock_ssh_client(responses);
+        let mut deployer = make_deployer(project_config, ssh);
+        deployer.config.dry_run = false;
+
+        let tmpdir = tempfile::tempdir().unwrap();
+        let project_dir = tmpdir
+            .path()
+            .join("nodes")
+            .join("test-node")
+            .join("test-project");
+        std::fs::create_dir_all(&project_dir).unwrap();
+        std::fs::write(
+            project_dir.join("docker-compose.yml"),
+            "services:\n  app:\n    image: alpine\n",
+        )
+        .unwrap();
+        deployer.root = tmpdir.path().to_path_buf();
+
+        let result = deployer.deploy(false);
+        assert!(
+            result.is_ok(),
+            "#260: deploy must succeed even when DEPLOY_INFO write fails: {result:?}"
         );
     }
 }
