@@ -108,7 +108,7 @@ See [`docs/configuration.md`](docs/configuration.md) for the full configuration 
 homelab-deploy <COMMAND>
 
 Commands:
-  deploy node <node>                    Deploy all enabled projects on a node
+  deploy node <node>                    Deploy all enabled projects on a node (stops on first failure)
   deploy project <node> <project>       Deploy a single project
   validate <node> <project>             Validate config files (deploy.json, docker-compose, env-var references)
   setup-ssh <nodes...>                  Configure SSH known_hosts

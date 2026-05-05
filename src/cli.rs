@@ -215,6 +215,11 @@ pub enum DeployCommands {
         #[arg(long)]
         port: Option<u16>,
     },
+    #[command(
+        long_about = "Deploy all enabled projects on a node.\n\nProjects are deployed sequentially in priority order. If any project fails, \
+the command stops immediately — remaining projects are not attempted. To deploy \
+a single project without affecting others, use `deploy project <node> <project>` instead."
+    )]
     /// Deploy all enabled projects on a node
     Node {
         /// Node name
