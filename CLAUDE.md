@@ -41,7 +41,7 @@ Defined in `.gitea/workflows/ci.yaml`. Runs on Gitea Actions (runner on Charlie)
 
 **Branch protection on master:** no direct pushes, required status checks (`test` and `version-check`), block on outdated branches.
 
-**Version bump rules:** any change to files outside `*.md`, `.gitea/`, `LICENSE`, and `Cargo.lock` requires a version bump. The `version-check` job enforces this on PRs.
+**Version bump rules:** any change to files outside `*.md`, `.gitea/`, `LICENSE`, `Cargo.lock`, and `.gitignore` requires a version bump. The `version-check` job enforces this on PRs.
 
 **Secrets:** uses a single user-level secret `CI_TOKEN` (personal access token with repo write + package write scopes) for merge, tag, and publish operations.
 
