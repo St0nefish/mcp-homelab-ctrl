@@ -43,6 +43,8 @@ Defined in `.gitea/workflows/ci.yaml`. Runs on Gitea Actions (runner on Charlie)
 
 **Version bump rules:** any change to files outside `*.md`, `.gitea/`, `LICENSE`, `Cargo.lock`, and `.gitignore` requires a version bump. The `version-check` job enforces this on PRs.
 
+**Toolchain:** CI pins the Rust toolchain (`dtolnay/rust-toolchain@1.95.0`) rather than tracking `@stable`, so clippy/compiler upgrades can't retroactively turn a green `master` red. Bump the pinned version deliberately in `.gitea/workflows/ci.yaml`.
+
 **Secrets:** uses a single user-level secret `CI_TOKEN` (personal access token with repo write + package write scopes) for merge, tag, and publish operations.
 
 ## Architecture

@@ -12,7 +12,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.95.0
         with:
           components: clippy
       - run: cargo check --locked
@@ -20,7 +20,7 @@ jobs:
       - run: cargo test --locked
 
   version-check:
-    if: github.event_name == 'pull_request' || github.event_name == 'pull_request_sync'
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -58,7 +58,7 @@ jobs:
 
   auto-merge:
     needs: [test, version-check]
-    if: github.event_name == 'pull_request' || github.event_name == 'pull_request_sync'
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     steps:
       - name: Merge PR
@@ -96,7 +96,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.95.0
       - name: Configure registry
         env:
           CI_TOKEN: ${{ secrets.CI_TOKEN }}
