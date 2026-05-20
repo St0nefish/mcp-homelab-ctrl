@@ -383,6 +383,7 @@ pub async fn run_check(
     projects: Vec<(String, std::path::PathBuf)>,
     quiet: bool,
     check_registry: bool,
+    json: bool,
 ) -> Result<bool> {
     let mut handles = Vec::new();
 
@@ -428,7 +429,12 @@ pub async fn run_check(
     }
 
     // Phase 3: print results
-    if !quiet {
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&crate::json::build_check(&all_checks))?
+        );
+    } else if !quiet {
         print_check_results(&all_checks, &errors, check_registry);
     }
 

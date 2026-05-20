@@ -12,6 +12,10 @@ pub struct Cli {
     #[arg(short, long)]
     pub base_path: Option<PathBuf>,
 
+    /// Emit machine-readable JSON instead of human-readable output
+    #[arg(long, global = true)]
+    pub json: bool,
+
     #[command(subcommand)]
     pub command: Option<Command>,
 }
@@ -133,6 +137,16 @@ mod tests {
     fn test_up_alias_start() {
         let cli = parse(&["dcc", "start"]).unwrap();
         assert!(matches!(cli.command, Some(Command::Up(_))));
+    }
+
+    #[test]
+    fn test_json_flag_global_and_defaults_false() {
+        // Defaults to false when absent.
+        assert!(!parse(&["dcc", "list"]).unwrap().json);
+        // Valid after the subcommand (global flag).
+        assert!(parse(&["dcc", "up", "--json"]).unwrap().json);
+        // Valid before the subcommand too.
+        assert!(parse(&["dcc", "--json", "list"]).unwrap().json);
     }
 
     #[test]
