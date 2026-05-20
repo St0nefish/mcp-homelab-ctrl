@@ -36,6 +36,7 @@ jobs:
             ':!.gitea/' \
             ':!LICENSE' \
             ':!Cargo.lock' \
+            ':!.gitignore' \
             | wc -l)
 
           if [ "${FUNCTIONAL}" -eq 0 ]; then

@@ -1,4 +1,5 @@
 /target
+/.serena/
 
 # Generated discovery cache for the testbed harness (the compose files are committed)
 /testbed/.dcc-config.json
