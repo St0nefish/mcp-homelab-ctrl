@@ -1,5 +1,7 @@
 use crate::runner::RunEvent;
-use crossterm::event::{EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind};
+use crossterm::event::{
+    EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind,
+};
 use futures::{FutureExt, StreamExt};
 use tokio::sync::mpsc;
 
@@ -119,8 +121,14 @@ pub fn handle_key(app: &mut super::App, key: KeyEvent) -> bool {
     // Ctrl-d / Ctrl-u for page scroll
     if key.modifiers.contains(KeyModifiers::CONTROL) {
         match key.code {
-            KeyCode::Char('d') => { app.scroll_focused_down_page(); return false; }
-            KeyCode::Char('u') => { app.scroll_focused_up_page(); return false; }
+            KeyCode::Char('d') => {
+                app.scroll_focused_down_page();
+                return false;
+            }
+            KeyCode::Char('u') => {
+                app.scroll_focused_up_page();
+                return false;
+            }
             _ => {}
         }
     }
@@ -340,7 +348,10 @@ mod tests {
     fn test_ctrl_d_scrolls_page_down() {
         let mut app = make_app(&["a"]);
         app.focus = super::super::FocusPane::Log(0);
-        handle_key(&mut app, key_with_mods(KeyCode::Char('d'), KeyModifiers::CONTROL));
+        handle_key(
+            &mut app,
+            key_with_mods(KeyCode::Char('d'), KeyModifiers::CONTROL),
+        );
         assert_eq!(app.log_scrolls[0], 15);
     }
 
@@ -349,7 +360,10 @@ mod tests {
         let mut app = make_app(&["a"]);
         app.focus = super::super::FocusPane::Log(0);
         app.log_scrolls[0] = 20;
-        handle_key(&mut app, key_with_mods(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        handle_key(
+            &mut app,
+            key_with_mods(KeyCode::Char('u'), KeyModifiers::CONTROL),
+        );
         assert_eq!(app.log_scrolls[0], 5);
     }
 

@@ -1,0 +1,12 @@
+services:
+  worker:
+    image: busybox:1.36.1
+    command: ["sleep", "3600"]
+    networks:
+      - cachenet
+
+# Consumes infra-cache's network (external) -> depends on infra-cache.
+networks:
+  cachenet:
+    external: true
+    name: cachenet

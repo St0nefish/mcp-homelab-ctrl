@@ -1,0 +1,12 @@
+services:
+  web:
+    image: busybox:1.36.1
+    command: ["sleep", "3600"]
+    networks:
+      - appnet
+
+# Consumes app-api's network (external) -> depends on app-api.
+networks:
+  appnet:
+    external: true
+    name: appnet

@@ -266,7 +266,10 @@ impl App {
 
     pub fn handle_docker_event(&mut self, event: RunEvent) {
         match event {
-            RunEvent::Started { project_key, worker_slot } => {
+            RunEvent::Started {
+                project_key,
+                worker_slot,
+            } => {
                 let idx = self.project_index(&project_key);
                 if let Some(project) = self.find_project_mut(&project_key) {
                     project.status = ProjectStatus::Running;
@@ -294,9 +297,10 @@ impl App {
                 is_stderr,
             } => {
                 let idx = self.project_index(&project_key);
-                let is_running = self.projects.iter().any(|p| {
-                    p.key == project_key && p.status == ProjectStatus::Running
-                });
+                let is_running = self
+                    .projects
+                    .iter()
+                    .any(|p| p.key == project_key && p.status == ProjectStatus::Running);
                 if let Some(project) = self.find_project_mut(&project_key) {
                     project.output_lines.push(OutputLine {
                         text: line,
@@ -359,9 +363,7 @@ impl App {
                                 project.image_progress.last_mut().unwrap()
                             };
 
-                            if let Some(layer) =
-                                img.layers.iter_mut().find(|l| l.id == id)
-                            {
+                            if let Some(layer) = img.layers.iter_mut().find(|l| l.id == id) {
                                 layer.phase = text;
                                 layer.current = current.unwrap_or(layer.current);
                                 layer.total = total.unwrap_or(layer.total);
@@ -503,9 +505,7 @@ impl App {
             return Some(idx);
         }
         // Fallback: scan for next active project not already shown in other panes
-        let shown: Vec<Option<usize>> = (0..pane)
-            .map(|p| self.pane_project_index(p))
-            .collect();
+        let shown: Vec<Option<usize>> = (0..pane).map(|p| self.pane_project_index(p)).collect();
         for i in 1..self.projects.len() {
             let idx = (self.selected_index + i) % self.projects.len();
             if matches!(
@@ -590,7 +590,6 @@ impl App {
             FocusPane::Log(n) => self.scroll_pane_up_page(n),
         }
     }
-
 }
 
 #[cfg(test)]
@@ -614,7 +613,11 @@ mod tests {
     fn test_new_initializes_all_queued() {
         let app = make_app(&["a", "b", "c"]);
         assert_eq!(app.projects.len(), 3);
-        assert!(app.projects.iter().all(|p| p.status == ProjectStatus::Queued));
+        assert!(
+            app.projects
+                .iter()
+                .all(|p| p.status == ProjectStatus::Queued)
+        );
         assert_eq!(app.mode, AppMode::Running);
         assert_eq!(app.selected_index, 0);
         assert_eq!(app.pane_count(), 2);
@@ -1348,10 +1351,7 @@ mod tests {
     #[test]
     fn test_tui_areas_log_panel_at() {
         let areas = TuiAreas {
-            log_panels: vec![
-                Rect::new(0, 0, 40, 10),
-                Rect::new(40, 0, 40, 10),
-            ],
+            log_panels: vec![Rect::new(0, 0, 40, 10), Rect::new(40, 0, 40, 10)],
             summary: Rect::new(0, 10, 80, 5),
         };
         assert_eq!(areas.log_panel_at(5, 5), Some(0));

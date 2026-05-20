@@ -1,3 +1,4 @@
+use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Margin, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -5,7 +6,6 @@ use ratatui::widgets::{
     Block, Borders, Cell, Clear, Paragraph, Row, Scrollbar, ScrollbarOrientation, ScrollbarState,
     Table,
 };
-use ratatui::Frame;
 
 use super::widgets::{
     format_duration, format_progress, looks_like_error, status_icon, status_label, status_style,

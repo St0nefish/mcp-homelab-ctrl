@@ -1,0 +1,12 @@
+services:
+  cache:
+    image: busybox:1.36.1
+    command: ["sleep", "3600"]
+    networks:
+      - cachenet
+
+# Owner: declares the named network (no `external`), so worker (which consumes
+# it as external) must start after this project.
+networks:
+  cachenet:
+    name: cachenet
