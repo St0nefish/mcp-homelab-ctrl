@@ -187,10 +187,8 @@ pub fn handle_home_key(app: &mut HomeApp, key: KeyEvent) {
                 app.action_cursor = HomeAction::all().len() - 1;
             }
         },
-        KeyCode::Char(' ') => {
-            if app.focused_panel == HomePanel::Projects {
-                app.toggle_project();
-            }
+        KeyCode::Char(' ') if app.focused_panel == HomePanel::Projects => {
+            app.toggle_project();
         }
         KeyCode::Char('a') => {
             app.select_all();
