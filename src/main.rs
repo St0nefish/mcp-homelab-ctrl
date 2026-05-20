@@ -6,6 +6,7 @@ mod deps;
 mod discovery;
 mod docker;
 mod filter;
+mod json;
 mod notify;
 mod runner;
 mod tui;
@@ -40,19 +41,35 @@ async fn main() -> Result<()> {
             handle_config(action, cli.base_path).await?;
         }
         Some(Command::List(filter)) => {
-            handle_list(cli.base_path, cli.config, &filter)?;
+            handle_list(cli.base_path, cli.config, &filter, cli.json)?;
         }
         Some(Command::Deps(filter)) => {
-            handle_deps(cli.base_path, cli.config, &filter)?;
+            handle_deps(cli.base_path, cli.config, &filter, cli.json)?;
         }
         Some(Command::Pull(f)) => {
-            run_command(ComposeCmd::Pull, f, cli.base_path, cli.config, &user_config).await?
+            run_command(
+                ComposeCmd::Pull,
+                f,
+                cli.base_path,
+                cli.config,
+                &user_config,
+                cli.json,
+            )
+            .await?
         }
         Some(Command::Check(f)) => {
-            handle_check(f, cli.base_path, cli.config).await?;
+            handle_check(f, cli.base_path, cli.config, cli.json).await?;
         }
         Some(Command::Up(f)) => {
-            run_command(ComposeCmd::Up, f, cli.base_path, cli.config, &user_config).await?
+            run_command(
+                ComposeCmd::Up,
+                f,
+                cli.base_path,
+                cli.config,
+                &user_config,
+                cli.json,
+            )
+            .await?
         }
         Some(Command::Rebuild(f)) => {
             run_command(
@@ -61,14 +78,31 @@ async fn main() -> Result<()> {
                 cli.base_path,
                 cli.config,
                 &user_config,
+                cli.json,
             )
             .await?
         }
         Some(Command::Stop(f)) => {
-            run_command(ComposeCmd::Stop, f, cli.base_path, cli.config, &user_config).await?
+            run_command(
+                ComposeCmd::Stop,
+                f,
+                cli.base_path,
+                cli.config,
+                &user_config,
+                cli.json,
+            )
+            .await?
         }
         Some(Command::Down(f)) => {
-            run_command(ComposeCmd::Down, f, cli.base_path, cli.config, &user_config).await?
+            run_command(
+                ComposeCmd::Down,
+                f,
+                cli.base_path,
+                cli.config,
+                &user_config,
+                cli.json,
+            )
+            .await?
         }
         Some(Command::Restart(f)) => {
             run_command(
@@ -77,14 +111,31 @@ async fn main() -> Result<()> {
                 cli.base_path,
                 cli.config,
                 &user_config,
+                cli.json,
             )
             .await?
         }
         Some(Command::Rm(f)) => {
-            run_command(ComposeCmd::Rm, f, cli.base_path, cli.config, &user_config).await?
+            run_command(
+                ComposeCmd::Rm,
+                f,
+                cli.base_path,
+                cli.config,
+                &user_config,
+                cli.json,
+            )
+            .await?
         }
         Some(Command::Rmi(f)) => {
-            run_command(ComposeCmd::Rmi, f, cli.base_path, cli.config, &user_config).await?
+            run_command(
+                ComposeCmd::Rmi,
+                f,
+                cli.base_path,
+                cli.config,
+                &user_config,
+                cli.json,
+            )
+            .await?
         }
     }
 
@@ -219,10 +270,19 @@ fn handle_list(
     cli_base_path: Option<PathBuf>,
     config_path: Option<PathBuf>,
     filter: &ProjectFilter,
+    json: bool,
 ) -> Result<()> {
     let base_path = resolve_base_path(cli_base_path)?;
     let config = load_config(&base_path, config_path)?;
     let filtered = filter_projects(&config.projects, &filter.include, &filter.exclude);
+
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json::build_list(&filtered))?
+        );
+        return Ok(());
+    }
 
     if filtered.is_empty() {
         println!("No projects found matching filters.");
@@ -264,9 +324,37 @@ fn handle_deps(
     cli_base_path: Option<PathBuf>,
     config_path: Option<PathBuf>,
     filter: &ProjectFilter,
+    json: bool,
 ) -> Result<()> {
     let base_path = resolve_base_path(cli_base_path)?;
     let config = load_config(&base_path, config_path)?;
+
+    if json {
+        let out = match deps::analyze_deps(&base_path, &config, &filter.include, &filter.exclude)? {
+            Some(result) => {
+                let graph = deps::build_project_graph(
+                    &base_path,
+                    &config,
+                    &filter.include,
+                    &filter.exclude,
+                )?;
+                json::build_deps(&result, &graph)
+            }
+            // No projects matched — emit an empty document.
+            None => json::build_deps(
+                &deps::DepsResult {
+                    project_deps: Vec::new(),
+                    shared_resources: Vec::new(),
+                },
+                &deps::ProjectGraph {
+                    deps: BTreeMap::new(),
+                },
+            ),
+        };
+        println!("{}", serde_json::to_string_pretty(&out)?);
+        return Ok(());
+    }
+
     deps::show_deps(&base_path, &config, &filter.include, &filter.exclude)
 }
 
@@ -276,17 +364,41 @@ async fn run_command(
     cli_base_path: Option<PathBuf>,
     config_path: Option<PathBuf>,
     user_config: &UserConfig,
+    json: bool,
 ) -> Result<()> {
     let base_path = resolve_base_path(cli_base_path)?;
     let config = load_config(&base_path, config_path)?;
     let mut projects = get_projects(&base_path, &config, &filter);
 
     if projects.is_empty() {
-        println!("No projects matched filters.");
+        if json {
+            // Empty summary so a consumer always gets a valid object.
+            println!(
+                "{}",
+                serde_json::to_string(&json::build_summary(&cmd, &[]))?
+            );
+        } else {
+            println!("No projects matched filters.");
+        }
         return Ok(());
     }
 
     if filter.dry_run {
+        if json {
+            let plan = serde_json::json!({
+                "command": cmd.label(),
+                "dry_run": true,
+                "projects": projects
+                    .iter()
+                    .map(|(key, path)| serde_json::json!({
+                        "project": key,
+                        "path": path.display().to_string(),
+                    }))
+                    .collect::<Vec<_>>(),
+            });
+            println!("{}", serde_json::to_string(&plan)?);
+            return Ok(());
+        }
         println!(
             "Would run '{}' on {} projects:",
             cmd.label(),
@@ -322,8 +434,11 @@ async fn run_command(
     let non_tty = !std::io::IsTerminal::is_terminal(&std::io::stdout());
 
     let results = if filter.sequential {
-        run_sequential(projects, cmd.clone(), filter.quiet, graph.as_ref()).await
-    } else if filter.no_tui || non_tty {
+        // In JSON mode the human inline output is suppressed; the summary is the
+        // sole stdout artifact.
+        run_sequential(projects, cmd.clone(), filter.quiet || json, graph.as_ref()).await
+    } else if filter.no_tui || non_tty || json {
+        // `--json` forces the headless path (no TUI) even on a TTY.
         let concurrency = filter.concurrency.unwrap_or(4).max(1);
         run_headless(
             projects,
@@ -331,6 +446,7 @@ async fn run_command(
             concurrency,
             filter.quiet,
             graph.as_ref(),
+            json,
         )
         .await
     } else {
@@ -344,7 +460,13 @@ async fn run_command(
     let failed = total - succeeded;
     notify::send_completion_notification(succeeded, failed, total);
 
-    if !filter.quiet {
+    if json {
+        // Compact final summary as the last line of the NDJSON stream.
+        println!(
+            "{}",
+            serde_json::to_string(&json::build_summary(&cmd, &results))?
+        );
+    } else if !filter.quiet {
         print_summary(&results, &cmd);
     }
 
@@ -359,17 +481,30 @@ async fn handle_check(
     check_filter: CheckFilter,
     cli_base_path: Option<PathBuf>,
     config_path: Option<PathBuf>,
+    json: bool,
 ) -> Result<()> {
     let base_path = resolve_base_path(cli_base_path)?;
     let config = load_config(&base_path, config_path)?;
     let projects = get_projects(&base_path, &config, &check_filter.filter);
 
     if projects.is_empty() {
-        println!("No projects matched filters.");
+        if json {
+            println!("[]");
+        } else {
+            println!("No projects matched filters.");
+        }
         return Ok(());
     }
 
     if check_filter.filter.dry_run {
+        if json {
+            let plan = serde_json::json!({
+                "dry_run": true,
+                "projects": projects.iter().map(|(key, _)| key).collect::<Vec<_>>(),
+            });
+            println!("{}", serde_json::to_string(&plan)?);
+            return Ok(());
+        }
         println!("Would check {} projects:", projects.len());
         for (key, _) in &projects {
             println!("  {}", key);
@@ -377,8 +512,13 @@ async fn handle_check(
         return Ok(());
     }
 
-    let all_current =
-        checker::run_check(projects, check_filter.filter.quiet, check_filter.registry).await?;
+    let all_current = checker::run_check(
+        projects,
+        check_filter.filter.quiet,
+        check_filter.registry,
+        json,
+    )
+    .await?;
 
     if !all_current {
         bail!("Some containers are stale");
@@ -577,6 +717,7 @@ async fn run_headless(
     concurrency: usize,
     quiet: bool,
     graph: Option<&deps::ProjectGraph>,
+    json: bool,
 ) -> Vec<docker::ComposeResult> {
     let (tx, mut rx) = tokio::sync::mpsc::channel(256);
     let runner = Runner::new(concurrency);
@@ -587,7 +728,12 @@ async fn run_headless(
     let run_fut = runner.run(projects, cmd, tx, graph);
     let print_fut = async {
         while let Some(event) = rx.recv().await {
-            if let Some(line) = printer.line(&event, std::time::Instant::now()) {
+            if json {
+                // One compact JSON object per event (NDJSON), all on stdout.
+                if let Ok(line) = serde_json::to_string(&json::event_to_value(&event)) {
+                    println!("{}", line);
+                }
+            } else if let Some(line) = printer.line(&event, std::time::Instant::now()) {
                 if line.stderr {
                     eprintln!("{}", line.text);
                 } else {
