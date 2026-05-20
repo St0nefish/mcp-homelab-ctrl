@@ -92,9 +92,17 @@ pub struct ProjectFilter {
     #[arg(short, long)]
     pub quiet: bool,
 
-    /// Run sequentially (no parallel execution / no TUI)
+    /// Run sequentially, one project at a time (no parallelism, no TUI)
     #[arg(long)]
     pub sequential: bool,
+
+    /// Run in parallel without the TUI (plain-text output)
+    #[arg(long, alias = "headless")]
+    pub no_tui: bool,
+
+    /// Max concurrent projects in headless/parallel mode (default: 4)
+    #[arg(long, value_name = "N")]
+    pub concurrency: Option<usize>,
 
     /// Ignore cross-project dependency ordering
     #[arg(long)]
@@ -187,9 +195,41 @@ mod tests {
             assert!(!f.dry_run);
             assert!(!f.quiet);
             assert!(!f.sequential);
+            assert!(!f.no_tui);
+            assert_eq!(f.concurrency, None);
             assert!(!f.no_deps);
         } else {
             panic!("expected Pull");
+        }
+    }
+
+    #[test]
+    fn test_no_tui_flag() {
+        let cli = parse(&["dcc", "up", "--no-tui"]).unwrap();
+        if let Some(Command::Up(f)) = cli.command {
+            assert!(f.no_tui);
+        } else {
+            panic!("expected Up");
+        }
+    }
+
+    #[test]
+    fn test_headless_alias() {
+        let cli = parse(&["dcc", "up", "--headless"]).unwrap();
+        if let Some(Command::Up(f)) = cli.command {
+            assert!(f.no_tui);
+        } else {
+            panic!("expected Up");
+        }
+    }
+
+    #[test]
+    fn test_concurrency_flag() {
+        let cli = parse(&["dcc", "up", "--concurrency", "8"]).unwrap();
+        if let Some(Command::Up(f)) = cli.command {
+            assert_eq!(f.concurrency, Some(8));
+        } else {
+            panic!("expected Up");
         }
     }
 

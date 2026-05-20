@@ -14,12 +14,12 @@ mod user_config;
 use anyhow::{Context, Result, bail};
 use clap::Parser;
 use cli::{CheckFilter, Cli, Command, ConfigAction, ProjectFilter};
+use config::LayoutConfig;
 use config::{Config, Project, find_config};
 use discovery::discover_compose_files;
 use docker::ComposeCmd;
 use filter::filter_projects;
-use config::LayoutConfig;
-use runner::{Runner, print_summary, run_sequential};
+use runner::{RunEvent, Runner, print_summary, run_sequential};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use user_config::UserConfig;
@@ -45,17 +45,47 @@ async fn main() -> Result<()> {
         Some(Command::Deps(filter)) => {
             handle_deps(cli.base_path, cli.config, &filter)?;
         }
-        Some(Command::Pull(f)) => run_command(ComposeCmd::Pull, f, cli.base_path, cli.config, &user_config).await?,
+        Some(Command::Pull(f)) => {
+            run_command(ComposeCmd::Pull, f, cli.base_path, cli.config, &user_config).await?
+        }
         Some(Command::Check(f)) => {
             handle_check(f, cli.base_path, cli.config).await?;
         }
-        Some(Command::Up(f)) => run_command(ComposeCmd::Up, f, cli.base_path, cli.config, &user_config).await?,
-        Some(Command::Rebuild(f)) => run_command(ComposeCmd::Rebuild, f, cli.base_path, cli.config, &user_config).await?,
-        Some(Command::Stop(f)) => run_command(ComposeCmd::Stop, f, cli.base_path, cli.config, &user_config).await?,
-        Some(Command::Down(f)) => run_command(ComposeCmd::Down, f, cli.base_path, cli.config, &user_config).await?,
-        Some(Command::Restart(f)) => run_command(ComposeCmd::Restart, f, cli.base_path, cli.config, &user_config).await?,
-        Some(Command::Rm(f)) => run_command(ComposeCmd::Rm, f, cli.base_path, cli.config, &user_config).await?,
-        Some(Command::Rmi(f)) => run_command(ComposeCmd::Rmi, f, cli.base_path, cli.config, &user_config).await?,
+        Some(Command::Up(f)) => {
+            run_command(ComposeCmd::Up, f, cli.base_path, cli.config, &user_config).await?
+        }
+        Some(Command::Rebuild(f)) => {
+            run_command(
+                ComposeCmd::Rebuild,
+                f,
+                cli.base_path,
+                cli.config,
+                &user_config,
+            )
+            .await?
+        }
+        Some(Command::Stop(f)) => {
+            run_command(ComposeCmd::Stop, f, cli.base_path, cli.config, &user_config).await?
+        }
+        Some(Command::Down(f)) => {
+            run_command(ComposeCmd::Down, f, cli.base_path, cli.config, &user_config).await?
+        }
+        Some(Command::Restart(f)) => {
+            run_command(
+                ComposeCmd::Restart,
+                f,
+                cli.base_path,
+                cli.config,
+                &user_config,
+            )
+            .await?
+        }
+        Some(Command::Rm(f)) => {
+            run_command(ComposeCmd::Rm, f, cli.base_path, cli.config, &user_config).await?
+        }
+        Some(Command::Rmi(f)) => {
+            run_command(ComposeCmd::Rmi, f, cli.base_path, cli.config, &user_config).await?
+        }
     }
 
     Ok(())
@@ -125,7 +155,11 @@ async fn handle_config(action: ConfigAction, cli_base_path: Option<PathBuf>) -> 
             };
 
             config.save(&base_path)?;
-            println!("Found {} compose projects in {}", discovered.len(), base_path.display());
+            println!(
+                "Found {} compose projects in {}",
+                discovered.len(),
+                base_path.display()
+            );
         }
         ConfigAction::Update => {
             let base_path = resolve_base_path(cli_base_path)?;
@@ -196,7 +230,10 @@ fn handle_list(
     }
 
     // Print table header
-    println!("{:<30} {:<40} {:<25} EXCLUDED", "PROJECT", "PATH", "COMPOSE FILE");
+    println!(
+        "{:<30} {:<40} {:<25} EXCLUDED",
+        "PROJECT", "PATH", "COMPOSE FILE"
+    );
     println!("{}", "\u{2500}".repeat(100));
 
     for (key, project) in &filtered {
@@ -212,7 +249,11 @@ fn handle_list(
     let active_count = config.active_projects().len();
     let excluded_count = config.projects.len() - active_count;
     if excluded_count > 0 {
-        println!("\n{} projects ({} excluded)", filtered.len(), excluded_count);
+        println!(
+            "\n{} projects ({} excluded)",
+            filtered.len(),
+            excluded_count
+        );
     } else {
         println!("\n{} projects", filtered.len());
     }
@@ -246,7 +287,11 @@ async fn run_command(
     }
 
     if filter.dry_run {
-        println!("Would run '{}' on {} projects:", cmd.label(), projects.len());
+        println!(
+            "Would run '{}' on {} projects:",
+            cmd.label(),
+            projects.len()
+        );
         for (key, path) in &projects {
             println!("  {} ({})", key, path.display());
         }
@@ -263,40 +308,48 @@ async fn run_command(
             g
         };
         // Sort projects by topological order
-        let order = deps::topo_sort(&g)
-            .context("Cannot determine execution order")?;
-        let project_map: std::collections::HashMap<String, PathBuf> =
-            projects.drain(..).collect();
+        let order = deps::topo_sort(&g).context("Cannot determine execution order")?;
+        let project_map: std::collections::HashMap<String, PathBuf> = projects.drain(..).collect();
         projects = order
             .into_iter()
-            .filter_map(|key| {
-                project_map.get(&key).map(|path| (key, path.clone()))
-            })
+            .filter_map(|key| project_map.get(&key).map(|path| (key, path.clone())))
             .collect();
         Some(g)
     } else {
         None
     };
 
-    let use_sequential = filter.sequential || !std::io::IsTerminal::is_terminal(&std::io::stdout());
+    let non_tty = !std::io::IsTerminal::is_terminal(&std::io::stdout());
 
-    if use_sequential {
-        let results = run_sequential(projects, cmd.clone(), filter.quiet, graph.as_ref()).await;
-
-        let total = results.len();
-        let succeeded = results.iter().filter(|r| r.success).count();
-        let failed = total - succeeded;
-        notify::send_completion_notification(succeeded, failed, total);
-
-        if !filter.quiet {
-            print_summary(&results, &cmd);
-        }
-
-        if results.iter().any(|r| !r.success) {
-            bail!("Some projects failed");
-        }
+    let results = if filter.sequential {
+        run_sequential(projects, cmd.clone(), filter.quiet, graph.as_ref()).await
+    } else if filter.no_tui || non_tty {
+        let concurrency = filter.concurrency.unwrap_or(4).max(1);
+        run_headless(
+            projects,
+            cmd.clone(),
+            concurrency,
+            filter.quiet,
+            graph.as_ref(),
+        )
+        .await
     } else {
-        run_tui(projects, cmd, graph, &config.layout, user_config).await?;
+        return run_tui(projects, cmd, graph, &config.layout, user_config)
+            .await
+            .map(|_| ());
+    };
+
+    let total = results.len();
+    let succeeded = results.iter().filter(|r| r.success).count();
+    let failed = total - succeeded;
+    notify::send_completion_notification(succeeded, failed, total);
+
+    if !filter.quiet {
+        print_summary(&results, &cmd);
+    }
+
+    if results.iter().any(|r| !r.success) {
+        bail!("Some projects failed");
     }
 
     Ok(())
@@ -340,7 +393,9 @@ async fn handle_home(
     user_config: &UserConfig,
 ) -> Result<()> {
     if !std::io::IsTerminal::is_terminal(&std::io::stdout()) {
-        bail!("Homescreen requires a TTY. Use a subcommand (e.g. dcc pull, dcc up) in non-interactive mode.");
+        bail!(
+            "Homescreen requires a TTY. Use a subcommand (e.g. dcc pull, dcc up) in non-interactive mode."
+        );
     }
 
     loop {
@@ -365,7 +420,8 @@ async fn handle_home(
         };
 
         let cmd = selection.action.to_compose_cmd();
-        let back_to_home = run_tui(selection.projects, cmd, None, &config.layout, user_config).await?;
+        let back_to_home =
+            run_tui(selection.projects, cmd, None, &config.layout, user_config).await?;
         if !back_to_home {
             break;
         }
@@ -374,16 +430,14 @@ async fn handle_home(
     Ok(())
 }
 
-fn run_home_tui(
-    projects: Vec<(String, PathBuf)>,
-) -> Result<Option<tui::home::HomeSelection>> {
+fn run_home_tui(projects: Vec<(String, PathBuf)>) -> Result<Option<tui::home::HomeSelection>> {
     use crossterm::event::{self, Event, KeyEventKind};
     use crossterm::{
         execute,
         terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
     };
-    use ratatui::backend::CrosstermBackend;
     use ratatui::Terminal;
+    use ratatui::backend::CrosstermBackend;
     use tui::home::{HomeApp, handle_home_key};
     use tui::home_ui::draw_home;
 
@@ -420,6 +474,132 @@ fn run_home_tui(
     Ok(app.confirmed)
 }
 
+/// One formatted line of headless output and which stream it belongs on.
+struct HeadlessLine {
+    text: String,
+    stderr: bool,
+}
+
+fn out(text: String) -> HeadlessLine {
+    HeadlessLine {
+        text,
+        stderr: false,
+    }
+}
+
+fn err(text: String) -> HeadlessLine {
+    HeadlessLine { text, stderr: true }
+}
+
+/// At most one pull-progress line per project per this interval, so a
+/// non-interactive caller can tell a long pull isn't stuck without log spam.
+const HEADLESS_PROGRESS_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Formats `RunEvent`s into plain prefixed text for the headless (non-TUI)
+/// parallel path. Holds per-project progress throttle state.
+struct HeadlessPrinter {
+    quiet: bool,
+    last_progress: std::collections::HashMap<String, std::time::Instant>,
+}
+
+impl HeadlessPrinter {
+    fn new(quiet: bool) -> Self {
+        Self {
+            quiet,
+            last_progress: std::collections::HashMap::new(),
+        }
+    }
+
+    /// Returns the line to print for this event, or `None` to suppress it.
+    /// `now` is injected so progress throttling is unit-testable.
+    fn line(&mut self, event: &RunEvent, now: std::time::Instant) -> Option<HeadlessLine> {
+        if self.quiet {
+            return None;
+        }
+        match event {
+            RunEvent::Started { project_key, .. } => {
+                Some(out(format!("==> {project_key} starting")))
+            }
+            RunEvent::Waiting { project_key } => Some(out(format!(
+                "\u{2026} {project_key} waiting on dependencies"
+            ))),
+            RunEvent::Skipped { project_key } => Some(out(format!(
+                "\u{2298} {project_key} skipped (dependency failed)"
+            ))),
+            RunEvent::Output {
+                project_key,
+                line,
+                is_stderr,
+            } => Some(HeadlessLine {
+                text: format!("{project_key} | {line}"),
+                stderr: *is_stderr,
+            }),
+            RunEvent::Progress {
+                project_key,
+                status,
+                percent,
+                ..
+            } => {
+                let fresh = self
+                    .last_progress
+                    .get(project_key)
+                    .is_none_or(|t| now.duration_since(*t) >= HEADLESS_PROGRESS_INTERVAL);
+                if !fresh {
+                    return None;
+                }
+                self.last_progress.insert(project_key.clone(), now);
+                let pct = percent.map(|p| format!(" {p}%")).unwrap_or_default();
+                Some(out(format!("{project_key} | {status}{pct}")))
+            }
+            RunEvent::Completed { result } => {
+                if result.success {
+                    Some(out(format!(
+                        "\u{2713} {} ({})",
+                        result.project_key,
+                        tui::widgets::format_duration(result.duration)
+                    )))
+                } else {
+                    Some(err(format!(
+                        "\u{2717} {} (exit {})",
+                        result.project_key, result.exit_code
+                    )))
+                }
+            }
+        }
+    }
+}
+
+/// Drive the parallel `Runner` with plain-text output (no TUI). Used for the
+/// non-TTY default and the explicit `--no-tui`/`--headless` flag.
+async fn run_headless(
+    projects: Vec<(String, PathBuf)>,
+    cmd: ComposeCmd,
+    concurrency: usize,
+    quiet: bool,
+    graph: Option<&deps::ProjectGraph>,
+) -> Vec<docker::ComposeResult> {
+    let (tx, mut rx) = tokio::sync::mpsc::channel(256);
+    let runner = Runner::new(concurrency);
+    let mut printer = HeadlessPrinter::new(quiet);
+
+    // Run the runner and the print loop concurrently (no spawn) so the borrowed
+    // `graph` stays valid; the runner drops `tx` on completion, closing `rx`.
+    let run_fut = runner.run(projects, cmd, tx, graph);
+    let print_fut = async {
+        while let Some(event) = rx.recv().await {
+            if let Some(line) = printer.line(&event, std::time::Instant::now()) {
+                if line.stderr {
+                    eprintln!("{}", line.text);
+                } else {
+                    println!("{}", line.text);
+                }
+            }
+        }
+    };
+    let (results, ()) = tokio::join!(run_fut, print_fut);
+    results
+}
+
 /// Run the TUI for a command. Returns `true` if the user wants to go back to the homescreen.
 async fn run_tui(
     projects: Vec<(String, PathBuf)>,
@@ -433,11 +613,11 @@ async fn run_tui(
         execute,
         terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
     };
-    use ratatui::backend::CrosstermBackend;
     use ratatui::Terminal;
+    use ratatui::backend::CrosstermBackend;
+    use tui::App;
     use tui::event::{AppEvent, handle_key, handle_mouse, next_event};
     use tui::ui::draw;
-    use tui::App;
 
     let (tx, rx) = tokio::sync::mpsc::channel(256);
     let project_keys: Vec<String> = projects.iter().map(|(k, _)| k.clone()).collect();
@@ -447,7 +627,8 @@ async fn run_tui(
     let runner = Runner::new(concurrency);
 
     // Spawn runner in background
-    let runner_handle = tokio::spawn(async move { runner.run(projects, cmd, tx, graph.as_ref()).await });
+    let runner_handle =
+        tokio::spawn(async move { runner.run(projects, cmd, tx, graph.as_ref()).await });
 
     // Setup terminal
     enable_raw_mode()?;
@@ -456,7 +637,14 @@ async fn run_tui(
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
-    let mut app = App::new(project_keys, command_label, rx, concurrency, layout.columns, layout.rows);
+    let mut app = App::new(
+        project_keys,
+        command_label,
+        rx,
+        concurrency,
+        layout.columns,
+        layout.rows,
+    );
     let mut input_stream = crossterm::event::EventStream::new();
 
     // Main TUI loop
@@ -481,7 +669,11 @@ async fn run_tui(
 
     // Cleanup terminal
     disable_raw_mode()?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen, DisableMouseCapture)?;
+    execute!(
+        terminal.backend_mut(),
+        LeaveAlternateScreen,
+        DisableMouseCapture
+    )?;
     terminal.show_cursor()?;
 
     // Wait for runner to finish
@@ -620,5 +812,136 @@ mod tests {
             result[1].1,
             tmp.path().join("web/app").join("docker-compose.yml")
         );
+    }
+
+    fn completed(key: &str, success: bool, exit_code: i32) -> RunEvent {
+        RunEvent::Completed {
+            result: docker::ComposeResult {
+                project_key: key.to_string(),
+                success,
+                exit_code,
+                stdout: String::new(),
+                stderr: String::new(),
+                duration: std::time::Duration::from_secs(3),
+                containers_affected: 1,
+            },
+        }
+    }
+
+    #[test]
+    fn test_headless_status_transitions() {
+        let mut p = HeadlessPrinter::new(false);
+        let now = std::time::Instant::now();
+
+        let started = p
+            .line(
+                &RunEvent::Started {
+                    project_key: "web".to_string(),
+                    worker_slot: 0,
+                },
+                now,
+            )
+            .unwrap();
+        assert_eq!(started.text, "==> web starting");
+        assert!(!started.stderr);
+
+        let skipped = p
+            .line(
+                &RunEvent::Skipped {
+                    project_key: "db".to_string(),
+                },
+                now,
+            )
+            .unwrap();
+        assert_eq!(skipped.text, "\u{2298} db skipped (dependency failed)");
+        assert!(!skipped.stderr);
+    }
+
+    #[test]
+    fn test_headless_completed_success_and_failure() {
+        let mut p = HeadlessPrinter::new(false);
+        let now = std::time::Instant::now();
+
+        let ok = p.line(&completed("web", true, 0), now).unwrap();
+        assert_eq!(ok.text, "\u{2713} web (3.0s)");
+        assert!(!ok.stderr);
+
+        let bad = p.line(&completed("db", false, 1), now).unwrap();
+        assert_eq!(bad.text, "\u{2717} db (exit 1)");
+        assert!(bad.stderr);
+    }
+
+    #[test]
+    fn test_headless_output_routing() {
+        let mut p = HeadlessPrinter::new(false);
+        let now = std::time::Instant::now();
+
+        let so = p
+            .line(
+                &RunEvent::Output {
+                    project_key: "web".to_string(),
+                    line: "hello".to_string(),
+                    is_stderr: false,
+                },
+                now,
+            )
+            .unwrap();
+        assert_eq!(so.text, "web | hello");
+        assert!(!so.stderr);
+
+        let se = p
+            .line(
+                &RunEvent::Output {
+                    project_key: "web".to_string(),
+                    line: "oops".to_string(),
+                    is_stderr: true,
+                },
+                now,
+            )
+            .unwrap();
+        assert_eq!(se.text, "web | oops");
+        assert!(se.stderr);
+    }
+
+    #[test]
+    fn test_headless_progress_throttled() {
+        let mut p = HeadlessPrinter::new(false);
+        let now = std::time::Instant::now();
+        let progress = |status: &str| RunEvent::Progress {
+            project_key: "web".to_string(),
+            id: "layer1".to_string(),
+            parent_id: None,
+            status: status.to_string(),
+            text: String::new(),
+            current: None,
+            total: None,
+            percent: Some(50),
+        };
+
+        // First progress event prints; an immediate second is throttled.
+        assert!(p.line(&progress("Downloading"), now).is_some());
+        assert!(p.line(&progress("Downloading"), now).is_none());
+
+        // After the interval elapses, it prints again.
+        let later = now + HEADLESS_PROGRESS_INTERVAL;
+        let third = p.line(&progress("Extracting"), later).unwrap();
+        assert_eq!(third.text, "web | Extracting 50%");
+    }
+
+    #[test]
+    fn test_headless_quiet_suppresses_everything() {
+        let mut p = HeadlessPrinter::new(true);
+        let now = std::time::Instant::now();
+        assert!(
+            p.line(
+                &RunEvent::Started {
+                    project_key: "web".to_string(),
+                    worker_slot: 0,
+                },
+                now
+            )
+            .is_none()
+        );
+        assert!(p.line(&completed("web", false, 1), now).is_none());
     }
 }

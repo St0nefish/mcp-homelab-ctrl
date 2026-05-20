@@ -35,10 +35,7 @@ fn compute_update_available(local_digest: &str, registry_digest: &str) -> bool {
 }
 
 /// Check a single project for stale containers.
-pub async fn check_project(
-    project_key: &str,
-    compose_file: &Path,
-) -> Result<Vec<ContainerCheck>> {
+pub async fn check_project(project_key: &str, compose_file: &Path) -> Result<Vec<ContainerCheck>> {
     let work_dir = compose_file.parent().unwrap();
     let filename = compose_file
         .file_name()
@@ -75,18 +72,12 @@ pub async fn check_project(
             Err(_) => continue,
         };
 
-        let container_name = container["Name"]
-            .as_str()
-            .unwrap_or_default()
-            .to_string();
+        let container_name = container["Name"].as_str().unwrap_or_default().to_string();
         let service = container["Service"]
             .as_str()
             .unwrap_or_default()
             .to_string();
-        let image = container["Image"]
-            .as_str()
-            .unwrap_or_default()
-            .to_string();
+        let image = container["Image"].as_str().unwrap_or_default().to_string();
 
         if container_name.is_empty() || image.is_empty() {
             continue;
@@ -169,7 +160,11 @@ async fn get_registry_config_digest(image: &str) -> Result<Option<String>> {
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        anyhow::bail!("docker manifest inspect failed for {}: {}", image, stderr.trim());
+        anyhow::bail!(
+            "docker manifest inspect failed for {}: {}",
+            image,
+            stderr.trim()
+        );
     }
 
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -190,9 +185,7 @@ async fn get_registry_config_digest(image: &str) -> Result<Option<String>> {
             .await
             .unwrap_or_else(|_| "linux/amd64".to_string());
 
-        let (target_os, target_arch) = platform
-            .split_once('/')
-            .unwrap_or(("linux", "amd64"));
+        let (target_os, target_arch) = platform.split_once('/').unwrap_or(("linux", "amd64"));
 
         // Find the matching platform entry
         for entry in manifests {
@@ -219,8 +212,7 @@ async fn get_registry_config_digest(image: &str) -> Result<Option<String>> {
                         .await?;
 
                     if platform_output.status.success() {
-                        let platform_stdout =
-                            String::from_utf8_lossy(&platform_output.stdout);
+                        let platform_stdout = String::from_utf8_lossy(&platform_output.stdout);
                         let platform_manifest: serde_json::Value =
                             serde_json::from_str(&platform_stdout)?;
 
@@ -290,11 +282,7 @@ fn truncate_digest(digest: &str) -> &str {
     }
 }
 
-fn print_check_results(
-    all_checks: &[ContainerCheck],
-    errors: &[String],
-    check_registry: bool,
-) {
+fn print_check_results(all_checks: &[ContainerCheck], errors: &[String], check_registry: bool) {
     if !all_checks.is_empty() {
         if check_registry {
             println!(
@@ -387,11 +375,7 @@ fn print_check_results(
 /// Truncate an error message for display in the table.
 fn truncate_error(err: &str) -> &str {
     let max = 30;
-    if err.len() > max {
-        &err[..max]
-    } else {
-        err
-    }
+    if err.len() > max { &err[..max] } else { err }
 }
 
 /// Run check across all projects in parallel, print results.
@@ -403,8 +387,7 @@ pub async fn run_check(
     let mut handles = Vec::new();
 
     for (key, compose_file) in projects {
-        let handle =
-            tokio::spawn(async move { check_project(&key, &compose_file).await });
+        let handle = tokio::spawn(async move { check_project(&key, &compose_file).await });
         handles.push(handle);
     }
 

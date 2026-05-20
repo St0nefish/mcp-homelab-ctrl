@@ -55,7 +55,10 @@ impl ComposeCmd {
 
     /// Commands that need forward dependency ordering (start owner before consumers).
     pub fn needs_forward_deps(&self) -> bool {
-        matches!(self, ComposeCmd::Up | ComposeCmd::Rebuild | ComposeCmd::Restart)
+        matches!(
+            self,
+            ComposeCmd::Up | ComposeCmd::Rebuild | ComposeCmd::Restart
+        )
     }
 
     /// Commands that need reverse dependency ordering (stop consumers before owner).
@@ -275,13 +278,16 @@ fn parse_affected_containers_json(stdout: &str, stderr: &str, cmd: &ComposeCmd) 
 fn parse_affected_containers(stdout: &str, stderr: &str, cmd: &ComposeCmd) -> usize {
     let combined = format!("{}\n{}", stdout, stderr);
     match cmd {
-        ComposeCmd::Pull => combined.matches("Pull complete").count()
-            + combined.matches("Pulled").count(),
+        ComposeCmd::Pull => {
+            combined.matches("Pull complete").count() + combined.matches("Pulled").count()
+        }
         ComposeCmd::Up | ComposeCmd::Rebuild => {
             combined.matches("Started").count() + combined.matches("Created").count()
         }
         ComposeCmd::Stop => combined.matches("Stopped").count(),
-        ComposeCmd::Down => combined.matches("Stopped").count() + combined.matches("Removed").count(),
+        ComposeCmd::Down => {
+            combined.matches("Stopped").count() + combined.matches("Removed").count()
+        }
         ComposeCmd::Restart => combined.matches("Started").count(),
         ComposeCmd::Rm => combined.matches("Removed").count(),
         ComposeCmd::Rmi => combined.matches("Removed").count(),
@@ -361,7 +367,10 @@ mod tests {
     #[test]
     fn test_parse_affected_containers_rebuild() {
         let stderr = "Container app-1  Started\nContainer app-1  Created\n";
-        assert_eq!(parse_affected_containers("", stderr, &ComposeCmd::Rebuild), 2);
+        assert_eq!(
+            parse_affected_containers("", stderr, &ComposeCmd::Rebuild),
+            2
+        );
     }
 
     #[test]
@@ -379,7 +388,10 @@ mod tests {
     #[test]
     fn test_parse_affected_containers_restart() {
         let stderr = "Container app-1  Started\n";
-        assert_eq!(parse_affected_containers("", stderr, &ComposeCmd::Restart), 1);
+        assert_eq!(
+            parse_affected_containers("", stderr, &ComposeCmd::Restart),
+            1
+        );
     }
 
     #[test]

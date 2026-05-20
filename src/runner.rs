@@ -1,5 +1,5 @@
 use crate::deps::ProjectGraph;
-use crate::docker::{run_compose, run_compose_streaming, ComposeCmd, ComposeResult};
+use crate::docker::{ComposeCmd, ComposeResult, run_compose, run_compose_streaming};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -9,10 +9,21 @@ use tokio::sync::{Semaphore, mpsc, watch};
 
 #[derive(Debug, Clone)]
 pub enum RunEvent {
-    Started { project_key: String, worker_slot: usize },
-    Waiting { project_key: String },
-    Skipped { project_key: String },
-    Output { project_key: String, line: String, is_stderr: bool },
+    Started {
+        project_key: String,
+        worker_slot: usize,
+    },
+    Waiting {
+        project_key: String,
+    },
+    Skipped {
+        project_key: String,
+    },
+    Output {
+        project_key: String,
+        line: String,
+        is_stderr: bool,
+    },
     Progress {
         project_key: String,
         id: String,
@@ -23,7 +34,9 @@ pub enum RunEvent {
         total: Option<u64>,
         percent: Option<u8>,
     },
-    Completed { result: ComposeResult },
+    Completed {
+        result: ComposeResult,
+    },
 }
 
 pub struct Runner {
@@ -85,9 +98,11 @@ impl Runner {
             let handle = tokio::spawn(async move {
                 // Wait for dependencies if any
                 if has_deps {
-                    let _ = tx.send(RunEvent::Waiting {
-                        project_key: key.clone(),
-                    }).await;
+                    let _ = tx
+                        .send(RunEvent::Waiting {
+                            project_key: key.clone(),
+                        })
+                        .await;
 
                     for (dep_key, mut rx) in dep_receivers {
                         // Wait until the dependency has a result
@@ -97,9 +112,11 @@ impl Runner {
                                 Some(true) => break, // dep succeeded
                                 Some(false) => {
                                     // dep failed — skip this project
-                                    let _ = tx.send(RunEvent::Skipped {
-                                        project_key: key.clone(),
-                                    }).await;
+                                    let _ = tx
+                                        .send(RunEvent::Skipped {
+                                            project_key: key.clone(),
+                                        })
+                                        .await;
                                     // Signal failure to dependents
                                     if let Some(sender) = senders.get(&key) {
                                         let _ = sender.send(Some(false));
@@ -109,7 +126,10 @@ impl Runner {
                                         success: false,
                                         exit_code: -1,
                                         stdout: String::new(),
-                                        stderr: format!("skipped: dependency \"{}\" failed", dep_key),
+                                        stderr: format!(
+                                            "skipped: dependency \"{}\" failed",
+                                            dep_key
+                                        ),
                                         duration: Duration::ZERO,
                                         containers_affected: 0,
                                     };
@@ -118,9 +138,11 @@ impl Runner {
                                     // Still running, wait for change
                                     if rx.changed().await.is_err() {
                                         // Sender dropped — treat as failure
-                                        let _ = tx.send(RunEvent::Skipped {
-                                            project_key: key.clone(),
-                                        }).await;
+                                        let _ = tx
+                                            .send(RunEvent::Skipped {
+                                                project_key: key.clone(),
+                                            })
+                                            .await;
                                         if let Some(sender) = senders.get(&key) {
                                             let _ = sender.send(Some(false));
                                         }
@@ -129,7 +151,10 @@ impl Runner {
                                             success: false,
                                             exit_code: -1,
                                             stdout: String::new(),
-                                            stderr: format!("skipped: dependency \"{}\" dropped", dep_key),
+                                            stderr: format!(
+                                                "skipped: dependency \"{}\" dropped",
+                                                dep_key
+                                            ),
                                             duration: Duration::ZERO,
                                             containers_affected: 0,
                                         };
@@ -143,32 +168,37 @@ impl Runner {
                 let _permit = sem.acquire().await.unwrap();
                 let slot = slot_ctr.fetch_add(1, Ordering::Relaxed) % concurrency;
 
-                let _ = tx.send(RunEvent::Started {
-                    project_key: key.clone(),
-                    worker_slot: slot,
-                }).await;
-
-                let result = match run_compose_streaming(&key, &compose_file, &cmd, tx.clone()).await {
-                    Ok(result) => result,
-                    Err(e) => ComposeResult {
+                let _ = tx
+                    .send(RunEvent::Started {
                         project_key: key.clone(),
-                        success: false,
-                        exit_code: -1,
-                        stdout: String::new(),
-                        stderr: e.to_string(),
-                        duration: Duration::ZERO,
-                        containers_affected: 0,
-                    },
-                };
+                        worker_slot: slot,
+                    })
+                    .await;
+
+                let result =
+                    match run_compose_streaming(&key, &compose_file, &cmd, tx.clone()).await {
+                        Ok(result) => result,
+                        Err(e) => ComposeResult {
+                            project_key: key.clone(),
+                            success: false,
+                            exit_code: -1,
+                            stdout: String::new(),
+                            stderr: e.to_string(),
+                            duration: Duration::ZERO,
+                            containers_affected: 0,
+                        },
+                    };
 
                 // Broadcast success/failure to dependents
                 if let Some(sender) = senders.get(&key) {
                     let _ = sender.send(Some(result.success));
                 }
 
-                let _ = tx.send(RunEvent::Completed {
-                    result: result.clone(),
-                }).await;
+                let _ = tx
+                    .send(RunEvent::Completed {
+                        result: result.clone(),
+                    })
+                    .await;
 
                 result
             });
@@ -206,7 +236,11 @@ pub async fn run_sequential(
 
         if dep_failed {
             if !quiet {
-                println!("==> {} ({}) — skipped (dependency failed)", key, cmd.label());
+                println!(
+                    "==> {} ({}) — skipped (dependency failed)",
+                    key,
+                    cmd.label()
+                );
             }
             failed_keys.insert(key.clone());
             results.push(ComposeResult {
@@ -291,10 +325,23 @@ fn print_summary_to(
     let succeeded = results.iter().filter(|r| r.success).count();
     let total = results.len();
     let total_containers: usize = results.iter().map(|r| r.containers_affected).sum();
-    let total_duration = results.iter().map(|r| r.duration).max().unwrap_or(Duration::ZERO);
+    let total_duration = results
+        .iter()
+        .map(|r| r.duration)
+        .max()
+        .unwrap_or(Duration::ZERO);
 
-    writeln!(w, "\u{2500}\u{2500}\u{2500} Summary \u{2500}\u{2500}\u{2500}")?;
-    writeln!(w, "{}: {}/{} projects succeeded", cmd.label(), succeeded, total)?;
+    writeln!(
+        w,
+        "\u{2500}\u{2500}\u{2500} Summary \u{2500}\u{2500}\u{2500}"
+    )?;
+    writeln!(
+        w,
+        "{}: {}/{} projects succeeded",
+        cmd.label(),
+        succeeded,
+        total
+    )?;
 
     let failed: Vec<&ComposeResult> = results.iter().filter(|r| !r.success).collect();
     if !failed.is_empty() {
@@ -335,7 +382,11 @@ mod tests {
             success,
             exit_code,
             stdout: String::new(),
-            stderr: if success { String::new() } else { "error".to_string() },
+            stderr: if success {
+                String::new()
+            } else {
+                "error".to_string()
+            },
             duration: Duration::from_secs(1),
             containers_affected: containers,
         }
@@ -415,7 +466,10 @@ mod tests {
         for (project, dep_list) in edges {
             deps.insert(
                 project.to_string(),
-                dep_list.iter().map(|d| d.to_string()).collect::<BTreeSet<_>>(),
+                dep_list
+                    .iter()
+                    .map(|d| d.to_string())
+                    .collect::<BTreeSet<_>>(),
             );
         }
         ProjectGraph { deps }
@@ -427,8 +481,14 @@ mod tests {
         // all projects will fail because the compose files don't exist,
         // but none should be skipped.
         let projects = vec![
-            ("a".to_string(), PathBuf::from("/nonexistent/a/docker-compose.yml")),
-            ("b".to_string(), PathBuf::from("/nonexistent/b/docker-compose.yml")),
+            (
+                "a".to_string(),
+                PathBuf::from("/nonexistent/a/docker-compose.yml"),
+            ),
+            (
+                "b".to_string(),
+                PathBuf::from("/nonexistent/b/docker-compose.yml"),
+            ),
         ];
         let results = run_sequential(projects, ComposeCmd::Pull, true, None).await;
         assert_eq!(results.len(), 2);
@@ -448,13 +508,16 @@ mod tests {
     #[tokio::test]
     async fn test_run_sequential_with_graph_skips_dependents() {
         // Graph: b depends on a. a will fail (nonexistent), b should be skipped.
-        let graph = make_graph(&[
-            ("a", &[]),
-            ("b", &["a"]),
-        ]);
+        let graph = make_graph(&[("a", &[]), ("b", &["a"])]);
         let projects = vec![
-            ("a".to_string(), PathBuf::from("/nonexistent/a/docker-compose.yml")),
-            ("b".to_string(), PathBuf::from("/nonexistent/b/docker-compose.yml")),
+            (
+                "a".to_string(),
+                PathBuf::from("/nonexistent/a/docker-compose.yml"),
+            ),
+            (
+                "b".to_string(),
+                PathBuf::from("/nonexistent/b/docker-compose.yml"),
+            ),
         ];
         let results = run_sequential(projects, ComposeCmd::Up, true, Some(&graph)).await;
         assert_eq!(results.len(), 2);
@@ -473,15 +536,20 @@ mod tests {
     #[tokio::test]
     async fn test_run_sequential_transitive_skip() {
         // Graph: c depends on b, b depends on a. a fails → b skipped → c skipped.
-        let graph = make_graph(&[
-            ("a", &[]),
-            ("b", &["a"]),
-            ("c", &["b"]),
-        ]);
+        let graph = make_graph(&[("a", &[]), ("b", &["a"]), ("c", &["b"])]);
         let projects = vec![
-            ("a".to_string(), PathBuf::from("/nonexistent/a/docker-compose.yml")),
-            ("b".to_string(), PathBuf::from("/nonexistent/b/docker-compose.yml")),
-            ("c".to_string(), PathBuf::from("/nonexistent/c/docker-compose.yml")),
+            (
+                "a".to_string(),
+                PathBuf::from("/nonexistent/a/docker-compose.yml"),
+            ),
+            (
+                "b".to_string(),
+                PathBuf::from("/nonexistent/b/docker-compose.yml"),
+            ),
+            (
+                "c".to_string(),
+                PathBuf::from("/nonexistent/c/docker-compose.yml"),
+            ),
         ];
         let results = run_sequential(projects, ComposeCmd::Up, true, Some(&graph)).await;
         assert_eq!(results.len(), 3);
@@ -493,15 +561,20 @@ mod tests {
     #[tokio::test]
     async fn test_run_sequential_independent_not_skipped() {
         // Graph: b depends on a, c is independent. a fails → b skipped, c still attempted.
-        let graph = make_graph(&[
-            ("a", &[]),
-            ("b", &["a"]),
-            ("c", &[]),
-        ]);
+        let graph = make_graph(&[("a", &[]), ("b", &["a"]), ("c", &[])]);
         let projects = vec![
-            ("a".to_string(), PathBuf::from("/nonexistent/a/docker-compose.yml")),
-            ("b".to_string(), PathBuf::from("/nonexistent/b/docker-compose.yml")),
-            ("c".to_string(), PathBuf::from("/nonexistent/c/docker-compose.yml")),
+            (
+                "a".to_string(),
+                PathBuf::from("/nonexistent/a/docker-compose.yml"),
+            ),
+            (
+                "b".to_string(),
+                PathBuf::from("/nonexistent/b/docker-compose.yml"),
+            ),
+            (
+                "c".to_string(),
+                PathBuf::from("/nonexistent/c/docker-compose.yml"),
+            ),
         ];
         let results = run_sequential(projects, ComposeCmd::Up, true, Some(&graph)).await;
         assert_eq!(results.len(), 3);
@@ -513,13 +586,16 @@ mod tests {
     #[tokio::test]
     async fn test_run_sequential_empty_graph_no_skips() {
         // Graph with no edges — everything should be attempted
-        let graph = make_graph(&[
-            ("a", &[]),
-            ("b", &[]),
-        ]);
+        let graph = make_graph(&[("a", &[]), ("b", &[])]);
         let projects = vec![
-            ("a".to_string(), PathBuf::from("/nonexistent/a/docker-compose.yml")),
-            ("b".to_string(), PathBuf::from("/nonexistent/b/docker-compose.yml")),
+            (
+                "a".to_string(),
+                PathBuf::from("/nonexistent/a/docker-compose.yml"),
+            ),
+            (
+                "b".to_string(),
+                PathBuf::from("/nonexistent/b/docker-compose.yml"),
+            ),
         ];
         let results = run_sequential(projects, ComposeCmd::Up, true, Some(&graph)).await;
         assert_eq!(results.len(), 2);
@@ -538,8 +614,14 @@ mod tests {
         let runner = Runner::new(4);
         let (tx, mut rx) = mpsc::channel(256);
         let projects = vec![
-            ("a".to_string(), PathBuf::from("/nonexistent/a/docker-compose.yml")),
-            ("b".to_string(), PathBuf::from("/nonexistent/b/docker-compose.yml")),
+            (
+                "a".to_string(),
+                PathBuf::from("/nonexistent/a/docker-compose.yml"),
+            ),
+            (
+                "b".to_string(),
+                PathBuf::from("/nonexistent/b/docker-compose.yml"),
+            ),
         ];
         let results = runner.run(projects, ComposeCmd::Pull, tx, None).await;
         assert_eq!(results.len(), 2);
@@ -559,13 +641,16 @@ mod tests {
         // b should be skipped (Waiting → Skipped).
         let runner = Runner::new(4);
         let (tx, mut rx) = mpsc::channel(256);
-        let graph = make_graph(&[
-            ("a", &[]),
-            ("b", &["a"]),
-        ]);
+        let graph = make_graph(&[("a", &[]), ("b", &["a"])]);
         let projects = vec![
-            ("a".to_string(), PathBuf::from("/nonexistent/a/docker-compose.yml")),
-            ("b".to_string(), PathBuf::from("/nonexistent/b/docker-compose.yml")),
+            (
+                "a".to_string(),
+                PathBuf::from("/nonexistent/a/docker-compose.yml"),
+            ),
+            (
+                "b".to_string(),
+                PathBuf::from("/nonexistent/b/docker-compose.yml"),
+            ),
         ];
         let results = runner.run(projects, ComposeCmd::Up, tx, Some(&graph)).await;
         assert_eq!(results.len(), 2);
@@ -578,21 +663,29 @@ mod tests {
 
         // a should have Started (no deps)
         assert!(
-            events.iter().any(|e| matches!(e, RunEvent::Started { project_key, .. } if project_key == "a")),
+            events
+                .iter()
+                .any(|e| matches!(e, RunEvent::Started { project_key, .. } if project_key == "a")),
             "a should have Started"
         );
         // b should have Waiting then Skipped
         assert!(
-            events.iter().any(|e| matches!(e, RunEvent::Waiting { project_key } if project_key == "b")),
+            events
+                .iter()
+                .any(|e| matches!(e, RunEvent::Waiting { project_key } if project_key == "b")),
             "b should have Waiting"
         );
         assert!(
-            events.iter().any(|e| matches!(e, RunEvent::Skipped { project_key } if project_key == "b")),
+            events
+                .iter()
+                .any(|e| matches!(e, RunEvent::Skipped { project_key } if project_key == "b")),
             "b should have Skipped"
         );
         // b should NOT have Started
         assert!(
-            !events.iter().any(|e| matches!(e, RunEvent::Started { project_key, .. } if project_key == "b")),
+            !events
+                .iter()
+                .any(|e| matches!(e, RunEvent::Started { project_key, .. } if project_key == "b")),
             "b should not have Started"
         );
     }
@@ -602,15 +695,20 @@ mod tests {
         // Empty graph (no edges) — all projects attempted normally
         let runner = Runner::new(4);
         let (tx, mut rx) = mpsc::channel(256);
-        let graph = make_graph(&[
-            ("a", &[]),
-            ("b", &[]),
-        ]);
+        let graph = make_graph(&[("a", &[]), ("b", &[])]);
         let projects = vec![
-            ("a".to_string(), PathBuf::from("/nonexistent/a/docker-compose.yml")),
-            ("b".to_string(), PathBuf::from("/nonexistent/b/docker-compose.yml")),
+            (
+                "a".to_string(),
+                PathBuf::from("/nonexistent/a/docker-compose.yml"),
+            ),
+            (
+                "b".to_string(),
+                PathBuf::from("/nonexistent/b/docker-compose.yml"),
+            ),
         ];
-        let results = runner.run(projects, ComposeCmd::Pull, tx, Some(&graph)).await;
+        let results = runner
+            .run(projects, ComposeCmd::Pull, tx, Some(&graph))
+            .await;
         assert_eq!(results.len(), 2);
 
         let mut events = Vec::new();
