@@ -146,7 +146,6 @@ jobs:
 
   build-vm-base-image:
     runs-on: ubuntu-latest
-      options: --network=host
     env:
       VM_HOST_ADDR: ${{ vars.VM_HOST_ADDR || 'localhost' }}
       VM_HOST_USER: ${{ vars.VM_HOST_USER || 'deployer' }}
@@ -240,7 +239,6 @@ jobs:
         needs.build-vm-base-image.result != 'failure' &&
         !cancelled()
       }}
-      options: --network=host
     env:
       VM_HOST_ADDR: ${{ vars.VM_HOST_ADDR || 'localhost' }}
       VM_HOST_USER: ${{ vars.VM_HOST_USER || 'deployer' }}
