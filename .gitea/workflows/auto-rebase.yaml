@@ -35,8 +35,6 @@ concurrency:
 jobs:
   rebase-open-prs:
     runs-on: ubuntu-latest
-    container:
-      image: catthehacker/ubuntu:act-latest
 
     steps:
       - name: Rebase open PRs against master

@@ -38,6 +38,13 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 # we prioritize upstream CVE fixes over digest-pin reproducibility).
 FROM alpine:3.21
 
+# Alpine ships /var/run as a symlink -> /run. When this image is used as a
+# Gitea Actions job container, `act` copies its helper to /var/run/act and the
+# Docker >=25 daemon rejects extraction through the symlink
+# (mkdirat var/run/act: path escapes from parent). Make it a real directory.
+# See infra-tracker#33.
+RUN rm -f /var/run && mkdir -p /var/run && chmod 755 /var/run
+
 RUN apk add --no-cache \
     openssh-client \
     rsync \

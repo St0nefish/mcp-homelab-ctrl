@@ -21,8 +21,6 @@ jobs:
   gate:
     if: ${{ !github.event.pull_request.merged }}
     runs-on: ubuntu-latest
-    container:
-      image: catthehacker/ubuntu:act-latest
 
     steps:
       - name: Checkout code
@@ -50,8 +48,8 @@ jobs:
             fi
           done < <(find tests -name 'deploy.json' -not -path '*/malformed-json/*' -print0)
           echo "=== Validating workflow YAML ==="
-          # PyYAML is not preinstalled in catthehacker:act-latest; install on
-          # demand. Tolerate PEP 668 (externally-managed) Python via the flag.
+          # PyYAML is not preinstalled in the CI image; install on demand.
+          # Tolerate PEP 668 (externally-managed) Python via the flag.
           python3 -c 'import yaml' 2>/dev/null || \
             pip3 install --quiet --break-system-packages pyyaml 2>/dev/null || \
             pip3 install --quiet --user pyyaml
