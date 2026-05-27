@@ -117,6 +117,8 @@ Global flags:
 |------|-------------|
 | `-b, --base-path <path>` | Base path for projects (overrides `$DOCKER_DATA_PATH`) |
 | `-c, --config <path>` | Path to config file |
+| `--context <name>` | Docker context to target (overrides `$DOCKER_CONTEXT`) |
+| `--json` | Emit machine-readable JSON instead of human-readable output |
 
 ## TUI Keybindings
 

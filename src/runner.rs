@@ -54,6 +54,7 @@ impl Runner {
         cmd: ComposeCmd,
         event_tx: mpsc::Sender<RunEvent>,
         graph: Option<&ProjectGraph>,
+        docker_context: Option<String>,
     ) -> Vec<ComposeResult> {
         let semaphore = Arc::new(Semaphore::new(self.concurrency));
         let slot_counter = Arc::new(AtomicUsize::new(0));
@@ -78,6 +79,7 @@ impl Runner {
             let tx = event_tx.clone();
             let cmd = cmd.clone();
             let senders = status_senders.clone();
+            let ctx = docker_context.clone();
 
             // Collect dependency receivers for this project
             let dep_receivers: Vec<(String, watch::Receiver<Option<bool>>)> = graph
@@ -175,19 +177,26 @@ impl Runner {
                     })
                     .await;
 
-                let result =
-                    match run_compose_streaming(&key, &compose_file, &cmd, tx.clone()).await {
-                        Ok(result) => result,
-                        Err(e) => ComposeResult {
-                            project_key: key.clone(),
-                            success: false,
-                            exit_code: -1,
-                            stdout: String::new(),
-                            stderr: e.to_string(),
-                            duration: Duration::ZERO,
-                            containers_affected: 0,
-                        },
-                    };
+                let result = match run_compose_streaming(
+                    &key,
+                    &compose_file,
+                    &cmd,
+                    ctx.as_deref(),
+                    tx.clone(),
+                )
+                .await
+                {
+                    Ok(result) => result,
+                    Err(e) => ComposeResult {
+                        project_key: key.clone(),
+                        success: false,
+                        exit_code: -1,
+                        stdout: String::new(),
+                        stderr: e.to_string(),
+                        duration: Duration::ZERO,
+                        containers_affected: 0,
+                    },
+                };
 
                 // Broadcast success/failure to dependents
                 if let Some(sender) = senders.get(&key) {
@@ -221,6 +230,7 @@ pub async fn run_sequential(
     cmd: ComposeCmd,
     quiet: bool,
     graph: Option<&ProjectGraph>,
+    docker_context: Option<&str>,
 ) -> Vec<ComposeResult> {
     use std::collections::BTreeSet;
 
@@ -259,7 +269,7 @@ pub async fn run_sequential(
             println!("==> {} ({})", key, cmd.label());
         }
 
-        match run_compose(key, compose_file, &cmd).await {
+        match run_compose(key, compose_file, &cmd, docker_context).await {
             Ok(result) => {
                 if !quiet {
                     if result.success {
@@ -490,7 +500,7 @@ mod tests {
                 PathBuf::from("/nonexistent/b/docker-compose.yml"),
             ),
         ];
-        let results = run_sequential(projects, ComposeCmd::Pull, true, None).await;
+        let results = run_sequential(projects, ComposeCmd::Pull, true, None, None).await;
         assert_eq!(results.len(), 2);
         // Both attempted (not skipped) — they failed because docker can't find the files
         for r in &results {
@@ -519,7 +529,7 @@ mod tests {
                 PathBuf::from("/nonexistent/b/docker-compose.yml"),
             ),
         ];
-        let results = run_sequential(projects, ComposeCmd::Up, true, Some(&graph)).await;
+        let results = run_sequential(projects, ComposeCmd::Up, true, Some(&graph), None).await;
         assert_eq!(results.len(), 2);
         // a should have been attempted (failed because docker not found)
         assert!(!results[0].success);
@@ -551,7 +561,7 @@ mod tests {
                 PathBuf::from("/nonexistent/c/docker-compose.yml"),
             ),
         ];
-        let results = run_sequential(projects, ComposeCmd::Up, true, Some(&graph)).await;
+        let results = run_sequential(projects, ComposeCmd::Up, true, Some(&graph), None).await;
         assert_eq!(results.len(), 3);
         assert!(!results[0].stderr.contains("skipped")); // a attempted
         assert!(results[1].stderr.contains("skipped")); // b skipped
@@ -576,7 +586,7 @@ mod tests {
                 PathBuf::from("/nonexistent/c/docker-compose.yml"),
             ),
         ];
-        let results = run_sequential(projects, ComposeCmd::Up, true, Some(&graph)).await;
+        let results = run_sequential(projects, ComposeCmd::Up, true, Some(&graph), None).await;
         assert_eq!(results.len(), 3);
         assert!(!results[0].stderr.contains("skipped")); // a attempted
         assert!(results[1].stderr.contains("skipped")); // b skipped
@@ -597,7 +607,7 @@ mod tests {
                 PathBuf::from("/nonexistent/b/docker-compose.yml"),
             ),
         ];
-        let results = run_sequential(projects, ComposeCmd::Up, true, Some(&graph)).await;
+        let results = run_sequential(projects, ComposeCmd::Up, true, Some(&graph), None).await;
         assert_eq!(results.len(), 2);
         for r in &results {
             assert!(
@@ -623,7 +633,7 @@ mod tests {
                 PathBuf::from("/nonexistent/b/docker-compose.yml"),
             ),
         ];
-        let results = runner.run(projects, ComposeCmd::Pull, tx, None).await;
+        let results = runner.run(projects, ComposeCmd::Pull, tx, None, None).await;
         assert_eq!(results.len(), 2);
         // Both should have been attempted (Started event sent)
         let mut started = Vec::new();
@@ -652,7 +662,9 @@ mod tests {
                 PathBuf::from("/nonexistent/b/docker-compose.yml"),
             ),
         ];
-        let results = runner.run(projects, ComposeCmd::Up, tx, Some(&graph)).await;
+        let results = runner
+            .run(projects, ComposeCmd::Up, tx, Some(&graph), None)
+            .await;
         assert_eq!(results.len(), 2);
 
         // Collect events
@@ -707,7 +719,7 @@ mod tests {
             ),
         ];
         let results = runner
-            .run(projects, ComposeCmd::Pull, tx, Some(&graph))
+            .run(projects, ComposeCmd::Pull, tx, Some(&graph), None)
             .await;
         assert_eq!(results.len(), 2);
 
