@@ -91,11 +91,29 @@ pub struct ComposeResult {
     pub containers_affected: usize,
 }
 
+/// Apply the `--context <name>` global flag to a `Command` builder when set.
+pub(crate) fn apply_context(cmd: &mut Command, ctx: Option<&str>) {
+    if let Some(name) = ctx {
+        cmd.args(["--context", name]);
+    }
+}
+
+/// Pure twin of `apply_context` returning the argv prefix as a vec — used only
+/// by the unit tests below to assert the shape of the injected args.
+#[cfg(test)]
+fn context_prefix(ctx: Option<&str>) -> Vec<&str> {
+    match ctx {
+        Some(name) => vec!["--context", name],
+        None => vec![],
+    }
+}
+
 /// Run a compose command, capturing all output at once.
 pub async fn run_compose(
     project_key: &str,
     compose_file: &Path,
     cmd: &ComposeCmd,
+    docker_context: Option<&str>,
 ) -> Result<ComposeResult> {
     let start = Instant::now();
     let work_dir = compose_file.parent().unwrap();
@@ -105,7 +123,9 @@ pub async fn run_compose(
         .to_string_lossy()
         .to_string();
 
-    let output = Command::new("docker")
+    let mut builder = Command::new("docker");
+    apply_context(&mut builder, docker_context);
+    let output = builder
         .args(["compose", "-f", &filename])
         .args(cmd.args())
         .current_dir(work_dir)
@@ -135,6 +155,7 @@ pub async fn run_compose_streaming(
     project_key: &str,
     compose_file: &Path,
     cmd: &ComposeCmd,
+    docker_context: Option<&str>,
     tx: mpsc::Sender<super::runner::RunEvent>,
 ) -> Result<ComposeResult> {
     let start = Instant::now();
@@ -145,7 +166,9 @@ pub async fn run_compose_streaming(
         .to_string_lossy()
         .to_string();
 
-    let mut child = Command::new("docker")
+    let mut builder = Command::new("docker");
+    apply_context(&mut builder, docker_context);
+    let mut child = builder
         .args(["compose", "--progress", "json", "-f", &filename])
         .args(cmd.args())
         .current_dir(work_dir)
@@ -297,6 +320,16 @@ fn parse_affected_containers(stdout: &str, stderr: &str, cmd: &ComposeCmd) -> us
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_context_prefix_with_value() {
+        assert_eq!(context_prefix(Some("node1")), vec!["--context", "node1"]);
+    }
+
+    #[test]
+    fn test_context_prefix_none() {
+        assert!(context_prefix(None).is_empty());
+    }
 
     #[test]
     fn test_compose_cmd_args() {

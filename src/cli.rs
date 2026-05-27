@@ -12,6 +12,10 @@ pub struct Cli {
     #[arg(short, long)]
     pub base_path: Option<PathBuf>,
 
+    /// Docker context to target (equivalent to $DOCKER_CONTEXT)
+    #[arg(long, global = true, value_name = "NAME")]
+    pub context: Option<String>,
+
     /// Emit machine-readable JSON instead of human-readable output
     #[arg(long, global = true)]
     pub json: bool,
@@ -186,6 +190,28 @@ mod tests {
     fn test_completions_subcommand() {
         let cli = parse(&["dcc", "completions", "zsh"]).unwrap();
         assert!(matches!(cli.command, Some(Command::Completions { .. })));
+    }
+
+    #[test]
+    fn test_global_context_flag() {
+        // Defaults to None when absent.
+        assert!(parse(&["dcc", "list"]).unwrap().context.is_none());
+        // Valid before the subcommand.
+        assert_eq!(
+            parse(&["dcc", "--context", "node1", "pull"])
+                .unwrap()
+                .context
+                .as_deref(),
+            Some("node1")
+        );
+        // Valid after the subcommand (global flag).
+        assert_eq!(
+            parse(&["dcc", "up", "--context", "node2"])
+                .unwrap()
+                .context
+                .as_deref(),
+            Some("node2")
+        );
     }
 
     #[test]

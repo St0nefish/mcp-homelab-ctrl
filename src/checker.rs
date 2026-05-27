@@ -1,3 +1,4 @@
+use crate::docker::apply_context;
 use anyhow::Result;
 use std::collections::HashMap;
 use std::path::Path;
@@ -35,7 +36,11 @@ fn compute_update_available(local_digest: &str, registry_digest: &str) -> bool {
 }
 
 /// Check a single project for stale containers.
-pub async fn check_project(project_key: &str, compose_file: &Path) -> Result<Vec<ContainerCheck>> {
+pub async fn check_project(
+    project_key: &str,
+    compose_file: &Path,
+    docker_context: Option<&str>,
+) -> Result<Vec<ContainerCheck>> {
     let work_dir = compose_file.parent().unwrap();
     let filename = compose_file
         .file_name()
@@ -44,7 +49,9 @@ pub async fn check_project(project_key: &str, compose_file: &Path) -> Result<Vec
         .to_string();
 
     // Get running containers via docker compose ps
-    let output = Command::new("docker")
+    let mut builder = Command::new("docker");
+    apply_context(&mut builder, docker_context);
+    let output = builder
         .args(["compose", "-f", &filename, "ps", "--format", "json"])
         .current_dir(work_dir)
         .output()
@@ -84,12 +91,12 @@ pub async fn check_project(project_key: &str, compose_file: &Path) -> Result<Vec
         }
 
         // Get container's image digest
-        let container_digest = get_inspect_value(&container_name, "{{.Image}}")
+        let container_digest = get_inspect_value(&container_name, "{{.Image}}", docker_context)
             .await
             .unwrap_or_default();
 
         // Get local image digest
-        let local_digest = get_inspect_value(&image, "{{.Id}}")
+        let local_digest = get_inspect_value(&image, "{{.Id}}", docker_context)
             .await
             .unwrap_or_default();
 
@@ -97,6 +104,7 @@ pub async fn check_project(project_key: &str, compose_file: &Path) -> Result<Vec
         let container_version = get_inspect_value(
             &container_name,
             "{{index .Config.Labels \"org.opencontainers.image.version\"}}",
+            docker_context,
         )
         .await
         .ok()
@@ -105,6 +113,7 @@ pub async fn check_project(project_key: &str, compose_file: &Path) -> Result<Vec
         let image_version = get_inspect_value(
             &image,
             "{{index .Config.Labels \"org.opencontainers.image.version\"}}",
+            docker_context,
         )
         .await
         .ok()
@@ -131,8 +140,14 @@ pub async fn check_project(project_key: &str, compose_file: &Path) -> Result<Vec
     Ok(checks)
 }
 
-async fn get_inspect_value(target: &str, format: &str) -> Result<String> {
-    let output = Command::new("docker")
+async fn get_inspect_value(
+    target: &str,
+    format: &str,
+    docker_context: Option<&str>,
+) -> Result<String> {
+    let mut builder = Command::new("docker");
+    apply_context(&mut builder, docker_context);
+    let output = builder
         .args(["inspect", "--format", format, target])
         .output()
         .await?;
@@ -151,9 +166,14 @@ async fn get_inspect_value(target: &str, format: &str) -> Result<String> {
 ///
 /// For manifest lists (multi-platform images), detects the local platform and
 /// fetches the platform-specific manifest.
-async fn get_registry_config_digest(image: &str) -> Result<Option<String>> {
+async fn get_registry_config_digest(
+    image: &str,
+    docker_context: Option<&str>,
+) -> Result<Option<String>> {
     // Run docker manifest inspect to get the manifest
-    let output = Command::new("docker")
+    let mut builder = Command::new("docker");
+    apply_context(&mut builder, docker_context);
+    let output = builder
         .args(["manifest", "inspect", "--verbose", image])
         .output()
         .await?;
@@ -181,7 +201,7 @@ async fn get_registry_config_digest(image: &str) -> Result<Option<String>> {
     // Multi-platform manifest list: array of manifests
     if let Some(manifests) = manifest.as_array() {
         // Detect local platform from the image
-        let platform = get_inspect_value(image, "{{.Os}}/{{.Architecture}}")
+        let platform = get_inspect_value(image, "{{.Os}}/{{.Architecture}}", docker_context)
             .await
             .unwrap_or_else(|_| "linux/amd64".to_string());
 
@@ -206,7 +226,9 @@ async fn get_registry_config_digest(image: &str) -> Result<Option<String>> {
                 // Otherwise fetch the platform-specific manifest by digest
                 if let Some(digest) = descriptor["digest"].as_str() {
                     let platform_ref = format!("{}@{}", image, digest);
-                    let platform_output = Command::new("docker")
+                    let mut platform_builder = Command::new("docker");
+                    apply_context(&mut platform_builder, docker_context);
+                    let platform_output = platform_builder
                         .args(["manifest", "inspect", "--verbose", &platform_ref])
                         .output()
                         .await?;
@@ -234,6 +256,7 @@ async fn get_registry_config_digest(image: &str) -> Result<Option<String>> {
 /// Fetch registry digests for all unique images, deduplicating requests.
 async fn fetch_registry_digests(
     checks: &[ContainerCheck],
+    docker_context: Option<&str>,
 ) -> HashMap<String, Result<Option<String>, String>> {
     let mut unique_images: Vec<String> = checks
         .iter()
@@ -247,8 +270,9 @@ async fn fetch_registry_digests(
     let mut handles = Vec::new();
     for image in unique_images {
         let img = image.clone();
+        let ctx = docker_context.map(str::to_string);
         let handle = tokio::spawn(async move {
-            let result = get_registry_config_digest(&img).await;
+            let result = get_registry_config_digest(&img, ctx.as_deref()).await;
             (img, result)
         });
         handles.push(handle);
@@ -384,11 +408,14 @@ pub async fn run_check(
     quiet: bool,
     check_registry: bool,
     json: bool,
+    docker_context: Option<String>,
 ) -> Result<bool> {
     let mut handles = Vec::new();
 
     for (key, compose_file) in projects {
-        let handle = tokio::spawn(async move { check_project(&key, &compose_file).await });
+        let ctx = docker_context.clone();
+        let handle =
+            tokio::spawn(async move { check_project(&key, &compose_file, ctx.as_deref()).await });
         handles.push(handle);
     }
 
@@ -404,7 +431,7 @@ pub async fn run_check(
 
     // Phase 2: registry checks
     if check_registry && !all_checks.is_empty() {
-        let registry_results = fetch_registry_digests(&all_checks).await;
+        let registry_results = fetch_registry_digests(&all_checks, docker_context.as_deref()).await;
 
         for check in &mut all_checks {
             if is_digest_pinned(&check.image) {

@@ -32,7 +32,7 @@ async fn main() -> Result<()> {
 
     match cli.command {
         None => {
-            handle_home(cli.base_path, cli.config, &user_config).await?;
+            handle_home(cli.base_path, cli.config, cli.context, &user_config).await?;
         }
         Some(Command::Completions { shell }) => {
             completions::generate_completions(shell);
@@ -52,13 +52,14 @@ async fn main() -> Result<()> {
                 f,
                 cli.base_path,
                 cli.config,
+                cli.context,
                 &user_config,
                 cli.json,
             )
             .await?
         }
         Some(Command::Check(f)) => {
-            handle_check(f, cli.base_path, cli.config, cli.json).await?;
+            handle_check(f, cli.base_path, cli.config, cli.context, cli.json).await?;
         }
         Some(Command::Up(f)) => {
             run_command(
@@ -66,6 +67,7 @@ async fn main() -> Result<()> {
                 f,
                 cli.base_path,
                 cli.config,
+                cli.context,
                 &user_config,
                 cli.json,
             )
@@ -77,6 +79,7 @@ async fn main() -> Result<()> {
                 f,
                 cli.base_path,
                 cli.config,
+                cli.context,
                 &user_config,
                 cli.json,
             )
@@ -88,6 +91,7 @@ async fn main() -> Result<()> {
                 f,
                 cli.base_path,
                 cli.config,
+                cli.context,
                 &user_config,
                 cli.json,
             )
@@ -99,6 +103,7 @@ async fn main() -> Result<()> {
                 f,
                 cli.base_path,
                 cli.config,
+                cli.context,
                 &user_config,
                 cli.json,
             )
@@ -110,6 +115,7 @@ async fn main() -> Result<()> {
                 f,
                 cli.base_path,
                 cli.config,
+                cli.context,
                 &user_config,
                 cli.json,
             )
@@ -121,6 +127,7 @@ async fn main() -> Result<()> {
                 f,
                 cli.base_path,
                 cli.config,
+                cli.context,
                 &user_config,
                 cli.json,
             )
@@ -132,6 +139,7 @@ async fn main() -> Result<()> {
                 f,
                 cli.base_path,
                 cli.config,
+                cli.context,
                 &user_config,
                 cli.json,
             )
@@ -363,6 +371,7 @@ async fn run_command(
     filter: ProjectFilter,
     cli_base_path: Option<PathBuf>,
     config_path: Option<PathBuf>,
+    docker_context: Option<String>,
     user_config: &UserConfig,
     json: bool,
 ) -> Result<()> {
@@ -436,7 +445,14 @@ async fn run_command(
     let results = if filter.sequential {
         // In JSON mode the human inline output is suppressed; the summary is the
         // sole stdout artifact.
-        run_sequential(projects, cmd.clone(), filter.quiet || json, graph.as_ref()).await
+        run_sequential(
+            projects,
+            cmd.clone(),
+            filter.quiet || json,
+            graph.as_ref(),
+            docker_context.as_deref(),
+        )
+        .await
     } else if filter.no_tui || non_tty || json {
         // `--json` forces the headless path (no TUI) even on a TTY.
         let concurrency = filter.concurrency.unwrap_or(4).max(1);
@@ -446,13 +462,21 @@ async fn run_command(
             concurrency,
             filter.quiet,
             graph.as_ref(),
+            docker_context,
             json,
         )
         .await
     } else {
-        return run_tui(projects, cmd, graph, &config.layout, user_config)
-            .await
-            .map(|_| ());
+        return run_tui(
+            projects,
+            cmd,
+            graph,
+            docker_context,
+            &config.layout,
+            user_config,
+        )
+        .await
+        .map(|_| ());
     };
 
     let total = results.len();
@@ -481,6 +505,7 @@ async fn handle_check(
     check_filter: CheckFilter,
     cli_base_path: Option<PathBuf>,
     config_path: Option<PathBuf>,
+    docker_context: Option<String>,
     json: bool,
 ) -> Result<()> {
     let base_path = resolve_base_path(cli_base_path)?;
@@ -517,6 +542,7 @@ async fn handle_check(
         check_filter.filter.quiet,
         check_filter.registry,
         json,
+        docker_context,
     )
     .await?;
 
@@ -530,6 +556,7 @@ async fn handle_check(
 async fn handle_home(
     cli_base_path: Option<PathBuf>,
     config_path: Option<PathBuf>,
+    docker_context: Option<String>,
     user_config: &UserConfig,
 ) -> Result<()> {
     if !std::io::IsTerminal::is_terminal(&std::io::stdout()) {
@@ -560,8 +587,15 @@ async fn handle_home(
         };
 
         let cmd = selection.action.to_compose_cmd();
-        let back_to_home =
-            run_tui(selection.projects, cmd, None, &config.layout, user_config).await?;
+        let back_to_home = run_tui(
+            selection.projects,
+            cmd,
+            None,
+            docker_context.clone(),
+            &config.layout,
+            user_config,
+        )
+        .await?;
         if !back_to_home {
             break;
         }
@@ -717,6 +751,7 @@ async fn run_headless(
     concurrency: usize,
     quiet: bool,
     graph: Option<&deps::ProjectGraph>,
+    docker_context: Option<String>,
     json: bool,
 ) -> Vec<docker::ComposeResult> {
     let (tx, mut rx) = tokio::sync::mpsc::channel(256);
@@ -725,7 +760,7 @@ async fn run_headless(
 
     // Run the runner and the print loop concurrently (no spawn) so the borrowed
     // `graph` stays valid; the runner drops `tx` on completion, closing `rx`.
-    let run_fut = runner.run(projects, cmd, tx, graph);
+    let run_fut = runner.run(projects, cmd, tx, graph, docker_context);
     let print_fut = async {
         while let Some(event) = rx.recv().await {
             if json {
@@ -751,6 +786,7 @@ async fn run_tui(
     projects: Vec<(String, PathBuf)>,
     cmd: ComposeCmd,
     graph: Option<deps::ProjectGraph>,
+    docker_context: Option<String>,
     layout: &LayoutConfig,
     _user_config: &UserConfig,
 ) -> Result<bool> {
@@ -773,8 +809,11 @@ async fn run_tui(
     let runner = Runner::new(concurrency);
 
     // Spawn runner in background
-    let runner_handle =
-        tokio::spawn(async move { runner.run(projects, cmd, tx, graph.as_ref()).await });
+    let runner_handle = tokio::spawn(async move {
+        runner
+            .run(projects, cmd, tx, graph.as_ref(), docker_context)
+            .await
+    });
 
     // Setup terminal
     enable_raw_mode()?;
