@@ -15,26 +15,47 @@ fn deployer_container() -> String {
 
 /// Run `homelab-deploy deploy project <node> <project>` inside the deployer container.
 pub fn run_deploy_project(fixture_name: &str, vm: &VmNode, node: &str, project: &str) -> SshOutput {
+    run_deploy_project_with_args(fixture_name, vm, node, project, &[])
+}
+
+/// Run `homelab-deploy deploy project <node> <project>` with extra flags inside
+/// the deployer container.  `extra_args` is appended after the standard flags —
+/// pass e.g. `&["--report-dir", "/tmp/reports"]` to control where the deploy
+/// report is written.
+pub fn run_deploy_project_with_args(
+    fixture_name: &str,
+    vm: &VmNode,
+    node: &str,
+    project: &str,
+    extra_args: &[&str],
+) -> SshOutput {
+    // Keep owned Strings alive for the duration of the args slice.
+    let container = deployer_container();
     let base_dir = format!("{CONTAINER_FIXTURES_DIR}/{fixture_name}");
+    let port_str = vm.port.to_string();
+
+    let mut args: Vec<&str> = vec![
+        "exec",
+        &container,
+        "homelab-deploy",
+        "deploy",
+        "project",
+        node,
+        project,
+        "--base-dir",
+        &base_dir,
+        "--host",
+        &vm.host,
+        "--port",
+        &port_str,
+        "--ssh-key",
+        CONTAINER_SSH_KEY,
+        "--no-strict-host-check",
+    ];
+    args.extend_from_slice(extra_args);
+
     let result = Command::new("docker")
-        .args([
-            "exec",
-            &deployer_container(),
-            "homelab-deploy",
-            "deploy",
-            "project",
-            node,
-            project,
-            "--base-dir",
-            &base_dir,
-            "--host",
-            &vm.host,
-            "--port",
-            &vm.port.to_string(),
-            "--ssh-key",
-            CONTAINER_SSH_KEY,
-            "--no-strict-host-check",
-        ])
+        .args(&args)
         .output()
         .expect("failed to exec docker");
 
@@ -42,6 +63,23 @@ pub fn run_deploy_project(fixture_name: &str, vm: &VmNode, node: &str, project: 
         stdout: String::from_utf8_lossy(&result.stdout).into_owned(),
         stderr: String::from_utf8_lossy(&result.stderr).into_owned(),
         status: result.status.code().unwrap_or(-1),
+    }
+}
+
+/// Read a file from inside the deployer container (`docker exec <c> cat <path>`).
+///
+/// Returns `None` when the file does not exist or cannot be read (non-zero
+/// exit). Used by report tests to read back the JSON/HTML the deployer wrote.
+pub fn read_deployer_file(path: &str) -> Option<String> {
+    let result = Command::new("docker")
+        .args(["exec", &deployer_container(), "cat", path])
+        .output()
+        .expect("failed to exec docker");
+
+    if result.status.success() {
+        Some(String::from_utf8_lossy(&result.stdout).into_owned())
+    } else {
+        None
     }
 }
 

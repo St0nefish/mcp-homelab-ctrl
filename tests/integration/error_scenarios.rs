@@ -2,7 +2,9 @@ use std::process::Command;
 
 use serial_test::serial;
 
-use crate::common::deploy::{run_deploy_node, run_deploy_project};
+use crate::common::deploy::{
+    read_deployer_file, run_deploy_node, run_deploy_project, run_deploy_project_with_args,
+};
 use crate::common::fixtures::DirBase;
 use crate::common::ssh::ssh;
 
@@ -100,11 +102,13 @@ fn test_healthcheck_command_timeout_fires() {
     // Phase 2: Deploy broken v2 — container healthcheck always returns /bin/false
     // so Docker marks it "unhealthy". The deployer's docker_hc has timeout: 5s;
     // after 5 seconds it emits "Timeout after Xs, unhealthy: ..." and returns non-zero.
-    let out = run_deploy_project(
+    let report_dir = "/tmp/hc-report-cmd-timeout";
+    let out = run_deploy_project_with_args(
         "error-scenarios",
         vm,
         "vm-node",
         "healthcheck-command-timeout",
+        &["--report-dir", report_dir],
     );
 
     // The deploy must fail because the docker_hc runner timed out.
@@ -122,6 +126,34 @@ fn test_healthcheck_command_timeout_fires() {
         "Output should mention timeout\nstdout: {}\nstderr: {}",
         out.stdout,
         out.stderr
+    );
+
+    // Verify the deployer logged that a report was written.
+    assert!(
+        combined.contains("deploy report"),
+        "Deployer should emit a 'Deploy report written to' message on timeout failure\nstdout: {}\nstderr: {}",
+        out.stdout,
+        out.stderr
+    );
+
+    // Verify the actual report FILE was written and reflects the timeout failure.
+    // A healthy v1 baseline was deployed in phase 1, so the post-deploy
+    // verification check is what fails here and drives overall_passed=false.
+    let report_json = read_deployer_file(&format!("{report_dir}/latest.json"))
+        .expect("timed-out deploy must still write latest.json to the report dir");
+    assert!(
+        report_json.contains("\"overall_passed\": false"),
+        "timed-out deploy report must be overall_passed=false\njson: {report_json}"
+    );
+    assert!(
+        report_json.contains("\"passed\": false"),
+        "report must record at least one failed check\njson: {report_json}"
+    );
+    let report_html = read_deployer_file(&format!("{report_dir}/latest.html"))
+        .expect("timed-out deploy must still write latest.html to the report dir");
+    assert!(
+        report_html.contains("FAILED"),
+        "HTML report must show a FAILED badge for a timed-out deploy"
     );
 }
 

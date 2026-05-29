@@ -4,12 +4,15 @@ use std::time::Duration;
 
 use chrono::Utc;
 
-use crate::config::{GlobalConfig, NodeConfig, ProjectConfig, SnapshotRetentionConfig};
+use crate::config::{
+    GlobalConfig, HealthcheckConfig, NodeConfig, ProjectConfig, SnapshotRetentionConfig,
+};
 use crate::docker::{self, DeployResult, DockerComposeClient, ImageDigest};
 use crate::env_merger;
 use crate::error::{ConfigError, DeployerError};
 use crate::healthcheck::{self, HealthcheckResult};
 use crate::output;
+use crate::report::{CheckPhase, CheckResult, HealthcheckReport, RollbackInfo};
 use crate::run_config::RunConfig;
 use crate::ssh::SshClient;
 use crate::storage::{self, StorageManager};
@@ -59,6 +62,17 @@ pub(crate) fn effective_snapshot_config(
         }
     }
     SnapshotRetentionConfig::default()
+}
+
+/// Map a `HealthcheckConfig` variant to a short, stable label string used in
+/// `CheckResult::check_type` and displayed in reports.
+pub(crate) fn config_type_label(config: &HealthcheckConfig) -> &'static str {
+    match config {
+        HealthcheckConfig::Docker(_) => "docker",
+        HealthcheckConfig::Sidecar(_) => "sidecar",
+        HealthcheckConfig::CommandHost(_) => "command-host",
+        HealthcheckConfig::CommandContainer(_) => "command-container",
+    }
 }
 
 pub struct Deployer {
@@ -150,12 +164,12 @@ impl Deployer {
     }
 
     pub fn deploy(&self, aggregate_summary: bool) -> Result<ContainerActions, DeployerError> {
+        // Short-circuit: disabled node/project never writes a report.
         if !self.node_config.enabled {
             output::log_info(&format!("Node {} is disabled", self.node));
             output::log_info("Skipping deployment");
             return Ok(HashMap::new());
         }
-
         if !self.project_config.enabled {
             output::log_info(&format!(
                 "Project {}/{} is disabled",
@@ -165,6 +179,60 @@ impl Deployer {
             return Ok(HashMap::new());
         }
 
+        let deployed_at = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        let mut report = HealthcheckReport {
+            node: self.node.clone(),
+            project: self.project.clone(),
+            sha: self.config.current_sha.clone(),
+            deployed_at,
+            overall_passed: true,
+            total_duration_seconds: 0.0,
+            checks: Vec::new(),
+            rollback: RollbackInfo::default(),
+        };
+
+        let inner_result = self.deploy_inner(aggregate_summary, &mut report);
+
+        // Compute overall_passed and total_duration from the accumulated checks.
+        // Gating lives in `HealthcheckReport::compute_overall_passed`: it requires
+        // the deploy to have succeeded AND every *verification* check to pass
+        // (baseline checks are excluded — they are expected to be unhealthy on a
+        // first deploy). A non-healthcheck failure leaves verification empty, but
+        // `inner_result.is_err()` still drives the result to false.
+        report.overall_passed = report.compute_overall_passed(inner_result.is_ok());
+        report.total_duration_seconds = report.checks.iter().map(|c| c.duration_seconds).sum();
+
+        // Always write the report — on success AND on every failure path.
+        let report_dir = self.config.report_dir();
+        match report.write_to_dir(&report_dir) {
+            Ok((json_path, html_path)) => {
+                output::log_info(&format!(
+                    "Deploy report written to: {}",
+                    json_path.display()
+                ));
+                output::log_info(&format!(
+                    "                          {}",
+                    html_path.display()
+                ));
+            }
+            Err(e) => {
+                output::log_warn(&format!("Failed to write deploy report: {e}"));
+            }
+        }
+
+        output::log_healthcheck_summary(&report);
+
+        inner_result
+    }
+
+    /// Inner deploy body. Writes healthcheck results and rollback info into
+    /// `report` at each terminal path so that `deploy()` can always write the
+    /// report regardless of success or failure.
+    fn deploy_inner(
+        &self,
+        aggregate_summary: bool,
+        report: &mut HealthcheckReport,
+    ) -> Result<ContainerActions, DeployerError> {
         let pull = self
             .config
             .pull_override
@@ -216,7 +284,7 @@ impl Deployer {
         // Step 2: Pre-deploy healthcheck
         // Fix 5: log a clear WARN explaining exactly why rollback is disabled
         if self.has_healthcheck() && !self.config.dry_run {
-            match self.run_configured_healthcheck() {
+            match self.run_configured_healthcheck(CheckPhase::Baseline) {
                 Err(e) => {
                     output::log_warn(&format!(
                         "Pre-deploy healthcheck returned an error — rollback disabled for this deploy: {e}"
@@ -231,19 +299,21 @@ impl Deployer {
                             .into(),
                     ));
                 }
-                Ok(Some(ref r)) if !r.healthy => {
-                    output::log_warn(&format!(
-                        "Baseline is unhealthy — rollback disabled to avoid masking pre-existing failure: {}",
-                        r.message
-                    ));
-                    baseline_healthy = Some(false);
-                }
-                Ok(Some(ref r)) => {
-                    baseline_healthy = Some(true);
-                    output::log_info(&format!(
-                        "Pre-deploy healthcheck: healthy (rollback enabled) ({:.1}s)",
-                        r.duration_seconds
-                    ));
+                Ok(Some((ref r, ref checks))) => {
+                    report.checks.extend(checks.iter().cloned());
+                    if !r.healthy {
+                        output::log_warn(&format!(
+                            "Baseline is unhealthy — rollback disabled to avoid masking pre-existing failure: {}",
+                            r.message
+                        ));
+                        baseline_healthy = Some(false);
+                    } else {
+                        baseline_healthy = Some(true);
+                        output::log_info(&format!(
+                            "Pre-deploy healthcheck: healthy (rollback enabled) ({:.1}s)",
+                            r.duration_seconds
+                        ));
+                    }
                 }
             }
         }
@@ -384,11 +454,23 @@ impl Deployer {
                     // distinct message that doesn't imply a failure occurred.
                     match rollback_result {
                         Err(DeployerError::RollbackNotConfigured(_)) => {
+                            report.rollback = RollbackInfo {
+                                triggered: true,
+                                outcome: "not_attempted".to_string(),
+                                reason: Some(deploy_err.to_string()),
+                                error: None,
+                            };
                             return Err(format_deploy_rollback_not_attempted(
                                 &deploy_err.to_string(),
                             ));
                         }
                         Err(rb_err) => {
+                            report.rollback = RollbackInfo {
+                                triggered: true,
+                                outcome: "failed".to_string(),
+                                reason: Some(deploy_err.to_string()),
+                                error: Some(rb_err.to_string()),
+                            };
                             return Err(format_deploy_with_failed_rollback(
                                 &self.node,
                                 &self.project,
@@ -398,6 +480,12 @@ impl Deployer {
                         }
                         Ok(()) => {
                             output::log_info("Rollback completed successfully");
+                            report.rollback = RollbackInfo {
+                                triggered: true,
+                                outcome: "success".to_string(),
+                                reason: Some(deploy_err.to_string()),
+                                error: None,
+                            };
                         }
                     }
                 }
@@ -435,7 +523,7 @@ impl Deployer {
             // healthcheck is configured.  We have already gated on
             // `has_healthcheck()`, so Ok(None) here is a logic bug —
             // treat it as unreachable.
-            let post_hc_result = self.run_configured_healthcheck();
+            let post_hc_result = self.run_configured_healthcheck(CheckPhase::Verification);
 
             // Determine the "unhealthy reason" string (or None if healthy).
             let unhealthy_reason: Option<String> = match post_hc_result {
@@ -455,13 +543,17 @@ impl Deployer {
                             .into(),
                     ));
                 }
-                Ok(Some(ref r)) if !r.healthy => Some(r.message.clone()),
-                Ok(Some(ref r)) => {
-                    output::log_info(&format!(
-                        "Post-deploy healthcheck: healthy ({:.1}s)",
-                        r.duration_seconds
-                    ));
-                    None
+                Ok(Some((ref r, ref checks))) => {
+                    report.checks.extend(checks.iter().cloned());
+                    if !r.healthy {
+                        Some(r.message.clone())
+                    } else {
+                        output::log_info(&format!(
+                            "Post-deploy healthcheck: healthy ({:.1}s)",
+                            r.duration_seconds
+                        ));
+                        None
+                    }
                 }
             };
 
@@ -487,9 +579,21 @@ impl Deployer {
                     );
                     match rollback_result {
                         Err(DeployerError::RollbackNotConfigured(_)) => {
+                            report.rollback = RollbackInfo {
+                                triggered: true,
+                                outcome: "not_attempted".to_string(),
+                                reason: Some(reason.clone()),
+                                error: None,
+                            };
                             return Err(format_deploy_rollback_not_attempted(&deploy_failure_msg));
                         }
                         Err(rb_err) => {
+                            report.rollback = RollbackInfo {
+                                triggered: true,
+                                outcome: "failed".to_string(),
+                                reason: Some(reason.clone()),
+                                error: Some(rb_err.to_string()),
+                            };
                             return Err(format_deploy_with_failed_rollback(
                                 &self.node,
                                 &self.project,
@@ -499,6 +603,12 @@ impl Deployer {
                         }
                         Ok(()) => {
                             output::log_info("Rollback completed successfully");
+                            report.rollback = RollbackInfo {
+                                triggered: true,
+                                outcome: "success".to_string(),
+                                reason: Some(reason.clone()),
+                                error: None,
+                            };
                         }
                     }
 
@@ -513,6 +623,12 @@ impl Deployer {
                 output::log_warn(
                     "Post-deploy healthcheck FAILED - no healthy baseline to roll back to; failing deploy",
                 );
+                report.rollback = RollbackInfo {
+                    triggered: false,
+                    outcome: "not_attempted".to_string(),
+                    reason: Some(reason.clone()),
+                    error: None,
+                };
                 return Err(DeployerError::Deployment(format!(
                     "Deployment unhealthy after deploy (no healthy baseline to roll back to)\nReason: {reason}"
                 )));
@@ -548,9 +664,21 @@ impl Deployer {
                 // #241: RollbackNotConfigured means nothing was attempted.
                 match rollback_result {
                     Err(DeployerError::RollbackNotConfigured(_)) => {
+                        report.rollback = RollbackInfo {
+                            triggered: true,
+                            outcome: "not_attempted".to_string(),
+                            reason: Some(hc_err.to_string()),
+                            error: None,
+                        };
                         return Err(format_deploy_rollback_not_attempted(&hc_err.to_string()));
                     }
                     Err(rb_err) => {
+                        report.rollback = RollbackInfo {
+                            triggered: true,
+                            outcome: "failed".to_string(),
+                            reason: Some(hc_err.to_string()),
+                            error: Some(rb_err.to_string()),
+                        };
                         return Err(format_deploy_with_failed_rollback(
                             &self.node,
                             &self.project,
@@ -560,6 +688,12 @@ impl Deployer {
                     }
                     Ok(()) => {
                         output::log_info("Rollback completed successfully");
+                        report.rollback = RollbackInfo {
+                            triggered: true,
+                            outcome: "success".to_string(),
+                            reason: Some(hc_err.to_string()),
+                            error: None,
+                        };
                     }
                 }
             }
@@ -759,11 +893,16 @@ impl Deployer {
 
     /// Run all configured healthchecks and AND-aggregate the results.
     ///
-    /// Returns `Ok(None)` when nothing is configured, or `Ok(Some(result))` where
-    /// `result.healthy` is `true` iff every entry is healthy.  Transport errors
-    /// from any entry are treated as unhealthy (not propagated as `Err`) to
-    /// preserve #77 semantics — the rollback path must run even on SSH errors.
-    fn run_configured_healthcheck(&self) -> Result<Option<HealthcheckResult>, DeployerError> {
+    /// Returns `Ok(None)` when nothing is configured, or
+    /// `Ok(Some((result, check_results)))` where `result.healthy` is `true` iff
+    /// every entry is healthy and `check_results` holds one `CheckResult` per
+    /// entry for inclusion in the `HealthcheckReport`.  Transport errors from any
+    /// entry are treated as unhealthy (not propagated as `Err`) to preserve #77
+    /// semantics — the rollback path must run even on SSH errors.
+    fn run_configured_healthcheck(
+        &self,
+        phase: CheckPhase,
+    ) -> Result<Option<(HealthcheckResult, Vec<CheckResult>)>, DeployerError> {
         // Build the effective list of entries to run.
         let entries: Vec<&crate::config::HealthcheckConfig> =
             if let Some(ref hc) = self.project_config.healthcheck {
@@ -779,6 +918,7 @@ impl Deployer {
         let mut all_healthy = true;
         let mut failure_messages: Vec<String> = Vec::new();
         let mut total_duration = 0.0f64;
+        let mut check_results: Vec<CheckResult> = Vec::new();
 
         for entry in entries {
             // Skip entries whose service is not in the deployed services subset
@@ -805,14 +945,33 @@ impl Deployer {
             match runner.check() {
                 Ok(result) => {
                     total_duration += result.duration_seconds;
-                    if !result.healthy {
+                    let passed = result.healthy;
+                    let exit_code = result.evidence.as_ref().and_then(|e| e.exit_code);
+                    let service = entry.service().map(|s| s.to_string());
+                    let check_type = config_type_label(entry).to_string();
+                    let message = result.message.clone();
+                    let duration = result.duration_seconds;
+                    let evidence = result.evidence.clone();
+
+                    if !passed {
                         let label = match entry.service() {
-                            Some(svc) => format!("[{svc}] {}", result.message),
-                            None => result.message.clone(),
+                            Some(svc) => format!("[{svc}] {message}"),
+                            None => message.clone(),
                         };
                         failure_messages.push(label);
                         all_healthy = false;
                     }
+
+                    check_results.push(CheckResult {
+                        phase: phase.clone(),
+                        service,
+                        check_type,
+                        passed,
+                        duration_seconds: duration,
+                        exit_code,
+                        message,
+                        evidence,
+                    });
                 }
                 Err(e) => {
                     // #77: treat transport errors as unhealthy so rollback still runs.
@@ -820,8 +979,36 @@ impl Deployer {
                         Some(svc) => format!("[{svc}] healthcheck error: {e}"),
                         None => format!("healthcheck error: {e}"),
                     };
-                    failure_messages.push(label);
+                    failure_messages.push(label.clone());
                     all_healthy = false;
+
+                    // Build evidence from the error details. The remote command
+                    // string is not carried on `DeployerError`, so `command` is
+                    // intentionally absent on this transport-error path (the
+                    // runners themselves surface it on probe failures). #306:
+                    // bound stdout/stderr here too, matching the per-runner
+                    // truncation, so a large transport-level payload cannot blow
+                    // up the report.
+                    let (ev_stdout, ev_stderr, ev_exit_code) = healthcheck::probe_evidence(&e);
+                    let evidence = crate::healthcheck::CheckEvidence {
+                        stdout: ev_stdout
+                            .map(|s| healthcheck::truncate_bytes(&s, healthcheck::MAX_PROBE_BYTES)),
+                        stderr: ev_stderr
+                            .map(|s| healthcheck::truncate_bytes(&s, healthcheck::MAX_PROBE_BYTES)),
+                        exit_code: ev_exit_code,
+                        ..Default::default()
+                    };
+
+                    check_results.push(CheckResult {
+                        phase: phase.clone(),
+                        service: entry.service().map(|s| s.to_string()),
+                        check_type: config_type_label(entry).to_string(),
+                        passed: false,
+                        duration_seconds: 0.0,
+                        exit_code: ev_exit_code,
+                        message: label,
+                        evidence: Some(evidence),
+                    });
                 }
             }
         }
@@ -832,11 +1019,15 @@ impl Deployer {
             (false, failure_messages.join("; "))
         };
 
-        Ok(Some(HealthcheckResult {
-            healthy,
-            message,
-            duration_seconds: total_duration,
-        }))
+        Ok(Some((
+            HealthcheckResult {
+                healthy,
+                message,
+                duration_seconds: total_duration,
+                evidence: None,
+            },
+            check_results,
+        )))
     }
 
     /// Execute a filesystem-snapshot-based rollback.
@@ -1296,6 +1487,63 @@ mod tests {
     use crate::run_config::RunConfig;
     use crate::ssh::SshClient;
     use crate::test_utils::{mock_ssh_client, MockResponse};
+
+    // ── config_type_label ─────────────────────────────────────────────────────
+
+    #[test]
+    fn config_type_label_docker() {
+        use crate::config::{DockerHealthcheck, HealthcheckConfig};
+        let hc = HealthcheckConfig::Docker(DockerHealthcheck {
+            timeout: 60,
+            interval: 2,
+            service: None,
+        });
+        assert_eq!(config_type_label(&hc), "docker");
+    }
+
+    #[test]
+    fn config_type_label_sidecar() {
+        use crate::config::{HealthcheckConfig, SidecarHealthcheck};
+        let hc = HealthcheckConfig::Sidecar(SidecarHealthcheck {
+            image: "curlimages/curl".to_string(),
+            command: "curl -sf http://localhost".to_string(),
+            timeout: 30,
+            retries: 1,
+            interval: 2,
+            start_period: 0,
+            service: None,
+            network: None,
+        });
+        assert_eq!(config_type_label(&hc), "sidecar");
+    }
+
+    #[test]
+    fn config_type_label_command_host() {
+        use crate::config::{CommandHostHealthcheck, HealthcheckConfig};
+        let hc = HealthcheckConfig::CommandHost(CommandHostHealthcheck {
+            command: "true".to_string(),
+            timeout: 30,
+            retries: 1,
+            interval: 2,
+            start_period: 0,
+            service: None,
+        });
+        assert_eq!(config_type_label(&hc), "command-host");
+    }
+
+    #[test]
+    fn config_type_label_command_container() {
+        use crate::config::{CommandContainerHealthcheck, HealthcheckConfig};
+        let hc = HealthcheckConfig::CommandContainer(CommandContainerHealthcheck {
+            command: "curl -sf http://localhost".to_string(),
+            timeout: 30,
+            retries: 1,
+            interval: 2,
+            start_period: 0,
+            service: Some("web".to_string()),
+        });
+        assert_eq!(config_type_label(&hc), "command-container");
+    }
 
     // ── helpers ───────────────────────────────────────────────────────────────
 

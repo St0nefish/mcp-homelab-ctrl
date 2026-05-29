@@ -8,6 +8,9 @@ target/
 # Testing
 .pytest_cache/
 
+# Deploy reports (generated per deploy; default --report-dir target)
+deploy-reports/
+
 # IDEs
 .vscode/
 .idea/

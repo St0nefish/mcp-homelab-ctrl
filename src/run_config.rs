@@ -79,6 +79,10 @@ pub struct RunConfig {
 
     pub build_id: Option<String>,
 
+    /// Directory where deploy reports (JSON + HTML) are written.
+    /// Defaults to `<cwd>/deploy-reports` when `None`.
+    pub report_dir: Option<PathBuf>,
+
     /// A pre-constructed Gitea client shared across the entire node deployment.
     /// `None` when Gitea env vars are absent or state tracking is disabled.
     pub gitea_client: Option<Arc<dyn GiteaClient>>,
@@ -99,6 +103,7 @@ impl std::fmt::Debug for RunConfig {
             .field("current_sha", &self.current_sha)
             .field("previous_sha", &self.previous_sha)
             .field("build_id", &self.build_id)
+            .field("report_dir", &self.report_dir)
             .field(
                 "gitea_client",
                 &self.gitea_client.as_ref().map(|_| "<GiteaClient>"),
@@ -123,6 +128,7 @@ impl Default for RunConfig {
             current_sha: None,
             previous_sha: None,
             build_id: None,
+            report_dir: None,
             gitea_client: None,
         }
     }
@@ -169,6 +175,17 @@ impl RunConfig {
         self.base_dir
             .clone()
             .unwrap_or_else(|| env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
+    }
+
+    /// Return the directory to write deploy reports into.
+    ///
+    /// Precedence:
+    ///   1. Explicit `report_dir` field (set by `--report-dir`).
+    ///   2. `<cwd>/deploy-reports` — the conventional default (relative to `root_dir()`).
+    pub fn report_dir(&self) -> PathBuf {
+        self.report_dir
+            .clone()
+            .unwrap_or_else(|| self.root_dir().join("deploy-reports"))
     }
 
     /// Construct a [`RunConfig`] for CI mode, resolving `previous_sha` by the

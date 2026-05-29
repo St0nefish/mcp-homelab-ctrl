@@ -1,6 +1,6 @@
 use serial_test::serial;
 
-use crate::common::deploy::run_deploy_project;
+use crate::common::deploy::{read_deployer_file, run_deploy_project, run_deploy_project_with_args};
 use crate::common::fixtures::DirBase;
 use crate::common::ssh::ssh;
 
@@ -22,13 +22,41 @@ fn test_sidecar_healthcheck_success() {
         "docker rm -f healthcheck-container-app 2>/dev/null || true",
     );
 
-    let out = run_deploy_project("multi-backend", vm, "vm-node", "healthcheck-container");
+    let report_dir = "/tmp/hc-report-sidecar-success";
+    let out = run_deploy_project_with_args(
+        "multi-backend",
+        vm,
+        "vm-node",
+        "healthcheck-container",
+        &["--report-dir", report_dir],
+    );
 
     assert!(
         out.status == 0,
         "Deploy should succeed\nstdout: {}\nstderr: {}",
         out.stdout,
         out.stderr
+    );
+
+    // A successful deploy must write a report marked overall_passed=true.
+    // Even though the pre-deploy baseline is unhealthy on a first deploy (the
+    // service is not running yet), only the post-deploy *verification* checks
+    // count toward overall_passed — so a healthy deploy reports PASSED.
+    let report_json = read_deployer_file(&format!("{report_dir}/latest.json"))
+        .expect("deploy must write latest.json to the report dir");
+    assert!(
+        report_json.contains("\"overall_passed\": true"),
+        "successful deploy report must be overall_passed=true\njson: {report_json}"
+    );
+    assert!(
+        report_json.contains("\"phase\": \"verification\""),
+        "report must record a verification-phase check\njson: {report_json}"
+    );
+    let report_html = read_deployer_file(&format!("{report_dir}/latest.html"))
+        .expect("deploy must write latest.html to the report dir");
+    assert!(
+        report_html.contains("PASSED"),
+        "HTML report must show a PASSED badge for a healthy deploy"
     );
 
     // Verify container is running (appears in docker ps)
@@ -87,11 +115,13 @@ fn test_sidecar_healthcheck_detects_failure() {
 
     // Deploy the broken healthcheck project from error-scenarios fixtures.
     // The healthcheck runs `exit 1` which always fails.
-    let out = run_deploy_project(
+    let report_dir = "/tmp/hc-report-sidecar-fail";
+    let out = run_deploy_project_with_args(
         "error-scenarios",
         vm,
         "vm-node",
         "healthcheck-container-broken",
+        &["--report-dir", report_dir],
     );
 
     // Deploy should exit non-zero when the container healthcheck fails
@@ -116,6 +146,36 @@ fn test_sidecar_healthcheck_detects_failure() {
     assert!(
         combined_lower.contains("unhealthy") || combined_lower.contains("failed"),
         "Healthcheck should detect unhealthy state\noutput: {combined}"
+    );
+
+    // Verify the deployer logged that a report was written.
+    assert!(
+        combined_lower.contains("deploy report"),
+        "Deployer should emit a 'Deploy report written to' message on failure\noutput: {combined}"
+    );
+
+    // Verify the actual report FILE was written and reflects the failure.
+    let report_json = read_deployer_file(&format!("{report_dir}/latest.json"))
+        .expect("failed deploy must still write latest.json to the report dir");
+    assert!(
+        report_json.contains("\"overall_passed\": false"),
+        "failed deploy report must be overall_passed=false\njson: {report_json}"
+    );
+    assert!(
+        report_json.contains("\"passed\": false"),
+        "report must record at least one failed check\njson: {report_json}"
+    );
+    // The broken sidecar runs `exit 1`, so the failing check's evidence must
+    // carry the non-zero exit code.
+    assert!(
+        report_json.contains("\"exit_code\": 1"),
+        "report evidence must capture the non-zero probe exit code\njson: {report_json}"
+    );
+    let report_html = read_deployer_file(&format!("{report_dir}/latest.html"))
+        .expect("failed deploy must still write latest.html to the report dir");
+    assert!(
+        report_html.contains("FAILED"),
+        "HTML report must show a FAILED badge for an unhealthy deploy"
     );
 }
 

@@ -224,6 +224,9 @@ pub enum DeployCommands {
         /// Base directory containing nodes/
         #[arg(long, value_name = "DIR")]
         base_dir: Option<PathBuf>,
+        /// Directory to write deploy reports (JSON + HTML); defaults to <cwd>/deploy-reports
+        #[arg(long, value_name = "DIR")]
+        report_dir: Option<PathBuf>,
         /// Path to SSH private key file
         #[arg(long = "ssh-key", value_name = "FILE")]
         ssh_key: Option<PathBuf>,
@@ -264,6 +267,9 @@ a single project without affecting others, use `deploy project <node> <project>`
         /// Base directory containing nodes/
         #[arg(long, value_name = "DIR")]
         base_dir: Option<PathBuf>,
+        /// Directory to write deploy reports (JSON + HTML); defaults to <cwd>/deploy-reports
+        #[arg(long, value_name = "DIR")]
+        report_dir: Option<PathBuf>,
         /// Path to SSH private key file
         #[arg(long = "ssh-key", value_name = "FILE")]
         ssh_key: Option<PathBuf>,
@@ -314,6 +320,7 @@ pub fn run() -> Result<(), DeployerError> {
                 show_env_values,
                 ci,
                 base_dir,
+                report_dir,
                 ssh_key,
                 no_strict_host_check,
                 host,
@@ -328,6 +335,7 @@ pub fn run() -> Result<(), DeployerError> {
                     ci_config.ssh_strict_host_checking = !no_strict_host_check;
                     ci_config.ssh_host = host;
                     ci_config.ssh_port = port;
+                    ci_config.report_dir = report_dir;
                     ci_config
                 } else {
                     RunConfig {
@@ -341,6 +349,7 @@ pub fn run() -> Result<(), DeployerError> {
                         ssh_strict_host_checking: !no_strict_host_check,
                         ssh_host: host,
                         ssh_port: port,
+                        report_dir,
                         ..Default::default()
                     }
                 };
@@ -357,6 +366,7 @@ pub fn run() -> Result<(), DeployerError> {
                 show_env_values,
                 ci,
                 base_dir,
+                report_dir,
                 ssh_key,
                 no_strict_host_check,
                 host,
@@ -370,6 +380,7 @@ pub fn run() -> Result<(), DeployerError> {
                     ci_config.ssh_strict_host_checking = !no_strict_host_check;
                     ci_config.ssh_host = host;
                     ci_config.ssh_port = port;
+                    ci_config.report_dir = report_dir;
                     // #157 R5#10 — warn when --ci is used but state tracking is
                     // disabled (current SHA could not be resolved).  Gitea status
                     // reporting will be silently skipped in this case.
@@ -393,6 +404,7 @@ pub fn run() -> Result<(), DeployerError> {
                         ssh_strict_host_checking: !no_strict_host_check,
                         ssh_host: host,
                         ssh_port: port,
+                        report_dir,
                         ..Default::default()
                     }
                 };

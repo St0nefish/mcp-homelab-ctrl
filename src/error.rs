@@ -47,6 +47,7 @@ pub enum SshError {
     Connection {
         message: String,
         returncode: i32,
+        stdout: String,
         stderr: String,
     },
 
@@ -54,6 +55,7 @@ pub enum SshError {
     Command {
         message: String,
         returncode: i32,
+        stdout: String,
         stderr: String,
     },
 
@@ -134,6 +136,7 @@ mod tests {
         let e = SshError::Connection {
             message: "conn".into(),
             returncode: 255,
+            stdout: String::new(),
             stderr: String::new(),
         };
         assert!(e.to_string().to_lowercase().contains("connection"));
@@ -144,6 +147,7 @@ mod tests {
         let e = SshError::Command {
             message: "cmd".into(),
             returncode: 1,
+            stdout: String::new(),
             stderr: String::new(),
         };
         assert!(e.to_string().to_lowercase().contains("command"));

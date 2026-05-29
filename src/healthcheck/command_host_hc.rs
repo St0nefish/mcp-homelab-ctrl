@@ -5,7 +5,10 @@ use crate::error::{DeployerError, SshError};
 use crate::output;
 use crate::ssh::SshClient;
 
-use super::{probe_stderr, timeout_message, Healthcheck, HealthcheckResult};
+use super::{
+    build_probe_evidence, probe_evidence, probe_stderr, timeout_message, truncate_bytes,
+    Healthcheck, HealthcheckResult, MAX_PROBE_BYTES,
+};
 
 /// Retry policy: command exit failures (non-zero exit code) are retried up to the
 /// configured `retries` budget. SSH transport errors (`SshError::Connection`) indicate
@@ -55,6 +58,11 @@ impl Healthcheck for CommandHostHealthcheckRunner<'_> {
         }
 
         let mut last_error = String::new();
+        // #306: track last probe evidence (stdout, stderr, exit_code) for CheckEvidence.
+        let mut last_probe_out: Option<String> = None;
+        let mut last_probe_err: Option<String> = None;
+        let mut last_probe_code: Option<i32> = None;
+
         for attempt in 0..retries {
             // Check deadline before issuing the probe.
             if Instant::now() >= deadline {
@@ -67,10 +75,18 @@ impl Healthcheck for CommandHostHealthcheckRunner<'_> {
                     ),
                     &last_error,
                 );
+                let evidence = build_probe_evidence(
+                    &self.config.command,
+                    last_probe_out.as_deref(),
+                    last_probe_err.as_deref(),
+                    last_probe_code,
+                    None,
+                );
                 return Ok(HealthcheckResult {
                     healthy: false,
                     message,
                     duration_seconds: duration,
+                    evidence,
                 });
             }
 
@@ -82,19 +98,34 @@ impl Healthcheck for CommandHostHealthcheckRunner<'_> {
                         healthy: true,
                         message: "SSH command healthcheck passed".to_string(),
                         duration_seconds: duration,
+                        evidence: None,
                     });
                 }
-                Err(DeployerError::Ssh(SshError::Connection { ref message, .. })) => {
+                Err(DeployerError::Ssh(SshError::Connection {
+                    ref message,
+                    ref stdout,
+                    ref stderr,
+                    ..
+                })) => {
                     // Transport failure — do not retry; surface immediately.
+                    // #306: preserve the original stdout/stderr so the connection
+                    // error's detail survives into CheckEvidence instead of being
+                    // dropped to empty strings.
                     return Err(DeployerError::Ssh(SshError::Connection {
                         message: format!("SSH connection lost during healthcheck: {message}"),
                         returncode: 255,
-                        stderr: String::new(),
+                        stdout: stdout.clone(),
+                        stderr: stderr.clone(),
                     }));
                 }
                 Err(e) => {
                     // #240: capture stderr from the probe for the failure message.
                     last_error = probe_stderr(&e);
+                    // #306: capture structured evidence from the last failed probe.
+                    let (out, err, code) = probe_evidence(&e);
+                    last_probe_out = out.map(|s| truncate_bytes(&s, MAX_PROBE_BYTES));
+                    last_probe_err = err.map(|s| truncate_bytes(&s, MAX_PROBE_BYTES));
+                    last_probe_code = code;
                     if attempt < retries - 1 {
                         output::log_info(&format!(
                             "Healthcheck attempt {}/{} failed, retrying in {}s...",
@@ -125,18 +156,34 @@ impl Healthcheck for CommandHostHealthcheckRunner<'_> {
                 ),
                 &last_error,
             );
+            let evidence = build_probe_evidence(
+                &self.config.command,
+                last_probe_out.as_deref(),
+                last_probe_err.as_deref(),
+                last_probe_code,
+                None,
+            );
             return Ok(HealthcheckResult {
                 healthy: false,
                 message,
                 duration_seconds: duration,
+                evidence,
             });
         }
 
         let duration = start.elapsed().as_secs_f64();
+        let evidence = build_probe_evidence(
+            &self.config.command,
+            last_probe_out.as_deref(),
+            last_probe_err.as_deref(),
+            last_probe_code,
+            None,
+        );
         Ok(HealthcheckResult {
             healthy: false,
             message: format!("SSH command failed after {retries} attempts: {last_error}"),
             duration_seconds: duration,
+            evidence,
         })
     }
 }
@@ -443,6 +490,7 @@ mod tests {
         let e = crate::error::DeployerError::Ssh(SshError::Command {
             message: "Remote command failed".to_string(),
             returncode: 1,
+            stdout: String::new(),
             stderr: "container unhealthy: exit 1".to_string(),
         });
         let s = super::super::probe_stderr(&e);
@@ -459,12 +507,57 @@ mod tests {
         let e = crate::error::DeployerError::Ssh(SshError::Command {
             message: "SSH command failed: some msg".to_string(),
             returncode: 1,
+            stdout: String::new(),
             stderr: String::new(),
         });
         let s = super::super::probe_stderr(&e);
         assert!(
             !s.is_empty(),
             "probe_stderr must not return empty string when stderr is empty"
+        );
+    }
+
+    // --- #306: evidence capture on failure ------------------------------------
+
+    #[test]
+    fn test_evidence_has_command_exit_code_stderr_on_retries_exhausted() {
+        // err_response has exit_code=1 and stderr="command failed".
+        // After retries are exhausted, evidence must carry command, exit_code, and stderr.
+        let (ssh, _calls) = mock_ssh_client(vec![err_response(), err_response()]);
+        let config = make_config("my-check.sh", 2, 0, 0);
+        let runner = CommandHostHealthcheckRunner::new(config, &ssh);
+        let result = runner.check().unwrap();
+        assert!(!result.healthy);
+        let evidence = result
+            .evidence
+            .expect("evidence must be present on failure");
+        // command field must be the configured command string
+        assert_eq!(
+            evidence.command.as_deref(),
+            Some("my-check.sh"),
+            "evidence.command must be the configured command"
+        );
+        // exit_code must be 1 (from err_response)
+        assert_eq!(evidence.exit_code, Some(1), "evidence.exit_code must be 1");
+        // stderr must contain what err_response provides
+        let stderr = evidence.stderr.expect("evidence.stderr must be present");
+        assert!(
+            stderr.contains("command failed"),
+            "evidence.stderr must contain 'command failed', got: {stderr}"
+        );
+    }
+
+    #[test]
+    fn test_no_evidence_on_success() {
+        // Successful healthcheck must not attach evidence.
+        let (ssh, _calls) = mock_ssh_client(vec![ok_response()]);
+        let config = make_config("true", 1, 0, 0);
+        let runner = CommandHostHealthcheckRunner::new(config, &ssh);
+        let result = runner.check().unwrap();
+        assert!(result.healthy);
+        assert!(
+            result.evidence.is_none(),
+            "evidence must be None on success"
         );
     }
 }

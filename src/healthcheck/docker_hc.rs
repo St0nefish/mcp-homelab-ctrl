@@ -5,7 +5,10 @@ use crate::error::DeployerError;
 use crate::output;
 use crate::ssh::SshClient;
 
-use super::{Healthcheck, HealthcheckResult};
+use super::{
+    truncate_bytes, CheckEvidence, Healthcheck, HealthcheckResult, LOG_TAIL_LINES,
+    MAX_HEALTH_ENTRY_BYTES, MAX_LOG_BYTES,
+};
 
 pub struct DockerHealthcheckRunner<'a> {
     config: DockerHealthcheck,
@@ -29,14 +32,15 @@ impl<'a> DockerHealthcheckRunner<'a> {
         }
     }
 
-    /// Fetch the last health-probe output for each container in `names`.
+    /// Fetch all Docker health-log entries for each container in `names`.
     ///
     /// Runs `docker inspect --format='{{json .State.Health}}' <name>` on the
-    /// remote host, extracts `Health.Log[last].Output`, and returns a
-    /// human-readable multi-line snippet (one line per container, truncated to
-    /// 512 bytes per entry). Returns an empty string on any error so that a
+    /// remote host, collects every entry in `Health.Log`, truncates each
+    /// entry's Output to [`MAX_HEALTH_ENTRY_BYTES`] bytes, and returns a
+    /// human-readable multi-line string (one entry per line, prefixed with the
+    /// container name). Returns an empty string on any error so that a
     /// transient SSH failure never masks the primary timeout message.
-    fn fetch_last_probe_output(&self, names: &[String]) -> String {
+    fn fetch_health_log_entries(&self, names: &[String]) -> String {
         if names.is_empty() {
             return String::new();
         }
@@ -55,36 +59,59 @@ impl<'a> DockerHealthcheckRunner<'a> {
                 Ok(v) => v,
                 Err(_) => continue,
             };
-            let last_output = health
+            let log_entries = health
                 .pointer("/Log")
                 .and_then(|v| v.as_array())
-                .and_then(|arr| arr.last())
-                .and_then(|entry| entry.get("Output"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim();
+                .cloned()
+                .unwrap_or_default();
 
-            if last_output.is_empty() {
-                continue;
-            }
-
-            // Truncate to 512 bytes (character boundary).
-            const MAX_BYTES: usize = 512;
-            let truncated = if last_output.len() > MAX_BYTES {
-                // Find a valid UTF-8 boundary at or before MAX_BYTES.
-                let mut end = MAX_BYTES;
-                while end > 0 && !last_output.is_char_boundary(end) {
-                    end -= 1;
+            for entry in &log_entries {
+                let entry_output = entry
+                    .get("Output")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                if entry_output.is_empty() {
+                    continue;
                 }
-                format!("{}… (truncated)", &last_output[..end])
-            } else {
-                last_output.to_string()
-            };
-
-            lines.push(format!("  [{name}] {truncated}"));
+                // Truncate each entry to MAX_HEALTH_ENTRY_BYTES on a valid UTF-8 boundary.
+                let truncated = truncate_bytes(entry_output, MAX_HEALTH_ENTRY_BYTES);
+                lines.push(format!("  [{name}] {truncated}"));
+            }
         }
 
         lines.join("\n")
+    }
+
+    /// Fetch the last `LOG_TAIL_LINES` lines of `docker logs` for each container
+    /// in `names`, concatenated into a single string (truncated to `MAX_LOG_BYTES`).
+    ///
+    /// Returns an empty string on any error so that transient SSH failures never
+    /// mask the primary failure message.
+    fn fetch_container_logs(&self, names: &[String]) -> Option<String> {
+        if names.is_empty() {
+            return None;
+        }
+        let mut parts = Vec::new();
+        for name in names {
+            let Ok(quoted) = shlex::try_quote(name) else {
+                continue;
+            };
+            let cmd = format!("docker logs --tail {LOG_TAIL_LINES} --timestamps {quoted} 2>&1");
+            let Ok(output) = self.ssh.run_remote(&cmd, true, false) else {
+                continue;
+            };
+            if output.trim().is_empty() {
+                continue;
+            }
+            let snippet = truncate_bytes(output.trim(), MAX_LOG_BYTES);
+            parts.push(format!("[{name}]\n{snippet}"));
+        }
+        if parts.is_empty() {
+            None
+        } else {
+            Some(parts.join("\n"))
+        }
     }
 
     /// Returns the health statuses of all compose containers.
@@ -292,6 +319,7 @@ impl Healthcheck for DockerHealthcheckRunner<'_> {
                     healthy: true,
                     message: "No containers with healthcheck found".to_string(),
                     duration_seconds: start.elapsed().as_secs_f64(),
+                    evidence: None,
                 });
             }
 
@@ -323,6 +351,7 @@ impl Healthcheck for DockerHealthcheckRunner<'_> {
                     healthy: true,
                     message: format!("All {} containers healthy", with_healthcheck.len()),
                     duration_seconds: duration,
+                    evidence: None,
                 });
             }
 
@@ -339,9 +368,9 @@ impl Healthcheck for DockerHealthcheckRunner<'_> {
 
         let duration = start.elapsed().as_secs_f64();
 
-        // #240: fetch the last probe output for each unhealthy container so the
+        // #240: fetch all health-log entries for each unhealthy container so the
         // operator can diagnose without manually SSH-ing in.
-        let probe_snippet = self.fetch_last_probe_output(&last_unhealthy_names);
+        let probe_snippet = self.fetch_health_log_entries(&last_unhealthy_names);
 
         let message = if probe_snippet.is_empty() {
             format!(
@@ -355,10 +384,28 @@ impl Healthcheck for DockerHealthcheckRunner<'_> {
             )
         };
 
+        // Build structured evidence from the last unhealthy probe output and container logs.
+        let container_logs = self.fetch_container_logs(&last_unhealthy_names);
+        let health_log = if probe_snippet.is_empty() {
+            None
+        } else {
+            Some(probe_snippet)
+        };
+        let evidence = if container_logs.is_some() || health_log.is_some() {
+            Some(CheckEvidence {
+                container_logs,
+                health_log,
+                ..Default::default()
+            })
+        } else {
+            None
+        };
+
         Ok(HealthcheckResult {
             healthy: false,
             message,
             duration_seconds: duration,
+            evidence,
         })
     }
 }
@@ -861,7 +908,7 @@ mod tests {
 
     #[test]
     fn test_timeout_includes_last_probe_output() {
-        // Test fetch_last_probe_output directly: supply a mock health-log JSON
+        // Test fetch_health_log_entries directly: supply a mock health-log JSON
         // response and confirm the extracted Output text appears in the snippet.
         let health_log = health_log_json("Error response from daemon: unhealthy probe exit 1");
         let (ssh, _calls) = mock_ssh_client(vec![MockResponse {
@@ -875,7 +922,7 @@ mod tests {
             service: None,
         };
         let runner = DockerHealthcheckRunner::new(config, &ssh, "/app".to_string(), vec![]);
-        let snippet = runner.fetch_last_probe_output(&["web_1".to_string()]);
+        let snippet = runner.fetch_health_log_entries(&["web_1".to_string()]);
         assert!(
             snippet.contains("unhealthy probe exit 1"),
             "expected probe output in snippet, got: {snippet}"
@@ -930,7 +977,7 @@ mod tests {
             service: None,
         };
         let runner = DockerHealthcheckRunner::new(config, &ssh, "/app".to_string(), vec![]);
-        let snippet = runner.fetch_last_probe_output(&["web_1".to_string()]);
+        let snippet = runner.fetch_health_log_entries(&["web_1".to_string()]);
         // The snippet must contain the truncation marker.
         assert!(
             snippet.contains("truncated"),
@@ -953,7 +1000,7 @@ mod tests {
             service: None,
         };
         let runner = DockerHealthcheckRunner::new(config, &ssh, "/app".to_string(), vec![]);
-        let snippet = runner.fetch_last_probe_output(&[]);
+        let snippet = runner.fetch_health_log_entries(&[]);
         assert!(
             snippet.is_empty(),
             "expected empty snippet for empty names list, got: {snippet}"
@@ -962,7 +1009,7 @@ mod tests {
 
     #[test]
     fn test_fetch_last_probe_output_skips_ssh_error() {
-        // If the docker inspect command fails, fetch_last_probe_output must return
+        // If the docker inspect command fails, fetch_health_log_entries must return
         // empty (and not panic or propagate the error).
         let (ssh, _calls) = mock_ssh_client(vec![err_response()]);
         let config = DockerHealthcheck {
@@ -971,7 +1018,7 @@ mod tests {
             service: None,
         };
         let runner = DockerHealthcheckRunner::new(config, &ssh, "/app".to_string(), vec![]);
-        let snippet = runner.fetch_last_probe_output(&["web_1".to_string()]);
+        let snippet = runner.fetch_health_log_entries(&["web_1".to_string()]);
         // SSH error → inspect skipped → empty output.
         assert!(
             snippet.is_empty(),
@@ -1121,5 +1168,241 @@ mod tests {
             result.is_err(),
             "failure in second inspect chunk must propagate as Err"
         );
+    }
+
+    // --- Chunk-2 evidence: fetch_health_log_entries collects ALL entries -------
+
+    fn multi_entry_health_log_json(entries: &[(&str, i32)]) -> String {
+        // Build a health-log JSON with multiple Log entries.
+        let log_array: Vec<String> = entries
+            .iter()
+            .map(|(text, code)| {
+                format!(
+                    r#"{{"Start":"2026-01-01T00:00:00Z","End":"2026-01-01T00:00:01Z","ExitCode":{code},"Output":"{text}"}}"#
+                )
+            })
+            .collect();
+        format!(
+            r#"{{"Status":"unhealthy","FailingStreak":{},"Log":[{}]}}"#,
+            entries.len(),
+            log_array.join(",")
+        )
+    }
+
+    #[test]
+    fn test_fetch_health_log_entries_collects_all_entries() {
+        // Supply a health-log with three entries. fetch_health_log_entries must
+        // return all three, not just the last one.
+        let log_json = multi_entry_health_log_json(&[
+            ("first probe failed", 1),
+            ("second probe failed", 1),
+            ("third probe failed", 1),
+        ]);
+        let (ssh, _calls) = mock_ssh_client(vec![MockResponse {
+            stdout: log_json,
+            stderr: String::new(),
+            exit_code: 0,
+        }]);
+        let config = DockerHealthcheck {
+            timeout: 2,
+            interval: 0,
+            service: None,
+        };
+        let runner = DockerHealthcheckRunner::new(config, &ssh, "/app".to_string(), vec![]);
+        let snippet = runner.fetch_health_log_entries(&["web_1".to_string()]);
+        assert!(
+            snippet.contains("first probe failed"),
+            "expected first entry in snippet, got: {snippet}"
+        );
+        assert!(
+            snippet.contains("second probe failed"),
+            "expected second entry in snippet, got: {snippet}"
+        );
+        assert!(
+            snippet.contains("third probe failed"),
+            "expected third entry in snippet, got: {snippet}"
+        );
+        // All three lines should reference the container name.
+        let count = snippet.matches("[web_1]").count();
+        assert_eq!(
+            count, 3,
+            "expected 3 [web_1] labels (one per entry), got {count} in: {snippet}"
+        );
+    }
+
+    #[test]
+    fn test_fetch_health_log_entries_truncates_each_entry_independently() {
+        // Each entry must be independently truncated to MAX_HEALTH_ENTRY_BYTES.
+        let long_text = "y".repeat(600);
+        let log_json = multi_entry_health_log_json(&[(&long_text, 1), (&long_text, 1)]);
+        let (ssh, _calls) = mock_ssh_client(vec![MockResponse {
+            stdout: log_json,
+            stderr: String::new(),
+            exit_code: 0,
+        }]);
+        let config = DockerHealthcheck {
+            timeout: 2,
+            interval: 0,
+            service: None,
+        };
+        let runner = DockerHealthcheckRunner::new(config, &ssh, "/app".to_string(), vec![]);
+        let snippet = runner.fetch_health_log_entries(&["web_1".to_string()]);
+        // Both entries must show the truncation marker.
+        let truncated_count = snippet.matches("(truncated)").count();
+        assert_eq!(
+            truncated_count, 2,
+            "expected 2 truncation markers (one per entry), got {truncated_count} in: {snippet}"
+        );
+    }
+
+    // --- Chunk-2 evidence: timeout result includes container_logs from docker logs ---
+
+    #[test]
+    fn test_evidence_includes_container_logs_on_timeout() {
+        // Simulate a timeout: one unhealthy container polled once, then timeout.
+        // After the loop, fetch_container_logs is called with --timestamps.
+        // The mock sequence:
+        //   1. ps returns container id
+        //   2. inspect returns unhealthy container
+        //   3. fetch_health_log_entries: docker inspect --format health JSON (empty log)
+        //   4. fetch_container_logs: docker logs --tail ... --timestamps ...
+        // (interval=0 means sleep is instant; timeout just needs to expire naturally)
+        //
+        // We use timeout=0 so the while-loop never runs, meaning last_unhealthy_names
+        // stays empty and no ps/inspect are consumed. Only the post-loop fetch calls fire.
+        // But with timeout=0 and empty last_unhealthy_names, fetch_health_log_entries
+        // and fetch_container_logs get an empty slice → return empty/None.
+        //
+        // To get non-empty evidence we need last_unhealthy_names to be populated,
+        // which only happens when the loop runs. Use timeout=5, interval=0 with:
+        //   iteration 1: ps → id, inspect → unhealthy (populates last_unhealthy_names)
+        //   post-loop: fetch_health_log_entries (SSH: docker inspect health log)
+        //              fetch_container_logs (SSH: docker logs)
+        //
+        // But the loop will keep running until elapsed >= 5s. Instead, give exactly 2 SSH
+        // responses for iteration 1, then make iteration 2 ps fail (err_response) so the
+        // loop keeps retrying until timeout=0 triggers... Actually the cleanest approach:
+        //
+        // Use timeout=1s and exactly: 1 ps + 1 inspect (unhealthy) for iteration 1.
+        // Iterations after that will call ps again but we have no more responses, so
+        // run_remote returns Err (empty MockResponse queue → err). The loop retries until
+        // the 1s wall-clock timeout expires, then falls through to the evidence-capture path.
+        // At that point fetch_health_log_entries calls docker inspect → we supply a health
+        // log response; fetch_container_logs calls docker logs → we supply a logs response.
+        //
+        // Problem: MockResponse queue order is fixed. After the first ps+inspect pair,
+        // subsequent SSH calls consume from the queue in order. So:
+        //   index 0: ps("cid")
+        //   index 1: inspect(unhealthy_json) — populates last_unhealthy_names = ["web_1"]
+        //   [loop retries until 1s elapses; each retry calls ps → exhausts queue → err → retry]
+        //   post-loop:
+        //   index 2: fetch_health_log_entries → docker inspect health → health_log_resp
+        //   index 3: fetch_container_logs → docker logs → logs_resp
+        //
+        // This relies on real wall-clock time (1s), which is slow for unit tests.
+        // Instead, test the two fetch functions directly (they are pub(super) so accessible
+        // within this mod). We confirm the overall evidence struct via integration of the
+        // two helpers.
+        let health_log = health_log_json("probe output text");
+        let logs_output = "2026-01-01T00:00:00Z log line 1\n2026-01-01T00:00:01Z log line 2";
+        let (ssh, _calls) = mock_ssh_client(vec![
+            // fetch_health_log_entries response
+            MockResponse {
+                stdout: health_log,
+                stderr: String::new(),
+                exit_code: 0,
+            },
+            // fetch_container_logs response
+            MockResponse {
+                stdout: logs_output.to_string(),
+                stderr: String::new(),
+                exit_code: 0,
+            },
+        ]);
+        let config = DockerHealthcheck {
+            timeout: 2,
+            interval: 0,
+            service: None,
+        };
+        let runner = DockerHealthcheckRunner::new(config, &ssh, "/app".to_string(), vec![]);
+
+        let health_snippet = runner.fetch_health_log_entries(&["web_1".to_string()]);
+        let container_logs = runner.fetch_container_logs(&["web_1".to_string()]);
+
+        assert!(
+            health_snippet.contains("probe output text"),
+            "health_log evidence must contain probe output, got: {health_snippet}"
+        );
+        assert!(
+            container_logs.is_some(),
+            "container_logs evidence must be Some when docker logs returns output"
+        );
+        let logs_str = container_logs.unwrap();
+        assert!(
+            logs_str.contains("log line 1"),
+            "container_logs must contain log output, got: {logs_str}"
+        );
+        assert!(
+            logs_str.contains("[web_1]"),
+            "container_logs must be labeled with container name, got: {logs_str}"
+        );
+    }
+
+    #[test]
+    fn test_fetch_container_logs_uses_timestamps_flag() {
+        // Confirm the docker logs command includes --timestamps.
+        // We verify this by checking what was recorded in the MockCommandRunner calls.
+        // calls is Vec<Vec<String>>; each entry is the argv of one SSH invocation,
+        // with the actual remote command string as the last element.
+        let logs_output = "2026-01-01T00:00:00.000000000Z some log line";
+        let (ssh, calls) = mock_ssh_client(vec![MockResponse {
+            stdout: logs_output.to_string(),
+            stderr: String::new(),
+            exit_code: 0,
+        }]);
+        let config = DockerHealthcheck {
+            timeout: 2,
+            interval: 0,
+            service: None,
+        };
+        let runner = DockerHealthcheckRunner::new(config, &ssh, "/app".to_string(), vec![]);
+        let result = runner.fetch_container_logs(&["web_1".to_string()]);
+        assert!(result.is_some(), "expected Some logs output");
+        // Verify the SSH command included --timestamps.
+        let recorded = calls.lock().unwrap();
+        assert_eq!(recorded.len(), 1, "expected exactly 1 SSH call");
+        // The remote command string is the last element of the argv vector.
+        let remote_cmd = recorded[0].last().expect("argv must not be empty");
+        assert!(
+            remote_cmd.contains("--timestamps"),
+            "docker logs command must include --timestamps, got: {remote_cmd}"
+        );
+    }
+
+    #[test]
+    fn test_fetch_container_logs_returns_none_on_ssh_error() {
+        // When docker logs SSH call fails, fetch_container_logs must return None.
+        let (ssh, _calls) = mock_ssh_client(vec![err_response()]);
+        let config = DockerHealthcheck {
+            timeout: 2,
+            interval: 0,
+            service: None,
+        };
+        let runner = DockerHealthcheckRunner::new(config, &ssh, "/app".to_string(), vec![]);
+        let result = runner.fetch_container_logs(&["web_1".to_string()]);
+        assert!(result.is_none(), "SSH error must produce None, not Some");
+    }
+
+    #[test]
+    fn test_fetch_container_logs_returns_none_for_empty_names() {
+        let (ssh, _calls) = mock_ssh_client(vec![]);
+        let config = DockerHealthcheck {
+            timeout: 2,
+            interval: 0,
+            service: None,
+        };
+        let runner = DockerHealthcheckRunner::new(config, &ssh, "/app".to_string(), vec![]);
+        let result = runner.fetch_container_logs(&[]);
+        assert!(result.is_none(), "empty names list must return None");
     }
 }

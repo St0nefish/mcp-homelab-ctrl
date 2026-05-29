@@ -6,7 +6,10 @@ use crate::error::DeployerError;
 use crate::output;
 use crate::ssh::SshClient;
 
-use super::{probe_stderr, timeout_message, Healthcheck, HealthcheckResult};
+use super::{
+    build_probe_evidence, probe_evidence, probe_stderr, timeout_message, truncate_bytes,
+    Healthcheck, HealthcheckResult, MAX_PROBE_BYTES,
+};
 
 /// Process-global counter so successive calls within the same millisecond still
 /// produce different container names.
@@ -72,20 +75,17 @@ fn sidecar_container_name(image: &str) -> String {
     format!("hc-{slug}-{now_ms}-{seq:04x}")
 }
 
-#[allow(dead_code)]
 pub struct SidecarHealthcheckRunner<'a> {
     config: SidecarHealthcheck,
     ssh: &'a SshClient,
-    compose_dir: String,
 }
 
 impl<'a> SidecarHealthcheckRunner<'a> {
-    pub fn new(config: SidecarHealthcheck, ssh: &'a SshClient, compose_dir: String) -> Self {
-        Self {
-            config,
-            ssh,
-            compose_dir,
-        }
+    // A sidecar uses `docker run` rather than `docker compose`, so it does not
+    // need the compose directory. The parameter is kept for signature parity
+    // with the other runners constructed by `create_healthcheck`.
+    pub fn new(config: SidecarHealthcheck, ssh: &'a SshClient, _compose_dir: String) -> Self {
+        Self { config, ssh }
     }
 }
 
@@ -124,6 +124,12 @@ impl Healthcheck for SidecarHealthcheckRunner<'_> {
         }
 
         let mut last_error = String::new();
+        // #306: track last probe evidence (stdout, stderr, exit_code, command) for CheckEvidence.
+        let mut last_probe_out: Option<String> = None;
+        let mut last_probe_err: Option<String> = None;
+        let mut last_probe_code: Option<i32> = None;
+        let mut last_remote_cmd: Option<String> = None;
+
         for attempt in 0..retries {
             if Instant::now() >= deadline {
                 let duration = start.elapsed().as_secs_f64();
@@ -132,10 +138,20 @@ impl Healthcheck for SidecarHealthcheckRunner<'_> {
                     &format!("Container healthcheck timeout after {duration:.1}s"),
                     &last_error,
                 );
+                let evidence = last_remote_cmd.as_deref().and_then(|cmd| {
+                    build_probe_evidence(
+                        cmd,
+                        last_probe_out.as_deref(),
+                        last_probe_err.as_deref(),
+                        last_probe_code,
+                        self.config.network.as_deref(),
+                    )
+                });
                 return Ok(HealthcheckResult {
                     healthy: false,
                     message,
                     duration_seconds: duration,
+                    evidence,
                 });
             }
 
@@ -174,6 +190,9 @@ impl Healthcheck for SidecarHealthcheckRunner<'_> {
                 .collect::<Vec<_>>()
                 .join(" ");
 
+            // #306: remember the most-recently-built command for evidence capture.
+            last_remote_cmd = Some(remote_cmd.clone());
+
             // The guard runs `docker rm -f <name>` on drop, covering both the
             // happy path and any error/panic path (including retries).
             let _guard = SidecarGuard {
@@ -189,11 +208,17 @@ impl Healthcheck for SidecarHealthcheckRunner<'_> {
                         healthy: true,
                         message: "Container healthcheck passed".to_string(),
                         duration_seconds: duration,
+                        evidence: None,
                     });
                 }
                 Err(e) => {
                     // #240: capture probe stderr for inclusion in the failure message.
                     last_error = probe_stderr(&e);
+                    // #306: capture structured evidence from the last failed probe.
+                    let (out, err, code) = probe_evidence(&e);
+                    last_probe_out = out.map(|s| truncate_bytes(&s, MAX_PROBE_BYTES));
+                    last_probe_err = err.map(|s| truncate_bytes(&s, MAX_PROBE_BYTES));
+                    last_probe_code = code;
                     if attempt < retries - 1 {
                         output::log_info(&format!(
                             "Healthcheck attempt {}/{} failed, retrying in {}s...",
@@ -224,18 +249,38 @@ impl Healthcheck for SidecarHealthcheckRunner<'_> {
                 &format!("Container healthcheck timeout after {duration:.1}s"),
                 &last_error,
             );
+            let evidence = last_remote_cmd.as_deref().and_then(|cmd| {
+                build_probe_evidence(
+                    cmd,
+                    last_probe_out.as_deref(),
+                    last_probe_err.as_deref(),
+                    last_probe_code,
+                    self.config.network.as_deref(),
+                )
+            });
             return Ok(HealthcheckResult {
                 healthy: false,
                 message,
                 duration_seconds: duration,
+                evidence,
             });
         }
 
         let duration = start.elapsed().as_secs_f64();
+        let evidence = last_remote_cmd.as_deref().and_then(|cmd| {
+            build_probe_evidence(
+                cmd,
+                last_probe_out.as_deref(),
+                last_probe_err.as_deref(),
+                last_probe_code,
+                self.config.network.as_deref(),
+            )
+        });
         Ok(HealthcheckResult {
             healthy: false,
             message: format!("Container healthcheck failed after {retries} attempts: {last_error}"),
             duration_seconds: duration,
+            evidence,
         })
     }
 }
@@ -671,6 +716,111 @@ mod tests {
         assert!(
             elapsed < 3.0,
             "start_period=60 should have been capped by timeout=1, took {elapsed:.2}s"
+        );
+    }
+
+    // --- #306: evidence capture on failure ------------------------------------
+
+    #[test]
+    fn test_evidence_network_is_some_when_configured() {
+        // When a network is configured and the healthcheck fails, evidence.network
+        // must reflect the configured network name.
+        // SSH calls: run (err) + rm-f (ok) = 2.
+        let (ssh, _calls) = mock_ssh_client(vec![err_response(), ok_response()]);
+        let config = make_config("alpine", "false", Some("mynet"), 1, 0, 0);
+        let runner = SidecarHealthcheckRunner::new(config, &ssh, "/app".to_string());
+        let result = runner.check().unwrap();
+        assert!(!result.healthy);
+        let evidence = result
+            .evidence
+            .expect("evidence must be present on failure");
+        assert_eq!(
+            evidence.network.as_deref(),
+            Some("mynet"),
+            "evidence.network must be 'mynet' when network is configured"
+        );
+    }
+
+    #[test]
+    fn test_evidence_network_is_none_when_not_configured() {
+        // When no network is configured, evidence.network must be None.
+        let (ssh, _calls) = mock_ssh_client(vec![err_response(), ok_response()]);
+        let config = make_config("alpine", "false", None, 1, 0, 0);
+        let runner = SidecarHealthcheckRunner::new(config, &ssh, "/app".to_string());
+        let result = runner.check().unwrap();
+        assert!(!result.healthy);
+        let evidence = result
+            .evidence
+            .expect("evidence must be present on failure");
+        assert!(
+            evidence.network.is_none(),
+            "evidence.network must be None when no network is configured"
+        );
+    }
+
+    #[test]
+    fn test_evidence_command_is_present_on_failure() {
+        // evidence.command must contain the docker run invocation with the image name.
+        let (ssh, _calls) = mock_ssh_client(vec![err_response(), ok_response()]);
+        let config = make_config("alpine", "false", Some("mynet"), 1, 0, 0);
+        let runner = SidecarHealthcheckRunner::new(config, &ssh, "/app".to_string());
+        let result = runner.check().unwrap();
+        assert!(!result.healthy);
+        let evidence = result
+            .evidence
+            .expect("evidence must be present on failure");
+        let cmd = evidence.command.expect("evidence.command must be present");
+        assert!(
+            cmd.contains("docker run"),
+            "evidence.command must contain 'docker run', got: {cmd}"
+        );
+        assert!(
+            cmd.contains("alpine"),
+            "evidence.command must contain the image name 'alpine', got: {cmd}"
+        );
+    }
+
+    #[test]
+    fn test_evidence_exit_code_and_stderr_on_retries_exhausted() {
+        // err_response has exit_code=1 and stderr="healthcheck failed".
+        // SSH calls: run (err) + rm-f (ok) × 2 retries = 4 total.
+        let (ssh, _calls) = mock_ssh_client(vec![
+            err_response(), // attempt 1: docker run
+            ok_response(),  // attempt 1: docker rm -f
+            err_response(), // attempt 2: docker run
+            ok_response(),  // attempt 2: docker rm -f
+        ]);
+        let config = make_config("alpine", "false", None, 2, 0, 0);
+        let runner = SidecarHealthcheckRunner::new(config, &ssh, "/app".to_string());
+        let result = runner.check().unwrap();
+        assert!(!result.healthy);
+        let evidence = result
+            .evidence
+            .expect("evidence must be present on failure");
+        assert_eq!(
+            evidence.exit_code,
+            Some(1),
+            "evidence.exit_code must be 1 (from err_response)"
+        );
+        let stderr = evidence.stderr.expect("evidence.stderr must be present");
+        assert!(
+            stderr.contains("healthcheck failed"),
+            "evidence.stderr must contain 'healthcheck failed', got: {stderr}"
+        );
+    }
+
+    #[test]
+    fn test_no_evidence_on_success() {
+        // Successful healthcheck must not attach evidence.
+        // SSH calls: run (ok) + rm-f (ok) = 2.
+        let (ssh, _calls) = mock_ssh_client(vec![ok_response(), ok_response()]);
+        let config = make_config("alpine", "true", None, 1, 0, 0);
+        let runner = SidecarHealthcheckRunner::new(config, &ssh, "/app".to_string());
+        let result = runner.check().unwrap();
+        assert!(result.healthy);
+        assert!(
+            result.evidence.is_none(),
+            "evidence must be None on success"
         );
     }
 

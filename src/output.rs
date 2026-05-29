@@ -70,6 +70,100 @@ pub fn log_verbose(level: u8, message: &str) {
     }
 }
 
+/// Print a test-runner-style summary for a completed deploy's healthchecks.
+///
+/// Format:
+/// ```text
+/// Healthchecks: N passed, M failed (X.Xs)
+///   ✓ web [docker] 0.456s
+///   ✗ api [command-host] 30.123s
+///     Command: docker exec api curl -sf http://localhost/health
+///     Exit code: 1
+///     Stderr: curl: (7) Failed to connect
+///     Container logs: ERROR: connection refused
+///     Health log: unhealthy: exit code 1
+///     Network: myapp_default
+/// Report written to:
+///   /path/to/deploy-reports/node-project-abc1234-2026-05-29T12-00-00Z.json
+///   /path/to/deploy-reports/node-project-abc1234-2026-05-29T12-00-00Z.html
+/// ```
+///
+/// Evidence fields are only shown when present and only for failed checks.
+/// Truncation is at 200 bytes for stdout/stderr/logs in this summary view
+/// (the full evidence is always in the JSON report).
+pub fn log_healthcheck_summary(report: &crate::report::HealthcheckReport) {
+    let passed = report.checks.iter().filter(|c| c.passed).count();
+    let failed = report.checks.iter().filter(|c| !c.passed).count();
+    let total_dur = report.total_duration_seconds;
+
+    let summary = format!("Healthchecks: {passed} passed, {failed} failed ({total_dur:.1}s)");
+    if failed > 0 {
+        println!("{}", summary.yellow());
+    } else {
+        println!("{}", summary.green());
+    }
+
+    const EV_TRUNCATE: usize = 200;
+
+    for check in &report.checks {
+        let phase = match check.phase {
+            crate::report::CheckPhase::Baseline => "baseline",
+            crate::report::CheckPhase::Verification => "verification",
+        };
+        let svc = check.service.as_deref().unwrap_or("-");
+        let dur = check.duration_seconds;
+        let ct = &check.check_type;
+
+        if check.passed {
+            println!(
+                "  {}",
+                format!("✓ {svc} [{ct}] [{phase}] {dur:.3}s").green()
+            );
+        } else {
+            println!(
+                "  {}",
+                format!("✗ {svc} [{ct}] [{phase}] {dur:.3}s  — {}", check.message).red()
+            );
+
+            if let Some(ref ev) = check.evidence {
+                if let Some(ref cmd) = ev.command {
+                    println!("    Command: {cmd}");
+                }
+                if let Some(code) = ev.exit_code {
+                    println!("    Exit code: {code}");
+                }
+                if let Some(ref s) = ev.stdout {
+                    if !s.is_empty() {
+                        let snippet = crate::healthcheck::truncate_bytes(s, EV_TRUNCATE);
+                        println!("    Stdout: {snippet}");
+                    }
+                }
+                if let Some(ref s) = ev.stderr {
+                    if !s.is_empty() {
+                        let snippet = crate::healthcheck::truncate_bytes(s, EV_TRUNCATE);
+                        println!("    Stderr: {snippet}");
+                    }
+                }
+                if let Some(ref s) = ev.container_logs {
+                    if !s.is_empty() {
+                        let snippet = crate::healthcheck::truncate_bytes(s, EV_TRUNCATE);
+                        println!("    Container logs: {snippet}");
+                    }
+                }
+                if let Some(ref s) = ev.health_log {
+                    if !s.is_empty() {
+                        let snippet = crate::healthcheck::truncate_bytes(s, EV_TRUNCATE);
+                        println!("    Health log: {snippet}");
+                    }
+                }
+                if let Some(ref s) = ev.network {
+                    println!("    Network: {s}");
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -218,5 +312,85 @@ mod tests {
             output, "hello",
             "color must be stripped when NO_COLOR=anything"
         );
+    }
+
+    // ── log_healthcheck_summary smoke tests ────────────────────────────────────
+
+    fn make_empty_report() -> crate::report::HealthcheckReport {
+        crate::report::HealthcheckReport {
+            node: "node".to_string(),
+            project: "proj".to_string(),
+            sha: None,
+            deployed_at: "2026-05-29T00:00:00Z".to_string(),
+            overall_passed: true,
+            total_duration_seconds: 0.0,
+            checks: vec![],
+            rollback: crate::report::RollbackInfo::default(),
+        }
+    }
+
+    fn make_full_report() -> crate::report::HealthcheckReport {
+        use crate::healthcheck::CheckEvidence;
+        use crate::report::{CheckPhase, CheckResult, RollbackInfo};
+
+        let ev = CheckEvidence {
+            command: Some("curl -sf http://localhost/health".to_string()),
+            exit_code: Some(1),
+            stdout: Some(String::new()),
+            stderr: Some("curl: (7) Failed to connect".to_string()),
+            container_logs: Some("ERROR: connection refused".to_string()),
+            health_log: Some("unhealthy".to_string()),
+            network: Some("myapp_default".to_string()),
+        };
+        crate::report::HealthcheckReport {
+            node: "charlie".to_string(),
+            project: "myapp".to_string(),
+            sha: Some("abc1234".to_string()),
+            deployed_at: "2026-05-29T12:00:00Z".to_string(),
+            overall_passed: false,
+            total_duration_seconds: 31.0,
+            checks: vec![
+                CheckResult {
+                    phase: CheckPhase::Baseline,
+                    service: Some("web".to_string()),
+                    check_type: "docker".to_string(),
+                    passed: true,
+                    duration_seconds: 0.5,
+                    exit_code: Some(0),
+                    message: "healthy".to_string(),
+                    evidence: None,
+                },
+                CheckResult {
+                    phase: CheckPhase::Verification,
+                    service: Some("api".to_string()),
+                    check_type: "command-host".to_string(),
+                    passed: false,
+                    duration_seconds: 30.5,
+                    exit_code: Some(1),
+                    message: "timed out".to_string(),
+                    evidence: Some(ev),
+                },
+            ],
+            rollback: RollbackInfo {
+                triggered: true,
+                outcome: "success".to_string(),
+                reason: Some("post-deploy healthcheck failed".to_string()),
+                error: None,
+            },
+        }
+    }
+
+    /// log_healthcheck_summary must not panic on an empty checks list.
+    #[test]
+    fn test_log_healthcheck_summary_empty_does_not_panic() {
+        let report = make_empty_report();
+        log_healthcheck_summary(&report);
+    }
+
+    /// log_healthcheck_summary must not panic on a fully-populated report.
+    #[test]
+    fn test_log_healthcheck_summary_full_does_not_panic() {
+        let report = make_full_report();
+        log_healthcheck_summary(&report);
     }
 }

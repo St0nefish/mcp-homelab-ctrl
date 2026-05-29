@@ -338,6 +338,7 @@ impl SshClient {
         }
 
         if !output.status.success() {
+            let stdout = String::from_utf8_lossy(&output.stdout).to_string();
             let stderr = String::from_utf8_lossy(&output.stderr).to_string();
             let code = output.status.code().unwrap_or(1);
 
@@ -349,6 +350,7 @@ impl SshClient {
                         self.target
                     ),
                     returncode: code,
+                    stdout,
                     stderr,
                 }));
             }
@@ -360,6 +362,7 @@ impl SshClient {
                         self.target
                     ),
                     returncode: code,
+                    stdout,
                     stderr,
                 }
             } else {
@@ -369,6 +372,7 @@ impl SshClient {
                         self.target
                     ),
                     returncode: code,
+                    stdout,
                     stderr,
                 }
             };
@@ -412,6 +416,7 @@ impl SshClient {
         }
 
         if !output.status.success() {
+            let stdout = String::from_utf8_lossy(&output.stdout).to_string();
             let stderr = String::from_utf8_lossy(&output.stderr).to_string();
             let code = output.status.code().unwrap_or(1);
 
@@ -422,6 +427,7 @@ impl SshClient {
                         self.target
                     ),
                     returncode: code,
+                    stdout,
                     stderr,
                 }));
             }
@@ -433,6 +439,7 @@ impl SshClient {
                         self.target
                     ),
                     returncode: code,
+                    stdout,
                     stderr,
                 }
             } else {
@@ -442,6 +449,7 @@ impl SshClient {
                         self.target
                     ),
                     returncode: code,
+                    stdout,
                     stderr,
                 }
             };
@@ -752,12 +760,14 @@ impl SshClient {
                 if let DeployerError::Ssh(SshError::Command {
                     returncode: 255,
                     ref message,
+                    ref stdout,
                     ref stderr,
                 }) = e
                 {
                     return Err(DeployerError::Ssh(SshError::Connection {
                         message: message.clone(),
                         returncode: 255,
+                        stdout: stdout.clone(),
                         stderr: stderr.clone(),
                     }));
                 }
