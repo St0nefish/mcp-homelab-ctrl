@@ -23,8 +23,13 @@
 #
 # Usage:
 #   ./vm-local-test.sh              # Run all VM tests
-#   ./vm-local-test.sh multi_backend   # Run specific test file
+#   ./vm-local-test.sh multi_backend   # Run a whole test module
+#   ./vm-local-test.sh cli::test_dry_run_no_changes   # Run a single test by full name
 #   ./vm-local-test.sh --shell      # Just boot VM and get a shell
+#
+# The trailing argument is passed verbatim to the test binary as a libtest
+# name filter, so any substring (module, or fully-qualified module::test_name)
+# selects the matching tests.
 
 set -euo pipefail
 

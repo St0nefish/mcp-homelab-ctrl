@@ -1130,7 +1130,15 @@ impl<'a> DeployLockGuard<'a> {
         // before Drop fires, the lock would be stranded indefinitely.  Spawn a
         // background process on the remote that removes the lock after 3600s so it
         // self-clears within an hour.  Best-effort; failure is non-fatal.
-        let watchdog = format!("( sleep 3600; rmdir {quoted} 2>/dev/null ) &");
+        //
+        // The std streams of the backgrounded subshell MUST be detached from the
+        // SSH channel (`</dev/null >/dev/null 2>&1`).  Otherwise the subshell
+        // inherits the channel's stdout/stderr pipes and holds their write ends
+        // open for the full `sleep 3600`; `sshd` then waits for EOF before closing
+        // the channel, so `run_remote`'s `ssh` client (and the deploy) hang for an
+        // hour instead of returning immediately after the shell forks.
+        let watchdog =
+            format!("( sleep 3600; rmdir {quoted} 2>/dev/null ) </dev/null >/dev/null 2>&1 &");
         let _ = ssh.run_remote(&watchdog, false, true);
 
         Ok(Self {
@@ -3199,6 +3207,21 @@ mod tests {
         assert!(
             first_cmd.contains("mkdir") && first_cmd.contains("homelab-deploy-"),
             "#144: first SSH call must be lock mkdir; got: {first_cmd}"
+        );
+        // #228 regression: the TTL watchdog backgrounds `sleep 3600` on the
+        // remote. Its std streams MUST be detached from the SSH channel —
+        // otherwise the backgrounded subshell keeps the channel's stdout/stderr
+        // pipes open for the full hour, sshd never sends EOF, and `run_remote`
+        // (a blocking `cmd.output()`) hangs the entire deploy until CI kills it.
+        let watchdog_cmd = all_calls
+            .iter()
+            .filter_map(|c| c.last())
+            .find(|c| c.contains("sleep 3600"))
+            .expect("#228: expected the TTL watchdog SSH call");
+        assert!(
+            watchdog_cmd.contains("</dev/null") && watchdog_cmd.contains(">/dev/null 2>&1"),
+            "#228: watchdog must detach std streams (</dev/null >/dev/null 2>&1) from the \
+             SSH channel to avoid a 3600s hang; got: {watchdog_cmd}"
         );
         // Last call must be the lock rmdir.
         let last = all_calls.last().expect("expected SSH calls");
