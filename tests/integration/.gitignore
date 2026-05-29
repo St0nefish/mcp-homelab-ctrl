@@ -13,3 +13,6 @@ ssh_keys/
 # Local config overrides
 vm.conf.local
 .tmp/
+
+# Per-namespace RUN_ID files written by vm-test.sh (.run_id_<namespace>)
+.run_id_*

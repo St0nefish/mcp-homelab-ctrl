@@ -172,6 +172,7 @@ validate_config() {
     -o ConnectTimeout=10 \
     -o StrictHostKeyChecking=no \
     -o UserKnownHostsFile=/dev/null \
+    ${VM_HOST_SSH_KEY:+-o IdentitiesOnly=yes -i ${VM_HOST_SSH_KEY}} \
     "${VM_HOST_USER}@${VM_HOST_ADDR}" \
     "echo 'SSH connection OK'" 2>/dev/null; then
     echo ""
@@ -196,8 +197,10 @@ validate_config() {
 # ============================================================================
 
 # SSH options for VM_HOST connections
-# LogLevel=ERROR suppresses "Warning: Permanently added" messages
-SSH_OPTS="-o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR"
+# LogLevel=ERROR suppresses "Warning: Permanently added" messages.
+# VM_HOST_SSH_KEY (optional, from vm.conf.local) pins a specific identity with
+# IdentitiesOnly so agent/other keys aren't tried; empty => default resolution.
+SSH_OPTS="-o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR${VM_HOST_SSH_KEY:+ -o IdentitiesOnly=yes -i ${VM_HOST_SSH_KEY}}"
 
 # Namespaced resource names (allows parallel CI + local runs)
 TAP_DEVICE="tap-vm-${VM_NAMESPACE}"
@@ -212,7 +215,12 @@ export VM_NAMESPACE
 run_on_host() {
   debug "run_on_host: $*"
   local output
-  if output=$(ssh ${SSH_OPTS} "${VM_HOST_USER}@${VM_HOST_ADDR}" "$@" 2>&1); then
+  # Feed the command to a remote `bash -s` over stdin rather than letting the
+  # remote login shell interpret it. The commands below use bash syntax
+  # (VAR=$(...), heredocs, $!, & backgrounding); if VM_HOST_USER's login shell
+  # is not bash (e.g. fish/zsh), parsing them directly would fail. `bash -s`
+  # reads the script verbatim from stdin, immune to the login shell.
+  if output=$(ssh ${SSH_OPTS} "${VM_HOST_USER}@${VM_HOST_ADDR}" bash -s <<<"$*" 2>&1); then
     debug2 "run_on_host output: ${output}"
     echo "${output}"
     return 0
@@ -260,13 +268,17 @@ check_host_deps() {
     fi
   done
 
-  # Check bridge exists
-  debug "Checking bridge ${VM_BRIDGE}..."
-  if run_on_host "ip link show '${VM_BRIDGE}'" >/dev/null 2>&1; then
-    echo "  ✓ bridge ${VM_BRIDGE}"
+  # Check bridge exists (skipped in user-mode-only: VM_BRIDGE empty)
+  if [[ -n "${VM_BRIDGE}" ]]; then
+    debug "Checking bridge ${VM_BRIDGE}..."
+    if run_on_host "ip link show '${VM_BRIDGE}'" >/dev/null 2>&1; then
+      echo "  ✓ bridge ${VM_BRIDGE}"
+    else
+      echo "  ✗ bridge ${VM_BRIDGE} not found"
+      errors=$((errors + 1))
+    fi
   else
-    echo "  ✗ bridge ${VM_BRIDGE} not found"
-    errors=$((errors + 1))
+    echo "  ⇢ user-mode networking (no bridge)"
   fi
 
   if [[ ${errors} -gt 0 ]]; then
@@ -281,10 +293,18 @@ check_host_deps() {
 check_base_image() {
   echo "==> Checking base image on VM_HOST..."
 
-  # Get latest base image path (sorted by modification time)
-  # Image naming: base-ubuntu-zfs-0.1.4.qcow2 (no 'v' prefix)
+  # Honor an explicitly pinned image (e.g. from vm.conf.local).
+  if [[ -n "${VM_BASE_IMAGE:-}" ]]; then
+    echo "  ✓ Using pinned: ${VM_BASE_IMAGE}"
+    return 0
+  fi
+
+  # Get latest base image path (sorted by modification time).
+  # Image naming: base-ubuntu-zfs-0.1.4.qcow2 (no 'v' prefix).
+  # Use the raw ls binary with --color=never: some hosts colorize/alias ls and
+  # embedded ANSI escapes would corrupt the captured path.
   local base_image
-  base_image=$(run_on_host "ls -t '${VM_IMAGE_DIR}/${VM_BASE_IMAGE_NAME}'-*.qcow2 2>/dev/null | head -1" || true)
+  base_image=$(run_on_host "/usr/bin/ls --color=never -t '${VM_IMAGE_DIR}/${VM_BASE_IMAGE_NAME}'-*.qcow2 2>/dev/null | head -1" || true)
 
   if [[ -z "${base_image}" ]]; then
     echo "  ✗ No base image found in ${VM_IMAGE_DIR}"
@@ -368,12 +388,16 @@ USERDATA
         rm -rf \"\${CLOUD_INIT_DIR}\"
     "
 
-  # Setup tap device (namespaced to allow parallel runs)
-  echo "  Setting up tap device ${TAP_DEVICE}..."
-  run_on_host "sudo /usr/bin/ip link delete ${TAP_DEVICE} 2>/dev/null || true"
-  run_on_host "sudo /usr/bin/ip tuntap add dev ${TAP_DEVICE} mode tap user ${VM_HOST_USER}"
-  run_on_host "sudo /usr/bin/ip link set ${TAP_DEVICE} master ${VM_BRIDGE}"
-  run_on_host "sudo /usr/bin/ip link set ${TAP_DEVICE} up"
+  # Setup tap device (namespaced to allow parallel runs).
+  # Skipped in user-mode-only networking (VM_BRIDGE empty) so no host
+  # network interfaces are touched.
+  if [[ -n "${VM_BRIDGE}" ]]; then
+    echo "  Setting up tap device ${TAP_DEVICE}..."
+    run_on_host "sudo /usr/bin/ip link delete ${TAP_DEVICE} 2>/dev/null || true"
+    run_on_host "sudo /usr/bin/ip tuntap add dev ${TAP_DEVICE} mode tap user ${VM_HOST_USER}"
+    run_on_host "sudo /usr/bin/ip link set ${TAP_DEVICE} master ${VM_BRIDGE}"
+    run_on_host "sudo /usr/bin/ip link set ${TAP_DEVICE} up"
+  fi
 
   # Boot QEMU (namespaced VM name for process identification)
   echo "  Starting QEMU..."
@@ -383,6 +407,14 @@ USERDATA
   local user_netdev="user,id=net0"
   if [[ -n "${VM_QEMU_FWD_PORT:-}" ]]; then
     user_netdev="${user_netdev},hostfwd=tcp::${VM_QEMU_FWD_PORT}-:22"
+  fi
+
+  # Second (bridged tap) NIC — only when a bridge is configured. In
+  # user-mode-only networking (VM_BRIDGE empty) the VM boots with just the
+  # user-mode NIC (eth-lan is marked optional in the base image).
+  local tap_netdev=""
+  if [[ -n "${VM_BRIDGE}" ]]; then
+    tap_netdev="-netdev tap,id=net1,ifname=${TAP_DEVICE},script=no,downscript=no -device virtio-net-pci,netdev=net1,mac=52:54:00:00:00:02"
   fi
 
   run_on_host "
@@ -398,8 +430,7 @@ USERDATA
             -drive 'file=${cloud_init_iso},format=raw,if=virtio,readonly=on' \
             -netdev '${user_netdev}' \
             -device 'virtio-net-pci,netdev=net0,mac=52:54:00:00:00:01' \
-            -netdev 'tap,id=net1,ifname=${TAP_DEVICE},script=no,downscript=no' \
-            -device 'virtio-net-pci,netdev=net1,mac=52:54:00:00:00:02' \
+            ${tap_netdev} \
             -nographic \
             -serial mon:stdio \
             > '${qemu_log}' 2>&1 &

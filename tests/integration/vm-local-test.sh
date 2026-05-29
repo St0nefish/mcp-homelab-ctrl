@@ -154,14 +154,22 @@ docker run --rm \
   -w /workspace \
   rust:1-bookworm \
   bash -c '
+    set -euo pipefail
+    # .cargo/config.toml pins linker=clang + -fuse-ld=mold (matches the prod
+    # Dockerfile). Install them so the build matches CI instead of fighting the
+    # target-specific linker override, and so the build FAILS LOUDLY rather than
+    # silently stripping a stale binary.
+    apt-get update -qq && apt-get install -y -qq clang mold >/dev/null
     cargo test --test integration --no-run 2>&1
-    BINARY=$(find target/debug/deps -name "integration-*" ! -name "*.d" -type f -executable | head -1)
+    # Pick the NEWEST integration-* binary so a stale artifact never wins.
+    BINARY=$(find target/debug/deps -name "integration-*" ! -name "*.d" -type f -executable \
+      -printf "%T@ %p\n" | sort -rn | head -1 | cut -d" " -f2-)
     if [ -z "$BINARY" ]; then
       echo "ERROR: integration test binary not found"
       exit 1
     fi
     strip "$BINARY" -o /workspace/integration
-    echo "Built: integration ($(stat -c %s /workspace/integration) bytes)"
+    echo "Built: integration ($(stat -c %s /workspace/integration) bytes) from $BINARY"
   '
 
 # Check if ci-test image needs rebuilding
