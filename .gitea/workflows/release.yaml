@@ -389,7 +389,10 @@ jobs:
 
       - name: Run tests
         run: ./tests/integration/vm-test.sh --compose-test
-        timeout-minutes: 15
+        # 30m: the suite now runs a pre- and post-deploy healthcheck on every
+        # deploy (per-service healthcheck coverage), which pushed it past the
+        # old 15m budget (~16m locally).
+        timeout-minutes: 30
         env:
           DEPLOYER_IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE }}:${{ needs.build.outputs.short_sha }}
           VM_SSH_PRIVATE_KEY: ${{ github.workspace }}/.vm_ssh_keys/id_ed25519

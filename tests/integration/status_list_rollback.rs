@@ -14,16 +14,21 @@ fn deployer_container() -> String {
     format!("deployer-test-{ns}")
 }
 
-/// Run `homelab-deploy <subcommand> ...` inside the deployer container with the
-/// standard SSH flags (key + no-strict-host-check) but WITHOUT --host/--port
-/// overrides — for commands that read the SSH target from deploy.json (status,
-/// list-deployments, rollback).  The vm-node deploy.json already has the correct
-/// host/port for the container-side network.
-fn run_deployer_cmd_no_host_override(args: &[&str]) -> (i32, String, String) {
+/// Run `homelab-deploy <subcommand> ...` inside the deployer container, targeting
+/// the live test VM — for commands that act on a deployed project (status,
+/// list-deployments, rollback).  These must hit the SAME VM the deploys used
+/// (which pass `--host $VM_GUEST_ADDR`), so they see the snapshots/state the
+/// deploys created.  The fixture deploy.json hardcodes `host: localhost`, which
+/// only coincides with the VM under user-mode networking; CI uses bridge
+/// networking with a dynamic VM hostname, so we pass --host/--port explicitly.
+fn run_deployer_cmd_on_vm(args: &[&str]) -> (i32, String, String) {
     let container = deployer_container();
+    let host = std::env::var("VM_GUEST_ADDR").expect("VM_GUEST_ADDR not set");
+    let port = std::env::var("VM_GUEST_PORT").expect("VM_GUEST_PORT not set");
     let mut cmd_args: Vec<String> =
         vec!["exec".to_string(), container, "homelab-deploy".to_string()];
     cmd_args.extend(args.iter().map(|s| s.to_string()));
+    cmd_args.extend(["--host".to_string(), host, "--port".to_string(), port]);
 
     let result = Command::new("docker")
         .args(&cmd_args)
@@ -66,7 +71,7 @@ fn test_status_after_deploy() {
 
     let container_base_dir = format!("{CONTAINER_FIXTURES_DIR}/project-v1");
 
-    let (status, stdout, stderr) = run_deployer_cmd_no_host_override(&[
+    let (status, stdout, stderr) = run_deployer_cmd_on_vm(&[
         "status",
         "vm-node",
         "testapp",
@@ -117,7 +122,7 @@ fn test_status_json_output() {
 
     let container_base_dir = format!("{CONTAINER_FIXTURES_DIR}/project-v1");
 
-    let (status, stdout, stderr) = run_deployer_cmd_no_host_override(&[
+    let (status, stdout, stderr) = run_deployer_cmd_on_vm(&[
         "status",
         "vm-node",
         "testapp",
@@ -213,7 +218,7 @@ fn test_list_deployments_after_multiple_deploys() {
 
     let container_base_dir = format!("{CONTAINER_FIXTURES_DIR}/project-v1");
 
-    let (status, stdout, stderr) = run_deployer_cmd_no_host_override(&[
+    let (status, stdout, stderr) = run_deployer_cmd_on_vm(&[
         "list-deployments",
         "vm-node",
         "testapp",
@@ -295,7 +300,7 @@ fn test_rollback_list_flag() {
 
     let container_base_dir = format!("{CONTAINER_FIXTURES_DIR}/project-v1");
 
-    let (status, stdout, stderr) = run_deployer_cmd_no_host_override(&[
+    let (status, stdout, stderr) = run_deployer_cmd_on_vm(&[
         "rollback",
         "vm-node",
         "testapp",
@@ -405,7 +410,7 @@ fn test_rollback_to_restores_service() {
 
     // Now operator-initiated rollback to the v1 snapshot.
     let container_base_dir = format!("{CONTAINER_FIXTURES_DIR}/project-v1");
-    let (status, stdout, stderr) = run_deployer_cmd_no_host_override(&[
+    let (status, stdout, stderr) = run_deployer_cmd_on_vm(&[
         "rollback",
         "vm-node",
         "testapp",
