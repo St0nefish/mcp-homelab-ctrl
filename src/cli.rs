@@ -724,8 +724,11 @@ pub fn run() -> Result<(), DeployerError> {
                     .as_ref()
                     .map(|s| s.list_snapshots_for_prefix(&prefix))
                     .unwrap_or_default();
-                // Newest first — matches list-deployments convention (#103).
-                snapshots.reverse();
+                // Newest first — sort by timestamp component descending so that
+                // multi-dataset projects (where lexicographic order of full
+                // dataset@suffix strings is NOT chronological) are ordered
+                // correctly (#103).
+                sort_snapshots_newest_first(&mut snapshots);
                 if snapshots.is_empty() {
                     output::log_info(&format!("No snapshots found for {node}/{project}"));
                 } else {
@@ -785,7 +788,7 @@ pub fn run() -> Result<(), DeployerError> {
             // here so it appears for all paths: dry-run, --yes, and
             // interactive.
             let mut snapshots_newest_first = snapshots.clone();
-            snapshots_newest_first.reverse();
+            sort_snapshots_newest_first(&mut snapshots_newest_first);
             let context_block =
                 format_rollback_context(&snapshots_newest_first, &snapshot_id, Utc::now());
             eprintln!("{context_block}");
@@ -822,7 +825,16 @@ pub fn run() -> Result<(), DeployerError> {
                 // inconsistent state — do NOT restart containers.  Surface a
                 // clear recovery message and exit non-zero so the operator
                 // knows exactly what to do next.
-                if let Err(rb_err) = sm.rollback(std::slice::from_ref(&snapshot_id)) {
+                //
+                // F3: When --to is used on a multi-dataset project the caller
+                // provides a single snapshot ID (e.g. `pool/data@deploy-abc-ts`).
+                // All datasets in the project were snapshotted together and share
+                // the same suffix (e.g. `deploy-abc-ts`), so we must roll back
+                // every dataset — not just the one whose full ID was passed.
+                // Split on '@' to get the suffix, then reconstruct IDs for all
+                // configured datasets.
+                let all_ids = build_all_snapshot_ids(&snapshot_id, &project_config);
+                if let Err(rb_err) = sm.rollback(&all_ids) {
                     output::log_error(&format!("Storage rollback failed: {rb_err}"));
                     return Err(DeployerError::Deployment(
                         "Rollback failed for one or more storage backends. \
@@ -1012,8 +1024,10 @@ pub fn run() -> Result<(), DeployerError> {
                 .map(|s| s.list_snapshots_for_prefix(&prefix))
                 .unwrap_or_default();
 
-            // Newest first
-            snapshots.reverse();
+            // Newest first — sort by timestamp component descending so that
+            // multi-dataset projects are ordered correctly (lexicographic order
+            // of full dataset@suffix strings is NOT the same as chronological).
+            sort_snapshots_newest_first(&mut snapshots);
 
             if let Some(n) = limit {
                 snapshots.truncate(n);
@@ -1359,6 +1373,52 @@ fn format_age(secs: i64) -> String {
     format!("{d}d")
 }
 
+/// Sort a list of snapshot IDs newest-first by their embedded timestamp.
+///
+/// Each snapshot name is expected to end with a component of the form
+/// `deploy-<buildid>-<YYYYMMDDTHHmmSS>`.  The timestamp is the substring after
+/// the **last** `-` in the snapshot name (after the `@` separator if present).
+/// Because the format is `YYYYMMDDTHHmmSS`, a plain lexicographic descending
+/// comparison on that substring is equivalent to chronological descending order.
+///
+/// For multi-dataset projects the raw list returned by
+/// `list_snapshots_for_prefix` is ordered lexicographically by full
+/// `dataset@suffix` name, which is NOT the same as chronological order (e.g.
+/// `testpool/testapp@T2` can sort after `testpool/testapp-data@T1`).  This
+/// function extracts the timestamp component and sorts by it so that entries
+/// from all datasets are interleaved newest-first.
+///
+/// Entries whose names contain no parseable timestamp sort last (by full name
+/// as a tiebreaker), so the function never panics on unexpected input.
+fn sort_snapshots_newest_first(snapshots: &mut [String]) {
+    snapshots.sort_by(|a, b| {
+        let ts_a = snapshot_timestamp_key(a);
+        let ts_b = snapshot_timestamp_key(b);
+        // Descending by timestamp; equal timestamps keep deterministic order via
+        // full-name comparison.
+        ts_b.cmp(ts_a).then_with(|| a.cmp(b))
+    });
+}
+
+/// Extract the sort key for newest-first ordering: the timestamp suffix of the
+/// snapshot name, or an empty string when no timestamp is present (sorts last).
+///
+/// A valid timestamp is exactly 15 characters in the form `YYYYMMDDTHHmmSS`.
+/// Anything else (wrong length, no `-` separator, etc.) returns `""` so that
+/// unparseable entries sort last under descending comparison.
+fn snapshot_timestamp_key(snapshot: &str) -> &str {
+    // Strip the dataset path: take only the part after `@` (the snapshot name).
+    let name_part = snapshot.split('@').next_back().unwrap_or(snapshot);
+    // The timestamp is the component after the last `-`.
+    let candidate = name_part.split('-').next_back().unwrap_or("");
+    // Only accept exactly 15-char strings (YYYYMMDDTHHmmSS).
+    if candidate.len() == 15 {
+        candidate
+    } else {
+        ""
+    }
+}
+
 /// Build the snapshot context block that is printed before the rollback
 /// confirmation prompt (issue #257).
 ///
@@ -1390,6 +1450,53 @@ fn format_rollback_context(
         ));
     }
     lines.join("\n")
+}
+
+/// Expand a single snapshot ID into all-dataset snapshot IDs for the project.
+///
+/// When `rollback --to <snapshot_id>` is called, the caller provides one
+/// full snapshot ID (e.g. `pool/data@deploy-abc-12345`).  All datasets in a
+/// project share the same snapshot suffix (created together by `sm.snapshot()`),
+/// so we must roll back every dataset.  This function splits the provided ID on
+/// `@` to extract the suffix and builds `<dataset>@<suffix>` for each
+/// configured dataset.  If the ID contains no `@` (e.g. a directory-backend
+/// path), it is returned as-is in a single-element vec so the existing code
+/// path is unchanged.
+fn build_all_snapshot_ids(
+    snapshot_id: &str,
+    project_config: &crate::config::ProjectConfig,
+) -> Vec<String> {
+    let suffix = match snapshot_id.split_once('@') {
+        Some((_, s)) => s,
+        None => {
+            // No '@': not a dataset@snapshot-style ID; fall back to the
+            // original single-ID behaviour.
+            return vec![snapshot_id.to_string()];
+        }
+    };
+
+    // Collect all dataset names from whichever storage backend is configured.
+    let mut dataset_names: Vec<String> = Vec::new();
+    if let Some(ref zfs) = project_config.zfs {
+        for ds in &zfs.datasets {
+            dataset_names.push(ds.name.clone());
+        }
+    }
+    if let Some(ref btrfs) = project_config.btrfs {
+        for sv in &btrfs.subvolumes {
+            dataset_names.push(sv.path.clone());
+        }
+    }
+
+    if dataset_names.is_empty() {
+        // Directory backend or unknown — keep the original single ID.
+        return vec![snapshot_id.to_string()];
+    }
+
+    dataset_names
+        .into_iter()
+        .map(|ds| format!("{ds}@{suffix}"))
+        .collect()
 }
 
 #[cfg(test)]
@@ -2197,6 +2304,77 @@ mod tests {
     }
 
     // =========================================================================
+    // sort_snapshots_newest_first — multi-dataset ordering
+    // =========================================================================
+
+    /// Two datasets × two timestamps.  After sorting, the two newest-timestamp
+    /// entries (T2) must appear before the two oldest-timestamp (T1) entries,
+    /// regardless of dataset name order.
+    #[test]
+    fn sort_snapshots_newest_first_multi_dataset() {
+        // Simulate a project with two datasets: testpool/testapp and
+        // testpool/testapp-data.  Two deploys produce timestamps T1 < T2.
+        // The raw list (lexicographic by full dataset@suffix) would be:
+        //   testpool/testapp@deploy-unknown-20260101T000000       (T1, dataset A)
+        //   testpool/testapp@deploy-unknown-20260102T000000       (T2, dataset A)
+        //   testpool/testapp-data@deploy-unknown-20260101T000000  (T1, dataset B)
+        //   testpool/testapp-data@deploy-unknown-20260102T000000  (T2, dataset B)
+        // After newest-first sort the T2 entries must precede the T1 entries.
+        let mut snaps = vec![
+            "testpool/testapp@deploy-unknown-20260101T000000".to_string(),
+            "testpool/testapp@deploy-unknown-20260102T000000".to_string(),
+            "testpool/testapp-data@deploy-unknown-20260101T000000".to_string(),
+            "testpool/testapp-data@deploy-unknown-20260102T000000".to_string(),
+        ];
+        sort_snapshots_newest_first(&mut snaps);
+
+        // The first two entries must both have the newer timestamp.
+        let first_ts: Vec<&str> = snaps[..2]
+            .iter()
+            .map(|s| snapshot_timestamp_key(s))
+            .collect();
+        let last_ts: Vec<&str> = snaps[2..]
+            .iter()
+            .map(|s| snapshot_timestamp_key(s))
+            .collect();
+        for ts in &first_ts {
+            assert_eq!(*ts, "20260102T000000", "first half should be T2: {snaps:?}");
+        }
+        for ts in &last_ts {
+            assert_eq!(
+                *ts, "20260101T000000",
+                "second half should be T1: {snaps:?}"
+            );
+        }
+    }
+
+    /// Entries with no parseable timestamp sort last without panicking.
+    #[test]
+    fn sort_snapshots_newest_first_no_timestamp_sorts_last() {
+        let mut snaps = vec![
+            "pool/app@deploy-unknown-20260101T000000".to_string(),
+            "directory-backend-path".to_string(),
+            "pool/app@deploy-unknown-20260102T000000".to_string(),
+        ];
+        sort_snapshots_newest_first(&mut snaps);
+        // The timestamped entries come first; "directory-backend-path" has no
+        // recognisable timestamp (its last `-` component isn't 15 chars) so it
+        // sorts last.
+        assert!(
+            snaps[0].contains("20260102T000000"),
+            "newest timestamp should be first: {snaps:?}"
+        );
+        assert!(
+            snaps[1].contains("20260101T000000"),
+            "older timestamp should be second: {snaps:?}"
+        );
+        assert_eq!(
+            snaps[2], "directory-backend-path",
+            "no-timestamp entry should be last: {snaps:?}"
+        );
+    }
+
+    // =========================================================================
     // #83: rollback --to validation against known snapshot list
     // =========================================================================
 
@@ -2831,5 +3009,97 @@ mod tests {
             msg.contains("Permission denied"),
             "error should include the stderr text, got: {msg}"
         );
+    }
+
+    // =========================================================================
+    // build_all_snapshot_ids
+    // =========================================================================
+
+    use crate::config::{DatasetConfig, SnapshotRetentionConfig, ZfsConfig};
+    use std::collections::HashMap;
+
+    fn make_zfs_project(dataset_names: &[&str]) -> crate::config::ProjectConfig {
+        let datasets = dataset_names
+            .iter()
+            .map(|&n| DatasetConfig {
+                name: n.to_string(),
+                mountpoint: format!("/{n}"),
+                owner: "deploy".into(),
+                group: "deploy".into(),
+                properties: HashMap::new(),
+            })
+            .collect();
+        crate::config::ProjectConfig {
+            enabled: true,
+            sync_only: false,
+            pull: true,
+            path: "/opt/test".into(),
+            priority: 1,
+            services: vec![],
+            zfs: Some(ZfsConfig {
+                datasets,
+                snapshots: SnapshotRetentionConfig::default(),
+            }),
+            btrfs: None,
+            directories: None,
+            files: vec![],
+            healthcheck: None,
+            healthchecks: None,
+            version: None,
+        }
+    }
+
+    #[test]
+    fn build_all_snapshot_ids_single_dataset_returns_same_id() {
+        let cfg = make_zfs_project(&["tank/app"]);
+        let ids = build_all_snapshot_ids("tank/app@deploy-abc-123", &cfg);
+        assert_eq!(ids, vec!["tank/app@deploy-abc-123"]);
+    }
+
+    #[test]
+    fn build_all_snapshot_ids_multi_dataset_expands_all() {
+        let cfg = make_zfs_project(&["tank/data1", "tank/data2", "tank/data3"]);
+        // User passes the ID for just one dataset.
+        let ids = build_all_snapshot_ids("tank/data1@deploy-abc-123", &cfg);
+        let mut sorted = ids.clone();
+        sorted.sort();
+        assert_eq!(
+            sorted,
+            vec![
+                "tank/data1@deploy-abc-123",
+                "tank/data2@deploy-abc-123",
+                "tank/data3@deploy-abc-123",
+            ]
+        );
+    }
+
+    #[test]
+    fn build_all_snapshot_ids_no_at_sign_returns_original() {
+        let cfg = make_zfs_project(&["tank/data"]);
+        // A snapshot ID without '@' (e.g. directory backend) is returned as-is.
+        let ids = build_all_snapshot_ids("some-snapshot-no-at", &cfg);
+        assert_eq!(ids, vec!["some-snapshot-no-at"]);
+    }
+
+    #[test]
+    fn build_all_snapshot_ids_empty_datasets_falls_back_to_original() {
+        // No ZFS/btrfs datasets configured (directory backend project).
+        let cfg = crate::config::ProjectConfig {
+            enabled: true,
+            sync_only: false,
+            pull: true,
+            path: "/opt/test".into(),
+            priority: 1,
+            services: vec![],
+            zfs: None,
+            btrfs: None,
+            directories: None,
+            files: vec![],
+            healthcheck: None,
+            healthchecks: None,
+            version: None,
+        };
+        let ids = build_all_snapshot_ids("somepool/data@deploy-abc-123", &cfg);
+        assert_eq!(ids, vec!["somepool/data@deploy-abc-123"]);
     }
 }

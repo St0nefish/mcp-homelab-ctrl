@@ -230,7 +230,11 @@ fn test_list_deployments_after_multiple_deploys() {
     );
 
     // Must list at least 2 snapshots.
-    let lines: Vec<&str> = stdout.lines().filter(|l| !l.trim().is_empty()).collect();
+    // Skip blank lines and the `# newest first` header comment.
+    let lines: Vec<&str> = stdout
+        .lines()
+        .filter(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#'))
+        .collect();
     assert!(
         lines.len() >= 2,
         "Expected at least 2 snapshots after 2 deploys, got {}: {}",
@@ -246,14 +250,18 @@ fn test_list_deployments_after_multiple_deploys() {
         );
     }
 
-    // Newest-first: the first line should sort after the last line lexicographically
-    // (snapshot names encode timestamp, so lexicographic order == chronological order).
+    // Newest-first: compare the TIMESTAMP component (substring after the last '-'
+    // in each snapshot name, format YYYYMMDDTHHmmSS).  Full-string comparison
+    // is wrong for multi-dataset projects because `dataset@suffix` lexicographic
+    // order is NOT chronological when dataset names differ.
     if lines.len() >= 2 {
         let first = lines[0];
         let last = lines[lines.len() - 1];
+        let first_ts = first.rsplit('-').next().unwrap_or("");
+        let last_ts = last.rsplit('-').next().unwrap_or("");
         assert!(
-            first >= last,
-            "list-deployments should list newest-first: first={first}, last={last}"
+            first_ts >= last_ts,
+            "list-deployments should list newest-first: first_ts={first_ts} (from {first}), last_ts={last_ts} (from {last})"
         );
     }
 }
@@ -344,23 +352,10 @@ fn test_rollback_to_restores_service() {
         r.stdout
     );
 
-    // Record the v1 snapshot name via ZFS directly.
-    let r = ssh(
-        vm,
-        &format!(
-            "sudo zfs list -t snapshot -H -o name {}/testapp-data | tail -1",
-            pool.name
-        ),
-    );
-    let v1_snapshot = r.stdout.trim().to_string();
-    assert!(!v1_snapshot.is_empty(), "No snapshot after v1 deploy");
-    assert!(
-        v1_snapshot.contains("deploy-"),
-        "Snapshot should have deploy- prefix: {v1_snapshot}"
-    );
-
     // Write a marker file into the ZFS dataset so we can confirm rollback
-    // restores data state.
+    // restores data state.  This is written BEFORE the v2 deploy so that the
+    // pre-v2 snapshot (taken at the START of the v2 deploy) captures both the
+    // v1 files and this marker.
     ssh(
         vm,
         &format!(
@@ -384,6 +379,28 @@ fn test_rollback_to_restores_service() {
         r.stdout.contains("Version 2"),
         "v2 not serving after v2 deploy: {}",
         r.stdout
+    );
+
+    // Record the snapshot to roll back to.  Snapshots are taken PRE-deploy (a
+    // safety capture of the dataset state BEFORE the deployer overwrites it).
+    // After the v2 deploy, testapp-data has two snapshots:
+    //   1. pre-v1 snapshot (empty dataset, taken before v1 synced files)
+    //   2. pre-v2 snapshot (= v1 files + marker, taken before v2 synced files)
+    //                                                        ← this is the one we want
+    // `tail -1` returns the newest (pre-v2) snapshot, which captures the v1 state.
+    // Rolling back to it restores v1 code and data correctly.
+    let r = ssh(
+        vm,
+        &format!(
+            "sudo zfs list -t snapshot -H -o name {}/testapp-data | tail -1",
+            pool.name
+        ),
+    );
+    let v1_snapshot = r.stdout.trim().to_string();
+    assert!(!v1_snapshot.is_empty(), "No snapshot found after v2 deploy");
+    assert!(
+        v1_snapshot.contains("deploy-"),
+        "Snapshot should have deploy- prefix: {v1_snapshot}"
     );
 
     // Now operator-initiated rollback to the v1 snapshot.
@@ -429,8 +446,9 @@ fn test_rollback_to_restores_service() {
         r.stdout
     );
 
-    // Verify the ZFS dataset was rolled back: marker file should no longer
-    // exist (it was written after the v1 snapshot was taken).
+    // Verify the ZFS dataset was rolled back to the pre-v2 snapshot: the marker
+    // file was written BEFORE the v2 deploy, so the pre-v2 snapshot captured it.
+    // After rollback it should be present, confirming data state was restored.
     let r = ssh(
         vm,
         &format!(
@@ -439,8 +457,8 @@ fn test_rollback_to_restores_service() {
         ),
     );
     assert!(
-        r.stdout.trim() == "gone",
-        "Marker file should be gone after ZFS rollback to v1 snapshot\ngot: {}",
+        r.stdout.trim() == "exists",
+        "Marker file should be restored after ZFS rollback to pre-v2 snapshot\ngot: {}",
         r.stdout
     );
 }

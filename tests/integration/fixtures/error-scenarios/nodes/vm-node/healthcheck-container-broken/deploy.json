@@ -14,7 +14,7 @@
     ]
   },
   "healthcheck": {
-    "type": "container",
+    "type": "sidecar",
     "image": "alpine:3.21",
     "command": "exit 1",
     "timeout": 10,

@@ -103,6 +103,7 @@ mod tests {
             directories: None,
             files: vec![],
             healthcheck: None,
+            healthchecks: None,
             version: None,
         };
 

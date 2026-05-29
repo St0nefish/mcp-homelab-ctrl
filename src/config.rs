@@ -478,6 +478,8 @@ pub struct DockerHealthcheck {
     pub timeout: u64,
     #[serde(default = "default_interval_2")]
     pub interval: u64,
+    #[serde(default)]
+    pub service: Option<String>,
 }
 
 fn default_timeout_60() -> u64 {
@@ -489,7 +491,7 @@ fn default_interval_2() -> u64 {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ContainerHealthcheck {
+pub struct SidecarHealthcheck {
     pub image: String,
     pub command: String,
     pub network: Option<String>,
@@ -501,6 +503,8 @@ pub struct ContainerHealthcheck {
     pub interval: u64,
     #[serde(default)]
     pub start_period: u64,
+    #[serde(default)]
+    pub service: Option<String>,
 }
 
 fn default_timeout_30() -> u64 {
@@ -512,7 +516,7 @@ fn default_retries_1() -> u32 {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct CommandHealthcheck {
+pub struct CommandHostHealthcheck {
     pub command: String,
     #[serde(default = "default_timeout_30")]
     pub timeout: u64,
@@ -522,11 +526,13 @@ pub struct CommandHealthcheck {
     pub interval: u64,
     #[serde(default)]
     pub start_period: u64,
+    #[serde(default)]
+    pub service: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct CommandSshHealthcheck {
+pub struct CommandContainerHealthcheck {
     pub command: String,
     #[serde(default = "default_timeout_30")]
     pub timeout: u64,
@@ -536,18 +542,30 @@ pub struct CommandSshHealthcheck {
     pub interval: u64,
     #[serde(default)]
     pub start_period: u64,
+    #[serde(default)]
+    pub service: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
 pub enum HealthcheckConfig {
     Docker(DockerHealthcheck),
-    Container(ContainerHealthcheck),
-    Command(CommandHealthcheck),
-    CommandSsh(CommandSshHealthcheck),
+    Sidecar(SidecarHealthcheck),
+    CommandHost(CommandHostHealthcheck),
+    CommandContainer(CommandContainerHealthcheck),
 }
 
 impl HealthcheckConfig {
+    /// Return the per-entry `service` field, if set.
+    pub fn service(&self) -> Option<&str> {
+        match self {
+            HealthcheckConfig::Docker(hc) => hc.service.as_deref(),
+            HealthcheckConfig::Sidecar(hc) => hc.service.as_deref(),
+            HealthcheckConfig::CommandHost(hc) => hc.service.as_deref(),
+            HealthcheckConfig::CommandContainer(hc) => hc.service.as_deref(),
+        }
+    }
+
     /// Validate that timing fields are at least 1 (zero values cause busy-poll or instant-fail).
     pub fn validate(&self) -> Result<(), DeployerError> {
         match self {
@@ -564,7 +582,7 @@ impl HealthcheckConfig {
                     );
                 }
             }
-            HealthcheckConfig::Container(hc) => {
+            HealthcheckConfig::Sidecar(hc) => {
                 if hc.interval < 1 {
                     return Err(ConfigError::Validation(
                         "healthcheck.interval must be >= 1".into(),
@@ -592,7 +610,7 @@ impl HealthcheckConfig {
                     .into());
                 }
             }
-            HealthcheckConfig::Command(hc) => {
+            HealthcheckConfig::CommandHost(hc) => {
                 if hc.interval < 1 {
                     return Err(ConfigError::Validation(
                         "healthcheck.interval must be >= 1".into(),
@@ -620,7 +638,7 @@ impl HealthcheckConfig {
                     .into());
                 }
             }
-            HealthcheckConfig::CommandSsh(hc) => {
+            HealthcheckConfig::CommandContainer(hc) => {
                 if hc.interval < 1 {
                     return Err(ConfigError::Validation(
                         "healthcheck.interval must be >= 1".into(),
@@ -645,6 +663,15 @@ impl HealthcheckConfig {
                          — otherwise the deadline expires before the first probe.",
                         hc.start_period, hc.timeout
                     ))
+                    .into());
+                }
+                // command-container always requires a service (it must exec into one).
+                if hc.service.is_none() {
+                    return Err(ConfigError::Validation(
+                        "healthcheck type 'command-container' requires a 'service' field \
+                         (the compose service to exec the command in)"
+                            .into(),
+                    )
                     .into());
                 }
             }
@@ -718,6 +745,8 @@ pub struct ProjectConfig {
     #[serde(default)]
     pub files: Vec<FilePermissionConfig>,
     pub healthcheck: Option<HealthcheckConfig>,
+    #[serde(default)]
+    pub healthchecks: Option<Vec<HealthcheckConfig>>,
     /// Schema version for forward compatibility.  When `None`, a deprecation
     /// warning is emitted; when present must be `1` (future versions may add
     /// stricter checks).
@@ -822,9 +851,27 @@ impl ProjectConfig {
             f.validate()?;
         }
 
-        // --- healthcheck ---
+        // --- healthcheck / healthchecks ---
+        if self.healthcheck.is_some() && self.healthchecks.is_some() {
+            return Err(ConfigError::Validation(
+                "'healthcheck' and 'healthchecks' are mutually exclusive; use one or the other"
+                    .into(),
+            )
+            .into());
+        }
         if let Some(ref hc) = self.healthcheck {
             hc.validate()?;
+        }
+        if let Some(ref hcs) = self.healthchecks {
+            for (i, hc) in hcs.iter().enumerate() {
+                if hc.service().is_none() {
+                    return Err(ConfigError::Validation(format!(
+                        "healthchecks[{i}] must have a 'service' field when using the list form"
+                    ))
+                    .into());
+                }
+                hc.validate()?;
+            }
         }
 
         Ok(())
@@ -901,13 +948,13 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_container_healthcheck() {
+    fn test_parse_sidecar_healthcheck() {
         let json = r#"{
             "enabled": true,
             "path": "/tmp/test",
             "directories": { "paths": [{ "path": "/tmp/test", "owner": "deploy", "group": "deploy" }] },
             "healthcheck": {
-                "type": "container",
+                "type": "sidecar",
                 "image": "curlimages/curl:8.11.0",
                 "command": "curl -sf http://app:8080/health",
                 "network": "app_default",
@@ -919,36 +966,36 @@ mod tests {
         }"#;
         let config: ProjectConfig = serde_json::from_str(json).unwrap();
         match config.healthcheck.as_ref().unwrap() {
-            HealthcheckConfig::Container(hc) => {
+            HealthcheckConfig::Sidecar(hc) => {
                 assert_eq!(hc.image, "curlimages/curl:8.11.0");
                 assert_eq!(hc.retries, 3);
                 assert_eq!(hc.start_period, 5);
                 assert_eq!(hc.network.as_deref(), Some("app_default"));
             }
-            _ => panic!("Expected Container healthcheck"),
+            _ => panic!("Expected Sidecar healthcheck"),
         }
     }
 
     #[test]
-    fn test_parse_command_ssh_healthcheck() {
+    fn test_parse_command_host_healthcheck() {
         let json = r#"{
             "enabled": true,
             "path": "/opt/test",
             "directories": { "paths": [{ "path": "/opt/test", "owner": "deploy", "group": "deploy" }] },
             "healthcheck": {
-                "type": "command-ssh",
+                "type": "command-host",
                 "command": "curl -sf http://localhost:8082/",
                 "timeout": 30
             }
         }"#;
         let config: ProjectConfig = serde_json::from_str(json).unwrap();
         match config.healthcheck.as_ref().unwrap() {
-            HealthcheckConfig::CommandSsh(hc) => {
+            HealthcheckConfig::CommandHost(hc) => {
                 assert_eq!(hc.command, "curl -sf http://localhost:8082/");
                 assert_eq!(hc.timeout, 30);
                 assert_eq!(hc.retries, 1); // default
             }
-            _ => panic!("Expected CommandSsh healthcheck"),
+            _ => panic!("Expected CommandHost healthcheck"),
         }
     }
 
@@ -1124,6 +1171,7 @@ mod tests {
         assert!(config.services.is_empty());
         assert!(config.files.is_empty());
         assert!(config.healthcheck.is_none());
+        assert!(config.healthchecks.is_none());
     }
 
     // --- Priority validation ---
@@ -1256,52 +1304,53 @@ mod tests {
     }
 
     #[test]
-    fn test_healthcheck_discriminator_container() {
+    fn test_healthcheck_discriminator_sidecar() {
         let json = r#"{
             "path": "/opt/test",
             "healthcheck": {
-                "type": "container",
+                "type": "sidecar",
                 "image": "alpine:latest",
                 "command": "wget -q http://localhost/health"
             }
         }"#;
         let config: ProjectConfig = serde_json::from_str(json).unwrap();
         match config.healthcheck.as_ref().unwrap() {
-            HealthcheckConfig::Container(hc) => {
+            HealthcheckConfig::Sidecar(hc) => {
                 assert_eq!(hc.image, "alpine:latest");
                 assert_eq!(hc.command, "wget -q http://localhost/health");
             }
-            _ => panic!("Expected Container variant"),
+            _ => panic!("Expected Sidecar variant"),
         }
     }
 
     #[test]
-    fn test_healthcheck_discriminator_command() {
+    fn test_healthcheck_discriminator_command_host() {
         let json = r#"{
             "path": "/opt/test",
-            "healthcheck": { "type": "command", "command": "true" }
+            "healthcheck": { "type": "command-host", "command": "systemctl is-active myapp" }
         }"#;
         let config: ProjectConfig = serde_json::from_str(json).unwrap();
         match config.healthcheck.as_ref().unwrap() {
-            HealthcheckConfig::Command(hc) => {
-                assert_eq!(hc.command, "true");
-            }
-            _ => panic!("Expected Command variant"),
-        }
-    }
-
-    #[test]
-    fn test_healthcheck_discriminator_command_ssh() {
-        let json = r#"{
-            "path": "/opt/test",
-            "healthcheck": { "type": "command-ssh", "command": "systemctl is-active myapp" }
-        }"#;
-        let config: ProjectConfig = serde_json::from_str(json).unwrap();
-        match config.healthcheck.as_ref().unwrap() {
-            HealthcheckConfig::CommandSsh(hc) => {
+            HealthcheckConfig::CommandHost(hc) => {
                 assert_eq!(hc.command, "systemctl is-active myapp");
             }
-            _ => panic!("Expected CommandSsh variant"),
+            _ => panic!("Expected CommandHost variant"),
+        }
+    }
+
+    #[test]
+    fn test_healthcheck_discriminator_command_container() {
+        let json = r#"{
+            "path": "/opt/test",
+            "healthcheck": { "type": "command-container", "command": "wget -q http://localhost/health", "service": "app" }
+        }"#;
+        let config: ProjectConfig = serde_json::from_str(json).unwrap();
+        match config.healthcheck.as_ref().unwrap() {
+            HealthcheckConfig::CommandContainer(hc) => {
+                assert_eq!(hc.command, "wget -q http://localhost/health");
+                assert_eq!(hc.service.as_deref(), Some("app"));
+            }
+            _ => panic!("Expected CommandContainer variant"),
         }
     }
 
@@ -1361,19 +1410,20 @@ mod tests {
     }
 
     #[test]
-    fn test_command_healthcheck_defaults() {
+    fn test_command_container_healthcheck_defaults() {
         let json = r#"{
             "path": "/opt/test",
-            "healthcheck": { "type": "command", "command": "ping" }
+            "healthcheck": { "type": "command-container", "command": "ping", "service": "app" }
         }"#;
         let config: ProjectConfig = serde_json::from_str(json).unwrap();
         match config.healthcheck.as_ref().unwrap() {
-            HealthcheckConfig::Command(hc) => {
+            HealthcheckConfig::CommandContainer(hc) => {
                 assert_eq!(hc.retries, 1);
                 assert_eq!(hc.interval, 2);
                 assert_eq!(hc.start_period, 0);
+                assert_eq!(hc.service.as_deref(), Some("app"));
             }
-            _ => panic!("Expected Command variant"),
+            _ => panic!("Expected CommandContainer variant"),
         }
     }
 
@@ -2621,6 +2671,7 @@ mod tests {
         let hc = HealthcheckConfig::Docker(DockerHealthcheck {
             timeout: 60,
             interval: 0,
+            service: None,
         });
         let err = hc.validate().unwrap_err().to_string();
         assert!(
@@ -2634,6 +2685,7 @@ mod tests {
         let hc = HealthcheckConfig::Docker(DockerHealthcheck {
             timeout: 0,
             interval: 2,
+            service: None,
         });
         let err = hc.validate().unwrap_err().to_string();
         assert!(
@@ -2643,8 +2695,8 @@ mod tests {
     }
 
     #[test]
-    fn test_healthcheck_container_interval_zero_is_invalid() {
-        let hc = HealthcheckConfig::Container(ContainerHealthcheck {
+    fn test_healthcheck_sidecar_interval_zero_is_invalid() {
+        let hc = HealthcheckConfig::Sidecar(SidecarHealthcheck {
             image: "alpine".to_string(),
             command: "true".to_string(),
             network: None,
@@ -2652,6 +2704,7 @@ mod tests {
             retries: 1,
             interval: 0,
             start_period: 0,
+            service: None,
         });
         let err = hc.validate().unwrap_err().to_string();
         assert!(
@@ -2661,8 +2714,8 @@ mod tests {
     }
 
     #[test]
-    fn test_healthcheck_container_timeout_zero_is_invalid() {
-        let hc = HealthcheckConfig::Container(ContainerHealthcheck {
+    fn test_healthcheck_sidecar_timeout_zero_is_invalid() {
+        let hc = HealthcheckConfig::Sidecar(SidecarHealthcheck {
             image: "alpine".to_string(),
             command: "true".to_string(),
             network: None,
@@ -2670,6 +2723,7 @@ mod tests {
             retries: 1,
             interval: 2,
             start_period: 0,
+            service: None,
         });
         let err = hc.validate().unwrap_err().to_string();
         assert!(
@@ -2679,8 +2733,8 @@ mod tests {
     }
 
     #[test]
-    fn test_healthcheck_container_retries_zero_is_invalid() {
-        let hc = HealthcheckConfig::Container(ContainerHealthcheck {
+    fn test_healthcheck_sidecar_retries_zero_is_invalid() {
+        let hc = HealthcheckConfig::Sidecar(SidecarHealthcheck {
             image: "alpine".to_string(),
             command: "true".to_string(),
             network: None,
@@ -2688,6 +2742,7 @@ mod tests {
             retries: 0,
             interval: 2,
             start_period: 0,
+            service: None,
         });
         let err = hc.validate().unwrap_err().to_string();
         assert!(
@@ -2697,13 +2752,14 @@ mod tests {
     }
 
     #[test]
-    fn test_healthcheck_command_interval_zero_is_invalid() {
-        let hc = HealthcheckConfig::Command(CommandHealthcheck {
+    fn test_healthcheck_command_host_interval_zero_is_invalid() {
+        let hc = HealthcheckConfig::CommandHost(CommandHostHealthcheck {
             command: "true".to_string(),
             timeout: 30,
             retries: 1,
             interval: 0,
             start_period: 0,
+            service: None,
         });
         let err = hc.validate().unwrap_err().to_string();
         assert!(
@@ -2713,13 +2769,14 @@ mod tests {
     }
 
     #[test]
-    fn test_healthcheck_command_timeout_zero_is_invalid() {
-        let hc = HealthcheckConfig::Command(CommandHealthcheck {
+    fn test_healthcheck_command_host_timeout_zero_is_invalid() {
+        let hc = HealthcheckConfig::CommandHost(CommandHostHealthcheck {
             command: "true".to_string(),
             timeout: 0,
             retries: 1,
             interval: 2,
             start_period: 0,
+            service: None,
         });
         let err = hc.validate().unwrap_err().to_string();
         assert!(
@@ -2729,13 +2786,14 @@ mod tests {
     }
 
     #[test]
-    fn test_healthcheck_command_retries_zero_is_invalid() {
-        let hc = HealthcheckConfig::Command(CommandHealthcheck {
+    fn test_healthcheck_command_host_retries_zero_is_invalid() {
+        let hc = HealthcheckConfig::CommandHost(CommandHostHealthcheck {
             command: "true".to_string(),
             timeout: 30,
             retries: 0,
             interval: 2,
             start_period: 0,
+            service: None,
         });
         let err = hc.validate().unwrap_err().to_string();
         assert!(
@@ -2745,13 +2803,14 @@ mod tests {
     }
 
     #[test]
-    fn test_healthcheck_command_ssh_interval_zero_is_invalid() {
-        let hc = HealthcheckConfig::CommandSsh(CommandSshHealthcheck {
+    fn test_healthcheck_command_container_interval_zero_is_invalid() {
+        let hc = HealthcheckConfig::CommandContainer(CommandContainerHealthcheck {
             command: "true".to_string(),
             timeout: 30,
             retries: 1,
             interval: 0,
             start_period: 0,
+            service: Some("app".to_string()),
         });
         let err = hc.validate().unwrap_err().to_string();
         assert!(
@@ -2761,13 +2820,14 @@ mod tests {
     }
 
     #[test]
-    fn test_healthcheck_command_ssh_timeout_zero_is_invalid() {
-        let hc = HealthcheckConfig::CommandSsh(CommandSshHealthcheck {
+    fn test_healthcheck_command_container_timeout_zero_is_invalid() {
+        let hc = HealthcheckConfig::CommandContainer(CommandContainerHealthcheck {
             command: "true".to_string(),
             timeout: 0,
             retries: 1,
             interval: 2,
             start_period: 0,
+            service: Some("app".to_string()),
         });
         let err = hc.validate().unwrap_err().to_string();
         assert!(
@@ -2777,18 +2837,36 @@ mod tests {
     }
 
     #[test]
-    fn test_healthcheck_command_ssh_retries_zero_is_invalid() {
-        let hc = HealthcheckConfig::CommandSsh(CommandSshHealthcheck {
+    fn test_healthcheck_command_container_retries_zero_is_invalid() {
+        let hc = HealthcheckConfig::CommandContainer(CommandContainerHealthcheck {
             command: "true".to_string(),
             timeout: 30,
             retries: 0,
             interval: 2,
             start_period: 0,
+            service: Some("app".to_string()),
         });
         let err = hc.validate().unwrap_err().to_string();
         assert!(
             err.contains("retries"),
             "error should mention 'retries': {err}"
+        );
+    }
+
+    #[test]
+    fn test_healthcheck_command_container_service_required() {
+        let hc = HealthcheckConfig::CommandContainer(CommandContainerHealthcheck {
+            command: "true".to_string(),
+            timeout: 30,
+            retries: 1,
+            interval: 2,
+            start_period: 0,
+            service: None,
+        });
+        let err = hc.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("service"),
+            "error should mention 'service': {err}"
         );
     }
 
@@ -2967,13 +3045,14 @@ mod tests {
     // --- #232: start_period must be < timeout for non-Docker healthchecks ----
 
     #[test]
-    fn test_command_hc_start_period_equal_timeout_is_invalid() {
-        let hc = HealthcheckConfig::Command(CommandHealthcheck {
+    fn test_command_host_hc_start_period_equal_timeout_is_invalid() {
+        let hc = HealthcheckConfig::CommandHost(CommandHostHealthcheck {
             command: "true".into(),
             timeout: 30,
             retries: 1,
             interval: 1,
             start_period: 30,
+            service: None,
         });
         let err = hc.validate().unwrap_err().to_string();
         assert!(
@@ -2987,44 +3066,47 @@ mod tests {
     }
 
     #[test]
-    fn test_command_hc_start_period_greater_than_timeout_is_invalid() {
-        let hc = HealthcheckConfig::Command(CommandHealthcheck {
+    fn test_command_host_hc_start_period_greater_than_timeout_is_invalid() {
+        let hc = HealthcheckConfig::CommandHost(CommandHostHealthcheck {
             command: "true".into(),
             timeout: 30,
             retries: 1,
             interval: 1,
             start_period: 60,
+            service: None,
         });
         assert!(hc.validate().is_err());
     }
 
     #[test]
-    fn test_command_hc_start_period_less_than_timeout_is_valid() {
-        let hc = HealthcheckConfig::Command(CommandHealthcheck {
+    fn test_command_host_hc_start_period_less_than_timeout_is_valid() {
+        let hc = HealthcheckConfig::CommandHost(CommandHostHealthcheck {
             command: "true".into(),
             timeout: 30,
             retries: 1,
             interval: 1,
             start_period: 5,
+            service: None,
         });
         assert!(hc.validate().is_ok());
     }
 
     #[test]
-    fn test_command_hc_start_period_zero_is_valid() {
-        let hc = HealthcheckConfig::Command(CommandHealthcheck {
+    fn test_command_host_hc_start_period_zero_is_valid() {
+        let hc = HealthcheckConfig::CommandHost(CommandHostHealthcheck {
             command: "true".into(),
             timeout: 30,
             retries: 1,
             interval: 1,
             start_period: 0,
+            service: None,
         });
         assert!(hc.validate().is_ok());
     }
 
     #[test]
-    fn test_container_hc_start_period_equal_timeout_is_invalid() {
-        let hc = HealthcheckConfig::Container(ContainerHealthcheck {
+    fn test_sidecar_hc_start_period_equal_timeout_is_invalid() {
+        let hc = HealthcheckConfig::Sidecar(SidecarHealthcheck {
             image: "alpine".into(),
             command: "true".into(),
             network: None,
@@ -3032,6 +3114,7 @@ mod tests {
             retries: 1,
             interval: 1,
             start_period: 30,
+            service: None,
         });
         let err = hc.validate().unwrap_err().to_string();
         assert!(
@@ -3041,19 +3124,65 @@ mod tests {
     }
 
     #[test]
-    fn test_command_ssh_hc_start_period_equal_timeout_is_invalid() {
-        let hc = HealthcheckConfig::CommandSsh(CommandSshHealthcheck {
+    fn test_command_container_hc_start_period_equal_timeout_is_invalid() {
+        let hc = HealthcheckConfig::CommandContainer(CommandContainerHealthcheck {
             command: "true".into(),
             timeout: 30,
             retries: 1,
             interval: 1,
             start_period: 30,
+            service: Some("app".into()),
         });
         let err = hc.validate().unwrap_err().to_string();
         assert!(
             err.contains("start_period"),
             "error should mention 'start_period': {err}"
         );
+    }
+
+    #[test]
+    fn test_healthcheck_and_healthchecks_mutually_exclusive() {
+        let json = r#"{
+            "path": "/opt/test",
+            "healthcheck": { "type": "docker" },
+            "healthchecks": [{ "type": "docker", "service": "app" }]
+        }"#;
+        let config: ProjectConfig = serde_json::from_str(json).unwrap();
+        let err = config.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("mutually exclusive") || err.contains("healthcheck"),
+            "error should mention mutual exclusion: {err}"
+        );
+    }
+
+    #[test]
+    fn test_healthchecks_list_requires_service_on_each_entry() {
+        let json = r#"{
+            "path": "/opt/test",
+            "healthchecks": [
+                { "type": "docker", "service": "app" },
+                { "type": "docker" }
+            ]
+        }"#;
+        let config: ProjectConfig = serde_json::from_str(json).unwrap();
+        let err = config.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("service"),
+            "error should mention 'service' requirement: {err}"
+        );
+    }
+
+    #[test]
+    fn test_healthchecks_list_valid_passes() {
+        let json = r#"{
+            "path": "/opt/test",
+            "healthchecks": [
+                { "type": "docker", "service": "web" },
+                { "type": "command-host", "command": "true", "service": "worker" }
+            ]
+        }"#;
+        let config: ProjectConfig = serde_json::from_str(json).unwrap();
+        assert!(config.validate().is_ok());
     }
 
     // --- is_valid_zfs_property_key ---

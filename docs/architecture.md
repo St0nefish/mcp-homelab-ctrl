@@ -30,11 +30,11 @@ src/
 │   ├── btrfs.rs        # Btrfs subvolume/snapshot management
 │   └── directory.rs    # Plain directory support
 ├── healthcheck/
-│   ├── mod.rs          # Healthcheck trait + factory
-│   ├── docker_hc.rs    # Docker HEALTHCHECK
-│   ├── container_hc.rs # Sidecar container check
-│   ├── command_hc.rs   # Local command check
-│   └── command_ssh_hc.rs # Remote SSH command check
+│   ├── mod.rs                  # Healthcheck trait + factory
+│   ├── docker_hc.rs            # Docker HEALTHCHECK polling
+│   ├── sidecar_hc.rs           # Sidecar container check
+│   ├── command_host_hc.rs      # Remote SSH command check
+│   └── command_container_hc.rs # docker compose exec check
 ├── env_merger.rs       # Environment variable merging
 ├── validation.rs       # Docker Compose validation
 ├── git.rs              # Git operations
@@ -72,10 +72,10 @@ Factory pattern with trait objects:
 
 Types:
 
-- `docker` - Uses container's built-in HEALTHCHECK
-- `container` - Spins up sidecar container
-- `command` - Local command from CI
-- `command-ssh` - Remote command via SSH
+- `docker` - Polls each container's native Docker `HEALTHCHECK` status over SSH (primary/recommended)
+- `sidecar` - Runs a throwaway `docker run --rm` container on the docker host to probe the app
+- `command-host` - Runs a command on the docker host over SSH (port checks, marker files, etc.)
+- `command-container` - Runs `docker compose exec -T <service> sh -c '...'` inside a running container
 
 ## Deployment Flow
 

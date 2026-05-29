@@ -37,12 +37,6 @@ services:
       # to compute the diff window (which projects changed since last deploy).
       # Resolved from the Gitea API before compose-up; left empty on first run.
       - DEPLOY_PREV_SHA=${DEPLOY_PREV_SHA:-}
-      # Optional Gitea credentials — required only for git-rollback integration test.
-      # When unset the deployer gracefully skips git-based rollback.
-      - GITEA_URL=${GITEA_URL:-}
-      - GITEA_OWNER=${GITEA_OWNER:-}
-      - GITEA_REPO=${GITEA_REPO:-}
-      - GITEA_TOKEN=${GITEA_TOKEN:-}
 
   ci-test:
     image: git.example.org/stonefish/homelab-deployer/ci-test:latest

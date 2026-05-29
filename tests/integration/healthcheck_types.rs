@@ -5,14 +5,14 @@ use crate::common::fixtures::DirBase;
 use crate::common::ssh::ssh;
 
 // ---------------------------------------------------------------------------
-// Container healthcheck tests
+// Sidecar healthcheck tests
 // ---------------------------------------------------------------------------
 
-/// test_container_healthcheck_success: container healthcheck passes when app is healthy.
+/// test_sidecar_healthcheck_success: sidecar healthcheck passes when app is healthy.
 #[test]
 #[ignore]
 #[serial(dir)]
-fn test_container_healthcheck_success() {
+fn test_sidecar_healthcheck_success() {
     let vm = crate::common::vm::vm_node();
     let _dir = DirBase::new(vm, "/tmp/test-deploy");
 
@@ -70,12 +70,12 @@ fn test_container_healthcheck_success() {
     );
 }
 
-/// test_container_healthcheck_detects_failure: container healthcheck correctly
+/// test_sidecar_healthcheck_detects_failure: sidecar healthcheck correctly
 /// detects when the check command fails (the broken fixture runs `exit 1`).
 #[test]
 #[ignore]
 #[serial(dir)]
-fn test_container_healthcheck_detects_failure() {
+fn test_sidecar_healthcheck_detects_failure() {
     let vm = crate::common::vm::vm_node();
     let _dir = DirBase::new(vm, "/tmp/test-deploy");
 
@@ -120,14 +120,14 @@ fn test_container_healthcheck_detects_failure() {
 }
 
 // ---------------------------------------------------------------------------
-// Command healthcheck tests
+// Command-container healthcheck tests
 // ---------------------------------------------------------------------------
 
-/// test_command_healthcheck_success: local command healthcheck passes when app is healthy.
+/// test_command_container_healthcheck_success: command-container healthcheck passes when app is healthy.
 #[test]
 #[ignore]
 #[serial(dir)]
-fn test_command_healthcheck_success() {
+fn test_command_container_healthcheck_success() {
     let vm = crate::common::vm::vm_node();
     let _dir = DirBase::new(vm, "/tmp/test-deploy");
 
@@ -168,9 +168,9 @@ fn test_command_healthcheck_success() {
     );
 }
 
-/// test_command_healthcheck_with_timeout_config_succeeds_when_app_healthy: a command
-/// healthcheck with an explicit `timeout` field in deploy.json still succeeds when
-/// the application is healthy and responds before the deadline.
+/// test_command_container_healthcheck_with_timeout_config_succeeds_when_app_healthy: a
+/// command-container healthcheck with an explicit `timeout` field in deploy.json still
+/// succeeds when the application is healthy and responds before the deadline.
 ///
 /// This verifies that the configured timeout is respected without firing: the
 /// deployer reads the timeout field, starts polling, the healthy app responds,
@@ -179,7 +179,7 @@ fn test_command_healthcheck_success() {
 #[test]
 #[ignore]
 #[serial(dir)]
-fn test_command_healthcheck_with_timeout_config_succeeds_when_app_healthy() {
+fn test_command_container_healthcheck_with_timeout_config_succeeds_when_app_healthy() {
     let vm = crate::common::vm::vm_node();
     let _dir = DirBase::new(vm, "/tmp/test-deploy");
 
@@ -214,5 +214,49 @@ fn test_command_healthcheck_with_timeout_config_succeeds_when_app_healthy() {
         "Deployer output should mention healthcheck execution\nstdout: {}\nstderr: {}",
         out.stdout,
         out.stderr
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Per-service healthchecks list tests
+// ---------------------------------------------------------------------------
+
+/// test_healthchecks_list_per_service: a `healthchecks` list with two services
+/// (web + cache) and three total entries (command-container on web, command-container
+/// on cache, docker on web) all pass, demonstrating AND-aggregation and per-service
+/// scoping of the healthchecks list form.
+#[test]
+#[ignore]
+#[serial(dir)]
+fn test_healthchecks_list_per_service() {
+    let vm = crate::common::vm::vm_node();
+    let _dir = DirBase::new(vm, "/tmp/test-deploy");
+
+    // Clean up any previous containers
+    ssh(
+        vm,
+        "docker rm -f healthcheck-multi-web healthcheck-multi-cache 2>/dev/null || true",
+    );
+
+    let out = run_deploy_project("multi-backend", vm, "vm-node", "healthcheck-multi");
+
+    assert!(
+        out.status == 0,
+        "Deploy should succeed with all healthchecks passing\nstdout: {}\nstderr: {}",
+        out.stdout,
+        out.stderr
+    );
+
+    // Both containers must be running
+    let ps_out = ssh(vm, "docker ps --format '{{.Names}}'");
+    assert!(
+        ps_out.stdout.contains("healthcheck-multi-web"),
+        "Container healthcheck-multi-web should be running\n{}",
+        ps_out.stdout
+    );
+    assert!(
+        ps_out.stdout.contains("healthcheck-multi-cache"),
+        "Container healthcheck-multi-cache should be running\n{}",
+        ps_out.stdout
     );
 }

@@ -412,6 +412,7 @@ mod tests {
         let config = DockerHealthcheck {
             timeout: 2,
             interval: 0,
+            service: None,
         };
         let runner = DockerHealthcheckRunner::new(config, &ssh, "/app".to_string(), vec![]);
         let result = runner.check().unwrap();
@@ -425,6 +426,7 @@ mod tests {
         let config = DockerHealthcheck {
             timeout: 2,
             interval: 0,
+            service: None,
         };
         let runner = DockerHealthcheckRunner::new(config, &ssh, "/app".to_string(), vec![]);
         let result = runner.check().unwrap();
@@ -444,6 +446,7 @@ mod tests {
         let config = DockerHealthcheck {
             timeout: 0,
             interval: 0,
+            service: None,
         };
         let runner = DockerHealthcheckRunner::new(config, &ssh, "/app".to_string(), vec![]);
         let result = runner.check().unwrap();
@@ -467,6 +470,7 @@ mod tests {
         let config = DockerHealthcheck {
             timeout: 2,
             interval: 0,
+            service: None,
         };
         let runner =
             DockerHealthcheckRunner::new(config, &ssh, "/app".to_string(), vec!["web".to_string()]);
@@ -487,6 +491,7 @@ mod tests {
         let config = DockerHealthcheck {
             timeout: 0,
             interval: 0,
+            service: None,
         };
         let runner = DockerHealthcheckRunner::new(config, &ssh, "/app".to_string(), vec![]);
         let result = runner.check().unwrap();
@@ -503,6 +508,7 @@ mod tests {
         let config = DockerHealthcheck {
             timeout: 0,
             interval: 0,
+            service: None,
         };
         let runner = DockerHealthcheckRunner::new(config, &ssh, "/app".to_string(), vec![]);
         let result = runner.check().unwrap();
@@ -514,7 +520,6 @@ mod tests {
     fn test_scale_down_scenario_reports_healthy() {
         // #99: after seeing containers (iteration 1: healthy), if the second poll
         // returns empty (scale-down), treat as healthy.
-        let json = healthy_inspect_json("web_1", "web");
         let empty_ps = MockResponse {
             stdout: "\n".to_string(),
             stderr: String::new(),
@@ -533,6 +538,7 @@ mod tests {
         let config = DockerHealthcheck {
             timeout: 5,
             interval: 0,
+            service: None,
         };
         let runner = DockerHealthcheckRunner::new(config, &ssh, "/app".to_string(), vec![]);
         let result = runner.check().unwrap();
@@ -583,6 +589,7 @@ mod tests {
         let config = DockerHealthcheck {
             timeout: 2,
             interval: 0,
+            service: None,
         };
         let runner = DockerHealthcheckRunner::new(config, &ssh, "/app".to_string(), vec![]);
         let result = runner.check().unwrap();
@@ -607,6 +614,7 @@ mod tests {
         let config = DockerHealthcheck {
             timeout: 0,
             interval: 0,
+            service: None,
         };
         let runner = DockerHealthcheckRunner::new(config, &ssh, "/app".to_string(), vec![]);
         let result = runner.check().unwrap();
@@ -626,6 +634,7 @@ mod tests {
         let config = DockerHealthcheck {
             timeout: 2,
             interval: 0,
+            service: None,
         };
         let runner = DockerHealthcheckRunner::new(config, &ssh, "/app".to_string(), vec![]);
         let result = runner.get_health_statuses();
@@ -649,6 +658,7 @@ mod tests {
         let config = DockerHealthcheck {
             timeout: 2,
             interval: 0,
+            service: None,
         };
         let runner = DockerHealthcheckRunner::new(config, &ssh, "/app".to_string(), vec![]);
         let result = runner.get_health_statuses();
@@ -679,6 +689,7 @@ mod tests {
         let config = DockerHealthcheck {
             timeout: 5,
             interval: 0,
+            service: None,
         };
         let runner = DockerHealthcheckRunner::new(config, &ssh, "/app".to_string(), vec![]);
         let result = runner.check().unwrap();
@@ -700,6 +711,7 @@ mod tests {
         let config = DockerHealthcheck {
             timeout: 2,
             interval: 0,
+            service: None,
         };
         // Call get_health_statuses directly to observe the result.
         let runner = DockerHealthcheckRunner::new(
@@ -735,6 +747,7 @@ mod tests {
         let config = DockerHealthcheck {
             timeout: 2,
             interval: 0,
+            service: None,
         };
         let runner = DockerHealthcheckRunner::new(config, &ssh, "/app".to_string(), vec![]);
 
@@ -756,6 +769,7 @@ mod tests {
         let config = DockerHealthcheck {
             timeout: 2,
             interval: 0,
+            service: None,
         };
         let runner = DockerHealthcheckRunner::new(config, &ssh, "/app".to_string(), vec![]);
         let result = runner.check().unwrap();
@@ -789,6 +803,7 @@ mod tests {
         let config = DockerHealthcheck {
             timeout: 5,
             interval: 0,
+            service: None,
         };
         let runner = DockerHealthcheckRunner::new(
             config,
@@ -818,6 +833,7 @@ mod tests {
         let config = DockerHealthcheck {
             timeout: 0,
             interval: 0,
+            service: None,
         };
         let runner =
             DockerHealthcheckRunner::new(config, &ssh, "/app".to_string(), vec!["web".to_string()]);
@@ -856,6 +872,7 @@ mod tests {
         let config = DockerHealthcheck {
             timeout: 2,
             interval: 0,
+            service: None,
         };
         let runner = DockerHealthcheckRunner::new(config, &ssh, "/app".to_string(), vec![]);
         let snippet = runner.fetch_last_probe_output(&["web_1".to_string()]);
@@ -877,6 +894,7 @@ mod tests {
         let config = DockerHealthcheck {
             timeout: 0,
             interval: 0,
+            service: None,
         };
         let runner = DockerHealthcheckRunner::new(config, &ssh, "/app".to_string(), vec![]);
         let result = runner.check().unwrap();
@@ -909,6 +927,7 @@ mod tests {
         let config = DockerHealthcheck {
             timeout: 2,
             interval: 0,
+            service: None,
         };
         let runner = DockerHealthcheckRunner::new(config, &ssh, "/app".to_string(), vec![]);
         let snippet = runner.fetch_last_probe_output(&["web_1".to_string()]);
@@ -931,6 +950,7 @@ mod tests {
         let config = DockerHealthcheck {
             timeout: 2,
             interval: 0,
+            service: None,
         };
         let runner = DockerHealthcheckRunner::new(config, &ssh, "/app".to_string(), vec![]);
         let snippet = runner.fetch_last_probe_output(&[]);
@@ -948,6 +968,7 @@ mod tests {
         let config = DockerHealthcheck {
             timeout: 2,
             interval: 0,
+            service: None,
         };
         let runner = DockerHealthcheckRunner::new(config, &ssh, "/app".to_string(), vec![]);
         let snippet = runner.fetch_last_probe_output(&["web_1".to_string()]);
@@ -1004,6 +1025,7 @@ mod tests {
         let config = DockerHealthcheck {
             timeout: 2,
             interval: 0,
+            service: None,
         };
         let runner = DockerHealthcheckRunner::new(config, &ssh, "/app".to_string(), vec![]);
         let statuses = runner.get_health_statuses().unwrap();
@@ -1054,6 +1076,7 @@ mod tests {
         let config = DockerHealthcheck {
             timeout: 2,
             interval: 0,
+            service: None,
         };
         let runner = DockerHealthcheckRunner::new(config, &ssh, "/app".to_string(), vec![]);
         let statuses = runner.get_health_statuses().unwrap();
@@ -1090,6 +1113,7 @@ mod tests {
         let config = DockerHealthcheck {
             timeout: 2,
             interval: 0,
+            service: None,
         };
         let runner = DockerHealthcheckRunner::new(config, &ssh, "/app".to_string(), vec![]);
         let result = runner.get_health_statuses();

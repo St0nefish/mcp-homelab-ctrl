@@ -76,7 +76,7 @@ make test-integration-cleanup  # Clean up leftover VMs/containers
 - **Full deployment lifecycle**: v1 -> v2 update -> broken -> rollback
 - **Multi-backend scenarios**: Mixed storage backends on same node
 - **Environment variable handling**: Full 4-level cascade (global → node → auto-injected → project)
-- **Healthchecks**: Docker, container, command, and command-ssh health verification
+- **Healthchecks**: docker, sidecar, command-host, and command-container health verification
 - **Error scenarios**: Permission denied, broken healthchecks
 - **CLI validation**: Compose validation, dry-run mode
 
@@ -91,7 +91,7 @@ make test-integration-cleanup  # Clean up leftover VMs/containers
   - `zfs-basic/`, `zfs-webapp/` - ZFS-backed services
   - `btrfs-basic/`, `btrfs-webapp/` - Btrfs-backed services
   - `dir-basic/`, `dir-webapp/` - Directory-backed services
-  - `healthcheck-command/`, `healthcheck-container/`, `healthcheck-ssh/` - Healthcheck types
+  - `healthcheck-command/`, `healthcheck-container/`, `healthcheck-ssh/` - Healthcheck types (`command-container`, `sidecar`, `command-host`)
   - `service-filter/` - Service array filtering
   - `disabled-app/` - Disabled project handling
 - `error-scenarios/` - Error handling tests:

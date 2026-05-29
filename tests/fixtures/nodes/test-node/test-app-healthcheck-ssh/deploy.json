@@ -8,7 +8,7 @@
     ]
   },
   "healthcheck": {
-    "type": "command-ssh",
+    "type": "command-host",
     "command": "curl -sf http://localhost:8082/ || wget -q -O- http://localhost:8082/",
     "timeout": 30
   }

@@ -1,7 +1,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-use crate::config::ContainerHealthcheck;
+use crate::config::SidecarHealthcheck;
 use crate::error::DeployerError;
 use crate::output;
 use crate::ssh::SshClient;
@@ -73,14 +73,14 @@ fn sidecar_container_name(image: &str) -> String {
 }
 
 #[allow(dead_code)]
-pub struct ContainerHealthcheckRunner<'a> {
-    config: ContainerHealthcheck,
+pub struct SidecarHealthcheckRunner<'a> {
+    config: SidecarHealthcheck,
     ssh: &'a SshClient,
     compose_dir: String,
 }
 
-impl<'a> ContainerHealthcheckRunner<'a> {
-    pub fn new(config: ContainerHealthcheck, ssh: &'a SshClient, compose_dir: String) -> Self {
+impl<'a> SidecarHealthcheckRunner<'a> {
+    pub fn new(config: SidecarHealthcheck, ssh: &'a SshClient, compose_dir: String) -> Self {
         Self {
             config,
             ssh,
@@ -89,7 +89,7 @@ impl<'a> ContainerHealthcheckRunner<'a> {
     }
 }
 
-impl Healthcheck for ContainerHealthcheckRunner<'_> {
+impl Healthcheck for SidecarHealthcheckRunner<'_> {
     fn check(&self) -> Result<HealthcheckResult, DeployerError> {
         output::log_step(&format!(
             "Running healthcheck in container ({})...",
@@ -268,8 +268,8 @@ mod tests {
         retries: u32,
         interval: u64,
         start_period: u64,
-    ) -> ContainerHealthcheck {
-        ContainerHealthcheck {
+    ) -> SidecarHealthcheck {
+        SidecarHealthcheck {
             image: image.to_string(),
             command: command.to_string(),
             network: network.map(|s| s.to_string()),
@@ -277,6 +277,7 @@ mod tests {
             retries,
             interval,
             start_period,
+            service: None,
         }
     }
 
@@ -285,7 +286,7 @@ mod tests {
         // Two responses: docker run (ok) + docker rm -f (ok via guard drop).
         let (ssh, _calls) = mock_ssh_client(vec![ok_response(), ok_response()]);
         let config = make_config("alpine", "true", None, 1, 0, 0);
-        let runner = ContainerHealthcheckRunner::new(config, &ssh, "/app".to_string());
+        let runner = SidecarHealthcheckRunner::new(config, &ssh, "/app".to_string());
         let result = runner.check().unwrap();
         assert!(result.healthy, "expected healthy, got: {}", result.message);
     }
@@ -303,7 +304,7 @@ mod tests {
             ok_response(),  // attempt 3: docker rm -f (guard)
         ]);
         let config = make_config("alpine", "false", None, 3, 0, 0);
-        let runner = ContainerHealthcheckRunner::new(config, &ssh, "/app".to_string());
+        let runner = SidecarHealthcheckRunner::new(config, &ssh, "/app".to_string());
         let result = runner.check().unwrap();
         assert!(!result.healthy);
         assert!(
@@ -324,7 +325,7 @@ mod tests {
             ok_response(),  // attempt 2: rm guard
         ]);
         let config = make_config("alpine", "check.sh", None, 2, 0, 0);
-        let runner = ContainerHealthcheckRunner::new(config, &ssh, "/app".to_string());
+        let runner = SidecarHealthcheckRunner::new(config, &ssh, "/app".to_string());
         let result = runner.check().unwrap();
         assert!(
             result.healthy,
@@ -337,7 +338,7 @@ mod tests {
     fn test_network_flag_included_in_command() {
         let (ssh, calls) = mock_ssh_client(vec![ok_response(), ok_response()]);
         let config = make_config("alpine", "true", Some("mynet"), 1, 0, 0);
-        let runner = ContainerHealthcheckRunner::new(config, &ssh, "/app".to_string());
+        let runner = SidecarHealthcheckRunner::new(config, &ssh, "/app".to_string());
         runner.check().unwrap();
         let recorded = calls.lock().unwrap();
         // calls[0] is docker run; calls[1] is docker rm -f from the guard.
@@ -352,7 +353,7 @@ mod tests {
     fn test_no_network_flag_when_not_configured() {
         let (ssh, calls) = mock_ssh_client(vec![ok_response(), ok_response()]);
         let config = make_config("alpine", "true", None, 1, 0, 0);
-        let runner = ContainerHealthcheckRunner::new(config, &ssh, "/app".to_string());
+        let runner = SidecarHealthcheckRunner::new(config, &ssh, "/app".to_string());
         runner.check().unwrap();
         let recorded = calls.lock().unwrap();
         let ssh_args = recorded[0].join(" ");
@@ -366,7 +367,7 @@ mod tests {
     fn test_failure_message_contains_failed() {
         let (ssh, _calls) = mock_ssh_client(vec![err_response(), ok_response()]);
         let config = make_config("alpine", "false", None, 1, 0, 0);
-        let runner = ContainerHealthcheckRunner::new(config, &ssh, "/app".to_string());
+        let runner = SidecarHealthcheckRunner::new(config, &ssh, "/app".to_string());
         let result = runner.check().unwrap();
         assert!(!result.healthy);
         assert!(
@@ -381,7 +382,7 @@ mod tests {
         // start_period: 0 means the sleep branch is skipped; check still runs normally
         let (ssh, _calls) = mock_ssh_client(vec![ok_response(), ok_response()]);
         let config = make_config("alpine", "true", None, 1, 0, 0);
-        let runner = ContainerHealthcheckRunner::new(config, &ssh, "/app".to_string());
+        let runner = SidecarHealthcheckRunner::new(config, &ssh, "/app".to_string());
         let result = runner.check().unwrap();
         assert!(result.healthy);
     }
@@ -390,7 +391,7 @@ mod tests {
     fn test_duration_is_non_negative() {
         let (ssh, _calls) = mock_ssh_client(vec![ok_response(), ok_response()]);
         let config = make_config("alpine", "true", None, 1, 0, 0);
-        let runner = ContainerHealthcheckRunner::new(config, &ssh, "/app".to_string());
+        let runner = SidecarHealthcheckRunner::new(config, &ssh, "/app".to_string());
         let result = runner.check().unwrap();
         assert!(result.duration_seconds >= 0.0);
     }
@@ -400,7 +401,7 @@ mod tests {
         // Verify that --name and --stop-timeout appear in the docker run invocation.
         let (ssh, calls) = mock_ssh_client(vec![ok_response(), ok_response()]);
         let config = make_config("alpine", "true", None, 1, 0, 0);
-        let runner = ContainerHealthcheckRunner::new(config, &ssh, "/app".to_string());
+        let runner = SidecarHealthcheckRunner::new(config, &ssh, "/app".to_string());
         runner.check().unwrap();
         let recorded = calls.lock().unwrap();
         let run_cmd = recorded[0].join(" ");
@@ -420,7 +421,7 @@ mod tests {
         // With name-per-attempt: 1 docker run + 1 docker rm -f = 2 SSH calls.
         let (ssh, calls) = mock_ssh_client(vec![err_response(), ok_response()]);
         let config = make_config("alpine", "false", None, 1, 0, 0);
-        let runner = ContainerHealthcheckRunner::new(config, &ssh, "/app".to_string());
+        let runner = SidecarHealthcheckRunner::new(config, &ssh, "/app".to_string());
         let result = runner.check().unwrap();
         assert!(!result.healthy);
         let recorded = calls.lock().unwrap();
@@ -443,7 +444,7 @@ mod tests {
         // Happy path: docker run succeeds → guard drop still issues docker rm -f (best-effort).
         let (ssh, calls) = mock_ssh_client(vec![ok_response(), ok_response()]);
         let config = make_config("alpine", "true", None, 1, 0, 0);
-        let runner = ContainerHealthcheckRunner::new(config, &ssh, "/app".to_string());
+        let runner = SidecarHealthcheckRunner::new(config, &ssh, "/app".to_string());
         let result = runner.check().unwrap();
         assert!(result.healthy);
         let recorded = calls.lock().unwrap();
@@ -467,7 +468,7 @@ mod tests {
         // Supply extra responses so the mock never accidentally returns healthy: true.
         let responses: Vec<MockResponse> = (0..10).map(|_| err_response()).collect();
         let (ssh, _calls) = mock_ssh_client(responses);
-        let config = ContainerHealthcheck {
+        let config = SidecarHealthcheck {
             image: "alpine".to_string(),
             command: "false".to_string(),
             network: None,
@@ -475,8 +476,9 @@ mod tests {
             retries: 100,
             interval: 0,
             start_period: 0,
+            service: None,
         };
-        let runner = ContainerHealthcheckRunner::new(config, &ssh, "/app".to_string());
+        let runner = SidecarHealthcheckRunner::new(config, &ssh, "/app".to_string());
         let result = runner.check().unwrap();
         assert!(!result.healthy, "expected unhealthy on timeout");
         assert!(
@@ -497,7 +499,7 @@ mod tests {
             err_response(), // attempt 2: docker run
             ok_response(),  // attempt 2: docker rm -f (guard)
         ]);
-        let config = ContainerHealthcheck {
+        let config = SidecarHealthcheck {
             image: "alpine".to_string(),
             command: "false".to_string(),
             network: None,
@@ -505,8 +507,9 @@ mod tests {
             retries: 2,
             interval: 0,
             start_period: 0,
+            service: None,
         };
-        let runner = ContainerHealthcheckRunner::new(config, &ssh, "/app".to_string());
+        let runner = SidecarHealthcheckRunner::new(config, &ssh, "/app".to_string());
         let result = runner.check().unwrap();
         assert!(!result.healthy);
         assert!(
@@ -542,7 +545,7 @@ mod tests {
         // retries=0 clamped to 1: 1 docker run (err) + 1 docker rm-f (guard).
         let (ssh, calls) = mock_ssh_client(vec![err_response(), ok_response()]);
         let config = make_config("alpine", "false", None, 0, 0, 0);
-        let runner = ContainerHealthcheckRunner::new(config, &ssh, "/app".to_string());
+        let runner = SidecarHealthcheckRunner::new(config, &ssh, "/app".to_string());
         let result = runner.check().unwrap();
         assert!(
             !result.healthy,
@@ -568,7 +571,7 @@ mod tests {
             ok_response(),  // attempt 2: docker rm -f
         ]);
         let config = make_config("alpine", "false", None, 2, 0, 0);
-        let runner = ContainerHealthcheckRunner::new(config, &ssh, "/app".to_string());
+        let runner = SidecarHealthcheckRunner::new(config, &ssh, "/app".to_string());
         runner.check().unwrap();
 
         let recorded = calls.lock().unwrap();
@@ -609,12 +612,9 @@ mod tests {
     fn test_docker_rm_f_uses_quoted_name() {
         // Verify that the cleanup command issued by SidecarGuard::drop quotes the
         // container name (via shlex::try_quote) so names are shell-safe.
-        // The sidecar_container_name() generator produces names with alphanumeric and
-        // hyphens only, so try_quote wraps them in single-quotes or leaves them bare.
-        // We verify the rm -f command references the exact container name from --name.
         let (ssh, calls) = mock_ssh_client(vec![ok_response(), ok_response()]);
         let config = make_config("alpine", "true", None, 1, 0, 0);
-        let runner = ContainerHealthcheckRunner::new(config, &ssh, "/app".to_string());
+        let runner = SidecarHealthcheckRunner::new(config, &ssh, "/app".to_string());
         runner.check().unwrap();
 
         let recorded = calls.lock().unwrap();
@@ -652,7 +652,7 @@ mod tests {
         // check finishes in ~1s, not 60s.
         // Two responses: docker run (ok) + docker rm -f (ok via guard drop).
         let (ssh, _calls) = mock_ssh_client(vec![ok_response(), ok_response()]);
-        let config = ContainerHealthcheck {
+        let config = SidecarHealthcheck {
             image: "alpine".to_string(),
             command: "true".to_string(),
             network: None,
@@ -660,8 +660,9 @@ mod tests {
             retries: 1,
             interval: 0,
             start_period: 60,
+            service: None,
         };
-        let runner = ContainerHealthcheckRunner::new(config, &ssh, "/app".to_string());
+        let runner = SidecarHealthcheckRunner::new(config, &ssh, "/app".to_string());
         let wall_start = std::time::Instant::now();
         let _result = runner.check().unwrap();
         let elapsed = wall_start.elapsed().as_secs_f64();
@@ -687,7 +688,7 @@ mod tests {
             ok_response(),  // attempt 2: docker rm -f
         ]);
         let config = make_config("alpine", "false", None, 2, 0, 0);
-        let runner = ContainerHealthcheckRunner::new(config, &ssh, "/app".to_string());
+        let runner = SidecarHealthcheckRunner::new(config, &ssh, "/app".to_string());
         let result = runner.check().unwrap();
         assert!(!result.healthy);
         assert!(
@@ -703,7 +704,7 @@ mod tests {
         // last_error is empty so the message is just the base timeout string.
         let responses: Vec<MockResponse> = (0..10).map(|_| err_response()).collect();
         let (ssh, _calls) = mock_ssh_client(responses);
-        let config = ContainerHealthcheck {
+        let config = SidecarHealthcheck {
             image: "alpine".to_string(),
             command: "false".to_string(),
             network: None,
@@ -711,8 +712,9 @@ mod tests {
             retries: 100,
             interval: 0,
             start_period: 0,
+            service: None,
         };
-        let runner = ContainerHealthcheckRunner::new(config, &ssh, "/app".to_string());
+        let runner = SidecarHealthcheckRunner::new(config, &ssh, "/app".to_string());
         let result = runner.check().unwrap();
         assert!(!result.healthy);
         assert!(

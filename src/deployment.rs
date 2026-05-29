@@ -215,7 +215,7 @@ impl Deployer {
 
         // Step 2: Pre-deploy healthcheck
         // Fix 5: log a clear WARN explaining exactly why rollback is disabled
-        if self.project_config.healthcheck.is_some() && !self.config.dry_run {
+        if self.has_healthcheck() && !self.config.dry_run {
             match self.run_configured_healthcheck() {
                 Err(e) => {
                     output::log_warn(&format!(
@@ -269,10 +269,7 @@ impl Deployer {
         }
 
         // Step 5: Capture image digests
-        if self.project_config.healthcheck.is_some()
-            && baseline_healthy == Some(true)
-            && !self.config.dry_run
-        {
+        if self.has_healthcheck() && baseline_healthy == Some(true) && !self.config.dry_run {
             let docker_client = DockerComposeClient::new(&self.ssh, deploy_path);
             pre_deploy_digests = docker_client.get_image_digests(&self.project_config.services)?;
             if !pre_deploy_digests.is_empty() {
@@ -415,28 +412,38 @@ impl Deployer {
 
         // Step 11: Post-deploy healthcheck + rollback
         //
+        // The post-deploy healthcheck verifies that *this* deploy actually came
+        // up healthy, so it must run for EVERY deploy that configures a
+        // healthcheck — including a fresh deploy with no prior instance. (It was
+        // previously gated on `baseline_healthy == Some(true)`, which silently
+        // skipped verification on first deploys: the deployer returned success
+        // the instant `docker compose up` finished, while the container was
+        // still in Docker's `starting` window.)
+        //
+        // Rollback is a separate concern from verification: we can only roll
+        // back when we had a known-healthy baseline to return to. So the
+        // healthcheck runs unconditionally, and on failure we branch:
+        //   - baseline was healthy  → roll back to it (existing behavior).
+        //   - no healthy baseline    → fail the deploy without rollback (there
+        //     is nothing healthy to roll back to).
+        //
         // #77: A transport error (e.g. transient SSH blip) from the healthcheck
-        // runner must NOT skip rollback.  We treat Err the same as "unhealthy":
-        // log a warning, attempt rollback, then return the original error so the
-        // operator sees exactly what happened.  Using `?` here was the original
-        // bug — it would short-circuit before the rollback block.
-        if self.project_config.healthcheck.is_some()
-            && baseline_healthy == Some(true)
-            && !self.config.dry_run
-        {
+        // runner must NOT skip this path.  We treat Err the same as "unhealthy"
+        // so the operator sees exactly what happened.
+        if self.has_healthcheck() && !self.config.dry_run {
             // #95: run_configured_healthcheck returns Ok(None) only when no
             // healthcheck is configured.  We have already gated on
-            // `healthcheck.is_some()`, so Ok(None) here is a logic bug —
+            // `has_healthcheck()`, so Ok(None) here is a logic bug —
             // treat it as unreachable.
             let post_hc_result = self.run_configured_healthcheck();
 
             // Determine the "unhealthy reason" string (or None if healthy).
             let unhealthy_reason: Option<String> = match post_hc_result {
                 // #77: transport / SSH error → treat as unhealthy, keep the
-                // error message so we can surface it after rollback.
+                // error message so we can surface it.
                 Err(ref e) => {
                     output::log_warn(&format!(
-                        "Post-deploy healthcheck returned an error — treating as unhealthy and initiating rollback: {e}"
+                        "Post-deploy healthcheck returned an error — treating as unhealthy: {e}"
                     ));
                     Some(format!("healthcheck error: {e}"))
                 }
@@ -448,10 +455,7 @@ impl Deployer {
                             .into(),
                     ));
                 }
-                Ok(Some(ref r)) if !r.healthy => {
-                    output::log_warn("Post-deploy healthcheck FAILED - initiating rollback");
-                    Some(r.message.clone())
-                }
+                Ok(Some(ref r)) if !r.healthy => Some(r.message.clone()),
                 Ok(Some(ref r)) => {
                     output::log_info(&format!(
                         "Post-deploy healthcheck: healthy ({:.1}s)",
@@ -462,37 +466,55 @@ impl Deployer {
             };
 
             if let Some(reason) = unhealthy_reason {
-                let rollback_result = if !pre_deploy_snapshots.is_empty() {
-                    self.execute_rollback(&pre_deploy_snapshots, &pre_deploy_digests, deploy_path)
-                } else {
-                    self.execute_git_rollback(&pre_deploy_digests)
-                };
+                if baseline_healthy == Some(true) {
+                    output::log_warn("Post-deploy healthcheck FAILED - initiating rollback");
+                    let rollback_result = if !pre_deploy_snapshots.is_empty() {
+                        self.execute_rollback(
+                            &pre_deploy_snapshots,
+                            &pre_deploy_digests,
+                            deploy_path,
+                        )
+                    } else {
+                        self.execute_git_rollback(&pre_deploy_digests)
+                    };
 
-                // #75: Err from rollback is now explicit (skipped or failed).
-                // #180: when rollback itself fails, return a combined error with
-                // both failure details and a recovery hint.
-                // #241: RollbackNotConfigured means nothing was attempted.
-                let deploy_failure_msg =
-                    format!("Deployment rolled back: was healthy, now unhealthy\nReason: {reason}");
-                match rollback_result {
-                    Err(DeployerError::RollbackNotConfigured(_)) => {
-                        return Err(format_deploy_rollback_not_attempted(&deploy_failure_msg));
+                    // #75: Err from rollback is now explicit (skipped or failed).
+                    // #180: when rollback itself fails, return a combined error with
+                    // both failure details and a recovery hint.
+                    // #241: RollbackNotConfigured means nothing was attempted.
+                    let deploy_failure_msg = format!(
+                        "Deployment rolled back: was healthy, now unhealthy\nReason: {reason}"
+                    );
+                    match rollback_result {
+                        Err(DeployerError::RollbackNotConfigured(_)) => {
+                            return Err(format_deploy_rollback_not_attempted(&deploy_failure_msg));
+                        }
+                        Err(rb_err) => {
+                            return Err(format_deploy_with_failed_rollback(
+                                &self.node,
+                                &self.project,
+                                &deploy_failure_msg,
+                                &rb_err.to_string(),
+                            ));
+                        }
+                        Ok(()) => {
+                            output::log_info("Rollback completed successfully");
+                        }
                     }
-                    Err(rb_err) => {
-                        return Err(format_deploy_with_failed_rollback(
-                            &self.node,
-                            &self.project,
-                            &deploy_failure_msg,
-                            &rb_err.to_string(),
-                        ));
-                    }
-                    Ok(()) => {
-                        output::log_info("Rollback completed successfully");
-                    }
+
+                    return Err(DeployerError::Deployment(format!(
+                        "Deployment rolled back: was healthy, now unhealthy\nReason: {reason}"
+                    )));
                 }
 
+                // No healthy baseline to roll back to (fresh deploy, or the
+                // baseline was already unhealthy). Surface the failure so callers
+                // and CI get a non-zero exit instead of a false success.
+                output::log_warn(
+                    "Post-deploy healthcheck FAILED - no healthy baseline to roll back to; failing deploy",
+                );
                 return Err(DeployerError::Deployment(format!(
-                    "Deployment rolled back: was healthy, now unhealthy\nReason: {reason}"
+                    "Deployment unhealthy after deploy (no healthy baseline to roll back to)\nReason: {reason}"
                 )));
             }
         }
@@ -730,20 +752,91 @@ impl Deployer {
         Ok(())
     }
 
+    /// Returns `true` when at least one healthcheck is configured.
+    fn has_healthcheck(&self) -> bool {
+        self.project_config.healthcheck.is_some() || self.project_config.healthchecks.is_some()
+    }
+
+    /// Run all configured healthchecks and AND-aggregate the results.
+    ///
+    /// Returns `Ok(None)` when nothing is configured, or `Ok(Some(result))` where
+    /// `result.healthy` is `true` iff every entry is healthy.  Transport errors
+    /// from any entry are treated as unhealthy (not propagated as `Err`) to
+    /// preserve #77 semantics — the rollback path must run even on SSH errors.
     fn run_configured_healthcheck(&self) -> Result<Option<HealthcheckResult>, DeployerError> {
-        let hc_config = match &self.project_config.healthcheck {
-            Some(c) => c,
-            None => return Ok(None),
+        // Build the effective list of entries to run.
+        let entries: Vec<&crate::config::HealthcheckConfig> =
+            if let Some(ref hc) = self.project_config.healthcheck {
+                vec![hc]
+            } else if let Some(ref hcs) = self.project_config.healthchecks {
+                hcs.iter().collect()
+            } else {
+                return Ok(None);
+            };
+
+        let project_services = &self.project_config.services;
+
+        let mut all_healthy = true;
+        let mut failure_messages: Vec<String> = Vec::new();
+        let mut total_duration = 0.0f64;
+
+        for entry in entries {
+            // Skip entries whose service is not in the deployed services subset
+            // when project.services is non-empty.
+            if !project_services.is_empty() {
+                if let Some(svc) = entry.service() {
+                    if !project_services.iter().any(|s| s == svc) {
+                        output::log_info(&format!(
+                            "Skipping healthcheck for service '{svc}' (not in deployed services)"
+                        ));
+                        continue;
+                    }
+                }
+            }
+
+            let runner = healthcheck::create_healthcheck(
+                entry,
+                &self.ssh,
+                &self.project_config.path,
+                entry.service(),
+                project_services,
+            );
+
+            match runner.check() {
+                Ok(result) => {
+                    total_duration += result.duration_seconds;
+                    if !result.healthy {
+                        let label = match entry.service() {
+                            Some(svc) => format!("[{svc}] {}", result.message),
+                            None => result.message.clone(),
+                        };
+                        failure_messages.push(label);
+                        all_healthy = false;
+                    }
+                }
+                Err(e) => {
+                    // #77: treat transport errors as unhealthy so rollback still runs.
+                    let label = match entry.service() {
+                        Some(svc) => format!("[{svc}] healthcheck error: {e}"),
+                        None => format!("healthcheck error: {e}"),
+                    };
+                    failure_messages.push(label);
+                    all_healthy = false;
+                }
+            }
+        }
+
+        let (healthy, message) = if all_healthy {
+            (true, "All healthchecks passed".to_string())
+        } else {
+            (false, failure_messages.join("; "))
         };
 
-        let runner = healthcheck::create_healthcheck(
-            hc_config,
-            &self.ssh,
-            &self.project_config.path,
-            &self.project_config.services,
-        );
-        let result = runner.check()?;
-        Ok(Some(result))
+        Ok(Some(HealthcheckResult {
+            healthy,
+            message,
+            duration_seconds: total_duration,
+        }))
     }
 
     /// Execute a filesystem-snapshot-based rollback.
@@ -1290,6 +1383,7 @@ mod tests {
             directories: None,
             files: vec![],
             healthcheck: None,
+            healthchecks: None,
         }
     }
 
@@ -1499,6 +1593,7 @@ mod tests {
             }),
             files: vec![],
             healthcheck: None, // no healthcheck → baseline_healthy stays None → no rollback
+            healthchecks: None,
         };
 
         let responses = vec![
@@ -1552,28 +1647,34 @@ mod tests {
 
     /// Fix 2: when deploy_fast fails and baseline was healthy, rollback is invoked.
     ///
-    /// Uses a ZFS project with a local `command` healthcheck (`"true"`) so the
-    /// pre-deploy check succeeds without consuming SSH mock responses.
+    /// Uses a ZFS project with a `command-host` healthcheck (`"true"`) so the
+    /// pre-deploy check succeeds with one SSH call.
     ///
     /// SSH call sequence (pull=false):
-    ///   1.  zfs list      (ZFS prepare: dataset_exists)
-    ///   2.  zfs get       (ZFS prepare: validate mountpoint)
-    ///   3.  stat          (ZFS prepare: validate ownership)
-    ///   4.  zfs list      (snapshot: dataset_exists)
-    ///   5.  zfs snapshot
-    ///   6.  docker ps -q  (get_image_digests — baseline healthy, step 5)
-    ///   7.  stat          (prepare_directory check)
-    ///   8.  mkdir         (prepare_directory create)
-    ///   9.  rsync
-    ///   10. ssh cat>.env
-    ///   11. docker compose config     (deploy_fast validate)
-    ///   12. docker compose ps         (get_container_states before up)
-    ///   13. docker compose images     (get_image_states — always called)
-    ///   14. docker compose up         ← FAIL → rollback triggered
-    ///   15. zfs rollback              ← rollback call
+    ///   1.  mkdir         (deploy lock acquire)
+    ///   2.  watchdog      (lock self-expiry)
+    ///   3.  SSH HC        (pre-deploy command-host "true" → exit 0 → healthy)
+    ///   4.  zfs list      (ZFS prepare: dataset_exists)
+    ///   5.  zfs list      (ZFS prepare: validate_dataset dataset_exists)
+    ///   6.  zfs get       (ZFS prepare: validate mountpoint)
+    ///   7.  stat          (ZFS prepare: validate ownership)
+    ///   8.  zfs list      (snapshot: dataset_exists)
+    ///   9.  zfs snapshot
+    ///   10. docker ps -q  (get_image_digests — baseline healthy)
+    ///   11. stat          (prepare_directory check)
+    ///   12. mkdir         (prepare_directory create)
+    ///   13. rsync
+    ///   14. write .env
+    ///   15. docker compose config     (deploy_fast validate)
+    ///   16. docker compose ps         (get_container_states before up)
+    ///   17. docker compose images     (get_image_states)
+    ///   18. docker compose up         ← FAIL → rollback triggered
+    ///   19. zfs list      (rollback pre-check)
+    ///   20. zfs rollback -r
+    ///   21. rmdir (deploy lock release on drop)
     #[test]
     fn deploy_fast_failure_with_healthy_baseline_triggers_rollback() {
-        use crate::config::{CommandHealthcheck, HealthcheckConfig};
+        use crate::config::{CommandHostHealthcheck, HealthcheckConfig};
 
         let project_config = ProjectConfig {
             enabled: true,
@@ -1590,14 +1691,16 @@ mod tests {
             btrfs: None,
             directories: None,
             files: vec![],
-            // command healthcheck runs "true" locally → healthy → no SSH calls
-            healthcheck: Some(HealthcheckConfig::Command(CommandHealthcheck {
+            // command-host healthcheck: one SSH call → ok("") = exit 0 → healthy
+            healthcheck: Some(HealthcheckConfig::CommandHost(CommandHostHealthcheck {
                 command: "true".to_string(),
                 timeout: 5,
                 retries: 1,
                 interval: 0,
                 start_period: 0,
+                service: None,
             })),
+            healthchecks: None,
         };
 
         // Note: ZfsManager.prepare calls dataset_exists TWICE (once to check,
@@ -1606,24 +1709,25 @@ mod tests {
         let responses = vec![
             ok(""),                        //  1  mkdir (deploy lock acquire)
             ok(""),                        //  2  watchdog TTL background process (lock self-expiry)
-            ok("pool/test"),               //  3  zfs list (prepare: dataset_exists check)
-            ok("pool/test"), //  4  zfs list (validate: dataset_exists inside validate_dataset)
-            ok("mountpoint\t/srv/test\n"), //  5  zfs get (validate mountpoint)
-            ok("deploy\tdeploy\n"), //  6  stat (validate ownership)
-            ok("pool/test"), //  7  zfs list (snapshot dataset_exists)
-            ok(""),          //  8  zfs snapshot
-            ok(""),          //  9  docker ps -q (get_image_digests → empty)
-            ok(""),          // 10  stat (prepare_directory check)
-            ok(""),          // 11  mkdir (prepare_directory create)
-            ok(""),          // 12  rsync
-            ok(""),          // 13  write .env
-            ok(""),          // 14  docker compose config (validate)
-            ok(""),          // 15  docker compose ps (get_container_states)
-            ok(""),          // 16  docker compose images (get_image_states)
-            fail(1),         // 17  docker compose up ← FAIL
-            ok(""),          // 18  zfs list (rollback pre-check: list newer snapshots)
-            ok(""),          // 19  zfs rollback -r
-            ok(""),          // 20  rmdir (deploy lock release on drop)
+            ok(""),                        //  3  SSH healthcheck (pre-deploy) ← exit 0 → healthy
+            ok("pool/test"),               //  4  zfs list (prepare: dataset_exists check)
+            ok("pool/test"), //  5  zfs list (validate: dataset_exists inside validate_dataset)
+            ok("mountpoint\t/srv/test\n"), //  6  zfs get (validate mountpoint)
+            ok("deploy\tdeploy\n"), //  7  stat (validate ownership)
+            ok("pool/test"), //  8  zfs list (snapshot dataset_exists)
+            ok(""),          //  9  zfs snapshot
+            ok(""),          // 10  docker ps -q (get_image_digests → empty)
+            ok(""),          // 11  stat (prepare_directory check)
+            ok(""),          // 12  mkdir (prepare_directory create)
+            ok(""),          // 13  rsync
+            ok(""),          // 14  write .env
+            ok(""),          // 15  docker compose config (validate)
+            ok(""),          // 16  docker compose ps (get_container_states)
+            ok(""),          // 17  docker compose images (get_image_states)
+            fail(1),         // 18  docker compose up ← FAIL
+            ok(""),          // 19  zfs list (rollback pre-check: list newer snapshots)
+            ok(""),          // 20  zfs rollback -r
+            ok(""),          // 21  rmdir (deploy lock release on drop)
         ];
 
         let (ssh, calls) = mock_ssh_client(responses);
@@ -1649,11 +1753,11 @@ mod tests {
         // Original deploy error must be propagated.
         assert!(result.is_err(), "expected deploy to fail");
 
-        // Verify that rollback was attempted (calls 18-19: zfs list pre-check + zfs rollback).
+        // Verify that rollback was attempted (calls 19-20: zfs list pre-check + zfs rollback).
         let all_calls = calls.lock().unwrap();
         assert!(
-            all_calls.len() >= 19,
-            "expected at least 19 SSH calls (lock + watchdog + deploy + rollback + unlock); got {}",
+            all_calls.len() >= 20,
+            "expected at least 20 SSH calls (lock + watchdog + pre-HC + deploy + rollback + unlock); got {}",
             all_calls.len()
         );
         let rollback_call = all_calls.iter().find(|c| {
@@ -1670,18 +1774,32 @@ mod tests {
     /// Fix 3: legacy health-check (ci/tests script) failure triggers rollback
     /// when baseline was healthy.
     ///
-    /// We use the same ZFS + command-healthcheck setup as the Fix-2 test above,
-    /// but this time deploy_fast succeeds and a bogus ci/tests script fails.
+    /// We use the same ZFS + command-host-healthcheck setup as the Fix-2 test
+    /// above, but this time deploy_fast succeeds and a bogus ci/tests script
+    /// fails.
     ///
     /// SSH call sequence (pull=false):
-    ///    1-13: same ZFS prepare / snapshot / deploy_fast sequence as Fix-2 test
-    ///   14.   docker compose up  ← succeeds
-    ///   15.   docker compose ps  (get_container_states after up)
-    ///         post-deploy healthcheck → "true" runs locally (no SSH)
-    ///   16.   zfs rollback  ← triggered by legacy health check failure
+    ///   1.  mkdir (deploy lock acquire)
+    ///   2.  watchdog
+    ///   3.  SSH HC (pre-deploy) ← exit 0 → healthy
+    ///   4-7. ZFS prepare (dataset_exists x2, zfs get, stat)
+    ///   8-9. ZFS snapshot
+    ///   10. docker ps -q (get_image_digests → empty)
+    ///   11-12. stat + mkdir (prepare_directory)
+    ///   13. rsync
+    ///   14. write .env
+    ///   15. docker compose config (validate)
+    ///   16. docker compose ps (before up)
+    ///   17. docker compose images
+    ///   18. docker compose up ← succeeds
+    ///   19. docker compose ps (after up)
+    ///   20. SSH HC (post-deploy) ← exit 0 → healthy
+    ///   21. zfs list (rollback pre-check)
+    ///   22. zfs rollback -r (triggered by legacy HC failure)
+    ///   23. rmdir (deploy lock release on drop)
     #[test]
     fn legacy_health_check_failure_triggers_rollback() {
-        use crate::config::{CommandHealthcheck, HealthcheckConfig};
+        use crate::config::{CommandHostHealthcheck, HealthcheckConfig};
 
         let project_config = ProjectConfig {
             enabled: true,
@@ -1698,13 +1816,16 @@ mod tests {
             btrfs: None,
             directories: None,
             files: vec![],
-            healthcheck: Some(HealthcheckConfig::Command(CommandHealthcheck {
+            // command-host healthcheck: each run = 1 SSH call; ok("") = exit 0 = healthy
+            healthcheck: Some(HealthcheckConfig::CommandHost(CommandHostHealthcheck {
                 command: "true".to_string(),
                 timeout: 5,
                 retries: 1,
                 interval: 0,
                 start_period: 0,
+                service: None,
             })),
+            healthchecks: None,
         };
 
         // Note: ZfsManager.prepare calls dataset_exists TWICE.
@@ -1712,25 +1833,27 @@ mod tests {
         let responses = vec![
             ok(""),                        //  1  mkdir (deploy lock acquire)
             ok(""),                        //  2  watchdog TTL background process (lock self-expiry)
-            ok("pool/test"),               //  3  zfs list (prepare: dataset_exists)
-            ok("pool/test"), //  4  zfs list (validate: dataset_exists inside validate_dataset)
-            ok("mountpoint\t/srv/test\n"), //  5  zfs get (validate mountpoint)
-            ok("deploy\tdeploy\n"), //  6  stat (validate ownership)
-            ok("pool/test"), //  7  zfs list (snapshot dataset_exists)
-            ok(""),          //  8  zfs snapshot
-            ok(""),          //  9  docker ps -q (get_image_digests → empty)
-            ok(""),          // 10  stat (prepare_directory check)
-            ok(""),          // 11  mkdir (prepare_directory create)
-            ok(""),          // 12  rsync
-            ok(""),          // 13  write .env
-            ok(""),          // 14  docker compose config (validate)
-            ok(""),          // 15  docker compose ps (before up)
-            ok(""),          // 16  docker compose images (get_image_states)
-            ok(""),          // 17  docker compose up  ← succeeds
-            ok(""),          // 18  docker compose ps (after up)
-            ok(""),          // 19  zfs list (rollback pre-check: list newer snapshots)
-            ok(""),          // 20  zfs rollback -r (triggered by legacy HC failure)
-            ok(""),          // 21  rmdir (deploy lock release on drop)
+            ok(""),                        //  3  SSH healthcheck (pre-deploy) ← exit 0 → healthy
+            ok("pool/test"),               //  4  zfs list (prepare: dataset_exists)
+            ok("pool/test"), //  5  zfs list (validate: dataset_exists inside validate_dataset)
+            ok("mountpoint\t/srv/test\n"), //  6  zfs get (validate mountpoint)
+            ok("deploy\tdeploy\n"), //  7  stat (validate ownership)
+            ok("pool/test"), //  8  zfs list (snapshot dataset_exists)
+            ok(""),          //  9  zfs snapshot
+            ok(""),          // 10  docker ps -q (get_image_digests → empty)
+            ok(""),          // 11  stat (prepare_directory check)
+            ok(""),          // 12  mkdir (prepare_directory create)
+            ok(""),          // 13  rsync
+            ok(""),          // 14  write .env
+            ok(""),          // 15  docker compose config (validate)
+            ok(""),          // 16  docker compose ps (before up)
+            ok(""),          // 17  docker compose images (get_image_states)
+            ok(""),          // 18  docker compose up  ← succeeds
+            ok(""),          // 19  docker compose ps (after up)
+            ok(""),          // 20  SSH healthcheck (post-deploy) ← exit 0 → healthy
+            ok(""),          // 21  zfs list (rollback pre-check: list newer snapshots)
+            ok(""),          // 22  zfs rollback -r (triggered by legacy HC failure)
+            ok(""),          // 23  rmdir (deploy lock release on drop)
         ];
 
         let (ssh, calls) = mock_ssh_client(responses);
@@ -1796,9 +1919,10 @@ mod tests {
 
     #[test]
     fn warn_when_baseline_unhealthy_no_rollback_on_post_hc_failure() {
-        // Pre-deploy healthcheck returns unhealthy → rollback disabled.
-        // deploy_fast succeeds, post-deploy healthcheck fails → no rollback SSH call.
-        use crate::config::{CommandHealthcheck, HealthcheckConfig};
+        // Pre-deploy healthcheck returns unhealthy → baseline_healthy = Some(false).
+        // The post-deploy healthcheck still runs and also fails; with no healthy
+        // baseline to roll back to, the deploy FAILS without any rollback SSH call.
+        use crate::config::{CommandHostHealthcheck, HealthcheckConfig};
 
         let project_config = ProjectConfig {
             enabled: true,
@@ -1815,20 +1939,25 @@ mod tests {
             btrfs: None,
             directories: None,
             files: vec![],
-            // "false" → pre-deploy healthcheck returns unhealthy
-            healthcheck: Some(HealthcheckConfig::Command(CommandHealthcheck {
+            // command-host "false": fail(1) = exit 1 = unhealthy for pre-deploy HC
+            // and also for post-deploy HC.
+            healthcheck: Some(HealthcheckConfig::CommandHost(CommandHostHealthcheck {
                 command: "false".to_string(),
                 timeout: 5,
                 retries: 1,
                 interval: 0,
                 start_period: 0,
+                service: None,
             })),
+            healthchecks: None,
         };
 
         // Snapshot IS taken regardless of baseline_healthy.
         // Image digests are NOT captured (baseline_healthy != Some(true)).
-        // Post-deploy HC is NOT run (baseline_healthy != Some(true)).
-        // Step 13 cleanup is SKIPPED when baseline_healthy != Some(true) (#145).
+        // Post-deploy HC IS run (it runs whenever a healthcheck is configured);
+        // it fails, and with baseline_healthy != Some(true) the deploy returns an
+        // error WITHOUT attempting rollback. DEPLOY_INFO is not written and step 13
+        // cleanup is skipped because we error out at the post-deploy healthcheck.
         //
         // ZFS prepare for an existing dataset makes 4 SSH calls:
         //   1. dataset_exists (prepare_single_dataset)
@@ -1838,25 +1967,27 @@ mod tests {
         let responses = vec![
             ok(""),                        //  1  mkdir (deploy lock acquire)
             ok(""),                        //  2  watchdog TTL background process (lock self-expiry)
-            ok("pool/test"),               //  3  zfs list (prepare: dataset_exists)
-            ok("pool/test"), //  4  zfs list (validate: dataset_exists inside validate_dataset)
-            ok("mountpoint\t/srv/test\n"), //  5  zfs get (validate mountpoint)
-            ok("deploy\tdeploy\n"), //  6  stat (validate ownership)
-            ok("pool/test"), //  7  zfs list (snapshot dataset_exists)
-            ok(""),          //  8  zfs snapshot
+            fail(1),                       //  3  SSH HC (pre-deploy) ← exit 1 → unhealthy
+            ok("pool/test"),               //  4  zfs list (prepare: dataset_exists)
+            ok("pool/test"), //  5  zfs list (validate: dataset_exists inside validate_dataset)
+            ok("mountpoint\t/srv/test\n"), //  6  zfs get (validate mountpoint)
+            ok("deploy\tdeploy\n"), //  7  stat (validate ownership)
+            ok("pool/test"), //  8  zfs list (snapshot dataset_exists)
+            ok(""),          //  9  zfs snapshot
             // No get_image_digests (baseline_healthy != Some(true))
-            ok(""), //  9  stat (prepare_directory check)
-            ok(""), // 10  mkdir (prepare_directory create)
-            ok(""), // 11  rsync
-            ok(""), // 12  write .env
-            ok(""), // 13  docker compose config
-            ok(""), // 14  docker compose ps (before up)
-            ok(""), // 15  docker compose images (get_image_states)
-            ok(""), // 16  docker compose up ← succeeds
-            ok(""), // 17  docker compose ps (after up)
-            // No cleanup (baseline_healthy != Some(true) → step 13 skipped)
-            ok(""), // 18  write DEPLOY_INFO (step 14)
-            ok(""), // 19  rmdir (deploy lock release on drop)
+            ok(""), // 10  stat (prepare_directory check)
+            ok(""), // 11  mkdir (prepare_directory create)
+            ok(""), // 12  rsync
+            ok(""), // 13  write .env
+            ok(""), // 14  docker compose config
+            ok(""), // 15  docker compose ps (before up)
+            ok(""), // 16  docker compose images (get_image_states)
+            ok(""), // 17  docker compose up ← succeeds
+            ok(""), // 18  docker compose ps (after up)
+            // Post-deploy HC: fail(1) → unhealthy → deploy errors before
+            // DEPLOY_INFO/cleanup; no rollback (baseline_healthy != Some(true)).
+            fail(1), // 19  SSH HC (post-deploy) ← exit 1 → unhealthy
+            ok(""),  // 20  rmdir (deploy lock release on drop)
         ];
 
         let (ssh, calls) = mock_ssh_client(responses);
@@ -1877,9 +2008,13 @@ mod tests {
         .unwrap();
         deployer.root = tmpdir.path().to_path_buf();
 
-        // Deploy should succeed (no rollback, no post-deploy healthcheck run)
+        // Deploy should FAIL: post-deploy healthcheck fails and there is no healthy
+        // baseline to roll back to.
         let result = deployer.deploy(false);
-        assert!(result.is_ok(), "expected deploy to succeed: {result:?}");
+        assert!(
+            result.is_err(),
+            "expected deploy to fail when post-deploy healthcheck fails with no healthy baseline: {result:?}"
+        );
 
         // No "zfs rollback" should appear in the call log.
         let all_calls = calls.lock().unwrap();
@@ -2238,6 +2373,7 @@ mod tests {
             }),
             files: vec![],
             healthcheck: None,
+            healthchecks: None,
         };
         let (ssh, calls) = mock_ssh_client(ssh_responses);
         let node_config: NodeConfig =
@@ -2626,6 +2762,7 @@ mod tests {
             }),
             files: vec![],
             healthcheck: None,
+            healthchecks: None,
         };
 
         let (ssh, calls) = mock_ssh_client(vec![
@@ -2669,15 +2806,9 @@ mod tests {
     /// When the post-deploy healthcheck returns an SSH transport error (Err),
     /// rollback must still be triggered — not skipped.
     ///
-    /// We use a ZFS project with a `command-ssh` healthcheck that would require
-    /// an SSH call.  We simulate the error by using a `CommandHealthcheck` with
-    /// a command that fails (exit 1) — this exercises the `Err` path from
-    /// run_configured_healthcheck because the healthcheck runner wraps the
-    /// command failure.
-    ///
-    /// We use a `command-ssh` healthcheck backed by a mock SSH runner.
-    /// The pre-deploy check returns exit 0 (healthy), the post-deploy check
-    /// returns exit 255 (SshError::Connection).
+    /// We use a ZFS project with a `command-host` healthcheck backed by a mock
+    /// SSH runner. The pre-deploy check returns exit 0 (healthy), the post-deploy
+    /// check returns exit 255 (SshError::Connection).
     ///
     /// SSH call sequence (ZFS project, pull=false, CommandSsh healthcheck):
     ///   1.    SSH healthcheck (pre-deploy) ← exit 0 → baseline_healthy = Some(true)
@@ -2696,7 +2827,7 @@ mod tests {
     ///   19.   zfs rollback ← must be triggered
     #[test]
     fn post_deploy_ssh_error_triggers_rollback() {
-        use crate::config::{CommandSshHealthcheck, HealthcheckConfig};
+        use crate::config::{CommandHostHealthcheck, HealthcheckConfig};
 
         let project_config = ProjectConfig {
             enabled: true,
@@ -2713,14 +2844,16 @@ mod tests {
             btrfs: None,
             directories: None,
             files: vec![],
-            // command-ssh healthcheck: pre-deploy gets exit 0, post-deploy gets exit 255.
-            healthcheck: Some(HealthcheckConfig::CommandSsh(CommandSshHealthcheck {
+            // command-host healthcheck: pre-deploy gets exit 0, post-deploy gets exit 255.
+            healthcheck: Some(HealthcheckConfig::CommandHost(CommandHostHealthcheck {
                 command: "check_health".to_string(),
                 timeout: 5,
                 retries: 1,
                 interval: 0,
                 start_period: 0,
+                service: None,
             })),
+            healthchecks: None,
         };
 
         // MockCommandRunner.make_output does `from_raw(exit_code << 8)`.
@@ -2800,17 +2933,16 @@ mod tests {
 
     /// `run_configured_healthcheck` should never return `Ok(None)` when a
     /// healthcheck is configured — that would be a bug.  We verify the
-    /// unreachable!() is not hit in the normal path by confirming that a healthy
-    /// `Command` healthcheck sets `baseline_healthy = Some(true)`.
+    /// aggregating runner path by confirming that a healthy `CommandHost`
+    /// healthcheck sets `baseline_healthy = Some(true)`.
     ///
-    /// (The unreachable!() itself cannot be unit-tested without a mock that
-    /// breaks the contract; we document that the pre-deploy None arm now
-    /// panics rather than silently disabling rollback.)
+    /// (The Ok(None) arm cannot be unit-tested without a mock that breaks the
+    /// contract; we document that it now returns an internal error.)
     #[test]
     fn pre_deploy_healthcheck_ok_some_healthy_enables_rollback() {
-        use crate::config::{CommandHealthcheck, HealthcheckConfig};
+        use crate::config::{CommandHostHealthcheck, HealthcheckConfig};
 
-        // A Command healthcheck running "true" always returns Ok(Some(healthy)).
+        // A CommandHost healthcheck running "true" always returns Ok(Some(healthy)).
         // This exercises the normal path through the Ok(Some(r)) arm and
         // confirms baseline_healthy is set to Some(true).
         let project_config = ProjectConfig {
@@ -2828,37 +2960,41 @@ mod tests {
             btrfs: None,
             directories: None,
             files: vec![],
-            healthcheck: Some(HealthcheckConfig::Command(CommandHealthcheck {
+            healthcheck: Some(HealthcheckConfig::CommandHost(CommandHostHealthcheck {
                 command: "true".to_string(),
                 timeout: 5,
                 retries: 1,
                 interval: 0,
                 start_period: 0,
+                service: None,
             })),
+            healthchecks: None,
         };
 
         let responses = vec![
             ok(""),                        //  1  mkdir (deploy lock acquire)
             ok(""),                        //  2  watchdog TTL background process (lock self-expiry)
-            ok("pool/test"),               //  3  zfs list (prepare: dataset_exists)
-            ok("pool/test"),               //  4  zfs list (validate: dataset_exists)
-            ok("mountpoint\t/srv/test\n"), //  5  zfs get (validate mountpoint)
-            ok("deploy\tdeploy\n"),        //  6  stat (validate ownership)
-            ok("pool/test"),               //  7  zfs list (snapshot dataset_exists)
-            ok(""),                        //  8  zfs snapshot
-            ok(""),                        //  9  docker ps -q (get_image_digests)
-            ok(""),                        // 10  stat (prepare_directory)
-            ok(""),                        // 11  mkdir
-            ok(""),                        // 12  rsync
-            ok(""),                        // 13  write .env
-            ok(""),                        // 14  docker compose config
-            ok(""),                        // 15  docker compose ps (before up)
-            ok(""),                        // 16  docker compose images
-            ok(""),                        // 17  docker compose up ← succeeds
-            ok(""),                        // 18  docker compose ps (after up)
-            ok(""), // 19  list_snapshots (cleanup runs: baseline_healthy == Some(true))
-            ok(""), // 20  write DEPLOY_INFO (step 14)
-            ok(""), // 21  rmdir (deploy lock release on drop)
+            ok(""),                        //  3  SSH HC (pre-deploy) ← exit 0 → healthy
+            ok("pool/test"),               //  4  zfs list (prepare: dataset_exists)
+            ok("pool/test"),               //  5  zfs list (validate: dataset_exists)
+            ok("mountpoint\t/srv/test\n"), //  6  zfs get (validate mountpoint)
+            ok("deploy\tdeploy\n"),        //  7  stat (validate ownership)
+            ok("pool/test"),               //  8  zfs list (snapshot dataset_exists)
+            ok(""),                        //  9  zfs snapshot
+            ok(""),                        // 10  docker ps -q (get_image_digests)
+            ok(""),                        // 11  stat (prepare_directory)
+            ok(""),                        // 12  mkdir
+            ok(""),                        // 13  rsync
+            ok(""),                        // 14  write .env
+            ok(""),                        // 15  docker compose config
+            ok(""),                        // 16  docker compose ps (before up)
+            ok(""),                        // 17  docker compose images
+            ok(""),                        // 18  docker compose up ← succeeds
+            ok(""),                        // 19  docker compose ps (after up)
+            ok(""),                        // 20  SSH HC (post-deploy) ← exit 0 → healthy
+            ok(""), // 21  list_snapshots (cleanup runs: baseline_healthy == Some(true))
+            ok(""), // 22  write DEPLOY_INFO (step 14)
+            ok(""), // 23  rmdir (deploy lock release on drop)
         ];
 
         let (ssh, _calls) = mock_ssh_client(responses);
@@ -3023,7 +3159,7 @@ mod tests {
     /// This test is the canonical regression test for #145.
     #[test]
     fn snapshot_cleanup_skipped_when_baseline_was_not_healthy() {
-        use crate::config::{CommandHealthcheck, HealthcheckConfig};
+        use crate::config::{CommandHostHealthcheck, HealthcheckConfig};
 
         let project_config = ProjectConfig {
             enabled: true,
@@ -3040,55 +3176,68 @@ mod tests {
             btrfs: None,
             directories: None,
             files: vec![],
-            // "false" → pre-deploy healthcheck returns unhealthy → baseline_healthy = Some(false)
-            healthcheck: Some(HealthcheckConfig::Command(CommandHealthcheck {
-                command: "false".to_string(),
+            // command-host healthcheck: pre-deploy gets exit 1 (unhealthy →
+            // baseline_healthy = Some(false)); post-deploy gets exit 0 (healthy)
+            // so the deploy SUCCEEDS and reaches step 13 — letting us verify that
+            // cleanup is still skipped because the baseline was not healthy (#145).
+            healthcheck: Some(HealthcheckConfig::CommandHost(CommandHostHealthcheck {
+                command: "check_health".to_string(),
                 timeout: 5,
                 retries: 1,
                 interval: 0,
                 start_period: 0,
+                service: None,
             })),
+            healthchecks: None,
         };
 
-        // Exact call sequence when baseline_healthy = Some(false):
+        // Exact call sequence when baseline_healthy = Some(false) but the
+        // post-deploy healthcheck passes (so the deploy succeeds):
         //   1.  mkdir   (deploy lock)
-        //   2.  zfs list (prepare: dataset_exists)
-        //   3.  zfs list (validate: dataset_exists)
-        //   4.  zfs get  (validate mountpoint)
-        //   5.  stat     (validate ownership)
-        //   6.  zfs list (snapshot dataset_exists)
-        //   7.  zfs snapshot
-        //   8.  stat     (prepare_directory)
-        //   9.  mkdir    (prepare_directory)
-        //   10. rsync
-        //   11. write .env
-        //   12. docker compose config
-        //   13. docker compose ps (before up)
-        //   14. docker compose images
-        //   15. docker compose up
-        //   16. docker compose ps (after up)
-        //   NO cleanup call (baseline_healthy != Some(true))
-        //   17. rmdir   (deploy lock release)
+        //   2.  watchdog TTL background process
+        //   3.  ssh check_health (PRE-deploy) ← exit 1 → baseline unhealthy
+        //   4.  zfs list (prepare: dataset_exists)
+        //   5.  zfs list (validate: dataset_exists)
+        //   6.  zfs get  (validate mountpoint)
+        //   7.  stat     (validate ownership)
+        //   8.  zfs list (snapshot dataset_exists)
+        //   9.  zfs snapshot
+        //       (NO get_image_digests — baseline_healthy != Some(true))
+        //   10. stat     (prepare_directory)
+        //   11. mkdir    (prepare_directory)
+        //   12. rsync
+        //   13. write .env
+        //   14. docker compose config
+        //   15. docker compose ps (before up)
+        //   16. docker compose images
+        //   17. docker compose up
+        //   18. docker compose ps (after up)
+        //   19. ssh check_health (POST-deploy) ← exit 0 → healthy, deploy succeeds
+        //       (NO cleanup call — baseline_healthy != Some(true), step 13 skipped)
+        //   20. write DEPLOY_INFO (step 14)
+        //   21. rmdir   (deploy lock release)
         let responses = vec![
             ok(""),                        //  1  mkdir (deploy lock)
             ok(""),                        //  2  watchdog TTL background process (lock self-expiry)
-            ok("pool/test"),               //  3  zfs list (prepare: dataset_exists)
-            ok("pool/test"),               //  4  zfs list (validate)
-            ok("mountpoint\t/srv/test\n"), //  5  zfs get
-            ok("deploy\tdeploy\n"),        //  6  stat
-            ok("pool/test"),               //  7  zfs list (snapshot dataset_exists)
-            ok(""),                        //  8  zfs snapshot
-            ok(""),                        //  9  stat (prepare_directory)
-            ok(""),                        // 10  mkdir (prepare_directory)
-            ok(""),                        // 11  rsync
-            ok(""),                        // 12  write .env
-            ok(""),                        // 13  docker compose config
-            ok(""),                        // 14  docker compose ps (before up)
-            ok(""),                        // 15  docker compose images
-            ok(""),                        // 16  docker compose up
-            ok(""),                        // 17  docker compose ps (after up)
-            ok(""),                        // 18  write DEPLOY_INFO (step 14)
-            ok(""),                        // 19  rmdir (deploy lock release)
+            fail(1),                       //  3  ssh check_health (pre-deploy) → unhealthy
+            ok("pool/test"),               //  4  zfs list (prepare: dataset_exists)
+            ok("pool/test"),               //  5  zfs list (validate)
+            ok("mountpoint\t/srv/test\n"), //  6  zfs get
+            ok("deploy\tdeploy\n"),        //  7  stat
+            ok("pool/test"),               //  8  zfs list (snapshot dataset_exists)
+            ok(""),                        //  9  zfs snapshot
+            ok(""),                        // 10  stat (prepare_directory)
+            ok(""),                        // 11  mkdir (prepare_directory)
+            ok(""),                        // 12  rsync
+            ok(""),                        // 13  write .env
+            ok(""),                        // 14  docker compose config
+            ok(""),                        // 15  docker compose ps (before up)
+            ok(""),                        // 16  docker compose images
+            ok(""),                        // 17  docker compose up
+            ok(""),                        // 18  docker compose ps (after up)
+            ok(""),                        // 19  ssh check_health (post-deploy) → healthy
+            ok(""),                        // 20  write DEPLOY_INFO (step 14)
+            ok(""),                        // 21  rmdir (deploy lock release)
         ];
 
         let (ssh, calls) = mock_ssh_client(responses);
@@ -3122,12 +3271,13 @@ mod tests {
         });
         // The `zfs list` calls above are for `dataset_exists` and `snapshot pre-check`,
         // not cleanup (cleanup calls `zfs list -t snapshot -H -o name pool/test`).
-        // We verify no cleanup by checking the total call count matches exactly 19
-        // (lock + watchdog + deploy steps + DEPLOY_INFO write + lock release).
+        // We verify no cleanup by checking the total call count matches exactly 21
+        // (lock + watchdog + pre/post healthcheck + deploy steps + DEPLOY_INFO write
+        // + lock release).
         assert_eq!(
             all_calls.len(),
-            19,
-            "#145: expected exactly 19 SSH calls (no cleanup); got {}; has_cleanup check: {}",
+            21,
+            "#145: expected exactly 21 SSH calls (no cleanup); got {}; has_cleanup check: {}",
             all_calls.len(),
             has_cleanup
         );
@@ -3158,6 +3308,7 @@ mod tests {
             }),
             files: vec![],
             healthcheck: None,
+            healthchecks: None,
         };
 
         let responses = vec![
@@ -3249,6 +3400,7 @@ mod tests {
             directories: None,
             files: vec![],
             healthcheck: None,
+            healthchecks: None,
         };
 
         // mkdir fails → lock is held → stat is attempted (best-effort) → no
@@ -3382,6 +3534,7 @@ mod tests {
             }),
             files: vec![],
             healthcheck: None,
+            healthchecks: None,
         };
 
         let (ssh, calls) = mock_ssh_client(vec![
@@ -3928,6 +4081,7 @@ mod tests {
             }),
             files: vec![],
             healthcheck: None,
+            healthchecks: None,
         };
 
         let responses = vec![
@@ -4012,6 +4166,7 @@ mod tests {
             }),
             files: vec![],
             healthcheck: None,
+            healthchecks: None,
         };
 
         let responses = vec![

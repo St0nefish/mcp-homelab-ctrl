@@ -15,12 +15,9 @@ pub enum TimedOutput {
 ///
 /// Spawns the command in its own process group so that on timeout the entire
 /// group (the command *and* any grandchildren it spawned) is killed together,
-/// preventing orphan processes from accumulating (see issue #186 for background
-/// on the pattern used in `command_hc.rs`).
+/// preventing orphan processes from accumulating (see issue #186).
 ///
-/// Unlike the private `run_with_timeout` in `command_hc.rs` (which discards
-/// output because healthchecks only care about the exit code), this version
-/// captures stdout and stderr so that callers can include them in error
+/// Captures stdout and stderr so that callers can include them in error
 /// messages for operator diagnostics.
 ///
 /// Returns `Ok(TimedOutput::Exited(_))` when the process exits before the

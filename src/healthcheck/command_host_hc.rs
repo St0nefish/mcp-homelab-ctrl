@@ -1,6 +1,6 @@
 use std::time::{Duration, Instant};
 
-use crate::config::CommandSshHealthcheck;
+use crate::config::CommandHostHealthcheck;
 use crate::error::{DeployerError, SshError};
 use crate::output;
 use crate::ssh::SshClient;
@@ -11,18 +11,18 @@ use super::{probe_stderr, timeout_message, Healthcheck, HealthcheckResult};
 /// configured `retries` budget. SSH transport errors (`SshError::Connection`) indicate
 /// the remote host is unreachable and are surfaced immediately without consuming the
 /// retry budget — the operator should see "SSH connection lost", not "healthcheck failed".
-pub struct CommandSshHealthcheckRunner<'a> {
-    config: CommandSshHealthcheck,
+pub struct CommandHostHealthcheckRunner<'a> {
+    config: CommandHostHealthcheck,
     ssh: &'a SshClient,
 }
 
-impl<'a> CommandSshHealthcheckRunner<'a> {
-    pub fn new(config: CommandSshHealthcheck, ssh: &'a SshClient) -> Self {
+impl<'a> CommandHostHealthcheckRunner<'a> {
+    pub fn new(config: CommandHostHealthcheck, ssh: &'a SshClient) -> Self {
         Self { config, ssh }
     }
 }
 
-impl Healthcheck for CommandSshHealthcheckRunner<'_> {
+impl Healthcheck for CommandHostHealthcheckRunner<'_> {
     fn check(&self) -> Result<HealthcheckResult, DeployerError> {
         output::log_step(&format!("Running healthcheck on {}...", self.ssh.target()));
         let start = Instant::now();
@@ -176,13 +176,14 @@ mod tests {
         retries: u32,
         interval: u64,
         start_period: u64,
-    ) -> CommandSshHealthcheck {
-        CommandSshHealthcheck {
+    ) -> CommandHostHealthcheck {
+        CommandHostHealthcheck {
             command: command.to_string(),
             timeout: 30,
             retries,
             interval,
             start_period,
+            service: None,
         }
     }
 
@@ -190,7 +191,7 @@ mod tests {
     fn test_healthy_on_exit_zero() {
         let (ssh, _calls) = mock_ssh_client(vec![ok_response()]);
         let config = make_config("true", 1, 0, 0);
-        let runner = CommandSshHealthcheckRunner::new(config, &ssh);
+        let runner = CommandHostHealthcheckRunner::new(config, &ssh);
         let result = runner.check().unwrap();
         assert!(result.healthy, "expected healthy, got: {}", result.message);
     }
@@ -199,7 +200,7 @@ mod tests {
     fn test_unhealthy_after_retries() {
         let (ssh, _calls) = mock_ssh_client(vec![err_response(), err_response()]);
         let config = make_config("false", 2, 0, 0);
-        let runner = CommandSshHealthcheckRunner::new(config, &ssh);
+        let runner = CommandHostHealthcheckRunner::new(config, &ssh);
         let result = runner.check().unwrap();
         assert!(!result.healthy);
         assert!(
@@ -213,7 +214,7 @@ mod tests {
     fn test_retry_count_matches_ssh_calls() {
         let (ssh, calls) = mock_ssh_client(vec![err_response(), err_response(), ok_response()]);
         let config = make_config("check.sh", 3, 0, 0);
-        let runner = CommandSshHealthcheckRunner::new(config, &ssh);
+        let runner = CommandHostHealthcheckRunner::new(config, &ssh);
         let result = runner.check().unwrap();
         assert!(
             result.healthy,
@@ -229,7 +230,7 @@ mod tests {
         // start_period: 0 skips the sleep branch; check runs immediately
         let (ssh, _calls) = mock_ssh_client(vec![ok_response()]);
         let config = make_config("true", 1, 0, 0);
-        let runner = CommandSshHealthcheckRunner::new(config, &ssh);
+        let runner = CommandHostHealthcheckRunner::new(config, &ssh);
         let result = runner.check().unwrap();
         assert!(result.healthy);
     }
@@ -243,7 +244,7 @@ mod tests {
             ok_response(),
         ]);
         let config = make_config("check.sh", 5, 0, 0);
-        let runner = CommandSshHealthcheckRunner::new(config, &ssh);
+        let runner = CommandHostHealthcheckRunner::new(config, &ssh);
         let result = runner.check();
         assert!(result.is_err(), "expected Err from SSH connection failure");
         match result.unwrap_err() {
@@ -271,7 +272,7 @@ mod tests {
         // Non-255 exit (command failed) must be retried, not propagated as Err.
         let (ssh, _calls) = mock_ssh_client(vec![err_response(), err_response()]);
         let config = make_config("false", 2, 0, 0);
-        let runner = CommandSshHealthcheckRunner::new(config, &ssh);
+        let runner = CommandHostHealthcheckRunner::new(config, &ssh);
         let result = runner.check();
         // Must be Ok (unhealthy), not Err.
         assert!(
@@ -289,7 +290,7 @@ mod tests {
         // retries=0 must be clamped to 1; the single probe fails → unhealthy.
         let (ssh, calls) = mock_ssh_client(vec![err_response()]);
         let config = make_config("false", 0, 0, 0);
-        let runner = CommandSshHealthcheckRunner::new(config, &ssh);
+        let runner = CommandHostHealthcheckRunner::new(config, &ssh);
         let result = runner.check().unwrap();
         assert!(
             !result.healthy,
@@ -306,7 +307,7 @@ mod tests {
     fn test_retries_zero_clamped_passes_when_command_succeeds() {
         let (ssh, _calls) = mock_ssh_client(vec![ok_response()]);
         let config = make_config("true", 0, 0, 0);
-        let runner = CommandSshHealthcheckRunner::new(config, &ssh);
+        let runner = CommandHostHealthcheckRunner::new(config, &ssh);
         let result = runner.check().unwrap();
         assert!(
             result.healthy,
@@ -321,15 +322,16 @@ mod tests {
         // timeout=1, interval=60: sleep between retries must be capped so the
         // whole check finishes within ~1s, not 60s.
         let (ssh, _calls) = mock_ssh_client(vec![err_response(), err_response(), err_response()]);
-        let config = CommandSshHealthcheck {
+        let config = CommandHostHealthcheck {
             command: "false".to_string(),
             timeout: 1,
             retries: 3,
             interval: 60,
             start_period: 0,
+            service: None,
         };
         let wall_start = Instant::now();
-        let runner = CommandSshHealthcheckRunner::new(config, &ssh);
+        let runner = CommandHostHealthcheckRunner::new(config, &ssh);
         let result = runner.check().unwrap();
         let elapsed = wall_start.elapsed().as_secs_f64();
 
@@ -346,14 +348,15 @@ mod tests {
         // timeout=0 means deadline is already passed before any probe; the
         // deadline check at loop entry fires immediately.
         let (ssh, _calls) = mock_ssh_client(vec![]);
-        let config = CommandSshHealthcheck {
+        let config = CommandHostHealthcheck {
             command: "false".to_string(),
             timeout: 0,
             retries: 5,
             interval: 0,
             start_period: 0,
+            service: None,
         };
-        let runner = CommandSshHealthcheckRunner::new(config, &ssh);
+        let runner = CommandHostHealthcheckRunner::new(config, &ssh);
         let result = runner.check().unwrap();
         assert!(!result.healthy, "expected unhealthy on immediate timeout");
         assert!(
@@ -370,14 +373,15 @@ mod tests {
         // start_period=60 with timeout=1: the sleep must be capped so the whole
         // check finishes in ~1s, not 60s.
         let (ssh, _calls) = mock_ssh_client(vec![ok_response()]);
-        let config = CommandSshHealthcheck {
+        let config = CommandHostHealthcheck {
             command: "true".to_string(),
             timeout: 1,
             retries: 1,
             interval: 0,
             start_period: 60,
+            service: None,
         };
-        let runner = CommandSshHealthcheckRunner::new(config, &ssh);
+        let runner = CommandHostHealthcheckRunner::new(config, &ssh);
         let wall_start = Instant::now();
         let _result = runner.check().unwrap();
         let elapsed = wall_start.elapsed().as_secs_f64();
@@ -397,7 +401,7 @@ mod tests {
         // exhausted the failure message must contain that text.
         let (ssh, _calls) = mock_ssh_client(vec![err_response(), err_response()]);
         let config = make_config("false", 2, 0, 0);
-        let runner = CommandSshHealthcheckRunner::new(config, &ssh);
+        let runner = CommandHostHealthcheckRunner::new(config, &ssh);
         let result = runner.check().unwrap();
         assert!(!result.healthy);
         assert!(
@@ -413,14 +417,15 @@ mod tests {
         // probe has run yet, the pre-loop deadline check fires. last_error is
         // empty so the message is the plain timeout message (no extra line).
         let (ssh, _calls) = mock_ssh_client(vec![]);
-        let config = CommandSshHealthcheck {
+        let config = CommandHostHealthcheck {
             command: "false".to_string(),
             timeout: 0,
             retries: 5,
             interval: 0,
             start_period: 0,
+            service: None,
         };
-        let runner = CommandSshHealthcheckRunner::new(config, &ssh);
+        let runner = CommandHostHealthcheckRunner::new(config, &ssh);
         let result = runner.check().unwrap();
         assert!(!result.healthy);
         // No probe ran, so no stderr appended — message is the base timeout text.

@@ -14,8 +14,9 @@
     ]
   },
   "healthcheck": {
-    "type": "command",
-    "command": "curl -sf http://localhost:8320/health",
+    "type": "command-container",
+    "service": "app",
+    "command": "wget -q -O - http://127.0.0.1:8080/health | grep -q ok",
     "timeout": 30,
     "retries": 3,
     "interval": 2,

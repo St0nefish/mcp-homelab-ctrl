@@ -642,7 +642,7 @@ fn test_disabled_project_not_deployed() {
 // test_ssh_healthcheck_success
 // ---------------------------------------------------------------------------
 
-/// Verify that an SSH-based healthcheck passes when the container writes the
+/// Verify that a command-host healthcheck passes when the container writes the
 /// expected health file.
 ///
 /// Ported from TestSSHHealthcheck.test_ssh_healthcheck_success.

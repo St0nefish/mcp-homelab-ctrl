@@ -1,0 +1,28 @@
+# Tests per-service healthchecks list with AND-aggregation.
+# Two services: web (nginx, has a command-container check + docker check)
+# and cache (redis, has a command-container check).
+
+services:
+  web:
+    image: nginx:1.25-alpine
+    container_name: healthcheck-multi-web
+    restart: unless-stopped
+    ports:
+      - "8330:80"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://localhost/"]
+      interval: 5s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+
+  cache:
+    image: redis:7-alpine
+    container_name: healthcheck-multi-cache
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 3
+      start_period: 5s

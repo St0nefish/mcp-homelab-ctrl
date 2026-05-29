@@ -555,6 +555,7 @@ impl NodeDeployer {
                 hc_config,
                 ssh,
                 deploy_path,
+                hc_config.service(),
                 &project_config.services,
             );
             match runner.check() {

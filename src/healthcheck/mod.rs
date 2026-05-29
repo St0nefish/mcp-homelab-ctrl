@@ -1,7 +1,7 @@
-pub mod command_hc;
-pub mod command_ssh_hc;
-pub mod container_hc;
+pub mod command_container_hc;
+pub mod command_host_hc;
 pub mod docker_hc;
+pub mod sidecar_hc;
 
 use crate::config::HealthcheckConfig;
 use crate::error::{DeployerError, SshError};
@@ -55,23 +55,36 @@ pub fn create_healthcheck<'a>(
     config: &HealthcheckConfig,
     ssh: &'a SshClient,
     compose_dir: &str,
+    target_service: Option<&str>,
     services: &[String],
 ) -> Box<dyn Healthcheck + 'a> {
     match config {
-        HealthcheckConfig::Docker(hc) => Box::new(docker_hc::DockerHealthcheckRunner::new(
+        HealthcheckConfig::Docker(hc) => {
+            let svc_list = match target_service {
+                Some(s) => vec![s.to_string()],
+                None => services.to_vec(),
+            };
+            Box::new(docker_hc::DockerHealthcheckRunner::new(
+                hc.clone(),
+                ssh,
+                compose_dir.to_string(),
+                svc_list,
+            ))
+        }
+        HealthcheckConfig::Sidecar(hc) => Box::new(sidecar_hc::SidecarHealthcheckRunner::new(
             hc.clone(),
             ssh,
             compose_dir.to_string(),
-            services.to_vec(),
         )),
-        HealthcheckConfig::Container(hc) => Box::new(
-            container_hc::ContainerHealthcheckRunner::new(hc.clone(), ssh, compose_dir.to_string()),
+        HealthcheckConfig::CommandHost(hc) => Box::new(
+            command_host_hc::CommandHostHealthcheckRunner::new(hc.clone(), ssh),
         ),
-        HealthcheckConfig::Command(hc) => {
-            Box::new(command_hc::CommandHealthcheckRunner::new(hc.clone()))
-        }
-        HealthcheckConfig::CommandSsh(hc) => Box::new(
-            command_ssh_hc::CommandSshHealthcheckRunner::new(hc.clone(), ssh),
+        HealthcheckConfig::CommandContainer(hc) => Box::new(
+            command_container_hc::CommandContainerHealthcheckRunner::new(
+                hc.clone(),
+                ssh,
+                compose_dir.to_string(),
+            ),
         ),
     }
 }

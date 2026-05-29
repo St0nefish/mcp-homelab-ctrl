@@ -92,7 +92,8 @@ Defines deployment settings for a project. **Ownership is derived from storage c
 | `btrfs` | BtrfsConfig | No | - | Btrfs subvolume configuration |
 | `directories` | DirectoriesConfig | No | - | Plain directory configuration |
 | `files` | FilePermissionConfig[] | No | `[]` | Per-file permission overrides |
-| `healthcheck` | HealthcheckConfig | No | - | Healthcheck configuration |
+| `healthcheck` | HealthcheckConfig | No | - | Healthcheck configuration (singular, project-wide) |
+| `healthchecks` | HealthcheckConfig[] | No | - | Per-service healthcheck list (mutually exclusive with `healthcheck`) |
 
 ### Priority
 
@@ -328,35 +329,84 @@ Override permissions for specific files after rsync:
 
 ## Healthcheck Configuration
 
-Healthchecks enable automatic rollback on deployment failure.
+Healthchecks enable automatic rollback on deployment failure. A project uses **either** a
+singular `healthcheck` (project-wide shorthand) **or** a `healthchecks` list (per-service);
+the two forms are mutually exclusive.
 
-### Docker Healthcheck
+The recommended starting point is `{ "type": "docker" }` — it polls every container's native
+Docker `HEALTHCHECK` status and requires no extra configuration. The other types are escape
+hatches for images that don't ship a usable `HEALTHCHECK` directive.
 
-Uses the container's built-in `HEALTHCHECK` directive:
+### Singular vs. list form
+
+**Singular** (`healthcheck`) — checks all containers in the project (or one service when
+`service` is set):
 
 ```json
 {
-  "healthcheck": {
-    "type": "docker",
-    "timeout": 60,
-    "interval": 2
-  }
+  "healthcheck": { "type": "docker" }
+}
+```
+
+**List** (`healthchecks`) — per-service checks; every entry **must** set `service`; the deploy
+is healthy only when **all** entries pass:
+
+```json
+{
+  "healthchecks": [
+    { "type": "docker", "service": "web" },
+    { "type": "docker", "service": "worker" },
+    {
+      "type": "command-container",
+      "service": "db",
+      "command": "pg_isready -U postgres",
+      "retries": 5
+    }
+  ]
+}
+```
+
+### `service` field
+
+All healthcheck types accept an optional `service` field that scopes the check to a single
+compose service. For `docker`, omitting `service` checks all containers in the project.
+For `command-container`, `service` is **required** (it identifies which container to exec into).
+In `healthchecks` list mode, every entry must set `service`.
+
+### docker (primary)
+
+Polls each container's native Docker `HEALTHCHECK` status over SSH. Use this whenever your
+images define a `HEALTHCHECK` directive — it is the simplest, most reliable option.
+
+```json
+{
+  "healthcheck": { "type": "docker" }
+}
+```
+
+Scope to one service:
+
+```json
+{
+  "healthcheck": { "type": "docker", "service": "web" }
 }
 ```
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
+| `service` | string | null | Scope to one compose service (omit = all containers) |
 | `timeout` | int | `60` | Max seconds to wait for healthy |
-| `interval` | int | `2` | Seconds between health checks |
+| `interval` | int | `2` | Seconds between status polls |
 
-### Container Healthcheck
+### sidecar
 
-Spin up a sidecar container to run healthcheck command:
+Runs a throwaway `docker run --rm` container on the docker host to probe the application over
+the network. Use when the app image has no `HEALTHCHECK` but a curl/wget image can reach it.
 
 ```json
 {
   "healthcheck": {
-    "type": "container",
+    "type": "sidecar",
     "image": "curlimages/curl",
     "command": "curl -f http://web:8080/health",
     "network": "myapp_default",
@@ -370,23 +420,25 @@ Spin up a sidecar container to run healthcheck command:
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `image` | string | required | Container image |
-| `command` | string | required | Command to run |
+| `image` | string | required | Container image to run |
+| `command` | string | required | Command passed to the container |
 | `network` | string | null | Docker network to attach to |
-| `timeout` | int | `30` | Max seconds for command |
+| `service` | string | null | Informational service label |
+| `timeout` | int | `30` | Max seconds for the command |
 | `retries` | int | `1` | Number of attempts |
 | `interval` | int | `2` | Seconds between retries |
 | `start_period` | int | `0` | Seconds to wait before first check |
 
-### Command Healthcheck
+### command-host
 
-Run a local command (from CI environment):
+Runs a command on the docker host over SSH. Useful for port checks, marker files, or any probe
+that can be expressed as a shell one-liner on the host (e.g. `nc`, `redis-cli`).
 
 ```json
 {
   "healthcheck": {
-    "type": "command",
-    "command": "curl -f http://myserver:8080/health",
+    "type": "command-host",
+    "command": "docker exec postgres pg_isready -U postgres",
     "timeout": 30,
     "retries": 3,
     "interval": 2,
@@ -397,33 +449,39 @@ Run a local command (from CI environment):
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `command` | string | required | Command to run (via `sh -c`) |
-| `timeout` | int | `30` | Max seconds for command |
+| `command` | string | required | Command to run on the remote docker host |
+| `service` | string | null | Informational service label |
+| `timeout` | int | `30` | Max seconds for the command |
 | `retries` | int | `1` | Number of attempts |
 | `interval` | int | `2` | Seconds between retries |
 | `start_period` | int | `0` | Seconds to wait before first check |
 
-### Command SSH Healthcheck
+### command-container
 
-SSH to remote node and run healthcheck:
+Runs `docker compose exec -T <service> sh -c '<command>'` on the docker host — i.e. executes
+the command **inside** the running service container. Ideal for minimal images that have
+in-container tools (`pgrep`, `redis-cli ping`, busybox `wget`) but no native `HEALTHCHECK`.
+`service` is **required**.
 
 ```json
 {
   "healthcheck": {
-    "type": "command-ssh",
-    "command": "docker exec myapp curl -f http://localhost:8080/health",
+    "type": "command-container",
+    "service": "app",
+    "command": "wget -q -O - http://localhost:8080/health | grep -q ok",
     "timeout": 30,
     "retries": 3,
     "interval": 2,
-    "start_period": 0
+    "start_period": 5
   }
 }
 ```
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `command` | string | required | Command to run on remote node |
-| `timeout` | int | `30` | Max seconds for command |
+| `command` | string | required | Command to run inside the container (via `sh -c`) |
+| `service` | string | **required** | Compose service to exec into |
+| `timeout` | int | `30` | Max seconds for the command |
 | `retries` | int | `1` | Number of attempts |
 | `interval` | int | `2` | Seconds between retries |
 | `start_period` | int | `0` | Seconds to wait before first check |
@@ -497,7 +555,7 @@ Set `GIT_CRYPT_KEY` in CI and run `unlock-secrets` before deployment.
     "snapshots": { "keep": 10, "prefix": "deploy" }
   },
   "healthcheck": {
-    "type": "command-ssh",
+    "type": "command-host",
     "command": "docker exec postgres pg_isready -U postgres",
     "timeout": 60,
     "retries": 5,
@@ -622,5 +680,5 @@ ssh "$SSH_TARGET" 'curl -sf http://localhost:8080/health'
 ```
 
 > **Note:** This hook is a legacy mechanism for use cases not covered by the declarative
-> `healthcheck` types (`docker`, `container`, `command`, `command-ssh`). For new projects,
-> prefer the declarative `healthcheck` field in `deploy.json`.
+> `healthcheck` types (`docker`, `sidecar`, `command-host`, `command-container`). For new
+> projects, prefer the declarative `healthcheck` field in `deploy.json`.

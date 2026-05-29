@@ -31,7 +31,7 @@
     }
   },
   "healthcheck": {
-    "type": "command-ssh",
+    "type": "command-host",
     "command": "cat /testpool/ssh-hc-app-data/health && grep -q '^ok$' /testpool/ssh-hc-app-data/health",
     "timeout": 15,
     "retries": 3,
