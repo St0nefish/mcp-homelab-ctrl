@@ -116,6 +116,12 @@ pub enum Commands {
         /// Base directory containing nodes/
         #[arg(long, value_name = "DIR")]
         base_dir: Option<PathBuf>,
+        /// Override SSH host from node config
+        #[arg(long)]
+        host: Option<String>,
+        /// Override SSH port from node config
+        #[arg(long)]
+        port: Option<u16>,
     },
     /// Show deployment status (container health) for a project or all projects on a node
     Status {
@@ -135,6 +141,12 @@ pub enum Commands {
         /// Base directory containing nodes/
         #[arg(long, value_name = "DIR")]
         base_dir: Option<PathBuf>,
+        /// Override SSH host from node config
+        #[arg(long)]
+        host: Option<String>,
+        /// Override SSH port from node config
+        #[arg(long)]
+        port: Option<u16>,
     },
     /// List deployment snapshots for a project (newest first)
     #[command(name = "list-deployments")]
@@ -155,6 +167,12 @@ pub enum Commands {
         /// Base directory containing nodes/
         #[arg(long, value_name = "DIR")]
         base_dir: Option<PathBuf>,
+        /// Override SSH host from node config
+        #[arg(long)]
+        host: Option<String>,
+        /// Override SSH port from node config
+        #[arg(long)]
+        port: Option<u16>,
     },
     /// Remove a stranded remote deploy lock left behind when a previous deploy
     /// was SIGKILL'd or OOM-killed (RAII Drop never ran).
@@ -703,6 +721,8 @@ pub fn run() -> Result<(), DeployerError> {
             ssh_key,
             no_strict_host_check,
             base_dir,
+            host,
+            port,
         } => {
             let (ssh, node_config, project_config) = build_ssh_client(
                 &node,
@@ -710,6 +730,8 @@ pub fn run() -> Result<(), DeployerError> {
                 base_dir.as_deref(),
                 ssh_key.as_deref(),
                 !no_strict_host_check,
+                host.as_deref(),
+                port,
             )?;
 
             let storage = crate::storage::create_storage_manager(&project_config, &ssh);
@@ -870,6 +892,8 @@ pub fn run() -> Result<(), DeployerError> {
             ssh_key,
             no_strict_host_check,
             base_dir,
+            host,
+            port,
         } => {
             let root = base_dir
                 .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
@@ -882,11 +906,12 @@ pub fn run() -> Result<(), DeployerError> {
                 )));
             }
             let node_config = crate::config::NodeConfig::from_file(&node_config_path)?;
-            let ssh_host = node_config.host.as_str();
+            let ssh_host = host.as_deref().unwrap_or(node_config.host.as_str());
+            let ssh_port = port.unwrap_or(node_config.port);
             let ssh = SshClient::new(
                 ssh_host,
                 &node_config.user,
-                node_config.port,
+                ssh_port,
                 ssh_key.as_deref(),
                 !no_strict_host_check,
             );
@@ -1004,6 +1029,8 @@ pub fn run() -> Result<(), DeployerError> {
             ssh_key,
             no_strict_host_check,
             base_dir,
+            host,
+            port,
         } => {
             let (ssh, _node_config, project_config) = build_ssh_client(
                 &node,
@@ -1011,6 +1038,8 @@ pub fn run() -> Result<(), DeployerError> {
                 base_dir.as_deref(),
                 ssh_key.as_deref(),
                 !no_strict_host_check,
+                host.as_deref(),
+                port,
             )?;
 
             let storage = crate::storage::create_storage_manager(&project_config, &ssh);
@@ -1152,6 +1181,8 @@ fn build_ssh_client(
     base_dir: Option<&std::path::Path>,
     ssh_key: Option<&std::path::Path>,
     strict_host_checking: bool,
+    host_override: Option<&str>,
+    port_override: Option<u16>,
 ) -> Result<
     (
         SshClient,
@@ -1188,9 +1219,9 @@ fn build_ssh_client(
     let project_config = crate::config::ProjectConfig::from_file(&project_config_path)?;
 
     let ssh = SshClient::new(
-        &node_config.host,
+        host_override.unwrap_or(&node_config.host),
         &node_config.user,
-        node_config.port,
+        port_override.unwrap_or(node_config.port),
         ssh_key,
         strict_host_checking,
     );
