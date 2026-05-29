@@ -15,6 +15,13 @@ privileged commands via `sudo`. Without the right sudoers entries those commands
 non-obvious sudo error — see the [Common SSH/sudo errors](troubleshooting.md#common-sshsudo-errors-and-remedies)
 section of the troubleshooting guide for what those errors look like and how to resolve them.
 
+> **Automated bootstrap:** rather than doing the steps below by hand, run the Ansible playbook in
+> [`provisioning/`](../provisioning/README.md). It creates the `deploy` user, installs its SSH key,
+> adds it to the `docker` group, and writes the sudoers drop-in (validated with `visudo`) — all
+> idempotently. `provisioning/templates/sudoers.j2` is the canonical source for the drop-in below;
+> keep the two in sync if you edit either. The rest of this section documents what that playbook
+> sets up (and how to do it manually if you prefer).
+
 ### What needs sudo
 
 Every storage backend issues its own set of privileged commands. The table below lists each one,
