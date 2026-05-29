@@ -28,7 +28,7 @@ impl CommandHealthcheckRunner {
 fn run_with_timeout(command: &str, timeout: Duration) -> Result<Option<i32>, std::io::Error> {
     use std::os::unix::process::CommandExt as _;
 
-    let mut child: Child = Command::new("sh")
+    let child: Child = Command::new("sh")
         .arg("-c")
         .arg(command)
         .stdout(Stdio::null())
@@ -38,25 +38,69 @@ fn run_with_timeout(command: &str, timeout: Duration) -> Result<Option<i32>, std
         .process_group(0)
         .spawn()?;
 
+    // pgid == child pid because of .process_group(0) above.
     let pgid = child.id() as libc::pid_t;
+    let mut real = RealChild { child, pgid };
+    wait_for_exit_or_timeout(&mut real, timeout)
+}
+
+/// Abstraction over a spawned child so the poll/deadline/kill loop in
+/// [`wait_for_exit_or_timeout`] can be unit-tested deterministically with a
+/// fake — `std::process::Child` is concrete and cannot otherwise be faked.
+trait TimeoutChild {
+    /// `Ok(Some(exit_code))` if the child has exited, `Ok(None)` if still running.
+    fn try_wait(&mut self) -> std::io::Result<Option<i32>>;
+    /// Kill the child's entire process group (shell + grandchildren).
+    fn kill_group(&mut self);
+    /// Reap the child after a kill so it does not linger as a zombie.
+    fn reap(&mut self);
+}
+
+/// Real child: owns the `Child` plus its process-group id.
+struct RealChild {
+    child: Child,
+    pgid: libc::pid_t,
+}
+
+impl TimeoutChild for RealChild {
+    fn try_wait(&mut self) -> std::io::Result<Option<i32>> {
+        Ok(self.child.try_wait()?.map(|s| s.code().unwrap_or(-1)))
+    }
+
+    fn kill_group(&mut self) {
+        // Kill the entire process group so grandchildren spawned by `sh -c`
+        // are also reaped (not just the shell).
+        // SAFETY: killpg is a well-defined POSIX syscall; pgid is the child's
+        // own pid obtained from Child::id().
+        unsafe {
+            libc::killpg(self.pgid, libc::SIGKILL);
+        }
+    }
+
+    fn reap(&mut self) {
+        let _ = self.child.wait();
+    }
+}
+
+/// Poll the child until it exits or the timeout fires; on timeout, kill its
+/// process group and reap it. Returns `Ok(Some(exit_code))` on normal exit or
+/// `Ok(None)` when the timeout fired.
+fn wait_for_exit_or_timeout<C: TimeoutChild>(
+    child: &mut C,
+    timeout: Duration,
+) -> Result<Option<i32>, std::io::Error> {
     let deadline = Instant::now() + timeout;
     let poll_interval = Duration::from_millis(50);
 
     loop {
         match child.try_wait()? {
-            Some(status) => {
-                return Ok(Some(status.code().unwrap_or(-1)));
+            Some(code) => {
+                return Ok(Some(code));
             }
             None => {
                 if Instant::now() >= deadline {
-                    // Timeout: kill the entire process group so grandchildren
-                    // spawned by `sh -c` are also reaped (not just the shell).
-                    // SAFETY: killpg is a well-defined POSIX syscall; pgid is
-                    // the child's own pid obtained from Child::id().
-                    unsafe {
-                        libc::killpg(pgid, libc::SIGKILL);
-                    }
-                    let _ = child.wait();
+                    child.kill_group();
+                    child.reap();
                     return Ok(None);
                 }
                 // Sleep a short interval, but never past the deadline.
@@ -334,13 +378,133 @@ mod tests {
         );
     }
 
-    // #186: a behavioral test for pgroup-kill (verifying a real grandchild dies
-    // after timeout) was attempted but proved flaky in CI's Docker-in-Docker
-    // environment — `setpgid`/`killpg` semantics inside nested containers
-    // appear to vary. The structural fix in `run_with_timeout`
-    // (process_group(0) + libc::killpg) is correct and verified locally.
-    // Follow-up issue tracks reintroducing this test with a CI-friendly
-    // pattern.
+    // --- #186/#228: pgroup-kill coverage ------------------------------------
+
+    // Deterministic coverage of the timeout/kill *decision* in
+    // `wait_for_exit_or_timeout`, with no real subprocess, no wall clock, and
+    // no sleeps. A `Duration::ZERO` timeout makes the deadline already-past on
+    // the first iteration, so the kill branch fires instantly. This runs in the
+    // DinD gate (`cargo test --lib`) without the flakiness that forced the real
+    // grandchild test to be `#[ignore]`d (see `test_timeout_kills_grandchild_process`).
+
+    /// Fake child recording how the loop drove it. `try_wait` returns `exits`:
+    /// `None` models a process that never exits (forces the timeout path).
+    struct FakeChild {
+        exits: Option<i32>,
+        kill_group_calls: u32,
+        reaped: bool,
+    }
+
+    impl TimeoutChild for FakeChild {
+        fn try_wait(&mut self) -> std::io::Result<Option<i32>> {
+            Ok(self.exits)
+        }
+        fn kill_group(&mut self) {
+            self.kill_group_calls += 1;
+        }
+        fn reap(&mut self) {
+            self.reaped = true;
+        }
+    }
+
+    #[test]
+    fn test_timeout_kills_when_child_never_exits() {
+        let mut fake = FakeChild {
+            exits: None,
+            kill_group_calls: 0,
+            reaped: false,
+        };
+        let result = wait_for_exit_or_timeout(&mut fake, Duration::ZERO).unwrap();
+        assert_eq!(
+            result, None,
+            "a never-exiting child must time out (Ok(None))"
+        );
+        assert_eq!(
+            fake.kill_group_calls, 1,
+            "timeout must kill the process group exactly once"
+        );
+        assert!(fake.reaped, "the killed child must be reaped");
+    }
+
+    #[test]
+    fn test_no_kill_when_child_exits_immediately() {
+        let mut fake = FakeChild {
+            exits: Some(0),
+            kill_group_calls: 0,
+            reaped: false,
+        };
+        let result = wait_for_exit_or_timeout(&mut fake, Duration::from_secs(30)).unwrap();
+        assert_eq!(result, Some(0), "a clean exit must return its exit code");
+        assert_eq!(
+            fake.kill_group_calls, 0,
+            "a child that exits on its own must not be killed"
+        );
+        assert!(!fake.reaped, "no kill means no explicit reap");
+    }
+
+    // Behavioral end-to-end test that a real backgrounded grandchild is reaped
+    // when the timeout fires (guards against a regression that drops
+    // `.process_group(0)` or swaps `killpg` for `kill`). It depends on real
+    // `setpgid`/`killpg` semantics, which proved flaky in CI's Docker-in-Docker
+    // gate, so it is `#[ignore]`d and excluded from `cargo test --lib`. Run it
+    // on demand in an environment with reliable process-group semantics:
+    //   cargo test --lib -- --ignored
+    #[test]
+    #[ignore]
+    fn test_timeout_kills_grandchild_process() {
+        // Spawn a command that forks a long-lived grandchild (`sleep 30`) and
+        // writes its PID to a temp file, then waits. If only the shell is
+        // killed the grandchild becomes an orphan; with pgroup-kill the
+        // grandchild must die when the timeout fires.
+        //
+        // Test design notes:
+        // - PID file is written via `printf` BEFORE backgrounding the sleep,
+        //   so the file is guaranteed populated even on slow runners that
+        //   would otherwise race the kill window.
+        // - After the timeout fires we poll for the grandchild's death for
+        //   up to 2s. SIGKILL is asynchronous, and reaping by init can take
+        //   noticeable time inside CI containers.
+        let pid_file = tempfile::NamedTempFile::new().expect("tempfile");
+        let pid_path = pid_file.path().to_owned();
+
+        // Trick: fork the sleep first to learn its PID, write the PID, then
+        // wait. Order matters — the write must complete before the kill.
+        let cmd = format!(
+            "sleep 30 & GP=$!; printf '%s' \"$GP\" > {}; wait $GP",
+            pid_path.display()
+        );
+
+        let result = run_with_timeout(&cmd, Duration::from_millis(500));
+        assert!(
+            matches!(result, Ok(None)),
+            "expected timeout (Ok(None)), got: {result:?}"
+        );
+
+        // Read the grandchild PID. If empty/missing the test setup itself is
+        // broken — fail with a clear message rather than a parse panic.
+        let pid_str = std::fs::read_to_string(&pid_path)
+            .expect("grandchild PID file should have been written before timeout fired");
+        let grandchild_pid: libc::pid_t = pid_str
+            .trim()
+            .parse()
+            .unwrap_or_else(|_| panic!("PID file content {pid_str:?} should be a valid integer"));
+
+        // Poll for up to 2s for the grandchild to die. kill(pid, 0) returns 0
+        // if the process exists, -1/ESRCH if not.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut alive = true;
+        while Instant::now() < deadline {
+            alive = unsafe { libc::kill(grandchild_pid, 0) } == 0;
+            if !alive {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(
+            !alive,
+            "grandchild (pid {grandchild_pid}) is still alive 2s after timeout — pgroup kill did not work"
+        );
+    }
 
     // --- #232: start_period sleep must be capped at the remaining budget ------
 
