@@ -88,6 +88,12 @@ pub enum Commands {
         /// Base directory containing nodes/ (used to locate deploy.json files)
         #[arg(long, value_name = "DIR")]
         base_dir: Option<PathBuf>,
+        /// Override SSH host from node config
+        #[arg(long)]
+        host: Option<String>,
+        /// Override SSH port from node config
+        #[arg(long)]
+        port: Option<u16>,
     },
     /// Roll back a project to its previous snapshot
     Rollback {
@@ -566,6 +572,8 @@ pub fn run() -> Result<(), DeployerError> {
             expected_fingerprint,
             ssh_dir,
             base_dir,
+            host: host_override,
+            port: port_override,
         } => {
             output::log_step("Configuring SSH...");
 
@@ -628,7 +636,11 @@ pub fn run() -> Result<(), DeployerError> {
                 }
 
                 let node_config = crate::config::NodeConfig::from_file(&node_config_path)?;
-                let host = &node_config.host;
+                let host = host_override
+                    .as_deref()
+                    .unwrap_or(&node_config.host)
+                    .to_string();
+                let port = port_override.unwrap_or(node_config.port);
 
                 output::log_info(&format!("Adding host key for {node} ({host})..."));
 
@@ -637,8 +649,19 @@ pub fn run() -> Result<(), DeployerError> {
                 // packet-dropping firewall can make wall time exceed minutes
                 // (issue #231). 10 s is enough to tolerate slow networks while
                 // still bounding a hung scan.
+                //
+                // When the port is non-standard, pass -p <port> so that
+                // ssh-keyscan emits the bracketed [host]:port form required
+                // by known_hosts for non-22 ports.
+                let mut keyscan_args = vec!["-T", "10", "-H"];
+                let port_str;
+                if port != 22 {
+                    port_str = port.to_string();
+                    keyscan_args.extend(["-p", &port_str]);
+                }
+                keyscan_args.push(&host);
                 let scan_result = Command::new("ssh-keyscan")
-                    .args(["-T", "10", "-H", host])
+                    .args(&keyscan_args)
                     .output()
                     .map_err(|e| DeployerError::Deployment(format!("ssh-keyscan failed: {e}")))?;
 
@@ -709,7 +732,7 @@ pub fn run() -> Result<(), DeployerError> {
                 let known_hosts = ssh_dir.join("known_hosts");
                 // Remove any stale entries for this host so repeat invocations
                 // don't grow known_hosts unboundedly (fixes #188).
-                dedupe_known_hosts(&known_hosts, host, node_config.port)?;
+                dedupe_known_hosts(&known_hosts, &host, port)?;
                 use std::io::Write;
                 let mut f = std::fs::OpenOptions::new()
                     .create(true)

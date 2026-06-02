@@ -152,11 +152,13 @@ fn test_dry_run_no_changes() {
 #[ignore]
 #[serial(cli)]
 fn test_setup_ssh_live_keyscan() {
+    let vm = crate::common::vm::vm_node();
     // Unique temp SSH dir inside the deployer container for this test run.
     let ssh_dir = format!("/tmp/test-setup-ssh-{}", std::process::id());
     let container_base_dir = format!("{CONTAINER_FIXTURES_DIR}/multi-backend");
 
-    // Run setup-ssh against vm-node (host: localhost, port: 2222 in the fixture).
+    // Run setup-ssh against vm-node using --host/--port from VM_GUEST_ADDR/VM_GUEST_PORT
+    // so the test works under bridge networking with the per-run forward port.
     // --ssh-dir writes known_hosts there without touching ~/.ssh.
     let result = Command::new("docker")
         .args([
@@ -169,6 +171,10 @@ fn test_setup_ssh_live_keyscan() {
             &container_base_dir,
             "--ssh-dir",
             &ssh_dir,
+            "--host",
+            &vm.host,
+            "--port",
+            &vm.port.to_string(),
         ])
         .output()
         .expect("failed to exec docker for setup-ssh");
@@ -219,6 +225,7 @@ fn test_setup_ssh_live_keyscan() {
 #[ignore]
 #[serial(cli)]
 fn test_setup_ssh_fingerprint_mismatch_aborts() {
+    let vm = crate::common::vm::vm_node();
     let ssh_dir = format!("/tmp/test-setup-ssh-mismatch-{}", std::process::id());
     let container_base_dir = format!("{CONTAINER_FIXTURES_DIR}/multi-backend");
 
@@ -236,6 +243,10 @@ fn test_setup_ssh_fingerprint_mismatch_aborts() {
             &container_base_dir,
             "--ssh-dir",
             &ssh_dir,
+            "--host",
+            &vm.host,
+            "--port",
+            &vm.port.to_string(),
             "--expected-fingerprint",
             wrong_fp,
         ])
