@@ -7,6 +7,16 @@ on:
   pull_request:
     branches: [master]
 
+# Serialize all runs of this workflow within the repo. The `test` job mounts the
+# shared persistent cache volume `ci-workspace-dcc-target`; with the runner now at
+# capacity 2, two concurrent runs (e.g. a PR run overlapping the post-merge master
+# run) would write that volume at once and corrupt it. Groups are per-repo, so
+# other repos still run in parallel. cancel-in-progress: false → queue, don't kill
+# an in-flight build. See infra-tracker#39.
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
 jobs:
   test:
     runs-on: rust-latest
