@@ -1,0 +1,10 @@
+---
+source: hl-core/tests/wire_format.rs
+expression: resp
+---
+{
+  "service": "daedalus",
+  "node": "charlie",
+  "path": "/docker/daedalus/docker-compose.yml",
+  "content": "services:\n  daedalus:\n    image: ghcr.io/example/daedalus:latest\n"
+}
