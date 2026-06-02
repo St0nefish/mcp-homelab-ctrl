@@ -45,12 +45,20 @@ Where the deployer SSHes to deploy test projects:
 
 CI runs all containers on the default bridge network — no host networking. The VM
 guest is reachable from any bridge container via `VM_HOST_ADDR:<VM_GUEST_PORT>`,
-where QEMU's user-mode `-netdev` forward is bound on `0.0.0.0` of the QEMU host
-(the empty host-IP in `hostfwd=tcp::<port>-:22` binds all interfaces).
+where QEMU's user-mode forward is bound on `0.0.0.0` of the QEMU host
+(`hostfwd=tcp:0.0.0.0:<port>-:22`). Note: an *empty* host-IP — `hostfwd=tcp::<port>`
+— binds only `127.0.0.1` (loopback), so it must be set to `0.0.0.0` explicitly or
+the forward is unreachable from other hosts/containers.
 
-For local development (`vm.conf.local`) host networking is not required either —
-configure `VM_GUEST_ADDR` to the QEMU host name and `VM_GUEST_PORT` to a chosen
-forward port.
+**CI boots the VM user-mode-only** (`VM_BRIDGE` empty ⇒ no NIC2/bridge tap), and
+this is required. Adding the bridge NIC gives the guest a *second default route*;
+replies to SLIRP-forwarded connections then egress the wrong interface, so the
+forward's TCP handshake completes but no data flows (SSH "banner exchange"
+timeout). One user-mode NIC ⇒ one default route ⇒ the forward works.
+
+The bridge NIC (NIC2) is for **local/interactive debugging only** — it gives the
+guest a real LAN IP to SSH to directly. Set `VM_BRIDGE` in `vm.conf.local` for
+that; never set it in CI.
 
 ## Running Tests Locally
 

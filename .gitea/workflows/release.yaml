@@ -244,7 +244,15 @@ jobs:
       VM_HOST_USER: ${{ vars.VM_HOST_USER || 'deployer' }}
       VM_IMAGE_DIR: ${{ vars.VM_IMAGE_DIR }}
       VM_RUN_DIR: ${{ vars.VM_RUN_DIR }}
-      VM_BRIDGE: ${{ vars.VM_BRIDGE }}
+      # Boot the CI VM USER-MODE ONLY (no NIC2/bridge tap). CI reaches the guest
+      # through QEMU's user-mode SSH forward (VM_GUEST_ADDR:VM_GUEST_PORT). Adding
+      # the bridge NIC gives the guest a second default route, and replies to
+      # SLIRP-forwarded connections then egress the wrong NIC — the forward's TCP
+      # handshake completes but no data flows (SSH "banner exchange" timeout).
+      # A single user-mode NIC = single default route = the forward works.
+      # The bridge NIC is only for local/interactive debugging (reach the guest by
+      # its LAN IP), configured via vm.conf.local — not in CI. See infra-tracker#39.
+      VM_BRIDGE: ""
       VM_EXTRA_SSH_KEY: ${{ vars.VM_EXTRA_SSH_KEY }}
       VM_DEBUG: ${{ vars.VM_DEBUG || '1' }}
       VM_NAMESPACE: ci-${{ github.run_id }}
