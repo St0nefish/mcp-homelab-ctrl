@@ -303,11 +303,6 @@ jobs:
           chmod +x integration
           echo "Integration test binary: $(ls -lh integration)"
 
-      - name: Cleanup previous run
-        run: |
-          ./tests/integration/vm-test.sh --compose-down || true
-          ./tests/integration/vm-test.sh --stop || true
-
       - name: Setup SSH
         run: |
           if [ -z "$VM_HOST_SSH_KEY" ]; then
@@ -322,6 +317,14 @@ jobs:
           ssh-keyscan -H $VM_HOST_ADDR >> ~/.ssh/known_hosts
         env:
           VM_HOST_SSH_KEY: ${{ secrets.VM_HOST_SSH_KEY }}
+
+      # Cleanup runs AFTER Setup SSH: it invokes vm-test.sh, which SSHes to the
+      # VM host, so the key must already exist — otherwise the SSH check fails
+      # auth for its whole retry window before the run even gets going.
+      - name: Cleanup previous run
+        run: |
+          ./tests/integration/vm-test.sh --compose-down || true
+          ./tests/integration/vm-test.sh --stop || true
 
       - name: Generate VM SSH key
         run: |
