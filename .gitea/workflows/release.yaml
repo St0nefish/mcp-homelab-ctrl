@@ -244,21 +244,25 @@ jobs:
       VM_HOST_USER: ${{ vars.VM_HOST_USER || 'deployer' }}
       VM_IMAGE_DIR: ${{ vars.VM_IMAGE_DIR }}
       VM_RUN_DIR: ${{ vars.VM_RUN_DIR }}
-      # Boot the CI VM USER-MODE ONLY (no NIC2/bridge tap). CI reaches the guest
-      # through QEMU's user-mode SSH forward (VM_GUEST_ADDR:VM_GUEST_PORT). Adding
-      # the bridge NIC gives the guest a second default route, and replies to
-      # SLIRP-forwarded connections then egress the wrong NIC — the forward's TCP
-      # handshake completes but no data flows (SSH "banner exchange" timeout).
-      # A single user-mode NIC = single default route = the forward works.
-      # The bridge NIC is only for local/interactive debugging (reach the guest by
-      # its LAN IP), configured via vm.conf.local — not in CI. See infra-tracker#39.
-      VM_BRIDGE: ""
+      # Boot the CI VM on the LAN bridge (NIC2/tap on br-ci0). The guest gets a
+      # DHCP lease on the real LAN; pfSense Unbound auto-registers its hostname as
+      # deployer-vm-<namespace>.local.example.org. The bridge-networked test
+      # containers reach it directly by that name — Docker's default MASQUERADE
+      # SNATs container egress to charlie's LAN IP, so the guest's replies route back
+      # correctly (a connected route, no default-route asymmetry). This replaces
+      # the QEMU user-mode (SLIRP) forward, which collapsed under the suite's SSH
+      # connection volume ("banner exchange" timeouts). No host networking, no
+      # firewall/routing rules needed. Proven: 80/80 churned SSH conns over bridge.
+      # See infra-tracker#39.
+      VM_BRIDGE: "br-ci0"
       VM_EXTRA_SSH_KEY: ${{ vars.VM_EXTRA_SSH_KEY }}
       VM_DEBUG: ${{ vars.VM_DEBUG || '1' }}
       VM_NAMESPACE: ci-${{ github.run_id }}
-      # Reach the guest via QEMU's user-mode forward on the QEMU host (bridge-
-      # friendly; no host networking). Defaults to charlie; override via the var.
-      VM_GUEST_ADDR: ${{ vars.VM_HOST_ADDR || 'charlie.local.example.org' }}
+      # Reach the guest by its DHCP-registered LAN hostname on port 22 (no SLIRP
+      # forward). VM_NAMESPACE is appended to VM_HOSTNAME (default "deployer-vm")
+      # to form the registered name; keep this in sync with VM_NAMESPACE above.
+      VM_GUEST_ADDR: deployer-vm-ci-${{ github.run_id }}.local.example.org
+      VM_GUEST_PORT: "22"
       # Gitea credentials forwarded to the deployer container via docker-compose
       # so the git-rollback integration test can exercise the full rollback path.
       GITEA_URL: ${{ env.REGISTRY }}
@@ -268,13 +272,6 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
-
-      - name: Compute VM SSH forward port (unique per run)
-        run: |
-          PORT=$(( 20000 + (${{ github.run_id }} % 20000) ))
-          echo "VM_QEMU_FWD_PORT=$PORT" >> "$GITHUB_ENV"
-          echo "VM_GUEST_PORT=$PORT" >> "$GITHUB_ENV"
-          echo "VM SSH forward port: $PORT"
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable

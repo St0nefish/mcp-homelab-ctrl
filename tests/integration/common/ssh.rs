@@ -33,11 +33,12 @@ pub fn ssh(vm: &VmNode, cmd: &str) -> SshOutput {
             "ConnectTimeout=10",
             // Multiplex every test SSH over a single persistent connection.
             // The integration suite opens hundreds of short-lived SSH sessions
-            // (per-command checks + poll_until); over QEMU user-mode (SLIRP)
-            // networking that connection churn eventually exhausts SLIRP and the
-            // forward stops delivering ("banner exchange timeout"). ControlMaster
-            // reuses one TCP connection (SLIRP sees ~1, not hundreds); %C keeps
-            // the socket path short and unique per host/port/user.
+            // (per-command checks + poll_until); reusing one TCP connection cuts
+            // per-session handshake overhead and keeps the guest's sshd from
+            // churning through MaxStartups. (It was originally added to survive
+            // QEMU user-mode/SLIRP collapse; the guest is now reached over the LAN
+            // bridge, where this is a plain optimization.) %C keeps the socket
+            // path short and unique per host/port/user.
             "-o",
             "ControlMaster=auto",
             "-o",
