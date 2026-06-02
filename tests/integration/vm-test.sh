@@ -168,15 +168,30 @@ validate_config() {
   echo "==> Testing SSH connection to VM host..."
   echo "  Target: ${VM_HOST_USER}@${VM_HOST_ADDR}"
 
-  if ! ssh -o BatchMode=yes \
-    -o ConnectTimeout=10 \
-    -o StrictHostKeyChecking=no \
-    -o UserKnownHostsFile=/dev/null \
-    ${VM_HOST_SSH_KEY:+-o IdentitiesOnly=yes -i ${VM_HOST_SSH_KEY}} \
-    "${VM_HOST_USER}@${VM_HOST_ADDR}" \
-    "echo 'SSH connection OK'" 2>/dev/null; then
+  # Retry: the QEMU host's sshd can momentarily refuse connections under load
+  # (MaxStartups throttling), and a single transient refusal shouldn't fail the
+  # whole run. Try a few times with linear backoff before giving up.
+  local ssh_ok=false attempt
+  for attempt in 1 2 3 4 5; do
+    if ssh -o BatchMode=yes \
+      -o ConnectTimeout=10 \
+      -o StrictHostKeyChecking=no \
+      -o UserKnownHostsFile=/dev/null \
+      ${VM_HOST_SSH_KEY:+-o IdentitiesOnly=yes -i ${VM_HOST_SSH_KEY}} \
+      "${VM_HOST_USER}@${VM_HOST_ADDR}" \
+      "echo 'SSH connection OK'" 2>/dev/null; then
+      ssh_ok=true
+      break
+    fi
+    if [[ "${attempt}" -lt 5 ]]; then
+      echo "  SSH attempt ${attempt}/5 failed; retrying in $((attempt * 3))s..."
+      sleep $((attempt * 3))
+    fi
+  done
+
+  if [[ "${ssh_ok}" != "true" ]]; then
     echo ""
-    echo "ERROR: Cannot SSH to ${VM_HOST_USER}@${VM_HOST_ADDR}"
+    echo "ERROR: Cannot SSH to ${VM_HOST_USER}@${VM_HOST_ADDR} (after 5 attempts)"
     echo ""
     echo "Possible causes:"
     echo "  - User '${VM_HOST_USER}' does not exist on ${VM_HOST_ADDR}"
