@@ -9,12 +9,20 @@ on:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: rust-latest
+    # The Rust toolchain (+ clippy/rustfmt) is baked into the rust-latest image
+    # (ci-rust), and the cargo registry + target dir are persistent named volumes
+    # so reruns reuse the warm cache instead of re-fetching and rebuilding from
+    # scratch. The registry volume is shared across repos (content-addressed);
+    # the target volume is per-repo. See infra-tracker#39.
+    env:
+      CARGO_TARGET_DIR: /ci-cache/target
+    container:
+      volumes:
+        - ci-workspace-cargo-registry:/usr/local/cargo/registry
+        - ci-workspace-dcc-target:/ci-cache/target
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.95.0
-        with:
-          components: clippy
       - run: cargo check --locked
       - run: cargo clippy --locked -- -D warnings
       - run: cargo test --locked
