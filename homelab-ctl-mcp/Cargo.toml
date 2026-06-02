@@ -1,0 +1,20 @@
+[package]
+name = "homelab-ctl-mcp"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "homelab-ctl-mcp"
+path = "src/main.rs"
+
+[dependencies]
+hl-core = { path = "../hl-core" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+anyhow = { workspace = true }
+tokio = { workspace = true }
+axum = { workspace = true }
+rmcp = { workspace = true }
+schemars = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
