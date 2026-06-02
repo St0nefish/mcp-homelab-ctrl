@@ -147,7 +147,7 @@ jobs:
   build-vm-base-image:
     runs-on: ubuntu-latest
     env:
-      VM_HOST_ADDR: ${{ vars.VM_HOST_ADDR || 'localhost' }}
+      VM_HOST_ADDR: ${{ vars.VM_HOST_ADDR || 'charlie.local.example.org' }}
       VM_HOST_USER: ${{ vars.VM_HOST_USER || 'deployer' }}
       VM_IMAGE_DIR: ${{ vars.VM_IMAGE_DIR }}
     steps:
@@ -240,7 +240,7 @@ jobs:
         !cancelled()
       }}
     env:
-      VM_HOST_ADDR: ${{ vars.VM_HOST_ADDR || 'localhost' }}
+      VM_HOST_ADDR: ${{ vars.VM_HOST_ADDR || 'charlie.local.example.org' }}
       VM_HOST_USER: ${{ vars.VM_HOST_USER || 'deployer' }}
       VM_IMAGE_DIR: ${{ vars.VM_IMAGE_DIR }}
       VM_RUN_DIR: ${{ vars.VM_RUN_DIR }}
@@ -248,7 +248,9 @@ jobs:
       VM_EXTRA_SSH_KEY: ${{ vars.VM_EXTRA_SSH_KEY }}
       VM_DEBUG: ${{ vars.VM_DEBUG || '1' }}
       VM_NAMESPACE: ci-${{ github.run_id }}
-      VM_GUEST_ADDR: ${{ vars.VM_HOST_ADDR }}
+      # Reach the guest via QEMU's user-mode forward on the QEMU host (bridge-
+      # friendly; no host networking). Defaults to charlie; override via the var.
+      VM_GUEST_ADDR: ${{ vars.VM_HOST_ADDR || 'charlie.local.example.org' }}
       # Gitea credentials forwarded to the deployer container via docker-compose
       # so the git-rollback integration test can exercise the full rollback path.
       GITEA_URL: ${{ env.REGISTRY }}
