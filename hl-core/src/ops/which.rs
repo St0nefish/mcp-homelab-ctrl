@@ -29,7 +29,13 @@ pub async fn resolve<E: NodeExecutor>(
             .collect()
     };
 
-    let argv: &[&str] = &["docker", "ps", "-a", "--format", "{{json .}}"];
+    let argv: &[&str] = &[
+        "docker",
+        "ps",
+        "-a",
+        "--format",
+        crate::ops::DOCKER_PS_FORMAT,
+    ];
     let service_lower = service.to_lowercase();
     let mut matches = Vec::new();
 
@@ -64,7 +70,7 @@ pub async fn resolve<E: NodeExecutor>(
             if !row.names.to_lowercase().contains(&service_lower) {
                 continue;
             }
-            let compose_path = ops::compose_path_for(candidate, &row.names);
+            let compose_path = crate::ops::primary_config_file(&row.config_files);
             let ports = ops::normalize_ports(&row.ports);
             matches.push(ServiceMatch {
                 service: row.names.clone(),
@@ -149,48 +155,29 @@ nodes:
         enabled: false
 "#;
 
-    const DOCKER_PS_KEY: &str = "docker ps -a --format {{json .}}";
-
-    /// Write the fixture YAML to a temp file and return (Config, path).
-    ///
-    /// The caller must keep `path` in scope; the file is deleted on drop via
-    /// the returned `TempInventory` guard.
-    struct TempInventory {
-        path: std::path::PathBuf,
-    }
-
-    impl Drop for TempInventory {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.path);
-        }
-    }
-
-    fn fixture_cfg() -> (Config, TempInventory) {
+    fn fixture_cfg() -> (Config, tempfile::NamedTempFile) {
         use std::io::Write as _;
-        // Use a uniquely-named file under /tmp so parallel tests don't collide.
-        let path = std::env::temp_dir().join(format!(
-            "hl-core-which-test-{}.yaml",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .subsec_nanos()
-        ));
-        let mut f = std::fs::File::create(&path).expect("create temp file");
-        f.write_all(FIXTURE_YAML.as_bytes()).expect("write");
+        let mut f = tempfile::Builder::new()
+            .prefix("hl-core-test-")
+            .suffix(".yaml")
+            .tempfile()
+            .expect("create temp inventory");
+        f.write_all(FIXTURE_YAML.as_bytes()).expect("write fixture");
+        f.flush().expect("flush");
         let cfg = Config {
-            inventory_path: path.clone(),
+            inventory_path: f.path().to_path_buf(),
             changelog_repo: ".".into(),
             ssh_user: None,
         };
-        (cfg, TempInventory { path })
+        (cfg, f)
     }
 
     fn jellyfin_line() -> String {
-        r#"{"Names":"jellyfin","Image":"jellyfin/jellyfin:10.9.6","State":"running","Status":"Up 3 days (healthy)","Ports":"0.0.0.0:8096->8096/tcp, :::8096->8096/tcp","ID":"abc","CreatedAt":"2026-01-01","Command":"/bin/sh","Labels":"","Networks":"bridge"}"#.to_string()
+        "jellyfin|jellyfin/jellyfin:10.9.6|running|Up 3 days (healthy)|0.0.0.0:8096->8096/tcp, :::8096->8096/tcp|/fast/docker/data/jellyfin/docker-compose.yml".to_string()
     }
 
     fn plex_line() -> String {
-        r#"{"Names":"plex","Image":"plexinc/pms-docker:latest","State":"running","Status":"Up 1 day","Ports":"32400/tcp","ID":"def","CreatedAt":"2026-01-01","Command":"/init","Labels":"","Networks":"bridge"}"#.to_string()
+        "plex|plexinc/pms-docker:latest|running|Up 1 day|32400/tcp|/fast/docker/data/plex/docker-compose.yml".to_string()
     }
 
     fn empty_output() -> CommandOutput {
@@ -213,8 +200,8 @@ nodes:
     #[tokio::test]
     async fn single_node_match_fields() {
         let (cfg, _f) = fixture_cfg();
-        let exec =
-            MockExecutor::new().with_response("charlie", DOCKER_PS_KEY, ok_output(&jellyfin_line()));
+        let key = format!("docker ps -a --format {}", crate::ops::DOCKER_PS_FORMAT);
+        let exec = MockExecutor::new().with_response("charlie", &key, ok_output(&jellyfin_line()));
 
         let resp = which(&exec, &cfg, "jellyfin", Some("charlie"))
             .await
@@ -231,7 +218,7 @@ nodes:
         assert_eq!(m.image, "jellyfin/jellyfin:10.9.6");
         assert_eq!(
             m.compose_path,
-            Some("/fast/docker/data/jellyfin/compose.yaml".into())
+            Some("/fast/docker/data/jellyfin/docker-compose.yml".into())
         );
         assert_eq!(m.ports, vec!["8096/tcp"]);
     }
@@ -240,10 +227,11 @@ nodes:
     #[tokio::test]
     async fn multi_node_scan_partial_match() {
         let (cfg, _f) = fixture_cfg();
+        let key = format!("docker ps -a --format {}", crate::ops::DOCKER_PS_FORMAT);
         let exec = MockExecutor::new()
-            .with_response("charlie", DOCKER_PS_KEY, ok_output(&jellyfin_line()))
-            .with_response("alpha", DOCKER_PS_KEY, ok_output(&plex_line()))
-            .with_response("delta", DOCKER_PS_KEY, empty_output());
+            .with_response("charlie", &key, ok_output(&jellyfin_line()))
+            .with_response("alpha", &key, ok_output(&plex_line()))
+            .with_response("delta", &key, empty_output());
 
         let resp = which(&exec, &cfg, "jellyfin", None)
             .await
@@ -258,10 +246,11 @@ nodes:
     #[tokio::test]
     async fn case_insensitive_match() {
         let (cfg, _f) = fixture_cfg();
+        let key = format!("docker ps -a --format {}", crate::ops::DOCKER_PS_FORMAT);
         let exec = MockExecutor::new()
-            .with_response("charlie", DOCKER_PS_KEY, ok_output(&jellyfin_line()))
-            .with_response("alpha", DOCKER_PS_KEY, empty_output())
-            .with_response("delta", DOCKER_PS_KEY, empty_output());
+            .with_response("charlie", &key, ok_output(&jellyfin_line()))
+            .with_response("alpha", &key, empty_output())
+            .with_response("delta", &key, empty_output());
 
         let resp = which(&exec, &cfg, "JELLYFIN", None)
             .await
@@ -275,10 +264,11 @@ nodes:
     #[tokio::test]
     async fn substring_match() {
         let (cfg, _f) = fixture_cfg();
+        let key = format!("docker ps -a --format {}", crate::ops::DOCKER_PS_FORMAT);
         let exec = MockExecutor::new()
-            .with_response("charlie", DOCKER_PS_KEY, ok_output(&jellyfin_line()))
-            .with_response("alpha", DOCKER_PS_KEY, empty_output())
-            .with_response("delta", DOCKER_PS_KEY, empty_output());
+            .with_response("charlie", &key, ok_output(&jellyfin_line()))
+            .with_response("alpha", &key, empty_output())
+            .with_response("delta", &key, empty_output());
 
         let resp = which(&exec, &cfg, "jelly", None)
             .await
@@ -291,10 +281,11 @@ nodes:
     #[tokio::test]
     async fn zero_matches_not_error() {
         let (cfg, _f) = fixture_cfg();
+        let key = format!("docker ps -a --format {}", crate::ops::DOCKER_PS_FORMAT);
         let exec = MockExecutor::new()
-            .with_response("charlie", DOCKER_PS_KEY, ok_output(&plex_line()))
-            .with_response("alpha", DOCKER_PS_KEY, empty_output())
-            .with_response("delta", DOCKER_PS_KEY, empty_output());
+            .with_response("charlie", &key, ok_output(&plex_line()))
+            .with_response("alpha", &key, empty_output())
+            .with_response("delta", &key, empty_output());
 
         let resp = which(&exec, &cfg, "nonexistent", None)
             .await
@@ -324,6 +315,41 @@ nodes:
         assert!(resp.matches.is_empty());
     }
 
+    // ---------------------------------------------------------------------------
+    // FailingExecutor — always returns Err(Unreachable) to exercise the
+    // production `Err(_) => if node.is_some() { return Unreachable }` branch.
+    // ---------------------------------------------------------------------------
+
+    struct FailingExecutor;
+
+    impl crate::exec::NodeExecutor for FailingExecutor {
+        async fn run<'a>(
+            &'a self,
+            node: &'a crate::model::Node,
+            _argv: &'a [&'a str],
+            _ssh_user_override: Option<&'a str>,
+        ) -> crate::error::Result<crate::exec::CommandOutput> {
+            Err(CoreError::Unreachable {
+                node: node.name.clone(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn failing_executor_single_node_returns_unreachable() {
+        let (cfg, _f) = fixture_cfg();
+        let exec = FailingExecutor;
+
+        let err = which(&exec, &cfg, "anything", Some("charlie"))
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(err, CoreError::Unreachable { .. }),
+            "expected Unreachable, got: {err:?}"
+        );
+    }
+
     // Multi-node: unknown node name propagates NotFound.
     #[tokio::test]
     async fn unknown_node_returns_not_found() {
@@ -339,10 +365,13 @@ nodes:
     #[tokio::test]
     async fn failed_node_skipped_in_multi_scan() {
         let (cfg, _f) = fixture_cfg();
+        let key = format!("docker ps -a --format {}", crate::ops::DOCKER_PS_FORMAT);
+        // jellyfin line on alpha carries the spool path
+        let jellyfin_alpha = "jellyfin|jellyfin/jellyfin:10.9.6|running|Up 3 days (healthy)|0.0.0.0:8096->8096/tcp|/store/docker/data/jellyfin/docker-compose.yml";
         let exec = MockExecutor::new()
             // charlie: non-zero status (default mock response) → skipped
-            .with_response("alpha", DOCKER_PS_KEY, ok_output(&jellyfin_line()))
-            .with_response("delta", DOCKER_PS_KEY, empty_output());
+            .with_response("alpha", &key, ok_output(jellyfin_alpha))
+            .with_response("delta", &key, empty_output());
 
         let resp = which(&exec, &cfg, "jellyfin", None)
             .await
@@ -353,7 +382,7 @@ nodes:
         assert_eq!(resp.matches[0].node, "alpha");
         assert_eq!(
             resp.matches[0].compose_path,
-            Some("/store/docker/data/jellyfin/compose.yaml".into())
+            Some("/store/docker/data/jellyfin/docker-compose.yml".into())
         );
     }
 }

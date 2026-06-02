@@ -71,7 +71,7 @@ pub async fn compose_read<E: NodeExecutor>(
     // Step 2: .env refusal
     // -----------------------------------------------------------------------
     let basename = final_path.rsplit('/').next().unwrap_or(&final_path);
-    if basename == ".env" || basename.starts_with(".env") {
+    if basename == ".env" || basename.starts_with(".env") || basename.ends_with(".env") {
         return Err(CoreError::Schema(format!(
             "refusing to read secrets file: {final_path}"
         )));
@@ -370,7 +370,9 @@ nodes:
         enabled: false
 "#;
 
-    const DOCKER_PS_KEY: &str = "docker ps -a --format {{json .}}";
+    fn docker_ps_key() -> String {
+        format!("docker ps -a --format {}", crate::ops::DOCKER_PS_FORMAT)
+    }
 
     /// Realistic compose file with two services, networks, volumes, x-shared, comments.
     const SAMPLE_COMPOSE: &str = r#"# Jellyfin media stack — managed by homelab-ctl
@@ -419,37 +421,25 @@ volumes:
     driver: local
 "#;
 
-    struct TempInventory {
-        path: std::path::PathBuf,
-    }
-
-    impl Drop for TempInventory {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.path);
-        }
-    }
-
-    fn fixture_cfg() -> (Config, TempInventory) {
+    fn fixture_cfg() -> (Config, tempfile::NamedTempFile) {
         use std::io::Write as _;
-        let path = std::env::temp_dir().join(format!(
-            "hl-core-compose-read-test-{}.yaml",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .subsec_nanos()
-        ));
-        let mut f = std::fs::File::create(&path).expect("create temp file");
-        f.write_all(FIXTURE_YAML.as_bytes()).expect("write");
+        let mut f = tempfile::Builder::new()
+            .prefix("hl-core-test-")
+            .suffix(".yaml")
+            .tempfile()
+            .expect("create temp inventory");
+        f.write_all(FIXTURE_YAML.as_bytes()).expect("write fixture");
+        f.flush().expect("flush");
         let cfg = Config {
-            inventory_path: path.clone(),
+            inventory_path: f.path().to_path_buf(),
             changelog_repo: ".".into(),
             ssh_user: None,
         };
-        (cfg, TempInventory { path })
+        (cfg, f)
     }
 
     fn jellyfin_ps_line() -> String {
-        r#"{"Names":"jellyfin","Image":"jellyfin/jellyfin:10.9.6","State":"running","Status":"Up 3 days (healthy)","Ports":"0.0.0.0:8096->8096/tcp","ID":"abc","CreatedAt":"2026-01-01","Command":"/bin/sh","Labels":"","Networks":"bridge"}"#.to_string()
+        "jellyfin|jellyfin/jellyfin:10.9.6|running|Up 3 days (healthy)|0.0.0.0:8096->8096/tcp|/fast/docker/data/jellyfin/docker-compose.yml".to_string()
     }
 
     fn ok_output(stdout: &str) -> CommandOutput {
@@ -472,10 +462,10 @@ volumes:
     #[tokio::test]
     async fn whole_file_resolved_path() {
         let (cfg, _f) = fixture_cfg();
-        let derived_path = "/fast/docker/data/jellyfin/compose.yaml";
+        let derived_path = "/fast/docker/data/jellyfin/docker-compose.yml";
         let cat_key = format!("cat -- {derived_path}");
         let exec = MockExecutor::new()
-            .with_response("charlie", DOCKER_PS_KEY, ok_output(&jellyfin_ps_line()))
+            .with_response("charlie", docker_ps_key(), ok_output(&jellyfin_ps_line()))
             .with_response("charlie", &cat_key, ok_output(SAMPLE_COMPOSE));
 
         let resp = compose_read(&exec, &cfg, "jellyfin", Some("charlie"), None, None)
@@ -493,10 +483,10 @@ volumes:
     #[tokio::test]
     async fn service_block_jellyfin() {
         let (cfg, _f) = fixture_cfg();
-        let derived_path = "/fast/docker/data/jellyfin/compose.yaml";
+        let derived_path = "/fast/docker/data/jellyfin/docker-compose.yml";
         let cat_key = format!("cat -- {derived_path}");
         let exec = MockExecutor::new()
-            .with_response("charlie", DOCKER_PS_KEY, ok_output(&jellyfin_ps_line()))
+            .with_response("charlie", docker_ps_key(), ok_output(&jellyfin_ps_line()))
             .with_response("charlie", &cat_key, ok_output(SAMPLE_COMPOSE));
 
         let resp = compose_read(
@@ -525,10 +515,10 @@ volumes:
     #[tokio::test]
     async fn block_networks() {
         let (cfg, _f) = fixture_cfg();
-        let derived_path = "/fast/docker/data/jellyfin/compose.yaml";
+        let derived_path = "/fast/docker/data/jellyfin/docker-compose.yml";
         let cat_key = format!("cat -- {derived_path}");
         let exec = MockExecutor::new()
-            .with_response("charlie", DOCKER_PS_KEY, ok_output(&jellyfin_ps_line()))
+            .with_response("charlie", docker_ps_key(), ok_output(&jellyfin_ps_line()))
             .with_response("charlie", &cat_key, ok_output(SAMPLE_COMPOSE));
 
         let resp = compose_read(
@@ -553,10 +543,10 @@ volumes:
     #[tokio::test]
     async fn lines_range_first_three() {
         let (cfg, _f) = fixture_cfg();
-        let derived_path = "/fast/docker/data/jellyfin/compose.yaml";
+        let derived_path = "/fast/docker/data/jellyfin/docker-compose.yml";
         let cat_key = format!("cat -- {derived_path}");
         let exec = MockExecutor::new()
-            .with_response("charlie", DOCKER_PS_KEY, ok_output(&jellyfin_ps_line()))
+            .with_response("charlie", docker_ps_key(), ok_output(&jellyfin_ps_line()))
             .with_response("charlie", &cat_key, ok_output(SAMPLE_COMPOSE));
 
         let resp = compose_read(
@@ -603,6 +593,29 @@ volumes:
         }
     }
 
+    // (5b) .env suffix refusal: path=Some("/x/secrets.env"), node=Some("charlie").
+    #[tokio::test]
+    async fn dotenv_suffix_refusal() {
+        let (cfg, _f) = fixture_cfg();
+        let exec = MockExecutor::new();
+
+        let err = compose_read(
+            &exec,
+            &cfg,
+            "jellyfin",
+            Some("charlie"),
+            Some("/x/secrets.env"),
+            None,
+        )
+        .await
+        .unwrap_err();
+
+        assert!(
+            matches!(err, CoreError::Schema(_)),
+            "expected Schema error for .env suffix, got: {err:?}"
+        );
+    }
+
     // (6) Explicit path=/custom/compose.yaml + node=charlie.
     #[tokio::test]
     async fn explicit_path_overrides_derived() {
@@ -633,9 +646,9 @@ volumes:
         let (cfg, _f) = fixture_cfg();
         let jellyfin_line = jellyfin_ps_line();
         let exec = MockExecutor::new()
-            .with_response("charlie", DOCKER_PS_KEY, ok_output(&jellyfin_line))
-            .with_response("alpha", DOCKER_PS_KEY, ok_output(&jellyfin_line))
-            .with_response("delta", DOCKER_PS_KEY, ok_output(""));
+            .with_response("charlie", docker_ps_key(), ok_output(&jellyfin_line))
+            .with_response("alpha", docker_ps_key(), ok_output(&jellyfin_line))
+            .with_response("delta", docker_ps_key(), ok_output(""));
 
         let err = compose_read(&exec, &cfg, "jellyfin", None, None, None)
             .await
@@ -652,9 +665,9 @@ volumes:
     async fn not_found_no_matches() {
         let (cfg, _f) = fixture_cfg();
         let exec = MockExecutor::new()
-            .with_response("charlie", DOCKER_PS_KEY, ok_output(""))
-            .with_response("alpha", DOCKER_PS_KEY, ok_output(""))
-            .with_response("delta", DOCKER_PS_KEY, ok_output(""));
+            .with_response("charlie", docker_ps_key(), ok_output(""))
+            .with_response("alpha", docker_ps_key(), ok_output(""))
+            .with_response("delta", docker_ps_key(), ok_output(""));
 
         let err = compose_read(&exec, &cfg, "nonexistent", None, None, None)
             .await
@@ -670,10 +683,10 @@ volumes:
     #[tokio::test]
     async fn service_block_not_found() {
         let (cfg, _f) = fixture_cfg();
-        let derived_path = "/fast/docker/data/jellyfin/compose.yaml";
+        let derived_path = "/fast/docker/data/jellyfin/docker-compose.yml";
         let cat_key = format!("cat -- {derived_path}");
         let exec = MockExecutor::new()
-            .with_response("charlie", DOCKER_PS_KEY, ok_output(&jellyfin_ps_line()))
+            .with_response("charlie", docker_ps_key(), ok_output(&jellyfin_ps_line()))
             .with_response("charlie", &cat_key, ok_output(SAMPLE_COMPOSE));
 
         let err = compose_read(
@@ -697,10 +710,10 @@ volumes:
     #[tokio::test]
     async fn cat_nonzero_status_is_not_found() {
         let (cfg, _f) = fixture_cfg();
-        let derived_path = "/fast/docker/data/jellyfin/compose.yaml";
+        let derived_path = "/fast/docker/data/jellyfin/docker-compose.yml";
         let cat_key = format!("cat -- {derived_path}");
         let exec = MockExecutor::new()
-            .with_response("charlie", DOCKER_PS_KEY, ok_output(&jellyfin_ps_line()))
+            .with_response("charlie", docker_ps_key(), ok_output(&jellyfin_ps_line()))
             .with_response("charlie", &cat_key, err_output("No such file or directory"));
 
         let err = compose_read(&exec, &cfg, "jellyfin", Some("charlie"), None, None)
@@ -717,10 +730,10 @@ volumes:
     #[tokio::test]
     async fn network_block_extraction() {
         let (cfg, _f) = fixture_cfg();
-        let derived_path = "/fast/docker/data/jellyfin/compose.yaml";
+        let derived_path = "/fast/docker/data/jellyfin/docker-compose.yml";
         let cat_key = format!("cat -- {derived_path}");
         let exec = MockExecutor::new()
-            .with_response("charlie", DOCKER_PS_KEY, ok_output(&jellyfin_ps_line()))
+            .with_response("charlie", docker_ps_key(), ok_output(&jellyfin_ps_line()))
             .with_response("charlie", &cat_key, ok_output(SAMPLE_COMPOSE));
 
         let resp = compose_read(
@@ -743,10 +756,10 @@ volumes:
     #[tokio::test]
     async fn volume_block_extraction() {
         let (cfg, _f) = fixture_cfg();
-        let derived_path = "/fast/docker/data/jellyfin/compose.yaml";
+        let derived_path = "/fast/docker/data/jellyfin/docker-compose.yml";
         let cat_key = format!("cat -- {derived_path}");
         let exec = MockExecutor::new()
-            .with_response("charlie", DOCKER_PS_KEY, ok_output(&jellyfin_ps_line()))
+            .with_response("charlie", docker_ps_key(), ok_output(&jellyfin_ps_line()))
             .with_response("charlie", &cat_key, ok_output(SAMPLE_COMPOSE));
 
         let resp = compose_read(
@@ -769,10 +782,10 @@ volumes:
     #[tokio::test]
     async fn lines_single() {
         let (cfg, _f) = fixture_cfg();
-        let derived_path = "/fast/docker/data/jellyfin/compose.yaml";
+        let derived_path = "/fast/docker/data/jellyfin/docker-compose.yml";
         let cat_key = format!("cat -- {derived_path}");
         let exec = MockExecutor::new()
-            .with_response("charlie", DOCKER_PS_KEY, ok_output(&jellyfin_ps_line()))
+            .with_response("charlie", docker_ps_key(), ok_output(&jellyfin_ps_line()))
             .with_response("charlie", &cat_key, ok_output(SAMPLE_COMPOSE));
 
         let resp = compose_read(

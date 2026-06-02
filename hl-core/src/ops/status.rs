@@ -33,9 +33,15 @@ pub async fn status<E: NodeExecutor>(
 
     // Build argv: insert "-a" right after "ps" when all=true.
     let argv: Vec<&str> = if all {
-        vec!["docker", "ps", "-a", "--format", "{{json .}}"]
+        vec![
+            "docker",
+            "ps",
+            "-a",
+            "--format",
+            crate::ops::DOCKER_PS_FORMAT,
+        ]
     } else {
-        vec!["docker", "ps", "--format", "{{json .}}"]
+        vec!["docker", "ps", "--format", crate::ops::DOCKER_PS_FORMAT]
     };
 
     let mut nodes_out = Vec::with_capacity(candidates.len());
@@ -151,36 +157,29 @@ nodes:
         enabled: false
 "#;
 
-    const DOCKER_PS_KEY: &str = "docker ps --format {{json .}}";
-    const DOCKER_PS_ALL_KEY: &str = "docker ps -a --format {{json .}}";
-
-    struct TempInventory {
-        path: std::path::PathBuf,
+    fn docker_ps_key() -> String {
+        format!("docker ps --format {}", crate::ops::DOCKER_PS_FORMAT)
     }
 
-    impl Drop for TempInventory {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.path);
-        }
+    fn docker_ps_all_key() -> String {
+        format!("docker ps -a --format {}", crate::ops::DOCKER_PS_FORMAT)
     }
 
-    fn fixture_cfg() -> (Config, TempInventory) {
+    fn fixture_cfg() -> (Config, tempfile::NamedTempFile) {
         use std::io::Write as _;
-        let path = std::env::temp_dir().join(format!(
-            "hl-core-status-test-{}.yaml",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .subsec_nanos()
-        ));
-        let mut f = std::fs::File::create(&path).expect("create temp file");
-        f.write_all(FIXTURE_YAML.as_bytes()).expect("write");
+        let mut f = tempfile::Builder::new()
+            .prefix("hl-core-test-")
+            .suffix(".yaml")
+            .tempfile()
+            .expect("create temp inventory");
+        f.write_all(FIXTURE_YAML.as_bytes()).expect("write fixture");
+        f.flush().expect("flush");
         let cfg = Config {
-            inventory_path: path.clone(),
+            inventory_path: f.path().to_path_buf(),
             changelog_repo: ".".into(),
             ssh_user: None,
         };
-        (cfg, TempInventory { path })
+        (cfg, f)
     }
 
     fn ok_output(stdout: &str) -> CommandOutput {
@@ -192,15 +191,15 @@ nodes:
     }
 
     fn jellyfin_line() -> String {
-        r#"{"Names":"jellyfin","Image":"jellyfin/jellyfin:10.9.6","State":"running","Status":"Up 3 days","Ports":"0.0.0.0:8096->8096/tcp, :::8096->8096/tcp","ID":"a","Networks":"bridge"}"#.to_string()
+        "jellyfin|jellyfin/jellyfin:10.9.6|running|Up 3 days|0.0.0.0:8096->8096/tcp, :::8096->8096/tcp|/fast/docker/data/jellyfin/docker-compose.yml".to_string()
     }
 
     fn plex_line() -> String {
-        r#"{"Names":"plex","Image":"plexinc/pms-docker:latest","State":"running","Status":"Up 1 day","Ports":"32400/tcp","ID":"b","Networks":"bridge"}"#.to_string()
+        "plex|plexinc/pms-docker:latest|running|Up 1 day|32400/tcp|/fast/docker/data/plex/docker-compose.yml".to_string()
     }
 
     fn sonarr_stopped_line() -> String {
-        r#"{"Names":"sonarr","Image":"linuxserver/sonarr:latest","State":"exited","Status":"Exited (0) 2 hours ago","Ports":"","ID":"c","Networks":"bridge"}"#.to_string()
+        "sonarr|linuxserver/sonarr:latest|exited|Exited (0) 2 hours ago||".to_string()
     }
 
     // (1) Single node --node charlie, all=false, two containers → reachable, 2 ContainerInfo.
@@ -209,7 +208,7 @@ nodes:
         let (cfg, _f) = fixture_cfg();
         let two_containers = format!("{}\n{}", jellyfin_line(), plex_line());
         let exec =
-            MockExecutor::new().with_response("charlie", DOCKER_PS_KEY, ok_output(&two_containers));
+            MockExecutor::new().with_response("charlie", docker_ps_key(), ok_output(&two_containers));
 
         let resp = status(&exec, &cfg, Some("charlie"), None, false)
             .await
@@ -246,7 +245,7 @@ nodes:
         let (cfg, _f) = fixture_cfg();
         let two_containers = format!("{}\n{}", jellyfin_line(), plex_line());
         let exec =
-            MockExecutor::new().with_response("charlie", DOCKER_PS_KEY, ok_output(&two_containers));
+            MockExecutor::new().with_response("charlie", docker_ps_key(), ok_output(&two_containers));
 
         let resp = status(&exec, &cfg, Some("charlie"), Some("jelly"), false)
             .await
@@ -296,7 +295,7 @@ nodes:
         let all_containers = format!("{}\n{}", jellyfin_line(), sonarr_stopped_line());
         let exec = MockExecutor::new().with_response(
             "charlie",
-            DOCKER_PS_ALL_KEY,
+            docker_ps_all_key(),
             ok_output(&all_containers),
         );
 

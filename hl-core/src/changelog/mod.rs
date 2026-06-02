@@ -246,6 +246,7 @@ pub fn derive_slug(summary: &str) -> Result<String> {
 
     // Step 5: truncate to 52, then drop trailing partial word
     let slug = if slug.len() > 52 {
+        // Safe: at this point `slug` is ASCII-only ([a-z0-9-]), so byte index 52 is a char boundary.
         let truncated = &slug[..52];
         // Drop everything from the last '-' onward
         match truncated.rfind('-') {
@@ -427,6 +428,14 @@ pub async fn show(cfg: &Config, file: &str) -> Result<ChangelogShowResponse> {
         .unwrap_or(file)
         .strip_suffix(".md")
         .unwrap_or(file.strip_prefix("changes/").unwrap_or(file));
+
+    // Path-traversal guard: entry ids must not contain path separators or
+    // dot-dot sequences. Reject before touching the filesystem.
+    if q.contains('/') || q.contains("..") {
+        return Err(CoreError::Schema(
+            "invalid entry id (no path separators allowed)".into(),
+        ));
+    }
 
     let direct = changes_dir.join(format!("{q}.md"));
     let matched_path: PathBuf = if direct.exists() {
@@ -642,40 +651,36 @@ nodes:
     // --- RAII temp directory guard ---
 
     struct TempDir {
-        path: PathBuf,
+        inner: tempfile::TempDir,
     }
 
     impl TempDir {
-        fn new(suffix: &str) -> Self {
-            let nanos = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .subsec_nanos();
-            let path = std::env::temp_dir().join(format!("hl-changelog-test-{nanos}-{suffix}"));
-            fs::create_dir_all(&path).expect("create temp dir");
-            TempDir { path }
+        fn new(_suffix: &str) -> Self {
+            let inner = tempfile::Builder::new()
+                .prefix("hl-changelog-test-")
+                .tempdir()
+                .expect("create temp dir");
+            TempDir { inner }
+        }
+
+        fn path(&self) -> &std::path::Path {
+            self.inner.path()
         }
 
         /// Create the `changes/` subdirectory and return its path.
         fn changes_dir(&self) -> PathBuf {
-            let d = self.path.join("changes");
+            let d = self.inner.path().join("changes");
             fs::create_dir_all(&d).expect("create changes dir");
             d
         }
 
         /// Write a file inside this temp dir.
         fn write(&self, rel: &str, content: &str) {
-            let full = self.path.join(rel);
+            let full = self.inner.path().join(rel);
             if let Some(parent) = full.parent() {
                 fs::create_dir_all(parent).expect("create parent");
             }
             fs::write(&full, content).expect("write temp file");
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.path);
         }
     }
 
@@ -685,8 +690,8 @@ nodes:
         // Write inventory file
         tmp.write("nodes.yaml", FIXTURE_YAML);
         Config {
-            inventory_path: tmp.path.join("nodes.yaml"),
-            changelog_repo: tmp.path.clone(),
+            inventory_path: tmp.path().join("nodes.yaml"),
+            changelog_repo: tmp.path().to_path_buf(),
             ssh_user: None,
         }
     }
@@ -1066,8 +1071,8 @@ nodes:
     async fn list_missing_changes_dir() {
         let tmp = TempDir::new("list-no-dir");
         let cfg = Config {
-            inventory_path: tmp.path.join("nodes.yaml"),
-            changelog_repo: tmp.path.join("does-not-exist"),
+            inventory_path: tmp.path().join("nodes.yaml"),
+            changelog_repo: tmp.path().join("does-not-exist"),
             ssh_user: None,
         };
         let err = list(&cfg, ListFilters::default()).await.unwrap_err();
@@ -1159,6 +1164,19 @@ nodes:
 
         let err = show(&cfg, "nonexistent-entry").await.unwrap_err();
         assert!(matches!(err, CoreError::NotFound(_)));
+    }
+
+    #[tokio::test]
+    async fn show_path_traversal_rejected() {
+        let tmp = TempDir::new("show-traversal");
+        let cfg = make_config(&tmp);
+        tmp.changes_dir(); // ensure directory exists but must not be touched
+
+        let err = show(&cfg, "../../../etc/passwd").await.unwrap_err();
+        assert!(
+            matches!(err, CoreError::Schema(_)),
+            "expected Schema error for traversal, got: {err:?}"
+        );
     }
 
     #[tokio::test]

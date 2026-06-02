@@ -319,7 +319,37 @@ fn handle_result<T: serde::Serialize>(result: hl_core::Result<T>) -> anyhow::Res
             eprintln!("{}", serde_json::to_string_pretty(&msg)?);
             std::process::exit(1);
         }
+        Err(CoreError::NotFound(s)) => {
+            let msg = serde_json::json!({ "error": "not_found", "message": s });
+            eprintln!("{}", serde_json::to_string_pretty(&msg)?);
+            std::process::exit(1);
+        }
+        Err(CoreError::Ambiguous { candidates }) => {
+            let msg = serde_json::json!({
+                "error": "ambiguous",
+                "message": format!("ambiguous match — candidates: {}", candidates.join(", ")),
+                "candidates": candidates
+            });
+            eprintln!("{}", serde_json::to_string_pretty(&msg)?);
+            std::process::exit(1);
+        }
+        Err(CoreError::Unreachable { node }) => {
+            let msg = serde_json::json!({ "error": "unreachable", "message": format!("node unreachable: {node}") });
+            eprintln!("{}", serde_json::to_string_pretty(&msg)?);
+            std::process::exit(1);
+        }
+        Err(CoreError::Schema(s)) => {
+            let msg = serde_json::json!({ "error": "schema", "message": s });
+            eprintln!("{}", serde_json::to_string_pretty(&msg)?);
+            std::process::exit(1);
+        }
+        Err(CoreError::UnknownNode(s)) => {
+            let msg = serde_json::json!({ "error": "unknown_node", "message": s });
+            eprintln!("{}", serde_json::to_string_pretty(&msg)?);
+            std::process::exit(1);
+        }
         Err(e) => {
+            // Io, Yaml, Json, Ssh, SshConnect → internal_error
             let msg = serde_json::json!({
                 "error": "internal_error",
                 "message": e.to_string()

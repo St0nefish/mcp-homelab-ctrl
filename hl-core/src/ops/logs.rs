@@ -43,6 +43,13 @@ pub async fn logs<E: NodeExecutor>(
     let all = inventory::load(&cfg.inventory_path)?;
     let target_node = inventory::find_one(&all, &m.node)?;
 
+    // Validate --since value before forwarding to docker.
+    if let Some(s) = since
+        && (s.is_empty() || s.len() > 64 || s.chars().any(|c| c.is_whitespace() || c.is_control()))
+    {
+        return Err(CoreError::Schema("invalid --since value".into()));
+    }
+
     // Clamp tail to MAX_TAIL to bound transcript size.
     let t = tail.unwrap_or(200).min(MAX_TAIL);
     let tail_str = t.to_string();
@@ -134,44 +141,33 @@ nodes:
         enabled: false
 "#;
 
-    const DOCKER_PS_KEY: &str = "docker ps -a --format {{json .}}";
-
-    /// RAII guard — deletes the temp inventory file on drop.
-    struct TempInventory {
-        path: std::path::PathBuf,
+    fn docker_ps_key() -> String {
+        format!("docker ps -a --format {}", crate::ops::DOCKER_PS_FORMAT)
     }
 
-    impl Drop for TempInventory {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.path);
-        }
-    }
-
-    fn fixture_cfg() -> (Config, TempInventory) {
+    fn fixture_cfg() -> (Config, tempfile::NamedTempFile) {
         use std::io::Write as _;
-        let path = std::env::temp_dir().join(format!(
-            "hl-core-logs-test-{}.yaml",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .subsec_nanos()
-        ));
-        let mut f = std::fs::File::create(&path).expect("create temp file");
-        f.write_all(FIXTURE_YAML.as_bytes()).expect("write");
+        let mut f = tempfile::Builder::new()
+            .prefix("hl-core-test-")
+            .suffix(".yaml")
+            .tempfile()
+            .expect("create temp inventory");
+        f.write_all(FIXTURE_YAML.as_bytes()).expect("write fixture");
+        f.flush().expect("flush");
         let cfg = Config {
-            inventory_path: path.clone(),
+            inventory_path: f.path().to_path_buf(),
             changelog_repo: ".".into(),
             ssh_user: None,
         };
-        (cfg, TempInventory { path })
+        (cfg, f)
     }
 
     fn jellyfin_ps_line() -> String {
-        r#"{"Names":"jellyfin","Image":"jellyfin/jellyfin:10.9.6","State":"running","Status":"Up 3 days","Ports":"0.0.0.0:8096->8096/tcp","ID":"a","Networks":"bridge"}"#.to_string()
+        "jellyfin|jellyfin/jellyfin:10.9.6|running|Up 3 days|0.0.0.0:8096->8096/tcp|/fast/docker/data/jellyfin/docker-compose.yml".to_string()
     }
 
     fn plex_ps_line() -> String {
-        r#"{"Names":"plex","Image":"plexinc/pms-docker:latest","State":"running","Status":"Up 1 day","Ports":"32400/tcp","ID":"b","Networks":"bridge"}"#.to_string()
+        "plex|plexinc/pms-docker:latest|running|Up 1 day|32400/tcp|/fast/docker/data/plex/docker-compose.yml".to_string()
     }
 
     fn ok_ps(line: &str) -> CommandOutput {
@@ -203,7 +199,7 @@ nodes:
     async fn happy_path_default_tail() {
         let (cfg, _f) = fixture_cfg();
         let exec = MockExecutor::new()
-            .with_response("charlie", DOCKER_PS_KEY, ok_ps(&jellyfin_ps_line()))
+            .with_response("charlie", docker_ps_key(), ok_ps(&jellyfin_ps_line()))
             .with_response(
                 "charlie",
                 "docker logs --tail 200 jellyfin",
@@ -224,7 +220,7 @@ nodes:
     async fn tail_clamped_to_max() {
         let (cfg, _f) = fixture_cfg();
         let exec = MockExecutor::new()
-            .with_response("charlie", DOCKER_PS_KEY, ok_ps(&jellyfin_ps_line()))
+            .with_response("charlie", docker_ps_key(), ok_ps(&jellyfin_ps_line()))
             .with_response(
                 "charlie",
                 "docker logs --tail 2000 jellyfin",
@@ -243,7 +239,7 @@ nodes:
     async fn with_since() {
         let (cfg, _f) = fixture_cfg();
         let exec = MockExecutor::new()
-            .with_response("charlie", DOCKER_PS_KEY, ok_ps(&jellyfin_ps_line()))
+            .with_response("charlie", docker_ps_key(), ok_ps(&jellyfin_ps_line()))
             .with_response(
                 "charlie",
                 "docker logs --tail 200 --since 10m jellyfin",
@@ -262,9 +258,9 @@ nodes:
     async fn ambiguous_returns_error() {
         let (cfg, _f) = fixture_cfg();
         let exec = MockExecutor::new()
-            .with_response("charlie", DOCKER_PS_KEY, ok_ps(&jellyfin_ps_line()))
-            .with_response("alpha", DOCKER_PS_KEY, ok_ps(&jellyfin_ps_line()))
-            .with_response("delta", DOCKER_PS_KEY, empty_ps());
+            .with_response("charlie", docker_ps_key(), ok_ps(&jellyfin_ps_line()))
+            .with_response("alpha", docker_ps_key(), ok_ps(&jellyfin_ps_line()))
+            .with_response("delta", docker_ps_key(), empty_ps());
 
         let err = logs(&exec, &cfg, "jellyfin", None, None, None)
             .await
@@ -281,7 +277,7 @@ nodes:
     async fn not_found_returns_error() {
         let (cfg, _f) = fixture_cfg();
         let exec =
-            MockExecutor::new().with_response("charlie", DOCKER_PS_KEY, ok_ps(&plex_ps_line()));
+            MockExecutor::new().with_response("charlie", docker_ps_key(), ok_ps(&plex_ps_line()));
 
         let err = logs(&exec, &cfg, "jellyfin", Some("charlie"), None, None)
             .await
@@ -293,12 +289,30 @@ nodes:
         );
     }
 
+    // 5b. Invalid --since value (contains space) → Schema error (pre-SSH).
+    #[tokio::test]
+    async fn invalid_since_with_space_returns_schema_error() {
+        let (cfg, _f) = fixture_cfg();
+        // No executor responses needed — validation fires before any SSH call.
+        let exec =
+            MockExecutor::new().with_response("charlie", docker_ps_key(), ok_ps(&jellyfin_ps_line()));
+
+        let err = logs(&exec, &cfg, "jellyfin", Some("charlie"), None, Some("10 m"))
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(err, CoreError::Schema(_)),
+            "expected Schema error for whitespace in --since, got: {err:?}"
+        );
+    }
+
     // 6. stdout + stderr lines are concatenated stdout-first.
     #[tokio::test]
     async fn stdout_stderr_merge() {
         let (cfg, _f) = fixture_cfg();
         let exec = MockExecutor::new()
-            .with_response("charlie", DOCKER_PS_KEY, ok_ps(&jellyfin_ps_line()))
+            .with_response("charlie", docker_ps_key(), ok_ps(&jellyfin_ps_line()))
             .with_response(
                 "charlie",
                 "docker logs --tail 200 jellyfin",

@@ -53,7 +53,7 @@ impl NodeExecutor for SshExecutor {
         let destination = format!("{user}@{}", node.ssh_host);
 
         let session = SessionBuilder::default()
-            .known_hosts_check(KnownHosts::Accept)
+            .known_hosts_check(KnownHosts::Add)
             .connect_mux(&destination)
             .await
             .map_err(|e| CoreError::SshConnect {

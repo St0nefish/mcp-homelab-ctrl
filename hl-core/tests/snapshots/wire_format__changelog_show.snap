@@ -1,0 +1,21 @@
+---
+source: hl-core/tests/wire_format.rs
+expression: resp
+---
+{
+  "file": "changes/2026-05-30-jellyfin-upgrade.md",
+  "date": "2026-05-30",
+  "summary": "Upgraded Jellyfin to 10.9",
+  "nodes": [
+    "charlie"
+  ],
+  "tags": [
+    "jellyfin",
+    "upgrade"
+  ],
+  "issues": [
+    42
+  ],
+  "body": "Pulled the new image and restarted the container. Verified playback.",
+  "content": "---\ndate: 2026-05-30\nsummary: Upgraded Jellyfin to 10.9\nnodes: [charlie]\ntags: [jellyfin, upgrade]\nissues: [42]\n---\n\nPulled the new image and restarted the container. Verified playback.\n"
+}

@@ -1,0 +1,30 @@
+---
+source: hl-core/tests/wire_format.rs
+expression: resp
+---
+{
+  "query": "jellyfin",
+  "matches": [
+    {
+      "service": "jellyfin",
+      "node": "charlie",
+      "container": "jellyfin",
+      "state": "running",
+      "status": "Up 3 days (healthy)",
+      "image": "jellyfin/jellyfin:latest",
+      "compose_path": "/docker/jellyfin/docker-compose.yml",
+      "ports": [
+        "8096/tcp"
+      ]
+    },
+    {
+      "service": "jellyfin-test",
+      "node": "daedalus",
+      "container": "jellyfin-test",
+      "state": "exited",
+      "status": "Exited (1) 2 hours ago",
+      "image": "jellyfin/jellyfin:10.9",
+      "ports": []
+    }
+  ]
+}

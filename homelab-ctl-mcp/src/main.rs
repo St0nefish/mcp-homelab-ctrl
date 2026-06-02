@@ -6,7 +6,8 @@ use rmcp::transport::streamable_http_server::{
     StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
 };
 use server::HomelabMcpServer;
-use tracing::{info, warn};
+use subtle::ConstantTimeEq;
+use tracing::{error, info};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -26,8 +27,9 @@ async fn main() -> anyhow::Result<()> {
 
     let token = std::env::var("HOMELAB_MCP_TOKEN").ok();
     if token.is_none() {
-        warn!(
-            "HOMELAB_MCP_TOKEN is not set — auth gate is DISABLED. \
+        error!(
+            "HOMELAB_MCP_TOKEN is not set — auth is DISABLED. \
+             Binding to loopback (127.0.0.1) only. \
              Set HOMELAB_MCP_TOKEN for any non-local deployment."
         );
     }
@@ -73,7 +75,9 @@ async fn main() -> anyhow::Result<()> {
                     });
 
                 match provided {
-                    Some(t) if &t == expected => next.run(req).await,
+                    Some(t) if bool::from(t.as_bytes().ct_eq(expected.as_bytes())) => {
+                        next.run(req).await
+                    }
                     _ => Response::builder()
                         .status(StatusCode::UNAUTHORIZED)
                         .body(axum::body::Body::from(
@@ -97,7 +101,11 @@ async fn main() -> anyhow::Result<()> {
         .nest_service("/mcp", mcp_service)
         .layer(auth_layer);
 
-    let bind_addr = format!("0.0.0.0:{port}");
+    let bind_addr = if token.is_some() {
+        format!("0.0.0.0:{port}")
+    } else {
+        format!("127.0.0.1:{port}")
+    };
     info!("homelab-ctl-mcp listening on {bind_addr}");
 
     let listener = tokio::net::TcpListener::bind(&bind_addr)
