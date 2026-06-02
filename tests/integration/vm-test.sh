@@ -403,10 +403,13 @@ USERDATA
   echo "  Starting QEMU..."
   local qemu_log="${VM_RUN_DIR}/qemu-${VM_NAMESPACE}.log"
 
-  # Build user-mode netdev (with or without port forward)
+  # Build user-mode netdev (with or without port forward).
+  # Bind the forward to 0.0.0.0 (not the empty host addr, which QEMU/libslirp
+  # binds to 127.0.0.1) so the guest's SSH is reachable from bridge-networked
+  # CI containers via the QEMU host's address — no host networking required.
   local user_netdev="user,id=net0"
   if [[ -n "${VM_QEMU_FWD_PORT:-}" ]]; then
-    user_netdev="${user_netdev},hostfwd=tcp::${VM_QEMU_FWD_PORT}-:22"
+    user_netdev="${user_netdev},hostfwd=tcp:0.0.0.0:${VM_QEMU_FWD_PORT}-:22"
   fi
 
   # Second (bridged tap) NIC — only when a bridge is configured. In

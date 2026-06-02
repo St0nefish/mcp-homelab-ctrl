@@ -204,8 +204,10 @@ QEMU_ARGS=(
   -drive "file=${CLOUD_INIT_ISO},format=raw,if=virtio,readonly=on"
 
   # Network 1: user mode with SSH port forward (reliable, for localhost/CI access)
-  # VM_QEMU_FWD_PORT is for the host port forward, defaults to VM_GUEST_PORT for backward compat
-  -netdev "user,id=net0,hostfwd=tcp::${VM_QEMU_FWD_PORT:-${VM_GUEST_PORT}}-:22"
+  # VM_QEMU_FWD_PORT is for the host port forward, defaults to VM_GUEST_PORT for backward compat.
+  # Bind to 0.0.0.0 (empty host addr would bind 127.0.0.1) so the forward is
+  # reachable from bridge-networked CI containers via the QEMU host's address.
+  -netdev "user,id=net0,hostfwd=tcp:0.0.0.0:${VM_QEMU_FWD_PORT:-${VM_GUEST_PORT}}-:22"
   -device "virtio-net-pci,netdev=net0,mac=52:54:00:00:00:01"
 
   # Network 2: tap on bridge for external LAN access (depends on external DHCP)
