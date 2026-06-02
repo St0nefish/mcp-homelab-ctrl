@@ -31,6 +31,19 @@ pub fn ssh(vm: &VmNode, cmd: &str) -> SshOutput {
             "ServerAliveCountMax=3",
             "-o",
             "ConnectTimeout=10",
+            // Multiplex every test SSH over a single persistent connection.
+            // The integration suite opens hundreds of short-lived SSH sessions
+            // (per-command checks + poll_until); over QEMU user-mode (SLIRP)
+            // networking that connection churn eventually exhausts SLIRP and the
+            // forward stops delivering ("banner exchange timeout"). ControlMaster
+            // reuses one TCP connection (SLIRP sees ~1, not hundreds); %C keeps
+            // the socket path short and unique per host/port/user.
+            "-o",
+            "ControlMaster=auto",
+            "-o",
+            "ControlPath=/tmp/.deployer-ci-ssh-%C",
+            "-o",
+            "ControlPersist=600",
             &format!("{}@{}", vm.user, vm.host),
             cmd,
         ])
