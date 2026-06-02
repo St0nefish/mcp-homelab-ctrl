@@ -1,6 +1,6 @@
 # homelab-ctl — MCP tool inventory
 
-**Status:** Draft · iterate before implementation
+**Status:** v1 implemented · containerization pending
 **Companion to:** [`DESIGN.md`](DESIGN.md) (esp. §5 tool surface, §6 auth)
 
 The agent-facing tools exposed by the `homelab-ctl-mcp` server. Each is a thin
@@ -60,12 +60,14 @@ Locate a service across nodes.
   }
   ```
 
-- `compose_path` is derived from the node's `docker_root` + service, so it's
+- `compose_path` is derived from the container's
+  `com.docker.compose.project.config_files` Docker Compose label (authoritative),
   ready to hand to `homelab_compose`.
 
 ### `homelab_status`
 
-Multi-node container listing (`docker ps` on each node over SSH as `deploy`).
+Multi-node container listing (`docker ps` on each node over SSH as the per-node
+`ssh_user`, overridable via `HL_SSH_USER`).
 
 - **Args:** `node` (string, optional), `match` (string, optional — name
   filter), `all` (bool, default false — include stopped).
@@ -116,7 +118,9 @@ Tail a service's container logs.
 ### `homelab_compose_read`
 
 Read a compose file, optionally targeting part of it. **Compose YAML only** —
-**refuses sibling `.env` files** (secrets live there, by convention).
+**refuses `.env` and `*.env` files** (secrets live there, by convention).
+`compose_path` is derived from the container's
+`com.docker.compose.project.config_files` label (authoritative).
 
 - **Args:** `service` (required — or explicit `path`), `node` (optional), and
   at most one target:
@@ -124,7 +128,8 @@ Read a compose file, optionally targeting part of it. **Compose YAML only** —
   - `network` / `volume` (string) — that block,
   - `block` (string) — a top-level key (`services`/`networks`/`volumes`/`x-*`),
   - `lines` (string, e.g. `40-60`) — a raw line range.
-  With no target, returns the whole compose file.
+  With no target, returns the whole compose file. All selectors (`network`,
+  `volume`, `service_block`, `block`, `lines`) are supported.
 - **Returns:** `{ "service": "...", "node": "...", "path": "...",
   "target": "service:daedalus", "content": "..." }`.
 
@@ -159,24 +164,26 @@ Schema-enforced, append-only, git-tracked, revertible.
 
 ### `homelab_changelog_add`
 
-Validate, write, commit, and land an entry. (Also invoked internally by
-`homelab_compose` when a `reason` is supplied — see below.)
+Validate and write an entry. (Also invoked internally by `homelab_compose` when
+a `reason` is supplied — see below.)
 
 - **Args:** `summary` (string, required), `nodes` (string[], optional — validated
   against inventory), `tags` (string[], optional), `issues` (int[], optional),
   `body` (string markdown, optional), `date` (string, optional — default today).
-- **Behavior:** schema + node-name validation in `hl-core`; on success writes
-  the entry file and lands it in git (path per DESIGN.md §7 open question —
-  PR+auto-merge vs direct).
+- **Behavior (v1 — write-only):** schema + node-name validation in `hl-core`;
+  on success writes the entry file to disk. Does **not** commit or push — commits
+  are the user's call. PR+auto-merge landing is deferred to v2+.
 - **Returns:**
 
   ```json
-  { "file": "changes/2026-06-02-build-devbox.md", "landed": true,
-    "via": "pr", "pr_number": 145,
-    "url": "https://git.example.org/.../pulls/145" }
+  { "file": "changes/2026-06-02-153000-build-devbox.md",
+    "landed": false, "via": "write-only" }
   ```
 
 - **Errors:** `schema` (with field detail), `unknown_node`.
+- **Future (v2+):** PR+auto-merge landing (branch → PR → auto-merge, respects
+  branch protection) or direct-to-`master` with a scoped bot key — decided at
+  that phase.
 
 ---
 
@@ -188,7 +195,7 @@ no per-container verbs, no passthrough.
 ### `homelab_compose`
 
 Run a compose operation against a service's stack
-(`ssh deploy@<node> 'docker compose -f <compose_path> <op>'`).
+(`ssh deployer@<node> 'docker compose -f <compose_path> <op>'`).
 
 - **Args:**
   - `operation` (enum, required) — `up | down | start | stop | restart`.
@@ -271,6 +278,8 @@ Operator-set policy; all overridable.
 ## Open choices
 
 - **Tool prefix:** `homelab_*` vs bare names (MCP server already namespaces).
-- **Changelog landing:** PR+auto-merge vs direct-to-`master` (DESIGN.md §7).
+- ~~**Changelog landing:** PR+auto-merge vs direct-to-`master`~~ — **resolved
+  for v1:** write-only (no commit/push); PR+auto-merge or direct-push deferred
+  to v2+ (DESIGN.md §7, §9).
 - **Image provenance:** how `image_before/after` is determined for `up`
   (registry digest vs tag) so the diff is meaningful.
