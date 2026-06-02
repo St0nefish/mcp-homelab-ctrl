@@ -248,8 +248,7 @@ jobs:
       VM_EXTRA_SSH_KEY: ${{ vars.VM_EXTRA_SSH_KEY }}
       VM_DEBUG: ${{ vars.VM_DEBUG || '1' }}
       VM_NAMESPACE: ci-${{ github.run_id }}
-      VM_GUEST_ADDR: deployer-vm-ci-${{ github.run_id }}.local.example.org
-      VM_GUEST_PORT: "22"
+      VM_GUEST_ADDR: ${{ vars.VM_HOST_ADDR }}
       # Gitea credentials forwarded to the deployer container via docker-compose
       # so the git-rollback integration test can exercise the full rollback path.
       GITEA_URL: ${{ env.REGISTRY }}
@@ -259,6 +258,13 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
+
+      - name: Compute VM SSH forward port (unique per run)
+        run: |
+          PORT=$(( 20000 + (${{ github.run_id }} % 20000) ))
+          echo "VM_QEMU_FWD_PORT=$PORT" >> "$GITHUB_ENV"
+          echo "VM_GUEST_PORT=$PORT" >> "$GITHUB_ENV"
+          echo "VM SSH forward port: $PORT"
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable

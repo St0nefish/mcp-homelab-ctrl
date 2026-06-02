@@ -30,7 +30,6 @@ services:
     container_name: deployer-test-${VM_NAMESPACE:?VM_NAMESPACE is required}
     volumes:
       - ci-workspace:/deploy:ro
-    network_mode: host
     command: ["tail", "-f", "/dev/null"]
     environment:
       # SHA of the last successfully deployed commit. Used by homelab-deploy
@@ -46,7 +45,6 @@ services:
       - ci-workspace:/workspace
       - /var/run/docker.sock:/var/run/docker.sock
     working_dir: /workspace
-    network_mode: host
     environment:
       - VM_GUEST_ADDR=${VM_GUEST_ADDR:-localhost}
       - VM_GUEST_PORT=${VM_GUEST_PORT:-2222}

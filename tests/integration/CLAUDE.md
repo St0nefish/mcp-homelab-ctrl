@@ -33,21 +33,24 @@ Where we SSH to execute QEMU commands (boot/stop VM):
 
 Where the deployer SSHes to deploy test projects:
 
-- `VM_GUEST_ADDR` - Hostname to reach VM (default: `localhost` via port forward)
-- `VM_GUEST_PORT` - SSH port (default: `2222`)
+- `VM_GUEST_ADDR` - Hostname to reach VM. In CI this is set to `VM_HOST_ADDR` so
+  bridge-networked containers reach QEMU's user-mode port-forward directly on
+  the QEMU host. Host networking is not required.
+- `VM_GUEST_PORT` - SSH port. In CI a unique high port (20000–39999) is computed
+  per run and forwarded by both QEMU (`VM_QEMU_FWD_PORT`) and the containers
+  (`VM_GUEST_PORT`), avoiding port collisions across concurrent runs.
 - `VM_GUEST_USER` - SSH user inside VM (default: `deploy`)
 
-## Localhost Mode with Host Networking
+## Bridge Networking (CI Model)
 
-When `VM_HOST_ADDR=localhost` (the default), the CI container uses `--network=host` so that:
+CI runs all containers on the default bridge network — no host networking. The VM
+guest is reachable from any bridge container via `VM_HOST_ADDR:<VM_GUEST_PORT>`,
+where QEMU's user-mode `-netdev` forward is bound on `0.0.0.0` of the QEMU host
+(the empty host-IP in `hostfwd=tcp::<port>-:22` binds all interfaces).
 
-1. SSH to `localhost` reaches the Docker host's sshd (not the container)
-2. The ci-test container can reach `localhost:2222` (QEMU's port forward)
-
-This is handled automatically by:
-
-- CI workflow: `options: --network=host` on the container
-- vm-test.sh: Adds `-f docker-compose.vm-test.local.yml` when `VM_GUEST_ADDR=localhost`
+For local development (`vm.conf.local`) host networking is not required either —
+configure `VM_GUEST_ADDR` to the QEMU host name and `VM_GUEST_PORT` to a chosen
+forward port.
 
 ## Running Tests Locally
 
@@ -81,10 +84,15 @@ VM_HOST_USER="deployer"
 VM_IMAGE_DIR="/scratch/qemu/images"
 VM_RUN_DIR="/fast/qemu/transient"
 VM_BRIDGE="br-ci0"
-VM_GUEST_ADDR="deployer-vm.local.example.org"
-VM_GUEST_PORT="22"
+VM_GUEST_ADDR="charlie-deployer"
+VM_QEMU_FWD_PORT="29999"
+VM_GUEST_PORT="29999"
 VM_EXTRA_SSH_KEY="ssh-ed25519 AAAA... your-key"
 ```
+
+`VM_GUEST_ADDR` points at the QEMU host (not the guest's LAN hostname) so containers
+reach the user-mode port-forward. `VM_QEMU_FWD_PORT` / `VM_GUEST_PORT` pick an
+arbitrary unused high port — any value outside 1–1023 works.
 
 The script automatically:
 
@@ -106,12 +114,13 @@ See @ARCHITECTURE.md for full details on container architecture and CI pipeline.
 
 The VM has two network interfaces for different access patterns:
 
-### NIC 1: User-mode (localhost access)
+### NIC 1: User-mode (port-forward access)
 
 - **Interface**: `eth-internal`
 - **MAC**: `52:54:00:00:00:01`
-- **Purpose**: Reliable SSH access via port forwarding
-- **Access**: `localhost:2222` from the QEMU host
+- **Purpose**: Reliable SSH access via QEMU user-mode port-forward
+- **Access**: `<VM_HOST_ADDR>:<VM_GUEST_PORT>` — in CI a unique high port per run;
+  locally a fixed port of your choice (e.g. 29999)
 - **DHCP**: QEMU's internal DHCP (always works)
 - **Use case**: CI/CD, tests, primary access path
 

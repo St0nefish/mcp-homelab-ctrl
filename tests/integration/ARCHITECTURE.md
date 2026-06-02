@@ -64,7 +64,7 @@ The image is rebuilt automatically when `ci-test-image/` changes.
 4. release job: Add version/latest tags, push git tag
 ```
 
-When `VM_HOST_ADDR=localhost` (default), the CI container uses `--network=host` so SSH to localhost reaches the Docker host.
+CI runs all containers on the default bridge network (no host networking). The VM guest is reached via QEMU's user-mode port-forward bound on the QEMU host (`VM_HOST_ADDR`) at `VM_GUEST_PORT` (a unique high port computed per run). NIC2 (bridge+tap / LAN IP) is retained for interactive debugging from other machines but is not used by CI.
 
 ## Test Fixtures
 
@@ -127,6 +127,8 @@ See @CLAUDE.md for:
 
 ### VM_GUEST_* - The test VM guest
 
-- `VM_GUEST_ADDR` - Hostname to reach VM (default: `localhost` via port forward)
-- `VM_GUEST_PORT` - SSH port for VM (default: `2222`)
+- `VM_GUEST_ADDR` - Hostname to reach VM — set to `VM_HOST_ADDR` in CI so containers
+  reach the QEMU host's user-mode port-forward directly (no host networking needed)
+- `VM_GUEST_PORT` - SSH port for VM — a unique high port computed per run (20000–39999)
+  and exported to both QEMU (`VM_QEMU_FWD_PORT`) and the containers (`VM_GUEST_PORT`)
 - `VM_GUEST_USER` - SSH user inside VM (default: `deploy`)
