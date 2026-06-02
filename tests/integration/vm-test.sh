@@ -168,41 +168,44 @@ validate_config() {
   echo "==> Testing SSH connection to VM host..."
   echo "  Target: ${VM_HOST_USER}@${VM_HOST_ADDR}"
 
-  # Retry: the QEMU host's sshd can momentarily refuse connections under load
-  # (MaxStartups throttling), and a single transient refusal shouldn't fail the
-  # whole run. Try a few times with linear backoff before giving up.
-  local ssh_ok=false attempt
-  for attempt in 1 2 3 4 5; do
-    if ssh -o BatchMode=yes \
+  # Retry generously. A transient host/network blip — sshd MaxStartups, iptables
+  # churn from concurrent CI jobs, a brief load/IO stall — can refuse or drop
+  # connections for tens of seconds. ~12 attempts over ~96s rides through a
+  # bounded blip. Every failure logs the real ssh stderr plus a network snapshot
+  # so a genuine outage is fully explained in the logs (no more blind debugging).
+  local ssh_ok=false attempt err=""
+  local max_attempts=12 interval=8
+  for attempt in $(seq 1 "${max_attempts}"); do
+    if err=$(ssh -o BatchMode=yes \
       -o ConnectTimeout=10 \
       -o StrictHostKeyChecking=no \
       -o UserKnownHostsFile=/dev/null \
       ${VM_HOST_SSH_KEY:+-o IdentitiesOnly=yes -i ${VM_HOST_SSH_KEY}} \
       "${VM_HOST_USER}@${VM_HOST_ADDR}" \
-      "echo 'SSH connection OK'" 2>/dev/null; then
+      "echo 'SSH connection OK'" 2>&1); then
       ssh_ok=true
+      [[ "${attempt}" -gt 1 ]] && echo "  ✓ SSH recovered on attempt ${attempt}/${max_attempts}"
       break
     fi
-    if [[ "${attempt}" -lt 5 ]]; then
-      echo "  SSH attempt ${attempt}/5 failed; retrying in $((attempt * 3))s..."
-      sleep $((attempt * 3))
-    fi
+    echo "  SSH attempt ${attempt}/${max_attempts} failed: ${err:-<no stderr>}"
+    # Snapshot the network on the first miss to capture a blip while it happens.
+    [[ "${attempt}" -eq 1 ]] && net_diagnostics "${VM_HOST_ADDR}" 22
+    [[ "${attempt}" -lt "${max_attempts}" ]] && sleep "${interval}"
   done
 
   if [[ "${ssh_ok}" != "true" ]]; then
     echo ""
-    echo "ERROR: Cannot SSH to ${VM_HOST_USER}@${VM_HOST_ADDR} (after 5 attempts)"
+    echo "ERROR: Cannot SSH to ${VM_HOST_USER}@${VM_HOST_ADDR} after ${max_attempts} attempts (~$((max_attempts * interval))s)"
+    echo "  Last error: ${err:-<no stderr>}"
+    net_diagnostics "${VM_HOST_ADDR}" 22
+    echo "  === verbose SSH (-vvv, last 30 lines) ==="
+    ssh -vvv -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=no \
+      -o UserKnownHostsFile=/dev/null \
+      ${VM_HOST_SSH_KEY:+-o IdentitiesOnly=yes -i ${VM_HOST_SSH_KEY}} \
+      "${VM_HOST_USER}@${VM_HOST_ADDR}" "echo ok" 2>&1 | sed 's/^/    /' | tail -30 || true
     echo ""
-    echo "Possible causes:"
-    echo "  - User '${VM_HOST_USER}' does not exist on ${VM_HOST_ADDR}"
-    echo "  - SSH key not authorized for ${VM_HOST_USER}"
-    echo "  - sshd not running on ${VM_HOST_ADDR}"
-    echo "  - Firewall blocking SSH"
-    echo ""
-    echo "To fix, ensure:"
-    echo "  1. User '${VM_HOST_USER}' exists: sudo useradd -m ${VM_HOST_USER}"
-    echo "  2. SSH key is authorized in ~${VM_HOST_USER}/.ssh/authorized_keys"
-    echo "  3. sshd is running: sudo systemctl start sshd"
+    echo "Possible causes: user missing / key not authorized / sshd down / firewall / transient network blip"
+    echo "Fix: ensure '${VM_HOST_USER}' exists, its key is in ~/.ssh/authorized_keys, and sshd is up on ${VM_HOST_ADDR}"
     exit 1
   fi
 }
@@ -466,6 +469,26 @@ USERDATA
   echo "  ✓ QEMU process running"
 }
 
+# Emit cheap network diagnostics for host:port. Called when an SSH attempt fails
+# so the CI log always carries enough to root-cause a transient blip after the
+# fact, without needing to reproduce it.
+net_diagnostics() {
+  local host="$1" port="${2:-22}"
+  echo "  --- net diagnostics ${host}:${port} @ $(date -u '+%H:%M:%SZ') ---"
+  echo "    DNS: $(getent hosts "${host}" 2>/dev/null | awk '{print $1}' | paste -sd, - 2>/dev/null || echo RESOLVE-FAILED)"
+  if timeout 5 bash -c "exec 3<>/dev/tcp/${host}/${port}" 2>/dev/null; then
+    echo "    TCP/${port}: OPEN"
+    exec 3>&- 2>/dev/null || true
+  else
+    echo "    TCP/${port}: UNREACHABLE (refused or timed out)"
+  fi
+  if command -v ping >/dev/null 2>&1; then
+    ping -c1 -W2 "${host}" >/dev/null 2>&1 && echo "    ICMP: reply" || echo "    ICMP: no-reply"
+  fi
+  echo "    ifaces: $(ip -br -4 addr 2>/dev/null | awk '{print $1"="$3}' | paste -sd' ' - 2>/dev/null || echo n/a)"
+  echo "    default route: $(ip route show default 2>/dev/null | head -1 || echo n/a)"
+}
+
 wait_for_ssh() {
   echo "==> Waiting for VM SSH..."
 
@@ -481,25 +504,35 @@ wait_for_ssh() {
   fi
 
   local max_attempts=30
-  local attempt=0
+  local attempt=0 err=""
   while [[ ${attempt} -lt ${max_attempts} ]]; do
-    if ssh -i "${ssh_key}" \
+    if err=$(ssh -i "${ssh_key}" \
       -p "${VM_GUEST_PORT}" \
       -o StrictHostKeyChecking=no \
       -o UserKnownHostsFile=/dev/null \
       -o ConnectTimeout=5 \
       -o BatchMode=yes \
       -o LogLevel=ERROR \
-      "${VM_GUEST_USER}@${VM_GUEST_ADDR}" echo "ok" >/dev/null 2>&1; then
-      echo "  ✓ SSH ready"
+      "${VM_GUEST_USER}@${VM_GUEST_ADDR}" echo "ok" 2>&1); then
+      echo "  ✓ SSH ready (attempt $((attempt + 1)))"
       return 0
     fi
     attempt=$((attempt + 1))
-    echo "  Attempt ${attempt}/${max_attempts}..."
+    # Surface the real ssh error periodically (not just a counter), and snapshot
+    # the network on the first miss, so a stuck guest forward is diagnosable
+    # straight from the CI log.
+    if [[ $((attempt % 5)) -eq 1 ]]; then
+      echo "  Attempt ${attempt}/${max_attempts}: ${err:-<no stderr>}"
+    else
+      echo "  Attempt ${attempt}/${max_attempts}..."
+    fi
+    [[ ${attempt} -eq 1 ]] && net_diagnostics "${VM_GUEST_ADDR}" "${VM_GUEST_PORT}"
     sleep 5
   done
 
   echo "  ✗ SSH failed to become ready after ${max_attempts} attempts"
+  echo "  Last SSH error: ${err:-<no stderr>}"
+  net_diagnostics "${VM_GUEST_ADDR}" "${VM_GUEST_PORT}"
   return 1
 }
 
