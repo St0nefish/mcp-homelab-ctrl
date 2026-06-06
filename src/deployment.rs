@@ -258,21 +258,26 @@ impl Deployer {
         let deploy_path = &self.project_config.path;
 
         // Step 0: Acquire remote deploy lock.
-        // The lock is colocated with the service at `<deploy_path>/.deploy.lock`
-        // (a known, service-tied path) so other tools — notably homelab-ctl —
-        // can find and respect the same mutex. Structured JSON metadata is
-        // written into the lock so a stranded lock is resolvable. See
-        // docs/deploy-lock.md for the cross-tool contract.
+        // The lock is a hidden peer of the service dir at the docker data root:
+        // `<docker_root>/.deployer/locks/<project>.lock` (where the deploy path
+        // is `<docker_root>/<service>`). It deliberately lives OUTSIDE the deploy
+        // path because, for zfs/btrfs backends, the deploy path is a managed
+        // subvolume/dataset that must not pre-exist (creating it would break the
+        // storage manager) and must not be captured by a snapshot/rollback (which
+        // would otherwise wipe the lock mid-deploy). A known, service-tied path
+        // any tool — notably homelab-ctl — can compute and respect. Structured
+        // JSON metadata is written into the lock so a stranded lock is
+        // resolvable. See docs/deploy-lock.md for the cross-tool contract.
         // v1: prevents concurrent same-node+project deploys; not safe across
         // multiple deployer hosts.
-        let lock_path = format!("{deploy_path}/.deploy.lock");
+        let (lock_parent, lock_path) = deploy_lock_paths(deploy_path, &self.project);
         let lock_metadata =
             DeployLockMetadata::new(&self.node, &self.project, detect_ci_lock_info());
         let _lock_guard = if !self.config.dry_run {
             Some(DeployLockGuard::acquire(
                 &self.ssh,
                 &lock_path,
-                deploy_path,
+                &lock_parent,
                 &self.node,
                 &self.project,
                 &lock_metadata,
@@ -1329,8 +1334,33 @@ impl Drop for WorkingTreeGuard<'_> {
 /// Tool identifier this binary writes into lock metadata (`holder_tool`).
 pub const LOCK_HOLDER_TOOL: &str = "homelab-deploy";
 
-/// Current on-disk schema version for `.deploy.lock/meta.json`.
+/// Current on-disk schema version for the lock's `meta.json`.
 pub const LOCK_SCHEMA_VERSION: u32 = 1;
+
+/// Compute the deploy-lock paths for a project from its deploy path
+/// (`<docker_root>/<service>`) and project name. Returns
+/// `(locks_dir, lock_path)`:
+///
+/// - `locks_dir`  = `<docker_root>/.deployer/locks`
+/// - `lock_path`  = `<docker_root>/.deployer/locks/<project>.lock`
+///
+/// The lock is a hidden peer of the service dir at the docker data root —
+/// never inside the deploy path, which for zfs/btrfs is a managed
+/// subvolume/dataset that must not pre-exist and must not be captured by a
+/// snapshot/rollback. `<docker_root>` is the parent of the deploy path (the
+/// `<docker_root>/<service>` model from #317); it falls back to `.` for a
+/// path with no parent. Both the deployer and `clear-lock` call this so they
+/// agree on the path.
+pub(crate) fn deploy_lock_paths(deploy_path: &str, project: &str) -> (String, String) {
+    let docker_root = std::path::Path::new(deploy_path)
+        .parent()
+        .map(|p| p.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| ".".to_string());
+    let locks_dir = format!("{docker_root}/.deployer/locks");
+    let lock_path = format!("{locks_dir}/{project}.lock");
+    (locks_dir, lock_path)
+}
 
 /// Default lock TTL in seconds — matches the acquire watchdog. A lock older
 /// than this, with no live CI job, is considered orphaned by `clear-lock`.
@@ -1351,7 +1381,7 @@ pub struct CiLockInfo {
     pub repo: Option<String>,
 }
 
-/// Structured metadata written into `.deploy.lock/meta.json` on acquire.
+/// Structured metadata written into the lock's `meta.json` on acquire.
 ///
 /// This is a shared on-disk contract with homelab-ctl (see
 /// `docs/deploy-lock.md`). The deserialize side intentionally does NOT use
@@ -1470,7 +1500,7 @@ fn ci_lock_info_from(
     })
 }
 
-/// Read and parse `.deploy.lock/meta.json` from the remote host. Returns `None`
+/// Read and parse the lock's `meta.json` from the remote host. Returns `None`
 /// if the file is absent or unparseable (best-effort; swallows errors).
 fn fetch_lock_metadata(ssh: &SshClient, lock_path: &str) -> Option<DeployLockMetadata> {
     let meta_path = format!("{lock_path}/meta.json");
@@ -1573,12 +1603,12 @@ impl<'a> DeployLockGuard<'a> {
     fn acquire(
         ssh: &'a SshClient,
         lock_path: &str,
-        deploy_path: &str,
+        lock_parent: &str,
         node: &str,
         project: &str,
         metadata: &DeployLockMetadata,
     ) -> Result<Self, DeployerError> {
-        // lock_path / deploy_path embed the operator-controlled project deploy
+        // lock_path / lock_parent derive from the operator-controlled deploy
         // path, so they may contain characters needing quoting. Quote everything
         // up front, failing gracefully instead of panicking.
         let meta_path = format!("{lock_path}/meta.json");
@@ -1587,9 +1617,9 @@ impl<'a> DeployLockGuard<'a> {
                 "deploy lock path cannot be safely shell-quoted: {lock_path}"
             ))
         })?;
-        let parent_quoted = shlex::try_quote(deploy_path).map_err(|_| {
+        let parent_quoted = shlex::try_quote(lock_parent).map_err(|_| {
             DeployerError::Deployment(format!(
-                "deploy path cannot be safely shell-quoted: {deploy_path}"
+                "deploy lock parent cannot be safely shell-quoted: {lock_parent}"
             ))
         })?;
         let meta_quoted = shlex::try_quote(&meta_path).map_err(|_| {
@@ -1598,23 +1628,24 @@ impl<'a> DeployLockGuard<'a> {
             ))
         })?;
 
-        // The lock lives *inside* the deploy path, which on a fresh deploy does
-        // not exist yet and typically sits under a root-owned root — so creating
-        // it needs `sudo`, mirroring prepare_directory's `sudo mkdir -p`. We
-        // ensure the deploy path exists, then atomically `mkdir` the lock dir
-        // (the non-`-p` mkdir is the mutex: it fails iff the dir already exists),
-        // then chown the lock dir to the connecting user so the metadata write
-        // and the release work. (Releases/reads elsewhere use sudo regardless,
-        // so a chown failure still degrades gracefully.)
+        // The lock dir lives at `<docker_root>/.deployer/locks/<project>.lock`.
+        // Its parent (`.deployer/locks`) may not exist yet and the docker root is
+        // typically root-owned, so we create it with `sudo mkdir -p` (mirroring
+        // prepare_directory) — these are plain dirs, never the managed
+        // subvolume/dataset. Then atomically `mkdir` the lock dir (the non-`-p`
+        // mkdir is the mutex: it fails iff the dir already exists) and chown it to
+        // the connecting user so the metadata write and the release work.
+        // (Releases/reads elsewhere use sudo regardless, so a chown failure still
+        // degrades gracefully.)
         let acquire_cmd = format!(
             "sudo mkdir -p {parent_quoted} && sudo mkdir {quoted} && \
              sudo chown \"$(id -un):$(id -gn)\" {quoted}"
         );
         if let Err(acquire_err) = ssh.run_remote(&acquire_cmd, false, true) {
             // The acquire failed. Distinguish "lock already held" (the directory
-            // exists) from a real failure to create it (deploy path on a
-            // read-only filesystem, permission denied, …) so an environment
-            // problem is not mislabelled as a concurrent deploy.
+            // exists) from a real failure to create it (lock root on a read-only
+            // filesystem, permission denied, …) so an environment problem is not
+            // mislabelled as a concurrent deploy.
             let held = ssh
                 .run_remote(&format!("sudo test -d {quoted}"), true, false)
                 .is_ok();
@@ -1629,7 +1660,7 @@ impl<'a> DeployLockGuard<'a> {
             }
             return Err(DeployerError::Deployment(format!(
                 "Failed to acquire deploy lock: could not create {lock_path} \
-                 (is {deploy_path} a writable path on the remote host?). {acquire_err}"
+                 (is {lock_parent} a writable path on the remote host?). {acquire_err}"
             )));
         }
 
@@ -3889,8 +3920,8 @@ mod tests {
         let empty = String::new();
         let first_cmd = first.last().unwrap_or(&empty);
         assert!(
-            first_cmd.contains("mkdir") && first_cmd.contains(".deploy.lock"),
-            "#144: first SSH call must be the colocated lock mkdir; got: {first_cmd}"
+            first_cmd.contains("mkdir") && first_cmd.contains(".deployer/locks/test-project.lock"),
+            "#144: first SSH call must be the lock mkdir at the docker root; got: {first_cmd}"
         );
         // The second SSH call writes the lock metadata file (meta.json) via the
         // atomic `install` writer.
@@ -3900,8 +3931,9 @@ mod tests {
             .cloned()
             .unwrap_or_default();
         assert!(
-            second_cmd.contains("install") && second_cmd.contains(".deploy.lock/meta.json"),
-            "lock acquire must write .deploy.lock/meta.json after mkdir; got: {second_cmd}"
+            second_cmd.contains("install")
+                && second_cmd.contains(".deployer/locks/test-project.lock/meta.json"),
+            "lock acquire must write <lock>/meta.json after mkdir; got: {second_cmd}"
         );
         // #228 regression: the TTL watchdog backgrounds `sleep 3600` on the
         // remote. Its std streams MUST be detached from the SSH channel —
@@ -3922,13 +3954,14 @@ mod tests {
         let last = all_calls.last().expect("expected SSH calls");
         let last_cmd = last.last().unwrap_or(&empty);
         assert!(
-            last_cmd.contains("rmdir") && last_cmd.contains(".deploy.lock"),
-            "#144: last SSH call must be the colocated lock release (rmdir); got: {last_cmd}"
+            last_cmd.contains("rmdir") && last_cmd.contains(".deployer/locks/test-project.lock"),
+            "#144: last SSH call must be the lock release (rmdir); got: {last_cmd}"
         );
         // Release must remove the metadata file before rmdir (rmdir needs an
         // empty directory).
         assert!(
-            last_cmd.contains("rm -f") && last_cmd.contains(".deploy.lock/meta.json"),
+            last_cmd.contains("rm -f")
+                && last_cmd.contains(".deployer/locks/test-project.lock/meta.json"),
             "release must remove meta.json before rmdir; got: {last_cmd}"
         );
     }
@@ -4126,6 +4159,23 @@ mod tests {
     }
 
     #[test]
+    fn deploy_lock_paths_anchor_at_docker_root() {
+        // <docker_root>/<service> → <docker_root>/.deployer/locks/<project>.lock,
+        // never inside the deploy path (which may be a zfs/btrfs subvolume).
+        let (parent, lock) = deploy_lock_paths("/opt/alpha", "alpha");
+        assert_eq!(parent, "/opt/.deployer/locks");
+        assert_eq!(lock, "/opt/.deployer/locks/alpha.lock");
+
+        // The project name (not the leaf dir) names the lock file.
+        let (_p, lock) = deploy_lock_paths("/testbtrfs/btrfs-basic", "btrfs-basic");
+        assert_eq!(lock, "/testbtrfs/.deployer/locks/btrfs-basic.lock");
+
+        // Nested deploy paths anchor at the immediate parent.
+        let (parent, _l) = deploy_lock_paths("/tmp/test-deploy/good-project", "good-project");
+        assert_eq!(parent, "/tmp/test-deploy/.deployer/locks");
+    }
+
+    #[test]
     fn ci_lock_info_none_without_run_id_or_number() {
         // No run id/number → not a CI deploy, even if a repo slug is present.
         assert!(ci_lock_info_from(None, None, None, None, Some("o/r".into())).is_none());
@@ -4191,11 +4241,16 @@ mod tests {
             }),
         );
 
+        // Paths as computed by deploy_lock_paths("/srv/app/myproject", "myproject").
+        let (lock_parent, lock_path) = deploy_lock_paths("/srv/app/myproject", "myproject");
+        assert_eq!(lock_parent, "/srv/app/.deployer/locks");
+        assert_eq!(lock_path, "/srv/app/.deployer/locks/myproject.lock");
+
         {
             let _guard = DeployLockGuard::acquire(
                 &ssh,
-                "/srv/app/.deploy.lock",
-                "/srv/app",
+                &lock_path,
+                &lock_parent,
                 "mynode",
                 "myproject",
                 &meta,
@@ -4216,7 +4271,7 @@ mod tests {
             let install_cmd = calls.lock().unwrap()[1].last().cloned().unwrap_or_default();
             assert!(
                 install_cmd.contains("install")
-                    && install_cmd.contains("/srv/app/.deploy.lock/meta.json"),
+                    && install_cmd.contains("/srv/app/.deployer/locks/myproject.lock/meta.json"),
                 "metadata write must install to <lock>/meta.json; got: {install_cmd}"
             );
         } // _guard drops here → consumes the 4th (release) response

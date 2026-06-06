@@ -183,8 +183,9 @@ pub enum Commands {
     /// Remove a stranded remote deploy lock left behind when a previous deploy
     /// was SIGKILL'd or OOM-killed (RAII Drop never ran).
     ///
-    /// The lock is a directory at `<deploy_path>/.deploy.lock` on the remote
-    /// host, colocated with the service. By default the lock's JSON metadata is
+    /// The lock is a directory at `<docker_root>/.deployer/locks/<project>.lock`
+    /// on the remote host (a hidden peer of the service dir at the docker root).
+    /// By default the lock's JSON metadata is
     /// inspected and the lock is cleared only if it is validated as orphaned
     /// (the CI run that held it has finished, or it is older than its TTL). Use
     /// `--force` to clear unconditionally (the old blind behaviour).
@@ -1159,8 +1160,9 @@ pub fn run() -> Result<(), DeployerError> {
             );
 
             // The lock path must match DeployLockGuard::acquire:
-            // `<deploy_path>/.deploy.lock`.
-            let lock_path = format!("{}/.deploy.lock", project_config.path);
+            // `<docker_root>/.deployer/locks/<project>.lock`.
+            let (_lock_parent, lock_path) =
+                crate::deployment::deploy_lock_paths(&project_config.path, &project);
 
             // Best-effort Gitea client for the CI-liveness check. Only the base
             // URL and token are taken from the environment; the owner/repo to
@@ -1302,9 +1304,9 @@ fn build_ssh_client(
 
 /// Metadata-aware clear of a remote deploy lock at `lock_path`.
 ///
-/// The lock is a directory at `<deploy_path>/.deploy.lock` created by
-/// `mkdir` in `DeployLockGuard::acquire`, with structured metadata at
-/// `<lock_path>/meta.json`. Rather than blindly removing it, this inspects the
+/// The lock is a directory at `<docker_root>/.deployer/locks/<project>.lock`
+/// created by `sudo mkdir` in `DeployLockGuard::acquire`, with structured
+/// metadata at `<lock_path>/meta.json`. Rather than blindly removing it, this inspects the
 /// metadata and clears only when the lock is validated as orphaned:
 ///
 /// - `--force` (`force == true`) clears unconditionally.

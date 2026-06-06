@@ -27,7 +27,7 @@ Colour can be suppressed globally with `--no-color` or `NO_COLOR=1`.
 
 A `deploy project` run proceeds through these steps in order (see `src/deployment.rs`):
 
-1. **Acquire lock** — `mkdir <deploy_path>/.deploy.lock` on the remote host (and write `meta.json` into it); fails immediately if another deploy is running. See [deploy-lock.md](deploy-lock.md) for the lock protocol.
+1. **Acquire lock** — `sudo mkdir <docker_root>/.deployer/locks/<project>.lock` on the remote host (and write `meta.json` into it); fails immediately if another deploy is running. See [deploy-lock.md](deploy-lock.md) for the lock protocol.
 2. **Validate** — `docker compose config` locally; aborts on compose errors.
 3. **Pre-deploy healthcheck** — establishes baseline health; controls whether rollback is armed.
 4. **Prepare storage** — creates ZFS datasets / Btrfs subvolumes / directories if absent.
@@ -123,12 +123,12 @@ In that case, restore manually from backups or re-deploy a known-good commit.
 
 ### What it is
 
-The deployer acquires a lock at `<deploy_path>/.deploy.lock` on the remote host using `mkdir` (atomic on Linux) and writes holder metadata to `.deploy.lock/meta.json`. The lock is released by an RAII guard when the process exits. If the deployer is **SIGKILL'd** (e.g. OOM-kill, CI runner timeout) the guard's `Drop` implementation never runs, leaving the lock directory behind. (A watchdog auto-clears it after the TTL, default 3600s — see [deploy-lock.md](deploy-lock.md).)
+The deployer acquires a lock at `<docker_root>/.deployer/locks/<project>.lock` on the remote host using `sudo mkdir` (atomic on Linux) and writes holder metadata to `<lock>/meta.json`. (`<docker_root>` is the parent of the deploy path; the lock sits beside the service dir, not inside it.) The lock is released by an RAII guard when the process exits. If the deployer is **SIGKILL'd** (e.g. OOM-kill, CI runner timeout) the guard's `Drop` implementation never runs, leaving the lock directory behind. (A watchdog auto-clears it after the TTL, default 3600s — see [deploy-lock.md](deploy-lock.md).)
 
 All subsequent deploys for that node/project fail immediately with a message that now includes the holder, e.g.:
 
 ```text
-Another deploy is in progress (lock: /srv/app/.deploy.lock, held by homelab-deploy, CI run #42, 4h 12m ago).
+Another deploy is in progress (lock: /opt/.deployer/locks/app.lock, held by homelab-deploy, CI run #42, 4h 12m ago).
 If stale, run: homelab-deploy clear-lock <node> <project>
 ```
 

@@ -9,33 +9,45 @@ lock is resolved.
 
 ## Location
 
+The deploy path is `<docker_root>/<service>` (`path` in the project's
+`deploy.json`). The lock is a **hidden peer of the service dir at the docker
+root** — *not* inside the deploy path:
+
 ```text
-<deploy_path>/.deploy.lock/           # the lock (a directory)
-<deploy_path>/.deploy.lock/meta.json  # structured metadata about the holder
+<docker_root>/.deployer/locks/<project>.lock/           # the lock (a directory)
+<docker_root>/.deployer/locks/<project>.lock/meta.json  # holder metadata
 ```
 
-`<deploy_path>` is the project's remote deploy directory (`path` in the
-project's `deploy.json`), i.e. where the compose file lives. Colocating the lock
-with the service gives any tool operating on that service a known, service-tied
-path to find. (rsync runs without `--delete`, so the lock directory inside the
-deploy path is never removed by a sync.)
+`<docker_root>` is the parent of the deploy path (e.g. deploy path `/opt/alpha`
+→ docker root `/opt` → lock `/opt/.deployer/locks/alpha.lock`). All of a docker
+root's locks live together in one hidden `.deployer/locks/` directory, giving any
+tool operating on the node a known, service-tied path to compute and respect.
+
+**Why outside the deploy path:** for the zfs/btrfs backends the deploy path is a
+managed subvolume/dataset that (a) must not pre-exist when the storage manager
+creates it, and (b) is captured by pre-deploy snapshots — a rollback would
+restore the snapshot and **wipe a lock placed inside the deploy path
+mid-deploy**. Anchoring at the docker root (always a plain directory) avoids both
+hazards. (rsync also runs without `--delete`, and never targets the docker root,
+so the lock is never touched by a sync.)
 
 ## Acquire / release protocol
 
 The lock **directory** is the mutex; `meta.json` is advisory content inside it.
-The deploy path is typically under a root-owned root and may not exist yet on a
-fresh deploy, so the filesystem ops use `sudo` (the deployer already requires
-passwordless sudo for its `mkdir`/`chown`/`rsync`).
+The docker root is typically root-owned and `.deployer/locks` may not exist yet,
+so the filesystem ops use `sudo` (the deployer already requires passwordless sudo
+for its `mkdir`/`chown`/`rsync`).
 
 1. **Acquire** — in one SSH command:
-   `sudo mkdir -p <deploy_path> && sudo mkdir <deploy_path>/.deploy.lock && sudo chown <user> …`.
-   The `mkdir -p` ensures the deploy path exists; the **non-`-p`** `mkdir` of the
-   lock dir is the atomic mutex (it fails iff the dir already exists — a single
-   syscall, atomic on POSIX, no `flock` needed); the `chown` hands the lock dir
-   to the connecting user so the metadata write works. If the `mkdir` fails, the
-   acquirer probes `sudo test -d <lock>` to tell **held** (dir exists) from a
-   **real error** (deploy path missing/read-only) — the latter is reported as a
-   create failure, not a false "another deploy in progress".
+   `sudo mkdir -p <docker_root>/.deployer/locks && sudo mkdir <lock> && sudo chown <user> <lock>`.
+   The `mkdir -p` ensures the `.deployer/locks` dir exists (plain dirs at the
+   docker root — never the managed subvolume/dataset); the **non-`-p`** `mkdir` of
+   the `<project>.lock` dir is the atomic mutex (it fails iff the dir already
+   exists — a single syscall, atomic on POSIX, no `flock` needed); the `chown`
+   hands the lock dir to the connecting user so the metadata write works. If the
+   `mkdir` fails, the acquirer probes `sudo test -d <lock>` to tell **held** (dir
+   exists) from a **real error** (lock root missing/read-only) — the latter is
+   reported as a create failure, not a false "another deploy in progress".
 2. **Write metadata** — immediately after acquiring, write `meta.json` into the
    directory (atomically, via `install -m 644 /dev/stdin`). Best-effort: if the
    write fails the deploy still proceeds (the directory is already a valid
@@ -45,7 +57,7 @@ passwordless sudo for its `mkdir`/`chown`/`rsync`).
    wrote into it) surfaces as a warning rather than a silent force-remove. `sudo`
    keeps release working even if the acquire-time `chown` failed.
 4. **Watchdog** — on acquire, a detached background process is spawned on the
-   remote (`sleep <ttl>; sudo rm -f meta.json; sudo rmdir .deploy.lock`) so the
+   remote (`sleep <ttl>; sudo rm -f meta.json; sudo rmdir <lock>`) so the
    lock self-clears after its TTL even if the holder is SIGKILL'd before release.
 
 A second tool acquiring the lock should fold the `mkdir`-or-abort into the same

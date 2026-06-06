@@ -453,9 +453,10 @@ homelab-deploy clear-lock myserver myapp --ssh-key ~/.ssh/deploy_key
 
 **Behavior:**
 
-The deploy lock is a directory at `<deploy_path>/.deploy.lock` on the remote
-host (colocated with the service, next to its compose file), created atomically
-with `mkdir` and carrying structured JSON metadata at `.deploy.lock/meta.json`.
+The deploy lock is a directory at `<docker_root>/.deployer/locks/<project>.lock`
+on the remote host (a hidden peer of the service dir at the docker root — see
+[deploy-lock.md](deploy-lock.md)), created atomically with `sudo mkdir` and
+carrying structured JSON metadata at `<lock>/meta.json`.
 It is normally removed by the deployer's RAII guard on exit. When the deployer
 is killed with SIGKILL or OOM-killed the guard's `Drop` never runs, leaving the
 directory behind; subsequent deploys for that node/project fail with "Another
