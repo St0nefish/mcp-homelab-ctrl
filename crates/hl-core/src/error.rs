@@ -31,6 +31,11 @@ pub enum HlError {
     Unreachable { node: String, message: String },
     #[error("write_locked")]
     WriteLocked,
+    /// The colocated deploy mutex (`<docker_root>/<service>/.deploy-lock`) is
+    /// held by another operation. Distinct from `write_locked` (the OTP auth
+    /// gate); this is the concurrency lock shared with homelab-deployer.
+    #[error("locked: {message}")]
+    Locked { message: String },
     #[error("invalid_otp")]
     InvalidOtp,
     #[error("reason_required")]
