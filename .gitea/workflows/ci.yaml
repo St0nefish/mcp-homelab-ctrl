@@ -52,6 +52,7 @@ jobs:
           FUNCTIONAL=$(git diff --name-only "${BASE}..${HEAD}" -- \
             ':!*.md' \
             ':!.gitea/' \
+            ':!.claude/' \
             ':!LICENSE' \
             ':!Cargo.lock' \
             ':!.gitignore' \
