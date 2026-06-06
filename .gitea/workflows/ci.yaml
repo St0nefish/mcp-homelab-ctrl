@@ -137,7 +137,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.95.0
       - name: Configure registry
         env:
-          CI_TOKEN: ${{ secrets.CI_TOKEN }}
+          PACKAGE_REGISTRY_TOKEN: ${{ secrets.PACKAGE_REGISTRY_TOKEN }}
         run: |
           mkdir -p ~/.cargo
           cat >> ~/.cargo/config.toml << 'EOF'
@@ -146,7 +146,7 @@ jobs:
           EOF
           cat >> ~/.cargo/credentials.toml << EOF
           [registries.gitea]
-          token = "Bearer ${CI_TOKEN}"
+          token = "Bearer ${PACKAGE_REGISTRY_TOKEN}"
           EOF
       - name: Publish
         run: cargo publish --registry gitea
