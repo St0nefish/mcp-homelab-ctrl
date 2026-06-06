@@ -1341,11 +1341,14 @@ fn clear_remote_lock(
     // unreadable case (e.g. EPERM): a failed read is funnelled into the
     // metadata-less code path (refuse / --force) instead of looking like a
     // connection error.
+    // sudo throughout: the lock dir lives inside the (typically root-owned)
+    // deploy path and may itself be root-owned, so test/cat as the plain SSH
+    // user could spuriously fail.
     const NO_META: &str = "__NO_META__";
     const NO_LOCK: &str = "__NO_LOCK__";
     let probe = format!(
-        "if [ -f {meta_quoted} ]; then cat {meta_quoted} 2>/dev/null || printf '{NO_META}'; \
-         elif [ -d {dir_quoted} ]; then printf '{NO_META}'; \
+        "if sudo test -f {meta_quoted}; then sudo cat {meta_quoted} 2>/dev/null || printf '{NO_META}'; \
+         elif sudo test -d {dir_quoted}; then printf '{NO_META}'; \
          else printf '{NO_LOCK}'; fi"
     );
     let state = ssh.run_remote(&probe, true, true)?;
@@ -1485,7 +1488,8 @@ fn remove_lock_dir(ssh: &SshClient, lock_path: &str) -> Result<(), DeployerError
             "lock metadata path cannot be safely shell-quoted: {meta_path}"
         ))
     })?;
-    let cmd = format!("rm -f -- {meta_quoted} 2>/dev/null; rmdir {dir_quoted}");
+    // sudo: the lock dir may be root-owned (created by `sudo mkdir` at acquire).
+    let cmd = format!("sudo rm -f -- {meta_quoted} 2>/dev/null; sudo rmdir {dir_quoted}");
 
     // Use probe mode (classify_error=false) so we can inspect the error
     // ourselves without run_remote calling log_error prematurely.

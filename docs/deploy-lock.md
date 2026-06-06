@@ -23,26 +23,34 @@ deploy path is never removed by a sync.)
 ## Acquire / release protocol
 
 The lock **directory** is the mutex; `meta.json` is advisory content inside it.
+The deploy path is typically under a root-owned root and may not exist yet on a
+fresh deploy, so the filesystem ops use `sudo` (the deployer already requires
+passwordless sudo for its `mkdir`/`chown`/`rsync`).
 
-1. **Acquire** — atomic `mkdir <deploy_path>/.deploy.lock` over SSH. `mkdir`
-   fails if the directory already exists, which *is* the "lock held" signal.
-   `mkdir` is a single syscall and atomic on POSIX filesystems — no `flock`
-   needed, so it works over a plain SSH connection.
-2. **Write metadata** — immediately after a successful `mkdir`, write
-   `meta.json` into the directory (atomically, via `install -m 644 /dev/stdin`).
-   This is best-effort: if the write fails the deploy still proceeds (the
-   directory is already a valid mutex), but the lock will then need `--force` to
-   clear if it strands.
-3. **Release** — remove `meta.json`, then `rmdir` the directory. `rmdir` only
-   succeeds on an empty directory, so a non-empty lock (something unexpected
-   wrote into it) surfaces as a warning rather than a silent force-remove.
+1. **Acquire** — in one SSH command:
+   `sudo mkdir -p <deploy_path> && sudo mkdir <deploy_path>/.deploy.lock && sudo chown <user> …`.
+   The `mkdir -p` ensures the deploy path exists; the **non-`-p`** `mkdir` of the
+   lock dir is the atomic mutex (it fails iff the dir already exists — a single
+   syscall, atomic on POSIX, no `flock` needed); the `chown` hands the lock dir
+   to the connecting user so the metadata write works. If the `mkdir` fails, the
+   acquirer probes `sudo test -d <lock>` to tell **held** (dir exists) from a
+   **real error** (deploy path missing/read-only) — the latter is reported as a
+   create failure, not a false "another deploy in progress".
+2. **Write metadata** — immediately after acquiring, write `meta.json` into the
+   directory (atomically, via `install -m 644 /dev/stdin`). Best-effort: if the
+   write fails the deploy still proceeds (the directory is already a valid
+   mutex), but the lock will then need `--force` to clear if it strands.
+3. **Release** — `sudo rm -f meta.json`, then `sudo rmdir` the directory. `rmdir`
+   only succeeds on an empty directory, so a non-empty lock (something unexpected
+   wrote into it) surfaces as a warning rather than a silent force-remove. `sudo`
+   keeps release working even if the acquire-time `chown` failed.
 4. **Watchdog** — on acquire, a detached background process is spawned on the
-   remote (`sleep <ttl>; rm -f meta.json; rmdir .deploy.lock`) so the lock
-   self-clears after its TTL even if the holder is SIGKILL'd before release.
+   remote (`sleep <ttl>; sudo rm -f meta.json; sudo rmdir .deploy.lock`) so the
+   lock self-clears after its TTL even if the holder is SIGKILL'd before release.
 
 A second tool acquiring the lock should fold the `mkdir`-or-abort into the same
-SSH invocation as its operation (`mkdir … && <op>`) so the SSH-first round-trip
-stays single.
+SSH invocation as its operation (`… && mkdir <lock> && <op>`) so the SSH-first
+round-trip stays single.
 
 ### Reader expectations
 

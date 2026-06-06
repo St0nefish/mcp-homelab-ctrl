@@ -272,6 +272,7 @@ impl Deployer {
             Some(DeployLockGuard::acquire(
                 &self.ssh,
                 &lock_path,
+                deploy_path,
                 &self.node,
                 &self.project,
                 &lock_metadata,
@@ -1474,7 +1475,8 @@ fn ci_lock_info_from(
 fn fetch_lock_metadata(ssh: &SshClient, lock_path: &str) -> Option<DeployLockMetadata> {
     let meta_path = format!("{lock_path}/meta.json");
     let quoted = shlex::try_quote(&meta_path).ok()?;
-    let cmd = format!("cat {quoted}");
+    // sudo: the lock dir may be root-owned if the acquire-time chown failed.
+    let cmd = format!("sudo cat {quoted}");
     // Probe mode: any non-zero exit (missing file) returns Err silently.
     let out = ssh.run_remote(&cmd, true, false).ok()?;
     serde_json::from_str(&out).ok()
@@ -1536,7 +1538,7 @@ fn fetch_lock_age(ssh: &SshClient, lock_path: &str) -> String {
         Ok(q) => q,
         Err(_) => return String::new(),
     };
-    let stat_cmd = format!("stat -c %Y {quoted}");
+    let stat_cmd = format!("sudo stat -c %Y {quoted}");
     // Probe mode (classify_error=false): any non-zero exit returns Err silently.
     match ssh.run_remote(&stat_cmd, true, false) {
         Ok(output) => {
@@ -1571,17 +1573,23 @@ impl<'a> DeployLockGuard<'a> {
     fn acquire(
         ssh: &'a SshClient,
         lock_path: &str,
+        deploy_path: &str,
         node: &str,
         project: &str,
         metadata: &DeployLockMetadata,
     ) -> Result<Self, DeployerError> {
-        // lock_path now embeds the operator-controlled project deploy path, so it
-        // may contain characters needing quoting. Quote the directory and the
-        // metadata file up front, failing gracefully instead of panicking.
+        // lock_path / deploy_path embed the operator-controlled project deploy
+        // path, so they may contain characters needing quoting. Quote everything
+        // up front, failing gracefully instead of panicking.
         let meta_path = format!("{lock_path}/meta.json");
         let quoted = shlex::try_quote(lock_path).map_err(|_| {
             DeployerError::Deployment(format!(
                 "deploy lock path cannot be safely shell-quoted: {lock_path}"
+            ))
+        })?;
+        let parent_quoted = shlex::try_quote(deploy_path).map_err(|_| {
+            DeployerError::Deployment(format!(
+                "deploy path cannot be safely shell-quoted: {deploy_path}"
             ))
         })?;
         let meta_quoted = shlex::try_quote(&meta_path).map_err(|_| {
@@ -1590,15 +1598,38 @@ impl<'a> DeployLockGuard<'a> {
             ))
         })?;
 
-        let cmd = format!("mkdir {quoted}");
-        if let Err(_mkdir_err) = ssh.run_remote(&cmd, false, true) {
-            // mkdir failed: the lock directory already exists (or an SSH error
-            // occurred).  Surface who holds it (from metadata, falling back to
-            // mtime) so the operator can tell a live deploy from a stale one.
-            let detail = describe_held_lock(ssh, lock_path);
+        // The lock lives *inside* the deploy path, which on a fresh deploy does
+        // not exist yet and typically sits under a root-owned root — so creating
+        // it needs `sudo`, mirroring prepare_directory's `sudo mkdir -p`. We
+        // ensure the deploy path exists, then atomically `mkdir` the lock dir
+        // (the non-`-p` mkdir is the mutex: it fails iff the dir already exists),
+        // then chown the lock dir to the connecting user so the metadata write
+        // and the release work. (Releases/reads elsewhere use sudo regardless,
+        // so a chown failure still degrades gracefully.)
+        let acquire_cmd = format!(
+            "sudo mkdir -p {parent_quoted} && sudo mkdir {quoted} && \
+             sudo chown \"$(id -un):$(id -gn)\" {quoted}"
+        );
+        if let Err(acquire_err) = ssh.run_remote(&acquire_cmd, false, true) {
+            // The acquire failed. Distinguish "lock already held" (the directory
+            // exists) from a real failure to create it (deploy path on a
+            // read-only filesystem, permission denied, …) so an environment
+            // problem is not mislabelled as a concurrent deploy.
+            let held = ssh
+                .run_remote(&format!("sudo test -d {quoted}"), true, false)
+                .is_ok();
+            if held {
+                // Surface who holds it (from metadata, falling back to mtime) so
+                // the operator can tell a live deploy from a stale one.
+                let detail = describe_held_lock(ssh, lock_path);
+                return Err(DeployerError::Deployment(format!(
+                    "Another deploy is in progress (lock: {lock_path}{detail}).\n\
+                     If stale, run: homelab-deploy clear-lock {node} {project}"
+                )));
+            }
             return Err(DeployerError::Deployment(format!(
-                "Another deploy is in progress (lock: {lock_path}{detail}).\n\
-                 If stale, run: homelab-deploy clear-lock {node} {project}"
+                "Failed to acquire deploy lock: could not create {lock_path} \
+                 (is {deploy_path} a writable path on the remote host?). {acquire_err}"
             )));
         }
 
@@ -1635,8 +1666,8 @@ impl<'a> DeployLockGuard<'a> {
         // returning immediately after the shell forks.
         let ttl = metadata.ttl_secs;
         let watchdog = format!(
-            "( sleep {ttl}; rm -f -- {meta_quoted} 2>/dev/null; rmdir {quoted} 2>/dev/null ) \
-             </dev/null >/dev/null 2>&1 &"
+            "( sleep {ttl}; sudo rm -f -- {meta_quoted} 2>/dev/null; \
+             sudo rmdir {quoted} 2>/dev/null ) </dev/null >/dev/null 2>&1 &"
         );
         let _ = ssh.run_remote(&watchdog, false, true);
 
@@ -1657,10 +1688,14 @@ impl Drop for DeployLockGuard<'_> {
         // If the metadata path can't be quoted (unreachable — it only appends
         // safe ASCII to the already-quotable lock path), still rmdir the
         // directory so the mutex is always released rather than leaked.
+        // sudo so the release works whether or not the acquire-time chown
+        // succeeded (the dir was created by `sudo mkdir`).
         let meta_path = format!("{}/meta.json", self.lock_path);
         let cmd = match shlex::try_quote(&meta_path) {
-            Ok(meta_quoted) => format!("rm -f -- {meta_quoted} 2>/dev/null; rmdir {quoted}"),
-            Err(_) => format!("rmdir {quoted}"),
+            Ok(meta_quoted) => {
+                format!("sudo rm -f -- {meta_quoted} 2>/dev/null; sudo rmdir {quoted}")
+            }
+            Err(_) => format!("sudo rmdir {quoted}"),
         };
         // Best-effort release; ignore errors so Drop never panics.
         let _ = self.ssh.run_remote(&cmd, false, true);
@@ -3918,13 +3953,14 @@ mod tests {
             healthchecks: None,
         };
 
-        // mkdir fails → lock is held → describe_held_lock tries to read the
-        // metadata (cat meta.json), and on failure falls back to the mtime
-        // (stat) probe — both best-effort.
+        // acquire fails → probe `test -d` confirms the lock dir EXISTS (held) →
+        // describe_held_lock reads the metadata (cat meta.json), and on failure
+        // falls back to the mtime (stat) probe — both best-effort.
         let responses = vec![
-            fail(1), // 1  mkdir fails (lock held)
-            fail(1), // 2  cat meta.json (no/unreadable metadata → None)
-            fail(1), // 3  stat probe (mtime fallback; best-effort)
+            fail(1), // 1  acquire (sudo mkdir …) fails (lock held)
+            ok(""),  // 2  sudo test -d <lock> → exit 0 (dir exists → held)
+            fail(1), // 3  cat meta.json (no/unreadable metadata → None)
+            fail(1), // 4  stat probe (mtime fallback; best-effort)
         ];
 
         let (ssh, calls) = mock_ssh_client(responses);
@@ -3953,11 +3989,80 @@ mod tests {
             "#144: error message should mention concurrent deploy: {msg}"
         );
 
-        // mkdir + cat meta.json + stat (best-effort age probe) = 3 SSH calls.
+        // acquire + test-d + cat meta + stat = 4 SSH calls.
         let n = calls.lock().unwrap().len();
         assert_eq!(
-            n, 3,
-            "#144: expected 3 SSH calls (failed mkdir + cat meta + stat probe); got {n}"
+            n, 4,
+            "#144: expected 4 SSH calls (failed acquire + test-d + cat meta + stat); got {n}"
+        );
+    }
+
+    /// Regression (#317 follow-up): when the lock `mkdir` fails because the
+    /// deploy path does not exist / is not writable (NOT because a lock is
+    /// already held), acquire must report a real "could not create" error rather
+    /// than a misleading "another deploy in progress". This is the bug the
+    /// colocated lock introduced — caught only against a real host because the
+    /// mock SSH runner returns scripted success for `mkdir` regardless of the
+    /// parent's existence.
+    #[test]
+    fn deploy_lock_fresh_path_reports_real_error_not_held() {
+        let project_config = ProjectConfig {
+            enabled: true,
+            sync_only: false,
+            pull: false,
+            path: "/srv/test".to_string(),
+            priority: 1,
+            services: vec![],
+            version: None,
+            zfs: None,
+            btrfs: None,
+            directories: None,
+            files: vec![],
+            healthcheck: None,
+            healthchecks: None,
+        };
+
+        // acquire fails, and `test -d <lock>` also fails (the lock dir does NOT
+        // exist) → real environment error, not a held lock.
+        let responses = vec![
+            fail(1), // 1  acquire (sudo mkdir …) fails (e.g. read-only FS)
+            fail(1), // 2  sudo test -d <lock> → exit 1 (dir absent)
+        ];
+
+        let (ssh, calls) = mock_ssh_client(responses);
+        let mut deployer = make_deployer(project_config, ssh);
+        deployer.config.dry_run = false;
+
+        let tmpdir = tempfile::tempdir().unwrap();
+        let project_dir = tmpdir
+            .path()
+            .join("nodes")
+            .join("test-node")
+            .join("test-project");
+        std::fs::create_dir_all(&project_dir).unwrap();
+        std::fs::write(
+            project_dir.join("docker-compose.yml"),
+            "services:\n  app:\n    image: alpine\n",
+        )
+        .unwrap();
+        deployer.root = tmpdir.path().to_path_buf();
+
+        let result = deployer.deploy(false);
+        assert!(
+            result.is_err(),
+            "deploy must fail when the lock can't be created"
+        );
+        let msg = result.unwrap_err().to_string();
+        assert!(
+            msg.contains("could not create") && !msg.contains("Another deploy"),
+            "a create failure must NOT be reported as a held lock; got: {msg}"
+        );
+
+        // acquire + test-d (no further metadata probes on the real-error path).
+        let n = calls.lock().unwrap().len();
+        assert_eq!(
+            n, 2,
+            "expected 2 SSH calls (failed acquire + test-d); got {n}"
         );
     }
 
@@ -4061,14 +4166,15 @@ mod tests {
     }
 
     /// Acquire must write the lock metadata JSON (with the right fields) to
-    /// `<lock>/meta.json` via the atomic `install` writer, right after `mkdir`.
+    /// `<lock>/meta.json` via the atomic `install` writer, right after the
+    /// (combined sudo-mkdir/chown) lock acquire.
     #[test]
     fn deploy_lock_acquire_writes_metadata_json() {
         let mock = crate::test_utils::MockCommandRunner::new(vec![
-            ok(""), // mkdir
+            ok(""), // sudo mkdir -p parent && sudo mkdir lock && sudo chown
             ok(""), // write meta.json (run_with_stdin)
             ok(""), // watchdog
-            ok(""), // release on Drop (rm + rmdir)
+            ok(""), // release on Drop (sudo rm + sudo rmdir)
         ]);
         let stdin = mock.stdin_calls.clone();
         let calls = mock.calls.clone();
@@ -4089,6 +4195,7 @@ mod tests {
             let _guard = DeployLockGuard::acquire(
                 &ssh,
                 "/srv/app/.deploy.lock",
+                "/srv/app",
                 "mynode",
                 "myproject",
                 &meta,
