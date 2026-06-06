@@ -1,1 +1,520 @@
-//! compose_read — stub, filled in Wave 3b.
+//! compose_read — read a service's compose file over SSH.
+//!
+//! Refuses to read `.env` files (secrets live there).  Supports whole-file,
+//! line-range, and YAML-block extraction via [`ComposeTarget`].
+
+use crate::config::Config;
+use crate::discovery::{resolve_target, which};
+use crate::error::{HlError, Result};
+use crate::inventory::Inventory;
+use crate::ssh::{SshRunner, shell_quote};
+use crate::types::ComposeReadResult;
+
+// ---------------------------------------------------------------------------
+// ComposeTarget
+// ---------------------------------------------------------------------------
+
+/// What portion of the compose file to return.
+#[derive(Debug, Clone)]
+pub enum ComposeTarget {
+    /// Return the entire file unchanged.
+    Whole,
+    /// Return the sub-mapping at `services.<name>`.
+    ServiceBlock(String),
+    /// Return the sub-mapping at `networks.<name>`.
+    Network(String),
+    /// Return the sub-mapping at `volumes.<name>`.
+    Volume(String),
+    /// Return any top-level key block (`services`, `networks`, `volumes`,
+    /// `x-*`, …).
+    Block(String),
+    /// Return lines `a..=b` (inclusive, 1-indexed).
+    Lines(u32, u32),
+}
+
+// ---------------------------------------------------------------------------
+// Public function
+// ---------------------------------------------------------------------------
+
+/// Read a service's compose file over SSH, optionally extracting one block.
+///
+/// Steps:
+/// 1. Resolve node + compose path via `which` + `resolve_target`.
+/// 2. Refuse `.env` paths.
+/// 3. `cat` the file over SSH.
+/// 4. Extract the requested [`ComposeTarget`].
+/// 5. Return a [`ComposeReadResult`].
+pub async fn compose_read(
+    runner: &dyn SshRunner,
+    inv: &Inventory,
+    cfg: &Config,
+    service: &str,
+    node: Option<&str>,
+    target: ComposeTarget,
+) -> Result<ComposeReadResult> {
+    // ── 1. Resolve ───────────────────────────────────────────────────────────
+    let w = which(runner, inv, cfg, service, node).await?;
+    let m = resolve_target(w.matches, node)?;
+    let path = m.compose_path.clone();
+
+    if path.is_empty() {
+        return Err(HlError::NotFound {
+            message: "no compose path for service".to_string(),
+        });
+    }
+
+    // ── 2. Refuse .env ───────────────────────────────────────────────────────
+    refuse_env_path(&path)?;
+
+    // ── 3. Read file over SSH ────────────────────────────────────────────────
+    let host = inv
+        .get(&m.node)
+        .map(|e| e.ssh_host.as_str())
+        .unwrap_or(&m.node);
+    let user = cfg.deploy_user.as_str();
+
+    let quoted = shell_quote(&path)?;
+    let cmd = format!("cat {quoted}");
+    let output = runner.run_remote(host, user, &cmd).await?;
+    let full_content = output.stdout;
+
+    // ── 4. Extract ───────────────────────────────────────────────────────────
+    let (content, label) = extract(&full_content, &target)?;
+
+    // ── 5. Return ────────────────────────────────────────────────────────────
+    Ok(ComposeReadResult {
+        service: m.service,
+        node: m.node,
+        path,
+        target: label,
+        content,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Path guard
+// ---------------------------------------------------------------------------
+
+/// Return `Err(HlError::Config)` if `path` looks like a `.env` file.
+fn refuse_env_path(path: &str) -> Result<()> {
+    // Split off the file-name component (handle both Unix and bare names).
+    let file_name = path.rsplit('/').next().unwrap_or(path);
+
+    if file_name == ".env" || file_name.ends_with(".env") {
+        return Err(HlError::Config(format!(
+            "refusing to read env file (secrets): {path}"
+        )));
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Extraction helpers
+// ---------------------------------------------------------------------------
+
+/// Extract the requested portion from `content`.
+///
+/// Returns `(extracted_string, label)`.
+fn extract(content: &str, target: &ComposeTarget) -> Result<(String, Option<String>)> {
+    match target {
+        ComposeTarget::Whole => Ok((content.to_string(), None)),
+
+        ComposeTarget::Lines(a, b) => {
+            let a = *a;
+            let b = *b;
+
+            let lines: Vec<&str> = content.lines().collect();
+            let total = lines.len() as u32;
+
+            if a == 0 || a > b || a > total {
+                return Err(HlError::NotFound {
+                    message: format!("line range {a}-{b} is out of range (file has {total} lines)"),
+                });
+            }
+
+            // Clamp `b` to the last available line.
+            let b_clamped = b.min(total);
+            // Convert to 0-indexed.
+            let start = (a - 1) as usize;
+            let end = b_clamped as usize;
+
+            let extracted = lines[start..end].join("\n");
+            Ok((extracted, Some(format!("lines:{a}-{b}"))))
+        }
+
+        ComposeTarget::ServiceBlock(name) => {
+            extract_yaml_nested(content, "services", name, &format!("service:{name}"))
+        }
+
+        ComposeTarget::Network(name) => {
+            extract_yaml_nested(content, "networks", name, &format!("network:{name}"))
+        }
+
+        ComposeTarget::Volume(name) => {
+            extract_yaml_nested(content, "volumes", name, &format!("volume:{name}"))
+        }
+
+        ComposeTarget::Block(key) => extract_yaml_top(content, key, &format!("block:{key}")),
+    }
+}
+
+/// Parse `content` as YAML, navigate `<top_key>.<sub_key>`, re-serialize.
+fn extract_yaml_nested(
+    content: &str,
+    top_key: &str,
+    sub_key: &str,
+    label: &str,
+) -> Result<(String, Option<String>)> {
+    let doc: serde_yaml_ng::Value = serde_yaml_ng::from_str(content)
+        .map_err(|e| HlError::Config(format!("compose parse: {e}")))?;
+
+    let top = doc.get(top_key).ok_or_else(|| HlError::NotFound {
+        message: format!("compose has no '{top_key}' section"),
+    })?;
+
+    let sub = top.get(sub_key).ok_or_else(|| HlError::NotFound {
+        message: format!("'{top_key}.{sub_key}' not found in compose file"),
+    })?;
+
+    let serialized = serde_yaml_ng::to_string(sub)
+        .map_err(|e| HlError::Config(format!("compose serialize: {e}")))?;
+
+    Ok((serialized, Some(label.to_string())))
+}
+
+/// Parse `content` as YAML, return the top-level `<key>` block re-serialized.
+fn extract_yaml_top(content: &str, key: &str, label: &str) -> Result<(String, Option<String>)> {
+    let doc: serde_yaml_ng::Value = serde_yaml_ng::from_str(content)
+        .map_err(|e| HlError::Config(format!("compose parse: {e}")))?;
+
+    let block = doc.get(key).ok_or_else(|| HlError::NotFound {
+        message: format!("top-level key '{key}' not found in compose file"),
+    })?;
+
+    let serialized = serde_yaml_ng::to_string(block)
+        .map_err(|e| HlError::Config(format!("compose serialize: {e}")))?;
+
+    Ok((serialized, Some(label.to_string())))
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::SshError;
+    use crate::inventory::Inventory;
+    use crate::ssh::SshOutput;
+
+    // ── ScriptedRunner ────────────────────────────────────────────────────────
+
+    /// A content-matching scripted SSH runner.
+    ///
+    /// Each rule is `(host_substring, command_substring, response)`.
+    /// `None` matches anything.
+    type Rule = (
+        Option<&'static str>,
+        Option<&'static str>,
+        std::result::Result<&'static str, ()>,
+    );
+
+    struct ScriptedRunner {
+        rules: Vec<Rule>,
+    }
+
+    impl ScriptedRunner {
+        fn new(rules: Vec<Rule>) -> Self {
+            Self { rules }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl SshRunner for ScriptedRunner {
+        async fn run_remote(
+            &self,
+            host: &str,
+            _user: &str,
+            command: &str,
+        ) -> std::result::Result<SshOutput, SshError> {
+            for (host_sub, cmd_sub, response) in &self.rules {
+                let host_match = host_sub.is_none_or(|h| host.contains(h));
+                let cmd_match = cmd_sub.is_none_or(|c| command.contains(c));
+                if host_match && cmd_match {
+                    return match response {
+                        Ok(s) => Ok(SshOutput::ok(s)),
+                        Err(()) => Err(SshError::Connection {
+                            node: host.to_string(),
+                            message: "simulated failure".to_string(),
+                        }),
+                    };
+                }
+            }
+            Ok(SshOutput::ok(""))
+        }
+    }
+
+    // ── Fixtures ──────────────────────────────────────────────────────────────
+
+    const INV_YAML: &str = r#"
+nodes:
+    nodeA:
+        ssh_host: nodea.host
+        ssh_user: alice
+        docker_root: /data/docker
+        zfs: false
+        enabled: true
+"#;
+
+    fn test_inv() -> Inventory {
+        Inventory::from_str(INV_YAML).expect("fixture must parse")
+    }
+
+    fn test_cfg() -> Config {
+        Config::with_data_root("/data/homelab-admin")
+    }
+
+    /// Unit separator char used in docker ps output rows (mirrors discovery.rs).
+    const SEP: char = '\u{1f}';
+
+    /// Build a docker ps output row for a single container.
+    fn ps_row(config_files: &str) -> String {
+        [
+            "web",              // name
+            "running",          // state
+            "Up 1 day",         // status
+            "nginx:latest",     // image
+            config_files,       // config_files label
+            "/data/docker/web", // working_dir
+            "web",              // project
+            "web",              // service
+            "80/tcp",           // ports
+        ]
+        .join(&SEP.to_string())
+    }
+
+    /// A minimal compose YAML for tests.
+    const COMPOSE_YAML: &str = r#"services:
+  web:
+    image: nginx
+    ports:
+      - "80:80"
+  db:
+    image: postgres:15
+    environment:
+      POSTGRES_DB: mydb
+networks:
+  default:
+    driver: bridge
+volumes:
+  data:
+    driver: local
+"#;
+
+    // ── Helper: build runner with compose at a path ───────────────────────────
+
+    fn make_runner(compose_path: &'static str) -> ScriptedRunner {
+        let row = ps_row(compose_path);
+        let row: &'static str = Box::leak(row.into_boxed_str());
+        ScriptedRunner::new(vec![
+            // docker ps calls (which probe)
+            (Some("nodea"), Some("docker ps"), Ok(row)),
+            // cat call
+            (Some("nodea"), Some("cat"), Ok(COMPOSE_YAML)),
+        ])
+    }
+
+    // ── Tests ─────────────────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn whole_returns_full_content_and_no_label() {
+        let runner = make_runner("/data/docker/web/compose.yaml");
+        let inv = test_inv();
+        let cfg = test_cfg();
+
+        let result = compose_read(&runner, &inv, &cfg, "web", None, ComposeTarget::Whole)
+            .await
+            .expect("compose_read must succeed");
+
+        assert_eq!(result.target, None);
+        assert_eq!(result.content, COMPOSE_YAML);
+        assert_eq!(result.node, "nodeA");
+        assert_eq!(result.path, "/data/docker/web/compose.yaml");
+    }
+
+    #[tokio::test]
+    async fn service_block_web_returns_nginx_image() {
+        let runner = make_runner("/data/docker/web/compose.yaml");
+        let inv = test_inv();
+        let cfg = test_cfg();
+
+        let result = compose_read(
+            &runner,
+            &inv,
+            &cfg,
+            "web",
+            None,
+            ComposeTarget::ServiceBlock("web".to_string()),
+        )
+        .await
+        .expect("compose_read must succeed");
+
+        assert_eq!(result.target, Some("service:web".to_string()));
+        assert!(
+            result.content.contains("nginx"),
+            "expected 'nginx' in service block; got: {}",
+            result.content
+        );
+    }
+
+    #[tokio::test]
+    async fn service_block_missing_returns_not_found() {
+        let runner = make_runner("/data/docker/web/compose.yaml");
+        let inv = test_inv();
+        let cfg = test_cfg();
+
+        let err = compose_read(
+            &runner,
+            &inv,
+            &cfg,
+            "web",
+            None,
+            ComposeTarget::ServiceBlock("missing".to_string()),
+        )
+        .await
+        .expect_err("should fail with not found");
+
+        assert!(
+            matches!(err, HlError::NotFound { .. }),
+            "expected NotFound; got: {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn network_default_extracts_correctly() {
+        let runner = make_runner("/data/docker/web/compose.yaml");
+        let inv = test_inv();
+        let cfg = test_cfg();
+
+        let result = compose_read(
+            &runner,
+            &inv,
+            &cfg,
+            "web",
+            None,
+            ComposeTarget::Network("default".to_string()),
+        )
+        .await
+        .expect("compose_read must succeed");
+
+        assert_eq!(result.target, Some("network:default".to_string()));
+        assert!(
+            result.content.contains("bridge"),
+            "expected 'bridge' in network block; got: {}",
+            result.content
+        );
+    }
+
+    #[tokio::test]
+    async fn volume_data_extracts_correctly() {
+        let runner = make_runner("/data/docker/web/compose.yaml");
+        let inv = test_inv();
+        let cfg = test_cfg();
+
+        let result = compose_read(
+            &runner,
+            &inv,
+            &cfg,
+            "web",
+            None,
+            ComposeTarget::Volume("data".to_string()),
+        )
+        .await
+        .expect("compose_read must succeed");
+
+        assert_eq!(result.target, Some("volume:data".to_string()));
+        assert!(
+            result.content.contains("local"),
+            "expected 'local' in volume block; got: {}",
+            result.content
+        );
+    }
+
+    #[tokio::test]
+    async fn lines_1_2_returns_first_two_lines() {
+        let runner = make_runner("/data/docker/web/compose.yaml");
+        let inv = test_inv();
+        let cfg = test_cfg();
+
+        let result = compose_read(&runner, &inv, &cfg, "web", None, ComposeTarget::Lines(1, 2))
+            .await
+            .expect("compose_read must succeed");
+
+        assert_eq!(result.target, Some("lines:1-2".to_string()));
+        let expected: String = COMPOSE_YAML.lines().take(2).collect::<Vec<_>>().join("\n");
+        assert_eq!(result.content, expected);
+    }
+
+    #[tokio::test]
+    async fn env_file_path_is_refused() {
+        // The ps row's config_files points to a .env file.
+        let row = ps_row("/data/docker/web/.env");
+        let row: &'static str = Box::leak(row.into_boxed_str());
+        let runner = ScriptedRunner::new(vec![
+            (Some("nodea"), Some("docker ps"), Ok(row)),
+            // cat must NOT be called; if it is, return empty.
+            (Some("nodea"), Some("cat"), Ok("")),
+        ]);
+        let inv = test_inv();
+        let cfg = test_cfg();
+
+        let err = compose_read(&runner, &inv, &cfg, "web", None, ComposeTarget::Whole)
+            .await
+            .expect_err("should refuse .env path");
+
+        assert!(
+            matches!(err, HlError::Config(_)),
+            "expected Config error for .env refusal; got: {err:?}"
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.contains("refusing to read env file"),
+            "error message should mention refusal; got: {msg}"
+        );
+    }
+
+    // ── Unit tests for the path guard itself ──────────────────────────────────
+
+    #[test]
+    fn refuse_env_path_rejects_dotenv() {
+        assert!(refuse_env_path("/data/docker/app/.env").is_err());
+    }
+
+    #[test]
+    fn refuse_env_path_rejects_dotenv_bare() {
+        assert!(refuse_env_path(".env").is_err());
+    }
+
+    #[test]
+    fn refuse_env_path_rejects_suffixed_env() {
+        // e.g. "production.env"
+        assert!(refuse_env_path("/srv/app/production.env").is_err());
+    }
+
+    #[test]
+    fn refuse_env_path_allows_compose_yaml() {
+        assert!(refuse_env_path("/data/docker/app/compose.yaml").is_ok());
+    }
+
+    #[test]
+    fn refuse_env_path_allows_docker_compose_yml() {
+        assert!(refuse_env_path("/data/docker/app/docker-compose.yml").is_ok());
+    }
+
+    #[test]
+    fn refuse_env_path_allows_environment_yaml() {
+        // "environment.yaml" does NOT end in ".env"
+        assert!(refuse_env_path("/data/app/environment.yaml").is_ok());
+    }
+}
