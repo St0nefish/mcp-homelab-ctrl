@@ -25,6 +25,9 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 indexmap     = { version = "2",    features = ["serde"] }
 async-trait  = "0.1"
 
+axum         = "0.8"
+schemars     = "1"
+
 # dev-only
 tempfile     = "3"
 
