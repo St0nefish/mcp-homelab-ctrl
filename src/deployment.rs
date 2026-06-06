@@ -258,17 +258,23 @@ impl Deployer {
         let deploy_path = &self.project_config.path;
 
         // Step 0: Acquire remote deploy lock.
-        // Node and project names have already been validated to [A-Za-z0-9_-]
-        // in Deployer::new, so this path is shell-safe without further quoting.
+        // The lock is colocated with the service at `<deploy_path>/.deploy.lock`
+        // (a known, service-tied path) so other tools — notably homelab-ctl —
+        // can find and respect the same mutex. Structured JSON metadata is
+        // written into the lock so a stranded lock is resolvable. See
+        // docs/deploy-lock.md for the cross-tool contract.
         // v1: prevents concurrent same-node+project deploys; not safe across
         // multiple deployer hosts.
-        let lock_path = format!("/tmp/homelab-deploy-{}-{}.lock", self.node, self.project);
+        let lock_path = format!("{deploy_path}/.deploy.lock");
+        let lock_metadata =
+            DeployLockMetadata::new(&self.node, &self.project, detect_ci_lock_info());
         let _lock_guard = if !self.config.dry_run {
             Some(DeployLockGuard::acquire(
                 &self.ssh,
                 &lock_path,
                 &self.node,
                 &self.project,
+                &lock_metadata,
             )?)
         } else {
             None
@@ -1319,6 +1325,179 @@ impl Drop for WorkingTreeGuard<'_> {
     }
 }
 
+/// Tool identifier this binary writes into lock metadata (`holder_tool`).
+pub const LOCK_HOLDER_TOOL: &str = "homelab-deploy";
+
+/// Current on-disk schema version for `.deploy.lock/meta.json`.
+pub const LOCK_SCHEMA_VERSION: u32 = 1;
+
+/// Default lock TTL in seconds — matches the acquire watchdog. A lock older
+/// than this, with no live CI job, is considered orphaned by `clear-lock`.
+pub const LOCK_TTL_SECS: u64 = 3600;
+
+/// CI provenance recorded in the lock so a stranded lock can be validated
+/// against the forge ("is that run still going?"). All fields optional so the
+/// shape degrades gracefully when only some env is present.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CiLockInfo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_number: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+}
+
+/// Structured metadata written into `.deploy.lock/meta.json` on acquire.
+///
+/// This is a shared on-disk contract with homelab-ctl (see
+/// `docs/deploy-lock.md`). The deserialize side intentionally does NOT use
+/// `deny_unknown_fields` so the sibling tool can add fields without breaking
+/// this reader; `schema_version` guards incompatible changes.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DeployLockMetadata {
+    pub schema_version: u32,
+    pub holder_tool: String,
+    pub node: String,
+    pub project: String,
+    pub host: String,
+    pub pid: u32,
+    /// RFC 3339 / ISO 8601 UTC timestamp, e.g. `"2026-06-06T18:22:00Z"`.
+    pub acquired_at: String,
+    pub ttl_secs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ci: Option<CiLockInfo>,
+}
+
+impl DeployLockMetadata {
+    /// Build metadata for a lock acquired *now* by this deployer process.
+    fn new(node: &str, project: &str, ci: Option<CiLockInfo>) -> Self {
+        Self {
+            schema_version: LOCK_SCHEMA_VERSION,
+            holder_tool: LOCK_HOLDER_TOOL.to_string(),
+            node: node.to_string(),
+            project: project.to_string(),
+            host: lock_holder_host(),
+            pid: std::process::id(),
+            acquired_at: Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            ttl_secs: LOCK_TTL_SECS,
+            ci,
+        }
+    }
+
+    /// Age of the lock in seconds, derived from `acquired_at`. `None` when the
+    /// timestamp cannot be parsed.
+    pub fn age_secs(&self) -> Option<u64> {
+        let acquired = chrono::DateTime::parse_from_rfc3339(&self.acquired_at).ok()?;
+        let secs = Utc::now()
+            .signed_duration_since(acquired.with_timezone(&Utc))
+            .num_seconds();
+        Some(secs.max(0) as u64)
+    }
+
+    /// True when the lock is older than its TTL — the time-based orphan signal.
+    pub fn is_stale(&self) -> bool {
+        self.age_secs().map(|a| a > self.ttl_secs).unwrap_or(false)
+    }
+}
+
+/// Best-effort hostname of the machine holding the lock (informational only).
+/// Tries `$HOSTNAME`, then the `hostname` command, then `"unknown"`.
+fn lock_holder_host() -> String {
+    if let Ok(h) = std::env::var("HOSTNAME") {
+        let h = h.trim();
+        if !h.is_empty() {
+            return h.to_string();
+        }
+    }
+    if let Ok(out) = Command::new("hostname").output() {
+        if out.status.success() {
+            let h = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !h.is_empty() {
+                return h;
+            }
+        }
+    }
+    "unknown".to_string()
+}
+
+/// Detect CI provenance for the lock from the environment, or `None` when not
+/// running under CI. Reads the GitHub-compatible vars Gitea Actions injects.
+pub(crate) fn detect_ci_lock_info() -> Option<CiLockInfo> {
+    ci_lock_info_from(
+        std::env::var("GITHUB_RUN_ID").ok(),
+        std::env::var("GITHUB_RUN_NUMBER").ok(),
+        std::env::var("GITEA_OWNER").ok(),
+        std::env::var("GITEA_REPO").ok(),
+        std::env::var("GITHUB_REPOSITORY").ok(),
+    )
+}
+
+/// Pure CI-provenance resolution (no environment access), so the precedence
+/// rules are unit-testable. `None` when neither a run id nor a run number is
+/// present (not a CI deploy). owner/repo prefer the explicit Gitea vars and
+/// fall back to the `owner/repo` slug in `GITHUB_REPOSITORY`.
+fn ci_lock_info_from(
+    run_id_var: Option<String>,
+    run_number_var: Option<String>,
+    gitea_owner: Option<String>,
+    gitea_repo: Option<String>,
+    github_repository: Option<String>,
+) -> Option<CiLockInfo> {
+    let run_id = run_id_var.and_then(|s| s.trim().parse::<u64>().ok());
+    let run_number = run_number_var.and_then(|s| s.trim().parse::<u64>().ok());
+    if run_id.is_none() && run_number.is_none() {
+        return None;
+    }
+
+    let mut owner = gitea_owner.filter(|s| !s.is_empty());
+    let mut repo = gitea_repo.filter(|s| !s.is_empty());
+    if owner.is_none() || repo.is_none() {
+        if let Some((o, r)) = github_repository.as_deref().and_then(|s| s.split_once('/')) {
+            owner.get_or_insert_with(|| o.to_string());
+            repo.get_or_insert_with(|| r.to_string());
+        }
+    }
+
+    Some(CiLockInfo {
+        run_id,
+        run_number,
+        owner,
+        repo,
+    })
+}
+
+/// Read and parse `.deploy.lock/meta.json` from the remote host. Returns `None`
+/// if the file is absent or unparseable (best-effort; swallows errors).
+fn fetch_lock_metadata(ssh: &SshClient, lock_path: &str) -> Option<DeployLockMetadata> {
+    let meta_path = format!("{lock_path}/meta.json");
+    let quoted = shlex::try_quote(&meta_path).ok()?;
+    let cmd = format!("cat {quoted}");
+    // Probe mode: any non-zero exit (missing file) returns Err silently.
+    let out = ssh.run_remote(&cmd, true, false).ok()?;
+    serde_json::from_str(&out).ok()
+}
+
+/// Build the suffix describing who holds the lock, for the "another deploy in
+/// progress" message. Prefers structured metadata; falls back to the directory
+/// mtime via `fetch_lock_age`.
+fn describe_held_lock(ssh: &SshClient, lock_path: &str) -> String {
+    if let Some(meta) = fetch_lock_metadata(ssh, lock_path) {
+        let mut parts = vec![format!("held by {}", meta.holder_tool)];
+        if let Some(n) = meta.ci.as_ref().and_then(|c| c.run_number) {
+            parts.push(format!("CI run #{n}"));
+        }
+        if let Some(age) = meta.age_secs() {
+            parts.push(format_lock_age(age));
+        }
+        format!(", {}", parts.join(", "))
+    } else {
+        fetch_lock_age(ssh, lock_path)
+    }
+}
+
 /// Format a lock age in seconds as a human-friendly string.
 ///
 /// Thresholds: < 60 min → "N minutes ago", < 48 h → "Nh Mm ago",
@@ -1394,35 +1573,71 @@ impl<'a> DeployLockGuard<'a> {
         lock_path: &str,
         node: &str,
         project: &str,
+        metadata: &DeployLockMetadata,
     ) -> Result<Self, DeployerError> {
-        // lock_path is built from validated identifiers ([A-Za-z0-9_-]) so
-        // try_quote will always succeed.
-        let quoted = shlex::try_quote(lock_path).expect("lock_path contains only safe characters");
+        // lock_path now embeds the operator-controlled project deploy path, so it
+        // may contain characters needing quoting. Quote the directory and the
+        // metadata file up front, failing gracefully instead of panicking.
+        let meta_path = format!("{lock_path}/meta.json");
+        let quoted = shlex::try_quote(lock_path).map_err(|_| {
+            DeployerError::Deployment(format!(
+                "deploy lock path cannot be safely shell-quoted: {lock_path}"
+            ))
+        })?;
+        let meta_quoted = shlex::try_quote(&meta_path).map_err(|_| {
+            DeployerError::Deployment(format!(
+                "deploy lock metadata path cannot be safely shell-quoted: {meta_path}"
+            ))
+        })?;
+
         let cmd = format!("mkdir {quoted}");
         if let Err(_mkdir_err) = ssh.run_remote(&cmd, false, true) {
             // mkdir failed: the lock directory already exists (or an SSH error
-            // occurred).  Try to fetch the lock's mtime so the operator can tell
-            // a live deploy from a stale one at a glance.
-            let age_suffix = fetch_lock_age(ssh, lock_path);
+            // occurred).  Surface who holds it (from metadata, falling back to
+            // mtime) so the operator can tell a live deploy from a stale one.
+            let detail = describe_held_lock(ssh, lock_path);
             return Err(DeployerError::Deployment(format!(
-                "Another deploy is in progress (lock: {lock_path}{age_suffix}).\n\
+                "Another deploy is in progress (lock: {lock_path}{detail}).\n\
                  If stale, run: homelab-deploy clear-lock {node} {project}"
             )));
         }
 
+        // Write structured metadata into the lock so other tools (and the
+        // metadata-aware clear-lock) can resolve a stranded lock. Best-effort:
+        // a metadata-write failure does NOT abort the deploy — the directory
+        // itself is still a valid mutex. A lock without metadata simply needs
+        // `clear-lock --force` if it later strands.
+        match serde_json::to_string_pretty(metadata) {
+            Ok(json) => {
+                if let Err(e) = ssh.write_remote_file(&json, &meta_path, 0o644) {
+                    output::log_warn(&format!(
+                        "Deploy lock acquired but writing lock metadata failed: {e} \
+                         (lock still held; clear-lock will need --force if stranded)"
+                    ));
+                }
+            }
+            Err(e) => {
+                output::log_warn(&format!("Failed to serialize deploy lock metadata: {e}"));
+            }
+        }
+
         // TTL watchdog: if this process is killed hard (SIGKILL, power loss, etc.)
         // before Drop fires, the lock would be stranded indefinitely.  Spawn a
-        // background process on the remote that removes the lock after 3600s so it
-        // self-clears within an hour.  Best-effort; failure is non-fatal.
+        // background process on the remote that removes the lock after its TTL so
+        // it self-clears.  Best-effort; failure is non-fatal.  The metadata file
+        // is removed first because `rmdir` requires an empty directory.
         //
         // The std streams of the backgrounded subshell MUST be detached from the
         // SSH channel (`</dev/null >/dev/null 2>&1`).  Otherwise the subshell
         // inherits the channel's stdout/stderr pipes and holds their write ends
-        // open for the full `sleep 3600`; `sshd` then waits for EOF before closing
-        // the channel, so `run_remote`'s `ssh` client (and the deploy) hang for an
-        // hour instead of returning immediately after the shell forks.
-        let watchdog =
-            format!("( sleep 3600; rmdir {quoted} 2>/dev/null ) </dev/null >/dev/null 2>&1 &");
+        // open for the full `sleep`; `sshd` then waits for EOF before closing the
+        // channel, so `run_remote`'s `ssh` client (and the deploy) hang instead of
+        // returning immediately after the shell forks.
+        let ttl = metadata.ttl_secs;
+        let watchdog = format!(
+            "( sleep {ttl}; rm -f -- {meta_quoted} 2>/dev/null; rmdir {quoted} 2>/dev/null ) \
+             </dev/null >/dev/null 2>&1 &"
+        );
         let _ = ssh.run_remote(&watchdog, false, true);
 
         Ok(Self {
@@ -1436,9 +1651,17 @@ impl Drop for DeployLockGuard<'_> {
     fn drop(&mut self) {
         let quoted = match shlex::try_quote(&self.lock_path) {
             Ok(q) => q,
-            Err(_) => return, // should never happen for validated paths
+            Err(_) => return, // should never happen — path was quoted on acquire
         };
-        let cmd = format!("rmdir {quoted}");
+        // Remove the metadata file first; rmdir requires an empty directory.
+        // If the metadata path can't be quoted (unreachable — it only appends
+        // safe ASCII to the already-quotable lock path), still rmdir the
+        // directory so the mutex is always released rather than leaked.
+        let meta_path = format!("{}/meta.json", self.lock_path);
+        let cmd = match shlex::try_quote(&meta_path) {
+            Ok(meta_quoted) => format!("rm -f -- {meta_quoted} 2>/dev/null; rmdir {quoted}"),
+            Err(_) => format!("rmdir {quoted}"),
+        };
         // Best-effort release; ignore errors so Drop never panics.
         let _ = self.ssh.run_remote(&cmd, false, true);
     }
@@ -1845,19 +2068,20 @@ mod tests {
         };
 
         let responses = vec![
-            ok(""),  // 1  mkdir (deploy lock acquire)
-            ok(""),  // 2  watchdog TTL background process (lock self-expiry)
-            ok(""),  // 3  stat (DirectoryStorageManager prepare check)
-            ok(""),  // 4  mkdir+chown+chmod (DirectoryStorageManager prepare create)
-            ok(""),  // 5  stat (Deployer prepare_directory check)
-            ok(""),  // 6  mkdir+chown (Deployer prepare_directory create)
-            ok(""),  // 7  rsync
-            ok(""),  // 8  write_remote_file (.env)
-            ok(""),  // 9  docker compose config (validate)
-            ok(""),  // 10 docker compose ps (get_container_states)
-            ok(""),  // 11 docker compose images (get_image_states)
-            fail(1), // 12 docker compose up  ← deploy_fast fails here
-            ok(""),  // 13 rmdir (deploy lock release on drop)
+            ok(""),  //  1  mkdir (deploy lock acquire)
+            ok(""),  //  2  write .deploy.lock/meta.json (lock metadata)
+            ok(""),  //  3  watchdog TTL background process (lock self-expiry)
+            ok(""),  //  4  stat (DirectoryStorageManager prepare check)
+            ok(""),  //  5  mkdir+chown+chmod (DirectoryStorageManager prepare create)
+            ok(""),  //  6  stat (Deployer prepare_directory check)
+            ok(""),  //  7  mkdir+chown (Deployer prepare_directory create)
+            ok(""),  //  8  rsync
+            ok(""),  //  9  write_remote_file (.env)
+            ok(""),  // 10  docker compose config (validate)
+            ok(""),  // 11  docker compose ps (get_container_states)
+            ok(""),  // 12  docker compose images (get_image_states)
+            fail(1), // 13  docker compose up  ← deploy_fast fails here
+            ok(""),  // 14  rmdir (deploy lock release on drop)
         ];
 
         let (ssh, calls) = mock_ssh_client(responses);
@@ -1885,11 +2109,11 @@ mod tests {
         );
 
         // No rollback should have been attempted (baseline_healthy is None).
-        // The call count should be exactly 13 — lock acquire + watchdog + 10 ops + lock release.
+        // The call count should be exactly 14 — lock acquire + meta write + watchdog + 10 ops + lock release.
         let n = calls.lock().unwrap().len();
         assert_eq!(
-            n, 13,
-            "expected exactly 13 SSH calls (lock + watchdog + no rollback + unlock); got {n}"
+            n, 14,
+            "expected exactly 14 SSH calls (lock + meta write + watchdog + no rollback + unlock); got {n}"
         );
     }
 
@@ -1956,26 +2180,27 @@ mod tests {
         // ZFS rollback impl does a `zfs list` pre-check before the actual rollback.
         let responses = vec![
             ok(""),                        //  1  mkdir (deploy lock acquire)
-            ok(""),                        //  2  watchdog TTL background process (lock self-expiry)
-            ok(""),                        //  3  SSH healthcheck (pre-deploy) ← exit 0 → healthy
-            ok("pool/test"),               //  4  zfs list (prepare: dataset_exists check)
-            ok("pool/test"), //  5  zfs list (validate: dataset_exists inside validate_dataset)
-            ok("mountpoint\t/srv/test\n"), //  6  zfs get (validate mountpoint)
-            ok("deploy\tdeploy\n"), //  7  stat (validate ownership)
-            ok("pool/test"), //  8  zfs list (snapshot dataset_exists)
-            ok(""),          //  9  zfs snapshot
-            ok(""),          // 10  docker ps -q (get_image_digests → empty)
-            ok(""),          // 11  stat (prepare_directory check)
-            ok(""),          // 12  mkdir (prepare_directory create)
-            ok(""),          // 13  rsync
-            ok(""),          // 14  write .env
-            ok(""),          // 15  docker compose config (validate)
-            ok(""),          // 16  docker compose ps (get_container_states)
-            ok(""),          // 17  docker compose images (get_image_states)
-            fail(1),         // 18  docker compose up ← FAIL
-            ok(""),          // 19  zfs list (rollback pre-check: list newer snapshots)
-            ok(""),          // 20  zfs rollback -r
-            ok(""),          // 21  rmdir (deploy lock release on drop)
+            ok(""),                        //  2  write .deploy.lock/meta.json (lock metadata)
+            ok(""),                        //  3  watchdog TTL background process (lock self-expiry)
+            ok(""),                        //  4  SSH healthcheck (pre-deploy) ← exit 0 → healthy
+            ok("pool/test"),               //  5  zfs list (prepare: dataset_exists check)
+            ok("pool/test"), //  6  zfs list (validate: dataset_exists inside validate_dataset)
+            ok("mountpoint\t/srv/test\n"), //  7  zfs get (validate mountpoint)
+            ok("deploy\tdeploy\n"), //  8  stat (validate ownership)
+            ok("pool/test"), //  9  zfs list (snapshot dataset_exists)
+            ok(""),          // 10  zfs snapshot
+            ok(""),          // 11  docker ps -q (get_image_digests → empty)
+            ok(""),          // 12  stat (prepare_directory check)
+            ok(""),          // 13  mkdir (prepare_directory create)
+            ok(""),          // 14  rsync
+            ok(""),          // 15  write .env
+            ok(""),          // 16  docker compose config (validate)
+            ok(""),          // 17  docker compose ps (get_container_states)
+            ok(""),          // 18  docker compose images (get_image_states)
+            fail(1),         // 19  docker compose up ← FAIL
+            ok(""),          // 20  zfs list (rollback pre-check: list newer snapshots)
+            ok(""),          // 21  zfs rollback -r
+            ok(""),          // 22  rmdir (deploy lock release on drop)
         ];
 
         let (ssh, calls) = mock_ssh_client(responses);
@@ -2004,8 +2229,8 @@ mod tests {
         // Verify that rollback was attempted (calls 19-20: zfs list pre-check + zfs rollback).
         let all_calls = calls.lock().unwrap();
         assert!(
-            all_calls.len() >= 20,
-            "expected at least 20 SSH calls (lock + watchdog + pre-HC + deploy + rollback + unlock); got {}",
+            all_calls.len() >= 21,
+            "expected at least 21 SSH calls (lock + meta write + watchdog + pre-HC + deploy + rollback + unlock); got {}",
             all_calls.len()
         );
         let rollback_call = all_calls.iter().find(|c| {
@@ -2080,28 +2305,29 @@ mod tests {
         // ZFS rollback impl does a `zfs list` pre-check before the actual rollback.
         let responses = vec![
             ok(""),                        //  1  mkdir (deploy lock acquire)
-            ok(""),                        //  2  watchdog TTL background process (lock self-expiry)
-            ok(""),                        //  3  SSH healthcheck (pre-deploy) ← exit 0 → healthy
-            ok("pool/test"),               //  4  zfs list (prepare: dataset_exists)
-            ok("pool/test"), //  5  zfs list (validate: dataset_exists inside validate_dataset)
-            ok("mountpoint\t/srv/test\n"), //  6  zfs get (validate mountpoint)
-            ok("deploy\tdeploy\n"), //  7  stat (validate ownership)
-            ok("pool/test"), //  8  zfs list (snapshot dataset_exists)
-            ok(""),          //  9  zfs snapshot
-            ok(""),          // 10  docker ps -q (get_image_digests → empty)
-            ok(""),          // 11  stat (prepare_directory check)
-            ok(""),          // 12  mkdir (prepare_directory create)
-            ok(""),          // 13  rsync
-            ok(""),          // 14  write .env
-            ok(""),          // 15  docker compose config (validate)
-            ok(""),          // 16  docker compose ps (before up)
-            ok(""),          // 17  docker compose images (get_image_states)
-            ok(""),          // 18  docker compose up  ← succeeds
-            ok(""),          // 19  docker compose ps (after up)
-            ok(""),          // 20  SSH healthcheck (post-deploy) ← exit 0 → healthy
-            ok(""),          // 21  zfs list (rollback pre-check: list newer snapshots)
-            ok(""),          // 22  zfs rollback -r (triggered by legacy HC failure)
-            ok(""),          // 23  rmdir (deploy lock release on drop)
+            ok(""),                        //  2  write .deploy.lock/meta.json (lock metadata)
+            ok(""),                        //  3  watchdog TTL background process (lock self-expiry)
+            ok(""),                        //  4  SSH healthcheck (pre-deploy) ← exit 0 → healthy
+            ok("pool/test"),               //  5  zfs list (prepare: dataset_exists)
+            ok("pool/test"), //  6  zfs list (validate: dataset_exists inside validate_dataset)
+            ok("mountpoint\t/srv/test\n"), //  7  zfs get (validate mountpoint)
+            ok("deploy\tdeploy\n"), //  8  stat (validate ownership)
+            ok("pool/test"), //  9  zfs list (snapshot dataset_exists)
+            ok(""),          // 10  zfs snapshot
+            ok(""),          // 11  docker ps -q (get_image_digests → empty)
+            ok(""),          // 12  stat (prepare_directory check)
+            ok(""),          // 13  mkdir (prepare_directory create)
+            ok(""),          // 14  rsync
+            ok(""),          // 15  write .env
+            ok(""),          // 16  docker compose config (validate)
+            ok(""),          // 17  docker compose ps (before up)
+            ok(""),          // 18  docker compose images (get_image_states)
+            ok(""),          // 19  docker compose up  ← succeeds
+            ok(""),          // 20  docker compose ps (after up)
+            ok(""),          // 21  SSH healthcheck (post-deploy) ← exit 0 → healthy
+            ok(""),          // 22  zfs list (rollback pre-check: list newer snapshots)
+            ok(""),          // 23  zfs rollback -r (triggered by legacy HC failure)
+            ok(""),          // 24  rmdir (deploy lock release on drop)
         ];
 
         let (ssh, calls) = mock_ssh_client(responses);
@@ -2214,28 +2440,29 @@ mod tests {
         //   4. stat           (validate ownership)
         let responses = vec![
             ok(""),                        //  1  mkdir (deploy lock acquire)
-            ok(""),                        //  2  watchdog TTL background process (lock self-expiry)
-            fail(1),                       //  3  SSH HC (pre-deploy) ← exit 1 → unhealthy
-            ok("pool/test"),               //  4  zfs list (prepare: dataset_exists)
-            ok("pool/test"), //  5  zfs list (validate: dataset_exists inside validate_dataset)
-            ok("mountpoint\t/srv/test\n"), //  6  zfs get (validate mountpoint)
-            ok("deploy\tdeploy\n"), //  7  stat (validate ownership)
-            ok("pool/test"), //  8  zfs list (snapshot dataset_exists)
-            ok(""),          //  9  zfs snapshot
+            ok(""),                        //  2  write .deploy.lock/meta.json (lock metadata)
+            ok(""),                        //  3  watchdog TTL background process (lock self-expiry)
+            fail(1),                       //  4  SSH HC (pre-deploy) ← exit 1 → unhealthy
+            ok("pool/test"),               //  5  zfs list (prepare: dataset_exists)
+            ok("pool/test"), //  6  zfs list (validate: dataset_exists inside validate_dataset)
+            ok("mountpoint\t/srv/test\n"), //  7  zfs get (validate mountpoint)
+            ok("deploy\tdeploy\n"), //  8  stat (validate ownership)
+            ok("pool/test"), //  9  zfs list (snapshot dataset_exists)
+            ok(""),          // 10  zfs snapshot
             // No get_image_digests (baseline_healthy != Some(true))
-            ok(""), // 10  stat (prepare_directory check)
-            ok(""), // 11  mkdir (prepare_directory create)
-            ok(""), // 12  rsync
-            ok(""), // 13  write .env
-            ok(""), // 14  docker compose config
-            ok(""), // 15  docker compose ps (before up)
-            ok(""), // 16  docker compose images (get_image_states)
-            ok(""), // 17  docker compose up ← succeeds
-            ok(""), // 18  docker compose ps (after up)
+            ok(""), // 11  stat (prepare_directory check)
+            ok(""), // 12  mkdir (prepare_directory create)
+            ok(""), // 13  rsync
+            ok(""), // 14  write .env
+            ok(""), // 15  docker compose config
+            ok(""), // 16  docker compose ps (before up)
+            ok(""), // 17  docker compose images (get_image_states)
+            ok(""), // 18  docker compose up ← succeeds
+            ok(""), // 19  docker compose ps (after up)
             // Post-deploy HC: fail(1) → unhealthy → deploy errors before
             // DEPLOY_INFO/cleanup; no rollback (baseline_healthy != Some(true)).
-            fail(1), // 19  SSH HC (post-deploy) ← exit 1 → unhealthy
-            ok(""),  // 20  rmdir (deploy lock release on drop)
+            fail(1), // 20  SSH HC (post-deploy) ← exit 1 → unhealthy
+            ok(""),  // 21  rmdir (deploy lock release on drop)
         ];
 
         let (ssh, calls) = mock_ssh_client(responses);
@@ -2536,6 +2763,15 @@ mod tests {
             crate::error::DeployerError,
         > {
             Ok(std::collections::HashMap::new())
+        }
+
+        fn actions_run_status(
+            &self,
+            _owner: &str,
+            _repo: &str,
+            _run_number: u64,
+        ) -> Result<Option<crate::gitea::ActionsRunStatus>, crate::error::DeployerError> {
+            Ok(None)
         }
     }
 
@@ -3109,33 +3345,34 @@ mod tests {
         // So exit_code: 255 in the mock → status.code() returns 255 → SshError::Connection.
         let responses = vec![
             ok(""),                        //  1  mkdir (deploy lock acquire)
-            ok(""),                        //  2  watchdog TTL background process (lock self-expiry)
-            ok(""),                        //  3  SSH healthcheck (pre-deploy) ← exit 0 → healthy
-            ok("pool/test"),               //  4  zfs list (prepare: dataset_exists)
-            ok("pool/test"),               //  5  zfs list (validate: dataset_exists)
-            ok("mountpoint\t/srv/test\n"), //  6  zfs get (validate mountpoint)
-            ok("deploy\tdeploy\n"),        //  7  stat (validate ownership)
-            ok("pool/test"),               //  8  zfs list (snapshot dataset_exists)
-            ok(""),                        //  9  zfs snapshot
-            ok(""),                        // 10  docker ps -q (get_image_digests)
-            ok(""),                        // 11  stat (prepare_directory)
-            ok(""),                        // 12  mkdir (prepare_directory)
-            ok(""),                        // 13  rsync
-            ok(""),                        // 14  write .env
-            ok(""),                        // 15  docker compose config
-            ok(""),                        // 16  docker compose ps (before up)
-            ok(""),                        // 17  docker compose images
-            ok(""),                        // 18  docker compose up ← succeeds
-            ok(""),                        // 19  docker compose ps (after up)
+            ok(""),                        //  2  write .deploy.lock/meta.json (lock metadata)
+            ok(""),                        //  3  watchdog TTL background process (lock self-expiry)
+            ok(""),                        //  4  SSH healthcheck (pre-deploy) ← exit 0 → healthy
+            ok("pool/test"),               //  5  zfs list (prepare: dataset_exists)
+            ok("pool/test"),               //  6  zfs list (validate: dataset_exists)
+            ok("mountpoint\t/srv/test\n"), //  7  zfs get (validate mountpoint)
+            ok("deploy\tdeploy\n"),        //  8  stat (validate ownership)
+            ok("pool/test"),               //  9  zfs list (snapshot dataset_exists)
+            ok(""),                        // 10  zfs snapshot
+            ok(""),                        // 11  docker ps -q (get_image_digests)
+            ok(""),                        // 12  stat (prepare_directory)
+            ok(""),                        // 13  mkdir (prepare_directory)
+            ok(""),                        // 14  rsync
+            ok(""),                        // 15  write .env
+            ok(""),                        // 16  docker compose config
+            ok(""),                        // 17  docker compose ps (before up)
+            ok(""),                        // 18  docker compose images
+            ok(""),                        // 19  docker compose up ← succeeds
+            ok(""),                        // 20  docker compose ps (after up)
             MockResponse {
-                // 20  SSH healthcheck (post-deploy) ← connection error
+                // 21  SSH healthcheck (post-deploy) ← connection error
                 stdout: String::new(),
                 stderr: "Connection refused".to_string(),
                 exit_code: 255, // exit code 255 → SshError::Connection
             },
-            ok(""), // 21  zfs list (rollback pre-check from PR #122)
-            ok(""), // 22  zfs rollback -r ← must run
-            ok(""), // 23  rmdir (deploy lock release on drop)
+            ok(""), // 22  zfs list (rollback pre-check from PR #122)
+            ok(""), // 23  zfs rollback -r ← must run
+            ok(""), // 24  rmdir (deploy lock release on drop)
         ];
 
         let (ssh, calls) = mock_ssh_client(responses);
@@ -3221,28 +3458,29 @@ mod tests {
 
         let responses = vec![
             ok(""),                        //  1  mkdir (deploy lock acquire)
-            ok(""),                        //  2  watchdog TTL background process (lock self-expiry)
-            ok(""),                        //  3  SSH HC (pre-deploy) ← exit 0 → healthy
-            ok("pool/test"),               //  4  zfs list (prepare: dataset_exists)
-            ok("pool/test"),               //  5  zfs list (validate: dataset_exists)
-            ok("mountpoint\t/srv/test\n"), //  6  zfs get (validate mountpoint)
-            ok("deploy\tdeploy\n"),        //  7  stat (validate ownership)
-            ok("pool/test"),               //  8  zfs list (snapshot dataset_exists)
-            ok(""),                        //  9  zfs snapshot
-            ok(""),                        // 10  docker ps -q (get_image_digests)
-            ok(""),                        // 11  stat (prepare_directory)
-            ok(""),                        // 12  mkdir
-            ok(""),                        // 13  rsync
-            ok(""),                        // 14  write .env
-            ok(""),                        // 15  docker compose config
-            ok(""),                        // 16  docker compose ps (before up)
-            ok(""),                        // 17  docker compose images
-            ok(""),                        // 18  docker compose up ← succeeds
-            ok(""),                        // 19  docker compose ps (after up)
-            ok(""),                        // 20  SSH HC (post-deploy) ← exit 0 → healthy
-            ok(""), // 21  list_snapshots (cleanup runs: baseline_healthy == Some(true))
-            ok(""), // 22  write DEPLOY_INFO (step 14)
-            ok(""), // 23  rmdir (deploy lock release on drop)
+            ok(""),                        //  2  write .deploy.lock/meta.json (lock metadata)
+            ok(""),                        //  3  watchdog TTL background process (lock self-expiry)
+            ok(""),                        //  4  SSH HC (pre-deploy) ← exit 0 → healthy
+            ok("pool/test"),               //  5  zfs list (prepare: dataset_exists)
+            ok("pool/test"),               //  6  zfs list (validate: dataset_exists)
+            ok("mountpoint\t/srv/test\n"), //  7  zfs get (validate mountpoint)
+            ok("deploy\tdeploy\n"),        //  8  stat (validate ownership)
+            ok("pool/test"),               //  9  zfs list (snapshot dataset_exists)
+            ok(""),                        // 10  zfs snapshot
+            ok(""),                        // 11  docker ps -q (get_image_digests)
+            ok(""),                        // 12  stat (prepare_directory)
+            ok(""),                        // 13  mkdir
+            ok(""),                        // 14  rsync
+            ok(""),                        // 15  write .env
+            ok(""),                        // 16  docker compose config
+            ok(""),                        // 17  docker compose ps (before up)
+            ok(""),                        // 18  docker compose images
+            ok(""),                        // 19  docker compose up ← succeeds
+            ok(""),                        // 20  docker compose ps (after up)
+            ok(""),                        // 21  SSH HC (post-deploy) ← exit 0 → healthy
+            ok(""), // 22  list_snapshots (cleanup runs: baseline_healthy == Some(true))
+            ok(""), // 23  write DEPLOY_INFO (step 14)
+            ok(""), // 24  rmdir (deploy lock release on drop)
         ];
 
         let (ssh, _calls) = mock_ssh_client(responses);
@@ -3337,6 +3575,16 @@ mod tests {
                 crate::error::DeployerError,
             > {
                 Ok(std::collections::HashMap::new())
+            }
+
+            fn actions_run_status(
+                &self,
+                _owner: &str,
+                _repo: &str,
+                _run_number: u64,
+            ) -> Result<Option<crate::gitea::ActionsRunStatus>, crate::error::DeployerError>
+            {
+                Ok(None)
             }
         }
 
@@ -3466,26 +3714,27 @@ mod tests {
         //   21. rmdir   (deploy lock release)
         let responses = vec![
             ok(""),                        //  1  mkdir (deploy lock)
-            ok(""),                        //  2  watchdog TTL background process (lock self-expiry)
-            fail(1),                       //  3  ssh check_health (pre-deploy) → unhealthy
-            ok("pool/test"),               //  4  zfs list (prepare: dataset_exists)
-            ok("pool/test"),               //  5  zfs list (validate)
-            ok("mountpoint\t/srv/test\n"), //  6  zfs get
-            ok("deploy\tdeploy\n"),        //  7  stat
-            ok("pool/test"),               //  8  zfs list (snapshot dataset_exists)
-            ok(""),                        //  9  zfs snapshot
-            ok(""),                        // 10  stat (prepare_directory)
-            ok(""),                        // 11  mkdir (prepare_directory)
-            ok(""),                        // 12  rsync
-            ok(""),                        // 13  write .env
-            ok(""),                        // 14  docker compose config
-            ok(""),                        // 15  docker compose ps (before up)
-            ok(""),                        // 16  docker compose images
-            ok(""),                        // 17  docker compose up
-            ok(""),                        // 18  docker compose ps (after up)
-            ok(""),                        // 19  ssh check_health (post-deploy) → healthy
-            ok(""),                        // 20  write DEPLOY_INFO (step 14)
-            ok(""),                        // 21  rmdir (deploy lock release)
+            ok(""),                        //  2  write .deploy.lock/meta.json (lock metadata)
+            ok(""),                        //  3  watchdog TTL background process (lock self-expiry)
+            fail(1),                       //  4  ssh check_health (pre-deploy) → unhealthy
+            ok("pool/test"),               //  5  zfs list (prepare: dataset_exists)
+            ok("pool/test"),               //  6  zfs list (validate)
+            ok("mountpoint\t/srv/test\n"), //  7  zfs get
+            ok("deploy\tdeploy\n"),        //  8  stat
+            ok("pool/test"),               //  9  zfs list (snapshot dataset_exists)
+            ok(""),                        // 10  zfs snapshot
+            ok(""),                        // 11  stat (prepare_directory)
+            ok(""),                        // 12  mkdir (prepare_directory)
+            ok(""),                        // 13  rsync
+            ok(""),                        // 14  write .env
+            ok(""),                        // 15  docker compose config
+            ok(""),                        // 16  docker compose ps (before up)
+            ok(""),                        // 17  docker compose images
+            ok(""),                        // 18  docker compose up
+            ok(""),                        // 19  docker compose ps (after up)
+            ok(""),                        // 20  ssh check_health (post-deploy) → healthy
+            ok(""),                        // 21  write DEPLOY_INFO (step 14)
+            ok(""),                        // 22  rmdir (deploy lock release)
         ];
 
         let (ssh, calls) = mock_ssh_client(responses);
@@ -3519,13 +3768,13 @@ mod tests {
         });
         // The `zfs list` calls above are for `dataset_exists` and `snapshot pre-check`,
         // not cleanup (cleanup calls `zfs list -t snapshot -H -o name pool/test`).
-        // We verify no cleanup by checking the total call count matches exactly 21
-        // (lock + watchdog + pre/post healthcheck + deploy steps + DEPLOY_INFO write
+        // We verify no cleanup by checking the total call count matches exactly 22
+        // (lock + meta write + watchdog + pre/post healthcheck + deploy steps + DEPLOY_INFO write
         // + lock release).
         assert_eq!(
             all_calls.len(),
-            21,
-            "#145: expected exactly 21 SSH calls (no cleanup); got {}; has_cleanup check: {}",
+            22,
+            "#145: expected exactly 22 SSH calls (no cleanup); got {}; has_cleanup check: {}",
             all_calls.len(),
             has_cleanup
         );
@@ -3561,20 +3810,21 @@ mod tests {
 
         let responses = vec![
             ok(""), //  1  mkdir (lock)
-            ok(""), //  2  watchdog TTL background process (lock self-expiry)
-            ok(""), //  3  stat (DirectoryStorageManager prepare)
-            ok(""), //  4  mkdir+chown (DirectoryStorageManager prepare)
-            ok(""), //  5  stat (Deployer prepare_directory)
-            ok(""), //  6  mkdir+chown (Deployer prepare_directory)
-            ok(""), //  7  rsync
-            ok(""), //  8  write .env
-            ok(""), //  9  docker compose config
-            ok(""), // 10  docker compose ps
-            ok(""), // 11  docker compose images
-            ok(""), // 12  docker compose up ← succeeds
-            ok(""), // 13  docker compose ps (after up)
-            ok(""), // 14  write DEPLOY_INFO (step 14)
-            ok(""), // 15  rmdir (lock release)
+            ok(""), //  2  write .deploy.lock/meta.json (lock metadata)
+            ok(""), //  3  watchdog TTL background process (lock self-expiry)
+            ok(""), //  4  stat (DirectoryStorageManager prepare)
+            ok(""), //  5  mkdir+chown (DirectoryStorageManager prepare)
+            ok(""), //  6  stat (Deployer prepare_directory)
+            ok(""), //  7  mkdir+chown (Deployer prepare_directory)
+            ok(""), //  8  rsync
+            ok(""), //  9  write .env
+            ok(""), // 10  docker compose config
+            ok(""), // 11  docker compose ps
+            ok(""), // 12  docker compose images
+            ok(""), // 13  docker compose up ← succeeds
+            ok(""), // 14  docker compose ps (after up)
+            ok(""), // 15  write DEPLOY_INFO (step 14)
+            ok(""), // 16  rm meta + rmdir (lock release)
         ];
 
         let (ssh, calls) = mock_ssh_client(responses);
@@ -3604,8 +3854,19 @@ mod tests {
         let empty = String::new();
         let first_cmd = first.last().unwrap_or(&empty);
         assert!(
-            first_cmd.contains("mkdir") && first_cmd.contains("homelab-deploy-"),
-            "#144: first SSH call must be lock mkdir; got: {first_cmd}"
+            first_cmd.contains("mkdir") && first_cmd.contains(".deploy.lock"),
+            "#144: first SSH call must be the colocated lock mkdir; got: {first_cmd}"
+        );
+        // The second SSH call writes the lock metadata file (meta.json) via the
+        // atomic `install` writer.
+        let second_cmd = all_calls
+            .get(1)
+            .and_then(|c| c.last())
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            second_cmd.contains("install") && second_cmd.contains(".deploy.lock/meta.json"),
+            "lock acquire must write .deploy.lock/meta.json after mkdir; got: {second_cmd}"
         );
         // #228 regression: the TTL watchdog backgrounds `sleep 3600` on the
         // remote. Its std streams MUST be detached from the SSH channel —
@@ -3626,8 +3887,14 @@ mod tests {
         let last = all_calls.last().expect("expected SSH calls");
         let last_cmd = last.last().unwrap_or(&empty);
         assert!(
-            last_cmd.contains("rmdir") && last_cmd.contains("homelab-deploy-"),
-            "#144: last SSH call must be lock rmdir; got: {last_cmd}"
+            last_cmd.contains("rmdir") && last_cmd.contains(".deploy.lock"),
+            "#144: last SSH call must be the colocated lock release (rmdir); got: {last_cmd}"
+        );
+        // Release must remove the metadata file before rmdir (rmdir needs an
+        // empty directory).
+        assert!(
+            last_cmd.contains("rm -f") && last_cmd.contains(".deploy.lock/meta.json"),
+            "release must remove meta.json before rmdir; got: {last_cmd}"
         );
     }
 
@@ -3651,11 +3918,13 @@ mod tests {
             healthchecks: None,
         };
 
-        // mkdir fails → lock is held → stat is attempted (best-effort) → no
-        // further SSH calls.
+        // mkdir fails → lock is held → describe_held_lock tries to read the
+        // metadata (cat meta.json), and on failure falls back to the mtime
+        // (stat) probe — both best-effort.
         let responses = vec![
             fail(1), // 1  mkdir fails (lock held)
-            fail(1), // 2  stat probe (lock already gone / best-effort)
+            fail(1), // 2  cat meta.json (no/unreadable metadata → None)
+            fail(1), // 3  stat probe (mtime fallback; best-effort)
         ];
 
         let (ssh, calls) = mock_ssh_client(responses);
@@ -3684,12 +3953,166 @@ mod tests {
             "#144: error message should mention concurrent deploy: {msg}"
         );
 
-        // mkdir + stat (best-effort age probe) = 2 SSH calls.
+        // mkdir + cat meta.json + stat (best-effort age probe) = 3 SSH calls.
         let n = calls.lock().unwrap().len();
         assert_eq!(
-            n, 2,
-            "#144: expected 2 SSH calls (failed mkdir + stat probe); got {n}"
+            n, 3,
+            "#144: expected 3 SSH calls (failed mkdir + cat meta + stat probe); got {n}"
         );
+    }
+
+    // ── #317: deploy-lock metadata ───────────────────────────────────────────
+
+    #[test]
+    fn deploy_lock_metadata_round_trips_through_json() {
+        let meta = DeployLockMetadata {
+            schema_version: LOCK_SCHEMA_VERSION,
+            holder_tool: LOCK_HOLDER_TOOL.to_string(),
+            node: "mynode".into(),
+            project: "myproject".into(),
+            host: "bravo".into(),
+            pid: 4242,
+            acquired_at: "2026-06-06T18:22:00Z".into(),
+            ttl_secs: LOCK_TTL_SECS,
+            ci: Some(CiLockInfo {
+                run_id: Some(987),
+                run_number: Some(42),
+                owner: Some("stonefish".into()),
+                repo: Some("homelab-deployer".into()),
+            }),
+        };
+        let json = serde_json::to_string(&meta).unwrap();
+        let back: DeployLockMetadata = serde_json::from_str(&json).unwrap();
+        assert_eq!(meta, back);
+    }
+
+    #[test]
+    fn deploy_lock_metadata_tolerates_unknown_fields() {
+        // Forward-compat: homelab-ctl may add fields this reader doesn't know;
+        // the absence of deny_unknown_fields must keep parsing working.
+        let json = r#"{
+            "schema_version": 1, "holder_tool": "homelab-ctl", "node": "n",
+            "project": "p", "host": "h", "pid": 7,
+            "acquired_at": "2026-06-06T18:22:00Z", "ttl_secs": 3600,
+            "heartbeat_at": "2026-06-06T18:25:00Z"
+        }"#;
+        let meta: DeployLockMetadata = serde_json::from_str(json).unwrap();
+        assert_eq!(meta.holder_tool, "homelab-ctl");
+        assert!(meta.ci.is_none(), "omitted ci must deserialize to None");
+    }
+
+    #[test]
+    fn deploy_lock_metadata_staleness_and_age() {
+        let mut meta = DeployLockMetadata::new("n", "p", None);
+        // A freshly-acquired lock is not stale.
+        assert!(!meta.is_stale());
+        assert!(meta.age_secs().unwrap() < meta.ttl_secs);
+
+        // Backdated well beyond the TTL → stale.
+        meta.acquired_at = "2000-01-01T00:00:00Z".to_string();
+        assert!(meta.is_stale());
+        assert!(meta.age_secs().unwrap() > meta.ttl_secs);
+
+        // An unparseable timestamp yields no age and is treated as not-stale
+        // (conservative: don't auto-clear on garbage).
+        meta.acquired_at = "not-a-date".to_string();
+        assert!(meta.age_secs().is_none());
+        assert!(!meta.is_stale());
+    }
+
+    #[test]
+    fn ci_lock_info_none_without_run_id_or_number() {
+        // No run id/number → not a CI deploy, even if a repo slug is present.
+        assert!(ci_lock_info_from(None, None, None, None, Some("o/r".into())).is_none());
+    }
+
+    #[test]
+    fn ci_lock_info_falls_back_to_github_repository_slug() {
+        let ci = ci_lock_info_from(
+            Some("987".into()),
+            Some("42".into()),
+            None,
+            None,
+            Some("stonefish/homelab-deployer".into()),
+        )
+        .expect("a run id/number makes this a CI deploy");
+        assert_eq!(ci.run_id, Some(987));
+        assert_eq!(ci.run_number, Some(42));
+        assert_eq!(ci.owner.as_deref(), Some("stonefish"));
+        assert_eq!(ci.repo.as_deref(), Some("homelab-deployer"));
+    }
+
+    #[test]
+    fn ci_lock_info_prefers_explicit_gitea_owner_repo() {
+        // GITEA_OWNER/REPO take precedence over the GITHUB_REPOSITORY slug.
+        let ci = ci_lock_info_from(
+            None,
+            Some("42".into()),
+            Some("gitowner".into()),
+            Some("gitrepo".into()),
+            Some("slugowner/slugrepo".into()),
+        )
+        .expect("run number present");
+        assert_eq!(ci.owner.as_deref(), Some("gitowner"));
+        assert_eq!(ci.repo.as_deref(), Some("gitrepo"));
+        // run_id absent is fine as long as run_number is present.
+        assert_eq!(ci.run_id, None);
+        assert_eq!(ci.run_number, Some(42));
+    }
+
+    /// Acquire must write the lock metadata JSON (with the right fields) to
+    /// `<lock>/meta.json` via the atomic `install` writer, right after `mkdir`.
+    #[test]
+    fn deploy_lock_acquire_writes_metadata_json() {
+        let mock = crate::test_utils::MockCommandRunner::new(vec![
+            ok(""), // mkdir
+            ok(""), // write meta.json (run_with_stdin)
+            ok(""), // watchdog
+            ok(""), // release on Drop (rm + rmdir)
+        ]);
+        let stdin = mock.stdin_calls.clone();
+        let calls = mock.calls.clone();
+        let ssh = SshClient::with_runner("h", "u", 22, None, true, Box::new(mock));
+
+        let meta = DeployLockMetadata::new(
+            "mynode",
+            "myproject",
+            Some(CiLockInfo {
+                run_id: Some(1),
+                run_number: Some(2),
+                owner: Some("o".into()),
+                repo: Some("r".into()),
+            }),
+        );
+
+        {
+            let _guard = DeployLockGuard::acquire(
+                &ssh,
+                "/srv/app/.deploy.lock",
+                "mynode",
+                "myproject",
+                &meta,
+            )
+            .expect("acquire should succeed when mkdir succeeds");
+
+            // Exactly one stdin write (the metadata file), and it parses back to
+            // the metadata we passed in.
+            let written = stdin.lock().unwrap().clone();
+            assert_eq!(written.len(), 1, "expected exactly one metadata write");
+            let parsed: DeployLockMetadata = serde_json::from_str(&written[0]).unwrap();
+            assert_eq!(parsed.node, "mynode");
+            assert_eq!(parsed.project, "myproject");
+            assert_eq!(parsed.holder_tool, LOCK_HOLDER_TOOL);
+            assert_eq!(parsed.ci.unwrap().run_number, Some(2));
+
+            // The install command must target <lock>/meta.json.
+            let install_cmd = calls.lock().unwrap()[1].last().cloned().unwrap_or_default();
+            assert!(
+                install_cmd.contains("install")
+                    && install_cmd.contains("/srv/app/.deploy.lock/meta.json"),
+                "metadata write must install to <lock>/meta.json; got: {install_cmd}"
+            );
+        } // _guard drops here → consumes the 4th (release) response
     }
 
     // ── #157 R2#10: git rollback uses rollback_project_config.path ────────────
@@ -4334,20 +4757,21 @@ mod tests {
 
         let responses = vec![
             ok(""), //  1  mkdir (deploy lock acquire)
-            ok(""), //  2  watchdog TTL background process (lock self-expiry)
-            ok(""), //  3  stat (DirectoryStorageManager prepare check)
-            ok(""), //  4  mkdir+chown+chmod (DirectoryStorageManager prepare create)
-            ok(""), //  5  stat (Deployer prepare_directory check)
-            ok(""), //  6  mkdir+chown (Deployer prepare_directory create)
-            ok(""), //  7  rsync
-            ok(""), //  8  write_remote_file (.env)   ← stdin_calls[0]
-            ok(""), //  9  docker compose config (validate)
-            ok(""), // 10  docker compose ps (get_container_states)
-            ok(""), // 11  docker compose images (get_image_states)
-            ok(""), // 12  docker compose up
-            ok(""), // 13  docker compose ps (after up)
-            ok(""), // 14  write DEPLOY_INFO            ← stdin_calls[1]
-            ok(""), // 15  rmdir (deploy lock release on drop)
+            ok(""), //  2  write .deploy.lock/meta.json (lock metadata) ← stdin_calls[0]
+            ok(""), //  3  watchdog TTL background process (lock self-expiry)
+            ok(""), //  4  stat (DirectoryStorageManager prepare check)
+            ok(""), //  5  mkdir+chown+chmod (DirectoryStorageManager prepare create)
+            ok(""), //  6  stat (Deployer prepare_directory check)
+            ok(""), //  7  mkdir+chown (Deployer prepare_directory create)
+            ok(""), //  8  rsync
+            ok(""), //  9  write_remote_file (.env)   ← stdin_calls[1]
+            ok(""), // 10  docker compose config (validate)
+            ok(""), // 11  docker compose ps (get_container_states)
+            ok(""), // 12  docker compose images (get_image_states)
+            ok(""), // 13  docker compose up
+            ok(""), // 14  docker compose ps (after up)
+            ok(""), // 15  write DEPLOY_INFO            ← stdin_calls[2]
+            ok(""), // 16  rmdir (deploy lock release on drop)
         ];
 
         let mock = MockCommandRunner::new(responses);
@@ -4375,13 +4799,13 @@ mod tests {
         deployer.deploy(false).expect("#260: deploy must succeed");
 
         let captured = stdin_calls.lock().unwrap();
-        // stdin_calls[1] is the DEPLOY_INFO payload (index 0 is the .env file).
+        // stdin_calls[0] is meta.json, [1] is the .env file, [2] is the DEPLOY_INFO payload.
         assert!(
-            captured.len() >= 2,
-            "#260: expected at least 2 stdin calls (.env + DEPLOY_INFO), got {}",
+            captured.len() >= 3,
+            "#260: expected at least 3 stdin calls (meta.json + .env + DEPLOY_INFO), got {}",
             captured.len()
         );
-        let deploy_info_payload = &captured[1];
+        let deploy_info_payload = &captured[2];
         assert!(
             deploy_info_payload.contains("sha: Unknown"),
             "#260: sha must be 'Unknown' when current_sha is None: {deploy_info_payload}"
@@ -4419,20 +4843,21 @@ mod tests {
 
         let responses = vec![
             ok(""),  //  1  mkdir (deploy lock acquire)
-            ok(""),  //  2  watchdog TTL background process (lock self-expiry)
-            ok(""),  //  3  stat (DirectoryStorageManager prepare check)
-            ok(""),  //  4  mkdir+chown+chmod (DirectoryStorageManager prepare create)
-            ok(""),  //  5  stat (Deployer prepare_directory check)
-            ok(""),  //  6  mkdir+chown (Deployer prepare_directory create)
-            ok(""),  //  7  rsync
-            ok(""),  //  8  write_remote_file (.env)
-            ok(""),  //  9  docker compose config (validate)
-            ok(""),  // 10  docker compose ps (get_container_states)
-            ok(""),  // 11  docker compose images (get_image_states)
-            ok(""),  // 12  docker compose up ← succeeds
-            ok(""),  // 13  docker compose ps (after up)
-            fail(1), // 14  write DEPLOY_INFO ← fails (best-effort, must not fail deploy)
-            ok(""),  // 15  rmdir (deploy lock release on drop)
+            ok(""),  //  2  write .deploy.lock/meta.json (lock metadata)
+            ok(""),  //  3  watchdog TTL background process (lock self-expiry)
+            ok(""),  //  4  stat (DirectoryStorageManager prepare check)
+            ok(""),  //  5  mkdir+chown+chmod (DirectoryStorageManager prepare create)
+            ok(""),  //  6  stat (Deployer prepare_directory check)
+            ok(""),  //  7  mkdir+chown (Deployer prepare_directory create)
+            ok(""),  //  8  rsync
+            ok(""),  //  9  write_remote_file (.env)
+            ok(""),  // 10  docker compose config (validate)
+            ok(""),  // 11  docker compose ps (get_container_states)
+            ok(""),  // 12  docker compose images (get_image_states)
+            ok(""),  // 13  docker compose up ← succeeds
+            ok(""),  // 14  docker compose ps (after up)
+            fail(1), // 15  write DEPLOY_INFO ← fails (best-effort, must not fail deploy)
+            ok(""),  // 16  rmdir (deploy lock release on drop)
         ];
 
         let (ssh, _calls) = mock_ssh_client(responses);

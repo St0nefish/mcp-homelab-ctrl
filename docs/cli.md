@@ -433,6 +433,7 @@ homelab-deploy clear-lock <node> <project> [options]
 
 | Option | Default | Description |
 |--------|---------|-------------|
+| `--force` | false | Clear the lock without validating its metadata (blind force) |
 | `--ssh-key PATH` | SSH agent | Path to SSH private key file |
 | `--no-strict-host-check` | false | Disable SSH strict host key checking |
 | `--base-dir PATH` | cwd | Base directory containing `nodes/` |
@@ -440,8 +441,11 @@ homelab-deploy clear-lock <node> <project> [options]
 **Examples:**
 
 ```bash
-# Remove a stranded lock after a SIGKILL'd deploy
+# Inspect the lock metadata and clear only if validated as orphaned
 homelab-deploy clear-lock myserver myapp
+
+# Clear unconditionally (e.g. metadata is missing/corrupt)
+homelab-deploy clear-lock myserver myapp --force
 
 # With an explicit SSH key
 homelab-deploy clear-lock myserver myapp --ssh-key ~/.ssh/deploy_key
@@ -449,25 +453,38 @@ homelab-deploy clear-lock myserver myapp --ssh-key ~/.ssh/deploy_key
 
 **Behavior:**
 
-The deploy lock is a directory at `/tmp/homelab-deploy-{node}-{project}.lock` on
-the remote host, created atomically with `mkdir` and normally removed by the
-deployer's RAII guard on exit. When the deployer is killed with SIGKILL or
-OOM-killed the guard's `Drop` implementation never runs, leaving the directory
-behind. All subsequent deploys for that node/project fail immediately with
-"Another deploy is in progress".
+The deploy lock is a directory at `<deploy_path>/.deploy.lock` on the remote
+host (colocated with the service, next to its compose file), created atomically
+with `mkdir` and carrying structured JSON metadata at `.deploy.lock/meta.json`.
+It is normally removed by the deployer's RAII guard on exit. When the deployer
+is killed with SIGKILL or OOM-killed the guard's `Drop` never runs, leaving the
+directory behind; subsequent deploys for that node/project fail with "Another
+deploy is in progress".
 
-`clear-lock` runs `rmdir` on the lock path over SSH and handles three cases:
+By default `clear-lock` is **metadata-aware**: it reads the lock metadata and
+clears the lock only when it is validated as orphaned —
+
+- the CI run that held the lock has finished on the forge (checked via the Gitea
+  Actions API of the repo recorded in the lock metadata, when `GITEA_URL` and
+  `GITEA_TOKEN` are set), **or**
+- the lock is older than its TTL (`ttl_secs`, default 3600s).
+
+A lock judged still-live is left in place. A lock with **missing or unreadable
+metadata** is refused unless `--force` is given. `--force` skips all validation
+and removes the lock unconditionally (the old blind behaviour).
 
 | Outcome | Exit code | Message |
 |---------|-----------|---------|
-| Lock removed | 0 | "Deploy lock cleared: ... has been removed" |
-| No lock present (ENOENT) | 0 | "No lock present at ... — nothing to clear" |
-| Lock in use (EBUSY) | non-zero | Warning that original process may still be alive |
-| Other remote error | non-zero | Error with the underlying stderr message |
+| Lock cleared (orphaned or `--force`) | 0 | "Deploy lock cleared: ... has been removed" |
+| No lock present | 0 | "No lock present at ... — nothing to clear" |
+| Lock judged active | non-zero | "Lock at ... appears active ... re-run with --force" |
+| Missing/unreadable metadata (no `--force`) | non-zero | Refusal suggesting `--force` |
+| Lock in use (EBUSY on removal) | non-zero | Warning that original process may still be alive |
 
-**Before running** verify that no deploy is actively in progress for the
-node/project (e.g. check `ps aux` or your CI runner). Removing the lock while a
-live deploy holds it will corrupt the mutual-exclusion guarantee.
+The on-disk metadata schema and the cross-tool mutex protocol (shared with
+homelab-ctl) are documented in [deploy-lock.md](deploy-lock.md). Even with
+validation, when in doubt verify no deploy is actively in progress before
+forcing — removing a live lock breaks the mutual-exclusion guarantee.
 
 ## Exit Codes
 

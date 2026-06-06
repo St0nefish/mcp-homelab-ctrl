@@ -27,7 +27,7 @@ Colour can be suppressed globally with `--no-color` or `NO_COLOR=1`.
 
 A `deploy project` run proceeds through these steps in order (see `src/deployment.rs`):
 
-1. **Acquire lock** — `mkdir /tmp/homelab-deploy-{node}-{project}.lock` on the remote host; fails immediately if another deploy is running.
+1. **Acquire lock** — `mkdir <deploy_path>/.deploy.lock` on the remote host (and write `meta.json` into it); fails immediately if another deploy is running. See [deploy-lock.md](deploy-lock.md) for the lock protocol.
 2. **Validate** — `docker compose config` locally; aborts on compose errors.
 3. **Pre-deploy healthcheck** — establishes baseline health; controls whether rollback is armed.
 4. **Prepare storage** — creates ZFS datasets / Btrfs subvolumes / directories if absent.
@@ -123,41 +123,42 @@ In that case, restore manually from backups or re-deploy a known-good commit.
 
 ### What it is
 
-The deployer acquires a lock at `/tmp/homelab-deploy-{node}-{project}.lock` on the remote host using `mkdir` (atomic on Linux). The lock is released by an RAII guard when the process exits. If the deployer is **SIGKILL'd** (e.g. OOM-kill, CI runner timeout) the guard's `Drop` implementation never runs, leaving the lock directory behind.
+The deployer acquires a lock at `<deploy_path>/.deploy.lock` on the remote host using `mkdir` (atomic on Linux) and writes holder metadata to `.deploy.lock/meta.json`. The lock is released by an RAII guard when the process exits. If the deployer is **SIGKILL'd** (e.g. OOM-kill, CI runner timeout) the guard's `Drop` implementation never runs, leaving the lock directory behind. (A watchdog auto-clears it after the TTL, default 3600s — see [deploy-lock.md](deploy-lock.md).)
 
-All subsequent deploys for that node/project fail immediately with:
+All subsequent deploys for that node/project fail immediately with a message that now includes the holder, e.g.:
 
 ```text
-Another deploy is in progress for this node+project (lock: /tmp/homelab-deploy-{node}-{project}.lock)
+Another deploy is in progress (lock: /srv/app/.deploy.lock, held by homelab-deploy, CI run #42, 4h 12m ago).
+If stale, run: homelab-deploy clear-lock <node> <project>
 ```
 
 ### How to clear it
 
-Before clearing, confirm the original process is no longer running:
-
-```bash
-# On the remote host — check for a running deployer process
-ssh deploy@<host> 'ps aux | grep homelab-deploy'
-
-# Or on the CI runner — check that no job is currently deploying this project
-```
-
-If no live process holds the lock, remove it with `clear-lock`:
+`clear-lock` is **metadata-aware**: it inspects the lock's metadata and clears it only when validated as orphaned. If the lock recorded a CI run and `GITEA_*` env is configured, it asks the Gitea Actions API whether that run is still active; otherwise it falls back to the lock's TTL. So in most cases you can simply run:
 
 ```bash
 homelab-deploy clear-lock <node> <project>
 ```
 
-The command SSHes to the remote host and runs `rmdir` on the lock path. Possible outcomes:
+A lock judged still-live is left in place. A lock whose metadata is **missing or unreadable** is refused — re-run with `--force` after confirming nothing is deploying:
+
+```bash
+# Confirm no deployer is running for this project, then:
+ssh deploy@<host> 'ps aux | grep homelab-deploy'
+homelab-deploy clear-lock <node> <project> --force
+```
+
+Possible outcomes:
 
 | Outcome | Exit code | What you see |
 |---------|-----------|--------------|
-| Lock removed | 0 | `✓ Deploy lock cleared: /tmp/homelab-deploy-... has been removed` |
-| No lock present | 0 | `ℹ No lock present at /tmp/homelab-deploy-... — nothing to clear` |
+| Lock cleared (orphaned or `--force`) | 0 | `✓ Deploy lock cleared: ... has been removed` |
+| No lock present | 0 | `ℹ No lock present at ... — nothing to clear` |
+| Lock judged active | non-zero | `Lock at ... appears active ... re-run with --force` |
+| Missing/unreadable metadata (no `--force`) | non-zero | Refusal suggesting `--force` |
 | Lock directory not empty (`EBUSY`) | non-zero | Warning that the original process may still be running |
-| Other SSH/remote error | non-zero | Error with the underlying stderr |
 
-**Do not clear the lock while a live deploy holds it.** Doing so corrupts the mutual-exclusion guarantee and can cause two deployers to modify the same project concurrently.
+**Do not `--force`-clear the lock while a live deploy holds it.** Doing so corrupts the mutual-exclusion guarantee and can cause two deployers (or homelab-ctl) to modify the same project concurrently.
 
 ---
 

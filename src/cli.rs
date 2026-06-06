@@ -183,15 +183,20 @@ pub enum Commands {
     /// Remove a stranded remote deploy lock left behind when a previous deploy
     /// was SIGKILL'd or OOM-killed (RAII Drop never ran).
     ///
-    /// The lock is a directory at /tmp/homelab-deploy-{node}-{project}.lock on
-    /// the remote host. Use this command to unblock future deploys after
-    /// verifying that the original deployer process is no longer running.
+    /// The lock is a directory at `<deploy_path>/.deploy.lock` on the remote
+    /// host, colocated with the service. By default the lock's JSON metadata is
+    /// inspected and the lock is cleared only if it is validated as orphaned
+    /// (the CI run that held it has finished, or it is older than its TTL). Use
+    /// `--force` to clear unconditionally (the old blind behaviour).
     #[command(name = "clear-lock")]
     ClearLock {
         /// Node name
         node: String,
         /// Project name
         project: String,
+        /// Clear the lock without validating its metadata (blind force)
+        #[arg(long)]
+        force: bool,
         /// Path to SSH private key file
         #[arg(long = "ssh-key", value_name = "FILE")]
         ssh_key: Option<PathBuf>,
@@ -1113,6 +1118,7 @@ pub fn run() -> Result<(), DeployerError> {
         Commands::ClearLock {
             node,
             project,
+            force,
             ssh_key,
             no_strict_host_check,
             base_dir,
@@ -1133,7 +1139,17 @@ pub fn run() -> Result<(), DeployerError> {
                     node_config_path.display()
                 )));
             }
+            // The colocated lock lives under the project's deploy path, so we
+            // need the project config to know where it is.
+            let project_config_path = root.join(format!("nodes/{node}/{project}/deploy.json"));
+            if !project_config_path.exists() {
+                return Err(DeployerError::Deployment(format!(
+                    "Project config not found: {}",
+                    project_config_path.display()
+                )));
+            }
             let node_config = crate::config::NodeConfig::from_file(&node_config_path)?;
+            let project_config = crate::config::ProjectConfig::from_file(&project_config_path)?;
             let ssh = SshClient::new(
                 &node_config.host,
                 &node_config.user,
@@ -1142,9 +1158,30 @@ pub fn run() -> Result<(), DeployerError> {
                 !no_strict_host_check,
             );
 
-            // Use the exact same lock path format as DeployLockGuard::acquire.
-            let lock_path = format!("/tmp/homelab-deploy-{node}-{project}.lock");
-            clear_remote_lock(&ssh, &lock_path)
+            // The lock path must match DeployLockGuard::acquire:
+            // `<deploy_path>/.deploy.lock`.
+            let lock_path = format!("{}/.deploy.lock", project_config.path);
+
+            // Best-effort Gitea client for the CI-liveness check. Only the base
+            // URL and token are taken from the environment; the owner/repo to
+            // query come from the lock metadata (see lock_is_orphaned), so the
+            // check always targets the lock-holding repository regardless of the
+            // ambient GITEA_OWNER/GITEA_REPO. If GITEA_URL/GITEA_TOKEN are not
+            // configured, the validator falls back to TTL staleness.
+            let gitea = match (std::env::var("GITEA_URL"), std::env::var("GITEA_TOKEN")) {
+                (Ok(url), Ok(token)) if !url.trim().is_empty() && !token.trim().is_empty() => Some(
+                    crate::gitea::HttpGiteaClient::new(crate::gitea::GiteaConfig {
+                        base_url: url.trim().trim_end_matches('/').to_string(),
+                        owner: String::new(),
+                        repo: String::new(),
+                        token,
+                    }),
+                ),
+                _ => None,
+            };
+            let gitea_ref = gitea.as_ref().map(|c| c as &dyn crate::gitea::GiteaClient);
+
+            clear_remote_lock(&ssh, &lock_path, force, gitea_ref)
         }
     }
 }
@@ -1263,20 +1300,192 @@ fn build_ssh_client(
     Ok((ssh, node_config, project_config))
 }
 
-/// Attempt to remove a remote deploy lock directory at `lock_path` via SSH.
+/// Metadata-aware clear of a remote deploy lock at `lock_path`.
 ///
-/// The lock is a bare directory created by `mkdir` in `DeployLockGuard::acquire`.
-/// Removing it with `rmdir` is safe because `rmdir` only succeeds when the
-/// directory is empty — a non-empty directory (EBUSY) indicates something
-/// unexpectedly wrote into the lock directory, which we surface as a warning.
+/// The lock is a directory at `<deploy_path>/.deploy.lock` created by
+/// `mkdir` in `DeployLockGuard::acquire`, with structured metadata at
+/// `<lock_path>/meta.json`. Rather than blindly removing it, this inspects the
+/// metadata and clears only when the lock is validated as orphaned:
 ///
-/// Return values:
-/// - `Ok(())` — lock removed successfully, or no lock was present (ENOENT).
-/// - `Err` — lock could not be removed (EBUSY, or other SSH/remote error).
-fn clear_remote_lock(ssh: &SshClient, lock_path: &str) -> Result<(), DeployerError> {
-    // lock_path is built from validated identifiers so try_quote will always succeed.
-    let quoted = shlex::try_quote(lock_path).expect("lock_path contains only safe characters");
-    let cmd = format!("rmdir {quoted}");
+/// - `--force` (`force == true`) clears unconditionally.
+/// - A CI-held lock is checked against the forge: a still-running run keeps the
+///   lock; a finished/absent run (or an API error → TTL fallback) clears it.
+/// - Otherwise the lock is cleared when older than its TTL (`ttl_secs`).
+/// - A lock without readable metadata is refused unless `--force` is given.
+///
+/// Returns `Ok(())` when the lock is cleared or no lock was present, and `Err`
+/// when the lock is judged live, has unreadable metadata (without `--force`), or
+/// removal fails.
+fn clear_remote_lock(
+    ssh: &SshClient,
+    lock_path: &str,
+    force: bool,
+    gitea: Option<&dyn crate::gitea::GiteaClient>,
+) -> Result<(), DeployerError> {
+    let meta_path = format!("{lock_path}/meta.json");
+    let dir_quoted = shlex::try_quote(lock_path).map_err(|_| {
+        DeployerError::Deployment(format!(
+            "lock path cannot be safely shell-quoted: {lock_path}"
+        ))
+    })?;
+    let meta_quoted = shlex::try_quote(&meta_path).map_err(|_| {
+        DeployerError::Deployment(format!(
+            "lock metadata path cannot be safely shell-quoted: {meta_path}"
+        ))
+    })?;
+
+    // Single round-trip that distinguishes the three states unambiguously and
+    // always exits 0 on a reachable host, so any Err here is a real transport
+    // failure (classify_error=true) and propagates rather than being mistaken
+    // for "no lock". The `cat ... || printf NO_META` guards the present-but-
+    // unreadable case (e.g. EPERM): a failed read is funnelled into the
+    // metadata-less code path (refuse / --force) instead of looking like a
+    // connection error.
+    const NO_META: &str = "__NO_META__";
+    const NO_LOCK: &str = "__NO_LOCK__";
+    let probe = format!(
+        "if [ -f {meta_quoted} ]; then cat {meta_quoted} 2>/dev/null || printf '{NO_META}'; \
+         elif [ -d {dir_quoted} ]; then printf '{NO_META}'; \
+         else printf '{NO_LOCK}'; fi"
+    );
+    let state = ssh.run_remote(&probe, true, true)?;
+
+    if state == NO_LOCK {
+        output::log_info(&format!(
+            "No lock present at {lock_path} — nothing to clear"
+        ));
+        return Ok(());
+    }
+
+    if state == NO_META {
+        if force {
+            output::log_warn(&format!(
+                "Lock at {lock_path} has no metadata; forcibly clearing (--force)"
+            ));
+            return remove_lock_dir(ssh, lock_path);
+        }
+        return Err(DeployerError::Deployment(format!(
+            "Lock at {lock_path} has no metadata, so it cannot be validated as orphaned. \
+             Re-run with --force to clear it anyway."
+        )));
+    }
+
+    // State is the metadata JSON.
+    let meta = match serde_json::from_str::<crate::deployment::DeployLockMetadata>(&state) {
+        Ok(m) => m,
+        Err(e) => {
+            if force {
+                output::log_warn(&format!(
+                    "Lock metadata at {lock_path} is unparseable ({e}); forcibly clearing (--force)"
+                ));
+                return remove_lock_dir(ssh, lock_path);
+            }
+            return Err(DeployerError::Deployment(format!(
+                "Lock at {lock_path} has unreadable metadata ({e}), so it cannot be validated \
+                 as orphaned. Re-run with --force to clear it anyway."
+            )));
+        }
+    };
+
+    if force {
+        output::log_warn(&format!(
+            "Forcibly clearing lock at {lock_path} (held by {} since {}, --force)",
+            meta.holder_tool, meta.acquired_at
+        ));
+        return remove_lock_dir(ssh, lock_path);
+    }
+
+    if lock_is_orphaned(&meta, gitea) {
+        output::log_info(&format!(
+            "Lock at {lock_path} validated as orphaned — clearing"
+        ));
+        remove_lock_dir(ssh, lock_path)
+    } else {
+        let ci_note = meta
+            .ci
+            .as_ref()
+            .and_then(|c| c.run_number)
+            .map(|n| format!(" (CI run #{n})"))
+            .unwrap_or_default();
+        Err(DeployerError::Deployment(format!(
+            "Lock at {lock_path} appears active: held by {} since {}{ci_note}. Not cleared. \
+             If you are certain it is stale, re-run with --force.",
+            meta.holder_tool, meta.acquired_at
+        )))
+    }
+}
+
+/// Decide whether a held lock is orphaned and safe to clear.
+///
+/// 1. If the lock records a CI run (with its owner/repo) and a Gitea client is
+///    available, ask the forge whether that run is still active: a live run →
+///    NOT orphaned; a finished/absent run → orphaned; an API error falls
+///    through to (2). The owner/repo come from the lock metadata, so the check
+///    targets the lock-holding repository, not the ambient GITEA_OWNER/REPO.
+/// 2. Otherwise fall back to TTL staleness: older than `ttl_secs` → orphaned.
+fn lock_is_orphaned(
+    meta: &crate::deployment::DeployLockMetadata,
+    gitea: Option<&dyn crate::gitea::GiteaClient>,
+) -> bool {
+    if let (Some(ci), Some(client)) = (meta.ci.as_ref(), gitea) {
+        // The CI liveness check needs the run number AND the repo it ran in.
+        // Without owner/repo we cannot safely route the query, so fall through
+        // to the time heuristic rather than risk querying the wrong repository.
+        if let (Some(run_number), Some(owner), Some(repo)) =
+            (ci.run_number, ci.owner.as_deref(), ci.repo.as_deref())
+        {
+            match client.actions_run_status(owner, repo, run_number) {
+                Ok(Some(status)) => {
+                    if status.is_active() {
+                        output::log_info(&format!(
+                            "CI run #{run_number} is still active ({}) — lock is live",
+                            status.status
+                        ));
+                        return false;
+                    }
+                    output::log_info(&format!(
+                        "CI run #{run_number} has finished ({}) — lock is orphaned",
+                        status.status
+                    ));
+                    return true;
+                }
+                Ok(None) => {
+                    output::log_info(&format!(
+                        "CI run #{run_number} not found on the forge — treating lock as orphaned"
+                    ));
+                    return true;
+                }
+                Err(e) => {
+                    output::log_warn(&format!(
+                        "Could not check CI run #{run_number} status ({e}); \
+                         falling back to lock-age check"
+                    ));
+                }
+            }
+        }
+    }
+    meta.is_stale()
+}
+
+/// Remove the lock directory (and its metadata file) at `lock_path` via SSH,
+/// translating `rmdir`'s ENOENT/EBUSY into idempotent-success / informative-error.
+///
+/// The metadata file is removed first because `rmdir` requires an empty
+/// directory; `rm -f` never fails on a missing file, so the `rmdir` result
+/// determines success.
+fn remove_lock_dir(ssh: &SshClient, lock_path: &str) -> Result<(), DeployerError> {
+    let dir_quoted = shlex::try_quote(lock_path).map_err(|_| {
+        DeployerError::Deployment(format!(
+            "lock path cannot be safely shell-quoted: {lock_path}"
+        ))
+    })?;
+    let meta_path = format!("{lock_path}/meta.json");
+    let meta_quoted = shlex::try_quote(&meta_path).map_err(|_| {
+        DeployerError::Deployment(format!(
+            "lock metadata path cannot be safely shell-quoted: {meta_path}"
+        ))
+    })?;
+    let cmd = format!("rm -f -- {meta_quoted} 2>/dev/null; rmdir {dir_quoted}");
 
     // Use probe mode (classify_error=false) so we can inspect the error
     // ourselves without run_remote calling log_error prematurely.
@@ -2999,7 +3208,15 @@ mod tests {
     // clear_remote_lock
     // =========================================================================
 
+    use crate::deployment::{
+        CiLockInfo, DeployLockMetadata, LOCK_HOLDER_TOOL, LOCK_SCHEMA_VERSION, LOCK_TTL_SECS,
+    };
+    use crate::gitea::{
+        ActionsRunStatus, GiteaClient, MockActionsOutcome, RecordingMockGiteaClient,
+    };
     use crate::test_utils::{mock_ssh_client, MockResponse};
+
+    const LOCK: &str = "/srv/app/.deploy.lock";
 
     fn resp(exit_code: i32, stderr: &str) -> MockResponse {
         MockResponse {
@@ -3009,72 +3226,253 @@ mod tests {
         }
     }
 
-    /// rmdir succeeds → Ok(())
+    /// A successful command response carrying `stdout` (used to script the
+    /// state-probe output).
+    fn out(stdout: &str) -> MockResponse {
+        MockResponse {
+            stdout: stdout.to_owned(),
+            stderr: String::new(),
+            exit_code: 0,
+        }
+    }
+
+    /// Build a lock-metadata JSON string with the given timestamp and optional CI info.
+    fn meta_json(acquired_at: &str, ci: Option<CiLockInfo>) -> String {
+        let m = DeployLockMetadata {
+            schema_version: LOCK_SCHEMA_VERSION,
+            holder_tool: LOCK_HOLDER_TOOL.to_string(),
+            node: "n".into(),
+            project: "p".into(),
+            host: "h".into(),
+            pid: 1,
+            acquired_at: acquired_at.into(),
+            ttl_secs: LOCK_TTL_SECS,
+            ci,
+        };
+        serde_json::to_string(&m).unwrap()
+    }
+
+    fn now_rfc3339() -> String {
+        chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    }
+
+    const STALE: &str = "2000-01-01T00:00:00Z";
+
+    fn ci_run(n: u64) -> CiLockInfo {
+        CiLockInfo {
+            run_id: Some(n),
+            run_number: Some(n),
+            owner: Some("o".into()),
+            repo: Some("r".into()),
+        }
+    }
+
+    /// No lock directory → idempotent success, single probe call.
     #[test]
-    fn test_clear_remote_lock_success() {
-        let (ssh, calls) = mock_ssh_client(vec![resp(0, "")]);
-        let result = clear_remote_lock(&ssh, "/tmp/homelab-deploy-mynode-myproject.lock");
-        assert!(result.is_ok(), "expected Ok on successful rmdir");
-        let calls = calls.lock().unwrap();
-        assert_eq!(calls.len(), 1);
-        let cmd_args = calls[0].join(" ");
-        assert!(
-            cmd_args.contains("rmdir"),
-            "must issue rmdir command, got: {cmd_args}"
-        );
-        assert!(
-            cmd_args.contains("/tmp/homelab-deploy-mynode-myproject.lock"),
-            "must target the correct lock path, got: {cmd_args}"
+    fn clear_lock_no_lock_present_is_ok() {
+        let (ssh, calls) = mock_ssh_client(vec![out("__NO_LOCK__")]);
+        let result = clear_remote_lock(&ssh, LOCK, false, None);
+        assert!(result.is_ok(), "no lock present should be Ok");
+        assert_eq!(calls.lock().unwrap().len(), 1, "only the probe should run");
+    }
+
+    /// Lock dir without metadata → refused unless --force.
+    #[test]
+    fn clear_lock_missing_metadata_refused_without_force() {
+        let (ssh, calls) = mock_ssh_client(vec![out("__NO_META__")]);
+        let result = clear_remote_lock(&ssh, LOCK, false, None);
+        assert!(result.is_err(), "missing metadata must be refused");
+        assert!(result.unwrap_err().to_string().contains("no metadata"));
+        assert_eq!(
+            calls.lock().unwrap().len(),
+            1,
+            "no removal should be attempted"
         );
     }
 
-    /// rmdir exits non-zero with ENOENT stderr → Ok(()) (idempotent — no lock present)
+    /// Lock dir without metadata, --force → cleared.
     #[test]
-    fn test_clear_remote_lock_enoent_is_ok() {
-        let (ssh, _) = mock_ssh_client(vec![resp(
-            1,
-            "rmdir: failed to remove '/tmp/homelab-deploy-mynode-myproject.lock': \
-             No such file or directory",
-        )]);
-        let result = clear_remote_lock(&ssh, "/tmp/homelab-deploy-mynode-myproject.lock");
+    fn clear_lock_missing_metadata_force_clears() {
+        let (ssh, calls) = mock_ssh_client(vec![out("__NO_META__"), resp(0, "")]);
+        let result = clear_remote_lock(&ssh, LOCK, true, None);
+        assert!(result.is_ok(), "--force should clear a metadata-less lock");
+        assert_eq!(calls.lock().unwrap().len(), 2, "probe + removal");
+    }
+
+    /// Fresh metadata, no CI, no --force → refused (lock appears live).
+    #[test]
+    fn clear_lock_fresh_metadata_refused() {
+        let (ssh, calls) = mock_ssh_client(vec![out(&meta_json(&now_rfc3339(), None))]);
+        let result = clear_remote_lock(&ssh, LOCK, false, None);
+        assert!(result.is_err(), "a fresh lock must not be cleared");
+        assert!(result.unwrap_err().to_string().contains("appears active"));
+        assert_eq!(calls.lock().unwrap().len(), 1, "no removal");
+    }
+
+    /// Stale metadata (older than TTL), no CI → cleared via the time heuristic.
+    #[test]
+    fn clear_lock_stale_metadata_cleared() {
+        let (ssh, calls) = mock_ssh_client(vec![out(&meta_json(STALE, None)), resp(0, "")]);
+        let result = clear_remote_lock(&ssh, LOCK, false, None);
+        assert!(result.is_ok(), "a stale lock should clear: {result:?}");
+        assert_eq!(calls.lock().unwrap().len(), 2, "probe + removal");
+    }
+
+    /// Fresh metadata + --force → cleared regardless of liveness.
+    #[test]
+    fn clear_lock_force_clears_fresh() {
+        let (ssh, _) = mock_ssh_client(vec![out(&meta_json(&now_rfc3339(), None)), resp(0, "")]);
+        assert!(clear_remote_lock(&ssh, LOCK, true, None).is_ok());
+    }
+
+    /// CI run still active per the forge → refused even when stale.
+    #[test]
+    fn clear_lock_ci_active_refused() {
+        let gitea = RecordingMockGiteaClient::new();
+        gitea.set_actions_outcome(MockActionsOutcome::Status(Some(ActionsRunStatus {
+            status: "in_progress".into(),
+            conclusion: None,
+        })));
+        // Stale timestamp, but the live CI run must override the time heuristic.
+        let (ssh, calls) = mock_ssh_client(vec![out(&meta_json(STALE, Some(ci_run(42))))]);
+        let result = clear_remote_lock(&ssh, LOCK, false, Some(&gitea as &dyn GiteaClient));
+        assert!(result.is_err(), "a live CI run must keep the lock");
+        assert_eq!(calls.lock().unwrap().len(), 1, "no removal");
+    }
+
+    /// CI run finished per the forge → cleared even when fresh.
+    #[test]
+    fn clear_lock_ci_terminal_cleared() {
+        let gitea = RecordingMockGiteaClient::new();
+        gitea.set_actions_outcome(MockActionsOutcome::Status(Some(ActionsRunStatus {
+            status: "completed".into(),
+            conclusion: Some("success".into()),
+        })));
+        // Fresh timestamp, but the finished CI run makes it orphaned.
+        let (ssh, calls) = mock_ssh_client(vec![
+            out(&meta_json(&now_rfc3339(), Some(ci_run(42)))),
+            resp(0, ""),
+        ]);
+        let result = clear_remote_lock(&ssh, LOCK, false, Some(&gitea as &dyn GiteaClient));
+        assert!(result.is_ok(), "a finished CI run should clear: {result:?}");
+        assert_eq!(calls.lock().unwrap().len(), 2, "probe + removal");
+    }
+
+    /// Gitea API error falls back to the time heuristic (fresh → refused).
+    #[test]
+    fn clear_lock_ci_api_error_falls_back_to_staleness() {
+        let gitea = RecordingMockGiteaClient::new();
+        gitea.set_actions_outcome(MockActionsOutcome::Error);
+        let (ssh, _) = mock_ssh_client(vec![out(&meta_json(&now_rfc3339(), Some(ci_run(42))))]);
+        let result = clear_remote_lock(&ssh, LOCK, false, Some(&gitea as &dyn GiteaClient));
+        assert!(
+            result.is_err(),
+            "API error + fresh lock should fall back to staleness and refuse"
+        );
+    }
+
+    /// Gitea API error + stale lock → falls back to TTL and clears (the case
+    /// where the fallback actually unblocks a deploy).
+    #[test]
+    fn clear_lock_ci_api_error_stale_clears() {
+        let gitea = RecordingMockGiteaClient::new();
+        gitea.set_actions_outcome(MockActionsOutcome::Error);
+        let (ssh, calls) =
+            mock_ssh_client(vec![out(&meta_json(STALE, Some(ci_run(42)))), resp(0, "")]);
+        let result = clear_remote_lock(&ssh, LOCK, false, Some(&gitea as &dyn GiteaClient));
         assert!(
             result.is_ok(),
-            "ENOENT should be treated as success (no lock present)"
+            "API error + stale lock should clear via TTL: {result:?}"
+        );
+        assert_eq!(calls.lock().unwrap().len(), 2, "probe + removal");
+    }
+
+    /// CI metadata present but no Gitea client configured → falls back to TTL.
+    /// Stale → cleared; the CI fields are simply ignored without a client.
+    #[test]
+    fn clear_lock_ci_present_no_client_uses_ttl() {
+        // Stale CI lock, gitea = None → cleared by the time heuristic.
+        let (ssh, _) = mock_ssh_client(vec![out(&meta_json(STALE, Some(ci_run(42)))), resp(0, "")]);
+        assert!(
+            clear_remote_lock(&ssh, LOCK, false, None).is_ok(),
+            "stale CI lock with no client should clear via TTL"
+        );
+        // Fresh CI lock, gitea = None → refused (not stale, can't check CI).
+        let (ssh2, _) = mock_ssh_client(vec![out(&meta_json(&now_rfc3339(), Some(ci_run(42))))]);
+        assert!(
+            clear_remote_lock(&ssh2, LOCK, false, None).is_err(),
+            "fresh CI lock with no client must be refused"
         );
     }
 
-    /// rmdir exits non-zero with EBUSY stderr → Err with informative message
+    /// `lock_is_orphaned` runs the CI check (with the lock's owner/repo) only
+    /// when run_number AND owner AND repo are all present: an active run keeps
+    /// even a stale lock. Without owner/repo it can't route the query and falls
+    /// back to TTL. The actual URL routing to the lock's repo is asserted by the
+    /// gitea wiremock test `actions_run_status_routes_to_given_repo`.
     #[test]
-    fn test_clear_remote_lock_ebusy_is_err() {
-        let (ssh, _) = mock_ssh_client(vec![resp(
-            1,
-            "rmdir: failed to remove '/tmp/homelab-deploy-mynode-myproject.lock': \
-             Device or resource busy",
-        )]);
-        let result = clear_remote_lock(&ssh, "/tmp/homelab-deploy-mynode-myproject.lock");
-        assert!(result.is_err(), "EBUSY should return Err");
-        let msg = result.unwrap_err().to_string();
+    fn lock_is_orphaned_runs_ci_check_only_when_repo_known() {
+        let meta = DeployLockMetadata {
+            schema_version: LOCK_SCHEMA_VERSION,
+            holder_tool: LOCK_HOLDER_TOOL.to_string(),
+            node: "n".into(),
+            project: "p".into(),
+            host: "h".into(),
+            pid: 1,
+            acquired_at: STALE.into(), // stale: only a live CI run keeps it
+            ttl_secs: LOCK_TTL_SECS,
+            ci: Some(ci_run(7)),
+        };
+        let recorder = RecordingMockGiteaClient::new();
+        recorder.set_actions_outcome(MockActionsOutcome::Status(Some(ActionsRunStatus {
+            status: "in_progress".into(),
+            conclusion: None,
+        })));
         assert!(
-            msg.contains("may still be in use"),
-            "error should mention the lock may still be in use, got: {msg}"
+            !lock_is_orphaned(&meta, Some(&recorder as &dyn GiteaClient)),
+            "an active CI run must keep the lock even when stale"
+        );
+
+        // Same lock, but the CI metadata lacks owner/repo → the check can't be
+        // routed, so it falls back to TTL staleness (stale → orphaned).
+        let mut meta_no_repo = meta.clone();
+        meta_no_repo.ci = Some(CiLockInfo {
+            run_id: Some(7),
+            run_number: Some(7),
+            owner: None,
+            repo: None,
+        });
+        assert!(
+            lock_is_orphaned(&meta_no_repo, Some(&recorder as &dyn GiteaClient)),
+            "without owner/repo the CI check is skipped and TTL staleness applies"
         );
     }
 
-    /// rmdir exits non-zero with some other stderr → Err with stderr in message
+    /// Removal that hits ENOENT (raced away) is idempotent success.
     #[test]
-    fn test_clear_remote_lock_other_error_is_err() {
-        let (ssh, _) = mock_ssh_client(vec![resp(
-            1,
-            "rmdir: failed to remove '/tmp/homelab-deploy-mynode-myproject.lock': \
-             Permission denied",
-        )]);
-        let result = clear_remote_lock(&ssh, "/tmp/homelab-deploy-mynode-myproject.lock");
-        assert!(result.is_err(), "other errors should return Err");
-        let msg = result.unwrap_err().to_string();
-        assert!(
-            msg.contains("Permission denied"),
-            "error should include the stderr text, got: {msg}"
-        );
+    fn clear_lock_removal_enoent_is_ok() {
+        let (ssh, _) = mock_ssh_client(vec![
+            out("__NO_META__"),
+            resp(
+                1,
+                "rmdir: failed to remove '/srv/app/.deploy.lock': No such file or directory",
+            ),
+        ]);
+        assert!(clear_remote_lock(&ssh, LOCK, true, None).is_ok());
+    }
+
+    /// Removal that hits EBUSY (non-empty) → Err with informative message.
+    #[test]
+    fn clear_lock_removal_ebusy_is_err() {
+        let (ssh, _) = mock_ssh_client(vec![
+            out("__NO_META__"),
+            resp(
+                1,
+                "rmdir: failed to remove '/srv/app/.deploy.lock': Device or resource busy",
+            ),
+        ]);
+        let err = clear_remote_lock(&ssh, LOCK, true, None).unwrap_err();
+        assert!(err.to_string().contains("may still be in use"));
     }
 
     // =========================================================================

@@ -36,6 +36,32 @@ pub struct CommitStatus {
     pub target_url: Option<String>,
 }
 
+/// Status of a Gitea Actions workflow run, as reported by
+/// `GET /api/v1/repos/{owner}/{repo}/actions/runs`.
+///
+/// The endpoint mirrors GitHub Actions' shape: `status` is the lifecycle
+/// (`"queued"`, `"in_progress"`, `"completed"`, …) and `conclusion` is the
+/// terminal result (`"success"`, `"failure"`, `"cancelled"`, …, `null` while
+/// still running). Used by `clear-lock` to decide whether a CI deploy that
+/// holds a stale lock is still alive.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActionsRunStatus {
+    pub status: String,
+    pub conclusion: Option<String>,
+}
+
+impl ActionsRunStatus {
+    /// True when the run is not in a terminal state — i.e. a CI deploy holding
+    /// the lock may still be running, so the lock must NOT be cleared.
+    ///
+    /// Conservative: any status other than `"completed"` (the only terminal
+    /// lifecycle value) is treated as active, so an unknown/empty status keeps
+    /// the lock.
+    pub fn is_active(&self) -> bool {
+        !self.status.eq_ignore_ascii_case("completed")
+    }
+}
+
 #[derive(Clone)]
 pub struct GiteaConfig {
     pub base_url: String,
@@ -211,6 +237,24 @@ pub trait GiteaClient: std::fmt::Debug + Send + Sync {
     ) -> Result<(), DeployerError>;
 
     fn get_statuses(&self, sha: &str) -> Result<HashMap<String, CommitStatus>, DeployerError>;
+
+    /// Look up the status of the Actions workflow run with the given
+    /// `run_number` (the `GITHUB_RUN_NUMBER` captured in the deploy lock) in the
+    /// repository `owner`/`repo`.
+    ///
+    /// The repo is taken from the lock metadata (not the client's own config) so
+    /// the check always targets the repository that actually holds the lock,
+    /// regardless of the ambient `GITEA_OWNER`/`GITEA_REPO` at clear-lock time.
+    ///
+    /// Returns `Ok(Some(_))` when a matching run is found, `Ok(None)` when no
+    /// run with that number exists (it has aged out or never existed — i.e. it
+    /// is not currently running), and `Err` on an API/transport failure.
+    fn actions_run_status(
+        &self,
+        owner: &str,
+        repo: &str,
+        run_number: u64,
+    ) -> Result<Option<ActionsRunStatus>, DeployerError>;
 }
 
 pub struct HttpGiteaClient {
@@ -378,6 +422,96 @@ impl HttpGiteaClient {
         }
 
         Ok(statuses)
+    }
+
+    /// Find the Actions workflow run whose `run_number` matches `run_number` in
+    /// `owner`/`repo` and return its lifecycle status. Paginates the runs list
+    /// (newest first) until a match is found or the pages are exhausted.
+    ///
+    /// `owner`/`repo` come from the lock metadata, so the lookup targets the
+    /// lock-holding repository rather than this client's configured one.
+    pub fn actions_run_status(
+        &self,
+        owner: &str,
+        repo: &str,
+        run_number: u64,
+    ) -> Result<Option<ActionsRunStatus>, DeployerError> {
+        let base_url = format!(
+            "{}/api/v1/repos/{owner}/{repo}/actions/runs",
+            self.config.base_url
+        );
+
+        // Same pagination discipline as get_statuses: limit=50, cap at 20 pages
+        // (1 000 runs) as a runaway-loop backstop. Runs are returned newest-first
+        // so a recent run is found on the first page or two.
+        const PAGE_LIMIT: usize = 50;
+        const MAX_PAGES: u32 = 20;
+        let mut page: u32 = 1;
+
+        loop {
+            if page > MAX_PAGES {
+                output::log_warn(&format!(
+                    "actions_run_status: reached MAX_PAGES ({MAX_PAGES}) without \
+                     finding run #{run_number}; treating as not-found"
+                ));
+                return Ok(None);
+            }
+            let url = format!("{base_url}?limit={PAGE_LIMIT}&page={page}");
+
+            // The closure returns (matched run, items-on-this-page) so the outer
+            // loop can decide whether to paginate further.
+            let (found, item_count) = with_retry(|| {
+                let response = self.client.get(&url).send().map_err(|e| {
+                    DeployerError::Gitea(format!("Failed to get actions runs: {e}"))
+                })?;
+
+                if !response.status().is_success() {
+                    return Err(DeployerError::Gitea(format!(
+                        "Failed to get actions runs: HTTP {}",
+                        response.status()
+                    )));
+                }
+
+                let data: serde_json::Value = response
+                    .json()
+                    .map_err(|e| DeployerError::Gitea(format!("Failed to parse response: {e}")))?;
+
+                let runs = data
+                    .get("workflow_runs")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                let count = runs.len();
+
+                let matched = runs.iter().find_map(|run| {
+                    let n = run.get("run_number").and_then(|v| v.as_u64())?;
+                    if n != run_number {
+                        return None;
+                    }
+                    let status = run
+                        .get("status")
+                        .and_then(|s| s.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let conclusion = run
+                        .get("conclusion")
+                        .and_then(|c| c.as_str())
+                        .map(|s| s.to_string());
+                    Some(ActionsRunStatus { status, conclusion })
+                });
+
+                Ok((matched, count))
+            })?;
+
+            if found.is_some() {
+                return Ok(found);
+            }
+            // Fewer items than the limit means this was the last page.
+            if item_count < PAGE_LIMIT {
+                return Ok(None);
+            }
+            page += 1;
+        }
     }
 
     pub fn set_status(
@@ -568,6 +702,15 @@ impl GiteaClient for HttpGiteaClient {
     fn get_statuses(&self, sha: &str) -> Result<HashMap<String, CommitStatus>, DeployerError> {
         self.get_statuses(sha)
     }
+
+    fn actions_run_status(
+        &self,
+        owner: &str,
+        repo: &str,
+        run_number: u64,
+    ) -> Result<Option<ActionsRunStatus>, DeployerError> {
+        self.actions_run_status(owner, repo, run_number)
+    }
 }
 
 /// A `GiteaClient` implementation for tests that records every `set_status`
@@ -580,6 +723,19 @@ impl GiteaClient for HttpGiteaClient {
 #[derive(Debug)]
 pub struct RecordingMockGiteaClient {
     calls: std::sync::Arc<std::sync::Mutex<Vec<RecordedStatus>>>,
+    /// Canned outcome returned by `actions_run_status`. Defaults to
+    /// `Status(None)` (no matching run → not running).
+    actions_outcome: std::sync::Arc<std::sync::Mutex<MockActionsOutcome>>,
+}
+
+/// What [`RecordingMockGiteaClient::actions_run_status`] should return.
+#[cfg(test)]
+#[derive(Debug, Clone)]
+pub enum MockActionsOutcome {
+    /// Return `Ok(_)` with this run status (or `None` for "no such run").
+    Status(Option<ActionsRunStatus>),
+    /// Return `Err(_)` to simulate an API/transport failure.
+    Error,
 }
 
 /// One `set_status` call recorded by [`RecordingMockGiteaClient`].
@@ -597,11 +753,19 @@ impl RecordingMockGiteaClient {
     pub fn new() -> Self {
         Self {
             calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            actions_outcome: std::sync::Arc::new(std::sync::Mutex::new(
+                MockActionsOutcome::Status(None),
+            )),
         }
     }
 
     pub fn recorded_calls(&self) -> Vec<RecordedStatus> {
         self.calls.lock().unwrap().clone()
+    }
+
+    /// Configure what `actions_run_status` returns for subsequent calls.
+    pub fn set_actions_outcome(&self, outcome: MockActionsOutcome) {
+        *self.actions_outcome.lock().unwrap() = outcome;
     }
 }
 
@@ -654,6 +818,20 @@ impl GiteaClient for RecordingMockGiteaClient {
         _sha: &str,
     ) -> Result<HashMap<String, CommitStatus>, crate::error::DeployerError> {
         Ok(HashMap::new())
+    }
+
+    fn actions_run_status(
+        &self,
+        _owner: &str,
+        _repo: &str,
+        _run_number: u64,
+    ) -> Result<Option<ActionsRunStatus>, crate::error::DeployerError> {
+        match self.actions_outcome.lock().unwrap().clone() {
+            MockActionsOutcome::Status(s) => Ok(s),
+            MockActionsOutcome::Error => Err(crate::error::DeployerError::Gitea(
+                "simulated actions API failure".to_string(),
+            )),
+        }
     }
 }
 
@@ -829,6 +1007,105 @@ mod tests {
             .get("deploy/node/app")
             .expect("context should be present");
         assert_eq!(s.state, StatusState::Failure);
+    }
+
+    // ── actions_run_status ────────────────────────────────────────────────────
+
+    #[test]
+    fn actions_run_status_returns_active_run() {
+        let (rt, server) = start_mock_server();
+        rt.block_on(async {
+            Mock::given(method("GET"))
+                .and(path_regex(r"/api/v1/repos/.+/.+/actions/runs"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "workflow_runs": [
+                        {"run_number": 41, "status": "completed", "conclusion": "success"},
+                        {"run_number": 42, "status": "in_progress", "conclusion": null}
+                    ]
+                })))
+                .mount(&server)
+                .await;
+        });
+        let (_guard, client) = make_client(&server);
+        let status = client
+            .actions_run_status("test-owner", "test-repo", 42)
+            .expect("request should succeed")
+            .expect("run #42 should be found");
+        assert_eq!(status.status, "in_progress");
+        assert!(status.is_active(), "in_progress run must be active");
+    }
+
+    #[test]
+    fn actions_run_status_returns_completed_run() {
+        let (rt, server) = start_mock_server();
+        rt.block_on(async {
+            Mock::given(method("GET"))
+                .and(path_regex(r"/api/v1/repos/.+/.+/actions/runs"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "workflow_runs": [
+                        {"run_number": 42, "status": "completed", "conclusion": "success"}
+                    ]
+                })))
+                .mount(&server)
+                .await;
+        });
+        let (_guard, client) = make_client(&server);
+        let status = client
+            .actions_run_status("test-owner", "test-repo", 42)
+            .expect("request should succeed")
+            .expect("run #42 should be found");
+        assert_eq!(status.status, "completed");
+        assert_eq!(status.conclusion.as_deref(), Some("success"));
+        assert!(!status.is_active(), "completed run must not be active");
+    }
+
+    #[test]
+    fn actions_run_status_absent_run_returns_none() {
+        let (rt, server) = start_mock_server();
+        rt.block_on(async {
+            Mock::given(method("GET"))
+                .and(path_regex(r"/api/v1/repos/.+/.+/actions/runs"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "workflow_runs": [
+                        {"run_number": 99, "status": "completed", "conclusion": "success"}
+                    ]
+                })))
+                .mount(&server)
+                .await;
+        });
+        let (_guard, client) = make_client(&server);
+        let status = client
+            .actions_run_status("test-owner", "test-repo", 42)
+            .expect("request should succeed");
+        assert!(status.is_none(), "an absent run number must yield None");
+    }
+
+    #[test]
+    fn actions_run_status_routes_to_given_repo() {
+        // The client's config is owner "test-owner" / repo "test-repo", but the
+        // mock ONLY matches the lock's repo path. A 200 response therefore proves
+        // the query was routed to the passed owner/repo, not the client config.
+        let (rt, server) = start_mock_server();
+        rt.block_on(async {
+            Mock::given(method("GET"))
+                .and(path("/api/v1/repos/lockowner/lockrepo/actions/runs"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "workflow_runs": [
+                        {"run_number": 7, "status": "in_progress", "conclusion": null}
+                    ]
+                })))
+                .expect(1)
+                .mount(&server)
+                .await;
+        });
+        let (_guard, client) = make_client(&server);
+        let status = client
+            .actions_run_status("lockowner", "lockrepo", 7)
+            .expect("request should succeed")
+            .expect("run #7 should be found at the lock's repo");
+        assert!(status.is_active());
+        // wiremock asserts .expect(1) on the lockowner/lockrepo path when the
+        // server drops — i.e. the request did NOT go to test-owner/test-repo.
     }
 
     #[test]
