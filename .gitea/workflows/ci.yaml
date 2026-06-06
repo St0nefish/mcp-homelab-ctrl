@@ -45,18 +45,29 @@ jobs:
         with:
           fetch-depth: 0
       - name: Check version bump for functional changes
+        shell: bash
         run: |
-          BASE="${{ github.event.pull_request.base.sha }}"
+          set -uo pipefail
+          BASE_SHA="${{ github.event.pull_request.base.sha }}"
           HEAD="${{ github.event.pull_request.head.sha }}"
+          if [ -z "${BASE_SHA}" ] || ! git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
+            git fetch --quiet origin master 2>/dev/null || true
+            BASE_SHA=$(git rev-parse FETCH_HEAD 2>/dev/null || git rev-parse origin/master 2>/dev/null || echo "")
+          fi
 
-          FUNCTIONAL=$(git diff --name-only "${BASE}..${HEAD}" -- \
-            ':!*.md' \
-            ':!.gitea/' \
-            ':!.claude/' \
-            ':!LICENSE' \
-            ':!Cargo.lock' \
-            ':!.gitignore' \
-            | wc -l)
+          if [ -z "${BASE_SHA}" ] || ! git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
+            echo "Cannot determine base SHA; treating as functional change (fail-safe)"
+            FUNCTIONAL=1
+          else
+            FUNCTIONAL=$(git diff --name-only "${BASE_SHA}..${HEAD}" -- \
+              ':!*.md' \
+              ':!.gitea/' \
+              ':!.claude/' \
+              ':!LICENSE' \
+              ':!Cargo.lock' \
+              ':!.gitignore' \
+              | wc -l)
+          fi
 
           if [ "${FUNCTIONAL}" -eq 0 ]; then
             echo "No functional changes, version bump not required"
@@ -84,8 +95,16 @@ jobs:
         env:
           CI_TOKEN: ${{ secrets.CI_TOKEN }}
           MERGE_URL: ${{ github.server_url }}/api/v1/repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/merge
+        shell: bash
         run: |
-          curl -sf -X POST -H "Authorization: token ${CI_TOKEN}" -H "Content-Type: application/json" -d '{"Do":"merge","delete_branch_after_merge":true}' "${MERGE_URL}"
+          for attempt in 1 2 3 4 5; do
+            HTTP_CODE=$(curl -s -o /tmp/merge_response -w '%{http_code}' -X POST -H "Authorization: token ${CI_TOKEN}" -H "Content-Type: application/json" -d '{"Do":"merge","delete_branch_after_merge":true}' "${MERGE_URL}")
+            if [ "$HTTP_CODE" -ge 200 ] && [ "$HTTP_CODE" -lt 300 ]; then echo "Merge succeeded (attempt ${attempt})"; exit 0; fi
+            if [ "$HTTP_CODE" = "405" ] && grep -q "already merged" /tmp/merge_response; then echo "PR already merged"; exit 0; fi
+            echo "Attempt ${attempt}: not ready (HTTP ${HTTP_CODE}):"; cat /tmp/merge_response; echo
+            sleep $((attempt * 5))
+          done
+          echo "Merge failed after retries (last HTTP ${HTTP_CODE})"; exit 1
 
   auto-tag:
     needs: test
