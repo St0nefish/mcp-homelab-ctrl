@@ -1,1 +1,5 @@
 /target
+# Cargo.lock is committed for workspace binaries
+
+# Local Claude Code config
+/.claude/

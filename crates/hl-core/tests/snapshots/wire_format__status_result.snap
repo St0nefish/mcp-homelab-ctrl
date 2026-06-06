@@ -1,0 +1,35 @@
+---
+source: crates/hl-core/tests/wire_format.rs
+expression: resp
+---
+{
+  "nodes": [
+    {
+      "node": "charlie",
+      "reachable": true,
+      "containers": [
+        {
+          "name": "jellyfin",
+          "image": "jellyfin/jellyfin:latest",
+          "state": "running",
+          "status": "Up 3 days (healthy)",
+          "ports": [
+            "8096/tcp"
+          ]
+        },
+        {
+          "name": "traefik",
+          "image": "traefik:v3",
+          "state": "running",
+          "status": "Up 5 days",
+          "ports": []
+        }
+      ]
+    },
+    {
+      "node": "offline-node",
+      "reachable": false,
+      "error": "ssh: connect timeout"
+    }
+  ]
+}

@@ -1,0 +1,18 @@
+pub mod error;
+pub mod types;
+
+// Wave 2 — core infrastructure
+pub mod config;
+pub mod git;
+pub mod gitea;
+pub mod inventory;
+pub mod ssh;
+
+// Wave 3 — feature modules
+pub mod changelog;
+pub mod compose_read;
+pub mod discovery;
+pub mod lock;
+pub mod logs;
+
+pub use error::{HlError, Result, SshError};

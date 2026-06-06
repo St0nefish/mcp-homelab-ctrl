@@ -1,0 +1,24 @@
+[package]
+name    = "hl-core"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+serde         = { workspace = true }
+serde_json    = { workspace = true }
+thiserror     = { workspace = true }
+tokio         = { workspace = true }
+async-trait   = { workspace = true }
+serde_yaml_ng = { workspace = true }
+indexmap      = { workspace = true }
+sha2          = { workspace = true }
+shlex         = { workspace = true }
+reqwest       = { workspace = true }
+chrono        = { workspace = true }
+regex         = { workspace = true }
+futures       = { workspace = true }
+tracing       = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+insta    = { workspace = true }

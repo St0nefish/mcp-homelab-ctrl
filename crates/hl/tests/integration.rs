@@ -1,0 +1,227 @@
+//! Integration tests for the `hl` binary.
+//!
+//! These tests require a live homelab environment (real SSH connectivity) and the
+//! `homelab-admin` data repository. They are all marked `#[ignore]` and must be
+//! run explicitly:
+//!
+//! ```text
+//! HL_DATA_REPO=/path/to/homelab-admin cargo test -p hl --test integration -- --ignored
+//! ```
+//!
+//! Environment variables used:
+//! - `HL_DATA_REPO` — path to the `homelab-admin` working tree (required; tests are skipped if absent)
+//! - `HL_TEST_SERVICE` — service name for `which`/`status` probes (default: `traefik`)
+//! - `HL_SSH_USER` — SSH login user (default: `deploy`)
+
+use std::process::Command;
+
+/// Return the path to the compiled `hl` binary.
+fn hl_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_hl")
+}
+
+/// Return the value of `HL_DATA_REPO`, or `None` if unset.
+fn data_repo() -> Option<String> {
+    std::env::var("HL_DATA_REPO").ok()
+}
+
+/// Return the test service name (default `traefik`).
+fn test_service() -> String {
+    std::env::var("HL_TEST_SERVICE").unwrap_or_else(|_| "traefik".to_string())
+}
+
+/// Build a `Command` for `hl` with `HL_DATA_REPO` set.
+fn hl_cmd(data_repo: &str) -> Command {
+    let mut cmd = Command::new(hl_bin());
+    cmd.env("HL_DATA_REPO", data_repo);
+    cmd
+}
+
+// ---------------------------------------------------------------------------
+// nodes — inventory listing
+// ---------------------------------------------------------------------------
+
+/// Run `hl --output json nodes`, verify exit 0 and a non-empty `nodes` array.
+///
+/// Requires: `HL_DATA_REPO` set to a valid `homelab-admin` clone.
+#[test]
+#[ignore]
+fn nodes_lists_inventory() {
+    let repo = match data_repo() {
+        Some(r) => r,
+        None => {
+            eprintln!("HL_DATA_REPO not set — skipping nodes_lists_inventory");
+            return;
+        }
+    };
+
+    let output = hl_cmd(&repo)
+        .args(["--output", "json", "nodes"])
+        .output()
+        .expect("failed to spawn hl");
+
+    assert!(
+        output.status.success(),
+        "hl nodes exited non-zero: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let json: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("stdout must be valid JSON");
+
+    let nodes = json
+        .get("nodes")
+        .and_then(|n| n.as_array())
+        .expect("JSON must have a 'nodes' array");
+
+    assert!(
+        !nodes.is_empty(),
+        "inventory must contain at least one node"
+    );
+
+    // Each node must have at minimum a 'name' and 'ssh_host'.
+    for n in nodes {
+        assert!(n.get("name").is_some(), "node missing 'name': {n}");
+        assert!(n.get("ssh_host").is_some(), "node missing 'ssh_host': {n}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// which — service discovery
+// ---------------------------------------------------------------------------
+
+/// Run `hl which <SVC>` against a live inventory node.
+///
+/// Requires:
+/// - `HL_DATA_REPO` — inventory with real nodes
+/// - `HL_TEST_SERVICE` — name of a service known to be running (default: `traefik`)
+/// - Live SSH connectivity to at least one node
+#[test]
+#[ignore]
+fn which_finds_service() {
+    let repo = match data_repo() {
+        Some(r) => r,
+        None => {
+            eprintln!("HL_DATA_REPO not set — skipping which_finds_service");
+            return;
+        }
+    };
+    let service = test_service();
+
+    let output = hl_cmd(&repo)
+        .args(["--output", "json", "which", &service])
+        .output()
+        .expect("failed to spawn hl");
+
+    assert!(
+        output.status.success(),
+        "hl which {service} exited non-zero: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let json: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("stdout must be valid JSON");
+
+    assert_eq!(
+        json.get("query").and_then(|q| q.as_str()),
+        Some(service.as_str()),
+        "query field must match the requested service"
+    );
+
+    let matches = json
+        .get("matches")
+        .and_then(|m| m.as_array())
+        .expect("JSON must have a 'matches' array");
+
+    assert!(
+        !matches.is_empty(),
+        "which must find at least one match for service '{service}'"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// status — node reachability
+// ---------------------------------------------------------------------------
+
+/// Run `hl --output json status` and verify at least one node reports `reachable: true`.
+///
+/// Requires:
+/// - `HL_DATA_REPO` — inventory with real nodes
+/// - Live SSH connectivity to at least one node
+#[test]
+#[ignore]
+fn status_reaches_a_node() {
+    let repo = match data_repo() {
+        Some(r) => r,
+        None => {
+            eprintln!("HL_DATA_REPO not set — skipping status_reaches_a_node");
+            return;
+        }
+    };
+
+    let output = hl_cmd(&repo)
+        .args(["--output", "json", "status"])
+        .output()
+        .expect("failed to spawn hl");
+
+    assert!(
+        output.status.success(),
+        "hl status exited non-zero: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let json: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("stdout must be valid JSON");
+
+    let nodes = json
+        .get("nodes")
+        .and_then(|n| n.as_array())
+        .expect("JSON must have a 'nodes' array");
+
+    let reachable_count = nodes
+        .iter()
+        .filter(|n| {
+            n.get("reachable")
+                .and_then(|r| r.as_bool())
+                .unwrap_or(false)
+        })
+        .count();
+
+    assert!(
+        reachable_count > 0,
+        "at least one node must be reachable; got nodes: {nodes:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// changelog validate — structural correctness of changes/
+// ---------------------------------------------------------------------------
+
+/// Run `hl changelog validate` against the real `changes/` directory.
+///
+/// Requires:
+/// - `HL_DATA_REPO` pointing at a valid `homelab-admin` clone with a `changes/`
+///   directory containing well-formed entries.
+#[test]
+#[ignore]
+fn changelog_validate_passes() {
+    let repo = match data_repo() {
+        Some(r) => r,
+        None => {
+            eprintln!("HL_DATA_REPO not set — skipping changelog_validate_passes");
+            return;
+        }
+    };
+
+    let output = hl_cmd(&repo)
+        .args(["changelog", "validate"])
+        .output()
+        .expect("failed to spawn hl");
+
+    assert!(
+        output.status.success(),
+        "hl changelog validate exited non-zero.\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}

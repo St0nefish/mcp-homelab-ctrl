@@ -1,6 +1,6 @@
 # homelab-ctl — Design
 
-**Status:** v1 implemented · containerization pending
+**Status:** Draft · pre-implementation
 **Last updated:** 2026-06-02
 **Scope:** the `hl` CLI and the MCP server(s) — the homelab control plane.
 **Supersedes:** the shell-based `homelab-admin` repo (`hl` scripts + skills),
@@ -64,54 +64,46 @@ flat compose service like everything else, **not** a bare-host process. Own ZFS
 dataset `store/docker/data/homelab-ctl-mcp`; the deployment `compose.yaml` lives
 on alpha's share (the deployed state), per the homelab model.
 
-- **Network:** internal-only **Streamable HTTP** (SSE is deprecated), **never
-  internet-exposed** — behind alpha's Traefik under an internal name (e.g.
-  `mcp.alpha.example.org`, HAProxy-fronted, internal DNS only; tailnet/LAN
-  reachable).
+- **Network:** internal-only HTTP/SSE, **never internet-exposed** — behind
+  alpha's Traefik under an internal name (e.g. `mcp.alpha.example.org`,
+  HAProxy-fronted, internal DNS only; tailnet/LAN reachable).
 - **Packaging:** the `homelab-ctl` repo holds the source + Dockerfile; CI builds
   and pushes the image to the Gitea registry; alpha's compose pulls it.
 
-### 3.1 How it reaches nodes — SSH-first, as `deployer`
+### 3.1 How it reaches nodes — SSH-first, as `deploy`
 
 The container uses **no docker contexts and no path-equivalent bind mounts**. It
-runs ops **on the node over SSH** — `ssh deployer@<node> 'docker compose -f
-<path> <op>'` — reading the compose file where it already lives on the node.
-This mirrors homelab-deployer, needs no local copy of the file (so no mounts),
-and lifecycle verbs (`restart`/`start`/`stop`) don't even need the file (they
-act by container name).
-
-`hl-core` connects as the **per-node `ssh_user`** from `nodes.yaml` by default.
-This is overridable for all nodes via the `HL_SSH_USER` env var — the deployed
-container sets `HL_SSH_USER=deployer`. Host-key checking policy is
-`KnownHosts::Add` (accept-new: pins on first connect, rejects changed keys).
+runs ops **on the node over SSH** — `ssh deploy@<node> 'docker compose -f <path>
+<op>'` — reading the compose file where it already lives on the node. This
+mirrors homelab-deployer, needs no local copy of the file (so no mounts), and
+lifecycle verbs (`restart`/`start`/`stop`) don't even need the file (they act by
+container name).
 
 What the container holds (the standing credentials of §6.5):
 
-- the shared **`deployer` SSH key** (§3.2) — its standing node access;
+- the shared **`deploy` SSH key** (§3.2) — its standing node access;
 - a **scoped git push credential** for changelog landing (§7);
 - **server-side secrets:** the base-auth token and the **TOTP shared secret**
   (held to *verify* codes — the same seed 1Password generates from);
 - **policy config:** the per-op `auth_policy`/`require_reason` table and window
   timers (TOOLS.md §Configuration).
 
-No NFS mounts, no docker contexts, no socket bind — just SSH out as `deployer`.
+No NFS mounts, no docker contexts, no socket bind — just SSH out as `deploy`.
 
-### 3.2 Remote node identity — reuse homelab-deployer's `deployer`
+### 3.2 Remote node identity — reuse homelab-deployer's `deploy`
 
-homelab-ctl authenticates to nodes as the **`deployer` user** already
-provisioned by **homelab-deployer** (Ansible; in the `docker` group, so
-`docker compose` needs no sudo), using the **same `homelab-deploy` SSH key**.
-No new account or key — host comes from inventory (`nodes.yaml` `ssh_host`),
-user is the per-node `ssh_user` (defaulting to `deployer` in the container via
-`HL_SSH_USER=deployer`).
+homelab-ctl authenticates to nodes as the **`deploy` user** already provisioned
+by **homelab-deployer** (Ansible; in the `docker` group, so `docker compose`
+needs no sudo), using the **same `homelab-deploy` SSH key**. No new account or
+key — host comes from inventory (`nodes.yaml` `ssh_host`), user is `deploy`.
 
 - **Single shared key** today (matching the deployer). **Cert-per-node** stays a
   future option for both tools at no code cost — a per-node `IdentityFile` in the
-  container's `ssh_config` plus N keys; the tool only runs `ssh deployer@<node> …`
+  container's `ssh_config` plus N keys; the tool only runs `ssh deploy@<node> …`
   and lets ssh select the identity.
 - The key mounts as a container secret (the §6.5 standing credential).
   Provisioning is already handled by the deployer's Ansible (pubkey in
-  `~deployer/.ssh/authorized_keys`).
+  `~deploy/.ssh/authorized_keys`).
 
 ### 3.3 Relationship to homelab-deployer
 
@@ -126,8 +118,8 @@ file at the node path:
   path.
 
 File changes flow through the deployer; image-refresh, lifecycle, observation,
-and changelog flow through homelab-ctl. They share the `deployer` identity
-(§3.2) and coordinate via a **colocated lock mutex** at `<docker_root>/<service>/`
+and changelog flow through homelab-ctl. They share the `deploy` identity (§3.2)
+and coordinate via a **colocated lock mutex** at `<docker_root>/<service>/`
 that both acquire/respect (homelab-ctl folds the check into the same SSH call) —
 reworked from the deployer's `/tmp` lock; tracked in `infra-tracker#145`.
 
@@ -159,10 +151,6 @@ Gated only by base server auth (§6.1). No OTP.
   `docker ps`-class read; **no generic docker passthrough**).
 - `status` — multi-node container listing.
 - `nodes` — static inventory (from `nodes.yaml`).
-- `logs` — tail a service's container logs (hard-capped line count).
-- `compose_read` — read a service's compose file or a targeted block/line range;
-  **refuses `.env` and `*.env` files**; `compose_path` is derived from the
-  container's `com.docker.compose.project.config_files` label (authoritative).
 - `changelog_list` — read/filter the changelog.
 - `changelog_add` — **a git write, not an infra mutation** → low-risk, so it
   lives in the base tier. Schema-enforced by the tool, append-only,
@@ -243,7 +231,7 @@ available on no-`op` hosts so paste-to-write works.
 - Internal-only, tailnet/LAN, **never internet-exposed**; whole server is
   authed.
 - The **MCP container** holds standing write-capable docker access to all nodes
-  (the shared `deployer` SSH key, required to *execute* writes), plus the
+  (the shared `deploy` SSH key, required to *execute* writes), plus the
   base-auth token and the TOTP verifier seed. The auth layer gates *callers*,
   not the container's own capability — so a compromise of the container **from
   inside the tailnet** yields that access (and the seed to mint OTPs, though by
@@ -259,33 +247,36 @@ available on no-`op` hosts so paste-to-write works.
 
 - Carried over from `homelab-admin`'s model: **file-per-entry**, YAML
   frontmatter (`date`, `summary`, optional `nodes`/`tags`/`issues`), optional
-  body. No monolithic `CHANGELOG.md`. Logic lives in `hl-core`, shared by the
-  CLI and the MCP server.
-- **v1 is write-only:** `changelog_add` validates schema + node names, then
-  writes the entry file to disk — it does **not** commit or push. Commits are
-  the user's call; the established convention is that `changelog_add` produces
-  the file, the human (or a subsequent step) commits. Returns
-  `{ "file": "...", "landed": false, "via": "write-only" }`.
-- **Deferred (v2+):** PR+auto-merge landing (branch → PR → auto-merge, respects
-  branch protection, ~45s to land) vs direct-to-`master` with a scoped bot key.
-  A scoped git credential on the alpha host will be needed when that lands.
+  body. No monolithic `CHANGELOG.md`.
+- `changelog_add` validates schema + node names (logic lives in `hl-core`,
+  shared by the CLI and the MCP), writes the entry, commits, and **pushes to
+  git** — append-only and git-tracked, so a bad entry is revertible rather than
+  gate-reviewed.
+- Needs a **scoped git credential** on the alpha MCP host to push.
+- **Open:** write path — reuse branch → PR → auto-merge (respects branch
+  protection, ~45s to land) vs direct-to-`master` with a scoped bot key
+  (simpler, requires loosening protection for the bot). Leaning PR+auto-merge.
 
 ---
 
 ## 8. Build phasing
 
 1. **v1** — `hl-core` + the read tools + `changelog_*` (base-auth only).
-   **Done.** Built in three phases: walking skeleton → tool implementation →
-   live validation + adversarial review + hardening. 102 tests. No shim —
-   `hl-core` was built first (§9).
-2. **Containerization / CI** — Dockerfile, Gitea CI, alpha `compose.yaml` deploy.
-   Next phase.
-3. **v2 (fast-follow)** — the OTP-gated `homelab_compose` write tool (bounded
+   Immediately useful cross-repo.
+2. **v2 (fast-follow)** — the OTP-gated `homelab_compose` write tool (bounded
    `operation` enum, per-op `auth_policy`, sliding window, `reason`
    auto-changelog).
 
-All phases deploy as the **alpha container** (§3) — image built by CI to the
-Gitea registry, pulled by alpha's `compose.yaml`.
+Both phases deploy as the **alpha container** (§3) — image built by CI to the
+Gitea registry, pulled by alpha's `compose.yaml`. (A v1 non-Rust shim, if
+chosen below, is containerized the same way.)
+
+**Open — v1 speed vs purity:** ship a temporary non-Rust MCP shim over the
+existing shell `hl` to get cross-repo value in days (an *external* shim, not
+`rust → shell → rust`), or build `hl-core` first and avoid any throwaway. The
+shared-library target architecture (§2) is fixed regardless; this is only about
+the interim. Leaning toward building `hl-core` first given the distaste for
+bridges, but the shim is on the table if speed matters more.
 
 ---
 
@@ -303,31 +294,21 @@ Scoped to `homelab-ctl`. (Dev-host/transport decisions live in the `devbox` doc.
 | Per-op auth | configurable `auth_policy` — `window` vs `fresh` (`down`=`fresh`) | one gate for all writes (under-gates `down`, over-gates `restart`) |
 | Changelog coupling | optional `reason` on a write auto-logs it | separate mandatory `changelog_add` step (the cross-machine seam) |
 | Window shape | sliding (idle TTL) + absolute cap, both configurable | fixed window (interrupts legit chains); pure sliding (runs forever) |
-| Node connection | SSH-exec as per-node `ssh_user` (default `deployer` in container via `HL_SSH_USER`); no mounts, no contexts | docker contexts + path-equivalence bind mounts (extra container config; reimplements what the deployer already does) |
-| Deployer integration | producer/consumer of the in-place file; shared `deployer` user + colocated lock mutex (#145) | duplicate deploy paths; competing source-of-truth |
-| `compose_path` source | Compose project label (`com.docker.compose.project.config_files`) | `<docker_root>/<service>/compose.yaml` dir+name convention (wrong for real multi-container projects) |
-| Changelog v1 write | write-only — validates + writes entry file; does NOT commit/push (commits are the user's call) | auto-commit/push (commits are the user's call; landing deferred to v2+) |
-| SSH host-key policy | `KnownHosts::Add` — accept-new: pin on first connect, reject changed keys | `KnownHosts::Accept` (accept any key on every connect — no MITM protection) |
-| MCP auth | constant-time token comparison; binds `0.0.0.0` only when `HOMELAB_MCP_TOKEN` is set, else loopback + error-log (fail closed) | static bearer without constant-time compare (timing oracle); open bind without token |
-| MCP transport | Streamable HTTP (rmcp 1.7) | SSE (deprecated) |
-| v1 implementation | built `hl-core` first — no shim | temporary non-Rust shim over existing shell `hl` (throwaway bridge) |
+| Node connection | SSH-exec as homelab-deployer's `deploy` user (no mounts, no contexts) | docker contexts + path-equivalence bind mounts (extra container config; reimplements what the deployer already does) |
+| Deployer integration | producer/consumer of the in-place file; shared `deploy` user + colocated lock mutex (#145) | duplicate deploy paths; competing source-of-truth |
 
 ---
 
 ## 10. Open questions
 
-- Tool inventory in [`TOOLS.md`](TOOLS.md); remaining per-tool choices tracked
-  in its "Open choices" section.
-- ~~v1 interim: Rust `hl-core` first vs non-Rust shim~~ — **resolved:** built
-  `hl-core` first, no shim (§9).
-- ~~Changelog write path: PR+auto-merge vs direct~~ — **resolved for v1:**
-  write-only; PR+auto-merge landing deferred to v2+ (§9).
-- ~~Transport: SSE vs Streamable HTTP~~ — **resolved:** Streamable HTTP (§9).
-- Scoped git credential for the MCP host (Gitea user key vs deploy keys) —
-  needed when changelog auto-landing lands in v2+.
+- Tool inventory drafted in [`TOOLS.md`](TOOLS.md); remaining per-tool choices
+  tracked in its "Open choices" section.
+- v1 interim: Rust `hl-core` first vs temporary non-Rust shim (§8).
+- Changelog write path: PR+auto-merge vs direct + scoped bot key.
+- Scoped git credential for the MCP host (Gitea user key vs deploy keys).
+- Transport specifics: SSE vs streamable HTTP; internal hostname; TLS wiring.
 - 1Password auto-lock timeout value (~10 min) and whether to enforce as policy.
-- Whether to ship the read/write endpoint split as polish (hiding write tools
-  from machines that won't use them) — deferred, not a security boundary (§6.4).
+- Whether to ship the read/write endpoint split as polish in v1 or skip it.
 
 ---
 

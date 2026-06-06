@@ -1,0 +1,33 @@
+---
+source: crates/hl-core/tests/wire_format.rs
+expression: resp
+---
+{
+  "count": 2,
+  "entries": [
+    {
+      "file": "changes/2026-05-30-jellyfin-upgrade.md",
+      "date": "2026-05-30",
+      "summary": "Upgraded Jellyfin to 10.9",
+      "nodes": [
+        "charlie"
+      ],
+      "tags": [
+        "jellyfin",
+        "upgrade"
+      ],
+      "issues": [
+        42,
+        43
+      ]
+    },
+    {
+      "file": "changes/2026-06-01-traefik-config.md",
+      "date": "2026-06-01",
+      "summary": "Tweaked Traefik TLS config",
+      "nodes": [],
+      "tags": [],
+      "issues": []
+    }
+  ]
+}
