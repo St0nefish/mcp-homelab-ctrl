@@ -89,8 +89,8 @@ For local development against a remote QEMU host (e.g., charlie), use the conven
 ```bash
 VM_HOST_ADDR="charlie-deployer"
 VM_HOST_USER="deployer"
-VM_IMAGE_DIR="/scratch/qemu/images"
-VM_RUN_DIR="/fast/qemu/transient"
+VM_IMAGE_DIR="/scratch/vms/images"
+VM_RUN_DIR="/fast/vms/transient"
 VM_BRIDGE="br-ci0"
 VM_GUEST_ADDR="charlie-deployer"
 VM_QEMU_FWD_PORT="29999"
