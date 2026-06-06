@@ -23,6 +23,10 @@ futures      = "0.3"
 tracing      = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 indexmap     = { version = "2",    features = ["serde"] }
+async-trait  = "0.1"
+
+# dev-only
+tempfile     = "3"
 
 [profile.release]
 opt-level     = 3

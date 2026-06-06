@@ -45,6 +45,8 @@ pub enum HlError {
     Io(#[from] std::io::Error),
     #[error("gitea: {0}")]
     Gitea(String),
+    #[error("git: {0}")]
+    Git(String),
     #[error("config: {0}")]
     Config(String),
 }
