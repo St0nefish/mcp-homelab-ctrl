@@ -103,6 +103,6 @@ jobs:
             git config user.name "Gitea CI"
             git config user.email "ci@example.org"
             git tag "${VERSION}"
-            git push "https://stonefish:${{ secrets.GIT_PUSH_TOKEN }}@${{ env.REGISTRY }}/${{ github.repository }}.git" "${VERSION}"
+            git push "https://oauth2:${{ secrets.GIT_PUSH_TOKEN }}@${{ env.REGISTRY }}/${{ github.repository }}.git" "${VERSION}"
             echo "Pushed git tag ${VERSION}"
           fi
