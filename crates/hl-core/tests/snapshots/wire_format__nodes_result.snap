@@ -1,0 +1,35 @@
+---
+source: crates/hl-core/tests/wire_format.rs
+expression: resp
+---
+{
+  "nodes": [
+    {
+      "name": "charlie",
+      "context": "charlie",
+      "ssh_host": "charlie.lan",
+      "ssh_user": "deploy",
+      "ssh_aliases": [
+        "10.0.0.10"
+      ],
+      "docker_root": "/fast/docker",
+      "zfs": true,
+      "roles": [
+        "media",
+        "storage"
+      ],
+      "enabled": true
+    },
+    {
+      "name": "gateway",
+      "ssh_host": "gateway.lan",
+      "ssh_user": "admin",
+      "ssh_aliases": [],
+      "zfs": false,
+      "roles": [
+        "firewall"
+      ],
+      "enabled": true
+    }
+  ]
+}

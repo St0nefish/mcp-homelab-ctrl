@@ -27,9 +27,11 @@ async-trait  = "0.1"
 
 axum         = "0.8"
 schemars     = "1"
+subtle       = "2"
 
 # dev-only
 tempfile     = "3"
+insta        = { version = "1", features = ["json"] }
 
 [profile.release]
 opt-level     = 3

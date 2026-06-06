@@ -10,13 +10,14 @@
 //! | Variable | Default | Notes |
 //! |---|---|---|
 //! | `HL_DATA_REPO` | `$HOME/homelab-admin` | Path to `homelab-admin` clone |
-//! | `DEPLOY_USER` | `deploy` | SSH login user |
+//! | `HL_SSH_USER` | `deploy` | SSH login user (DESIGN §3.1) |
 //! | `SSH_IDENTITY_FILE` | _(none)_ | Optional `-i` key path |
 //! | `LOG_TAIL_MAX` | `500` | Hard cap for `homelab_logs` |
 //! | `SSH_CONNECT_TIMEOUT` | `30` | `ConnectTimeout` (seconds) |
 //! | `SSH_ALIVE_INTERVAL` | `15` | `ServerAliveInterval` (seconds) |
 //! | `SSH_ALIVE_COUNT` | `3` | `ServerAliveCountMax` |
 //! | `SSH_CONTROL_PERSIST` | `60` | `ControlPersist` (seconds) |
+//! | `SSH_STRICT_HOST_CHECKING` | `false` | `true` → strict; `false` → accept-new (DESIGN §9) |
 //! | `GITEA_URL` | _(none)_ | All four must be set or none |
 //! | `GITEA_OWNER` | _(none)_ | |
 //! | `GITEA_REPO` | _(none)_ | |
@@ -38,7 +39,7 @@ use crate::ssh::SshOpts;
 pub struct Config {
     /// Path to the `homelab-admin` clone / checkout.
     pub data_root: PathBuf,
-    /// SSH login user (default `"deploy"`).
+    /// SSH login user (default `"deploy"`).  Set via `HL_SSH_USER` (DESIGN §3.1).
     pub deploy_user: String,
     /// Optional path to an SSH identity file.
     pub identity_file: Option<PathBuf>,
@@ -52,6 +53,9 @@ pub struct Config {
     pub server_alive_count_max: u32,
     /// `ControlPersist` in seconds (default 60).
     pub control_persist: u32,
+    /// When `true`, enforce strict host-key checking; when `false` (default,
+    /// DESIGN §9), use `StrictHostKeyChecking=accept-new`.
+    pub strict_host_checking: bool,
     /// Gitea coordinates for changelog PR landing.  `None` when `GITEA_*`
     /// environment variables are absent (read-only CLI use).
     pub gitea: Option<GiteaConfig>,
@@ -72,6 +76,8 @@ impl Config {
             server_alive_interval: 15,
             server_alive_count_max: 3,
             control_persist: 60,
+            // DESIGN §9: accept-new by default.
+            strict_host_checking: false,
             gitea: None,
         }
     }
@@ -101,7 +107,8 @@ impl Config {
         };
 
         // ── deploy_user ───────────────────────────────────────────────────────
-        let deploy_user = get("DEPLOY_USER").unwrap_or_else(|| "deploy".to_string());
+        // DESIGN §3.1: the container sets HL_SSH_USER.
+        let deploy_user = get("HL_SSH_USER").unwrap_or_else(|| "deploy".to_string());
 
         // ── identity_file ─────────────────────────────────────────────────────
         let identity_file = get("SSH_IDENTITY_FILE").map(PathBuf::from);
@@ -116,6 +123,14 @@ impl Config {
         let server_alive_count_max = parse_u32_opt(get("SSH_ALIVE_COUNT"), "SSH_ALIVE_COUNT", 3)?;
         let control_persist = parse_u32_opt(get("SSH_CONTROL_PERSIST"), "SSH_CONTROL_PERSIST", 60)?;
 
+        // ── strict_host_checking ──────────────────────────────────────────────
+        // DESIGN §9: default is false (accept-new).  Set SSH_STRICT_HOST_CHECKING=true
+        // to enforce strict checking.
+        let strict_host_checking = get("SSH_STRICT_HOST_CHECKING")
+            .as_deref()
+            .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+            .unwrap_or(false);
+
         // ── Gitea ─────────────────────────────────────────────────────────────
         let gitea = build_gitea_config(&get)?;
 
@@ -128,6 +143,7 @@ impl Config {
             server_alive_interval,
             server_alive_count_max,
             control_persist,
+            strict_host_checking,
             gitea,
         })
     }
@@ -148,8 +164,9 @@ impl Config {
 
     /// Build an [`SshOpts`] from this config's SSH fields.
     ///
-    /// `strict_host_checking` is always `true` — the control plane only
-    /// connects to known hosts whose keys are already in `known_hosts`.
+    /// `strict_host_checking` mirrors `Config::strict_host_checking`; the
+    /// default is `false` so deploy connections use `StrictHostKeyChecking=accept-new`
+    /// (DESIGN §9).  Override via `SSH_STRICT_HOST_CHECKING=true`.
     pub fn ssh_opts(&self) -> SshOpts {
         SshOpts {
             identity_file: self.identity_file.clone(),
@@ -157,7 +174,7 @@ impl Config {
             server_alive_interval: self.server_alive_interval,
             server_alive_count_max: self.server_alive_count_max,
             control_persist: self.control_persist,
-            strict_host_checking: true,
+            strict_host_checking: self.strict_host_checking,
         }
     }
 
@@ -279,7 +296,8 @@ mod tests {
         assert_eq!(opts.server_alive_interval, 15);
         assert_eq!(opts.server_alive_count_max, 3);
         assert_eq!(opts.control_persist, 60);
-        assert!(opts.strict_host_checking);
+        // DESIGN §9: default is accept-new (false), not strict.
+        assert!(!opts.strict_host_checking);
         assert!(opts.identity_file.is_none());
     }
 
@@ -467,11 +485,42 @@ mod tests {
         );
     }
 
-    // ── ssh_opts always sets strict_host_checking = true ─────────────────────
+    // ── ssh_opts: default is accept-new (false), override via env ────────────
 
     #[test]
-    fn ssh_opts_strict_host_checking_always_true() {
+    fn ssh_opts_strict_host_checking_default_false() {
         let cfg = Config::with_data_root("/srv/homelab-admin");
+        // DESIGN §9: default is accept-new.
+        assert!(!cfg.ssh_opts().strict_host_checking);
+    }
+
+    #[test]
+    fn from_getter_strict_host_checking_override_true() {
+        let map = HashMap::from([
+            ("HL_DATA_REPO", "/data/homelab-admin"),
+            ("SSH_STRICT_HOST_CHECKING", "true"),
+        ]);
+        let cfg = Config::from_getter(map_getter(map)).expect("should succeed");
         assert!(cfg.ssh_opts().strict_host_checking);
+    }
+
+    #[test]
+    fn from_getter_strict_host_checking_override_false_explicit() {
+        let map = HashMap::from([
+            ("HL_DATA_REPO", "/data/homelab-admin"),
+            ("SSH_STRICT_HOST_CHECKING", "false"),
+        ]);
+        let cfg = Config::from_getter(map_getter(map)).expect("should succeed");
+        assert!(!cfg.ssh_opts().strict_host_checking);
+    }
+
+    #[test]
+    fn from_getter_hl_ssh_user_overrides_default() {
+        let map = HashMap::from([
+            ("HL_DATA_REPO", "/data/homelab-admin"),
+            ("HL_SSH_USER", "admin"),
+        ]);
+        let cfg = Config::from_getter(map_getter(map)).expect("should succeed");
+        assert_eq!(cfg.deploy_user, "admin");
     }
 }

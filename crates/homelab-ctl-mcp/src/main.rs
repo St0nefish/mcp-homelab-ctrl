@@ -1,10 +1,15 @@
 //! `homelab-ctl-mcp` — MCP server exposing the v1 `hl-core` tool surface.
 //!
-//! # Auth
-//! Every request must carry `Authorization: Bearer <MCP_AUTH_TOKEN>`. The
-//! token is read from the environment at startup; the server refuses to start
-//! if the variable is absent.  A Tower middleware layer performs the check
-//! before any request reaches the MCP service.
+//! # Auth (DESIGN §9)
+//! The token is read from `HOMELAB_MCP_TOKEN` at startup.
+//!
+//! * When **set**: the server binds `0.0.0.0` (or `MCP_BIND`) and requires the
+//!   token on every request via constant-time comparison.  Requests may carry
+//!   the token as `Authorization: Bearer <token>` **or** `X-Homelab-Token:
+//!   <token>`.
+//! * When **unset**: the server binds loopback (`127.0.0.1`) only and logs a
+//!   clear warning.  It does **not** hard-fail — local dev / read-only use is
+//!   permitted without a token.
 //!
 //! # v2 placeholders
 //! When `homelab_compose` (v2) is added, plug in:
@@ -21,11 +26,12 @@
 
 use std::sync::Arc;
 
-use anyhow::{Context, bail};
-use axum::{Router, http::StatusCode, middleware, response::IntoResponse};
+use anyhow::Context;
+use axum::{Router, extract::Request, http::StatusCode, middleware, response::Response};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tracing::info;
+use subtle::ConstantTimeEq;
+use tracing::{error, info};
 
 use rmcp::{
     Json,
@@ -574,27 +580,6 @@ fn parse_line_range(s: &str) -> hl_core::Result<(u32, u32)> {
 }
 
 // ---------------------------------------------------------------------------
-// Auth middleware
-// ---------------------------------------------------------------------------
-
-async fn auth_middleware(
-    req: axum::http::Request<axum::body::Body>,
-    next: axum::middleware::Next,
-    token: Arc<String>,
-) -> impl IntoResponse {
-    let expected = format!("Bearer {token}");
-    let auth_header = req
-        .headers()
-        .get(axum::http::header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok());
-
-    if auth_header != Some(expected.as_str()) {
-        return (StatusCode::UNAUTHORIZED, "Unauthorized").into_response();
-    }
-    next.run(req).await
-}
-
-// ---------------------------------------------------------------------------
 // Entry point
 // ---------------------------------------------------------------------------
 
@@ -602,24 +587,36 @@ async fn auth_middleware(
 async fn main() -> anyhow::Result<()> {
     // Tracing setup — reads RUST_LOG from env.
     tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+            tracing_subscriber::EnvFilter::from_default_env()
+                .add_directive("homelab_ctl_mcp=info".parse().unwrap())
+                .add_directive("rmcp=warn".parse().unwrap()),
         )
         .init();
 
     // Load config.
     let cfg = Config::from_env().context("failed to load configuration from environment")?;
 
-    // Require auth token — never start unauthenticated.
-    let mcp_token = std::env::var("MCP_AUTH_TOKEN").unwrap_or_default();
-    if mcp_token.is_empty() {
-        bail!("MCP_AUTH_TOKEN is required but not set — refusing to start unauthenticated");
+    // §9 bind behavior: token set → bind 0.0.0.0 + enforce auth;
+    //                   token unset → bind loopback only + warn.
+    let token = std::env::var("HOMELAB_MCP_TOKEN").ok();
+    if token.is_none() {
+        error!(
+            "HOMELAB_MCP_TOKEN is not set — auth is DISABLED. \
+             Binding to loopback (127.0.0.1) only. \
+             Set HOMELAB_MCP_TOKEN for any non-local deployment."
+        );
     }
-    let mcp_token = Arc::new(mcp_token);
 
-    // Bind address.
-    let bind_addr = std::env::var("MCP_BIND").unwrap_or_else(|_| "0.0.0.0:8080".to_string());
+    // Bind address: MCP_BIND overrides, otherwise §9 loopback/any logic.
+    let bind_addr = std::env::var("MCP_BIND").unwrap_or_else(|_| {
+        if token.is_some() {
+            "0.0.0.0:8080".to_string()
+        } else {
+            "127.0.0.1:8080".to_string()
+        }
+    });
 
     // Build shared server state.
     let server = HomelabServer::new(cfg);
@@ -638,14 +635,53 @@ async fn main() -> anyhow::Result<()> {
         StreamableHttpServerConfig::default().disable_allowed_hosts(),
     );
 
-    // Wrap with auth middleware.
-    let token_for_middleware = mcp_token.clone();
+    // Auth middleware: constant-time comparison; accepts Authorization: Bearer
+    // <token> or X-Homelab-Token: <token>.  When no token is configured, all
+    // requests are allowed (local dev mode, already warned above).
+    let token_clone = token.clone();
+    let auth_layer = middleware::from_fn(move |req: Request, next: middleware::Next| {
+        let token = token_clone.clone();
+        async move {
+            if let Some(expected) = &token {
+                let provided = req
+                    .headers()
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.strip_prefix("Bearer "))
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        req.headers()
+                            .get("x-homelab-token")
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_owned)
+                    });
+
+                match provided {
+                    Some(t) if bool::from(t.as_bytes().ct_eq(expected.as_bytes())) => {
+                        next.run(req).await
+                    }
+                    _ => Response::builder()
+                        .status(StatusCode::UNAUTHORIZED)
+                        .body(axum::body::Body::from(
+                            r#"{"error":"unauthorized","message":"missing or invalid token"}"#,
+                        ))
+                        .unwrap_or_else(|_| {
+                            Response::builder()
+                                .status(StatusCode::UNAUTHORIZED)
+                                .body(axum::body::Body::empty())
+                                .unwrap()
+                        }),
+                }
+            } else {
+                // No token configured — allow all (local dev mode, already warned above).
+                next.run(req).await
+            }
+        }
+    });
+
     let app = Router::new()
         .fallback_service(http_service)
-        .layer(middleware::from_fn(move |req, next| {
-            let token = token_for_middleware.clone();
-            auth_middleware(req, next, token)
-        }));
+        .layer(auth_layer);
 
     // Bind and serve.
     let listener = tokio::net::TcpListener::bind(&bind_addr)
