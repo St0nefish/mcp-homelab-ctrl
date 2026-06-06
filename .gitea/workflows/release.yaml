@@ -1,0 +1,108 @@
+name: Release
+
+# Runs on merge to master. Re-runs fmt/clippy/tests (defense in depth — the
+# auto-merge rebase means master's tree isn't byte-identical to what the PR
+# gate tested), then builds and pushes the homelab-ctl-mcp container image and
+# a matching git tag.
+#
+# Versioning: the Cargo workspace version is the source of truth. The image is
+# tagged :v<X.Y.Z> (from crates/homelab-ctl-mcp/Cargo.toml), :latest, and
+# :sha-<short>. The git tag v<X.Y.Z> is pushed only when it doesn't already
+# exist, so re-merges at an unchanged version just re-point the image tags.
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - 'crates/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'Dockerfile'
+
+# Never cancel a running release — image push + tag must complete.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  REGISTRY: git.example.org
+  IMAGE: ${{ github.repository }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Cache cargo registry and build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-
+
+      - name: Format, clippy, test
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace
+
+      - name: Compute version and tags
+        id: version
+        run: |
+          VERSION=$(cargo metadata --no-deps --format-version 1 \
+            | jq -r '.packages[] | select(.name == "homelab-ctl-mcp") | .version')
+          if [ -z "$VERSION" ] || [ "$VERSION" = "null" ]; then
+            echo "Could not resolve homelab-ctl-mcp version from cargo metadata"
+            exit 1
+          fi
+          SHORT_SHA=$(echo "${{ github.sha }}" | cut -c1-7)
+          echo "version=v${VERSION}" >> $GITHUB_OUTPUT
+          echo "short_sha=sha-${SHORT_SHA}" >> $GITHUB_OUTPUT
+          echo "Version: v${VERSION} (sha-${SHORT_SHA})"
+
+      - name: Set up builder
+        run: |
+          docker buildx create --name ci-builder --driver docker-container --use 2>/dev/null || docker buildx use ci-builder
+
+      - name: Login to container registry
+        run: |
+          echo "${{ secrets.PACKAGE_REGISTRY_TOKEN }}" | docker login ${{ env.REGISTRY }} -u ${{ github.actor }} --password-stdin
+
+      - name: Build and push image
+        run: |
+          docker buildx build \
+            --builder ci-builder \
+            --push \
+            --cache-from type=registry,ref=${{ env.REGISTRY }}/${{ env.IMAGE }}:buildcache \
+            --cache-to type=registry,ref=${{ env.REGISTRY }}/${{ env.IMAGE }}:buildcache,mode=max \
+            --tag ${{ env.REGISTRY }}/${{ env.IMAGE }}:${{ steps.version.outputs.short_sha }} \
+            --tag ${{ env.REGISTRY }}/${{ env.IMAGE }}:${{ steps.version.outputs.version }} \
+            --tag ${{ env.REGISTRY }}/${{ env.IMAGE }}:latest \
+            --file ./Dockerfile \
+            .
+
+      - name: Push git tag
+        run: |
+          VERSION="${{ steps.version.outputs.version }}"
+          if git ls-remote --exit-code --tags origin "refs/tags/${VERSION}" >/dev/null 2>&1; then
+            echo "Tag ${VERSION} already exists on remote — skipping (version unchanged since last release)"
+          else
+            git config user.name "Gitea CI"
+            git config user.email "ci@example.org"
+            git tag "${VERSION}"
+            git push "https://stonefish:${{ secrets.GIT_PUSH_TOKEN }}@${{ env.REGISTRY }}/${{ github.repository }}.git" "${VERSION}"
+            echo "Pushed git tag ${VERSION}"
+          fi

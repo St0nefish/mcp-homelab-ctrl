@@ -1,0 +1,4 @@
+# Pin the edition so `cargo fmt --check` in CI is deterministic regardless of
+# the toolchain's default. Style options are left at rustfmt defaults — the
+# workspace is already clean against them.
+edition = "2024"

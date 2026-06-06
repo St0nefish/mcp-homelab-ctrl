@@ -1,0 +1,130 @@
+name: CI
+
+# Gating strategy:
+#   PR gate = fmt + clippy + the full test suite. Cheap for this workspace —
+#   the integration tests (crates/hl/tests, crates/hl-core/tests) are plain
+#   `cargo test`, no VM/QEMU harness like homelab-deployer needs. So the gate
+#   runs everything on every PR rather than splitting fast/full.
+#
+#   On green, the auto-merge job rebases the PR onto master and merges it via
+#   the Gitea API (force_merge bypasses the "head behind base" check so
+#   parallel PRs don't each need a manual rebase; auto-rebase.yaml keeps open
+#   PRs current as master moves).
+
+on:
+  pull_request:
+    branches: [master]
+    types: [opened, synchronize, reopened]
+
+concurrency:
+  group: pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Lint workflow YAML
+        # Runs unconditionally so docs-only / workflow-only PRs still satisfy
+        # the one required status check. Validates every workflow file parses.
+        # PyYAML isn't preinstalled; install on demand, tolerating PEP 668.
+        shell: bash
+        run: |
+          python3 -c 'import yaml' 2>/dev/null || \
+            pip3 install --quiet --break-system-packages pyyaml 2>/dev/null || \
+            pip3 install --quiet --user pyyaml
+          python3 -c "
+          import sys, yaml
+          failed = False
+          for path in sys.argv[1:]:
+              try:
+                  yaml.safe_load(open(path))
+                  print('  OK:', path)
+              except yaml.YAMLError as e:
+                  print('  FAIL:', path, '-', e)
+                  failed = True
+          sys.exit(1 if failed else 0)
+          " .gitea/workflows/*.yaml
+
+      - name: Detect changed paths
+        id: changes
+        run: |
+          CHANGED=$(git diff --name-only ${{ github.event.pull_request.base.sha }}..HEAD)
+          echo "Changed files:"
+          echo "$CHANGED"
+          if echo "$CHANGED" | grep -qE '^(crates/|Cargo\.(toml|lock)|Dockerfile|rustfmt\.toml)'; then
+            echo "source=true" >> $GITHUB_OUTPUT
+            echo "Source changes detected — will run fmt/clippy/tests"
+          else
+            echo "source=false" >> $GITHUB_OUTPUT
+            echo "No source changes — skipping Rust checks"
+          fi
+
+      - name: Install Rust toolchain
+        if: steps.changes.outputs.source == 'true'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Cache cargo registry and build
+        if: steps.changes.outputs.source == 'true'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-
+
+      - name: Format check
+        if: steps.changes.outputs.source == 'true'
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        if: steps.changes.outputs.source == 'true'
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Tests
+        if: steps.changes.outputs.source == 'true'
+        run: cargo test --workspace
+
+  auto-merge:
+    # Named auto-merge (not merge) to dodge a Gitea per-PR "skipped" state cache
+    # that can permanently pin a renamed/re-gated job to skipped. See the same
+    # note in homelab-deployer's ci.yaml.
+    needs: gate
+    runs-on: ubuntu-latest
+    steps:
+      - name: Merge PR
+        env:
+          PR_NUM: ${{ github.event.pull_request.number }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          # Do=rebase rebases server-side; force_merge=true bypasses the
+          # "head behind base" check so parallel PRs needn't be manually
+          # rebased every time master moves. jq builds the body so titles with
+          # quotes/backslashes can't produce invalid JSON (-> 422).
+          BODY=$(jq -nc \
+            --arg title "${PR_TITLE}" \
+            '{Do: "rebase", MergeTitleField: $title, delete_branch_after_merge: true, force_merge: true}')
+          HTTP_CODE=$(curl -s -o /tmp/merge_response -w '%{http_code}' -X POST \
+            -H "Authorization: token ${{ secrets.GIT_PUSH_TOKEN }}" \
+            -H "Content-Type: application/json" \
+            -d "${BODY}" \
+            "${{ github.server_url }}/api/v1/repos/${{ github.repository }}/pulls/${PR_NUM}/merge")
+          if [ "$HTTP_CODE" -ge 200 ] && [ "$HTTP_CODE" -lt 300 ]; then
+            echo "Merge succeeded"
+          elif [ "$HTTP_CODE" = "405" ] && grep -q "already merged" /tmp/merge_response; then
+            echo "PR already merged — nothing to do"
+          else
+            echo "Merge failed (HTTP $HTTP_CODE):"
+            cat /tmp/merge_response
+            exit 1
+          fi

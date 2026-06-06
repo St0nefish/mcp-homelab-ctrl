@@ -1,0 +1,193 @@
+name: Auto-Rebase
+
+# Auto-rebase strategy:
+#   When master moves (any push), enumerate every open PR targeting master and
+#   attempt a fast-path rebase of each one.  A clean rebase force-pushes the
+#   branch, which triggers the `pull_request: synchronize` event and therefore
+#   the existing gate + auto-merge pipeline — no extra merge machinery needed.
+#
+#   If a PR has textual conflicts (e.g. two PRs both touched the same module),
+#   the rebase is aborted and a comment is posted on the PR.  The workflow job
+#   is still marked green; a single un-rebased PR must not stall all others.
+#
+# Loop-prevention reasoning:
+#   The force-push below produces a `push` event on the PR branch, NOT on
+#   master, so it cannot re-trigger this workflow directly.  The `on: push:
+#   branches: [master]` filter already limits triggering to master pushes.
+#   An opt-out marker "[skip rebase]" in the head commit message is checked
+#   via a shell early-exit at the start of the rebase step — this is more
+#   resilient than a job-level `if:` because Gitea Actions does not always
+#   populate `github.event.head_commit.message`.  Additionally, PRs authored
+#   by "auto-rebase-bot" are skipped so that a dedicated bot account can
+#   update infrastructure branches without creating a recursive rebase chain.
+
+on:
+  push:
+    branches: [master]
+
+concurrency:
+  # Serialize simultaneous master pushes so two runs don't race over the same
+  # PR branch.  The second run will see the already-rebased branch as 0 commits
+  # behind and skip it cleanly.
+  group: auto-rebase
+
+jobs:
+  rebase-open-prs:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Rebase open PRs against master
+        shell: bash
+        env:
+          REPO: ${{ github.repository }}
+          SERVER_URL: ${{ github.server_url }}
+          GIT_PUSH_TOKEN: ${{ secrets.GIT_PUSH_TOKEN }}
+          HEAD_COMMIT_MSG: ${{ github.event.head_commit.message || '' }}
+        run: |
+          set -euo pipefail
+
+          # Opt-out: if the head commit *subject line* contains "[skip rebase]",
+          # exit early.  Only the subject (first line) is checked so that commit
+          # bodies documenting the feature don't accidentally suppress runs.
+          # Checked here in shell rather than a job-level `if:` because Gitea
+          # Actions does not reliably populate head_commit.message in the
+          # expression context.
+          HEAD_COMMIT_SUBJECT="${HEAD_COMMIT_MSG%%$'\n'*}"
+          if [[ "${HEAD_COMMIT_SUBJECT}" == *"[skip rebase]"* ]]; then
+            echo "::notice::Skipping auto-rebase — commit subject contains [skip rebase]"
+            exit 0
+          fi
+
+          API="${SERVER_URL}/api/v1"
+          AUTH_HEADER="Authorization: token ${GIT_PUSH_TOKEN}"
+          CONTENT_HEADER="Content-Type: application/json"
+
+          # Determine the remote URL with embedded token for authenticated push.
+          # Strip any leading "https://" before re-injecting credentials.
+          SERVER_HOST="${SERVER_URL#https://}"
+          SERVER_HOST="${SERVER_HOST#http://}"
+          REMOTE_URL="https://oauth2:${GIT_PUSH_TOKEN}@${SERVER_HOST}/${REPO}.git"
+
+          # Configure git identity (required for rebase commits).
+          git config --global user.email "auto-rebase-bot@${SERVER_HOST}"
+          git config --global user.name "auto-rebase-bot"
+
+          echo "=== Fetching open PRs targeting master ==="
+
+          PAGE=1
+          OVERALL_STATUS=0
+
+          while true; do
+            PR_PAGE=$(curl -sf \
+              -H "${AUTH_HEADER}" \
+              "${API}/repos/${REPO}/pulls?state=open&base=master&limit=50&page=${PAGE}")
+
+            PR_COUNT=$(echo "${PR_PAGE}" | jq 'length')
+            echo "  Page ${PAGE}: ${PR_COUNT} PRs"
+
+            if [ "${PR_COUNT}" -eq 0 ]; then
+              break
+            fi
+
+            # Iterate over each PR in this page.
+            while IFS= read -r pr; do
+              PR_NUM=$(echo "${pr}"    | jq -r '.number')
+              PR_BASE=$(echo "${pr}"   | jq -r '.base.ref')
+              PR_BRANCH=$(echo "${pr}" | jq -r '.head.ref')
+              PR_SHA=$(echo "${pr}"    | jq -r '.head.sha')
+              PR_AUTHOR=$(echo "${pr}" | jq -r '.user.login')
+
+              echo ""
+              echo "--- PR #${PR_NUM}: ${PR_BRANCH} (author: ${PR_AUTHOR}) ---"
+
+              # Defensive check: only rebase PRs targeting master, regardless of
+              # the ?base=master query param (which may be silently ignored on
+              # some Gitea versions).
+              if [ "${PR_BASE}" != "master" ]; then
+                echo "::notice::Skipping PR #${PR_NUM} — targets ${PR_BASE}, not master"
+                continue
+              fi
+
+              # Skip PRs from the bot account to break potential rebase loops.
+              if [ "${PR_AUTHOR}" = "auto-rebase-bot" ]; then
+                echo "  Skipping: authored by auto-rebase-bot"
+                continue
+              fi
+
+              # Fetch master's current SHA to compare staleness.
+              MASTER_SHA=$(curl -sf \
+                -H "${AUTH_HEADER}" \
+                "${API}/repos/${REPO}/branches/master" | jq -r '.commit.id')
+
+              # Count commits master is ahead of the PR head.
+              COMPARE=$(curl -sf \
+                -H "${AUTH_HEADER}" \
+                "${API}/repos/${REPO}/compare/${PR_SHA}...${MASTER_SHA}")
+              BEHIND=$(echo "${COMPARE}" | jq '.commits | length')
+
+              if [ "${BEHIND}" -eq 0 ]; then
+                echo "  Skipping: already up-to-date with master"
+                continue
+              fi
+
+              echo "  Behind master by ${BEHIND} commit(s) — rebasing..."
+
+              # Work in a temp directory so multiple PRs don't collide.
+              WORK_DIR=$(mktemp -d)
+              trap "rm -rf ${WORK_DIR}" EXIT
+
+              # Shallow clone is insufficient for rebase; do a full fetch.
+              git clone --quiet "${REMOTE_URL}" "${WORK_DIR}"
+              cd "${WORK_DIR}"
+
+              # Set the authenticated push URL.
+              git remote set-url origin "${REMOTE_URL}"
+
+              # Fetch the PR branch explicitly (it may not be in the default clone).
+              git fetch --quiet origin "${PR_BRANCH}"
+              git checkout --quiet -b "${PR_BRANCH}" "origin/${PR_BRANCH}"
+
+              # Fetch master so rebase can reference origin/master.
+              git fetch --quiet origin master
+
+              # Attempt the rebase.
+              if git rebase origin/master; then
+                echo "  Rebase succeeded — force-pushing..."
+                git push --force-with-lease origin "HEAD:${PR_BRANCH}"
+                echo "  Pushed. gate + auto-merge will re-run via synchronize event."
+              else
+                # Collect conflicting file names before aborting.
+                CONFLICT_FILES=$(git diff --name-only --diff-filter=U | tr '\n' ' ' || true)
+                git rebase --abort || true
+
+                echo "  Rebase FAILED — conflicts in: ${CONFLICT_FILES}"
+
+                # Post a comment on the PR via the comments API.
+                COMMENT_BODY="Auto-rebase failed: textual conflicts in \`${CONFLICT_FILES}\`. Manual rebase needed."
+                HTTP_CODE=$(curl -s -o /tmp/comment_response -w '%{http_code}' -X POST \
+                  -H "${AUTH_HEADER}" \
+                  -H "${CONTENT_HEADER}" \
+                  -d "{\"body\":\"${COMMENT_BODY}\"}" \
+                  "${API}/repos/${REPO}/issues/${PR_NUM}/comments")
+                if [ "${HTTP_CODE}" -ge 200 ] && [ "${HTTP_CODE}" -lt 300 ]; then
+                  echo "  Comment posted on PR #${PR_NUM}"
+                else
+                  echo "  Warning: failed to post comment (HTTP ${HTTP_CODE}):"
+                  cat /tmp/comment_response || true
+                fi
+
+                # Do not fail the whole job — other PRs can still be rebased.
+              fi
+
+              # Clean up temp dir for this PR before the next iteration.
+              cd /
+              rm -rf "${WORK_DIR}"
+              trap - EXIT
+            done < <(echo "${PR_PAGE}" | jq -c '.[]')
+
+            PAGE=$((PAGE + 1))
+          done
+
+          echo ""
+          echo "=== Auto-rebase pass complete ==="
+          exit "${OVERALL_STATUS}"
