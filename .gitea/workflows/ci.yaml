@@ -54,15 +54,39 @@ jobs:
 
       - name: Detect changed paths
         id: changes
+        shell: bash
         run: |
-          CHANGED=$(git diff --name-only ${{ github.event.pull_request.base.sha }}..HEAD)
+          set -uo pipefail
+          # github.event.pull_request.base.sha is NOT reliably populated on
+          # Gitea Actions — an empty value silently degenerated the diff to an
+          # empty result, which made every PR skip the Rust checks. Resolve the
+          # base explicitly, falling back to origin/master.
+          BASE_SHA="${{ github.event.pull_request.base.sha }}"
+          if [ -z "${BASE_SHA}" ] || ! git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
+            git fetch --quiet origin master 2>/dev/null || true
+            BASE_SHA=$(git rev-parse FETCH_HEAD 2>/dev/null || git rev-parse origin/master 2>/dev/null || echo "")
+          fi
+
+          CHANGED=""
+          if [ -n "${BASE_SHA}" ] && git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
+            CHANGED=$(git diff --name-only "${BASE_SHA}...HEAD" 2>/dev/null || true)
+          fi
+
+          echo "Base: ${BASE_SHA:-<unresolved>}"
           echo "Changed files:"
-          echo "$CHANGED"
-          if echo "$CHANGED" | grep -qE '^(crates/|Cargo\.(toml|lock)|Dockerfile|rustfmt\.toml)'; then
-            echo "source=true" >> $GITHUB_OUTPUT
+          echo "${CHANGED}"
+
+          # Fail safe: a PR always changes >=1 file, so an empty result means we
+          # could not compute the diff — run the full checks rather than skip
+          # them. Only skip when we positively determine no source files changed.
+          if [ -z "${CHANGED}" ]; then
+            echo "source=true" >> "$GITHUB_OUTPUT"
+            echo "Could not determine changed files — running checks to be safe"
+          elif echo "${CHANGED}" | grep -qE '^(crates/|Cargo\.(toml|lock)|Dockerfile|rustfmt\.toml)'; then
+            echo "source=true" >> "$GITHUB_OUTPUT"
             echo "Source changes detected — will run fmt/clippy/tests"
           else
-            echo "source=false" >> $GITHUB_OUTPUT
+            echo "source=false" >> "$GITHUB_OUTPUT"
             echo "No source changes — skipping Rust checks"
           fi
 
@@ -103,6 +127,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Merge PR
+        shell: bash
         env:
           PR_NUM: ${{ github.event.pull_request.number }}
           PR_TITLE: ${{ github.event.pull_request.title }}
@@ -114,17 +139,30 @@ jobs:
           BODY=$(jq -nc \
             --arg title "${PR_TITLE}" \
             '{Do: "rebase", MergeTitleField: $title, delete_branch_after_merge: true, force_merge: true}')
-          HTTP_CODE=$(curl -s -o /tmp/merge_response -w '%{http_code}' -X POST \
-            -H "Authorization: token ${{ secrets.GIT_PUSH_TOKEN }}" \
-            -H "Content-Type: application/json" \
-            -d "${BODY}" \
-            "${{ github.server_url }}/api/v1/repos/${{ github.repository }}/pulls/${PR_NUM}/merge")
-          if [ "$HTTP_CODE" -ge 200 ] && [ "$HTTP_CODE" -lt 300 ]; then
-            echo "Merge succeeded"
-          elif [ "$HTTP_CODE" = "405" ] && grep -q "already merged" /tmp/merge_response; then
-            echo "PR already merged — nothing to do"
-          else
-            echo "Merge failed (HTTP $HTTP_CODE):"
-            cat /tmp/merge_response
-            exit 1
-          fi
+          MERGE_URL="${{ github.server_url }}/api/v1/repos/${{ github.repository }}/pulls/${PR_NUM}/merge"
+
+          # Gitea returns 405 when it hasn't finished computing the PR's
+          # mergeable state yet — a race the gate can win when it's fast (e.g.
+          # a docs/workflow-only PR that skips the Rust steps). Retry a few
+          # times with linear backoff before giving up.
+          HTTP_CODE=""
+          for attempt in 1 2 3 4 5; do
+            HTTP_CODE=$(curl -s -o /tmp/merge_response -w '%{http_code}' -X POST \
+              -H "Authorization: token ${{ secrets.GIT_PUSH_TOKEN }}" \
+              -H "Content-Type: application/json" \
+              -d "${BODY}" \
+              "${MERGE_URL}")
+            if [ "$HTTP_CODE" -ge 200 ] && [ "$HTTP_CODE" -lt 300 ]; then
+              echo "Merge succeeded (attempt ${attempt})"
+              exit 0
+            fi
+            if [ "$HTTP_CODE" = "405" ] && grep -q "already merged" /tmp/merge_response; then
+              echo "PR already merged — nothing to do"
+              exit 0
+            fi
+            echo "Attempt ${attempt}: merge not ready (HTTP ${HTTP_CODE}):"
+            cat /tmp/merge_response; echo
+            sleep $((attempt * 5))
+          done
+          echo "Merge failed after retries (last HTTP ${HTTP_CODE})"
+          exit 1
