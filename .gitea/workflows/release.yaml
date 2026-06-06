@@ -451,4 +451,4 @@ jobs:
           git config user.name "Gitea CI"
           git config user.email "ci@example.org"
           git tag ${{ needs.build.outputs.version }}
-          git push https://stonefish:${{ secrets.GIT_PUSH_TOKEN }}@${{ env.REGISTRY }}/stonefish/homelab-deployer.git ${{ needs.build.outputs.version }}
+          git push https://oauth2:${{ secrets.GIT_PUSH_TOKEN }}@${{ env.REGISTRY }}/stonefish/homelab-deployer.git ${{ needs.build.outputs.version }}
