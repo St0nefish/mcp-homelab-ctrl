@@ -18,6 +18,7 @@
 //! | `SSH_ALIVE_COUNT` | `3` | `ServerAliveCountMax` |
 //! | `SSH_CONTROL_PERSIST` | `60` | `ControlPersist` (seconds) |
 //! | `SSH_STRICT_HOST_CHECKING` | `false` | `true` → strict; `false` → accept-new (DESIGN §9) |
+//! | `SSH_PORT` | _(none)_ | Global SSH port override; absent → ssh default (22) |
 //! | `GITEA_URL` | _(none)_ | All four must be set or none |
 //! | `GITEA_OWNER` | _(none)_ | |
 //! | `GITEA_REPO` | _(none)_ | |
@@ -56,6 +57,9 @@ pub struct Config {
     /// When `true`, enforce strict host-key checking; when `false` (default,
     /// DESIGN §9), use `StrictHostKeyChecking=accept-new`.
     pub strict_host_checking: bool,
+    /// Global SSH port override (`SSH_PORT`).  `None` uses the ssh default (22).
+    /// Applies to ALL nodes — there is no per-node port today.
+    pub ssh_port: Option<u16>,
     /// Gitea coordinates for changelog PR landing.  `None` when `GITEA_*`
     /// environment variables are absent (read-only CLI use).
     pub gitea: Option<GiteaConfig>,
@@ -78,6 +82,7 @@ impl Config {
             control_persist: 60,
             // DESIGN §9: accept-new by default.
             strict_host_checking: false,
+            ssh_port: None,
             gitea: None,
         }
     }
@@ -131,6 +136,9 @@ impl Config {
             .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
             .unwrap_or(false);
 
+        // ── ssh_port ──────────────────────────────────────────────────────────
+        let ssh_port = parse_u16_opt(get("SSH_PORT"), "SSH_PORT")?;
+
         // ── Gitea ─────────────────────────────────────────────────────────────
         let gitea = build_gitea_config(&get)?;
 
@@ -144,6 +152,7 @@ impl Config {
             server_alive_count_max,
             control_persist,
             strict_host_checking,
+            ssh_port,
             gitea,
         })
     }
@@ -169,7 +178,7 @@ impl Config {
     /// (DESIGN §9).  Override via `SSH_STRICT_HOST_CHECKING=true`.
     pub fn ssh_opts(&self) -> SshOpts {
         SshOpts {
-            port: None,
+            port: self.ssh_port,
             identity_file: self.identity_file.clone(),
             connect_timeout: self.connect_timeout,
             server_alive_interval: self.server_alive_interval,
@@ -205,6 +214,19 @@ fn parse_u32_opt(value: Option<String>, name: &str, default: u32) -> Result<u32>
         Some(s) => s.parse::<u32>().map_err(|_| {
             HlError::Config(format!(
                 "invalid value for {name}: {s:?} (expected a non-negative integer)"
+            ))
+        }),
+    }
+}
+
+/// Parse an optional `u16` from an `Option<String>`, returning `None` when
+/// absent and an [`HlError::Config`] on a parse failure.
+fn parse_u16_opt(value: Option<String>, name: &str) -> Result<Option<u16>> {
+    match value {
+        None => Ok(None),
+        Some(s) => s.parse::<u16>().map(Some).map_err(|_| {
+            HlError::Config(format!(
+                "invalid value for {name}: {s:?} (expected a port number 1–65535)"
             ))
         }),
     }
@@ -523,5 +545,45 @@ mod tests {
         ]);
         let cfg = Config::from_getter(map_getter(map)).expect("should succeed");
         assert_eq!(cfg.deploy_user, "admin");
+    }
+
+    // ── SSH_PORT ──────────────────────────────────────────────────────────────
+
+    #[test]
+    fn ssh_opts_port_none_by_default() {
+        let cfg = Config::with_data_root("/srv/homelab-admin");
+        assert!(cfg.ssh_opts().port.is_none());
+    }
+
+    #[test]
+    fn ssh_opts_port_propagated_from_field() {
+        let mut cfg = Config::with_data_root("/srv/homelab-admin");
+        cfg.ssh_port = Some(2222);
+        assert_eq!(cfg.ssh_opts().port, Some(2222));
+    }
+
+    #[test]
+    fn from_getter_ssh_port_honored() {
+        let map = HashMap::from([
+            ("HL_DATA_REPO", "/data/homelab-admin"),
+            ("SSH_PORT", "2222"),
+        ]);
+        let cfg = Config::from_getter(map_getter(map)).expect("should succeed");
+        assert_eq!(cfg.ssh_opts().port, Some(2222));
+    }
+
+    #[test]
+    fn from_getter_bad_ssh_port_returns_err() {
+        let map = HashMap::from([
+            ("HL_DATA_REPO", "/data/homelab-admin"),
+            ("SSH_PORT", "not-a-port"),
+        ]);
+        let err = Config::from_getter(map_getter(map)).expect_err("should fail");
+        match err {
+            HlError::Config(msg) => {
+                assert!(msg.contains("SSH_PORT"), "unexpected message: {msg}")
+            }
+            other => panic!("expected HlError::Config, got {other:?}"),
+        }
     }
 }
