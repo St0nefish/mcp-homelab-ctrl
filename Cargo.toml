@@ -1,9 +1,9 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/hl-core",
-    "crates/hl",
-    "crates/homelab-ctl-mcp",
+    "crates/hlctl-core",
+    "crates/hlctl-cli",
+    "crates/hlctl-mcp",
 ]
 
 [workspace.dependencies]

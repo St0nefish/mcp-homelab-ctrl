@@ -2,7 +2,7 @@
 
 **Status:** Draft · pre-implementation
 **Last updated:** 2026-06-02
-**Scope:** the `hl` CLI and the MCP server(s) — the homelab control plane.
+**Scope:** the `hlctl` CLI and the MCP server(s) — the homelab control plane.
 **Supersedes:** the shell-based `homelab-admin` repo (`hl` scripts + skills),
 slated for retirement once this lands (§10).
 **Related (separate) project:** the `devbox` dev host — a container on charlie
@@ -24,7 +24,7 @@ can't consume it without cloning the whole repo (context bloat + drift). Its
 **`homelab-ctl`** replaces that with a Rust control plane exposed two ways from
 one codebase:
 
-- **`hl`** — a CLI for humans and scripts.
+- **`hlctl`** — a CLI for humans and scripts.
 - **the MCP server** — usable by agents in any project, on any machine.
 
 The MCP becomes the primary cross-repo control surface; `homelab-admin`'s
@@ -42,15 +42,15 @@ The defining structural decision: a **core library with two thin binary
 entrypoints that call its functions directly.** No binary invokes another; there
 is no `rust → shell → rust` subprocessing.
 
-- **`hl-core`** (library crate) — all logic: inventory, discovery, changelog,
+- **`hlctl-core`** (library crate) — all logic: inventory, discovery, changelog,
   node ops. The single source of truth for behavior.
-- **`hl`** (binary crate, CLI) — thin: arg parsing → `hl-core` calls.
-- **`homelab-ctl-mcp`** (binary crate, MCP server) — thin: MCP protocol /
-  transport → the *same* `hl-core` calls.
+- **`hlctl`** (binary crate, CLI) — thin: arg parsing → `hlctl-core` calls.
+- **`hlctl-mcp`** (binary crate, MCP server) — thin: MCP protocol /
+  transport → the *same* `hlctl-core` calls.
 
-Both binaries depend on `hl-core`; neither depends on the other.
+Both binaries depend on `hlctl-core`; neither depends on the other.
 
-**Why two separate binaries (not one with an `hl mcp` subcommand):** keeping the
+**Why two separate binaries (not one with an `hlctl mcp` subcommand):** keeping the
 server its own entrypoint means it's impossible to accidentally spin up an MCP
 server from the CLI tool. Two entrypoints over a shared core — not one binary
 with a mode flag, and not one binary shelling out to the other.
@@ -248,7 +248,7 @@ available on no-`op` hosts so paste-to-write works.
 - Carried over from `homelab-admin`'s model: **file-per-entry**, YAML
   frontmatter (`date`, `summary`, optional `nodes`/`tags`/`issues`), optional
   body. No monolithic `CHANGELOG.md`.
-- `changelog_add` validates schema + node names (logic lives in `hl-core`,
+- `changelog_add` validates schema + node names (logic lives in `hlctl-core`,
   shared by the CLI and the MCP), writes the entry, commits, and **pushes to
   git** — append-only and git-tracked, so a bad entry is revertible rather than
   gate-reviewed.
@@ -261,7 +261,7 @@ available on no-`op` hosts so paste-to-write works.
 
 ## 8. Build phasing
 
-1. **v1** — `hl-core` + the read tools + `changelog_*` (base-auth only).
+1. **v1** — `hlctl-core` + the read tools + `changelog_*` (base-auth only).
    Immediately useful cross-repo.
 2. **v2 (fast-follow)** — the OTP-gated `homelab_compose` write tool (bounded
    `operation` enum, per-op `auth_policy`, sliding window, `reason`
@@ -273,9 +273,9 @@ chosen below, is containerized the same way.)
 
 **Open — v1 speed vs purity:** ship a temporary non-Rust MCP shim over the
 existing shell `hl` to get cross-repo value in days (an *external* shim, not
-`rust → shell → rust`), or build `hl-core` first and avoid any throwaway. The
+`rust → shell → rust`), or build `hlctl-core` first and avoid any throwaway. The
 shared-library target architecture (§2) is fixed regardless; this is only about
-the interim. Leaning toward building `hl-core` first given the distaste for
+the interim. Leaning toward building `hlctl-core` first given the distaste for
 bridges, but the shim is on the table if speed matters more.
 
 ---
@@ -286,7 +286,7 @@ Scoped to `homelab-ctl`. (Dev-host/transport decisions live in the `devbox` doc.
 
 | Decision | Chosen | Rejected (why) |
 | --- | --- | --- |
-| Code structure | shared `hl-core` lib + two thin entrypoints (`hl`, MCP) | one binary w/ `hl mcp` subcommand (accidental server start); MCP-binary shelling out to CLI binary (`rust→shell→rust`) |
+| Code structure | shared `hlctl-core` lib + two thin entrypoints (`hlctl`, MCP) | one binary w/ `hlctl mcp` subcommand (accidental server start); MCP-binary shelling out to CLI binary (`rust→shell→rust`) |
 | Write credential | single-use TOTP via `op` + lease | static bearer in transcript (reusable → bypass); server-resident write token (standing access); seed-on-box (full-account exposure) |
 | Presence model | soft on workstations (op + auto-lock), hard on no-`op` hosts (paste) | per-write TouchID everywhere (friction; not enforceable via op caching anyway) |
 | Read hardening | none (verbs fixed, no passthrough) | read-only socket proxy (blocks required write verbs) |
@@ -303,7 +303,7 @@ Scoped to `homelab-ctl`. (Dev-host/transport decisions live in the `devbox` doc.
 
 - Tool inventory drafted in [`TOOLS.md`](TOOLS.md); remaining per-tool choices
   tracked in its "Open choices" section.
-- v1 interim: Rust `hl-core` first vs temporary non-Rust shim (§8).
+- v1 interim: Rust `hlctl-core` first vs temporary non-Rust shim (§8).
 - Changelog write path: PR+auto-merge vs direct + scoped bot key.
 - Scoped git credential for the MCP host (Gitea user key vs deploy keys).
 - Transport specifics: SSE vs streamable HTTP; internal hostname; TLS wiring.
@@ -317,7 +317,7 @@ Scoped to `homelab-ctl`. (Dev-host/transport decisions live in the `devbox` doc.
 `homelab-admin` (shell `hl`, skills, `changes/`, `inventory/nodes.yaml`) is the
 predecessor. Migration plan (TBD, own doc):
 
-- **Inventory** (`nodes.yaml`) → consumed by `hl-core` (move or read in place).
+- **Inventory** (`nodes.yaml`) → consumed by `hlctl-core` (move or read in place).
 - **Changelog** (`changes/`) → owned by the `changelog_*` tools; history
   preserved.
 - **Durable conventions** (TLS, ZFS, deploy patterns) → already belong in the

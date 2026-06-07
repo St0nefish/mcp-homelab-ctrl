@@ -175,7 +175,7 @@ mod tests {
 
     #[tokio::test]
     async fn run_git_returns_error_on_bad_dir() {
-        let repo = GitRepo::new("/tmp/nonexistent-hl-core-test-dir-xyz");
+        let repo = GitRepo::new("/tmp/nonexistent-hlctl-core-test-dir-xyz");
         let result = repo.current_branch().await;
         assert!(result.is_err(), "should fail on non-git directory");
         if let Err(HlError::Git(msg)) = result {

@@ -3,8 +3,8 @@
 **Status:** Draft · iterate before implementation
 **Companion to:** [`DESIGN.md`](DESIGN.md) (esp. §5 tool surface, §6 auth)
 
-The agent-facing tools exposed by the `homelab-ctl-mcp` server. Each is a thin
-entrypoint over an `hl-core` function; the same functions back the `hl` CLI.
+The agent-facing tools exposed by the `hlctl-mcp` server. Each is a thin
+entrypoint over an `hlctl-core` function; the same functions back the `hlctl` CLI.
 
 ---
 
@@ -165,7 +165,7 @@ Validate, write, commit, and land an entry. (Also invoked internally by
 - **Args:** `summary` (string, required), `nodes` (string[], optional — validated
   against inventory), `tags` (string[], optional), `issues` (int[], optional),
   `body` (string markdown, optional), `date` (string, optional — default today).
-- **Behavior:** schema + node-name validation in `hl-core`; on success writes
+- **Behavior:** schema + node-name validation in `hlctl-core`; on success writes
   the entry file and lands it in git (path per DESIGN.md §7 open question —
   PR+auto-merge vs direct).
 - **Returns:**

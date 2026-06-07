@@ -1,11 +1,11 @@
-//! Integration tests for the `hl` binary.
+//! Integration tests for the `hlctl` binary.
 //!
 //! These tests require a live homelab environment (real SSH connectivity) and the
 //! `homelab-admin` data repository. They are all marked `#[ignore]` and must be
 //! run explicitly:
 //!
 //! ```text
-//! HL_DATA_REPO=/path/to/homelab-admin cargo test -p hl --test integration -- --ignored
+//! HL_DATA_REPO=/path/to/homelab-admin cargo test -p hlctl-cli --test integration -- --ignored
 //! ```
 //!
 //! Environment variables used:
@@ -15,9 +15,9 @@
 
 use std::process::Command;
 
-/// Return the path to the compiled `hl` binary.
+/// Return the path to the compiled `hlctl` binary.
 fn hl_bin() -> &'static str {
-    env!("CARGO_BIN_EXE_hl")
+    env!("CARGO_BIN_EXE_hlctl")
 }
 
 /// Return the value of `HL_DATA_REPO`, or `None` if unset.
@@ -30,7 +30,7 @@ fn test_service() -> String {
     std::env::var("HL_TEST_SERVICE").unwrap_or_else(|_| "traefik".to_string())
 }
 
-/// Build a `Command` for `hl` with `HL_DATA_REPO` set.
+/// Build a `Command` for `hlctl` with `HL_DATA_REPO` set.
 fn hl_cmd(data_repo: &str) -> Command {
     let mut cmd = Command::new(hl_bin());
     cmd.env("HL_DATA_REPO", data_repo);
@@ -41,7 +41,7 @@ fn hl_cmd(data_repo: &str) -> Command {
 // nodes — inventory listing
 // ---------------------------------------------------------------------------
 
-/// Run `hl --output json nodes`, verify exit 0 and a non-empty `nodes` array.
+/// Run `hlctl --output json nodes`, verify exit 0 and a non-empty `nodes` array.
 ///
 /// Requires: `HL_DATA_REPO` set to a valid `homelab-admin` clone.
 #[test]
@@ -58,11 +58,11 @@ fn nodes_lists_inventory() {
     let output = hl_cmd(&repo)
         .args(["--output", "json", "nodes"])
         .output()
-        .expect("failed to spawn hl");
+        .expect("failed to spawn hlctl");
 
     assert!(
         output.status.success(),
-        "hl nodes exited non-zero: {}",
+        "hlctl nodes exited non-zero: {}",
         String::from_utf8_lossy(&output.stderr)
     );
 
@@ -90,7 +90,7 @@ fn nodes_lists_inventory() {
 // which — service discovery
 // ---------------------------------------------------------------------------
 
-/// Run `hl which <SVC>` against a live inventory node.
+/// Run `hlctl which <SVC>` against a live inventory node.
 ///
 /// Requires:
 /// - `HL_DATA_REPO` — inventory with real nodes
@@ -111,11 +111,11 @@ fn which_finds_service() {
     let output = hl_cmd(&repo)
         .args(["--output", "json", "which", &service])
         .output()
-        .expect("failed to spawn hl");
+        .expect("failed to spawn hlctl");
 
     assert!(
         output.status.success(),
-        "hl which {service} exited non-zero: {}",
+        "hlctl which {service} exited non-zero: {}",
         String::from_utf8_lossy(&output.stderr)
     );
 
@@ -143,7 +143,7 @@ fn which_finds_service() {
 // status — node reachability
 // ---------------------------------------------------------------------------
 
-/// Run `hl --output json status` and verify at least one node reports `reachable: true`.
+/// Run `hlctl --output json status` and verify at least one node reports `reachable: true`.
 ///
 /// Requires:
 /// - `HL_DATA_REPO` — inventory with real nodes
@@ -162,11 +162,11 @@ fn status_reaches_a_node() {
     let output = hl_cmd(&repo)
         .args(["--output", "json", "status"])
         .output()
-        .expect("failed to spawn hl");
+        .expect("failed to spawn hlctl");
 
     assert!(
         output.status.success(),
-        "hl status exited non-zero: {}",
+        "hlctl status exited non-zero: {}",
         String::from_utf8_lossy(&output.stderr)
     );
 
@@ -197,7 +197,7 @@ fn status_reaches_a_node() {
 // changelog validate — structural correctness of changes/
 // ---------------------------------------------------------------------------
 
-/// Run `hl changelog validate` against the real `changes/` directory.
+/// Run `hlctl changelog validate` against the real `changes/` directory.
 ///
 /// Requires:
 /// - `HL_DATA_REPO` pointing at a valid `homelab-admin` clone with a `changes/`
@@ -216,11 +216,11 @@ fn changelog_validate_passes() {
     let output = hl_cmd(&repo)
         .args(["changelog", "validate"])
         .output()
-        .expect("failed to spawn hl");
+        .expect("failed to spawn hlctl");
 
     assert!(
         output.status.success(),
-        "hl changelog validate exited non-zero.\nstdout: {}\nstderr: {}",
+        "hlctl changelog validate exited non-zero.\nstdout: {}\nstderr: {}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );

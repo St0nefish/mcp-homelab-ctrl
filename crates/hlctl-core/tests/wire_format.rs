@@ -1,10 +1,10 @@
-//! Wire-format snapshot tests for `hl-core` response types.
+//! Wire-format snapshot tests for `hlctl-core` response types.
 //!
 //! These tests lock the JSON serialisation of the public model types so that
 //! accidental field renames, skip_serializing_if changes, or serde-attribute
 //! drift are caught immediately.  All construction is pure — no SSH, no IO.
 
-use hl_core::types::{
+use hlctl_core::types::{
     ChangelogAddResult, ChangelogEntrySummary, ChangelogListResult, ComposeReadResult,
     ContainerInfo, LogsResult, NodeInfo, NodeStatus, NodesResult, ServiceMatch, StatusResult,
     WhichResult,

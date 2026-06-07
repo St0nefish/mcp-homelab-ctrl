@@ -2,7 +2,7 @@ name: CI
 
 # Gating strategy:
 #   PR gate = fmt + clippy + the full test suite. Cheap for this workspace —
-#   the integration tests (crates/hl/tests, crates/hl-core/tests) are plain
+#   the integration tests (crates/hlctl-cli/tests, crates/hlctl-core/tests) are plain
 #   `cargo test`, no VM/QEMU harness like homelab-deployer needs. So the gate
 #   runs everything on every PR rather than splitting fast/full.
 #

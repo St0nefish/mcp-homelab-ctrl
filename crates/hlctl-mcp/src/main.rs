@@ -1,4 +1,4 @@
-//! `homelab-ctl-mcp` — MCP server exposing the v1 `hl-core` tool surface.
+//! `hlctl-mcp` — MCP server exposing the v1 `hlctl-core` tool surface.
 //!
 //! # Auth (DESIGN §9)
 //! The token is read from `HOMELAB_MCP_TOKEN` at startup.
@@ -45,7 +45,7 @@ use rmcp::{
     },
 };
 
-use hl_core::{
+use hlctl_core::{
     HlError,
     changelog::{
         ChangelogAddParams, ChangelogFilter, changelog_add, changelog_list, changelog_show,
@@ -540,7 +540,7 @@ fn build_compose_target(
     volume: Option<String>,
     block: Option<String>,
     lines: Option<String>,
-) -> hl_core::Result<ComposeTarget> {
+) -> hlctl_core::Result<ComposeTarget> {
     if let Some(name) = service_block {
         return Ok(ComposeTarget::ServiceBlock(name));
     }
@@ -560,7 +560,7 @@ fn build_compose_target(
     Ok(ComposeTarget::Whole)
 }
 
-fn parse_line_range(s: &str) -> hl_core::Result<(u32, u32)> {
+fn parse_line_range(s: &str) -> hlctl_core::Result<(u32, u32)> {
     let parts: Vec<&str> = s.splitn(2, '-').collect();
     if parts.len() != 2 {
         return Err(HlError::Schema {
@@ -590,7 +590,7 @@ async fn main() -> anyhow::Result<()> {
         .with_writer(std::io::stderr)
         .with_env_filter(
             tracing_subscriber::EnvFilter::from_default_env()
-                .add_directive("homelab_ctl_mcp=info".parse().unwrap())
+                .add_directive("hlctl_mcp=info".parse().unwrap())
                 .add_directive("rmcp=warn".parse().unwrap()),
         )
         .init();
@@ -691,7 +691,7 @@ async fn main() -> anyhow::Result<()> {
     info!(
         addr = %bind_addr,
         tools = tool_count,
-        "homelab-ctl-mcp started",
+        "hlctl-mcp started",
     );
 
     axum::serve(listener, app).await.context("server error")?;

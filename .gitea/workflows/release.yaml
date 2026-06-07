@@ -2,11 +2,11 @@ name: Release
 
 # Runs on merge to master. Re-runs fmt/clippy/tests (defense in depth — the
 # auto-merge rebase means master's tree isn't byte-identical to what the PR
-# gate tested), then builds and pushes the homelab-ctl-mcp container image and
+# gate tested), then builds and pushes the hlctl-mcp container image and
 # a matching git tag.
 #
 # Versioning: the Cargo workspace version is the source of truth. The image is
-# tagged :v<X.Y.Z> (from crates/homelab-ctl-mcp/Cargo.toml), :latest, and
+# tagged :v<X.Y.Z> (from crates/hlctl-mcp/Cargo.toml), :latest, and
 # :sha-<short>. The git tag v<X.Y.Z> is pushed only when it doesn't already
 # exist, so re-merges at an unchanged version just re-point the image tags.
 
@@ -63,9 +63,9 @@ jobs:
         id: version
         run: |
           VERSION=$(cargo metadata --no-deps --format-version 1 \
-            | jq -r '.packages[] | select(.name == "homelab-ctl-mcp") | .version')
+            | jq -r '.packages[] | select(.name == "hlctl-mcp") | .version')
           if [ -z "$VERSION" ] || [ "$VERSION" = "null" ]; then
-            echo "Could not resolve homelab-ctl-mcp version from cargo metadata"
+            echo "Could not resolve hlctl-mcp version from cargo metadata"
             exit 1
           fi
           SHORT_SHA=$(echo "${{ github.sha }}" | cut -c1-7)

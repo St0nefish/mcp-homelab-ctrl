@@ -1,27 +1,27 @@
-//! `hl` — thin CLI entrypoint over the `hl-core` library.
+//! `hlctl` — thin CLI entrypoint over the `hlctl-core` library.
 //!
 //! Usage:
-//!   hl [--output <json|table>] <subcommand> [args…]
+//!   hlctl [--output <json|table>] <subcommand> [args…]
 //!
 //! All operations load `Config::from_env()`, the inventory, and an SSH runner
-//! once at startup then dispatch to the appropriate `hl-core` function.
+//! once at startup then dispatch to the appropriate `hlctl-core` function.
 
 use anyhow::{Context, Result, anyhow};
 use clap::{ArgGroup, Parser, Subcommand, ValueEnum};
 use serde::Serialize;
 
-use hl_core::changelog::{
+use hlctl_core::changelog::{
     ChangelogAddParams, ChangelogFilter, changelog_add, changelog_list, changelog_show,
     changelog_validate,
 };
-use hl_core::compose_read::{ComposeTarget, compose_read};
-use hl_core::config::Config;
-use hl_core::discovery;
-use hl_core::git::GitRepo;
-use hl_core::gitea::HttpGiteaClient;
-use hl_core::inventory::Inventory;
-use hl_core::logs::logs;
-use hl_core::ssh::SystemSshRunner;
+use hlctl_core::compose_read::{ComposeTarget, compose_read};
+use hlctl_core::config::Config;
+use hlctl_core::discovery;
+use hlctl_core::git::GitRepo;
+use hlctl_core::gitea::HttpGiteaClient;
+use hlctl_core::inventory::Inventory;
+use hlctl_core::logs::logs;
+use hlctl_core::ssh::SystemSshRunner;
 
 // ---------------------------------------------------------------------------
 // Output format
@@ -39,7 +39,7 @@ enum OutputFormat {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Parser)]
-#[command(name = "hl", about = "Homelab control-plane CLI", version)]
+#[command(name = "hlctl", about = "Homelab control-plane CLI", version)]
 struct Cli {
     /// Output format: table (default) or json.
     #[arg(long, short = 'o', global = true, value_enum, default_value = "table")]
