@@ -1,0 +1,6 @@
+services:
+  web:
+    image: nginx:alpine
+    container_name: test-app-healthcheck-ssh-web
+    ports:
+      - "8082:80"

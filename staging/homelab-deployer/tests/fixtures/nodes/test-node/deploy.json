@@ -1,0 +1,5 @@
+{
+  "host": "test-node",
+  "user": "deploy",
+  "port": 22
+}

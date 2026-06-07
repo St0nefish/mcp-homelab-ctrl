@@ -1,0 +1,14 @@
+# Floating tag: rust:1-alpine pulls the latest Rust 1.x on Alpine.
+FROM rust:1-alpine
+
+RUN apk add --no-cache musl-dev openssh-client rsync docker-cli
+
+WORKDIR /app
+COPY Cargo.toml Cargo.lock ./
+# Pre-build dependencies (cached layer)
+RUN mkdir src && echo "fn main() {}" > src/main.rs && echo "" > src/lib.rs \
+    && cargo build && cargo build --release \
+    && rm -rf src
+
+# Source mounted at runtime for live rebuilds
+CMD ["cargo", "test"]

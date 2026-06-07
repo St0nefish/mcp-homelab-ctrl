@@ -1,0 +1,13 @@
+# abort-project-b: a valid project that should never be deployed because
+# abort-project-a (priority 1) fails first, causing the node deploy to abort.
+
+services:
+  app:
+    image: alpine:3.21
+    container_name: abort-project-b-app
+    restart: unless-stopped
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        echo "abort-project-b running (this should not happen in abort test)"
+        tail -f /dev/null

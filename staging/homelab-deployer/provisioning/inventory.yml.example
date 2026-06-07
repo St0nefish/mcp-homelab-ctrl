@@ -1,0 +1,14 @@
+# Bootstrap inventory — the ADMIN identity used to CREATE the deploy user.
+# This is YOUR login + sudo, NOT the deploy user (it doesn't exist yet).
+#
+#   cp inventory.yml.example inventory.yml   # then edit
+#   ./bootstrap.sh --ask-become-pass
+#
+# ansible_user = your admin login on the node. Add ansible_port if non-default.
+homelab:
+  hosts:
+    node1.example.lan:
+      ansible_user: youradmin
+    node2.example.lan:
+      ansible_user: youradmin
+      ansible_port: 22

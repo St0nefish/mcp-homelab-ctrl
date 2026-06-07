@@ -1,0 +1,41 @@
+{
+  "version": 1,
+  "enabled": true,
+  "pull": false,
+  "path": "/testpool/ssh-hc-app",
+  "priority": 1,
+  "zfs": {
+    "datasets": [
+      {
+        "name": "testpool/ssh-hc-app",
+        "mountpoint": "/testpool/ssh-hc-app",
+        "owner": "deploy",
+        "group": "deploy",
+        "properties": {
+          "compression": "lz4"
+        }
+      },
+      {
+        "name": "testpool/ssh-hc-app-data",
+        "mountpoint": "/testpool/ssh-hc-app-data",
+        "owner": "deploy",
+        "group": "deploy",
+        "properties": {
+          "compression": "lz4"
+        }
+      }
+    ],
+    "snapshots": {
+      "keep": 3,
+      "prefix": "deploy"
+    }
+  },
+  "healthcheck": {
+    "type": "command-host",
+    "command": "cat /testpool/ssh-hc-app-data/health && grep -q '^ok$' /testpool/ssh-hc-app-data/health",
+    "timeout": 15,
+    "retries": 3,
+    "interval": 2,
+    "start_period": 3
+  }
+}

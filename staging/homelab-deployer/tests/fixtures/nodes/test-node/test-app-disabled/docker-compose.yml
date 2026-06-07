@@ -1,0 +1,5 @@
+services:
+  disabled:
+    image: alpine:latest
+    container_name: test-app-disabled
+    command: ["echo", "This should never run"]

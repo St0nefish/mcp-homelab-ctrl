@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "enabled": true,
+  "pull": false,
+  "path": "/tmp/test-priority/high-priority",
+  "priority": 1,
+  "directories": {
+    "paths": [
+      {
+        "path": "/tmp/test-priority/high-priority",
+        "owner": "deploy",
+        "group": "deploy"
+      },
+      {
+        "path": "/tmp/test-priority/shared",
+        "owner": "deploy",
+        "group": "deploy"
+      }
+    ]
+  }
+}

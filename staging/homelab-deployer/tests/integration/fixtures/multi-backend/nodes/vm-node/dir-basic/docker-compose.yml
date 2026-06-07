@@ -1,0 +1,20 @@
+services:
+  web:
+    image: nginx:1.25-alpine
+    container_name: dir-basic-web
+    restart: unless-stopped
+    ports:
+      - "8300:80"
+    environment:
+      - BACKEND_TYPE=directory
+      - GLOBAL_VAR=${GLOBAL_VAR}
+      - NODE_VAR=${NODE_VAR}
+      - PROJECT_VAR=${PROJECT_VAR}
+      - SHARED_VAR=${SHARED_VAR}
+      - CASCADE_TEST=${CASCADE_TEST}
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://localhost/"]
+      interval: 5s
+      timeout: 3s
+      retries: 3
+      start_period: 5s

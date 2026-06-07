@@ -1,0 +1,15 @@
+services:
+  web:
+    image: nginx:1.25-alpine
+    container_name: btrfs-rollback-web
+    restart: unless-stopped
+    ports:
+      - "8230:80"
+    volumes:
+      - ${PROJECT_BASE_PATH}/html:/usr/share/nginx/html:ro
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://localhost/"]
+      interval: 3s
+      timeout: 2s
+      retries: 3
+      start_period: 3s

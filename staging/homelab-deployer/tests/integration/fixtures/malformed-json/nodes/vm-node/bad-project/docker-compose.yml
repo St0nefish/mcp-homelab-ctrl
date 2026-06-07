@@ -1,0 +1,6 @@
+services:
+  app:
+    image: alpine:3.21
+    container_name: malformed-json-bad-app
+    restart: unless-stopped
+    command: ["tail", "-f", "/dev/null"]
