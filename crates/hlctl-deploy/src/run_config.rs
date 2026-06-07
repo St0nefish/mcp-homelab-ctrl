@@ -1,14 +1,11 @@
 //! RunConfig — runtime deployment parameters (async-safe, Clone via Arc).
-//!
-//! `build_gitea_client` / `resolve_gitea_client` are stubs in Wave 2;
-//! the full `HttpDeployGiteaClient` implementation lands in Wave 3.
 
 use std::env;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::error::DeployError;
-use crate::gitea_deploy::DeployGiteaClient;
+use crate::gitea_deploy::{DeployGiteaClient, GiteaConfig, HttpDeployGiteaClient};
 use crate::output::log_warn;
 
 /// Validate a `build_id` string for safe use in ZFS/Btrfs snapshot names.
@@ -304,19 +301,40 @@ impl RunConfig {
 
     /// Construct a Gitea client from the environment and store it on this config.
     ///
-    /// Wave 3 will supply the `HttpDeployGiteaClient`; this is a no-op stub
-    /// until then. // Wave 3
-    #[allow(dead_code)] // Wave 3
+    /// Call this once at the top level (e.g. in `cli.rs`) before passing the
+    /// `RunConfig` down into `NodeDeployer` / `Deployer`.  Every `with_project`
+    /// clone then inherits the same `Arc` without an extra `HttpDeployGiteaClient::new`
+    /// call.
+    ///
+    /// No-ops when state tracking is disabled or when Gitea env vars are absent.
     pub fn build_gitea_client(&mut self) {
-        // Wave 3: instantiate HttpDeployGiteaClient from env vars here.
-        let _ = self; // suppress unused warning
+        if !self.state_tracking_enabled() {
+            return;
+        }
+        if let Ok(config) = GiteaConfig::from_env() {
+            self.gitea_client = Some(Arc::new(HttpDeployGiteaClient::new(config)));
+        }
     }
 
-    /// Return the stored Gitea client if present, or None.
+    /// Return the stored Gitea client if present, or construct one from env vars
+    /// as a fallback.
     ///
-    /// Wave 3 will add the env-var fallback path. // Wave 3
+    /// The fallback path exists so that callers that construct `RunConfig`
+    /// directly (e.g. tests) still get a client without needing to call
+    /// `build_gitea_client` first.  Callers that go through `cli.rs` will have
+    /// `build_gitea_client` called once, so the fallback is never triggered in
+    /// production.
     pub fn resolve_gitea_client(&self) -> Option<Arc<dyn DeployGiteaClient>> {
-        self.gitea_client.clone()
+        if let Some(ref client) = self.gitea_client {
+            return Some(client.clone());
+        }
+        if !self.state_tracking_enabled() {
+            return None;
+        }
+        match GiteaConfig::from_env() {
+            Ok(config) => Some(Arc::new(HttpDeployGiteaClient::new(config))),
+            Err(_) => None,
+        }
     }
 }
 
@@ -631,5 +649,48 @@ mod tests {
             ..Default::default()
         };
         assert!(!config.state_tracking_enabled());
+    }
+
+    /// Proves that `with_project` clones the `Arc` without constructing a new
+    /// `HttpDeployGiteaClient` — all clones share the same underlying allocation.
+    ///
+    /// Replaces the `NEW_CALL_COUNT` instrumentation that existed in the
+    /// original deployer: instead of counting constructor calls we compare raw
+    /// `Arc` pointers via `Arc::ptr_eq`.
+    #[test]
+    fn test_with_project_clones_share_same_gitea_client_arc() {
+        let client: Arc<dyn DeployGiteaClient> =
+            Arc::new(HttpDeployGiteaClient::new(GiteaConfig {
+                base_url: "https://gitea.example.com".into(),
+                owner: "owner".into(),
+                repo: "repo".into(),
+                token: "token".into(),
+            }));
+
+        let base = RunConfig {
+            node: Some("charlie".into()),
+            current_sha: Some("a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2".into()),
+            previous_sha: Some("b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3".into()),
+            gitea_client: Some(client.clone()),
+            ..Default::default()
+        };
+
+        let clone_a = base.with_project("projectA");
+        let clone_b = base.with_project("projectB");
+
+        let base_ptr = base.gitea_client.as_ref().unwrap();
+        let a_ptr = clone_a.gitea_client.as_ref().unwrap();
+        let b_ptr = clone_b.gitea_client.as_ref().unwrap();
+
+        assert!(
+            Arc::ptr_eq(base_ptr, a_ptr),
+            "with_project must not construct a new client; base and clone_a must share the same Arc"
+        );
+        assert!(
+            Arc::ptr_eq(base_ptr, b_ptr),
+            "with_project must not construct a new client; base and clone_b must share the same Arc"
+        );
+        assert_eq!(clone_a.project.as_deref(), Some("projectA"));
+        assert_eq!(clone_b.project.as_deref(), Some("projectB"));
     }
 }
