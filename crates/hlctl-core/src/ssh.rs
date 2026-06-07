@@ -130,6 +130,27 @@ pub trait SshRunner: Send + Sync {
         }
         Ok(out)
     }
+
+    /// Run `command` on `host` as `user`, piping `stdin` bytes to the remote
+    /// process's standard input, and returning the captured output.
+    ///
+    /// Used for atomic remote file writes via `install -m <mode> /dev/stdin
+    /// <path>`.  The default implementation returns an error so that existing
+    /// impls that don't need stdin piping still compile without changes.
+    async fn run_remote_with_stdin(
+        &self,
+        host: &str,
+        user: &str,
+        command: &str,
+        stdin: &[u8],
+    ) -> std::result::Result<SshOutput, SshError> {
+        let _ = (host, user, command, stdin);
+        Err(SshError::Command {
+            message: "run_remote_with_stdin not supported by this runner".into(),
+            returncode: -1,
+            stderr: String::new(),
+        })
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -332,6 +353,81 @@ impl SshRunner for SystemSshRunner {
 
         pump_child(child, host, tx).await
     }
+
+    /// Pipe `stdin` bytes to `command` over SSH and return the captured output.
+    ///
+    /// To avoid the large-write deadlock (writing a big stdin buffer blocks
+    /// while the remote has filled its receive buffer and is waiting for us to
+    /// read stdout/stderr), the stdin write is done on a spawned task that
+    /// runs concurrently with the main `wait_with_output` call.
+    async fn run_remote_with_stdin(
+        &self,
+        host: &str,
+        user: &str,
+        command: &str,
+        stdin: &[u8],
+    ) -> std::result::Result<SshOutput, SshError> {
+        let args = self.build_args(host, user, command);
+        let stdin_bytes = stdin.to_vec(); // owned copy for the spawn
+
+        let mut child = tokio::process::Command::new("ssh")
+            .args(&args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .stdin(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|e| SshError::Command {
+                message: format!("failed to execute ssh: {e}"),
+                returncode: -1,
+                stderr: String::new(),
+            })?;
+
+        // Take the stdin handle before moving child into wait_with_output.
+        let mut child_stdin = child.stdin.take().ok_or_else(|| SshError::Command {
+            message: "failed to open stdin pipe".into(),
+            returncode: -1,
+            stderr: String::new(),
+        })?;
+
+        // Write stdin on a separate task to prevent the large-write deadlock:
+        // if we wrote synchronously before calling wait_with_output, a large
+        // payload could fill the pipe buffer and block here while the remote
+        // process fills *its* stdout/stderr buffers waiting for us to read
+        // them — permanent deadlock.
+        let write_task = tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            child_stdin.write_all(&stdin_bytes).await?;
+            child_stdin.shutdown().await?;
+            Ok::<(), std::io::Error>(())
+        });
+
+        // Collect output (drains stdout+stderr concurrently).
+        let output = child
+            .wait_with_output()
+            .await
+            .map_err(|e| SshError::Command {
+                message: format!("failed to wait for ssh: {e}"),
+                returncode: -1,
+                stderr: String::new(),
+            })?;
+
+        // Surface any stdin-write error (best-effort — the command already ran).
+        if let Ok(Err(e)) = write_task.await {
+            // stdin write failed but we have output — log as a best-effort note.
+            // We don't return this error because the command may have succeeded.
+            tracing::warn!("stdin write to SSH subprocess failed: {e}");
+        }
+
+        let stdout = String::from_utf8_lossy(&output.stdout)
+            .trim_end()
+            .to_string();
+        let stderr = String::from_utf8_lossy(&output.stderr)
+            .trim_end()
+            .to_string();
+
+        classify_exit(host, output.status.code(), stdout, stderr)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -492,9 +588,17 @@ pub fn shell_quote(s: &str) -> std::result::Result<String, SshError> {
 /// Responses are popped in order from the front of the queue.  If the queue
 /// is exhausted a `Command` error is returned (instead of panicking) so that
 /// tests remain deterministic even when an unexpected call is made.
+///
+/// Both `run_remote` and `run_remote_with_stdin` pop from the same queue so
+/// tests can set up a single ordered sequence of responses.  Use
+/// `recorded_stdin_calls()` to assert on commands that used stdin piping.
 pub struct MockSshRunner {
     responses: Mutex<VecDeque<std::result::Result<SshOutput, SshError>>>,
+    /// All `run_remote` calls: `(host, user, command)`.
     calls: Mutex<Vec<(String, String, String)>>,
+    /// All `run_remote_with_stdin` calls: `(host, user, command, stdin_bytes)`.
+    #[allow(clippy::type_complexity)]
+    stdin_calls: Mutex<Vec<(String, String, String, Vec<u8>)>>,
 }
 
 impl MockSshRunner {
@@ -502,12 +606,32 @@ impl MockSshRunner {
         Self {
             responses: Mutex::new(VecDeque::from(responses)),
             calls: Mutex::new(Vec::new()),
+            stdin_calls: Mutex::new(Vec::new()),
         }
     }
 
-    /// Return all recorded `(host, user, command)` tuples in call order.
+    /// Return all recorded `(host, user, command)` tuples in call order
+    /// (from `run_remote` only).
     pub fn recorded_calls(&self) -> Vec<(String, String, String)> {
         self.calls.lock().unwrap().clone()
+    }
+
+    /// Return all recorded `(host, user, command, stdin_bytes)` tuples in call
+    /// order (from `run_remote_with_stdin` only).
+    pub fn recorded_stdin_calls(&self) -> Vec<(String, String, String, Vec<u8>)> {
+        self.stdin_calls.lock().unwrap().clone()
+    }
+
+    /// Pop one response from the shared queue.
+    fn pop_response(&self) -> std::result::Result<SshOutput, SshError> {
+        let mut queue = self.responses.lock().unwrap();
+        queue.pop_front().unwrap_or_else(|| {
+            Err(SshError::Command {
+                message: "MockSshRunner: response queue exhausted".to_string(),
+                returncode: -1,
+                stderr: String::new(),
+            })
+        })
     }
 }
 
@@ -524,14 +648,24 @@ impl SshRunner for MockSshRunner {
             .unwrap()
             .push((host.to_string(), user.to_string(), command.to_string()));
 
-        let mut queue = self.responses.lock().unwrap();
-        queue.pop_front().unwrap_or_else(|| {
-            Err(SshError::Command {
-                message: "MockSshRunner: response queue exhausted".to_string(),
-                returncode: -1,
-                stderr: String::new(),
-            })
-        })
+        self.pop_response()
+    }
+
+    async fn run_remote_with_stdin(
+        &self,
+        host: &str,
+        user: &str,
+        command: &str,
+        stdin: &[u8],
+    ) -> std::result::Result<SshOutput, SshError> {
+        self.stdin_calls.lock().unwrap().push((
+            host.to_string(),
+            user.to_string(),
+            command.to_string(),
+            stdin.to_vec(),
+        ));
+
+        self.pop_response()
     }
 }
 

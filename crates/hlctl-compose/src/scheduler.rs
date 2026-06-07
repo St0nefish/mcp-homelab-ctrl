@@ -47,7 +47,7 @@ use futures::stream::FuturesUnordered;
 use tokio::sync::{Semaphore, mpsc, watch};
 
 use hlctl_core::error::HlError;
-use hlctl_core::lock::acquire;
+use hlctl_core::lock::{LockMeta, acquire, deploy_lock_path};
 use hlctl_core::ssh::SshRunner;
 
 use crate::deps::ProjectGraph;
@@ -346,17 +346,60 @@ impl Scheduler {
 
                 // ---- Phase 4: acquire deploy lock ----------------------------
                 //
-                // Lock path: <parent-dir-of-compose-file>/.deploy-lock
-                // e.g. /store/docker/data/mysvc/docker-compose.yml
-                //   → /store/docker/data/mysvc/.deploy-lock
-                let lock_path = {
-                    let cp = &target.compose_path;
-                    // Find the last '/' to get the parent directory.
-                    if let Some(idx) = cp.rfind('/') {
-                        format!("{}/.deploy-lock", &cp[..idx])
-                    } else {
-                        // Compose path has no '/' — use CWD-relative lock.
-                        "./.deploy-lock".to_string()
+                // Lock path derivation (canonical scheme):
+                //   compose_path = <docker_root>/<service>/docker-compose.yml
+                //   service_dir  = parent(compose_path)
+                //   docker_root  = parent(service_dir)
+                //   project      = file_name(service_dir) OR target.project
+                //   lock_path    = <docker_root>/.deployer/locks/<project>.lock
+                //
+                // target.project is always the authoritative project name (set
+                // by ComposeTarget::new as the service name).  docker_root is
+                // derived by walking two levels up from compose_path.
+                let (lock_path, lock_meta) = {
+                    let cp = std::path::Path::new(&target.compose_path);
+                    // service_dir = parent of compose file
+                    // docker_root = parent of service_dir
+                    match cp.parent().and_then(|svc| svc.parent()) {
+                        Some(docker_root) if !docker_root.as_os_str().is_empty() => {
+                            let root_str = docker_root.to_string_lossy();
+                            let (_, lp) = deploy_lock_path(&root_str, &target.project);
+                            let meta = LockMeta::new(
+                                "homelab-ctl",
+                                target.node.clone(),
+                                target.project.clone(),
+                                3600,
+                                LockMeta::detect_ci(),
+                            );
+                            (lp, Some(meta))
+                        }
+                        _ => {
+                            // Compose path has too few components to derive docker_root.
+                            // Fail closed: refuse to deploy without a lock rather than
+                            // silently bypassing the mutex with a sentinel path.
+                            let msg = format!(
+                                "cannot derive docker_root from compose_path '{}' \
+                                 — refusing to deploy without a lock",
+                                target.compose_path
+                            );
+                            let result = ComposeResult {
+                                key: target.key.clone(),
+                                node: target.node.clone(),
+                                project: target.project.clone(),
+                                success: false,
+                                exit_code: -1,
+                                stdout: String::new(),
+                                stderr: msg,
+                                duration_ms: 0,
+                                containers_affected: 0,
+                            };
+                            let _ = tx
+                                .send(RunEvent::Completed {
+                                    result: result.clone(),
+                                })
+                                .await;
+                            return finish!(result, false);
+                        }
                     }
                 };
 
@@ -365,6 +408,7 @@ impl Scheduler {
                     &target.ssh_host,
                     &target.ssh_user,
                     &lock_path,
+                    lock_meta,
                 )
                 .await
                 {
@@ -658,17 +702,53 @@ mod tests {
             }
         }
 
-        /// Extract the target key from the lock path.
+        /// Extract the target key from the new canonical lock path.
         ///
-        /// Lock paths are `/<node>/<project>/.deploy-lock`.
+        /// Lock paths are `/<node>/.deployer/locks/<project>.lock`.
+        /// Returns `"<node>/<project>"`.
         fn key_from_lock_path(path: &str) -> String {
             let stripped = path.trim_start_matches('/');
-            let parts: Vec<&str> = stripped.splitn(3, '/').collect();
-            if parts.len() >= 2 {
+            // Split on '/' — expect: [node, ".deployer", "locks", "project.lock"]
+            let parts: Vec<&str> = stripped.splitn(5, '/').collect();
+            if parts.len() >= 4 {
+                let node = parts[0];
+                let project = parts[3].strip_suffix(".lock").unwrap_or(parts[3]);
+                format!("{node}/{project}")
+            } else if parts.len() >= 2 {
+                // Fallback for unexpected path shapes.
                 format!("{}/{}", parts[0], parts[1])
             } else {
                 stripped.to_string()
             }
+        }
+
+        /// Extract the target key from the compound acquire command.
+        ///
+        /// Command format (new scheme):
+        ///   `sudo mkdir -p '<locks_dir>' && sudo mkdir '<lock_path>' && sudo chown ...`
+        /// We find the second `sudo mkdir` segment (without -p) and extract the
+        /// lock path from it.
+        fn extract_key_from_acquire_cmd(command: &str) -> String {
+            for segment in command.split(" && ") {
+                let seg = segment.trim();
+                // The mutex mkdir has no -p flag.
+                if seg.starts_with("sudo mkdir ") && !seg.contains("-p") {
+                    let quoted_path = seg.strip_prefix("sudo mkdir ").unwrap_or("").trim();
+                    let path = unquote(quoted_path);
+                    return Self::key_from_lock_path(&path);
+                }
+            }
+            String::new()
+        }
+    }
+
+    /// Strip single-quotes from a shell-quoted path token (best-effort for tests).
+    fn unquote(s: &str) -> String {
+        let s = s.trim();
+        if s.starts_with('\'') && s.ends_with('\'') && s.len() >= 2 {
+            s[1..s.len() - 1].to_string()
+        } else {
+            s.to_string()
         }
     }
 
@@ -676,13 +756,14 @@ mod tests {
     impl SshRunner for InstrumentedRunner {
         /// Handle lock protocol commands:
         ///
-        /// - `mkdir <lock-path>`: succeed unless this target is in lock_fail_keys,
-        ///   in which case return a "File exists" error.
-        /// - watchdog `sleep ...` command: succeed silently.
-        /// - `rmdir <lock-path>`: succeed.
-        /// - `stat -c %Y <lock-path>`: return "0" (epoch, for age display).
+        /// The new acquire command is a compound:
+        ///   `sudo mkdir -p <locks_dir> && sudo mkdir <lock_path> && sudo chown ...`
+        /// Lock-fail detection: we simulate failure by failing the whole compound
+        /// when the target key is in `lock_fail_keys`.
         ///
-        /// Any other command returns success with empty output.
+        /// On acquire failure the core calls `sudo test -d <lock_path>` (held check),
+        /// then `sudo cat <lock_path>/meta.json`, then `sudo stat -c %Y`.
+        /// Other commands: watchdog sleep, sudo rmdir, sudo rm -f — all succeed.
         async fn run_remote(
             &self,
             host: &str,
@@ -695,17 +776,12 @@ mod tests {
                 command.to_string(),
             ));
 
-            if command.starts_with("mkdir ") {
-                // Extract the lock path to determine which key this is.
-                // command = "mkdir '<lock-path>'" (shell-quoted by acquire).
-                // Our test paths are plain ASCII with no spaces, so we just
-                // strip surrounding single-quotes if present.
-                let quoted_path = command.strip_prefix("mkdir ").unwrap_or("").trim();
-                let path = quoted_path
-                    .strip_prefix('\'')
-                    .and_then(|s| s.strip_suffix('\''))
-                    .unwrap_or(quoted_path);
-                let key = Self::key_from_lock_path(path);
+            // Acquire command: "sudo mkdir -p <locks_dir> && sudo mkdir <lock_path> && sudo chown ..."
+            if command.contains("sudo mkdir -p ") && command.contains("sudo mkdir ") {
+                // Extract the lock_path from the compound command.
+                // The pattern is: sudo mkdir -p <locks_dir> && sudo mkdir <lock_path> && ...
+                // We parse the lock_path from the second `sudo mkdir` segment.
+                let key = Self::extract_key_from_acquire_cmd(command);
 
                 if self.state.lock_fail_keys.lock().unwrap().contains(&key) {
                     return Err(SshError::Command {
@@ -717,21 +793,64 @@ mod tests {
                 return Ok(SshOutput::ok(""));
             }
 
-            if command.contains("sleep 3600") {
+            // Held-check: sudo test -d <lock_path>
+            if command.starts_with("sudo test -d ") {
+                // Always report "held" when the acquire failed for a lock_fail target.
+                // We extract the key the same way.
+                let quoted_path = command.strip_prefix("sudo test -d ").unwrap_or("").trim();
+                let path = unquote(quoted_path);
+                let key = Self::key_from_lock_path(&path);
+                if self.state.lock_fail_keys.lock().unwrap().contains(&key) {
+                    return Ok(SshOutput::ok(""));
+                }
+                // Not a lock_fail target → not held
+                return Err(SshError::Command {
+                    message: "test: not a directory".into(),
+                    returncode: 1,
+                    stderr: String::new(),
+                });
+            }
+
+            // meta.json read (describe_held_lock)
+            if command.starts_with("sudo cat ") {
+                // No meta available in tests.
+                return Err(SshError::Command {
+                    message: "No such file".into(),
+                    returncode: 1,
+                    stderr: String::new(),
+                });
+            }
+
+            if command.contains("sleep ") && command.contains("sudo rmdir") {
                 // Watchdog spawn — succeed silently.
                 return Ok(SshOutput::ok(""));
             }
 
-            if command.starts_with("rmdir ") {
+            if command.starts_with("sudo rmdir ") || command.contains("sudo rmdir ") {
                 return Ok(SshOutput::ok(""));
             }
 
-            if command.starts_with("stat -c %Y ") {
+            if command.starts_with("sudo rm -f ") {
+                return Ok(SshOutput::ok(""));
+            }
+
+            if command.starts_with("sudo stat -c %Y ") {
                 // Return a fake epoch timestamp for age display.
                 return Ok(SshOutput::ok("0"));
             }
 
             // Default: succeed with empty output.
+            Ok(SshOutput::ok(""))
+        }
+
+        async fn run_remote_with_stdin(
+            &self,
+            _host: &str,
+            _user: &str,
+            _command: &str,
+            _stdin: &[u8],
+        ) -> std::result::Result<SshOutput, SshError> {
+            // meta.json write — succeed silently in tests.
             Ok(SshOutput::ok(""))
         }
 
@@ -1330,41 +1449,41 @@ mod tests {
         // Inspect the remote_calls sequence.
         let calls = state.remote_calls.lock().unwrap().clone();
 
-        // There should be: mkdir, watchdog (sleep 3600 ...), rmdir
-        let mkdir_idx = calls
+        // New scheme:
+        //   acquire = compound "sudo mkdir -p ... && sudo mkdir ... && sudo chown ..."
+        //   watchdog = "( sleep ... sudo rmdir ... ) ..."
+        //   release = "sudo rm -f ... ; sudo rmdir ..."
+        let acquire_idx = calls
             .iter()
-            .position(|(_, _, cmd)| cmd.starts_with("mkdir "));
-        let rmdir_idx = calls
+            .position(|(_, _, cmd)| cmd.contains("sudo mkdir -p ") && cmd.contains("sudo mkdir "));
+        let release_idx = calls
             .iter()
-            .position(|(_, _, cmd)| cmd.starts_with("rmdir "));
+            .rposition(|(_, _, cmd)| cmd.contains("sudo rmdir "));
         let streaming_starts = state.start_order.lock().unwrap().clone();
 
-        assert!(mkdir_idx.is_some(), "no mkdir call found; calls: {calls:?}");
-        assert!(rmdir_idx.is_some(), "no rmdir call found; calls: {calls:?}");
+        assert!(
+            acquire_idx.is_some(),
+            "no acquire call found; calls: {calls:?}"
+        );
+        assert!(
+            release_idx.is_some(),
+            "no release/rmdir call found; calls: {calls:?}"
+        );
 
-        let mkdir_i = mkdir_idx.unwrap();
-        let rmdir_i = rmdir_idx.unwrap();
+        let acquire_i = acquire_idx.unwrap();
+        let release_i = release_idx.unwrap();
 
         // The streaming op records itself in start_order when run_remote_streaming is called.
-        // We know it ran (start_order is non-empty) and it ran after mkdir.
         assert!(
             !streaming_starts.is_empty(),
             "streaming op never ran; calls: {calls:?}"
         );
 
-        // mkdir must come before rmdir.
+        // acquire must come before release.
         assert!(
-            mkdir_i < rmdir_i,
-            "mkdir (idx {mkdir_i}) must precede rmdir (idx {rmdir_i}); calls: {calls:?}"
+            acquire_i < release_i,
+            "acquire (idx {acquire_i}) must precede release (idx {release_i}); calls: {calls:?}"
         );
-
-        // The streaming op body executes between acquire (mkdir) and release (rmdir).
-        // Since run_remote_streaming is called after acquire and before release,
-        // we verify mkdir_i < streaming start < rmdir_i by sequence:
-        // calls has mkdir at mkdir_i, watchdog at mkdir_i+1 (typically),
-        // and rmdir at rmdir_i which is after the streaming op.
-        // The simplest assertion: rmdir comes after mkdir.
-        assert!(mkdir_i < rmdir_i, "lock must surround the op");
     }
 
     // -----------------------------------------------------------------------
@@ -1605,6 +1724,92 @@ mod tests {
             results[0].success,
             "expected success; got: {:?}",
             results[0]
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Test: docker_root + project derivation from ComposeTarget compose path
+    // -----------------------------------------------------------------------
+    /// Verifies that the scheduler derives docker_root and project correctly
+    /// from a ComposeTarget's compose_path and that the resulting lock path
+    /// matches the canonical `deploy_lock_path` formula.
+    #[test]
+    fn test_lock_path_derivation_from_compose_target() {
+        use hlctl_core::lock::deploy_lock_path;
+
+        // Standard layout: /<node>/<project>/docker-compose.yml
+        let target = make_target("charlie", "myapp");
+        // compose_path = "/charlie/myapp/docker-compose.yml"
+        let cp = std::path::Path::new(&target.compose_path);
+        let docker_root = cp
+            .parent() // /charlie/myapp
+            .and_then(|svc| svc.parent()) // /charlie
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap();
+        let (_, lock_path) = deploy_lock_path(&docker_root, &target.project);
+
+        assert_eq!(
+            lock_path, "/charlie/.deployer/locks/myapp.lock",
+            "lock path derivation mismatch; got: {lock_path}"
+        );
+
+        // Trailing-slash on docker_root (trimmed by deploy_lock_path).
+        let (_, lp2) = deploy_lock_path("/charlie/", "myapp");
+        assert_eq!(
+            lp2, "/charlie/.deployer/locks/myapp.lock",
+            "trailing slash must be trimmed; got: {lp2}"
+        );
+
+        // project field matches target.project, not derive from file name.
+        assert_eq!(target.project, "myapp");
+    }
+
+    // -----------------------------------------------------------------------
+    // Test: shallow compose_path yields failure (fail-closed, FIX 2)
+    // -----------------------------------------------------------------------
+    /// A compose_path with fewer than 2 parent components cannot yield a
+    /// docker_root, so the scheduler must FAIL CLOSED (return a failure result)
+    /// rather than silently acquiring a sentinel lock.
+    #[tokio::test]
+    async fn test_shallow_compose_path_fails_closed() {
+        let state = RunnerState::new(5);
+        let runner: Arc<dyn SshRunner> = Arc::new(InstrumentedRunner::new(Arc::clone(&state)));
+
+        // Build a target with a shallow compose_path — only one path component,
+        // so `parent().and_then(|svc| svc.parent())` cannot produce a docker_root.
+        let mut target = make_target("charlie", "myapp");
+        target.compose_path = "docker-compose.yml".to_string(); // no parent components
+
+        let graph = empty_graph(&["charlie/myapp"]);
+        let scheduler = Scheduler::new(SchedulerConfig::default());
+        let (tx, _rx) = mpsc::channel(64);
+
+        let results = timeout(
+            Duration::from_secs(5),
+            scheduler.run(runner, vec![target], ComposeCmd::Up, &graph, tx),
+        )
+        .await
+        .expect("scheduler timed out");
+
+        assert_eq!(results.len(), 1);
+
+        let r = &results[0];
+        assert!(
+            !r.success,
+            "shallow compose_path must yield failure; got success"
+        );
+        assert!(
+            r.stderr.contains("refusing to deploy without a lock")
+                || r.stderr.contains("cannot derive docker_root"),
+            "stderr must describe the lock failure; got: {}",
+            r.stderr
+        );
+
+        // The compose op must NOT have run.
+        let starts = state.start_order.lock().unwrap().clone();
+        assert!(
+            starts.is_empty(),
+            "compose op must not run when lock cannot be derived; starts: {starts:?}"
         );
     }
 }
