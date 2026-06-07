@@ -1,7 +1,7 @@
 # homelab-ctl — Design
 
-**Status:** Draft · pre-implementation
-**Last updated:** 2026-06-02
+**Status:** Active implementation
+**Last updated:** 2026-06-07
 **Scope:** the `hlctl` CLI and the MCP server(s) — the homelab control plane.
 **Supersedes:** the shell-based `homelab-admin` repo (`hl` scripts + skills),
 slated for retirement once this lands (§10).
@@ -36,24 +36,40 @@ separate project; it appears here only as a consumer.)
 
 ---
 
-## 2. Architecture — shared library, two thin entrypoints
+## 2. Architecture — shared libraries, two thin binary entrypoints
 
-The defining structural decision: a **core library with two thin binary
-entrypoints that call its functions directly.** No binary invokes another; there
-is no `rust → shell → rust` subprocessing.
+The defining structural decision: **shared library crates with two thin binary
+entrypoints that call them directly.** No binary invokes another; there is no
+`rust → shell → rust` subprocessing.
 
-- **`hlctl-core`** (library crate) — all logic: inventory, discovery, changelog,
-  node ops. The single source of truth for behavior.
-- **`hlctl`** (binary crate, CLI) — thin: arg parsing → `hlctl-core` calls.
+- **`hlctl-core`** (library crate) — all foundational logic: inventory,
+  SSH execution (`SshRunner`), service discovery, compose-file reads, changelog,
+  deploy-lock primitives. The single source of truth for shared behavior.
+- **`hlctl-compose`** (library crate) — parallel compose engine over
+  `hlctl-core`. SSH-first dispatch: runs
+  `docker compose --progress json -f <remote-path> <op>` over `SshRunner` (no
+  docker contexts, no bind mounts). Streams `RunEvent`s for live progress.
+  Two-level concurrency: a global semaphore (across all nodes) + per-node
+  semaphores, always acquired global-then-node to prevent deadlock. A
+  dependency graph orders ops (forward for `up`/`restart`, reverse for `down`;
+  no gating for `pull`/`rm`/`rmi`). Per-service deploy-lock acquired via SSH
+  before each op. Image-staleness checker (`check` op). Modules: `event`,
+  `model`, `dispatch`, `deps`, `discovery`, `filter`, `scheduler`, `checker`.
+- **`hlctl-tui`** (library crate) — ratatui TUI driven by the `RunEvent`
+  channel from `hlctl-compose`. Decoupled from the engine; the CLI wires them.
+- **`hlctl`** / **`hlctl-cli`** (binary crate, CLI) — thin: arg parsing →
+  `hlctl-core` / `hlctl-compose` / `hlctl-tui` calls. Compose surface covered
+  in §5.1.
 - **`hlctl-mcp`** (binary crate, MCP server) — thin: MCP protocol /
   transport → the *same* `hlctl-core` calls.
 
-Both binaries depend on `hlctl-core`; neither depends on the other.
+Both binaries depend on `hlctl-core`; neither depends on the other. `hlctl-cli`
+additionally depends on `hlctl-compose` and `hlctl-tui`.
 
-**Why two separate binaries (not one with an `hlctl mcp` subcommand):** keeping the
-server its own entrypoint means it's impossible to accidentally spin up an MCP
-server from the CLI tool. Two entrypoints over a shared core — not one binary
-with a mode flag, and not one binary shelling out to the other.
+**Why two separate binaries (not one with an `hlctl mcp` subcommand):** keeping
+the server its own entrypoint means it's impossible to accidentally spin up an
+MCP server from the CLI tool. Two entrypoints over a shared core — not one
+binary with a mode flag, and not one binary shelling out to the other.
 
 ---
 
@@ -140,10 +156,36 @@ expands agent operational reach over the homelab).
 
 ## 5. Tool surface
 
-Full verbs, args, and return shapes are in [`TOOLS.md`](TOOLS.md); this section
-is just the classification and the auth tier each falls into.
+Full MCP verbs, args, and return shapes are in [`TOOLS.md`](TOOLS.md); this
+section covers the classification, auth tiers, and the `hlctl` CLI compose
+surface.
 
-### 5.1 Base-auth tier (connect + read + changelog)
+### 5.1 `hlctl compose` CLI
+
+The CLI binary exposes a `compose` subcommand backed by `hlctl-compose`:
+
+```text
+hlctl compose <op> [<SERVICE> | --node <NODE> | --all-nodes]
+              [--include <glob>]... [--exclude <glob>]...
+              [--concurrency <N>] [--node-concurrency <N>]
+              [--json | --no-tui]
+```
+
+- **Operations (`op`):** `up | down | pull | restart | stop | rebuild | rm | rmi | check`
+- **Target selection (exactly one):** named `<SERVICE>` (resolved via `which`),
+  `--node <NODE>` (all projects on that node), `--all-nodes` (all enabled nodes
+  with a `docker_root`). `--include`/`--exclude` glob filters apply on top.
+- **Concurrency:** `--concurrency` (global cap, default 4) and
+  `--node-concurrency` (per-node cap, default 2). The scheduler always acquires
+  the global semaphore before the per-node one.
+- **Rendering:**
+  - Default (stdout is a tty): interactive ratatui TUI fed by `RunEvent` stream.
+  - `--json`: emit each `RunEvent` as a single NDJSON line (implies `--no-tui`).
+  - `--no-tui` (or non-tty stdout): headless plain-text event lines + summary.
+- **`check` op:** queries image digests (container vs local vs registry) and
+  reports staleness; does not use the scheduler or TUI.
+
+### 5.2 MCP base-auth tier (connect + read + changelog)
 
 Gated only by base server auth (§6.1). No OTP.
 
@@ -156,14 +198,14 @@ Gated only by base server auth (§6.1). No OTP.
   lives in the base tier. Schema-enforced by the tool, append-only,
   git-tracked, revertible (§7).
 
-### 5.2 Infra-write tier (OTP-gated)
+### 5.3 MCP infra-write tier (OTP-gated)
 
-A single tool — `homelab_compose` — with a bounded `operation` enum
-(`up | down | start | stop | restart`); "redeploy" is `up` with `pull`/`build`.
-No per-container verbs, no generic passthrough — the enum is the allowlist, args
-are bounded values (never shell-interpolated). Each operation has a configurable
-`auth_policy` (§6.2) and an optional `reason` that auto-writes a changelog entry
-(§7). Full spec in [`TOOLS.md`](TOOLS.md).
+A single MCP tool — `homelab_compose` — with a bounded `operation` enum
+(`up | down | start | stop | restart`). No per-container verbs, no generic
+passthrough — the enum is the allowlist, args are bounded values (never
+shell-interpolated). Each operation has a configurable `auth_policy` (§6.2)
+and an optional `reason` that auto-writes a changelog entry (§7). Full spec
+in [`TOOLS.md`](TOOLS.md).
 
 ---
 
@@ -261,22 +303,17 @@ available on no-`op` hosts so paste-to-write works.
 
 ## 8. Build phasing
 
-1. **v1** — `hlctl-core` + the read tools + `changelog_*` (base-auth only).
-   Immediately useful cross-repo.
-2. **v2 (fast-follow)** — the OTP-gated `homelab_compose` write tool (bounded
-   `operation` enum, per-op `auth_policy`, sliding window, `reason`
-   auto-changelog).
+1. **v1 (shipped)** — `hlctl-core` + the read tools + `changelog_*` (base-auth
+   only). Immediately useful cross-repo.
+2. **v2 (shipped)** — `hlctl-compose` parallel compose engine + `hlctl-tui`
+   ratatui TUI + `hlctl compose` CLI surface. SSH-first dispatch, two-level
+   concurrency, dep-ordered scheduling, per-service deploy-lock, image-staleness
+   checker. The OTP-gated `homelab_compose` MCP write tool (bounded `operation`
+   enum, per-op `auth_policy`, sliding window, `reason` auto-changelog) is the
+   remaining MCP-side piece.
 
 Both phases deploy as the **alpha container** (§3) — image built by CI to the
-Gitea registry, pulled by alpha's `compose.yaml`. (A v1 non-Rust shim, if
-chosen below, is containerized the same way.)
-
-**Open — v1 speed vs purity:** ship a temporary non-Rust MCP shim over the
-existing shell `hl` to get cross-repo value in days (an *external* shim, not
-`rust → shell → rust`), or build `hlctl-core` first and avoid any throwaway. The
-shared-library target architecture (§2) is fixed regardless; this is only about
-the interim. Leaning toward building `hlctl-core` first given the distaste for
-bridges, but the shim is on the table if speed matters more.
+Gitea registry, pulled by alpha's `compose.yaml`.
 
 ---
 
@@ -286,15 +323,19 @@ Scoped to `homelab-ctl`. (Dev-host/transport decisions live in the `devbox` doc.
 
 | Decision | Chosen | Rejected (why) |
 | --- | --- | --- |
-| Code structure | shared `hlctl-core` lib + two thin entrypoints (`hlctl`, MCP) | one binary w/ `hlctl mcp` subcommand (accidental server start); MCP-binary shelling out to CLI binary (`rust→shell→rust`) |
+| Code structure | `hlctl-core` lib → `hlctl-compose` engine → `hlctl-tui` → `hlctl-cli` binary; separate `hlctl-mcp` binary | one binary w/ `hlctl mcp` subcommand (accidental server start); MCP-binary shelling out to CLI binary (`rust→shell→rust`) |
+| Compose engine home | dedicated `hlctl-compose` crate (absorbed from `staging/docker-compose-controller`) | in `hlctl-core` (would bloat the core shared by MCP); separate standalone binary (friction + IPC overhead) |
+| Compose dispatch | SSH-first: `docker compose --progress json -f <remote> <op>` over `SshRunner` | docker contexts + path-equivalence bind mounts (extra container config; reimplements what the deployer already does) |
+| Compose concurrency | two-level semaphores (global + per-node), always acquired global-then-node | single global cap (starves small-node runs); per-node only (no global bound) |
+| Compose dep ordering | forward graph for `up`/`restart`, reverse for `down`, no gating for `pull`/`rm`/`rmi` | no ordering (breaks start order); uniform direction (wrong for teardown) |
 | Write credential | single-use TOTP via `op` + lease | static bearer in transcript (reusable → bypass); server-resident write token (standing access); seed-on-box (full-account exposure) |
 | Presence model | soft on workstations (op + auto-lock), hard on no-`op` hosts (paste) | per-write TouchID everywhere (friction; not enforceable via op caching anyway) |
 | Read hardening | none (verbs fixed, no passthrough) | read-only socket proxy (blocks required write verbs) |
-| Write surface | one `homelab_compose` w/ bounded `operation` enum | per-verb tools (bloat); generic docker/compose passthrough (unsafe) |
+| MCP write surface | one `homelab_compose` w/ bounded `operation` enum | per-verb tools (bloat); generic docker/compose passthrough (unsafe) |
 | Per-op auth | configurable `auth_policy` — `window` vs `fresh` (`down`=`fresh`) | one gate for all writes (under-gates `down`, over-gates `restart`) |
 | Changelog coupling | optional `reason` on a write auto-logs it | separate mandatory `changelog_add` step (the cross-machine seam) |
 | Window shape | sliding (idle TTL) + absolute cap, both configurable | fixed window (interrupts legit chains); pure sliding (runs forever) |
-| Node connection | SSH-exec as homelab-deployer's `deploy` user (no mounts, no contexts) | docker contexts + path-equivalence bind mounts (extra container config; reimplements what the deployer already does) |
+| Node connection | SSH-exec as homelab-deployer's `deploy` user (no mounts, no contexts) | docker contexts + path-equivalence bind mounts |
 | Deployer integration | producer/consumer of the in-place file; shared `deploy` user + colocated lock mutex (#145) | duplicate deploy paths; competing source-of-truth |
 
 ---
@@ -303,12 +344,13 @@ Scoped to `homelab-ctl`. (Dev-host/transport decisions live in the `devbox` doc.
 
 - Tool inventory drafted in [`TOOLS.md`](TOOLS.md); remaining per-tool choices
   tracked in its "Open choices" section.
-- v1 interim: Rust `hlctl-core` first vs temporary non-Rust shim (§8).
 - Changelog write path: PR+auto-merge vs direct + scoped bot key.
 - Scoped git credential for the MCP host (Gitea user key vs deploy keys).
 - Transport specifics: SSE vs streamable HTTP; internal hostname; TLS wiring.
 - 1Password auto-lock timeout value (~10 min) and whether to enforce as policy.
-- Whether to ship the read/write endpoint split as polish in v1 or skip it.
+- Whether to ship the read/write endpoint split as polish or skip it.
+- `homelab_compose` MCP tool: wire the compose engine into the MCP server (v2
+  MCP-side follow-up to the shipped CLI engine).
 
 ---
 
