@@ -54,6 +54,8 @@ pub enum HlError {
     Git(String),
     #[error("config: {0}")]
     Config(String),
+    #[error("compose: {0}")]
+    Compose(String),
 }
 
 pub type Result<T> = std::result::Result<T, HlError>;

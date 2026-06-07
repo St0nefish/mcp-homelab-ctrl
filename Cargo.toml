@@ -4,6 +4,8 @@ members = [
     "crates/hlctl-core",
     "crates/hlctl-cli",
     "crates/hlctl-mcp",
+    "crates/hlctl-compose",
+    "crates/hlctl-tui",
 ]
 
 [workspace.dependencies]
@@ -28,6 +30,9 @@ async-trait  = "0.1"
 axum         = "0.8"
 schemars     = "1"
 subtle       = "2"
+ratatui      = "0.29"
+crossterm    = { version = "0.28", features = ["event-stream"] }
+glob         = "0.3"
 
 # dev-only
 tempfile     = "3"

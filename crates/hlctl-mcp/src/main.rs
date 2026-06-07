@@ -189,6 +189,10 @@ fn err_json(e: &HlError) -> Value {
             "error": "io",
             "message": io_err.to_string(),
         }),
+        HlError::Compose(msg) => json!({
+            "error": "compose",
+            "message": msg,
+        }),
     }
 }
 
