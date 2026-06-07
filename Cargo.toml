@@ -6,6 +6,7 @@ members = [
     "crates/hlctl-mcp",
     "crates/hlctl-compose",
     "crates/hlctl-tui",
+    "crates/hlctl-deploy",
 ]
 
 [workspace.dependencies]
