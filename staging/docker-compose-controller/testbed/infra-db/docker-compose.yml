@@ -1,0 +1,12 @@
+services:
+  db:
+    image: busybox:1.36.1
+    command: ["sleep", "3600"]
+    volumes:
+      - appdata:/data
+
+# Owner: declares the named volume (no `external`), so app-api (which consumes
+# it as external) must start after this project.
+volumes:
+  appdata:
+    name: appdata

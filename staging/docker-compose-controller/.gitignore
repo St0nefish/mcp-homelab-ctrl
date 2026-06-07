@@ -1,0 +1,8 @@
+/target
+/.serena/
+
+# Local, personal Claude Code settings (the shared settings.json is committed)
+/.claude/settings.local.json
+
+# Generated discovery cache for the testbed harness (the compose files are committed)
+/testbed/.dcc-config.json

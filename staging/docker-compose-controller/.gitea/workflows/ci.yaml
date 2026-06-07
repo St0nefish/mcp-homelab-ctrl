@@ -1,0 +1,152 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+    tags: [v*]
+  pull_request:
+    branches: [master]
+
+# Serialize all runs of this workflow within the repo. The `test` job mounts the
+# shared persistent cache volume `ci-workspace-dcc-target`; with the runner now at
+# capacity 2, two concurrent runs (e.g. a PR run overlapping the post-merge master
+# run) would write that volume at once and corrupt it. Groups are per-repo, so
+# other repos still run in parallel. cancel-in-progress: false → queue, don't kill
+# an in-flight build. See infra-tracker#39.
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+jobs:
+  test:
+    runs-on: rust-latest
+    # The Rust toolchain (+ clippy/rustfmt) is baked into the rust-latest image
+    # (ci-rust), and the cargo registry + target dir are persistent named volumes
+    # so reruns reuse the warm cache instead of re-fetching and rebuilding from
+    # scratch. The registry volume is shared across repos (content-addressed);
+    # the target volume is per-repo. See infra-tracker#39.
+    env:
+      CARGO_TARGET_DIR: /ci-cache/target
+    container:
+      volumes:
+        - ci-workspace-cargo-registry:/usr/local/cargo/registry
+        - ci-workspace-dcc-target:/ci-cache/target
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo check --locked
+      - run: cargo clippy --locked -- -D warnings
+      - run: cargo test --locked
+
+  version-check:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Check version bump for functional changes
+        shell: bash
+        run: |
+          set -uo pipefail
+          BASE_SHA="${{ github.event.pull_request.base.sha }}"
+          HEAD="${{ github.event.pull_request.head.sha }}"
+          if [ -z "${BASE_SHA}" ] || ! git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
+            git fetch --quiet origin master 2>/dev/null || true
+            BASE_SHA=$(git rev-parse FETCH_HEAD 2>/dev/null || git rev-parse origin/master 2>/dev/null || echo "")
+          fi
+
+          if [ -z "${BASE_SHA}" ] || ! git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
+            echo "Cannot determine base SHA; treating as functional change (fail-safe)"
+            FUNCTIONAL=1
+          else
+            FUNCTIONAL=$(git diff --name-only "${BASE_SHA}..${HEAD}" -- \
+              ':!*.md' \
+              ':!.gitea/' \
+              ':!.claude/' \
+              ':!LICENSE' \
+              ':!Cargo.lock' \
+              ':!.gitignore' \
+              | wc -l)
+          fi
+
+          if [ "${FUNCTIONAL}" -eq 0 ]; then
+            echo "No functional changes, version bump not required"
+            exit 0
+          fi
+
+          echo "Functional files changed: ${FUNCTIONAL}"
+
+          VERSION=$(grep '^version' Cargo.toml | head -1 | sed 's/.*"\(.*\)".*/\1/')
+          TAG="v${VERSION}"
+
+          if git tag -l | grep -qx "${TAG}"; then
+            echo "::error::Version ${VERSION} already published. Bump the version in Cargo.toml."
+            exit 1
+          fi
+
+          echo "Version ${VERSION} is new, OK"
+
+  auto-merge:
+    needs: [test, version-check]
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Merge PR
+        env:
+          CI_TOKEN: ${{ secrets.CI_TOKEN }}
+          MERGE_URL: ${{ github.server_url }}/api/v1/repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/merge
+        shell: bash
+        run: |
+          for attempt in 1 2 3 4 5; do
+            HTTP_CODE=$(curl -s -o /tmp/merge_response -w '%{http_code}' -X POST -H "Authorization: token ${CI_TOKEN}" -H "Content-Type: application/json" -d '{"Do":"merge","delete_branch_after_merge":true}' "${MERGE_URL}")
+            if [ "$HTTP_CODE" -ge 200 ] && [ "$HTTP_CODE" -lt 300 ]; then echo "Merge succeeded (attempt ${attempt})"; exit 0; fi
+            if [ "$HTTP_CODE" = "405" ] && grep -q "already merged" /tmp/merge_response; then echo "PR already merged"; exit 0; fi
+            echo "Attempt ${attempt}: not ready (HTTP ${HTTP_CODE}):"; cat /tmp/merge_response; echo
+            sleep $((attempt * 5))
+          done
+          echo "Merge failed after retries (last HTTP ${HTTP_CODE})"; exit 1
+
+  auto-tag:
+    needs: test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Tag version if new
+        env:
+          CI_TOKEN: ${{ secrets.CI_TOKEN }}
+          API_URL: ${{ github.server_url }}/api/v1/repos/${{ github.repository }}
+        run: |
+          VERSION=$(grep '^version' Cargo.toml | head -1 | sed 's/.*"\(.*\)".*/\1/')
+          TAG="v${VERSION}"
+          if git rev-parse "${TAG}" >/dev/null 2>&1; then
+            echo "Tag ${TAG} already exists, skipping"
+          else
+            echo "Creating tag ${TAG}"
+            curl -sf -X POST -H "Authorization: token ${CI_TOKEN}" -H "Content-Type: application/json" -d "{\"tag_name\":\"${TAG}\",\"target\":\"master\"}" "${API_URL}/tags"
+          fi
+
+  publish:
+    needs: test
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - name: Configure registry
+        env:
+          PACKAGE_REGISTRY_TOKEN: ${{ secrets.PACKAGE_REGISTRY_TOKEN }}
+        run: |
+          mkdir -p ~/.cargo
+          cat >> ~/.cargo/config.toml << 'EOF'
+          [registries.gitea]
+          index = "sparse+https://git.example.org/api/packages/stonefish/cargo/"
+          EOF
+          cat >> ~/.cargo/credentials.toml << EOF
+          [registries.gitea]
+          token = "Bearer ${PACKAGE_REGISTRY_TOKEN}"
+          EOF
+      - name: Publish
+        run: cargo publish --registry gitea
