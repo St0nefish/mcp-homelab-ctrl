@@ -14,18 +14,21 @@
 //! - `VM_GUEST_PORT`    — SSH port on the guest
 //! - `VM_GUEST_USER`    — SSH login user (default: `deploy`)
 //! - `VM_GUEST_SSH_KEY` — path to the private key for VM access
+//!
+//! Every test is additionally `#[serial]` (single global group): they all share
+//! one VM and one Docker daemon, so they must never run concurrently even if the
+//! thread count is raised.
 
-// Suppress dead_code warnings for helper functions that are defined now but
-// only consumed once the test-case modules (smoke.rs, dispatch.rs, etc.) land.
-// Without this, `-D warnings` would fail during --no-run compilation.
+// Suppress dead_code warnings for helper functions that are defined in `common`
+// but only consumed by a subset of the test modules.  Without this, `-D warnings`
+// would fail during --no-run compilation.
 #![allow(dead_code)]
 
 pub mod common;
 
-// Test modules added by a later agent:
-// mod smoke;
-// mod dispatch;
-// mod discovery;
-// mod scheduler;
-// mod lock;
-// mod cli;
+mod cli;
+mod discovery;
+mod dispatch;
+mod lock;
+mod scheduler;
+mod smoke;

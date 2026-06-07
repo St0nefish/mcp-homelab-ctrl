@@ -136,7 +136,12 @@ impl ProjectDir {
     ///
     /// # Panics
     /// Panics if directory creation or file writing fails on the VM.
-    pub fn new(vm: &'static VmNode, docker_root: &str, project_name: &str, compose_yaml: &str) -> Self {
+    pub fn new(
+        vm: &'static VmNode,
+        docker_root: &str,
+        project_name: &str,
+        compose_yaml: &str,
+    ) -> Self {
         let root = format!("{}/{}", docker_root.trim_end_matches('/'), project_name);
         let compose_path = format!("{root}/docker-compose.yml");
 
@@ -174,7 +179,10 @@ impl Drop for ProjectDir {
         // may never have been started, or may have already been torn down).
         ssh::ssh(
             self.vm,
-            &format!("docker compose -f {} down -v 2>/dev/null || true", self.compose_path),
+            &format!(
+                "docker compose -f {} down -v 2>/dev/null || true",
+                self.compose_path
+            ),
         );
 
         // Step 2: force-remove any leftover containers whose name starts with
@@ -192,6 +200,9 @@ impl Drop for ProjectDir {
         );
 
         // Step 3: remove the project directory.
-        ssh::ssh(self.vm, &format!("rm -rf {} 2>/dev/null || true", self.root));
+        ssh::ssh(
+            self.vm,
+            &format!("rm -rf {} 2>/dev/null || true", self.root),
+        );
     }
 }

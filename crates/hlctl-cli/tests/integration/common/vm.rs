@@ -12,8 +12,8 @@ use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use hlctl_core::ssh::{SshOpts, SshRunner, SystemSshRunner};
 use hlctl_compose::model::ComposeTarget;
+use hlctl_core::ssh::{SshOpts, SshRunner, SystemSshRunner};
 
 use super::ssh;
 
@@ -66,6 +66,16 @@ pub fn vm_node() -> &'static VmNode {
             port,
             ssh_key_path,
         };
+
+        // The engine's SystemSshRunner uses accept-new against the real known_hosts.
+        // A re-imaged VM reusing this host:port would present a new key that accept-new
+        // will NOT override, breaking every engine test. Drop any stale entry so the
+        // current key is re-learned. (The raw ssh() helper uses /dev/null and is immune.)
+        let _ = std::process::Command::new("ssh-keygen")
+            .args(["-R", &format!("[{}]:{}", node.host, node.port)])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
 
         eprintln!("\n{}", "=".repeat(60));
         eprintln!("VALIDATING VM INFRASTRUCTURE");
