@@ -1,3 +1,979 @@
-//! Image staleness detection via `docker inspect` / manifest comparison over SSH.
+//! Image-staleness detection for remote compose nodes.
 //!
-// TODO(P2-S5): image staleness via docker inspect/manifest over SSH.
+//! Runs a sequence of `docker` commands over SSH (buffered; no streaming
+//! required) to determine whether any running container is using an outdated
+//! image layer.
+//!
+//! # Per-container command sequence
+//!
+//! 1. `docker compose -f <compose_path> ps --format json`
+//!    → list containers (JSON array *or* NDJSON, handled in `parse_ps_output`)
+//! 2. `docker inspect --format '{{.Image}}' <container_name>`
+//!    → the image-ID or digest the running container was started from
+//! 3. `docker inspect --format '{{.Id}}' <image_ref>`
+//!    → the current local image digest for the compose-file's reference
+//!
+//! If `check_registry=true` two extra commands are issued per unique image ref:
+//!
+//! 4. `docker manifest inspect --verbose <image_ref>`
+//!    → JSON manifest (single-arch or multi-arch list)
+//! 5. (multi-arch only) `docker inspect --format '{{.Os}}/{{.Architecture}}' <image_ref>`
+//!    → detect local platform, then pick the right manifest entry
+//! 6. (multi-arch only, if needed) `docker manifest inspect --verbose <image_ref@digest>`
+//!    → platform-specific manifest for the config-digest
+//!
+//! # Missing / failed containers
+//!
+//! * Empty `ps` output → empty `Vec<ContainerCheck>`, no error.
+//! * `docker inspect` failure for a container → that container is **skipped**
+//!   (partial result rather than aborting the whole project).
+//! * A failing `docker compose ps` → propagated as `HlError::Compose`.
+//! * An SSH transport error → propagated as `HlError::Ssh`.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use futures::future::join_all;
+use serde::Serialize;
+
+use crate::model::ComposeTarget;
+use hlctl_core::error::{HlError, Result};
+use hlctl_core::ssh::{SshOutput, SshRunner, shell_quote};
+
+// ---------------------------------------------------------------------------
+// ContainerCheck
+// ---------------------------------------------------------------------------
+
+/// Staleness report for a single running container in a compose project.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct ContainerCheck {
+    /// `"<node>/<project>"` — stable identifier for this target.
+    pub key: String,
+    pub node: String,
+    pub project: String,
+    pub service: String,
+    pub container_name: String,
+    /// Digest (image ID) of the image the running container was **started from**.
+    pub container_digest: String,
+    /// Digest of the **current** local image for the compose-file's reference.
+    pub local_digest: String,
+    /// `true` when `container_digest != local_digest` — container is running an
+    /// older image and needs a `docker compose up -d`.
+    pub is_stale: bool,
+    /// Config-digest fetched from the registry (present only when
+    /// `check_registry=true` succeeds).
+    pub registry_digest: Option<String>,
+    /// `true` when `local_digest != registry_digest` — a newer image is in the
+    /// registry and a `docker compose pull` would fetch it.
+    pub update_available: bool,
+}
+
+// ---------------------------------------------------------------------------
+// Pure helpers
+// ---------------------------------------------------------------------------
+
+/// `true` if `container_digest != local_digest` (and neither is empty).
+fn compute_is_stale(container_digest: &str, local_digest: &str) -> bool {
+    !container_digest.is_empty() && !local_digest.is_empty() && container_digest != local_digest
+}
+
+/// `true` if `local_digest != registry_digest` (local must be non-empty).
+fn compute_update_available(local_digest: &str, registry_digest: &str) -> bool {
+    !local_digest.is_empty() && registry_digest != local_digest
+}
+
+/// `true` when the image ref is pinned to a specific digest (`image@sha256:…`).
+fn is_digest_pinned(image: &str) -> bool {
+    image.contains("@sha256:")
+}
+
+// ---------------------------------------------------------------------------
+// Command builders (pure fns — trivially unit-testable)
+// ---------------------------------------------------------------------------
+
+/// Build: `docker compose -f <compose_path> ps --format json`
+pub fn cmd_ps(compose_path: &str) -> Result<String> {
+    let qpath = shell_quote(compose_path).map_err(HlError::Ssh)?;
+    Ok(format!("docker compose -f {qpath} ps --format json"))
+}
+
+/// Build: `docker inspect --format '{{.Image}}' <container_name>`
+pub fn cmd_inspect_image_ref(container_name: &str) -> Result<String> {
+    let qname = shell_quote(container_name).map_err(HlError::Ssh)?;
+    Ok(format!("docker inspect --format '{{{{.Image}}}}' {qname}"))
+}
+
+/// Build: `docker inspect --format '{{.Id}}' <image_ref>`
+pub fn cmd_inspect_id(image_ref: &str) -> Result<String> {
+    let qref = shell_quote(image_ref).map_err(HlError::Ssh)?;
+    Ok(format!("docker inspect --format '{{{{.Id}}}}' {qref}"))
+}
+
+/// Build: `docker manifest inspect --verbose <image_ref>`
+pub fn cmd_manifest_inspect(image_ref: &str) -> Result<String> {
+    let qref = shell_quote(image_ref).map_err(HlError::Ssh)?;
+    Ok(format!("docker manifest inspect --verbose {qref}"))
+}
+
+/// Build: `docker inspect --format '{{.Os}}/{{.Architecture}}' <image_ref>`
+pub fn cmd_inspect_platform(image_ref: &str) -> Result<String> {
+    let qref = shell_quote(image_ref).map_err(HlError::Ssh)?;
+    Ok(format!(
+        "docker inspect --format '{{{{.Os}}}}/{{{{.Architecture}}}}' {qref}"
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// Parse `docker compose ps --format json`
+// ---------------------------------------------------------------------------
+
+/// Parse docker compose `ps --format json` output, which may be either:
+/// - A JSON array (newer Docker versions), or
+/// - Newline-delimited JSON objects (older versions).
+///
+/// Returns one `serde_json::Value` per container.  Silently drops lines that
+/// fail to parse (so a partially-populated project is not an error).
+fn parse_ps_output(stdout: &str) -> Vec<serde_json::Value> {
+    let trimmed = stdout.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+
+    // Attempt JSON array first.
+    if let Ok(arr) = serde_json::from_str::<Vec<serde_json::Value>>(trimmed) {
+        return arr;
+    }
+
+    // Fall back to NDJSON (one object per line).
+    trimmed
+        .lines()
+        .filter_map(|line| {
+            let line = line.trim();
+            if line.is_empty() {
+                None
+            } else {
+                serde_json::from_str(line).ok()
+            }
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// SSH helpers
+// ---------------------------------------------------------------------------
+
+/// Run `cmd` over SSH and return trimmed stdout, or an `HlError`.
+async fn ssh_exec(runner: &dyn SshRunner, host: &str, user: &str, cmd: &str) -> Result<SshOutput> {
+    runner
+        .run_remote(host, user, cmd)
+        .await
+        .map_err(HlError::Ssh)
+}
+
+// ---------------------------------------------------------------------------
+// Registry phase
+// ---------------------------------------------------------------------------
+
+/// Fetch the registry config digest for `image`, issuing commands over SSH.
+///
+/// Returns `Ok(None)` if the manifest cannot be parsed into a known shape
+/// (rather than returning an error — the caller can treat `None` as "unknown").
+/// Returns `Err` only on SSH / command failures.
+async fn get_registry_config_digest(
+    runner: &dyn SshRunner,
+    host: &str,
+    user: &str,
+    image: &str,
+) -> Result<Option<String>> {
+    let cmd = cmd_manifest_inspect(image)?;
+    let out = ssh_exec(runner, host, user, &cmd).await?;
+
+    let manifest: serde_json::Value = serde_json::from_str(&out.stdout)
+        .map_err(|e| HlError::Compose(format!("manifest inspect parse error for {image}: {e}")))?;
+
+    // Single-platform manifest: `{ SchemaV2Manifest: { config: { digest: "…" } } }`
+    if let Some(config_digest) = manifest
+        .pointer("/SchemaV2Manifest/config/digest")
+        .and_then(|v| v.as_str())
+    {
+        return Ok(Some(config_digest.to_string()));
+    }
+
+    // Multi-platform manifest list: array of per-platform entries.
+    if let Some(manifests) = manifest.as_array() {
+        // Detect local platform from the image already pulled.
+        let plat_cmd = cmd_inspect_platform(image)?;
+        let plat_out = ssh_exec(runner, host, user, &plat_cmd).await;
+        let platform = plat_out
+            .map(|o| o.stdout.trim().to_string())
+            .unwrap_or_else(|_| "linux/amd64".to_string());
+
+        let (target_os, target_arch) = platform.split_once('/').unwrap_or(("linux", "amd64"));
+
+        for entry in manifests {
+            let descriptor = &entry["Descriptor"];
+            let plat = &descriptor["platform"];
+            let os = plat["os"].as_str().unwrap_or_default();
+            let arch = plat["architecture"].as_str().unwrap_or_default();
+
+            if os != target_os || arch != target_arch {
+                continue;
+            }
+
+            // Some multi-arch entries already carry the full SchemaV2Manifest.
+            if let Some(config_digest) = entry
+                .pointer("/SchemaV2Manifest/config/digest")
+                .and_then(|v| v.as_str())
+            {
+                return Ok(Some(config_digest.to_string()));
+            }
+
+            // Otherwise fetch the platform-specific manifest by digest.
+            if let Some(digest) = descriptor["digest"].as_str() {
+                let platform_ref = format!("{image}@{digest}");
+                let plat_manifest_cmd = cmd_manifest_inspect(&platform_ref)?;
+                let plat_manifest_out = ssh_exec(runner, host, user, &plat_manifest_cmd).await?;
+                let plat_manifest: serde_json::Value =
+                    serde_json::from_str(&plat_manifest_out.stdout).map_err(|e| {
+                        HlError::Compose(format!(
+                            "platform manifest parse error for {platform_ref}: {e}"
+                        ))
+                    })?;
+                if let Some(config_digest) = plat_manifest
+                    .pointer("/SchemaV2Manifest/config/digest")
+                    .and_then(|v| v.as_str())
+                {
+                    return Ok(Some(config_digest.to_string()));
+                }
+            }
+        }
+    }
+
+    Ok(None)
+}
+
+// The registry-digest fetcher used by check_project takes an explicit
+// `image_refs` slice so ContainerCheck doesn't need to carry the image string.
+async fn fetch_registry_digests_for(
+    runner: &dyn SshRunner,
+    host: &str,
+    user: &str,
+    image_refs: &[String],
+) -> HashMap<String, std::result::Result<Option<String>, String>> {
+    let mut results = HashMap::new();
+    for image in image_refs {
+        if is_digest_pinned(image) {
+            continue;
+        }
+        let result = get_registry_config_digest(runner, host, user, image).await;
+        match result {
+            Ok(digest) => {
+                results.insert(image.clone(), Ok(digest));
+            }
+            Err(e) => {
+                results.insert(image.clone(), Err(e.to_string()));
+            }
+        }
+    }
+    results
+}
+
+// ---------------------------------------------------------------------------
+// check_project
+// ---------------------------------------------------------------------------
+
+/// Check all containers in one compose project on its node.
+///
+/// Issues SSH commands in sequence:
+/// 1. `docker compose ps --format json` to enumerate containers.
+/// 2. For each container: `docker inspect --format '{{.Image}}'` (container digest).
+/// 3. For each container: `docker inspect --format '{{.Id}}'` (local image digest).
+/// 4. If `check_registry`: `docker manifest inspect --verbose` per unique image.
+///
+/// **Failures:**
+/// - `docker compose ps` failing → `Err(HlError::Compose)`.
+/// - A per-container inspect failing → that container is **skipped** with a
+///   `tracing::warn!` log; the rest are still returned.
+/// - SSH transport failure → `Err(HlError::Ssh)`.
+pub async fn check_project(
+    runner: &dyn SshRunner,
+    target: &ComposeTarget,
+    check_registry: bool,
+) -> Result<Vec<ContainerCheck>> {
+    let host = &target.ssh_host;
+    let user = &target.ssh_user;
+
+    // --- Step 1: list containers ---
+    let ps_cmd = cmd_ps(&target.compose_path)?;
+    let ps_out = ssh_exec(runner, host, user, &ps_cmd).await?;
+
+    let containers = parse_ps_output(&ps_out.stdout);
+    if containers.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    // --- Steps 2 & 3: per-container digest inspection ---
+    let mut checks: Vec<ContainerCheck> = Vec::new();
+    // Track image refs alongside checks for the registry phase.
+    let mut image_refs: Vec<String> = Vec::new();
+
+    for container in &containers {
+        let container_name = match container["Name"].as_str() {
+            Some(n) if !n.is_empty() => n.to_string(),
+            _ => continue,
+        };
+        let service = container["Service"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        let image_ref = container["Image"].as_str().unwrap_or_default().to_string();
+
+        if image_ref.is_empty() {
+            tracing::warn!(
+                target = %target.key,
+                container = %container_name,
+                "skipping container: missing Image field in ps output"
+            );
+            continue;
+        }
+
+        // Step 2: running container's image ID (what it was started from).
+        let inspect_ref_cmd = cmd_inspect_image_ref(&container_name)?;
+        let container_digest = match ssh_exec(runner, host, user, &inspect_ref_cmd).await {
+            Ok(o) => o.stdout.trim().to_string(),
+            Err(e) => {
+                tracing::warn!(
+                    target = %target.key,
+                    container = %container_name,
+                    "skipping container: inspect .Image failed: {e}"
+                );
+                continue;
+            }
+        };
+
+        // Step 3: current local image digest.
+        let inspect_id_cmd = cmd_inspect_id(&image_ref)?;
+        let local_digest = match ssh_exec(runner, host, user, &inspect_id_cmd).await {
+            Ok(o) => o.stdout.trim().to_string(),
+            Err(e) => {
+                tracing::warn!(
+                    target = %target.key,
+                    container = %container_name,
+                    "skipping container: inspect .Id failed: {e}"
+                );
+                continue;
+            }
+        };
+
+        let is_stale = compute_is_stale(&container_digest, &local_digest);
+
+        checks.push(ContainerCheck {
+            key: target.key.clone(),
+            node: target.node.clone(),
+            project: target.project.clone(),
+            service,
+            container_name,
+            container_digest,
+            local_digest,
+            is_stale,
+            registry_digest: None,
+            update_available: false,
+        });
+        image_refs.push(image_ref);
+    }
+
+    // --- Step 4 (optional): registry phase ---
+    if check_registry && !checks.is_empty() {
+        // Collect unique image refs (dedup, skip digest-pinned).
+        let unique_images: Vec<String> = {
+            let mut seen = std::collections::HashSet::new();
+            image_refs
+                .iter()
+                .filter(|img| !is_digest_pinned(img))
+                .filter(|img| seen.insert(img.to_string()))
+                .cloned()
+                .collect()
+        };
+
+        let registry_results = fetch_registry_digests_for(runner, host, user, &unique_images).await;
+
+        for (check, image_ref) in checks.iter_mut().zip(image_refs.iter()) {
+            if is_digest_pinned(image_ref) {
+                continue;
+            }
+            if let Some(result) = registry_results.get(image_ref) {
+                match result {
+                    Ok(Some(reg_digest)) => {
+                        check.update_available =
+                            compute_update_available(&check.local_digest, reg_digest);
+                        check.registry_digest = Some(reg_digest.clone());
+                    }
+                    Ok(None) => {
+                        // Unknown registry digest — leave update_available=false.
+                    }
+                    Err(_) => {
+                        // Registry error — leave update_available=false.
+                        // (Error detail is not surfaced in ContainerCheck per spec.)
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(checks)
+}
+
+// ---------------------------------------------------------------------------
+// check_targets
+// ---------------------------------------------------------------------------
+
+/// Check all `targets` concurrently.
+///
+/// Returns one `Result<Vec<ContainerCheck>>` per target, in input order.
+/// Per-target errors are preserved (not flattened) so the caller can decide
+/// whether a single node failure should abort the whole run.
+///
+/// No scheduler lock is acquired — this function is read-only.
+pub async fn check_targets(
+    runner: Arc<dyn SshRunner>,
+    targets: Vec<ComposeTarget>,
+    check_registry: bool,
+) -> Vec<Result<Vec<ContainerCheck>>> {
+    let futures: Vec<_> = targets
+        .into_iter()
+        .map(|target| {
+            let runner = Arc::clone(&runner);
+            async move { check_project(runner.as_ref(), &target, check_registry).await }
+        })
+        .collect();
+
+    join_all(futures).await
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hlctl_core::error::SshError;
+    use hlctl_core::ssh::{MockSshRunner, SshOutput};
+
+    // -----------------------------------------------------------------------
+    // Command builder unit tests
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn cmd_ps_plain_path() {
+        let cmd = cmd_ps("/opt/app/docker-compose.yml").unwrap();
+        assert_eq!(
+            cmd,
+            "docker compose -f /opt/app/docker-compose.yml ps --format json"
+        );
+    }
+
+    #[test]
+    fn cmd_ps_path_with_spaces() {
+        let cmd = cmd_ps("/opt/my app/docker-compose.yml").unwrap();
+        assert_eq!(
+            cmd,
+            "docker compose -f '/opt/my app/docker-compose.yml' ps --format json"
+        );
+    }
+
+    #[test]
+    fn cmd_inspect_image_ref_plain() {
+        let cmd = cmd_inspect_image_ref("myapp-web-1").unwrap();
+        assert_eq!(cmd, "docker inspect --format '{{.Image}}' myapp-web-1");
+    }
+
+    #[test]
+    fn cmd_inspect_image_ref_with_special_chars() {
+        let cmd = cmd_inspect_image_ref("my-app_web.1").unwrap();
+        // shlex safe: only alphanumeric, hyphen, underscore, dot — no quoting needed
+        assert!(cmd.contains("my-app_web.1"));
+    }
+
+    #[test]
+    fn cmd_inspect_id_plain() {
+        let cmd = cmd_inspect_id("nginx:latest").unwrap();
+        assert_eq!(cmd, "docker inspect --format '{{.Id}}' nginx:latest");
+    }
+
+    #[test]
+    fn cmd_manifest_inspect_plain() {
+        let cmd = cmd_manifest_inspect("nginx:latest").unwrap();
+        assert_eq!(cmd, "docker manifest inspect --verbose nginx:latest");
+    }
+
+    #[test]
+    fn cmd_inspect_platform_plain() {
+        let cmd = cmd_inspect_platform("nginx:latest").unwrap();
+        assert_eq!(
+            cmd,
+            "docker inspect --format '{{.Os}}/{{.Architecture}}' nginx:latest"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // parse_ps_output tests
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn parse_ps_json_array() {
+        let json = r#"[{"Name":"myapp-web-1","Service":"web","Image":"nginx:latest"}]"#;
+        let result = parse_ps_output(json);
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0]["Name"].as_str(), Some("myapp-web-1"));
+    }
+
+    #[test]
+    fn parse_ps_ndjson() {
+        let ndjson = r#"{"Name":"myapp-web-1","Service":"web","Image":"nginx:latest"}
+{"Name":"myapp-db-1","Service":"db","Image":"postgres:15"}"#;
+        let result = parse_ps_output(ndjson);
+        assert_eq!(result.len(), 2);
+        assert_eq!(result[0]["Name"].as_str(), Some("myapp-web-1"));
+        assert_eq!(result[1]["Name"].as_str(), Some("myapp-db-1"));
+    }
+
+    #[test]
+    fn parse_ps_empty() {
+        assert!(parse_ps_output("").is_empty());
+        assert!(parse_ps_output("   \n  ").is_empty());
+    }
+
+    #[test]
+    fn parse_ps_ndjson_with_blank_lines() {
+        let ndjson = "\n{\"Name\":\"c1\",\"Service\":\"svc\",\"Image\":\"img\"}\n\n";
+        let result = parse_ps_output(ndjson);
+        assert_eq!(result.len(), 1);
+    }
+
+    // -----------------------------------------------------------------------
+    // compute_is_stale / compute_update_available
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn stale_when_digests_differ() {
+        assert!(compute_is_stale("sha256:aaa", "sha256:bbb"));
+    }
+
+    #[test]
+    fn not_stale_when_digests_match() {
+        assert!(!compute_is_stale("sha256:aaa", "sha256:aaa"));
+    }
+
+    #[test]
+    fn not_stale_when_either_empty() {
+        assert!(!compute_is_stale("", "sha256:bbb"));
+        assert!(!compute_is_stale("sha256:aaa", ""));
+        assert!(!compute_is_stale("", ""));
+    }
+
+    #[test]
+    fn update_available_when_digests_differ() {
+        assert!(compute_update_available("sha256:local", "sha256:registry"));
+    }
+
+    #[test]
+    fn no_update_when_digests_match() {
+        assert!(!compute_update_available("sha256:aaa", "sha256:aaa"));
+    }
+
+    #[test]
+    fn no_update_when_local_empty() {
+        assert!(!compute_update_available("", "sha256:registry"));
+    }
+
+    // -----------------------------------------------------------------------
+    // Helper: build a standard ComposeTarget
+    // -----------------------------------------------------------------------
+
+    fn target() -> ComposeTarget {
+        ComposeTarget::new(
+            "charlie",
+            "myapp",
+            "charlie.lan",
+            "deploy",
+            "/opt/myapp/docker-compose.yml",
+        )
+    }
+
+    // -----------------------------------------------------------------------
+    // Scenario 1: current container (is_stale=false)
+    // -----------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn current_container_not_stale() {
+        let ps_json = r#"[{"Name":"myapp-web-1","Service":"web","Image":"nginx:latest"}]"#;
+        let digest = "sha256:abc123def456";
+        let mock = MockSshRunner::new(vec![
+            Ok(SshOutput::ok(ps_json)), // docker compose ps
+            Ok(SshOutput::ok(digest)),  // docker inspect .Image (container)
+            Ok(SshOutput::ok(digest)),  // docker inspect .Id (local image)
+        ]);
+
+        let result = check_project(&mock, &target(), false).await.unwrap();
+        assert_eq!(result.len(), 1);
+        let check = &result[0];
+        assert_eq!(check.key, "charlie/myapp");
+        assert_eq!(check.service, "web");
+        assert_eq!(check.container_name, "myapp-web-1");
+        assert_eq!(check.container_digest, digest);
+        assert_eq!(check.local_digest, digest);
+        assert!(!check.is_stale);
+        assert!(!check.update_available);
+        assert!(check.registry_digest.is_none());
+    }
+
+    // -----------------------------------------------------------------------
+    // Scenario 2: stale container (is_stale=true)
+    // -----------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn stale_container_detected() {
+        let ps_json = r#"[{"Name":"myapp-web-1","Service":"web","Image":"nginx:latest"}]"#;
+        let container_digest = "sha256:old000000000";
+        let local_digest = "sha256:new111111111";
+        let mock = MockSshRunner::new(vec![
+            Ok(SshOutput::ok(ps_json)),
+            Ok(SshOutput::ok(container_digest)),
+            Ok(SshOutput::ok(local_digest)),
+        ]);
+
+        let result = check_project(&mock, &target(), false).await.unwrap();
+        assert_eq!(result.len(), 1);
+        let check = &result[0];
+        assert!(check.is_stale, "expected is_stale=true");
+        assert_eq!(check.container_digest, container_digest);
+        assert_eq!(check.local_digest, local_digest);
+    }
+
+    // -----------------------------------------------------------------------
+    // Scenario 3: check_registry=true, update available
+    // -----------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn registry_update_available() {
+        let ps_json = r#"[{"Name":"myapp-web-1","Service":"web","Image":"nginx:latest"}]"#;
+        let local_digest = "sha256:localdigest000";
+        let registry_config_digest = "sha256:newregistry111";
+        // Simulate a single-arch manifest response.
+        let manifest_json = format!(
+            r#"{{"SchemaV2Manifest":{{"config":{{"digest":"{registry_config_digest}"}}}}}}"#
+        );
+
+        let mock = MockSshRunner::new(vec![
+            Ok(SshOutput::ok(ps_json)),        // ps
+            Ok(SshOutput::ok(local_digest)),   // inspect .Image (container)
+            Ok(SshOutput::ok(local_digest)),   // inspect .Id (local image — same, not stale)
+            Ok(SshOutput::ok(&manifest_json)), // manifest inspect
+        ]);
+
+        let result = check_project(&mock, &target(), true).await.unwrap();
+        assert_eq!(result.len(), 1);
+        let check = &result[0];
+        assert!(!check.is_stale);
+        assert!(check.update_available, "expected update_available=true");
+        assert_eq!(
+            check.registry_digest.as_deref(),
+            Some(registry_config_digest)
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Scenario 4: empty ps output → empty Vec, no error
+    // -----------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn empty_ps_output_returns_empty_vec() {
+        let mock = MockSshRunner::new(vec![
+            Ok(SshOutput::ok("")), // ps returns nothing
+        ]);
+
+        let result = check_project(&mock, &target(), false).await.unwrap();
+        assert!(result.is_empty());
+    }
+
+    // -----------------------------------------------------------------------
+    // Scenario 5a: ps --format json as JSON array
+    // -----------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn ps_json_array_shape_parsed() {
+        let ps_json = r#"[{"Name":"c1","Service":"svc","Image":"img:latest"}]"#;
+        let digest = "sha256:digest1";
+        let mock = MockSshRunner::new(vec![
+            Ok(SshOutput::ok(ps_json)),
+            Ok(SshOutput::ok(digest)),
+            Ok(SshOutput::ok(digest)),
+        ]);
+
+        let result = check_project(&mock, &target(), false).await.unwrap();
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].service, "svc");
+    }
+
+    // -----------------------------------------------------------------------
+    // Scenario 5b: ps --format json as NDJSON
+    // -----------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn ps_ndjson_shape_parsed() {
+        let ps_ndjson = "{\"Name\":\"c1\",\"Service\":\"svc\",\"Image\":\"img:latest\"}";
+        let digest = "sha256:digest2";
+        let mock = MockSshRunner::new(vec![
+            Ok(SshOutput::ok(ps_ndjson)),
+            Ok(SshOutput::ok(digest)),
+            Ok(SshOutput::ok(digest)),
+        ]);
+
+        let result = check_project(&mock, &target(), false).await.unwrap();
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].service, "svc");
+    }
+
+    // -----------------------------------------------------------------------
+    // Scenario 6: multi-service project → one ContainerCheck per service
+    // -----------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn multi_service_project() {
+        let ps_json = r#"[
+            {"Name":"myapp-web-1","Service":"web","Image":"nginx:latest"},
+            {"Name":"myapp-db-1","Service":"db","Image":"postgres:15"}
+        ]"#;
+        let web_digest = "sha256:webdigest111";
+        let db_digest = "sha256:dbdigest222";
+
+        let mock = MockSshRunner::new(vec![
+            Ok(SshOutput::ok(ps_json)),    // ps
+            Ok(SshOutput::ok(web_digest)), // inspect web container .Image
+            Ok(SshOutput::ok(web_digest)), // inspect web image .Id
+            Ok(SshOutput::ok(db_digest)),  // inspect db container .Image
+            Ok(SshOutput::ok(db_digest)),  // inspect db image .Id
+        ]);
+
+        let result = check_project(&mock, &target(), false).await.unwrap();
+        assert_eq!(result.len(), 2);
+
+        let services: Vec<&str> = result.iter().map(|c| c.service.as_str()).collect();
+        assert!(services.contains(&"web"), "expected web service");
+        assert!(services.contains(&"db"), "expected db service");
+
+        for check in &result {
+            assert!(!check.is_stale, "{} should not be stale", check.service);
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Scenario 7: command string quoting via recorded_calls
+    // -----------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn commands_are_correctly_shaped() {
+        let ps_json = r#"[{"Name":"myapp-web-1","Service":"web","Image":"nginx:latest"}]"#;
+        let digest = "sha256:abc";
+        let mock = MockSshRunner::new(vec![
+            Ok(SshOutput::ok(ps_json)),
+            Ok(SshOutput::ok(digest)),
+            Ok(SshOutput::ok(digest)),
+        ]);
+
+        let _ = check_project(&mock, &target(), false).await.unwrap();
+
+        let calls = mock.recorded_calls();
+        assert_eq!(calls.len(), 3);
+
+        // All calls go to the right host/user.
+        for (host, user, _) in &calls {
+            assert_eq!(host, "charlie.lan");
+            assert_eq!(user, "deploy");
+        }
+
+        // First call: docker compose ps
+        assert!(
+            calls[0].2.contains("docker compose -f"),
+            "first call should be docker compose ps: {}",
+            calls[0].2
+        );
+        assert!(
+            calls[0].2.contains("ps --format json"),
+            "first call should contain ps --format json: {}",
+            calls[0].2
+        );
+        assert!(
+            calls[0].2.contains("/opt/myapp/docker-compose.yml"),
+            "first call should include the compose path: {}",
+            calls[0].2
+        );
+
+        // Second call: inspect .Image on the container name
+        assert!(
+            calls[1].2.contains("docker inspect"),
+            "second call should be docker inspect: {}",
+            calls[1].2
+        );
+        assert!(
+            calls[1].2.contains(".Image"),
+            "second call should query .Image: {}",
+            calls[1].2
+        );
+        assert!(
+            calls[1].2.contains("myapp-web-1"),
+            "second call should target container name: {}",
+            calls[1].2
+        );
+
+        // Third call: inspect .Id on the image ref
+        assert!(
+            calls[2].2.contains("docker inspect"),
+            "third call should be docker inspect: {}",
+            calls[2].2
+        );
+        assert!(
+            calls[2].2.contains(".Id"),
+            "third call should query .Id: {}",
+            calls[2].2
+        );
+        assert!(
+            calls[2].2.contains("nginx:latest"),
+            "third call should target the image ref: {}",
+            calls[2].2
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Scenario 7b: path with spaces is shell-quoted
+    // -----------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn compose_path_with_spaces_is_quoted() {
+        let t = ComposeTarget::new(
+            "charlie",
+            "myapp",
+            "charlie.lan",
+            "deploy",
+            "/opt/my project/docker-compose.yml",
+        );
+        let ps_json = r#"[{"Name":"c1","Service":"svc","Image":"img:latest"}]"#;
+        let digest = "sha256:digest";
+        let mock = MockSshRunner::new(vec![
+            Ok(SshOutput::ok(ps_json)),
+            Ok(SshOutput::ok(digest)),
+            Ok(SshOutput::ok(digest)),
+        ]);
+
+        let _ = check_project(&mock, &t, false).await.unwrap();
+
+        let calls = mock.recorded_calls();
+        let ps_cmd = &calls[0].2;
+        assert!(
+            ps_cmd.contains("'/opt/my project/docker-compose.yml'"),
+            "path with space must be single-quoted: {ps_cmd}"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Scenario 8: docker command failure surfaces as Err
+    // -----------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn ps_command_failure_returns_err() {
+        // SSH error from docker compose ps → HlError::Ssh
+        let mock = MockSshRunner::new(vec![Err(SshError::Command {
+            message: "docker not found".into(),
+            returncode: 127,
+            stderr: "command not found: docker".into(),
+        })]);
+
+        let result = check_project(&mock, &target(), false).await;
+        assert!(result.is_err(), "expected Err from ps failure");
+        match result.unwrap_err() {
+            HlError::Ssh(_) => {}
+            other => panic!("expected HlError::Ssh, got: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn per_container_inspect_failure_skips_container() {
+        // ps succeeds, but docker inspect .Image fails → container is skipped,
+        // function returns Ok(empty Vec) rather than Err.
+        let ps_json = r#"[{"Name":"myapp-web-1","Service":"web","Image":"nginx:latest"}]"#;
+        let mock = MockSshRunner::new(vec![
+            Ok(SshOutput::ok(ps_json)),
+            Err(SshError::Command {
+                message: "inspect failed".into(),
+                returncode: 1,
+                stderr: "no such container".into(),
+            }),
+        ]);
+
+        let result = check_project(&mock, &target(), false).await.unwrap();
+        assert!(
+            result.is_empty(),
+            "failed per-container inspect should skip the container, got: {result:?}"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // check_targets: concurrent dispatch
+    // -----------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn check_targets_returns_per_target_results() {
+        // Two targets, each with one healthy container.
+        let ps_json = r#"[{"Name":"web-1","Service":"web","Image":"nginx:latest"}]"#;
+        let digest = "sha256:same";
+
+        let t1 = ComposeTarget::new("node1", "app", "n1.lan", "deploy", "/opt/app/compose.yml");
+        let t2 = ComposeTarget::new("node2", "app", "n2.lan", "deploy", "/opt/app/compose.yml");
+
+        let mock = MockSshRunner::new(vec![
+            // target 1
+            Ok(SshOutput::ok(ps_json)),
+            Ok(SshOutput::ok(digest)),
+            Ok(SshOutput::ok(digest)),
+            // target 2
+            Ok(SshOutput::ok(ps_json)),
+            Ok(SshOutput::ok(digest)),
+            Ok(SshOutput::ok(digest)),
+        ]);
+
+        let runner: Arc<dyn SshRunner> = Arc::new(mock);
+        let results = check_targets(runner, vec![t1, t2], false).await;
+        assert_eq!(results.len(), 2);
+        for res in &results {
+            assert!(res.is_ok(), "each target should succeed: {res:?}");
+            assert_eq!(res.as_ref().unwrap().len(), 1);
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // check_registry=true with a registry_digest matching local → no update
+    // -----------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn registry_no_update_when_digests_match() {
+        let ps_json = r#"[{"Name":"myapp-web-1","Service":"web","Image":"nginx:latest"}]"#;
+        let local_digest = "sha256:current000000";
+        let manifest_json =
+            format!(r#"{{"SchemaV2Manifest":{{"config":{{"digest":"{local_digest}"}}}}}}"#);
+
+        let mock = MockSshRunner::new(vec![
+            Ok(SshOutput::ok(ps_json)),
+            Ok(SshOutput::ok(local_digest)),
+            Ok(SshOutput::ok(local_digest)),
+            Ok(SshOutput::ok(&manifest_json)),
+        ]);
+
+        let result = check_project(&mock, &target(), true).await.unwrap();
+        assert_eq!(result.len(), 1);
+        let check = &result[0];
+        assert!(!check.is_stale);
+        assert!(!check.update_available);
+        assert_eq!(check.registry_digest.as_deref(), Some(local_digest));
+    }
+}
