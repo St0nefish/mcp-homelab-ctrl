@@ -7,9 +7,12 @@
 use std::collections::VecDeque;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::PathBuf;
+use std::process::Stdio;
 use std::sync::Mutex;
 
 use sha2::{Digest, Sha256};
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::sync::mpsc::Sender;
 
 use crate::error::SshError;
 
@@ -71,6 +74,20 @@ impl SshOutput {
 }
 
 // ---------------------------------------------------------------------------
+// SshLine
+// ---------------------------------------------------------------------------
+
+/// One newline-delimited line of output from a streaming remote command.
+///
+/// The trailing newline is stripped. Ordering is preserved *within* a stream
+/// but NOT guaranteed *across* stdout and stderr (separate OS pipes).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SshLine {
+    Stdout(String),
+    Stderr(String),
+}
+
+// ---------------------------------------------------------------------------
 // Trait
 // ---------------------------------------------------------------------------
 
@@ -82,6 +99,34 @@ pub trait SshRunner: Send + Sync {
         user: &str,
         command: &str,
     ) -> std::result::Result<SshOutput, SshError>;
+
+    /// Run `command` on `host` as `user`, streaming each output line to `tx`
+    /// as it arrives, and returning the same `SshOutput` that `run_remote`
+    /// would (the full accumulated stdout/stderr + exit code).
+    ///
+    /// The default impl runs buffered then replays the captured output as
+    /// lines, so mock/test runners get streaming semantics for free.
+    /// `SystemSshRunner` overrides it with true real-time line streaming.
+    async fn run_remote_streaming(
+        &self,
+        host: &str,
+        user: &str,
+        command: &str,
+        tx: tokio::sync::mpsc::Sender<SshLine>,
+    ) -> std::result::Result<SshOutput, SshError> {
+        let out = self.run_remote(host, user, command).await?;
+        for line in out.stdout.lines() {
+            if tx.send(SshLine::Stdout(line.to_string())).await.is_err() {
+                break;
+            }
+        }
+        for line in out.stderr.lines() {
+            if tx.send(SshLine::Stderr(line.to_string())).await.is_err() {
+                break;
+            }
+        }
+        Ok(out)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -112,6 +157,43 @@ fn ensure_control_dir(pid: u32) -> PathBuf {
         }
     }
     dir
+}
+
+// ---------------------------------------------------------------------------
+// Exit-code classifier (shared between run_remote and pump_child)
+// ---------------------------------------------------------------------------
+
+/// Map an SSH process exit status to `Ok(SshOutput)` or `Err(SshError)`.
+///
+/// This is the single source of truth for the exit-code mapping so that
+/// `run_remote` (buffered) and `pump_child` (streaming) can never drift.
+fn classify_exit(
+    host: &str,
+    code: Option<i32>,
+    stdout: String,
+    stderr: String,
+) -> std::result::Result<SshOutput, SshError> {
+    match code {
+        Some(0) => Ok(SshOutput {
+            stdout,
+            stderr,
+            exit_code: 0,
+        }),
+        Some(255) => Err(SshError::Connection {
+            node: host.to_string(),
+            message: stderr,
+        }),
+        Some(n) => Err(SshError::Command {
+            message: format!("ssh command exited {n}"),
+            returncode: n,
+            stderr,
+        }),
+        None => Err(SshError::Command {
+            message: "killed by signal".to_string(),
+            returncode: -1,
+            stderr,
+        }),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -206,28 +288,176 @@ impl SshRunner for SystemSshRunner {
             .trim_end()
             .to_string();
 
-        match output.status.code() {
-            Some(0) => Ok(SshOutput {
-                stdout,
-                stderr,
-                exit_code: 0,
-            }),
-            Some(255) => Err(SshError::Connection {
-                node: host.to_string(),
-                message: stderr,
-            }),
-            Some(n) => Err(SshError::Command {
-                message: format!("ssh command exited {n}"),
-                returncode: n,
-                stderr,
-            }),
-            None => Err(SshError::Command {
-                message: "killed by signal".to_string(),
-                returncode: -1,
-                stderr,
-            }),
-        }
+        classify_exit(host, output.status.code(), stdout, stderr)
     }
+
+    /// Run `command` with true real-time line streaming.
+    ///
+    /// # Cancellation note
+    /// The child is spawned with `kill_on_drop(true)`, so dropping the returned
+    /// future (cancellation) will SIGKILL the remote SSH process. For
+    /// side-effectful commands this is a trade-off: callers that need
+    /// fire-and-forget semantics should `.await` to completion or detach into a
+    /// separate task rather than cancelling.
+    async fn run_remote_streaming(
+        &self,
+        host: &str,
+        user: &str,
+        command: &str,
+        tx: tokio::sync::mpsc::Sender<SshLine>,
+    ) -> std::result::Result<SshOutput, SshError> {
+        let args = self.build_args(host, user, command);
+
+        let child = tokio::process::Command::new("ssh")
+            .args(&args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .stdin(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|e| SshError::Command {
+                message: format!("failed to execute ssh: {e}"),
+                returncode: -1,
+                stderr: String::new(),
+            })?;
+
+        pump_child(child, host, tx).await
+    }
+}
+
+// ---------------------------------------------------------------------------
+// pump_child — testable core for concurrent streaming
+// ---------------------------------------------------------------------------
+
+/// Drain stdout and stderr of `child` concurrently, sending each line to `tx`
+/// and accumulating output for `SshOutput`.
+///
+/// # Correctness notes
+///
+/// - **Concurrent reads**: stdout and stderr are read via `tokio::join!` so
+///   neither pipe can deadlock waiting for the other to drain.
+/// - **Non-UTF-8**: uses `read_until(b'\n')` + `String::from_utf8_lossy` so
+///   invalid bytes are replaced with U+FFFD rather than aborting the stream.
+/// - **Backpressure**: `tx.send(...).await` is used, so when the channel is
+///   full the pump awaits rather than dropping lines. Only when the receiver is
+///   permanently dropped (`send` returns `Err`) is the per-pipe `sending` flag
+///   cleared. The two pipes use independent flags so a closed/full condition on
+///   one pipe never silences the other.
+/// - **Receiver dropped**: if `tx.send` returns `Err` (receiver gone), the
+///   per-pipe `sending` flag is cleared and further sends are skipped, but pipe
+///   draining and accumulation continue uninterrupted. The remote command runs
+///   to completion.
+/// - **Trailing-newline / trim_end parity**: the accumulated strings are
+///   `trim_end()`-ed before being passed to `classify_exit`, matching the
+///   observable behaviour of the buffered `run_remote` path.  Embedded `\r`
+///   characters are preserved in the accumulation (matching `run_remote`);
+///   only the trailing `\r\n` is stripped before emitting an `SshLine`.
+/// - **kill_on_drop**: the caller should set this on the `Child` before passing
+///   it here; cancellation of the `pump_child` future will then SIGKILL the
+///   subprocess automatically.
+async fn pump_child(
+    mut child: tokio::process::Child,
+    host: &str,
+    tx: Sender<SshLine>,
+) -> std::result::Result<SshOutput, SshError> {
+    let stdout_pipe = child.stdout.take().expect("stdout was piped");
+    let stderr_pipe = child.stderr.take().expect("stderr was piped");
+
+    // Pump a single async byte-stream, splitting on '\n', sending each line via
+    // `tx` with true backpressure (`.await` blocks when full; only returns `Err`
+    // when the receiver is permanently dropped), and accumulating into a `String`.
+    //
+    // `make_line` maps a `String` to the appropriate `SshLine` variant.
+    // `sending` is a per-pipe flag; when `tx.send` returns `Err` (receiver
+    // gone) it is set to `false` and further sends are skipped — but draining
+    // and accumulation continue to EOF so the child process can finish.
+    //
+    // Returns the accumulated text (without any final trailing newline).
+    async fn pump_stream<R>(
+        reader: R,
+        tx: &Sender<SshLine>,
+        make_line: fn(String) -> SshLine,
+        sending: &mut bool,
+    ) -> String
+    where
+        R: tokio::io::AsyncRead + Unpin,
+    {
+        let mut reader = BufReader::new(reader);
+        let mut buf: Vec<u8> = Vec::new();
+        let mut accumulated = String::new();
+
+        loop {
+            buf.clear();
+            match reader.read_until(b'\n', &mut buf).await {
+                Ok(0) => break, // EOF
+                Ok(_) => {
+                    // For the emitted SshLine, strip the trailing newline (\n or \r\n)
+                    // so callers receive clean display lines.
+                    let display_bytes = if buf.ends_with(b"\n") {
+                        let without_lf = &buf[..buf.len() - 1];
+                        if without_lf.ends_with(b"\r") {
+                            &without_lf[..without_lf.len() - 1]
+                        } else {
+                            without_lf
+                        }
+                    } else {
+                        &buf[..]
+                    };
+                    let display_line = String::from_utf8_lossy(display_bytes).into_owned();
+
+                    // For accumulation, preserve embedded \r (matching run_remote's
+                    // from_utf8_lossy behaviour on the raw byte stream); only strip
+                    // the final \n so lines join cleanly with '\n'.
+                    let acc_bytes = if buf.ends_with(b"\n") {
+                        &buf[..buf.len() - 1]
+                    } else {
+                        &buf[..]
+                    };
+                    let acc_line = String::from_utf8_lossy(acc_bytes).into_owned();
+
+                    if !accumulated.is_empty() {
+                        accumulated.push('\n');
+                    }
+                    accumulated.push_str(&acc_line);
+
+                    if *sending {
+                        // send().await gives TRUE backpressure: it awaits when the
+                        // channel is full, and only returns Err when the receiver is
+                        // permanently dropped.
+                        if tx.send(make_line(display_line)).await.is_err() {
+                            *sending = false; // receiver gone — drain only from here on
+                        }
+                    }
+                }
+                Err(_) => break, // I/O error → treat as EOF
+            }
+        }
+        accumulated
+    }
+
+    // Each pipe gets its own independent sending flag so that a Closed event
+    // on one pipe does not silence the other.
+    let mut sending_out = true;
+    let mut sending_err = true;
+
+    // Run both pumps concurrently.  &tx is shared immutably by both branches;
+    // &mut sending_out / &mut sending_err are distinct variables so concurrent
+    // &mut borrows inside join! are fine.
+    let (stdout_acc, stderr_acc) = tokio::join!(
+        pump_stream(stdout_pipe, &tx, SshLine::Stdout, &mut sending_out),
+        pump_stream(stderr_pipe, &tx, SshLine::Stderr, &mut sending_err),
+    );
+
+    // Wait for the child only after both pipes have reached EOF, so we never
+    // block `wait()` while unread pipe data could stall the child.
+    let status = child.wait().await.ok();
+    let code = status.and_then(|s| s.code());
+
+    // Trim accumulated strings to match run_remote's .trim_end() semantics.
+    let stdout = stdout_acc.trim_end().to_string();
+    let stderr = stderr_acc.trim_end().to_string();
+
+    classify_exit(host, code, stdout, stderr)
 }
 
 // ---------------------------------------------------------------------------
@@ -302,6 +532,10 @@ impl SshRunner for MockSshRunner {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
+    use tokio::time::timeout;
+
     use super::*;
 
     fn default_runner() -> SystemSshRunner {
@@ -548,5 +782,316 @@ mod tests {
         assert_eq!(o.stdout, "hello");
         assert_eq!(o.stderr, "");
         assert_eq!(o.exit_code, 0);
+    }
+
+    // -----------------------------------------------------------------------
+    // Streaming — default impl (MockSshRunner replay)
+    // -----------------------------------------------------------------------
+
+    /// The default `run_remote_streaming` replays stdout lines then stderr
+    /// lines in order and returns the correct `SshOutput`.
+    #[tokio::test]
+    async fn streaming_mock_replay_yields_lines_in_order() {
+        let mock = MockSshRunner::new(vec![Ok(SshOutput {
+            stdout: "line1\nline2\nline3".to_string(),
+            stderr: "err1\nerr2".to_string(),
+            exit_code: 0,
+        })]);
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        let out = mock
+            .run_remote_streaming("h", "u", "cmd", tx)
+            .await
+            .expect("should succeed");
+
+        assert_eq!(out.exit_code, 0);
+        assert_eq!(out.stdout, "line1\nline2\nline3");
+        assert_eq!(out.stderr, "err1\nerr2");
+
+        // Collect all streamed lines.
+        rx.close();
+        let mut lines = Vec::new();
+        while let Some(l) = rx.recv().await {
+            lines.push(l);
+        }
+
+        assert_eq!(
+            lines,
+            vec![
+                SshLine::Stdout("line1".to_string()),
+                SshLine::Stdout("line2".to_string()),
+                SshLine::Stdout("line3".to_string()),
+                SshLine::Stderr("err1".to_string()),
+                SshLine::Stderr("err2".to_string()),
+            ]
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Streaming — pump_child (real subprocess, no network)
+    // -----------------------------------------------------------------------
+
+    /// Spawn a real `sh` child and wrap it in pump_child for offline testing.
+    async fn spawn_sh(script: &str) -> (tokio::process::Child, String) {
+        let child = tokio::process::Command::new("sh")
+            .arg("-c")
+            .arg(script)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .stdin(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("sh not available");
+        (child, "localhost".to_string())
+    }
+
+    /// Happy path: stdout + stderr lines in per-stream order, exit 0.
+    #[tokio::test]
+    async fn pump_child_happy_path() {
+        let (child, host) = spawn_sh("printf 'l1\\nl2\\n'; printf 'e1\\ne2\\n' 1>&2; exit 0").await;
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        let result = timeout(Duration::from_secs(5), pump_child(child, &host, tx))
+            .await
+            .expect("timed out")
+            .expect("should succeed");
+
+        assert_eq!(result.exit_code, 0);
+        assert_eq!(result.stdout, "l1\nl2");
+        assert_eq!(result.stderr, "e1\ne2");
+
+        rx.close();
+        let mut stdout_lines = Vec::new();
+        let mut stderr_lines = Vec::new();
+        while let Some(l) = rx.recv().await {
+            match l {
+                SshLine::Stdout(s) => stdout_lines.push(s),
+                SshLine::Stderr(s) => stderr_lines.push(s),
+            }
+        }
+        // Per-stream ordering must be preserved.
+        assert_eq!(stdout_lines, vec!["l1", "l2"]);
+        assert_eq!(stderr_lines, vec!["e1", "e2"]);
+    }
+
+    /// A line with no trailing newline must still be yielded.
+    #[tokio::test]
+    async fn pump_child_last_line_without_newline() {
+        let (child, host) = spawn_sh("printf 'no-newline'").await;
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        let result = timeout(Duration::from_secs(5), pump_child(child, &host, tx))
+            .await
+            .expect("timed out")
+            .expect("should succeed");
+
+        assert_eq!(result.stdout, "no-newline");
+
+        rx.close();
+        let lines: Vec<_> = {
+            let mut v = Vec::new();
+            while let Some(l) = rx.recv().await {
+                v.push(l);
+            }
+            v
+        };
+        assert_eq!(lines, vec![SshLine::Stdout("no-newline".to_string())]);
+    }
+
+    /// Non-zero exit code → `SshError::Command` with correct `returncode`.
+    #[tokio::test]
+    async fn pump_child_nonzero_exit_is_command_error() {
+        let (child, host) = spawn_sh("printf 'out\\n'; printf 'err\\n' 1>&2; exit 3").await;
+
+        let (tx, _rx) = tokio::sync::mpsc::channel(16);
+        let result = timeout(Duration::from_secs(5), pump_child(child, &host, tx))
+            .await
+            .expect("timed out");
+
+        match result {
+            Err(SshError::Command { returncode, .. }) => assert_eq!(returncode, 3),
+            other => panic!("expected Command(3); got: {other:?}"),
+        }
+    }
+
+    /// Exit 255 → `SshError::Connection`.
+    #[tokio::test]
+    async fn pump_child_exit_255_is_connection_error() {
+        let (child, host) = spawn_sh("exit 255").await;
+
+        let (tx, _rx) = tokio::sync::mpsc::channel(16);
+        let result = timeout(Duration::from_secs(5), pump_child(child, &host, tx))
+            .await
+            .expect("timed out");
+
+        match result {
+            Err(SshError::Connection { node, .. }) => {
+                assert_eq!(node, host);
+            }
+            other => panic!("expected Connection error; got: {other:?}"),
+        }
+    }
+
+    /// Dropping the receiver must NOT abort the command: pump_child must drain
+    /// to completion and return the real exit status.
+    #[tokio::test]
+    async fn pump_child_receiver_dropped_drains_to_completion() {
+        let (child, host) = spawn_sh("printf 'x\\n'; exit 7").await;
+
+        // Drop the receiver immediately.
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        drop(rx);
+
+        let result = timeout(Duration::from_secs(5), pump_child(child, &host, tx))
+            .await
+            .expect("timed out (child hung after receiver drop)");
+
+        match result {
+            Err(SshError::Command { returncode, .. }) => {
+                assert_eq!(returncode, 7, "expected returncode 7 from real exit");
+            }
+            other => panic!("expected Command(7); got: {other:?}"),
+        }
+    }
+
+    /// Large interleaved output must not deadlock.
+    #[tokio::test]
+    async fn pump_child_large_interleaved_no_deadlock() {
+        // 200 lines to stdout, 200 lines to stderr — both pipes must drain
+        // concurrently or the child will stall waiting for a reader.
+        let script = r#"
+            for i in $(seq 1 200); do
+                echo "stdout-$i"
+                echo "stderr-$i" 1>&2
+            done
+        "#;
+        let (child, host) = spawn_sh(script).await;
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(512);
+        let result = timeout(Duration::from_secs(10), pump_child(child, &host, tx))
+            .await
+            .expect("timed out — likely deadlock in sequential pipe reads")
+            .expect("should succeed");
+
+        assert_eq!(result.exit_code, 0);
+
+        rx.close();
+        let mut out_count = 0usize;
+        let mut err_count = 0usize;
+        while let Some(l) = rx.recv().await {
+            match l {
+                SshLine::Stdout(_) => out_count += 1,
+                SshLine::Stderr(_) => err_count += 1,
+            }
+        }
+        assert_eq!(out_count, 200, "expected 200 stdout lines; got {out_count}");
+        assert_eq!(err_count, 200, "expected 200 stderr lines; got {err_count}");
+    }
+
+    /// Non-UTF-8 bytes must not kill the stream — lossy decoding survives.
+    #[tokio::test]
+    async fn pump_child_non_utf8_survives() {
+        // \xff\xff are invalid UTF-8; the stream must continue and exit 0.
+        let (child, host) = spawn_sh(r#"printf '\xff\xffbad\n good\n'"#).await;
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        let result = timeout(Duration::from_secs(5), pump_child(child, &host, tx))
+            .await
+            .expect("timed out")
+            .expect("non-UTF-8 must not abort the stream");
+
+        assert_eq!(result.exit_code, 0);
+
+        rx.close();
+        let lines: Vec<_> = {
+            let mut v = Vec::new();
+            while let Some(l) = rx.recv().await {
+                if let SshLine::Stdout(s) = l {
+                    v.push(s);
+                }
+            }
+            v
+        };
+        // At least two lines must have been yielded.
+        assert_eq!(lines.len(), 2, "expected 2 lines; got: {lines:?}");
+        // The second line must be the clean ASCII one.
+        assert_eq!(lines[1], " good");
+    }
+
+    /// Backpressure: a slow consumer with a capacity-1 channel must receive
+    /// ALL lines in order.  With the old `try_send` code the first `Full` error
+    /// would have permanently latched `sending=false` and dropped all subsequent
+    /// lines.  The fixed `send().await` version blocks until the consumer makes
+    /// room, so no lines are lost.
+    ///
+    /// A 5 ms sleep between each `recv()` keeps the channel full most of the
+    /// time, exercising the wait path on every iteration.
+    #[tokio::test]
+    async fn pump_child_backpressure_no_lines_dropped() {
+        const N: usize = 30;
+        let script = "for i in $(seq 1 30); do echo \"line$i\"; done";
+        let (child, host) = spawn_sh(script).await;
+
+        // Tiny channel: capacity 1 forces backpressure on every line.
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+
+        // Run pump_child in a separate task so the slow consumer (below) can
+        // run concurrently.
+        let pump_handle = tokio::spawn(async move { pump_child(child, &host, tx).await });
+
+        // Slow consumer: collect all lines, sleeping between each recv to keep
+        // the channel saturated and force the sender to await repeatedly.
+        let consumer_handle = tokio::spawn(async move {
+            let mut lines = Vec::new();
+            while let Some(l) = rx.recv().await {
+                lines.push(l);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            lines
+        });
+
+        // Both must complete within a generous timeout.
+        let (pump_result, lines) = timeout(Duration::from_secs(10), async {
+            let r = pump_handle.await.expect("pump task panicked");
+            let l = consumer_handle.await.expect("consumer task panicked");
+            (r, l)
+        })
+        .await
+        .expect("timed out — backpressure likely caused a hang or lines were dropped");
+
+        // pump_child must succeed with exit code 0.
+        let out = pump_result.expect("pump_child returned an error");
+        assert_eq!(
+            out.exit_code, 0,
+            "expected exit 0; got: {:?}",
+            out.exit_code
+        );
+
+        // All N stdout lines must have arrived, in order, with no drops.
+        let stdout_lines: Vec<String> = lines
+            .into_iter()
+            .filter_map(|l| {
+                if let SshLine::Stdout(s) = l {
+                    Some(s)
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        assert_eq!(
+            stdout_lines.len(),
+            N,
+            "expected {N} stdout lines; got {} — lines dropped under backpressure: {stdout_lines:?}",
+            stdout_lines.len()
+        );
+
+        for (i, line) in stdout_lines.iter().enumerate() {
+            let expected = format!("line{}", i + 1);
+            assert_eq!(
+                line, &expected,
+                "line {i} out of order or wrong: got {line:?}, expected {expected:?}"
+            );
+        }
     }
 }
