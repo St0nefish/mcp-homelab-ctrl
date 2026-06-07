@@ -6,15 +6,26 @@
 //! All operations load `Config::from_env()`, the inventory, and an SSH runner
 //! once at startup then dispatch to the appropriate `hlctl-core` function.
 
+mod compose_ops;
+
+use std::io::IsTerminal;
+use std::process;
+use std::sync::Arc;
+
 use anyhow::{Context, Result, anyhow};
 use clap::{ArgGroup, Parser, Subcommand, ValueEnum};
 use serde::Serialize;
+use tokio::sync::mpsc;
 
+use hlctl_compose::checker::check_targets;
+use hlctl_compose::deps::ProjectGraph;
+use hlctl_compose::event::RunEvent;
+use hlctl_compose::scheduler::{Scheduler, SchedulerConfig};
 use hlctl_core::changelog::{
     ChangelogAddParams, ChangelogFilter, changelog_add, changelog_list, changelog_show,
     changelog_validate,
 };
-use hlctl_core::compose_read::{ComposeTarget, compose_read};
+use hlctl_core::compose_read::{ComposeTarget as CoreComposeTarget, compose_read};
 use hlctl_core::config::Config;
 use hlctl_core::discovery;
 use hlctl_core::git::GitRepo;
@@ -22,6 +33,11 @@ use hlctl_core::gitea::HttpGiteaClient;
 use hlctl_core::inventory::Inventory;
 use hlctl_core::logs::logs;
 use hlctl_core::ssh::SystemSshRunner;
+use hlctl_tui::{TuiConfig, run_tui};
+
+use compose_ops::{
+    ComposeOp, TargetSelection, build_targets, fetch_yaml_for_targets, op_to_cmd, render_event,
+};
 
 // ---------------------------------------------------------------------------
 // Output format
@@ -133,6 +149,52 @@ enum Cmd {
     Changelog {
         #[command(subcommand)]
         subcommand: ChangelogCmd,
+    },
+
+    /// Run compose operations (up/down/pull/restart/stop/rebuild/rm/rmi/check)
+    /// against one or more projects.
+    Compose {
+        /// Operation to run.
+        op: ComposeOp,
+
+        /// Service name to target (resolved via `which`).
+        /// Exactly one of <SERVICE>, --node, or --all-nodes must be given.
+        service: Option<String>,
+
+        /// Target all projects on this node (mutually exclusive with <SERVICE>
+        /// and --all-nodes).
+        #[arg(long)]
+        node: Option<String>,
+
+        /// Target all projects on every enabled node with a docker_root
+        /// (mutually exclusive with <SERVICE> and --node).
+        #[arg(long)]
+        all_nodes: bool,
+
+        /// Include only projects whose key (`node/project`) matches this glob.
+        /// May be repeated.
+        #[arg(long = "include")]
+        include: Vec<String>,
+
+        /// Exclude projects whose key matches this glob. May be repeated.
+        #[arg(long = "exclude")]
+        exclude: Vec<String>,
+
+        /// Maximum number of projects running simultaneously across all nodes.
+        #[arg(long, default_value = "4")]
+        concurrency: usize,
+
+        /// Maximum number of projects running simultaneously on a single node.
+        #[arg(long, default_value = "2")]
+        node_concurrency: usize,
+
+        /// Disable the interactive TUI and print events as plain text.
+        #[arg(long)]
+        no_tui: bool,
+
+        /// Emit each event as a single NDJSON line (implies --no-tui).
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -369,13 +431,252 @@ async fn main() -> Result<()> {
                 emit(out, &result);
             }
         },
+
+        Cmd::Compose {
+            op,
+            service,
+            node,
+            all_nodes,
+            include,
+            exclude,
+            concurrency,
+            node_concurrency,
+            no_tui,
+            json,
+        } => {
+            let selection = TargetSelection::validate(service, node, all_nodes, include, exclude)
+                .context("invalid target selection")?;
+
+            // Wrap runner in Arc — scheduler, checker need Arc<dyn SshRunner>.
+            let runner = Arc::new(SystemSshRunner::new(cfg.ssh_opts()));
+
+            run_compose_cmd(
+                runner,
+                &inv,
+                &cfg,
+                op,
+                selection,
+                concurrency,
+                node_concurrency,
+                no_tui,
+                json,
+                out,
+            )
+            .await?;
+        }
     }
 
     Ok(())
 }
 
 // ---------------------------------------------------------------------------
-// Compose target parsing
+// compose subcommand execution
+// ---------------------------------------------------------------------------
+
+/// Drive a `compose` subcommand to completion.
+///
+/// Factored out of `main` so it can be independently tested (if needed) and
+/// to keep `main` readable.
+#[allow(clippy::too_many_arguments)]
+async fn run_compose_cmd(
+    runner: Arc<SystemSshRunner>,
+    inv: &Inventory,
+    cfg: &Config,
+    op: ComposeOp,
+    selection: TargetSelection,
+    concurrency: usize,
+    node_concurrency: usize,
+    no_tui: bool,
+    json_mode: bool,
+    out: OutputFormat,
+) -> Result<()> {
+    // ------------------------------------------------------------------
+    // Step 1: Build targets
+    // ------------------------------------------------------------------
+    let targets = build_targets(runner.as_ref(), inv, cfg, &selection)
+        .await
+        .context("failed to build compose targets")?;
+
+    // ------------------------------------------------------------------
+    // Step 2: check op — no scheduler, no TUI
+    // ------------------------------------------------------------------
+    if op == ComposeOp::Check {
+        let results = check_targets(
+            Arc::clone(&runner) as Arc<dyn hlctl_core::ssh::SshRunner>,
+            targets,
+            false,
+        )
+        .await;
+
+        let check_output: Vec<serde_json::Value> = results
+            .iter()
+            .flat_map(|r| match r {
+                Ok(checks) => checks
+                    .iter()
+                    .map(|c| {
+                        serde_json::json!({
+                            "key": c.key,
+                            "node": c.node,
+                            "project": c.project,
+                            "service": c.service,
+                            "container_name": c.container_name,
+                            "is_stale": c.is_stale,
+                            "update_available": c.update_available,
+                            "container_digest": c.container_digest,
+                            "local_digest": c.local_digest,
+                            "registry_digest": c.registry_digest,
+                        })
+                    })
+                    .collect::<Vec<_>>(),
+                Err(e) => vec![serde_json::json!({"error": e.to_string()})],
+            })
+            .collect();
+
+        let wrapped = serde_json::json!({ "checks": check_output });
+        emit(out, &wrapped);
+        return Ok(());
+    }
+
+    // ------------------------------------------------------------------
+    // Step 3: Build dep graph from remote YAML
+    // ------------------------------------------------------------------
+    let yaml_map = fetch_yaml_for_targets(
+        Arc::clone(&runner) as Arc<dyn hlctl_core::ssh::SshRunner>,
+        &targets,
+    )
+    .await;
+
+    let graph = match ProjectGraph::build(&yaml_map) {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("warning: dep-graph build error (running without ordering): {e}");
+            // Fall back to an empty graph so the run still proceeds.
+            ProjectGraph::build(&std::collections::BTreeMap::new()).unwrap()
+        }
+    };
+
+    // ------------------------------------------------------------------
+    // Step 4: Run the scheduler + consume events
+    // ------------------------------------------------------------------
+    let cmd = op_to_cmd(op).expect("check op handled above; remaining ops map to ComposeCmd");
+
+    let project_keys: Vec<String> = targets.iter().map(|t| t.key.clone()).collect();
+    let op_label = format!("{op:?}").to_lowercase();
+
+    let sched_cfg = SchedulerConfig {
+        global_concurrency: concurrency,
+        node_concurrency,
+    };
+    let scheduler = Scheduler::new(sched_cfg);
+
+    let (tx, rx) = mpsc::channel::<RunEvent>(256);
+
+    // Determine output mode.
+    // JSON mode: emit each event as NDJSON.
+    // TUI mode:  default when stdout is a terminal and neither --no-tui nor --json.
+    // Headless:  --no-tui or not a tty.
+    let use_tui = !json_mode && !no_tui && std::io::stdout().is_terminal();
+    let use_json = json_mode || matches!(out, OutputFormat::Json);
+
+    let runner_dyn: Arc<dyn hlctl_core::ssh::SshRunner> = runner;
+    let targets_clone = targets.clone();
+
+    // Spawn the scheduler on a background task; the consumer runs on the
+    // current task (or vice-versa for TUI — see below).
+    if use_tui {
+        // TUI mode: run_tui is async, so we join! the scheduler task and the TUI.
+        //
+        // The scheduler is spawned as a separate tokio task so it runs
+        // concurrently with the TUI event loop on the same thread (or across
+        // threads on a multi-thread runtime).  join! drives both futures
+        // concurrently.
+        let sched_future = {
+            let runner_dyn = Arc::clone(&runner_dyn);
+            let graph_ref = &graph;
+            scheduler.run(runner_dyn, targets_clone, cmd, graph_ref, tx)
+        };
+
+        let tui_cfg = TuiConfig::default();
+        let (sched_results, tui_outcome) = tokio::join!(
+            sched_future,
+            run_tui(project_keys.clone(), op_label.clone(), rx, &tui_cfg)
+        );
+
+        // Print a short post-TUI summary.
+        match tui_outcome {
+            Ok(outcome) => {
+                eprintln!(
+                    "compose {op_label}: {}/{} succeeded",
+                    outcome.succeeded, outcome.total
+                );
+            }
+            Err(e) => {
+                eprintln!("TUI error: {e}");
+            }
+        }
+
+        let any_failed = sched_results.iter().any(|r| !r.success);
+        if any_failed {
+            process::exit(1);
+        }
+    } else if use_json {
+        // JSON mode: drain rx concurrently with the scheduler, emit NDJSON.
+        let drain_future = async {
+            let mut rx = rx;
+            while let Some(ev) = rx.recv().await {
+                match serde_json::to_string(&ev) {
+                    Ok(line) => println!("{line}"),
+                    Err(e) => eprintln!("json serialize error: {e}"),
+                }
+            }
+        };
+
+        let (sched_results, ()) = tokio::join!(
+            scheduler.run(Arc::clone(&runner_dyn), targets_clone, cmd, &graph, tx),
+            drain_future
+        );
+
+        let any_failed = sched_results.iter().any(|r| !r.success);
+        if any_failed {
+            process::exit(1);
+        }
+    } else {
+        // Headless mode: drain rx concurrently with the scheduler,
+        // printing rendered event lines.
+        let drain_future = async {
+            let mut rx = rx;
+            while let Some(ev) = rx.recv().await {
+                if let Some(line) = render_event(&ev) {
+                    println!("{line}");
+                }
+            }
+        };
+
+        let (sched_results, ()) = tokio::join!(
+            scheduler.run(Arc::clone(&runner_dyn), targets_clone, cmd, &graph, tx),
+            drain_future
+        );
+
+        // Print a short summary.
+        let failed: Vec<&hlctl_compose::event::ComposeResult> =
+            sched_results.iter().filter(|r| !r.success).collect();
+        let total = sched_results.len();
+        let succeeded = total - failed.len();
+        println!("compose {op_label}: {succeeded}/{total} succeeded");
+
+        if !failed.is_empty() {
+            for r in &failed {
+                eprintln!("  FAILED: {}", r.key);
+            }
+            process::exit(1);
+        }
+    }
+
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Compose target parsing (for compose-read subcommand)
 // ---------------------------------------------------------------------------
 
 fn build_compose_target(
@@ -384,24 +685,24 @@ fn build_compose_target(
     volume: Option<String>,
     block: Option<String>,
     lines: Option<String>,
-) -> Result<ComposeTarget> {
+) -> Result<CoreComposeTarget> {
     if let Some(name) = service_block {
-        return Ok(ComposeTarget::ServiceBlock(name));
+        return Ok(CoreComposeTarget::ServiceBlock(name));
     }
     if let Some(name) = network {
-        return Ok(ComposeTarget::Network(name));
+        return Ok(CoreComposeTarget::Network(name));
     }
     if let Some(name) = volume {
-        return Ok(ComposeTarget::Volume(name));
+        return Ok(CoreComposeTarget::Volume(name));
     }
     if let Some(name) = block {
-        return Ok(ComposeTarget::Block(name));
+        return Ok(CoreComposeTarget::Block(name));
     }
     if let Some(range) = lines {
         let (a, b) = parse_line_range(&range)?;
-        return Ok(ComposeTarget::Lines(a, b));
+        return Ok(CoreComposeTarget::Lines(a, b));
     }
-    Ok(ComposeTarget::Whole)
+    Ok(CoreComposeTarget::Whole)
 }
 
 fn parse_line_range(s: &str) -> Result<(u32, u32)> {

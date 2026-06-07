@@ -8,9 +8,16 @@ name = "hlctl"
 path = "src/main.rs"
 
 [dependencies]
-hlctl-core = { path = "../hlctl-core" }
-clap       = { workspace = true, features = ["derive"] }
-anyhow     = { workspace = true }
+hlctl-core    = { path = "../hlctl-core" }
+hlctl-compose = { path = "../hlctl-compose" }
+hlctl-tui     = { path = "../hlctl-tui" }
+clap          = { workspace = true, features = ["derive"] }
+anyhow        = { workspace = true }
+tokio         = { workspace = true, features = ["full"] }
+serde         = { workspace = true }
+serde_json    = { workspace = true }
+futures       = { workspace = true }
+
+[dev-dependencies]
 tokio      = { workspace = true }
-serde      = { workspace = true }
-serde_json = { workspace = true }
+async-trait = { workspace = true }

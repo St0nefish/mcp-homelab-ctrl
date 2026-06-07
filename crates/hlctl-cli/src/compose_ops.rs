@@ -1,0 +1,1040 @@
+//! Factored compose-operations logic for the `hlctl compose` subcommand.
+//!
+//! This module is separated from `main.rs` so that it can be unit-tested
+//! without having to drive the full CLI binary.  The public surface is:
+//!
+//! - [`ComposeOp`] — the value-enum for the user-visible operation names.
+//! - [`TargetSelection`] — the parsed primary selector (single service / node /
+//!   all-nodes) plus glob filters.
+//! - [`build_targets`] — build `Vec<ComposeTarget>` from a selection.
+//! - [`fetch_yaml_for_targets`] — fetch compose YAML over SSH (one `cat` per
+//!   target), used to build the dep graph.
+//! - [`render_event`] — convert a single `RunEvent` to a human-readable string.
+//! - [`op_to_cmd`] — map a `ComposeOp` to a `ComposeCmd`.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use anyhow::{Context, Result, anyhow};
+use futures::future::join_all;
+use hlctl_compose::discovery::discover_projects_on_node;
+use hlctl_compose::event::RunEvent;
+use hlctl_compose::filter::filter_targets;
+use hlctl_compose::model::{ComposeCmd, ComposeTarget};
+use hlctl_core::config::Config;
+use hlctl_core::discovery;
+use hlctl_core::inventory::Inventory;
+use hlctl_core::ssh::{SshRunner, shell_quote};
+
+// ---------------------------------------------------------------------------
+// ComposeOp value-enum
+// ---------------------------------------------------------------------------
+
+/// User-visible operation names for `hlctl compose <OP>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum ComposeOp {
+    Up,
+    Down,
+    Pull,
+    Restart,
+    Stop,
+    Rebuild,
+    Rm,
+    Rmi,
+    /// Staleness / image freshness check (does NOT use the scheduler).
+    Check,
+}
+
+/// Map a `ComposeOp` to the engine's `ComposeCmd`.
+/// Returns `None` for `Check` (it has its own path).
+pub fn op_to_cmd(op: ComposeOp) -> Option<ComposeCmd> {
+    match op {
+        ComposeOp::Up => Some(ComposeCmd::Up),
+        ComposeOp::Down => Some(ComposeCmd::Down),
+        ComposeOp::Pull => Some(ComposeCmd::Pull),
+        ComposeOp::Restart => Some(ComposeCmd::Restart),
+        ComposeOp::Stop => Some(ComposeCmd::Stop),
+        ComposeOp::Rebuild => Some(ComposeCmd::Rebuild),
+        ComposeOp::Rm => Some(ComposeCmd::Rm),
+        ComposeOp::Rmi => Some(ComposeCmd::Rmi),
+        ComposeOp::Check => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Target selection
+// ---------------------------------------------------------------------------
+
+/// The three mutually-exclusive primary selectors for target resolution.
+#[derive(Debug, Clone)]
+pub enum PrimarySelector {
+    /// `hlctl compose <OP> <SERVICE> [--node <NODE>]`
+    Service {
+        service: String,
+        node: Option<String>,
+    },
+    /// `hlctl compose <OP> --node <NODE>`
+    Node(String),
+    /// `hlctl compose <OP> --all-nodes`
+    AllNodes,
+}
+
+/// Parsed target selection: primary selector + optional glob filters.
+#[derive(Debug, Clone)]
+pub struct TargetSelection {
+    pub primary: PrimarySelector,
+    pub include: Vec<String>,
+    pub exclude: Vec<String>,
+}
+
+impl TargetSelection {
+    /// Validate that exactly one primary selector has been provided.
+    ///
+    /// Returns an error if zero or more than one primary selector is active.
+    pub fn validate(
+        service: Option<String>,
+        node: Option<String>,
+        all_nodes: bool,
+        include: Vec<String>,
+        exclude: Vec<String>,
+    ) -> Result<Self> {
+        let selector_count = service.is_some() as u8 + node.is_some() as u8 + all_nodes as u8;
+
+        if selector_count == 0 {
+            return Err(anyhow!(
+                "one of <SERVICE>, --node <NODE>, or --all-nodes is required"
+            ));
+        }
+        if selector_count > 1 {
+            // If service + node are both set that's the disambiguation case,
+            // which is allowed.  Only flag when two truly independent selectors
+            // conflict.
+            if all_nodes && (service.is_some() || node.is_some()) {
+                return Err(anyhow!(
+                    "--all-nodes cannot be combined with <SERVICE> or --node"
+                ));
+            }
+            // service + node is the intended disambiguation path — that's OK.
+        }
+
+        let primary = if all_nodes {
+            PrimarySelector::AllNodes
+        } else if let Some(svc) = service {
+            PrimarySelector::Service { service: svc, node }
+        } else {
+            // node is Some here (because selector_count >= 1 and service/all_nodes are false)
+            PrimarySelector::Node(node.unwrap())
+        };
+
+        Ok(Self {
+            primary,
+            include,
+            exclude,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// build_targets
+// ---------------------------------------------------------------------------
+
+/// Resolve a `TargetSelection` into a `Vec<ComposeTarget>`.
+///
+/// - **Service path**: runs `discovery::which` + `resolve_target` to find the
+///   unique matching compose file.  The `compose_path` comes from
+///   `ServiceMatch::compose_path`.
+/// - **Node path**: runs `discover_projects_on_node` for the named node.
+///   `compose_path` comes from `DiscoveredProject::compose_path`.
+/// - **All-nodes path**: runs `discover_projects_on_node` concurrently for every
+///   enabled node that has a `docker_root`, unions results.
+///
+/// After building the raw list, `filter_targets` is applied with the selection's
+/// include/exclude globs.  Returns an error if the final set is empty.
+pub async fn build_targets(
+    runner: &dyn SshRunner,
+    inv: &Inventory,
+    cfg: &Config,
+    selection: &TargetSelection,
+) -> Result<Vec<ComposeTarget>> {
+    let raw = build_targets_raw(runner, inv, cfg, &selection.primary).await?;
+
+    let filtered = filter_targets(raw, &selection.include, &selection.exclude);
+
+    if filtered.is_empty() {
+        return Err(anyhow!(
+            "no compose targets remain after applying include/exclude filters"
+        ));
+    }
+
+    Ok(filtered)
+}
+
+/// Build the unfiltered `Vec<ComposeTarget>` for the given primary selector.
+async fn build_targets_raw(
+    runner: &dyn SshRunner,
+    inv: &Inventory,
+    cfg: &Config,
+    primary: &PrimarySelector,
+) -> Result<Vec<ComposeTarget>> {
+    match primary {
+        PrimarySelector::Service { service, node } => {
+            build_targets_single_service(runner, inv, cfg, service, node.as_deref()).await
+        }
+        PrimarySelector::Node(node_name) => {
+            build_targets_for_node(runner, inv, cfg, node_name).await
+        }
+        PrimarySelector::AllNodes => build_targets_all_nodes(runner, inv, cfg).await,
+    }
+}
+
+/// Single-service path: resolve via `which` + `resolve_target`.
+async fn build_targets_single_service(
+    runner: &dyn SshRunner,
+    inv: &Inventory,
+    cfg: &Config,
+    service: &str,
+    node: Option<&str>,
+) -> Result<Vec<ComposeTarget>> {
+    let which_result = discovery::which(runner, inv, cfg, service, node)
+        .await
+        .context("service discovery (which) failed")?;
+
+    let matched = discovery::resolve_target(which_result.matches, node)
+        .map_err(|e| anyhow!("could not resolve service '{}': {}", service, e))?;
+
+    // Resolve the actual SSH host from the inventory entry.
+    let ssh_host = inv
+        .get(&matched.node)
+        .map(|e| e.ssh_host.as_str())
+        .unwrap_or(&matched.node);
+
+    let target = ComposeTarget::new(
+        &matched.node,
+        if !matched.service.is_empty() {
+            &matched.service
+        } else {
+            service
+        },
+        ssh_host,
+        &cfg.deploy_user,
+        &matched.compose_path,
+    );
+
+    Ok(vec![target])
+}
+
+/// Node path: discover all projects on a single named node.
+async fn build_targets_for_node(
+    runner: &dyn SshRunner,
+    inv: &Inventory,
+    cfg: &Config,
+    node_name: &str,
+) -> Result<Vec<ComposeTarget>> {
+    let entry = inv
+        .get(node_name)
+        .ok_or_else(|| anyhow!("node '{}' not found in inventory", node_name))?;
+
+    if !entry.enabled {
+        return Err(anyhow!("node '{}' is disabled", node_name));
+    }
+
+    let docker_root = entry.docker_root.as_deref().ok_or_else(|| {
+        anyhow!(
+            "node '{}' has no docker_root configured; cannot enumerate projects",
+            node_name
+        )
+    })?;
+
+    let projects =
+        discover_projects_on_node(runner, &entry.ssh_host, &cfg.deploy_user, docker_root)
+            .await
+            .with_context(|| format!("failed to discover projects on node '{}'", node_name))?;
+
+    if projects.is_empty() {
+        return Err(anyhow!("no compose projects found on node '{}'", node_name));
+    }
+
+    let targets: Vec<ComposeTarget> = projects
+        .into_iter()
+        .map(|p| {
+            ComposeTarget::new(
+                node_name,
+                &p.project,
+                &entry.ssh_host,
+                &cfg.deploy_user,
+                &p.compose_path,
+            )
+        })
+        .collect();
+
+    Ok(targets)
+}
+
+/// All-nodes path: discover projects concurrently across every enabled node
+/// that has a `docker_root`, union results.
+async fn build_targets_all_nodes(
+    runner: &dyn SshRunner,
+    inv: &Inventory,
+    cfg: &Config,
+) -> Result<Vec<ComposeTarget>> {
+    let docker_nodes: Vec<(&str, &str, &str)> = inv
+        .enabled_nodes()
+        .filter_map(|(name, entry)| {
+            entry
+                .docker_root
+                .as_deref()
+                .map(|root| (name, entry.ssh_host.as_str(), root))
+        })
+        .collect();
+
+    if docker_nodes.is_empty() {
+        return Err(anyhow!(
+            "no enabled nodes with docker_root found in inventory"
+        ));
+    }
+
+    let deploy_user = cfg.deploy_user.clone();
+
+    let futures: Vec<_> = docker_nodes
+        .iter()
+        .map(|(node_name, ssh_host, docker_root)| {
+            let node_name = *node_name;
+            let ssh_host = *ssh_host;
+            let docker_root = *docker_root;
+            let deploy_user = deploy_user.as_str();
+            async move {
+                let result =
+                    discover_projects_on_node(runner, ssh_host, deploy_user, docker_root).await;
+                (node_name, ssh_host, result)
+            }
+        })
+        .collect();
+
+    let results = join_all(futures).await;
+
+    let mut all_targets: Vec<ComposeTarget> = Vec::new();
+    for (node_name, ssh_host, result) in results {
+        match result {
+            Ok(projects) => {
+                for p in projects {
+                    all_targets.push(ComposeTarget::new(
+                        node_name,
+                        &p.project,
+                        ssh_host,
+                        &deploy_user,
+                        &p.compose_path,
+                    ));
+                }
+            }
+            Err(e) => {
+                eprintln!(
+                    "warning: failed to discover projects on '{}': {}",
+                    node_name, e
+                );
+            }
+        }
+    }
+
+    if all_targets.is_empty() {
+        return Err(anyhow!("no compose projects found on any enabled node"));
+    }
+
+    Ok(all_targets)
+}
+
+// ---------------------------------------------------------------------------
+// Dep-graph YAML fetching
+// ---------------------------------------------------------------------------
+
+/// Fetch compose YAML for each target via `cat <compose_path>` over SSH,
+/// returning a `BTreeMap<key, yaml>` suitable for `ProjectGraph::build`.
+///
+/// A `cat` failure for an individual target is tolerated: the target's YAML is
+/// set to an empty string so it still appears in the graph (with no deps) and
+/// a warning is printed to stderr.
+pub async fn fetch_yaml_for_targets(
+    runner: Arc<dyn SshRunner>,
+    targets: &[ComposeTarget],
+) -> BTreeMap<String, String> {
+    let futures: Vec<_> = targets
+        .iter()
+        .map(|t| {
+            let runner = Arc::clone(&runner);
+            let key = t.key.clone();
+            let ssh_host = t.ssh_host.clone();
+            let ssh_user = t.ssh_user.clone();
+            let compose_path = t.compose_path.clone();
+            async move {
+                let quoted = shell_quote(&compose_path).unwrap_or_else(|_| compose_path.clone());
+                let cmd = format!("cat {quoted}");
+                match runner.run_remote(&ssh_host, &ssh_user, &cmd).await {
+                    Ok(out) => (key, out.stdout),
+                    Err(e) => {
+                        eprintln!(
+                            "warning: could not fetch compose YAML for '{}' ({}): {}",
+                            key, compose_path, e
+                        );
+                        (key, String::new())
+                    }
+                }
+            }
+        })
+        .collect();
+
+    let pairs = join_all(futures).await;
+    pairs.into_iter().collect()
+}
+
+// ---------------------------------------------------------------------------
+// Headless event printer
+// ---------------------------------------------------------------------------
+
+/// Render a single `RunEvent` to a human-readable string.
+///
+/// This function is pure (no I/O) so it can be tested directly.
+pub fn render_event(ev: &RunEvent) -> Option<String> {
+    match ev {
+        RunEvent::Started { key, .. } => Some(format!("[{key}] started")),
+        RunEvent::Waiting { key } => Some(format!("[{key}] waiting for dependencies")),
+        RunEvent::Skipped { key, reason } => Some(format!("[{key}] skipped: {reason}")),
+        RunEvent::Output {
+            key,
+            line,
+            is_stderr,
+        } => {
+            let prefix = if *is_stderr { "!" } else { " " };
+            Some(format!("[{key}]{prefix} {line}"))
+        }
+        RunEvent::Progress {
+            key,
+            id,
+            status,
+            percent,
+            ..
+        } => {
+            // Condense progress lines: show status + optional percent.
+            let pct_str = percent.map(|p| format!(" {p}%")).unwrap_or_default();
+            Some(format!("[{key}] {status} {id}{pct_str}"))
+        }
+        RunEvent::Completed { result } => {
+            if result.success {
+                Some(format!(
+                    "[{}] completed OK ({} ms)",
+                    result.key, result.duration_ms
+                ))
+            } else {
+                Some(format!(
+                    "[{}] FAILED (exit {}): {}",
+                    result.key, result.exit_code, result.stderr
+                ))
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+    use hlctl_core::error::SshError;
+    use hlctl_core::ssh::{SshLine, SshOutput, SshRunner};
+
+    // -----------------------------------------------------------------------
+    // Minimal mock SSH runner for testing
+    // -----------------------------------------------------------------------
+
+    /// Rule: `(host_substr, cmd_substr, ok_response)`.
+    /// `None` for host/cmd matches everything.
+    /// `None` for ok_response means return an SSH Command error.
+    type Rule = (Option<String>, Option<String>, Option<String>);
+
+    /// A scripted SSH runner that maps `(host_substr, cmd_substr)` to canned
+    /// responses.  First matching rule wins; no match → empty success.
+    pub struct ScriptedRunner {
+        rules: Vec<Rule>,
+    }
+
+    impl ScriptedRunner {
+        pub fn new() -> Self {
+            Self { rules: Vec::new() }
+        }
+
+        /// Add a rule that returns `Ok(stdout)` when both host and cmd substrings match.
+        pub fn on(mut self, host_sub: Option<&str>, cmd_sub: Option<&str>, stdout: &str) -> Self {
+            self.rules.push((
+                host_sub.map(|s| s.to_string()),
+                cmd_sub.map(|s| s.to_string()),
+                Some(stdout.to_string()),
+            ));
+            self
+        }
+
+        /// Add a rule that returns an SSH Command error.
+        pub fn on_err(mut self, host_sub: Option<&str>, cmd_sub: Option<&str>) -> Self {
+            self.rules.push((
+                host_sub.map(|s| s.to_string()),
+                cmd_sub.map(|s| s.to_string()),
+                None,
+            ));
+            self
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl SshRunner for ScriptedRunner {
+        async fn run_remote(
+            &self,
+            host: &str,
+            _user: &str,
+            command: &str,
+        ) -> std::result::Result<SshOutput, SshError> {
+            for (host_sub, cmd_sub, ok_resp) in &self.rules {
+                let h_match = host_sub
+                    .as_deref()
+                    .map(|h| host.contains(h))
+                    .unwrap_or(true);
+                let c_match = cmd_sub
+                    .as_deref()
+                    .map(|c| command.contains(c))
+                    .unwrap_or(true);
+                if h_match && c_match {
+                    return match ok_resp {
+                        Some(s) => Ok(SshOutput::ok(s.as_str())),
+                        None => Err(SshError::Command {
+                            message: "scripted runner: error response".to_string(),
+                            returncode: 1,
+                            stderr: "error".to_string(),
+                        }),
+                    };
+                }
+            }
+            Ok(SshOutput::ok(""))
+        }
+
+        async fn run_remote_streaming(
+            &self,
+            host: &str,
+            user: &str,
+            command: &str,
+            _tx: tokio::sync::mpsc::Sender<SshLine>,
+        ) -> std::result::Result<SshOutput, SshError> {
+            self.run_remote(host, user, command).await
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // op_to_cmd mapping
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_op_to_cmd_up() {
+        assert_eq!(op_to_cmd(ComposeOp::Up), Some(ComposeCmd::Up));
+    }
+
+    #[test]
+    fn test_op_to_cmd_down() {
+        assert_eq!(op_to_cmd(ComposeOp::Down), Some(ComposeCmd::Down));
+    }
+
+    #[test]
+    fn test_op_to_cmd_pull() {
+        assert_eq!(op_to_cmd(ComposeOp::Pull), Some(ComposeCmd::Pull));
+    }
+
+    #[test]
+    fn test_op_to_cmd_restart() {
+        assert_eq!(op_to_cmd(ComposeOp::Restart), Some(ComposeCmd::Restart));
+    }
+
+    #[test]
+    fn test_op_to_cmd_stop() {
+        assert_eq!(op_to_cmd(ComposeOp::Stop), Some(ComposeCmd::Stop));
+    }
+
+    #[test]
+    fn test_op_to_cmd_rebuild() {
+        assert_eq!(op_to_cmd(ComposeOp::Rebuild), Some(ComposeCmd::Rebuild));
+    }
+
+    #[test]
+    fn test_op_to_cmd_rm() {
+        assert_eq!(op_to_cmd(ComposeOp::Rm), Some(ComposeCmd::Rm));
+    }
+
+    #[test]
+    fn test_op_to_cmd_rmi() {
+        assert_eq!(op_to_cmd(ComposeOp::Rmi), Some(ComposeCmd::Rmi));
+    }
+
+    #[test]
+    fn test_op_to_cmd_check_is_none() {
+        assert_eq!(op_to_cmd(ComposeOp::Check), None);
+    }
+
+    // -----------------------------------------------------------------------
+    // TargetSelection::validate — selector validation
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_validate_no_selector_errors() {
+        let result = TargetSelection::validate(None, None, false, vec![], vec![]);
+        assert!(result.is_err(), "expected error with no selectors");
+        assert!(result.unwrap_err().to_string().contains("required"));
+    }
+
+    #[test]
+    fn test_validate_all_nodes_with_service_errors() {
+        let result =
+            TargetSelection::validate(Some("myapp".to_string()), None, true, vec![], vec![]);
+        assert!(
+            result.is_err(),
+            "expected error combining --all-nodes with service"
+        );
+    }
+
+    #[test]
+    fn test_validate_all_nodes_with_node_errors() {
+        let result =
+            TargetSelection::validate(None, Some("charlie".to_string()), true, vec![], vec![]);
+        assert!(
+            result.is_err(),
+            "expected error combining --all-nodes with --node"
+        );
+    }
+
+    #[test]
+    fn test_validate_service_only() {
+        let sel = TargetSelection::validate(Some("myapp".to_string()), None, false, vec![], vec![])
+            .unwrap();
+        assert!(matches!(
+            sel.primary,
+            PrimarySelector::Service { service, .. } if service == "myapp"
+        ));
+    }
+
+    #[test]
+    fn test_validate_service_with_node_disambiguation() {
+        // service + --node is the disambiguation case — should succeed
+        let sel = TargetSelection::validate(
+            Some("myapp".to_string()),
+            Some("charlie".to_string()),
+            false,
+            vec![],
+            vec![],
+        )
+        .unwrap();
+        assert!(matches!(
+            &sel.primary,
+            PrimarySelector::Service { service, node: Some(n) }
+            if service == "myapp" && n == "charlie"
+        ));
+    }
+
+    #[test]
+    fn test_validate_node_only() {
+        let sel = TargetSelection::validate(None, Some("charlie".to_string()), false, vec![], vec![])
+            .unwrap();
+        assert!(matches!(&sel.primary, PrimarySelector::Node(n) if n == "charlie"));
+    }
+
+    #[test]
+    fn test_validate_all_nodes() {
+        let sel = TargetSelection::validate(None, None, true, vec![], vec![]).unwrap();
+        assert!(matches!(sel.primary, PrimarySelector::AllNodes));
+    }
+
+    #[test]
+    fn test_validate_stores_globs() {
+        let sel = TargetSelection::validate(
+            None,
+            None,
+            true,
+            vec!["charlie/*".to_string()],
+            vec!["*/test".to_string()],
+        )
+        .unwrap();
+        assert_eq!(sel.include, vec!["charlie/*"]);
+        assert_eq!(sel.exclude, vec!["*/test"]);
+    }
+
+    // -----------------------------------------------------------------------
+    // build_targets — node path (via mock discover_projects_on_node)
+    // -----------------------------------------------------------------------
+
+    // Note: testing the node path requires an inventory with a docker_root.
+    // We test it by providing a scripted runner that returns canned find output.
+
+    const INV_YAML: &str = r#"
+nodes:
+  charlie:
+    ssh_host: charlie.lan
+    ssh_user: alice
+    docker_root: /docker
+    zfs: false
+    enabled: true
+  nodeB:
+    ssh_host: nodeb.lan
+    ssh_user: bob
+    docker_root: /srv/docker
+    zfs: false
+    enabled: true
+  nodisroot:
+    ssh_host: nodisroot.lan
+    ssh_user: carol
+    docker_root: null
+    zfs: false
+    enabled: true
+  disabled:
+    ssh_host: disabled.lan
+    ssh_user: dave
+    docker_root: /docker
+    zfs: false
+    enabled: false
+"#;
+
+    fn test_inv() -> Inventory {
+        Inventory::from_str(INV_YAML).expect("fixture must parse")
+    }
+
+    fn test_cfg() -> Config {
+        Config::with_data_root("/data/homelab-admin")
+    }
+
+    fn find_output_charlie() -> &'static str {
+        "/docker/myapp/docker-compose.yml\n/docker/web/docker-compose.yml\n"
+    }
+
+    fn find_output_nodeb() -> &'static str {
+        "/srv/docker/api/docker-compose.yml\n"
+    }
+
+    #[tokio::test]
+    async fn build_targets_node_path_returns_discovered_projects() {
+        let runner = ScriptedRunner::new().on(Some("charlie.lan"), Some("find"), find_output_charlie());
+
+        let sel = TargetSelection {
+            primary: PrimarySelector::Node("charlie".to_string()),
+            include: vec![],
+            exclude: vec![],
+        };
+
+        let targets = build_targets(&runner, &test_inv(), &test_cfg(), &sel)
+            .await
+            .unwrap();
+
+        assert_eq!(targets.len(), 2, "expected 2 targets; got: {targets:?}");
+        let keys: Vec<&str> = targets.iter().map(|t| t.key.as_str()).collect();
+        assert!(keys.contains(&"charlie/myapp"), "expected charlie/myapp");
+        assert!(keys.contains(&"charlie/web"), "expected charlie/web");
+    }
+
+    #[tokio::test]
+    async fn build_targets_node_path_correct_fields() {
+        let runner = ScriptedRunner::new().on(Some("charlie.lan"), Some("find"), find_output_charlie());
+
+        let sel = TargetSelection {
+            primary: PrimarySelector::Node("charlie".to_string()),
+            include: vec![],
+            exclude: vec![],
+        };
+
+        let targets = build_targets(&runner, &test_inv(), &test_cfg(), &sel)
+            .await
+            .unwrap();
+
+        let myapp = targets.iter().find(|t| t.project == "myapp").unwrap();
+        assert_eq!(myapp.ssh_host, "charlie.lan");
+        assert_eq!(myapp.ssh_user, "deploy");
+        assert_eq!(myapp.compose_path, "/docker/myapp/docker-compose.yml");
+    }
+
+    #[tokio::test]
+    async fn build_targets_node_path_with_include_filter() {
+        let runner = ScriptedRunner::new().on(Some("charlie.lan"), Some("find"), find_output_charlie());
+
+        let sel = TargetSelection {
+            primary: PrimarySelector::Node("charlie".to_string()),
+            include: vec!["charlie/web".to_string()],
+            exclude: vec![],
+        };
+
+        let targets = build_targets(&runner, &test_inv(), &test_cfg(), &sel)
+            .await
+            .unwrap();
+
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].key, "charlie/web");
+    }
+
+    #[tokio::test]
+    async fn build_targets_node_path_with_exclude_filter() {
+        let runner = ScriptedRunner::new().on(Some("charlie.lan"), Some("find"), find_output_charlie());
+
+        let sel = TargetSelection {
+            primary: PrimarySelector::Node("charlie".to_string()),
+            include: vec![],
+            exclude: vec!["charlie/web".to_string()],
+        };
+
+        let targets = build_targets(&runner, &test_inv(), &test_cfg(), &sel)
+            .await
+            .unwrap();
+
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].key, "charlie/myapp");
+    }
+
+    #[tokio::test]
+    async fn build_targets_all_nodes_path() {
+        // Both charlie and nodeB have docker_root; nodisroot has no docker_root
+        // and should be skipped; disabled node should be skipped.
+        let runner = ScriptedRunner::new()
+            .on(Some("charlie.lan"), Some("find"), find_output_charlie())
+            .on(Some("nodeb.lan"), Some("find"), find_output_nodeb());
+
+        let sel = TargetSelection {
+            primary: PrimarySelector::AllNodes,
+            include: vec![],
+            exclude: vec![],
+        };
+
+        let targets = build_targets(&runner, &test_inv(), &test_cfg(), &sel)
+            .await
+            .unwrap();
+
+        // charlie: 2 projects, nodeB: 1 project
+        assert_eq!(targets.len(), 3, "expected 3 targets; got: {targets:?}");
+        let keys: Vec<&str> = targets.iter().map(|t| t.key.as_str()).collect();
+        assert!(keys.contains(&"charlie/myapp"));
+        assert!(keys.contains(&"charlie/web"));
+        assert!(keys.contains(&"nodeB/api"));
+    }
+
+    #[tokio::test]
+    async fn build_targets_unknown_node_errors() {
+        let runner = ScriptedRunner::new();
+        let sel = TargetSelection {
+            primary: PrimarySelector::Node("nonexistent".to_string()),
+            include: vec![],
+            exclude: vec![],
+        };
+        let result = build_targets(&runner, &test_inv(), &test_cfg(), &sel).await;
+        assert!(result.is_err());
+        assert!(result.unwrap_err().to_string().contains("nonexistent"));
+    }
+
+    #[tokio::test]
+    async fn build_targets_disabled_node_errors() {
+        let runner = ScriptedRunner::new();
+        let sel = TargetSelection {
+            primary: PrimarySelector::Node("disabled".to_string()),
+            include: vec![],
+            exclude: vec![],
+        };
+        let result = build_targets(&runner, &test_inv(), &test_cfg(), &sel).await;
+        assert!(result.is_err());
+        assert!(result.unwrap_err().to_string().contains("disabled"));
+    }
+
+    #[tokio::test]
+    async fn build_targets_node_with_no_docker_root_errors() {
+        let runner = ScriptedRunner::new();
+        let sel = TargetSelection {
+            primary: PrimarySelector::Node("nodisroot".to_string()),
+            include: vec![],
+            exclude: vec![],
+        };
+        let result = build_targets(&runner, &test_inv(), &test_cfg(), &sel).await;
+        assert!(result.is_err());
+        assert!(result.unwrap_err().to_string().contains("docker_root"));
+    }
+
+    // -----------------------------------------------------------------------
+    // fetch_yaml_for_targets
+    // -----------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn fetch_yaml_returns_content_for_each_target() {
+        let t1 = ComposeTarget::new(
+            "charlie",
+            "myapp",
+            "charlie.lan",
+            "deploy",
+            "/docker/myapp/docker-compose.yml",
+        );
+        let t2 = ComposeTarget::new(
+            "charlie",
+            "web",
+            "charlie.lan",
+            "deploy",
+            "/docker/web/docker-compose.yml",
+        );
+
+        let runner = Arc::new(
+            ScriptedRunner::new()
+                .on(
+                    None,
+                    Some("myapp/docker-compose.yml"),
+                    "services:\n  app:\n    image: myapp:latest\n",
+                )
+                .on(
+                    None,
+                    Some("web/docker-compose.yml"),
+                    "services:\n  web:\n    image: nginx:latest\n",
+                ),
+        );
+
+        let map = fetch_yaml_for_targets(runner, &[t1, t2]).await;
+
+        assert_eq!(map.len(), 2);
+        assert!(map["charlie/myapp"].contains("myapp:latest"));
+        assert!(map["charlie/web"].contains("nginx:latest"));
+    }
+
+    #[tokio::test]
+    async fn fetch_yaml_tolerates_cat_failure() {
+        let t = ComposeTarget::new(
+            "charlie",
+            "broken",
+            "charlie.lan",
+            "deploy",
+            "/docker/broken/docker-compose.yml",
+        );
+
+        // Runner returns an error for cat — should produce an empty entry
+        let runner = Arc::new(ScriptedRunner::new().on_err(None, Some("cat")));
+
+        let map = fetch_yaml_for_targets(runner, &[t]).await;
+        // Should produce an entry with empty YAML — does not panic or error.
+        assert!(map.contains_key("charlie/broken"));
+        assert!(map["charlie/broken"].is_empty());
+    }
+
+    // -----------------------------------------------------------------------
+    // render_event
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn render_started_event() {
+        let ev = RunEvent::Started {
+            key: "charlie/myapp".to_string(),
+            node: "charlie".to_string(),
+            project: "myapp".to_string(),
+            slot: 0,
+        };
+        let s = render_event(&ev).unwrap();
+        assert!(s.contains("charlie/myapp"), "key must appear; got: {s}");
+        assert!(s.contains("started"), "must say started; got: {s}");
+    }
+
+    #[test]
+    fn render_waiting_event() {
+        let ev = RunEvent::Waiting {
+            key: "charlie/myapp".to_string(),
+        };
+        let s = render_event(&ev).unwrap();
+        assert!(s.contains("charlie/myapp"));
+        assert!(s.contains("waiting"));
+    }
+
+    #[test]
+    fn render_skipped_event() {
+        let ev = RunEvent::Skipped {
+            key: "charlie/myapp".to_string(),
+            reason: "dep failed".to_string(),
+        };
+        let s = render_event(&ev).unwrap();
+        assert!(s.contains("charlie/myapp"));
+        assert!(s.contains("skipped"));
+        assert!(s.contains("dep failed"));
+    }
+
+    #[test]
+    fn render_output_stdout_event() {
+        let ev = RunEvent::Output {
+            key: "charlie/myapp".to_string(),
+            line: "pulling image...".to_string(),
+            is_stderr: false,
+        };
+        let s = render_event(&ev).unwrap();
+        assert!(s.contains("charlie/myapp"));
+        assert!(s.contains("pulling image..."));
+    }
+
+    #[test]
+    fn render_output_stderr_event() {
+        let ev = RunEvent::Output {
+            key: "charlie/myapp".to_string(),
+            line: "warning: deprecated option".to_string(),
+            is_stderr: true,
+        };
+        let s = render_event(&ev).unwrap();
+        assert!(s.contains("!"), "stderr events get ! prefix; got: {s}");
+        assert!(s.contains("warning: deprecated option"));
+    }
+
+    #[test]
+    fn render_progress_event() {
+        let ev = RunEvent::Progress {
+            key: "charlie/myapp".to_string(),
+            id: "sha256:abc".to_string(),
+            parent_id: None,
+            status: "Pulling".to_string(),
+            text: "layer".to_string(),
+            current: Some(512),
+            total: Some(1024),
+            percent: Some(50),
+        };
+        let s = render_event(&ev).unwrap();
+        assert!(s.contains("charlie/myapp"));
+        assert!(s.contains("Pulling"));
+        assert!(s.contains("50%"));
+    }
+
+    #[test]
+    fn render_completed_success_event() {
+        use hlctl_compose::event::ComposeResult;
+        let ev = RunEvent::Completed {
+            result: ComposeResult {
+                key: "charlie/myapp".to_string(),
+                node: "charlie".to_string(),
+                project: "myapp".to_string(),
+                success: true,
+                exit_code: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+                duration_ms: 1234,
+                containers_affected: 2,
+            },
+        };
+        let s = render_event(&ev).unwrap();
+        assert!(s.contains("charlie/myapp"));
+        assert!(s.contains("OK") || s.contains("completed"));
+        assert!(s.contains("1234"));
+    }
+
+    #[test]
+    fn render_completed_failure_event() {
+        use hlctl_compose::event::ComposeResult;
+        let ev = RunEvent::Completed {
+            result: ComposeResult {
+                key: "charlie/myapp".to_string(),
+                node: "charlie".to_string(),
+                project: "myapp".to_string(),
+                success: false,
+                exit_code: 1,
+                stdout: String::new(),
+                stderr: "container crashed".to_string(),
+                duration_ms: 500,
+                containers_affected: 0,
+            },
+        };
+        let s = render_event(&ev).unwrap();
+        assert!(s.contains("charlie/myapp"));
+        assert!(s.contains("FAILED") || s.contains("failed") || s.contains("fail"));
+        assert!(s.contains("container crashed"));
+    }
+}

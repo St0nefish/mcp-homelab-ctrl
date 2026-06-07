@@ -672,8 +672,12 @@ name = "hlctl-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "clap",
+ "futures",
+ "hlctl-compose",
  "hlctl-core",
+ "hlctl-tui",
  "serde",
  "serde_json",
  "tokio",
