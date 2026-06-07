@@ -18,7 +18,7 @@ use serial_test::serial;
 use tokio::time::sleep;
 
 use crate::common::compose::TEST_DOCKER_ROOT;
-use crate::common::ssh::{poll_until, ssh};
+use crate::common::ssh::ssh;
 use crate::common::vm::{runner, vm_node};
 
 use hlctl_core::error::HlError;
@@ -230,24 +230,26 @@ async fn test_drop_releases_lock() {
         // _guard drops here, spawning a detached rmdir task on the tokio runtime.
     }
 
-    // The detached task runs concurrently.  Give it a few seconds to complete
-    // the remote rmdir before we poll.  The runtime is still alive (we are
-    // inside #[tokio::test]), so the spawned task can execute.
-    let final_out = poll_until(
-        vm,
-        &format!("test -d {path} && echo exists || echo gone"),
-        |out| out.stdout.trim() == "gone",
-        10, // 10 second timeout — far more than needed for a local rmdir
-    );
+    // Drop spawned a DETACHED tokio task to run the remote rmdir. Under the
+    // default current-thread test runtime that task only makes progress when we
+    // hand control back to the runtime — so we must poll with `sleep().await`
+    // (which yields) rather than the blocking `poll_until` helper (sync ssh +
+    // thread::sleep never yields, starving the detached task forever).
+    let mut gone = false;
+    for _ in 0..50 {
+        sleep(Duration::from_millis(200)).await; // yield → detached rmdir can run
+        let out = ssh(vm, &format!("test -d {path} && echo exists || echo gone"));
+        if out.stdout.trim() == "gone" {
+            gone = true;
+            break;
+        }
+    }
 
-    assert_eq!(
-        final_out.stdout.trim(),
-        "gone",
-        "Drop must have removed the lock directory within 10s via the detached rmdir task; path={path}"
+    assert!(
+        gone,
+        "Drop must have removed the lock directory within ~10s via the detached rmdir task; path={path}"
     );
 
     // Cleanup.
     ssh(vm, &format!("rm -rf {TEST_DOCKER_ROOT}/locktest-4"));
-    // Brief sleep to allow any background watchdog command on the VM to settle.
-    sleep(Duration::from_millis(100)).await;
 }
