@@ -162,6 +162,12 @@ pub struct Deployer {
     host: String,
     user: String,
     ssh_push: SshPush,
+    /// Shared mutex that serialises git-based rollbacks across concurrent
+    /// project tasks.  `None` when only a single project runs at a time
+    /// (node_concurrency=1) — the mutex is never needed but is harmless when
+    /// present.  When `Some`, `execute_git_rollback` acquires it before
+    /// touching the local working tree.
+    git_rollback_mutex: Option<Arc<tokio::sync::Mutex<()>>>,
 }
 
 impl Deployer {
@@ -244,7 +250,27 @@ impl Deployer {
             user,
             ssh_push,
             config,
+            git_rollback_mutex: None,
         })
+    }
+
+    /// Construct a `Deployer` and attach a shared git-rollback mutex.
+    ///
+    /// `NodeDeployer` ALWAYS calls this constructor (regardless of
+    /// `node_concurrency`) so that git-rollback serialisation is unconditionally
+    /// available.  At `node_concurrency = 1` the mutex is never contended; at
+    /// higher concurrency it serialises any concurrent git working-tree mutations
+    /// (checkout / restore).
+    ///
+    /// Plain `new` (mutex = None) is intended for single-project or standalone
+    /// use where no concurrent git-rollback operations are possible.
+    pub fn new_with_git_mutex(
+        config: RunConfig,
+        mutex: Arc<tokio::sync::Mutex<()>>,
+    ) -> Result<Self, DeployError> {
+        let mut d = Self::new(config)?;
+        d.git_rollback_mutex = Some(mutex);
+        Ok(d)
     }
 
     fn get_effective_snapshot_config(&self) -> SnapshotRetentionConfig {
@@ -1201,12 +1227,28 @@ impl Deployer {
 
     /// Execute a git-based rollback.  Returns `RollbackNotConfigured` when no
     /// Gitea client is available.
+    ///
+    /// When `git_rollback_mutex` is set (i.e. the deployer is running as part
+    /// of a concurrent node deployment), this acquires the mutex BEFORE
+    /// touching the local working tree.  The lock is held for the duration of
+    /// the entire git checkout + sync + docker-up sequence so no two concurrent
+    /// project rollbacks overlap on the shared working tree.
     async fn execute_git_rollback(&self, digests: &[ImageDigest]) -> Result<(), DeployError> {
         let client = self.config.resolve_gitea_client().ok_or_else(|| {
             DeployError::RollbackNotConfigured(
                 "Gitea env vars missing or state tracking disabled".to_string(),
             )
         })?;
+
+        // Acquire the shared git-rollback mutex so no two concurrent tasks
+        // touch the working tree at the same time.  The guard is dropped at
+        // the end of this function (RAII — it outlives the await chain below).
+        let _git_mutex_guard = if let Some(ref mx) = self.git_rollback_mutex {
+            Some(mx.lock().await)
+        } else {
+            None
+        };
+
         self.execute_git_rollback_with_client(client.as_ref(), digests)
             .await
     }
@@ -1825,6 +1867,7 @@ mod tests {
             host: "test-host".to_string(),
             user: "deploy".to_string(),
             ssh_push,
+            git_rollback_mutex: None,
         }
     }
 

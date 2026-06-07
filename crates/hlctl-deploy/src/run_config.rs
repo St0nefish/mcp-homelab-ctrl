@@ -137,6 +137,13 @@ pub struct RunConfig {
     /// A pre-constructed Gitea client shared across the entire node deployment.
     /// `None` when Gitea env vars are absent or state tracking is disabled.
     pub gitea_client: Option<Arc<dyn DeployGiteaClient>>,
+
+    /// Maximum number of projects to deploy concurrently within a single
+    /// priority group.  Defaults to `1` (fully sequential) when `None` or `0`.
+    ///
+    /// Values > 1 introduce within-group parallelism.  Cross-group ordering is
+    /// always sequential regardless of this setting (priority-group barrier).
+    pub node_concurrency: Option<usize>,
 }
 
 impl std::fmt::Debug for RunConfig {
@@ -159,6 +166,7 @@ impl std::fmt::Debug for RunConfig {
                 "gitea_client",
                 &self.gitea_client.as_ref().map(|_| "<DeployGiteaClient>"),
             )
+            .field("node_concurrency", &self.node_concurrency)
             .finish()
     }
 }
@@ -181,6 +189,7 @@ impl Default for RunConfig {
             build_id: None,
             report_dir: None,
             gitea_client: None,
+            node_concurrency: None,
         }
     }
 }
