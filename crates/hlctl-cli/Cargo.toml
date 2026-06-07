@@ -19,5 +19,12 @@ serde_json    = { workspace = true }
 futures       = { workspace = true }
 
 [dev-dependencies]
-tokio      = { workspace = true }
-async-trait = { workspace = true }
+tokio        = { workspace = true, features = ["rt-multi-thread", "macros"] }
+async-trait  = { workspace = true }
+serial_test  = "3"
+futures      = { workspace = true }
+base64       = "0.22"
+
+[[test]]
+name = "integration"
+path = "tests/integration/main.rs"
