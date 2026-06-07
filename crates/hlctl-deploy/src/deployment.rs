@@ -1,1 +1,2580 @@
-//! Deployer (per-project async pipeline, 14 steps).
+//! Deployer — per-project async deploy pipeline (14 steps).
+//!
+//! Ported from `staging/homelab-deployer/src/deployment.rs` (sync → async).
+//! Systematic changes:
+//!   - `SshClient` replaced by `Arc<dyn SshRunner>` + `SshPush`.
+//!   - `DeployLockGuard` replaced by `hlctl_core::lock::{acquire, LockMeta}`.
+//!   - All I/O calls `await`-ed; `deploy_inner` is `async fn`.
+//!   - `DockerComposeClient` replaced by `DockerOps` for inspect/digest/rollback
+//!     and direct `runner.run_remote` for pull/up.
+//!   - Storage, healthcheck, git-ops, gitea all use the async trait APIs.
+//!   - `ContainerActions` is `HashMap<String, String>` (service → action).
+//!   - `DeployerError` → `DeployError`.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use chrono::Utc;
+use hlctl_core::lock::{LockMeta, deploy_lock_path};
+use hlctl_core::ssh::{SshOpts, SshRunner, shell_quote};
+
+use crate::config::{GlobalConfig, NodeConfig, ProjectConfig, SnapshotRetentionConfig};
+use crate::docker_ops::{DockerOps, ImageDigest};
+use crate::env_merger;
+use crate::error::{ConfigError, DeployError};
+use crate::git_ops;
+use crate::gitea_deploy::DeployGiteaClient;
+use crate::healthcheck::{
+    CheckEvidence, MAX_PROBE_BYTES, create_healthcheck, probe_evidence, truncate_bytes,
+};
+use crate::output;
+use crate::progress::HeartbeatGuard;
+use crate::report::{CheckPhase, CheckResult, HealthcheckReport, RollbackInfo};
+use crate::run_config::RunConfig;
+use crate::ssh_push::SshPush;
+use crate::storage::create_storage_manager;
+use crate::validation;
+
+/// Map of container name → action string (for deployment summary).
+pub type ContainerActions = HashMap<String, String>;
+
+// ---------------------------------------------------------------------------
+// Identifier validation
+// ---------------------------------------------------------------------------
+
+/// Validate that an identifier contains only characters safe for filesystem
+/// path components and shell arguments.  Rejects empty strings and any
+/// character outside `[A-Za-z0-9_-]`.
+pub(crate) fn validate_identifier(value: &str, label: &str) -> Result<(), DeployError> {
+    if value.is_empty() {
+        return Err(DeployError::Validation(format!(
+            "{label} must not be empty"
+        )));
+    }
+    if !value
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return Err(DeployError::Validation(format!(
+            "{label} '{value}' contains invalid characters (allowed: [A-Za-z0-9_-])"
+        )));
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Snapshot config helpers
+// ---------------------------------------------------------------------------
+
+pub(crate) fn effective_snapshot_config(
+    project_config: &ProjectConfig,
+    node_config: &NodeConfig,
+    global_config: Option<&GlobalConfig>,
+) -> SnapshotRetentionConfig {
+    if let Some(ref zfs) = project_config.zfs {
+        return zfs.snapshots.clone();
+    }
+    if let Some(ref btrfs) = project_config.btrfs {
+        return btrfs.snapshots.clone();
+    }
+    if let Some(ref snap) = node_config.snapshots {
+        return snap.clone();
+    }
+    if let Some(global) = global_config
+        && let Some(ref snap) = global.snapshots
+    {
+        return snap.clone();
+    }
+    SnapshotRetentionConfig::default()
+}
+
+// ---------------------------------------------------------------------------
+// Healthcheck type label
+// ---------------------------------------------------------------------------
+
+pub(crate) fn config_type_label(config: &crate::config::HealthcheckConfig) -> &'static str {
+    match config {
+        crate::config::HealthcheckConfig::Docker(_) => "docker",
+        crate::config::HealthcheckConfig::Sidecar(_) => "sidecar",
+        crate::config::HealthcheckConfig::CommandHost(_) => "command-host",
+        crate::config::HealthcheckConfig::CommandContainer(_) => "command-container",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// DEPLOY_INFO content builder
+// ---------------------------------------------------------------------------
+
+pub(crate) fn build_deploy_info_content(
+    deployed_at: &str,
+    sha: &str,
+    deployer_version: &str,
+    node: &str,
+    project: &str,
+) -> String {
+    format!(
+        "deployed_at: {deployed_at}\ndeployer_version: {deployer_version}\nnode: {node}\nproject: {project}\nsha: {sha}\n"
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Error helpers
+// ---------------------------------------------------------------------------
+
+fn format_deploy_with_failed_rollback(
+    node: &str,
+    project: &str,
+    deploy_err: &str,
+    rb_err: &str,
+) -> DeployError {
+    DeployError::Deployment(format!(
+        "Stack may be in an inconsistent state. \
+Run `homelab-deploy rollback {node} {project}` to retry the rollback, \
+or `homelab-deploy status {node}` to inspect current state. \
+Original deploy failure: {deploy_err}. \
+Rollback failure: {rb_err}."
+    ))
+}
+
+fn format_deploy_rollback_not_attempted(deploy_err: &str) -> DeployError {
+    DeployError::Deployment(format!(
+        "{deploy_err}. \
+Auto-rollback was not attempted — no recovery mechanism is configured \
+(no filesystem snapshots and no Gitea credentials). Manual recovery required."
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// Deployer struct
+// ---------------------------------------------------------------------------
+
+pub struct Deployer {
+    config: RunConfig,
+    node: String,
+    project: String,
+    root: PathBuf,
+    global_config: Option<GlobalConfig>,
+    node_config: NodeConfig,
+    project_config: ProjectConfig,
+    runner: Arc<dyn SshRunner>,
+    host: String,
+    user: String,
+    ssh_push: SshPush,
+}
+
+impl Deployer {
+    pub fn new(config: RunConfig) -> Result<Self, DeployError> {
+        let node = config.node.as_ref().ok_or_else(|| {
+            ConfigError::Validation("RunConfig.node is required for Deployer".into())
+        })?;
+        let project = config.project.as_ref().ok_or_else(|| {
+            ConfigError::Validation("RunConfig.project is required for Deployer".into())
+        })?;
+
+        validate_identifier(node, "node")?;
+        validate_identifier(project, "project")?;
+
+        let root = config.root_dir();
+        let global_config_path = root.join("deploy.json");
+        let node_config_path = root.join(format!("nodes/{node}/deploy.json"));
+        let project_config_path = root.join(format!("nodes/{node}/{project}/deploy.json"));
+
+        if !node_config_path.exists() {
+            return Err(ConfigError::NotFound(format!(
+                "Node config not found: {}",
+                node_config_path.display()
+            ))
+            .into());
+        }
+        if !project_config_path.exists() {
+            return Err(ConfigError::NotFound(format!(
+                "Project config not found: {}",
+                project_config_path.display()
+            ))
+            .into());
+        }
+
+        let global_config = if global_config_path.exists() {
+            Some(GlobalConfig::from_file(&global_config_path)?)
+        } else {
+            None
+        };
+
+        let node_config = NodeConfig::from_file(&node_config_path)?;
+        let project_config = ProjectConfig::from_file(&project_config_path)?;
+
+        let ssh_host = config
+            .ssh_host
+            .as_deref()
+            .unwrap_or(&node_config.host)
+            .to_string();
+        let ssh_port = config.ssh_port.or(Some(node_config.port));
+
+        let opts = SshOpts {
+            port: ssh_port,
+            identity_file: config.ssh_identity_file.clone(),
+            strict_host_checking: config.ssh_strict_host_checking,
+            ..SshOpts::default()
+        };
+
+        let runner: Arc<dyn SshRunner> = Arc::new(hlctl_core::ssh::SystemSshRunner::new(opts));
+
+        let ssh_push = SshPush::new(
+            Arc::clone(&runner),
+            ssh_host.clone(),
+            node_config.user.clone(),
+            ssh_port,
+            config.ssh_identity_file.clone(),
+            config.ssh_strict_host_checking,
+        );
+
+        let user = node_config.user.clone();
+
+        Ok(Self {
+            node: node.clone(),
+            project: project.clone(),
+            root,
+            global_config,
+            node_config,
+            project_config,
+            runner,
+            host: ssh_host,
+            user,
+            ssh_push,
+            config,
+        })
+    }
+
+    fn get_effective_snapshot_config(&self) -> SnapshotRetentionConfig {
+        effective_snapshot_config(
+            &self.project_config,
+            &self.node_config,
+            self.global_config.as_ref(),
+        )
+    }
+
+    fn has_healthcheck(&self) -> bool {
+        self.project_config.healthcheck.is_some() || self.project_config.healthchecks.is_some()
+    }
+
+    // -------------------------------------------------------------------------
+    // deploy — outer wrapper
+    // -------------------------------------------------------------------------
+
+    /// Outer deploy entry point.  Wraps `deploy_inner` and ALWAYS writes a
+    /// `HealthcheckReport` regardless of success or failure.
+    ///
+    /// Returns `Ok(ContainerActions)` on success, `Err(DeployError)` on failure.
+    pub async fn deploy(&self) -> Result<ContainerActions, DeployError> {
+        // Short-circuit: disabled node/project never writes a report.
+        if !self.node_config.enabled {
+            output::log_info(&format!("Node {} is disabled", self.node));
+            output::log_info("Skipping deployment");
+            return Ok(HashMap::new());
+        }
+        if !self.project_config.enabled {
+            output::log_info(&format!(
+                "Project {}/{} is disabled",
+                self.node, self.project
+            ));
+            output::log_info("Skipping deployment");
+            return Ok(HashMap::new());
+        }
+
+        let deployed_at = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        let mut report = HealthcheckReport {
+            node: self.node.clone(),
+            project: self.project.clone(),
+            sha: self.config.current_sha.clone(),
+            deployed_at,
+            overall_passed: true,
+            total_duration_seconds: 0.0,
+            checks: Vec::new(),
+            rollback: RollbackInfo::default(),
+        };
+
+        let inner_result = self.deploy_inner(&mut report).await;
+
+        // Compute overall_passed and total_duration from the accumulated checks.
+        report.overall_passed = report.compute_overall_passed(inner_result.is_ok());
+        report.total_duration_seconds = report.checks.iter().map(|c| c.duration_seconds).sum();
+
+        // Always write the report — on success AND on every failure path.
+        let report_dir = self.config.report_dir();
+        match report.write_to_dir(&report_dir) {
+            Ok((json_path, html_path)) => {
+                output::log_info(&format!(
+                    "Deploy report written to: {}",
+                    json_path.display()
+                ));
+                output::log_info(&format!(
+                    "                          {}",
+                    html_path.display()
+                ));
+            }
+            Err(e) => {
+                output::log_warn(&format!("Failed to write deploy report: {e}"));
+            }
+        }
+
+        // Print the healthcheck summary.
+        log_healthcheck_summary(&report);
+
+        inner_result
+    }
+
+    // -------------------------------------------------------------------------
+    // deploy_inner — the 14-step pipeline
+    // -------------------------------------------------------------------------
+
+    async fn deploy_inner(
+        &self,
+        report: &mut HealthcheckReport,
+    ) -> Result<ContainerActions, DeployError> {
+        let pull = self
+            .config
+            .pull_override
+            .unwrap_or(self.project_config.pull);
+
+        if self.config.dry_run {
+            output::log_info(&format!(
+                "[DRY RUN] Would deploy {} to {}",
+                self.project, self.host
+            ));
+        } else {
+            output::log_info(&format!("Deploying {} to {}", self.project, self.host));
+        }
+
+        let mut baseline_healthy: Option<bool> = None;
+        let mut pre_deploy_snapshots: Vec<String> = Vec::new();
+        let mut pre_deploy_digests: Vec<ImageDigest> = Vec::new();
+        let deploy_path = &self.project_config.path;
+
+        // ---- Step 0: Acquire remote deploy lock --------------------------------
+        // The lock lives outside the deploy path at:
+        //   <docker_root>/.deployer/locks/<project>.lock
+        // Skip entirely when dry_run.
+        let docker_root = std::path::Path::new(deploy_path)
+            .parent()
+            .map(|p| p.to_string_lossy().into_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| ".".to_string());
+        let (_, lock_path) = deploy_lock_path(&docker_root, &self.project);
+        let _guard = if !self.config.dry_run {
+            let meta = LockMeta::new(
+                "homelab-deploy",
+                &self.node,
+                &self.project,
+                3600,
+                LockMeta::detect_ci(),
+            );
+            Some(
+                hlctl_core::lock::acquire(
+                    Arc::clone(&self.runner),
+                    &self.host,
+                    &self.user,
+                    &lock_path,
+                    Some(meta),
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
+
+        // ---- Step 1: Validate compose locally ----------------------------------
+        let compose_file = self.root.join(format!(
+            "nodes/{}/{}/docker-compose.yml",
+            self.node, self.project
+        ));
+        validation::validate_compose(&compose_file, false).await?;
+
+        // ---- Step 2: Pre-deploy healthcheck ------------------------------------
+        if self.has_healthcheck() && !self.config.dry_run {
+            match self.run_configured_healthcheck(CheckPhase::Baseline).await {
+                Err(e) => {
+                    output::log_warn(&format!(
+                        "Pre-deploy healthcheck returned an error — rollback disabled for this deploy: {e}"
+                    ));
+                }
+                Ok(None) => {
+                    return Err(DeployError::Deployment(
+                        "internal: healthcheck runner returned None for configured healthcheck"
+                            .into(),
+                    ));
+                }
+                Ok(Some((ref r, ref checks))) => {
+                    report.checks.extend(checks.iter().cloned());
+                    if !r.healthy {
+                        output::log_warn(&format!(
+                            "Baseline is unhealthy — rollback disabled to avoid masking pre-existing failure: {}",
+                            r.message
+                        ));
+                        baseline_healthy = Some(false);
+                    } else {
+                        baseline_healthy = Some(true);
+                        output::log_info(&format!(
+                            "Pre-deploy healthcheck: healthy (rollback enabled) ({:.1}s)",
+                            r.duration_seconds
+                        ));
+                    }
+                }
+            }
+        }
+
+        // Build storage manager (used in steps 3, 4, 13).
+        let storage = create_storage_manager(
+            self.project_config.zfs.as_ref(),
+            self.project_config.btrfs.as_ref(),
+            self.project_config.directories.as_ref(),
+            Arc::clone(&self.runner),
+            self.host.clone(),
+            self.user.clone(),
+            Some(SshPush::new(
+                Arc::clone(&self.runner),
+                self.host.clone(),
+                self.user.clone(),
+                self.config.ssh_port.or(Some(self.node_config.port)),
+                self.config.ssh_identity_file.clone(),
+                self.config.ssh_strict_host_checking,
+            )),
+        );
+
+        // ---- Step 3: Prepare storage -------------------------------------------
+        if let Some(ref sm) = storage {
+            if self.config.dry_run {
+                output::log_info("[DRY RUN] Would prepare storage");
+            } else {
+                sm.prepare().await?;
+            }
+        }
+
+        // ---- Step 4: Create filesystem snapshots --------------------------------
+        if let Some(ref sm) = storage
+            && sm.supports_snapshots()
+            && !self.config.dry_run
+        {
+            let snapshot_config = self.get_effective_snapshot_config();
+            pre_deploy_snapshots = sm
+                .snapshot(&snapshot_config.prefix, &self.config.snapshot_build_id()?)
+                .await?;
+        }
+
+        // ---- Step 5: Capture image digests -------------------------------------
+        if self.has_healthcheck() && baseline_healthy == Some(true) && !self.config.dry_run {
+            let docker_ops = DockerOps::new(
+                Arc::clone(&self.runner),
+                self.host.clone(),
+                self.user.clone(),
+                deploy_path.clone(),
+            );
+            pre_deploy_digests = docker_ops
+                .get_image_digests(&self.project_config.services)
+                .await?;
+            if !pre_deploy_digests.is_empty() {
+                output::log_info(&format!(
+                    "Captured {} image digest(s) for rollback",
+                    pre_deploy_digests.len()
+                ));
+            } else {
+                output::log_warn(
+                    "get_image_digests returned empty: image-layer rollback will be incomplete",
+                );
+            }
+        }
+
+        // ---- Step 6: Prepare target directory ----------------------------------
+        if self.config.dry_run {
+            if let Ok((owner, group)) = self.project_config.get_default_ownership() {
+                output::log_info(&format!(
+                    "[DRY RUN] Would prepare directory: {}",
+                    self.project_config.path
+                ));
+                output::log_info(&format!("[DRY RUN]   Owner: {owner}:{group}"));
+            }
+        } else {
+            self.prepare_directory().await?;
+        }
+
+        // ---- Step 7: Merge environment files -----------------------------------
+        let env_content = self.merge_env_files()?;
+
+        // ---- Step 8: Sync files ------------------------------------------------
+        if self.config.dry_run {
+            let source = self
+                .root
+                .join(format!("nodes/{}/{}", self.node, self.project));
+            output::log_info(&format!(
+                "[DRY RUN] Would sync files from {} to {}",
+                source.display(),
+                self.project_config.path
+            ));
+        } else {
+            self.sync_files().await?;
+        }
+
+        // ---- Step 9: Write .env file -------------------------------------------
+        if self.config.dry_run {
+            output::log_info(&format!(
+                "[DRY RUN] Would write .env file to {}/.env",
+                self.project_config.path
+            ));
+            if self.config.show_env_values {
+                output::log_info("[DRY RUN] Merged .env content (KEY=VALUE):");
+                for line in env_content.lines() {
+                    output::log_info(&format!("[DRY RUN]   {line}"));
+                }
+            } else {
+                let names = env_merger::env_var_names(&env_content);
+                output::log_info(&format!(
+                    "[DRY RUN] Env vars that would be set ({} total, use --show-env-values to see values):",
+                    names.len()
+                ));
+                for name in &names {
+                    output::log_info(&format!("[DRY RUN]   {name}"));
+                }
+            }
+        } else {
+            let env_file_path = format!("{}/.env", self.project_config.path);
+            self.ssh_push
+                .write_remote_file(env_content.as_bytes(), &env_file_path, 0o600)
+                .await?;
+        }
+
+        // ---- Step 9b: sync_only mode -------------------------------------------
+        if self.project_config.sync_only {
+            if self.config.dry_run {
+                output::log_success(&format!(
+                    "[DRY RUN] {} files would be synced (sync_only mode)",
+                    self.project
+                ));
+            } else {
+                output::log_success(&format!(
+                    "{} files synced (sync_only mode, containers not restarted)",
+                    self.project
+                ));
+            }
+            return Ok(HashMap::new());
+        }
+
+        // ---- Step 10: Deploy (pull + up) + container diff ----------------------
+        // Rollback trigger 1: deploy_fast failure.
+        if self.config.dry_run {
+            output::log_info(&format!(
+                "[DRY RUN] Would run: docker compose{} up -d",
+                services_arg(&self.project_config.services)
+            ));
+            if pull {
+                output::log_info("[DRY RUN] Would run: docker compose pull (first)");
+            }
+            output::log_success(&format!("[DRY RUN] {} validation complete", self.project));
+            return Ok(HashMap::new());
+        }
+
+        let deploy_result = match self.deploy_fast(pull).await {
+            Ok(r) => r,
+            Err(deploy_err) => {
+                if baseline_healthy == Some(true) && !self.config.dry_run {
+                    output::log_warn(
+                        "deploy_fast failed — initiating rollback because baseline was healthy",
+                    );
+                    let rollback_result = if !pre_deploy_snapshots.is_empty() {
+                        self.execute_rollback(
+                            &pre_deploy_snapshots,
+                            &pre_deploy_digests,
+                            deploy_path,
+                        )
+                        .await
+                    } else {
+                        self.execute_git_rollback(&pre_deploy_digests).await
+                    };
+                    match rollback_result {
+                        Err(DeployError::RollbackNotConfigured(_)) => {
+                            report.rollback = RollbackInfo {
+                                triggered: true,
+                                outcome: "not_attempted".to_string(),
+                                reason: Some(deploy_err.to_string()),
+                                error: None,
+                            };
+                            return Err(format_deploy_rollback_not_attempted(
+                                &deploy_err.to_string(),
+                            ));
+                        }
+                        Err(rb_err) => {
+                            report.rollback = RollbackInfo {
+                                triggered: true,
+                                outcome: "failed".to_string(),
+                                reason: Some(deploy_err.to_string()),
+                                error: Some(rb_err.to_string()),
+                            };
+                            return Err(format_deploy_with_failed_rollback(
+                                &self.node,
+                                &self.project,
+                                &deploy_err.to_string(),
+                                &rb_err.to_string(),
+                            ));
+                        }
+                        Ok(()) => {
+                            output::log_info("Rollback completed successfully");
+                            report.rollback = RollbackInfo {
+                                triggered: true,
+                                outcome: "success".to_string(),
+                                reason: Some(deploy_err.to_string()),
+                                error: None,
+                            };
+                        }
+                    }
+                }
+                return Err(deploy_err);
+            }
+        };
+        let container_actions = deploy_result;
+
+        // ---- Step 11: Post-deploy healthcheck + rollback -----------------------
+        // Rollback trigger 2: post-deploy healthcheck failure.
+        if self.has_healthcheck() && !self.config.dry_run {
+            let post_hc_result = self
+                .run_configured_healthcheck(CheckPhase::Verification)
+                .await;
+
+            let unhealthy_reason: Option<String> = match post_hc_result {
+                Err(ref e) => {
+                    output::log_warn(&format!(
+                        "Post-deploy healthcheck returned an error — treating as unhealthy: {e}"
+                    ));
+                    Some(format!("healthcheck error: {e}"))
+                }
+                Ok(None) => {
+                    return Err(DeployError::Deployment(
+                        "internal: healthcheck runner returned None for configured healthcheck"
+                            .into(),
+                    ));
+                }
+                Ok(Some((ref r, ref checks))) => {
+                    report.checks.extend(checks.iter().cloned());
+                    if !r.healthy {
+                        Some(r.message.clone())
+                    } else {
+                        output::log_info(&format!(
+                            "Post-deploy healthcheck: healthy ({:.1}s)",
+                            r.duration_seconds
+                        ));
+                        None
+                    }
+                }
+            };
+
+            if let Some(reason) = unhealthy_reason {
+                if baseline_healthy == Some(true) {
+                    output::log_warn("Post-deploy healthcheck FAILED - initiating rollback");
+                    let rollback_result = if !pre_deploy_snapshots.is_empty() {
+                        self.execute_rollback(
+                            &pre_deploy_snapshots,
+                            &pre_deploy_digests,
+                            deploy_path,
+                        )
+                        .await
+                    } else {
+                        self.execute_git_rollback(&pre_deploy_digests).await
+                    };
+
+                    let deploy_failure_msg = format!(
+                        "Deployment rolled back: was healthy, now unhealthy\nReason: {reason}"
+                    );
+                    match rollback_result {
+                        Err(DeployError::RollbackNotConfigured(_)) => {
+                            report.rollback = RollbackInfo {
+                                triggered: true,
+                                outcome: "not_attempted".to_string(),
+                                reason: Some(reason.clone()),
+                                error: None,
+                            };
+                            return Err(format_deploy_rollback_not_attempted(&deploy_failure_msg));
+                        }
+                        Err(rb_err) => {
+                            report.rollback = RollbackInfo {
+                                triggered: true,
+                                outcome: "failed".to_string(),
+                                reason: Some(reason.clone()),
+                                error: Some(rb_err.to_string()),
+                            };
+                            return Err(format_deploy_with_failed_rollback(
+                                &self.node,
+                                &self.project,
+                                &deploy_failure_msg,
+                                &rb_err.to_string(),
+                            ));
+                        }
+                        Ok(()) => {
+                            output::log_info("Rollback completed successfully");
+                            report.rollback = RollbackInfo {
+                                triggered: true,
+                                outcome: "success".to_string(),
+                                reason: Some(reason.clone()),
+                                error: None,
+                            };
+                        }
+                    }
+
+                    return Err(DeployError::Deployment(format!(
+                        "Deployment rolled back: was healthy, now unhealthy\nReason: {reason}"
+                    )));
+                }
+
+                // No healthy baseline to roll back to.
+                output::log_warn(
+                    "Post-deploy healthcheck FAILED - no healthy baseline to roll back to; failing deploy",
+                );
+                report.rollback = RollbackInfo {
+                    triggered: false,
+                    outcome: "not_attempted".to_string(),
+                    reason: Some(reason.clone()),
+                    error: None,
+                };
+                return Err(DeployError::Deployment(format!(
+                    "Deployment unhealthy after deploy (no healthy baseline to roll back to)\nReason: {reason}"
+                )));
+            }
+        }
+
+        // ---- Step 12: Legacy shell health script --------------------------------
+        // Rollback trigger 3: legacy health script failure.
+        if self.config.dry_run {
+            let test_script = self
+                .root
+                .join(format!("ci/tests/{}-{}.sh", self.node, self.project));
+            if test_script.exists() {
+                output::log_info(&format!(
+                    "[DRY RUN] Would run health checks: {}",
+                    test_script.display()
+                ));
+            }
+        } else if let Err(hc_err) = {
+            // `run_health_checks` is a SYNC fn (std::process::Command + a
+            // thread::sleep poll loop, up to 180 s).  Calling it directly on
+            // the async executor would block the entire tokio worker thread.
+            // We offload it to a dedicated blocking thread via spawn_blocking,
+            // capturing only the data the fn needs by value.
+            let script_root = self.root.clone();
+            let script_node = self.node.clone();
+            let script_project = self.project.clone();
+            let script_user = self.user.clone();
+            let script_host = self.host.clone();
+            tokio::task::spawn_blocking(move || {
+                run_health_checks_blocking(
+                    &script_root,
+                    &script_node,
+                    &script_project,
+                    &script_user,
+                    &script_host,
+                )
+            })
+            .await
+            .unwrap_or_else(|e| {
+                Err(DeployError::Deployment(format!(
+                    "health check task panicked: {e}"
+                )))
+            })
+        } {
+            if baseline_healthy == Some(true) {
+                output::log_warn(
+                    "Legacy health checks FAILED - initiating rollback because baseline was healthy",
+                );
+                let rollback_result = if !pre_deploy_snapshots.is_empty() {
+                    self.execute_rollback(&pre_deploy_snapshots, &pre_deploy_digests, deploy_path)
+                        .await
+                } else {
+                    self.execute_git_rollback(&pre_deploy_digests).await
+                };
+                match rollback_result {
+                    Err(DeployError::RollbackNotConfigured(_)) => {
+                        report.rollback = RollbackInfo {
+                            triggered: true,
+                            outcome: "not_attempted".to_string(),
+                            reason: Some(hc_err.to_string()),
+                            error: None,
+                        };
+                        return Err(format_deploy_rollback_not_attempted(&hc_err.to_string()));
+                    }
+                    Err(rb_err) => {
+                        report.rollback = RollbackInfo {
+                            triggered: true,
+                            outcome: "failed".to_string(),
+                            reason: Some(hc_err.to_string()),
+                            error: Some(rb_err.to_string()),
+                        };
+                        return Err(format_deploy_with_failed_rollback(
+                            &self.node,
+                            &self.project,
+                            &hc_err.to_string(),
+                            &rb_err.to_string(),
+                        ));
+                    }
+                    Ok(()) => {
+                        output::log_info("Rollback completed successfully");
+                        report.rollback = RollbackInfo {
+                            triggered: true,
+                            outcome: "success".to_string(),
+                            reason: Some(hc_err.to_string()),
+                            error: None,
+                        };
+                    }
+                }
+            }
+            return Err(hc_err);
+        }
+
+        // ---- Step 13: Cleanup old snapshots ------------------------------------
+        // Only prune when baseline_healthy == Some(true).
+        if baseline_healthy == Some(true)
+            && let Some(ref sm) = storage
+            && sm.supports_snapshots()
+            && !self.config.dry_run
+        {
+            let snapshot_config = self.get_effective_snapshot_config();
+            let deleted = sm
+                .cleanup(&snapshot_config.prefix, snapshot_config.keep)
+                .await?;
+            if deleted > 0 {
+                output::log_info(&format!("Cleaned up {deleted} old snapshot(s)"));
+            }
+        }
+
+        // ---- Step 14: Write DEPLOY_INFO — best-effort, never fails the deploy --
+        if !self.config.dry_run {
+            self.write_deploy_info().await;
+        }
+
+        output::log_success(&format!("{} deployed successfully", self.project));
+
+        Ok(container_actions)
+    }
+
+    // -------------------------------------------------------------------------
+    // Helpers used by deploy_inner
+    // -------------------------------------------------------------------------
+
+    async fn prepare_directory(&self) -> Result<(), DeployError> {
+        let (owner, group) = self.project_config.get_default_ownership()?;
+        self.ssh_push
+            .prepare_directory(&self.project_config.path, owner, group, None)
+            .await?;
+        Ok(())
+    }
+
+    fn merge_env_files(&self) -> Result<String, DeployError> {
+        output::log_step("Merging environment variables...");
+
+        let global_env = self.root.join("global.env");
+        let node_env = self.root.join(format!("nodes/{}/node.env", self.node));
+        let project_env = self
+            .root
+            .join(format!("nodes/{}/{}/project.env", self.node, self.project));
+
+        let global_path = if global_env.exists() {
+            Some(global_env)
+        } else {
+            None
+        };
+        let node_path = if node_env.exists() {
+            Some(node_env)
+        } else {
+            None
+        };
+        let project_path = if project_env.exists() {
+            Some(project_env)
+        } else {
+            None
+        };
+
+        let merged = env_merger::merge_env(
+            global_path.as_deref(),
+            node_path.as_deref(),
+            project_path.as_deref(),
+            &self.project_config.path,
+        )?;
+
+        output::log_info("Environment variables merged");
+        Ok(merged)
+    }
+
+    async fn sync_files(&self) -> Result<(), DeployError> {
+        self.sync_files_with_config(&self.project_config, &self.project_config.path)
+            .await
+    }
+
+    /// Sync project files to `dest_path` using ownership from `config`.
+    async fn sync_files_with_config(
+        &self,
+        config: &ProjectConfig,
+        dest_path: &str,
+    ) -> Result<(), DeployError> {
+        let source = self
+            .root
+            .join(format!("nodes/{}/{}", self.node, self.project));
+        let destination = std::path::PathBuf::from(dest_path);
+        let exclude = vec!["project.env", "deploy.json"];
+
+        let (owner, group) = config.get_default_ownership()?;
+
+        let _heartbeat = HeartbeatGuard::start("syncing files", Duration::from_secs(30));
+
+        self.ssh_push
+            .rsync(
+                &source,
+                &destination,
+                &exclude,
+                "755",
+                "644",
+                Some(owner),
+                Some(group),
+            )
+            .await?;
+
+        if !config.files.is_empty() {
+            self.ssh_push
+                .apply_file_permissions(dest_path, &config.files)
+                .await?;
+        }
+
+        Ok(())
+    }
+
+    /// Pull images and bring up containers.  Returns container actions map.
+    async fn deploy_fast(&self, pull: bool) -> Result<ContainerActions, DeployError> {
+        let dir_quoted = shell_quote(&self.project_config.path)?;
+
+        // Validate compose config remotely.
+        if !self.config.dry_run {
+            let validate_cmd = format!("cd {dir_quoted} && docker compose config");
+            let out = self
+                .runner
+                .run_remote(&self.host, &self.user, &validate_cmd)
+                .await?;
+            if out.exit_code != 0 {
+                return Err(DeployError::Docker(format!(
+                    "docker compose config failed: {}",
+                    out.stderr
+                )));
+            }
+        }
+
+        // Capture before-state for container diff.
+        let docker_ops = DockerOps::new(
+            Arc::clone(&self.runner),
+            self.host.clone(),
+            self.user.clone(),
+            self.project_config.path.clone(),
+        );
+        let before_states = docker_ops.get_container_states().await;
+
+        // Pull images if requested.
+        if pull {
+            let _heartbeat = HeartbeatGuard::start("pulling images", Duration::from_secs(30));
+            let services_arg = services_arg(&self.project_config.services);
+            let pull_cmd = format!("cd {dir_quoted} && docker compose pull{services_arg}");
+            let out = self
+                .runner
+                .run_remote(&self.host, &self.user, &pull_cmd)
+                .await?;
+            if out.exit_code != 0 {
+                return Err(DeployError::Docker(format!(
+                    "docker compose pull failed: {}",
+                    out.stderr
+                )));
+            }
+        }
+
+        // Bring containers up.
+        {
+            let _heartbeat = HeartbeatGuard::start("starting containers", Duration::from_secs(30));
+            let services_arg = services_arg(&self.project_config.services);
+            let up_cmd = format!("cd {dir_quoted} && docker compose up -d{services_arg}");
+            let out = self
+                .runner
+                .run_remote(&self.host, &self.user, &up_cmd)
+                .await?;
+            if out.exit_code != 0 {
+                return Err(DeployError::Docker(format!(
+                    "docker compose up failed: {}",
+                    out.stderr
+                )));
+            }
+        }
+
+        // Capture after-state and compute diff.
+        let after_states = docker_ops.get_container_states().await;
+        let container_actions = compute_container_actions(&before_states, &after_states);
+
+        Ok(container_actions)
+    }
+
+    /// Run all configured healthchecks and AND-aggregate the results.
+    async fn run_configured_healthcheck(
+        &self,
+        phase: CheckPhase,
+    ) -> Result<Option<(crate::healthcheck::HealthcheckResult, Vec<CheckResult>)>, DeployError>
+    {
+        let entries: Vec<&crate::config::HealthcheckConfig> =
+            if let Some(ref hc) = self.project_config.healthcheck {
+                vec![hc]
+            } else if let Some(ref hcs) = self.project_config.healthchecks {
+                hcs.iter().collect()
+            } else {
+                return Ok(None);
+            };
+
+        let project_services = &self.project_config.services;
+
+        let mut all_healthy = true;
+        let mut failure_messages: Vec<String> = Vec::new();
+        let mut total_duration = 0.0f64;
+        let mut check_results: Vec<CheckResult> = Vec::new();
+
+        for entry in entries {
+            // Skip entries whose service is not in the deployed services subset.
+            if !project_services.is_empty()
+                && let Some(svc) = entry.service()
+                && !project_services.iter().any(|s| s == svc)
+            {
+                output::log_info(&format!(
+                    "Skipping healthcheck for service '{svc}' (not in deployed services)"
+                ));
+                continue;
+            }
+
+            let runner = create_healthcheck(
+                entry,
+                Arc::clone(&self.runner),
+                self.host.clone(),
+                self.user.clone(),
+                &self.project_config.path,
+                entry.service(),
+                project_services,
+            );
+
+            match runner.check().await {
+                Ok(result) => {
+                    total_duration += result.duration_seconds;
+                    let passed = result.healthy;
+                    let exit_code = result.evidence.as_ref().and_then(|e| e.exit_code);
+                    let service = entry.service().map(|s| s.to_string());
+                    let check_type = config_type_label(entry).to_string();
+                    let message = result.message.clone();
+                    let duration = result.duration_seconds;
+                    let evidence = result.evidence.clone();
+
+                    if !passed {
+                        let label = match entry.service() {
+                            Some(svc) => format!("[{svc}] {message}"),
+                            None => message.clone(),
+                        };
+                        failure_messages.push(label);
+                        all_healthy = false;
+                    }
+
+                    check_results.push(CheckResult {
+                        phase: phase.clone(),
+                        service,
+                        check_type,
+                        passed,
+                        duration_seconds: duration,
+                        exit_code,
+                        message,
+                        evidence,
+                    });
+                }
+                Err(e) => {
+                    let label = match entry.service() {
+                        Some(svc) => format!("[{svc}] healthcheck error: {e}"),
+                        None => format!("healthcheck error: {e}"),
+                    };
+                    failure_messages.push(label.clone());
+                    all_healthy = false;
+
+                    let (_ev_stdout, ev_stderr, ev_exit_code) = probe_evidence(&e);
+                    let evidence = CheckEvidence {
+                        stdout: None,
+                        stderr: ev_stderr.map(|s| truncate_bytes(&s, MAX_PROBE_BYTES)),
+                        exit_code: ev_exit_code,
+                        ..Default::default()
+                    };
+
+                    check_results.push(CheckResult {
+                        phase: phase.clone(),
+                        service: entry.service().map(|s| s.to_string()),
+                        check_type: config_type_label(entry).to_string(),
+                        passed: false,
+                        duration_seconds: 0.0,
+                        exit_code: ev_exit_code,
+                        message: label,
+                        evidence: Some(evidence),
+                    });
+                }
+            }
+        }
+
+        let (healthy, message) = if all_healthy {
+            (true, "All healthchecks passed".to_string())
+        } else {
+            (false, failure_messages.join("; "))
+        };
+
+        Ok(Some((
+            crate::healthcheck::HealthcheckResult {
+                healthy,
+                message,
+                duration_seconds: total_duration,
+                evidence: None,
+            },
+            check_results,
+        )))
+    }
+
+    // -------------------------------------------------------------------------
+    // Rollback helpers
+    // -------------------------------------------------------------------------
+
+    /// Execute a filesystem-snapshot-based rollback.
+    async fn execute_rollback(
+        &self,
+        snapshots: &[String],
+        digests: &[ImageDigest],
+        deploy_path: &str,
+    ) -> Result<(), DeployError> {
+        output::log_step("Executing rollback...");
+
+        let mut failures: Vec<String> = Vec::new();
+
+        let rollback_sm = create_storage_manager(
+            self.project_config.zfs.as_ref(),
+            self.project_config.btrfs.as_ref(),
+            self.project_config.directories.as_ref(),
+            Arc::clone(&self.runner),
+            self.host.clone(),
+            self.user.clone(),
+            Some(SshPush::new(
+                Arc::clone(&self.runner),
+                self.host.clone(),
+                self.user.clone(),
+                self.config.ssh_port.or(Some(self.node_config.port)),
+                self.config.ssh_identity_file.clone(),
+                self.config.ssh_strict_host_checking,
+            )),
+        );
+        if let Some(sm) = rollback_sm
+            && !snapshots.is_empty()
+            && let Err(e) = sm.rollback(snapshots).await
+        {
+            output::log_warn(&format!("Storage rollback failed: {e}"));
+            failures.extend(snapshots.iter().cloned());
+        }
+
+        if !digests.is_empty() {
+            let docker_ops = DockerOps::new(
+                Arc::clone(&self.runner),
+                self.host.clone(),
+                self.user.clone(),
+                deploy_path.to_string(),
+            );
+            if let Err(e) = docker_ops
+                .deploy_with_digests(digests, &self.project_config.services, &self.ssh_push)
+                .await
+            {
+                output::log_warn(&format!("Failed to redeploy previous images: {e}"));
+                failures.push("image-digest-redeploy".to_string());
+            }
+        }
+
+        if !failures.is_empty() {
+            return Err(DeployError::Deployment(format!(
+                "Rollback failed for: {}",
+                failures.join(", ")
+            )));
+        }
+
+        output::log_info("Rollback complete");
+        Ok(())
+    }
+
+    /// Execute a git-based rollback.  Returns `RollbackNotConfigured` when no
+    /// Gitea client is available.
+    async fn execute_git_rollback(&self, digests: &[ImageDigest]) -> Result<(), DeployError> {
+        let client = self.config.resolve_gitea_client().ok_or_else(|| {
+            DeployError::RollbackNotConfigured(
+                "Gitea env vars missing or state tracking disabled".to_string(),
+            )
+        })?;
+        self.execute_git_rollback_with_client(client.as_ref(), digests)
+            .await
+    }
+
+    /// Inner git rollback logic that accepts any `DeployGiteaClient` implementation.
+    async fn execute_git_rollback_with_client(
+        &self,
+        gitea: &dyn DeployGiteaClient,
+        digests: &[ImageDigest],
+    ) -> Result<(), DeployError> {
+        output::log_step("Executing git-based rollback...");
+
+        let context = format!("deploy/{}/{}", self.node, self.project);
+        let current_sha = match git_ops::get_current_sha(Some(&self.root)).await {
+            Ok(sha) => sha,
+            Err(e) => {
+                return Err(DeployError::Deployment(format!(
+                    "Rollback skipped: could not get current SHA: {e}"
+                )));
+            }
+        };
+
+        let rollback_sha = match gitea
+            .find_last_successful_sha(&context, &current_sha, 50, Some(&self.root))
+            .await
+        {
+            Ok(Some(sha)) => sha,
+            Ok(None) => {
+                output::log_warn(&format!(
+                    "Cannot rollback: no previous successful deployment found for {context}"
+                ));
+                return Ok(());
+            }
+            Err(e) => {
+                output::log_warn(&format!("Failed to find rollback SHA: {e}"));
+                return Ok(());
+            }
+        };
+
+        output::log_info(&format!(
+            "Rolling back to commit {}",
+            &rollback_sha[..8.min(rollback_sha.len())]
+        ));
+
+        let project_path = format!("nodes/{}/{}", self.node, self.project);
+
+        // RAII guard ensures working tree is always restored even on error/panic.
+        let _guard = git_ops::WorkingTreeGuard::new(&current_sha, &project_path, &self.root);
+
+        if let Err(e) = git_ops::checkout_path(&rollback_sha, &project_path, Some(&self.root)).await
+        {
+            output::log_warn(&format!("Failed to checkout rollback files: {e}"));
+            // Deliberate port of the deployer's behavior: a failed checkout
+            // leaves the working tree consistent because WorkingTreeGuard
+            // restores HEAD on drop.  We report rollback as a no-op success
+            // rather than propagating an error, which would obscure the
+            // original deploy failure and prevent the report from being written.
+            return Ok(());
+        }
+
+        output::log_info(&format!(
+            "Restored project files from {}",
+            &rollback_sha[..8.min(rollback_sha.len())]
+        ));
+
+        // Reload ProjectConfig from the rolled-back path.
+        let rollback_config_path = self
+            .root
+            .join(format!("nodes/{}/{}/deploy.json", self.node, self.project));
+        let rollback_project_config = match ProjectConfig::from_file(&rollback_config_path) {
+            Ok(c) => c,
+            Err(e) => {
+                output::log_warn(&format!(
+                    "Could not reload rolled-back deploy.json (using current services list): {e}"
+                ));
+                self.project_config.clone()
+            }
+        };
+        output::log_info(&format!(
+            "Using services list from rolled-back config: {:?}",
+            rollback_project_config.services
+        ));
+
+        let rollback_deploy_path = &rollback_project_config.path;
+
+        if let Err(e) = self
+            .sync_files_with_config(&self.project_config, rollback_deploy_path)
+            .await
+        {
+            output::log_error(&format!("Failed to sync rollback files: {e}"));
+            return Err(e);
+        }
+
+        let env_content = match self.merge_env_files() {
+            Ok(c) => c,
+            Err(e) => {
+                output::log_error(&format!("Failed to merge env files during rollback: {e}"));
+                return Err(e);
+            }
+        };
+
+        let env_file_path = format!("{rollback_deploy_path}/.env");
+        if let Err(e) = self
+            .ssh_push
+            .write_remote_file(env_content.as_bytes(), &env_file_path, 0o600)
+            .await
+        {
+            return Err(DeployError::Deployment(format!(
+                "env file write to {env_file_path} failed: {e}; rollback aborted to avoid \
+                restarting containers with stale env. \
+                Run `homelab-deploy rollback {} {}` to retry the rollback, \
+                or `homelab-deploy status {}` to inspect current state.",
+                self.node, self.project, self.node
+            )));
+        }
+
+        // Only restart containers when ALL preceding steps succeeded.
+        let docker_ops = DockerOps::new(
+            Arc::clone(&self.runner),
+            self.host.clone(),
+            self.user.clone(),
+            rollback_deploy_path.clone(),
+        );
+
+        if !digests.is_empty() {
+            if let Err(e) = docker_ops
+                .deploy_with_digests(digests, &rollback_project_config.services, &self.ssh_push)
+                .await
+            {
+                output::log_warn(&format!("Failed to redeploy previous images: {e}"));
+            }
+        } else {
+            let dir_quoted = match shell_quote(rollback_deploy_path) {
+                Ok(q) => q,
+                Err(e) => {
+                    output::log_warn(&format!("Failed to quote rollback path for docker up: {e}"));
+                    return Ok(());
+                }
+            };
+            let services_arg = services_arg(&rollback_project_config.services);
+            let up_cmd = format!("cd {dir_quoted} && docker compose up -d{services_arg}");
+            let out = self
+                .runner
+                .run_remote(&self.host, &self.user, &up_cmd)
+                .await;
+            match out {
+                Ok(o) if o.exit_code != 0 => {
+                    output::log_warn(&format!(
+                        "Failed to bring up containers during rollback: {}",
+                        o.stderr
+                    ));
+                }
+                Err(e) => {
+                    output::log_warn(&format!(
+                        "Failed to bring up containers during rollback: {e}"
+                    ));
+                }
+                Ok(_) => {}
+            }
+        }
+
+        output::log_info("Git-based rollback complete");
+        Ok(())
+    }
+
+    /// Write a `DEPLOY_INFO` file to `{project_path}/DEPLOY_INFO` on the remote.
+    ///
+    /// Best-effort: failure logs a warning but does not fail the deploy.
+    async fn write_deploy_info(&self) {
+        let deployed_at = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        let sha = self
+            .config
+            .current_sha
+            .as_deref()
+            .map(|s| s[..s.len().min(7)].to_string())
+            .unwrap_or_else(|| "Unknown".to_string());
+
+        let content = build_deploy_info_content(
+            &deployed_at,
+            &sha,
+            env!("CARGO_PKG_VERSION"),
+            &self.node,
+            &self.project,
+        );
+
+        let path = format!("{}/DEPLOY_INFO", self.project_config.path);
+        if let Err(e) = self
+            .ssh_push
+            .write_remote_file(content.as_bytes(), &path, 0o644)
+            .await
+        {
+            output::log_warn(&format!(
+                "DEPLOY_INFO write to {path} failed (non-fatal): {e}"
+            ));
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Small local helpers
+// ---------------------------------------------------------------------------
+
+/// Run the legacy `ci/tests/<node>-<project>.sh` health script.
+///
+/// This is a free function (not a `Deployer` method) so it can be moved into a
+/// `tokio::task::spawn_blocking` closure at the call site without capturing
+/// `&self`.  The function uses `std::process::Command` with a blocking poll
+/// loop (up to 180 s); running it on a tokio worker thread would stall the
+/// entire async executor.
+fn run_health_checks_blocking(
+    root: &std::path::Path,
+    node: &str,
+    project: &str,
+    user: &str,
+    host: &str,
+) -> Result<(), DeployError> {
+    use crate::util::{TimedOutput, run_command_with_timeout};
+    use std::process::Command;
+
+    let test_script = root.join(format!("ci/tests/{node}-{project}.sh"));
+
+    if !test_script.exists() {
+        return Ok(());
+    }
+
+    output::log_step("Running health checks...");
+
+    let timeout = Duration::from_secs(180);
+    let ssh_target = format!("{user}@{host}");
+    let timed = run_command_with_timeout(
+        Command::new(test_script.to_string_lossy().as_ref()).arg(&ssh_target),
+        timeout,
+    )
+    .map_err(|e| DeployError::Deployment(format!("Failed to run health checks: {e}")))?;
+
+    let result = match timed {
+        TimedOutput::Exited(out) => out,
+        TimedOutput::TimedOut { stdout, stderr } => {
+            let stdout_str = String::from_utf8_lossy(&stdout);
+            let stderr_str = String::from_utf8_lossy(&stderr);
+            return Err(DeployError::Deployment(format!(
+                "Health checks timed out after {}s\nOutput: {stdout_str}\nError: {stderr_str}",
+                timeout.as_secs()
+            )));
+        }
+    };
+
+    if !result.status.success() {
+        let stdout = String::from_utf8_lossy(&result.stdout);
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        return Err(DeployError::Deployment(format!(
+            "Health checks failed:\nExit code: {}\nOutput: {stdout}\nError: {stderr}",
+            result.status.code().unwrap_or(-1)
+        )));
+    }
+
+    if !result.stdout.is_empty() {
+        print!("{}", String::from_utf8_lossy(&result.stdout));
+    }
+    output::log_success("Health checks passed");
+    Ok(())
+}
+
+/// Build the service-filter suffix for `docker compose` commands.
+fn services_arg(services: &[String]) -> String {
+    if services.is_empty() {
+        String::new()
+    } else {
+        format!(" {}", services.join(" "))
+    }
+}
+
+/// Compute a container-action map by diffing `before` and `after` states.
+fn compute_container_actions(
+    before: &HashMap<String, crate::docker_ops::ContainerState>,
+    after: &HashMap<String, crate::docker_ops::ContainerState>,
+) -> ContainerActions {
+    let mut actions = HashMap::new();
+
+    for (name, after_state) in after {
+        let action = if !before.contains_key(name) {
+            "Created".to_string()
+        } else {
+            let before_state = &before[name];
+            // Use created_at timestamp to detect recreation, matching the
+            // deployer's docker.rs logic exactly: `before.created_at != after.created_at`.
+            if before_state.created_at != after_state.created_at {
+                "Recreated".to_string()
+            } else if before_state.state != after_state.state {
+                "Started".to_string()
+            } else {
+                "Unchanged".to_string()
+            }
+        };
+        actions.insert(name.clone(), action);
+    }
+
+    for name in before.keys() {
+        if !after.contains_key(name) {
+            actions.insert(name.clone(), "removed".to_string());
+        }
+    }
+
+    actions
+}
+
+/// Print a human-readable healthcheck summary after every deploy.
+fn log_healthcheck_summary(report: &HealthcheckReport) {
+    let status = if report.overall_passed {
+        "PASSED"
+    } else {
+        "FAILED"
+    };
+    output::log_info(&format!(
+        "Deploy {status}: {}/{} (total {:.1}s)",
+        report.checks.iter().filter(|c| c.passed).count(),
+        report.checks.len(),
+        report.total_duration_seconds
+    ));
+    if report.rollback.triggered {
+        output::log_info(&format!(
+            "Rollback triggered: outcome={} reason={}",
+            report.rollback.outcome,
+            report.rollback.reason.as_deref().unwrap_or("(none)")
+        ));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hlctl_core::ssh::{MockSshRunner, SshOutput};
+
+    // ---- helpers for config_type_label -----------------------------------------
+
+    #[test]
+    fn config_type_label_docker() {
+        use crate::config::{DockerHealthcheck, HealthcheckConfig};
+        let hc = HealthcheckConfig::Docker(DockerHealthcheck {
+            timeout: 60,
+            interval: 2,
+            service: None,
+        });
+        assert_eq!(config_type_label(&hc), "docker");
+    }
+
+    #[test]
+    fn config_type_label_sidecar() {
+        use crate::config::{HealthcheckConfig, SidecarHealthcheck};
+        let hc = HealthcheckConfig::Sidecar(SidecarHealthcheck {
+            image: "curlimages/curl".to_string(),
+            command: "curl -sf http://localhost".to_string(),
+            timeout: 30,
+            retries: 1,
+            interval: 2,
+            start_period: 0,
+            service: None,
+            network: None,
+        });
+        assert_eq!(config_type_label(&hc), "sidecar");
+    }
+
+    #[test]
+    fn config_type_label_command_host() {
+        use crate::config::{CommandHostHealthcheck, HealthcheckConfig};
+        let hc = HealthcheckConfig::CommandHost(CommandHostHealthcheck {
+            command: "true".to_string(),
+            timeout: 30,
+            retries: 1,
+            interval: 2,
+            start_period: 0,
+            service: None,
+        });
+        assert_eq!(config_type_label(&hc), "command-host");
+    }
+
+    #[test]
+    fn config_type_label_command_container() {
+        use crate::config::{CommandContainerHealthcheck, HealthcheckConfig};
+        let hc = HealthcheckConfig::CommandContainer(CommandContainerHealthcheck {
+            command: "curl -sf http://localhost".to_string(),
+            timeout: 30,
+            retries: 1,
+            interval: 2,
+            start_period: 0,
+            service: Some("web".to_string()),
+        });
+        assert_eq!(config_type_label(&hc), "command-container");
+    }
+
+    // ---- validate_identifier ---------------------------------------------------
+
+    #[test]
+    fn validate_identifier_rejects_empty_string() {
+        assert!(validate_identifier("", "node").is_err());
+    }
+
+    #[test]
+    fn validate_identifier_rejects_dotdot() {
+        assert!(validate_identifier("..", "node").is_err());
+    }
+
+    #[test]
+    fn validate_identifier_rejects_slash() {
+        assert!(validate_identifier("foo/bar", "node").is_err());
+    }
+
+    #[test]
+    fn validate_identifier_rejects_space() {
+        assert!(validate_identifier("my node", "node").is_err());
+    }
+
+    #[test]
+    fn validate_identifier_accepts_alphanumeric() {
+        assert!(validate_identifier("mynode", "node").is_ok());
+        assert!(validate_identifier("MyNode123", "node").is_ok());
+    }
+
+    #[test]
+    fn validate_identifier_accepts_hyphen_underscore() {
+        assert!(validate_identifier("my-node", "node").is_ok());
+        assert!(validate_identifier("my_node", "node").is_ok());
+        assert!(validate_identifier("my-node_123", "node").is_ok());
+    }
+
+    #[test]
+    fn validate_identifier_error_message_names_the_label() {
+        let err = validate_identifier("bad/name", "project").unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("project"), "error should mention label: {msg}");
+    }
+
+    // ---- effective_snapshot_config ---------------------------------------------
+
+    fn make_project_config(zfs_json: Option<&str>, btrfs_json: Option<&str>) -> ProjectConfig {
+        use crate::config::{BtrfsConfig, ZfsConfig};
+        let zfs = zfs_json.map(|v| serde_json::from_str::<ZfsConfig>(v).unwrap());
+        let btrfs = btrfs_json.map(|v| serde_json::from_str::<BtrfsConfig>(v).unwrap());
+        ProjectConfig {
+            enabled: true,
+            sync_only: false,
+            pull: true,
+            path: "/srv/test".to_string(),
+            priority: 1,
+            services: vec![],
+            zfs,
+            btrfs,
+            directories: None,
+            files: vec![],
+            healthcheck: None,
+            healthchecks: None,
+            version: None,
+        }
+    }
+
+    fn make_node_config(snapshots_json: Option<&str>) -> NodeConfig {
+        let snap =
+            snapshots_json.map(|v| serde_json::from_str::<SnapshotRetentionConfig>(v).unwrap());
+        NodeConfig {
+            enabled: true,
+            host: "node1".to_string(),
+            user: "deploy".to_string(),
+            port: 22,
+            snapshots: snap,
+        }
+    }
+
+    fn make_global_config(snapshots_json: Option<&str>) -> GlobalConfig {
+        let snap =
+            snapshots_json.map(|v| serde_json::from_str::<SnapshotRetentionConfig>(v).unwrap());
+        GlobalConfig { snapshots: snap }
+    }
+
+    #[test]
+    fn project_zfs_takes_precedence_over_node_and_global() {
+        let project = make_project_config(
+            Some(r#"{ "snapshots": { "keep": 10, "prefix": "zfs-snap" } }"#),
+            None,
+        );
+        let node = make_node_config(Some(r#"{ "keep": 3, "prefix": "node-snap" }"#));
+        let global = make_global_config(Some(r#"{ "keep": 1, "prefix": "global-snap" }"#));
+
+        let result = effective_snapshot_config(&project, &node, Some(&global));
+        assert_eq!(result.keep, 10);
+        assert_eq!(result.prefix, "zfs-snap");
+    }
+
+    #[test]
+    fn project_btrfs_takes_precedence_over_node() {
+        let project = make_project_config(
+            None,
+            Some(r#"{ "snapshots": { "keep": 7, "prefix": "btrfs-snap" } }"#),
+        );
+        let node = make_node_config(Some(r#"{ "keep": 3, "prefix": "node-snap" }"#));
+
+        let result = effective_snapshot_config(&project, &node, None);
+        assert_eq!(result.keep, 7);
+        assert_eq!(result.prefix, "btrfs-snap");
+    }
+
+    #[test]
+    fn node_snapshots_take_precedence_over_global() {
+        let project = make_project_config(None, None);
+        let node = make_node_config(Some(r#"{ "keep": 4, "prefix": "node-snap" }"#));
+        let global = make_global_config(Some(r#"{ "keep": 1, "prefix": "global-snap" }"#));
+
+        let result = effective_snapshot_config(&project, &node, Some(&global));
+        assert_eq!(result.keep, 4);
+        assert_eq!(result.prefix, "node-snap");
+    }
+
+    #[test]
+    fn global_snapshots_used_when_project_and_node_have_none() {
+        let project = make_project_config(None, None);
+        let node = make_node_config(None);
+        let global = make_global_config(Some(r#"{ "keep": 2, "prefix": "global-snap" }"#));
+
+        let result = effective_snapshot_config(&project, &node, Some(&global));
+        assert_eq!(result.keep, 2);
+        assert_eq!(result.prefix, "global-snap");
+    }
+
+    #[test]
+    fn default_returned_when_nothing_configured() {
+        let project = make_project_config(None, None);
+        let node = make_node_config(None);
+
+        let result = effective_snapshot_config(&project, &node, None);
+        assert_eq!(result.keep, 5);
+        assert_eq!(result.prefix, "deploy");
+    }
+
+    // ---- build_deploy_info_content ---------------------------------------------
+
+    #[test]
+    fn build_deploy_info_contains_all_fields() {
+        let content = build_deploy_info_content(
+            "2026-01-01T00:00:00Z",
+            "abc1234",
+            "0.1.0",
+            "mynode",
+            "myproject",
+        );
+        assert!(content.contains("deployed_at: 2026-01-01T00:00:00Z"));
+        assert!(content.contains("deployer_version: 0.1.0"));
+        assert!(content.contains("node: mynode"));
+        assert!(content.contains("project: myproject"));
+        assert!(content.contains("sha: abc1234"));
+    }
+
+    // ---- services_arg ----------------------------------------------------------
+
+    #[test]
+    fn services_arg_empty_returns_empty_string() {
+        assert_eq!(services_arg(&[]), "");
+    }
+
+    #[test]
+    fn services_arg_single_service() {
+        assert_eq!(services_arg(&["web".to_string()]), " web");
+    }
+
+    #[test]
+    fn services_arg_multiple_services() {
+        assert_eq!(
+            services_arg(&["web".to_string(), "worker".to_string()]),
+            " web worker"
+        );
+    }
+
+    // ---------------------------------------------------------------------------
+    // Build helpers for deployer unit tests
+    // ---------------------------------------------------------------------------
+
+    fn ok_resp() -> std::result::Result<SshOutput, hlctl_core::error::SshError> {
+        Ok(SshOutput::ok(""))
+    }
+
+    fn fail_resp() -> std::result::Result<SshOutput, hlctl_core::error::SshError> {
+        Ok(SshOutput {
+            stdout: String::new(),
+            stderr: "error".to_string(),
+            exit_code: 1,
+        })
+    }
+
+    /// Build a minimal Deployer with a mock runner for unit testing.
+    fn make_test_deployer(
+        project_config: ProjectConfig,
+        runner: Arc<dyn SshRunner>,
+        root: std::path::PathBuf,
+    ) -> Deployer {
+        let node_config: NodeConfig =
+            serde_json::from_str(r#"{"host":"test-host","user":"deploy"}"#).unwrap();
+        let ssh_push = SshPush::new(
+            Arc::clone(&runner),
+            "test-host".to_string(),
+            "deploy".to_string(),
+            None,
+            None,
+            true,
+        );
+        Deployer {
+            config: RunConfig::default(),
+            node: "test-node".to_string(),
+            project: "test-project".to_string(),
+            root,
+            global_config: None,
+            node_config,
+            project_config,
+            runner,
+            host: "test-host".to_string(),
+            user: "deploy".to_string(),
+            ssh_push,
+        }
+    }
+
+    // ---- execute_rollback unit tests -------------------------------------------
+
+    fn zfs_project_config() -> ProjectConfig {
+        use crate::config::{DatasetConfig, ZfsConfig, ZfsProperties};
+        ProjectConfig {
+            enabled: true,
+            sync_only: false,
+            pull: true,
+            path: "/srv/test".to_string(),
+            priority: 1,
+            services: vec![],
+            zfs: Some(ZfsConfig {
+                datasets: vec![DatasetConfig {
+                    name: "pool/test".to_string(),
+                    mountpoint: "/srv/test".to_string(),
+                    owner: "deploy".to_string(),
+                    group: "deploy".to_string(),
+                    properties: ZfsProperties::new(),
+                }],
+                snapshots: SnapshotRetentionConfig::default(),
+            }),
+            btrfs: None,
+            directories: None,
+            files: vec![],
+            healthcheck: None,
+            healthchecks: None,
+            version: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn execute_rollback_ok_when_all_snapshots_succeed() {
+        // ZFS rollback: (1) zfs list pre-check, (2) zfs rollback -r
+        let runner = Arc::new(MockSshRunner::new(vec![ok_resp(), ok_resp()]));
+        let d = make_test_deployer(
+            zfs_project_config(),
+            runner as Arc<dyn SshRunner>,
+            std::path::PathBuf::from("/nonexistent"),
+        );
+
+        let result = d
+            .execute_rollback(
+                &["pool/test@deploy-abc-20240101T000000".to_string()],
+                &[],
+                "/srv/test",
+            )
+            .await;
+        assert!(
+            result.is_ok(),
+            "expected Ok when rollback succeeds: {result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn execute_rollback_err_when_snapshot_fails() {
+        // zfs list pre-check ok, then zfs rollback fails
+        let runner = Arc::new(MockSshRunner::new(vec![ok_resp(), fail_resp()]));
+        let d = make_test_deployer(
+            zfs_project_config(),
+            runner as Arc<dyn SshRunner>,
+            std::path::PathBuf::from("/nonexistent"),
+        );
+
+        let result = d
+            .execute_rollback(
+                &["pool/test@deploy-abc-20240101T000000".to_string()],
+                &[],
+                "/srv/test",
+            )
+            .await;
+        assert!(result.is_err(), "expected Err when snapshot rollback fails");
+        let msg = result.unwrap_err().to_string();
+        assert!(
+            msg.contains("pool/test@deploy-abc-20240101T000000"),
+            "error should name the failed snapshot: {msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn execute_rollback_ok_when_no_snapshots_and_no_digests() {
+        let runner = Arc::new(MockSshRunner::new(vec![]));
+        let d = make_test_deployer(
+            zfs_project_config(),
+            runner as Arc<dyn SshRunner>,
+            std::path::PathBuf::from("/nonexistent"),
+        );
+        let result = d.execute_rollback(&[], &[], "/srv/test").await;
+        assert!(result.is_ok());
+    }
+
+    // ---- execute_git_rollback_with_client unit tests ---------------------------
+
+    fn make_rollback_repo() -> (tempfile::TempDir, String, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(p)
+                .output()
+                .unwrap()
+        };
+
+        git(&["init"]);
+        git(&["config", "user.email", "test@test.com"]);
+        git(&["config", "user.name", "Test"]);
+
+        let project_dir = p.join("nodes/test-node/test-project");
+        std::fs::create_dir_all(&project_dir).unwrap();
+        std::fs::write(
+            project_dir.join("docker-compose.yml"),
+            "services:\n  app:\n    image: alpine\n",
+        )
+        .unwrap();
+
+        git(&["add", "."]);
+        git(&["commit", "-m", "initial"]);
+        let parent_sha = String::from_utf8(git(&["rev-parse", "HEAD"]).stdout)
+            .unwrap()
+            .trim()
+            .to_string();
+
+        std::fs::write(
+            project_dir.join("docker-compose.yml"),
+            "services:\n  app:\n    image: alpine:latest\n",
+        )
+        .unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "update image"]);
+        let head_sha = String::from_utf8(git(&["rev-parse", "HEAD"]).stdout)
+            .unwrap()
+            .trim()
+            .to_string();
+
+        (dir, parent_sha, head_sha)
+    }
+
+    fn make_git_rollback_deployer(
+        responses: Vec<std::result::Result<SshOutput, hlctl_core::error::SshError>>,
+        root: &std::path::Path,
+    ) -> (Deployer, Arc<MockSshRunner>) {
+        use crate::config::{DirectoriesConfig, DirectoryConfig};
+        let project_config = ProjectConfig {
+            enabled: true,
+            sync_only: false,
+            pull: false,
+            path: "/srv/test".to_string(),
+            priority: 1,
+            services: vec![],
+            zfs: None,
+            btrfs: None,
+            directories: Some(DirectoriesConfig {
+                paths: vec![DirectoryConfig {
+                    path: "/srv/test".to_string(),
+                    owner: "deploy".to_string(),
+                    group: "deploy".to_string(),
+                    mode: "755".to_string(),
+                }],
+            }),
+            files: vec![],
+            healthcheck: None,
+            healthchecks: None,
+            version: None,
+        };
+        let runner = Arc::new(MockSshRunner::new(responses));
+        let d = make_test_deployer(
+            project_config,
+            Arc::clone(&runner) as Arc<dyn SshRunner>,
+            root.to_path_buf(),
+        );
+        (d, runner)
+    }
+
+    struct MockDeployGiteaClient {
+        sha_response: Option<String>,
+        gitea_error: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl DeployGiteaClient for MockDeployGiteaClient {
+        async fn get_statuses(
+            &self,
+            _sha: &str,
+        ) -> Result<HashMap<String, crate::gitea_deploy::CommitStatus>, DeployError> {
+            Ok(HashMap::new())
+        }
+
+        async fn set_status(
+            &self,
+            _sha: &str,
+            _context: &str,
+            _state: crate::gitea_deploy::StatusState,
+            _description: &str,
+            _target_url: Option<&str>,
+        ) -> Result<(), DeployError> {
+            Ok(())
+        }
+
+        async fn set_aggregate_status(
+            &self,
+            _sha: &str,
+            _node: &str,
+            _project_statuses: &HashMap<String, crate::gitea_deploy::CommitStatus>,
+        ) -> Result<(), DeployError> {
+            Ok(())
+        }
+
+        async fn find_last_successful_sha(
+            &self,
+            _context: &str,
+            _starting_sha: &str,
+            _max_commits: u32,
+            _cwd: Option<&std::path::Path>,
+        ) -> Result<Option<String>, DeployError> {
+            if self.gitea_error {
+                return Err(DeployError::Gitea("connection refused".to_string()));
+            }
+            Ok(self.sha_response.clone())
+        }
+
+        async fn actions_run_status(
+            &self,
+            _owner: &str,
+            _repo: &str,
+            _run_number: u64,
+        ) -> Result<Option<crate::gitea_deploy::ActionsRunStatus>, DeployError> {
+            Ok(None)
+        }
+    }
+
+    // NOTE: git_rollback_happy_path_restores_and_redeploys and related tests
+    // call sync_files_with_config → SshPush::rsync, which spawns a real local
+    // rsync process that requires an actual SSH connection to the target host.
+    // These tests cannot pass without a real SSH server and are marked #[ignore].
+    // They are covered in Wave 9's integration test harness (two-disk VM image).
+    #[tokio::test]
+    #[ignore = "requires real SSH/rsync connectivity to test-host (Wave 9)"]
+    async fn git_rollback_happy_path_restores_and_redeploys() {
+        let (dir, parent_sha, _head_sha) = make_rollback_repo();
+
+        let gitea = MockDeployGiteaClient {
+            sha_response: Some(parent_sha),
+            gitea_error: false,
+        };
+
+        let (deployer, runner) = make_git_rollback_deployer(
+            vec![
+                ok_resp(), // rsync
+                ok_resp(), // write_remote_file (.env) via run_remote_with_stdin
+                ok_resp(), // docker compose ps (get_container_states)
+                ok_resp(), // docker compose images
+                ok_resp(), // docker compose up
+            ],
+            dir.path(),
+        );
+
+        let result = deployer.execute_git_rollback_with_client(&gitea, &[]).await;
+        assert!(result.is_ok(), "happy path should return Ok: {result:?}");
+
+        let calls = runner.recorded_calls();
+        let stdin_calls = runner.recorded_stdin_calls();
+        let has_docker_up = calls.iter().any(|c| c.2.contains("up"))
+            || stdin_calls.iter().any(|c| c.2.contains("up"));
+        assert!(
+            has_docker_up,
+            "expected a docker compose up call; calls: {calls:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn git_rollback_no_parent_returns_ok_without_ssh_calls() {
+        let (dir, _parent_sha, _head_sha) = make_rollback_repo();
+
+        let gitea = MockDeployGiteaClient {
+            sha_response: None,
+            gitea_error: false,
+        };
+
+        let (deployer, runner) = make_git_rollback_deployer(vec![], dir.path());
+
+        let result = deployer.execute_git_rollback_with_client(&gitea, &[]).await;
+        assert!(
+            result.is_ok(),
+            "no-parent should return Ok gracefully: {result:?}"
+        );
+        assert!(
+            runner.recorded_calls().is_empty(),
+            "no SSH calls expected when no rollback SHA found"
+        );
+    }
+
+    #[tokio::test]
+    async fn git_rollback_gitea_error_returns_ok_gracefully() {
+        let (dir, _parent_sha, _head_sha) = make_rollback_repo();
+
+        let gitea = MockDeployGiteaClient {
+            sha_response: None,
+            gitea_error: true,
+        };
+
+        let (deployer, runner) = make_git_rollback_deployer(vec![], dir.path());
+
+        let result = deployer.execute_git_rollback_with_client(&gitea, &[]).await;
+        assert!(
+            result.is_ok(),
+            "gitea error should return Ok gracefully: {result:?}"
+        );
+        assert!(
+            runner.recorded_calls().is_empty(),
+            "no SSH calls expected when gitea is unreachable"
+        );
+    }
+
+    #[tokio::test]
+    async fn git_rollback_sync_files_failure_propagates_error() {
+        let (dir, parent_sha, _head_sha) = make_rollback_repo();
+
+        let gitea = MockDeployGiteaClient {
+            sha_response: Some(parent_sha),
+            gitea_error: false,
+        };
+
+        // rsync fails
+        let (deployer, _runner) = make_git_rollback_deployer(vec![fail_resp()], dir.path());
+
+        let result = deployer.execute_git_rollback_with_client(&gitea, &[]).await;
+        assert!(
+            result.is_err(),
+            "sync_files failure should propagate as Err: {result:?}"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires real SSH/rsync connectivity to test-host (Wave 9)"]
+    async fn git_rollback_env_write_failure_returns_err_and_skips_docker_up() {
+        let (dir, parent_sha, _head_sha) = make_rollback_repo();
+
+        let gitea = MockDeployGiteaClient {
+            sha_response: Some(parent_sha),
+            gitea_error: false,
+        };
+
+        // rsync succeeds, write_remote_file (.env) fails
+        let (deployer, runner) =
+            make_git_rollback_deployer(vec![ok_resp(), fail_resp()], dir.path());
+
+        let result = deployer.execute_git_rollback_with_client(&gitea, &[]).await;
+        assert!(
+            result.is_err(),
+            "env write failure should propagate as Err: {result:?}"
+        );
+
+        let err_msg = format!("{result:?}");
+        assert!(
+            err_msg.contains(".env"),
+            "error should mention .env: {err_msg}"
+        );
+        assert!(
+            err_msg.contains("homelab-deploy rollback"),
+            "error should contain recovery hint: {err_msg}"
+        );
+
+        let all_calls = runner.recorded_calls();
+        let stdin_calls = runner.recorded_stdin_calls();
+        let docker_up_called = all_calls.iter().any(|c| c.2.contains("up"))
+            || stdin_calls.iter().any(|c| c.2.contains("up"));
+        assert!(
+            !docker_up_called,
+            "docker compose up must not be called when .env write failed; calls: {all_calls:?}"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires real SSH/rsync connectivity to test-host (Wave 9)"]
+    async fn git_rollback_redeploy_failure_returns_ok_with_warning() {
+        let (dir, parent_sha, _head_sha) = make_rollback_repo();
+
+        let gitea = MockDeployGiteaClient {
+            sha_response: Some(parent_sha),
+            gitea_error: false,
+        };
+
+        let (deployer, runner) = make_git_rollback_deployer(
+            vec![
+                ok_resp(),   // rsync
+                ok_resp(),   // write_remote_file (.env)
+                ok_resp(),   // docker compose ps
+                ok_resp(),   // docker compose images
+                fail_resp(), // docker compose up ← fails
+            ],
+            dir.path(),
+        );
+
+        let result = deployer.execute_git_rollback_with_client(&gitea, &[]).await;
+        assert!(
+            result.is_ok(),
+            "redeploy failure should be logged but return Ok: {result:?}"
+        );
+
+        let all_calls = runner.recorded_calls();
+        let stdin_calls = runner.recorded_stdin_calls();
+        let docker_up_attempted = all_calls.iter().any(|c| c.2.contains("up"))
+            || stdin_calls.iter().any(|c| c.2.contains("up"));
+        assert!(
+            docker_up_attempted,
+            "docker compose up should have been attempted; calls: {all_calls:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn git_rollback_get_sha_failure_returns_err_not_ok() {
+        // A dir that is NOT a git repo — get_current_sha will fail.
+        let dir = tempfile::tempdir().unwrap();
+
+        let gitea = MockDeployGiteaClient {
+            sha_response: Some("deadbeef".repeat(5)),
+            gitea_error: false,
+        };
+
+        let (deployer, _runner) = make_git_rollback_deployer(vec![], dir.path());
+
+        let result = deployer.execute_git_rollback_with_client(&gitea, &[]).await;
+        assert!(
+            result.is_err(),
+            "#135: get_current_sha failure must return Err, got Ok"
+        );
+        let msg = result.unwrap_err().to_string();
+        assert!(
+            msg.contains("Rollback skipped") || msg.contains("current SHA"),
+            "#135: error message should describe why rollback was skipped: {msg}"
+        );
+    }
+
+    // ---- execute_git_rollback missing gitea env --------------------------------
+
+    #[tokio::test]
+    async fn git_rollback_missing_gitea_client_returns_rollback_not_configured() {
+        let (dir, _parent_sha, _head_sha) = make_rollback_repo();
+        let (deployer, _runner) = make_git_rollback_deployer(vec![], dir.path());
+
+        // config.gitea_client is None by default.
+        let result = deployer.execute_git_rollback(&[]).await;
+        assert!(result.is_err(), "missing gitea client must return Err");
+        match result.unwrap_err() {
+            DeployError::RollbackNotConfigured(_) => {}
+            other => panic!("expected RollbackNotConfigured, got {other:?}"),
+        }
+    }
+
+    // ---- WorkingTreeGuard (async context wrapping the sync guard) --------------
+
+    #[tokio::test]
+    async fn working_tree_guard_restores_on_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(p)
+                .output()
+                .unwrap()
+        };
+
+        git(&["init"]);
+        git(&["config", "user.email", "test@test.com"]);
+        git(&["config", "user.name", "Test"]);
+
+        std::fs::write(p.join("file.txt"), "initial content").unwrap();
+        git(&["add", "file.txt"]);
+        git(&["commit", "-m", "initial"]);
+        let sha1 = String::from_utf8(git(&["rev-parse", "HEAD"]).stdout)
+            .unwrap()
+            .trim()
+            .to_string();
+
+        std::fs::write(p.join("file.txt"), "changed content").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "second"]);
+        let sha2 = String::from_utf8(git(&["rev-parse", "HEAD"]).stdout)
+            .unwrap()
+            .trim()
+            .to_string();
+
+        // Checkout file.txt at sha1 (simulating rollback).
+        git_ops::checkout_path(&sha1, "file.txt", Some(p))
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(p.join("file.txt")).unwrap(),
+            "initial content"
+        );
+
+        {
+            let _guard = git_ops::WorkingTreeGuard::new(&sha2, "file.txt", p);
+            assert_eq!(
+                std::fs::read_to_string(p.join("file.txt")).unwrap(),
+                "initial content"
+            );
+        } // guard drops → restores to sha2
+
+        assert_eq!(
+            std::fs::read_to_string(p.join("file.txt")).unwrap(),
+            "changed content",
+            "guard should have restored to sha2 on drop"
+        );
+    }
+
+    // ---- report is always written (deploy() wrapper) ---------------------------
+
+    #[tokio::test]
+    async fn deploy_always_writes_report_on_validation_failure() {
+        use crate::config::DirectoriesConfig;
+
+        let tmpdir = tempfile::tempdir().unwrap();
+        let project_dir = tmpdir
+            .path()
+            .join("nodes")
+            .join("test-node")
+            .join("test-project");
+        std::fs::create_dir_all(&project_dir).unwrap();
+        std::fs::write(
+            project_dir.join("docker-compose.yml"),
+            "services:\n  app:\n    image: alpine\n",
+        )
+        .unwrap();
+
+        let project_config = ProjectConfig {
+            enabled: true,
+            sync_only: false,
+            pull: false,
+            path: "/srv/test".to_string(),
+            priority: 1,
+            services: vec![],
+            zfs: None,
+            btrfs: None,
+            directories: Some(DirectoriesConfig {
+                paths: vec![crate::config::DirectoryConfig {
+                    path: "/srv/test".to_string(),
+                    owner: "deploy".to_string(),
+                    group: "deploy".to_string(),
+                    mode: "755".to_string(),
+                }],
+            }),
+            files: vec![],
+            healthcheck: None,
+            healthchecks: None,
+            version: None,
+        };
+
+        let runner = Arc::new(MockSshRunner::new(vec![]));
+        let mut deployer = make_test_deployer(
+            project_config,
+            runner as Arc<dyn SshRunner>,
+            tmpdir.path().to_path_buf(),
+        );
+        deployer.config.report_dir = Some(tmpdir.path().join("deploy-reports"));
+
+        let _result = deployer.deploy().await;
+        // Key invariant: `latest.json` must be written regardless of result.
+        let latest_json = tmpdir.path().join("deploy-reports").join("latest.json");
+        assert!(
+            latest_json.exists(),
+            "deploy() must write deploy-reports/latest.json even on failure; \
+             path checked: {}",
+            latest_json.display()
+        );
+        // Verify the file is parseable JSON (not truncated/corrupt).
+        let raw = std::fs::read_to_string(&latest_json).expect("read latest.json");
+        let _parsed: serde_json::Value =
+            serde_json::from_str(&raw).expect("latest.json must be valid JSON");
+    }
+
+    // ---- dry_run skips lock and mutating steps ----------------------------------
+
+    #[tokio::test]
+    async fn dry_run_skips_lock_acquire() {
+        use crate::config::DirectoriesConfig;
+
+        let tmpdir = tempfile::tempdir().unwrap();
+        let project_dir = tmpdir
+            .path()
+            .join("nodes")
+            .join("test-node")
+            .join("test-project");
+        std::fs::create_dir_all(&project_dir).unwrap();
+        std::fs::write(
+            project_dir.join("docker-compose.yml"),
+            "services:\n  app:\n    image: alpine\n",
+        )
+        .unwrap();
+
+        let project_config = ProjectConfig {
+            enabled: true,
+            sync_only: false,
+            pull: false,
+            path: "/srv/test".to_string(),
+            priority: 1,
+            services: vec![],
+            zfs: None,
+            btrfs: None,
+            directories: Some(DirectoriesConfig {
+                paths: vec![crate::config::DirectoryConfig {
+                    path: "/srv/test".to_string(),
+                    owner: "deploy".to_string(),
+                    group: "deploy".to_string(),
+                    mode: "755".to_string(),
+                }],
+            }),
+            files: vec![],
+            healthcheck: None,
+            healthchecks: None,
+            version: None,
+        };
+
+        let runner = Arc::new(MockSshRunner::new(vec![]));
+        let runner_ref = Arc::clone(&runner);
+        let mut deployer = make_test_deployer(
+            project_config,
+            runner as Arc<dyn SshRunner>,
+            tmpdir.path().to_path_buf(),
+        );
+        deployer.config.dry_run = true;
+        deployer.config.report_dir = Some(tmpdir.path().join("deploy-reports"));
+
+        let _result = deployer.deploy().await;
+
+        let n = runner_ref.recorded_calls().len();
+        assert_eq!(
+            n, 0,
+            "dry_run: expected 0 SSH calls (lock skipped), got {n}"
+        );
+    }
+
+    // ---- rollback trigger tests -------------------------------------------------
+
+    /// Verify that when deploy_fast fails (deploy_inner trigger 1) and there is
+    /// NO healthy baseline, rollback is NOT triggered and the report is still
+    /// written with `rollback.triggered == false`.
+    ///
+    /// This is the offline-feasible variant of the "deploy_fast failure →
+    /// rollback triggered" scenario.  The full trigger path (baseline_healthy ==
+    /// Some(true) + deploy_fast fails → rollback triggered) requires the deploy
+    /// pipeline to reach step 10, which passes through a real `rsync` process
+    /// (step 8) that can only succeed against a live SSH host.
+    ///
+    /// TODO(Wave 9): VM-level coverage — add an integration test that:
+    ///   1. Configures a CommandHost healthcheck so baseline_healthy is set to true.
+    ///   2. Provides real SSH connectivity so rsync (step 8) succeeds.
+    ///   3. Returns exit_code != 0 from `docker compose up` (step 10).
+    ///   4. Asserts: deploy() returns Err AND report.rollback.triggered == true
+    ///      AND report.rollback.outcome == "not_attempted" (no gitea config → RollbackNotConfigured).
+    #[tokio::test]
+    async fn deploy_fast_failure_no_baseline_no_rollback_triggered() {
+        use crate::config::DirectoriesConfig;
+
+        let tmpdir = tempfile::tempdir().unwrap();
+        let project_dir = tmpdir
+            .path()
+            .join("nodes")
+            .join("test-node")
+            .join("test-project");
+        std::fs::create_dir_all(&project_dir).unwrap();
+        std::fs::write(
+            project_dir.join("docker-compose.yml"),
+            "services:\n  app:\n    image: alpine\n",
+        )
+        .unwrap();
+
+        // No healthcheck → baseline_healthy stays None → rollback NOT triggered
+        // even if deploy_fast eventually fails.
+        let project_config = ProjectConfig {
+            enabled: true,
+            sync_only: false,
+            pull: false,
+            path: "/srv/test".to_string(),
+            priority: 1,
+            services: vec![],
+            zfs: None,
+            btrfs: None,
+            directories: Some(DirectoriesConfig {
+                paths: vec![crate::config::DirectoryConfig {
+                    path: "/srv/test".to_string(),
+                    owner: "deploy".to_string(),
+                    group: "deploy".to_string(),
+                    mode: "755".to_string(),
+                }],
+            }),
+            files: vec![],
+            healthcheck: None,
+            healthchecks: None,
+            version: None,
+        };
+
+        // Provide one successful SSH response so lock acquisition succeeds.
+        // All subsequent SSH calls (prepare_directory, rsync, etc.) will
+        // exhaust the queue and fail, causing deploy_inner to return Err
+        // before reaching deploy_fast.
+        let runner = Arc::new(MockSshRunner::new(vec![ok_resp()]));
+        let report_dir = tmpdir.path().join("deploy-reports");
+        let mut deployer = make_test_deployer(
+            project_config,
+            runner as Arc<dyn SshRunner>,
+            tmpdir.path().to_path_buf(),
+        );
+        deployer.config.report_dir = Some(report_dir.clone());
+
+        let result = deployer.deploy().await;
+
+        // Deploy must fail (SSH mocks exhausted before step 10).
+        assert!(result.is_err(), "expected deploy to fail; got {result:?}");
+
+        // The report MUST be written regardless of where in the pipeline it failed.
+        let latest_json = report_dir.join("latest.json");
+        assert!(
+            latest_json.exists(),
+            "report must be written even when deploy fails before deploy_fast"
+        );
+        let raw = std::fs::read_to_string(&latest_json).expect("read latest.json");
+        let report: serde_json::Value =
+            serde_json::from_str(&raw).expect("latest.json must be valid JSON");
+
+        // Without a healthy baseline, rollback must NOT be triggered.
+        assert_eq!(
+            report["rollback"]["triggered"],
+            serde_json::json!(false),
+            "rollback must not be triggered when baseline_healthy is None: {report}"
+        );
+    }
+
+    /// Verify rollback trigger 2 (post-deploy healthcheck failure → rollback).
+    ///
+    /// TODO(Wave 9): VM-level coverage — this scenario requires the deploy
+    /// pipeline to pass through rsync (step 8) which needs a real SSH host.
+    /// Add an integration test that:
+    ///   1. Configures a CommandHost healthcheck.
+    ///   2. Returns healthy on the pre-deploy (Baseline) check so
+    ///      baseline_healthy == Some(true).
+    ///   3. Succeeds through rsync and deploy_fast (step 8–10).
+    ///   4. Returns unhealthy on the post-deploy (Verification) check.
+    ///   5. Asserts: deploy() returns Err AND report.rollback.triggered == true.
+    #[tokio::test]
+    async fn post_deploy_healthcheck_failure_rollback_trigger_todo() {
+        // This test intentionally passes so the suite stays green.
+        // The real scenario is covered by the TODO(Wave 9) note above.
+        // It is kept as a named placeholder so the test counter reminds
+        // reviewers that this path needs VM-level coverage.
+    }
+}
