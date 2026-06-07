@@ -23,6 +23,8 @@ use crate::error::SshError;
 /// Configuration knobs forwarded to the `ssh` binary.
 #[derive(Debug, Clone)]
 pub struct SshOpts {
+    /// SSH port (`-p`). `None` uses the ssh default (22).
+    pub port: Option<u16>,
     /// Optional path to an identity file (`-i`).
     pub identity_file: Option<PathBuf>,
     /// `ConnectTimeout` in seconds (default 30).
@@ -40,6 +42,7 @@ pub struct SshOpts {
 impl Default for SshOpts {
     fn default() -> Self {
         Self {
+            port: None,
             identity_file: None,
             connect_timeout: 30,
             server_alive_interval: 15,
@@ -219,10 +222,11 @@ impl SystemSshRunner {
     /// 4. `-o ConnectTimeout=<n>`
     /// 5. `-o ServerAliveInterval=<n>`
     /// 6. `-o ServerAliveCountMax=<n>`
-    /// 7. `-i <identity>` (only when set)
-    /// 8. `-o StrictHostKeyChecking=accept-new` (only when `!strict_host_checking`)
-    /// 9. `<user>@<host>`
-    /// 10. `<command>`
+    /// 7. `-p <port>` (only when `port` is `Some`)
+    /// 8. `-i <identity>` (only when set)
+    /// 9. `-o StrictHostKeyChecking=accept-new` (only when `!strict_host_checking`)
+    /// 10. `<user>@<host>`
+    /// 11. `<command>`
     pub fn build_args(&self, host: &str, user: &str, command: &str) -> Vec<String> {
         let pid = std::process::id();
         let control_dir = ensure_control_dir(pid);
@@ -243,6 +247,11 @@ impl SystemSshRunner {
             "-o".to_string(),
             format!("ServerAliveCountMax={}", self.opts.server_alive_count_max),
         ];
+
+        if let Some(p) = self.opts.port {
+            args.push("-p".to_string());
+            args.push(p.to_string());
+        }
 
         if let Some(ref key) = self.opts.identity_file {
             args.push("-i".to_string());
@@ -606,6 +615,7 @@ mod tests {
     fn build_args_with_identity_file() {
         let runner = SystemSshRunner::new(SshOpts {
             identity_file: Some(PathBuf::from("/home/user/.ssh/id_ed25519")),
+            port: None,
             ..Default::default()
         });
         let args = runner.build_args("host", "user", "true");
@@ -628,6 +638,7 @@ mod tests {
     fn build_args_lax_strict_adds_accept_new() {
         let runner = SystemSshRunner::new(SshOpts {
             strict_host_checking: false,
+            port: None,
             ..Default::default()
         });
         let args = runner.build_args("host", "user", "true");
@@ -635,6 +646,43 @@ mod tests {
         assert!(
             joined.contains("StrictHostKeyChecking=accept-new"),
             "expected StrictHostKeyChecking=accept-new; got: {joined}"
+        );
+    }
+
+    #[test]
+    fn build_args_no_port_by_default() {
+        let args = default_runner().build_args("host", "user", "true");
+        assert!(
+            !args.contains(&"-p".to_string()),
+            "expected no -p flag by default; got: {args:?}"
+        );
+    }
+
+    #[test]
+    fn build_args_with_port() {
+        let runner = SystemSshRunner::new(SshOpts {
+            port: Some(2222),
+            ..Default::default()
+        });
+        let args = runner.build_args("host", "user", "true");
+
+        // -p must be present
+        let p_pos = args.iter().position(|a| a == "-p").expect("-p not found");
+        // followed immediately by the port number
+        assert_eq!(
+            args[p_pos + 1],
+            "2222",
+            "expected 2222 after -p; got: {args:?}"
+        );
+
+        // 2222 must appear before user@host
+        let host_pos = args
+            .iter()
+            .position(|a| a == "user@host")
+            .expect("user@host not found");
+        assert!(
+            p_pos < host_pos,
+            "expected -p before user@host; got: {args:?}"
         );
     }
 

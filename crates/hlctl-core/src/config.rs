@@ -169,6 +169,7 @@ impl Config {
     /// (DESIGN §9).  Override via `SSH_STRICT_HOST_CHECKING=true`.
     pub fn ssh_opts(&self) -> SshOpts {
         SshOpts {
+            port: None,
             identity_file: self.identity_file.clone(),
             connect_timeout: self.connect_timeout,
             server_alive_interval: self.server_alive_interval,
