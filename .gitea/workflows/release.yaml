@@ -9,6 +9,10 @@ on:
       - 'Cargo.lock'
       - 'docker/**'
       - 'integration/**'
+  # Manual trigger: lets us re-run the full release pipeline (build → VM suite →
+  # publish) on demand — e.g. after a workflow-only fix that the paths filter
+  # above intentionally ignores, or to retry a transient infra failure.
+  workflow_dispatch: {}
 
 # Never cancel running builds — publish + tag must complete
 concurrency:
