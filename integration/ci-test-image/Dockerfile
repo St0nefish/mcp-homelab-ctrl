@@ -40,8 +40,17 @@ FROM docker:27.5.1-cli AS docker-cli
 
 FROM ubuntu:24.04
 
+# The ci-test container runs the hlctl-deploy / hlctl-mcp binaries DIRECTLY, so
+# it needs every external tool those binaries spawn. hlctl-deploy execs:
+# docker (added below), git, git-crypt, rsync, ssh/ssh-keygen/ssh-keyscan
+# (openssh-client), and hostname. This mirrors the docker/deploy runtime image's
+# package set (openssh-client + rsync + git-crypt + docker-cli + compose).
 RUN apt-get update && apt-get install -y --no-install-recommends \
     openssh-client \
+    rsync \
+    git \
+    git-crypt \
+    hostname \
     curl \
     ca-certificates \
     && rm -rf /var/lib/apt/lists/*
