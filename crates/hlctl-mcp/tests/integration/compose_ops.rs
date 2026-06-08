@@ -68,8 +68,17 @@ const CONTAINER_NAME: &str = "mcp-testapp-web";
 ///
 /// `vm` provides `--host`, `--port`, and `--ssh-key`.
 fn deploy_mcp_testapp(vm: &crate::common::vm::VmNode) {
-    let fixtures_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/integration/fixtures/mcp-testapp");
+    // Resolve the fixtures base. In the CI container the test binary is built on
+    // the runner (so CARGO_MANIFEST_DIR bakes a build-host path that does not
+    // exist inside the container), and the workspace is mounted at a different
+    // prefix. HLCTL_MCP_FIXTURES_DIR overrides the base in that environment,
+    // mirroring HLCTL_FIXTURES_DIR for the hlctl-deploy suite.
+    let fixtures_base = std::env::var("HLCTL_MCP_FIXTURES_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| {
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/integration/fixtures")
+        });
+    let fixtures_dir = fixtures_base.join("mcp-testapp");
 
     let port_str = vm.port.to_string();
     let key = vm.ssh_key_path.to_str().unwrap();

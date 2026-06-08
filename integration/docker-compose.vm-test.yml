@@ -47,6 +47,7 @@ services:
       # Fixtures override: CARGO_MANIFEST_DIR bakes build-host paths; redirect
       # to the fixtures directory copied into the volume.
       - HLCTL_FIXTURES_DIR=/workspace/crates/hlctl-deploy/tests/integration/fixtures
+      - HLCTL_MCP_FIXTURES_DIR=/workspace/crates/hlctl-mcp/tests/integration/fixtures
       # Namespace forwarded for any test that needs it
       - VM_NAMESPACE=${VM_NAMESPACE}
 
