@@ -55,6 +55,59 @@ homelab-ctl/                 # repo + cargo workspace
 | `crates/hl` (`hl`) | `crates/hlctl-cli` (`hlctl-cli`) | `hlctl` |
 | `crates/homelab-ctl-mcp` (`homelab-ctl-mcp`) | `crates/hlctl-mcp` (`hlctl-mcp`) | `hlctl-mcp` |
 
+## Data plane (living state)
+
+The workspace holds **code**; the *living* homelab data lives in a separate git repo,
+`homelab-admin` (`HL_DATA_REPO`, default `~/homelab-admin`). `hlctl-core::config` already
+enforces this split — it stores "pointers and policy, never homelab data". Gitea's
+`homelab-admin` is the **single source of truth**; every local clone is a cache.
+
+| Data | Shape | Write class |
+|---|---|---|
+| **Inventory** (nodes) | sharded `inventory/nodes/<node>.yaml` | mutable state |
+| **Deploy config** (projects/services) | sharded `<node>/<project>/deploy.json` (folded in at P5) | mutable state |
+| **Changelog / deploy history** | append-only `changes/<date-hms-slug>.md` | append-only |
+
+Two write classes, opposite conflict behavior:
+
+- **Append-only log** — unique-named files, never edited in place → **conflict-free by
+  construction**. The changelog write path (`hlctl-core::changelog`) already works this way
+  (pull → branch → commit → push → PR → merge).
+- **Mutable shared state** — `nodes.yaml` / `deploy.json`. **Sharded one file per entity**
+  so edits to different nodes/projects never touch the same file → conflict-free in
+  practice; a genuine collision surfaces at PR time, never as silent corruption.
+
+### Authority + propagation
+
+The consequential edits are *physical-world acts the tools can't perform* (rack a node,
+re-cable, decommission). So the **human at the CLI is the authoritative editor** — not the
+deployed server.
+
+| Actor | edits data (inventory/config) | writes the world (compose/deploy) | appends log |
+|---|---|---|---|
+| **CLI** (laptop, local clone) | ✅ authoritative; pushes to Gitea | ✅ human-driven | ✅ |
+| **MCP** (prod, read-only clone) | ❌ read-only | ✅ OTP + lock-gated | ✅ append-only |
+| **Deployer** (CI) | ❌ reads its checkout | ✅ on push | ✅ |
+
+**Propagation is the rendezvous, not a sync step.** Laptop edit → `hlctl node add` writes
+the sharded file + a changelog entry → push to Gitea (auto-merged PR, for CI-validate +
+audit, non-blocking). Gitea fires a **push-webhook** → the MCP `git pull`s its clone → the
+change is live in prod within seconds. The deployer (CI) reads its Actions checkout,
+current as of trigger. There is no "operate only through prod" and no manual sync.
+
+The CLI works on a **local clone**, so inventory/changelog edits work **offline** (commit
+in the basement, push when back online; prod catches up on the next pull).
+
+**"MCP write path" (issue #5) ≠ editing data.** The MCP writes to the *running system*
+(compose up/down, deploy) over SSH — gated by OTP + the deploy lock — and appends a
+deploy-history entry. It never edits `nodes.yaml` / `deploy.json`.
+
+Webhook wiring is cheap (we already hold a Gitea **write** token for changelog landing, so
+reads are free): one repo-settings entry, received on `hlctl-mcp`'s **existing** HTTP
+listener (it is already MCP-over-streamable-HTTP). Two must-dos: **verify the webhook HMAC
+secret** (so a stray POST can't trigger pulls), and **guard the pull against in-flight
+reads** (an `RwLock` around the clone, or pull-into-fresh + atomic swap).
+
 ## Phases (dependency-ordered; each independently shippable)
 
 **P0 — Scaffold & vendor-in (no behavior change).** Rename the three existing crates
@@ -88,13 +141,19 @@ among absorptions, after the engine it rides on is proven in `hlctl`.*
 
 **P4 — MCP write path + image.** Implement the compose **write** tool in `hlctl-mcp`
 driving `hlctl-compose`; let the server trigger deploys in-process via the `hlctl-deploy`
-lib. Build `docker/mcp`.
+lib. The server's writes are to the **running system** (compose/deploy, **OTP + deploy-lock
+gated**) plus append-only deploy history — it never edits inventory/config (see **Data
+plane**). It holds a **read-only `homelab-admin` clone**, refreshed via a Gitea push-webhook
+(HMAC-verified) on its existing HTTP listener. Build `docker/mcp`.
 *Risk: medium.*
 
-**P5 — Convergence cleanup.** Unify the three config/inventory models onto `hlctl-core`'s
-`nodes.yaml` source of truth; drop local-bind-mount-path assumptions; dedupe gitea client
-scopes; delete `deploy-lock.md` (now an internal module, not a cross-repo contract);
-archive the old repos.
+**P5 — Convergence cleanup.** Converge the deployer's per-directory config and the
+inventory models into **`homelab-admin`** under the **sharded layout** (per-node,
+per-project files — see **Data plane**) so all living data has one home and edits are
+conflict-free. Add CLI write commands (`hlctl node add/edit`, deploy-config edits) that land
+via Gitea (auto-merged PR, reusing the changelog machinery). Drop local-bind-mount-path
+assumptions; dedupe gitea client scopes; delete `deploy-lock.md` (now an internal module,
+not a cross-repo contract); archive the old repos.
 *Risk: low-medium — mostly deletion + consolidation.*
 
 ### Critical path
@@ -128,8 +187,8 @@ and reviews. Verify every phase with `git diff` + `cargo build --workspace` /
 | P1 streaming SSH | — | tests, mock streaming runner | design + impl + review |
 | P2 engine + TUI | file moves into crates | port runner/docker/deps, decouple TUI, wire CLI | two-level concurrency + dep-graph design + review |
 | P3 deployer | mechanical sync→async swaps | port modules, onto hlctl-core, image context | async migration strategy, lock unify, review |
-| P4 mcp write | — | write-tool handler, in-proc deploy wiring | correctness review of write path |
-| P5 cleanup | deletions, doc removal | config/inventory unification | review the converged config model |
+| P4 mcp write | — | write-tool handler, in-proc deploy wiring, `homelab-admin` read-only clone + webhook puller | correctness review of write path (OTP + lock gate) |
+| P5 cleanup | deletions, doc removal | shard config/inventory into `homelab-admin`, CLI write commands (PR-land) | review the converged data model |
 
 Parallelize independent agents in a single dispatch; sequence only on real dependencies.
 Briefs are self-contained (full context, since agents don't see this conversation) and
