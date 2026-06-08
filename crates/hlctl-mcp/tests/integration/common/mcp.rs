@@ -265,6 +265,10 @@ impl McpClient {
             .client
             .post(format!("{}/", self.base_url))
             .header("Content-Type", "application/json")
+            // The MCP Streamable-HTTP transport requires the client to accept
+            // BOTH JSON and SSE; rmcp returns 406 (and allocates no session)
+            // otherwise. The server replies with an SSE stream (text/event-stream).
+            .header("Accept", "application/json, text/event-stream")
             .json(&body)
             .send()
             .expect("initialize POST failed");
@@ -306,13 +310,17 @@ impl McpClient {
             .client
             .post(format!("{}/", self.base_url))
             .header("Content-Type", "application/json")
+            .header("Accept", "application/json, text/event-stream")
             .header("Mcp-Session-Id", session_id)
             .json(&body)
             .send()
             .expect("tools/call POST failed");
 
-        resp.json::<Value>()
-            .expect("tools/call response was not valid JSON")
+        // rmcp answers a tools/call over Streamable-HTTP with an SSE stream
+        // (text/event-stream), not a bare JSON body, so parse the JSON-RPC
+        // payload out of the `data:` frame.
+        let text = resp.text().expect("tools/call response body read failed");
+        sse_extract_json(&text)
     }
 
     /// Extract the tool result content from a `tools/call` JSON-RPC response.
@@ -330,6 +338,27 @@ impl McpClient {
             .as_str()?;
         serde_json::from_str(text).ok()
     }
+}
+
+/// Extract the JSON-RPC payload from a Streamable-HTTP SSE response body.
+///
+/// rmcp frames the response as `text/event-stream`: an initial keep-alive event
+/// (`data:` empty, `id:`, `retry:`) is followed by the real payload on a
+/// `data: {json}` line. Scan for the first `data:` line whose contents parse as
+/// JSON and return it.
+fn sse_extract_json(body: &str) -> Value {
+    for line in body.lines() {
+        if let Some(rest) = line.strip_prefix("data:") {
+            let payload = rest.trim_start();
+            if payload.is_empty() {
+                continue;
+            }
+            if let Ok(v) = serde_json::from_str::<Value>(payload) {
+                return v;
+            }
+        }
+    }
+    panic!("no JSON `data:` payload found in SSE response body:\n{body}");
 }
 
 // ---------------------------------------------------------------------------
