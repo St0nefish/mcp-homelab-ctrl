@@ -1,0 +1,26 @@
+{
+  "version": 1,
+  "enabled": true,
+  "pull": false,
+  "path": "/tmp/test-deploy/healthcheck-container",
+  "priority": 10,
+  "directories": {
+    "paths": [
+      {
+        "path": "/tmp/test-deploy/healthcheck-container",
+        "owner": "deploy",
+        "group": "deploy"
+      }
+    ]
+  },
+  "healthcheck": {
+    "type": "sidecar",
+    "image": "curlimages/curl:8.11.0",
+    "command": "curl -sf http://healthcheck-container-app:8080/health",
+    "network": "healthcheck-container_default",
+    "timeout": 30,
+    "retries": 3,
+    "interval": 2,
+    "start_period": 5
+  }
+}

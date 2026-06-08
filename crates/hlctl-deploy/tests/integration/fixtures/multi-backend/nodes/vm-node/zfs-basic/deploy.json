@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "enabled": true,
+  "pull": false,
+  "path": "/testpool/zfs-basic",
+  "priority": 1,
+  "zfs": {
+    "datasets": [
+      {
+        "name": "testpool/zfs-basic",
+        "mountpoint": "/testpool/zfs-basic",
+        "owner": "deploy",
+        "group": "deploy",
+        "properties": {
+          "compression": "lz4"
+        }
+      }
+    ]
+  },
+  "healthcheck": {
+    "type": "docker",
+    "timeout": 10,
+    "interval": 1
+  }
+}

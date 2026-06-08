@@ -1,0 +1,7 @@
+{
+  "version": 1,
+  "enabled": true,
+  "pull": false,
+  "path": "/tmp/test-deploy/ssh-refused",
+  "priority": 10
+}

@@ -1,0 +1,34 @@
+{
+  "version": 1,
+  "enabled": true,
+  "pull": false,
+  "path": "/tmp/test-deploy/healthcheck-multi",
+  "priority": 10,
+  "directories": {
+    "paths": [
+      {
+        "path": "/tmp/test-deploy/healthcheck-multi",
+        "owner": "deploy",
+        "group": "deploy"
+      }
+    ]
+  },
+  "healthchecks": [
+    {
+      "type": "command-container",
+      "service": "web",
+      "command": "wget -q -O - http://127.0.0.1/ | grep -qi html"
+    },
+    {
+      "type": "command-container",
+      "service": "cache",
+      "command": "redis-cli ping | grep -q PONG"
+    },
+    {
+      "type": "docker",
+      "service": "web",
+      "timeout": 15,
+      "interval": 1
+    }
+  ]
+}

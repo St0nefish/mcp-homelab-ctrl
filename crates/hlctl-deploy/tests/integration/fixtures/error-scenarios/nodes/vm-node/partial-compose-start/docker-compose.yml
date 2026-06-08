@@ -1,0 +1,14 @@
+services:
+  good-svc:
+    image: alpine:3.21
+    container_name: partial-compose-good-svc
+    restart: unless-stopped
+    command: ["tail", "-f", "/dev/null"]
+
+  bad-svc:
+    # Deliberately invalid image name (no such registry/image exists).
+    # Docker will fail to pull this, causing the compose up to fail.
+    image: this-registry.invalid/no-such-image:notag
+    container_name: partial-compose-bad-svc
+    restart: unless-stopped
+    command: ["tail", "-f", "/dev/null"]

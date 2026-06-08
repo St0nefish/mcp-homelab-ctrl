@@ -30,6 +30,10 @@ colored       = "2"
 libc          = "0.2"
 ctrlc         = "3"
 
+[[test]]
+name = "integration"
+path = "tests/integration/main.rs"
+
 [dev-dependencies]
 tempfile    = { workspace = true }
 tokio       = { workspace = true }
