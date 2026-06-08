@@ -6,6 +6,7 @@ pub enum ComposeCmd {
     Pull,
     Up,
     Rebuild,
+    Start,
     Stop,
     Down,
     Restart,
@@ -20,6 +21,7 @@ impl ComposeCmd {
             ComposeCmd::Pull => vec!["pull"],
             ComposeCmd::Up => vec!["up", "-d"],
             ComposeCmd::Rebuild => vec!["up", "-d", "--build"],
+            ComposeCmd::Start => vec!["start"],
             ComposeCmd::Stop => vec!["stop"],
             ComposeCmd::Down => vec!["down"],
             ComposeCmd::Restart => vec!["restart"],
@@ -31,7 +33,7 @@ impl ComposeCmd {
     pub fn needs_forward_deps(&self) -> bool {
         matches!(
             self,
-            ComposeCmd::Up | ComposeCmd::Rebuild | ComposeCmd::Restart
+            ComposeCmd::Up | ComposeCmd::Rebuild | ComposeCmd::Start | ComposeCmd::Restart
         )
     }
     /// Ops that must run in REVERSE dependency order (stop order).
@@ -98,6 +100,11 @@ mod tests {
     }
 
     #[test]
+    fn cmd_start_args() {
+        assert_eq!(ComposeCmd::Start.args(), vec!["start"]);
+    }
+
+    #[test]
     fn cmd_stop_args() {
         assert_eq!(ComposeCmd::Stop.args(), vec!["stop"]);
     }
@@ -140,6 +147,11 @@ mod tests {
     }
 
     #[test]
+    fn needs_forward_deps_start() {
+        assert!(ComposeCmd::Start.needs_forward_deps());
+    }
+
+    #[test]
     fn needs_forward_deps_pull_false() {
         assert!(!ComposeCmd::Pull.needs_forward_deps());
     }
@@ -171,6 +183,11 @@ mod tests {
         assert!(!ComposeCmd::Restart.needs_reverse_deps());
     }
 
+    #[test]
+    fn needs_reverse_deps_start_false() {
+        assert!(!ComposeCmd::Start.needs_reverse_deps());
+    }
+
     // --- mutually exclusive: no cmd is both forward and reverse ---
 
     #[test]
@@ -179,6 +196,7 @@ mod tests {
             ComposeCmd::Pull,
             ComposeCmd::Up,
             ComposeCmd::Rebuild,
+            ComposeCmd::Start,
             ComposeCmd::Stop,
             ComposeCmd::Down,
             ComposeCmd::Restart,

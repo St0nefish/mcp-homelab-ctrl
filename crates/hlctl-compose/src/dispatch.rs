@@ -231,6 +231,7 @@ pub async fn run_compose_streaming(
                 // This may over-count for multi-layer pulls but is consistent with
                 // the live-streaming discipline.
                 containers_affected: seen_ids.len(),
+                lock_busy: false,
             })
         }
         Err(SshError::Command {
@@ -249,6 +250,7 @@ pub async fn run_compose_streaming(
                 stderr,
                 duration_ms,
                 containers_affected: seen_ids.len(),
+                lock_busy: false,
             })
         }
         Err(e @ SshError::Connection { .. }) => {

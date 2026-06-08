@@ -16,6 +16,10 @@ pub struct ComposeResult {
     pub stderr: String,
     pub duration_ms: u64,
     pub containers_affected: usize,
+    /// True when the deploy mutex was held by another operation at acquire time.
+    /// Distinct from any other SSH/infrastructure error during lock acquisition.
+    #[serde(default)]
+    pub lock_busy: bool,
 }
 
 /// Live events emitted as the engine runs. Consumers match work by `key`.
@@ -69,6 +73,7 @@ mod tests {
             stderr: String::new(),
             duration_ms: 1234,
             containers_affected: 2,
+            lock_busy: false,
         }
     }
 

@@ -671,6 +671,7 @@ mod tests {
             },
             duration_ms,
             containers_affected: containers,
+            lock_busy: false,
         }
     }
 
@@ -1369,6 +1370,7 @@ mod tests {
                 stderr: String::new(),
                 duration_ms: 2500,
                 containers_affected: 1,
+                lock_busy: false,
             },
         });
         assert_eq!(app.projects[0].duration, Some(Duration::from_millis(2500)));

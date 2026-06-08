@@ -278,6 +278,7 @@ impl Scheduler {
                                     stderr: format!("skipped: {reason}"),
                                     duration_ms: 0,
                                     containers_affected: 0,
+                                    lock_busy: false,
                                 };
                                 return finish!(result, false);
                             }
@@ -306,6 +307,7 @@ impl Scheduler {
                                         stderr: format!("skipped: {reason}"),
                                         duration_ms: 0,
                                         containers_affected: 0,
+                                        lock_busy: false,
                                     };
                                     return finish!(result, false);
                                 }
@@ -392,6 +394,7 @@ impl Scheduler {
                                 stderr: msg,
                                 duration_ms: 0,
                                 containers_affected: 0,
+                                lock_busy: false,
                             };
                             let _ = tx
                                 .send(RunEvent::Completed {
@@ -414,11 +417,9 @@ impl Scheduler {
                 {
                     Ok(g) => g,
                     Err(e) => {
-                        let msg = match &e {
-                            HlError::Locked { message } => {
-                                format!("lock: {message}")
-                            }
-                            other => format!("lock: {other}"),
+                        let (lock_busy, msg) = match e {
+                            HlError::Locked { message } => (true, message),
+                            other => (false, format!("lock acquire failed: {other}")),
                         };
                         let result = ComposeResult {
                             key: target.key.clone(),
@@ -430,6 +431,7 @@ impl Scheduler {
                             stderr: msg,
                             duration_ms: 0,
                             containers_affected: 0,
+                            lock_busy,
                         };
                         let _ = tx
                             .send(RunEvent::Completed {
@@ -454,6 +456,7 @@ impl Scheduler {
                             stderr: e.to_string(),
                             duration_ms: 0,
                             containers_affected: 0,
+                            lock_busy: false,
                         },
                     };
 
@@ -536,6 +539,7 @@ impl Scheduler {
                         stderr: "task panicked".to_string(),
                         duration_ms: 0,
                         containers_affected: 0,
+                        lock_busy: false,
                     }
                 }
             };
@@ -1487,10 +1491,12 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // Test 8: Lock acquire failure
+    // Test 8: Lock acquire failure — mutex held (HlError::Locked)
     // -----------------------------------------------------------------------
-    /// A target whose lock can't be acquired yields ComposeResult{success:false}
-    /// with a "lock:" message, and its dependent is skipped.
+    /// A target whose deploy mutex is held by another operation yields
+    /// ComposeResult{success:false, lock_busy:true}, and its dependent is skipped.
+    /// The InstrumentedRunner simulates a "File exists" mkdir failure for
+    /// lock_fail_keys, which the lock::acquire code maps to HlError::Locked.
     #[tokio::test]
     async fn test_lock_acquire_failure() {
         let state = RunnerState::new(10);
@@ -1523,9 +1529,16 @@ mod tests {
             !locked_result.success,
             "lock-failed target should not succeed"
         );
+        // Structured field: lock_busy must be true when the mutex was held.
         assert!(
-            locked_result.stderr.contains("lock:"),
-            "stderr should contain 'lock:'; got: {}",
+            locked_result.lock_busy,
+            "lock_busy must be true when the deploy mutex is held; result: {:?}",
+            locked_result
+        );
+        // The stderr must NOT carry the old "lock:" prefix — it is the raw held message.
+        assert!(
+            !locked_result.stderr.starts_with("lock:"),
+            "stderr must not start with 'lock:' (old fragile prefix); got: {}",
             locked_result.stderr
         );
 
@@ -1547,6 +1560,12 @@ mod tests {
         assert!(
             !starts.contains(&"charlie/dependent".to_string()),
             "dependent's op should not run; starts: {starts:?}"
+        );
+        // The dependent's skipped result is not a lock-busy condition.
+        assert!(
+            !dep_result.lock_busy,
+            "dependent skipped result must not set lock_busy; result: {:?}",
+            dep_result
         );
     }
 
