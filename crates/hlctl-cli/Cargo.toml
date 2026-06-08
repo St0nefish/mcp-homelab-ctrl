@@ -1,16 +1,19 @@
 [package]
-name    = "hlctl-cli"
-version = "0.1.0"
-edition = "2024"
+name        = "hlctl-cli"
+version     = "0.1.0"
+edition     = "2024"
+description = "homelab-ctl CLI: unified command-line interface for homelab service management"
+license     = "MIT OR Apache-2.0"
+publish     = ["gitea"]
 
 [[bin]]
 name = "hlctl"
 path = "src/main.rs"
 
 [dependencies]
-hlctl-core    = { path = "../hlctl-core" }
-hlctl-compose = { path = "../hlctl-compose" }
-hlctl-tui     = { path = "../hlctl-tui" }
+hlctl-core    = { path = "../hlctl-core",    version = "0.1.0" }
+hlctl-compose = { path = "../hlctl-compose", version = "0.1.0" }
+hlctl-tui     = { path = "../hlctl-tui",     version = "0.1.0" }
 clap          = { workspace = true, features = ["derive"] }
 anyhow        = { workspace = true }
 tokio         = { workspace = true, features = ["full"] }

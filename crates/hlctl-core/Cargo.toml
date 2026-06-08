@@ -1,7 +1,10 @@
 [package]
-name    = "hlctl-core"
-version = "0.1.0"
-edition = "2024"
+name        = "hlctl-core"
+version     = "0.1.0"
+edition     = "2024"
+description = "Shared homelab-ctl library: SSH, Gitea, inventory, deploy-lock, config"
+license     = "MIT OR Apache-2.0"
+publish     = ["gitea"]
 
 [dependencies]
 serde         = { workspace = true }

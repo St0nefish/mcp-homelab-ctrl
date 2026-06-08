@@ -1,14 +1,17 @@
 [package]
-name    = "hlctl-mcp"
-version = "0.1.0"
-edition = "2024"
+name        = "hlctl-mcp"
+version     = "0.1.0"
+edition     = "2024"
+description = "MCP server for homelab-ctl: exposes homelab operations as Model Context Protocol tools"
+license     = "MIT OR Apache-2.0"
+publish     = ["gitea"]
 
 [[bin]]
 name = "hlctl-mcp"
 path = "src/main.rs"
 
 [dependencies]
-hlctl-core = { path = "../hlctl-core" }
+hlctl-core = { path = "../hlctl-core", version = "0.1.0" }
 rmcp = { version = "1.7", features = ["server", "macros", "transport-streamable-http-server"] }
 axum         = { workspace = true }
 schemars     = { workspace = true }
@@ -28,7 +31,7 @@ hex          = { workspace = true }
 # base32; Secret::Encoded handles that with zero extra features).
 # `TOTP::new` without `otpauth` takes 5 args: (algo, digits, skew, step, secret_bytes).
 totp-rs      = { version = "5", default-features = false }
-hlctl-compose = { path = "../hlctl-compose" }
+hlctl-compose = { path = "../hlctl-compose", version = "0.1.0" }
 chrono        = { workspace = true }
 http          = "1"
 

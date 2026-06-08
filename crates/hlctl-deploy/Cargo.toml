@@ -1,16 +1,19 @@
 [package]
-name    = "hlctl-deploy"
-version = "0.1.0"
-edition = "2024"
-build   = "build.rs"
+name        = "hlctl-deploy"
+version     = "0.1.0"
+edition     = "2024"
+build       = "build.rs"
+description = "SSH-based homelab deployer: git push, Docker ops, healthchecks, and deploy locking"
+license     = "MIT OR Apache-2.0"
+publish     = ["gitea"]
 
 [[bin]]
 name = "hlctl-deploy"
 path = "src/bin/hlctl_deploy.rs"
 
 [dependencies]
-hlctl-core    = { path = "../hlctl-core" }
-hlctl-compose = { path = "../hlctl-compose" }
+hlctl-core    = { path = "../hlctl-core",    version = "0.1.0" }
+hlctl-compose = { path = "../hlctl-compose", version = "0.1.0" }
 tokio         = { workspace = true }
 serde         = { workspace = true }
 serde_json    = { workspace = true }
