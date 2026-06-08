@@ -22,3 +22,12 @@ subtle       = { workspace = true }
 hmac         = { workspace = true }
 sha2         = { workspace = true }
 hex          = { workspace = true }
+# totp-rs: TOTP single-use verification for the OTP write-gate.
+# Feature choice: default features only — no `otpauth` (skips issuer/account
+# URL fields we don't need), no `gen_secret` (we decode operator-supplied
+# base32; Secret::Encoded handles that with zero extra features).
+# `TOTP::new` without `otpauth` takes 5 args: (algo, digits, skew, step, secret_bytes).
+totp-rs      = { version = "5", default-features = false }
+hlctl-compose = { path = "../hlctl-compose" }
+chrono        = { workspace = true }
+http          = "1"

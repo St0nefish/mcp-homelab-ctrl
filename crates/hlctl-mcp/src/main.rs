@@ -1,4 +1,4 @@
-//! `hlctl-mcp` — MCP server exposing the v1 `hlctl-core` tool surface.
+//! `hlctl-mcp` — MCP server exposing the homelab-ctl tool surface.
 //!
 //! # Auth (DESIGN §9)
 //! The token is read from `HOMELAB_MCP_TOKEN` at startup.
@@ -11,32 +11,28 @@
 //!   clear warning.  It does **not** hard-fail — local dev / read-only use is
 //!   permitted without a token.
 //!
-//! # v2 placeholders
-//! When `homelab_compose` (v2) is added, plug in:
-//!
-//! - a per-operation `auth_policy` table (OTP vs write-window vs open)
-//! - a single-use OTP verifier (TOTP + consumed-set stored in the shared
-//!   state struct)
-//! - a sliding write-window `Arc<Mutex<Option<Instant>>>` that tracks when
-//!   the last OTP was accepted and gates subsequent write ops without
-//!   re-prompting within the window
-//!
-//! None of those fields are added here — they would be dead code under
-//! `-D warnings` until the compose tool exists.
+//! # OTP write-gate
+//! The `homelab_compose` write tool is gated by a TOTP write-window.
+//! Implementation lives in `otp.rs`.  The gate is wired into `HomelabServer`
+//! via `HOMELAB_MCP_OTP_SECRET`; see `main()` for the fail-closed startup path.
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use anyhow::Context;
 use axum::{Router, extract::Request, http::StatusCode, middleware, response::Response};
+use chrono::Utc;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
 use tracing::{error, info, warn};
 
+mod otp;
 mod webhook;
 
 use rmcp::{
     Json,
+    handler::server::tool::Extension,
     handler::server::wrapper::Parameters,
     schemars,
     schemars::{JsonSchema, Schema, SchemaGenerator},
@@ -62,6 +58,14 @@ use hlctl_core::{
     logs::logs,
     ssh::{SshRunner, SystemSshRunner},
 };
+
+use hlctl_compose::{
+    deps::ProjectGraph,
+    model::{ComposeCmd, ComposeTarget as SchedulerTarget},
+    scheduler::{Scheduler, SchedulerConfig},
+};
+
+use otp::{OtpClass, OtpGate};
 
 // ---------------------------------------------------------------------------
 // Output wrapper
@@ -117,15 +121,21 @@ struct HomelabServer {
     runner: Arc<SystemSshRunner>,
     /// Protects concurrent access to the `data_root` working tree.
     data_guard: Arc<tokio::sync::RwLock<()>>,
+    /// OTP write-gate. `None` = secret not configured → fail-closed (WriteLocked).
+    otp: Option<Arc<OtpGate>>,
+    /// Compose scheduler for single-target MCP write ops.
+    scheduler: Arc<Scheduler>,
 }
 
 impl HomelabServer {
-    fn new(cfg: Config) -> Self {
+    fn new(cfg: Config, otp: Option<Arc<OtpGate>>, scheduler: Arc<Scheduler>) -> Self {
         let runner = SystemSshRunner::new(cfg.ssh_opts());
         Self {
             cfg: Arc::new(cfg),
             runner: Arc::new(runner),
             data_guard: Arc::new(tokio::sync::RwLock::new(())),
+            otp,
+            scheduler,
         }
     }
 }
@@ -335,6 +345,92 @@ struct ChangelogAddParams_ {
 }
 
 // ---------------------------------------------------------------------------
+// homelab_compose — parameter types and policy helpers
+// ---------------------------------------------------------------------------
+
+/// `docker compose` operations exposed by the `homelab_compose` tool.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "lowercase")]
+enum ComposeOperation {
+    Up,
+    Down,
+    Start,
+    Stop,
+    Restart,
+}
+
+/// Parameters for the `homelab_compose` write tool.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct ComposeParams {
+    /// Service name to operate on.
+    service: String,
+    /// Restrict to a single node (required if service runs on multiple nodes).
+    #[serde(default)]
+    node: Option<String>,
+    /// Compose operation to run.
+    operation: ComposeOperation,
+    /// OTP code.  Required for `fresh`-class ops (`down`) and to open the write
+    /// window.  May be empty to ride an existing open window for `window`-class ops.
+    #[serde(default)]
+    otp: String,
+    /// Human-readable reason for the operation.  Required for `up` and `down`
+    /// (auto-writes a changelog entry on success).
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+/// Authorization class for a compose operation (see design §5).
+fn op_class(op: &ComposeOperation) -> OtpClass {
+    match op {
+        ComposeOperation::Down => OtpClass::Fresh,
+        _ => OtpClass::Window,
+    }
+}
+
+/// Whether the operation requires a reason (and auto-changelog on success).
+fn require_reason(op: &ComposeOperation) -> bool {
+    matches!(op, ComposeOperation::Up | ComposeOperation::Down)
+}
+
+/// Map a `ComposeOperation` to the scheduler's `ComposeCmd`.
+fn operation_to_cmd(op: &ComposeOperation) -> ComposeCmd {
+    match op {
+        ComposeOperation::Up => ComposeCmd::Up,
+        ComposeOperation::Down => ComposeCmd::Down,
+        ComposeOperation::Start => ComposeCmd::Start,
+        ComposeOperation::Stop => ComposeCmd::Stop,
+        ComposeOperation::Restart => ComposeCmd::Restart,
+    }
+}
+
+/// Return the canonical lowercase operation name for use in responses and tags.
+///
+/// Explicit match avoids relying on `Debug` output matching the lowercase op
+/// name — e.g. a future rename of a variant would silently break `format!("{:?}",
+/// op).to_lowercase()` without a compiler error.
+fn op_str(op: &ComposeOperation) -> &'static str {
+    match op {
+        ComposeOperation::Up => "up",
+        ComposeOperation::Down => "down",
+        ComposeOperation::Start => "start",
+        ComposeOperation::Stop => "stop",
+        ComposeOperation::Restart => "restart",
+    }
+}
+
+/// Build a minimal single-target `ProjectGraph` with no dependency edges.
+///
+/// `Scheduler::run` uses the graph only for dep-ordering between multiple
+/// targets; for a single target the graph just needs the target key present
+/// with an empty dependency set.
+fn single_target_graph(key: &str) -> ProjectGraph {
+    use std::collections::{BTreeMap, BTreeSet};
+    let mut deps = BTreeMap::new();
+    deps.insert(key.to_string(), BTreeSet::new());
+    ProjectGraph { deps }
+}
+
+// ---------------------------------------------------------------------------
 // Tool implementations
 // ---------------------------------------------------------------------------
 
@@ -509,6 +605,259 @@ impl HomelabServer {
     }
 
     #[tool(
+        name = "homelab_compose",
+        description = "Run a docker compose operation (up/down/start/stop/restart) on a service. \
+                       Requires an OTP code from HOMELAB_MCP_OTP_SECRET. Down and up also require \
+                       a reason (which is auto-logged as a changelog entry on success)."
+    )]
+    async fn homelab_compose(
+        &self,
+        Parameters(p): Parameters<ComposeParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Json<ToolOutput> {
+        // ---- Step 1: reason check FIRST (before any OTP side effects) ----
+        if require_reason(&p.operation) {
+            let reason_present = p
+                .reason
+                .as_deref()
+                .map(|r| !r.trim().is_empty())
+                .unwrap_or(false);
+            if !reason_present {
+                return Json(ToolOutput::err(&HlError::ReasonRequired));
+            }
+        }
+
+        // ---- Step 2: OTP / window gate ----
+        let gate = match &self.otp {
+            Some(g) => g.clone(),
+            None => return Json(ToolOutput::err(&HlError::WriteLocked)),
+        };
+
+        // Extract per-session key from the mcp-session-id header.
+        // Empty-string key is safe: it is isolated from named session keys and
+        // represents a misconfigured client (no session header), not a bypass.
+        let session_id: String = parts
+            .headers
+            .get("mcp-session-id")
+            .and_then(|v: &http::header::HeaderValue| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+
+        if let Err(e) = gate.check_or_open(&session_id, op_class(&p.operation), &p.otp) {
+            return Json(ToolOutput::err(&e));
+        }
+
+        // ---- Step 3: resolve compose target (read guard, released before SSH) ----
+        let target =
+            {
+                let _guard = self.data_guard.read().await;
+                let inv = match Inventory::load(&self.cfg.inventory_path()) {
+                    Ok(i) => i,
+                    Err(e) => return Json(ToolOutput::err(&e)),
+                };
+                let runner: &dyn SshRunner = self.runner.as_ref();
+                let which_result =
+                    match discovery::which(runner, &inv, &self.cfg, &p.service, p.node.as_deref())
+                        .await
+                    {
+                        Ok(r) => r,
+                        Err(e) => return Json(ToolOutput::err(&e)),
+                    };
+
+                if which_result.matches.is_empty() {
+                    return Json(ToolOutput::err(&HlError::NotFound {
+                        message: format!("service '{}' not found on any node", p.service),
+                    }));
+                }
+                if which_result.matches.len() > 1 && p.node.is_none() {
+                    let candidates: Vec<serde_json::Value> = which_result
+                        .matches
+                        .iter()
+                        .map(|m| json!(format!("{}/{}", m.node, m.service)))
+                        .collect();
+                    return Json(ToolOutput::err(&HlError::Ambiguous {
+                        message: format!(
+                            "service '{}' is ambiguous across nodes; specify 'node'",
+                            p.service
+                        ),
+                        candidates,
+                    }));
+                }
+
+                let m = &which_result.matches[0];
+                let node_entry = match inv.get(&m.node) {
+                    Some(e) => e.clone(),
+                    None => {
+                        return Json(ToolOutput::err(&HlError::UnknownNode {
+                            node: m.node.clone(),
+                        }));
+                    }
+                };
+
+                // data_guard read lock is dropped here (end of block).
+                SchedulerTarget::new(
+                    &m.node,
+                    &m.service,
+                    &node_entry.ssh_host,
+                    &self.cfg.deploy_user,
+                    &m.compose_path,
+                )
+            };
+
+        let target_node = target.node.clone();
+        let target_key = target.key.clone();
+
+        // ---- Step 4: run the compose operation ----
+        let cmd = operation_to_cmd(&p.operation);
+        let graph = single_target_graph(&target_key);
+        let (tx, _rx) = tokio::sync::mpsc::channel::<hlctl_compose::event::RunEvent>(256);
+
+        let results = self
+            .scheduler
+            .run(
+                Arc::clone(&self.runner) as Arc<dyn SshRunner>,
+                vec![target],
+                cmd,
+                &graph,
+                tx,
+            )
+            .await;
+
+        let result =
+            results
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| hlctl_compose::event::ComposeResult {
+                    key: target_key.clone(),
+                    node: target_node.clone(),
+                    project: p.service.clone(),
+                    success: false,
+                    exit_code: -1,
+                    stdout: String::new(),
+                    stderr: "scheduler returned no results".to_string(),
+                    duration_ms: 0,
+                    containers_affected: 0,
+                    lock_busy: false,
+                });
+
+        if !result.success {
+            // Surface deploy-lock-busy as HlError::Locked (distinct from WriteLocked).
+            if result.lock_busy {
+                return Json(ToolOutput::err(&HlError::Locked {
+                    message: result.stderr.clone(),
+                }));
+            }
+            return Json(ToolOutput::ok(json!({
+                "ok": false,
+                "operation": op_str(&p.operation),
+                "service": p.service,
+                "node": target_node,
+                "exit_code": result.exit_code,
+                "stderr": result.stderr,
+                "stdout": result.stdout,
+                "duration_ms": result.duration_ms,
+            })));
+        }
+
+        // ---- Step 5a: record the successful write ----
+        gate.record_write(&session_id);
+
+        // ---- Step 5b: compute window_expires_at ----
+        let window_expires_at: String = {
+            let now_instant = Instant::now();
+            match gate.window_remaining(&session_id, now_instant) {
+                Some(remaining) => {
+                    let expires =
+                        Utc::now() + chrono::Duration::from_std(remaining).unwrap_or_default();
+                    expires.format("%Y-%m-%dT%H:%M:%SZ").to_string()
+                }
+                None => "expired".to_string(),
+            }
+        };
+
+        // ---- Step 5c: synchronous changelog (non-fatal on failure) ----
+        let op_str = op_str(&p.operation);
+        let changelog_result: Value = if let Some(ref reason) = p.reason {
+            if !reason.trim().is_empty() {
+                match self.cfg.require_gitea() {
+                    Ok(gitea_cfg) => match HttpGiteaClient::new(gitea_cfg.clone()) {
+                        Ok(gitea_client) => {
+                            // Take write guard, stage the changelog entry, then drop it
+                            // before the network-bound PR-land call.
+                            let staged_result = {
+                                let _guard = self.data_guard.write().await;
+                                let inv = match Inventory::load(&self.cfg.inventory_path()) {
+                                    Ok(i) => i,
+                                    Err(e) => {
+                                        warn!("changelog: failed to load inventory: {}", e);
+                                        return Json(ToolOutput::ok(build_compose_success(
+                                            op_str,
+                                            &p.service,
+                                            &target_node,
+                                            &result,
+                                            &window_expires_at,
+                                            json!({"logged": false, "error": e.to_string()}),
+                                        )));
+                                    }
+                                };
+                                let git = GitRepo::new(&self.cfg.data_root);
+                                let cl_params = ChangelogAddParams {
+                                    summary: reason.clone(),
+                                    nodes: vec![target_node.clone()],
+                                    tags: vec!["docker".to_string(), op_str.to_string()],
+                                    issues: vec![],
+                                    body: None,
+                                    date: None,
+                                };
+                                changelog_stage(&self.cfg, &inv, &git, cl_params).await
+                                // write guard dropped here
+                            };
+
+                            match staged_result {
+                                Ok(staged) => match changelog_land(&gitea_client, staged).await {
+                                    Ok(add_result) => {
+                                        json!({
+                                            "logged": true,
+                                            "file": add_result.file,
+                                            "url": add_result.url,
+                                        })
+                                    }
+                                    Err(e) => {
+                                        warn!("changelog: land failed: {}", e);
+                                        json!({"logged": false, "error": e.to_string()})
+                                    }
+                                },
+                                Err(e) => {
+                                    warn!("changelog: stage failed: {}", e);
+                                    json!({"logged": false, "error": e.to_string()})
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            warn!("changelog: gitea client init failed: {}", e);
+                            json!({"logged": false, "error": e.to_string()})
+                        }
+                    },
+                    Err(_) => json!({"logged": false, "reason": "not configured"}),
+                }
+            } else {
+                json!({"logged": false, "reason": "no reason"})
+            }
+        } else {
+            json!({"logged": false, "reason": "no reason"})
+        };
+
+        Json(ToolOutput::ok(build_compose_success(
+            op_str,
+            &p.service,
+            &target_node,
+            &result,
+            &window_expires_at,
+            changelog_result,
+        )))
+    }
+
+    #[tool(
         name = "homelab_changelog_add",
         description = "Write and land a new changelog entry via a Gitea PR. Requires GITEA_* env vars."
     )]
@@ -568,7 +917,33 @@ impl HomelabServer {
 }
 
 // ---------------------------------------------------------------------------
-// Compose target helper
+// homelab_compose success response helper
+// ---------------------------------------------------------------------------
+
+fn build_compose_success(
+    op_str: &str,
+    service: &str,
+    node: &str,
+    result: &hlctl_compose::event::ComposeResult,
+    window_expires_at: &str,
+    changelog: Value,
+) -> Value {
+    json!({
+        "ok": true,
+        "operation": op_str,
+        "service": service,
+        "node": node,
+        "exit_code": result.exit_code,
+        "stdout": result.stdout,
+        "containers_affected": result.containers_affected,
+        "duration_ms": result.duration_ms,
+        "window_expires_at": window_expires_at,
+        "changelog": changelog,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Compose target helper (for homelab_compose_read)
 // ---------------------------------------------------------------------------
 
 fn build_compose_target(
@@ -655,8 +1030,43 @@ async fn main() -> anyhow::Result<()> {
         }
     });
 
+    // OTP gate — fail-closed if secret unset or invalid.
+    let otp_secret = std::env::var("HOMELAB_MCP_OTP_SECRET")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let write_idle_ttl: u64 = std::env::var("HOMELAB_MCP_WRITE_IDLE_TTL_SECS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(300);
+    let write_absolute_cap: u64 = std::env::var("HOMELAB_MCP_WRITE_ABSOLUTE_CAP_SECS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1800);
+
+    let otp_gate: Option<Arc<OtpGate>> = match otp_secret {
+        Some(ref secret) => match OtpGate::new(secret, write_idle_ttl, write_absolute_cap) {
+            Ok(gate) => Some(Arc::new(gate)),
+            Err(e) => {
+                error!(
+                    "HOMELAB_MCP_OTP_SECRET is invalid ({}); write tools are LOCKED",
+                    e
+                );
+                None
+            }
+        },
+        None => {
+            error!(
+                "HOMELAB_MCP_OTP_SECRET is not set — write tools are LOCKED. \
+                 Set this variable to enable homelab_compose."
+            );
+            None
+        }
+    };
+
+    let scheduler = Arc::new(Scheduler::new(SchedulerConfig::default()));
+
     // Build shared server state.
-    let server = HomelabServer::new(cfg);
+    let server = HomelabServer::new(cfg, otp_gate, scheduler);
 
     // Webhook config: read env vars BEFORE cloning the server's data_guard.
     let webhook_secret = std::env::var("HL_DATA_WEBHOOK_SECRET")
