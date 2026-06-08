@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "enabled": true,
+  "pull": false,
+  "path": "/root/rsync-failure-target",
+  "priority": 10,
+  "directories": {
+    "paths": [
+      {
+        "path": "/root/rsync-failure-target",
+        "owner": "root",
+        "group": "root"
+      }
+    ]
+  }
+}

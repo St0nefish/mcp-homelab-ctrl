@@ -3,8 +3,9 @@
 **Status:** Draft · iterate before implementation
 **Companion to:** [`DESIGN.md`](DESIGN.md) (esp. §5 tool surface, §6 auth)
 
-The agent-facing tools exposed by the `homelab-ctl-mcp` server. Each is a thin
-entrypoint over an `hl-core` function; the same functions back the `hl` CLI.
+The agent-facing tools exposed by the `hlctl-mcp` server. Each is a thin
+entrypoint over an `hlctl-core` / `hlctl-compose` function; the same functions
+back the `hlctl` CLI (see DESIGN.md §5.1 for the `hlctl compose` CLI surface).
 
 ---
 
@@ -165,7 +166,7 @@ Validate, write, commit, and land an entry. (Also invoked internally by
 - **Args:** `summary` (string, required), `nodes` (string[], optional — validated
   against inventory), `tags` (string[], optional), `issues` (int[], optional),
   `body` (string markdown, optional), `date` (string, optional — default today).
-- **Behavior:** schema + node-name validation in `hl-core`; on success writes
+- **Behavior:** schema + node-name validation in `hlctl-core`; on success writes
   the entry file and lands it in git (path per DESIGN.md §7 open question —
   PR+auto-merge vs direct).
 - **Returns:**
@@ -183,12 +184,13 @@ Validate, write, commit, and land an entry. (Also invoked internally by
 ## Write tool — tier: write — phase: v2
 
 All infra mutation goes through **one** tool with a bounded `operation` enum —
-no per-container verbs, no passthrough.
+no per-container verbs, no passthrough. Backed by `hlctl-compose`'s SSH-first
+dispatch engine (the same engine powering `hlctl compose`).
 
 ### `homelab_compose`
 
-Run a compose operation against a service's stack
-(`ssh deploy@<node> 'docker compose -f <compose_path> <op>'`).
+Run a compose operation against a service's stack via SSH
+(`docker compose --progress json -f <compose_path> <op>` on the target node).
 
 - **Args:**
   - `operation` (enum, required) — `up | down | start | stop | restart`.

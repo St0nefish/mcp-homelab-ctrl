@@ -1,0 +1,15 @@
+{
+  "enabled": true,
+  "pull": false,
+  "path": "/tmp/test-deploy/good-project",
+  "priority": 10,
+  "directories": {
+    "paths": [
+      {
+        "path": "/tmp/test-deploy/good-project",
+        "owner": "deploy",
+        "group": "deploy"
+      }
+    ]
+  }
+}

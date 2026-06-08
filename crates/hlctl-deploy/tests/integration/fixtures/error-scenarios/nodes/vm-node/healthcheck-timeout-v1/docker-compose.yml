@@ -1,0 +1,19 @@
+# Working v1 container for the healthcheck timeout test.
+# This is deployed first to establish a healthy baseline.
+
+services:
+  app:
+    image: alpine:3.21
+    container_name: healthcheck-timeout-app
+    restart: unless-stopped
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        echo "healthcheck-timeout app v1 running"
+        tail -f /dev/null
+    healthcheck:
+      test: ["CMD", "/bin/true"]
+      interval: 2s
+      timeout: 1s
+      retries: 1
+      start_period: 1s

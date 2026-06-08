@@ -1,0 +1,18 @@
+#cloud-config
+# Test-time cloud-init configuration for hlctl integration tests
+#
+# Template variables (injected by vm-test.sh / launch-vm.sh):
+#   {{ ssh_public_key }} - Auto-generated test key
+#   {{ extra_ssh_key }}  - Optional additional key from VM_EXTRA_SSH_KEY
+
+users:
+  - name: deploy
+    ssh_authorized_keys:
+      - {{ ssh_public_key }}
+      - {{ extra_ssh_key }}
+
+runcmd:
+  - systemctl enable --now docker
+  - mkdir -p /opt/hlctl/deployments
+  - chown deploy:deploy /opt/hlctl/deployments
+  - touch /run/cloud-init-complete

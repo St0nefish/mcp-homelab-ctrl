@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "enabled": true,
+  "pull": false,
+  "path": "/tmp/node-abort-test/project-b",
+  "priority": 10,
+  "directories": {
+    "paths": [
+      {
+        "path": "/tmp/node-abort-test/project-b",
+        "owner": "deploy",
+        "group": "deploy"
+      }
+    ]
+  }
+}

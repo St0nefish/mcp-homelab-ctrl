@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "enabled": true,
+  "pull": false,
+  "path": "/tmp/test-mcp-deploy/mcp-testapp",
+  "priority": 1,
+  "directories": {
+    "paths": [
+      {
+        "path": "/tmp/test-mcp-deploy/mcp-testapp",
+        "owner": "deploy",
+        "group": "deploy"
+      }
+    ]
+  },
+  "healthcheck": {
+    "type": "docker",
+    "timeout": 30,
+    "interval": 1
+  }
+}

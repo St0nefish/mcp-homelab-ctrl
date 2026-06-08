@@ -1,0 +1,37 @@
+{
+  "version": 1,
+  "enabled": true,
+  "pull": false,
+  "path": "/testpool/retention-app",
+  "priority": 1,
+  "services": [],
+  "zfs": {
+    "datasets": [
+      {
+        "name": "testpool/retention-app",
+        "mountpoint": "/testpool/retention-app",
+        "owner": "deploy",
+        "group": "deploy",
+        "properties": {
+          "compression": "lz4"
+        }
+      },
+      {
+        "name": "testpool/retention-app-data",
+        "mountpoint": "/testpool/retention-app-data",
+        "owner": "deploy",
+        "group": "deploy",
+        "properties": {}
+      }
+    ],
+    "snapshots": {
+      "keep": 2,
+      "prefix": "deploy"
+    }
+  },
+  "healthcheck": {
+    "type": "docker",
+    "timeout": 15,
+    "interval": 1
+  }
+}

@@ -1,0 +1,29 @@
+# Tests SSH-based healthcheck.
+# The container creates a health file on startup that the healthcheck reads.
+
+services:
+  app:
+    image: alpine:3.21
+    container_name: healthcheck-ssh-app
+    restart: unless-stopped
+    volumes:
+      - /tmp/test-deploy/healthcheck-ssh/data:/data
+    environment:
+      - VERSION=${VERSION:-v1}
+      - FAIL_HEALTHCHECK=${FAIL_HEALTHCHECK:-0}
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        echo "Starting healthcheck-ssh app version $${VERSION}"
+        echo "$${VERSION}" > /data/version
+        echo "Version $${VERSION} deployed at $$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> /data/history.log
+
+        if [ "$${FAIL_HEALTHCHECK:-0}" = "1" ]; then
+          echo "FAIL_HEALTHCHECK is set - not creating health file"
+          rm -f /data/health
+        else
+          echo "ok" > /data/health
+        fi
+
+        echo "Container started, keeping alive..."
+        tail -f /dev/null

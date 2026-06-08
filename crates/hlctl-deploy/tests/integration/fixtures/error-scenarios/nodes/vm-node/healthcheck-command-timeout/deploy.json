@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "enabled": true,
+  "pull": false,
+  "path": "/tmp/test-deploy/healthcheck-timeout",
+  "priority": 10,
+  "directories": {
+    "paths": [
+      {
+        "path": "/tmp/test-deploy/healthcheck-timeout",
+        "owner": "deploy",
+        "group": "deploy"
+      }
+    ]
+  },
+  "healthcheck": {
+    "type": "docker",
+    "timeout": 5,
+    "interval": 1
+  }
+}

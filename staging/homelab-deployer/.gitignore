@@ -1,0 +1,31 @@
+# Rust
+target/
+.cargo/
+
+# Integration test binary (built by CI or vm-local-test.sh)
+/integration
+
+# Testing
+.pytest_cache/
+
+# Deploy reports (generated per deploy; default --report-dir target)
+deploy-reports/
+
+# IDEs
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Agent / tooling state
+.claude/
+.serena/
+
+# Environment
+.env
+
+# OS
+.DS_Store
+Thumbs.db
+.vm_ssh_keys

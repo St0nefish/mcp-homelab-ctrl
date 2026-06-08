@@ -1,0 +1,21 @@
+# Named Dockerfile.dockerignore so Docker 23+ picks it up automatically when
+# building with `-f docker/mcp/Dockerfile` from the workspace root context.
+# The Dockerfile only needs: Cargo.toml, Cargo.lock, crates/**
+#
+# NOTE: target/ is a symlink -> /path/to/homelab-ctl/target on this
+# workstation; Docker's build context walker follows symlinks. Excluding it here
+# prevents accidentally sending the (potentially large) host target directory
+# into the daemon. The Dockerfile uses --mount=type=cache mounts instead, so
+# the host target dir is never needed.
+target/
+.git/
+.claude/
+.gitea/
+.rumdl_cache/
+docker/
+docs/
+staging/
+*.md
+rustfmt.toml
+.gitignore
+.gitattributes

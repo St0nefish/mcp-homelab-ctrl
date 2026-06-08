@@ -1,0 +1,26 @@
+{
+  "version": 1,
+  "enabled": true,
+  "pull": false,
+  "path": "/tmp/test-deploy/dir-webapp",
+  "priority": 1,
+  "directories": {
+    "paths": [
+      {
+        "path": "/tmp/test-deploy/dir-webapp",
+        "owner": "deploy",
+        "group": "deploy"
+      },
+      {
+        "path": "/tmp/test-deploy/dir-webapp/redis-data",
+        "owner": "999",
+        "group": "999"
+      }
+    ]
+  },
+  "healthcheck": {
+    "type": "docker",
+    "timeout": 15,
+    "interval": 1
+  }
+}

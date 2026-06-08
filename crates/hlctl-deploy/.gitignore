@@ -1,0 +1,5 @@
+# Integration-test report scratch.
+# The VM suite writes deploy reports via --report-dir; some tests still point it
+# into the fixture tree. Follow-up: switch those tests to a tempdir. Until then,
+# keep the generated reports out of version control.
+tests/integration/fixtures/**/deploy-reports/

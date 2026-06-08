@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "enabled": true,
+  "path": "/opt/homelab/deployments/test-app-priority",
+  "priority": 10,
+  "directories": {
+    "paths": [
+      { "path": "/opt/homelab/deployments/test-app-priority", "owner": "deploy", "group": "deploy" }
+    ]
+  }
+}

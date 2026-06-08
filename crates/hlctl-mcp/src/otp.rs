@@ -1,0 +1,819 @@
+//! OTP write-gate: TOTP single-use verification + per-session sliding window.
+//!
+//! # Security model
+//! - Every OTP code is single-use: accepted codes are stored in `consumed` with
+//!   key `"<step>/<code>"` and rejected on replay (see [`OtpGate::verify_and_consume`]).
+//! - Per-session write windows prevent repeated OTP prompts within an active
+//!   session, while an idle TTL and absolute cap bound the exposure window.
+//! - The two `std::sync::Mutex` fields (`consumed`, `sessions`) are held only
+//!   for microsecond hash-table operations — NEVER across an `.await` point.
+//!   See `docs/p4-mcp-write-path-design.md §7` for the full lock-ordering proof.
+//!
+//! `OtpGate` is wired into `HomelabServer`; see `homelab_compose` in `main.rs`.
+
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Mutex,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+use totp_rs::{Algorithm, Secret, TOTP};
+
+use hlctl_core::HlError;
+
+// ---------------------------------------------------------------------------
+// Types
+// ---------------------------------------------------------------------------
+
+/// Per-operation authorization class.
+///
+/// - `Window`: the operation may ride an open write window (empty OTP allowed
+///   when a window is open); a valid OTP opens or refreshes the window.
+/// - `Fresh`: the operation ALWAYS requires an OTP (e.g. `down`); it cannot
+///   ride a window silently.  A valid OTP still opens/refreshes the window as
+///   a side-effect so subsequent `Window`-class ops benefit.
+pub enum OtpClass {
+    Window,
+    Fresh,
+}
+
+/// Per-session write-window state.
+struct SessionWindow {
+    /// When the window was opened (first valid OTP).  Stored for audit/debugging;
+    /// the cap deadline is precomputed into `cap_deadline` at open time.
+    #[allow(dead_code)]
+    opened_at: Instant,
+    /// Last successful write through this window.  Used for sliding idle TTL.
+    last_write: Instant,
+    /// Absolute deadline = `opened_at + absolute_cap`.  Never extended.
+    cap_deadline: Instant,
+}
+
+/// Write-gate: TOTP single-use verification + per-session sliding window.
+///
+/// `None` in `HomelabServer::otp` (not this struct) represents "OTP disabled /
+/// fail-closed".  This struct is only constructed when a valid secret exists.
+///
+/// # Thread safety
+/// Designed for use in an async context.  Both `Mutex` fields are held only
+/// for synchronous hash-table operations (microseconds) and are released before
+/// any `.await` point.
+pub struct OtpGate {
+    /// The TOTP verifier (SHA1, 6 digits, skew=1, step=30s).
+    totp: TOTP,
+    /// Re-lock after this many seconds of write inactivity.
+    idle_ttl: Duration,
+    /// Hard deadline from window opening, regardless of activity.
+    absolute_cap: Duration,
+    /// Consumed OTP codes. Key: `"<step>/<code>"`.  Pruned on each check.
+    consumed: Mutex<HashSet<String>>,
+    /// Per-session write windows. Key: `mcp-session-id` header value.
+    sessions: Mutex<HashMap<String, SessionWindow>>,
+}
+
+// ---------------------------------------------------------------------------
+// Implementation
+// ---------------------------------------------------------------------------
+
+impl OtpGate {
+    /// Construct a new `OtpGate` from a base32-encoded TOTP secret.
+    ///
+    /// Returns a `totp_rs::TotpUrlError` if the secret is invalid (bad base32,
+    /// wrong length for SHA1, etc.).
+    pub fn new(
+        secret_base32: &str,
+        idle_ttl_secs: u64,
+        absolute_cap_secs: u64,
+    ) -> Result<Self, totp_rs::TotpUrlError> {
+        // Decode base32 → raw bytes.  `Secret::Encoded` wraps a base32 string
+        // and `.to_bytes()` decodes it; map the decode error to TotpUrlError
+        // via the only available conversion.
+        let secret_bytes = Secret::Encoded(secret_base32.to_string())
+            .to_bytes()
+            .map_err(|_| totp_rs::TotpUrlError::Secret("invalid base32 secret".to_string()))?;
+
+        // SHA1, 6 digits, skew=1 (±1 step), step=30s — standard TOTP /
+        // matches 1Password and Google Authenticator defaults.
+        // Without the `otpauth` feature, `TOTP::new` takes 5 arguments
+        // (no issuer/account fields).
+        let totp = TOTP::new(Algorithm::SHA1, 6, 1, 30, secret_bytes)?;
+
+        Ok(Self {
+            totp,
+            idle_ttl: Duration::from_secs(idle_ttl_secs),
+            absolute_cap: Duration::from_secs(absolute_cap_secs),
+            consumed: Mutex::new(HashSet::new()),
+            sessions: Mutex::new(HashMap::new()),
+        })
+    }
+
+    // -----------------------------------------------------------------------
+    // Public interface
+    // -----------------------------------------------------------------------
+
+    /// Check OTP/window for the given session and operation class.
+    ///
+    /// Returns `Ok(())` to allow the write to proceed, or an `HlError` to
+    /// reject it.  This call does NOT record the write — call [`record_write`]
+    /// after the operation succeeds so the idle TTL slides correctly.
+    ///
+    /// Delegates to [`check_or_open_at`] with the current wall-clock time.
+    pub fn check_or_open(
+        &self,
+        session_id: &str,
+        class: OtpClass,
+        otp: &str,
+    ) -> Result<(), HlError> {
+        let now = Instant::now();
+        // Clamp to at least one step so a pre-epoch clock (duration_since error)
+        // never passes 0 to totp.check(), which would underflow basestep inside
+        // totp-rs (debug panic / release wrapping arithmetic).
+        let unix_now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+            .max(self.totp.step);
+        self.check_or_open_at(session_id, class, otp, now, unix_now)
+    }
+
+    /// Called after a successful write to refresh the idle window.
+    ///
+    /// Updates `last_write = now` for the existing session window.  No-op if
+    /// no window is open (the window may have been closed by a concurrent
+    /// expiry check; this is safe — the op already succeeded through the gate).
+    ///
+    /// Both `check_or_open` and `record_write` bump `last_write` to `now`:
+    /// - `check_or_open` sets it at gate-check time (authoritative for the
+    ///   idle TTL sliding behaviour).
+    /// - `record_write` bumps it again after the op completes (a few ms later;
+    ///   effectively idempotent, harmless, and matches the design §5 handler
+    ///   flow which calls `record_write` after `scheduler.run().await`).
+    pub fn record_write(&self, session_id: &str) {
+        let now = Instant::now();
+        let mut sessions = self.sessions.lock().expect("sessions mutex poisoned");
+        if let Some(w) = sessions.get_mut(session_id) {
+            w.last_write = now;
+        }
+    }
+
+    /// Pure, timestamp-injectable version of [`check_or_open`].
+    ///
+    /// `now` is the `Instant` used for window expiry checks and new-window
+    /// creation.  `unix_now` is the Unix timestamp (seconds) passed to the
+    /// TOTP verifier — injected separately because `Instant` cannot be
+    /// converted to a Unix timestamp.
+    ///
+    /// # Truth table (§1-Q3 of p4-mcp-write-path-design.md)
+    ///
+    /// | class  | otp      | window  | result                                      |
+    /// |--------|----------|---------|---------------------------------------------|
+    /// | Window | non-empty | any    | verify+consume → accept / open/refresh win  |
+    /// | Window | non-empty | any    | verify+consume → InvalidOtp if bad/replayed  |
+    /// | Window | empty    | open    | ride window → accept; refresh last_write     |
+    /// | Window | empty    | closed  | WriteLocked                                  |
+    /// | Fresh  | non-empty | any    | verify+consume → accept / open/refresh win  |
+    /// | Fresh  | non-empty | any    | verify+consume → InvalidOtp if bad/replayed  |
+    /// | Fresh  | empty    | any     | WriteLocked (fresh always requires OTP)      |
+    ///
+    /// # Q2/Q3 reconciliation
+    /// Design §1-Q2 states: "a valid OTP on any op (window-class or fresh-class):
+    /// If no window: creates a new SessionWindow".  Design §1-Q3 row for
+    /// fresh+valid says "refresh open window's last_write" — which is the
+    /// window-already-exists case.  These are NOT contradictory: a valid OTP
+    /// ALWAYS (a) opens a new window if none exists, or (b) refreshes
+    /// `last_write` if one exists (without resetting `opened_at`/`cap_deadline`).
+    /// The `Fresh` distinction is ONLY that an empty OTP on a fresh op always
+    /// returns `WriteLocked` — it cannot ride the window silently.
+    pub fn check_or_open_at(
+        &self,
+        session_id: &str,
+        class: OtpClass,
+        otp: &str,
+        now: Instant,
+        unix_now: u64,
+    ) -> Result<(), HlError> {
+        // Step 1: expire / prune the session window if either timer has fired.
+        self.prune_session(session_id, now);
+
+        // Step 2: dispatch on (class, otp_present, window_open).
+        let has_otp = !otp.is_empty();
+
+        match class {
+            OtpClass::Fresh => {
+                if !has_otp {
+                    // Fresh ops ALWAYS require an OTP — even with an open window.
+                    return Err(HlError::WriteLocked);
+                }
+                // Verify and consume the OTP code.
+                self.verify_and_consume(otp, unix_now)?;
+                // On success: open a new window or refresh last_write of existing one.
+                self.open_or_refresh(session_id, now);
+                Ok(())
+            }
+
+            OtpClass::Window => {
+                if has_otp {
+                    // Explicit OTP provided: verify and consume.
+                    self.verify_and_consume(otp, unix_now)?;
+                    // On success: open a new window or refresh last_write.
+                    self.open_or_refresh(session_id, now);
+                    Ok(())
+                } else {
+                    // No OTP: ride the window only if one is open.
+                    // A single lock acquisition atomically checks presence/expiry
+                    // AND updates last_write, eliminating the TOCTOU window that
+                    // would arise from two separate lock acquisitions.
+                    let mut sessions = self.sessions.lock().expect("sessions mutex poisoned");
+                    if let Some(w) = sessions.get_mut(session_id) {
+                        w.last_write = now;
+                        Ok(())
+                    } else {
+                        Err(HlError::WriteLocked)
+                    }
+                }
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Read-only accessors
+    // -----------------------------------------------------------------------
+
+    /// Return the remaining duration until the write window expires for the
+    /// given session, or `None` if no window is open.
+    ///
+    /// The expiry is `min(last_write + idle_ttl, cap_deadline)`.  Called with
+    /// `now = Instant::now()` in the handler; injected in tests.
+    ///
+    /// This accessor holds the `sessions` mutex for a synchronous hash-table
+    /// lookup only — it is NOT held across any `.await` point.
+    pub fn window_remaining(&self, session_id: &str, now: Instant) -> Option<Duration> {
+        let sessions = self.sessions.lock().expect("sessions mutex poisoned");
+        let w = sessions.get(session_id)?;
+
+        // Both expiry checks mirror `prune_session`.
+        let idle_expired = now >= w.last_write + self.idle_ttl;
+        let cap_expired = now >= w.cap_deadline;
+        if idle_expired || cap_expired {
+            return None;
+        }
+
+        let idle_deadline = w.last_write + self.idle_ttl;
+        let expires_at = idle_deadline.min(w.cap_deadline);
+        Some(expires_at.saturating_duration_since(now))
+    }
+
+    // -----------------------------------------------------------------------
+    // Private helpers
+    // -----------------------------------------------------------------------
+
+    /// Remove the session window if it has expired (absolute cap OR idle TTL).
+    fn prune_session(&self, session_id: &str, now: Instant) {
+        let mut sessions = self.sessions.lock().expect("sessions mutex poisoned");
+        if let Some(w) = sessions.get(session_id) {
+            let idle_expired = now >= w.last_write + self.idle_ttl;
+            let cap_expired = now >= w.cap_deadline;
+            if idle_expired || cap_expired {
+                sessions.remove(session_id);
+            }
+        }
+    }
+
+    /// Open a new session window OR refresh `last_write` of an existing one.
+    ///
+    /// Never resets `opened_at` or `cap_deadline` of an existing window —
+    /// a valid OTP does not extend the absolute cap of an already-open window.
+    fn open_or_refresh(&self, session_id: &str, now: Instant) {
+        let mut sessions = self.sessions.lock().expect("sessions mutex poisoned");
+        if let Some(w) = sessions.get_mut(session_id) {
+            // Window exists: only refresh idle timer.
+            w.last_write = now;
+        } else {
+            // No window: create one.
+            sessions.insert(
+                session_id.to_string(),
+                SessionWindow {
+                    opened_at: now,
+                    last_write: now,
+                    cap_deadline: now + self.absolute_cap,
+                },
+            );
+        }
+    }
+
+    /// Verify a TOTP code at `unix_now`, check the consumed-set, insert on success.
+    ///
+    /// # Consumed-set key scheme
+    /// Key = `"<step>/<code>"` where `step = unix_now / 30` (the current nominal
+    /// time step).  Because totp-rs internally checks ±1 step, a code from an
+    /// adjacent step (skew) will be verified successfully.  We key on the
+    /// *nominal* `now_step` (conservative) rather than the matched step —
+    /// this means a code from step N-1 accepted at step N is stored as `N/<code>`,
+    /// which is fine: it cannot be replayed at step N+1 (different step), and the
+    /// adjacent-step duplicate is bounded by the ±2 prune window.
+    ///
+    /// # Pruning
+    /// Entries with `step < now_step - 2` are pruned on every call, keeping the
+    /// set at O(1) entries per active code (bounded by ~3 steps of history).
+    fn verify_and_consume(&self, otp: &str, unix_now: u64) -> Result<(), HlError> {
+        // 1. Verify the TOTP code against the injected timestamp.
+        //    `TOTP::check(code, time)` returns `bool`; no fallible path here.
+        if !self.totp.check(otp, unix_now) {
+            return Err(HlError::InvalidOtp);
+        }
+
+        // 2. Compute the nominal time step.
+        let now_step = unix_now / self.totp.step;
+        let key = format!("{now_step}/{otp}");
+
+        // 3. Lock consumed-set, prune stale entries, check for replay.
+        let mut consumed = self.consumed.lock().expect("consumed mutex poisoned");
+
+        // Prune entries older than the ±1 skew window (now_step - 2 and older).
+        let cutoff = now_step.saturating_sub(2);
+        consumed.retain(|k| {
+            k.split_once('/')
+                .and_then(|(s, _)| s.parse::<u64>().ok())
+                .map(|step| step >= cutoff)
+                .unwrap_or(false)
+        });
+
+        // 4. Check for replay.
+        if consumed.contains(&key) {
+            return Err(HlError::InvalidOtp);
+        }
+
+        // 5. Mark the code consumed for its ENTIRE validity window.
+        //
+        // totp-rs with skew=1 accepts a code generated for step N during steps
+        // N-1, N, and N+1 (~90s).  Inserting only the current-step key allows a
+        // replay 31s later (step N+1) to compute a different key and bypass the
+        // consumed-set.  We therefore insert keys for all three steps so any
+        // replay within the validity window is rejected regardless of which step
+        // the attacker waits for.
+        let base = now_step.saturating_sub(1);
+        for step in base..=now_step + 1 {
+            consumed.insert(format!("{step}/{otp}"));
+        }
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unit tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Test secret: base32("TestSecretSuperSecret") = 21 bytes, valid for SHA1 TOTP
+    // (minimum 16 bytes / 128 bits required).  This is the same secret used in
+    // the totp-rs README examples.  `Secret::Encoded` handles base32 padding internally.
+    const TEST_SECRET: &str = "KRSXG5CTMVRXEZLUKN2XAZLSKNSWG4TFOQ";
+
+    /// Build a test gate with short TTLs for expiry tests.
+    fn make_gate(idle_ttl_secs: u64, absolute_cap_secs: u64) -> OtpGate {
+        OtpGate::new(TEST_SECRET, idle_ttl_secs, absolute_cap_secs)
+            .expect("test gate construction failed")
+    }
+
+    /// Derive a valid TOTP code at the given unix timestamp.
+    fn code_at(gate: &OtpGate, unix_ts: u64) -> String {
+        gate.totp.generate(unix_ts)
+    }
+
+    // -----------------------------------------------------------------------
+    // NOTE: Two tests from design §8 are DEFERRED to the handler chunk (Chunk C):
+    //
+    //   1. `otp_disabled_returns_write_locked` — tests `Option<OtpGate>` being
+    //      `None` in `HomelabServer`.  `OtpGate` itself has no "disabled" state;
+    //      the None-gate path is enforced in the handler.  Cannot be tested
+    //      at the gate level.
+    //
+    //   2. `reason_required_checked_before_otp` — tests that `ReasonRequired`
+    //      is returned before touching OTP state when `require_reason` is true
+    //      and `reason` is absent.  This logic lives in the `homelab_compose`
+    //      handler, not in `OtpGate`.  Cannot be tested at the gate level.
+    //
+    // Both are flagged for the handler-chunk test suite (Chunk C).
+    // -----------------------------------------------------------------------
+
+    // -----------------------------------------------------------------------
+    // Test 1: fresh op with valid OTP creates a window (otp_fresh_opens_window)
+    // -----------------------------------------------------------------------
+    #[test]
+    fn otp_fresh_opens_window() {
+        let gate = make_gate(300, 1800);
+        let now = Instant::now();
+        let unix_now: u64 = 1_700_000_000;
+        let otp = code_at(&gate, unix_now);
+
+        // No window before the call.
+        {
+            let sessions = gate.sessions.lock().unwrap();
+            assert!(
+                !sessions.contains_key("sess1"),
+                "window should not exist yet"
+            );
+        }
+
+        let result = gate.check_or_open_at("sess1", OtpClass::Fresh, &otp, now, unix_now);
+        assert!(
+            result.is_ok(),
+            "fresh op with valid OTP should succeed; got: {result:?}"
+        );
+
+        // Window must now exist.
+        {
+            let sessions = gate.sessions.lock().unwrap();
+            assert!(
+                sessions.contains_key("sess1"),
+                "window should have been opened"
+            );
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Test 2: window-class op with valid OTP creates window
+    // -----------------------------------------------------------------------
+    #[test]
+    fn otp_window_class_valid_opens_window() {
+        let gate = make_gate(300, 1800);
+        let now = Instant::now();
+        let unix_now: u64 = 1_700_000_060;
+        let otp = code_at(&gate, unix_now);
+
+        let result = gate.check_or_open_at("sess2", OtpClass::Window, &otp, now, unix_now);
+        assert!(
+            result.is_ok(),
+            "window-class op with valid OTP should succeed"
+        );
+
+        let sessions = gate.sessions.lock().unwrap();
+        assert!(
+            sessions.contains_key("sess2"),
+            "window should have been opened"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Test 3: empty OTP on window-class rides open window
+    // -----------------------------------------------------------------------
+    #[test]
+    fn window_ride_succeeds() {
+        let gate = make_gate(300, 1800);
+        let now = Instant::now();
+        let unix_now: u64 = 1_700_000_120;
+        let otp = code_at(&gate, unix_now);
+
+        // Open the window first.
+        gate.check_or_open_at("sess3", OtpClass::Window, &otp, now, unix_now)
+            .expect("window open should succeed");
+
+        // Advance time slightly (within idle TTL).
+        let now2 = now + Duration::from_secs(10);
+        let unix_now2 = unix_now + 10;
+
+        // Ride with empty OTP.
+        let result = gate.check_or_open_at("sess3", OtpClass::Window, "", now2, unix_now2);
+        assert!(
+            result.is_ok(),
+            "riding open window with empty OTP should succeed"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Test 4: empty OTP on window-class fails when no window exists
+    // -----------------------------------------------------------------------
+    #[test]
+    fn window_ride_fails_when_closed() {
+        let gate = make_gate(300, 1800);
+        let now = Instant::now();
+        let unix_now: u64 = 1_700_000_180;
+
+        let result = gate.check_or_open_at("sess4", OtpClass::Window, "", now, unix_now);
+        assert!(
+            matches!(result, Err(HlError::WriteLocked)),
+            "empty OTP with no window should return WriteLocked; got: {result:?}"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Test 5: idle TTL expiry re-locks (window_idle_ttl_expiry)
+    // Only the idle TTL fires — the absolute cap is set far in the future.
+    // -----------------------------------------------------------------------
+    #[test]
+    fn window_idle_ttl_expiry() {
+        // idle_ttl = 5s, absolute_cap = 1800s (cap won't fire in this test).
+        let gate = make_gate(5, 1800);
+        let now = Instant::now();
+        let unix_now: u64 = 1_700_000_240;
+        let otp = code_at(&gate, unix_now);
+
+        // Open the window.
+        gate.check_or_open_at("sess5", OtpClass::Window, &otp, now, unix_now)
+            .expect("window open should succeed");
+
+        // Advance time past the idle TTL (6s > 5s idle), but well within the
+        // absolute cap (6s << 1800s) — only the idle path fires.
+        let now_expired = now + Duration::from_secs(6);
+        let unix_now_expired = unix_now + 6;
+
+        let result =
+            gate.check_or_open_at("sess5", OtpClass::Window, "", now_expired, unix_now_expired);
+        assert!(
+            matches!(result, Err(HlError::WriteLocked)),
+            "window should be WriteLocked after idle TTL expiry; got: {result:?}"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Test 6: absolute cap expiry re-locks (window_absolute_cap_expiry)
+    // Only the absolute cap fires — idle TTL is set far in the future.
+    // -----------------------------------------------------------------------
+    #[test]
+    fn window_absolute_cap_expiry() {
+        // idle_ttl = 1800s (won't fire), absolute_cap = 5s.
+        let gate = make_gate(1800, 5);
+        let now = Instant::now();
+        let unix_now: u64 = 1_700_000_300;
+        let otp = code_at(&gate, unix_now);
+
+        // Open the window.
+        gate.check_or_open_at("sess6", OtpClass::Window, &otp, now, unix_now)
+            .expect("window open should succeed");
+
+        // Advance time past the absolute cap (6s > 5s cap), but idle TTL would
+        // not have fired (6s << 1800s idle) — only the cap path fires.
+        let now_expired = now + Duration::from_secs(6);
+        let unix_now_expired = unix_now + 6;
+
+        let result =
+            gate.check_or_open_at("sess6", OtpClass::Window, "", now_expired, unix_now_expired);
+        assert!(
+            matches!(result, Err(HlError::WriteLocked)),
+            "window should be WriteLocked after absolute cap expiry; got: {result:?}"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Test 7: fresh class always requires OTP, even with open window
+    // -----------------------------------------------------------------------
+    #[test]
+    fn fresh_requires_otp_with_open_window() {
+        let gate = make_gate(300, 1800);
+        let now = Instant::now();
+        let unix_now: u64 = 1_700_000_360;
+        let otp = code_at(&gate, unix_now);
+
+        // Open a window via a window-class op.
+        gate.check_or_open_at("sess7", OtpClass::Window, &otp, now, unix_now)
+            .expect("window-class open should succeed");
+
+        // Fresh op with empty OTP must fail even though a window is open.
+        let now2 = now + Duration::from_secs(1);
+        let unix_now2 = unix_now + 1;
+
+        let result = gate.check_or_open_at("sess7", OtpClass::Fresh, "", now2, unix_now2);
+        assert!(
+            matches!(result, Err(HlError::WriteLocked)),
+            "fresh op with empty OTP should return WriteLocked even with open window; got: {result:?}"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Test 8: invalid OTP code is rejected
+    // -----------------------------------------------------------------------
+    #[test]
+    fn invalid_otp_rejected() {
+        let gate = make_gate(300, 1800);
+        let now = Instant::now();
+        let unix_now: u64 = 1_700_000_420;
+
+        let result = gate.check_or_open_at("sess8", OtpClass::Window, "000000", now, unix_now);
+        assert!(
+            matches!(result, Err(HlError::InvalidOtp)),
+            "invalid OTP should return InvalidOtp; got: {result:?}"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Test 9: replayed OTP is rejected (replayed_otp_rejected)
+    //
+    // Non-vacuous: this test would pass on the first call and only fail on the
+    // second if the consumed-set were present.  If consumed-set were removed,
+    // both calls would return Ok(()), and the second assertion would fail.
+    // -----------------------------------------------------------------------
+    #[test]
+    fn replayed_otp_rejected() {
+        let gate = make_gate(300, 1800);
+        let now = Instant::now();
+        let unix_now: u64 = 1_700_000_480;
+        let otp = code_at(&gate, unix_now);
+
+        // First use — should succeed.
+        gate.check_or_open_at("sess9a", OtpClass::Window, &otp, now, unix_now)
+            .expect("first use of OTP should succeed");
+
+        // Second use of SAME code at SAME timestamp — should be rejected.
+        // Use a different session_id to prove the consumed-set is global, not
+        // per-session (the key is step/code, independent of session).
+        let result = gate.check_or_open_at("sess9b", OtpClass::Window, &otp, now, unix_now);
+        assert!(
+            matches!(result, Err(HlError::InvalidOtp)),
+            "replayed OTP should return InvalidOtp; got: {result:?}"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Test 10: fresh op with valid OTP refreshes last_write of existing window
+    //          (fresh_valid_refreshes_window_last_write)
+    // -----------------------------------------------------------------------
+    #[test]
+    fn fresh_valid_refreshes_window_last_write() {
+        let gate = make_gate(300, 1800);
+        let now = Instant::now();
+        let unix_now: u64 = 1_700_000_540;
+        let otp1 = code_at(&gate, unix_now);
+
+        // Open the window via a window-class op.
+        gate.check_or_open_at("sess10", OtpClass::Window, &otp1, now, unix_now)
+            .expect("window open should succeed");
+
+        // Read the opened_at and cap_deadline to verify they do NOT change.
+        let (opened_at_before, cap_deadline_before) = {
+            let sessions = gate.sessions.lock().unwrap();
+            let w = sessions.get("sess10").expect("window should exist");
+            (w.opened_at, w.cap_deadline)
+        };
+
+        // Advance time by 60s (one TOTP step) so we get a different code.
+        let now2 = now + Duration::from_secs(60);
+        let unix_now2 = unix_now + 60;
+        let otp2 = code_at(&gate, unix_now2);
+
+        // Fresh op with valid OTP.
+        gate.check_or_open_at("sess10", OtpClass::Fresh, &otp2, now2, unix_now2)
+            .expect("fresh op with valid OTP should succeed");
+
+        // last_write must have advanced; opened_at and cap_deadline must not change.
+        let sessions = gate.sessions.lock().unwrap();
+        let w = sessions.get("sess10").expect("window should still exist");
+        assert_eq!(
+            w.opened_at, opened_at_before,
+            "opened_at must not change on fresh op"
+        );
+        assert_eq!(
+            w.cap_deadline, cap_deadline_before,
+            "cap_deadline must not change on fresh op"
+        );
+        assert!(
+            w.last_write >= now2,
+            "last_write should have been advanced to now2"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Test 11: consumed-set is pruned of stale entries
+    //
+    // Non-vacuous: if pruning were removed, the consumed set would grow forever
+    // and entries from past steps would accumulate.  This test verifies that
+    // entries older than (now_step - 2) are removed, and only the current
+    // entry is retained.
+    // -----------------------------------------------------------------------
+    #[test]
+    fn consumed_set_pruned() {
+        let gate = make_gate(300, 1800);
+
+        // Step 1: insert an old key manually (simulating a past consumed code).
+        let old_unix: u64 = 1_700_000_000; // step = 1_700_000_000 / 30 = 56_666_666
+        let old_step = old_unix / 30;
+        {
+            let mut consumed = gate.consumed.lock().unwrap();
+            consumed.insert(format!("{old_step}/111111"));
+        }
+
+        // Step 2: consume a code at a much later timestamp (old entry is stale).
+        // new_step - old_step must be > 2.  Use unix_now 300s later → step + 10.
+        let new_unix: u64 = old_unix + 300; // step = old_step + 10
+        let new_step = new_unix / 30;
+        assert!(
+            new_step > old_step + 2,
+            "sanity: new step must be more than 2 ahead of old step"
+        );
+
+        let now = Instant::now();
+        let otp = code_at(&gate, new_unix);
+
+        gate.check_or_open_at("sess11", OtpClass::Window, &otp, now, new_unix)
+            .expect("fresh code at new timestamp should succeed");
+
+        // Old entry must be pruned; new entry must be present.
+        let consumed = gate.consumed.lock().unwrap();
+        let old_key = format!("{old_step}/111111");
+        let new_key = format!("{new_step}/{otp}");
+
+        assert!(
+            !consumed.contains(&old_key),
+            "old consumed entry should have been pruned"
+        );
+        assert!(
+            consumed.contains(&new_key),
+            "new consumed entry should be present"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Test 13: window_remaining returns ~idle_ttl right after open
+    //          and None when no window exists.
+    // -----------------------------------------------------------------------
+    #[test]
+    fn window_remaining_after_open() {
+        let idle_ttl_secs: u64 = 300;
+        let gate = make_gate(idle_ttl_secs, 1800);
+        let now = Instant::now();
+        let unix_now: u64 = 1_700_000_600;
+        let otp = code_at(&gate, unix_now);
+
+        // No window yet → None.
+        assert!(
+            gate.window_remaining("sess_rem", now).is_none(),
+            "window_remaining should be None before window is opened"
+        );
+
+        // Open the window.
+        gate.check_or_open_at("sess_rem", OtpClass::Window, &otp, now, unix_now)
+            .expect("window open should succeed");
+
+        // Remaining should be approximately idle_ttl (within ±1s rounding).
+        let remaining = gate
+            .window_remaining("sess_rem", now)
+            .expect("window_remaining should be Some after open");
+        assert!(
+            remaining <= Duration::from_secs(idle_ttl_secs),
+            "remaining must not exceed idle_ttl; got: {remaining:?}"
+        );
+        assert!(
+            remaining >= Duration::from_secs(idle_ttl_secs - 1),
+            "remaining should be close to idle_ttl; got: {remaining:?}"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Test 14: window_remaining returns None when window has expired
+    // -----------------------------------------------------------------------
+    #[test]
+    fn window_remaining_after_expiry() {
+        let gate = make_gate(5, 1800); // idle_ttl = 5s
+        let now = Instant::now();
+        let unix_now: u64 = 1_700_000_660;
+        let otp = code_at(&gate, unix_now);
+
+        gate.check_or_open_at("sess_exp", OtpClass::Window, &otp, now, unix_now)
+            .expect("window open should succeed");
+
+        // Advance past idle TTL.
+        let now_expired = now + Duration::from_secs(6);
+        let remaining = gate.window_remaining("sess_exp", now_expired);
+        assert!(
+            remaining.is_none(),
+            "window_remaining should be None after idle TTL expiry; got: {remaining:?}"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Test 12: cross-step replay is rejected
+    //
+    // A code used at step N must be rejected when replayed 31s later (step N+1),
+    // even though totp-rs's skew=1 window would otherwise accept it at N+1.
+    // This proves Fix 1 (inserting all three candidate-step keys on consume)
+    // closes the cross-step replay window.
+    // -----------------------------------------------------------------------
+    #[test]
+    fn replayed_otp_rejected_at_later_step() {
+        let gate = make_gate(300, 1800);
+        let now = Instant::now();
+        let unix_now: u64 = 1_700_000_480; // some step N boundary-ish
+
+        let otp = code_at(&gate, unix_now);
+
+        // First use at step N.
+        gate.check_or_open_at("sess_a", OtpClass::Window, &otp, now, unix_now)
+            .expect("first use should succeed");
+
+        // Replay 31s later — now within step N+1, still accepted by check(),
+        // but the consumed-set MUST reject it.
+        let result = gate.check_or_open_at(
+            "sess_b",
+            OtpClass::Window,
+            &otp,
+            now + Duration::from_secs(31),
+            unix_now + 31,
+        );
+        assert!(
+            matches!(result, Err(HlError::InvalidOtp)),
+            "cross-step replay must be rejected; got: {result:?}"
+        );
+    }
+}

@@ -1,0 +1,60 @@
+# VM Integration Test Infrastructure
+#
+# Two containers sharing a named volume:
+# - deployer: the built deployer image, tests exec deployments here
+# - ci-test: runs integration tests, has docker socket to exec into deployer
+#
+# The shared volume (ci-workspace-${VM_NAMESPACE}) contains:
+# - Full repo checkout (including fixtures) - populated by vm-test.sh
+# - SSH keys at .vm_ssh_keys/
+#
+# Lifecycle (managed by vm-test.sh):
+#   1. compose down -v (stop containers, remove volumes)
+#   2. create fresh namespaced volume and copy workspace files via tar
+#   3. compose up -d deployer (start long-running deployer)
+#   4. compose run ci-test (run tests)
+#   5. compose down -v (cleanup containers and volumes)
+#
+# For local development, use docker-compose.vm-test.local.yml override
+# which replaces the named volume with bind mounts.
+#
+# Environment variables:
+#   DEPLOYER_IMAGE: The deployer image to test (required)
+#   VM_NAMESPACE: Namespace for isolation (required, e.g., "ci-12345" or "local")
+#   VM_GUEST_ADDR, VM_GUEST_PORT, VM_GUEST_USER: VM connection info
+
+services:
+  deployer:
+    image: ${DEPLOYER_IMAGE:?DEPLOYER_IMAGE is required}
+    # Container name is namespaced to allow parallel CI + local runs
+    container_name: deployer-test-${VM_NAMESPACE:?VM_NAMESPACE is required}
+    volumes:
+      - ci-workspace:/deploy:ro
+    command: ["tail", "-f", "/dev/null"]
+    environment:
+      # SHA of the last successfully deployed commit. Used by homelab-deploy
+      # to compute the diff window (which projects changed since last deploy).
+      # Resolved from the Gitea API before compose-up; left empty on first run.
+      - DEPLOY_PREV_SHA=${DEPLOY_PREV_SHA:-}
+
+  ci-test:
+    image: git.example.org/stonefish/homelab-deployer/ci-test:latest
+    # Container name is namespaced to allow parallel CI + local runs
+    container_name: ci-test-${VM_NAMESPACE}
+    volumes:
+      - ci-workspace:/workspace
+      - /var/run/docker.sock:/var/run/docker.sock
+    working_dir: /workspace
+    environment:
+      - VM_GUEST_ADDR=${VM_GUEST_ADDR:-localhost}
+      - VM_GUEST_PORT=${VM_GUEST_PORT:-2222}
+      - VM_GUEST_USER=${VM_GUEST_USER:-deploy}
+      - VM_GUEST_SSH_KEY=/workspace/.vm_ssh_keys/id_ed25519
+      # Pass namespace to test code so it knows the deployer container name
+      - VM_NAMESPACE=${VM_NAMESPACE}
+
+volumes:
+  ci-workspace:
+    # Namespaced volume created by vm-test.sh: ci-workspace-${VM_NAMESPACE}
+    name: ci-workspace-${VM_NAMESPACE}
+    external: true

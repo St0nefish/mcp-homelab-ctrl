@@ -1,0 +1,1063 @@
+//! SshPush: async file-push layer wrapping `hlctl_core::ssh::SshRunner`.
+//!
+//! Provides rsync-based directory sync, atomic remote file writes, directory
+//! preparation, ownership application, and per-file permission application.
+//!
+//! Ported from `staging/homelab-deployer/src/ssh.rs` (the file-push half,
+//! approximately lines 469–798).  The sync deployer's `CommandRunner` is
+//! replaced by the async `SshRunner` trait from `hlctl-core`.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use hlctl_core::ssh::{SshRunner, shell_quote};
+
+use crate::config::FilePermissionConfig;
+use crate::error::DeployError;
+
+// ---------------------------------------------------------------------------
+// SshPush
+// ---------------------------------------------------------------------------
+
+/// Async file-push helper that wraps an `Arc<dyn SshRunner>`.
+///
+/// The `runner` is used for all remote commands (`run_remote` / `run_remote_with_stdin`).
+/// The connection parameters (`host`, `user`, `port`, `identity_file`,
+/// `strict_host_checking`) are stored separately so that the rsync subprocess
+/// can construct its own `-e ssh` transport string — rsync is a LOCAL process
+/// that needs these params to set up the SSH tunnel itself.
+pub struct SshPush {
+    pub runner: Arc<dyn SshRunner>,
+    pub host: String,
+    pub user: String,
+    pub port: Option<u16>,
+    pub identity_file: Option<PathBuf>,
+    pub strict_host_checking: bool,
+}
+
+impl SshPush {
+    pub fn new(
+        runner: Arc<dyn SshRunner>,
+        host: impl Into<String>,
+        user: impl Into<String>,
+        port: Option<u16>,
+        identity_file: Option<PathBuf>,
+        strict_host_checking: bool,
+    ) -> Self {
+        Self {
+            runner,
+            host: host.into(),
+            user: user.into(),
+            port,
+            identity_file,
+            strict_host_checking,
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // rsync
+    // -------------------------------------------------------------------------
+
+    /// Rsync `src` to `dst` on the remote host.
+    ///
+    /// Spawns a local `rsync` process using a standalone `-e ssh` string built
+    /// from `host`/`user`/`port`/`identity_file`/`strict_host_checking`.
+    ///
+    /// Note on ControlMaster: the `SshRunner`'s ControlMaster socket is not
+    /// accessible from this layer, so rsync uses a standalone SSH transport
+    /// instead.  When `SystemSshRunner` opens its own multiplexed connection for
+    /// `run_remote` calls, rsync's separate `ssh` invocation will negotiate
+    /// a fresh connection.  Connection-sharing via ControlMaster could be added
+    /// in a later wave by exposing the socket path through `SshRunner`.
+    /// Heartbeat progress is applied by the caller (deployment.rs), not inside `rsync`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn rsync(
+        &self,
+        src: &Path,
+        dst: &Path,
+        exclude: &[&str],
+        dir_mode: &str,
+        file_mode: &str,
+        owner: Option<&str>,
+        group: Option<&str>,
+    ) -> Result<(), DeployError> {
+        tracing::info!(
+            host = %self.host,
+            src = %src.display(),
+            dst = %dst.display(),
+            "rsync: syncing files"
+        );
+
+        let args = build_rsync_args(
+            src,
+            dst,
+            exclude,
+            dir_mode,
+            file_mode,
+            owner,
+            group,
+            &self.host,
+            &self.user,
+            self.port,
+            self.identity_file.as_deref(),
+            self.strict_host_checking,
+        )?;
+
+        let output = tokio::process::Command::new("rsync")
+            .args(&args[1..]) // args[0] is "rsync" (program name placeholder)
+            .output()
+            .await
+            .map_err(|e| DeployError::Ssh(format!("failed to spawn rsync: {e}")))?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let code = output.status.code().unwrap_or(1);
+            return Err(DeployError::Ssh(format!(
+                "rsync failed with exit code {code}: {stderr}"
+            )));
+        }
+
+        tracing::info!(host = %self.host, "rsync: files synced successfully");
+        Ok(())
+    }
+
+    // -------------------------------------------------------------------------
+    // write_remote_file
+    // -------------------------------------------------------------------------
+
+    /// Atomically write `content` to `remote_path` on the remote host with the
+    /// given octal `mode`.
+    ///
+    /// Uses `sudo install -m <mode> /dev/stdin <path>` so the file is created
+    /// with the target permissions in a single atomic operation (no TOCTOU race
+    /// between write and chmod).  Mirrors deployer's ssh.rs:636 pattern (#72).
+    pub async fn write_remote_file(
+        &self,
+        content: &[u8],
+        remote_path: &str,
+        mode: u32,
+    ) -> Result<(), DeployError> {
+        let mode_str = format!("{mode:o}");
+
+        // Validate that mode_str is octal-only (defense-in-depth; mode is u32
+        // so this is essentially always true, but makes the invariant explicit).
+        if !mode_str.bytes().all(|b| b.is_ascii_digit() && b < b'8') {
+            return Err(DeployError::Ssh(format!(
+                "write_remote_file: invalid octal mode string: {mode_str}"
+            )));
+        }
+
+        let path_quoted = shell_quote(remote_path)?;
+
+        // #72: atomic create-with-mode via `install`, avoiding the TOCTOU
+        // window of the old `cat > path && chmod mode path` two-step.
+        // Targets are deploy-user-owned (prepare_directory chowns them);
+        // no sudo — sudo would root-own .env/override and break reads.
+        // The root-owned lock meta.json is written separately in hlctl-core::lock.
+        let remote_cmd = format!("install -m {mode_str} /dev/stdin {path_quoted}");
+
+        tracing::debug!(
+            host = %self.host,
+            remote_path,
+            mode = mode_str,
+            "write_remote_file"
+        );
+
+        let out = self
+            .runner
+            .run_remote_with_stdin(&self.host, &self.user, &remote_cmd, content)
+            .await?;
+
+        if out.exit_code != 0 {
+            return Err(DeployError::Ssh(format!(
+                "remote file write failed on {}: exit {}\nstderr: {}",
+                self.host, out.exit_code, out.stderr
+            )));
+        }
+
+        Ok(())
+    }
+
+    // -------------------------------------------------------------------------
+    // prepare_directory
+    // -------------------------------------------------------------------------
+
+    /// Ensure `path` exists on the remote with `owner:group` and optional `mode`.
+    ///
+    /// If the directory already exists, logs any ownership/mode mismatches and
+    /// returns `Ok(false)`.  If it does not exist, creates it with `sudo mkdir -p`
+    /// and sets ownership/mode, returning `Ok(true)`.
+    ///
+    /// Exit code 255 from the stat probe is reclassified as a connection error so
+    /// callers see a diagnostic error instead of silently falling through to a
+    /// confusing "mkdir failed" message.  Mirrors deployer's ssh.rs:713.
+    pub async fn prepare_directory(
+        &self,
+        path: &str,
+        owner: &str,
+        group: &str,
+        mode: Option<&str>,
+    ) -> Result<bool, DeployError> {
+        let path_quoted = shell_quote(path)?;
+
+        let check_cmd = format!("stat -c '%U\\t%G\\t%a' {path_quoted} 2>/dev/null");
+
+        match self
+            .runner
+            .run_remote(&self.host, &self.user, &check_cmd)
+            .await
+        {
+            Ok(stat_out) => {
+                let trimmed = stat_out.stdout.trim();
+                let parts: Vec<&str> = trimmed.split('\t').collect();
+                if parts.len() == 3 {
+                    let (current_owner, current_group, current_mode) =
+                        (parts[0], parts[1], parts[2]);
+
+                    if current_owner != owner {
+                        tracing::warn!(
+                            path,
+                            current_owner,
+                            configured_owner = owner,
+                            "prepare_directory: owner mismatch"
+                        );
+                    }
+                    if current_group != group {
+                        tracing::warn!(
+                            path,
+                            current_group,
+                            configured_group = group,
+                            "prepare_directory: group mismatch"
+                        );
+                    }
+                    if let Some(m) = mode
+                        && current_mode != m
+                    {
+                        tracing::warn!(
+                            path,
+                            current_mode,
+                            configured_mode = m,
+                            "prepare_directory: mode mismatch"
+                        );
+                    }
+
+                    tracing::info!(
+                        path,
+                        owner = current_owner,
+                        group = current_group,
+                        "prepare_directory: directory already exists"
+                    );
+                    return Ok(false);
+                }
+                // stat output not parseable — fall through to create
+            }
+            Err(hlctl_core::error::SshError::Connection { .. }) => {
+                // Exit 255 from a probe run: reclassify as a connection error
+                // so callers get a clear diagnostic.
+                return Err(DeployError::Ssh(format!(
+                    "prepare_directory: connection failed to {} while probing {path}",
+                    self.host
+                )));
+            }
+            Err(_e) => {
+                // Non-zero exit (directory does not exist) or other error:
+                // fall through to create the directory.
+            }
+        }
+
+        // Create directory
+        tracing::info!(path, host = %self.host, "prepare_directory: creating directory");
+
+        let owner_quoted = shell_quote(owner)?;
+        let group_quoted = shell_quote(group)?;
+        let mut mkdir_cmd = format!(
+            "sudo mkdir -p {path_quoted} && sudo chown {owner_quoted}:{group_quoted} {path_quoted}"
+        );
+
+        if let Some(m) = mode {
+            let mode_quoted = shell_quote(m)?;
+            mkdir_cmd.push_str(&format!(" && sudo chmod {mode_quoted} {path_quoted}"));
+        }
+
+        let out = self
+            .runner
+            .run_remote(&self.host, &self.user, &mkdir_cmd)
+            .await?;
+
+        if out.exit_code != 0 {
+            return Err(DeployError::Ssh(format!(
+                "prepare_directory: mkdir failed on {}: exit {}\nstderr: {}",
+                self.host, out.exit_code, out.stderr
+            )));
+        }
+
+        let mode_str = mode.map(|m| format!(", mode {m}")).unwrap_or_default();
+        tracing::info!(path, owner, group, "prepare_directory: created{mode_str}");
+        Ok(true)
+    }
+
+    // -------------------------------------------------------------------------
+    // apply_ownership
+    // -------------------------------------------------------------------------
+
+    /// Apply `owner:group` ownership to `path` on the remote.
+    ///
+    /// When `recursive` is `true`, passes `-R` to `chown`.
+    /// Mirrors deployer's ssh.rs:589.
+    pub async fn apply_ownership(
+        &self,
+        path: &str,
+        owner: &str,
+        group: &str,
+        recursive: bool,
+    ) -> Result<(), DeployError> {
+        let path_quoted = shell_quote(path)?;
+        let owner_quoted = shell_quote(owner)?;
+        let group_quoted = shell_quote(group)?;
+        let r_flag = if recursive { "-R " } else { "" };
+        let cmd = format!("sudo chown {r_flag}{owner_quoted}:{group_quoted} {path_quoted}");
+
+        let out = self.runner.run_remote(&self.host, &self.user, &cmd).await?;
+
+        if out.exit_code != 0 {
+            return Err(DeployError::Ssh(format!(
+                "apply_ownership: chown failed on {}: exit {}\nstderr: {}",
+                self.host, out.exit_code, out.stderr
+            )));
+        }
+        Ok(())
+    }
+
+    // -------------------------------------------------------------------------
+    // apply_file_permissions
+    // -------------------------------------------------------------------------
+
+    /// Apply per-file ownership and mode overrides under `base_path`.
+    ///
+    /// Iterates `file_configs` and issues `sudo chown` / `sudo chmod` for each
+    /// entry that specifies an owner/group or mode.
+    /// Mirrors deployer's ssh.rs:605.
+    pub async fn apply_file_permissions(
+        &self,
+        base_path: &str,
+        file_configs: &[FilePermissionConfig],
+    ) -> Result<(), DeployError> {
+        for fc in file_configs {
+            let full_path = format!("{base_path}/{}", fc.path);
+            let path_quoted = shell_quote(&full_path)?;
+
+            // chown if owner or group specified
+            let owner_str = fc.owner.as_deref().unwrap_or("");
+            let group_str = fc.group.as_deref().unwrap_or("");
+            if !owner_str.is_empty() || !group_str.is_empty() {
+                let ownership = if group_str.is_empty() {
+                    owner_str.to_string()
+                } else {
+                    format!("{owner_str}:{group_str}")
+                };
+                let ownership_quoted = shell_quote(&ownership)?;
+                let cmd = format!("sudo chown {ownership_quoted} {path_quoted}");
+                let out = self.runner.run_remote(&self.host, &self.user, &cmd).await?;
+                if out.exit_code != 0 {
+                    return Err(DeployError::Ssh(format!(
+                        "apply_file_permissions: chown failed on {}: exit {}\nstderr: {}",
+                        self.host, out.exit_code, out.stderr
+                    )));
+                }
+            }
+
+            // chmod if mode specified
+            if let Some(ref m) = fc.mode {
+                let mode_quoted = shell_quote(m)?;
+                let cmd = format!("sudo chmod {mode_quoted} {path_quoted}");
+                let out = self.runner.run_remote(&self.host, &self.user, &cmd).await?;
+                if out.exit_code != 0 {
+                    return Err(DeployError::Ssh(format!(
+                        "apply_file_permissions: chmod failed on {}: exit {}\nstderr: {}",
+                        self.host, out.exit_code, out.stderr
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// build_rsync_args — private, testable
+// ---------------------------------------------------------------------------
+
+/// Build the rsync argument vector (including the program name at index 0).
+///
+/// This is factored out so unit tests can assert argument construction without
+/// spawning an actual rsync process.
+///
+/// SSH transport approach: a standalone `-e "ssh <opts>"` string is built from
+/// the connection parameters.  ControlMaster socket sharing with the `SshRunner`
+/// is NOT used here because the runner's socket path is internal to
+/// `SystemSshRunner` and not exposed through the `SshRunner` trait.  This means
+/// rsync opens a fresh TCP connection rather than reusing the multiplexed
+/// control socket from `run_remote` calls.  A future wave can expose the socket
+/// path via the trait if connection-sharing becomes desirable.
+///
+/// Shell-quoting: each SSH option value is individually shell-quoted via `shlex`
+/// so that values with spaces (e.g. a ControlPath with spaces, an identity file
+/// path with spaces) do not break rsync's `-e` parsing.  A null byte in any
+/// value causes the function to return `Err`.  Port is a `u16` (1–5 ASCII
+/// digits only) and is NOT separately quoted.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_rsync_args(
+    src: &Path,
+    dst: &Path,
+    exclude: &[&str],
+    dir_mode: &str,
+    file_mode: &str,
+    owner: Option<&str>,
+    group: Option<&str>,
+    host: &str,
+    user: &str,
+    port: Option<u16>,
+    identity_file: Option<&Path>,
+    strict_host_checking: bool,
+) -> Result<Vec<String>, DeployError> {
+    // Build the -e ssh transport string.
+    let mut ssh_parts: Vec<String> = Vec::new();
+
+    if let Some(p) = port {
+        ssh_parts.push("-p".to_string());
+        ssh_parts.push(p.to_string()); // u16 — no shell metacharacters possible
+    }
+
+    if let Some(key) = identity_file {
+        ssh_parts.push("-i".to_string());
+        let key_str = key
+            .to_str()
+            .ok_or_else(|| DeployError::Ssh("identity_file path is not valid UTF-8".to_string()))?;
+        ssh_parts.push(shell_quote(key_str)?);
+    }
+
+    if !strict_host_checking {
+        ssh_parts.push("-o".to_string());
+        ssh_parts.push(shell_quote("StrictHostKeyChecking=accept-new")?);
+    }
+
+    // Match the defaults from hlctl-core::SshOpts (Default impl):
+    //   connect_timeout = 30, server_alive_interval = 15, server_alive_count_max = 3
+    // Without these, rsync to an unresponsive host hangs forever.
+    ssh_parts.push("-o".to_string());
+    ssh_parts.push(shell_quote("ConnectTimeout=30")?);
+    ssh_parts.push("-o".to_string());
+    ssh_parts.push(shell_quote("ServerAliveInterval=15")?);
+    ssh_parts.push("-o".to_string());
+    ssh_parts.push(shell_quote("ServerAliveCountMax=3")?);
+
+    let ssh_opts_str = if ssh_parts.is_empty() {
+        String::new()
+    } else {
+        format!(" {}", ssh_parts.join(" "))
+    };
+
+    let e_arg = format!("ssh{ssh_opts_str}");
+
+    let target = format!("{user}@{host}");
+
+    // Start building the arg list.  Index 0 is the program name placeholder.
+    let mut args: Vec<String> = vec!["rsync".to_string()];
+
+    args.push("-rl".to_string());
+    args.push("--checksum".to_string());
+    args.push(format!("--chmod=D{dir_mode},F{file_mode}"));
+    args.push("-e".to_string());
+    args.push(e_arg);
+
+    if owner.is_some() || group.is_some() {
+        args.push("--rsync-path=sudo rsync".to_string());
+        let ownership = format!("{}:{}", owner.unwrap_or(""), group.unwrap_or(""));
+        args.push(format!("--chown={ownership}"));
+    }
+
+    for pattern in exclude {
+        args.push("--exclude".to_string());
+        args.push(pattern.to_string());
+    }
+
+    args.push(format!("{}/", src.display()));
+    args.push(format!("{target}:{}/", dst.display()));
+
+    Ok(args)
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use hlctl_core::ssh::{MockSshRunner, SshOutput};
+
+    use super::*;
+    use crate::config::FilePermissionConfig;
+
+    fn make_push(runner: Arc<MockSshRunner>) -> SshPush {
+        SshPush::new(
+            runner,
+            "test-host",
+            "deploy",
+            Some(2222),
+            Some(PathBuf::from("/home/deploy/.ssh/id_ed25519")),
+            false, // strict_host_checking=false → adds StrictHostKeyChecking=accept-new
+        )
+    }
+
+    fn ok() -> std::result::Result<SshOutput, hlctl_core::error::SshError> {
+        Ok(SshOutput::ok(""))
+    }
+
+    // ── build_rsync_args ──────────────────────────────────────────────────────
+
+    #[test]
+    fn rsync_args_contains_program_name() {
+        let args = build_rsync_args(
+            Path::new("/src"),
+            Path::new("/dst"),
+            &[],
+            "755",
+            "644",
+            None,
+            None,
+            "host",
+            "user",
+            None,
+            None,
+            true,
+        )
+        .unwrap();
+        assert_eq!(args[0], "rsync");
+    }
+
+    #[test]
+    fn rsync_args_basic_flags() {
+        let args = build_rsync_args(
+            Path::new("/src"),
+            Path::new("/dst"),
+            &[],
+            "755",
+            "644",
+            None,
+            None,
+            "host",
+            "user",
+            None,
+            None,
+            true,
+        )
+        .unwrap();
+        assert!(args.contains(&"-rl".to_string()), "missing -rl: {args:?}");
+        assert!(
+            args.contains(&"--checksum".to_string()),
+            "missing --checksum: {args:?}"
+        );
+        assert!(args.contains(&"-e".to_string()), "missing -e: {args:?}");
+        assert!(
+            args.iter().any(|a| a.starts_with("--chmod=D755,F644")),
+            "missing --chmod: {args:?}"
+        );
+    }
+
+    #[test]
+    fn rsync_args_port_in_e_ssh() {
+        let args = build_rsync_args(
+            Path::new("/src"),
+            Path::new("/dst"),
+            &[],
+            "755",
+            "644",
+            None,
+            None,
+            "host",
+            "user",
+            Some(2222),
+            None,
+            true,
+        )
+        .unwrap();
+        let e_pos = args.iter().position(|a| a == "-e").expect("-e not found");
+        let ssh_arg = &args[e_pos + 1];
+        assert!(
+            ssh_arg.contains("-p") && ssh_arg.contains("2222"),
+            "-p 2222 not in ssh arg: {ssh_arg}"
+        );
+    }
+
+    #[test]
+    fn rsync_args_identity_file_in_e_ssh() {
+        let args = build_rsync_args(
+            Path::new("/src"),
+            Path::new("/dst"),
+            &[],
+            "755",
+            "644",
+            None,
+            None,
+            "host",
+            "user",
+            None,
+            Some(Path::new("/home/deploy/.ssh/id_ed25519")),
+            true,
+        )
+        .unwrap();
+        let e_pos = args.iter().position(|a| a == "-e").expect("-e not found");
+        let ssh_arg = &args[e_pos + 1];
+        assert!(
+            ssh_arg.contains("id_ed25519"),
+            "identity file not in ssh arg: {ssh_arg}"
+        );
+    }
+
+    #[test]
+    fn rsync_args_accept_new_when_not_strict() {
+        let args = build_rsync_args(
+            Path::new("/src"),
+            Path::new("/dst"),
+            &[],
+            "755",
+            "644",
+            None,
+            None,
+            "host",
+            "user",
+            None,
+            None,
+            false, // not strict
+        )
+        .unwrap();
+        let e_pos = args.iter().position(|a| a == "-e").expect("-e not found");
+        let ssh_arg = &args[e_pos + 1];
+        assert!(
+            ssh_arg.contains("accept-new"),
+            "StrictHostKeyChecking=accept-new not in ssh arg: {ssh_arg}"
+        );
+    }
+
+    #[test]
+    fn rsync_args_ssh_keepalive_options_present() {
+        // ConnectTimeout / ServerAliveInterval / ServerAliveCountMax must always
+        // appear in the -e ssh transport string so rsync does not hang forever
+        // when the remote host becomes unresponsive.  Values match the defaults
+        // from hlctl-core::SshOpts: connect_timeout=30, server_alive_interval=15,
+        // server_alive_count_max=3.
+        let args = build_rsync_args(
+            Path::new("/src"),
+            Path::new("/dst"),
+            &[],
+            "755",
+            "644",
+            None,
+            None,
+            "host",
+            "user",
+            None,
+            None,
+            true,
+        )
+        .unwrap();
+        let e_pos = args.iter().position(|a| a == "-e").expect("-e not found");
+        let ssh_arg = &args[e_pos + 1];
+        assert!(
+            ssh_arg.contains("ConnectTimeout=30"),
+            "ConnectTimeout=30 not in ssh arg: {ssh_arg}"
+        );
+        assert!(
+            ssh_arg.contains("ServerAliveInterval=15"),
+            "ServerAliveInterval=15 not in ssh arg: {ssh_arg}"
+        );
+        assert!(
+            ssh_arg.contains("ServerAliveCountMax=3"),
+            "ServerAliveCountMax=3 not in ssh arg: {ssh_arg}"
+        );
+    }
+
+    #[test]
+    fn rsync_args_owner_group_adds_sudo_rsync_and_chown() {
+        let args = build_rsync_args(
+            Path::new("/src"),
+            Path::new("/dst"),
+            &[],
+            "755",
+            "644",
+            Some("myuser"),
+            Some("mygroup"),
+            "host",
+            "user",
+            None,
+            None,
+            true,
+        )
+        .unwrap();
+        assert!(
+            args.contains(&"--rsync-path=sudo rsync".to_string()),
+            "--rsync-path=sudo rsync not found: {args:?}"
+        );
+        let chown = args
+            .iter()
+            .find(|a| a.starts_with("--chown="))
+            .expect("--chown= not found");
+        assert!(
+            chown.contains("myuser") && chown.contains("mygroup"),
+            "unexpected chown: {chown}"
+        );
+    }
+
+    #[test]
+    fn rsync_args_owner_only_chown_format() {
+        let args = build_rsync_args(
+            Path::new("/src"),
+            Path::new("/dst"),
+            &[],
+            "755",
+            "644",
+            Some("myuser"),
+            None,
+            "host",
+            "user",
+            None,
+            None,
+            true,
+        )
+        .unwrap();
+        let chown = args
+            .iter()
+            .find(|a| a.starts_with("--chown="))
+            .expect("--chown= not found");
+        assert!(chown.contains("myuser:"), "expected 'myuser:' in {chown}");
+    }
+
+    #[test]
+    fn rsync_args_no_owner_no_sudo_rsync_path() {
+        let args = build_rsync_args(
+            Path::new("/src"),
+            Path::new("/dst"),
+            &[],
+            "755",
+            "644",
+            None,
+            None,
+            "host",
+            "user",
+            None,
+            None,
+            true,
+        )
+        .unwrap();
+        assert!(
+            !args.iter().any(|a| a.starts_with("--rsync-path")),
+            "--rsync-path must not appear: {args:?}"
+        );
+    }
+
+    #[test]
+    fn rsync_args_excludes() {
+        let args = build_rsync_args(
+            Path::new("/src"),
+            Path::new("/dst"),
+            &["*.log", ".git"],
+            "755",
+            "644",
+            None,
+            None,
+            "host",
+            "user",
+            None,
+            None,
+            true,
+        )
+        .unwrap();
+        let excl: Vec<usize> = args
+            .iter()
+            .enumerate()
+            .filter_map(|(i, a)| if a == "--exclude" { Some(i) } else { None })
+            .collect();
+        assert_eq!(excl.len(), 2, "expected 2 --exclude flags: {args:?}");
+        assert_eq!(args[excl[0] + 1], "*.log");
+        assert_eq!(args[excl[1] + 1], ".git");
+    }
+
+    #[test]
+    fn rsync_args_src_dst_format() {
+        let args = build_rsync_args(
+            Path::new("/srv/app"),
+            Path::new("/opt/app"),
+            &[],
+            "755",
+            "644",
+            None,
+            None,
+            "myhost",
+            "deploy",
+            None,
+            None,
+            true,
+        )
+        .unwrap();
+        // Second-to-last arg: src trailing slash
+        let n = args.len();
+        assert_eq!(args[n - 2], "/srv/app/");
+        // Last arg: user@host:dst/
+        assert!(
+            args[n - 1].contains("myhost") && args[n - 1].ends_with("/opt/app/"),
+            "unexpected dst arg: {}",
+            args[n - 1]
+        );
+    }
+
+    // ── write_remote_file ─────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn write_remote_file_issues_install_command() {
+        let mock = Arc::new(MockSshRunner::new(vec![ok()]));
+        let push = make_push(Arc::clone(&mock));
+
+        push.write_remote_file(b"hello", "/etc/app/config.toml", 0o600)
+            .await
+            .unwrap();
+
+        let stdin_calls = mock.recorded_stdin_calls();
+        assert_eq!(
+            stdin_calls.len(),
+            1,
+            "expected 1 stdin call, got {}",
+            stdin_calls.len()
+        );
+        let (host, user, cmd, stdin) = &stdin_calls[0];
+        assert_eq!(host, "test-host");
+        assert_eq!(user, "deploy");
+        assert!(
+            cmd.contains("install -m 600") && !cmd.contains("sudo install"),
+            "command must contain 'install -m 600' without sudo: {cmd}"
+        );
+        assert!(
+            cmd.contains("/dev/stdin"),
+            "command must contain '/dev/stdin': {cmd}"
+        );
+        assert!(
+            cmd.contains("/etc/app/config.toml"),
+            "command must contain the target path: {cmd}"
+        );
+        assert_eq!(
+            stdin, b"hello",
+            "stdin must carry the file content: {stdin:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn write_remote_file_passes_content_as_stdin() {
+        let mock = Arc::new(MockSshRunner::new(vec![ok()]));
+        let push = make_push(Arc::clone(&mock));
+
+        let content = b"some content\nline2\n";
+        push.write_remote_file(content, "/tmp/file.txt", 0o644)
+            .await
+            .unwrap();
+
+        let stdin_calls = mock.recorded_stdin_calls();
+        let (_, _, _, stdin) = &stdin_calls[0];
+        assert_eq!(stdin.as_slice(), content);
+    }
+
+    // ── prepare_directory ─────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn prepare_directory_existing_returns_false() {
+        // stat returns "deploy\tdeploy\t755"
+        let mock = Arc::new(MockSshRunner::new(vec![Ok(SshOutput {
+            stdout: "deploy\tdeploy\t755".to_string(),
+            stderr: String::new(),
+            exit_code: 0,
+        })]));
+        let push = make_push(Arc::clone(&mock));
+
+        let created = push
+            .prepare_directory("/srv/app", "deploy", "deploy", Some("755"))
+            .await
+            .unwrap();
+        assert!(
+            !created,
+            "should return false when directory already exists"
+        );
+
+        let calls = mock.recorded_calls();
+        assert_eq!(calls.len(), 1, "expected 1 call (stat probe)");
+        let (_, _, cmd) = &calls[0];
+        assert!(
+            cmd.contains("stat"),
+            "first call must be a stat probe: {cmd}"
+        );
+    }
+
+    #[tokio::test]
+    async fn prepare_directory_missing_creates_and_returns_true() {
+        // stat fails (non-zero) → directory absent → mkdir/chown/chmod
+        let mock = Arc::new(MockSshRunner::new(vec![
+            // stat probe fails
+            Err(hlctl_core::error::SshError::Command {
+                message: "stat: not found".into(),
+                returncode: 1,
+                stderr: String::new(),
+            }),
+            // mkdir + chown + chmod succeeds
+            ok(),
+        ]));
+        let push = make_push(Arc::clone(&mock));
+
+        let created = push
+            .prepare_directory("/srv/newdir", "root", "root", Some("750"))
+            .await
+            .unwrap();
+        assert!(created, "should return true when directory is created");
+
+        let calls = mock.recorded_calls();
+        assert_eq!(calls.len(), 2, "expected 2 calls (stat + mkdir)");
+        let (_, _, mkdir_cmd) = &calls[1];
+        assert!(
+            mkdir_cmd.contains("mkdir -p"),
+            "second call must contain mkdir -p: {mkdir_cmd}"
+        );
+        assert!(
+            mkdir_cmd.contains("chown"),
+            "second call must contain chown: {mkdir_cmd}"
+        );
+        assert!(
+            mkdir_cmd.contains("chmod"),
+            "second call must contain chmod (mode was specified): {mkdir_cmd}"
+        );
+    }
+
+    #[tokio::test]
+    async fn prepare_directory_connection_error_propagates() {
+        let mock = Arc::new(MockSshRunner::new(vec![Err(
+            hlctl_core::error::SshError::Connection {
+                node: "test-host".into(),
+                message: "refused".into(),
+            },
+        )]));
+        let push = make_push(Arc::clone(&mock));
+
+        let result = push
+            .prepare_directory("/srv/app", "deploy", "deploy", None)
+            .await;
+        assert!(
+            result.is_err(),
+            "connection error on stat probe must propagate"
+        );
+        match result.unwrap_err() {
+            DeployError::Ssh(msg) => {
+                assert!(
+                    msg.contains("connection failed"),
+                    "error must mention connection failure: {msg}"
+                );
+            }
+            other => panic!("expected DeployError::Ssh, got {other:?}"),
+        }
+    }
+
+    // ── apply_ownership ───────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn apply_ownership_issues_chown_command() {
+        let mock = Arc::new(MockSshRunner::new(vec![ok()]));
+        let push = make_push(Arc::clone(&mock));
+
+        push.apply_ownership("/srv/app", "deploy", "docker", false)
+            .await
+            .unwrap();
+
+        let calls = mock.recorded_calls();
+        assert_eq!(calls.len(), 1);
+        let (_, _, cmd) = &calls[0];
+        assert!(cmd.contains("sudo chown"), "must contain sudo chown: {cmd}");
+        assert!(
+            cmd.contains("deploy:docker"),
+            "must contain owner:group: {cmd}"
+        );
+        assert!(
+            !cmd.contains("-R"),
+            "must NOT contain -R for non-recursive: {cmd}"
+        );
+    }
+
+    #[tokio::test]
+    async fn apply_ownership_recursive_adds_r_flag() {
+        let mock = Arc::new(MockSshRunner::new(vec![ok()]));
+        let push = make_push(Arc::clone(&mock));
+
+        push.apply_ownership("/srv/app", "deploy", "docker", true)
+            .await
+            .unwrap();
+
+        let calls = mock.recorded_calls();
+        let (_, _, cmd) = &calls[0];
+        assert!(cmd.contains("-R"), "recursive chown must contain -R: {cmd}");
+    }
+
+    // ── apply_file_permissions ────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn apply_file_permissions_issues_chown_and_chmod() {
+        let mock = Arc::new(MockSshRunner::new(vec![ok(), ok()]));
+        let push = make_push(Arc::clone(&mock));
+
+        let configs = vec![FilePermissionConfig {
+            path: "secrets/app.env".to_string(),
+            owner: Some("root".to_string()),
+            group: Some("docker".to_string()),
+            mode: Some("600".to_string()),
+        }];
+
+        push.apply_file_permissions("/srv/app", &configs)
+            .await
+            .unwrap();
+
+        let calls = mock.recorded_calls();
+        assert_eq!(calls.len(), 2, "expected chown + chmod calls: {calls:?}");
+        let (_, _, chown_cmd) = &calls[0];
+        assert!(
+            chown_cmd.contains("chown"),
+            "first call must be chown: {chown_cmd}"
+        );
+        let (_, _, chmod_cmd) = &calls[1];
+        assert!(
+            chmod_cmd.contains("chmod"),
+            "second call must be chmod: {chmod_cmd}"
+        );
+        assert!(
+            chmod_cmd.contains("600"),
+            "chmod must include the mode: {chmod_cmd}"
+        );
+    }
+
+    #[tokio::test]
+    async fn apply_file_permissions_no_mode_skips_chmod() {
+        let mock = Arc::new(MockSshRunner::new(vec![ok()]));
+        let push = make_push(Arc::clone(&mock));
+
+        let configs = vec![FilePermissionConfig {
+            path: "app.conf".to_string(),
+            owner: Some("deploy".to_string()),
+            group: None,
+            mode: None,
+        }];
+
+        push.apply_file_permissions("/srv/app", &configs)
+            .await
+            .unwrap();
+
+        let calls = mock.recorded_calls();
+        assert_eq!(
+            calls.len(),
+            1,
+            "only chown expected when no mode specified: {calls:?}"
+        );
+    }
+}

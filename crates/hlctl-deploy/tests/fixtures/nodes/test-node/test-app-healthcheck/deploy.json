@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "enabled": true,
+  "path": "/opt/homelab/deployments/test-app-healthcheck",
+  "directories": {
+    "paths": [
+      { "path": "/opt/homelab/deployments/test-app-healthcheck", "owner": "deploy", "group": "deploy" }
+    ]
+  },
+  "healthcheck": {
+    "type": "docker",
+    "timeout": 30,
+    "interval": 2
+  }
+}

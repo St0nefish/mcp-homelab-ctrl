@@ -1,0 +1,8 @@
+# This project has enabled=false and should NEVER be deployed.
+# If this service runs, it will exit with error.
+
+services:
+  shouldnt-run:
+    image: alpine:3.21
+    container_name: disabled-shouldnt-run
+    command: ["sh", "-c", "echo 'ERROR: disabled-app should not be deployed!'; exit 1"]

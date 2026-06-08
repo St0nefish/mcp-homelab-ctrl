@@ -1,0 +1,13 @@
+# Managed by homelab-deployer provisioning (provisioning/bootstrap.yml).
+# Do not edit by hand — overwritten on next bootstrap run.
+
+# All backends: file sync (rsync via --rsync-path=sudo rsync) + dir/ownership setup
+{{ deploy_user }} ALL=(root) NOPASSWD: {{ sudo_bin_paths.rsync }} *, {{ sudo_bin_paths.chown }} *, {{ sudo_bin_paths.chmod }} *, {{ sudo_bin_paths.mkdir }} *
+{% if 'zfs' in backends %}
+# ZFS backend
+{{ deploy_user }} ALL=(root) NOPASSWD: {{ sudo_bin_paths.zfs }} *
+{% endif %}
+{% if 'btrfs' in backends %}
+# Btrfs backend
+{{ deploy_user }} ALL=(root) NOPASSWD: {{ sudo_bin_paths.btrfs }} *, {{ sudo_bin_paths.mv }} *
+{% endif %}
