@@ -155,12 +155,20 @@ impl Healthcheck for CommandContainerHealthcheckRunner {
                     )));
                 }
                 Err(e) => {
+                    // Extract the returncode from the structured SshError *before*
+                    // converting to string so the exit code is not lost.
+                    let probe_code = match &e {
+                        hlctl_core::error::SshError::Command { returncode, .. } => {
+                            Some(*returncode)
+                        }
+                        _ => None,
+                    };
                     last_error = probe_stderr(&DeployError::Ssh(e.to_string()));
                     let de = DeployError::Ssh(e.to_string());
-                    let (out, err, code) = probe_evidence(&de);
+                    let (out, err, _code) = probe_evidence(&de);
                     last_probe_out = out.map(|s| truncate_bytes(&s, MAX_PROBE_BYTES));
                     last_probe_err = err.map(|s| truncate_bytes(&s, MAX_PROBE_BYTES));
-                    last_probe_code = code;
+                    last_probe_code = probe_code;
                     if attempt < retries - 1 {
                         output::log_info(&format!(
                             "Healthcheck attempt {}/{} failed, retrying in {}s...",
@@ -356,6 +364,36 @@ mod tests {
         assert!(
             result.evidence.is_none(),
             "evidence must be None on success"
+        );
+    }
+
+    /// Regression: a probe whose SSH runner returns `SshError::Command { returncode: 7, .. }`
+    /// must produce evidence with `exit_code == Some(7)` and `healthy == false`.
+    /// Prior to the fix the exit code was lost when `SshError` was converted to a plain
+    /// `DeployError::Ssh(String)`, leaving `exit_code: None` in the report evidence.
+    #[tokio::test]
+    async fn test_probe_exit_code_preserved_in_evidence() {
+        let mock = Arc::new(MockSshRunner::new(vec![Err(SshError::Command {
+            message: "command exited 7".to_string(),
+            returncode: 7,
+            stderr: "probe failed with code 7".to_string(),
+        })]));
+        let config = make_config("sh -c 'exit 7'", "app");
+        let runner = make_runner(Arc::clone(&mock), config);
+        let result = runner.check().await.unwrap();
+
+        assert!(
+            !result.healthy,
+            "probe with non-zero exit must be unhealthy"
+        );
+        let evidence = result
+            .evidence
+            .expect("evidence must be present when probe fails");
+        assert_eq!(
+            evidence.exit_code,
+            Some(7),
+            "evidence.exit_code must be Some(7), got: {:?}",
+            evidence.exit_code
         );
     }
 
