@@ -1,10 +1,10 @@
 name: CI
 
 # Gating strategy:
-#   PR gate = fmt + clippy + the full test suite. Cheap for this workspace —
-#   the integration tests (crates/hlctl-cli/tests, crates/hlctl-core/tests) are plain
-#   `cargo test`, no VM/QEMU harness like homelab-deployer needs. So the gate
-#   runs everything on every PR rather than splitting fast/full.
+#   PR gate = yaml-lint + fmt + clippy + cargo test --workspace + integration
+#   compile-check (no VM). Cheap for this workspace — unit tests are plain
+#   `cargo test`, no VM/QEMU harness needed for PRs. The integration compile-
+#   check catches a broken harness early without requiring the kvm runner.
 #
 #   On green, the auto-merge job rebases the PR onto master and merges it via
 #   the Gitea API (force_merge bypasses the "head behind base" check so
@@ -82,7 +82,7 @@ jobs:
           if [ -z "${CHANGED}" ]; then
             echo "source=true" >> "$GITHUB_OUTPUT"
             echo "Could not determine changed files — running checks to be safe"
-          elif echo "${CHANGED}" | grep -qE '^(crates/|Cargo\.(toml|lock)|Dockerfile|rustfmt\.toml)'; then
+          elif echo "${CHANGED}" | grep -qE '^(crates/|Cargo\.(toml|lock)|docker/|integration/|rustfmt\.toml)'; then
             echo "source=true" >> "$GITHUB_OUTPUT"
             echo "Source changes detected — will run fmt/clippy/tests"
           else
@@ -118,6 +118,15 @@ jobs:
       - name: Tests
         if: steps.changes.outputs.source == 'true'
         run: cargo test --workspace
+
+      # Compile-check the integration test harnesses without a VM.
+      # This ensures a broken test file fails the PR gate even though the full
+      # VM integration suite only runs on master (release.yaml). `--no-run`
+      # compiles the test binary but does not execute any tests.
+      - name: Integration harness compile-check (no VM)
+        if: steps.changes.outputs.source == 'true'
+        run: |
+          cargo test -p hlctl-deploy -p hlctl-mcp --test integration --no-run
 
   auto-merge:
     # Named auto-merge (not merge) to dodge a Gitea per-PR "skipped" state cache
