@@ -1,22 +1,5 @@
 name: Release
 
-# 7-stage release pipeline. Runs on every push to master that touches source,
-# images, or the integration harness.
-#
-# Stage summary:
-#   1. gate          — fmt + clippy + cargo test --workspace (ubuntu-latest)
-#   2. images        — build+push hlctl-mcp AND hlctl-deploy as :sha-<short> (ubuntu-latest)
-#   3. vm_integration — boot test VM, run deploy+MCP suites, teardown (self-hosted kvm)
-#   4-5.               (embed in vm_integration: deploy suite then MCP suite)
-#   6.                 (embed in vm_integration: if:always() teardown)
-#   7. publish       — promote images to :v<X.Y.Z>+:latest, cargo publish, git tag (ubuntu-latest)
-#
-# Versioning: the hlctl-mcp crate version is the source of truth.
-# Image tags: :sha-<short> (build), then :v<X.Y.Z> + :latest (publish after VM pass).
-# Git tag: v<X.Y.Z> pushed only when it doesn't already exist.
-#
-# Concurrency: never cancel a running release — publish + tag must complete.
-
 on:
   push:
     branches: [master]
@@ -27,6 +10,7 @@ on:
       - 'docker/**'
       - 'integration/**'
 
+# Never cancel running builds — publish + tag must complete
 concurrency:
   group: release
   cancel-in-progress: false
@@ -36,43 +20,22 @@ env:
   MCP_IMAGE: git.example.org/stonefish/hlctl-mcp
   DEPLOY_IMAGE: git.example.org/stonefish/hlctl-deploy
 
-# ──────────────────────────────────────────────────────────────────────────────
-# Stage 1: Unit gate — fmt + clippy + cargo test --workspace
-# ──────────────────────────────────────────────────────────────────────────────
 jobs:
-  gate:
+  # ─────────────────────────────────────────────────────────────────────────────
+  # Job 1: build — fmt + clippy + tests, compute version, build+push both
+  #         images as :sha-<short> only (no :latest until integration passes).
+  # ─────────────────────────────────────────────────────────────────────────────
+  build:
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.version.outputs.version }}
       short_sha: ${{ steps.version.outputs.short_sha }}
-
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
           fetch-tags: true
-
-      - name: Lint workflow YAML
-        # Keep this unconditional so a workflow-only push still satisfies the
-        # required status check. Uses the same pyyaml technique as ci.yaml.
-        shell: bash
-        run: |
-          python3 -c 'import yaml' 2>/dev/null || \
-            pip3 install --quiet --break-system-packages pyyaml 2>/dev/null || \
-            pip3 install --quiet --user pyyaml
-          python3 -c "
-          import sys, yaml
-          failed = False
-          for path in sys.argv[1:]:
-              try:
-                  yaml.safe_load(open(path))
-                  print('  OK:', path)
-              except yaml.YAMLError as e:
-                  print('  FAIL:', path, '-', e)
-                  failed = True
-          sys.exit(1 if failed else 0)
-          " .gitea/workflows/*.yaml
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -112,17 +75,6 @@ jobs:
           echo "short_sha=sha-${SHORT_SHA}" >> $GITHUB_OUTPUT
           echo "Version: v${VERSION} (sha-${SHORT_SHA})"
 
-# ──────────────────────────────────────────────────────────────────────────────
-# Stage 2: Build images — push ONLY :sha-<short> (no :latest yet)
-# ──────────────────────────────────────────────────────────────────────────────
-  images:
-    runs-on: ubuntu-latest
-    needs: gate
-
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
       - name: Set up buildx
         run: |
           docker buildx create --name ci-builder --driver docker-container --use 2>/dev/null || docker buildx use ci-builder
@@ -132,7 +84,6 @@ jobs:
           echo "${{ secrets.PACKAGE_REGISTRY_TOKEN }}" | docker login ${{ env.REGISTRY }} -u ${{ github.actor }} --password-stdin
 
       - name: Build and push hlctl-mcp (:sha-<short> only)
-        # :latest and :v<X.Y.Z> are promoted in the publish job after VM tests pass.
         run: |
           SHORT_SHA=$(echo "${{ github.sha }}" | cut -c1-7)
           docker buildx build \
@@ -140,13 +91,12 @@ jobs:
             --push \
             --cache-from type=registry,ref=${{ env.MCP_IMAGE }}:buildcache \
             --cache-to   type=registry,ref=${{ env.MCP_IMAGE }}:buildcache,mode=max \
+            --tag ${{ env.MCP_IMAGE }}:${{ steps.version.outputs.short_sha }} \
             --build-arg HLCTL_MCP_GIT_SHA=${SHORT_SHA} \
-            --tag ${{ env.MCP_IMAGE }}:${{ needs.gate.outputs.short_sha }} \
             --file docker/mcp/Dockerfile \
             .
 
       - name: Build and push hlctl-deploy (:sha-<short> only)
-        # :latest and :v<X.Y.Z> are promoted in the publish job after VM tests pass.
         run: |
           SHORT_SHA=$(echo "${{ github.sha }}" | cut -c1-7)
           docker buildx build \
@@ -154,67 +104,197 @@ jobs:
             --push \
             --cache-from type=registry,ref=${{ env.DEPLOY_IMAGE }}:buildcache \
             --cache-to   type=registry,ref=${{ env.DEPLOY_IMAGE }}:buildcache,mode=max \
+            --tag ${{ env.DEPLOY_IMAGE }}:${{ steps.version.outputs.short_sha }} \
             --build-arg HLCTL_DEPLOY_GIT_SHA=${SHORT_SHA} \
-            --tag ${{ env.DEPLOY_IMAGE }}:${{ needs.gate.outputs.short_sha }} \
             --file docker/deploy/Dockerfile \
             .
 
-# ──────────────────────────────────────────────────────────────────────────────
-# Stages 3–6: VM integration — boot → deploy tests → MCP tests → teardown
-#
-# RUNNER REQUIREMENT: this job must run on a self-hosted runner with the `kvm`
-# label. The runner host must have:
-#   - /dev/kvm accessible to the runner user (kvm group)
-#   - qemu-system-x86_64, qemu-img, cloud-localds installed
-#   - packer installed (https://developer.hashicorp.com/packer/install)
-#   - A pre-built base image in VM_IMAGE_DIR (run integration/vm-build-base.sh once)
-#   - VM_IMAGE_DIR and VM_RUN_DIR writable by the runner user
-#
-# Because the VM is booted locally on the runner host, the cargo test binaries
-# reach it via the QEMU user-mode port-forward on localhost — no SSH-to-charlie
-# gymnastics needed.
-#
-# Register the runner in Gitea with labels: self-hosted,kvm
-# ──────────────────────────────────────────────────────────────────────────────
-  vm_integration:
-    runs-on: [self-hosted, kvm]
-    needs: images
-    timeout-minutes: 45
+  # ─────────────────────────────────────────────────────────────────────────────
+  # Job 2: build-ci-test-image — rebuild only when integration/ci-test-image/
+  #         changes (mirrors deployer's git-diff check, path adjusted).
+  # ─────────────────────────────────────────────────────────────────────────────
+  build-ci-test-image:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
 
-    # Inherit the Gitea repo secrets/vars that vm-test.sh reads via its config
-    # cascade (vm.conf → vm.conf.local → env). The runner-local vm.conf.local
-    # sets VM_HOST_ADDR=localhost, VM_HOST_USER=<runner-user>, VM_IMAGE_DIR, and
-    # VM_RUN_DIR. We override VM_BRIDGE="" here (critical) and VM_NAMESPACE per
-    # run so concurrent runs don't collide on tap device names or run-ID files.
+      - name: Check if ci-test image needs rebuild
+        id: check
+        run: |
+          BASE="${{ github.event.before }}"
+          HEAD_SHA="${{ github.sha }}"
+          if [ "$BASE" = "0000000000000000000000000000000000000000" ] || [ -z "$BASE" ]; then
+            # First push or unknown base — rebuild unconditionally
+            echo "changed=true" >> $GITHUB_OUTPUT
+            echo "First push or unknown base — rebuilding ci-test image unconditionally"
+          elif git diff --name-only "$BASE" "$HEAD_SHA" -- 'integration/ci-test-image/' | grep -qE '^integration/ci-test-image/'; then
+            echo "changed=true" >> $GITHUB_OUTPUT
+            echo "CI test image files changed — will rebuild"
+          else
+            echo "changed=false" >> $GITHUB_OUTPUT
+            echo "CI test image files unchanged — skipping build"
+          fi
+
+      - name: Set up buildx
+        if: steps.check.outputs.changed == 'true'
+        run: |
+          docker buildx create --name ci-builder --driver docker-container --use 2>/dev/null || docker buildx use ci-builder
+
+      - name: Login to container registry
+        if: steps.check.outputs.changed == 'true'
+        run: |
+          echo "${{ secrets.PACKAGE_REGISTRY_TOKEN }}" | docker login ${{ env.REGISTRY }} -u ${{ github.actor }} --password-stdin
+
+      - name: Build and push ci-test image
+        if: steps.check.outputs.changed == 'true'
+        run: |
+          docker buildx build \
+            --builder ci-builder \
+            --push \
+            --cache-from type=registry,ref=${{ env.REGISTRY }}/stonefish/homelab-ctl/ci-test:buildcache \
+            --cache-to   type=registry,ref=${{ env.REGISTRY }}/stonefish/homelab-ctl/ci-test:buildcache,mode=max \
+            --tag ${{ env.REGISTRY }}/stonefish/homelab-ctl/ci-test:latest \
+            --file integration/ci-test-image/Dockerfile \
+            .
+
+  # ─────────────────────────────────────────────────────────────────────────────
+  # Job 3: build-vm-base-image — rebuild only when integration/packer/ changes;
+  #         SSHes to charlie and runs packer there (mirrors deployer exactly;
+  #         path adjusted from tests/integration/packer → integration/packer).
+  # ─────────────────────────────────────────────────────────────────────────────
+  build-vm-base-image:
+    runs-on: ubuntu-latest
     env:
-      VM_NAMESPACE: ci-${{ github.run_id }}
-      # user-mode networking only — bridge NIC gives the VM a second default
-      # route which breaks the SLIRP port-forward (connections complete but no
-      # data flows). See integration/README.md §"Why VM_BRIDGE='' in CI".
-      VM_BRIDGE: ""
-      VM_DEBUG: "1"
-      # vm.conf supplies: VM_HOST_ADDR=localhost, VM_HOST_USER, VM_IMAGE_DIR,
-      # VM_RUN_DIR. These are set in the runner-local vm.conf.local.
-      # Gitea repository variables (set in repo Settings → Actions → Variables):
+      VM_HOST_ADDR: ${{ vars.VM_HOST_ADDR || 'charlie.local.example.org' }}
+      VM_HOST_USER: ${{ vars.VM_HOST_USER || 'deployer' }}
+      VM_IMAGE_DIR: ${{ vars.VM_IMAGE_DIR }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Check if packer files changed
+        id: check
+        run: |
+          BASE="${{ github.event.before }}"
+          HEAD_SHA="${{ github.sha }}"
+          if [ "$BASE" = "0000000000000000000000000000000000000000" ] || [ -z "$BASE" ]; then
+            # First push or unknown base — rebuild unconditionally
+            echo "changed=true" >> $GITHUB_OUTPUT
+            echo "First push or unknown base — rebuilding VM base image unconditionally"
+          elif git diff --name-only "$BASE" "$HEAD_SHA" -- 'integration/packer/' | grep -qE '^integration/packer/'; then
+            echo "changed=true" >> $GITHUB_OUTPUT
+            echo "Packer files changed — will rebuild base image"
+          else
+            echo "changed=false" >> $GITHUB_OUTPUT
+            echo "Packer files unchanged — skipping build"
+          fi
+
+      - name: Setup SSH
+        if: steps.check.outputs.changed == 'true'
+        run: |
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          echo "$VM_HOST_SSH_KEY" > ~/.ssh/id_rsa
+          chmod 600 ~/.ssh/id_rsa
+          ssh-keyscan -H $VM_HOST_ADDR >> ~/.ssh/known_hosts
+        env:
+          VM_HOST_SSH_KEY: ${{ secrets.VM_HOST_SSH_KEY }}
+
+      - name: Calculate image version
+        if: steps.check.outputs.changed == 'true'
+        id: version
+        run: |
+          CURRENT=$(ssh ${VM_HOST_USER}@${VM_HOST_ADDR} \
+            "ls -1 ${VM_IMAGE_DIR}/base-ubuntu-zfs-*.qcow2 2>/dev/null | sed 's/.*base-ubuntu-zfs-//' | sed 's/.qcow2//' | sort -V | tail -1" || echo "0.1.0")
+          MAJOR=$(echo $CURRENT | cut -d. -f1)
+          MINOR=$(echo $CURRENT | cut -d. -f2)
+          PATCH=$(echo $CURRENT | cut -d. -f3)
+          NEW_VERSION="${MAJOR}.${MINOR}.$((PATCH + 1))"
+          echo "version=${NEW_VERSION}" >> $GITHUB_OUTPUT
+          echo "New base image version: ${NEW_VERSION}"
+
+      - name: Build base image with packer
+        if: steps.check.outputs.changed == 'true'
+        timeout-minutes: 30
+        shell: bash
+        run: |
+          set -euo pipefail
+          IMAGE_NAME="base-ubuntu-zfs-${{ steps.version.outputs.version }}"
+
+          BUILD_DIR=$(ssh ${VM_HOST_USER}@${VM_HOST_ADDR} "mktemp -d")
+          echo "BUILD_DIR=${BUILD_DIR}" >> $GITHUB_ENV
+
+          scp -r integration/packer/* ${VM_HOST_USER}@${VM_HOST_ADDR}:${BUILD_DIR}/
+
+          ssh ${VM_HOST_USER}@${VM_HOST_ADDR} bash -c "'
+            set -euo pipefail
+            cd ${BUILD_DIR}
+            packer init .
+            packer build \
+              -var output_directory=output \
+              -var image_name=${IMAGE_NAME} \
+              .
+            mv output/${IMAGE_NAME}.qcow2 ${VM_IMAGE_DIR}/
+          '"
+
+      - name: Cleanup build directory
+        if: always() && steps.check.outputs.changed == 'true'
+        run: |
+          ssh ${VM_HOST_USER}@${VM_HOST_ADDR} "rm -rf ${BUILD_DIR}" || true
+
+  # ─────────────────────────────────────────────────────────────────────────────
+  # Job 4: integration-tests — SSH to charlie, boot VM on br-ci0, run both
+  #         suites (deploy + MCP) via vm-test.sh + docker-compose, teardown.
+  #
+  # Allows build-vm-base-image to be SKIPPED (packer unchanged) but not FAILED.
+  # ─────────────────────────────────────────────────────────────────────────────
+  integration-tests:
+    runs-on: ubuntu-latest
+    needs: [build, build-ci-test-image, build-vm-base-image]
+    # Allow build-vm-base-image to be skipped (packer files unchanged) but not failed.
+    if: >-
+      ${{
+        needs.build.result == 'success' &&
+        needs.build-ci-test-image.result != 'failure' &&
+        needs.build-vm-base-image.result != 'failure' &&
+        !cancelled()
+      }}
+    env:
+      VM_HOST_ADDR: ${{ vars.VM_HOST_ADDR || 'charlie.local.example.org' }}
+      VM_HOST_USER: ${{ vars.VM_HOST_USER || 'deployer' }}
       VM_IMAGE_DIR: ${{ vars.VM_IMAGE_DIR }}
       VM_RUN_DIR: ${{ vars.VM_RUN_DIR }}
-
+      # Boot the CI VM on the LAN bridge (br-ci0). The guest gets a DHCP lease
+      # on the real LAN; pfSense Unbound auto-registers its hostname as
+      # hlctl-testvm-<namespace>.local.example.org. Bridge networking replaces
+      # QEMU user-mode (SLIRP) which collapsed under the suite's SSH connection
+      # volume. No host networking, no firewall rules needed. See infra-tracker#39.
+      VM_BRIDGE: "br-ci0"
+      VM_EXTRA_SSH_KEY: ${{ vars.VM_EXTRA_SSH_KEY }}
+      VM_DEBUG: ${{ vars.VM_DEBUG || '1' }}
+      VM_NAMESPACE: ci-${{ github.run_id }}
+      # Reach the guest by its DHCP-registered LAN hostname on port 22 (no SLIRP
+      # forward). VM_NAMESPACE is appended to VM_HOSTNAME (hlctl-testvm) to form
+      # the registered name; keep this in sync with VM_NAMESPACE above.
+      VM_GUEST_ADDR: hlctl-testvm-ci-${{ github.run_id }}.local.example.org
+      VM_GUEST_PORT: "22"
+      # Gitea credentials forwarded to the test container so the git-rollback
+      # integration test can exercise the full rollback path.
+      GITEA_URL: ${{ env.REGISTRY }}
+      GITEA_OWNER: ${{ github.repository_owner }}
+      GITEA_REPO: homelab-ctl
+      GITEA_TOKEN: ${{ secrets.GIT_PUSH_TOKEN }}
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      # On a self-hosted KVM runner the Rust toolchain is expected to be
-      # pre-installed (reduces cold-start time). Install/update if missing.
-      - name: Ensure Rust toolchain
-        run: |
-          if command -v cargo >/dev/null 2>&1; then
-            echo "Rust already installed: $(rustc --version)"
-          else
-            echo "Installing Rust toolchain..."
-            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
-            # shellcheck source=/dev/null
-            source "$HOME/.cargo/env"
-          fi
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
 
       - name: Cache cargo registry and build
         uses: actions/cache@v4
@@ -228,102 +308,163 @@ jobs:
             cargo-integration-
             cargo-
 
-      # Generate an ephemeral ED25519 keypair for this run.
-      # VM_SSH_PUBKEY → injected into the VM via cloud-init (by --boot).
-      # VM_SSH_PRIVATE_KEY → used by --wait-ssh to poll, and by cargo test steps.
-      - name: Generate ephemeral VM SSH keypair
+      # Build both integration test binaries and the app binaries.
+      #
+      # We compile each integration crate separately with --message-format=json
+      # to get the exact executable path from the compiler output (the most
+      # robust method when multiple test binaries share the deps/ directory).
+      # Then we strip each to a well-known name at the workspace root so the
+      # ci-test container can find them via the volume mount.
+      - name: Build test and app binaries
+        run: |
+          set -euo pipefail
+
+          # Build app binaries (needed in the ci-test container volume)
+          cargo build -p hlctl-deploy -p hlctl-mcp
+
+          # Build integration test binary for hlctl-deploy; capture executable path
+          DEPLOY_BIN=$(cargo test -p hlctl-deploy --test integration --no-run \
+            --message-format=json 2>&1 \
+            | jq -r 'select(.reason == "compiler-artifact" and (.target.kind[] == "test") and (.target.name == "integration") and (.package_id | contains("hlctl-deploy"))) | .executable' \
+            | grep -v '^null$' | tail -1)
+          if [ -z "$DEPLOY_BIN" ]; then
+            echo "ERROR: hlctl-deploy integration test binary not found"
+            exit 1
+          fi
+          strip "$DEPLOY_BIN" -o "${GITHUB_WORKSPACE}/integration-deploy"
+          chmod +x "${GITHUB_WORKSPACE}/integration-deploy"
+          echo "hlctl-deploy integration binary: $(ls -lh ${GITHUB_WORKSPACE}/integration-deploy)"
+
+          # Build integration test binary for hlctl-mcp; capture executable path
+          MCP_BIN=$(cargo test -p hlctl-mcp --test integration --no-run \
+            --message-format=json 2>&1 \
+            | jq -r 'select(.reason == "compiler-artifact" and (.target.kind[] == "test") and (.target.name == "integration") and (.package_id | contains("hlctl-mcp"))) | .executable' \
+            | grep -v '^null$' | tail -1)
+          if [ -z "$MCP_BIN" ]; then
+            echo "ERROR: hlctl-mcp integration test binary not found"
+            exit 1
+          fi
+          strip "$MCP_BIN" -o "${GITHUB_WORKSPACE}/integration-mcp"
+          chmod +x "${GITHUB_WORKSPACE}/integration-mcp"
+          echo "hlctl-mcp integration binary: $(ls -lh ${GITHUB_WORKSPACE}/integration-mcp)"
+
+      - name: Setup SSH
+        run: |
+          if [ -z "$VM_HOST_SSH_KEY" ]; then
+            echo "ERROR: VM_HOST_SSH_KEY secret is not set"
+            echo "Configure this secret in repository settings"
+            exit 1
+          fi
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          echo "$VM_HOST_SSH_KEY" > ~/.ssh/id_rsa
+          chmod 600 ~/.ssh/id_rsa
+          ssh-keyscan -H $VM_HOST_ADDR >> ~/.ssh/known_hosts
+        env:
+          VM_HOST_SSH_KEY: ${{ secrets.VM_HOST_SSH_KEY }}
+
+      # Cleanup runs AFTER Setup SSH: vm-test.sh SSHes to the VM host, so the
+      # key must already exist before we call it.
+      - name: Cleanup previous run
+        run: |
+          ./integration/vm-test.sh --compose-down || true
+          ./integration/vm-test.sh --stop || true
+
+      - name: Generate VM SSH key
         run: |
           mkdir -p "${GITHUB_WORKSPACE}/.vm_ssh_keys"
-          ssh-keygen -t ed25519 \
-            -f "${GITHUB_WORKSPACE}/.vm_ssh_keys/id_ed25519" \
-            -N "" -C "ci-vm-test-${{ github.run_id }}"
-          echo "VM_SSH_PUBKEY=$(cat ${GITHUB_WORKSPACE}/.vm_ssh_keys/id_ed25519.pub)" >> "$GITHUB_ENV"
-          echo "VM_SSH_PRIVATE_KEY=${GITHUB_WORKSPACE}/.vm_ssh_keys/id_ed25519"       >> "$GITHUB_ENV"
+          ssh-keygen -t ed25519 -f "${GITHUB_WORKSPACE}/.vm_ssh_keys/id_ed25519" -N "" -C "ci-vm-test"
+          echo "VM_SSH_PUBKEY=$(cat ${GITHUB_WORKSPACE}/.vm_ssh_keys/id_ed25519.pub)" >> $GITHUB_ENV
 
-      # Compute a unique host port for the QEMU user-mode port-forward so
-      # concurrent runs on the same KVM host don't collide. This value is used
-      # by both --boot (QEMU hostfwd config) and --wait-ssh (polling target).
-      - name: Compute unique QEMU port-forward port
-        run: |
-          PORT=$(( 20000 + (RANDOM % 9999) ))
-          echo "VM_QEMU_FWD_PORT=${PORT}" >> "$GITHUB_ENV"
-          echo "VM_GUEST_PORT=${PORT}"    >> "$GITHUB_ENV"
-          # For a local (same-host) VM the guest is always reached via localhost.
-          echo "VM_GUEST_ADDR=localhost"  >> "$GITHUB_ENV"
-          echo "Assigned guest SSH port: ${PORT}"
-
-      # ── Stage 3: Boot the 2-disk VM (ZFS vdb + btrfs vdc) ──────────────────
-      - name: Boot VM
-        timeout-minutes: 5
-        run: |
-          ./integration/vm-test.sh --boot
+      - name: Start VM
+        run: ./integration/vm-test.sh --boot
+        timeout-minutes: 3
         env:
           VM_SSH_PUBKEY: ${{ env.VM_SSH_PUBKEY }}
 
-      # ── Stage 3 continued: Wait for SSH + cloud-init to complete ───────────
-      - name: Wait for VM SSH (cloud-init complete)
-        timeout-minutes: 10
+      - name: Wait for SSH + Pull ci-test image
         run: |
-          ./integration/vm-test.sh --wait-ssh
+          ./integration/vm-test.sh --wait-ssh &
+          SSH_PID=$!
+          echo "${{ secrets.PACKAGE_REGISTRY_TOKEN }}" | docker login ${{ env.REGISTRY }} -u ${{ github.actor }} --password-stdin
+          docker pull ${{ env.REGISTRY }}/stonefish/homelab-ctl/ci-test:latest
+          echo "CI_TEST_IMAGE=${{ env.REGISTRY }}/stonefish/homelab-ctl/ci-test:latest" >> $GITHUB_ENV
+          wait $SSH_PID
+        timeout-minutes: 3
         env:
-          VM_SSH_PRIVATE_KEY: ${{ env.VM_SSH_PRIVATE_KEY }}
+          VM_SSH_PRIVATE_KEY: ${{ github.workspace }}/.vm_ssh_keys/id_ed25519
 
-      # ── Stage 4: Deploy integration tests ──────────────────────────────────
-      - name: Run hlctl-deploy integration suite
-        timeout-minutes: 20
+      - name: Debug Gitea workflow-runs API (one-time validation)
         run: |
-          cargo test -p hlctl-deploy --test integration \
-            -- --ignored --test-threads=1
-        env:
-          VM_GUEST_ADDR: ${{ env.VM_GUEST_ADDR }}
-          VM_GUEST_PORT: ${{ env.VM_GUEST_PORT }}
-          VM_GUEST_USER: deploy
-          VM_GUEST_SSH_KEY: ${{ env.VM_SSH_PRIVATE_KEY }}
+          # Echoes raw API response for shape validation; harmless to keep.
+          # If the shape changes in a future Gitea version the jq step below
+          # will produce empty and fall back gracefully — this log line is the
+          # signal to iterate. See deployer issue #140.
+          curl -sf \
+            -H "Authorization: token ${{ secrets.GIT_PUSH_TOKEN }}" \
+            "${{ github.server_url }}/api/v1/repos/${{ github.repository }}/actions/runs?limit=5" \
+            | jq '.' || echo "(API call failed or returned non-JSON)"
 
-      # ── Stage 5: MCP integration tests ─────────────────────────────────────
-      - name: Run hlctl-mcp integration suite
-        timeout-minutes: 20
+      - name: Resolve DEPLOY_PREV_SHA
         run: |
-          cargo test -p hlctl-mcp --test integration \
-            -- --ignored --test-threads=1
-        env:
-          VM_GUEST_ADDR: ${{ env.VM_GUEST_ADDR }}
-          VM_GUEST_PORT: ${{ env.VM_GUEST_PORT }}
-          VM_GUEST_USER: deploy
-          VM_GUEST_SSH_KEY: ${{ env.VM_SSH_PRIVATE_KEY }}
+          set -euo pipefail
+          # Query Gitea for the most recent successful 'release' workflow run on
+          # master, excluding the current commit. The head_sha of that run is the
+          # last known-good deployed SHA (used by the git-rollback test).
+          #
+          # Response shape (Gitea >= 1.21):
+          #   { "workflow_runs": [ { "name": "Release", "head_sha": "...",
+          #                          "status": "completed", "conclusion": "success",
+          #                          "run_number": N }, ... ] }
+          CURRENT_SHA="${{ github.sha }}"
+          API_URL="${{ github.server_url }}/api/v1/repos/${{ github.repository }}/actions/runs"
+          PREV_SHA=$(curl -sf \
+            -H "Authorization: token ${{ secrets.GIT_PUSH_TOKEN }}" \
+            "${API_URL}?workflow_name=release.yaml&status=success&branch=master&limit=50" \
+            | jq -r --arg cur "$CURRENT_SHA" '
+                .workflow_runs
+                | map(select(.conclusion == "success" and .head_sha != $cur))
+                | sort_by(.run_number)
+                | reverse
+                | .[0].head_sha // empty
+              ')
+          if [ -n "${PREV_SHA}" ]; then
+            echo "DEPLOY_PREV_SHA=${PREV_SHA}" >> "$GITHUB_ENV"
+            echo "Resolved DEPLOY_PREV_SHA=${PREV_SHA}"
+          else
+            echo "No prior successful release found — DEPLOY_PREV_SHA left unset (first run or no history)"
+          fi
 
-      # ── Stage 6: Teardown — runs always so the KVM host stays clean ─────────
-      - name: Stop VM (always)
+      - name: Start test infrastructure
+        run: ./integration/vm-test.sh --compose-up
+        env:
+          VM_SSH_PRIVATE_KEY: ${{ github.workspace }}/.vm_ssh_keys/id_ed25519
+          CI_TEST_IMAGE: ${{ env.CI_TEST_IMAGE }}
+
+      - name: Run integration tests (both suites)
+        run: ./integration/vm-test.sh --compose-test
+        # 40m: two suites (hlctl-deploy + hlctl-mcp) run sequentially inside the
+        # ci-test container; each suite includes VM healthchecks on every deploy.
+        timeout-minutes: 40
+        env:
+          VM_SSH_PRIVATE_KEY: ${{ github.workspace }}/.vm_ssh_keys/id_ed25519
+          CI_TEST_IMAGE: ${{ env.CI_TEST_IMAGE }}
+
+      - name: Stop test infrastructure
+        if: always()
+        run: ./integration/vm-test.sh --compose-down
+
+      - name: Stop VM
         if: always()
         run: ./integration/vm-test.sh --stop
 
-      - name: Clean ephemeral disks (always)
-        if: always()
-        run: ./integration/vm-test.sh --clean
-
-# ──────────────────────────────────────────────────────────────────────────────
-# Stage 7: Publish — promote images, cargo publish all crates, push git tag
-#
-# Secrets required (configure in Gitea repo Settings → Secrets):
-#   PACKAGE_REGISTRY_TOKEN  — push access to git.example.org container registry
-#   GIT_PUSH_TOKEN          — oauth2 token for pushing git tags
-#   CARGO_REGISTRIES_GITEA_TOKEN — Gitea package registry token for `cargo publish
-#                               --registry gitea`. Cargo reads this env var
-#                               automatically for any registry named "gitea" when
-#                               the registry entry in .cargo/config.toml matches.
-#                               Format: a Gitea personal-access-token or API key
-#                               with package:write scope.
-#                               (New secret — provision before first push.)
-#
-# The cargo publish order MUST match the actual dependency graph:
-#   hlctl-core → hlctl-compose → hlctl-tui → hlctl-deploy → hlctl-cli → hlctl-mcp
-# A separate agent is finalising crate publishability; verify this order once
-# that work lands.
-# ──────────────────────────────────────────────────────────────────────────────
-  publish:
+  # ─────────────────────────────────────────────────────────────────────────────
+  # Job 5: release — promote both images to :v<version>+:latest, cargo publish
+  #         all crates in dep order, push git tag.
+  # ─────────────────────────────────────────────────────────────────────────────
+  release:
     runs-on: ubuntu-latest
-    needs: vm_integration
-
+    needs: [build, integration-tests]
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -342,34 +483,32 @@ jobs:
         run: |
           docker buildx create --name ci-builder --driver docker-container --use 2>/dev/null || docker buildx use ci-builder
 
-      # Promote hlctl-mcp from :sha-<short> → :v<X.Y.Z> + :latest
       - name: Promote hlctl-mcp image tags
         run: |
-          echo "Promoting ${{ env.MCP_IMAGE }}:${{ needs.gate.outputs.short_sha }}"
-          echo "  → ${{ env.MCP_IMAGE }}:${{ needs.gate.outputs.version }}"
+          echo "Promoting ${{ env.MCP_IMAGE }}:${{ needs.build.outputs.short_sha }}"
+          echo "  → ${{ env.MCP_IMAGE }}:${{ needs.build.outputs.version }}"
           echo "  → ${{ env.MCP_IMAGE }}:latest"
           docker buildx imagetools create \
-            --tag ${{ env.MCP_IMAGE }}:${{ needs.gate.outputs.version }} \
+            --tag ${{ env.MCP_IMAGE }}:${{ needs.build.outputs.version }} \
             --tag ${{ env.MCP_IMAGE }}:latest \
-            ${{ env.MCP_IMAGE }}:${{ needs.gate.outputs.short_sha }}
+            ${{ env.MCP_IMAGE }}:${{ needs.build.outputs.short_sha }}
 
-      # Promote hlctl-deploy from :sha-<short> → :v<X.Y.Z> + :latest
       - name: Promote hlctl-deploy image tags
         run: |
-          echo "Promoting ${{ env.DEPLOY_IMAGE }}:${{ needs.gate.outputs.short_sha }}"
-          echo "  → ${{ env.DEPLOY_IMAGE }}:${{ needs.gate.outputs.version }}"
+          echo "Promoting ${{ env.DEPLOY_IMAGE }}:${{ needs.build.outputs.short_sha }}"
+          echo "  → ${{ env.DEPLOY_IMAGE }}:${{ needs.build.outputs.version }}"
           echo "  → ${{ env.DEPLOY_IMAGE }}:latest"
           docker buildx imagetools create \
-            --tag ${{ env.DEPLOY_IMAGE }}:${{ needs.gate.outputs.version }} \
+            --tag ${{ env.DEPLOY_IMAGE }}:${{ needs.build.outputs.version }} \
             --tag ${{ env.DEPLOY_IMAGE }}:latest \
-            ${{ env.DEPLOY_IMAGE }}:${{ needs.gate.outputs.short_sha }}
+            ${{ env.DEPLOY_IMAGE }}:${{ needs.build.outputs.short_sha }}
 
       # Publish all workspace crates in dependency order.
       # The `|| echo "skip: ..."` makes each step tolerant of a version that was
-      # already published (e.g. master push with no version bump). The pipeline
+      # already published (e.g. a master push without a version bump). The pipeline
       # does NOT fail in that case — the images were still promoted above.
-      # CARGO_REGISTRIES_GITEA_TOKEN is read automatically by cargo for the
-      # "gitea" registry entry in .cargo/config.toml (no extra config needed).
+      # CARGO_REGISTRIES_GITEA_TOKEN is read automatically by cargo for any
+      # registry named "gitea" in .cargo/config.toml.
       - name: Cargo publish crates (dependency order)
         env:
           CARGO_REGISTRIES_GITEA_TOKEN: ${{ secrets.CARGO_REGISTRIES_GITEA_TOKEN }}
@@ -378,14 +517,14 @@ jobs:
           cargo publish -p hlctl-compose --registry gitea || echo "skip: hlctl-compose already published or unchanged"
           cargo publish -p hlctl-tui     --registry gitea || echo "skip: hlctl-tui already published or unchanged"
           cargo publish -p hlctl-deploy  --registry gitea || echo "skip: hlctl-deploy already published or unchanged"
-          cargo publish -p hlctl-cli     --registry gitea || echo "skip: hlctl-cli already published or unchanged"
           cargo publish -p hlctl-mcp     --registry gitea || echo "skip: hlctl-mcp already published or unchanged"
+          cargo publish -p hlctl-cli     --registry gitea || echo "skip: hlctl-cli already published or unchanged"
 
-      # Push the git tag (skip silently when it already exists — re-push at
-      # same version is idempotent).
+      # Push the git tag. Skip silently when it already exists — a re-push at
+      # the same version (no version bump on this commit) is idempotent.
       - name: Push git tag
         run: |
-          VERSION="${{ needs.gate.outputs.version }}"
+          VERSION="${{ needs.build.outputs.version }}"
           if git ls-remote --exit-code --tags origin "refs/tags/${VERSION}" >/dev/null 2>&1; then
             echo "Tag ${VERSION} already exists on remote — skipping (version unchanged since last release)"
           else

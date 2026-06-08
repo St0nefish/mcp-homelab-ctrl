@@ -4,7 +4,8 @@ name: CI
 #   PR gate = yaml-lint + fmt + clippy + cargo test --workspace + integration
 #   compile-check (no VM). Cheap for this workspace — unit tests are plain
 #   `cargo test`, no VM/QEMU harness needed for PRs. The integration compile-
-#   check catches a broken harness early without requiring the kvm runner.
+#   check catches a broken harness early without booting a VM. The full VM
+#   suite runs on master (release.yaml) on the existing charlie-backed runners.
 #
 #   On green, the auto-merge job rebases the PR onto master and merges it via
 #   the Gitea API (force_merge bypasses the "head behind base" check so
