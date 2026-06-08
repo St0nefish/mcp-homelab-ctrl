@@ -1,0 +1,113 @@
+# --- Builder: compile workspace dependencies then source ---
+# Pin to the same minor series as the workspace root Dockerfile (rust:1.88-alpine).
+# Using rust:1-alpine here would float to whatever latest 1.x is at build time;
+# pinning to a specific Rust version avoids silent toolchain drift between the
+# deploy image and the workspace CI build. Update together with root Dockerfile.
+FROM rust:1.88-alpine AS builder
+
+RUN apk add --no-cache \
+        musl-dev \
+        pkgconfig \
+        openssl-dev \
+        openssl-libs-static \
+        perl \
+        clang \
+        mold
+
+ENV RUSTFLAGS="-C link-arg=-fuse-ld=mold"
+
+WORKDIR /build
+
+# --- Dependency-cache layer ---
+# Copy workspace manifests and per-crate Cargo.toml files so Cargo can resolve
+# the full dependency graph. Stub out every workspace member's source so
+# `cargo build` can compile all external crates without the real source.
+# hlctl-deploy depends on hlctl-core and hlctl-compose; all other members are
+# stubbed too so the workspace resolver doesn't fail.
+COPY Cargo.toml Cargo.lock ./
+COPY crates/hlctl-core/Cargo.toml    crates/hlctl-core/Cargo.toml
+COPY crates/hlctl-compose/Cargo.toml crates/hlctl-compose/Cargo.toml
+COPY crates/hlctl-deploy/Cargo.toml  crates/hlctl-deploy/Cargo.toml
+COPY crates/hlctl-cli/Cargo.toml     crates/hlctl-cli/Cargo.toml
+COPY crates/hlctl-mcp/Cargo.toml     crates/hlctl-mcp/Cargo.toml
+COPY crates/hlctl-tui/Cargo.toml     crates/hlctl-tui/Cargo.toml
+
+# Stub sources: lib crates need lib.rs; binary crates need main.rs; the deploy
+# crate has both a lib and a [[bin]], so both stubs are required.
+RUN mkdir -p \
+        crates/hlctl-core/src \
+        crates/hlctl-compose/src \
+        crates/hlctl-deploy/src/bin \
+        crates/hlctl-cli/src \
+        crates/hlctl-mcp/src \
+        crates/hlctl-tui/src && \
+    echo 'pub fn _stub() {}' > crates/hlctl-core/src/lib.rs && \
+    echo 'pub fn _stub() {}' > crates/hlctl-compose/src/lib.rs && \
+    echo 'pub fn _stub() {}' > crates/hlctl-deploy/src/lib.rs && \
+    echo 'fn main() {}' > crates/hlctl-deploy/src/bin/hlctl_deploy.rs && \
+    echo 'fn main() {}' > crates/hlctl-cli/src/main.rs && \
+    echo 'fn main() {}' > crates/hlctl-mcp/src/main.rs && \
+    echo 'pub fn _stub() {}' > crates/hlctl-tui/src/lib.rs
+
+# Also stub build.rs for hlctl-deploy so the dep build doesn't fail trying to
+# run the real build script (which calls `git rev-parse`).
+RUN echo 'fn main() {}' > crates/hlctl-deploy/build.rs
+
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,id=hlctl-deploy-target,target=/build/target \
+    cargo build --release -p hlctl-deploy && \
+    rm -rf crates/*/src crates/hlctl-deploy/build.rs
+
+# --- Real build ---
+# Inject the git SHA so build.rs can embed it in the binary. This ARG must be
+# declared before the COPY/touch steps that trigger a rebuild when source changes.
+ARG HLCTL_DEPLOY_GIT_SHA=unknown
+ENV HLCTL_DEPLOY_GIT_SHA=${HLCTL_DEPLOY_GIT_SHA}
+
+COPY crates/ crates/
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,id=hlctl-deploy-target,target=/build/target \
+    touch crates/hlctl-core/src/lib.rs \
+          crates/hlctl-compose/src/lib.rs \
+          crates/hlctl-deploy/src/lib.rs \
+          crates/hlctl-deploy/src/bin/hlctl_deploy.rs \
+          crates/hlctl-deploy/build.rs && \
+    cargo build --release -p hlctl-deploy && \
+    cp target/release/hlctl-deploy /usr/local/bin/hlctl-deploy
+
+# --- Runtime: minimal Alpine image ---
+# Floating tag: alpine:3.21 picks up patch updates on each build (intentional —
+# we prioritize upstream CVE fixes over digest-pin reproducibility).
+FROM alpine:3.21
+
+# Alpine ships /var/run as a symlink -> /run. When this image is used as a
+# Gitea Actions job container, `act` copies its helper to /var/run/act and the
+# Docker >=25 daemon rejects extraction through the symlink
+# (mkdirat var/run/act: path escapes from parent). Make it a real directory.
+# See infra-tracker#33.
+RUN rm -f /var/run && mkdir -p /var/run && chmod 755 /var/run
+
+RUN apk add --no-cache \
+    openssh-client \
+    rsync \
+    git \
+    git-crypt \
+    curl \
+    ca-certificates \
+    docker-cli \
+    docker-cli-compose
+
+# Create .ssh directory for root user (SSH key is mounted at runtime)
+RUN mkdir -p /root/.ssh && chmod 700 /root/.ssh
+
+COPY --from=builder /usr/local/bin/hlctl-deploy /usr/local/bin/hlctl-deploy
+
+WORKDIR /workspace
+
+# Re-expose the build-time SHA as a runtime env var so the binary can surface
+# it in version/status output without re-reading the binary.
+ARG HLCTL_DEPLOY_GIT_SHA=unknown
+ENV HLCTL_DEPLOY_GIT_SHA=${HLCTL_DEPLOY_GIT_SHA}
+
+ENTRYPOINT ["hlctl-deploy"]
+CMD ["--help"]
