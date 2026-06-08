@@ -33,12 +33,22 @@ use super::vm::VmNode;
 // Binary path
 // ---------------------------------------------------------------------------
 
-/// Path to the compiled `hlctl-deploy` binary, set by Cargo at compile time.
+/// Path to the compiled `hlctl-deploy` binary.
 ///
-/// The bin name contains a hyphen (`hlctl-deploy`), which Cargo preserves in
-/// the env var name as `CARGO_BIN_EXE_hlctl-deploy`.
-pub fn hlctl_deploy_bin() -> &'static str {
-    env!("CARGO_BIN_EXE_hlctl-deploy")
+/// Resolution order:
+/// 1. `HLCTL_DEPLOY_BIN` environment variable (runtime override, used in CI
+///    container where the workspace is mounted at a path different from where
+///    the binary was compiled).
+/// 2. `CARGO_BIN_EXE_hlctl-deploy` — set by Cargo at compile time; works for
+///    normal `cargo test` on the build host.
+///
+/// Returns an owned `String` so callers can hold it across `Command` lifetimes
+/// without a temporary borrow issue.
+pub fn hlctl_deploy_bin() -> String {
+    if let Ok(p) = std::env::var("HLCTL_DEPLOY_BIN") {
+        return p;
+    }
+    env!("CARGO_BIN_EXE_hlctl-deploy").to_owned()
 }
 
 // ---------------------------------------------------------------------------
@@ -47,9 +57,16 @@ pub fn hlctl_deploy_bin() -> &'static str {
 
 /// Return the absolute path to the integration test fixtures directory.
 ///
-/// The path is anchored to `CARGO_MANIFEST_DIR` (the `hlctl-deploy` crate root)
-/// so it is correct regardless of where `cargo test` is invoked.
+/// Resolution order:
+/// 1. `HLCTL_FIXTURES_DIR` environment variable (runtime override, used in the
+///    CI container where `CARGO_MANIFEST_DIR` bakes the build-host path but the
+///    workspace is mounted at `/workspace`).
+/// 2. `CARGO_MANIFEST_DIR` + `tests/integration/fixtures` — works for normal
+///    `cargo test` on the build host.
 pub fn fixtures_dir() -> PathBuf {
+    if let Ok(p) = std::env::var("HLCTL_FIXTURES_DIR") {
+        return PathBuf::from(p);
+    }
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/integration/fixtures")
 }
 

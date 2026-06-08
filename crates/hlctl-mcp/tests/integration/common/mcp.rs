@@ -141,7 +141,14 @@ impl McpServer {
         let bind_addr = format!("127.0.0.1:{port}");
         let base_url = format!("http://{bind_addr}");
 
-        let mut child = Command::new(env!("CARGO_BIN_EXE_hlctl-mcp"))
+        // Binary path: prefer HLCTL_MCP_BIN (runtime override for CI container
+        // where the workspace is mounted at a path different from the compile-time
+        // CARGO_BIN_EXE path), fall back to CARGO_BIN_EXE_hlctl-mcp for normal
+        // `cargo test` runs on the build host.
+        let mcp_bin = std::env::var("HLCTL_MCP_BIN")
+            .unwrap_or_else(|_| env!("CARGO_BIN_EXE_hlctl-mcp").to_owned());
+
+        let mut child = Command::new(&mcp_bin)
             .env("HL_DATA_REPO", data_root)
             .env("HL_SSH_USER", &vm.user)
             .env("SSH_IDENTITY_FILE", &vm.ssh_key_path)
@@ -155,7 +162,7 @@ impl McpServer {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .expect("failed to spawn hlctl-mcp binary");
+            .unwrap_or_else(|e| panic!("failed to spawn hlctl-mcp binary ({mcp_bin}): {e}"));
 
         // Drain stdout in background.
         if let Some(stdout) = child.stdout.take() {

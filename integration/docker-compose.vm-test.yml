@@ -1,0 +1,57 @@
+# VM Integration Test Infrastructure for hlctl
+#
+# Single ci-test container sharing a named volume populated with the workspace.
+#
+# Unlike the homelab-deployer compose model, there is NO long-running deployer
+# service here.  The hlctl tests invoke hlctl-deploy and hlctl-mcp directly as
+# subprocesses inside the ci-test container — they do not docker-exec into a
+# separate deployer container.  A single ci-test service is all that is needed.
+#
+# The shared volume (ci-workspace-${VM_NAMESPACE}) contains:
+# - Full repo checkout (including fixtures) — populated by vm-test.sh compose_up
+# - Pre-built binaries at target/debug/hlctl-deploy and target/debug/hlctl-mcp
+# - Stripped integration test binaries at integration-deploy and integration-mcp
+# - SSH keys at .vm_ssh_keys/id_ed25519
+#
+# Lifecycle (managed by vm-test.sh):
+#   1. compose_down -v (remove any leftover containers and volumes)
+#   2. create fresh namespaced volume, tar-copy workspace into it
+#   3. compose run --rm ci-test <both suites>
+#   4. compose_down -v (cleanup)
+#
+# Environment variables required at runtime:
+#   VM_NAMESPACE      Namespace for isolation (e.g. "ci-12345" or "local")
+#   VM_GUEST_ADDR     Hostname/IP of the test VM on the LAN bridge
+#   VM_GUEST_PORT     SSH port on the test VM (default 22)
+#   VM_GUEST_USER     SSH login user inside the VM (default deploy)
+
+services:
+  ci-test:
+    image: ${CI_TEST_IMAGE:-git.example.org/stonefish/homelab-ctl/ci-test:latest}
+    # Container name is namespaced to allow parallel CI + local runs
+    container_name: ci-test-${VM_NAMESPACE:?VM_NAMESPACE is required}
+    volumes:
+      - ci-workspace:/workspace
+    working_dir: /workspace
+    environment:
+      # VM connectivity — passed straight through to the Rust test harness
+      - VM_GUEST_ADDR=${VM_GUEST_ADDR:-localhost}
+      - VM_GUEST_PORT=${VM_GUEST_PORT:-22}
+      - VM_GUEST_USER=${VM_GUEST_USER:-deploy}
+      # SSH key path inside the volume
+      - VM_GUEST_SSH_KEY=/workspace/.vm_ssh_keys/id_ed25519
+      # Binary overrides: CARGO_BIN_EXE_* bakes build-host paths; redirect to
+      # the pre-built binaries copied into the volume by compose_up.
+      - HLCTL_DEPLOY_BIN=/workspace/target/debug/hlctl-deploy
+      - HLCTL_MCP_BIN=/workspace/target/debug/hlctl-mcp
+      # Fixtures override: CARGO_MANIFEST_DIR bakes build-host paths; redirect
+      # to the fixtures directory copied into the volume.
+      - HLCTL_FIXTURES_DIR=/workspace/crates/hlctl-deploy/tests/integration/fixtures
+      # Namespace forwarded for any test that needs it
+      - VM_NAMESPACE=${VM_NAMESPACE}
+
+volumes:
+  ci-workspace:
+    # Namespaced volume created by vm-test.sh compose_up: ci-workspace-${VM_NAMESPACE}
+    name: ci-workspace-${VM_NAMESPACE}
+    external: true

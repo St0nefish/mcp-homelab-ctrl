@@ -2,7 +2,7 @@
 # vm-test.sh - Workspace-level VM test lifecycle driver
 #
 # Boots and manages a 2-disk KVM guest (vdb=ZFS, vdc=btrfs) used by
-# both the deploy integration tests (hlctl-deploy) and the future MCP
+# both the deploy integration tests (hlctl-deploy) and the MCP
 # integration tests (hlctl-mcp).
 #
 # Usage:
@@ -11,7 +11,10 @@
 # Options:
 #   --boot            Boot VM (requires VM_SSH_PUBKEY env var)
 #   --wait-ssh        Wait for VM SSH to be ready
-#   --test-local      Run deploy integration tests via cargo (requires VM_SSH_PRIVATE_KEY)
+#   --compose-up      Copy workspace into ci-workspace volume (requires GITHUB_WORKSPACE)
+#   --compose-test    Run both integration suites in the ci-test container
+#   --compose-down    Stop and clean up compose infrastructure
+#   --test-local      Run both integration suites via cargo (requires VM_SSH_PRIVATE_KEY)
 #   --stop            Stop VM and clean ephemeral disks
 #   --clean           Clean up ephemeral disks (all for namespace)
 #   --clean-all       Also remove base images
@@ -19,6 +22,7 @@
 # Environment:
 #   VM_SSH_PUBKEY      Public key to inject into VM (for --boot)
 #   VM_SSH_PRIVATE_KEY Private key path for SSH access
+#   GITHUB_WORKSPACE   Workspace root to copy into the volume (for --compose-up)
 #
 # Configuration is loaded from vm.conf (and vm.conf.local if present)
 
@@ -58,6 +62,18 @@ while [[ $# -gt 0 ]]; do
       ;;
     --wait-ssh)
       ACTION="wait-ssh"
+      shift
+      ;;
+    --compose-up)
+      ACTION="compose-up"
+      shift
+      ;;
+    --compose-test)
+      ACTION="compose-test"
+      shift
+      ;;
+    --compose-down)
+      ACTION="compose-down"
       shift
       ;;
     --test-local)
@@ -203,6 +219,15 @@ SSH_OPTS="-o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/de
 # Namespaced resource names (allows parallel CI + local runs)
 TAP_DEVICE="tap-vm-${VM_NAMESPACE}"
 VM_NAME="${VM_HOSTNAME}-${VM_NAMESPACE}"
+CONTAINER_CI_TEST="ci-test-${VM_NAMESPACE}"
+
+# Export namespace for docker-compose variable substitution
+export VM_NAMESPACE
+
+# Docker Compose files
+COMPOSE_FILE="${SCRIPT_DIR}/docker-compose.vm-test.yml"
+# Use namespace as compose project name for container isolation
+COMPOSE_PROJECT="hlctl-vm-test-${VM_NAMESPACE}"
 
 # Run a command on VM_HOST via SSH
 run_on_host() {
@@ -535,8 +560,71 @@ stop_vm() {
   echo "  Done"
 }
 
+compose_up() {
+  echo "==> Populating ci-workspace volume (project: ${COMPOSE_PROJECT})..."
+
+  # Namespaced volume — isolated per run, cleaned up after
+  local volume_name="ci-workspace-${VM_NAMESPACE}"
+
+  # Preemptive cleanup — handle failed previous runs
+  echo "  Cleaning up previous run..."
+  docker compose -p "${COMPOSE_PROJECT}" -f "${COMPOSE_FILE}" down -v 2>/dev/null || true
+  docker rm -f "${CONTAINER_CI_TEST}" 2>/dev/null || true
+  docker volume rm "${volume_name}" 2>/dev/null || true
+
+  # Create fresh volume and populate with workspace contents.
+  # The volume must contain:
+  #   target/debug/hlctl-deploy    — hlctl-deploy binary
+  #   target/debug/hlctl-mcp       — hlctl-mcp binary
+  #   integration-deploy            — stripped integration test binary (hlctl-deploy suite)
+  #   integration-mcp               — stripped integration test binary (hlctl-mcp suite)
+  #   .vm_ssh_keys/id_ed25519       — SSH private key for the test VM
+  #   crates/hlctl-deploy/tests/integration/fixtures/  — fixture trees
+  # These are produced by CI steps before calling compose_up; this function
+  # tar-copies the entire workspace tree so they all arrive together.
+  echo "  Creating volume ${volume_name}..."
+  docker volume create "${volume_name}"
+
+  echo "  Copying workspace to volume..."
+  # Use tar to copy, excluding .git and __pycache__ for speed.
+  # GITHUB_WORKSPACE defaults to the workspace root if unset (local use).
+  tar -cf - \
+    --exclude='.git' \
+    --exclude='__pycache__' \
+    --exclude='*.pyc' \
+    -C "${GITHUB_WORKSPACE:-${WORKSPACE_ROOT}}" . |
+    docker run --rm -i -v "${volume_name}:/data" alpine tar -xf - -C /data
+
+  echo "  Volume ${volume_name} ready"
+  echo "  Infrastructure ready"
+}
+
+compose_test() {
+  echo "==> Running integration tests via docker-compose (project: ${COMPOSE_PROJECT})..."
+
+  # Run both test suites sequentially inside the ci-test container.
+  # --ignored: run tests gated with #[ignore] (the VM-dependent tests).
+  # --test-threads=1: avoid race conditions from concurrent deploys/SSH sessions.
+  # --nocapture: surface eprintln! infrastructure validation output in CI logs.
+  docker compose -p "${COMPOSE_PROJECT}" -f "${COMPOSE_FILE}" run --rm ci-test \
+    sh -c '/workspace/integration-deploy --ignored --test-threads=1 --nocapture \
+           && /workspace/integration-mcp --ignored --test-threads=1 --nocapture'
+}
+
+compose_down() {
+  echo "==> Stopping test infrastructure (project: ${COMPOSE_PROJECT})..."
+  local volume_name="ci-workspace-${VM_NAMESPACE}"
+
+  docker compose -p "${COMPOSE_PROJECT}" -f "${COMPOSE_FILE}" down -v 2>/dev/null || true
+  # Belt-and-suspenders: remove namespaced container and volume directly in case
+  # compose missed them (e.g. a container exited uncleanly before compose knew).
+  docker rm -f "${CONTAINER_CI_TEST}" 2>/dev/null || true
+  docker volume rm "${volume_name}" 2>/dev/null || true
+  echo "  Done"
+}
+
 run_test_local() {
-  echo "==> Running hlctl-deploy integration tests..."
+  echo "==> Running hlctl integration tests locally (cargo)..."
 
   local ssh_key="${VM_SSH_PRIVATE_KEY:-}"
   if [[ -z "${ssh_key}" ]]; then
@@ -552,7 +640,11 @@ run_test_local() {
   export VM_GUEST_USER="${VM_GUEST_USER}"
   export VM_GUEST_SSH_KEY="${ssh_key}"
 
+  echo "  Running hlctl-deploy integration tests..."
   cargo test -p hlctl-deploy --test integration -- --ignored --test-threads=1 --nocapture
+
+  echo "  Running hlctl-mcp integration tests..."
+  cargo test -p hlctl-mcp --test integration -- --ignored --test-threads=1 --nocapture
 }
 
 # ============================================================================
@@ -567,7 +659,9 @@ case "$ACTION" in
     check_base_image
     boot_vm
     wait_for_ssh
-    run_test_local
+    compose_up
+    compose_test
+    compose_down
     stop_vm
     ;;
   boot)
@@ -580,6 +674,15 @@ case "$ACTION" in
     ;;
   wait-ssh)
     wait_for_ssh
+    ;;
+  compose-up)
+    compose_up
+    ;;
+  compose-test)
+    compose_test
+    ;;
+  compose-down)
+    compose_down
     ;;
   test-local)
     run_test_local
