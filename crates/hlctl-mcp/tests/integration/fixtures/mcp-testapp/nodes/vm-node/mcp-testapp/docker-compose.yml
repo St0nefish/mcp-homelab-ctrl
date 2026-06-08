@@ -1,0 +1,18 @@
+services:
+  web:
+    image: nginx:1.25-alpine
+    container_name: mcp-testapp-web
+    restart: unless-stopped
+    ports:
+      - "8700:80"
+    labels:
+      # Explicit compose labels so discovery::which can find this service
+      # by project name even if the config_files label is missing.
+      com.docker.compose.project: mcp-testapp
+      com.docker.compose.service: web
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://localhost/"]
+      interval: 5s
+      timeout: 3s
+      retries: 3
+      start_period: 5s

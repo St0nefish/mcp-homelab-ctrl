@@ -31,3 +31,15 @@ totp-rs      = { version = "5", default-features = false }
 hlctl-compose = { path = "../hlctl-compose" }
 chrono        = { workspace = true }
 http          = "1"
+
+[[test]]
+name = "integration"
+path = "tests/integration/main.rs"
+
+[dev-dependencies]
+reqwest    = { workspace = true, features = ["blocking"] }
+totp-rs    = { version = "5", default-features = false }
+serde_json = { workspace = true }
+serial_test = "3"
+tempfile   = { workspace = true }
+tokio      = { workspace = true }
