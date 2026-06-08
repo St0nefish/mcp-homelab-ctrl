@@ -98,6 +98,21 @@ impl LockMeta {
         }
     }
 
+    /// Age of the lock in seconds, derived from `acquired_at`. `None` when the
+    /// timestamp cannot be parsed.
+    pub fn age_secs(&self) -> Option<u64> {
+        let acquired = chrono::DateTime::parse_from_rfc3339(&self.acquired_at).ok()?;
+        let secs = chrono::Utc::now()
+            .signed_duration_since(acquired.with_timezone(&chrono::Utc))
+            .num_seconds();
+        Some(secs.max(0) as u64)
+    }
+
+    /// True when the lock is older than its TTL — the time-based orphan signal.
+    pub fn is_stale(&self) -> bool {
+        self.age_secs().map(|a| a > self.ttl_secs).unwrap_or(false)
+    }
+
     /// Detect CI provenance from the environment.  Returns `None` when not
     /// running under CI (neither `GITHUB_RUN_ID` nor `GITHUB_RUN_NUMBER` set).
     pub fn detect_ci() -> Option<CiLockInfo> {

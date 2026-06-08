@@ -18,7 +18,8 @@ serde_yaml_ng = { workspace = true }
 reqwest       = { workspace = true }
 thiserror     = { workspace = true }
 anyhow        = { workspace = true }
-clap          = { workspace = true }
+clap          = { workspace = true, features = ["env"] }
+tempfile      = { workspace = true }
 chrono        = { workspace = true }
 shlex         = { workspace = true }
 sha2          = { workspace = true }
