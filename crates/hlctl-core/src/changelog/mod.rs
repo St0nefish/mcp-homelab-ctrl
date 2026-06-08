@@ -66,22 +66,41 @@ pub struct ChangelogAddParams {
     pub date: Option<String>,
 }
 
-/// Write a new changelog entry and land it via a Gitea PR.
+/// Intermediate value produced by the local/working-tree phase of a changelog
+/// add, carrying everything the PR-landing phase needs.
 ///
-/// Steps:
-/// 1. Determine `date` (provided or today) and `hms` (current time).
-/// 2. Build and validate the [`ChangelogEntry`].
-/// 3. Write the rendered entry to `changes_dir/<filename>` (dir created if
-///    missing).
-/// 4. Create a branch `changelog/<stem>`, commit, push, open a PR, and merge.
-/// 5. Return [`ChangelogAddResult`] with landing metadata.
-pub async fn changelog_add(
+/// Callers that want to narrow a write guard to the working-tree mutation can
+/// call [`changelog_stage`] under the guard, drop the guard, then call
+/// [`changelog_land`] lock-free.
+#[derive(Debug, Clone)]
+pub struct StagedChangelog {
+    /// Feature branch created for this entry, e.g. `changelog/<stem>`.
+    pub branch: String,
+    /// Base branch the PR should merge into.
+    pub base: String,
+    /// PR title (the entry summary).
+    pub summary: String,
+    /// PR body (provided body, or falls back to summary).
+    pub pr_body: String,
+    /// Repo-relative path written, e.g. `changes/<filename>`.
+    pub file: String,
+}
+
+/// Local/working-tree phase of [`changelog_add`].
+///
+/// Resolves the date and timestamp, builds and validates the entry, writes the
+/// file to `changes/`, then checks out a new branch, commits, and pushes it.
+/// Returns a [`StagedChangelog`] that [`changelog_land`] uses to open and merge
+/// the PR.
+///
+/// This function mutates the working tree and must be called under any write
+/// guard protecting `data_root`.
+pub async fn changelog_stage(
     cfg: &Config,
     inv: &Inventory,
     git: &GitRepo,
-    gitea: &dyn GiteaOps,
     params: ChangelogAddParams,
-) -> Result<ChangelogAddResult> {
+) -> Result<StagedChangelog> {
     let ChangelogAddParams {
         summary,
         nodes,
@@ -134,18 +153,62 @@ pub async fn changelog_add(
     git.commit(&format!("changelog: {summary}")).await?;
     git.push(&branch).await?;
 
-    // Step 5: create and merge the PR.
-    let pr_body = body.as_deref().unwrap_or(summary);
-    let pr = gitea.create_pr(&branch, &base, summary, pr_body).await?;
+    let pr_body = body.as_deref().unwrap_or(summary).to_string();
+
+    Ok(StagedChangelog {
+        branch,
+        base,
+        summary: summary.to_string(),
+        pr_body,
+        file: format!("changes/{filename}"),
+    })
+}
+
+/// Remote/PR-landing phase of [`changelog_add`].
+///
+/// Opens a PR for the already-pushed branch described by `staged`, merges it,
+/// and returns the [`ChangelogAddResult`].  This function performs no
+/// filesystem or git operations and does not require any lock on `data_root`.
+pub async fn changelog_land(
+    gitea: &dyn GiteaOps,
+    staged: StagedChangelog,
+) -> Result<ChangelogAddResult> {
+    let pr = gitea
+        .create_pr(
+            &staged.branch,
+            &staged.base,
+            &staged.summary,
+            &staged.pr_body,
+        )
+        .await?;
     gitea.merge_pr(pr.number, true).await?;
 
     Ok(ChangelogAddResult {
-        file: format!("changes/{filename}"),
+        file: staged.file,
         landed: true,
         via: "pr".to_string(),
         pr_number: Some(pr.number),
         url: Some(pr.url),
     })
+}
+
+/// Write a new changelog entry and land it via a Gitea PR.
+///
+/// This is a thin wrapper around [`changelog_stage`] (local working-tree
+/// mutation) followed by [`changelog_land`] (lock-free Gitea PR round-trip).
+/// Net behavior is identical to calling both phases in sequence.
+///
+/// Callers that need to scope a write lock to only the working-tree mutation
+/// should call [`changelog_stage`] and [`changelog_land`] directly.
+pub async fn changelog_add(
+    cfg: &Config,
+    inv: &Inventory,
+    git: &GitRepo,
+    gitea: &dyn GiteaOps,
+    params: ChangelogAddParams,
+) -> Result<ChangelogAddResult> {
+    let staged = changelog_stage(cfg, inv, git, params).await?;
+    changelog_land(gitea, staged).await
 }
 
 // ---------------------------------------------------------------------------

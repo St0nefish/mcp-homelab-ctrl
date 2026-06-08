@@ -31,7 +31,9 @@ use axum::{Router, extract::Request, http::StatusCode, middleware, response::Res
 use serde::Deserialize;
 use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
-use tracing::{error, info};
+use tracing::{error, info, warn};
+
+mod webhook;
 
 use rmcp::{
     Json,
@@ -48,7 +50,8 @@ use rmcp::{
 use hlctl_core::{
     HlError,
     changelog::{
-        ChangelogAddParams, ChangelogFilter, changelog_add, changelog_list, changelog_show,
+        ChangelogAddParams, ChangelogFilter, changelog_land, changelog_list, changelog_show,
+        changelog_stage,
     },
     compose_read::{ComposeTarget, compose_read},
     config::Config,
@@ -104,10 +107,16 @@ impl ToolOutput {
 /// `SystemSshRunner` holds only ssh option data, also cheap to clone.
 /// The struct itself must be `Clone` because rmcp clones the service struct
 /// for each request.
+///
+/// `data_guard` serialises the webhook `git pull` against tool handlers that
+/// read files from `data_root` (inventory, changelog).  Read-side tools
+/// acquire the read lock; the webhook handler acquires the write lock.
 #[derive(Clone)]
 struct HomelabServer {
     cfg: Arc<Config>,
     runner: Arc<SystemSshRunner>,
+    /// Protects concurrent access to the `data_root` working tree.
+    data_guard: Arc<tokio::sync::RwLock<()>>,
 }
 
 impl HomelabServer {
@@ -116,6 +125,7 @@ impl HomelabServer {
         Self {
             cfg: Arc::new(cfg),
             runner: Arc::new(runner),
+            data_guard: Arc::new(tokio::sync::RwLock::new(())),
         }
     }
 }
@@ -335,6 +345,7 @@ impl HomelabServer {
         description = "Discover which node a service runs on and return its container state."
     )]
     async fn homelab_which(&self, Parameters(p): Parameters<WhichParams>) -> Json<ToolOutput> {
+        let _guard = self.data_guard.read().await;
         let inv = match Inventory::load(&self.cfg.inventory_path()) {
             Ok(i) => i,
             Err(e) => return Json(ToolOutput::err(&e)),
@@ -353,6 +364,7 @@ impl HomelabServer {
         description = "Query container status across nodes. Returns running/stopped containers per node."
     )]
     async fn homelab_status(&self, Parameters(p): Parameters<StatusParams>) -> Json<ToolOutput> {
+        let _guard = self.data_guard.read().await;
         let inv = match Inventory::load(&self.cfg.inventory_path()) {
             Ok(i) => i,
             Err(e) => return Json(ToolOutput::err(&e)),
@@ -377,6 +389,7 @@ impl HomelabServer {
         description = "List nodes from the inventory with their SSH, Docker, and role metadata."
     )]
     async fn homelab_nodes(&self, Parameters(p): Parameters<NodesParams>) -> Json<ToolOutput> {
+        let _guard = self.data_guard.read().await;
         let inv = match Inventory::load(&self.cfg.inventory_path()) {
             Ok(i) => i,
             Err(e) => return Json(ToolOutput::err(&e)),
@@ -395,6 +408,7 @@ impl HomelabServer {
         description = "Fetch recent log lines from a service's container over SSH."
     )]
     async fn homelab_logs(&self, Parameters(p): Parameters<LogsParams>) -> Json<ToolOutput> {
+        let _guard = self.data_guard.read().await;
         let inv = match Inventory::load(&self.cfg.inventory_path()) {
             Ok(i) => i,
             Err(e) => return Json(ToolOutput::err(&e)),
@@ -426,6 +440,7 @@ impl HomelabServer {
         &self,
         Parameters(p): Parameters<ComposeReadParams>,
     ) -> Json<ToolOutput> {
+        let _guard = self.data_guard.read().await;
         let inv = match Inventory::load(&self.cfg.inventory_path()) {
             Ok(i) => i,
             Err(e) => return Json(ToolOutput::err(&e)),
@@ -461,6 +476,7 @@ impl HomelabServer {
         &self,
         Parameters(p): Parameters<ChangelogListParams>,
     ) -> Json<ToolOutput> {
+        let _guard = self.data_guard.read().await;
         let filter = ChangelogFilter {
             node: p.node,
             tag: p.tag,
@@ -485,6 +501,7 @@ impl HomelabServer {
         &self,
         Parameters(p): Parameters<ChangelogShowParams>,
     ) -> Json<ToolOutput> {
+        let _guard = self.data_guard.read().await;
         match changelog_show(&self.cfg, &p.file) {
             Ok(content) => Json(ToolOutput::ok(json!({ "content": content }))),
             Err(e) => Json(ToolOutput::err(&e)),
@@ -499,15 +516,12 @@ impl HomelabServer {
         &self,
         Parameters(p): Parameters<ChangelogAddParams_>,
     ) -> Json<ToolOutput> {
+        // `require_gitea` and `HttpGiteaClient::new` read only config — they do
+        // not touch the working tree, so they run outside the guard.
         let gitea_cfg = match self.cfg.require_gitea() {
             Ok(g) => g.clone(),
             Err(e) => return Json(ToolOutput::err(&e)),
         };
-        let inv = match Inventory::load(&self.cfg.inventory_path()) {
-            Ok(i) => i,
-            Err(e) => return Json(ToolOutput::err(&e)),
-        };
-        let git = GitRepo::new(&self.cfg.data_root);
         let gitea_client = match HttpGiteaClient::new(gitea_cfg) {
             Ok(c) => c,
             Err(e) => {
@@ -517,15 +531,34 @@ impl HomelabServer {
                 })));
             }
         };
-        let params = ChangelogAddParams {
-            summary: p.summary,
-            nodes: p.nodes,
-            tags: p.tags,
-            issues: p.issues,
-            body: p.body,
-            date: p.date,
-        };
-        match changelog_add(&self.cfg, &inv, &git, &gitea_client, params).await {
+
+        // WRITE guard: scoped to the working-tree mutation only
+        // (`Inventory::load` reads `data_root`; `changelog_stage` checkouts /
+        // commits / pushes).  The guard is released as soon as `changelog_stage`
+        // returns the `StagedChangelog`, so the subsequent Gitea PR network
+        // round-trip (`changelog_land`) does not stall other queued ops.
+        let staged = {
+            let _guard = self.data_guard.write().await;
+            let inv = match Inventory::load(&self.cfg.inventory_path()) {
+                Ok(i) => i,
+                Err(e) => return Json(ToolOutput::err(&e)),
+            };
+            let git = GitRepo::new(&self.cfg.data_root);
+            let params = ChangelogAddParams {
+                summary: p.summary,
+                nodes: p.nodes,
+                tags: p.tags,
+                issues: p.issues,
+                body: p.body,
+                date: p.date,
+            };
+            match changelog_stage(&self.cfg, &inv, &git, params).await {
+                Ok(s) => s,
+                Err(e) => return Json(ToolOutput::err(&e)),
+            }
+        }; // _guard dropped here — PR landing is lock-free
+
+        match changelog_land(&gitea_client, staged).await {
             Ok(v) => Json(ToolOutput::ok(
                 serde_json::to_value(v).unwrap_or_else(|_| json!({})),
             )),
@@ -625,6 +658,27 @@ async fn main() -> anyhow::Result<()> {
     // Build shared server state.
     let server = HomelabServer::new(cfg);
 
+    // Webhook config: read env vars BEFORE cloning the server's data_guard.
+    let webhook_secret = std::env::var("HL_DATA_WEBHOOK_SECRET")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    if webhook_secret.is_none() {
+        warn!(
+            "HL_DATA_WEBHOOK_SECRET is not set — the /webhook/gitea route is mounted but \
+             will return 503 on every request. Set this variable to enable push-triggered \
+             git pull."
+        );
+    }
+    let webhook_branch =
+        std::env::var("HL_DATA_WEBHOOK_BRANCH").unwrap_or_else(|_| "master".to_string());
+
+    let webhook_state = webhook::WebhookState {
+        secret: webhook_secret.map(|s| s.into_bytes()),
+        data_root: server.cfg.data_root.clone(),
+        target_branch: webhook_branch,
+        data_guard: Arc::clone(&server.data_guard),
+    };
+
     // Count registered tools for logging.
     let tool_count = HomelabServer::tool_router().list_all().len();
 
@@ -683,9 +737,21 @@ async fn main() -> anyhow::Result<()> {
         }
     });
 
-    let app = Router::new()
+    // The webhook route is exempt from the bearer auth_layer — Gitea
+    // authenticates via HMAC-SHA256 signature instead.  Mount it on a
+    // separate router and merge into the app so it bypasses auth_layer.
+    // A 64 KiB body limit is applied to the webhook route only; Gitea push
+    // payloads are well under that ceiling and this prevents an unauthenticated
+    // caller from forcing the server to buffer up to axum's default 2 MiB
+    // before the HMAC signature is checked.
+    let mcp_router = Router::new()
         .fallback_service(http_service)
         .layer(auth_layer);
+    let webhook_router = Router::new()
+        .route("/webhook/gitea", axum::routing::post(webhook::handle))
+        .layer(axum::extract::DefaultBodyLimit::max(64 * 1024))
+        .with_state(webhook_state);
+    let app = webhook_router.merge(mcp_router);
 
     // Bind and serve.
     let listener = tokio::net::TcpListener::bind(&bind_addr)

@@ -19,6 +19,8 @@ anyhow       = "1"
 clap         = { version = "4",    features = ["derive"] }
 reqwest      = { version = "0.12", features = ["json", "rustls-tls"], default-features = false }
 sha2         = "0.10"
+hmac         = "0.12"
+hex          = "0.4"
 shlex        = "1"
 chrono       = { version = "0.4",  features = ["serde"] }
 regex        = "1"
