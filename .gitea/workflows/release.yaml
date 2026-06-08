@@ -323,10 +323,14 @@ jobs:
           cargo build -p hlctl-deploy -p hlctl-mcp
 
           # Build integration test binary for hlctl-deploy; capture executable path
+          # NOTE: no `2>&1` — cargo emits structured JSON on stdout and human
+          # progress on stderr; merging them feeds non-JSON lines to jq, which
+          # fails the step under `pipefail`. `// empty` drops non-matching
+          # artifacts so we don't need a `grep -v null` that can trip pipefail.
           DEPLOY_BIN=$(cargo test -p hlctl-deploy --test integration --no-run \
-            --message-format=json 2>&1 \
-            | jq -r 'select(.reason == "compiler-artifact" and (.target.kind[] == "test") and (.target.name == "integration") and (.package_id | contains("hlctl-deploy"))) | .executable' \
-            | grep -v '^null$' | tail -1)
+            --message-format=json \
+            | jq -r 'select(.reason == "compiler-artifact" and (.target.kind[]? == "test") and (.target.name == "integration") and (.package_id | contains("hlctl-deploy"))) | .executable // empty' \
+            | tail -1)
           if [ -z "$DEPLOY_BIN" ]; then
             echo "ERROR: hlctl-deploy integration test binary not found"
             exit 1
@@ -337,9 +341,9 @@ jobs:
 
           # Build integration test binary for hlctl-mcp; capture executable path
           MCP_BIN=$(cargo test -p hlctl-mcp --test integration --no-run \
-            --message-format=json 2>&1 \
-            | jq -r 'select(.reason == "compiler-artifact" and (.target.kind[] == "test") and (.target.name == "integration") and (.package_id | contains("hlctl-mcp"))) | .executable' \
-            | grep -v '^null$' | tail -1)
+            --message-format=json \
+            | jq -r 'select(.reason == "compiler-artifact" and (.target.kind[]? == "test") and (.target.name == "integration") and (.package_id | contains("hlctl-mcp"))) | .executable // empty' \
+            | tail -1)
           if [ -z "$MCP_BIN" ]; then
             echo "ERROR: hlctl-mcp integration test binary not found"
             exit 1
