@@ -4,14 +4,18 @@
 # - openssh-client for SSH connections to the test VM
 # - curl for HTTP healthcheck assertions (hlctl-mcp suite)
 # - ca-certificates for TLS (curl)
+# - docker CLI + compose plugin for hlctl-deploy's LOCAL pre-deploy validation
 #
-# NOTE: No docker-cli is included.  Unlike the homelab-deployer harness (which
-# exec'd into a deployer container), the hlctl tests invoke hlctl-deploy and
-# hlctl-mcp DIRECTLY as subprocesses.  All `docker` commands in the test code
-# are run via SSH to the VM guest — there is no local docker socket needed.
-# Confirmed by: all occurrences of "docker" in crates/hlctl-deploy/tests/ and
-# crates/hlctl-mcp/tests/ are inside ssh::ssh(vm, "docker ...") calls, never
-# std::process::Command::new("docker").
+# Why docker is needed locally (it wasn't obvious): the hlctl tests invoke the
+# hlctl-deploy binary DIRECTLY as a subprocess (unlike the homelab-deployer
+# harness, which `docker exec`'d into a separate deployer container that already
+# had docker). hlctl-deploy's deploy path runs `docker compose -f <file> config`
+# LOCALLY to validate the compose file before pushing
+# (crates/hlctl-deploy/src/validation.rs). That validation is client-side only —
+# it parses/renders the compose file and needs NO docker daemon or socket. The
+# real `docker compose up` still runs on the VM guest over SSH (SSH-first), but
+# without `docker compose` on PATH here the validation aborts every deploy with
+# "docker command not found", failing the deploy integration suite.
 #
 # Uses Ubuntu 24.04 (glibc 2.39) to match the CI build host
 # (catthehacker/ubuntu:act-latest) so the pre-built test binaries run without
@@ -30,6 +34,10 @@
 #   /workspace/integration-deploy --ignored --test-threads=1 --nocapture
 #   /workspace/integration-mcp    --ignored --test-threads=1 --nocapture
 
+# Pull the docker CLI + compose plugin from the official multi-arch image so
+# TARGETARCH is respected automatically (no x86_64 hard-coding).
+FROM docker:27.5.1-cli AS docker-cli
+
 FROM ubuntu:24.04
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -37,6 +45,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     curl \
     ca-certificates \
     && rm -rf /var/lib/apt/lists/*
+
+# docker CLI + the v2 `docker compose` subcommand (cli-plugin). Only the compose
+# plugin is needed for `docker compose config`; buildx is intentionally omitted
+# to keep the image lean. Validation is client-side — no daemon/socket required.
+COPY --from=docker-cli /usr/local/bin/docker /usr/local/bin/docker
+COPY --from=docker-cli /usr/local/libexec/docker/cli-plugins/docker-compose /usr/local/libexec/docker/cli-plugins/docker-compose
 
 WORKDIR /workspace
 
