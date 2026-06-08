@@ -515,11 +515,14 @@ jobs:
       # The `|| echo "skip: ..."` makes each step tolerant of a version that was
       # already published (e.g. a master push without a version bump). The pipeline
       # does NOT fail in that case — the images were still promoted above.
-      # CARGO_REGISTRIES_GITEA_TOKEN is read automatically by cargo for any
-      # registry named "gitea" in .cargo/config.toml.
+      # cargo reads CARGO_REGISTRIES_GITEA_TOKEN automatically for the "gitea"
+      # registry in .cargo/config.toml. The Gitea cargo registry is part of the
+      # same packages system as the container registry, so we reuse the existing
+      # user-level PACKAGE_REGISTRY_TOKEN (write:package scope) rather than
+      # requiring a separate secret.
       - name: Cargo publish crates (dependency order)
         env:
-          CARGO_REGISTRIES_GITEA_TOKEN: ${{ secrets.CARGO_REGISTRIES_GITEA_TOKEN }}
+          CARGO_REGISTRIES_GITEA_TOKEN: ${{ secrets.PACKAGE_REGISTRY_TOKEN }}
         run: |
           cargo publish -p hlctl-core    --registry gitea || echo "skip: hlctl-core already published or unchanged"
           cargo publish -p hlctl-compose --registry gitea || echo "skip: hlctl-compose already published or unchanged"

@@ -2,9 +2,11 @@
 #
 # CI publishes the workspace crates here (see .gitea/workflows/release.yaml,
 # the `publish` job). The registry INDEX is non-secret and committed so a clean
-# runner can resolve it; the auth TOKEN is provided out-of-band via the
-# `CARGO_REGISTRIES_GITEA_TOKEN` secret (cargo reads it automatically for the
-# `gitea` registry). Every member crate sets `publish = ["gitea"]`, so a stray
+# runner can resolve it; the auth TOKEN is injected by CI as
+# `CARGO_REGISTRIES_GITEA_TOKEN` (cargo reads it automatically for the `gitea`
+# registry), sourced from the existing user-level `PACKAGE_REGISTRY_TOKEN`
+# secret — the cargo registry shares Gitea's packages auth with the container
+# registry. Every member crate sets `publish = ["gitea"]`, so a stray
 # `cargo publish` can never reach crates.io.
 [registries.gitea]
 index = "sparse+https://git.example.org/api/packages/stonefish/cargo/"
