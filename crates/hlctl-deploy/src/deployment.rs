@@ -2518,12 +2518,8 @@ mod tests {
     /// pipeline to reach step 10, which passes through a real `rsync` process
     /// (step 8) that can only succeed against a live SSH host.
     ///
-    /// TODO(Wave 9): VM-level coverage — add an integration test that:
-    ///   1. Configures a CommandHost healthcheck so baseline_healthy is set to true.
-    ///   2. Provides real SSH connectivity so rsync (step 8) succeeds.
-    ///   3. Returns exit_code != 0 from `docker compose up` (step 10).
-    ///   4. Asserts: deploy() returns Err AND report.rollback.triggered == true
-    ///      AND report.rollback.outcome == "not_attempted" (no gitea config → RollbackNotConfigured).
+    // NOTE: covered by the VM integration suite (tests/integration), not offline —
+    // see lifecycle_tests / multi_backend for the deploy_fast-failure rollback-trigger path.
     #[tokio::test]
     async fn deploy_fast_failure_no_baseline_no_rollback_triggered() {
         use crate::config::DirectoriesConfig;
@@ -2602,22 +2598,7 @@ mod tests {
         );
     }
 
-    /// Verify rollback trigger 2 (post-deploy healthcheck failure → rollback).
-    ///
-    /// TODO(Wave 9): VM-level coverage — this scenario requires the deploy
-    /// pipeline to pass through rsync (step 8) which needs a real SSH host.
-    /// Add an integration test that:
-    ///   1. Configures a CommandHost healthcheck.
-    ///   2. Returns healthy on the pre-deploy (Baseline) check so
-    ///      baseline_healthy == Some(true).
-    ///   3. Succeeds through rsync and deploy_fast (step 8–10).
-    ///   4. Returns unhealthy on the post-deploy (Verification) check.
-    ///   5. Asserts: deploy() returns Err AND report.rollback.triggered == true.
-    #[tokio::test]
-    async fn post_deploy_healthcheck_failure_rollback_trigger_todo() {
-        // This test intentionally passes so the suite stays green.
-        // The real scenario is covered by the TODO(Wave 9) note above.
-        // It is kept as a named placeholder so the test counter reminds
-        // reviewers that this path needs VM-level coverage.
-    }
+    // NOTE: rollback trigger 2 (post-deploy healthcheck failure → rollback) is covered
+    // by the VM integration suite (tests/integration), not offline — see
+    // lifecycle_tests / multi_backend for the post-deploy-healthcheck-failure rollback path.
 }

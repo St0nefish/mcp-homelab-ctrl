@@ -16,10 +16,6 @@
 //! Every test is `#[serial]` (single global group) because they share one VM
 //! and one Docker daemon / ZFS pool.
 
-// Suppress dead_code warnings for helpers defined in `common` that are only
-// used by a subset of modules (Wave 9b will add more callers).
-#![allow(dead_code)]
-
 pub mod common;
 
 mod cli;

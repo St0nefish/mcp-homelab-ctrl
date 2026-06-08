@@ -46,13 +46,6 @@ pub struct ImageDigest {
     pub digest: String,
 }
 
-#[derive(Debug, Clone)]
-#[allow(dead_code)] // Wave 6
-pub struct DeployResult {
-    pub container_actions: HashMap<String, String>,
-    pub images_pulled: Vec<String>,
-}
-
 /// Per-container health information gathered from `docker inspect`.
 ///
 /// `health_status` holds the Docker HEALTHCHECK state (`"healthy"`, `"unhealthy"`,
@@ -65,16 +58,6 @@ pub struct ContainerHealthInfo {
     pub running: bool,
     /// `Some(status)` when the container has a HEALTHCHECK, `None` when it does not.
     pub health_status: Option<String>,
-}
-
-/// Actions taken per container in a deployment (for summary display).
-#[derive(Debug, Clone, Default)]
-#[allow(dead_code)] // Wave 6
-pub struct ContainerActions {
-    pub recreated: Vec<String>,
-    pub started: Vec<String>,
-    pub created: Vec<String>,
-    pub unchanged: Vec<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -644,96 +627,6 @@ fn strip_tag(image_ref: &str) -> &str {
 }
 
 // ---------------------------------------------------------------------------
-// print_deployment_summary — Wave 6
-// ---------------------------------------------------------------------------
-
-/// Print a human-readable deployment summary to stdout.
-///
-/// Ported from deployer's docker.rs:582.
-#[allow(dead_code)] // Wave 6: called from the deployment pipeline
-pub fn print_deployment_summary(result: &DeployResult) {
-    let actions = &result.container_actions;
-    let images_pulled = &result.images_pulled;
-
-    if actions.is_empty() {
-        println!("\n▶ Deployment summary: No containers found");
-        return;
-    }
-
-    let mut recreated = Vec::new();
-    let mut started = Vec::new();
-    let mut created = Vec::new();
-    let mut unchanged = Vec::new();
-
-    for (container, action) in actions {
-        match action.as_str() {
-            "Recreated" => recreated.push(container.as_str()),
-            "Started" => started.push(container.as_str()),
-            "Created" => created.push(container.as_str()),
-            "Unchanged" => unchanged.push(container.as_str()),
-            _ => started.push(container.as_str()),
-        }
-    }
-
-    println!();
-    println!("{}", "=".repeat(50));
-    println!("▶ Deployment Summary");
-    println!("{}", "=".repeat(50));
-
-    if !images_pulled.is_empty() {
-        println!("\n  [v] Images pulled ({}):", images_pulled.len());
-        let mut sorted = images_pulled.clone();
-        sorted.sort();
-        for c in &sorted {
-            println!("      - {c}");
-        }
-    }
-
-    if !recreated.is_empty() {
-        recreated.sort();
-        println!("\n  [~] Recreated ({}):", recreated.len());
-        for c in &recreated {
-            println!("      - {c}");
-        }
-    }
-
-    if !created.is_empty() {
-        created.sort();
-        println!("\n  [+] Created ({}):", created.len());
-        for c in &created {
-            println!("      - {c}");
-        }
-    }
-
-    if !started.is_empty() {
-        started.sort();
-        println!("\n  [>] Started ({}):", started.len());
-        for c in &started {
-            println!("      - {c}");
-        }
-    }
-
-    if !unchanged.is_empty() {
-        unchanged.sort();
-        println!("\n  [=] Unchanged ({}):", unchanged.len());
-        for c in &unchanged {
-            println!("      - {c}");
-        }
-    }
-
-    let total = actions.len();
-    let changed = recreated.len() + created.len() + started.len();
-    println!(
-        "\n  Total: {total} containers, {changed} changed, {} unchanged",
-        unchanged.len()
-    );
-    if !images_pulled.is_empty() {
-        println!("  Images: {} pulled", images_pulled.len());
-    }
-    println!("{}", "=".repeat(50));
-}
-
-// ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
@@ -1201,20 +1094,5 @@ mod tests {
             rm_cmd.contains(&pid.to_string()),
             "rm cleanup must include PID {pid}; got: {rm_cmd}"
         );
-    }
-
-    // ── print_deployment_summary (smoke) ──────────────────────────────────────
-
-    #[test]
-    fn print_deployment_summary_smoke() {
-        let mut actions = HashMap::new();
-        actions.insert("app-web-1".to_string(), "Recreated".to_string());
-        actions.insert("app-db-1".to_string(), "Unchanged".to_string());
-        let result = DeployResult {
-            container_actions: actions,
-            images_pulled: vec!["app-web-1".to_string()],
-        };
-        // Should not panic.
-        print_deployment_summary(&result);
     }
 }

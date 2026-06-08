@@ -69,7 +69,7 @@ impl SshPush {
     /// `run_remote` calls, rsync's separate `ssh` invocation will negotiate
     /// a fresh connection.  Connection-sharing via ControlMaster could be added
     /// in a later wave by exposing the socket path through `SshRunner`.
-    /// Wave 6: re-add HeartbeatGuard once progress.rs is ported.
+    /// Heartbeat progress is applied by the caller (deployment.rs), not inside `rsync`.
     #[allow(clippy::too_many_arguments)]
     pub async fn rsync(
         &self,
