@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "enabled": false,
+  "path": "/opt/homelab/deployments/test-app-broken",
+  "directories": {
+    "paths": [
+      { "path": "/opt/homelab/deployments/test-app-broken", "owner": "deploy", "group": "deploy" }
+    ]
+  }
+}
