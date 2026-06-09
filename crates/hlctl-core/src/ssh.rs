@@ -183,13 +183,16 @@ pub trait SshRunner: Send + Sync {
 ///   gone) it is set to `false` and further sends are skipped — but draining
 ///   and accumulation continue to EOF so the child process can finish.
 ///
-/// Returns the accumulated text (without any final trailing newline).
+/// Returns `Ok(accumulated_text)` on a clean EOF, or
+/// `Err(SshError::Spawn)` if the underlying pipe returns an I/O error
+/// (distinguishing a real read failure from a genuine EOF).
 async fn pump_stream<R>(
     reader: R,
+    host: &str,
     tx: &Sender<SshLine>,
     make_line: fn(String) -> SshLine,
     sending: &mut bool,
-) -> String
+) -> std::result::Result<String, SshError>
 where
     R: AsyncRead + Unpin,
 {
@@ -200,7 +203,7 @@ where
     loop {
         buf.clear();
         match reader.read_until(b'\n', &mut buf).await {
-            Ok(0) => break, // EOF
+            Ok(0) => break, // genuine EOF — clean exit
             Ok(_) => {
                 // For the emitted SshLine, strip the trailing newline (\n or \r\n)
                 // so callers receive clean display lines.
@@ -240,10 +243,17 @@ where
                     }
                 }
             }
-            Err(_) => break, // I/O error → treat as EOF
+            // A real I/O error on the pipe: propagate as SshError rather than
+            // silently treating it as EOF and returning partial output as success.
+            Err(e) => {
+                return Err(SshError::Spawn {
+                    node: host.to_string(),
+                    reason: format!("pipe read error: {e}"),
+                });
+            }
         }
     }
-    accumulated
+    Ok(accumulated)
 }
 
 /// Drain stdout and stderr of `child` concurrently, sending each line to `tx`
@@ -338,14 +348,24 @@ where
     // Run both pumps concurrently.  &tx is shared immutably by both branches;
     // &mut sending_out / &mut sending_err are distinct variables so concurrent
     // &mut borrows inside join! are fine.
-    let (stdout_acc, stderr_acc) = tokio::join!(
-        pump_stream(stdout_pipe, &tx, SshLine::Stdout, &mut sending_out),
-        pump_stream(stderr_pipe, &tx, SshLine::Stderr, &mut sending_err),
+    //
+    // We use join! (not try_join!) so that BOTH pipes always drain to EOF or
+    // error regardless of what the other pipe does.  Stopping one pump early
+    // while the other is still running can deadlock the child (it blocks on a
+    // full pipe that nobody is reading).
+    let (stdout_result, stderr_result) = tokio::join!(
+        pump_stream(stdout_pipe, host, &tx, SshLine::Stdout, &mut sending_out),
+        pump_stream(stderr_pipe, host, &tx, SshLine::Stderr, &mut sending_err),
     );
 
-    // Wait for the child only after both pipes have reached EOF, so we never
-    // block `wait()` while unread pipe data could stall the child.
+    // Wait for the child only after both pipes have reached EOF (or error), so
+    // we never block `wait()` while unread pipe data could stall the child.
     let code = wait.await;
+
+    // Surface any pipe I/O error now that both pumps have finished and the
+    // child has exited.  Prefer stdout error, then stderr error.
+    let stdout_acc = stdout_result?;
+    let stderr_acc = stderr_result?;
 
     // Trim accumulated strings to match run_remote's .trim_end() semantics.
     let stdout = stdout_acc.trim_end().to_string();
@@ -1393,6 +1413,124 @@ mod tests {
         let ssh_out = classify_output("h", out).expect("exit 0 must be Ok");
         assert_eq!(ssh_out.stdout, "output", "stdout should be trimmed");
         assert_eq!(ssh_out.stderr, "", "stderr should be trimmed");
+    }
+
+    // -----------------------------------------------------------------------
+    // pump_stream — I/O error propagation (regression for the "silent EOF"
+    // finding: a read Err must not be treated as EOF and return partial output)
+    // -----------------------------------------------------------------------
+
+    /// A minimal `AsyncRead` that yields some bytes then returns a hard I/O error.
+    ///
+    /// Used to exercise the `Err(_)` arm in `pump_stream` without spawning a
+    /// real subprocess.
+    struct ErrorAfterBytes {
+        /// Bytes still to emit before the error fires.
+        remaining: &'static [u8],
+        /// Whether the error has already been fired (subsequent reads return EOF
+        /// so the BufReader terminates cleanly after propagation).
+        errored: bool,
+    }
+
+    impl ErrorAfterBytes {
+        fn new(data: &'static [u8]) -> Self {
+            Self {
+                remaining: data,
+                errored: false,
+            }
+        }
+    }
+
+    impl tokio::io::AsyncRead for ErrorAfterBytes {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            if self.errored {
+                // After the error, act as EOF so BufReader doesn't spin.
+                return std::task::Poll::Ready(Ok(()));
+            }
+            if self.remaining.is_empty() {
+                // All data written: now fire the I/O error.
+                self.errored = true;
+                return std::task::Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "injected pipe error",
+                )));
+            }
+            // Write as many bytes as the buffer can take.
+            let n = self.remaining.len().min(buf.remaining());
+            buf.put_slice(&self.remaining[..n]);
+            self.remaining = &self.remaining[n..];
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    /// `pump_stream` must return `Err` (not `Ok` with partial output) when the
+    /// underlying reader yields an I/O error after emitting some bytes.
+    #[tokio::test]
+    async fn pump_stream_io_error_propagates_not_silent_eof() {
+        // The reader will emit "partial line\n" then return BrokenPipe.
+        let reader = ErrorAfterBytes::new(b"partial line\n");
+        let (tx, _rx) = tokio::sync::mpsc::channel(16);
+        let mut sending = true;
+
+        let result = pump_stream(reader, "testhost", &tx, SshLine::Stdout, &mut sending).await;
+
+        assert!(
+            result.is_err(),
+            "pump_stream must return Err on a pipe I/O error, not Ok with partial output; got: {result:?}"
+        );
+        match result.unwrap_err() {
+            SshError::Spawn { node, reason } => {
+                assert_eq!(node, "testhost");
+                assert!(
+                    reason.contains("pipe read error"),
+                    "reason should mention pipe read error; got: {reason:?}"
+                );
+            }
+            other => panic!("expected Spawn error from I/O failure; got: {other:?}"),
+        }
+    }
+
+    /// A clean EOF (`Ok(0)`) must still return `Ok` — the fix must not break
+    /// the normal success path.
+    #[tokio::test]
+    async fn pump_stream_clean_eof_returns_ok() {
+        // Use tokio::io::duplex to create an in-process pipe.  Writing all
+        // bytes then dropping the writer gives a clean EOF on the read side.
+        let (mut writer, async_reader) = tokio::io::duplex(128);
+        tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            writer.write_all(b"line1\nline2\n").await.ok();
+            // writer drop closes the read side
+        });
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        let mut sending = true;
+
+        let result =
+            pump_stream(async_reader, "testhost", &tx, SshLine::Stdout, &mut sending).await;
+
+        assert!(
+            result.is_ok(),
+            "pump_stream must return Ok on clean EOF; got: {result:?}"
+        );
+        assert_eq!(result.unwrap(), "line1\nline2");
+
+        rx.close();
+        let mut lines = Vec::new();
+        while let Some(l) = rx.recv().await {
+            lines.push(l);
+        }
+        assert_eq!(
+            lines,
+            vec![
+                SshLine::Stdout("line1".to_string()),
+                SshLine::Stdout("line2".to_string()),
+            ]
+        );
     }
 
     // -----------------------------------------------------------------------

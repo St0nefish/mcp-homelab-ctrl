@@ -32,6 +32,12 @@ pub fn validate_entry(entry: &ChangelogEntry, inv: &Inventory) -> Result<()> {
             message: "summary is required and must not be \"null\"".to_string(),
         });
     }
+    if entry.summary.contains('\n') || entry.summary.contains('\r') {
+        return Err(HlError::Schema {
+            field: "summary".to_string(),
+            message: "summary must not contain newline characters".to_string(),
+        });
+    }
 
     // Validate each node against the inventory.
     for node in &entry.nodes {
@@ -127,6 +133,36 @@ nodes:
         let mut entry = good_entry();
         entry.summary = "null".to_string();
         let err = validate_entry(&entry, &inv).expect_err("should fail");
+        match err {
+            HlError::Schema { field, .. } => assert_eq!(field, "summary"),
+            other => panic!("expected Schema{{summary}}, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn newline_in_summary_returns_schema_error() {
+        let inv = make_inv();
+        let mut entry = good_entry();
+        entry.summary = "first line\nsecond line".to_string();
+        let err = validate_entry(&entry, &inv).expect_err("should fail on embedded newline");
+        match err {
+            HlError::Schema { field, message } => {
+                assert_eq!(field, "summary");
+                assert!(
+                    message.contains("newline"),
+                    "error message should mention newline: {message}"
+                );
+            }
+            other => panic!("expected Schema{{summary}}, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn carriage_return_in_summary_returns_schema_error() {
+        let inv = make_inv();
+        let mut entry = good_entry();
+        entry.summary = "first line\rsecond part".to_string();
+        let err = validate_entry(&entry, &inv).expect_err("should fail on embedded CR");
         match err {
             HlError::Schema { field, .. } => assert_eq!(field, "summary"),
             other => panic!("expected Schema{{summary}}, got {other:?}"),

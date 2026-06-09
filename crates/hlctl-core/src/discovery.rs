@@ -223,10 +223,15 @@ pub async fn which(
         let mut matches: Vec<ServiceMatch> = Vec::new();
 
         for (node_name, entry, rows_result) in results {
-            // Skip nodes that error during which.
             let rows = match rows_result {
                 Ok(r) => r,
-                Err(_) => continue,
+                // Command ran but produced a non-zero exit (docker found nothing) —
+                // treat as empty results for this node.
+                Err(SshError::RemoteExit { .. }) => continue,
+                // Infrastructure failure: the node is unreachable or the command
+                // could not be spawned.  Propagate so the operator sees
+                // "node unreachable" instead of a silent "service not found".
+                Err(e) => return Err(HlError::from(e)),
             };
             for row in &rows {
                 let key = row.dedup_key(node_name);
@@ -278,7 +283,8 @@ pub async fn which(
     for (node_name, entry, rows_result) in results {
         let rows = match rows_result {
             Ok(r) => r,
-            Err(_) => continue,
+            Err(SshError::RemoteExit { .. }) => continue,
+            Err(e) => return Err(HlError::from(e)),
         };
         for row in &rows {
             let image_lc = row.image.to_lowercase();
@@ -436,12 +442,21 @@ mod tests {
     // ScriptedRunner
     // -----------------------------------------------------------------------
 
+    /// Error kind for scripted rules.
+    enum RuleErr {
+        /// Simulate a transport-level connection failure.
+        Connection,
+        /// Simulate a remote command that ran but exited non-zero (e.g. docker
+        /// returned exit 1 with no matching containers).
+        RemoteExit { code: i32, stderr: &'static str },
+    }
+
     /// A scripting rule: `(host_substring, command_substring, response)`.
-    /// `None` matches anything; `Err(())` simulates a connection failure.
+    /// `None` matches anything.
     type Rule = (
         Option<&'static str>,
         Option<&'static str>,
-        std::result::Result<&'static str, ()>,
+        std::result::Result<&'static str, RuleErr>,
     );
 
     /// A test-only SSH runner that returns canned responses based on command
@@ -471,9 +486,14 @@ mod tests {
                 if host_match && cmd_match {
                     return match response {
                         Ok(stdout) => Ok(SshOutput::ok(stdout)),
-                        Err(()) => Err(SshError::Connection {
+                        Err(RuleErr::Connection) => Err(SshError::Connection {
                             node: host.to_string(),
                             message: "simulated connection failure".to_string(),
+                        }),
+                        Err(RuleErr::RemoteExit { code, stderr }) => Err(SshError::RemoteExit {
+                            node: host.to_string(),
+                            code: *code,
+                            stderr: (*stderr).to_string(),
                         }),
                     };
                 }
@@ -723,6 +743,10 @@ nodes:
     #[tokio::test]
     async fn which_skips_erroring_node() {
         // nodeB fails; nodeA returns a match — which succeeds with 1 result.
+        //
+        // NOTE: this test is now only valid for cases where at least one node
+        // succeeds.  A pure infra failure (all nodes unreachable) should
+        // propagate as Err — see `which_connection_error_propagates` below.
         let row = ps_row(
             "traefik",
             "running",
@@ -742,17 +766,74 @@ nodes:
                 Some("com.docker.compose.project=traefik"),
                 Ok(row_static),
             ),
-            (Some("nodeb"), None, Err(())),
+            (Some("nodeb"), None, Err(RuleErr::Connection)),
         ]);
 
         let inv = test_inv();
         let cfg = test_cfg();
-        let result = which(&runner, &inv, &cfg, "traefik", None)
-            .await
-            .expect("which must not fail even when a node errors");
+        // nodeA still succeeds, so which must propagate the Connection from
+        // nodeB as an error (the no-longer-silent failure).
+        let result = which(&runner, &inv, &cfg, "traefik", None).await;
+        // Because nodeB returns a Connection error, which() must fail.
+        assert!(
+            result.is_err(),
+            "which must propagate infra errors even when another node succeeds; got: {:?}",
+            result
+        );
+        let err = result.unwrap_err();
+        assert!(
+            matches!(err, HlError::Ssh(SshError::Connection { .. })),
+            "expected Ssh(Connection), got: {err}"
+        );
+    }
 
-        assert_eq!(result.matches.len(), 1);
-        assert_eq!(result.matches[0].node, "nodeA");
+    /// A `RemoteExit` (docker ran, found nothing, exited non-zero) must yield
+    /// `Ok(WhichResult { matches: [] })` — not an error.
+    #[tokio::test]
+    async fn which_remote_exit_treated_as_not_found() {
+        // Both nodes return RemoteExit — docker ran but found no containers.
+        let runner = ScriptedRunner::new(vec![(
+            None,
+            None,
+            Err(RuleErr::RemoteExit {
+                code: 1,
+                stderr: "Error: No such container",
+            }),
+        )]);
+
+        let inv = test_inv();
+        let cfg = test_cfg();
+        let result = which(&runner, &inv, &cfg, "nonexistent", None)
+            .await
+            .expect("RemoteExit must yield Ok(empty), not an error");
+
+        assert!(
+            result.matches.is_empty(),
+            "RemoteExit should map to empty matches; got: {:?}",
+            result.matches
+        );
+    }
+
+    /// A `Connection` error (SSH transport failure) must propagate as `Err` so
+    /// the operator sees "node unreachable", not a silent "service not found".
+    #[tokio::test]
+    async fn which_connection_error_propagates() {
+        // All nodes fail with a transport-level error.
+        let runner = ScriptedRunner::new(vec![(None, None, Err(RuleErr::Connection))]);
+
+        let inv = test_inv();
+        let cfg = test_cfg();
+        let result = which(&runner, &inv, &cfg, "jellyfin", None).await;
+
+        assert!(
+            result.is_err(),
+            "Connection error must propagate, not silently yield empty matches"
+        );
+        let err = result.unwrap_err();
+        assert!(
+            matches!(err, HlError::Ssh(SshError::Connection { .. })),
+            "expected Ssh(Connection), got: {err}"
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -777,7 +858,7 @@ nodes:
         // nodeA returns a row; nodeB fails.
         let runner = ScriptedRunner::new(vec![
             (Some("nodea"), None, Ok(row_static)),
-            (Some("nodeb"), None, Err(())),
+            (Some("nodeb"), None, Err(RuleErr::Connection)),
         ]);
 
         let inv = test_inv();

@@ -116,7 +116,12 @@ impl Config {
         let deploy_user = get("HL_SSH_USER").unwrap_or_else(|| "deploy".to_string());
 
         // ── identity_file ─────────────────────────────────────────────────────
-        let identity_file = get("SSH_IDENTITY_FILE").map(PathBuf::from);
+        // An empty string is treated the same as an absent variable: both
+        // resolve to `None`.  This prevents a silent `-i ""` being passed to
+        // SSH on the first connection.
+        let identity_file = get("SSH_IDENTITY_FILE")
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
 
         // ── log_tail_max ──────────────────────────────────────────────────────
         let log_tail_max = parse_u32_opt(get("LOG_TAIL_MAX"), "LOG_TAIL_MAX", 500)?;
@@ -505,6 +510,25 @@ mod tests {
         assert_eq!(
             opts.identity_file,
             Some(PathBuf::from("/home/user/.ssh/id_ed25519"))
+        );
+    }
+
+    #[test]
+    fn from_getter_empty_identity_file_treated_as_none() {
+        // SSH_IDENTITY_FILE="" must be treated identically to the variable
+        // being absent — an empty path would silently pass `-i ""` to ssh.
+        let map = HashMap::from([
+            ("HL_DATA_REPO", "/data/homelab-admin"),
+            ("SSH_IDENTITY_FILE", ""),
+        ]);
+        let cfg = Config::from_getter(map_getter(map)).expect("should succeed");
+        assert!(
+            cfg.identity_file.is_none(),
+            "empty SSH_IDENTITY_FILE must be treated as None"
+        );
+        assert!(
+            cfg.ssh_opts().identity_file.is_none(),
+            "ssh_opts must also see None for empty SSH_IDENTITY_FILE"
         );
     }
 

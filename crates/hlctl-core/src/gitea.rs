@@ -13,7 +13,7 @@ use crate::error::{HlError, Result};
 // ── Config ────────────────────────────────────────────────────────────────────
 
 /// Configuration for a Gitea repository client.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct GiteaConfig {
     /// Base URL of the Gitea instance, e.g. `https://git.example.org`.
     pub base_url: String,
@@ -25,6 +25,18 @@ pub struct GiteaConfig {
     pub token: String,
     /// The base branch used as the PR target (default: `"master"`).
     pub changelog_branch: String,
+}
+
+impl std::fmt::Debug for GiteaConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GiteaConfig")
+            .field("base_url", &self.base_url)
+            .field("owner", &self.owner)
+            .field("repo", &self.repo)
+            .field("token", &"***")
+            .field("changelog_branch", &self.changelog_branch)
+            .finish()
+    }
 }
 
 // ── Value types ───────────────────────────────────────────────────────────────
@@ -369,6 +381,50 @@ impl GiteaOps for MockGiteaClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ── GiteaConfig Debug redaction ───────────────────────────────────────────
+
+    #[test]
+    fn gitea_config_debug_redacts_token() {
+        let config = GiteaConfig {
+            base_url: "https://git.example.org".to_string(),
+            owner: "stonefish".to_string(),
+            repo: "homelab-admin".to_string(),
+            token: "supersecrettoken12345".to_string(),
+            changelog_branch: "master".to_string(),
+        };
+        let debug_output = format!("{:?}", config);
+
+        // Token value must NOT appear in debug output.
+        assert!(
+            !debug_output.contains("supersecrettoken12345"),
+            "Debug output must not contain the raw token; got: {debug_output}"
+        );
+
+        // Redaction marker must be present.
+        assert!(
+            debug_output.contains("***"),
+            "Debug output must contain redaction marker '***'; got: {debug_output}"
+        );
+
+        // Other fields must appear normally.
+        assert!(
+            debug_output.contains("https://git.example.org"),
+            "Debug output must contain base_url; got: {debug_output}"
+        );
+        assert!(
+            debug_output.contains("stonefish"),
+            "Debug output must contain owner; got: {debug_output}"
+        );
+        assert!(
+            debug_output.contains("homelab-admin"),
+            "Debug output must contain repo; got: {debug_output}"
+        );
+        assert!(
+            debug_output.contains("master"),
+            "Debug output must contain changelog_branch; got: {debug_output}"
+        );
+    }
 
     // ── HttpGiteaClient::new validation ───────────────────────────────────────
 

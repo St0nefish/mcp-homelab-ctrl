@@ -40,7 +40,8 @@ pub struct NodeEntry {
     /// Absolute path to docker data root, or `null` for non-docker nodes.
     #[serde(default)]
     pub docker_root: Option<String>,
-    /// Whether the docker root lives on ZFS.
+    /// Whether the docker root lives on ZFS.  Defaults to `false` when absent.
+    #[serde(default)]
     pub zfs: bool,
     /// High-level workload classifications.
     #[serde(default)]
@@ -278,5 +279,20 @@ nodes:
         assert!(inv.get("normal").unwrap().zfs);
         assert!(!inv.get("disabled").unwrap().zfs);
         assert!(!inv.get("implicit").unwrap().zfs);
+    }
+
+    /// Omitting `zfs` from a node entry must not be a hard deserialize error;
+    /// the field should default to `false` via `#[serde(default)]`.
+    #[test]
+    fn zfs_defaults_to_false_when_absent() {
+        let yaml = r#"
+nodes:
+    no-zfs-field:
+        ssh_host: nozfs.host
+        ssh_user: dave
+"#;
+        let inv = Inventory::from_str(yaml).expect("must parse without zfs field");
+        let node = inv.get("no-zfs-field").expect("node must exist");
+        assert!(!node.zfs, "zfs must default to false when omitted");
     }
 }

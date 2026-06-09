@@ -58,8 +58,8 @@ pub fn render(entry: &ChangelogEntry) -> String {
     // date — always double-quoted.
     out.push_str(&format!("date: \"{}\"\n", entry.date));
 
-    // summary — double-quoted; escape embedded '"' as '\"'.
-    let sum_esc = entry.summary.replace('"', "\\\"");
+    // summary — double-quoted; escape backslash first, then '"'.
+    let sum_esc = entry.summary.replace('\\', "\\\\").replace('"', "\\\"");
     out.push_str(&format!("summary: \"{sum_esc}\"\n"));
 
     // nodes — inline array of double-quoted strings, no spaces after commas.
@@ -106,7 +106,7 @@ fn yaml_str_list(items: &[String]) -> String {
     let inner = items
         .iter()
         .map(|s| {
-            let esc = s.replace('"', "\\\"");
+            let esc = s.replace('\\', "\\\\").replace('"', "\\\"");
             format!("\"{esc}\"")
         })
         .collect::<Vec<_>>()
@@ -346,6 +346,60 @@ mod tests {
         let rendered = render(&entry);
         let parsed = parse(&rendered).expect("parse should succeed");
         assert_eq!(parsed.summary, entry.summary);
+    }
+
+    #[test]
+    fn render_escapes_backslash_in_summary() {
+        let entry = ChangelogEntry {
+            date: "2026-06-06".to_string(),
+            summary: r#"path\to\thing"#.to_string(),
+            nodes: vec![],
+            tags: vec![],
+            issues: vec![],
+            body: None,
+        };
+        let rendered = render(&entry);
+        // The YAML line must contain double-escaped backslashes.
+        assert!(
+            rendered.contains(r#"summary: "path\\to\\thing""#),
+            "escaped backslash not found in: {rendered}"
+        );
+    }
+
+    #[test]
+    fn backslash_in_summary_round_trips() {
+        let entry = ChangelogEntry {
+            date: "2026-06-06".to_string(),
+            summary: r#"deploy via C:\scripts\run.sh"#.to_string(),
+            nodes: vec![],
+            tags: vec![],
+            issues: vec![],
+            body: None,
+        };
+        let rendered = render(&entry);
+        let parsed = parse(&rendered).expect("parse should succeed");
+        assert_eq!(
+            parsed.summary, entry.summary,
+            "summary did not survive render→parse round-trip"
+        );
+    }
+
+    #[test]
+    fn backslash_in_tag_round_trips() {
+        let entry = ChangelogEntry {
+            date: "2026-06-06".to_string(),
+            summary: "normal".to_string(),
+            nodes: vec![],
+            tags: vec![r#"tag\one"#.to_string(), r#"tag\two"#.to_string()],
+            issues: vec![],
+            body: None,
+        };
+        let rendered = render(&entry);
+        let parsed = parse(&rendered).expect("parse should succeed");
+        assert_eq!(
+            parsed.tags, entry.tags,
+            "tags did not survive render→parse round-trip"
+        );
     }
 
     #[test]

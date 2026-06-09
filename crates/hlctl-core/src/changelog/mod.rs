@@ -126,7 +126,8 @@ pub async fn changelog_stage(
     };
     validate::validate_entry(&entry, inv)?;
 
-    // Step 3: derive slug and unique filename, then write the file.
+    // Step 3: derive slug and unique filename (do NOT write yet — git prep first
+    // so a git failure does not leave an orphan file on disk).
     let slug = slug::derive_slug(summary);
     let changes_dir = cfg.changes_dir();
     std::fs::create_dir_all(&changes_dir)?;
@@ -134,11 +135,8 @@ pub async fn changelog_stage(
     // Collect existing filenames for collision avoidance.
     let existing: HashSet<String> = collect_entry_filenames(&changes_dir);
     let filename = slug::unique_filename(&date_str, &hms, &slug, &existing);
-    let file_path = changes_dir.join(&filename);
-    let content = frontmatter::render(&entry);
-    std::fs::write(&file_path, &content)?;
 
-    // Step 4: git land via PR.
+    // Step 4: git prep — checkout base branch and pull BEFORE writing any file.
     let base = cfg.require_gitea()?.changelog_branch.clone();
     git.checkout(&base).await?;
     git.pull().await?;
@@ -146,6 +144,11 @@ pub async fn changelog_stage(
     let stem = filename.strip_suffix(".md").unwrap_or(&filename);
     let branch = format!("changelog/{stem}");
     git.checkout_new_branch(&branch).await?;
+
+    // Step 5: now that git is in the right state, write the entry file.
+    let file_path = changes_dir.join(&filename);
+    let content = frontmatter::render(&entry);
+    std::fs::write(&file_path, &content)?;
 
     // Stage the new file using a relative path from the repo root.
     let rel_path = format!("changes/{filename}");

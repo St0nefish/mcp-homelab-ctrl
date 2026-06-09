@@ -63,8 +63,12 @@ pub async fn compose_read(
         });
     }
 
-    // ── 2. Refuse .env ───────────────────────────────────────────────────────
-    refuse_env_path(&path)?;
+    // ── 2. Refuse .env (per-entry, split on commas) ──────────────────────────
+    // Docker writes `com.docker.compose.project.config_files` as a
+    // comma-separated list when multiple override files are in use.  Check
+    // every individual path so a `.env` hidden at any position is caught, then
+    // use only the first (primary) path for reading.
+    let path = pick_compose_path(&path)?;
 
     // ── 3. Read file over SSH ────────────────────────────────────────────────
     let host = inv
@@ -108,6 +112,37 @@ fn refuse_env_path(path: &str) -> Result<()> {
     Ok(())
 }
 
+/// Split a (possibly comma-separated) `config_files` label, refuse any
+/// `.env` entry regardless of position, and return the first path.
+///
+/// Docker writes `com.docker.compose.project.config_files` as a
+/// comma-separated list when multiple override files are in use, e.g.:
+/// `/path/compose.yaml,/path/compose.override.yaml`.
+///
+/// Order of checks is: refuse any entry that looks like a `.env` file
+/// first, then return the first (primary) path.
+fn pick_compose_path(raw: &str) -> Result<String> {
+    let entries: Vec<&str> = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    if entries.is_empty() {
+        return Err(HlError::NotFound {
+            message: "config_files label is empty".to_string(),
+        });
+    }
+
+    // Check every entry — refuse the whole operation if any is a .env file.
+    for entry in &entries {
+        refuse_env_path(entry)?;
+    }
+
+    // Use the first (primary) path.
+    Ok(entries[0].to_string())
+}
+
 // ---------------------------------------------------------------------------
 // Extraction helpers
 // ---------------------------------------------------------------------------
@@ -139,7 +174,9 @@ fn extract(content: &str, target: &ComposeTarget) -> Result<(String, Option<Stri
             let end = b_clamped as usize;
 
             let extracted = lines[start..end].join("\n");
-            Ok((extracted, Some(format!("lines:{a}-{b}"))))
+            // Use b_clamped in the label so the reported range matches what was
+            // actually returned (avoids a mismatched index when b > total).
+            Ok((extracted, Some(format!("lines:{a}-{b_clamped}"))))
         }
 
         ComposeTarget::ServiceBlock(name) => {
@@ -516,5 +553,130 @@ volumes:
     fn refuse_env_path_allows_environment_yaml() {
         // "environment.yaml" does NOT end in ".env"
         assert!(refuse_env_path("/data/app/environment.yaml").is_ok());
+    }
+
+    // ── Unit tests for pick_compose_path ──────────────────────────────────────
+
+    #[test]
+    fn pick_compose_path_single_entry_ok() {
+        let p = pick_compose_path("/data/docker/web/compose.yaml").expect("should succeed");
+        assert_eq!(p, "/data/docker/web/compose.yaml");
+    }
+
+    #[test]
+    fn pick_compose_path_returns_first_of_multi() {
+        // Multi-file stack: primary + override.
+        let p = pick_compose_path(
+            "/data/docker/web/compose.yaml,/data/docker/web/compose.override.yaml",
+        )
+        .expect("should succeed");
+        assert_eq!(p, "/data/docker/web/compose.yaml");
+    }
+
+    #[test]
+    fn pick_compose_path_rejects_env_in_second_position() {
+        // A .env file hiding in the second slot must still be refused.
+        let err = pick_compose_path("/data/docker/web/compose.yaml,/data/docker/web/.env")
+            .expect_err("should refuse .env in second position");
+        assert!(
+            matches!(err, HlError::Config(_)),
+            "expected Config error; got: {err:?}"
+        );
+        assert!(err.to_string().contains("refusing to read env file"));
+    }
+
+    #[test]
+    fn pick_compose_path_rejects_env_in_first_position() {
+        let err = pick_compose_path("/data/docker/web/.env,/data/docker/web/compose.yaml")
+            .expect_err("should refuse .env in first position");
+        assert!(matches!(err, HlError::Config(_)));
+    }
+
+    #[test]
+    fn pick_compose_path_trims_whitespace_around_entries() {
+        // Docker may add spaces around commas in some versions.
+        let p = pick_compose_path(
+            " /data/docker/web/compose.yaml , /data/docker/web/compose.override.yaml ",
+        )
+        .expect("should succeed");
+        assert_eq!(p, "/data/docker/web/compose.yaml");
+    }
+
+    /// Integration test: a comma-separated config_files value (with a .env
+    /// hidden in the second slot) must be refused end-to-end.
+    #[tokio::test]
+    async fn comma_config_files_with_env_is_refused_end_to_end() {
+        let config_files =
+            "/data/docker/web/compose.yaml,/data/docker/web/.env,/data/docker/web/override.yaml";
+        let row = ps_row(config_files);
+        let row: &'static str = Box::leak(row.into_boxed_str());
+        let runner = ScriptedRunner::new(vec![
+            (Some("nodea"), Some("docker ps"), Ok(row)),
+            (Some("nodea"), Some("cat"), Ok("")),
+        ]);
+        let inv = test_inv();
+        let cfg = test_cfg();
+
+        let err = compose_read(&runner, &inv, &cfg, "web", None, ComposeTarget::Whole)
+            .await
+            .expect_err("should refuse because .env is in the config_files list");
+
+        assert!(
+            matches!(err, HlError::Config(_)),
+            "expected Config error; got: {err:?}"
+        );
+        assert!(err.to_string().contains("refusing to read env file"));
+    }
+
+    /// Integration test: a comma-separated config_files value with no .env
+    /// entries must succeed and use the first (primary) path.
+    #[tokio::test]
+    async fn comma_config_files_no_env_uses_first_path() {
+        let config_files = "/data/docker/web/compose.yaml,/data/docker/web/compose.override.yaml";
+        let row = ps_row(config_files);
+        let row: &'static str = Box::leak(row.into_boxed_str());
+        let runner = ScriptedRunner::new(vec![
+            (Some("nodea"), Some("docker ps"), Ok(row)),
+            (Some("nodea"), Some("cat"), Ok(COMPOSE_YAML)),
+        ]);
+        let inv = test_inv();
+        let cfg = test_cfg();
+
+        let result = compose_read(&runner, &inv, &cfg, "web", None, ComposeTarget::Whole)
+            .await
+            .expect("should succeed; no .env in config_files");
+
+        // The path stored in the result should be the primary (first) file only.
+        assert_eq!(result.path, "/data/docker/web/compose.yaml");
+        assert_eq!(result.content, COMPOSE_YAML);
+    }
+
+    // ── Lines label clamping ──────────────────────────────────────────────────
+
+    #[test]
+    fn lines_label_uses_clamped_end_when_b_exceeds_file_length() {
+        let content = "line1\nline2\nline3";
+        // Request lines 1-999 on a 3-line file; label should say "lines:1-3",
+        // not "lines:1-999".
+        let (extracted, label) =
+            extract(content, &ComposeTarget::Lines(1, 999)).expect("should succeed");
+
+        assert_eq!(
+            label,
+            Some("lines:1-3".to_string()),
+            "label must reflect the clamped end, not the requested end"
+        );
+        let expected = content.lines().collect::<Vec<_>>().join("\n");
+        assert_eq!(extracted, expected);
+    }
+
+    #[test]
+    fn lines_label_exact_end_unchanged_when_within_bounds() {
+        let content = "a\nb\nc\nd\ne";
+        let (extracted, label) =
+            extract(content, &ComposeTarget::Lines(2, 4)).expect("should succeed");
+
+        assert_eq!(label, Some("lines:2-4".to_string()));
+        assert_eq!(extracted, "b\nc\nd");
     }
 }
