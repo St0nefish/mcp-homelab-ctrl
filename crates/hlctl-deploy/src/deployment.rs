@@ -391,7 +391,7 @@ impl Deployer {
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| ".".to_string());
         let (_, lock_path) = deploy_lock_path(&docker_root, &self.project);
-        let _guard = if !self.config.dry_run {
+        let lock_guard = if !self.config.dry_run {
             let meta = LockMeta::new(
                 "homelab-deploy",
                 &self.node,
@@ -412,6 +412,14 @@ impl Deployer {
         } else {
             None
         };
+
+        // Capture the entire remaining deploy pipeline as a single async block so
+        // that we can guarantee the lock is released on EVERY exit path (success,
+        // sync_only / dry_run early-return, and all error paths) while the tokio
+        // runtime and SSH session are still alive.  The lock is released AFTER the
+        // block resolves; any release error is swallowed so it cannot mask a deploy
+        // error.
+        let outcome: Result<ContainerActions, DeployError> = async {
 
         // ---- Step 1: Validate compose locally ----------------------------------
         let compose_file = self.root.join(format!(
@@ -886,6 +894,17 @@ impl Deployer {
         output::log_success(&format!("{} deployed successfully", self.project));
 
         Ok(container_actions)
+
+        }.await; // end of deploy pipeline async block
+
+        // Release the deploy lock while the runtime and SSH session are still
+        // alive.  Release errors are swallowed; the remote TTL watchdog backstops.
+        // This runs on EVERY exit path: success, sync_only, dry_run, and all errors.
+        if let Some(ref g) = lock_guard {
+            let _ = g.release().await;
+        }
+
+        outcome
     }
 
     // -------------------------------------------------------------------------

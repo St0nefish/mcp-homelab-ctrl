@@ -712,32 +712,21 @@ impl SshRunner for OpenSshRunner {
     }
 }
 
-impl Drop for OpenSshRunner {
-    /// Best-effort session teardown on drop.
-    ///
-    /// `SessionPool::close_all` is async and `Drop` is sync, so we cannot
-    /// `.await` here.  We spawn a detached tokio task to close the sessions
-    /// gracefully.  The task runs on whichever runtime is currently active
-    /// (the deploy runtime); if the runtime has already shut down by the time
-    /// `Drop` fires (e.g. drop-after-main) the sessions are simply abandoned —
-    /// openssh's own socket-cleanup handles the OS-level cleanup in that case.
-    ///
-    /// For the primary deploy path (normal exit after `Deployer::deploy`), the
-    /// runtime is still running when the runner is dropped, so the task fires
-    /// and the sessions close cleanly before the runtime exits.
-    fn drop(&mut self) {
-        let pool = Arc::clone(&self.pool);
-        // spawn_blocking or tokio::spawn — both require an active runtime.
-        // We use try_handle to avoid panicking if no runtime is active.
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn(async move {
-                pool.close_all().await;
-            });
-        }
-        // If no runtime is active, sessions are abandoned; the openssh mux
-        // master process will clean up its socket on its own exit.
-    }
-}
+// NOTE: OpenSshRunner intentionally has NO Drop impl.
+//
+// The previous `Drop` impl spawned a detached `pool.close_all()` task.  That
+// raced with any in-flight SSH commands still using pooled sessions — most
+// critically the deploy-lock release (`LockGuard::release`), which must complete
+// before the session is torn down.  On the pooled-openssh layer the detached
+// close_all could cancel the release SSH command, leaving the lock stranded.
+//
+// openssh's own `Session::drop` sends an exit to the mux master and cleans up
+// the control socket, so explicit close_all is redundant.  Dropping the
+// `SessionPool` (via dropping the `Arc<SessionPool>` here) drops all `Session`
+// values, which triggers their own cleanup.  No explicit teardown is needed.
+//
+// `SessionPool::close_all` is kept as a public method for callers that need
+// an explicit, ordered teardown (e.g. tests); it is just not called from Drop.
 
 // ---------------------------------------------------------------------------
 // shell_quote
