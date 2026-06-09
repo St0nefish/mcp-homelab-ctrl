@@ -89,7 +89,14 @@ expand tests throughout.
   (**2.15**), btrfs step-3 staging cleanup (**2.16**), `stat --printf` ownership
   fix in zfs/btrfs/ssh_push (**theme 3.6**), subvolume_exists/glob_exists infra-
   error propagation, zfs absent-mountpoint error + snapshot-exists precheck.
-  +DockerOps::stop. 1334 tests green. ✅ **← PAUSE POINT: resume at Wave 4.**
+  +DockerOps::stop. 1334 tests green. ✅
+- `bc10c26` Wave 4 — compose correctness: cycle→error (topo_sort), dup-key reject,
+  permit/lock phase reorder (permits bound compose only; dropped before watch
+  signal + before lock release), Started-after-lock, panic-path terminal event,
+  net/volume namespace split, unnamed-resource owner, multi-owner edge preserve,
+  empty-digest false-update, stopped-container skip, ARM variant match, percent
+  f64-tolerant, missing docker_root surfaced, all-invalid-glob warn. 1346 tests
+  green. ✅ **← PAUSE POINT: resume at Wave 5.**
 - **VM-validated**: run **1429** fully green (build + integration-tests vs charlie VM,
   release skipped) on commit `8fc3b03` — i.e. Wave 0a/0b + 2.10 are proven on real hardware.
   (Wave 1 + 2 not yet VM-run; planned final VM validation before PR.)
