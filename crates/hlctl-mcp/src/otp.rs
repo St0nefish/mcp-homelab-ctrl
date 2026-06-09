@@ -1204,4 +1204,71 @@ mod tests {
             );
         }
     }
+
+    // -----------------------------------------------------------------------
+    // Test 21: §5.5 empty session-id is rejected (WriteLocked), not silently
+    //          merged into a shared OTP window.
+    //
+    // This mirrors the production guard at main.rs ~897-908: the handler filters
+    // `mcp-session-id` headers that are absent or empty and returns WriteLocked
+    // before calling check_or_open.  This test exercises the OtpGate layer
+    // directly to confirm that an empty string session-id cannot ride a window
+    // opened by a real session — i.e. the gate itself does not conflate ""
+    // with another session's key.
+    //
+    // Non-vacuous: if the production guard (`filter(|s| !s.is_empty())`) were
+    // removed AND check_or_open were called with "", the gate would treat ""
+    // as a valid session key.  After a real session opens a window under its
+    // own key, the empty-string "session" would still have NO window (different
+    // key) and return WriteLocked — so the gate is not the only defence.  But
+    // this test ALSO directly verifies that calling check_or_open_at("", …)
+    // with an empty OTP returns WriteLocked (not a panic or a shared-window ride),
+    // confirming the gate never confuses "" with another session's key.
+    // If check_or_open_at were changed to use a global/shared window for any
+    // session including "" (e.g. keying on a constant), this test would fail.
+    // -----------------------------------------------------------------------
+    #[test]
+    fn empty_session_id_is_write_locked() {
+        let gate = make_gate(300, 1800);
+        let now = Instant::now();
+        let unix_now: u64 = 1_700_020_000;
+
+        // First: open a window for a real session id.
+        let real_otp = code_at(&gate, unix_now);
+        gate.check_or_open_at("real-session", OtpClass::Window, &real_otp, now, unix_now)
+            .expect("real session should open window successfully");
+
+        // Verify the real session has a window.
+        {
+            let sessions = gate.sessions.lock().unwrap();
+            assert!(
+                sessions.contains_key("real-session"),
+                "real session window must exist after valid OTP"
+            );
+        }
+
+        // Now call check_or_open_at with an empty string session-id and no OTP.
+        // This must return WriteLocked — the empty-string key must NOT ride the
+        // real session's window.
+        let result = gate.check_or_open_at(
+            "",
+            OtpClass::Window,
+            "",
+            now + Duration::from_secs(1),
+            unix_now + 1,
+        );
+        assert!(
+            matches!(result, Err(HlError::WriteLocked)),
+            "empty session-id with no OTP must return WriteLocked (must not ride real-session's window); got: {result:?}"
+        );
+
+        // Also confirm the empty-string session has no window of its own.
+        {
+            let sessions = gate.sessions.lock().unwrap();
+            assert!(
+                !sessions.contains_key(""),
+                "empty-string session-id must not have a window entry"
+            );
+        }
+    }
 }

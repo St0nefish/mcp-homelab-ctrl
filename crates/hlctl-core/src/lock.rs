@@ -1386,6 +1386,78 @@ mod tests {
         assert_eq!(meta.ttl_secs, 3600);
     }
 
+    // ---- §5.2 lock release on runtime teardown -----------------------------------
+
+    /// Acquire a LockGuard inside a secondary `tokio::runtime::Runtime`, then
+    /// drop the guard (and the runtime).  Assert that the SSH `rmdir` release
+    /// command WAS recorded by the MockSshRunner before teardown.
+    ///
+    /// This test FAILS if the Drop impl stops spawning the release task on the
+    /// runtime handle, or if the task is spawned but the runtime is shut down
+    /// before the task completes (in which case `recorded_calls` would not
+    /// include the release).
+    ///
+    /// The Drop path marks `released = true` optimistically so we must give the
+    /// spawned task time to complete before inspecting the mock.  We do this by
+    /// calling `runtime.block_on(tokio::time::sleep(...))` after the drop.
+    #[test]
+    fn lock_guard_drop_releases_on_runtime_teardown() {
+        use std::time::Duration;
+        // Responses for the secondary runtime's acquire+watchdog+drop-release.
+        let inner = Arc::new(MockSshRunner::new(vec![
+            Ok(SshOutput::ok("")), // acquire mkdir
+            Ok(SshOutput::ok("")), // watchdog spawn
+            Ok(SshOutput::ok("")), // release (fired from Drop)
+        ]));
+        let runner: Arc<dyn SshRunner> = Arc::clone(&inner) as Arc<dyn SshRunner>;
+
+        // Build a secondary current-thread runtime.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("secondary runtime must build");
+
+        let (_, lock_path) = deploy_lock_path("/store/docker/data", "teardown-svc");
+
+        // Acquire the guard inside the secondary runtime.
+        let guard = rt.block_on(async {
+            acquire(Arc::clone(&runner), "myhost", "deploy", &lock_path, None)
+                .await
+                .expect("acquire should succeed in secondary runtime")
+        });
+
+        // Drop the guard (still within the runtime context — block_on is active).
+        // The Drop impl detects the runtime handle via try_current() and spawns
+        // the release task.
+        rt.block_on(async move {
+            drop(guard);
+            // Give the spawned release task time to execute before we shut down.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        });
+
+        // Now shut down the runtime explicitly.
+        drop(rt);
+
+        // The mock must have received exactly 3 calls: acquire + watchdog + release.
+        let calls = inner.recorded_calls();
+        assert_eq!(
+            calls.len(),
+            3,
+            "expected acquire + watchdog + release calls; got: {calls:?}"
+        );
+
+        // The third call must be the release (sudo rm -f ... ; sudo rmdir ...).
+        let (_, _, release_cmd) = &calls[2];
+        assert!(
+            release_cmd.contains("sudo rmdir"),
+            "release command must contain 'sudo rmdir'; got: {release_cmd}"
+        );
+        assert!(
+            release_cmd.contains(&lock_path),
+            "release command must reference lock_path; got: {release_cmd}"
+        );
+    }
+
     // ---- cross-tool interop round-trip (FIX 8) --------------------------------
 
     /// Guard that the deployer's numeric CI fields deserialize correctly.

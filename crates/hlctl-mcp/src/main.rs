@@ -643,22 +643,12 @@ impl HomelabServer {
             None => return Json(ToolOutput::err(&HlError::WriteLocked)),
         };
 
-        // Extract per-session key from the mcp-session-id header.
-        //
-        // A missing or empty mcp-session-id is REJECTED with WriteLocked.
-        // Allowing "" as a session key would collapse all sessionless clients
-        // into one shared OTP window, letting client B ride client A's auth
-        // by sending an empty OTP (finding 2.24).
-        let session_id: String = match parts
-            .headers
-            .get("mcp-session-id")
-            .and_then(|v: &http::header::HeaderValue| v.to_str().ok())
-            .filter(|s| !s.is_empty())
-        {
-            Some(id) => id.to_string(),
-            None => {
-                return Json(ToolOutput::err(&HlError::WriteLocked));
-            }
+        // Extract per-session key from the mcp-session-id header.  A missing or
+        // empty value is REJECTED with WriteLocked (see require_session_id /
+        // finding 2.24).
+        let session_id: String = match require_session_id(&parts.headers) {
+            Ok(id) => id,
+            Err(e) => return Json(ToolOutput::err(&e)),
         };
 
         if let Err(e) = gate.check_or_open(&session_id, op_class(&p.operation), &p.otp) {
@@ -894,17 +884,11 @@ impl HomelabServer {
             None => return Json(ToolOutput::err(&HlError::WriteLocked)),
         };
 
-        // Reject missing/empty session id to prevent shared-window collapse (2.24).
-        let session_id: String = match parts
-            .headers
-            .get("mcp-session-id")
-            .and_then(|v: &http::header::HeaderValue| v.to_str().ok())
-            .filter(|s| !s.is_empty())
-        {
-            Some(id) => id.to_string(),
-            None => {
-                return Json(ToolOutput::err(&HlError::WriteLocked));
-            }
+        // Reject missing/empty session id to prevent shared-window collapse
+        // (2.24; see require_session_id).
+        let session_id: String = match require_session_id(&parts.headers) {
+            Ok(id) => id,
+            Err(e) => return Json(ToolOutput::err(&e)),
         };
 
         // changelog_add is always a Fresh-class operation: it requires an
@@ -1040,7 +1024,92 @@ fn parse_line_range(s: &str) -> hlctl_core::Result<(u32, u32)> {
         field: "lines".into(),
         message: format!("invalid end line {:?}", parts[1]),
     })?;
+    if a == 0 {
+        return Err(HlError::Schema {
+            field: "lines".into(),
+            message: format!("start line must be 1-based (got 0) in: {s:?}"),
+        });
+    }
+    if a > b {
+        return Err(HlError::Schema {
+            field: "lines".into(),
+            message: format!("start ({a}) must not exceed end ({b}) in: {s:?}"),
+        });
+    }
     Ok((a, b))
+}
+
+/// Extract and validate the `mcp-session-id` header.
+///
+/// A missing OR empty session id is rejected with [`HlError::WriteLocked`]
+/// rather than defaulting to `""`.  Allowing the empty key would collapse all
+/// sessionless clients into one shared OTP window, letting client B ride client
+/// A's auth by sending an empty OTP (finding 2.24).  This is the single guard
+/// both write-path handlers depend on, so it is exercised directly by a unit
+/// test instead of only through the OTP gate.
+fn require_session_id(headers: &http::HeaderMap) -> hlctl_core::Result<String> {
+    headers
+        .get("mcp-session-id")
+        .and_then(|v: &http::header::HeaderValue| v.to_str().ok())
+        .filter(|s| !s.is_empty())
+        .map(|id| id.to_string())
+        .ok_or(HlError::WriteLocked)
+}
+
+// ---------------------------------------------------------------------------
+// Auth middleware factory
+// ---------------------------------------------------------------------------
+
+/// Apply the bearer-token auth middleware to `inner`, returning a guarded `Router`.
+///
+/// When `token` is `Some`, every request must present it via
+/// `Authorization: Bearer <token>` or `X-Homelab-Token: <token>` using a
+/// constant-time comparison.  When `token` is `None`, all requests are allowed
+/// (local / dev mode).
+///
+/// Extracted from `main()` so the auth policy can be tested in-process with a
+/// minimal dummy router, without requiring a live server binary.
+fn apply_auth_layer(inner: Router, token: Option<String>) -> Router {
+    let auth_layer = middleware::from_fn(move |req: Request, next: middleware::Next| {
+        let token = token.clone();
+        async move {
+            if let Some(expected) = &token {
+                let provided = req
+                    .headers()
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.strip_prefix("Bearer "))
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        req.headers()
+                            .get("x-homelab-token")
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_owned)
+                    });
+
+                match provided {
+                    Some(t) if bool::from(t.as_bytes().ct_eq(expected.as_bytes())) => {
+                        next.run(req).await
+                    }
+                    _ => Response::builder()
+                        .status(StatusCode::UNAUTHORIZED)
+                        .body(axum::body::Body::from(
+                            r#"{"error":"unauthorized","message":"missing or invalid token"}"#,
+                        ))
+                        .unwrap_or_else(|_| {
+                            Response::builder()
+                                .status(StatusCode::UNAUTHORIZED)
+                                .body(axum::body::Body::empty())
+                                .unwrap()
+                        }),
+                }
+            } else {
+                // No token configured — allow all (local dev mode).
+                next.run(req).await
+            }
+        }
+    });
+    inner.layer(auth_layer)
 }
 
 // ---------------------------------------------------------------------------
@@ -1178,46 +1247,7 @@ async fn main() -> anyhow::Result<()> {
     // Auth middleware: constant-time comparison; accepts Authorization: Bearer
     // <token> or X-Homelab-Token: <token>.  When no token is configured, all
     // requests are allowed (local dev mode, already warned above).
-    let token_clone = token.clone();
-    let auth_layer = middleware::from_fn(move |req: Request, next: middleware::Next| {
-        let token = token_clone.clone();
-        async move {
-            if let Some(expected) = &token {
-                let provided = req
-                    .headers()
-                    .get("authorization")
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|v| v.strip_prefix("Bearer "))
-                    .map(str::to_owned)
-                    .or_else(|| {
-                        req.headers()
-                            .get("x-homelab-token")
-                            .and_then(|v| v.to_str().ok())
-                            .map(str::to_owned)
-                    });
-
-                match provided {
-                    Some(t) if bool::from(t.as_bytes().ct_eq(expected.as_bytes())) => {
-                        next.run(req).await
-                    }
-                    _ => Response::builder()
-                        .status(StatusCode::UNAUTHORIZED)
-                        .body(axum::body::Body::from(
-                            r#"{"error":"unauthorized","message":"missing or invalid token"}"#,
-                        ))
-                        .unwrap_or_else(|_| {
-                            Response::builder()
-                                .status(StatusCode::UNAUTHORIZED)
-                                .body(axum::body::Body::empty())
-                                .unwrap()
-                        }),
-                }
-            } else {
-                // No token configured — allow all (local dev mode, already warned above).
-                next.run(req).await
-            }
-        }
-    });
+    // Delegate to `apply_auth_layer` so the auth policy can be tested in-process.
 
     // The webhook route is exempt from the bearer auth_layer — Gitea
     // authenticates via HMAC-SHA256 signature instead.  Mount it on a
@@ -1226,9 +1256,7 @@ async fn main() -> anyhow::Result<()> {
     // payloads are well under that ceiling and this prevents an unauthenticated
     // caller from forcing the server to buffer up to axum's default 2 MiB
     // before the HMAC signature is checked.
-    let mcp_router = Router::new()
-        .fallback_service(http_service)
-        .layer(auth_layer);
+    let mcp_router = apply_auth_layer(Router::new().fallback_service(http_service), token);
     let webhook_router = Router::new()
         .route("/webhook/gitea", axum::routing::post(webhook::handle))
         .layer(axum::extract::DefaultBodyLimit::max(64 * 1024))
@@ -1249,4 +1277,229 @@ async fn main() -> anyhow::Result<()> {
     axum::serve(listener, app).await.context("server error")?;
 
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Unit tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // -----------------------------------------------------------------------
+    // §5.5 / 2.24 — the write-path handlers reject a missing OR empty
+    // mcp-session-id BEFORE the OTP gate, so sessionless clients can never
+    // collapse into a single shared "" window.  This exercises the actual
+    // production guard (require_session_id), not just the gate's miss behaviour.
+    //
+    // Non-vacuous: dropping the `.filter(|s| !s.is_empty())` would make the
+    // empty-header case return Ok("") and this test would fail at the second
+    // assert.  Removing the header lookup entirely would fail the first.
+    // -----------------------------------------------------------------------
+    #[test]
+    fn require_session_id_rejects_missing_and_empty() {
+        use http::HeaderMap;
+
+        // Missing header → WriteLocked.
+        let h = HeaderMap::new();
+        assert!(
+            matches!(require_session_id(&h), Err(HlError::WriteLocked)),
+            "missing mcp-session-id must be rejected with WriteLocked"
+        );
+
+        // Present but empty → WriteLocked (the 2.24 shared-window collapse path).
+        let mut h = HeaderMap::new();
+        h.insert("mcp-session-id", "".parse().unwrap());
+        assert!(
+            matches!(require_session_id(&h), Err(HlError::WriteLocked)),
+            "empty mcp-session-id must be rejected, not defaulted to \"\""
+        );
+
+        // A real session id passes through unchanged.
+        let mut h = HeaderMap::new();
+        h.insert("mcp-session-id", "client-a".parse().unwrap());
+        assert_eq!(
+            require_session_id(&h).expect("valid session id must be accepted"),
+            "client-a"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // §5.4 parse_line_range — zero-based start is rejected
+    //
+    // Non-vacuous: removing the `a == 0` check would make `parse_line_range("0-5")`
+    // return `Ok((0, 5))` instead of Err.  This test would then fail because
+    // `result.is_err()` would be false.
+    // -----------------------------------------------------------------------
+    #[test]
+    fn parse_line_range_zero_start_is_err() {
+        let result = parse_line_range("0-5");
+        assert!(result.is_err(), "expected Err for zero-based start, got Ok");
+        let err_str = format!("{:?}", result.unwrap_err());
+        assert!(
+            err_str.contains("1-based") || err_str.contains("0"),
+            "error should mention the invalid start; got: {err_str:?}"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // §5.4 parse_line_range — reversed range (start > end) is rejected
+    //
+    // Non-vacuous: removing the `a > b` check would make `parse_line_range("20-1")`
+    // return `Ok((20, 1))` instead of Err.  This test would then fail because
+    // `result.is_err()` would be false.
+    // -----------------------------------------------------------------------
+    #[test]
+    fn parse_line_range_reversed_is_err() {
+        let result = parse_line_range("20-1");
+        assert!(
+            result.is_err(),
+            "expected Err for reversed range (start > end), got Ok"
+        );
+        let err_str = format!("{:?}", result.unwrap_err());
+        assert!(
+            err_str.contains("20") || err_str.contains("start"),
+            "error should reference the start value; got: {err_str:?}"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // §5.4 parse_line_range — valid ascending range succeeds
+    //
+    // Non-vacuous: if the parser swapped a/b or added an off-by-one, the
+    // assert_eq! would fire.  If it returned Err instead of Ok, the unwrap
+    // would panic.
+    // -----------------------------------------------------------------------
+    #[test]
+    fn parse_line_range_valid_ascending() {
+        assert_eq!(
+            parse_line_range("1-20").expect("valid range should succeed"),
+            (1u32, 20u32)
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // §5.4 parse_line_range — equal start and end (single-line) succeeds
+    //
+    // Non-vacuous: erroneously treating a == b as reversed would return Err
+    // here instead of Ok((3, 3)).
+    // -----------------------------------------------------------------------
+    #[test]
+    fn parse_line_range_equal_start_end() {
+        assert_eq!(
+            parse_line_range("3-3").expect("equal-bounds range should succeed"),
+            (3u32, 3u32)
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // §5.5 bearer-token 401 matrix
+    //
+    // Spins up a minimal axum router (no MCP stack) wrapped with `apply_auth_layer`
+    // on an ephemeral loopback port to test the auth middleware in-process.
+    //
+    // The test router has a single GET /probe route that returns 200 "ok" when
+    // reached.  The OTP gate is not in scope here — auth token enforcement is
+    // validated independently of the OTP layer.
+    //
+    // Non-vacuous per case:
+    //  - no_token_is_401: removing the `Some(expected)` branch (treating None as
+    //    "require token") is the wrong direction; removing the reject arm would
+    //    make missing-token requests succeed — this test would then fail because
+    //    the status would be 200 instead of 401.
+    //  - wrong_token_is_401: changing `ct_eq` to always return true would pass
+    //    any token — this test would then fail because it expects 401 for the
+    //    wrong token.
+    //  - correct_token_is_200: removing the "allowed" arm would block valid
+    //    tokens — this test would then fail because it expects 200.
+    // -----------------------------------------------------------------------
+    #[tokio::test]
+    async fn bearer_token_401_matrix() {
+        use std::net::TcpListener;
+
+        const TOKEN: &str = "test-secret-token";
+
+        // Build a minimal probe router and wrap it with the auth layer.
+        let probe_router = Router::new().route(
+            "/probe",
+            axum::routing::get(|| async { (StatusCode::OK, "ok") }),
+        );
+        let app = apply_auth_layer(probe_router, Some(TOKEN.to_string()));
+
+        // Bind an ephemeral port on loopback.
+        let std_listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        std_listener.set_nonblocking(true).expect("set_nonblocking");
+        let addr = std_listener.local_addr().expect("local_addr");
+        let listener =
+            tokio::net::TcpListener::from_std(std_listener).expect("convert to tokio listener");
+
+        // Spawn the server in the background; it shuts down when `tx` is dropped.
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    let _ = rx.await;
+                })
+                .await
+                .ok();
+        });
+
+        let base = format!("http://{addr}");
+        let client = reqwest::Client::new();
+
+        // ── Case 1: no Authorization header → 401
+        let resp = client
+            .get(format!("{base}/probe"))
+            .send()
+            .await
+            .expect("request with no auth failed");
+        assert_eq!(
+            resp.status(),
+            reqwest::StatusCode::UNAUTHORIZED,
+            "no Authorization header must return 401"
+        );
+
+        // ── Case 2: wrong token → 401
+        let resp = client
+            .get(format!("{base}/probe"))
+            .header("Authorization", "Bearer wrong-token")
+            .send()
+            .await
+            .expect("request with wrong token failed");
+        assert_eq!(
+            resp.status(),
+            reqwest::StatusCode::UNAUTHORIZED,
+            "wrong bearer token must return 401"
+        );
+
+        // ── Case 3: correct token → 200 (reaches the handler)
+        let resp = client
+            .get(format!("{base}/probe"))
+            .header("Authorization", format!("Bearer {TOKEN}"))
+            .send()
+            .await
+            .expect("request with correct token failed");
+        assert_eq!(
+            resp.status(),
+            reqwest::StatusCode::OK,
+            "correct bearer token must reach the handler (200)"
+        );
+
+        // ── Case 4: X-Homelab-Token header (alternate accepted form) → 200
+        let resp = client
+            .get(format!("{base}/probe"))
+            .header("X-Homelab-Token", TOKEN)
+            .send()
+            .await
+            .expect("request with X-Homelab-Token failed");
+        assert_eq!(
+            resp.status(),
+            reqwest::StatusCode::OK,
+            "correct X-Homelab-Token must reach the handler (200)"
+        );
+
+        // Shut down the test server.
+        let _ = tx.send(());
+    }
 }

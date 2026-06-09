@@ -3,14 +3,44 @@
 /// Every deploy emits a `HealthcheckReport` that is written to `deploy-reports/`
 /// (or the directory given by `--report-dir`) as both a pretty JSON file and a
 /// self-contained HTML file with the JSON embedded inside it.
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use serde::Serialize;
 use tempfile::NamedTempFile;
 
 use crate::error::DeployError;
 use crate::healthcheck::CheckEvidence;
+
+// ---------------------------------------------------------------------------
+// Per-directory lock table — serialises paired latest.json / latest.html writes
+// ---------------------------------------------------------------------------
+//
+// Each `write_to_dir` call takes this lock for the duration of the two
+// `atomic_write` calls that update `latest.json` and `latest.html`.  This
+// prevents a concurrent writer from interleaving its two renames with ours and
+// leaving the pair in an inconsistent state (e.g. latest.json from deploy A
+// and latest.html from deploy B).
+//
+// The lock table is keyed by the canonical directory path so that only
+// concurrent writes to the **same** directory are serialized; writes to
+// different directories proceed in parallel.
+
+type DirLockTable = Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>;
+
+fn latest_dir_lock(dir: &Path) -> Arc<Mutex<()>> {
+    static TABLE: std::sync::OnceLock<DirLockTable> = std::sync::OnceLock::new();
+    let table = TABLE.get_or_init(|| Mutex::new(HashMap::new()));
+    let canonical = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+    table
+        .lock()
+        .expect("dir lock table poisoned")
+        .entry(canonical)
+        .or_default()
+        .clone()
+}
 
 // ---------------------------------------------------------------------------
 // Data types
@@ -458,14 +488,19 @@ impl HealthcheckReport {
         fs::write(&json_path, &json_content)?;
         fs::write(&html_path, &html_content)?;
 
-        // Atomically overwrite latest.json and latest.html.
-        //
-        // Write to a temp file in the *same directory* (guarantees same
-        // filesystem so that std::fs::rename is atomic), then rename into
-        // place.  This prevents a concurrent reader from observing a
-        // half-written file.
-        atomic_write(dir, "latest.json", json_content.as_bytes())?;
-        atomic_write(dir, "latest.html", html_content.as_bytes())?;
+        // Atomically overwrite latest.json and latest.html as a consistent
+        // pair.  Each individual write uses atomic_write (create temp, rename
+        // into place), so readers never observe a half-written file.  The
+        // per-directory lock (`latest_dir_lock`) serializes concurrent
+        // `write_to_dir` calls to the same directory, preventing a concurrent
+        // writer from interleaving its two renames with ours and leaving
+        // latest.json and latest.html describing different deploys.
+        {
+            let dir_lock = latest_dir_lock(dir);
+            let _guard = dir_lock.lock().expect("latest dir lock poisoned");
+            atomic_write(dir, "latest.json", json_content.as_bytes())?;
+            atomic_write(dir, "latest.html", html_content.as_bytes())?;
+        }
 
         Ok((json_path, html_path))
     }
@@ -899,6 +934,103 @@ mod tests {
         assert!(
             raw.contains(r#"<script type="application/json" id="report-data">"#),
             "latest.html must embed the JSON data island"
+        );
+    }
+
+    // --- §5.6 concurrent write_to_dir ---
+
+    /// Spawn N tasks each writing a DIFFERENT `DeployReport` to the SAME `report_dir`.
+    /// After joining all tasks, read `latest.json` and `latest.html` and assert:
+    ///   1. Both files contain valid content (complete JSON / complete HTML).
+    ///   2. The JSON and HTML files are internally consistent — they describe the
+    ///      same single deploy (same `node` + `sha` combination), not a torn mix.
+    ///
+    /// This test FAILS if `write_to_dir` replaced `atomic_write` with a plain
+    /// non-atomic write (e.g. `fs::write` without rename), because then a
+    /// concurrent writer could overwrite `latest.json` mid-write, producing a
+    /// file whose `node` field differs from what `latest.html` embeds.
+    ///
+    /// Note: correctness here means "the two latest files agree with each other",
+    /// not "a specific task's report won the race" — that ordering is non-deterministic.
+    #[tokio::test]
+    async fn test_concurrent_write_to_dir_latest_files_are_consistent() {
+        use tokio::task::JoinSet;
+
+        let tmp = TempDir::new().expect("tempdir");
+        let dir = tmp.path().to_path_buf();
+
+        const N: usize = 8;
+
+        let mut join_set = JoinSet::new();
+
+        for i in 0..N {
+            let dir_clone = dir.clone();
+            join_set.spawn(tokio::task::spawn_blocking(move || {
+                let node = format!("node-{i}");
+                let sha = format!("sha{i:040}"); // 40-char sha-like string
+                let report = HealthcheckReport {
+                    node: node.clone(),
+                    project: "proj".to_string(),
+                    sha: Some(sha.clone()),
+                    deployed_at: format!("2026-01-{:02}T00:00:00Z", i + 1),
+                    overall_passed: true,
+                    total_duration_seconds: i as f64,
+                    checks: vec![],
+                    rollback: RollbackInfo::default(),
+                };
+                report
+                    .write_to_dir(&dir_clone)
+                    .expect("write_to_dir failed");
+                (node, sha)
+            }));
+        }
+
+        // Drive all tasks to completion.
+        while let Some(res) = join_set.join_next().await {
+            res.expect("JoinSet outer join failed")
+                .expect("spawn_blocking panicked");
+        }
+
+        // Read latest.json and latest.html.
+        let json_raw = fs::read_to_string(dir.join("latest.json"))
+            .expect("read latest.json after concurrent writes");
+        let html_raw = fs::read_to_string(dir.join("latest.html"))
+            .expect("read latest.html after concurrent writes");
+
+        // latest.json must be valid JSON.
+        let json_val: serde_json::Value = serde_json::from_str(&json_raw)
+            .expect("latest.json must be valid JSON after concurrent writes");
+
+        // Extract the node and sha from the JSON.
+        let json_node = json_val["node"]
+            .as_str()
+            .expect("latest.json must contain 'node' field");
+        let json_sha = json_val["sha"]
+            .as_str()
+            .expect("latest.json must contain 'sha' field");
+
+        // latest.html must be a complete document.
+        assert!(
+            html_raw.contains("</html>"),
+            "latest.html must contain closing </html> tag (not truncated)"
+        );
+
+        // latest.html must embed a JSON data island containing the same node/sha
+        // as latest.json — they must describe the same deploy.
+        assert!(
+            html_raw.contains(json_node),
+            "latest.html must reference the same node as latest.json; \
+             json_node={json_node:?} html snippet={}",
+            &html_raw[..200.min(html_raw.len())]
+        );
+        // The sha in the HTML's embedded JSON must match too.
+        // (We check for a distinctive substring of the sha to avoid false
+        //  positives from partial matches on short strings.)
+        let sha_prefix = &json_sha[..10.min(json_sha.len())];
+        assert!(
+            html_raw.contains(sha_prefix),
+            "latest.html must embed the same sha as latest.json; \
+             sha_prefix={sha_prefix:?}"
         );
     }
 

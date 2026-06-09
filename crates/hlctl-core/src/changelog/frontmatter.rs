@@ -431,4 +431,87 @@ mod tests {
         assert!(entry.issues.is_empty());
         assert!(entry.body.is_none());
     }
+
+    // ── §5.3 YAML render/parse round-trip (proptest) ─────────────────────────
+    //
+    // For arbitrary summary strings and tag lists (including backslashes, quotes,
+    // Unicode, and most control characters), render(entry) must produce output
+    // that parse() can read back to an identical ChangelogEntry.
+    //
+    // This test FAILS if the render function introduces a quoting bug — for
+    // example, failing to escape a backslash or a double quote in summary/tags
+    // would cause serde_yaml_ng to parse a different value back, breaking the
+    // round-trip assertion.
+
+    #[cfg(test)]
+    mod prop_roundtrip {
+        use proptest::prelude::*;
+
+        use super::super::{ChangelogEntry, parse, render};
+
+        // Strategy for a summary/tag string:
+        // Include backslashes, double quotes, Unicode, and most control chars,
+        // but exclude:
+        //   \x00 (null — YAML does not permit null bytes in scalar values)
+        //   \n, \r (newlines — would break the single-line YAML value format)
+        fn summary_strategy() -> impl Strategy<Value = String> {
+            any::<String>().prop_filter("no null/newline/carriage-return bytes", |s| {
+                !s.chars().any(|c| c == '\0' || c == '\n' || c == '\r')
+            })
+        }
+
+        // Strategy for a tag: same restrictions.
+        fn tag_strategy() -> impl Strategy<Value = String> {
+            any::<String>().prop_filter("no null/newline/carriage-return bytes", |s| {
+                !s.chars().any(|c| c == '\0' || c == '\n' || c == '\r')
+            })
+        }
+
+        proptest! {
+            #![proptest_config(proptest::test_runner::Config {
+                cases: 256,
+                ..Default::default()
+            })]
+
+            #[test]
+            fn render_parse_roundtrip(
+                summary in summary_strategy(),
+                tags in proptest::collection::vec(tag_strategy(), 0..4),
+            ) {
+                let entry = ChangelogEntry {
+                    date: "2026-01-01".to_string(),
+                    summary: summary.clone(),
+                    nodes: vec![],
+                    tags: tags.clone(),
+                    issues: vec![],
+                    body: None,
+                };
+
+                let rendered = render(&entry);
+                let parsed = match parse(&rendered) {
+                    Ok(e) => e,
+                    Err(e) => {
+                        return Err(proptest::test_runner::TestCaseError::fail(format!(
+                            "parse failed for summary={summary:?} tags={tags:?}: {e}\nrendered:\n{rendered}"
+                        )));
+                    }
+                };
+
+                prop_assert!(
+                    parsed.summary == entry.summary,
+                    "summary mismatch: got {:?}, want {:?}, rendered=\n{}",
+                    parsed.summary,
+                    entry.summary,
+                    rendered
+                );
+                prop_assert!(
+                    parsed.tags == entry.tags,
+                    "tags mismatch: got {:?}, want {:?}, rendered=\n{}",
+                    parsed.tags,
+                    entry.tags,
+                    rendered
+                );
+            }
+        }
+    }
 }

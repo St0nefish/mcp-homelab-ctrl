@@ -1463,6 +1463,105 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
+    // Test 3b: Lock released when scheduler task panics while holding it
+    // -----------------------------------------------------------------------
+    /// Regression guard: when a spawned scheduler task holds the deploy lock
+    /// and panics inside `run_remote_streaming`, the `LockGuard` RAII drop
+    /// must fire on unwind and issue the SSH `rmdir` release command.
+    ///
+    /// ## What this test guards
+    ///
+    /// The `LockGuard::Drop` impl spawns a detached tokio task that calls
+    /// `release_remote` (→ `sudo rm -f ... && sudo rmdir <lock_path>`).
+    /// This test asserts that a command containing `sudo rmdir` and the
+    /// expected lock path appears in the `InstrumentedRunner`'s recorded
+    /// `run_remote` calls after the scheduler returns.
+    ///
+    /// ## What would make this test FAIL
+    ///
+    /// - Removing or short-circuiting the `LockGuard::Drop` impl so that
+    ///   panicking tasks do NOT issue the release SSH command.
+    /// - Replacing the `released.store(true)` early-out in `Drop` so that
+    ///   every future drop is a no-op even without a prior release.
+    /// - Moving the lock acquire to inside the spawned task in a way that
+    ///   drops the guard before the streaming op, so no guard is alive when
+    ///   the panic happens (the `rmdir` would still appear, but from a normal
+    ///   release path — the test would still pass; the regression would only
+    ///   be detected if the lock is not released at all).
+    /// - Not issuing `sudo rmdir` inside `release_remote`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_panic_with_lock_held_releases_lock() {
+        let state = RunnerState::new(10);
+        // Mark "charlie/a" to panic inside run_remote_streaming.
+        // The panic happens while the LockGuard is held in the task — the
+        // guard must be dropped (via unwind) and issue the rmdir release.
+        state.set_panic("charlie/a");
+        let runner: Arc<dyn SshRunner> = Arc::new(InstrumentedRunner::new(Arc::clone(&state)));
+
+        // Single target — no dependency graph needed, just one panicking target.
+        let a = make_target("charlie", "a");
+        let targets = vec![a.clone()];
+        let graph = empty_graph(&["charlie/a"]);
+
+        let scheduler = Scheduler::new(SchedulerConfig {
+            global_concurrency: 4,
+            node_concurrency: 4,
+        });
+        let (tx, _rx) = mpsc::channel(256);
+
+        // Run with a timeout; a deadlock here would be caught by the existing
+        // test_panic_in_dep_does_not_deadlock, but belt-and-suspenders.
+        let results = timeout(
+            Duration::from_secs(5),
+            scheduler.run(runner, targets, ComposeCmd::Up, &graph, tx),
+        )
+        .await
+        .expect("scheduler DEADLOCKED unexpectedly");
+
+        // The task must have failed (panicked → synthesised result).
+        assert_eq!(results.len(), 1);
+        let r = &results[0];
+        assert!(
+            !r.success,
+            "panicking task must produce a failure result; got: {r:?}"
+        );
+
+        // The LockGuard::Drop spawns a detached async task for the release.
+        // Yield control to the tokio runtime so that detached task can run.
+        // A single yield is usually enough; we try up to ~50 ms to avoid
+        // flakiness on a loaded CI machine.
+        let lock_path = "/charlie/.deployer/locks/a.lock";
+        // Match the RELEASE command specifically, NOT the TTL watchdog.  Both
+        // contain `sudo rmdir <lock_path>`, but the watchdog (recorded by the
+        // normal acquire() path before the panic) is a backgrounded
+        // `( sleep <ttl>; ... ) &`, while release_remote is a one-shot
+        // `sudo rm -f -- <meta> 2>/dev/null; sudo rmdir <lock_path>` with no
+        // `sleep`.  Requiring `sudo rm -f` AND the absence of `sleep` makes this
+        // test fail if LockGuard::Drop stops issuing the release on unwind — the
+        // watchdog alone must NOT satisfy it.
+        let is_release = |cmd: &str| {
+            cmd.contains("sudo rmdir") && cmd.contains(lock_path) && !cmd.contains("sleep")
+        };
+        let mut found_release = false;
+        for _ in 0..50 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            let calls = state.remote_calls.lock().unwrap().clone();
+            if calls.iter().any(|(_, _, cmd)| is_release(cmd)) {
+                found_release = true;
+                break;
+            }
+        }
+
+        let calls = state.remote_calls.lock().unwrap().clone();
+        assert!(
+            found_release,
+            "LockGuard::Drop must issue the release command after panic \
+             ('sudo rm -f -- <meta>; sudo rmdir {lock_path}', distinct from the \
+             TTL watchdog's backgrounded `sleep`); recorded run_remote calls: {calls:?}"
+        );
+    }
+
+    // -----------------------------------------------------------------------
     // Test 4: Dependency ordering (forward / Up)
     // -----------------------------------------------------------------------
     /// B depends on A (same node). With `cmd = Up` (forward deps), A must

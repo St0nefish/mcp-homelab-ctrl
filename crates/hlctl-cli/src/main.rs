@@ -724,6 +724,14 @@ fn parse_line_range(s: &str) -> Result<(u32, u32)> {
     let b: u32 = parts[1]
         .parse()
         .with_context(|| format!("invalid line number {}: {s:?}", parts[1]))?;
+    if a == 0 {
+        return Err(anyhow!("--lines start must be 1-based (got 0) in: {s:?}"));
+    }
+    if a > b {
+        return Err(anyhow!(
+            "--lines start ({a}) must not exceed end ({b}) in: {s:?}"
+        ));
+    }
     Ok((a, b))
 }
 
@@ -896,4 +904,59 @@ fn print_table_value(v: &serde_json::Value) {
 
 fn str_field<'a>(v: &'a serde_json::Value, key: &str) -> &'a str {
     v.get(key).and_then(|f| f.as_str()).unwrap_or("")
+}
+
+// ---------------------------------------------------------------------------
+// Unit tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // parse_line_range — zero start is rejected
+    // Regression guard: removing the `a == 0` check would make this pass (Ok)
+    // instead of returning Err.
+    #[test]
+    fn test_parse_line_range_zero_start_is_err() {
+        let result = parse_line_range("0-5");
+        assert!(result.is_err(), "expected Err for zero-based start, got Ok");
+        let msg = result.unwrap_err().to_string();
+        assert!(
+            msg.contains("1-based") || msg.contains("0"),
+            "error message should mention the invalid start: {msg:?}"
+        );
+    }
+
+    // parse_line_range — reversed range (start > end) is rejected
+    // Regression guard: removing the `a > b` check would make this pass (Ok((20,1)))
+    // instead of returning Err.
+    #[test]
+    fn test_parse_line_range_reversed_is_err() {
+        let result = parse_line_range("20-1");
+        assert!(result.is_err(), "expected Err for reversed range, got Ok");
+        let msg = result.unwrap_err().to_string();
+        assert!(
+            msg.contains("20") || msg.contains("start"),
+            "error message should reference the start value: {msg:?}"
+        );
+    }
+
+    // parse_line_range — normal ascending range succeeds with correct tuple
+    // Regression guard: changing the parser to swap a/b or add an off-by-one
+    // would cause assert_eq! to fail.
+    #[test]
+    fn test_parse_line_range_valid_ascending() {
+        let result = parse_line_range("1-5");
+        assert_eq!(result.unwrap(), (1u32, 5u32));
+    }
+
+    // parse_line_range — equal start and end (single-line range) succeeds
+    // Regression guard: erroneously treating a == b as reversed would return Err
+    // here instead of Ok.
+    #[test]
+    fn test_parse_line_range_equal_start_end() {
+        let result = parse_line_range("3-3");
+        assert_eq!(result.unwrap(), (3u32, 3u32));
+    }
 }

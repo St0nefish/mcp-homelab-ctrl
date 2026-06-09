@@ -18,6 +18,7 @@
 
 pub mod common;
 
+mod charlie_vm;
 mod cli;
 mod smoke;
 

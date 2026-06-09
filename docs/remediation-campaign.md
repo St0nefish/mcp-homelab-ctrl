@@ -40,9 +40,45 @@ rsync `--delete` deferred (destructive behavior change, needs user decision);
 2.13 `is_stale` flip to `unwrap_or(true)` rejected (would force-clear a possibly-live
 lock) — kept behavior, added a documenting comment.
 
-**Resume marker:** Wave 8 COMPLETE (committed). Remaining: **#42 test harness** —
-design it to backstop these regression classes: sidecar-timeout, env-injection,
-terminal-close, lock-release-retry, btrfs-error-prop.
+**Resume marker:** Wave 8 COMPLETE (PR #26 merged; VM run 1448 green incl. release).
+
+## #42 Test harness — §5 regression backstop (COMPLETE)
+
+A coverage audit found the 7 waves already added most of §5.4's units (13/17), the
+OTP/security suite, and per-probe timeouts for 3 of 4 healthcheck runners — so #42
+filled the genuine gaps (+21 tests) and fixed two real bugs the re-review missed:
+
+- **docker_hc per-probe timeout (production FIX)** — `check()` wrapped
+  `get_health_statuses()` in `tokio::time::timeout` (parity with the other 3
+  runners; a hung remote previously blocked it indefinitely — same class as 2-N1).
+- **report.rs torn-pair race (production FIX)** — per-directory lock serializes the
+  paired `latest.json`/`latest.html` writes so concurrent deploys can't interleave.
+- **Property/fuzz** (added `proptest` to hlctl-core): `shell_quote` bash round-trip
+  (ssh.rs), YAML render/parse round-trip (frontmatter.rs), `services_arg` injection
+  (deployment.rs).
+- **Fault-injection**: lock-release-on-runtime-teardown (lock.rs);
+  scheduler-panic-releases-lock — asserts the *release* rmdir, not the watchdog
+  (scheduler.rs).
+- **Security**: MCP bearer-token 401 matrix via extracted `build_router` (main.rs);
+  `require_session_id` helper + unit test (2.24 empty-session rejection).
+- **Concurrency**: concurrent `write_to_dir`, concurrent `deploy_with_digests`.
+- **Validation**: `parse_line_range` rejects zero-start/reversed (cli + mcp).
+- **VM scaffold** (`#[ignore]`, runs in release.yaml): `charlie_vm.rs` rollback
+  stop-before-zfs-rollback precondition.
+
+**Orchestrator hardening of agent output** (adversarial-verify caught these, I fixed
+them myself): ssh_pool weak tests → extracted real `node_key_for` seam + genuine
+test; scheduler panic test was vacuous (watchdog also matches `sudo rmdir`) →
+tightened to the release-only command; mcp empty-session test was weak → real
+handler-guard test; deploy-vm `prepare_directory` VM test was weak + redundant with
+existing in-process `stat --printf` tests → removed; cli test module was mid-file
+(clippy `items-after-test-module`) → moved to EOF; dropped a stale
+proptest-regressions seed from a discarded strategy iteration.
+
+Gate: fmt + clippy `-D warnings` + **1523 tests, 0 failed**.
+
+**Resume marker:** #42 COMPLETE (committed). Campaign goal met — review re-run, all
+confirmed defects fixed, regression backstop in place. Next iteration optional.
 
 ## Goal (user's intent)
 

@@ -2002,6 +2002,68 @@ mod tests {
     }
 
     // ---------------------------------------------------------------------------
+    // §5.3 services_arg injection proptest
+    // ---------------------------------------------------------------------------
+
+    /// Property test: a service name containing shell metacharacters must be
+    /// shell-quoted in the built RemoteCmd, never injected as bare syntax.
+    ///
+    /// Strategy: prefix an alphanumeric base with one or more POSIX shell
+    /// metacharacters (`;`, `&`, `|`, `$`, `` ` ``, `(`, `)`, `<`, `>`, `!`,
+    /// space, tab) then assert that the dangerous metacharacter does NOT appear
+    /// as an unquoted word in the built command.
+    ///
+    /// This test FAILS if `RemoteCmd::args` stops shell-quoting its arguments —
+    /// e.g. if it were changed to use a bare `.join(" ")` instead of
+    /// `shlex::try_quote` per element.
+    #[test]
+    fn proptest_services_arg_shell_metacharacters_are_quoted() {
+        use hlctl_core::remote_cmd::RemoteCmd;
+        use proptest::prelude::*;
+
+        // POSIX shell metacharacters that cause word-splitting or command
+        // substitution when unquoted.  null bytes are excluded because
+        // shlex::try_quote returns Err for them.
+        const METACHARS: &[char] = &[';', '&', '|', '$', '`', '(', ')', '<', '>', '!', ' ', '\t'];
+
+        proptest!(|(
+            base in "[A-Za-z0-9]{1,8}",
+            meta_idx in 0usize..METACHARS.len(),
+            suffix in "[A-Za-z0-9]{1,4}",
+        )| {
+            let meta_char = METACHARS[meta_idx];
+            // Build: "base<metachar>suffix" — guaranteed to contain a dangerous char.
+            let service_name = format!("{base}{meta_char}{suffix}");
+
+            // Build the RemoteCmd with this service name as an argument.
+            // If shlex can't quote it, skip (should never happen for these chars).
+            let result = RemoteCmd::new("docker")
+                .unwrap()
+                .push_literal("compose pull")
+                .args(std::iter::once(service_name.as_str()));
+
+            let cmd = match result {
+                Ok(r) => r.in_dir("/srv/app").unwrap().build(),
+                Err(_) => return Ok(()), // unquotable input → skip
+            };
+
+            // The metacharacter must NOT appear outside of a quoted token.
+            // shlex wraps the entire service name in single quotes, so the
+            // dangerous char appears as `'...meta...'` — never bare.
+            //
+            // Concretely: the cmd must contain the single-quoted form of the
+            // service name.  If the metachar were bare, a shell would interpret
+            // it as a command separator / redirection / substitution.
+            let single_quoted = format!("'{service_name}'");
+            prop_assert!(
+                cmd.contains(&single_quoted),
+                "service name containing metachar {meta_char:?} must appear \
+                 single-quoted in command; service={service_name:?} cmd={cmd:?}"
+            );
+        });
+    }
+
+    // ---------------------------------------------------------------------------
     // Build helpers for deployer unit tests
     // ---------------------------------------------------------------------------
 

@@ -888,6 +888,7 @@ dependencies = [
  "indexmap",
  "insta",
  "openssh",
+ "proptest",
  "regex",
  "reqwest",
  "serde",

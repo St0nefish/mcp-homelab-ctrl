@@ -293,17 +293,36 @@ impl Healthcheck for DockerHealthcheckRunner {
         //       deploy succeeded; healthy:true is correct.
         let mut ever_seen_healthy = false;
 
+        let deadline = start + timeout;
+
         while start.elapsed() < timeout {
             // Record when this poll started so we can sleep the *remainder* of
             // the interval rather than a full interval on top of ssh round-trip.
             let next_check_at = Instant::now() + interval;
 
-            let statuses = match self.get_health_statuses().await {
-                Ok(s) => s,
-                Err(e) => {
+            // Wrap the remote call in a per-probe timeout so a hung `run_remote`
+            // (one that never returns) cannot stall the deploy past the overall
+            // deadline.  `remaining` is the time left until the deadline; if it
+            // is already zero the saturating subtraction yields Duration::ZERO
+            // and tokio::time::timeout returns Elapsed immediately.
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let probe_result = tokio::time::timeout(remaining, self.get_health_statuses()).await;
+
+            let statuses = match probe_result {
+                // The per-probe timeout fired before get_health_statuses returned —
+                // treat this as an SSH/command error consistent with the existing
+                // error handling: log and exit the loop immediately (the overall
+                // deadline has been reached).
+                Err(_elapsed) => {
+                    output::log_warn(
+                        "Docker healthcheck probe timed out waiting for remote response",
+                    );
+                    break;
+                }
+                Ok(Ok(s)) => s,
+                Ok(Err(e)) => {
                     // SSH/command error — log it and retry until timeout.
                     output::log_warn(&format!("SSH error while polling health status: {e}"));
-                    let deadline = start + timeout;
                     let now = Instant::now();
                     if now < deadline {
                         let sleep_until = next_check_at.min(deadline);
@@ -319,7 +338,6 @@ impl Healthcheck for DockerHealthcheckRunner {
             // still starting up (image pull, slow init). Keep polling.
             if statuses.is_empty() && !ever_seen_any_containers {
                 output::log_info("No containers visible yet, waiting...");
-                let deadline = start + timeout;
                 let now = Instant::now();
                 if now < deadline {
                     let sleep_until = next_check_at.min(deadline);
@@ -413,7 +431,6 @@ impl Healthcheck for DockerHealthcheckRunner {
                 // Case A: services filter is active but no target container has appeared yet.
                 if filtered_is_empty && !self.services.is_empty() {
                     output::log_info("Waiting for target services to appear...");
-                    let deadline = start + timeout;
                     let now = Instant::now();
                     if now < deadline {
                         let sleep_until = next_check_at.min(deadline);
@@ -484,7 +501,6 @@ impl Healthcheck for DockerHealthcheckRunner {
             }
 
             // Sleep until the next scheduled check, but never past the overall deadline.
-            let deadline = start + timeout;
             let now = Instant::now();
             if now < deadline {
                 let sleep_until = next_check_at.min(deadline);
@@ -1358,6 +1374,86 @@ mod tests {
             entries.len(),
             log_array.join(",")
         )
+    }
+
+    /// Regression for §5.2: a `get_health_statuses` call that hangs past the
+    /// overall deadline must be aborted by the per-probe `tokio::time::timeout`
+    /// instead of blocking the healthcheck indefinitely.
+    ///
+    /// Uses tokio's paused-time mode so the test finishes instantly.  A
+    /// `HangingRunner` sleeps for 1 simulated hour; advancing the clock by 10
+    /// seconds fires the 5-second per-probe timeout and the check returns
+    /// Unhealthy rather than hanging.
+    ///
+    /// This test FAILS if the `tokio::time::timeout(remaining, ...)` wrapper
+    /// around `get_health_statuses()` in `check()` is removed — the task would
+    /// then block on the 1-hour sleep and `task.await` would never return within
+    /// any reasonable wall-clock limit.
+    #[tokio::test(start_paused = true)]
+    async fn test_per_probe_timeout_fires_on_hung_run_remote() {
+        // A runner whose run_remote sleeps for 1 simulated hour.
+        struct HangingRunner;
+
+        #[async_trait::async_trait]
+        impl SshRunner for HangingRunner {
+            async fn run_remote(
+                &self,
+                _host: &str,
+                _user: &str,
+                _command: &str,
+            ) -> std::result::Result<SshOutput, hlctl_core::error::SshError> {
+                tokio::time::sleep(Duration::from_secs(3600)).await;
+                Ok(SshOutput {
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    exit_code: 0,
+                })
+            }
+        }
+
+        let config = DockerHealthcheck {
+            timeout: 5, // 5-second overall timeout
+            interval: 0,
+            service: None,
+        };
+
+        let hc_runner = Arc::new(DockerHealthcheckRunner::new(
+            config,
+            Arc::new(HangingRunner) as Arc<dyn SshRunner>,
+            "testhost".to_string(),
+            "deploy".to_string(),
+            "/app".to_string(),
+            vec![],
+        ));
+
+        // Spawn the check as a separate task so this task can advance the clock.
+        let task = tokio::spawn(async move { hc_runner.check().await });
+
+        // Yield once so the spawned task can start and park on the first sleep.
+        tokio::task::yield_now().await;
+
+        // Advance past the 5-second overall timeout — the per-probe
+        // tokio::time::timeout wrapping get_health_statuses will fire.
+        tokio::time::advance(Duration::from_secs(10)).await;
+
+        // Yield so the runtime can drive the now-awoken timeout to completion.
+        tokio::task::yield_now().await;
+
+        let result = task
+            .await
+            .expect("task panicked")
+            .expect("check() must return Ok even on timeout");
+        assert!(
+            !result.healthy,
+            "hung probe must be reported as Unhealthy, got: {}",
+            result.message
+        );
+        assert!(
+            result.message.to_lowercase().contains("timeout")
+                || result.message.to_lowercase().contains("timed out"),
+            "message must mention timeout, got: {}",
+            result.message
+        );
     }
 
     #[tokio::test]

@@ -1363,6 +1363,111 @@ mod tests {
         );
     }
 
+    /// §5.6 concurrent deploy_with_digests: two concurrent calls with DIFFERENT
+    /// digest maps and the SAME compose_dir must each write an ISOLATED override
+    /// file — neither call's override YAML should contain the other's image digest.
+    ///
+    /// This test FAILS if `deploy_with_digests` uses a hard-coded override filename
+    /// (e.g. `.docker-compose.rollback.yml`) with no nonce, because then two
+    /// concurrent calls would race to write the same filename and each `up` would
+    /// run against whichever YAML was last written — potentially the wrong one.
+    ///
+    /// Because `DockerOps` uses `override_nonce()` (pid + nanos + monotonic counter),
+    /// each call produces a unique filename and therefore an isolated override YAML.
+    #[tokio::test]
+    async fn deploy_with_digests_concurrent_calls_use_isolated_override_files() {
+        // Helper: build independent mock + push for each call.
+        fn make_isolated_mocks() -> (Arc<MockSshRunner>, SshPush) {
+            // Each write_remote_file call needs: 1 stdin response (write ok)
+            let push_mock = Arc::new(MockSshRunner::new(vec![ok("")]));
+            let push = SshPush::new(
+                Arc::clone(&push_mock) as Arc<dyn hlctl_core::ssh::SshRunner>,
+                "test-host",
+                "deploy",
+                None,
+                None,
+                true,
+            );
+            (push_mock, push)
+        }
+
+        // Build two independent ops runners (each gets up + rm responses).
+        let ops_mock_a = Arc::new(MockSshRunner::new(vec![ok(""), ok("")]));
+        let ops_mock_b = Arc::new(MockSshRunner::new(vec![ok(""), ok("")]));
+        let (push_mock_a, push_a) = make_isolated_mocks();
+        let (push_mock_b, push_b) = make_isolated_mocks();
+
+        let ops_a = DockerOps::new(
+            Arc::clone(&ops_mock_a) as Arc<dyn hlctl_core::ssh::SshRunner>,
+            "test-host",
+            "deploy",
+            "/srv/app",
+        );
+        let ops_b = DockerOps::new(
+            Arc::clone(&ops_mock_b) as Arc<dyn hlctl_core::ssh::SshRunner>,
+            "test-host",
+            "deploy",
+            "/srv/app", // same compose_dir
+        );
+
+        // Two different digest maps — "web" vs "api".
+        let digests_a = vec![ImageDigest {
+            service: "web".to_string(),
+            image_ref: "nginx:latest".to_string(),
+            digest: "sha256:aaaa1111".to_string(),
+        }];
+        let digests_b = vec![ImageDigest {
+            service: "api".to_string(),
+            image_ref: "myapi:v2".to_string(),
+            digest: "sha256:bbbb2222".to_string(),
+        }];
+        let services: Vec<String> = vec![];
+
+        // Run both calls concurrently.
+        let (res_a, res_b) = tokio::join!(
+            ops_a.deploy_with_digests(&digests_a, &services, &push_a, "docker-compose.yml"),
+            ops_b.deploy_with_digests(&digests_b, &services, &push_b, "docker-compose.yml"),
+        );
+        res_a.expect("deploy_with_digests call A must succeed");
+        res_b.expect("deploy_with_digests call B must succeed");
+
+        // Extract the YAML that was written for each call.
+        let stdin_a = push_mock_a.recorded_stdin_calls();
+        let stdin_b = push_mock_b.recorded_stdin_calls();
+        assert_eq!(stdin_a.len(), 1, "call A must produce exactly one write");
+        assert_eq!(stdin_b.len(), 1, "call B must produce exactly one write");
+
+        let (_, _, override_cmd_a, yaml_bytes_a) = &stdin_a[0];
+        let (_, _, override_cmd_b, yaml_bytes_b) = &stdin_b[0];
+
+        let yaml_a = std::str::from_utf8(yaml_bytes_a).expect("yaml_a must be UTF-8");
+        let yaml_b = std::str::from_utf8(yaml_bytes_b).expect("yaml_b must be UTF-8");
+
+        // Each YAML must contain its own service/digest and NOT the other's.
+        assert!(
+            yaml_a.contains("aaaa1111"),
+            "yaml_a must contain call-A digest; got: {yaml_a}"
+        );
+        assert!(
+            !yaml_a.contains("bbbb2222"),
+            "yaml_a must NOT contain call-B digest; got: {yaml_a}"
+        );
+        assert!(
+            yaml_b.contains("bbbb2222"),
+            "yaml_b must contain call-B digest; got: {yaml_b}"
+        );
+        assert!(
+            !yaml_b.contains("aaaa1111"),
+            "yaml_b must NOT contain call-A digest; got: {yaml_b}"
+        );
+
+        // The override filenames in the write commands must differ (unique nonce).
+        assert_ne!(
+            override_cmd_a, override_cmd_b,
+            "concurrent calls must produce different override filenames"
+        );
+    }
+
     /// Regression: a `docker inspect` SSH error mid-loop must propagate as `Err`
     /// rather than silently returning `Ok(Vec::new())`.  Previously the bail-out
     /// was silent, causing image pinning to be skipped without any warning.

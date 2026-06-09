@@ -887,6 +887,61 @@ mod tests {
         );
     }
 
+    // §5.3 shell_quote exhaustiveness (proptest bash round-trip)
+    //
+    // For any String containing no null byte, shell_quote must produce a value
+    // that is safe in a single-quoted bash context: bash must print back exactly
+    // the original string.
+    //
+    // This test FAILS if shell_quote ever produces output that bash interprets
+    // differently from the original string — for example if an embedded single
+    // quote is not escaped, or if a special character leaks outside the quoting.
+
+    #[cfg(test)]
+    mod prop_shell_quote {
+        use proptest::prelude::*;
+
+        use super::super::shell_quote;
+
+        // Strategy: arbitrary String with no null byte.
+        // We use a regex that covers printable ASCII + some Unicode ranges.
+        // Excluding \x00 (null) since shell_quote rejects it by design.
+        fn no_null_string() -> impl Strategy<Value = String> {
+            // Generate arbitrary strings from full Unicode minus null byte.
+            any::<String>().prop_filter("no null byte", |s| !s.contains('\0'))
+        }
+
+        proptest! {
+            #![proptest_config(proptest::test_runner::Config {
+                cases: 256,
+                ..Default::default()
+            })]
+
+            #[test]
+            fn shell_quote_bash_roundtrip(s in no_null_string()) {
+                let quoted = shell_quote(&s).expect("shell_quote must succeed for non-null strings");
+
+                // Run bash and ask it to printf %s the quoted value.
+                // bash -c 'printf %s <quoted>' must output exactly s.
+                let script = format!("printf %s {quoted}");
+                let output = std::process::Command::new("bash")
+                    .arg("-c")
+                    .arg(&script)
+                    .output()
+                    .expect("bash must be available");
+
+                let got = String::from_utf8_lossy(&output.stdout);
+                prop_assert!(
+                    got.as_ref() == s.as_str(),
+                    "bash round-trip failed: s={:?} quoted={:?} bash_output={:?}",
+                    s,
+                    quoted,
+                    got
+                );
+            }
+        }
+    }
+
     // --- MockSshRunner ---
 
     #[tokio::test]

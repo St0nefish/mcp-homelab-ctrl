@@ -83,16 +83,27 @@ impl SessionPool {
         })
     }
 
+    /// Build the pool map key for `(user, host)` at this pool's effective port.
+    ///
+    /// The single place the `(user, host, port)` identity is derived, so the
+    /// pool slot and the ControlMaster socket can never disagree about which
+    /// port a node lives on.  An unset `opts.port` resolves to the SSH default
+    /// (22); two pools targeting the same host on different ports therefore key
+    /// to distinct slots and never share a control socket.
+    fn node_key_for(&self, user: &str, host: &str) -> NodeKey {
+        NodeKey {
+            user: user.to_string(),
+            host: host.to_string(),
+            port: self.opts.port.unwrap_or(22),
+        }
+    }
+
     /// Return the live session slot for `(user, host)`, creating it if absent.
     ///
     /// The returned `Arc<Mutex<Option<Session>>>` is the slot.  Callers
     /// (exclusively `get_or_connect`) lock the slot to connect or check.
     fn slot_for(&self, user: &str, host: &str) -> PooledSession {
-        let key = NodeKey {
-            user: user.to_string(),
-            host: host.to_string(),
-            port: self.opts.port.unwrap_or(22),
-        };
+        let key = self.node_key_for(user, host);
         // Hold the map lock only to find/insert the slot.
         let mut map = self.sessions.lock().unwrap();
         map.entry(key)
@@ -240,11 +251,7 @@ impl SessionPool {
     /// The path is stable for the lifetime of the session (openssh writes it
     /// under `control_dir` when `connect_mux` succeeds).
     pub fn control_socket_for(&self, user: &str, host: &str) -> Option<std::path::PathBuf> {
-        let key = NodeKey {
-            user: user.to_string(),
-            host: host.to_string(),
-            port: self.opts.port.unwrap_or(22),
-        };
+        let key = self.node_key_for(user, host);
         let slot = {
             let map = self.sessions.lock().unwrap();
             map.get(&key).cloned()?
@@ -260,3 +267,101 @@ impl SessionPool {
 // ---------------------------------------------------------------------------
 
 use std::os::unix::fs::DirBuilderExt;
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::*;
+
+    // §5.4 ControlPath port collision
+    //
+    // Two pools (or NodeKeys) for the same user+host but different ports MUST
+    // produce distinct map keys so their control sockets never collide.
+    //
+    // These tests FAIL if NodeKey stops including the port in its Hash/Eq
+    // implementation (e.g. if the port field were removed or the derive dropped).
+    // They also fail if slot_for hardcodes port=22 regardless of opts.port.
+
+    #[test]
+    fn node_key_port_22_vs_2222_differ() {
+        let key22 = NodeKey {
+            user: "deploy".to_string(),
+            host: "charlie.lan".to_string(),
+            port: 22,
+        };
+        let key2222 = NodeKey {
+            user: "deploy".to_string(),
+            host: "charlie.lan".to_string(),
+            port: 2222,
+        };
+
+        // Same user+host but different port must produce different keys.
+        assert_ne!(
+            key22, key2222,
+            "NodeKey(port=22) must differ from NodeKey(port=2222) for same user+host"
+        );
+
+        // Verify the HashMap sees them as distinct entries (hash collision test).
+        let mut map: HashMap<NodeKey, &str> = HashMap::new();
+        map.insert(key22.clone(), "session-22");
+        map.insert(key2222.clone(), "session-2222");
+        assert_eq!(
+            map.len(),
+            2,
+            "HashMap must hold separate entries for port 22 and port 2222"
+        );
+        assert_eq!(map[&key22], "session-22");
+        assert_eq!(map[&key2222], "session-2222");
+    }
+
+    #[test]
+    fn pool_node_key_for_threads_effective_port_through() {
+        // Exercise the REAL production seam: node_key_for is the single place
+        // slot_for and control_socket_for derive their map key, so testing it
+        // guards the actual call sites.  SessionPool::new does no network I/O.
+        //
+        // This FAILS if node_key_for hardcodes the port (e.g. `port: 22`
+        // instead of `self.opts.port.unwrap_or(22)`): the custom-port pool's
+        // key would collapse onto port 22 and the assert_ne! below would trip —
+        // which is precisely the ControlPath-collision regression (§5.4 / 2.8).
+
+        let pool22 = SessionPool::new(SshOpts {
+            port: Some(22),
+            ..SshOpts::default()
+        });
+        let pool2222 = SessionPool::new(SshOpts {
+            port: Some(2222),
+            ..SshOpts::default()
+        });
+        let pool_default = SessionPool::new(SshOpts {
+            port: None,
+            ..SshOpts::default()
+        });
+
+        let key22 = pool22.node_key_for("deploy", "charlie.lan");
+        let key2222 = pool2222.node_key_for("deploy", "charlie.lan");
+        let key_default = pool_default.node_key_for("deploy", "charlie.lan");
+
+        // The custom port must survive into the key (not be coerced to 22).
+        assert_eq!(
+            key2222.port, 2222,
+            "node_key_for must thread opts.port through"
+        );
+        // Same user+host on different ports must key to distinct slots.
+        assert_ne!(
+            key22, key2222,
+            "pool(port=22) and pool(port=2222) must produce distinct NodeKeys \
+             so their control sockets cannot collide"
+        );
+        // An unset port resolves to the SSH default (22), matching an explicit 22.
+        assert_eq!(
+            key_default, key22,
+            "unset opts.port must default to 22, the same key as an explicit port 22"
+        );
+    }
+}
