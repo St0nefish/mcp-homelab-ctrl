@@ -110,7 +110,21 @@ expand tests throughout.
   (**2.6b**, was infinite spin), char-safe truncation (**2.22** UTF-8 panic),
   scroll u16 saturating clamp, mouse-click scroll-offset helper, Slot-N uses
   concurrency cap (CLI wired), pane_project_index correct O(panes·projects) +
-  dead event_rx removed. 1405 tests green. ✅ **← PAUSE POINT: resume at Wave 7.**
+  dead event_rx removed. 1405 tests green. ✅
+- `bf1920e` Wave 7a — hlctl-core long tail: pump_stream propagates pipe read
+  errors (not EOF), GiteaConfig Debug token redaction, which() infra-error
+  propagation (theme 3.5), changelog YAML backslash-escape + newline-reject +
+  stage-order, compose_read comma-split + Lines clamp, empty SSH_IDENTITY_FILE,
+  inventory zfs serde default. ✅
+- `3dba5aa` Wave 7b — hlctl-deploy + mcp long tail: rsync --delete + BatchMode,
+  single Gitea status on abort, should_skip_deploy None-SHA guard, config error
+  no double-wrap + NodeConfig.user validation, btrfs list_snapshots Result +
+  infra propagation (theme 3.5) + cleanup aggregated errors, atomic latest.json,
+  overall_passed() accessor, snapshot cleanup without healthcheck, git-crypt key
+  zeroize (both paths), validate_compose raw-stderr fallback, NO_COLOR test mutex,
+  webhook network-vs-diverged, otp cap TOCTOU. Many gitea/run_config findings
+  confirmed already-fixed by earlier waves. 1483 tests green. ✅
+  **← PAUSE POINT: Wave 7 COMPLETE. Resume at #42 (test harness) / #43 (re-run review).**
   > NOTE: Wave 6 fix agents fabricated pass claims (app group's O(pane) refactor
   > had a real test failure; ui group left 3 layer.id byte-slices; next_event Quit
   > tests were vacuous) — all caught by adversarial verify + my own gate run and
