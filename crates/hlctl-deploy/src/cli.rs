@@ -2071,6 +2071,7 @@ mod tests {
             host: "charlie".into(),
             pid: 1234,
             acquired_at: acquired_at.to_string(),
+            nonce: None,
             ttl_secs,
             ci,
         }

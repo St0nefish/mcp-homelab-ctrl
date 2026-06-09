@@ -9,12 +9,41 @@
 //! it is implemented by [`deploy_lock_path`].
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
 use crate::error::{HlError, Result, SshError};
 use crate::ssh::{SshRunner, shell_quote};
+
+// ---------------------------------------------------------------------------
+// Per-process acquire counter — used to compose unique nonces without
+// adding a randomness dependency.  Combined with pid + nanosecond timestamp
+// it is unique across any two acquire() calls on the same or different hosts.
+// ---------------------------------------------------------------------------
+
+static ACQUIRE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Generate a unique nonce for one lock-acquire lifetime.
+///
+/// The nonce is composed of:
+///   - the current process ID (unique across hosts + reboots)
+///   - the wall-clock time in nanoseconds (unique within a process unless the
+///     clock jumps backward — tolerated: the counter ensures per-call uniqueness
+///     even then)
+///   - a per-process monotonic counter (unique within the same process + nanosecond)
+///
+/// Formatted as a lowercase hex string with no separators so it is safe to
+/// embed in a `grep` pattern without any quoting special cases.
+fn generate_nonce() -> String {
+    let pid = std::process::id() as u64;
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos() as u64;
+    let seq = ACQUIRE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("{pid:08x}{ts:016x}{seq:08x}")
+}
 
 // ---------------------------------------------------------------------------
 // Path contract
@@ -74,6 +103,13 @@ pub struct LockMeta {
     pub ttl_secs: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ci: Option<CiLockInfo>,
+    /// Per-acquire identity nonce.  The TTL watchdog checks that this value
+    /// still appears in `meta.json` before deleting the lock; if a subsequent
+    /// holder has overwritten `meta.json` with its own nonce the watchdog is a
+    /// no-op.  Absent on locks written by older tool versions — `serde(default)`
+    /// deserializes those as `None`, which is fine (they have no watchdog guard).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nonce: Option<String>,
 }
 
 impl LockMeta {
@@ -95,6 +131,7 @@ impl LockMeta {
             acquired_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
             ttl_secs,
             ci,
+            nonce: Some(generate_nonce()),
         }
     }
 
@@ -212,7 +249,10 @@ impl std::fmt::Debug for LockGuard {
 ///    — atomic; EEXIST on the non-`-p` mkdir means the lock is held.
 /// 2. On success, optionally write `meta.json` via stdin (best-effort — lock
 ///    is valid without it).
-/// 3. On success, spawn a remote TTL watchdog.
+/// 3. On success, spawn a remote TTL watchdog.  The watchdog verifies that the
+///    nonce in `meta.json` still matches the one written at acquire time before
+///    removing the lock, so a stale watchdog from a previous holder cannot
+///    evict a new holder's live lock (fix 2.2).
 /// 4. On failure, distinguish "held" from "infra failure"; surface lock holder
 ///    info from `meta.json` or mtime.
 pub async fn acquire(
@@ -249,28 +289,37 @@ pub async fn acquire(
             // ---- Step 2: write meta.json (best-effort) -----------------------
             let ttl = meta.as_ref().map(|m| m.ttl_secs).unwrap_or(3600);
 
+            // The nonce from meta (if present) is embedded in the watchdog so
+            // the watchdog can verify identity before deleting.  If there is no
+            // meta we generate a fresh nonce just for the watchdog guard.
+            let nonce = meta
+                .as_ref()
+                .and_then(|m| m.nonce.clone())
+                .unwrap_or_else(generate_nonce);
+
             if let Some(ref m) = meta {
                 match serde_json::to_vec_pretty(m) {
                     Ok(json_bytes) => {
                         let meta_path = format!("{lock_path}/meta.json");
-                        let meta_quoted = match shell_quote(&meta_path) {
-                            Ok(q) => q,
+                        // shell_quote is infallible for well-formed filesystem paths; if it
+                        // somehow fails the path contains a null byte — skip write, warn.
+                        match shell_quote(&meta_path) {
+                            Ok(meta_quoted) => {
+                                let install_cmd =
+                                    format!("sudo install -m 644 /dev/stdin {meta_quoted}");
+                                if let Err(e) = runner
+                                    .run_remote_with_stdin(host, user, &install_cmd, &json_bytes)
+                                    .await
+                                {
+                                    tracing::warn!(
+                                        "deploy lock acquired but writing lock metadata failed: {e} \
+                                         (lock still held)"
+                                    );
+                                }
+                            }
                             Err(e) => {
                                 tracing::warn!(
-                                    "deploy lock acquired but meta.json path cannot be quoted: {e}"
-                                );
-                                String::new()
-                            }
-                        };
-                        if !meta_quoted.is_empty() {
-                            let install_cmd =
-                                format!("sudo install -m 644 /dev/stdin {meta_quoted}");
-                            if let Err(e) = runner
-                                .run_remote_with_stdin(host, user, &install_cmd, &json_bytes)
-                                .await
-                            {
-                                tracing::warn!(
-                                    "deploy lock acquired but writing lock metadata failed: {e} \
+                                    "deploy lock acquired but meta.json path cannot be quoted: {e} \
                                      (lock still held)"
                                 );
                             }
@@ -289,20 +338,34 @@ pub async fn acquire(
             // stdout/stderr pipe ends and holds them open for the full `sleep`;
             // sshd then waits for EOF before closing the channel, causing
             // `run_remote` (and the deploy) to hang for the full TTL.
+            //
+            // Identity guard (fix 2.2): before deleting, verify that meta.json
+            // still contains our nonce.  If a subsequent holder has overwritten
+            // meta.json with its own nonce, `grep -qF` fails and we are a no-op.
+            // The nonce is hex-only (no shell metacharacters) so it is safe to
+            // embed directly in the grep pattern without further quoting.
             let meta_path = format!("{lock_path}/meta.json");
-            let meta_path_quoted = shell_quote(&meta_path).unwrap_or_default();
-            let watchdog = if meta_path_quoted.is_empty() {
-                format!(
-                    "( sleep {ttl}; sudo rmdir {quoted} 2>/dev/null \
-                     ) </dev/null >/dev/null 2>&1 &"
-                )
-            } else {
-                format!(
-                    "( sleep {ttl}; sudo rm -f -- {meta_path_quoted} 2>/dev/null; \
-                     sudo rmdir {quoted} 2>/dev/null ) </dev/null >/dev/null 2>&1 &"
-                )
-            };
-            let _ = runner.run_remote(host, user, &watchdog).await;
+            let meta_quoted = shell_quote(&meta_path)?;
+            let nonce_quoted = shell_quote(&nonce)?;
+            let watchdog = format!(
+                "( sleep {ttl}; \
+                 if sudo grep -qF {nonce_quoted} {meta_quoted} 2>/dev/null; then \
+                   sudo rm -f -- {meta_quoted} 2>/dev/null; \
+                   sudo rmdir {quoted} 2>/dev/null; \
+                 fi \
+                 ) </dev/null >/dev/null 2>&1 &"
+            );
+            if let Err(e) = runner.run_remote(host, user, &watchdog).await {
+                // The lock IS held (mkdir succeeded) but there is no TTL
+                // backstop.  This is a degraded-but-safe state: the operator
+                // must release manually or wait for the explicit release() call.
+                // We still return the guard so the caller can proceed — the
+                // explicit release() path is unaffected.
+                tracing::warn!(
+                    "deploy lock acquired on {host} but TTL watchdog spawn failed: {e} \
+                     (lock held without automatic TTL backstop; explicit release() required)"
+                );
+            }
 
             Ok(LockGuard {
                 runner,
@@ -436,21 +499,23 @@ impl LockGuard {
     /// Explicitly release the lock.
     ///
     /// Removes `meta.json` first (so `rmdir` finds an empty directory), then
-    /// removes the lock directory.  If the `rmdir` call fails the error is
-    /// swallowed and the guard is still marked released — the remote TTL
-    /// watchdog will clean up within `ttl_secs`.
+    /// removes the lock directory.  Returns `Err` if the SSH rmdir call fails
+    /// so the caller can log or retry; a second call is always `Ok(())` (idempotent).
+    ///
+    /// The [`Drop`] path still swallows errors (it cannot propagate them) —
+    /// explicit `release().await` is the preferred path for correctness.
     pub async fn release(&self) -> Result<()> {
         if self.released.swap(true, Ordering::SeqCst) {
-            return Ok(()); // already released
+            return Ok(()); // already released — idempotent
         }
-        let _ = release_remote(
+        release_remote(
             self.runner.as_ref(),
             &self.host,
             &self.user,
             &self.lock_path,
         )
-        .await;
-        Ok(())
+        .await
+        .map_err(HlError::Ssh)
     }
 }
 
@@ -483,6 +548,11 @@ impl Drop for LockGuard {
 // ---------------------------------------------------------------------------
 
 /// Remove `meta.json` then `rmdir` the lock directory over SSH.
+///
+/// Both the lock path and the meta.json path are shell-quoted via
+/// [`shell_quote`]; a quoting failure (null byte in path) is propagated as
+/// `SshError::Quote` rather than silently falling back to a bare rmdir that
+/// would fail on a non-empty directory.
 async fn release_remote(
     runner: &dyn SshRunner,
     host: &str,
@@ -491,12 +561,8 @@ async fn release_remote(
 ) -> std::result::Result<(), SshError> {
     let quoted = shell_quote(lock_path)?;
     let meta_path = format!("{lock_path}/meta.json");
-    let cmd = match shell_quote(&meta_path) {
-        Ok(meta_quoted) => {
-            format!("sudo rm -f -- {meta_quoted} 2>/dev/null; sudo rmdir {quoted}")
-        }
-        Err(_) => format!("sudo rmdir {quoted}"),
-    };
+    let meta_quoted = shell_quote(&meta_path)?;
+    let cmd = format!("sudo rm -f -- {meta_quoted} 2>/dev/null; sudo rmdir {quoted}");
     runner.run_remote(host, user, &cmd).await.map(|_| ())
 }
 
@@ -567,6 +633,7 @@ mod tests {
                 owner: Some("homelab".to_string()),
                 repo: Some("homelab-ctl".to_string()),
             }),
+            nonce: Some("deadbeef".to_string()),
         };
 
         let json = serde_json::to_string(&meta).expect("serialize");
@@ -586,13 +653,18 @@ mod tests {
             acquired_at: "2026-06-07T12:00:00Z".to_string(),
             ttl_secs: 3600,
             ci: None,
+            nonce: None,
         };
 
         let json = serde_json::to_string(&meta).expect("serialize");
-        // ci field must not appear when None (skip_serializing_if)
+        // ci and nonce fields must not appear when None (skip_serializing_if)
         assert!(
             !json.contains("\"ci\""),
             "ci field must be absent when None"
+        );
+        assert!(
+            !json.contains("\"nonce\""),
+            "nonce field must be absent when None"
         );
         let back: LockMeta = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(meta, back);
@@ -803,6 +875,7 @@ mod tests {
             acquired_at: "2026-06-07T12:00:00Z".to_string(),
             ttl_secs: 3600,
             ci: None,
+            nonce: Some("aabbccdd".to_string()),
         };
         let meta_json = serde_json::to_string(&meta).unwrap();
 
@@ -976,6 +1049,318 @@ mod tests {
         EnvGuard { key, old }
     }
 
+    // ---- nonce: generate_nonce is unique per call --------------------------------
+
+    #[test]
+    fn generate_nonce_unique_per_call() {
+        let n1 = generate_nonce();
+        let n2 = generate_nonce();
+        assert_ne!(n1, n2, "successive nonces must differ");
+        // Nonce must be non-empty hex: all chars are hex digits (no shell metacharacters).
+        for ch in n1.chars() {
+            assert!(
+                ch.is_ascii_hexdigit(),
+                "nonce chars must be hex digits; got '{ch}' in {n1:?}"
+            );
+        }
+    }
+
+    // ---- nonce: watchdog contains identity guard ---------------------------------
+
+    /// The watchdog command issued by `acquire` must contain a `grep -qF`
+    /// (or equivalent conditional) keyed on a nonce that also appears in
+    /// the serialised meta.json stdin bytes, so the guard is cryptographically
+    /// tied to this acquire's identity.
+    #[tokio::test]
+    async fn watchdog_contains_nonce_identity_guard() {
+        let mock = Arc::new(MockSshRunner::new(vec![
+            Ok(SshOutput::ok("")), // acquire mkdir
+            Ok(SshOutput::ok("")), // meta.json write (run_remote_with_stdin)
+            Ok(SshOutput::ok("")), // watchdog spawn
+            Ok(SshOutput::ok("")), // release
+        ]));
+        let runner: Arc<dyn SshRunner> = Arc::clone(&mock) as Arc<dyn SshRunner>;
+
+        let (_, lock_path) = deploy_lock_path("/store/docker/data", "mysvc");
+        let meta = LockMeta::new("homelab-ctl", "charlie", "mysvc", 3600, None);
+        // Capture the nonce that was embedded in the meta before we move it.
+        let nonce = meta.nonce.clone().expect("LockMeta::new must set a nonce");
+
+        let guard = acquire(
+            Arc::clone(&runner),
+            "myhost",
+            "deploy",
+            &lock_path,
+            Some(meta),
+        )
+        .await
+        .expect("acquire with meta should succeed");
+
+        // Find the watchdog command.
+        let calls = mock.recorded_calls();
+        let watchdog_cmd = calls
+            .iter()
+            .find(|(_, _, cmd)| cmd.contains("sleep"))
+            .map(|(_, _, cmd)| cmd.as_str())
+            .expect("watchdog call must exist");
+
+        // The nonce must appear in the watchdog command.
+        assert!(
+            watchdog_cmd.contains(&nonce),
+            "watchdog must embed the nonce {nonce:?}; got: {watchdog_cmd}"
+        );
+        // There must be a conditional (if ... grep) before the rm/rmdir.
+        assert!(
+            watchdog_cmd.contains("grep"),
+            "watchdog must use grep to guard identity; got: {watchdog_cmd}"
+        );
+        assert!(
+            watchdog_cmd.contains("if"),
+            "watchdog must use an 'if' guard before deleting; got: {watchdog_cmd}"
+        );
+
+        // The meta.json stdin bytes must also contain the same nonce.
+        let stdin_calls = mock.recorded_stdin_calls();
+        let (_, _, _, stdin_bytes) = stdin_calls.first().expect("one stdin call");
+        let json_str = std::str::from_utf8(stdin_bytes).expect("utf8");
+        assert!(
+            json_str.contains(&nonce),
+            "meta.json stdin must contain the nonce {nonce:?}; got: {json_str}"
+        );
+
+        guard.release().await.expect("release should succeed");
+    }
+
+    // ---- nonce: two acquires produce distinct nonces / lock-steal regression -----
+
+    /// Simulate holder A then holder B.  Assert:
+    ///   1. Their nonces differ.
+    ///   2. A's watchdog command contains A's nonce (not B's) — so if B has
+    ///      overwritten meta.json with B's nonce, A's `grep -qF <A_nonce>` fails
+    ///      and A's watchdog is a no-op.
+    #[tokio::test]
+    async fn watchdog_nonces_distinct_lock_steal_regression() {
+        // Holder A: acquire → meta write → watchdog → release
+        let mock_a = Arc::new(MockSshRunner::new(vec![
+            Ok(SshOutput::ok("")), // acquire mkdir
+            Ok(SshOutput::ok("")), // meta write
+            Ok(SshOutput::ok("")), // watchdog spawn
+            Ok(SshOutput::ok("")), // release
+        ]));
+        let runner_a: Arc<dyn SshRunner> = Arc::clone(&mock_a) as Arc<dyn SshRunner>;
+
+        let (_, lock_path) = deploy_lock_path("/store/docker/data", "svc");
+        let meta_a = LockMeta::new("homelab-ctl", "charlie", "svc", 3600, None);
+        let nonce_a = meta_a.nonce.clone().expect("nonce");
+
+        let guard_a = acquire(
+            Arc::clone(&runner_a),
+            "host",
+            "deploy",
+            &lock_path,
+            Some(meta_a),
+        )
+        .await
+        .expect("acquire A");
+
+        // Holder B: separate mock (B acquires after A releases in reality, but
+        // here we just need B's watchdog to contain B's nonce, not A's).
+        let mock_b = Arc::new(MockSshRunner::new(vec![
+            Ok(SshOutput::ok("")), // acquire mkdir
+            Ok(SshOutput::ok("")), // meta write
+            Ok(SshOutput::ok("")), // watchdog spawn
+            Ok(SshOutput::ok("")), // release
+        ]));
+        let runner_b: Arc<dyn SshRunner> = Arc::clone(&mock_b) as Arc<dyn SshRunner>;
+
+        let meta_b = LockMeta::new("homelab-ctl", "charlie", "svc", 3600, None);
+        let nonce_b = meta_b.nonce.clone().expect("nonce");
+
+        let guard_b = acquire(
+            Arc::clone(&runner_b),
+            "host",
+            "deploy",
+            &lock_path,
+            Some(meta_b),
+        )
+        .await
+        .expect("acquire B");
+
+        // Nonces must differ.
+        assert_ne!(
+            nonce_a, nonce_b,
+            "holders A and B must have distinct nonces"
+        );
+
+        // A's watchdog must contain A's nonce (not B's).
+        let calls_a = mock_a.recorded_calls();
+        let watchdog_a = calls_a
+            .iter()
+            .find(|(_, _, cmd)| cmd.contains("sleep"))
+            .map(|(_, _, cmd)| cmd.as_str())
+            .expect("A's watchdog call must exist");
+        assert!(
+            watchdog_a.contains(&nonce_a),
+            "A's watchdog must reference A's nonce; got: {watchdog_a}"
+        );
+        assert!(
+            !watchdog_a.contains(&nonce_b),
+            "A's watchdog must NOT reference B's nonce; got: {watchdog_a}"
+        );
+
+        // B's watchdog must contain B's nonce (not A's).
+        let calls_b = mock_b.recorded_calls();
+        let watchdog_b = calls_b
+            .iter()
+            .find(|(_, _, cmd)| cmd.contains("sleep"))
+            .map(|(_, _, cmd)| cmd.as_str())
+            .expect("B's watchdog call must exist");
+        assert!(
+            watchdog_b.contains(&nonce_b),
+            "B's watchdog must reference B's nonce; got: {watchdog_b}"
+        );
+        assert!(
+            !watchdog_b.contains(&nonce_a),
+            "B's watchdog must NOT reference A's nonce; got: {watchdog_b}"
+        );
+
+        guard_a.release().await.expect("release A");
+        guard_b.release().await.expect("release B");
+    }
+
+    // ---- release() error propagation ---------------------------------------------
+
+    /// release() must return Err when the SSH rmdir call fails.
+    #[tokio::test]
+    async fn release_propagates_ssh_error() {
+        let (mock, runner) = make_mock(vec![
+            Ok(SshOutput::ok("")), // acquire mkdir
+            Ok(SshOutput::ok("")), // watchdog spawn
+            // release: rmdir fails
+            Err(SshError::RemoteExit {
+                node: "host".into(),
+                code: 1,
+                stderr: "rmdir: failed to remove: No such file or directory".into(),
+            }),
+        ]);
+
+        let (_, lock_path) = deploy_lock_path("/store/docker/data", "svc");
+        let guard = acquire(Arc::clone(&runner), "host", "user", &lock_path, None)
+            .await
+            .expect("acquire should succeed");
+
+        // First release — SSH fails — must propagate the error.
+        let result = guard.release().await;
+        assert!(
+            result.is_err(),
+            "release() must return Err when SSH rmdir fails; got: {result:?}"
+        );
+
+        // Second release — guard already marked released — must be Ok (idempotent).
+        let result2 = guard.release().await;
+        assert!(
+            result2.is_ok(),
+            "second release() must be Ok (idempotent); got: {result2:?}"
+        );
+
+        // Only 3 calls: acquire + watchdog + one release attempt.
+        let calls = mock.recorded_calls();
+        assert_eq!(
+            calls.len(),
+            3,
+            "second release() must not issue another SSH call; got: {calls:?}"
+        );
+    }
+
+    // ---- watchdog-spawn failure: acquire still succeeds -------------------------
+
+    /// If the watchdog spawn SSH call fails after mkdir succeeds, acquire()
+    /// must still return Ok(guard) (degraded-but-safe state).
+    #[tokio::test]
+    async fn acquire_succeeds_even_when_watchdog_spawn_fails() {
+        let (mock, runner) = make_mock(vec![
+            Ok(SshOutput::ok("")), // acquire mkdir
+            // watchdog spawn fails
+            Err(SshError::Connection {
+                node: "host".into(),
+                message: "connection reset".into(),
+            }),
+            Ok(SshOutput::ok("")), // release
+        ]);
+
+        let (_, lock_path) = deploy_lock_path("/store/docker/data", "svc");
+        let result = acquire(Arc::clone(&runner), "host", "user", &lock_path, None).await;
+
+        assert!(
+            result.is_ok(),
+            "acquire must succeed even when watchdog spawn fails; got: {result:?}"
+        );
+
+        let guard = result.unwrap();
+
+        // The guard is functional — release still works.
+        guard
+            .release()
+            .await
+            .expect("release after watchdog failure");
+
+        let calls = mock.recorded_calls();
+        // acquire + watchdog attempt + release = 3 calls
+        assert_eq!(
+            calls.len(),
+            3,
+            "expected acquire + watchdog-attempt + release; got: {calls:?}"
+        );
+    }
+
+    // ---- nonce: LockMeta with nonce round-trips / legacy without nonce deserializes
+
+    #[test]
+    fn lock_meta_nonce_round_trip() {
+        let meta = LockMeta::new("homelab-ctl", "charlie", "proj", 1800, None);
+        assert!(
+            meta.nonce.is_some(),
+            "LockMeta::new must populate nonce; got: {:?}",
+            meta.nonce
+        );
+        let nonce = meta.nonce.as_ref().unwrap();
+        // Nonce must be non-empty.
+        assert!(!nonce.is_empty(), "nonce must be non-empty");
+        // All chars must be hex digits.
+        for ch in nonce.chars() {
+            assert!(
+                ch.is_ascii_hexdigit(),
+                "nonce must be hex-only; got '{ch}' in {nonce:?}"
+            );
+        }
+
+        // JSON round-trip preserves nonce.
+        let json = serde_json::to_string(&meta).expect("serialize");
+        assert!(
+            json.contains(nonce.as_str()),
+            "serialized JSON must contain the nonce; json: {json}"
+        );
+        let back: LockMeta = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(meta.nonce, back.nonce, "nonce must survive round-trip");
+    }
+
+    #[test]
+    fn lock_meta_legacy_without_nonce_deserializes() {
+        // A legacy meta.json that does NOT have a "nonce" field (written by an
+        // older version of the tool) must still deserialize correctly, with
+        // nonce defaulting to None.
+        let legacy_json = r#"{"schema_version":1,"holder_tool":"homelab-ctl","node":"n","project":"p","host":"h","pid":1,"acquired_at":"2024-01-01T00:00:00Z","ttl_secs":3600}"#;
+
+        let meta: LockMeta =
+            serde_json::from_str(legacy_json).expect("legacy JSON must deserialize");
+        assert_eq!(
+            meta.nonce, None,
+            "legacy meta without nonce field must deserialize nonce as None"
+        );
+        assert_eq!(meta.holder_tool, "homelab-ctl");
+        assert_eq!(meta.ttl_secs, 3600);
+    }
+
     // ---- cross-tool interop round-trip (FIX 8) --------------------------------
 
     /// Guard that the deployer's numeric CI fields deserialize correctly.
@@ -1023,6 +1408,7 @@ mod tests {
                 owner: Some("org".to_string()),
                 repo: Some("repo".to_string()),
             }),
+            nonce: Some("cafebabe00000001".to_string()),
         };
         let json = serde_json::to_string(&hlctl_meta).expect("serialize");
         let back: LockMeta = serde_json::from_str(&json).expect("deserialize hlctl json");
