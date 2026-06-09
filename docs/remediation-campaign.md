@@ -1,0 +1,141 @@
+# Deep-Review Remediation Campaign — State & Resume Guide
+
+> Working doc for the multi-wave campaign that fixes everything in
+> `docs/deep-code-review.md`. Written so the campaign can resume cleanly after a
+> context compaction. **Read this + `docs/deep-code-review.md` (findings) +
+> `docs/ssh-migration-blueprint.md` (SSH design) to reload context.**
+
+## Goal (user's intent)
+
+Fix **everything** in the deep code review (35 confirmed high/crit + 89 med/low),
+dividing work across agents/workflows, then **re-run the deep review and iterate**.
+Architect directives already folded in: shared shell-escaping solution (built),
+SSH handling reconsidered (migrated to the `openssh` crate now, not deferred),
+expand tests throughout.
+
+## Branch / working location
+
+- Branch: **`fix/deep-review-remediation`** (off `master`). Pushed to origin.
+- Working in the **main checkout** at `/path/to/homelab-ctl` (NOT a worktree).
+- **Never push without explicit user authorization.** Pushing a branch triggers
+  NO CI automatically (release.yaml is master-only; no PR open yet).
+
+## Per-wave execution pattern (how we work)
+
+1. Author a `Workflow` (fix agents — one per **disjoint crate/file** to avoid
+   intra-crate build races — + an adversarial **verify** agent), OR for a single
+   correctness-critical file, an opus `Agent` + verify.
+2. Model tiering per CLAUDE.md: opus = correctness/concurrency/security; sonnet =
+   parsing/UI/CLI/mechanical. Always set `model` explicitly.
+3. **Verify the gate MYSELF** before committing (don't trust agent summaries —
+   the adversarial pass has repeatedly caught misses):
+   `cargo build --workspace && cargo test --workspace && cargo clippy --workspace --all-targets -- -D warnings && cargo fmt --all -- --check`
+4. Checkpoint-**commit** per wave (bisectable). Co-Author trailer:
+   `Co-Authored-By: Claude Opus 4.8 <noreply@anthropic.com>`.
+
+## Foundations already in place (USE THESE)
+
+- **`hlctl_core::remote_cmd::RemoteCmd`** — type-safe shell-command builder; every
+  arg is shlex-quoted; `push_literal(&'static str)` is the ONLY non-quoting entry
+  (compile-time guarded). Use it for ANY remote command construction. Also
+  **`validate_identifier(kind, value)`** for node/project/service/owner/group.
+  `shlex` pinned to `1.3`.
+- **SSH layer = `OpenSshRunner` + `SessionPool`** (openssh `0.11` `native-mux`).
+  `SystemSshRunner`/`build_args`/`control_path_hash`/`classify_exit` are DELETED.
+  `OpenSshRunner` has **no `Drop`** (openssh `Session::drop` cleans up the socket;
+  an explicit close_all in Drop raced lock releases — removed).
+- **Structured errors**: `SshError` = `Connection{node,..}` / `RemoteExit{node,code,stderr}`
+  / `Signaled{node}` / `Spawn{node,reason}` / `Timeout{node}` / `Quote`. Exit 255 →
+  `RemoteExit` (NOT Connection) — the disambiguation fix. `DeployError::Ssh(#[from] SshError)`
+  - `DeployError::Core(#[from] HlError)` (structure survives; theme 3.4). `HlError::InvalidInput{message}` exists now.
+- **Lock release is awaited on every deploy exit path** (deployment.rs deploy_inner
+  wraps the body in an async block, then `lock_guard.release().await` before return).
+- **Flaky `detect_ci` env test** fixed via a module `CI_ENV_MUTEX` — don't reintroduce
+  a race; serialize any process-global-env-mutating test.
+
+## CI / VM validation mechanics
+
+- The charlie VM only runs in the **release pipeline** (`.gitea/workflows/release.yaml`).
+  The `release` job is now **gated `if: github.ref == 'refs/heads/master'`** so a
+  branch dispatch validates without publishing.
+- **Dispatch a VM validation run** on the branch:
+  `GC=/home/user/.claude/plugins/cache/agent-toolkit/git-tools/2.2.0/scripts/git-cli`
+  `$GC api repos/stonefish/homelab-ctl/actions/workflows/release.yaml/dispatches -X POST -f ref=fix/deep-review-remediation`
+  Then `$GC run list --limit 2`, `$GC run watch --branch fix/deep-review-remediation --timeout 3600 --idle-timeout 900` (run in background),
+  `$GC run show <id>`, `$GC run logs <id> --failed-only`.
+- `integration-tests` checks out the branch, `cargo build`s hlctl-deploy/hlctl-mcp +
+  the integration test binaries, boots the VM (DHCP hostname `hlctl-testvm-ci-<runid>.local.example.org`),
+  and runs BOTH suites (deploy 62 + mcp 4) against it. The `ci-test:latest` image is
+  just the toolchain harness (unchanged on this branch).
+- **ALWAYS use `git-cli`** (the wrapper) for Gitea ops — never raw `gh`/`tea`.
+
+## Status (commits on the branch, newest last)
+
+- `4d4e816` docs: deep code review findings (baseline)
+- `c08148e` Wave 0a — RemoteCmd + close shell-injection sites (2.3, 2.11, theme 3.1) ✅
+- `c78f3ce` Wave 0b/1 — structured SshError + DeployError boundary (theme 3.4) ✅
+- `334bb1b` Wave 0b/2 — OpenSshRunner + SessionPool (2.8) ✅
+- `20418ef` Wave 0b/3 — cutover, delete hand-rolled SSH (2.8 closed) ✅
+- `e142b85` test(lock) env-mutex + ci: gate release to master ✅
+- `8fc3b03` fix(lock): await release on every exit path (finding **2.10**) ✅
+- `31d9032` Wave 1 — security: MCP auth/OTP/webhook, changelog traversal, gitea SSRF
+  (2.5, 2.12, 2.20, 2.21, 2.24 + OTP/MCP_BIND mediums) ✅
+- `e82b553` Wave 2 — lock correctness: watchdog nonce identity guard (**2.2**),
+  release() error propagation, watchdog-spawn-failure warn, fallback-watchdog +
+  lock.rs:293 RemoteCmd. ✅ **← PAUSE POINT: resume at Wave 3.**
+- **VM-validated**: run **1429** fully green (build + integration-tests vs charlie VM,
+  release skipped) on commit `8fc3b03` — i.e. Wave 0a/0b + 2.10 are proven on real hardware.
+  (Wave 1 + 2 not yet VM-run; planned final VM validation before PR.)
+
+## Tasks (TaskCreate IDs — survive compaction)
+
+## 33 Wave 0a ✅ · #34 Wave 0b ✅ · #35 Wave 1 ✅ · #36 Wave 2 ✅ ·
+
+## 37 Wave 3 · #38 Wave 4 · #39 Wave 5 · #40 Wave 6 · #41 Wave 7 ·
+
+## 42 Test harness · #43 Re-run deep review
+
+GOTCHA: always gate with `cargo clippy --workspace --all-targets` and a real
+`cargo test --workspace` (not `-p <crate>`) — Wave 2 added a field to LockMeta and
+a cross-crate TEST literal in hlctl-deploy missed it; `-p hlctl-core` was green but
+`--workspace --all-targets` caught the compile error. A grep for "test result:
+FAILED" will NOT catch a test that fails to COMPILE.
+
+### Remaining work (resume order)
+
+- **Wave 3 — storage/rollback data-safety** (#37): stop containers before zfs/btrfs
+  rollback + restart (**2.1**), git-rollback-wrong-config (**2.7**), zfs rollback
+  non-existent-snapshot precheck, btrfs delete-subtree sort-by-DEPTH not strlen
+  (**2.15**) + step-3 staging cleanup (**2.16**), the `stat -c '%U\t%G'` `\t` dead-
+  validation bug in ssh_push.rs + zfs.rs (**theme 3.6**), mountpoint silent-pass,
+  subvolume_exists swallows errors. Files: storage/zfs.rs, storage/btrfs.rs,
+  deployment.rs, cli.rs, ssh_push.rs. Opus (destructive ops).
+- **Wave 4 — compose scheduler/deps** (#38): cycle→error via topo_sort (not
+  starvation), dup-target-key result drop, watch-before-permit-drop, skipped→Completed
+  event, permits-held-during-SSH-lock, Started-before-lock, net/vol namespace collision,
+  checker false-update-on-empty-digest + stopped-container handling. Files:
+  scheduler.rs, deps.rs, checker.rs (+ event/model/dispatch). Opus on scheduler/deps.
+- **Wave 5 — healthchecks/docker_ops** (#39): per-probe timeout enforcement (**2.19**),
+  false-positive-healthy on crash before first poll (**2.23**), hardcoded
+  docker-compose.yml in rollback (**2.18**), dropped stderr/dead exit-code (**2.17**),
+  concurrent override-filename race, get_image_digests chunking. Sonnet.
+- **Wave 6 — TUI** (#40): biased-select keyboard starvation (**2.6a**), terminal-close
+  infinite spin (**2.6b**), UTF-8 byte-slice panic (**2.22**), scroll u16 truncation,
+  mouse-click scroll-offset, minors. Sonnet.
+- **Wave 7 — med/low long tail** (#41): the rest of review §4 grouped by crate —
+  gitea idempotent-POST + Debug-token-redaction + null-status, changelog YAML escaping
+  - stage-order, compose_read comma-split, inventory serde default, rsync --delete/
+  BatchMode, atomic latest.json, output.rs NO_COLOR env-test race, etc. Broad fan-out.
+- **Test harness** (#42): review §5 — real-SSH/VM + fault-injection + property/fuzz
+  scaffolding (the regression backstop; mock-only tests are what let the bugs through).
+- **Final VM validation**: dispatch release.yaml on the branch, confirm 62+4 green.
+- **Re-run deep review** (#43): re-run the multi-agent review to catch residual/new issues.
+- **Then**: open the PR / merge to master — **only with explicit user authorization**.
+
+#### Gotchas / lessons
+
+- Parallel agents MUST own disjoint files (same-crate concurrent edits race the build).
+- Always re-run the gate myself; verify agents have caught real misses (Wave 0a found 2
+  extra unsafe sites; the lock-release race only showed on the real VM).
+- `docs/deep-code-review.md` line numbers may have drifted as fixes landed — agents
+  should re-locate by symbol/pattern, not trust line numbers.
