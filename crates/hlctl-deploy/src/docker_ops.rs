@@ -11,12 +11,34 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use hlctl_core::ssh::{SshRunner, shell_quote};
 use serde::Serialize;
 
 use crate::error::DeployError;
 use crate::ssh_push::SshPush;
+
+// ---------------------------------------------------------------------------
+// Per-process invocation counter — combined with pid + nanoseconds to make
+// every override filename unique even across near-simultaneous calls.
+// Mirrors the nonce approach from hlctl_core::lock::generate_nonce.
+// ---------------------------------------------------------------------------
+
+static OVERRIDE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Generate a unique suffix for one override-file lifetime.
+///
+/// `pid:08x + nanos:016x + seq:08x` — hex-only, no shell metacharacters.
+fn override_nonce() -> String {
+    let pid = std::process::id() as u64;
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos() as u64;
+    let seq = OVERRIDE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("{pid:08x}{ts:016x}{seq:08x}")
+}
 
 // ---------------------------------------------------------------------------
 // Public structs — ported from deployer's docker.rs:25-66
@@ -110,16 +132,14 @@ impl DockerOps {
     async fn run_compose(&self, subcmd: &str) -> Result<String, DeployError> {
         let dir_quoted = shell_quote(&self.compose_dir)?;
         let full_cmd = format!("cd {dir_quoted} && docker compose {subcmd}");
+        // `run_remote` returns Err(SshError::RemoteExit { stderr, .. }) on any
+        // non-zero exit; the `?` here propagates it as DeployError::Ssh, which
+        // carries the remote stderr via RemoteExit's Display.  No redundant
+        // exit-code check is needed — `Ok` always means exit 0.
         let out = self
             .runner
             .run_remote(&self.host, &self.user, &full_cmd)
             .await?;
-        if out.exit_code != 0 {
-            return Err(DeployError::Docker(format!(
-                "docker compose {subcmd} failed on {}: exit {}\nstderr: {}",
-                self.host, out.exit_code, out.stderr
-            )));
-        }
         Ok(out.stdout)
     }
 
@@ -412,9 +432,12 @@ impl DockerOps {
     /// per-service image ID, then `docker image inspect --format '{{index .RepoDigests 0}}'`
     /// to extract the `sha256:` digest.
     ///
-    /// SSH errors on `ps -q` are propagated (not swallowed) because a failure
-    /// here is unambiguous and should abort the caller.  The image inspect call
-    /// for each container swallows errors (best-effort digest extraction).
+    /// SSH errors on `ps -q` and `docker inspect` are both propagated as `Err`
+    /// so that mid-loop daemon crashes do not silently yield an empty digest list
+    /// (which would cause image pinning to be silently skipped).  A
+    /// `tracing::warn!` is emitted before propagating inspect errors to make the
+    /// failure visible in logs.  The per-image `docker image inspect` call (digest
+    /// extraction only) still swallows errors as best-effort.
     ///
     /// Ported from deployer's docker.rs:405.
     pub async fn get_image_digests(
@@ -423,17 +446,12 @@ impl DockerOps {
     ) -> Result<Vec<ImageDigest>, DeployError> {
         let dir_quoted = shell_quote(&self.compose_dir)?;
         let ps_cmd = format!("cd {dir_quoted} && docker compose ps -q");
+        // `?` propagates RemoteExit (with stderr) on non-zero exit — no
+        // redundant exit-code check required.
         let ps_out = self
             .runner
             .run_remote(&self.host, &self.user, &ps_cmd)
             .await?;
-
-        if ps_out.exit_code != 0 {
-            return Err(DeployError::Docker(format!(
-                "docker compose ps -q failed on {}: exit {}\nstderr: {}",
-                self.host, ps_out.exit_code, ps_out.stderr
-            )));
-        }
 
         let container_ids: Vec<&str> = ps_out
             .stdout
@@ -449,23 +467,45 @@ impl DockerOps {
             .map(|id| shell_quote(id.trim()))
             .collect::<Result<Vec<_>, _>>()?;
 
-        let inspect_cmd = format!("docker inspect {}", ids_quoted.join(" "));
-        let inspect_out = match self
-            .runner
-            .run_remote(&self.host, &self.user, &inspect_cmd)
-            .await
-        {
-            Ok(o) => o,
-            Err(_) => return Ok(Vec::new()),
-        };
+        // Chunk into groups of INSPECT_CHUNK_SIZE to avoid ARG_MAX on large
+        // stacks (#426), identical to the chunking in get_container_health_infos.
+        const INSPECT_CHUNK_SIZE: usize = 20;
+        let mut containers: Vec<serde_json::Value> = Vec::new();
 
-        let containers: Vec<serde_json::Value> = match serde_json::from_str(&inspect_out.stdout) {
-            Ok(c) => c,
-            Err(e) => {
-                tracing::warn!("get_image_digests: failed to parse docker inspect output: {e}");
-                return Ok(Vec::new());
-            }
-        };
+        for chunk in ids_quoted.chunks(INSPECT_CHUNK_SIZE) {
+            let inspect_cmd = format!("docker inspect {}", chunk.join(" "));
+            let inspect_out = match self
+                .runner
+                .run_remote(&self.host, &self.user, &inspect_cmd)
+                .await
+            {
+                Ok(o) => o,
+                Err(e) => {
+                    // Propagate the SSH error — consistent with the `ps -q` path
+                    // above.  A mid-loop daemon crash or network failure should
+                    // abort the digest collection rather than silently returning
+                    // a partial (or empty) list, which would cause image pinning
+                    // to be silently skipped in deploy_with_digests.
+                    tracing::warn!(
+                        host = %self.host,
+                        error = %e,
+                        "get_image_digests: docker inspect SSH error; aborting digest collection"
+                    );
+                    return Err(e.into());
+                }
+            };
+            let chunk_containers: Vec<serde_json::Value> =
+                match serde_json::from_str(&inspect_out.stdout) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        tracing::warn!(
+                            "get_image_digests: failed to parse docker inspect output: {e}"
+                        );
+                        return Ok(Vec::new());
+                    }
+                };
+            containers.extend(chunk_containers);
+        }
 
         let mut result = Vec::new();
         for container in &containers {
@@ -524,14 +564,20 @@ impl DockerOps {
     ///
     /// Generates a `docker-compose.override.yml` pinning image digests via
     /// `serde_yaml_ng`, writes it to the remote host with `push.write_remote_file`
-    /// (mode 0o600), runs `docker compose -f docker-compose.yml -f <override> up -d`
+    /// (mode 0o600), runs `docker compose -f <base> -f <override> up -d`
     /// via `runner.run_remote`, then cleans up the override file.
     ///
     /// The override up command does NOT go through `run_compose_streaming` because
     /// it uses a special two-`-f` invocation that is specific to this rollback path.
     ///
-    /// The override file is named `.docker-compose.rollback.<PID>.yml` to avoid
-    /// collisions between concurrent runs (#157).
+    /// `base_compose_file` is the actual compose filename present on the remote host
+    /// (e.g. `"docker-compose.yml"`, `"compose.yaml"`, `"compose.yml"`).  This is
+    /// threaded through to `build_override_up_cmd` so stacks that use a non-default
+    /// filename are handled correctly (#2.18).
+    ///
+    /// The override file is named `.docker-compose.rollback.<nonce>.yml` where the
+    /// nonce is `pid:08x + nanos:016x + seq:08x` — unique even across near-simultaneous
+    /// calls on the same host (#425).
     ///
     /// Ported from deployer's docker.rs:486.
     pub async fn deploy_with_digests(
@@ -539,6 +585,7 @@ impl DockerOps {
         digests: &[ImageDigest],
         services: &[String],
         push: &SshPush,
+        base_compose_file: &str,
     ) -> Result<(), DeployError> {
         if digests.is_empty() {
             return Ok(());
@@ -574,9 +621,10 @@ impl DockerOps {
             DeployError::Docker(format!("failed to serialize compose override YAML: {e}"))
         })?;
 
-        // Per-process unique filename to avoid collisions with concurrent runs.
-        let pid = std::process::id();
-        let override_filename = format!(".docker-compose.rollback.{pid}.yml");
+        // Unique filename per invocation: pid + nanos + monotonic counter avoids
+        // collisions even with near-simultaneous concurrent calls (#425).
+        let nonce = override_nonce();
+        let override_filename = format!(".docker-compose.rollback.{nonce}.yml");
         let override_path = format!("{}/{override_filename}", self.compose_dir);
 
         // Write the override file atomically with mode 0o600 (#249: override
@@ -584,8 +632,10 @@ impl DockerOps {
         push.write_remote_file(override_yaml.as_bytes(), &override_path, 0o600)
             .await?;
 
-        // Run `docker compose -f docker-compose.yml -f <override> up -d`.
-        let up_cmd_suffix = build_override_up_cmd(&override_filename)?;
+        // Run `docker compose -f <base_compose_file> -f <override> up -d`.
+        // Pass the actual base compose filename so stacks using compose.yaml /
+        // compose.yml / docker-compose.yaml are handled correctly (#2.18).
+        let up_cmd_suffix = build_override_up_cmd(base_compose_file, &override_filename)?;
         let dir_quoted = shell_quote(&self.compose_dir)?;
         let up_cmd = format!("cd {dir_quoted} && docker compose {up_cmd_suffix}");
 
@@ -601,14 +651,10 @@ impl DockerOps {
             .run_remote(&self.host, &self.user, &format!("rm -f {rm_path}"))
             .await;
 
-        // Now surface any error from the up command.
-        let up_out = up_result?;
-        if up_out.exit_code != 0 {
-            return Err(DeployError::Docker(format!(
-                "deploy_with_digests: compose up failed on {}: exit {}\nstderr: {}",
-                self.host, up_out.exit_code, up_out.stderr
-            )));
-        }
+        // Propagate any error from the up command.  `run_remote` already returns
+        // Err(SshError::RemoteExit { stderr, .. }) on non-zero exit, so the `?`
+        // carries the remote docker stderr through the error chain.
+        up_result?;
 
         tracing::info!(host = %self.host, "deploy_with_digests: redeployed with previous images");
         Ok(())
@@ -621,10 +667,16 @@ impl DockerOps {
 
 /// Build the `docker compose` sub-command string for a digest-override up.
 ///
-/// The filename is shell-quoted to prevent injection.
-pub(crate) fn build_override_up_cmd(override_filename: &str) -> Result<String, DeployError> {
-    let quoted = shell_quote(override_filename)?;
-    Ok(format!("-f docker-compose.yml -f {quoted} up -d"))
+/// `base_compose_file` is the actual compose file on the remote host
+/// (e.g. `"docker-compose.yml"`, `"compose.yaml"`).  Both the base filename
+/// and the override filename are shell-quoted to prevent injection.
+pub(crate) fn build_override_up_cmd(
+    base_compose_file: &str,
+    override_filename: &str,
+) -> Result<String, DeployError> {
+    let base_quoted = shell_quote(base_compose_file)?;
+    let override_quoted = shell_quote(override_filename)?;
+    Ok(format!("-f {base_quoted} -f {override_quoted} up -d"))
 }
 
 // ---------------------------------------------------------------------------
@@ -752,15 +804,34 @@ mod tests {
 
     #[test]
     fn build_override_up_cmd_structure() {
-        let cmd = build_override_up_cmd(".docker-compose.rollback.12345.yml").unwrap();
+        let cmd = build_override_up_cmd("docker-compose.yml", ".docker-compose.rollback.12345.yml")
+            .unwrap();
         assert!(cmd.starts_with("-f docker-compose.yml -f "), "got: {cmd}");
         assert!(cmd.ends_with(" up -d"), "got: {cmd}");
     }
 
     #[test]
+    fn build_override_up_cmd_alternate_base_filename() {
+        // Regression for #2.18: stacks using compose.yaml must not emit
+        // `-f docker-compose.yml` but the actual base filename.
+        let cmd =
+            build_override_up_cmd("compose.yaml", ".docker-compose.rollback.999.yml").unwrap();
+        assert!(
+            cmd.starts_with("-f compose.yaml -f "),
+            "must use compose.yaml as base; got: {cmd}"
+        );
+        assert!(cmd.ends_with(" up -d"), "got: {cmd}");
+        // Must NOT fall back to the old hardcoded name.
+        assert!(
+            !cmd.contains("docker-compose.yml"),
+            "must not contain hardcoded docker-compose.yml; got: {cmd}"
+        );
+    }
+
+    #[test]
     fn build_override_up_cmd_quotes_metachar_filename() {
         let hostile = "'; touch /tmp/pwn; #";
-        let cmd = build_override_up_cmd(hostile).unwrap();
+        let cmd = build_override_up_cmd("docker-compose.yml", hostile).unwrap();
         assert!(cmd.starts_with("-f docker-compose.yml -f "), "got: {cmd}");
         assert!(cmd.ends_with(" up -d"), "got: {cmd}");
         // Extract the quoted token.
@@ -1000,7 +1071,9 @@ mod tests {
         let push_mock = Arc::new(MockSshRunner::new(vec![]));
         let ops = make_ops(Arc::clone(&ops_mock));
         let push = make_push(Arc::clone(&push_mock));
-        ops.deploy_with_digests(&[], &[], &push).await.unwrap();
+        ops.deploy_with_digests(&[], &[], &push, "docker-compose.yml")
+            .await
+            .unwrap();
         assert!(ops_mock.recorded_calls().is_empty());
         assert!(push_mock.recorded_stdin_calls().is_empty());
     }
@@ -1028,7 +1101,7 @@ mod tests {
             digest: "sha256:abc".to_string(),
         };
 
-        ops.deploy_with_digests(&[digest], &[], &push)
+        ops.deploy_with_digests(&[digest], &[], &push, "docker-compose.yml")
             .await
             .unwrap();
 
@@ -1072,7 +1145,7 @@ mod tests {
             digest: "sha256:abc".to_string(),
         };
 
-        ops.deploy_with_digests(&[digest], &[], &push)
+        ops.deploy_with_digests(&[digest], &[], &push, "docker-compose.yml")
             .await
             .unwrap();
 
@@ -1101,7 +1174,7 @@ mod tests {
             digest: "sha256:deadbeef".to_string(),
         };
 
-        ops.deploy_with_digests(&[digest], &[], &push)
+        ops.deploy_with_digests(&[digest], &[], &push, "docker-compose.yml")
             .await
             .unwrap();
 
@@ -1117,8 +1190,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn deploy_with_digests_filename_includes_pid() {
+    async fn deploy_with_digests_filename_includes_pid_in_nonce() {
+        // The nonce is pid:08x + nanos + seq; check the pid hex fragment appears
+        // in both the write command and the rm -f cleanup.
         let pid = std::process::id();
+        let pid_hex = format!("{pid:08x}");
+
         let push_mock = Arc::new(MockSshRunner::new(vec![ok("")]));
         let ops_mock = Arc::new(MockSshRunner::new(vec![
             ok(""), // up
@@ -1134,24 +1211,175 @@ mod tests {
             digest: "sha256:abc".to_string(),
         };
 
-        ops.deploy_with_digests(&[digest], &[], &push)
+        ops.deploy_with_digests(&[digest], &[], &push, "docker-compose.yml")
             .await
             .unwrap();
 
-        // The write_remote_file command path must include the PID.
+        // The write_remote_file command path must include the PID hex fragment.
         let stdin_calls = push_mock.recorded_stdin_calls();
         let (_, _, write_cmd, _) = &stdin_calls[0];
         assert!(
-            write_cmd.contains(&pid.to_string()),
-            "override file path must include PID {pid}; got: {write_cmd}"
+            write_cmd.contains(&pid_hex),
+            "override file path must include PID hex {pid_hex}; got: {write_cmd}"
         );
 
-        // The rm -f cleanup must also include the PID.
+        // The rm -f cleanup must also include the PID hex fragment.
         let ops_calls = ops_mock.recorded_calls();
         let (_, _, rm_cmd) = &ops_calls[1];
         assert!(
-            rm_cmd.contains(&pid.to_string()),
-            "rm cleanup must include PID {pid}; got: {rm_cmd}"
+            rm_cmd.contains(&pid_hex),
+            "rm cleanup must include PID hex {pid_hex}; got: {rm_cmd}"
+        );
+    }
+
+    // ── new regression tests ──────────────────────────────────────────────────
+
+    // 2.17: compose failures surface docker stderr in the returned error
+    #[tokio::test]
+    async fn run_compose_failure_surfaces_docker_stderr() {
+        // When a docker compose subcommand exits non-zero, the RemoteExit error
+        // carries the stderr text.  Verify the error Display contains it.
+        use hlctl_core::error::SshError;
+
+        let mock = Arc::new(MockSshRunner::new(vec![Err(SshError::RemoteExit {
+            node: "test-host".into(),
+            code: 1,
+            stderr: "no such service: web".into(),
+        })]));
+        let ops = make_ops(Arc::clone(&mock));
+        let err = ops.stop().await.unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("no such service: web"),
+            "docker stderr must appear in the error; got: {msg}"
+        );
+    }
+
+    // 2.18: stack with compose.yaml produces correct -f flag
+    #[tokio::test]
+    async fn deploy_with_digests_uses_actual_base_compose_filename() {
+        // Regression for #2.18: a stack whose base file is compose.yaml must
+        // NOT produce `-f docker-compose.yml` in the up command.
+        let push_mock = Arc::new(MockSshRunner::new(vec![ok("")]));
+        let ops_mock = Arc::new(MockSshRunner::new(vec![
+            ok(""), // up
+            ok(""), // rm
+        ]));
+
+        let ops = make_ops(Arc::clone(&ops_mock));
+        let push = make_push(Arc::clone(&push_mock));
+
+        let digest = ImageDigest {
+            service: "app".to_string(),
+            image_ref: "myimage:v1".to_string(),
+            digest: "sha256:cafebabe".to_string(),
+        };
+
+        ops.deploy_with_digests(&[digest], &[], &push, "compose.yaml")
+            .await
+            .unwrap();
+
+        let ops_calls = ops_mock.recorded_calls();
+        let (_, _, up_cmd) = &ops_calls[0];
+        assert!(
+            up_cmd.contains("-f compose.yaml"),
+            "up command must use compose.yaml as base; got: {up_cmd}"
+        );
+        assert!(
+            !up_cmd.contains("docker-compose.yml"),
+            "up command must NOT contain hardcoded docker-compose.yml; got: {up_cmd}"
+        );
+    }
+
+    // 425: two concurrent override filenames must differ
+    #[test]
+    fn override_nonce_is_unique_per_call() {
+        // Two successive nonces must always differ due to the monotonic counter.
+        let n1 = override_nonce();
+        let n2 = override_nonce();
+        assert_ne!(
+            n1, n2,
+            "successive override nonces must differ (counter must be monotonic)"
+        );
+        // All characters must be hex digits — no shell metacharacters.
+        for ch in n1.chars().chain(n2.chars()) {
+            assert!(
+                ch.is_ascii_hexdigit(),
+                "nonce chars must be hex digits; got '{ch}'"
+            );
+        }
+    }
+
+    // 426: get_image_digests chunks large stacks across multiple inspect calls
+    #[tokio::test]
+    async fn get_image_digests_chunked_for_large_stack() {
+        // 25 container IDs → 1 ps call + 2 inspect chunks (20 + 5).
+        // Each chunk returns an empty JSON array (no containers with matching
+        // service labels); we only care that two inspect commands are issued.
+        let n = 25usize;
+        let ids: Vec<String> = (0..n).map(|i| format!("cid{i:04}")).collect();
+        let ps_out = ok(&(ids.join("\n") + "\n"));
+
+        let mock = Arc::new(MockSshRunner::new(vec![
+            ps_out,
+            ok("[]"), // first chunk: 20 IDs
+            ok("[]"), // second chunk: 5 IDs
+        ]));
+        let ops = make_ops(Arc::clone(&mock));
+        let digests = ops.get_image_digests(&[]).await.unwrap();
+        assert!(
+            digests.is_empty(),
+            "no containers with labels → empty digests"
+        );
+
+        let calls = mock.recorded_calls();
+        // 1 ps + 2 inspect chunks = 3 calls
+        assert_eq!(
+            calls.len(),
+            3,
+            "expected 3 SSH calls (1 ps + 2 inspect chunks); got: {calls:?}"
+        );
+        // Verify the second call (first inspect chunk) contains the first 20 IDs.
+        let (_, _, inspect_cmd1) = &calls[1];
+        let id_count_in_chunk1 = ids
+            .iter()
+            .take(20)
+            .filter(|id| inspect_cmd1.contains(id.as_str()))
+            .count();
+        assert_eq!(
+            id_count_in_chunk1, 20,
+            "first inspect chunk must contain exactly 20 IDs; got: {inspect_cmd1}"
+        );
+        // The third call (second inspect chunk) contains the remaining 5.
+        let (_, _, inspect_cmd2) = &calls[2];
+        let id_count_in_chunk2 = ids
+            .iter()
+            .skip(20)
+            .filter(|id| inspect_cmd2.contains(id.as_str()))
+            .count();
+        assert_eq!(
+            id_count_in_chunk2, 5,
+            "second inspect chunk must contain exactly 5 IDs; got: {inspect_cmd2}"
+        );
+    }
+
+    /// Regression: a `docker inspect` SSH error mid-loop must propagate as `Err`
+    /// rather than silently returning `Ok(Vec::new())`.  Previously the bail-out
+    /// was silent, causing image pinning to be skipped without any warning.
+    /// Now it emits a `tracing::warn!` and returns `Err` — consistent with the
+    /// `ps -q` path.
+    #[tokio::test]
+    async fn get_image_digests_inspect_ssh_error_propagates() {
+        // Sequence: ps -q succeeds → docker inspect fails with SSH error.
+        let mock = Arc::new(MockSshRunner::new(vec![
+            ok("abc123"), // ps -q
+            err_resp(),   // docker inspect — SSH error
+        ]));
+        let ops = make_ops(Arc::clone(&mock));
+        let result = ops.get_image_digests(&[]).await;
+        assert!(
+            result.is_err(),
+            "docker inspect SSH error must propagate as Err, got: {result:?}"
         );
     }
 }

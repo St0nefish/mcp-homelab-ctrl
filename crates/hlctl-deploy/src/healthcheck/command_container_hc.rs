@@ -133,54 +133,89 @@ impl Healthcheck for CommandContainerHealthcheckRunner {
                 });
             }
 
-            match self
-                .runner
-                .run_remote(&self.host, &self.user, &remote_cmd)
-                .await
-            {
-                Ok(_) => {
+            // Wrap the probe in a per-probe timeout so a hung `docker compose exec`
+            // (one that never returns) cannot stall the deploy past the overall
+            // deadline.  `remaining` is the time left until the deadline; if it
+            // is already zero the saturating subtraction yields Duration::ZERO
+            // and tokio::time::timeout returns Elapsed immediately.
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let probe_result = tokio::time::timeout(
+                remaining,
+                self.runner.run_remote(&self.host, &self.user, &remote_cmd),
+            )
+            .await;
+
+            match probe_result {
+                // The per-probe timeout fired before run_remote returned — treat
+                // this probe as Unhealthy and exit the loop immediately.
+                Err(_elapsed) => {
                     let duration = start.elapsed().as_secs_f64();
-                    output::log_info(&format!("Healthcheck passed in {duration:.1}s"));
+                    let message = timeout_message(
+                        &format!(
+                            "Container command healthcheck probe timed out (overall timeout {}s)",
+                            self.config.timeout
+                        ),
+                        &last_error,
+                    );
+                    let evidence = build_probe_evidence(
+                        &remote_cmd,
+                        last_probe_out.as_deref(),
+                        last_probe_err.as_deref(),
+                        last_probe_code,
+                        None,
+                    );
                     return Ok(HealthcheckResult {
-                        healthy: true,
-                        message: "Container command healthcheck passed".to_string(),
+                        healthy: false,
+                        message,
                         duration_seconds: duration,
-                        evidence: None,
+                        evidence,
                     });
                 }
-                // Transport failure — do not retry; surface immediately.
-                Err(e @ hlctl_core::error::SshError::Connection { .. }) => {
-                    return Err(e.into());
-                }
-                Err(e) => {
-                    // Extract the exit code from the structured SshError *before*
-                    // converting to string so the exit code is not lost.
-                    let probe_code = match &e {
-                        hlctl_core::error::SshError::RemoteExit { code, .. } => Some(*code),
-                        _ => None,
-                    };
-                    let de: DeployError = e.into();
-                    last_error = probe_stderr(&de);
-                    let (out, err, _code) = probe_evidence(&de);
-                    last_probe_out = out.map(|s| truncate_bytes(&s, MAX_PROBE_BYTES));
-                    last_probe_err = err.map(|s| truncate_bytes(&s, MAX_PROBE_BYTES));
-                    last_probe_code = probe_code;
-                    if attempt < retries - 1 {
-                        output::log_info(&format!(
-                            "Healthcheck attempt {}/{} failed, retrying in {}s...",
-                            attempt + 1,
-                            retries,
-                            self.config.interval
-                        ));
-                        // Cap the sleep so we never exceed the overall deadline.
-                        let now = Instant::now();
-                        let sleep_end =
-                            (now + Duration::from_secs(self.config.interval)).min(deadline);
-                        if sleep_end > now {
-                            tokio::time::sleep(sleep_end - now).await;
+                Ok(inner) => match inner {
+                    Ok(_) => {
+                        let duration = start.elapsed().as_secs_f64();
+                        output::log_info(&format!("Healthcheck passed in {duration:.1}s"));
+                        return Ok(HealthcheckResult {
+                            healthy: true,
+                            message: "Container command healthcheck passed".to_string(),
+                            duration_seconds: duration,
+                            evidence: None,
+                        });
+                    }
+                    // Transport failure — do not retry; surface immediately.
+                    Err(e @ hlctl_core::error::SshError::Connection { .. }) => {
+                        return Err(e.into());
+                    }
+                    Err(e) => {
+                        // Extract the exit code from the structured SshError *before*
+                        // converting to string so the exit code is not lost.
+                        let probe_code = match &e {
+                            hlctl_core::error::SshError::RemoteExit { code, .. } => Some(*code),
+                            _ => None,
+                        };
+                        let de: DeployError = e.into();
+                        last_error = probe_stderr(&de);
+                        let (out, err, _code) = probe_evidence(&de);
+                        last_probe_out = out.map(|s| truncate_bytes(&s, MAX_PROBE_BYTES));
+                        last_probe_err = err.map(|s| truncate_bytes(&s, MAX_PROBE_BYTES));
+                        last_probe_code = probe_code;
+                        if attempt < retries - 1 {
+                            output::log_info(&format!(
+                                "Healthcheck attempt {}/{} failed, retrying in {}s...",
+                                attempt + 1,
+                                retries,
+                                self.config.interval
+                            ));
+                            // Cap the sleep so we never exceed the overall deadline.
+                            let now = Instant::now();
+                            let sleep_end =
+                                (now + Duration::from_secs(self.config.interval)).min(deadline);
+                            if sleep_end > now {
+                                tokio::time::sleep(sleep_end - now).await;
+                            }
                         }
                     }
-                }
+                },
             }
         }
 
@@ -459,6 +494,197 @@ mod tests {
         assert!(
             result.message.to_lowercase().contains("timeout"),
             "expected 'timeout' in message, got: {}",
+            result.message
+        );
+    }
+
+    /// Regression for Finding 2.19: a per-probe run_remote that hangs past the
+    /// overall deadline must be aborted by tokio::time::timeout instead of
+    /// blocking forever.
+    ///
+    /// Uses tokio's paused-time mode so the test finishes instantly.  A
+    /// `HangingRunner` sleeps for 1 hour; advancing the clock by 10 seconds
+    /// fires the 5-second per-probe timeout and the check returns Unhealthy.
+    #[tokio::test(start_paused = true)]
+    async fn test_per_probe_timeout_fires_on_hung_run_remote() {
+        // A runner whose run_remote sleeps for 1 simulated hour.
+        struct HangingRunner;
+
+        #[async_trait::async_trait]
+        impl SshRunner for HangingRunner {
+            async fn run_remote(
+                &self,
+                _host: &str,
+                _user: &str,
+                _command: &str,
+            ) -> std::result::Result<SshOutput, SshError> {
+                tokio::time::sleep(Duration::from_secs(3600)).await;
+                Ok(SshOutput {
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    exit_code: 0,
+                })
+            }
+        }
+
+        let hc_runner = Arc::new(CommandContainerHealthcheckRunner::new(
+            CommandContainerHealthcheck {
+                command: "true".to_string(),
+                timeout: 5, // 5-second overall timeout
+                retries: 3,
+                interval: 0,
+                start_period: 0,
+                service: Some("app".to_string()),
+            },
+            Arc::new(HangingRunner) as Arc<dyn SshRunner>,
+            "testhost".to_string(),
+            "deploy".to_string(),
+            "/srv/myapp".to_string(),
+        ));
+
+        // Spawn the check as a separate task so this task can advance the clock.
+        let task = tokio::spawn(async move { hc_runner.check().await });
+
+        // Yield once so the spawned task can start and park on the first sleep.
+        tokio::task::yield_now().await;
+
+        // Advance past the 5-second overall timeout — the per-probe
+        // tokio::time::timeout wrapping run_remote will fire.
+        tokio::time::advance(Duration::from_secs(10)).await;
+
+        // Yield so the runtime can drive the now-awoken timeout to completion.
+        tokio::task::yield_now().await;
+
+        let result = task
+            .await
+            .expect("task panicked")
+            .expect("check() must return Ok even on timeout");
+        assert!(!result.healthy, "hung probe must be reported as Unhealthy");
+        assert!(
+            result.message.to_lowercase().contains("timeout")
+                || result.message.to_lowercase().contains("timed out"),
+            "message must mention timeout, got: {}",
+            result.message
+        );
+    }
+
+    /// start_period=60, timeout=1: the deadline is computed before the
+    /// start_period sleep (canonical model), so the sleep is capped to the
+    /// remaining budget (~1s) and the total wall time never exceeds `timeout` +
+    /// a small scheduling epsilon — it does NOT take start_period seconds.
+    #[tokio::test]
+    async fn test_start_period_capped_at_timeout() {
+        let mock = Arc::new(MockSshRunner::new(vec![ok_response()]));
+        let config = CommandContainerHealthcheck {
+            command: "true".to_string(),
+            timeout: 1,
+            retries: 1,
+            interval: 0,
+            start_period: 60,
+            service: Some("app".to_string()),
+        };
+        let runner = make_runner(Arc::clone(&mock), config);
+        let wall_start = std::time::Instant::now();
+        let _result = runner.check().await.unwrap();
+        let elapsed = wall_start.elapsed().as_secs_f64();
+
+        // Total elapsed must be within timeout (1s) + epsilon, not timeout + start_period.
+        assert!(
+            elapsed < 3.0,
+            "start_period=60 must be capped by timeout=1, took {elapsed:.2}s"
+        );
+    }
+
+    /// Regression (Finding 4.27): when all retries fail but the deadline has
+    /// NOT been reached, the message must say "attempts" (retries exhausted),
+    /// not "timeout".  The deadline is fixed before the probe loop, so fast
+    /// probe failures leave wall time remaining → retries-exhausted branch.
+    #[tokio::test]
+    async fn test_retries_exhausted_message_not_timeout() {
+        let mock = Arc::new(MockSshRunner::new(vec![err_response(), err_response()]));
+        let config = CommandContainerHealthcheck {
+            command: "false".to_string(),
+            timeout: 60, // generous — probes exhaust long before the deadline
+            retries: 2,
+            interval: 0,
+            start_period: 0,
+            service: Some("app".to_string()),
+        };
+        let runner = make_runner(Arc::clone(&mock), config);
+        let result = runner.check().await.unwrap();
+        assert!(!result.healthy);
+        assert!(
+            result.message.contains("attempts"),
+            "retries-exhausted path must say 'attempts', not 'timeout'; got: {}",
+            result.message
+        );
+        assert!(
+            !result.message.to_lowercase().contains("timeout"),
+            "retries-exhausted path must NOT say 'timeout'; got: {}",
+            result.message
+        );
+    }
+
+    /// Regression (Finding 4.27, timeout branch): when the deadline fires
+    /// before retries are exhausted, the message must say "timeout".
+    ///
+    /// Uses paused tokio time: a `HangingRunner` sleeps for 1 simulated hour
+    /// so each probe blocks; advancing the clock by 10 seconds fires the
+    /// 5-second per-probe timeout and the check returns Unhealthy with a
+    /// "timed out" message, not a "retries exhausted" message.
+    #[tokio::test(start_paused = true)]
+    async fn test_genuine_timeout_message_says_timeout() {
+        struct HangingRunner;
+
+        #[async_trait::async_trait]
+        impl SshRunner for HangingRunner {
+            async fn run_remote(
+                &self,
+                _host: &str,
+                _user: &str,
+                _command: &str,
+            ) -> std::result::Result<SshOutput, SshError> {
+                tokio::time::sleep(Duration::from_secs(3600)).await;
+                Ok(SshOutput {
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    exit_code: 0,
+                })
+            }
+        }
+
+        let hc_runner = Arc::new(CommandContainerHealthcheckRunner::new(
+            CommandContainerHealthcheck {
+                command: "check.sh".to_string(),
+                timeout: 5,
+                retries: 10,
+                interval: 0,
+                start_period: 0,
+                service: Some("app".to_string()),
+            },
+            Arc::new(HangingRunner) as Arc<dyn SshRunner>,
+            "testhost".to_string(),
+            "deploy".to_string(),
+            "/srv/myapp".to_string(),
+        ));
+
+        let task = tokio::spawn(async move { hc_runner.check().await });
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(10)).await;
+        tokio::task::yield_now().await;
+
+        let result = task
+            .await
+            .expect("task panicked")
+            .expect("check() must return Ok even on timeout");
+        assert!(
+            !result.healthy,
+            "timed-out probe must be reported as Unhealthy"
+        );
+        assert!(
+            result.message.to_lowercase().contains("timeout")
+                || result.message.to_lowercase().contains("timed out"),
+            "genuine timeout must mention 'timeout' in message; got: {}",
             result.message
         );
     }

@@ -64,6 +64,11 @@ impl DockerHealthcheckRunner {
 
         let mut lines = Vec::new();
         for name in names {
+            // FINDING 422: shlex::try_quote only fails for strings containing null bytes.
+            // Docker container names are validated to be alphanumeric + [_.-] and cannot
+            // contain null bytes, so this error path is unreachable in practice.
+            // This is a diagnostic helper (returns String, not Result) so we cannot
+            // propagate errors; skipping an unquotable name is the correct behavior here.
             let Ok(quoted) = shlex::try_quote(name) else {
                 continue;
             };
@@ -112,6 +117,9 @@ impl DockerHealthcheckRunner {
         }
         let mut parts = Vec::new();
         for name in names {
+            // FINDING 422: same as fetch_health_log_entries — shlex::try_quote only fails
+            // for null bytes, which cannot appear in Docker container names. Unreachable in
+            // practice; skipping is correct for this best-effort diagnostic helper.
             let Ok(quoted) = shlex::try_quote(name) else {
                 continue;
             };
@@ -266,6 +274,24 @@ impl Healthcheck for DockerHealthcheckRunner {
         // rather than immediately declaring the deploy healthy because no IDs
         // appeared.
         let mut ever_seen_any_containers = false;
+        // Track whether a TARGET container (matching the services filter, or any container
+        // when no filter is active) was ever present in a `filtered` result.  Unlike
+        // `ever_seen_any_containers` — which fires on ANY container and is used only for
+        // the unfiltered "keep polling until something appears" guard — this flag is the
+        // discriminator for the filter-aware crash-detection path:
+        //   • ever_seen_target_container=false → target services have never appeared yet
+        //     → keep waiting (don't declare crash).
+        //   • ever_seen_target_container=true  → a target container was visible, then
+        //     the filtered list went empty → crash/OOM-kill/non-zero exit.
+        let mut ever_seen_target_container = false;
+        // Track whether any healthcheck container ever reported status="healthy".
+        // Used to distinguish two empty-list scenarios:
+        //   (a) container appeared, entered "starting", then crashed/was removed before
+        //       becoming healthy → false positive if we return healthy here; must be
+        //       healthy:false with a "disappeared before becoming healthy" message.
+        //   (b) container reached "healthy" and was then scaled down / replaced → the
+        //       deploy succeeded; healthy:true is correct.
+        let mut ever_seen_healthy = false;
 
         while start.elapsed() < timeout {
             // Record when this poll started so we can sleep the *remainder* of
@@ -320,6 +346,13 @@ impl Healthcheck for DockerHealthcheckRunner {
             // Capture emptiness before consuming filtered via into_iter().
             let filtered_is_empty = filtered.is_empty();
 
+            // Track whether a TARGET container (matching the services filter, or any
+            // container when no filter is active) has ever been visible.  Set here, after
+            // `filtered` is built, so it correctly reflects only filter-matching containers.
+            if !filtered_is_empty {
+                ever_seen_target_container = true;
+            }
+
             // Only care about containers with healthcheck
             let with_healthcheck: Vec<(&String, &(String, bool, String))> = filtered
                 .into_iter()
@@ -327,9 +360,57 @@ impl Healthcheck for DockerHealthcheckRunner {
                 .collect();
 
             if with_healthcheck.is_empty() {
-                // If the services filter is active but no containers matched it,
-                // the target services haven't appeared yet — keep polling rather
-                // than declaring a false-positive healthy result.
+                // Distinguish the emptiness scenarios when with_healthcheck is empty.
+                //
+                // When `filtered_is_empty` is true we have four sub-cases:
+                //
+                // A. Services filter active, target never appeared yet
+                //    (ever_seen_target_container=false):
+                //    → keep polling ("Waiting for target services to appear…")
+                //
+                // B. Target container(s) WAS seen, then the filtered list went empty,
+                //    and none ever reached "healthy":
+                //    → crash / OOM-kill / non-zero exit → healthy:false IMMEDIATELY.
+                //    This applies whether or not a services filter is active:
+                //    `ever_seen_target_container` tracks ONLY filter-matching containers
+                //    so an unrelated sidecar does NOT trigger this path.
+                //
+                // C. At least one container previously reached "healthy" (ever_seen_healthy):
+                //    → intentional scale-down / rolling replace → healthy:true.
+                //
+                // D. statuses is non-empty but no container declares HEALTHCHECK
+                //    (filtered is non-empty but all have has_healthcheck=false):
+                //    → nothing to validate → healthy:true.
+                //
+                // Evaluation order matters: check crash (B) before the "keep polling" (A)
+                // so a filtered container that started then crashed is detected immediately
+                // rather than spinning until the overall timeout.
+                if filtered_is_empty && ever_seen_target_container && !ever_seen_healthy {
+                    // Case B: a target container was seen, then disappeared before
+                    // any healthcheck passed (crash, OOM-kill, restart:no exit).
+                    let duration = start.elapsed().as_secs_f64();
+                    output::log_warn(
+                        "Containers disappeared before any healthcheck passed — \
+                         possible crash, OOM-kill, or non-zero exit.",
+                    );
+                    return Ok(HealthcheckResult {
+                        healthy: false,
+                        message: format!(
+                            "Containers disappeared after {duration:.1}s before any \
+                             healthcheck passed (crashed or exited before becoming healthy); \
+                             last unhealthy: {}",
+                            if last_unhealthy.is_empty() {
+                                "(none recorded)".to_string()
+                            } else {
+                                last_unhealthy.join(", ")
+                            }
+                        ),
+                        duration_seconds: duration,
+                        evidence: None,
+                    });
+                }
+
+                // Case A: services filter is active but no target container has appeared yet.
                 if filtered_is_empty && !self.services.is_empty() {
                     output::log_info("Waiting for target services to appear...");
                     let deadline = start + timeout;
@@ -342,8 +423,16 @@ impl Healthcheck for DockerHealthcheckRunner {
                     }
                     continue;
                 }
-                // Containers exist (or were previously seen then scaled down) but
-                // none define a HEALTHCHECK — nothing to validate; treat as healthy.
+
+                // Also handle the unfiltered "nothing yet" case for consistency —
+                // though in practice the top-of-loop `statuses.is_empty() &&
+                // !ever_seen_any_containers` guard catches this before we get here.
+                // Reaching this point with filtered_is_empty and no filter active means
+                // statuses was also empty, which only happens when ever_seen_any_containers
+                // is already true (otherwise we continued above). Fall through to:
+
+                // Cases C and D: containers were healthy and scaled down (ever_seen_healthy),
+                // OR containers exist but none declare a HEALTHCHECK — nothing to validate.
                 return Ok(HealthcheckResult {
                     healthy: true,
                     message: "No containers with healthcheck found".to_string(),
@@ -358,6 +447,16 @@ impl Healthcheck for DockerHealthcheckRunner {
                     with_healthcheck.len()
                 ));
                 checked_count = with_healthcheck.len();
+            }
+
+            // Mark that at least one container reached a confirmed-healthy state.
+            // This is used below to distinguish a benign scale-down (container was
+            // healthy then removed) from a crash-before-healthy scenario.
+            if with_healthcheck
+                .iter()
+                .any(|(_, (_, _, status))| status == "healthy")
+            {
+                ever_seen_healthy = true;
             }
 
             last_unhealthy = with_healthcheck
@@ -608,19 +707,37 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_scale_down_scenario_reports_healthy() {
-        // After seeing containers (unhealthy on iter 1), if iter 2 returns empty
-        // (scale-down), the runner should treat it as "no healthcheck containers" → healthy.
-        let unhealthy_json = r#"[{"Name":"/web_1","Config":{"Labels":{"com.docker.compose.service":"web"},"Healthcheck":{}},"State":{"Health":{"Status":"starting"}}}]"#;
+    async fn test_scale_down_after_healthy_reports_healthy() {
+        // Genuinely exercises the ever_seen_healthy guard:
+        //
+        // poll 1: web_1 in "starting"      → sets ever_seen_target_container=true,
+        //                                    ever_seen_healthy=false, loop continues.
+        // poll 2: web_1 healthy + web_2 starting
+        //                                  → sets ever_seen_healthy=true,
+        //                                    last_unhealthy=[web_2=starting], loop continues.
+        // poll 3: empty ps                 → filtered_is_empty=true,
+        //                                    ever_seen_target_container=true,
+        //                                    ever_seen_healthy=true  ← the guard fires here,
+        //                                    returns healthy:true (scale-down after success).
+        //
+        // Without the ever_seen_healthy guard poll 3 would fall into the crash-detection
+        // arm and return healthy:false — the false-negative this test is preventing.
+        let starting_json = r#"[{"Name":"/web_1","Config":{"Labels":{"com.docker.compose.service":"web"},"Healthcheck":{}},"State":{"Health":{"Status":"starting"}}}]"#;
+        let mixed_json = r#"[
+            {"Name":"/web_1","Config":{"Labels":{"com.docker.compose.service":"web"},"Healthcheck":{}},"State":{"Health":{"Status":"healthy"}}},
+            {"Name":"/web_2","Config":{"Labels":{"com.docker.compose.service":"web"},"Healthcheck":{}},"State":{"Health":{"Status":"starting"}}}
+        ]"#;
         let empty_ps = Ok(SshOutput {
             stdout: "\n".to_string(),
             stderr: String::new(),
             exit_code: 0,
         });
         let mock = make_runner(vec![
-            ps_response("abc123"),
-            inspect_response(unhealthy_json), // iteration 1: unhealthy
-            empty_ps,                         // iteration 2: empty (scale-down)
+            ps_response("id1"),
+            inspect_response(starting_json), // poll 1: starting → loop continues
+            ps_response("id1 id2"),
+            inspect_response(mixed_json), // poll 2: one healthy, one starting → loop continues, sets ever_seen_healthy
+            empty_ps,                     // poll 3: empty → ever_seen_healthy guard → healthy:true
         ]);
         let config = DockerHealthcheck {
             timeout: 5,
@@ -631,12 +748,163 @@ mod tests {
         let result = runner.check().await.unwrap();
         assert!(
             result.healthy,
-            "scale-down (empty after seeing containers) should be healthy, got: {}",
+            "scale-down after healthy should remain healthy (ever_seen_healthy guard), got: {}",
+            result.message
+        );
+    }
+
+    // --- FINDING 2.23 regression tests ---
+    // Three cases for the "containers appeared then list went empty" scenario.
+
+    #[tokio::test]
+    async fn test_crash_before_healthy_returns_unhealthy() {
+        // FINDING 2.23 (a): container appeared in "starting", then was auto-removed
+        // before its healthcheck ever passed (restart:no, OOM-kill, non-zero exit).
+        // The runner MUST return healthy:false — not a false-positive healthy.
+        let starting_json = r#"[{"Name":"/web_1","Config":{"Labels":{"com.docker.compose.service":"web"},"Healthcheck":{}},"State":{"Health":{"Status":"starting"}}}]"#;
+        let empty_ps = Ok(SshOutput {
+            stdout: "\n".to_string(),
+            stderr: String::new(),
+            exit_code: 0,
+        });
+        let mock = make_runner(vec![
+            ps_response("abc123"),
+            inspect_response(starting_json), // iteration 1: container in starting state
+            empty_ps,                        // iteration 2: container gone (crashed)
+        ]);
+        let config = DockerHealthcheck {
+            timeout: 5,
+            interval: 0,
+            service: None,
+        };
+        let runner = make_hc_runner(mock, config, vec![]);
+        let result = runner.check().await.unwrap();
+        assert!(
+            !result.healthy,
+            "container disappeared before becoming healthy must return healthy:false, got: {}",
+            result.message
+        );
+        assert!(
+            result.message.contains("disappeared")
+                || result.message.contains("crashed")
+                || result.message.contains("before"),
+            "message should describe that containers disappeared before health: {}",
+            result.message
+        );
+    }
+
+    #[tokio::test]
+    async fn test_filtered_crash_before_healthy_returns_unhealthy_immediately() {
+        // Regression test for filter-aware crash detection (Problem 1 fix):
+        // services=["web"], poll 1 returns web_1 in "starting" (sets ever_seen_target_container),
+        // poll 2 returns empty → must return healthy:false IMMEDIATELY, not spin to timeout.
+        //
+        // Before the fix, the "Waiting for target services to appear…" arm fired first
+        // (filtered_is_empty && !self.services.is_empty()) and kept looping until timeout,
+        // delaying crash feedback by the full timeout duration.
+        let starting_json = r#"[{"Name":"/web_1","Config":{"Labels":{"com.docker.compose.service":"web"},"Healthcheck":{}},"State":{"Health":{"Status":"starting"}}}]"#;
+        let empty_ps = Ok(SshOutput {
+            stdout: "\n".to_string(),
+            stderr: String::new(),
+            exit_code: 0,
+        });
+        // timeout:30 — if the fix is absent the test would spin for 30s then return
+        // healthy:false via timeout (not crash msg).  With the fix it returns in poll 2.
+        let mock_inner = Arc::new(MockSshRunner::new(vec![
+            ps_response("web_id"),
+            inspect_response(starting_json), // poll 1: web_1 in starting → sets ever_seen_target_container
+            empty_ps, // poll 2: web_1 gone → crash detected → return immediately
+        ]));
+        let config = DockerHealthcheck {
+            timeout: 30,
+            interval: 0,
+            service: None,
+        };
+        let runner = make_hc_runner(
+            Arc::clone(&mock_inner) as Arc<dyn SshRunner>,
+            config,
+            vec!["web".to_string()],
+        );
+        let result = runner.check().await.unwrap();
+        assert!(
+            !result.healthy,
+            "filtered container that crashed must return healthy:false, got: {}",
+            result.message
+        );
+        assert!(
+            result.message.contains("disappeared")
+                || result.message.contains("crashed")
+                || result.message.contains("before"),
+            "expected crash message for filtered container, got: {}",
+            result.message
+        );
+        // Confirm we only consumed the 4 planned SSH calls (ps+inspect for poll1, ps for poll2),
+        // NOT additional polls that would indicate spinning to timeout.
+        assert_eq!(
+            mock_inner.recorded_calls().len(),
+            3,
+            "expected exactly 3 SSH calls (ps+inspect for poll1, ps for poll2 crash detection)"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_no_healthcheck_configured_is_still_healthy() {
+        // FINDING 2.23 (b): containers exist but none declare HEALTHCHECK.
+        // This is the legitimate "no healthcheck configured" case — must still
+        // return healthy:true. Ensure the crash-before-healthy fix does not
+        // regress this path.
+        let json = no_healthcheck_inspect_json("web_1", "web");
+        let mock = make_runner(vec![ps_response("abc123"), inspect_response(&json)]);
+        let config = DockerHealthcheck {
+            timeout: 5,
+            interval: 0,
+            service: None,
+        };
+        let runner = make_hc_runner(mock, config, vec![]);
+        let result = runner.check().await.unwrap();
+        assert!(
+            result.healthy,
+            "containers without HEALTHCHECK configured must still produce healthy:true, got: {}",
             result.message
         );
         assert!(
             result.message.contains("No containers with healthcheck"),
-            "unexpected message: {}",
+            "unexpected message for no-healthcheck case: {}",
+            result.message
+        );
+    }
+
+    #[tokio::test]
+    async fn test_filtered_target_never_appeared_keeps_waiting_until_timeout() {
+        // Regression guard: services=["web"], but only "db" containers are ever visible.
+        // The "web" target never appears → ever_seen_target_container stays false.
+        // Must NOT fire the crash-detection path (that requires ever_seen_target_container).
+        // Must keep polling until timeout → returns healthy:false via timeout (not crash msg).
+        //
+        // With timeout:0 the loop never runs at all → immediately exits unhealthy via
+        // the timeout path (last_unhealthy is empty → "Timeout after …s, unhealthy: ").
+        let mock = make_runner(vec![]);
+        let config = DockerHealthcheck {
+            timeout: 0,
+            interval: 0,
+            service: None,
+        };
+        let runner = make_hc_runner(mock, config, vec!["web".to_string()]);
+        let result = runner.check().await.unwrap();
+        assert!(
+            !result.healthy,
+            "target service never appearing must produce unhealthy on timeout, got: {}",
+            result.message
+        );
+        // Must be the timeout path, NOT the crash-before-healthy path.
+        assert!(
+            result.message.contains("Timeout"),
+            "expected Timeout message when target never appeared, got: {}",
+            result.message
+        );
+        assert!(
+            !result.message.contains("disappeared"),
+            "must NOT produce crash message when target never appeared, got: {}",
             result.message
         );
     }

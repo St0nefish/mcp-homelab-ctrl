@@ -1270,7 +1270,12 @@ impl Deployer {
             );
             if !digests.is_empty() {
                 if let Err(e) = docker_ops
-                    .deploy_with_digests(digests, &self.project_config.services, &self.ssh_push)
+                    .deploy_with_digests(
+                        digests,
+                        &self.project_config.services,
+                        &self.ssh_push,
+                        "docker-compose.yml",
+                    )
                     .await
                 {
                     output::log_warn(&format!("Failed to redeploy previous images: {e}"));
@@ -1322,7 +1327,12 @@ impl Deployer {
                 deploy_path.to_string(),
             );
             if let Err(e) = docker_ops
-                .deploy_with_digests(digests, &self.project_config.services, &self.ssh_push)
+                .deploy_with_digests(
+                    digests,
+                    &self.project_config.services,
+                    &self.ssh_push,
+                    "docker-compose.yml",
+                )
                 .await
             {
                 output::log_warn(&format!("Failed to redeploy previous images: {e}"));
@@ -1496,7 +1506,12 @@ impl Deployer {
 
         if !digests.is_empty() {
             if let Err(e) = docker_ops
-                .deploy_with_digests(digests, &rollback_project_config.services, &self.ssh_push)
+                .deploy_with_digests(
+                    digests,
+                    &rollback_project_config.services,
+                    &self.ssh_push,
+                    "docker-compose.yml",
+                )
                 .await
             {
                 output::log_warn(&format!("Failed to redeploy previous images: {e}"));

@@ -39,7 +39,7 @@ path = "tests/integration/main.rs"
 
 [dev-dependencies]
 tempfile    = { workspace = true }
-tokio       = { workspace = true }
+tokio       = { workspace = true, features = ["test-util"] }
 serial_test = "3"
 wiremock    = "0.6"
 assert_cmd  = "2"

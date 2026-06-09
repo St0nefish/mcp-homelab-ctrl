@@ -65,7 +65,10 @@ impl Healthcheck for CommandHostHealthcheckRunner {
         };
 
         // Compute the deadline *before* the start_period sleep so that the
-        // sleep is bounded by the overall timeout.
+        // sleep is bounded by the overall timeout.  `timeout` is a hard
+        // wall-clock ceiling for the entire check — start_period, probes, and
+        // inter-probe sleeps all draw from the same budget.  This mirrors the
+        // container runner's canonical model.
         let timeout = Duration::from_secs(self.config.timeout);
         let deadline = start + timeout;
 
@@ -74,6 +77,8 @@ impl Healthcheck for CommandHostHealthcheckRunner {
                 "Waiting {}s before first check...",
                 self.config.start_period
             ));
+            // Cap the start_period sleep to the remaining budget so we never
+            // blow past the overall deadline before the first probe.
             let start_period_dur = Duration::from_secs(self.config.start_period);
             let remaining = deadline.saturating_duration_since(Instant::now());
             tokio::time::sleep(start_period_dur.min(remaining)).await;
@@ -110,55 +115,90 @@ impl Healthcheck for CommandHostHealthcheckRunner {
                 });
             }
 
-            match self
-                .runner
-                .run_remote(&self.host, &self.user, &self.config.command)
-                .await
-            {
-                Ok(_) => {
+            // Wrap the probe in a per-probe timeout so a hung remote command
+            // cannot stall the deploy past the overall deadline.  `remaining` is
+            // the time left until the deadline; a zero remaining yields an
+            // immediate Elapsed from tokio::time::timeout.
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let probe_result = tokio::time::timeout(
+                remaining,
+                self.runner
+                    .run_remote(&self.host, &self.user, &self.config.command),
+            )
+            .await;
+
+            match probe_result {
+                // The per-probe timeout fired before run_remote returned — treat
+                // this probe as Unhealthy and exit the loop immediately.
+                Err(_elapsed) => {
                     let duration = start.elapsed().as_secs_f64();
-                    output::log_info(&format!("Healthcheck passed in {duration:.1}s"));
+                    let message = timeout_message(
+                        &format!(
+                            "SSH command healthcheck probe timed out (overall timeout {}s)",
+                            self.config.timeout
+                        ),
+                        &last_error,
+                    );
+                    let evidence = build_probe_evidence(
+                        &self.config.command,
+                        last_probe_out.as_deref(),
+                        last_probe_err.as_deref(),
+                        last_probe_code,
+                        None,
+                    );
                     return Ok(HealthcheckResult {
-                        healthy: true,
-                        message: "SSH command healthcheck passed".to_string(),
+                        healthy: false,
+                        message,
                         duration_seconds: duration,
-                        evidence: None,
+                        evidence,
                     });
                 }
-                // Transport failure (SshError::Connection, exit 255) — do not retry;
-                // surface immediately.
-                Err(e @ hlctl_core::error::SshError::Connection { .. }) => {
-                    return Err(e.into());
-                }
-                Err(e) => {
-                    // Extract the exit code from the structured SshError *before*
-                    // converting to string so the exit code is not lost.
-                    let probe_code = match &e {
-                        hlctl_core::error::SshError::RemoteExit { code, .. } => Some(*code),
-                        _ => None,
-                    };
-                    let de: DeployError = e.into();
-                    last_error = probe_stderr(&de);
-                    let (out, err, _code) = probe_evidence(&de);
-                    last_probe_out = out.map(|s| truncate_bytes(&s, MAX_PROBE_BYTES));
-                    last_probe_err = err.map(|s| truncate_bytes(&s, MAX_PROBE_BYTES));
-                    last_probe_code = probe_code;
-                    if attempt < retries - 1 {
-                        output::log_info(&format!(
-                            "Healthcheck attempt {}/{} failed, retrying in {}s...",
-                            attempt + 1,
-                            retries,
-                            self.config.interval
-                        ));
-                        // Cap the sleep so we never exceed the overall deadline.
-                        let now = Instant::now();
-                        let sleep_end =
-                            (now + Duration::from_secs(self.config.interval)).min(deadline);
-                        if sleep_end > now {
-                            tokio::time::sleep(sleep_end - now).await;
+                Ok(inner) => match inner {
+                    Ok(_) => {
+                        let duration = start.elapsed().as_secs_f64();
+                        output::log_info(&format!("Healthcheck passed in {duration:.1}s"));
+                        return Ok(HealthcheckResult {
+                            healthy: true,
+                            message: "SSH command healthcheck passed".to_string(),
+                            duration_seconds: duration,
+                            evidence: None,
+                        });
+                    }
+                    // Transport failure (SshError::Connection, exit 255) — do not retry;
+                    // surface immediately.
+                    Err(e @ hlctl_core::error::SshError::Connection { .. }) => {
+                        return Err(e.into());
+                    }
+                    Err(e) => {
+                        // Extract the exit code from the structured SshError *before*
+                        // converting to string so the exit code is not lost.
+                        let probe_code = match &e {
+                            hlctl_core::error::SshError::RemoteExit { code, .. } => Some(*code),
+                            _ => None,
+                        };
+                        let de: DeployError = e.into();
+                        last_error = probe_stderr(&de);
+                        let (out, err, _code) = probe_evidence(&de);
+                        last_probe_out = out.map(|s| truncate_bytes(&s, MAX_PROBE_BYTES));
+                        last_probe_err = err.map(|s| truncate_bytes(&s, MAX_PROBE_BYTES));
+                        last_probe_code = probe_code;
+                        if attempt < retries - 1 {
+                            output::log_info(&format!(
+                                "Healthcheck attempt {}/{} failed, retrying in {}s...",
+                                attempt + 1,
+                                retries,
+                                self.config.interval
+                            ));
+                            // Cap the sleep so we never exceed the overall deadline.
+                            let now = Instant::now();
+                            let sleep_end =
+                                (now + Duration::from_secs(self.config.interval)).min(deadline);
+                            if sleep_end > now {
+                                tokio::time::sleep(sleep_end - now).await;
+                            }
                         }
                     }
-                }
+                },
             }
         }
 
@@ -439,7 +479,10 @@ mod tests {
 
     #[tokio::test]
     async fn test_start_period_capped_at_timeout() {
-        // start_period=60 with timeout=1: sleep capped so check finishes in ~1s.
+        // start_period=60, timeout=1: the deadline is computed before the
+        // start_period sleep, so the sleep is capped to the remaining budget
+        // (~1s) and the total wall time never exceeds `timeout` + a small
+        // scheduling epsilon (< 3s in practice).
         let mock = Arc::new(MockSshRunner::new(vec![ok_response()]));
         let config = CommandHostHealthcheck {
             command: "true".to_string(),
@@ -454,6 +497,7 @@ mod tests {
         let _result = runner.check().await.unwrap();
         let elapsed = wall_start.elapsed().as_secs_f64();
 
+        // Total elapsed must be within timeout (1s) + epsilon, not timeout + start_period.
         assert!(
             elapsed < 3.0,
             "start_period=60 should have been capped by timeout=1, took {elapsed:.2}s"
@@ -531,6 +575,158 @@ mod tests {
             evidence.command.as_deref(),
             Some("my-check.sh"),
             "evidence.command must be the configured command"
+        );
+    }
+
+    /// Regression for Finding 4.27: when all retries fail but the deadline has
+    /// NOT been reached, the message must say "attempts" (retries exhausted), not
+    /// "timeout".  Before the fix the deadline was computed before start_period so
+    /// some elapsed time always appeared to "timeout" even on a fast retries-only failure.
+    #[tokio::test]
+    async fn test_retries_exhausted_message_not_timeout() {
+        // No start_period, generous timeout — retries exhaust before deadline.
+        let mock = Arc::new(MockSshRunner::new(vec![err_response(), err_response()]));
+        let config = CommandHostHealthcheck {
+            command: "false".to_string(),
+            timeout: 60, // plenty of wall time
+            retries: 2,
+            interval: 0,
+            start_period: 0,
+            service: None,
+        };
+        let runner = make_runner(Arc::clone(&mock), config);
+        let result = runner.check().await.unwrap();
+        assert!(!result.healthy);
+        assert!(
+            result.message.contains("attempts"),
+            "retries-exhausted path must say 'attempts', not 'timeout'; got: {}",
+            result.message
+        );
+        assert!(
+            !result.message.to_lowercase().contains("timeout"),
+            "retries-exhausted path must NOT say 'timeout'; got: {}",
+            result.message
+        );
+    }
+
+    /// Regression for Finding 4.27 (timeout branch): when the deadline fires
+    /// before retries are exhausted, the message must say "timeout".
+    ///
+    /// Uses paused tokio time: a `HangingRunner` sleeps for 1 simulated hour so
+    /// each probe blocks; advancing the clock by 10 seconds fires the 5-second
+    /// per-probe timeout and the check returns Unhealthy with a "timed out"
+    /// message, not a "retries exhausted" message.
+    #[tokio::test(start_paused = true)]
+    async fn test_genuine_timeout_message_says_timeout() {
+        struct HangingRunner;
+
+        #[async_trait::async_trait]
+        impl SshRunner for HangingRunner {
+            async fn run_remote(
+                &self,
+                _host: &str,
+                _user: &str,
+                _command: &str,
+            ) -> std::result::Result<SshOutput, SshError> {
+                tokio::time::sleep(Duration::from_secs(3600)).await;
+                Ok(SshOutput {
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    exit_code: 0,
+                })
+            }
+        }
+
+        let hc_runner = Arc::new(CommandHostHealthcheckRunner::new(
+            CommandHostHealthcheck {
+                command: "check.sh".to_string(),
+                timeout: 5,
+                retries: 10,
+                interval: 0,
+                start_period: 0,
+                service: None,
+            },
+            Arc::new(HangingRunner) as Arc<dyn SshRunner>,
+            "testhost".to_string(),
+            "deploy".to_string(),
+        ));
+
+        let task = tokio::spawn(async move { hc_runner.check().await });
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(10)).await;
+        tokio::task::yield_now().await;
+
+        let result = task
+            .await
+            .expect("task panicked")
+            .expect("check() must return Ok even on timeout");
+        assert!(
+            !result.healthy,
+            "timed-out probe must be reported as Unhealthy"
+        );
+        assert!(
+            result.message.to_lowercase().contains("timeout")
+                || result.message.to_lowercase().contains("timed out"),
+            "genuine timeout must mention 'timeout' in message; got: {}",
+            result.message
+        );
+    }
+
+    /// Regression for Finding 2.19: a per-probe run_remote that hangs past the
+    /// overall deadline must be aborted by tokio::time::timeout instead of
+    /// blocking forever.
+    ///
+    /// Uses paused tokio time so the test finishes instantly.
+    #[tokio::test(start_paused = true)]
+    async fn test_per_probe_timeout_fires_on_hung_run_remote() {
+        struct HangingRunner;
+
+        #[async_trait::async_trait]
+        impl SshRunner for HangingRunner {
+            async fn run_remote(
+                &self,
+                _host: &str,
+                _user: &str,
+                _command: &str,
+            ) -> std::result::Result<SshOutput, SshError> {
+                tokio::time::sleep(Duration::from_secs(3600)).await;
+                Ok(SshOutput {
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    exit_code: 0,
+                })
+            }
+        }
+
+        let hc_runner = Arc::new(CommandHostHealthcheckRunner::new(
+            CommandHostHealthcheck {
+                command: "true".to_string(),
+                timeout: 5,
+                retries: 3,
+                interval: 0,
+                start_period: 0,
+                service: None,
+            },
+            Arc::new(HangingRunner) as Arc<dyn SshRunner>,
+            "testhost".to_string(),
+            "deploy".to_string(),
+        ));
+
+        let task = tokio::spawn(async move { hc_runner.check().await });
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(10)).await;
+        tokio::task::yield_now().await;
+
+        let result = task
+            .await
+            .expect("task panicked")
+            .expect("check() must return Ok even on timeout");
+        assert!(!result.healthy, "hung probe must be reported as Unhealthy");
+        assert!(
+            result.message.to_lowercase().contains("timeout")
+                || result.message.to_lowercase().contains("timed out"),
+            "message must mention timeout, got: {}",
+            result.message
         );
     }
 }
