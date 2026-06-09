@@ -170,14 +170,23 @@ impl ZfsManager {
             )));
         }
 
-        // Check mountpoint
-        if let Some(actual_mp) = properties.remove("mountpoint")
-            && actual_mp != dataset.mountpoint
-        {
-            return Err(DeployError::Zfs(format!(
-                "Dataset {} mountpoint mismatch!\n  Actual: {}\n  Config: {}\nData would be written to the wrong location.",
-                dataset.name, actual_mp, dataset.mountpoint
-            )));
+        // Check mountpoint — a missing key means we cannot verify data lands in
+        // the right place, which is a hard safety error (not a silent pass).
+        match properties.remove("mountpoint") {
+            Some(actual_mp) if actual_mp != dataset.mountpoint => {
+                return Err(DeployError::Zfs(format!(
+                    "Dataset {} mountpoint mismatch!\n  Actual: {}\n  Config: {}\nData would be written to the wrong location.",
+                    dataset.name, actual_mp, dataset.mountpoint
+                )));
+            }
+            None => {
+                return Err(DeployError::Zfs(format!(
+                    "Dataset {}: mountpoint property could not be read; \
+                     the safety check cannot be performed",
+                    dataset.name
+                )));
+            }
+            Some(_) => {} // present and matches — ok
         }
 
         // Check properties (warnings only)
@@ -191,9 +200,14 @@ impl ZfsManager {
             }
         }
 
-        // Check ownership
+        // Check ownership.
+        // Use `stat --printf` instead of `stat -c`: GNU `stat -c` does NOT
+        // interpret `\t` escape sequences (only `--printf` does), so `-c '%U\t%G'`
+        // would emit a literal backslash-t and the split('\t') below would never
+        // split.  `--printf` interprets `\t` → real tab regardless of quoting,
+        // and emits no trailing newline (the existing .trim() handles that).
         let mp_quoted = shell_quote(&dataset.mountpoint)?;
-        let stat_cmd = format!("stat -c '%U\\t%G' {mp_quoted} 2>/dev/null");
+        let stat_cmd = format!("stat --printf '%U\\t%G' {mp_quoted} 2>/dev/null");
         if let Ok(stat_out) = self
             .runner
             .run_remote(&self.host, &self.user, &stat_cmd)
@@ -273,6 +287,16 @@ impl ZfsManager {
             .map(str::trim)
             .filter(|l| !l.is_empty() && l.starts_with(target_dataset_prefix.as_str()))
             .collect();
+
+        // Verify the target snapshot actually exists before proceeding.
+        // If it is absent, `zfs rollback -r` would either fail opaquely or
+        // behave unexpectedly — refuse early with a clear message instead.
+        if !all_snapshots.contains(&snapshot_id) {
+            return Err(DeployError::Zfs(format!(
+                "snapshot {snapshot_id} does not exist on dataset {dataset}; \
+                 refusing to roll back"
+            )));
+        }
 
         // Find snapshots that appear *after* the target — these are the ones `-r` will destroy.
         let newer_snapshots: Vec<&str> = all_snapshots
@@ -833,6 +857,118 @@ mod tests {
         );
     }
 
+    /// REGRESSION — Finding 1: absent `mountpoint` key must be a hard error.
+    ///
+    /// Previously the `if let Some(actual_mp)` guard silently skipped the
+    /// check when the key was missing, allowing deployment to proceed without
+    /// verifying the data destination.  Now it returns `DeployError::Zfs`.
+    #[tokio::test]
+    async fn validate_dataset_absent_mountpoint_key_returns_err() {
+        // `zfs get` output that contains other properties but NOT mountpoint.
+        let runner = Arc::new(MockSshRunner::new(vec![
+            ok("pool/test\n"),        // dataset_exists (prepare_single_dataset)
+            ok("pool/test\n"),        // validate: dataset_exists
+            ok("recordsize\t128K\n"), // validate: zfs get — no mountpoint row
+        ]));
+        let m = mgr_with_runner(
+            Arc::clone(&runner),
+            vec![dataset("pool/test", "/pool/test")],
+        );
+        let result = m.prepare().await;
+        assert!(
+            result.is_err(),
+            "absent mountpoint key must be a hard error, not a silent pass"
+        );
+        let err_msg = result.unwrap_err().to_string();
+        assert!(
+            err_msg.contains("mountpoint") && err_msg.contains("pool/test"),
+            "error should name the dataset and mention mountpoint: {err_msg}"
+        );
+    }
+
+    /// REGRESSION — Finding 3: `stat --printf` must be used, not `stat -c`.
+    ///
+    /// `stat -c '%U\t%G'` emits a literal backslash-t; only `stat --printf`
+    /// interprets `\t` into a real tab that `split('\t')` can match.
+    /// Asserts the emitted command contains `--printf` (and not `-c '%U`).
+    #[tokio::test]
+    async fn validate_dataset_stat_command_uses_printf_not_c_flag() {
+        let runner = Arc::new(MockSshRunner::new(vec![
+            ok("pool/test\n"),              // dataset_exists
+            ok("pool/test\n"),              // validate: dataset_exists
+            ok("mountpoint\t/pool/test\n"), // validate: zfs get
+            ok("deploy\tdeploy\n"),         // validate: stat (tab-separated output)
+        ]));
+        let m = mgr_with_runner(
+            Arc::clone(&runner),
+            vec![dataset("pool/test", "/pool/test")],
+        );
+        m.prepare().await.unwrap();
+
+        let recorded = runner.recorded_calls();
+        // The stat call is the 4th command (index 3).
+        let stat_cmd = &recorded[3].2;
+        assert!(
+            stat_cmd.contains("--printf"),
+            "stat must use --printf to interpret \\t, not -c: {stat_cmd}"
+        );
+        assert!(
+            !stat_cmd.contains("-c '%U"),
+            "stat must NOT use -c flag (does not interpret \\t): {stat_cmd}"
+        );
+    }
+
+    /// REGRESSION — Finding 3 (ownership path reachable): verify that when
+    /// `stat --printf` returns owner/group mismatches both warnings fire.
+    /// This confirms the split('\t') parse actually splits the output.
+    #[tokio::test]
+    async fn validate_dataset_stat_printf_output_splits_on_tab() {
+        // If split('\t') were broken (literal \t), parts.len() would be 1
+        // and the mismatch checks below would silently not execute.  The
+        // test verifies prepare() still returns Ok (mismatches are warnings),
+        // proving the ownership branch was entered.
+        let runner = Arc::new(MockSshRunner::new(vec![
+            ok("pool/test\n"),              // dataset_exists
+            ok("pool/test\n"),              // validate: dataset_exists
+            ok("mountpoint\t/pool/test\n"), // validate: zfs get
+            // Real tab in the mock output — mirrors what `stat --printf` emits.
+            ok("root\troot\n"), // validate: stat → mismatched owner/group
+        ]));
+        let m = mgr_with_runner(
+            Arc::clone(&runner),
+            vec![dataset("pool/test", "/pool/test")],
+        );
+        // Ownership mismatches are warnings, not errors — prepare() must still succeed.
+        let result = m.prepare().await;
+        assert!(
+            result.is_ok(),
+            "ownership mismatch is a warning, not an error: {result:?}"
+        );
+    }
+
+    /// Pure-string unit test locking the requirement that `split('\t')` on
+    /// real-tab output yields 2 parts, while backslash-t (the `stat -c` bug)
+    /// yields only 1 part.  This makes the split behaviour explicit and will
+    /// catch any regression that swaps real tabs for escape sequences.
+    #[test]
+    fn stat_output_splits_on_real_tab() {
+        // Real tab — what `stat --printf '%U\t%G'` actually emits.
+        let parts: Vec<&str> = "root\tgroup".split('\t').collect();
+        assert_eq!(
+            parts.len(),
+            2,
+            "real tab must split into 2 parts; got: {parts:?}"
+        );
+
+        // Backslash-t — what the old broken `stat -c '%U\t%G'` form emitted.
+        let backslash_t_parts: Vec<&str> = r"root\tgroup".split('\t').collect();
+        assert_eq!(
+            backslash_t_parts.len(),
+            1,
+            "backslash-t must NOT split on '\\t'; the stat --printf fix is required: {backslash_t_parts:?}"
+        );
+    }
+
     // ── snapshot ─────────────────────────────────────────────────────────────
 
     #[tokio::test]
@@ -977,11 +1113,11 @@ mod tests {
 
     #[tokio::test]
     async fn rollback_uses_correct_command_format() {
-        // call 1: zfs list -t snapshot (pre-check) → empty output
+        // call 1: zfs list -t snapshot (pre-check) — target snapshot is present, no newer ones
         // call 2: zfs rollback -r
         let runner = Arc::new(MockSshRunner::new(vec![
-            ok(""), // pre-check list — no snapshots
-            ok(""), // zfs rollback -r
+            ok("pool/test@deploy-abc-20240101T000000\n"), // pre-check: target exists
+            ok(""),                                       // zfs rollback -r
         ]));
         let m = mgr(Arc::clone(&runner));
         m.rollback(&["pool/test@deploy-abc-20240101T000000".to_string()])
@@ -1004,8 +1140,8 @@ mod tests {
     #[tokio::test]
     async fn rollback_propagates_error_on_failure() {
         let runner = Arc::new(MockSshRunner::new(vec![
-            ok(""),  // pre-check list → no newer snapshots
-            fail(1), // zfs rollback -r fails
+            ok("pool/test@deploy-snap-20240101T000000\n"), // pre-check: target exists
+            fail(1),                                       // zfs rollback -r fails
         ]));
         let m = mgr(Arc::clone(&runner));
         let result = m
@@ -1046,12 +1182,12 @@ mod tests {
     #[tokio::test]
     async fn rollback_multi_snapshot_partial_failure_names_both_succeeded_and_failed() {
         let runner = Arc::new(MockSshRunner::new(vec![
-            ok(""),  // snap1 pre-check
-            ok(""),  // snap1 rollback → ok
-            ok(""),  // snap2 pre-check
-            fail(1), // snap2 rollback → fails
-            ok(""),  // snap3 pre-check
-            ok(""),  // snap3 rollback → ok
+            ok("pool/ds1@deploy-abc-20240101T000000\n"), // snap1 pre-check: target exists
+            ok(""),                                      // snap1 rollback → ok
+            ok("pool/ds2@deploy-abc-20240101T000000\n"), // snap2 pre-check: target exists
+            fail(1),                                     // snap2 rollback → fails
+            ok("pool/ds3@deploy-abc-20240101T000000\n"), // snap3 pre-check: target exists
+            ok(""),                                      // snap3 rollback → ok
         ]));
         let m = mgr(Arc::clone(&runner));
         let result = m
@@ -1157,6 +1293,74 @@ mod tests {
         assert!(
             !list_cmd.contains(" -r ") && !list_cmd.ends_with(" -r"),
             "pre-check list command must not use -r flag: {list_cmd}"
+        );
+    }
+
+    /// REGRESSION — Finding 2: non-existent snapshot must be refused before
+    /// issuing `zfs rollback -r`.
+    ///
+    /// Previously the `skip_while(|&&s| s != snapshot_id)` loop exhausted the
+    /// iterator silently when the target wasn't present, `newer_snapshots` came
+    /// out empty, and the rollback command was issued anyway — against a
+    /// non-existent snapshot.  Now it returns `DeployError::Zfs` immediately.
+    #[tokio::test]
+    async fn rollback_nonexistent_snapshot_returns_err_no_command_issued() {
+        // Pre-check returns a list that does NOT contain the requested snapshot.
+        let list_output = "pool/ds@deploy-other-20240101T000000\n";
+        let runner = Arc::new(MockSshRunner::new(vec![
+            ok(list_output), // pre-check: list snapshots — target absent
+                             // No second response — rollback must NOT be issued.
+        ]));
+        let m = mgr(Arc::clone(&runner));
+        let result = m
+            .rollback(&["pool/ds@deploy-missing-20240101T000000".to_string()])
+            .await;
+        assert!(
+            result.is_err(),
+            "rollback to a non-existent snapshot must return Err"
+        );
+        let err_msg = result.unwrap_err().to_string();
+        assert!(
+            err_msg.contains("pool/ds@deploy-missing-20240101T000000"),
+            "error should name the missing snapshot: {err_msg}"
+        );
+        assert!(
+            err_msg.contains("does not exist"),
+            "error should say 'does not exist': {err_msg}"
+        );
+        // Only the pre-check list; no rollback command.
+        assert_eq!(
+            runner.recorded_calls().len(),
+            1,
+            "zfs rollback must NOT be issued when snapshot does not exist"
+        );
+    }
+
+    /// REGRESSION — Finding 2 (empty snapshot list case): when a dataset has
+    /// NO snapshots at all the target obviously cannot exist — must also refuse.
+    #[tokio::test]
+    async fn rollback_nonexistent_snapshot_empty_list_returns_err() {
+        let runner = Arc::new(MockSshRunner::new(vec![
+            ok(""), // pre-check: no snapshots on dataset
+                    // No second response — rollback must NOT be issued.
+        ]));
+        let m = mgr(Arc::clone(&runner));
+        let result = m
+            .rollback(&["pool/ds@deploy-abc-20240101T000000".to_string()])
+            .await;
+        assert!(
+            result.is_err(),
+            "rollback with empty snapshot list must return Err"
+        );
+        let err_msg = result.unwrap_err().to_string();
+        assert!(
+            err_msg.contains("does not exist"),
+            "error should say 'does not exist': {err_msg}"
+        );
+        assert_eq!(
+            runner.recorded_calls().len(),
+            1,
+            "zfs rollback must NOT be issued when no snapshots exist"
         );
     }
 

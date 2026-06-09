@@ -215,7 +215,13 @@ impl SshPush {
     ) -> Result<bool, DeployError> {
         let path_quoted = shell_quote(path)?;
 
-        let check_cmd = format!("stat -c '%U\\t%G\\t%a' {path_quoted} 2>/dev/null");
+        // Use `--printf` so GNU stat interprets `\t` as a real tab character.
+        // `stat -c` does NOT expand `\t` (only `--printf` does), so the old
+        // `-c '%U\t%G\t%a'` form produced literal backslash-t in the output,
+        // making `split('\t')` yield one element and silently deadening the
+        // ownership/mode mismatch checks.  `--printf` also suppresses the
+        // trailing newline; the existing `.trim()` downstream handles that fine.
+        let check_cmd = format!("stat --printf '%U\\t%G\\t%a' {path_quoted} 2>/dev/null");
 
         match self
             .runner
@@ -1101,6 +1107,109 @@ mod tests {
             }
             other => panic!("expected DeployError::Ssh, got {other:?}"),
         }
+    }
+
+    /// The stat probe must use `--printf` (not `-c`) so that GNU stat expands
+    /// `\t` into a real tab.  This test locks the exact flag name.
+    #[tokio::test]
+    async fn prepare_directory_stat_probe_uses_printf_flag() {
+        // Respond with a well-formed real-tab-separated line so the function
+        // takes the "already exists" branch (returns false).
+        let mock = Arc::new(MockSshRunner::new(vec![Ok(SshOutput {
+            stdout: "deploy\tdeploy\t755".to_string(),
+            stderr: String::new(),
+            exit_code: 0,
+        })]));
+        let push = make_push(Arc::clone(&mock));
+
+        push.prepare_directory("/srv/app", "deploy", "deploy", Some("755"))
+            .await
+            .unwrap();
+
+        let calls = mock.recorded_calls();
+        assert_eq!(calls.len(), 1, "expected exactly 1 call (stat probe)");
+        let (_, _, cmd) = &calls[0];
+        assert!(
+            cmd.contains("--printf"),
+            "stat probe must use --printf (not -c): {cmd}"
+        );
+        assert!(
+            !cmd.contains("stat -c"),
+            "stat probe must NOT use -c format: {cmd}"
+        );
+    }
+
+    /// When the stat probe returns real-tab-separated output the ownership and
+    /// mode checks become reachable.  Supply a mismatched owner so the warn path
+    /// is exercised; the function must still return `Ok(false)` (already exists).
+    #[tokio::test]
+    async fn prepare_directory_real_tab_output_parses_and_detects_mismatch() {
+        // Real tabs in the mock stdout — simulates what `stat --printf '%U\t%G\t%a'`
+        // actually writes.  The owner is "nobody" but we will ask for "deploy",
+        // so the owner-mismatch warning branch is reached.
+        let mock = Arc::new(MockSshRunner::new(vec![Ok(SshOutput {
+            stdout: "nobody\tdeploy\t755".to_string(), // owner mismatch
+            stderr: String::new(),
+            exit_code: 0,
+        })]));
+        let push = make_push(Arc::clone(&mock));
+
+        // With the old `stat -c '%U\t%G\t%a'` form the shell emits literal
+        // backslash-t in the output (not a real tab), so `split('\t')` yields
+        // ONE part, `parts.len() == 3` is false, and the ownership/mode
+        // validation branch is never entered — the check is silently dead.
+        // This test demonstrates that WITH the `--printf` fix real tabs are
+        // emitted, `split('\t')` yields THREE parts, and the mismatch-warn
+        // branch is now reachable.  (The sibling test
+        // `prepare_directory_backslash_t_output_falls_through_to_create`
+        // exercises the old broken 1-part shape.)
+        let result = push
+            .prepare_directory("/srv/app", "deploy", "deploy", Some("755"))
+            .await;
+
+        // The function should return Ok(false) — directory exists, mismatch only
+        // triggers a warning, not an error.
+        assert!(
+            result.is_ok(),
+            "unexpected error: {:?}",
+            result.unwrap_err()
+        );
+        assert!(
+            !result.unwrap(),
+            "should return false (directory already exists)"
+        );
+    }
+
+    /// Confirm that a backslash-t response (what `stat -c` would have produced
+    /// before the fix) is NOT treated as a valid 3-part parse.  This ensures the
+    /// test suite would catch a regression back to `-c`.
+    #[tokio::test]
+    async fn prepare_directory_backslash_t_output_falls_through_to_create() {
+        // Backslash-t separated, NOT real tabs — this is what the broken `stat -c`
+        // form emitted.  The parser must NOT split this into 3 parts; instead it
+        // falls through to the mkdir branch.
+        let mock = Arc::new(MockSshRunner::new(vec![
+            // First call: stat probe returns backslash-t "separated" data.
+            Ok(SshOutput {
+                stdout: r"deploy\tdeploy\t755".to_string(),
+                stderr: String::new(),
+                exit_code: 0,
+            }),
+            // Second call: mkdir/chown succeeds (reached because parse failed).
+            ok(),
+        ]));
+        let push = make_push(Arc::clone(&mock));
+
+        let created = push
+            .prepare_directory("/srv/newdir", "deploy", "deploy", Some("755"))
+            .await
+            .unwrap();
+
+        // Falls through to create because backslash-t doesn't split into 3 parts.
+        assert!(
+            created,
+            "backslash-t output must not be parsed as 3 parts; directory creation expected"
+        );
     }
 
     // ── apply_ownership ───────────────────────────────────────────────────────

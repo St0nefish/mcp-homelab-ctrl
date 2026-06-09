@@ -1363,43 +1363,65 @@ pub async fn run() -> Result<(), DeployError> {
                 "Rolling back {node}/{project} to {snapshot_id}..."
             ));
 
-            if let Some(sm) = storage {
-                let all_ids = build_all_snapshot_ids(&snapshot_id, &project_config);
-                if let Err(rb_err) = sm.rollback(&all_ids).await {
-                    output::log_error(&format!("Storage rollback failed: {rb_err}"));
-                    return Err(DeployError::Deployment(
-                        "Rollback failed for one or more storage backends. \
-                        Containers were NOT restarted because the filesystem state is inconsistent. \
-                        Manual intervention is required:\n  \
-                          1. Resolve the underlying storage issue.\n  \
-                          2. Run `hlctl-deploy rollback <node> <project>` again.\n  \
-                          3. Once filesystem state is consistent, \
-                        run `hlctl-deploy deploy project ...` to redeploy."
-                            .to_string(),
-                    ));
-                }
-            } else {
-                return Err(DeployError::Deployment(format!(
-                    "No snapshot storage configured for {node}/{project}"
-                )));
-            }
-
-            // Restart containers after rollback.
+            // Construct DockerOps so we can stop before touching the filesystem
+            // and restart after, regardless of rollback outcome.
             let docker = crate::docker_ops::DockerOps::new(
                 runner as Arc<dyn hlctl_core::ssh::SshRunner>,
                 ssh_host,
                 ssh_user,
                 &project_config.path,
             );
+
+            let rollback_result = if let Some(sm) = storage {
+                // Stop containers before snapshot rollback.  ZFS `rollback -r`
+                // returns EBUSY on a mounted live dataset; btrfs rename leaves
+                // stale fds that cause silent split-view corruption.  Best-effort:
+                // if stop fails we log a warning and continue with the rollback.
+                // The matching `up -d` below restarts the stack on every path.
+                if let Err(e) = docker.stop().await {
+                    output::log_warn(&format!(
+                        "Could not stop containers before snapshot rollback (proceeding anyway): {e}"
+                    ));
+                }
+                let all_ids = build_all_snapshot_ids(&snapshot_id, &project_config);
+                sm.rollback(&all_ids).await
+            } else {
+                // No storage backend configured: nothing was stopped and there is
+                // nothing to roll back, so there is no stack to restart.  Return
+                // before the unconditional restart below.
+                return Err(DeployError::Deployment(format!(
+                    "No snapshot storage configured for {node}/{project}"
+                )));
+            };
+
+            // Restart containers after rollback — always, even if rollback
+            // failed, so the node is never left with the stack down.
             let up_cmd = RemoteCmd::new("docker")?
                 .push_literal("compose up -d")
                 .in_dir(&project_config.path)?
                 .build();
-            match docker
+            let up_result = docker
                 .runner
                 .run_remote(&docker.host, &docker.user, &up_cmd)
-                .await
-            {
+                .await;
+
+            // Now surface the rollback error (if any) before the up error.
+            if let Err(rb_err) = rollback_result {
+                output::log_error(&format!("Storage rollback failed: {rb_err}"));
+                // Containers may have been partially restored; flag degraded state.
+                return Err(DeployError::Deployment(format!(
+                    "Rollback failed for one or more storage backends. \
+                    Containers were restarted with potentially inconsistent filesystem state. \
+                    Manual verification is required:\n  \
+                      1. Inspect current container and storage state.\n  \
+                      2. Run `hlctl-deploy rollback <node> <project>` again if needed.\n  \
+                      3. Once filesystem state is consistent, \
+                    run `hlctl-deploy deploy project ...` to redeploy.\n\
+                    Underlying error: {rb_err}"
+                )));
+            }
+
+            match up_result {
                 Ok(_) => {
                     output::log_success(&format!(
                         "Rollback complete: {node}/{project} is now at {snapshot_id}"

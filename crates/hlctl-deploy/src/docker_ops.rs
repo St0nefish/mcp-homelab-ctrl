@@ -124,6 +124,27 @@ impl DockerOps {
     }
 
     // -------------------------------------------------------------------------
+    // stop — docker compose stop
+    // -------------------------------------------------------------------------
+
+    /// Stop all containers in the compose stack without removing them.
+    ///
+    /// Used before filesystem-snapshot rollbacks so that ZFS/btrfs can
+    /// operate on the dataset without live container fds holding it busy
+    /// (ZFS `rollback -r` returns EBUSY on a mounted live dataset; btrfs
+    /// rename leaves stale fds that cause silent split-view corruption).
+    ///
+    /// A failure here is non-fatal — the caller logs a warning and continues
+    /// with the rollback attempt (a best-effort stop is better than skipping
+    /// the rollback entirely).
+    pub(crate) async fn stop(&self) -> Result<(), DeployError> {
+        tracing::info!(host = %self.host, "docker_ops: stopping compose stack before rollback");
+        self.run_compose("stop").await?;
+        tracing::info!(host = %self.host, "docker_ops: compose stack stopped");
+        Ok(())
+    }
+
+    // -------------------------------------------------------------------------
     // validate — docker compose config
     // -------------------------------------------------------------------------
 
@@ -664,6 +685,40 @@ mod tests {
             code: 1,
             stderr: "simulated error".into(),
         })
+    }
+
+    // ── stop ─────────────────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn stop_emits_compose_stop_command() {
+        // Regression: stop() must issue `docker compose stop` in the compose dir
+        // so that the ZFS/btrfs dataset is quiesced before snapshot rollback.
+        let mock = Arc::new(MockSshRunner::new(vec![ok("")]));
+        let ops = make_ops(Arc::clone(&mock));
+        ops.stop().await.expect("stop should succeed");
+
+        let calls = mock.recorded_calls();
+        assert_eq!(calls.len(), 1, "exactly one SSH call expected");
+        let (_, _, cmd) = &calls[0];
+        assert!(
+            cmd.contains("docker compose stop"),
+            "command must contain 'docker compose stop'; got: {cmd}"
+        );
+        // Must be scoped to the compose dir.
+        assert!(
+            cmd.contains("/srv/app"),
+            "command must cd into compose_dir; got: {cmd}"
+        );
+    }
+
+    #[tokio::test]
+    async fn stop_propagates_remote_error() {
+        let mock = Arc::new(MockSshRunner::new(vec![err_resp()]));
+        let ops = make_ops(Arc::clone(&mock));
+        assert!(
+            ops.stop().await.is_err(),
+            "SSH error from compose stop must propagate"
+        );
     }
 
     // ── strip_tag ─────────────────────────────────────────────────────────────

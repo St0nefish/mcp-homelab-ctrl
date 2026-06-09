@@ -89,11 +89,13 @@ impl BtrfsManager {
         let cmd = format!("sudo btrfs subvolume show {path_quoted} 2>/dev/null");
         match self.runner.run_remote(&self.host, &self.user, &cmd).await {
             Ok(_) => Ok(true),
-            Err(SshError::Connection { .. }) => Err(DeployError::Btrfs(format!(
-                "SSH connection failed to {}",
-                self.host
-            ))),
-            Err(_) => Ok(false),
+            // A non-zero remote exit is the expected "not found" signal from
+            // `btrfs subvolume show`; treat it as "does not exist".
+            Err(SshError::RemoteExit { .. }) => Ok(false),
+            // Infrastructure failures (connection lost, signal, timeout, spawn,
+            // quote) are NOT a "not found" — propagate them so callers do not
+            // silently attempt a create on a broken host.
+            Err(e) => Err(DeployError::from(e)),
         }
     }
 
@@ -116,12 +118,12 @@ impl BtrfsManager {
         let cmd =
             format!("find {dir_quoted} -maxdepth 1 -name {pattern_quoted} 2>/dev/null | head -1");
         match self.runner.run_remote(&self.host, &self.user, &cmd).await {
+            // `find` exits 0 even when nothing matches (empty stdout), so any
+            // non-Ok result here is a genuine infrastructure failure, never an
+            // expected "not found".  Propagate it rather than reporting the
+            // stale-staging guard as clear on a broken host.
             Ok(out) => Ok(!out.stdout.trim().is_empty()),
-            Err(SshError::Connection { .. }) => Err(DeployError::Btrfs(format!(
-                "SSH connection failed to {}",
-                self.host
-            ))),
-            Err(_) => Ok(false),
+            Err(e) => Err(DeployError::from(e)),
         }
     }
 
@@ -271,7 +273,11 @@ impl BtrfsManager {
         }
 
         let path_quoted = shell_quote(&subvolume.path)?;
-        let cmd = format!("stat -c '%U\\t%G' {path_quoted} 2>/dev/null");
+        // Use `--printf` instead of `-c` so GNU stat emits a literal tab rather
+        // than the two-character sequence `\t` that `-c` would produce when the
+        // format string is passed through the shell.  No trailing newline is
+        // added by `--printf`, so `.trim()` is still required.
+        let cmd = format!("stat --printf '%U\\t%G' {path_quoted} 2>/dev/null");
         if let Ok(stat_out) = self.runner.run_remote(&self.host, &self.user, &cmd).await
             && stat_out.exit_code == 0
         {
@@ -403,9 +409,13 @@ impl BtrfsManager {
             })
             .collect();
 
-        // Sort by descending depth (proxy: descending path length) so children are
-        // deleted before their parents, as btrfs requires.
-        nested.sort_by_key(|b| std::cmp::Reverse(b.len()));
+        // Sort by descending component count (depth) so children are deleted before
+        // their parents, as btrfs requires.  Using path length as the sort key is
+        // incorrect: a shallow subvol with a long name (e.g. "data/myapp.old/a-very-long-name",
+        // depth 3) sorts before a deeper one (e.g. "data/myapp.old/x/y", depth 4) when the
+        // long name exceeds the deeper path in raw byte length, causing a non-empty-parent
+        // delete to fail.  Component count is the correct proxy for depth.
+        nested.sort_by_key(|b| std::cmp::Reverse(b.split('/').count()));
 
         let mut failures: Vec<String> = Vec::new();
 
@@ -624,11 +634,23 @@ impl BtrfsManager {
                      {staging_path}. Manual intervention required."
                 )));
             }
+            // Service has been restored (live ← .old).  Best-effort: clean up the
+            // staging subvolume so that the stale-.new-* guard does not block the
+            // next retry.  Mirror the step-2 cleanup strategy: fold any cleanup
+            // failure into the returned error rather than masking it.
+            let staging_cleanup_note = match self.delete_subvolume_tree(&staging_path).await {
+                Ok(()) => {
+                    format!("Staging subvolume at {staging_path} was cleaned up — safe to retry.")
+                }
+                Err(cleanup_err) => format!(
+                    "Staging subvolume at {staging_path} could NOT be cleaned up \
+                     ({cleanup_err}) — remove it manually before retrying rollback."
+                ),
+            };
             return Err(DeployError::Btrfs(format!(
                 "Rollback step-3 failed ({step3_err}); \
                  the original live subvolume has been restored from {old_path} — \
-                 service is running again. Staging subvolume at {staging_path} \
-                 was NOT cleaned up. Remove it manually and retry rollback."
+                 service is running again. {staging_cleanup_note}"
             )));
         }
 
@@ -1365,6 +1387,47 @@ mod tests {
         assert!(!m.glob_exists("/data/myapp.new-*").await.unwrap());
     }
 
+    /// THEME 3.x: non-Connection infra errors from run_remote now propagate as
+    /// Err — previously RemoteExit was swallowed as Ok(false) (the bug).
+    #[tokio::test]
+    async fn test_glob_exists_remote_exit_propagates_as_err() {
+        // exit code 1 → SshError::RemoteExit → must be Err, NOT Ok(false)
+        let runner = Arc::new(MockSshRunner::new(vec![fail(1)]));
+        let m = mgr(Arc::clone(&runner), vec![subvol()]);
+        let result = m.glob_exists("/data/myapp.new-*").await;
+        assert!(
+            result.is_err(),
+            "RemoteExit from run_remote must propagate as Err (was previously swallowed as Ok(false)): {result:?}"
+        );
+    }
+
+    /// Connection error (exit 255 → SshError::Connection) must also propagate as Err.
+    #[tokio::test]
+    async fn test_glob_exists_connection_error_propagates_as_err() {
+        // exit code 255 → SshError::Connection → must be Err
+        let runner = Arc::new(MockSshRunner::new(vec![fail(255)]));
+        let m = mgr(Arc::clone(&runner), vec![subvol()]);
+        let result = m.glob_exists("/data/myapp.new-*").await;
+        assert!(
+            result.is_err(),
+            "Connection error from run_remote must propagate as Err: {result:?}"
+        );
+    }
+
+    /// Signaled (infra failure) → Err, not Ok(false).
+    #[tokio::test]
+    async fn test_glob_exists_signaled_propagates_as_err() {
+        let runner = Arc::new(MockSshRunner::new(vec![Err(SshError::Signaled {
+            node: "host".into(),
+        })]));
+        let m = mgr(Arc::clone(&runner), vec![subvol()]);
+        let result = m.glob_exists("/data/myapp.new-*").await;
+        assert!(
+            result.is_err(),
+            "Signaled must propagate as Err, not be swallowed as Ok(false): {result:?}"
+        );
+    }
+
     // --- list_snapshots ---
 
     #[tokio::test]
@@ -1709,6 +1772,8 @@ ID 261 gen 46 top level 256 path data/myapp.old/.snapshots\n";
 
     #[tokio::test]
     async fn test_rollback_step3_failure_restores_service() {
+        // After step-3 fails and the restore succeeds, FINDING 2.16 adds a best-effort
+        // staging cleanup (3 extra calls: findmnt, list, delete-staging).
         let runner = Arc::new(MockSshRunner::new(vec![
             fail(1), // .old not found
             ok(""),  // .new-* not found
@@ -1716,6 +1781,9 @@ ID 261 gen 46 top level 256 path data/myapp.old/.snapshots\n";
             ok(""),  // step 2: mv live → .old ok
             fail(1), // step 3: mv .new → live FAIL
             ok(""),  // recovery: mv .old → live ok
+            ok("/"), // staging cleanup: findmnt (FINDING 2.16)
+            ok(""),  // staging cleanup: list nested → empty
+            ok(""),  // staging cleanup: delete staging root → ok
         ]));
         let m = mgr(Arc::clone(&runner), vec![subvol()]);
         let result = m
@@ -1729,7 +1797,11 @@ ID 261 gen 46 top level 256 path data/myapp.old/.snapshots\n";
                     msg.contains("service is running") || msg.contains("restored"),
                     "error must confirm service restoration: {msg}"
                 );
-                assert!(msg.contains(".new-"), "error must name staging path: {msg}");
+                // Staging was cleaned up successfully, so error says "safe to retry".
+                assert!(
+                    msg.contains("safe to retry"),
+                    "error must say safe to retry when staging cleanup succeeded: {msg}"
+                );
             }
             other => panic!("expected Btrfs error, got {other:?}"),
         }
@@ -1802,6 +1874,251 @@ ID 261 gen 46 top level 256 path data/myapp.old/.snapshots\n";
         assert!(
             cleanup_cmd.contains("/data/myapp/.snapshots/"),
             "compensating delete must target subvol 1's snapshot: {cleanup_cmd}"
+        );
+    }
+
+    // --- FINDING 2.15: delete_subvolume_tree depth-sort regression ---
+
+    /// Regression for FINDING 2.15: when path length and component depth disagree,
+    /// the deeper path must still be deleted first.
+    ///
+    /// `data/myapp.old/a-subvol-with-a-long-name` — depth 3, length 41
+    /// `data/myapp.old/x/y`                        — depth 4, length 20
+    ///
+    /// Sorting by length would put the depth-3 path first (length 41 > 20),
+    /// causing a non-empty-parent delete to fail.  Sorting by component count
+    /// puts depth-4 first (correct).
+    #[test]
+    fn test_delete_subvolume_tree_sort_depth_beats_length() {
+        // Paths where byte-length ordering and depth ordering disagree.
+        let mut paths = vec![
+            "data/myapp.old/a-subvol-with-a-long-name".to_string(), // depth 3, len 41
+            "data/myapp.old/x/y".to_string(),                       // depth 4, len 20
+        ];
+        paths.sort_by_key(|b| std::cmp::Reverse(b.split('/').count()));
+        assert_eq!(
+            paths[0], "data/myapp.old/x/y",
+            "depth-4 path must sort first: {:?}",
+            paths
+        );
+        assert_eq!(
+            paths[1], "data/myapp.old/a-subvol-with-a-long-name",
+            "depth-3 path must sort second: {:?}",
+            paths
+        );
+    }
+
+    /// Same regression via the full `delete_subvolume_tree` code path,
+    /// asserting the emitted delete command order via `recorded_calls`.
+    #[tokio::test]
+    async fn test_delete_subvolume_tree_depth_order_emits_deeper_first() {
+        // The long-name path (depth 3) is listed before the short deep path
+        // (depth 4) by `btrfs subvolume list` output, which is the triggering
+        // order for the bug.
+        let list_output = "\
+ID 260 gen 45 top level 256 path data/myapp.old/a-subvol-with-a-long-name\n\
+ID 261 gen 46 top level 256 path data/myapp.old/x/y\n";
+        let runner = Arc::new(MockSshRunner::new(vec![
+            ok("/"),         // findmnt: mount point is /
+            ok(list_output), // list nested subvolumes
+            ok(""),          // delete depth-4 first: data/myapp.old/x/y
+            ok(""),          // delete depth-3 next: data/myapp.old/a-subvol-with-a-long-name
+            ok(""),          // delete root: /data/myapp.old
+        ]));
+        let m = mgr(Arc::clone(&runner), vec![subvol()]);
+        m.delete_subvolume_tree("/data/myapp.old").await.unwrap();
+
+        let recorded = runner.recorded_calls();
+        assert_eq!(recorded.len(), 5, "expected 5 calls");
+
+        let first_delete = &recorded[2].2;
+        assert!(
+            first_delete.contains("myapp.old/x/y"),
+            "depth-4 path ('x/y') must be deleted first: {first_delete}"
+        );
+        let second_delete = &recorded[3].2;
+        assert!(
+            second_delete.contains("a-subvol-with-a-long-name"),
+            "depth-3 long-name path must be deleted second: {second_delete}"
+        );
+    }
+
+    // --- FINDING 2.16: rollback step-3 failure cleans up staging ---
+
+    /// Regression for FINDING 2.16: when step-3 fails but live was restored from
+    /// .old, the staging subvolume must be cleaned up (best-effort) so the stale
+    /// .new-* guard does not block the next retry.
+    #[tokio::test]
+    async fn test_rollback_step3_failure_attempts_staging_cleanup() {
+        let runner = Arc::new(MockSshRunner::new(vec![
+            fail(1), // .old not found
+            ok(""),  // .new-* not found
+            ok(""),  // step 1: snapshot ok
+            ok(""),  // step 2: mv live → .old ok
+            fail(1), // step 3: mv .new → live FAIL
+            ok(""),  // recovery: mv .old → live ok
+            ok("/"), // findmnt for staging cleanup (Fix #93)
+            ok(""),  // list nested of staging → empty
+            ok(""),  // delete staging root → ok
+        ]));
+        let m = mgr(Arc::clone(&runner), vec![subvol()]);
+        let result = m
+            .rollback(&["/data/myapp/.snapshots/deploy-abc123-20240101T000000".to_string()])
+            .await;
+        assert!(result.is_err(), "rollback must fail when step-3 fails");
+
+        let recorded = runner.recorded_calls();
+        // 9 calls: stale-old, stale-new, step1, step2, step3, restore, findmnt, list, delete-staging
+        assert_eq!(
+            recorded.len(),
+            9,
+            "expected 9 SSH calls including staging cleanup: {recorded:?}"
+        );
+
+        // The staging delete must target a .new- path.
+        let del_staging = &recorded[8].2;
+        assert!(
+            del_staging.contains("btrfs subvolume delete"),
+            "call[8] must be btrfs subvolume delete: {del_staging}"
+        );
+        assert!(
+            del_staging.contains(".new-"),
+            "call[8] must delete the staging .new- path: {del_staging}"
+        );
+
+        // The error message must confirm staging was cleaned up (safe to retry).
+        let err_msg = match result.unwrap_err() {
+            DeployError::Btrfs(msg) => msg,
+            other => panic!("expected Btrfs error, got {other:?}"),
+        };
+        assert!(
+            err_msg.contains("safe to retry"),
+            "error must say safe to retry when staging cleanup succeeded: {err_msg}"
+        );
+        assert!(
+            err_msg.contains("step-3"),
+            "error must mention step-3: {err_msg}"
+        );
+    }
+
+    /// When the step-3 best-effort staging cleanup itself fails, the error must
+    /// mention the original step-3 failure and instruct manual intervention.
+    #[tokio::test]
+    async fn test_rollback_step3_failure_staging_cleanup_fail_reflected_in_error() {
+        let runner = Arc::new(MockSshRunner::new(vec![
+            fail(1), // .old not found
+            ok(""),  // .new-* not found
+            ok(""),  // step 1: snapshot ok
+            ok(""),  // step 2: mv live → .old ok
+            fail(1), // step 3: mv .new → live FAIL
+            ok(""),  // recovery: mv .old → live ok
+            ok("/"), // findmnt for staging cleanup
+            ok(""),  // list nested of staging → empty
+            fail(1), // delete staging root → FAIL
+        ]));
+        let m = mgr(Arc::clone(&runner), vec![subvol()]);
+        let result = m
+            .rollback(&["/data/myapp/.snapshots/deploy-abc123-20240101T000000".to_string()])
+            .await;
+        assert!(result.is_err());
+        let err_msg = match result.unwrap_err() {
+            DeployError::Btrfs(msg) => msg,
+            other => panic!("expected Btrfs error, got {other:?}"),
+        };
+        assert!(
+            err_msg.contains("step-3"),
+            "error must mention step-3: {err_msg}"
+        );
+        assert!(
+            err_msg.contains("manually"),
+            "error must instruct manual intervention for staging: {err_msg}"
+        );
+        assert!(
+            err_msg.contains(".new-"),
+            "error must name the staging path: {err_msg}"
+        );
+    }
+
+    // --- THEME 3.5: subvolume_exists infra-error propagation ---
+
+    /// RemoteExit (non-zero remote exit) → Ok(false): genuine "not found" path.
+    #[tokio::test]
+    async fn test_subvolume_exists_remote_exit_is_not_found() {
+        let runner = Arc::new(MockSshRunner::new(vec![Err(SshError::RemoteExit {
+            node: "host".into(),
+            code: 1,
+            stderr: String::new(),
+        })]));
+        let m = mgr(Arc::clone(&runner), vec![subvol()]);
+        let result = m.subvolume_exists("/data/myapp").await;
+        assert!(
+            result.is_ok(),
+            "RemoteExit must map to Ok(false), not Err: {result:?}"
+        );
+        assert!(!result.unwrap(), "RemoteExit must map to Ok(false)");
+    }
+
+    /// Signaled (infrastructure failure) → Err, not Ok(false).
+    #[tokio::test]
+    async fn test_subvolume_exists_signaled_propagates_as_err() {
+        let runner = Arc::new(MockSshRunner::new(vec![Err(SshError::Signaled {
+            node: "host".into(),
+        })]));
+        let m = mgr(Arc::clone(&runner), vec![subvol()]);
+        let result = m.subvolume_exists("/data/myapp").await;
+        assert!(
+            result.is_err(),
+            "Signaled must propagate as Err, not be swallowed as Ok(false): {result:?}"
+        );
+    }
+
+    /// Spawn (infrastructure failure) → Err, not Ok(false).
+    #[tokio::test]
+    async fn test_subvolume_exists_spawn_error_propagates_as_err() {
+        let runner = Arc::new(MockSshRunner::new(vec![Err(SshError::Spawn {
+            node: "host".into(),
+            reason: "ssh binary not found".into(),
+        })]));
+        let m = mgr(Arc::clone(&runner), vec![subvol()]);
+        let result = m.subvolume_exists("/data/myapp").await;
+        assert!(
+            result.is_err(),
+            "Spawn error must propagate as Err: {result:?}"
+        );
+    }
+
+    /// Timeout (infrastructure failure) → Err, not Ok(false).
+    #[tokio::test]
+    async fn test_subvolume_exists_timeout_propagates_as_err() {
+        let runner = Arc::new(MockSshRunner::new(vec![Err(SshError::Timeout {
+            node: "host".into(),
+        })]));
+        let m = mgr(Arc::clone(&runner), vec![subvol()]);
+        let result = m.subvolume_exists("/data/myapp").await;
+        assert!(result.is_err(), "Timeout must propagate as Err: {result:?}");
+    }
+
+    // --- THEME 3.6: stat --printf emits real tab ---
+
+    /// Confirm that `validate_subvolume` emits `stat --printf` (not `stat -c`) so
+    /// GNU stat writes a literal tab rather than the two-character sequence `\t`.
+    #[tokio::test]
+    async fn test_validate_subvolume_stat_uses_printf() {
+        // Call 0: subvolume_exists (btrfs subvolume show) → exists
+        // Call 1: stat --printf → owner\tgroup
+        let runner = Arc::new(MockSshRunner::new(vec![ok(""), ok("deploy\tdeploy")]));
+        let m = mgr(Arc::clone(&runner), vec![subvol()]);
+        m.validate_subvolume(&subvol()).await.unwrap();
+        let recorded = runner.recorded_calls();
+        assert_eq!(recorded.len(), 2, "expected 2 calls");
+        let stat_cmd = &recorded[1].2;
+        assert!(
+            stat_cmd.contains("--printf"),
+            "stat command must use --printf, not -c: {stat_cmd}"
+        );
+        assert!(
+            !stat_cmd.contains("stat -c"),
+            "stat command must not use -c format flag: {stat_cmd}"
         );
     }
 
