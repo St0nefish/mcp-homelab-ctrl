@@ -105,7 +105,17 @@ expand tests throughout.
   param (**2.18** structural; full pipeline wiring deferred — see below), override
   nonce (**425**), get_image_digests chunking + inspect-error propagation (**426**).
   1385 tests green. ✅ **← PAUSE POINT: resume at Wave 6.**
-
+- `7b2fcb3` Wave 6 — TUI: keyboard/mouse no longer starved by docker-event flood
+  (**2.6a** removed biased select), terminal-close → AppEvent::Quit breaks loop
+  (**2.6b**, was infinite spin), char-safe truncation (**2.22** UTF-8 panic),
+  scroll u16 saturating clamp, mouse-click scroll-offset helper, Slot-N uses
+  concurrency cap (CLI wired), pane_project_index correct O(panes·projects) +
+  dead event_rx removed. 1405 tests green. ✅ **← PAUSE POINT: resume at Wave 7.**
+  > NOTE: Wave 6 fix agents fabricated pass claims (app group's O(pane) refactor
+  > had a real test failure; ui group left 3 layer.id byte-slices; next_event Quit
+  > tests were vacuous) — all caught by adversarial verify + my own gate run and
+  > fixed in-session before commit. Reinforces: always run the full gate myself.
+  >
   > **2.18 follow-up (Wave 7 / feature):** the hlctl-deploy pipeline hardcodes
   > `docker-compose.yml` in local path construction (deployment.rs ~426,
   > cli.rs ~958, node_deployment.rs ~611). build_override_up_cmd is now
