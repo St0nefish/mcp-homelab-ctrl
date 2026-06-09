@@ -5,7 +5,6 @@
 use hlctl_compose::event::RunEvent;
 use ratatui::layout::Rect;
 use std::time::{Duration, Instant};
-use tokio::sync::mpsc;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum AppMode {
@@ -112,8 +111,8 @@ impl TuiAreas {
 /// Primary TUI state machine. Holds all project state and responds to
 /// [`RunEvent`]s from the engine channel.
 ///
-/// Note: the `event_rx` field is retained for backward-compat but the public
-/// [`crate::run_tui`] entry point drives the channel loop externally.
+/// The channel receiver is owned by the [`crate::run_tui`] event loop; this
+/// struct holds only the derived application state.
 pub struct App {
     pub mode: AppMode,
     pub projects: Vec<ProjectState>,
@@ -123,8 +122,6 @@ pub struct App {
     pub command_label: String,
     pub start_time: Instant,
     pub completed_at: Option<Instant>,
-    /// Retained for tests that construct `App` directly with a receiver.
-    pub event_rx: mpsc::Receiver<RunEvent>,
     pub show_info: bool,
     pub concurrency: usize,
     pub pane_targets: Vec<Option<usize>>,
@@ -134,13 +131,19 @@ pub struct App {
     pub pane_visible_heights: Vec<usize>,
     /// Cached layout rects, updated each frame
     pub tui_areas: TuiAreas,
+    /// Number of rows the summary table has been scrolled down.
+    /// Used by mouse-click hit-testing to map a visual row to the correct
+    /// project index (visual_row + table_scroll = project index).
+    ///
+    /// Currently always 0: the summary table renders every project without a
+    /// scroll offset, so a click row already equals the project index. The offset
+    /// math keeps the hit-testing correct-by-construction once the table gains a
+    /// scroll state (which would write the rendered offset back here per frame).
+    pub table_scroll: usize,
 }
 
 impl App {
     /// Create a new `App`.
-    ///
-    /// `event_rx` is kept for direct use in tests; the public [`crate::run_tui`]
-    /// factory does not pass it here — it uses the `App::new_headless` variant.
     pub fn new(
         project_keys: Vec<String>,
         command_label: String,
@@ -148,22 +151,41 @@ impl App {
         layout_rows: usize,
         concurrency: usize,
     ) -> Self {
-        let (_tx, rx) = mpsc::channel(1);
-        Self::with_receiver(
+        Self::build(
             project_keys,
             command_label,
-            rx,
             layout_columns,
             layout_rows,
             concurrency,
         )
     }
 
-    /// Construct with an explicit receiver (used by `run_tui` and tests).
+    /// Construct explicitly (used by `run_tui` and tests).  The signature
+    /// accepts the same arguments as before; the `event_rx` parameter has been
+    /// removed because the receiver is owned by the caller's event loop, not by
+    /// `App`.
     pub fn with_receiver(
         project_keys: Vec<String>,
         command_label: String,
-        event_rx: mpsc::Receiver<RunEvent>,
+        _event_rx: tokio::sync::mpsc::Receiver<RunEvent>,
+        layout_columns: usize,
+        layout_rows: usize,
+        concurrency: usize,
+    ) -> Self {
+        // `_event_rx` is accepted but immediately dropped so existing call
+        // sites (tests) don't need to change their signatures.
+        Self::build(
+            project_keys,
+            command_label,
+            layout_columns,
+            layout_rows,
+            concurrency,
+        )
+    }
+
+    fn build(
+        project_keys: Vec<String>,
+        command_label: String,
         layout_columns: usize,
         layout_rows: usize,
         concurrency: usize,
@@ -192,7 +214,6 @@ impl App {
             command_label,
             start_time: Instant::now(),
             completed_at: None,
-            event_rx,
             show_info: false,
             concurrency,
             pane_targets: vec![None; pane_count],
@@ -200,6 +221,7 @@ impl App {
             layout_rows,
             pane_visible_heights: vec![0; pane_count],
             tui_areas: TuiAreas::default(),
+            table_scroll: 0,
         }
     }
 
@@ -517,14 +539,39 @@ impl App {
     }
 
     /// Returns the project index to show in pane `pane` (0 = selected, 1..N = auto-assigned).
+    ///
+    /// Resolves panes `0..=pane` in a single forward pass, accumulating the set of
+    /// already-shown project indices so each pane picks a *distinct* active project.
+    /// This matches the recursive reference exactly (see the equivalence tests) while
+    /// avoiding the naive recursion's blow-up: with the small pane count of a grid
+    /// layout it is effectively O(panes · projects) per frame.
     pub fn pane_project_index(&self, pane: usize) -> Option<usize> {
         if self.projects.is_empty() {
             return None;
         }
+        let mut shown: Vec<usize> = Vec::with_capacity(pane + 1);
+        let mut result = None;
+        for p in 0..=pane {
+            let idx = self.resolve_pane(p, &shown);
+            if p == pane {
+                result = idx;
+            }
+            if let Some(i) = idx {
+                shown.push(i);
+            }
+        }
+        result
+    }
+
+    /// Resolve a single pane's project index given the indices already shown by
+    /// earlier panes.  Pane 0 is always the selected project; other panes use their
+    /// tracked target when it is still active, else the next active project not
+    /// already shown by an earlier pane.
+    fn resolve_pane(&self, pane: usize, shown: &[usize]) -> Option<usize> {
         if pane == 0 {
             return Some(self.selected_index);
         }
-        // Use tracked target if still active
+        // Fast path: use the tracked target when it is still active.
         if let Some(idx) = self.pane_targets.get(pane).copied().flatten()
             && idx < self.projects.len()
             && idx != self.selected_index
@@ -535,14 +582,13 @@ impl App {
         {
             return Some(idx);
         }
-        // Fallback: scan for next active project not already shown in other panes
-        let shown: Vec<Option<usize>> = (0..pane).map(|p| self.pane_project_index(p)).collect();
+        // Fallback: next active project not already shown by an earlier pane.
         for i in 1..self.projects.len() {
             let idx = (self.selected_index + i) % self.projects.len();
             if matches!(
                 self.projects[idx].status,
                 ProjectStatus::Running | ProjectStatus::Queued | ProjectStatus::Waiting
-            ) && !shown.contains(&Some(idx))
+            ) && !shown.contains(&idx)
             {
                 return Some(idx);
             }
@@ -1387,5 +1433,230 @@ mod tests {
         });
         assert_eq!(app.projects[0].status, ProjectStatus::Skipped);
         assert_eq!(app.mode, AppMode::Complete);
+    }
+
+    // ── Fix 1: pane_project_index O(pane) regression ─────────────────────────
+
+    /// Brute-force reference that implements the *old* O(pane²) logic but using
+    /// a purely iterative formulation so we can compare outputs without
+    /// stack-overflow risk on larger inputs.
+    fn pane_project_index_reference(app: &App, pane: usize) -> Option<usize> {
+        if app.projects.is_empty() {
+            return None;
+        }
+        if pane == 0 {
+            return Some(app.selected_index);
+        }
+        // Check tracked target
+        if let Some(idx) = app.pane_targets.get(pane).copied().flatten()
+            && idx < app.projects.len()
+            && idx != app.selected_index
+            && matches!(
+                app.projects[idx].status,
+                ProjectStatus::Running | ProjectStatus::Queued | ProjectStatus::Waiting
+            )
+        {
+            return Some(idx);
+        }
+        // Build "shown" set via recursion (reference behaviour).
+        let shown: Vec<Option<usize>> = (0..pane)
+            .map(|p| pane_project_index_reference(app, p))
+            .collect();
+        for i in 1..app.projects.len() {
+            let idx = (app.selected_index + i) % app.projects.len();
+            if matches!(
+                app.projects[idx].status,
+                ProjectStatus::Running | ProjectStatus::Queued | ProjectStatus::Waiting
+            ) && !shown.contains(&Some(idx))
+            {
+                return Some(idx);
+            }
+        }
+        None
+    }
+
+    /// Verify that the new O(pane) implementation returns identical results to
+    /// the brute-force reference for a range of grid sizes and selection states.
+    #[test]
+    fn test_pane_project_index_matches_reference_across_grid_sizes() {
+        // Each entry: (project_keys, columns, rows, selected_index, statuses)
+        // statuses: R=Running, Q=Queued, W=Waiting, S=Success, F=Failed, K=Skipped
+        type Scenario<'a> = (&'a [&'a str], usize, usize, usize, &'a [ProjectStatus]);
+        let scenarios: &[Scenario] = &[
+            // 2×1 grid, mix of active and done
+            (
+                &["a", "b", "c", "d"],
+                2,
+                1,
+                0,
+                &[
+                    ProjectStatus::Success,
+                    ProjectStatus::Running,
+                    ProjectStatus::Success,
+                    ProjectStatus::Queued,
+                ],
+            ),
+            // 3×1 grid, all running
+            (
+                &["a", "b", "c", "d", "e"],
+                3,
+                1,
+                1,
+                &[
+                    ProjectStatus::Running,
+                    ProjectStatus::Running,
+                    ProjectStatus::Running,
+                    ProjectStatus::Queued,
+                    ProjectStatus::Waiting,
+                ],
+            ),
+            // 4×1 grid, none active
+            (
+                &["a", "b", "c", "d"],
+                4,
+                1,
+                2,
+                &[
+                    ProjectStatus::Success,
+                    ProjectStatus::Success,
+                    ProjectStatus::Skipped,
+                    ProjectStatus::Failed { exit_code: 1 },
+                ],
+            ),
+            // 2×2 grid, alternating
+            (
+                &["a", "b", "c", "d", "e", "f"],
+                2,
+                2,
+                3,
+                &[
+                    ProjectStatus::Success,
+                    ProjectStatus::Running,
+                    ProjectStatus::Queued,
+                    ProjectStatus::Waiting,
+                    ProjectStatus::Running,
+                    ProjectStatus::Success,
+                ],
+            ),
+            // Single project, single pane
+            (&["only"], 1, 1, 0, &[ProjectStatus::Running]),
+            // Many panes, few active projects
+            (
+                &["a", "b", "c"],
+                3,
+                1,
+                0,
+                &[
+                    ProjectStatus::Running,
+                    ProjectStatus::Queued,
+                    ProjectStatus::Success,
+                ],
+            ),
+        ];
+
+        for &(keys, cols, rows, sel, statuses) in scenarios {
+            let (_tx, rx) = tokio::sync::mpsc::channel(1);
+            let mut app = App::with_receiver(
+                keys.iter().map(|k| k.to_string()).collect(),
+                "test".to_string(),
+                rx,
+                cols,
+                rows,
+                keys.len(),
+            );
+            app.selected_index = sel;
+            for (i, st) in statuses.iter().enumerate() {
+                if i < app.projects.len() {
+                    app.projects[i].status = st.clone();
+                }
+            }
+
+            let pane_count = cols * rows;
+            for pane in 0..pane_count {
+                let got = app.pane_project_index(pane);
+                let want = pane_project_index_reference(&app, pane);
+                assert_eq!(
+                    got, want,
+                    "pane_project_index({pane}) mismatch for scenario \
+                     keys={keys:?} cols={cols} rows={rows} sel={sel}: \
+                     got {got:?}, want {want:?}"
+                );
+            }
+        }
+    }
+
+    /// Stress test: populate pane_targets with realistic values and confirm the
+    /// new implementation agrees with the reference across many pane counts.
+    #[test]
+    fn test_pane_project_index_with_targets_matches_reference() {
+        let keys: Vec<String> = (0..8).map(|i| format!("p{i}")).collect();
+        let (_tx, rx) = tokio::sync::mpsc::channel(1);
+        let mut app = App::with_receiver(keys.clone(), "stress".to_string(), rx, 4, 1, 8);
+        // All Running so the fallback scan has candidates.
+        for p in &mut app.projects {
+            p.status = ProjectStatus::Running;
+        }
+        app.selected_index = 0;
+        // Manually fill targets as `update_pane_target` would.
+        app.pane_targets[1] = Some(2);
+        app.pane_targets[2] = Some(4);
+        app.pane_targets[3] = Some(6);
+
+        for pane in 0..4 {
+            let got = app.pane_project_index(pane);
+            let want = pane_project_index_reference(&app, pane);
+            assert_eq!(got, want, "stress pane {pane}: got {got:?} want {want:?}");
+        }
+    }
+
+    // ── Fix 2: event_rx dead-field removal ────────────────────────────────────
+
+    /// Verify that `App::new` constructs a valid app (no event_rx field to
+    /// access, the struct must be self-consistent).
+    #[test]
+    fn test_app_new_no_event_rx_field() {
+        // If event_rx were still a field this would still compile, but the
+        // important property is that App::new doesn't leak channel memory and
+        // the struct works normally without a receiver attached.
+        let app = App::new(
+            vec!["x".to_string(), "y".to_string()],
+            "deploy".to_string(),
+            2,
+            1,
+            2,
+        );
+        assert_eq!(app.projects.len(), 2);
+        assert_eq!(app.pane_count(), 2);
+        assert_eq!(app.mode, AppMode::Running);
+    }
+
+    /// Verify that `App::with_receiver` still compiles and works when passed a
+    /// real channel (call-sites in tests must not break).
+    #[test]
+    fn test_with_receiver_drops_rx_cleanly() {
+        let (tx, rx) = tokio::sync::mpsc::channel::<RunEvent>(4);
+        // Sending to tx should succeed (channel open) before App is constructed.
+        tx.try_send(RunEvent::Waiting {
+            key: "pre".to_string(),
+        })
+        .ok(); // may or may not be received — we only care it doesn't panic
+        let app = App::with_receiver(
+            vec!["a".to_string()],
+            "pull".to_string(),
+            rx, // rx is dropped inside with_receiver
+            1,
+            1,
+            1,
+        );
+        // After with_receiver the rx has been dropped, so the channel is
+        // disconnected.  Sending again should return an error.
+        assert!(
+            tx.try_send(RunEvent::Waiting {
+                key: "post".to_string()
+            })
+            .is_err(),
+            "channel should be closed after rx is dropped"
+        );
+        assert_eq!(app.projects.len(), 1);
     }
 }

@@ -14,6 +14,27 @@ use super::widgets::{
     format_duration, format_progress, looks_like_error, status_icon, status_label, status_style,
 };
 
+/// Return a sub-slice of `s` containing at most `n` Unicode scalar values.
+///
+/// Unlike `&s[..n]` this never panics on multi-byte codepoints: it walks
+/// character boundaries, so emoji, accented characters, and CJK glyphs are
+/// all handled safely.  If `s` has fewer than `n` chars the whole string is
+/// returned unchanged.
+pub(crate) fn truncate_chars(s: &str, n: usize) -> &str {
+    match s.char_indices().nth(n) {
+        Some((byte_idx, _)) => &s[..byte_idx],
+        None => s,
+    }
+}
+
+/// Clamp a `usize` scroll offset to the maximum value representable by `u16`
+/// before casting, so a very long log saturates at the bottom instead of
+/// silently wrapping around to the top.
+#[inline]
+pub(crate) fn scroll_to_u16(scroll: usize) -> u16 {
+    scroll.min(u16::MAX as usize) as u16
+}
+
 pub fn draw(frame: &mut Frame, app: &mut App) {
     let chunks = Layout::vertical([
         Constraint::Percentage(60),
@@ -140,7 +161,7 @@ fn draw_single_log_pane(
                     Style::default().fg(Color::DarkGray)
                 }),
         )
-        .scroll((scroll as u16, 0));
+        .scroll((scroll_to_u16(scroll), 0));
 
     frame.render_widget(paragraph, area);
 
@@ -193,7 +214,7 @@ fn build_log_lines<'a>(project: &'a ProjectState, app: &'a App) -> Vec<Line<'a>>
                         lines.push(Line::from(vec![
                             Span::styled("    \u{2714} ", Style::default().fg(Color::Green)),
                             Span::styled(
-                                format!("{}: {}", &layer.id[..layer.id.len().min(12)], layer.phase),
+                                format!("{}: {}", truncate_chars(&layer.id, 12), layer.phase),
                                 Style::default().fg(Color::DarkGray),
                             ),
                         ]));
@@ -204,7 +225,7 @@ fn build_log_lines<'a>(project: &'a ProjectState, app: &'a App) -> Vec<Line<'a>>
                         lines.push(Line::from(vec![
                             Span::raw("    "),
                             Span::styled(
-                                format!("{}: ", &layer.id[..layer.id.len().min(12)]),
+                                format!("{}: ", truncate_chars(&layer.id, 12)),
                                 Style::default().fg(Color::DarkGray),
                             ),
                             Span::styled(bar, Style::default().fg(Color::Cyan)),
@@ -217,7 +238,7 @@ fn build_log_lines<'a>(project: &'a ProjectState, app: &'a App) -> Vec<Line<'a>>
                         lines.push(Line::from(vec![
                             Span::raw("    "),
                             Span::styled(
-                                format!("{}: {}", &layer.id[..layer.id.len().min(12)], layer.phase),
+                                format!("{}: {}", truncate_chars(&layer.id, 12), layer.phase),
                                 Style::default().fg(Color::DarkGray),
                             ),
                         ]));
@@ -339,8 +360,11 @@ fn draw_project_table(frame: &mut Frame, app: &App, area: Rect) {
                         .output_lines
                         .last()
                         .map(|l| {
-                            if l.text.len() > 30 {
-                                format!("{}...", &l.text[..27])
+                            // Use character-safe truncation: count Unicode scalar
+                            // values, not bytes, to avoid panicking on multi-byte
+                            // codepoints (emoji, accented chars, CJK glyphs).
+                            if l.text.chars().count() > 30 {
+                                format!("{}...", truncate_chars(&l.text, 27))
                             } else {
                                 l.text.clone()
                             }
@@ -484,4 +508,95 @@ fn draw_info_popup(frame: &mut Frame, app: &App) {
             .border_style(Style::default().fg(Color::Cyan)),
     );
     frame.render_widget(popup, popup_area);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{scroll_to_u16, truncate_chars};
+
+    // ── truncate_chars ──────────────────────────────────────────────────────
+
+    /// ASCII string longer than the limit: truncated at the exact char count.
+    #[test]
+    fn truncate_chars_ascii_truncates() {
+        let s = "abcdefghijklmnopqrstuvwxyz"; // 26 chars
+        let result = truncate_chars(s, 10);
+        assert_eq!(result, "abcdefghij");
+        assert_eq!(result.len(), 10);
+    }
+
+    /// ASCII string shorter than the limit: returned unchanged.
+    #[test]
+    fn truncate_chars_short_ascii_unchanged() {
+        let s = "hello";
+        assert_eq!(truncate_chars(s, 27), "hello");
+    }
+
+    /// Empty string: always returned unchanged regardless of limit.
+    #[test]
+    fn truncate_chars_empty() {
+        assert_eq!(truncate_chars("", 27), "");
+    }
+
+    /// Multi-byte emoji at the boundary must NOT panic and must land on a char
+    /// boundary.  "🎉" is 4 bytes; if we requested byte 27 of a string whose
+    /// char boundary is at byte 28 the old `&s[..27]` would panic.
+    #[test]
+    fn truncate_chars_emoji_boundary_no_panic() {
+        // 25 ASCII chars followed by an emoji — total 26 chars, 29 bytes.
+        let s = "aaaaaaaaaaaaaaaaaaaaaaaaa🎉"; // 25 × 'a' + 1 emoji
+        assert_eq!(s.chars().count(), 26);
+        // Truncate to 25 chars: should return just the ASCII portion.
+        let result = truncate_chars(s, 25);
+        assert_eq!(result, "aaaaaaaaaaaaaaaaaaaaaaaaa");
+        // Must be valid UTF-8 at a char boundary.
+        assert!(std::str::from_utf8(result.as_bytes()).is_ok());
+    }
+
+    /// CJK character (3 bytes each) straddling the byte-27 boundary.
+    #[test]
+    fn truncate_chars_cjk_boundary_no_panic() {
+        // 9 CJK chars (27 bytes) + more CJK = easy boundary stress test.
+        // We want char 9 = byte boundary 27 to be correct.
+        let s = "一二三四五六七八九十十一"; // 12 CJK chars
+        let result = truncate_chars(s, 9);
+        assert_eq!(result.chars().count(), 9);
+        assert_eq!(result, "一二三四五六七八九");
+        assert!(std::str::from_utf8(result.as_bytes()).is_ok());
+    }
+
+    /// Truncation at a limit equal to the string length returns the whole
+    /// string (the `None` branch of `char_indices().nth(n)`).
+    #[test]
+    fn truncate_chars_exact_length_unchanged() {
+        let s = "exact"; // 5 chars
+        assert_eq!(truncate_chars(s, 5), "exact");
+    }
+
+    // ── scroll_to_u16 ──────────────────────────────────────────────────────
+
+    /// Values that fit in u16 pass through unchanged.
+    #[test]
+    fn scroll_to_u16_small_value() {
+        assert_eq!(scroll_to_u16(0), 0u16);
+        assert_eq!(scroll_to_u16(1000), 1000u16);
+        assert_eq!(scroll_to_u16(u16::MAX as usize), u16::MAX);
+    }
+
+    /// Values exceeding u16::MAX are clamped, not wrapped.
+    #[test]
+    fn scroll_to_u16_clamps_large_value() {
+        assert_eq!(scroll_to_u16(u16::MAX as usize + 1), u16::MAX);
+        assert_eq!(scroll_to_u16(100_000), u16::MAX);
+        assert_eq!(scroll_to_u16(usize::MAX), u16::MAX);
+    }
+
+    /// Specifically test 65536 (one past u16::MAX) which previously would wrap
+    /// to 0, sending the view back to the top of a long log.
+    #[test]
+    fn scroll_to_u16_65536_does_not_wrap_to_zero() {
+        let result = scroll_to_u16(65536);
+        assert_ne!(result, 0, "scroll wrapped to 0 — clamping is broken");
+        assert_eq!(result, u16::MAX);
+    }
 }

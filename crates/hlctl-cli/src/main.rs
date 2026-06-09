@@ -597,7 +597,12 @@ async fn run_compose_cmd(
             scheduler.run(runner_dyn, targets_clone, cmd, graph_ref, tx)
         };
 
-        let tui_cfg = TuiConfig::default();
+        let tui_cfg = TuiConfig {
+            // Show the real scheduler concurrency cap as "Slot X of N", not the
+            // project count (finding: hlctl-tui "Slot X of N").
+            concurrency_cap: concurrency,
+            ..TuiConfig::default()
+        };
         let (sched_results, tui_outcome) = tokio::join!(
             sched_future,
             run_tui(project_keys.clone(), op_label.clone(), rx, &tui_cfg)

@@ -14,6 +14,9 @@ pub enum AppEvent {
     Mouse(MouseEvent),
     Tick,
     Docker(RunEvent),
+    /// Terminal closed (EOF / SIGHUP) or unrecoverable input error — the run
+    /// loop must break and restore the terminal cleanly.
+    Quit,
 }
 
 /// Extract a key press from a crossterm event, if applicable.
@@ -32,23 +35,52 @@ fn as_mouse(event: &crossterm::event::Event) -> Option<MouseEvent> {
     }
 }
 
-/// Poll for the next event: docker events take priority, then keyboard/mouse, then tick.
-/// `tick_ms` controls the sleep timeout.
+/// Poll for the next event: keyboard/mouse input and docker events are handled
+/// fairly.  `tick_ms` controls the re-render cadence.
+///
+/// # Starvation prevention
+/// The former `biased;` ordering checked the docker channel FIRST on every
+/// iteration.  During a busy `docker compose pull`/`up` the channel is
+/// continuously non-empty so keyboard/mouse events were starved for the
+/// entire deploy.  Removing `biased;` lets Tokio pick a ready arm at random,
+/// guaranteeing input is serviced even under a flood of docker events.
+///
+/// # Terminal-close handling
+/// When `input_stream.next()` returns `None` (EOF/SIGHUP) or `Some(Err(_))`
+/// the function returns [`AppEvent::Quit`] so the run loop can exit cleanly
+/// instead of spinning at near-zero latency in raw mode.
+/// Whether a poll of the input stream means the terminal has gone away: `None`
+/// is EOF/SIGHUP, `Some(Err(_))` is an unrecoverable read error.  In either case
+/// the run loop must quit rather than spin on a no-op `Tick`.
+fn is_terminal_close(
+    maybe_event: &Option<Result<crossterm::event::Event, std::io::Error>>,
+) -> bool {
+    matches!(maybe_event, None | Some(Err(_)))
+}
+
 pub async fn next_event(
     docker_rx: &mut mpsc::Receiver<RunEvent>,
     input_stream: &mut EventStream,
     tick_ms: u64,
 ) -> AppEvent {
     tokio::select! {
-        biased;
+        // No `biased;` — fair scheduling prevents keyboard/mouse starvation
+        // when docker events arrive continuously.
 
         Some(docker_event) = docker_rx.recv() => {
             AppEvent::Docker(docker_event)
         }
         maybe_event = input_stream.next() => {
-            if let Some(Ok(ref evt)) = maybe_event
-                && let Some(mouse) = as_mouse(evt) {
-                    return AppEvent::Mouse(mouse);
+            // Terminal closed (EOF/SIGHUP → None) or unrecoverable error — signal
+            // a clean quit instead of falling through to a no-op Tick (which spins).
+            if is_terminal_close(&maybe_event) {
+                return AppEvent::Quit;
+            }
+            match maybe_event {
+                Some(Ok(ref evt)) if as_mouse(evt).is_some() => {
+                    return AppEvent::Mouse(as_mouse(evt).unwrap());
+                }
+                _ => {}
             }
 
             let mut last_key = match maybe_event {
@@ -74,6 +106,23 @@ pub async fn next_event(
     }
 }
 
+/// Translate a visual click row inside the summary table to a project index,
+/// accounting for the table's scroll offset.
+///
+/// `visual_row` is the y-coordinate of the click within the table body
+/// (0 = first visible data row, already adjusted for border + header).
+/// `scroll_offset` is the number of rows the table has been scrolled down.
+///
+/// Returns `None` when the computed index is out of range.
+pub fn click_row_to_project_index(
+    visual_row: u16,
+    scroll_offset: usize,
+    project_count: usize,
+) -> Option<usize> {
+    let idx = visual_row as usize + scroll_offset;
+    if idx < project_count { Some(idx) } else { None }
+}
+
 /// Handle a mouse event.
 pub fn handle_mouse(app: &mut super::app::App, mouse: MouseEvent) {
     match mouse.kind {
@@ -96,9 +145,13 @@ pub fn handle_mouse(app: &mut super::app::App, mouse: MouseEvent) {
                 app.focus = super::app::FocusPane::Log(panel_idx);
             } else if app.tui_areas.summary_contains(mouse.column, mouse.row) {
                 app.focus = super::app::FocusPane::Table;
+                // Subtract border (1) + header row (1) = +2 to get data row.
+                // Add the table's scroll offset so clicks select the correct
+                // project even when the table has been scrolled down.
                 let row_in_summary = mouse.row.saturating_sub(app.tui_areas.summary.y + 2);
-                let idx = row_in_summary as usize;
-                if idx < app.projects.len() {
+                if let Some(idx) =
+                    click_row_to_project_index(row_in_summary, app.table_scroll, app.projects.len())
+                {
                     app.selected_index = idx;
                 }
             }
@@ -516,5 +569,81 @@ mod tests {
         handle_mouse(&mut app, click);
         assert_eq!(app.focus, FocusPane::Table);
         assert_eq!(app.selected_index, 0);
+    }
+
+    // ── Finding 2.6b: AppEvent::Quit on terminal close ────────────────────────
+
+    // These exercise the real `is_terminal_close` helper that `next_event` uses to
+    // decide between `AppEvent::Quit` and continuing — so a regression in that
+    // decision (the cause of the infinite-spin bug) is actually caught.
+
+    #[test]
+    fn test_is_terminal_close_none_is_quit() {
+        // None = EOF/SIGHUP → terminal closed → quit.
+        assert!(is_terminal_close(&None));
+    }
+
+    #[test]
+    fn test_is_terminal_close_err_is_quit() {
+        // Some(Err(_)) = unrecoverable read error → quit.
+        let err = Some(Err(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "hup",
+        )));
+        assert!(is_terminal_close(&err));
+    }
+
+    #[test]
+    fn test_is_terminal_close_ok_is_not_quit() {
+        // A real event must NOT be treated as a terminal close.
+        let evt = Some(Ok(crossterm::event::Event::FocusGained));
+        assert!(!is_terminal_close(&evt));
+    }
+
+    // ── Finding MEDIUM: click_row_to_project_index scroll offset math ─────────
+
+    #[test]
+    fn test_click_row_to_project_index_no_scroll() {
+        // With zero scroll offset, visual row == project index.
+        assert_eq!(click_row_to_project_index(0, 0, 5), Some(0));
+        assert_eq!(click_row_to_project_index(3, 0, 5), Some(3));
+        assert_eq!(click_row_to_project_index(4, 0, 5), Some(4));
+        assert_eq!(click_row_to_project_index(5, 0, 5), None); // out of range
+    }
+
+    #[test]
+    fn test_click_row_to_project_index_with_scroll() {
+        // Clicking visual row R with scroll offset S selects project R + S.
+        assert_eq!(click_row_to_project_index(0, 3, 10), Some(3));
+        assert_eq!(click_row_to_project_index(2, 3, 10), Some(5));
+        assert_eq!(click_row_to_project_index(6, 3, 10), Some(9));
+        assert_eq!(click_row_to_project_index(7, 3, 10), None); // 7+3=10 out of range
+    }
+
+    #[test]
+    fn test_click_row_to_project_index_out_of_range() {
+        // Any combination that would index past the end returns None.
+        assert_eq!(click_row_to_project_index(0, 0, 0), None);
+        assert_eq!(click_row_to_project_index(10, 5, 3), None);
+    }
+
+    #[test]
+    fn test_handle_mouse_click_with_scroll_offset() {
+        // Verify that handle_mouse uses the scroll offset stored in app.
+        let mut app = make_app(&["a", "b", "c", "d", "e"]);
+        app.tui_areas.log_panels = vec![];
+        // summary starts at y=10; row 12 → row_in_summary = 12 - 10 - 2 = 0
+        app.tui_areas.summary = ratatui::layout::Rect::new(0, 10, 80, 10);
+        app.table_scroll = 2; // user has scrolled the table 2 rows down
+
+        let click = MouseEvent {
+            kind: MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column: 5,
+            row: 12, // row_in_summary = 0
+            modifiers: KeyModifiers::NONE,
+        };
+        handle_mouse(&mut app, click);
+        // visual_row=0 + scroll=2 → project index 2 ("c")
+        assert_eq!(app.selected_index, 2);
     }
 }

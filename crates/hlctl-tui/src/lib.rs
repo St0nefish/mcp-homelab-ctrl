@@ -49,6 +49,14 @@ pub struct TuiConfig {
     pub tick_ms: u64,
     /// Percentage of terminal height to give to the log pane area.
     pub summary_height_pct: u16,
+    /// Scheduler concurrency cap (global semaphore capacity).
+    ///
+    /// Used to display "Slot X of N" correctly in the info popup — N is the
+    /// max-concurrent value the scheduler uses, not the number of projects.
+    /// Set to `0` to fall back to the project count (the old incorrect
+    /// behavior), which callers that don't know the cap can use as a safe
+    /// default.
+    pub concurrency_cap: usize,
 }
 
 impl Default for TuiConfig {
@@ -58,6 +66,7 @@ impl Default for TuiConfig {
             rows: 1,
             tick_ms: 100,
             summary_height_pct: 40,
+            concurrency_cap: 0, // 0 = fall back to project count in run_tui
         }
     }
 }
@@ -121,7 +130,15 @@ pub async fn run_tui(
     mut event_rx: mpsc::Receiver<RunEvent>,
     cfg: &TuiConfig,
 ) -> io::Result<RunOutcome> {
-    let concurrency = project_keys.len();
+    // Use the explicit scheduler concurrency cap when provided; fall back to
+    // the project count only if the caller didn't supply it (cap == 0).
+    // The project count is always wrong as the "N" in "Slot X of N" because
+    // the scheduler semaphore is sized by global_concurrency, not project count.
+    let concurrency = if cfg.concurrency_cap > 0 {
+        cfg.concurrency_cap
+    } else {
+        project_keys.len()
+    };
     let mut guard = TerminalGuard::setup()?;
 
     let mut app = App::new(
@@ -153,6 +170,11 @@ pub async fn run_tui(
             }
             event::AppEvent::Tick => {
                 // re-render on next loop iteration
+            }
+            // Terminal closed (EOF / SIGHUP) or unrecoverable input error.
+            // Break cleanly — TerminalGuard::drop() restores raw mode.
+            event::AppEvent::Quit => {
+                break;
             }
         }
 
