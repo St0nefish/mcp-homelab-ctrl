@@ -7,7 +7,7 @@ license     = "MIT OR Apache-2.0"
 publish     = ["gitea"]
 
 [dependencies]
-hlctl-compose = { path = "../hlctl-compose", version = "0.1.0" }
+hlctl-compose = { path = "../hlctl-compose", version = "0.1.0", registry = "gitea" }
 ratatui       = { workspace = true }
 crossterm     = { workspace = true }
 tokio         = { workspace = true }

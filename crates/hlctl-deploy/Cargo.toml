@@ -12,8 +12,8 @@ name = "hlctl-deploy"
 path = "src/bin/hlctl_deploy.rs"
 
 [dependencies]
-hlctl-core    = { path = "../hlctl-core",    version = "0.1.0" }
-hlctl-compose = { path = "../hlctl-compose", version = "0.1.0" }
+hlctl-core    = { path = "../hlctl-core",    version = "0.1.0", registry = "gitea" }
+hlctl-compose = { path = "../hlctl-compose", version = "0.1.0", registry = "gitea" }
 tokio         = { workspace = true }
 serde         = { workspace = true }
 serde_json    = { workspace = true }

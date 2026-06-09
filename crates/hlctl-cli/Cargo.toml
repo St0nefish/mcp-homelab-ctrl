@@ -11,9 +11,9 @@ name = "hlctl"
 path = "src/main.rs"
 
 [dependencies]
-hlctl-core    = { path = "../hlctl-core",    version = "0.1.0" }
-hlctl-compose = { path = "../hlctl-compose", version = "0.1.0" }
-hlctl-tui     = { path = "../hlctl-tui",     version = "0.1.0" }
+hlctl-core    = { path = "../hlctl-core",    version = "0.1.0", registry = "gitea" }
+hlctl-compose = { path = "../hlctl-compose", version = "0.1.0", registry = "gitea" }
+hlctl-tui     = { path = "../hlctl-tui",     version = "0.1.0", registry = "gitea" }
 clap          = { workspace = true, features = ["derive"] }
 anyhow        = { workspace = true }
 tokio         = { workspace = true, features = ["full"] }
