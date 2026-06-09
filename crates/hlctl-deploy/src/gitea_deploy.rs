@@ -591,6 +591,13 @@ impl HttpDeployGiteaClient {
         repo: &str,
         run_number: u64,
     ) -> Result<Option<ActionsRunStatus>, DeployError> {
+        // Validate owner and repo before interpolating into the URL.  These
+        // values originate from a remote meta.json and must be sanitised to
+        // prevent SSRF / path-injection attacks (e.g. "../admin" or
+        // "evil.host/path?inject=").
+        validate_identifier("owner", owner)?;
+        validate_identifier("repo", repo)?;
+
         let base_url = format!(
             "{}/api/v1/repos/{owner}/{repo}/actions/runs",
             self.config.base_url
@@ -968,6 +975,75 @@ mod tests {
             .expect("request should succeed")
             .expect("run #7 should be found at the lock's repo");
         assert!(status.is_active());
+    }
+
+    // ── Section 5.5: SSRF / path-injection guard on owner/repo from meta.json ──
+
+    /// A LockMeta-style owner containing "../" must be rejected before any HTTP
+    /// request is made (no mock registered — any outbound call would panic).
+    #[tokio::test]
+    async fn actions_run_status_rejects_dotdot_owner() {
+        let server = MockServer::start().await;
+        // No mock registered: the call must not reach the network.
+        let client = make_client(&server);
+        let err = client
+            .actions_run_status_impl("../admin", "legit-repo", 1)
+            .await
+            .expect_err("path-traversal owner must be rejected");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("owner"),
+            "error should identify 'owner'; got: {msg}"
+        );
+    }
+
+    /// A LockMeta-style repo containing a slash must be rejected before any HTTP
+    /// request is made.
+    #[tokio::test]
+    async fn actions_run_status_rejects_slash_in_repo() {
+        let server = MockServer::start().await;
+        let client = make_client(&server);
+        let err = client
+            .actions_run_status_impl("legit-owner", "evil/injected", 1)
+            .await
+            .expect_err("slash in repo must be rejected");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("repo"),
+            "error should identify 'repo'; got: {msg}"
+        );
+    }
+
+    /// A repo value containing an embedded null byte must be rejected.
+    #[tokio::test]
+    async fn actions_run_status_rejects_null_byte_in_repo() {
+        let server = MockServer::start().await;
+        let client = make_client(&server);
+        let err = client
+            .actions_run_status_impl("legit-owner", "repo\x00evil", 1)
+            .await
+            .expect_err("null-byte in repo must be rejected");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("repo"),
+            "error should identify 'repo'; got: {msg}"
+        );
+    }
+
+    /// An owner that encodes a host-change attempt via "@" must be rejected.
+    #[tokio::test]
+    async fn actions_run_status_rejects_at_sign_in_owner() {
+        let server = MockServer::start().await;
+        let client = make_client(&server);
+        let err = client
+            .actions_run_status_impl("user@evil.com", "repo", 1)
+            .await
+            .expect_err("@ in owner must be rejected");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("owner"),
+            "error should identify 'owner'; got: {msg}"
+        );
     }
 
     #[tokio::test]

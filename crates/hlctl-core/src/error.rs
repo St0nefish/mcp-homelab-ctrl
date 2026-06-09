@@ -53,6 +53,8 @@ pub enum HlError {
     ReasonRequired,
     #[error("schema: {field}: {message}")]
     Schema { field: String, message: String },
+    #[error("invalid_input: {message}")]
+    InvalidInput { message: String },
     #[error("unknown_node: {node}")]
     UnknownNode { node: String },
     #[error("ssh: {0}")]

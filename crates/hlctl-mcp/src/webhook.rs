@@ -9,8 +9,24 @@
 //! When `HL_DATA_WEBHOOK_SECRET` is **unset** at startup the route is still
 //! mounted but every request gets `503 Service Unavailable` — this prevents
 //! a silently unauthenticated endpoint when the operator forgets the secret.
+//!
+//! # Replay protection
+//! Each webhook delivery carries a unique `X-Gitea-Delivery` UUID assigned
+//! by Gitea.  The handler tracks recently-seen UUIDs in a bounded in-memory
+//! set (5-minute retention window).  A repeated delivery is acknowledged with
+//! 200 (idempotent) without running a second `git pull`.
+//!
+//! # Pull timeout
+//! `git pull` is wrapped in a 30-second `tokio::time::timeout`.  If the pull
+//! stalls the write lock is released immediately and the handler returns 503
+//! so Gitea retries later, preventing the MCP read side from blocking.
 
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 
 use axum::{
     body::Bytes,
@@ -23,6 +39,15 @@ use sha2::Sha256;
 use tracing::{error, info, warn};
 
 use hlctl_core::git::GitRepo;
+
+/// How long a delivery UUID is retained in the seen-set before being pruned.
+const DELIVERY_WINDOW: Duration = Duration::from_secs(300);
+
+/// Maximum number of delivery UUIDs retained in memory at once.
+const MAX_DELIVERY_CACHE: usize = 512;
+
+/// Timeout for the `git pull` subprocess before the write lock is released.
+const PULL_TIMEOUT: Duration = Duration::from_secs(30);
 
 // ---------------------------------------------------------------------------
 // State
@@ -39,6 +64,28 @@ pub struct WebhookState {
     pub target_branch: String,
     /// Shared RwLock — write-guard taken during `git pull`.
     pub data_guard: Arc<tokio::sync::RwLock<()>>,
+    /// Replay-protection set: maps delivery UUID → arrival Instant.
+    /// Protected by a `std::sync::Mutex` (microsecond hold only; never across
+    /// an `.await` point).
+    pub seen_deliveries: Arc<Mutex<HashMap<String, Instant>>>,
+}
+
+impl WebhookState {
+    /// Create a new `WebhookState`, constructing the shared seen-deliveries set.
+    pub fn new(
+        secret: Option<Vec<u8>>,
+        data_root: PathBuf,
+        target_branch: String,
+        data_guard: Arc<tokio::sync::RwLock<()>>,
+    ) -> Self {
+        Self {
+            secret,
+            data_root,
+            target_branch,
+            data_guard,
+            seen_deliveries: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -54,6 +101,8 @@ pub enum WebhookDecision {
     Ignore(&'static str),
     /// Signature missing, invalid, or does not match.
     Unauthorized,
+    /// Valid delivery UUID already seen — idempotent success, skip pull.
+    AlreadySeen,
 }
 
 /// Pure function: verify the HMAC over `body`, inspect event + ref headers,
@@ -62,14 +111,21 @@ pub enum WebhookDecision {
 /// * `secret` — raw bytes of `HL_DATA_WEBHOOK_SECRET`
 /// * `signature_header` — value of `X-Gitea-Signature` (lowercase hex)
 /// * `event_header` — value of `X-Gitea-Event` (e.g. `"push"`, `"ping"`)
+/// * `delivery_header` — value of `X-Gitea-Delivery` UUID (for replay protection)
 /// * `target_branch` — branch name without `refs/heads/` prefix (e.g. `"master"`)
 /// * `body` — raw request body bytes (HMAC is computed over these)
+/// * `seen_deliveries` — mutable map of UUID → arrival time; pruned here
+/// * `now` — current instant (injectable for testing)
+#[allow(clippy::too_many_arguments)]
 pub fn verify_and_decide(
     secret: &[u8],
     signature_header: Option<&str>,
     event_header: Option<&str>,
+    delivery_header: Option<&str>,
     target_branch: &str,
     body: &[u8],
+    seen_deliveries: &mut HashMap<String, Instant>,
+    now: Instant,
 ) -> WebhookDecision {
     // 1. Signature must be present and hex-decodable.
     let sig_hex = match signature_header {
@@ -88,12 +144,33 @@ pub fn verify_and_decide(
         return WebhookDecision::Unauthorized;
     }
 
-    // 3. Only act on push events.
+    // 3. Replay check using X-Gitea-Delivery UUID.
+    //    Prune stale entries first (entries older than DELIVERY_WINDOW).
+    seen_deliveries.retain(|_, arrived| now.saturating_duration_since(*arrived) < DELIVERY_WINDOW);
+
+    if let Some(delivery_id) = delivery_header.filter(|d| !d.is_empty()) {
+        if seen_deliveries.contains_key(delivery_id) {
+            // Already processed this delivery — return idempotent success.
+            return WebhookDecision::AlreadySeen;
+        }
+        // Record the delivery.  Evict oldest if at cap.
+        if seen_deliveries.len() >= MAX_DELIVERY_CACHE
+            && let Some(oldest_key) = seen_deliveries
+                .iter()
+                .min_by_key(|(_, t)| *t)
+                .map(|(k, _)| k.clone())
+        {
+            seen_deliveries.remove(&oldest_key);
+        }
+        seen_deliveries.insert(delivery_id.to_string(), now);
+    }
+
+    // 4. Only act on push events.
     if event_header != Some("push") {
         return WebhookDecision::Ignore("non-push event");
     }
 
-    // 4. Parse the `ref` field from JSON and check branch.
+    // 5. Parse the `ref` field from JSON and check branch.
     let target_ref = format!("refs/heads/{target_branch}");
     let pushed_ref: Option<String> = serde_json::from_slice::<serde_json::Value>(body)
         .ok()
@@ -136,11 +213,40 @@ pub async fn handle(
         .get("x-gitea-signature")
         .and_then(|v| v.to_str().ok());
     let event = headers.get("x-gitea-event").and_then(|v| v.to_str().ok());
+    let delivery = headers
+        .get("x-gitea-delivery")
+        .and_then(|v| v.to_str().ok());
 
-    match verify_and_decide(&secret, sig, event, &state.target_branch, &body) {
+    let now = Instant::now();
+
+    // Acquire the delivery-cache lock briefly to call verify_and_decide.
+    let decision = {
+        let mut seen = state
+            .seen_deliveries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        verify_and_decide(
+            &secret,
+            sig,
+            event,
+            delivery,
+            &state.target_branch,
+            &body,
+            &mut seen,
+            now,
+        )
+        // Lock released here.
+    };
+
+    match decision {
         WebhookDecision::Unauthorized => {
             warn!("gitea webhook: unauthorized (bad/missing signature)");
             (StatusCode::UNAUTHORIZED, "unauthorized").into_response()
+        }
+
+        WebhookDecision::AlreadySeen => {
+            info!(delivery = ?delivery, "gitea webhook: duplicate delivery ignored (idempotent 200)");
+            (StatusCode::OK, "already processed").into_response()
         }
 
         WebhookDecision::Ignore(reason) => {
@@ -153,14 +259,25 @@ pub async fn handle(
             // Take write guard for the duration of the pull.
             let _guard = state.data_guard.write().await;
             let repo = GitRepo::new(&state.data_root);
-            match repo.pull().await {
-                Ok(()) => {
+
+            // Wrap the pull in a timeout so a stalled git process does not
+            // hold the write lock indefinitely (which would block all MCP reads).
+            match tokio::time::timeout(PULL_TIMEOUT, repo.pull()).await {
+                Ok(Ok(())) => {
                     info!("gitea webhook: git pull succeeded");
                     (StatusCode::OK, "pulled").into_response()
                 }
-                Err(e) => {
+                Ok(Err(e)) => {
                     error!(error = %e, "gitea webhook: git pull failed");
                     (StatusCode::INTERNAL_SERVER_ERROR, "git pull failed").into_response()
+                }
+                Err(_elapsed) => {
+                    error!(
+                        timeout_secs = PULL_TIMEOUT.as_secs(),
+                        "gitea webhook: git pull timed out — releasing write lock; Gitea will retry"
+                    );
+                    // Write lock released here (_guard dropped) so MCP reads resume.
+                    (StatusCode::SERVICE_UNAVAILABLE, "git pull timed out").into_response()
                 }
             }
         }
@@ -191,13 +308,33 @@ mod tests {
         format!(r#"{{"ref":"refs/heads/{branch}","commits":[]}}"#).into_bytes()
     }
 
+    /// Helper: call verify_and_decide with an empty seen-set and arbitrary now.
+    fn decide(
+        sig: Option<&str>,
+        event: Option<&str>,
+        delivery: Option<&str>,
+        body: &[u8],
+    ) -> WebhookDecision {
+        let mut seen = HashMap::new();
+        verify_and_decide(
+            SECRET,
+            sig,
+            event,
+            delivery,
+            BRANCH,
+            body,
+            &mut seen,
+            Instant::now(),
+        )
+    }
+
     // 1. Valid signature + push to target branch → Pull.
     #[test]
     fn valid_push_to_target_branch_returns_pull() {
         let body = push_body(BRANCH);
         let sig = make_sig(SECRET, &body);
         assert_eq!(
-            verify_and_decide(SECRET, Some(&sig), Some("push"), BRANCH, &body),
+            decide(Some(&sig), Some("push"), Some("uuid-001"), &body),
             WebhookDecision::Pull,
         );
     }
@@ -207,7 +344,7 @@ mod tests {
     fn valid_push_to_other_branch_returns_ignore() {
         let body = push_body("develop");
         let sig = make_sig(SECRET, &body);
-        let result = verify_and_decide(SECRET, Some(&sig), Some("push"), BRANCH, &body);
+        let result = decide(Some(&sig), Some("push"), Some("uuid-002"), &body);
         assert!(matches!(result, WebhookDecision::Ignore(_)));
     }
 
@@ -216,7 +353,7 @@ mod tests {
     fn non_push_event_returns_ignore() {
         let body = b"{}";
         let sig = make_sig(SECRET, body);
-        let result = verify_and_decide(SECRET, Some(&sig), Some("ping"), BRANCH, body);
+        let result = decide(Some(&sig), Some("ping"), Some("uuid-003"), body);
         assert!(matches!(result, WebhookDecision::Ignore(_)));
     }
 
@@ -227,7 +364,7 @@ mod tests {
         // Signature computed over different bytes.
         let sig = make_sig(SECRET, b"different body");
         assert_eq!(
-            verify_and_decide(SECRET, Some(&sig), Some("push"), BRANCH, &body),
+            decide(Some(&sig), Some("push"), Some("uuid-004"), &body),
             WebhookDecision::Unauthorized,
         );
     }
@@ -237,7 +374,12 @@ mod tests {
     fn garbage_signature_returns_unauthorized() {
         let body = push_body(BRANCH);
         assert_eq!(
-            verify_and_decide(SECRET, Some("notvalidhex!!!"), Some("push"), BRANCH, &body),
+            decide(
+                Some("notvalidhex!!!"),
+                Some("push"),
+                Some("uuid-005"),
+                &body
+            ),
             WebhookDecision::Unauthorized,
         );
     }
@@ -247,7 +389,7 @@ mod tests {
     fn missing_signature_returns_unauthorized() {
         let body = push_body(BRANCH);
         assert_eq!(
-            verify_and_decide(SECRET, None, Some("push"), BRANCH, &body),
+            decide(None, Some("push"), Some("uuid-006"), &body),
             WebhookDecision::Unauthorized,
         );
     }
@@ -257,11 +399,134 @@ mod tests {
     fn malformed_json_body_returns_ignore() {
         let body = b"not json at all {{{";
         let sig = make_sig(SECRET, body);
-        let result = verify_and_decide(SECRET, Some(&sig), Some("push"), BRANCH, body);
+        let result = decide(Some(&sig), Some("push"), Some("uuid-007"), body);
         // Must not panic; body is valid-sig push but unparseable.
         assert!(matches!(
             result,
             WebhookDecision::Ignore("unparseable payload")
         ));
+    }
+
+    // 8. Replaying the same delivery UUID → AlreadySeen (idempotent 200).
+    #[test]
+    fn replay_same_delivery_returns_already_seen() {
+        let body = push_body(BRANCH);
+        let sig = make_sig(SECRET, &body);
+        let delivery = "uuid-replay-test";
+        let now = Instant::now();
+
+        let mut seen = HashMap::new();
+
+        // First delivery → Pull.
+        let first = verify_and_decide(
+            SECRET,
+            Some(&sig),
+            Some("push"),
+            Some(delivery),
+            BRANCH,
+            &body,
+            &mut seen,
+            now,
+        );
+        assert_eq!(
+            first,
+            WebhookDecision::Pull,
+            "first delivery should be Pull"
+        );
+
+        // Replay of same delivery UUID → AlreadySeen.
+        let replay = verify_and_decide(
+            SECRET,
+            Some(&sig),
+            Some("push"),
+            Some(delivery),
+            BRANCH,
+            &body,
+            &mut seen,
+            now + Duration::from_secs(1),
+        );
+        assert_eq!(
+            replay,
+            WebhookDecision::AlreadySeen,
+            "replayed delivery UUID must be rejected idempotently"
+        );
+    }
+
+    // 9. A different delivery UUID is accepted even if another was just processed.
+    #[test]
+    fn different_delivery_uuid_accepted() {
+        let body = push_body(BRANCH);
+        let sig = make_sig(SECRET, &body);
+        let now = Instant::now();
+        let mut seen = HashMap::new();
+
+        let first = verify_and_decide(
+            SECRET,
+            Some(&sig),
+            Some("push"),
+            Some("uuid-first"),
+            BRANCH,
+            &body,
+            &mut seen,
+            now,
+        );
+        assert_eq!(first, WebhookDecision::Pull);
+
+        // Re-sign the same body (valid) with a NEW delivery UUID.
+        let second = verify_and_decide(
+            SECRET,
+            Some(&sig),
+            Some("push"),
+            Some("uuid-second"),
+            BRANCH,
+            &body,
+            &mut seen,
+            now + Duration::from_secs(1),
+        );
+        assert_eq!(
+            second,
+            WebhookDecision::Pull,
+            "a different delivery UUID must not be blocked by replay protection"
+        );
+    }
+
+    // 10. Delivery UUID expires after DELIVERY_WINDOW — re-delivery is accepted.
+    #[test]
+    fn delivery_uuid_expires_after_window() {
+        let body = push_body(BRANCH);
+        let sig = make_sig(SECRET, &body);
+        let delivery = "uuid-expiry-test";
+        let now = Instant::now();
+        let mut seen = HashMap::new();
+
+        // First delivery recorded at `now`.
+        verify_and_decide(
+            SECRET,
+            Some(&sig),
+            Some("push"),
+            Some(delivery),
+            BRANCH,
+            &body,
+            &mut seen,
+            now,
+        );
+
+        // Re-deliver after the retention window has elapsed.
+        let after_expiry = now + DELIVERY_WINDOW + Duration::from_secs(1);
+        let result = verify_and_decide(
+            SECRET,
+            Some(&sig),
+            Some("push"),
+            Some(delivery),
+            BRANCH,
+            &body,
+            &mut seen,
+            after_expiry,
+        );
+        assert_eq!(
+            result,
+            WebhookDecision::Pull,
+            "delivery UUID should be accepted again after retention window expires"
+        );
     }
 }

@@ -18,6 +18,7 @@ use std::{
 };
 
 use totp_rs::{Algorithm, Secret, TOTP};
+use zeroize::Zeroizing;
 
 use hlctl_core::HlError;
 
@@ -49,6 +50,27 @@ struct SessionWindow {
     cap_deadline: Instant,
 }
 
+/// Per-session brute-force throttle state.
+///
+/// Tracks consecutive failed OTP attempts.  After `BRUTE_FORCE_LIMIT`
+/// consecutive failures the session is locked for `BRUTE_FORCE_LOCKOUT`.
+struct AttemptState {
+    /// Number of consecutive failed attempts for this session/global key.
+    fail_count: u32,
+    /// When the lockout was imposed (if any).
+    locked_until: Option<Instant>,
+}
+
+/// Maximum consecutive OTP failures before a lockout is imposed.
+const BRUTE_FORCE_LIMIT: u32 = 10;
+/// How long a brute-force lockout lasts.
+const BRUTE_FORCE_LOCKOUT: Duration = Duration::from_secs(30);
+
+/// Maximum number of sessions retained in the `sessions` map before the
+/// oldest-by-open-time entries are evicted.  Protects against memory exhaustion
+/// from authenticated clients cycling session IDs.
+const MAX_SESSIONS: usize = 1_024;
+
 /// Write-gate: TOTP single-use verification + per-session sliding window.
 ///
 /// `None` in `HomelabServer::otp` (not this struct) represents "OTP disabled /
@@ -58,6 +80,11 @@ struct SessionWindow {
 /// Designed for use in an async context.  Both `Mutex` fields are held only
 /// for synchronous hash-table operations (microseconds) and are released before
 /// any `.await` point.
+///
+/// # Secret lifetime
+/// The TOTP secret bytes are held in a `Zeroizing<Vec<u8>>` wrapper which
+/// overwrites the memory on drop.  `totp_rs` with the `zeroize` feature also
+/// zeroes its internal copy of the secret bytes on drop.
 pub struct OtpGate {
     /// The TOTP verifier (SHA1, 6 digits, skew=1, step=30s).
     totp: TOTP,
@@ -69,6 +96,11 @@ pub struct OtpGate {
     consumed: Mutex<HashSet<String>>,
     /// Per-session write windows. Key: `mcp-session-id` header value.
     sessions: Mutex<HashMap<String, SessionWindow>>,
+    /// Per-session brute-force attempt tracking. Key: session-id or global key.
+    attempts: Mutex<HashMap<String, AttemptState>>,
+    /// Secret bytes kept for zeroize-on-drop; `totp` holds its own copy.
+    #[allow(dead_code)]
+    _secret_zeroize: Zeroizing<Vec<u8>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -92,6 +124,9 @@ impl OtpGate {
             .to_bytes()
             .map_err(|_| totp_rs::TotpUrlError::Secret("invalid base32 secret".to_string()))?;
 
+        // Keep a zeroizing copy of the raw secret bytes so they are wiped on drop.
+        let secret_zeroize = Zeroizing::new(secret_bytes.clone());
+
         // SHA1, 6 digits, skew=1 (±1 step), step=30s — standard TOTP /
         // matches 1Password and Google Authenticator defaults.
         // Without the `otpauth` feature, `TOTP::new` takes 5 arguments
@@ -104,6 +139,8 @@ impl OtpGate {
             absolute_cap: Duration::from_secs(absolute_cap_secs),
             consumed: Mutex::new(HashSet::new()),
             sessions: Mutex::new(HashMap::new()),
+            attempts: Mutex::new(HashMap::new()),
+            _secret_zeroize: secret_zeroize,
         })
     }
 
@@ -150,7 +187,7 @@ impl OtpGate {
     ///   flow which calls `record_write` after `scheduler.run().await`).
     pub fn record_write(&self, session_id: &str) {
         let now = Instant::now();
-        let mut sessions = self.sessions.lock().expect("sessions mutex poisoned");
+        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(w) = sessions.get_mut(session_id) {
             w.last_write = now;
         }
@@ -195,9 +232,13 @@ impl OtpGate {
         // Step 1: expire / prune the session window if either timer has fired.
         self.prune_session(session_id, now);
 
-        // Step 2: dispatch on (class, otp_present, window_open).
+        // Step 2: brute-force check (when an OTP is being supplied).
         let has_otp = !otp.is_empty();
+        if has_otp {
+            self.check_and_record_attempt(session_id, now, true)?;
+        }
 
+        // Step 3: dispatch on (class, otp_present, window_open).
         match class {
             OtpClass::Fresh => {
                 if !has_otp {
@@ -205,7 +246,9 @@ impl OtpGate {
                     return Err(HlError::WriteLocked);
                 }
                 // Verify and consume the OTP code.
-                self.verify_and_consume(otp, unix_now)?;
+                let result = self.verify_and_consume(otp, unix_now);
+                self.handle_attempt_result(session_id, result.is_ok(), now);
+                result?;
                 // On success: open a new window or refresh last_write of existing one.
                 self.open_or_refresh(session_id, now);
                 Ok(())
@@ -214,7 +257,9 @@ impl OtpGate {
             OtpClass::Window => {
                 if has_otp {
                     // Explicit OTP provided: verify and consume.
-                    self.verify_and_consume(otp, unix_now)?;
+                    let result = self.verify_and_consume(otp, unix_now);
+                    self.handle_attempt_result(session_id, result.is_ok(), now);
+                    result?;
                     // On success: open a new window or refresh last_write.
                     self.open_or_refresh(session_id, now);
                     Ok(())
@@ -223,7 +268,7 @@ impl OtpGate {
                     // A single lock acquisition atomically checks presence/expiry
                     // AND updates last_write, eliminating the TOCTOU window that
                     // would arise from two separate lock acquisitions.
-                    let mut sessions = self.sessions.lock().expect("sessions mutex poisoned");
+                    let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(w) = sessions.get_mut(session_id) {
                         w.last_write = now;
                         Ok(())
@@ -248,7 +293,7 @@ impl OtpGate {
     /// This accessor holds the `sessions` mutex for a synchronous hash-table
     /// lookup only — it is NOT held across any `.await` point.
     pub fn window_remaining(&self, session_id: &str, now: Instant) -> Option<Duration> {
-        let sessions = self.sessions.lock().expect("sessions mutex poisoned");
+        let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         let w = sessions.get(session_id)?;
 
         // Both expiry checks mirror `prune_session`.
@@ -269,7 +314,7 @@ impl OtpGate {
 
     /// Remove the session window if it has expired (absolute cap OR idle TTL).
     fn prune_session(&self, session_id: &str, now: Instant) {
-        let mut sessions = self.sessions.lock().expect("sessions mutex poisoned");
+        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(w) = sessions.get(session_id) {
             let idle_expired = now >= w.last_write + self.idle_ttl;
             let cap_expired = now >= w.cap_deadline;
@@ -283,12 +328,26 @@ impl OtpGate {
     ///
     /// Never resets `opened_at` or `cap_deadline` of an existing window —
     /// a valid OTP does not extend the absolute cap of an already-open window.
+    ///
+    /// Enforces `MAX_SESSIONS` by evicting the entry with the oldest
+    /// `opened_at` when the map would otherwise exceed the cap.
     fn open_or_refresh(&self, session_id: &str, now: Instant) {
-        let mut sessions = self.sessions.lock().expect("sessions mutex poisoned");
+        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(w) = sessions.get_mut(session_id) {
             // Window exists: only refresh idle timer.
             w.last_write = now;
         } else {
+            // Evict the oldest session if we are at the cap.
+            if sessions.len() >= MAX_SESSIONS {
+                // Find the key with the smallest opened_at (oldest entry).
+                if let Some(oldest_key) = sessions
+                    .iter()
+                    .min_by_key(|(_, w)| w.opened_at)
+                    .map(|(k, _)| k.clone())
+                {
+                    sessions.remove(&oldest_key);
+                }
+            }
             // No window: create one.
             sessions.insert(
                 session_id.to_string(),
@@ -298,6 +357,51 @@ impl OtpGate {
                     cap_deadline: now + self.absolute_cap,
                 },
             );
+        }
+    }
+
+    /// Check brute-force state for a session before a verification attempt.
+    ///
+    /// Returns `Err(HlError::InvalidOtp)` (encoded as a locked state) if the
+    /// session is currently in a lockout window.  The `is_attempt` parameter
+    /// signals that a new verification is being attempted; the actual
+    /// success/failure recording happens via [`handle_attempt_result`].
+    fn check_and_record_attempt(
+        &self,
+        session_id: &str,
+        now: Instant,
+        _is_attempt: bool,
+    ) -> Result<(), HlError> {
+        let attempts = self.attempts.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(state) = attempts.get(session_id)
+            && state.locked_until.is_some_and(|until| now < until)
+        {
+            return Err(HlError::InvalidOtp);
+        }
+        Ok(())
+    }
+
+    /// Record the result of an OTP verification attempt.
+    ///
+    /// On failure: increments the fail counter; imposes a lockout once the
+    /// counter reaches `BRUTE_FORCE_LIMIT`.
+    /// On success: resets the fail counter for the session.
+    fn handle_attempt_result(&self, session_id: &str, success: bool, now: Instant) {
+        let mut attempts = self.attempts.lock().unwrap_or_else(|e| e.into_inner());
+        if success {
+            attempts.remove(session_id);
+        } else {
+            let state = attempts
+                .entry(session_id.to_string())
+                .or_insert(AttemptState {
+                    fail_count: 0,
+                    locked_until: None,
+                });
+            state.fail_count += 1;
+            if state.fail_count >= BRUTE_FORCE_LIMIT {
+                state.locked_until = Some(now + BRUTE_FORCE_LOCKOUT);
+                state.fail_count = 0;
+            }
         }
     }
 
@@ -327,7 +431,7 @@ impl OtpGate {
         let key = format!("{now_step}/{otp}");
 
         // 3. Lock consumed-set, prune stale entries, check for replay.
-        let mut consumed = self.consumed.lock().expect("consumed mutex poisoned");
+        let mut consumed = self.consumed.lock().unwrap_or_else(|e| e.into_inner());
 
         // Prune entries older than the ±1 skew window (now_step - 2 and older).
         let cutoff = now_step.saturating_sub(2);
@@ -814,6 +918,156 @@ mod tests {
         assert!(
             matches!(result, Err(HlError::InvalidOtp)),
             "cross-step replay must be rejected; got: {result:?}"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Test 15: sessions map is bounded at MAX_SESSIONS — oldest entry evicted
+    // -----------------------------------------------------------------------
+    #[test]
+    fn sessions_map_bounded_evicts_oldest() {
+        let gate = make_gate(300, 1800);
+        let base_unix: u64 = 1_700_000_000;
+
+        // Fill the map to capacity, each using a fresh OTP code.
+        // We advance unix_now by one TOTP step (30s) per session to get fresh codes.
+        for i in 0..MAX_SESSIONS {
+            let unix_now = base_unix + (i as u64) * 30 + 1;
+            // Each step must be distinct enough for a new code.
+            let otp = gate.totp.generate(unix_now);
+            let session_id = format!("sess-fill-{i}");
+            let now = Instant::now();
+            // Use check_or_open_at so it goes through the normal path.
+            // Errors here are acceptable — the session still occupies a slot.
+            let _ = gate.check_or_open_at(&session_id, OtpClass::Window, &otp, now, unix_now);
+        }
+
+        // Verify the map did not exceed the cap.
+        {
+            let sessions = gate.sessions.lock().unwrap();
+            assert!(
+                sessions.len() <= MAX_SESSIONS,
+                "sessions map must not exceed MAX_SESSIONS; got {}",
+                sessions.len()
+            );
+        }
+
+        // Adding one more session should still succeed (evicts oldest).
+        let extra_unix = base_unix + (MAX_SESSIONS as u64 + 1) * 30 + 1;
+        let extra_otp = gate.totp.generate(extra_unix);
+        let now = Instant::now();
+        let _ = gate.check_or_open_at("sess-extra", OtpClass::Window, &extra_otp, now, extra_unix);
+
+        let sessions = gate.sessions.lock().unwrap();
+        assert!(
+            sessions.len() <= MAX_SESSIONS,
+            "sessions map must not exceed MAX_SESSIONS after extra insert; got {}",
+            sessions.len()
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Test 16: brute-force throttle — 10 failures impose lockout on 11th
+    // -----------------------------------------------------------------------
+    #[test]
+    fn brute_force_throttle_imposes_lockout() {
+        let gate = make_gate(300, 1800);
+        let unix_now: u64 = 1_700_001_000;
+        let now = Instant::now();
+
+        // Submit BRUTE_FORCE_LIMIT wrong OTPs for the same session.
+        for i in 0..BRUTE_FORCE_LIMIT {
+            let result = gate.check_or_open_at(
+                "sess-bf",
+                OtpClass::Window,
+                "000000", // always-wrong code
+                now + Duration::from_millis(i as u64),
+                unix_now + i as u64,
+            );
+            assert!(
+                matches!(result, Err(HlError::InvalidOtp)),
+                "attempt {i} should return InvalidOtp (wrong code)"
+            );
+        }
+
+        // The 11th attempt — even with a correct code — must be blocked by the lockout.
+        let correct_otp = code_at(&gate, unix_now + BRUTE_FORCE_LIMIT as u64);
+        let lockout_result = gate.check_or_open_at(
+            "sess-bf",
+            OtpClass::Window,
+            &correct_otp,
+            now + Duration::from_millis(BRUTE_FORCE_LIMIT as u64),
+            unix_now + BRUTE_FORCE_LIMIT as u64,
+        );
+        assert!(
+            matches!(lockout_result, Err(HlError::InvalidOtp)),
+            "11th attempt must be blocked by lockout even with correct OTP; got: {lockout_result:?}"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Test 17: brute-force throttle resets after lockout period
+    // -----------------------------------------------------------------------
+    #[test]
+    fn brute_force_lockout_expires() {
+        let gate = make_gate(300, 1800);
+        let unix_now: u64 = 1_700_002_000;
+        let now = Instant::now();
+
+        // Trigger lockout.
+        for i in 0..BRUTE_FORCE_LIMIT {
+            let _ = gate.check_or_open_at(
+                "sess-bf-exp",
+                OtpClass::Window,
+                "000000",
+                now + Duration::from_millis(i as u64),
+                unix_now + i as u64,
+            );
+        }
+
+        // Advance time past the lockout period.
+        let now_after_lockout = now + BRUTE_FORCE_LOCKOUT + Duration::from_secs(1);
+        let unix_after = unix_now + BRUTE_FORCE_LOCKOUT.as_secs() + 1;
+        let correct_otp = code_at(&gate, unix_after);
+
+        let result = gate.check_or_open_at(
+            "sess-bf-exp",
+            OtpClass::Window,
+            &correct_otp,
+            now_after_lockout,
+            unix_after,
+        );
+        assert!(
+            result.is_ok(),
+            "valid OTP after lockout expiry should succeed; got: {result:?}"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Test 18: session isolation — window for A does not affect B
+    // -----------------------------------------------------------------------
+    #[test]
+    fn session_isolation() {
+        let gate = make_gate(300, 1800);
+        let now = Instant::now();
+        let unix_now: u64 = 1_700_003_000;
+        let otp_a = code_at(&gate, unix_now);
+
+        // Open window for session A.
+        gate.check_or_open_at("sess-A", OtpClass::Window, &otp_a, now, unix_now)
+            .expect("session A window open should succeed");
+
+        // Session B with empty OTP must get WriteLocked — it must NOT ride A's window.
+        let result_b = gate.check_or_open_at(
+            "sess-B",
+            OtpClass::Window,
+            "",
+            now + Duration::from_secs(1),
+            unix_now + 1,
+        );
+        assert!(
+            matches!(result_b, Err(HlError::WriteLocked)),
+            "session B must not ride session A's window; got: {result_b:?}"
         );
     }
 }

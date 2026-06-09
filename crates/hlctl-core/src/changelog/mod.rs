@@ -346,6 +346,16 @@ pub fn changelog_show(cfg: &Config, slug_or_substr: &str) -> Result<String> {
     // Normalise: strip a trailing ".md" from the argument for comparison.
     let query = slug_or_substr.strip_suffix(".md").unwrap_or(slug_or_substr);
 
+    // Security: reject queries containing path separators or ".." components
+    // to prevent traversal outside changes_dir (finding 2.12).
+    if query.contains('/') || query.contains('\\') || query.split('/').any(|c| c == "..") {
+        return Err(HlError::InvalidInput {
+            message: format!(
+                "changelog query contains disallowed path characters: '{slug_or_substr}'"
+            ),
+        });
+    }
+
     // Direct lookup first.
     let direct = changes_dir.join(format!("{query}.md"));
     if direct.is_file() {
@@ -759,6 +769,89 @@ nodes:
         let cfg = Config::with_data_root(tmp.path());
         let err = changelog_show(&cfg, "nonexistent").expect_err("should fail");
         matches!(err, HlError::NotFound { .. });
+    }
+
+    // ── changelog_show path-traversal security tests (finding 2.12) ──────────
+
+    #[test]
+    fn show_rejects_dotdot_slash_traversal() {
+        let tmp = tempfile::tempdir().unwrap();
+        // Create the secrets file that traversal would reach.
+        let secrets_dir = tmp.path().join("secrets");
+        std::fs::create_dir_all(&secrets_dir).unwrap();
+        std::fs::write(secrets_dir.join("token.md"), "supersecret").unwrap();
+        // Create a valid changes/ dir so the function doesn't bail on dir-not-found.
+        std::fs::create_dir_all(tmp.path().join("changes")).unwrap();
+
+        let cfg = Config::with_data_root(tmp.path());
+        let err =
+            changelog_show(&cfg, "../secrets/token").expect_err("traversal query must return Err");
+        assert!(
+            matches!(err, HlError::InvalidInput { .. }),
+            "expected InvalidInput, got: {err}"
+        );
+        // Verify the error message is descriptive.
+        assert!(
+            err.to_string().contains("disallowed path characters"),
+            "error message should mention disallowed path characters: {err}"
+        );
+    }
+
+    #[test]
+    fn show_rejects_bare_dotdot() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("changes")).unwrap();
+
+        let cfg = Config::with_data_root(tmp.path());
+        let err = changelog_show(&cfg, "..").expect_err("bare '..' query must return Err");
+        assert!(
+            matches!(err, HlError::InvalidInput { .. }),
+            "expected InvalidInput, got: {err}"
+        );
+    }
+
+    #[test]
+    fn show_rejects_backslash_traversal() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("changes")).unwrap();
+
+        let cfg = Config::with_data_root(tmp.path());
+        let err = changelog_show(&cfg, "..\\secrets\\token")
+            .expect_err("backslash traversal must return Err");
+        assert!(
+            matches!(err, HlError::InvalidInput { .. }),
+            "expected InvalidInput, got: {err}"
+        );
+    }
+
+    #[test]
+    fn show_rejects_slash_in_query() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("changes")).unwrap();
+
+        let cfg = Config::with_data_root(tmp.path());
+        let err = changelog_show(&cfg, "subdir/entry").expect_err("query with '/' must return Err");
+        assert!(
+            matches!(err, HlError::InvalidInput { .. }),
+            "expected InvalidInput, got: {err}"
+        );
+    }
+
+    #[test]
+    fn show_traversal_does_not_read_secrets_file() {
+        // Belt-and-suspenders: even if the guard were somehow bypassed, verify
+        // the error path is taken and the content "supersecret" is never returned.
+        let tmp = tempfile::tempdir().unwrap();
+        let secrets_dir = tmp.path().join("secrets");
+        std::fs::create_dir_all(&secrets_dir).unwrap();
+        std::fs::write(secrets_dir.join("token.md"), "supersecret").unwrap();
+        std::fs::create_dir_all(tmp.path().join("changes")).unwrap();
+
+        let cfg = Config::with_data_root(tmp.path());
+        match changelog_show(&cfg, "../secrets/token") {
+            Err(_) => {} // expected
+            Ok(content) => panic!("must not succeed; got content: {content}"),
+        }
     }
 
     #[test]

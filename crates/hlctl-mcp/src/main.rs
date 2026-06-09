@@ -215,6 +215,10 @@ fn err_json(e: &HlError) -> Value {
             "error": "compose",
             "message": msg,
         }),
+        HlError::InvalidInput { message } => json!({
+            "error": "invalid_input",
+            "message": message,
+        }),
     }
 }
 
@@ -344,6 +348,10 @@ struct ChangelogAddParams_ {
     /// Override entry date YYYY-MM-DD (optional, defaults to today).
     #[serde(default)]
     date: Option<String>,
+    /// OTP code (required — this tool performs a git write operation).
+    /// Mirrors the OTP gate used by `homelab_compose`.
+    #[serde(default)]
+    otp: String,
 }
 
 // ---------------------------------------------------------------------------
@@ -636,14 +644,22 @@ impl HomelabServer {
         };
 
         // Extract per-session key from the mcp-session-id header.
-        // Empty-string key is safe: it is isolated from named session keys and
-        // represents a misconfigured client (no session header), not a bypass.
-        let session_id: String = parts
+        //
+        // A missing or empty mcp-session-id is REJECTED with WriteLocked.
+        // Allowing "" as a session key would collapse all sessionless clients
+        // into one shared OTP window, letting client B ride client A's auth
+        // by sending an empty OTP (finding 2.24).
+        let session_id: String = match parts
             .headers
             .get("mcp-session-id")
             .and_then(|v: &http::header::HeaderValue| v.to_str().ok())
-            .unwrap_or("")
-            .to_string();
+            .filter(|s| !s.is_empty())
+        {
+            Some(id) => id.to_string(),
+            None => {
+                return Json(ToolOutput::err(&HlError::WriteLocked));
+            }
+        };
 
         if let Err(e) = gate.check_or_open(&session_id, op_class(&p.operation), &p.otp) {
             return Json(ToolOutput::err(&e));
@@ -861,12 +877,42 @@ impl HomelabServer {
 
     #[tool(
         name = "homelab_changelog_add",
-        description = "Write and land a new changelog entry via a Gitea PR. Requires GITEA_* env vars."
+        description = "Write and land a new changelog entry via a Gitea PR. Requires GITEA_* env vars \
+                       and an OTP code from HOMELAB_MCP_OTP_SECRET (this tool performs a git write operation)."
     )]
     async fn homelab_changelog_add(
         &self,
         Parameters(p): Parameters<ChangelogAddParams_>,
+        Extension(parts): Extension<http::request::Parts>,
     ) -> Json<ToolOutput> {
+        // ---- OTP gate (mirrors homelab_compose) ----
+        //
+        // changelog_add performs git checkout/commit/push + Gitea PR, so it is
+        // a write operation that MUST be OTP-gated (finding 2.5).
+        let gate = match &self.otp {
+            Some(g) => g.clone(),
+            None => return Json(ToolOutput::err(&HlError::WriteLocked)),
+        };
+
+        // Reject missing/empty session id to prevent shared-window collapse (2.24).
+        let session_id: String = match parts
+            .headers
+            .get("mcp-session-id")
+            .and_then(|v: &http::header::HeaderValue| v.to_str().ok())
+            .filter(|s| !s.is_empty())
+        {
+            Some(id) => id.to_string(),
+            None => {
+                return Json(ToolOutput::err(&HlError::WriteLocked));
+            }
+        };
+
+        // changelog_add is always a Fresh-class operation: it requires an
+        // explicit OTP every time (cannot ride a window silently).
+        if let Err(e) = gate.check_or_open(&session_id, OtpClass::Fresh, &p.otp) {
+            return Json(ToolOutput::err(&e));
+        }
+
         // `require_gitea` and `HttpGiteaClient::new` read only config — they do
         // not touch the working tree, so they run outside the guard.
         let gitea_cfg = match self.cfg.require_gitea() {
@@ -910,9 +956,13 @@ impl HomelabServer {
         }; // _guard dropped here — PR landing is lock-free
 
         match changelog_land(&gitea_client, staged).await {
-            Ok(v) => Json(ToolOutput::ok(
-                serde_json::to_value(v).unwrap_or_else(|_| json!({})),
-            )),
+            Ok(v) => {
+                // Record the write so the idle window slides correctly.
+                gate.record_write(&session_id);
+                Json(ToolOutput::ok(
+                    serde_json::to_value(v).unwrap_or_else(|_| json!({})),
+                ))
+            }
             Err(e) => Json(ToolOutput::err(&e)),
         }
     }
@@ -1024,13 +1074,33 @@ async fn main() -> anyhow::Result<()> {
     }
 
     // Bind address: MCP_BIND overrides, otherwise §9 loopback/any logic.
-    let bind_addr = std::env::var("MCP_BIND").unwrap_or_else(|_| {
-        if token.is_some() {
-            "0.0.0.0:8080".to_string()
-        } else {
-            "127.0.0.1:8080".to_string()
+    //
+    // Safety: if `MCP_BIND` overrides the bind address to a non-loopback
+    // address but no token is configured, the server would be world-exposed
+    // with no authentication.  Refuse to start in that configuration.
+    let bind_addr = match std::env::var("MCP_BIND") {
+        Ok(addr) => {
+            // Validate that a non-loopback bind address requires a token.
+            if token.is_none() {
+                let is_loopback = addr.starts_with("127.") || addr.starts_with("[::1]");
+                if !is_loopback {
+                    anyhow::bail!(
+                        "MCP_BIND={addr:?} is a non-loopback address but HOMELAB_MCP_TOKEN is \
+                         not set. Refusing to start a token-less server on a non-loopback \
+                         interface. Set HOMELAB_MCP_TOKEN or change MCP_BIND to 127.0.0.1."
+                    );
+                }
+            }
+            addr
         }
-    });
+        Err(_) => {
+            if token.is_some() {
+                "0.0.0.0:8080".to_string()
+            } else {
+                "127.0.0.1:8080".to_string()
+            }
+        }
+    };
 
     // OTP gate — fail-closed if secret unset or invalid.
     let otp_secret = std::env::var("HOMELAB_MCP_OTP_SECRET")
@@ -1084,12 +1154,12 @@ async fn main() -> anyhow::Result<()> {
     let webhook_branch =
         std::env::var("HL_DATA_WEBHOOK_BRANCH").unwrap_or_else(|_| "master".to_string());
 
-    let webhook_state = webhook::WebhookState {
-        secret: webhook_secret.map(|s| s.into_bytes()),
-        data_root: server.cfg.data_root.clone(),
-        target_branch: webhook_branch,
-        data_guard: Arc::clone(&server.data_guard),
-    };
+    let webhook_state = webhook::WebhookState::new(
+        webhook_secret.map(|s| s.into_bytes()),
+        server.cfg.data_root.clone(),
+        webhook_branch,
+        Arc::clone(&server.data_guard),
+    );
 
     // Count registered tools for logging.
     let tool_count = HomelabServer::tool_router().list_all().len();
