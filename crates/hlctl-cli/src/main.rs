@@ -32,7 +32,8 @@ use hlctl_core::git::GitRepo;
 use hlctl_core::gitea::HttpGiteaClient;
 use hlctl_core::inventory::Inventory;
 use hlctl_core::logs::logs;
-use hlctl_core::ssh::SystemSshRunner;
+use hlctl_core::ssh::OpenSshRunner;
+use hlctl_core::ssh_pool::SessionPool;
 use hlctl_tui::{TuiConfig, run_tui};
 
 use compose_ops::{
@@ -269,7 +270,7 @@ async fn main() -> Result<()> {
 
     let cfg = Config::from_env().context("failed to load configuration from environment")?;
     let inv = Inventory::load(&cfg.inventory_path()).context("failed to load node inventory")?;
-    let runner = SystemSshRunner::new(cfg.ssh_opts());
+    let runner = OpenSshRunner::new(SessionPool::new(cfg.ssh_opts()));
 
     match cli.command {
         Cmd::Nodes { node, enabled_only } => {
@@ -448,7 +449,7 @@ async fn main() -> Result<()> {
                 .context("invalid target selection")?;
 
             // Wrap runner in Arc — scheduler, checker need Arc<dyn SshRunner>.
-            let runner = Arc::new(SystemSshRunner::new(cfg.ssh_opts()));
+            let runner = Arc::new(OpenSshRunner::new(SessionPool::new(cfg.ssh_opts())));
 
             run_compose_cmd(
                 runner,
@@ -479,7 +480,7 @@ async fn main() -> Result<()> {
 /// to keep `main` readable.
 #[allow(clippy::too_many_arguments)]
 async fn run_compose_cmd(
-    runner: Arc<SystemSshRunner>,
+    runner: Arc<OpenSshRunner>,
     inv: &Inventory,
     cfg: &Config,
     op: ComposeOp,

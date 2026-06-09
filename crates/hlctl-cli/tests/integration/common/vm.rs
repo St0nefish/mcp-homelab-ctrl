@@ -4,7 +4,7 @@
 //! once per test binary run, not once per test.  All tests call `vm_node()`
 //! and get the same `&'static VmNode`.
 //!
-//! Also provides `runner()` — a `SystemSshRunner` wired to the VM's port and
+//! Also provides `runner()` — an `OpenSshRunner` wired to the VM's port and
 //! identity key — for driving hlctl-compose engine calls in tests.
 
 use std::path::PathBuf;
@@ -13,7 +13,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use hlctl_compose::model::ComposeTarget;
-use hlctl_core::ssh::{SshOpts, SshRunner, SystemSshRunner};
+use hlctl_core::ssh::{OpenSshRunner, SshOpts, SshRunner};
+use hlctl_core::ssh_pool::SessionPool;
 
 use super::ssh;
 
@@ -67,8 +68,8 @@ pub fn vm_node() -> &'static VmNode {
             ssh_key_path,
         };
 
-        // The engine's SystemSshRunner uses accept-new against the real known_hosts.
-        // A re-imaged VM reusing this host:port would present a new key that accept-new
+        // The engine's OpenSshRunner uses KnownHosts::Add against the real known_hosts.
+        // A re-imaged VM reusing this host:port would present a new key that Add
         // will NOT override, breaking every engine test. Drop any stale entry so the
         // current key is re-learned. (The raw ssh() helper uses /dev/null and is immune.)
         let _ = std::process::Command::new("ssh-keygen")
@@ -154,7 +155,7 @@ fn validate_infrastructure(vm: &VmNode) {
 // Engine runner factory
 // ---------------------------------------------------------------------------
 
-/// Build a `SystemSshRunner` pre-configured for the test VM.
+/// Build an `OpenSshRunner` pre-configured for the test VM.
 ///
 /// This is what integration tests use to drive `hlctl-compose` against the VM —
 /// it uses the VM's SSH port and identity key so the engine under test reaches
@@ -166,14 +167,15 @@ fn validate_infrastructure(vm: &VmNode) {
 /// let result = run_compose_streaming(&*run, &target, ComposeCmd::Up, tx).await;
 /// ```
 pub fn runner(vm: &VmNode) -> Arc<dyn SshRunner> {
-    Arc::new(SystemSshRunner::new(SshOpts {
+    let pool = SessionPool::new(SshOpts {
         port: Some(vm.port),
         identity_file: Some(vm.ssh_key_path.clone()),
         strict_host_checking: false,
         // Use defaults for timeouts / keepalive / control-persist; the
         // individual test run is short-lived so the defaults are fine.
         ..Default::default()
-    }))
+    });
+    Arc::new(OpenSshRunner::new(pool))
 }
 
 // ---------------------------------------------------------------------------

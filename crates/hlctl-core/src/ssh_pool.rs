@@ -67,10 +67,8 @@ pub struct SessionPool {
 impl SessionPool {
     /// Create a new, empty session pool backed by `opts`.
     ///
-    /// The control socket directory is set to `/tmp/homelab-ctl-ssh-<pid>`
-    /// (mode 0700) which is the same convention used by [`SystemSshRunner`].
-    ///
-    /// [`SystemSshRunner`]: crate::ssh::SystemSshRunner
+    /// The control socket directory is set to `/tmp/homelab-ctl-mux-<pid>`
+    /// (mode 0700, created best-effort).
     pub fn new(opts: SshOpts) -> Arc<Self> {
         let pid = std::process::id();
         let control_dir = std::path::PathBuf::from(format!("/tmp/homelab-ctl-mux-{pid}"));

@@ -212,7 +212,7 @@ pub async fn run_compose_streaming(
     // (non-zero exit ≠ 255) from connection failures (exit 255 / spawn error).
     match ssh_result {
         Ok(out) => {
-            // Clean exit (exit_code == 0 is the only Ok path from classify_exit).
+            // Clean exit (exit_code == 0 is the only Ok path from classify_output).
             Ok(ComposeResult {
                 key: target.key.clone(),
                 node: target.node.clone(),
@@ -562,8 +562,8 @@ mod tests {
     }
 
     // 5b. Test with exit_code != 0 also via Ok(SshOutput{exit_code:N}) path
-    // NOTE: MockSshRunner → classify_exit maps Ok(SshOutput) only for exit_code==0
-    // (all other codes come back as Err from classify_exit inside run_remote).
+    // NOTE: MockSshRunner → classify_output maps Ok(SshOutput) only for exit_code==0
+    // (all other codes come back as Err from classify_output inside run_remote).
     // This test validates the Err(SshError::RemoteExit) recovery path with code:2.
     #[tokio::test]
     async fn test_nonzero_exit_code_2_returns_ok_result() {

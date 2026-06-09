@@ -56,7 +56,8 @@ use hlctl_core::{
     gitea::HttpGiteaClient,
     inventory::Inventory,
     logs::logs,
-    ssh::{SshRunner, SystemSshRunner},
+    ssh::{OpenSshRunner, SshRunner},
+    ssh_pool::SessionPool,
 };
 
 use hlctl_compose::{
@@ -108,7 +109,7 @@ impl ToolOutput {
 /// Shared state carried by every tool handler.
 ///
 /// `Config` is cheaply cloneable (Arc-wrapped strings / PathBufs).
-/// `SystemSshRunner` holds only ssh option data, also cheap to clone.
+/// `OpenSshRunner` wraps `Arc<SessionPool>` — cheap to clone (Arc clone only).
 /// The struct itself must be `Clone` because rmcp clones the service struct
 /// for each request.
 ///
@@ -118,7 +119,7 @@ impl ToolOutput {
 #[derive(Clone)]
 struct HomelabServer {
     cfg: Arc<Config>,
-    runner: Arc<SystemSshRunner>,
+    runner: Arc<OpenSshRunner>,
     /// Protects concurrent access to the `data_root` working tree.
     data_guard: Arc<tokio::sync::RwLock<()>>,
     /// OTP write-gate. `None` = secret not configured → fail-closed (WriteLocked).
@@ -129,7 +130,8 @@ struct HomelabServer {
 
 impl HomelabServer {
     fn new(cfg: Config, otp: Option<Arc<OtpGate>>, scheduler: Arc<Scheduler>) -> Self {
-        let runner = SystemSshRunner::new(cfg.ssh_opts());
+        let pool = SessionPool::new(cfg.ssh_opts());
+        let runner = OpenSshRunner::new(pool);
         Self {
             cfg: Arc::new(cfg),
             runner: Arc::new(runner),

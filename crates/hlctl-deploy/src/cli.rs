@@ -9,7 +9,8 @@ use std::sync::Arc;
 use clap::{ArgAction, Parser, Subcommand};
 use hlctl_core::lock::{LockMeta, deploy_lock_path};
 use hlctl_core::remote_cmd::RemoteCmd;
-use hlctl_core::ssh::{SshOpts, SystemSshRunner};
+use hlctl_core::ssh::{OpenSshRunner, SshOpts};
+use hlctl_core::ssh_pool::SessionPool;
 
 use crate::deployment::{Deployer, validate_identifier};
 use crate::error::DeployError;
@@ -341,7 +342,7 @@ fn discover_projects(root: &std::path::Path, node: &str) -> Vec<String> {
     projects
 }
 
-/// Build a `SystemSshRunner` from SSH connection parameters.
+/// Build an `OpenSshRunner` from SSH connection parameters.
 ///
 /// `host` and `user` are not stored in `SshOpts`; they are passed to
 /// `runner.run_remote` at call time.  Only the transport-level options
@@ -352,13 +353,14 @@ fn build_runner(
     port: Option<u16>,
     identity_file: Option<PathBuf>,
     strict_host_checking: bool,
-) -> Arc<SystemSshRunner> {
-    Arc::new(SystemSshRunner::new(SshOpts {
+) -> Arc<OpenSshRunner> {
+    let pool = SessionPool::new(SshOpts {
         port,
         identity_file,
         strict_host_checking,
         ..Default::default()
-    }))
+    });
+    Arc::new(OpenSshRunner::new(pool))
 }
 
 /// Load node + project configs and build a runner.
@@ -372,7 +374,7 @@ fn load_node_project(
     port_override: Option<u16>,
 ) -> Result<
     (
-        Arc<SystemSshRunner>,
+        Arc<OpenSshRunner>,
         String,
         String,
         crate::config::NodeConfig,

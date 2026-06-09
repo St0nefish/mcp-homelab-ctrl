@@ -60,15 +60,13 @@ impl SshPush {
 
     /// Rsync `src` to `dst` on the remote host.
     ///
-    /// Spawns a local `rsync` process using a standalone `-e ssh` string built
-    /// from `host`/`user`/`port`/`identity_file`/`strict_host_checking`.
+    /// Spawns a local `rsync` process.  When the runner has an active
+    /// ControlMaster socket for this `(user, host)`, rsync reuses it via
+    /// `-o ControlMaster=no -o ControlPath=<socket>` (no fresh TCP connection).
+    /// When no socket is available (mock runner, or no session established yet),
+    /// falls back to the standalone `-e ssh` transport with its own keepalive
+    /// options.
     ///
-    /// Note on ControlMaster: the `SshRunner`'s ControlMaster socket is not
-    /// accessible from this layer, so rsync uses a standalone SSH transport
-    /// instead.  When `SystemSshRunner` opens its own multiplexed connection for
-    /// `run_remote` calls, rsync's separate `ssh` invocation will negotiate
-    /// a fresh connection.  Connection-sharing via ControlMaster could be added
-    /// in a later wave by exposing the socket path through `SshRunner`.
     /// Heartbeat progress is applied by the caller (deployment.rs), not inside `rsync`.
     #[allow(clippy::too_many_arguments)]
     pub async fn rsync(
@@ -88,6 +86,9 @@ impl SshPush {
             "rsync: syncing files"
         );
 
+        // Fetch the ControlMaster socket if the runner has one for this target.
+        let socket = self.runner.control_socket_for(&self.user, &self.host);
+
         let args = build_rsync_args(
             src,
             dst,
@@ -101,6 +102,7 @@ impl SshPush {
             self.port,
             self.identity_file.as_deref(),
             self.strict_host_checking,
+            socket.as_deref(),
         )?;
 
         let output = tokio::process::Command::new("rsync")
@@ -421,13 +423,17 @@ impl SshPush {
 /// This is factored out so unit tests can assert argument construction without
 /// spawning an actual rsync process.
 ///
-/// SSH transport approach: a standalone `-e "ssh <opts>"` string is built from
-/// the connection parameters.  ControlMaster socket sharing with the `SshRunner`
-/// is NOT used here because the runner's socket path is internal to
-/// `SystemSshRunner` and not exposed through the `SshRunner` trait.  This means
-/// rsync opens a fresh TCP connection rather than reusing the multiplexed
-/// control socket from `run_remote` calls.  A future wave can expose the socket
-/// path via the trait if connection-sharing becomes desirable.
+/// **ControlMaster socket reuse** (`control_socket = Some(path)`):
+/// When a live multiplexed session exists for this `(user, host)`, the socket
+/// path is passed here.  rsync's `-e` string then uses
+/// `-o ControlMaster=no -o ControlPath=<socket>`, piggy-backing on the existing
+/// TCP connection.  The keepalive options (ConnectTimeout / ServerAliveInterval /
+/// ServerAliveCountMax) are omitted in this case — they belong to the master,
+/// not the slave.
+///
+/// **Standalone transport** (`control_socket = None`):
+/// Falls back to a fresh ssh connection with the full set of keepalive options
+/// so rsync never hangs against an unresponsive host.
 ///
 /// Shell-quoting: each SSH option value is individually shell-quoted via `shlex`
 /// so that values with spaces (e.g. a ControlPath with spaces, an identity file
@@ -448,37 +454,53 @@ pub(crate) fn build_rsync_args(
     port: Option<u16>,
     identity_file: Option<&Path>,
     strict_host_checking: bool,
+    control_socket: Option<&Path>,
 ) -> Result<Vec<String>, DeployError> {
     // Build the -e ssh transport string.
     let mut ssh_parts: Vec<String> = Vec::new();
 
-    if let Some(p) = port {
-        ssh_parts.push("-p".to_string());
-        ssh_parts.push(p.to_string()); // u16 — no shell metacharacters possible
-    }
-
-    if let Some(key) = identity_file {
-        ssh_parts.push("-i".to_string());
-        let key_str = key.to_str().ok_or_else(|| {
-            DeployError::Validation("identity_file path is not valid UTF-8".to_string())
+    if let Some(socket) = control_socket {
+        // Reuse the existing ControlMaster socket — slave mode.
+        // ControlMaster=no prevents rsync's ssh from trying to become a master.
+        // ControlPath points at the live mux socket.
+        // Keepalive flags are omitted (they belong to the master connection).
+        let socket_str = socket.to_str().ok_or_else(|| {
+            DeployError::Validation("control_socket path is not valid UTF-8".to_string())
         })?;
-        ssh_parts.push(shell_quote(key_str)?);
-    }
-
-    if !strict_host_checking {
         ssh_parts.push("-o".to_string());
-        ssh_parts.push(shell_quote("StrictHostKeyChecking=accept-new")?);
-    }
+        ssh_parts.push(shell_quote("ControlMaster=no")?);
+        ssh_parts.push("-o".to_string());
+        ssh_parts.push(shell_quote(&format!("ControlPath={socket_str}"))?);
+    } else {
+        // Standalone transport: include port, identity, strict-host, and keepalive.
+        if let Some(p) = port {
+            ssh_parts.push("-p".to_string());
+            ssh_parts.push(p.to_string()); // u16 — no shell metacharacters possible
+        }
 
-    // Match the defaults from hlctl-core::SshOpts (Default impl):
-    //   connect_timeout = 30, server_alive_interval = 15, server_alive_count_max = 3
-    // Without these, rsync to an unresponsive host hangs forever.
-    ssh_parts.push("-o".to_string());
-    ssh_parts.push(shell_quote("ConnectTimeout=30")?);
-    ssh_parts.push("-o".to_string());
-    ssh_parts.push(shell_quote("ServerAliveInterval=15")?);
-    ssh_parts.push("-o".to_string());
-    ssh_parts.push(shell_quote("ServerAliveCountMax=3")?);
+        if let Some(key) = identity_file {
+            ssh_parts.push("-i".to_string());
+            let key_str = key.to_str().ok_or_else(|| {
+                DeployError::Validation("identity_file path is not valid UTF-8".to_string())
+            })?;
+            ssh_parts.push(shell_quote(key_str)?);
+        }
+
+        if !strict_host_checking {
+            ssh_parts.push("-o".to_string());
+            ssh_parts.push(shell_quote("StrictHostKeyChecking=accept-new")?);
+        }
+
+        // Match the defaults from hlctl-core::SshOpts (Default impl):
+        //   connect_timeout = 30, server_alive_interval = 15, server_alive_count_max = 3
+        // Without these, rsync to an unresponsive host hangs forever.
+        ssh_parts.push("-o".to_string());
+        ssh_parts.push(shell_quote("ConnectTimeout=30")?);
+        ssh_parts.push("-o".to_string());
+        ssh_parts.push(shell_quote("ServerAliveInterval=15")?);
+        ssh_parts.push("-o".to_string());
+        ssh_parts.push(shell_quote("ServerAliveCountMax=3")?);
+    }
 
     let ssh_opts_str = if ssh_parts.is_empty() {
         String::new()
@@ -561,6 +583,7 @@ mod tests {
             None,
             None,
             true,
+            None, // no control socket
         )
         .unwrap();
         assert_eq!(args[0], "rsync");
@@ -581,6 +604,7 @@ mod tests {
             None,
             None,
             true,
+            None, // no control socket
         )
         .unwrap();
         assert!(args.contains(&"-rl".to_string()), "missing -rl: {args:?}");
@@ -610,6 +634,7 @@ mod tests {
             Some(2222),
             None,
             true,
+            None, // no control socket
         )
         .unwrap();
         let e_pos = args.iter().position(|a| a == "-e").expect("-e not found");
@@ -635,6 +660,7 @@ mod tests {
             None,
             Some(Path::new("/home/deploy/.ssh/id_ed25519")),
             true,
+            None, // no control socket
         )
         .unwrap();
         let e_pos = args.iter().position(|a| a == "-e").expect("-e not found");
@@ -660,6 +686,7 @@ mod tests {
             None,
             None,
             false, // not strict
+            None,  // no control socket
         )
         .unwrap();
         let e_pos = args.iter().position(|a| a == "-e").expect("-e not found");
@@ -690,6 +717,7 @@ mod tests {
             None,
             None,
             true,
+            None, // no control socket
         )
         .unwrap();
         let e_pos = args.iter().position(|a| a == "-e").expect("-e not found");
@@ -723,6 +751,7 @@ mod tests {
             None,
             None,
             true,
+            None, // no control socket
         )
         .unwrap();
         assert!(
@@ -754,6 +783,7 @@ mod tests {
             None,
             None,
             true,
+            None, // no control socket
         )
         .unwrap();
         let chown = args
@@ -778,6 +808,7 @@ mod tests {
             None,
             None,
             true,
+            None, // no control socket
         )
         .unwrap();
         assert!(
@@ -801,6 +832,7 @@ mod tests {
             None,
             None,
             true,
+            None, // no control socket
         )
         .unwrap();
         let excl: Vec<usize> = args
@@ -828,6 +860,7 @@ mod tests {
             None,
             None,
             true,
+            None, // no control socket
         )
         .unwrap();
         // Second-to-last arg: src trailing slash
@@ -838,6 +871,85 @@ mod tests {
             args[n - 1].contains("myhost") && args[n - 1].ends_with("/opt/app/"),
             "unexpected dst arg: {}",
             args[n - 1]
+        );
+    }
+
+    // ── control socket path ───────────────────────────────────────────────────
+
+    /// When a control socket is provided, the -e ssh string uses ControlMaster=no
+    /// and ControlPath=<socket> instead of the standalone keepalive options.
+    #[test]
+    fn rsync_args_with_control_socket_uses_mux_slave() {
+        let socket = Path::new("/tmp/homelab-ctl-mux-1234/abc.sock");
+        let args = build_rsync_args(
+            Path::new("/src"),
+            Path::new("/dst"),
+            &[],
+            "755",
+            "644",
+            None,
+            None,
+            "host",
+            "user",
+            None,
+            None,
+            true,
+            Some(socket),
+        )
+        .unwrap();
+        let e_pos = args.iter().position(|a| a == "-e").expect("-e not found");
+        let ssh_arg = &args[e_pos + 1];
+        assert!(
+            ssh_arg.contains("ControlMaster=no"),
+            "ControlMaster=no not in ssh arg: {ssh_arg}"
+        );
+        assert!(
+            ssh_arg.contains("ControlPath="),
+            "ControlPath= not in ssh arg: {ssh_arg}"
+        );
+        assert!(
+            ssh_arg.contains("abc.sock"),
+            "socket filename not in ssh arg: {ssh_arg}"
+        );
+        // Keepalive options must NOT be present when using a control socket.
+        assert!(
+            !ssh_arg.contains("ConnectTimeout"),
+            "ConnectTimeout must not appear with control socket: {ssh_arg}"
+        );
+        assert!(
+            !ssh_arg.contains("ServerAliveInterval"),
+            "ServerAliveInterval must not appear with control socket: {ssh_arg}"
+        );
+    }
+
+    /// Without a control socket, keepalive options are still present (existing behaviour).
+    #[test]
+    fn rsync_args_without_control_socket_has_keepalive() {
+        let args = build_rsync_args(
+            Path::new("/src"),
+            Path::new("/dst"),
+            &[],
+            "755",
+            "644",
+            None,
+            None,
+            "host",
+            "user",
+            None,
+            None,
+            true,
+            None,
+        )
+        .unwrap();
+        let e_pos = args.iter().position(|a| a == "-e").expect("-e not found");
+        let ssh_arg = &args[e_pos + 1];
+        assert!(
+            ssh_arg.contains("ConnectTimeout=30"),
+            "ConnectTimeout=30 must be present without control socket: {ssh_arg}"
+        );
+        assert!(
+            !ssh_arg.contains("ControlMaster=no"),
+            "ControlMaster=no must not appear without a control socket: {ssh_arg}"
         );
     }
 

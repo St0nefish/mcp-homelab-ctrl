@@ -4,7 +4,7 @@
 //! 1. The VM is reachable over SSH.
 //! 2. Docker is available on the VM.
 //! 3. The `docker compose` v2 plugin is available.
-//! 4. The `SystemSshRunner` wired to the VM's port + key actually reaches the VM
+//! 4. The `OpenSshRunner` wired to the VM's port + key actually reaches the VM
 //!    (i.e. the engine transport layer works, not just the raw `ssh` test helper).
 //!
 //! All tests are `#[ignore]` (no VM in CI by default) and `#[serial]` (one VM,
@@ -73,11 +73,11 @@ async fn test_docker_compose_v2_available() {
     );
 }
 
-/// Verify that the `SystemSshRunner` built by `common::vm::runner()` — the same
+/// Verify that the `OpenSshRunner` built by `common::vm::runner()` — the same
 /// runner the engine uses in production — can reach the VM.
 ///
 /// This test drives `runner.run_remote()` directly to confirm that the port-
-/// configured `SystemSshRunner` (engine transport) reaches the guest, not just
+/// configured `OpenSshRunner` (engine transport) reaches the guest, not just
 /// the raw `ssh()` helper (which uses its own `ssh` invocation).
 #[tokio::test]
 #[ignore]

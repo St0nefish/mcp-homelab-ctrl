@@ -19,7 +19,8 @@ use std::time::Duration;
 use chrono::Utc;
 use hlctl_core::lock::{LockMeta, deploy_lock_path};
 use hlctl_core::remote_cmd::RemoteCmd;
-use hlctl_core::ssh::{SshOpts, SshRunner, shell_quote};
+use hlctl_core::ssh::{OpenSshRunner, SshOpts, SshRunner, shell_quote};
+use hlctl_core::ssh_pool::SessionPool;
 
 use crate::config::{GlobalConfig, NodeConfig, ProjectConfig, SnapshotRetentionConfig};
 use crate::docker_ops::{DockerOps, ImageDigest};
@@ -226,7 +227,8 @@ impl Deployer {
             ..SshOpts::default()
         };
 
-        let runner: Arc<dyn SshRunner> = Arc::new(hlctl_core::ssh::SystemSshRunner::new(opts));
+        let pool = SessionPool::new(opts);
+        let runner: Arc<dyn SshRunner> = Arc::new(OpenSshRunner::new(pool));
 
         let ssh_push = SshPush::new(
             Arc::clone(&runner),

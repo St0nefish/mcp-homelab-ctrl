@@ -4,21 +4,15 @@
 //! `tokio::process` and the `SshRunner` trait so callers are testable offline
 //! via `MockSshRunner`.
 //!
-//! Two implementations are provided:
-//! - [`SystemSshRunner`] — the original, spawns the system `ssh` binary.
-//!   Kept intact (Pass 3 will remove it once OpenSshRunner is wired in).
-//! - [`OpenSshRunner`] — new, backed by a [`SessionPool`] using the `openssh`
-//!   crate's native-mux feature.  This is the Pass 2 addition.
+//! [`OpenSshRunner`] is backed by a [`SessionPool`] using the `openssh`
+//! crate's native-mux feature.
 //!
 //! [`SessionPool`]: crate::ssh_pool::SessionPool
 
 use std::collections::VecDeque;
-use std::os::unix::fs::DirBuilderExt;
-use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::sync::mpsc::Sender;
 
@@ -118,7 +112,7 @@ pub trait SshRunner: Send + Sync {
     ///
     /// The default impl runs buffered then replays the captured output as
     /// lines, so mock/test runners get streaming semantics for free.
-    /// `SystemSshRunner` overrides it with true real-time line streaming.
+    /// `OpenSshRunner` overrides it with true real-time line streaming.
     async fn run_remote_streaming(
         &self,
         host: &str,
@@ -160,284 +154,15 @@ pub trait SshRunner: Send + Sync {
         })
     }
 
-    /// Return the ControlMaster socket path that subprocesses (rsync, git) can
-    /// reuse to piggyback on the multiplexed connection, if the backend exposes
-    /// one.
+    /// Return the ControlMaster socket path for a specific `(user, host)` pair,
+    /// so that subprocesses (rsync, git) can reuse the multiplexed connection.
     ///
-    /// The default returns `None` (used by `SystemSshRunner` and `MockSshRunner`).
-    /// `OpenSshRunner` overrides this to expose the pooled session's socket.
-    fn control_socket(&self) -> Option<&Path> {
+    /// The default returns `None` (used by `MockSshRunner`).
+    /// `OpenSshRunner` overrides this to delegate to [`SessionPool::control_socket_for`].
+    ///
+    /// [`SessionPool::control_socket_for`]: crate::ssh_pool::SessionPool::control_socket_for
+    fn control_socket_for(&self, _user: &str, _host: &str) -> Option<PathBuf> {
         None
-    }
-}
-
-// ---------------------------------------------------------------------------
-// ControlPath helpers
-// ---------------------------------------------------------------------------
-
-/// Return the first 16 hex chars of `SHA-256("{user}@{host}:22")`.
-fn control_path_hash(user: &str, host: &str) -> String {
-    let key = format!("{user}@{host}:22");
-    let digest = Sha256::digest(key.as_bytes());
-    let hex = format!("{digest:x}");
-    hex[..16].to_string()
-}
-
-/// Ensure `/tmp/homelab-ctl-ssh-<pid>` exists with mode 0700.
-/// Tolerates `AlreadyExists`; corrects permissions in that case.
-fn ensure_control_dir(pid: u32) -> PathBuf {
-    let dir = PathBuf::from(format!("/tmp/homelab-ctl-ssh-{pid}"));
-    match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            // Correct permissions defensively (TOCTOU mitigation).
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
-        }
-        Err(_) => {
-            // Cannot create; ssh will fail later when it tries to use ControlPath.
-        }
-    }
-    dir
-}
-
-// ---------------------------------------------------------------------------
-// Exit-code classifier (shared between run_remote and pump_child)
-// ---------------------------------------------------------------------------
-
-/// Map an SSH process exit status to `Ok(SshOutput)` or `Err(SshError)`.
-///
-/// This is the single source of truth for the exit-code mapping so that
-/// `run_remote` (buffered) and `pump_child` (streaming) can never drift.
-fn classify_exit(
-    host: &str,
-    code: Option<i32>,
-    stdout: String,
-    stderr: String,
-) -> std::result::Result<SshOutput, SshError> {
-    match code {
-        Some(0) => Ok(SshOutput {
-            stdout,
-            stderr,
-            exit_code: 0,
-        }),
-        Some(255) => Err(SshError::Connection {
-            node: host.to_string(),
-            message: stderr,
-        }),
-        Some(n) => Err(SshError::RemoteExit {
-            node: host.to_string(),
-            code: n,
-            stderr,
-        }),
-        None => Err(SshError::Signaled {
-            node: host.to_string(),
-        }),
-    }
-}
-
-// ---------------------------------------------------------------------------
-// SystemSshRunner
-// ---------------------------------------------------------------------------
-
-/// Runs SSH commands using the system `ssh` binary via `tokio::process`.
-pub struct SystemSshRunner {
-    opts: SshOpts,
-}
-
-impl SystemSshRunner {
-    pub fn new(opts: SshOpts) -> Self {
-        Self { opts }
-    }
-
-    /// Build the argument list for `ssh`.
-    ///
-    /// Argument order (mirrors homelab-deployer exactly):
-    /// 1. `-o ControlMaster=auto`
-    /// 2. `-o ControlPath=<path>`
-    /// 3. `-o ControlPersist=<n>`
-    /// 4. `-o ConnectTimeout=<n>`
-    /// 5. `-o ServerAliveInterval=<n>`
-    /// 6. `-o ServerAliveCountMax=<n>`
-    /// 7. `-p <port>` (only when `port` is `Some`)
-    /// 8. `-i <identity>` (only when set)
-    /// 9. `-o StrictHostKeyChecking=accept-new` (only when `!strict_host_checking`)
-    /// 10. `<user>@<host>`
-    /// 11. `<command>`
-    pub fn build_args(&self, host: &str, user: &str, command: &str) -> Vec<String> {
-        let pid = std::process::id();
-        let control_dir = ensure_control_dir(pid);
-        let hash = control_path_hash(user, host);
-        let control_path = control_dir.join(format!("cm-{hash}-{pid}"));
-
-        let mut args = vec![
-            "-o".to_string(),
-            "ControlMaster=auto".to_string(),
-            "-o".to_string(),
-            format!("ControlPath={}", control_path.display()),
-            "-o".to_string(),
-            format!("ControlPersist={}", self.opts.control_persist),
-            "-o".to_string(),
-            format!("ConnectTimeout={}", self.opts.connect_timeout),
-            "-o".to_string(),
-            format!("ServerAliveInterval={}", self.opts.server_alive_interval),
-            "-o".to_string(),
-            format!("ServerAliveCountMax={}", self.opts.server_alive_count_max),
-        ];
-
-        if let Some(p) = self.opts.port {
-            args.push("-p".to_string());
-            args.push(p.to_string());
-        }
-
-        if let Some(ref key) = self.opts.identity_file {
-            args.push("-i".to_string());
-            args.push(key.display().to_string());
-        }
-
-        if !self.opts.strict_host_checking {
-            args.push("-o".to_string());
-            args.push("StrictHostKeyChecking=accept-new".to_string());
-        }
-
-        args.push(format!("{user}@{host}"));
-        args.push(command.to_string());
-
-        args
-    }
-}
-
-#[async_trait::async_trait]
-impl SshRunner for SystemSshRunner {
-    async fn run_remote(
-        &self,
-        host: &str,
-        user: &str,
-        command: &str,
-    ) -> std::result::Result<SshOutput, SshError> {
-        let args = self.build_args(host, user, command);
-
-        let output = tokio::process::Command::new("ssh")
-            .args(&args)
-            .output()
-            .await
-            .map_err(|e| SshError::Spawn {
-                node: host.to_string(),
-                reason: format!("failed to execute ssh: {e}"),
-            })?;
-
-        let stdout = String::from_utf8_lossy(&output.stdout)
-            .trim_end()
-            .to_string();
-        let stderr = String::from_utf8_lossy(&output.stderr)
-            .trim_end()
-            .to_string();
-
-        classify_exit(host, output.status.code(), stdout, stderr)
-    }
-
-    /// Run `command` with true real-time line streaming.
-    ///
-    /// # Cancellation note
-    /// The child is spawned with `kill_on_drop(true)`, so dropping the returned
-    /// future (cancellation) will SIGKILL the remote SSH process. For
-    /// side-effectful commands this is a trade-off: callers that need
-    /// fire-and-forget semantics should `.await` to completion or detach into a
-    /// separate task rather than cancelling.
-    async fn run_remote_streaming(
-        &self,
-        host: &str,
-        user: &str,
-        command: &str,
-        tx: tokio::sync::mpsc::Sender<SshLine>,
-    ) -> std::result::Result<SshOutput, SshError> {
-        let args = self.build_args(host, user, command);
-
-        let child = tokio::process::Command::new("ssh")
-            .args(&args)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .stdin(Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(|e| SshError::Spawn {
-                node: host.to_string(),
-                reason: format!("failed to execute ssh: {e}"),
-            })?;
-
-        pump_child(child, host, tx).await
-    }
-
-    /// Pipe `stdin` bytes to `command` over SSH and return the captured output.
-    ///
-    /// To avoid the large-write deadlock (writing a big stdin buffer blocks
-    /// while the remote has filled its receive buffer and is waiting for us to
-    /// read stdout/stderr), the stdin write is done on a spawned task that
-    /// runs concurrently with the main `wait_with_output` call.
-    async fn run_remote_with_stdin(
-        &self,
-        host: &str,
-        user: &str,
-        command: &str,
-        stdin: &[u8],
-    ) -> std::result::Result<SshOutput, SshError> {
-        let args = self.build_args(host, user, command);
-        let stdin_bytes = stdin.to_vec(); // owned copy for the spawn
-
-        let mut child = tokio::process::Command::new("ssh")
-            .args(&args)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .stdin(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(|e| SshError::Spawn {
-                node: host.to_string(),
-                reason: format!("failed to execute ssh: {e}"),
-            })?;
-
-        // Take the stdin handle before moving child into wait_with_output.
-        let mut child_stdin = child.stdin.take().ok_or_else(|| SshError::Spawn {
-            node: host.to_string(),
-            reason: "failed to open stdin pipe".into(),
-        })?;
-
-        // Write stdin on a separate task to prevent the large-write deadlock:
-        // if we wrote synchronously before calling wait_with_output, a large
-        // payload could fill the pipe buffer and block here while the remote
-        // process fills *its* stdout/stderr buffers waiting for us to read
-        // them — permanent deadlock.
-        let write_task = tokio::spawn(async move {
-            use tokio::io::AsyncWriteExt;
-            child_stdin.write_all(&stdin_bytes).await?;
-            child_stdin.shutdown().await?;
-            Ok::<(), std::io::Error>(())
-        });
-
-        // Collect output (drains stdout+stderr concurrently).
-        let output = child
-            .wait_with_output()
-            .await
-            .map_err(|e| SshError::Spawn {
-                node: host.to_string(),
-                reason: format!("failed to wait for ssh: {e}"),
-            })?;
-
-        // Surface any stdin-write error (best-effort — the command already ran).
-        if let Ok(Err(e)) = write_task.await {
-            // stdin write failed but we have output — log as a best-effort note.
-            // We don't return this error because the command may have succeeded.
-            tracing::warn!("stdin write to SSH subprocess failed: {e}");
-        }
-
-        let stdout = String::from_utf8_lossy(&output.stdout)
-            .trim_end()
-            .to_string();
-        let stderr = String::from_utf8_lossy(&output.stderr)
-            .trim_end()
-            .to_string();
-
-        classify_exit(host, output.status.code(), stdout, stderr)
     }
 }
 
@@ -540,13 +265,17 @@ where
 ///   draining and accumulation continue uninterrupted. The remote command runs
 ///   to completion.
 /// - **Trailing-newline / trim_end parity**: the accumulated strings are
-///   `trim_end()`-ed before being passed to `classify_exit`, matching the
+///   `trim_end()`-ed before being passed to the classifier, matching the
 ///   observable behaviour of the buffered `run_remote` path.  Embedded `\r`
 ///   characters are preserved in the accumulation (matching `run_remote`);
 ///   only the trailing `\r\n` is stripped before emitting an `SshLine`.
 /// - **kill_on_drop**: the caller should set this on the `Child` before passing
 ///   it here; cancellation of the `pump_child` future will then SIGKILL the
 ///   subprocess automatically.
+///
+/// Uses `classify_output` semantics: `Some(0)`→Ok, `Some(n)`→RemoteExit,
+/// `None`→Signaled.  No `255→Connection` branch.
+#[cfg(test)]
 async fn pump_child(
     mut child: tokio::process::Child,
     host: &str,
@@ -560,7 +289,21 @@ async fn pump_child(
         stderr_pipe,
         host,
         tx,
-        classify_exit,
+        |h, code, stdout, stderr| match code {
+            Some(0) => Ok(SshOutput {
+                stdout,
+                stderr,
+                exit_code: 0,
+            }),
+            Some(n) => Err(SshError::RemoteExit {
+                node: h.to_string(),
+                code: n,
+                stderr,
+            }),
+            None => Err(SshError::Signaled {
+                node: h.to_string(),
+            }),
+        },
         async move { child.wait().await.ok().and_then(|s| s.code()) },
     )
     .await
@@ -572,8 +315,7 @@ async fn pump_child(
 /// openssh `ChildStdout`/`ChildStderr`) and a future that resolves to the exit
 /// code (`Option<i32>`).
 ///
-/// Used by both `SystemSshRunner::run_remote_streaming` (via `pump_child`)
-/// and `OpenSshRunner::run_remote_streaming`.
+/// Used by [`pump_child`] (test helper) and `OpenSshRunner::run_remote_streaming`.
 async fn pump_streams<SO, SE, WaitFut, Classify>(
     stdout_pipe: SO,
     stderr_pipe: SE,
@@ -737,8 +479,7 @@ impl SshRunner for OpenSshRunner {
     /// Run `command` on `host` as `user` via the multiplexed session.
     ///
     /// Uses `session.shell(command).output()` so that `command` is wrapped
-    /// in `sh -c`, matching `SystemSshRunner`'s contract (callers pass full
-    /// shell pipelines).
+    /// in `sh -c` — callers pass full shell pipelines.
     async fn run_remote(
         &self,
         host: &str,
@@ -875,8 +616,8 @@ impl SshRunner for OpenSshRunner {
 
     /// Pipe `stdin` bytes to `command` over the multiplexed session.
     ///
-    /// Uses `arc_command` + a writer task (same deadlock-prevention pattern as
-    /// [`SystemSshRunner::run_remote_with_stdin`]).
+    /// Uses `arc_command` + a writer task (deadlock-prevention: concurrent
+    /// stdin write and stdout/stderr drain).
     async fn run_remote_with_stdin(
         &self,
         host: &str,
@@ -930,7 +671,7 @@ impl SshRunner for OpenSshRunner {
         })?;
 
         // Write stdin on a separate task to prevent the large-write deadlock
-        // (same pattern as SystemSshRunner::run_remote_with_stdin).
+        // (same writer-task deadlock-prevention pattern as the buffered path).
         let write_task = tokio::spawn(async move {
             use tokio::io::AsyncWriteExt;
             child_stdin.write_all(&stdin_bytes).await?;
@@ -961,15 +702,40 @@ impl SshRunner for OpenSshRunner {
         classify_output(host, output)
     }
 
-    /// Return the ControlMaster socket path for subprocess reuse (rsync, git).
+    /// Return the ControlMaster socket path for `(user, host)` subprocess reuse.
     ///
-    /// Returns `None` at the trait level because the socket is keyed on
-    /// `(user, host)` and the trait does not carry those parameters here.
-    /// Callers that need the socket path should use
-    /// `pool.control_socket_for(user, host)` directly on the
-    /// [`SessionPool`].
-    fn control_socket(&self) -> Option<&Path> {
-        None
+    /// Delegates to [`SessionPool::control_socket_for`] so that rsync and git
+    /// subprocesses can reuse the pooled multiplexed connection instead of
+    /// opening a fresh TCP connection.
+    fn control_socket_for(&self, user: &str, host: &str) -> Option<PathBuf> {
+        self.pool.control_socket_for(user, host)
+    }
+}
+
+impl Drop for OpenSshRunner {
+    /// Best-effort session teardown on drop.
+    ///
+    /// `SessionPool::close_all` is async and `Drop` is sync, so we cannot
+    /// `.await` here.  We spawn a detached tokio task to close the sessions
+    /// gracefully.  The task runs on whichever runtime is currently active
+    /// (the deploy runtime); if the runtime has already shut down by the time
+    /// `Drop` fires (e.g. drop-after-main) the sessions are simply abandoned —
+    /// openssh's own socket-cleanup handles the OS-level cleanup in that case.
+    ///
+    /// For the primary deploy path (normal exit after `Deployer::deploy`), the
+    /// runtime is still running when the runner is dropped, so the task fires
+    /// and the sessions close cleanly before the runtime exits.
+    fn drop(&mut self) {
+        let pool = Arc::clone(&self.pool);
+        // spawn_blocking or tokio::spawn — both require an active runtime.
+        // We use try_handle to avoid panicking if no runtime is active.
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                pool.close_all().await;
+            });
+        }
+        // If no runtime is active, sessions are abandoned; the openssh mux
+        // master process will clean up its socket on its own exit.
     }
 }
 
@@ -1082,203 +848,12 @@ impl SshRunner for MockSshRunner {
 
 #[cfg(test)]
 mod tests {
+    use std::process::Stdio;
     use std::time::Duration;
 
     use tokio::time::timeout;
 
     use super::*;
-
-    fn default_runner() -> SystemSshRunner {
-        SystemSshRunner::new(SshOpts::default())
-    }
-
-    // --- build_args ---
-
-    #[test]
-    fn build_args_contains_control_master() {
-        let args = default_runner().build_args("host", "user", "uptime");
-        let joined = args.join(" ");
-        assert!(
-            joined.contains("ControlMaster=auto"),
-            "expected ControlMaster=auto; got: {joined}"
-        );
-    }
-
-    #[test]
-    fn build_args_contains_connect_timeout() {
-        let args = default_runner().build_args("host", "user", "uptime");
-        let joined = args.join(" ");
-        assert!(
-            joined.contains("ConnectTimeout=30"),
-            "expected ConnectTimeout=30; got: {joined}"
-        );
-    }
-
-    #[test]
-    fn build_args_contains_server_alive_interval() {
-        let args = default_runner().build_args("host", "user", "uptime");
-        let joined = args.join(" ");
-        assert!(
-            joined.contains("ServerAliveInterval=15"),
-            "expected ServerAliveInterval=15; got: {joined}"
-        );
-    }
-
-    #[test]
-    fn build_args_contains_server_alive_count_max() {
-        let args = default_runner().build_args("host", "user", "uptime");
-        let joined = args.join(" ");
-        assert!(
-            joined.contains("ServerAliveCountMax=3"),
-            "expected ServerAliveCountMax=3; got: {joined}"
-        );
-    }
-
-    #[test]
-    fn build_args_ends_with_target_then_command() {
-        let args = default_runner().build_args("myhost", "myuser", "echo hello");
-        let n = args.len();
-        assert!(n >= 2, "args too short: {args:?}");
-        assert_eq!(args[n - 2], "myuser@myhost");
-        assert_eq!(args[n - 1], "echo hello");
-    }
-
-    #[test]
-    fn build_args_no_identity_by_default() {
-        let args = default_runner().build_args("host", "user", "true");
-        assert!(
-            !args.contains(&"-i".to_string()),
-            "expected no -i flag by default; got: {args:?}"
-        );
-    }
-
-    #[test]
-    fn build_args_with_identity_file() {
-        let runner = SystemSshRunner::new(SshOpts {
-            identity_file: Some(PathBuf::from("/home/user/.ssh/id_ed25519")),
-            port: None,
-            ..Default::default()
-        });
-        let args = runner.build_args("host", "user", "true");
-        let i_pos = args.iter().position(|a| a == "-i").expect("-i not found");
-        assert_eq!(args[i_pos + 1], "/home/user/.ssh/id_ed25519");
-    }
-
-    #[test]
-    fn build_args_strict_host_check_no_accept_new() {
-        // When strict_host_checking=true (default), accept-new must NOT appear.
-        let args = default_runner().build_args("host", "user", "true");
-        let joined = args.join(" ");
-        assert!(
-            !joined.contains("StrictHostKeyChecking"),
-            "strict mode should not add StrictHostKeyChecking; got: {joined}"
-        );
-    }
-
-    #[test]
-    fn build_args_lax_strict_adds_accept_new() {
-        let runner = SystemSshRunner::new(SshOpts {
-            strict_host_checking: false,
-            port: None,
-            ..Default::default()
-        });
-        let args = runner.build_args("host", "user", "true");
-        let joined = args.join(" ");
-        assert!(
-            joined.contains("StrictHostKeyChecking=accept-new"),
-            "expected StrictHostKeyChecking=accept-new; got: {joined}"
-        );
-    }
-
-    #[test]
-    fn build_args_no_port_by_default() {
-        let args = default_runner().build_args("host", "user", "true");
-        assert!(
-            !args.contains(&"-p".to_string()),
-            "expected no -p flag by default; got: {args:?}"
-        );
-    }
-
-    #[test]
-    fn build_args_with_port() {
-        let runner = SystemSshRunner::new(SshOpts {
-            port: Some(2222),
-            ..Default::default()
-        });
-        let args = runner.build_args("host", "user", "true");
-
-        // -p must be present
-        let p_pos = args.iter().position(|a| a == "-p").expect("-p not found");
-        // followed immediately by the port number
-        assert_eq!(
-            args[p_pos + 1],
-            "2222",
-            "expected 2222 after -p; got: {args:?}"
-        );
-
-        // 2222 must appear before user@host
-        let host_pos = args
-            .iter()
-            .position(|a| a == "user@host")
-            .expect("user@host not found");
-        assert!(
-            p_pos < host_pos,
-            "expected -p before user@host; got: {args:?}"
-        );
-    }
-
-    // --- ControlPath hash ---
-
-    #[test]
-    fn control_path_hash_is_deterministic() {
-        let h1 = control_path_hash("deploy", "charlie");
-        let h2 = control_path_hash("deploy", "charlie");
-        assert_eq!(h1, h2);
-    }
-
-    #[test]
-    fn control_path_hash_is_16_hex_chars() {
-        let h = control_path_hash("root", "my.host.example.com");
-        assert_eq!(h.len(), 16, "hash must be 16 chars; got len={}", h.len());
-        assert!(
-            h.chars().all(|c| c.is_ascii_hexdigit()),
-            "hash must be hex only; got: {h}"
-        );
-    }
-
-    #[test]
-    fn control_path_hash_differs_for_different_inputs() {
-        let h1 = control_path_hash("deploy", "host-a");
-        let h2 = control_path_hash("root", "host-b");
-        assert_ne!(h1, h2);
-    }
-
-    #[test]
-    fn build_args_control_path_filename_format() {
-        let args = default_runner().build_args("myhost", "me", "true");
-        let cp_val = args
-            .windows(2)
-            .find(|w| w[0] == "-o" && w[1].starts_with("ControlPath="))
-            .map(|w| w[1].strip_prefix("ControlPath=").unwrap())
-            .expect("ControlPath not found");
-        let filename = std::path::Path::new(cp_val)
-            .file_name()
-            .unwrap()
-            .to_string_lossy()
-            .into_owned();
-        assert!(
-            filename.starts_with("cm-"),
-            "filename must start with cm-; got: {filename}"
-        );
-        assert!(
-            !filename.contains('@'),
-            "filename must not contain '@'; got: {filename}"
-        );
-        assert!(
-            !filename.contains(':'),
-            "filename must not contain ':'; got: {filename}"
-        );
-    }
 
     // --- shell_quote ---
 
@@ -1501,9 +1076,14 @@ mod tests {
         }
     }
 
-    /// Exit 255 → `SshError::Connection`.
+    /// Exit 255 → `SshError::RemoteExit { code: 255 }` — NOT Connection.
+    ///
+    /// With native-mux, transport failures surface as `openssh::Error` before
+    /// any exit code.  Exit code 255 is therefore unambiguously a remote
+    /// process that exited with status 255.  pump_child uses the same
+    /// classify_output semantics.
     #[tokio::test]
-    async fn pump_child_exit_255_is_connection_error() {
+    async fn pump_child_exit_255_is_remote_exit_not_connection() {
         let (child, host) = spawn_sh("exit 255").await;
 
         let (tx, _rx) = tokio::sync::mpsc::channel(16);
@@ -1512,10 +1092,16 @@ mod tests {
             .expect("timed out");
 
         match result {
-            Err(SshError::Connection { node, .. }) => {
+            Err(SshError::RemoteExit { code, node, .. }) => {
+                assert_eq!(code, 255, "exit 255 must map to RemoteExit(255)");
                 assert_eq!(node, host);
             }
-            other => panic!("expected Connection error; got: {other:?}"),
+            Err(SshError::Connection { .. }) => {
+                panic!(
+                    "exit 255 must NOT map to Connection — no 255→Connection heuristic in native-mux"
+                )
+            }
+            other => panic!("expected RemoteExit(255); got: {other:?}"),
         }
     }
 

@@ -66,11 +66,11 @@ pub fn vm_node() -> &'static VmNode {
             ssh_key_path.display()
         );
 
-        // The engine's SystemSshRunner uses accept-new against the real known_hosts.
+        // The engine's OpenSshRunner uses KnownHosts::Add against the real known_hosts.
         // A re-imaged VM reusing the same host:port would present a different key that
-        // accept-new will NOT override (it only adds, never replaces).  Drop any stale
+        // Add will NOT override (it only adds, never replaces).  Drop any stale
         // entry so the current key is re-learned.  The raw ssh() helper uses /dev/null
-        // and is immune to this — this is only needed for the SystemSshRunner path.
+        // and is immune to this — this is only needed for the OpenSshRunner path.
         let _ = std::process::Command::new("ssh-keygen")
             .args(["-R", &format!("[{}]:{}", host, port)])
             .stdout(std::process::Stdio::null())
