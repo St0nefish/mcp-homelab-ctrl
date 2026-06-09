@@ -62,21 +62,18 @@ pub fn build_find_command(docker_root: &str) -> Result<String> {
     let quoted_root = shell_quote(docker_root)?;
 
     // Build the -name alternation: -name "docker-compose.yml" -o -name ... etc.
-    let name_expr: String = COMPOSE_FILENAMES
-        .iter()
-        .enumerate()
-        .map(|(i, f)| {
-            if i == 0 {
-                format!("-name {}", shell_quote(f).unwrap_or_else(|_| f.to_string()))
-            } else {
-                format!(
-                    "-o -name {}",
-                    shell_quote(f).unwrap_or_else(|_| f.to_string())
-                )
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ");
+    // COMPOSE_FILENAMES are static strings; shell_quote should never fail on them,
+    // but we propagate the error rather than using an unquoted fallback.
+    let mut name_parts: Vec<String> = Vec::with_capacity(COMPOSE_FILENAMES.len() * 2);
+    for (i, f) in COMPOSE_FILENAMES.iter().enumerate() {
+        let quoted = shell_quote(f)?;
+        if i == 0 {
+            name_parts.push(format!("-name {quoted}"));
+        } else {
+            name_parts.push(format!("-o -name {quoted}"));
+        }
+    }
+    let name_expr = name_parts.join(" ");
 
     // `find <root> -mindepth 2 -maxdepth 2 \( <name-expr> \) -print 2>/dev/null || true`
     // The parentheses group the alternations so that -mindepth/-maxdepth

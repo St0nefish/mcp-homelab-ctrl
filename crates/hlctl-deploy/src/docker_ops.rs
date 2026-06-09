@@ -235,14 +235,18 @@ impl DockerOps {
         }
 
         // Shell-quote each container ID before chunking.
-        let ids_quoted: Vec<String> = container_ids
-            .iter()
-            .map(|id| {
-                shlex::try_quote(id.trim())
-                    .unwrap_or(std::borrow::Cow::Borrowed(id.trim()))
-                    .into_owned()
-            })
-            .collect();
+        // On quoting failure (null byte in ID) skip the entire list rather than
+        // injecting an unquoted ID into the shell command.
+        let ids_quoted: Vec<String> = {
+            let mut quoted = Vec::with_capacity(container_ids.len());
+            for id in &container_ids {
+                match shell_quote(id.trim()) {
+                    Ok(q) => quoted.push(q),
+                    Err(_) => return Vec::new(),
+                }
+            }
+            quoted
+        };
 
         // Chunk into groups of 20 to avoid ARG_MAX on large stacks (#238).
         const INSPECT_CHUNK_SIZE: usize = 20;

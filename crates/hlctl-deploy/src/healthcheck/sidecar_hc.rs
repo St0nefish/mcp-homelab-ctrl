@@ -43,6 +43,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use tokio::time::Instant;
 
+use hlctl_core::remote_cmd::RemoteCmd;
 use hlctl_core::ssh::SshRunner;
 
 use crate::config::SidecarHealthcheck;
@@ -201,35 +202,22 @@ impl SidecarHealthcheckRunner {
         // Build the docker run command once (it uses the same container name for
         // all retries — #100 gives each retry a FRESH name in check(), so this
         // helper is called once per attempt with one name).
-        let mut docker_cmd = vec![
-            "docker".to_string(),
-            "run".to_string(),
-            "--rm".to_string(),
-            "--name".to_string(),
-            container_name.to_string(),
-            "--stop-timeout".to_string(),
-            "10".to_string(),
-        ];
+        let mut cmd_builder = RemoteCmd::new("docker")?
+            .push_literal("run --rm --name")
+            .arg(container_name)?
+            .push_literal("--stop-timeout")
+            .push_literal("10");
 
         if let Some(ref network) = self.config.network {
-            docker_cmd.push("--network".to_string());
-            docker_cmd.push(network.clone());
+            cmd_builder = cmd_builder.push_literal("--network").arg(network)?;
         }
 
-        docker_cmd.push(self.config.image.clone());
-        docker_cmd.push("sh".to_string());
-        docker_cmd.push("-c".to_string());
-        docker_cmd.push(self.config.command.clone());
+        cmd_builder = cmd_builder
+            .arg(&self.config.image)?
+            .push_literal("sh -c")
+            .arg(&self.config.command)?;
 
-        let remote_cmd: String = docker_cmd
-            .iter()
-            .map(|arg| {
-                shlex::try_quote(arg)
-                    .unwrap_or(std::borrow::Cow::Borrowed(arg))
-                    .into_owned()
-            })
-            .collect::<Vec<_>>()
-            .join(" ");
+        let remote_cmd: String = cmd_builder.build();
 
         let mut last_error = String::new();
         let mut last_probe_out: Option<String> = None;
@@ -1042,6 +1030,87 @@ mod tests {
         assert!(
             rm_cmd.contains("docker rm -f") || rm_cmd.contains("rm -f"),
             "expected 'docker rm -f' in cleanup command: {rm_cmd}"
+        );
+    }
+
+    // ---- RemoteCmd shell-injection regression tests ---------------------------
+
+    /// Regression: a malicious image name (containing shell metacharacters) must
+    /// appear as a single quoted token in the built docker run command, not as
+    /// bare shell syntax that could execute arbitrary commands.
+    #[test]
+    fn sidecar_run_cmd_quotes_malicious_image() {
+        use hlctl_core::remote_cmd::RemoteCmd;
+
+        let image = "x; touch /tmp/pwned";
+        let command = "echo ok";
+        let container_name = "hc-test-0";
+        let network: Option<&str> = None;
+
+        // Replicate the RemoteCmd builder logic from run_probe_loop.
+        let mut cmd_builder = RemoteCmd::new("docker")
+            .unwrap()
+            .push_literal("run --rm --name")
+            .arg(container_name)
+            .unwrap()
+            .push_literal("--stop-timeout")
+            .push_literal("10");
+
+        if let Some(net) = network {
+            cmd_builder = cmd_builder.push_literal("--network").arg(net).unwrap();
+        }
+
+        let built = cmd_builder
+            .arg(image)
+            .unwrap()
+            .push_literal("sh -c")
+            .arg(command)
+            .unwrap()
+            .build();
+
+        assert!(
+            built.contains("'x; touch /tmp/pwned'"),
+            "malicious image must be single-quoted; got: {built:?}"
+        );
+        // The unquoted form would have the bare image token `x` followed by
+        // a shell semicolon, like `... 10 x; touch ...`.
+        assert!(
+            !built.contains("10 x;"),
+            "bare (unquoted) semicolon from image name must not appear; got: {built:?}"
+        );
+    }
+
+    /// Regression: a malicious shell command string must be quoted so it is
+    /// passed as a single argument to `sh -c`, not interpreted as separate tokens.
+    #[test]
+    fn sidecar_run_cmd_quotes_malicious_command() {
+        use hlctl_core::remote_cmd::RemoteCmd;
+
+        let image = "myrepo/healthcheck:latest";
+        let command = "curl http://localhost/health; touch /tmp/pwned";
+        let container_name = "hc-test-1";
+
+        let built = RemoteCmd::new("docker")
+            .unwrap()
+            .push_literal("run --rm --name")
+            .arg(container_name)
+            .unwrap()
+            .push_literal("--stop-timeout")
+            .push_literal("10")
+            .arg(image)
+            .unwrap()
+            .push_literal("sh -c")
+            .arg(command)
+            .unwrap()
+            .build();
+
+        assert!(
+            built.contains("'curl http://localhost/health; touch /tmp/pwned'"),
+            "malicious command must be single-quoted; got: {built:?}"
+        );
+        assert!(
+            !built.contains("-c curl"),
+            "sh -c must not be followed by bare unquoted command tokens; got: {built:?}"
         );
     }
 }

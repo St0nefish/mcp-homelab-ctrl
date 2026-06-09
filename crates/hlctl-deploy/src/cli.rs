@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use clap::{ArgAction, Parser, Subcommand};
 use hlctl_core::lock::{LockMeta, deploy_lock_path};
+use hlctl_core::remote_cmd::RemoteCmd;
 use hlctl_core::ssh::{SshOpts, SystemSshRunner};
 
 use crate::deployment::{Deployer, validate_identifier};
@@ -1388,11 +1389,10 @@ pub async fn run() -> Result<(), DeployError> {
                 ssh_user,
                 &project_config.path,
             );
-            let up_cmd = format!(
-                "cd {} && docker compose up -d",
-                shlex::try_quote(&project_config.path)
-                    .unwrap_or(std::borrow::Cow::Borrowed(&project_config.path))
-            );
+            let up_cmd = RemoteCmd::new("docker")?
+                .push_literal("compose up -d")
+                .in_dir(&project_config.path)?
+                .build();
             match docker
                 .runner
                 .run_remote(&docker.host, &docker.user, &up_cmd)
@@ -2361,6 +2361,30 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires live VM — Wave 9"]
     async fn test_status_vm() {}
+
+    /// Regression: a malicious project path (containing shell metacharacters)
+    /// passed to the ZFS rollback "compose up -d" command must be quoted so it
+    /// cannot break out of the `cd` argument and execute arbitrary commands.
+    #[test]
+    fn rollback_compose_up_quotes_malicious_path() {
+        let malicious_path = "/srv/app; touch /tmp/pwned";
+        let cmd = RemoteCmd::new("docker")
+            .unwrap()
+            .push_literal("compose up -d")
+            .in_dir(malicious_path)
+            .unwrap()
+            .build();
+        assert!(
+            cmd.contains("'/srv/app; touch /tmp/pwned'"),
+            "malicious path must be single-quoted in cd arg; got: {cmd:?}"
+        );
+        // The unquoted form would be `cd /srv/app; touch ...` — i.e. the path
+        // appears without surrounding single quotes directly after `cd `.
+        assert!(
+            !cmd.contains("cd /srv/app;"),
+            "bare (unquoted) semicolon from path must not appear after cd; got: {cmd:?}"
+        );
+    }
 
     #[tokio::test]
     #[ignore = "requires live VM — Wave 9"]

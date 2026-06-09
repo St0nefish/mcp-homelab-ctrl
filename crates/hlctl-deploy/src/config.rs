@@ -465,6 +465,28 @@ impl FilePermissionConfig {
             ))
             .into());
         }
+        // Fix #245: owner/group must match the POSIX portable user-name character
+        // set.  A colon or space would silently corrupt `chown owner:group` commands.
+        if let Some(ref owner) = self.owner
+            && !is_valid_unix_username(owner)
+        {
+            return Err(ConfigError::Validation(format!(
+                "files[].owner {:?} is invalid: must match [A-Za-z0-9._-]+ \
+                 (max 32 chars, no leading dot)",
+                owner
+            ))
+            .into());
+        }
+        if let Some(ref group) = self.group
+            && !is_valid_unix_username(group)
+        {
+            return Err(ConfigError::Validation(format!(
+                "files[].group {:?} is invalid: must match [A-Za-z0-9._-]+ \
+                 (max 32 chars, no leading dot)",
+                group
+            ))
+            .into());
+        }
         Ok(())
     }
 }
@@ -3600,6 +3622,65 @@ mod tests {
         assert!(
             err.contains("owner"),
             "project validate should surface directory owner error: {err}"
+        );
+    }
+
+    // ---- FilePermissionConfig owner/group validation ---------------------------
+
+    #[test]
+    fn test_file_permission_owner_colon_injection_is_rejected() {
+        // Regression: "root:backdoor" must be rejected — colon is not allowed.
+        let cfg = FilePermissionConfig {
+            path: "config/app.conf".to_string(),
+            owner: Some("root:backdoor".to_string()),
+            group: None,
+            mode: None,
+        };
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("owner"),
+            "validate should name 'owner' in error; got: {err}"
+        );
+    }
+
+    #[test]
+    fn test_file_permission_group_colon_injection_is_rejected() {
+        let cfg = FilePermissionConfig {
+            path: "config/app.conf".to_string(),
+            owner: None,
+            group: Some("bad:group".to_string()),
+            mode: None,
+        };
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("group"),
+            "validate should name 'group' in error; got: {err}"
+        );
+    }
+
+    #[test]
+    fn test_file_permission_valid_owner_and_group_passes() {
+        let cfg = FilePermissionConfig {
+            path: "config/app.conf".to_string(),
+            owner: Some("deploy".to_string()),
+            group: Some("deploy".to_string()),
+            mode: Some("644".to_string()),
+        };
+        assert!(cfg.validate().is_ok(), "valid config must pass validation");
+    }
+
+    #[test]
+    fn test_file_permission_none_owner_group_passes() {
+        // owner/group are optional; None must not trigger a validation error.
+        let cfg = FilePermissionConfig {
+            path: "config/app.conf".to_string(),
+            owner: None,
+            group: None,
+            mode: None,
+        };
+        assert!(
+            cfg.validate().is_ok(),
+            "no owner/group must pass validation"
         );
     }
 }

@@ -89,18 +89,18 @@ impl Healthcheck for CommandContainerHealthcheckRunner {
         }
 
         // Build the remote command: cd to compose dir, then docker compose exec.
-        let quoted_dir = shlex::try_quote(&self.compose_dir)
-            .map(|s| s.into_owned())
-            .unwrap_or_else(|_| self.compose_dir.clone());
-        let quoted_service = shlex::try_quote(service)
-            .map(|s| s.into_owned())
-            .unwrap_or_else(|_| service.to_string());
-        let quoted_command = shlex::try_quote(&self.config.command)
-            .map(|s| s.into_owned())
-            .unwrap_or_else(|_| self.config.command.clone());
-        let remote_cmd = format!(
-            "cd {quoted_dir} && docker compose exec -T {quoted_service} sh -c {quoted_command}"
-        );
+        // shell_quote returns Err on null bytes; propagate as DeployError.
+        let remote_cmd = hlctl_core::remote_cmd::RemoteCmd::new("docker")
+            .map_err(DeployError::from)?
+            .push_literal("compose exec -T")
+            .arg(service)
+            .map_err(DeployError::from)?
+            .push_literal("sh -c")
+            .arg(&self.config.command)
+            .map_err(DeployError::from)?
+            .in_dir(&self.compose_dir)
+            .map_err(DeployError::from)?
+            .build();
 
         let mut last_error = String::new();
         let mut last_probe_out: Option<String> = None;

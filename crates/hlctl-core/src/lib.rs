@@ -6,6 +6,7 @@ pub mod config;
 pub mod git;
 pub mod gitea;
 pub mod inventory;
+pub mod remote_cmd;
 pub mod ssh;
 
 // Wave 3 — feature modules
@@ -16,3 +17,4 @@ pub mod lock;
 pub mod logs;
 
 pub use error::{HlError, Result, SshError};
+pub use remote_cmd::{RemoteCmd, validate_identifier};

@@ -141,10 +141,12 @@ impl DockerHealthcheckRunner {
     pub(crate) async fn get_health_statuses(
         &self,
     ) -> Result<std::collections::HashMap<String, (String, bool, String)>, DeployError> {
-        let compose_dir_quoted = shlex::try_quote(&self.compose_dir)
-            .unwrap_or(std::borrow::Cow::Borrowed(&self.compose_dir));
-
-        let names_cmd = format!("cd {compose_dir_quoted} && docker compose ps -q");
+        let names_cmd = hlctl_core::remote_cmd::RemoteCmd::new("docker")
+            .map_err(DeployError::from)?
+            .push_literal("compose ps -q")
+            .in_dir(&self.compose_dir)
+            .map_err(DeployError::from)?
+            .build();
         // Propagate SSH errors instead of silently returning an empty map.
         let output = self
             .runner
@@ -162,12 +164,8 @@ impl DockerHealthcheckRunner {
 
         let ids_arg: Vec<String> = container_ids
             .iter()
-            .map(|id| {
-                shlex::try_quote(id.trim())
-                    .unwrap_or(std::borrow::Cow::Borrowed(id.trim()))
-                    .into_owned()
-            })
-            .collect();
+            .map(|id| hlctl_core::ssh::shell_quote(id.trim()).map_err(DeployError::from))
+            .collect::<Result<Vec<String>, DeployError>>()?;
 
         // Chunk into groups of 20 to avoid ARG_MAX on large stacks.
         const INSPECT_CHUNK_SIZE: usize = 20;

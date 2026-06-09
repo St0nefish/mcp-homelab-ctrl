@@ -18,6 +18,7 @@ use std::time::Duration;
 
 use chrono::Utc;
 use hlctl_core::lock::{LockMeta, deploy_lock_path};
+use hlctl_core::remote_cmd::RemoteCmd;
 use hlctl_core::ssh::{SshOpts, SshRunner, shell_quote};
 
 use crate::config::{GlobalConfig, NodeConfig, ProjectConfig, SnapshotRetentionConfig};
@@ -588,10 +589,17 @@ impl Deployer {
         // ---- Step 10: Deploy (pull + up) + container diff ----------------------
         // Rollback trigger 1: deploy_fast failure.
         if self.config.dry_run {
-            output::log_info(&format!(
-                "[DRY RUN] Would run: docker compose{} up -d",
-                services_arg(&self.project_config.services)
-            ));
+            {
+                let svc_suffix = if self.project_config.services.is_empty() {
+                    String::new()
+                } else {
+                    format!(" {}", self.project_config.services.join(" "))
+                };
+                output::log_info(&format!(
+                    "[DRY RUN] Would run: docker compose up -d{}",
+                    svc_suffix
+                ));
+            }
             if pull {
                 output::log_info("[DRY RUN] Would run: docker compose pull (first)");
             }
@@ -999,8 +1007,11 @@ impl Deployer {
         // Pull images if requested.
         if pull {
             let _heartbeat = HeartbeatGuard::start("pulling images", Duration::from_secs(30));
-            let services_arg = services_arg(&self.project_config.services);
-            let pull_cmd = format!("cd {dir_quoted} && docker compose pull{services_arg}");
+            let pull_cmd = RemoteCmd::new("docker")?
+                .push_literal("compose pull")
+                .args(self.project_config.services.iter().map(String::as_str))?
+                .in_dir(&self.project_config.path)?
+                .build();
             let out = self
                 .runner
                 .run_remote(&self.host, &self.user, &pull_cmd)
@@ -1016,8 +1027,11 @@ impl Deployer {
         // Bring containers up.
         {
             let _heartbeat = HeartbeatGuard::start("starting containers", Duration::from_secs(30));
-            let services_arg = services_arg(&self.project_config.services);
-            let up_cmd = format!("cd {dir_quoted} && docker compose up -d{services_arg}");
+            let up_cmd = RemoteCmd::new("docker")?
+                .push_literal("compose up -d")
+                .args(self.project_config.services.iter().map(String::as_str))?
+                .in_dir(&self.project_config.path)?
+                .build();
             let out = self
                 .runner
                 .run_remote(&self.host, &self.user, &up_cmd)
@@ -1381,15 +1395,17 @@ impl Deployer {
                 output::log_warn(&format!("Failed to redeploy previous images: {e}"));
             }
         } else {
-            let dir_quoted = match shell_quote(rollback_deploy_path) {
-                Ok(q) => q,
+            let up_cmd = match RemoteCmd::new("docker")
+                .map(|c| c.push_literal("compose up -d"))
+                .and_then(|c| c.args(rollback_project_config.services.iter().map(String::as_str)))
+                .and_then(|c| c.in_dir(rollback_deploy_path))
+            {
+                Ok(c) => c.build(),
                 Err(e) => {
-                    output::log_warn(&format!("Failed to quote rollback path for docker up: {e}"));
+                    output::log_warn(&format!("Failed to build rollback up command: {e}"));
                     return Ok(());
                 }
             };
-            let services_arg = services_arg(&rollback_project_config.services);
-            let up_cmd = format!("cd {dir_quoted} && docker compose up -d{services_arg}");
             let out = self
                 .runner
                 .run_remote(&self.host, &self.user, &up_cmd)
@@ -1510,15 +1526,6 @@ fn run_health_checks_blocking(
     }
     output::log_success("Health checks passed");
     Ok(())
-}
-
-/// Build the service-filter suffix for `docker compose` commands.
-fn services_arg(services: &[String]) -> String {
-    if services.is_empty() {
-        String::new()
-    } else {
-        format!(" {}", services.join(" "))
-    }
 }
 
 /// Compute a container-action map by diffing `before` and `after` states.
@@ -1803,23 +1810,56 @@ mod tests {
         assert!(content.contains("sha: abc1234"));
     }
 
-    // ---- services_arg ----------------------------------------------------------
+    // ---- RemoteCmd service-arg regression tests --------------------------------
 
+    /// Regression: a service name containing shell metacharacters must be
+    /// shell-quoted in the built command, never injected as bare syntax.
+    /// Previously services_arg() used `.join(" ")` with no quoting.
     #[test]
-    fn services_arg_empty_returns_empty_string() {
-        assert_eq!(services_arg(&[]), "");
+    fn docker_compose_pull_quotes_malicious_service_name() {
+        use hlctl_core::remote_cmd::RemoteCmd;
+        let services = ["web; touch /tmp/pwned".to_string()];
+        let cmd = RemoteCmd::new("docker")
+            .unwrap()
+            .push_literal("compose pull")
+            .args(services.iter().map(String::as_str))
+            .unwrap()
+            .in_dir("/srv/app")
+            .unwrap()
+            .build();
+        // The whole service token must appear as a single-quoted string.
+        // A bare (unquoted) semicolon would appear as `... pull web;` — the
+        // single-quoted form `'web; touch /tmp/pwned'` keeps the `;` inert.
+        assert!(
+            cmd.contains("'web; touch /tmp/pwned'"),
+            "malicious service name must be single-quoted; got: {cmd:?}"
+        );
+        // The unquoted form "pull web; touch" must NOT appear.
+        assert!(
+            !cmd.contains("pull web;"),
+            "bare semicolon after service name must not appear; got: {cmd:?}"
+        );
     }
 
     #[test]
-    fn services_arg_single_service() {
-        assert_eq!(services_arg(&["web".to_string()]), " web");
-    }
-
-    #[test]
-    fn services_arg_multiple_services() {
-        assert_eq!(
-            services_arg(&["web".to_string(), "worker".to_string()]),
-            " web worker"
+    fn docker_compose_up_quotes_malicious_service_name() {
+        use hlctl_core::remote_cmd::RemoteCmd;
+        let services = ["web; touch /tmp/pwned".to_string()];
+        let cmd = RemoteCmd::new("docker")
+            .unwrap()
+            .push_literal("compose up -d")
+            .args(services.iter().map(String::as_str))
+            .unwrap()
+            .in_dir("/srv/app")
+            .unwrap()
+            .build();
+        assert!(
+            cmd.contains("'web; touch /tmp/pwned'"),
+            "malicious service name must be single-quoted; got: {cmd:?}"
+        );
+        assert!(
+            !cmd.contains("-d web;"),
+            "bare semicolon after service name must not appear; got: {cmd:?}"
         );
     }
 

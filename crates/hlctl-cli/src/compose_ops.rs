@@ -365,7 +365,16 @@ pub async fn fetch_yaml_for_targets(
             let ssh_user = t.ssh_user.clone();
             let compose_path = t.compose_path.clone();
             async move {
-                let quoted = shell_quote(&compose_path).unwrap_or_else(|_| compose_path.clone());
+                let quoted = match shell_quote(&compose_path) {
+                    Ok(q) => q,
+                    Err(e) => {
+                        eprintln!(
+                            "warning: could not shell-quote compose path for '{}' ({}): {}",
+                            key, compose_path, e
+                        );
+                        return (key, String::new());
+                    }
+                };
                 let cmd = format!("cat {quoted}");
                 match runner.run_remote(&ssh_host, &ssh_user, &cmd).await {
                     Ok(out) => (key, out.stdout),
