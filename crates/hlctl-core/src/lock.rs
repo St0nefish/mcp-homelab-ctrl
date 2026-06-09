@@ -600,11 +600,17 @@ mod tests {
 
     // ---- detect_ci ------------------------------------------------------------
 
+    // Tests that mutate the process-global CI env vars must run serially: cargo
+    // runs tests multithreaded, so without this they race on GITHUB_RUN_ID
+    // (one test clears it while another sets it). Hold this for the whole test
+    // body; the env guards drop (restoring env) before the mutex is released.
+    static CI_ENV_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn detect_ci_none_when_no_env() {
-        // This test assumes GITHUB_RUN_ID and GITHUB_RUN_NUMBER are not set in
-        // the test environment. That is true in standard cargo test invocations.
-        // Temporarily clear them if set.
+        let _env = CI_ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        // GITHUB_RUN_ID / GITHUB_RUN_NUMBER may be set in the CI environment;
+        // clear them for the duration of this test (serialized via CI_ENV_MUTEX).
         let _g1 = unsafe_env_guard("GITHUB_RUN_ID", None);
         let _g2 = unsafe_env_guard("GITHUB_RUN_NUMBER", None);
         let result = LockMeta::detect_ci();
@@ -616,6 +622,7 @@ mod tests {
 
     #[test]
     fn detect_ci_some_when_run_id_set() {
+        let _env = CI_ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let _g1 = unsafe_env_guard("GITHUB_RUN_ID", Some("123"));
         let _g2 = unsafe_env_guard("GITHUB_RUN_NUMBER", None);
         let _g3 = unsafe_env_guard("GITEA_OWNER", None);

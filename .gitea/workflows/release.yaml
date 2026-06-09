@@ -473,6 +473,9 @@ jobs:
   release:
     runs-on: ubuntu-latest
     needs: [build, integration-tests]
+    # Promote/publish/tag ONLY on master. A workflow_dispatch on a feature branch
+    # runs build + VM integration for validation but must never cut a release.
+    if: github.ref == 'refs/heads/master'
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
