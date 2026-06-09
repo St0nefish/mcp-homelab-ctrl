@@ -40,6 +40,73 @@ use tracing::{error, info, warn};
 
 use hlctl_core::git::GitRepo;
 
+// ---------------------------------------------------------------------------
+// Git-pull error classification
+// ---------------------------------------------------------------------------
+
+/// Classification of a `git pull --ff-only` failure for HTTP response mapping.
+#[derive(Debug, PartialEq, Eq)]
+pub enum PullError {
+    /// A transient network / connectivity problem (DNS, TCP, SSH transport).
+    /// The operation is retryable — return 503 so Gitea will retry later.
+    NetworkTransient,
+    /// The local branch has diverged from the remote (non-fast-forward).
+    /// Retrying will never fix this — manual `git reset` or force-push is
+    /// required.  Return a client-error response (409 Conflict) so Gitea
+    /// stops retrying.
+    DivergentHistory,
+    /// Any other git failure (unexpected exit code, corrupt objects, …).
+    /// Return 500 with the original error message.
+    Other,
+}
+
+/// Inspect the stderr message embedded in an `HlError::Git` string to classify
+/// a `git pull --ff-only` failure.
+///
+/// `msg` should be the `Display` representation of the `HlError::Git` value
+/// (or just the raw stderr).  The patterns are matched **case-insensitively**
+/// against known git output strings.
+///
+/// # Pattern rationale
+/// - **Non-ff / diverged**: git prints "Not possible to fast-forward, aborting"
+///   or "fatal: Not possible to fast-forward" when `--ff-only` is set and the
+///   local branch has diverged.  It also prints "rejected … (non-fast-forward)"
+///   from the fetch negotiation.  These are checked first as unambiguous.
+/// - **Network/transient**: git prints messages containing substrings like
+///   "Could not resolve host", "connection timed out", "Connection refused",
+///   "unable to access", "ssh: connect", "Network is unreachable",
+///   "The remote end hung up unexpectedly" (mid-stream).
+pub fn classify_pull_error(msg: &str) -> PullError {
+    let lower = msg.to_ascii_lowercase();
+
+    // Non-ff / diverged history — check first (unambiguous git message).
+    if lower.contains("not possible to fast-forward")
+        || lower.contains("non-fast-forward")
+        || lower.contains("diverged")
+        || lower.contains("rejected")
+    {
+        return PullError::DivergentHistory;
+    }
+
+    // Network / transient errors.
+    if lower.contains("could not resolve host")
+        || lower.contains("connection timed out")
+        || lower.contains("connection refused")
+        || lower.contains("unable to connect")
+        || lower.contains("unable to access")
+        || lower.contains("network is unreachable")
+        || lower.contains("ssh: connect")
+        || lower.contains("the remote end hung up unexpectedly")
+        || lower.contains("timed out")
+        || lower.contains("no route to host")
+        || lower.contains("operation timed out")
+    {
+        return PullError::NetworkTransient;
+    }
+
+    PullError::Other
+}
+
 /// How long a delivery UUID is retained in the seen-set before being pruned.
 const DELIVERY_WINDOW: Duration = Duration::from_secs(300);
 
@@ -268,8 +335,39 @@ pub async fn handle(
                     (StatusCode::OK, "pulled").into_response()
                 }
                 Ok(Err(e)) => {
-                    error!(error = %e, "gitea webhook: git pull failed");
-                    (StatusCode::INTERNAL_SERVER_ERROR, "git pull failed").into_response()
+                    // Classify the git pull failure to distinguish between
+                    // transient (network) failures that Gitea should retry and
+                    // diverged-history failures that require manual intervention.
+                    match classify_pull_error(&e.to_string()) {
+                        PullError::NetworkTransient => {
+                            warn!(
+                                error = %e,
+                                "gitea webhook: git pull failed (transient network error) — returning 503 for retry"
+                            );
+                            (
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                "git pull failed: transient network error, will retry",
+                            )
+                                .into_response()
+                        }
+                        PullError::DivergentHistory => {
+                            error!(
+                                error = %e,
+                                "gitea webhook: git pull failed (non-fast-forward / diverged history) — MANUAL INTERVENTION REQUIRED"
+                            );
+                            // 409 Conflict: retrying will not help.  The operator
+                            // must run `git reset --hard origin/<branch>` on the
+                            // data-repo clone to repair the divergence.
+                            (
+                                StatusCode::CONFLICT,
+                                "git pull failed: diverged history — manual git reset required, not retrying",
+                            ).into_response()
+                        }
+                        PullError::Other => {
+                            error!(error = %e, "gitea webhook: git pull failed");
+                            (StatusCode::INTERNAL_SERVER_ERROR, "git pull failed").into_response()
+                        }
+                    }
                 }
                 Err(_elapsed) => {
                     error!(
@@ -328,6 +426,73 @@ mod tests {
         )
     }
 
+    // ---------------------------------------------------------------------------
+    // classify_pull_error tests
+    // ---------------------------------------------------------------------------
+
+    // C1. Non-ff message → DivergentHistory
+    #[test]
+    fn classify_non_ff_returns_divergent() {
+        let msg =
+            "git [\"pull\", \"--ff-only\"] failed: fatal: Not possible to fast-forward, aborting.";
+        assert_eq!(
+            classify_pull_error(msg),
+            PullError::DivergentHistory,
+            "non-ff message must classify as DivergentHistory"
+        );
+    }
+
+    // C2. Fetch-side "rejected (non-fast-forward)" → DivergentHistory
+    #[test]
+    fn classify_non_fast_forward_rejected_returns_divergent() {
+        let msg = "git [\"pull\", \"--ff-only\"] failed: ! [rejected] master -> master (non-fast-forward)";
+        assert_eq!(classify_pull_error(msg), PullError::DivergentHistory);
+    }
+
+    // C3. Diverged keyword → DivergentHistory
+    #[test]
+    fn classify_diverged_keyword_returns_divergent() {
+        let msg = "git [\"pull\", \"--ff-only\"] failed: error: Your branch and 'origin/master' have diverged";
+        assert_eq!(classify_pull_error(msg), PullError::DivergentHistory);
+    }
+
+    // C4. DNS failure → NetworkTransient
+    #[test]
+    fn classify_dns_failure_returns_network_transient() {
+        let msg = "git [\"pull\", \"--ff-only\"] failed: fatal: unable to access 'https://gitea.example.com/': Could not resolve host: gitea.example.com";
+        assert_eq!(
+            classify_pull_error(msg),
+            PullError::NetworkTransient,
+            "DNS resolution failure must classify as NetworkTransient"
+        );
+    }
+
+    // C5. SSH connection refused → NetworkTransient
+    #[test]
+    fn classify_connection_refused_returns_network_transient() {
+        let msg = "git [\"pull\", \"--ff-only\"] failed: ssh: connect to host gitea.example.com port 22: Connection refused";
+        assert_eq!(classify_pull_error(msg), PullError::NetworkTransient);
+    }
+
+    // C6. Connection timed out → NetworkTransient
+    #[test]
+    fn classify_timed_out_returns_network_transient() {
+        let msg = "git [\"pull\", \"--ff-only\"] failed: fatal: unable to access 'https://gitea.example.com/': Connection timed out";
+        assert_eq!(classify_pull_error(msg), PullError::NetworkTransient);
+    }
+
+    // C7. Unrecognised error → Other
+    #[test]
+    fn classify_unknown_error_returns_other() {
+        let msg = "git [\"pull\", \"--ff-only\"] failed: error: Your local changes would be overwritten by merge.";
+        assert_eq!(
+            classify_pull_error(msg),
+            PullError::Other,
+            "unrecognised git error must classify as Other"
+        );
+    }
+
+    // ---------------------------------------------------------------------------
     // 1. Valid signature + push to target branch → Pull.
     #[test]
     fn valid_push_to_target_branch_returns_pull() {

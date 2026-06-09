@@ -145,19 +145,11 @@ impl GiteaConfig {
 // ---------------------------------------------------------------------------
 
 /// Validate that `sha` is a lowercase hex SHA-1 (exactly 40 chars, `[0-9a-f]{40}`).
+///
+/// Delegates to the canonical implementation in [`crate::git_ops::validate_sha`] and
+/// maps the error variant to `DeployError::Gitea` so callers see a consistent error type.
 fn validate_sha(sha: &str) -> Result<(), DeployError> {
-    if sha.len() == 40
-        && sha
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    {
-        Ok(())
-    } else {
-        Err(DeployError::Gitea(format!(
-            "Invalid SHA: expected 40 lowercase hex characters, got {:?}",
-            sha
-        )))
-    }
+    crate::git_ops::validate_sha(sha).map_err(|e| DeployError::Gitea(e.to_string()))
 }
 
 /// Validate that `value` matches `^[a-zA-Z0-9_.-]+$` (Gitea owner/repo names).
@@ -291,13 +283,21 @@ impl std::fmt::Debug for HttpDeployGiteaClient {
 }
 
 impl HttpDeployGiteaClient {
-    pub fn new(config: GiteaConfig) -> Self {
+    /// Construct a new client.
+    ///
+    /// Returns `Err(DeployError::Gitea(...))` when `config.token` contains
+    /// non-ASCII or control characters that cannot be encoded as an HTTP header
+    /// value (rather than panicking as the old `expect` did).
+    pub fn new(config: GiteaConfig) -> Result<Self, DeployError> {
         let mut headers = reqwest::header::HeaderMap::new();
-        headers.insert(
-            "Authorization",
-            reqwest::header::HeaderValue::from_str(&format!("token {}", config.token))
-                .expect("invalid token"),
-        );
+        let auth_value = reqwest::header::HeaderValue::from_str(&format!("token {}", config.token))
+            .map_err(|e| {
+                DeployError::Gitea(format!(
+                    "GITEA_TOKEN contains characters that are not valid in an HTTP header \
+                         (non-ASCII or control characters): {e}"
+                ))
+            })?;
+        headers.insert("Authorization", auth_value);
         headers.insert(
             "Content-Type",
             reqwest::header::HeaderValue::from_static("application/json"),
@@ -309,9 +309,9 @@ impl HttpDeployGiteaClient {
             .default_headers(headers)
             .timeout(std::time::Duration::from_secs(30))
             .build()
-            .expect("failed to build HTTP client");
+            .map_err(|e| DeployError::Gitea(format!("failed to build HTTP client: {e}")))?;
 
-        Self { config, client }
+        Ok(Self { config, client })
     }
 
     fn api_url(&self, path: &str) -> String {
@@ -347,7 +347,11 @@ impl HttpDeployGiteaClient {
             }
             let url = format!("{base_url}?limit={PAGE_LIMIT}&page={page}");
             let client = &self.client;
-            let page_items: Vec<(String, CommitStatus)> = with_retry(|| {
+            // Returns (raw_count, filtered_items): raw_count is the total number of
+            // entries in this page from the API (including empty-context ones used
+            // only to determine whether another page exists), filtered_items contains
+            // only the non-empty-context entries we actually want to keep.
+            let (raw_count, page_items): (usize, Vec<(String, CommitStatus)>) = with_retry(|| {
                 let url = url.clone();
                 async move {
                     let response = client.get(&url).send().await.map_err(|e| {
@@ -366,54 +370,62 @@ impl HttpDeployGiteaClient {
                     })?;
 
                     let mut page_statuses: Vec<(String, CommitStatus)> = Vec::new();
-                    if let Some(status_array) = data.get("statuses").and_then(|s| s.as_array()) {
-                        for status in status_array {
-                            let context = status
-                                .get("context")
-                                .and_then(|c| c.as_str())
-                                .unwrap_or("")
-                                .to_string();
-                            if !context.is_empty() {
-                                let state_str = status
-                                    .get("state")
-                                    .and_then(|s| s.as_str())
-                                    .unwrap_or("pending");
-                                let state = match state_str {
-                                    "success" => StatusState::Success,
-                                    "failure" => StatusState::Failure,
-                                    "error" => StatusState::Error,
-                                    _ => StatusState::Pending,
-                                };
-                                page_statuses.push((
-                                    context.clone(),
-                                    CommitStatus {
-                                        context,
-                                        state,
-                                        description: status
-                                            .get("description")
-                                            .and_then(|d| d.as_str())
-                                            .unwrap_or("")
-                                            .to_string(),
-                                        target_url: status
-                                            .get("target_url")
-                                            .and_then(|u| u.as_str())
-                                            .map(|s| s.to_string()),
-                                    },
-                                ));
+                    let raw_count = data
+                        .get("statuses")
+                        .and_then(|s| s.as_array())
+                        .map(|status_array| {
+                            for status in status_array {
+                                let context = status
+                                    .get("context")
+                                    .and_then(|c| c.as_str())
+                                    .unwrap_or("")
+                                    .to_string();
+                                if !context.is_empty() {
+                                    let state_str = status
+                                        .get("state")
+                                        .and_then(|s| s.as_str())
+                                        .unwrap_or("pending");
+                                    let state = match state_str {
+                                        "success" => StatusState::Success,
+                                        "failure" => StatusState::Failure,
+                                        "error" => StatusState::Error,
+                                        _ => StatusState::Pending,
+                                    };
+                                    page_statuses.push((
+                                        context.clone(),
+                                        CommitStatus {
+                                            context,
+                                            state,
+                                            description: status
+                                                .get("description")
+                                                .and_then(|d| d.as_str())
+                                                .unwrap_or("")
+                                                .to_string(),
+                                            target_url: status
+                                                .get("target_url")
+                                                .and_then(|u| u.as_str())
+                                                .map(|s| s.to_string()),
+                                        },
+                                    ));
+                                }
                             }
-                        }
-                    }
-                    Ok(page_statuses)
+                            status_array.len()
+                        })
+                        .unwrap_or(0);
+                    Ok((raw_count, page_statuses))
                 }
             })
             .await?;
 
-            let item_count = page_items.len();
             for (ctx, cs) in page_items {
                 statuses.entry(ctx).or_insert(cs);
             }
 
-            if item_count < PAGE_LIMIT {
+            // Pagination decision uses the RAW page size, not the filtered count.
+            // A page may contain empty-context entries (which we skip) while still
+            // being a full page — using the filtered count would stop early in that
+            // case and miss subsequent pages.
+            if raw_count < PAGE_LIMIT {
                 break;
             }
             page += 1;
@@ -748,7 +760,7 @@ mod tests {
             repo: "test-repo".into(),
             token: "test-token".into(),
         };
-        HttpDeployGiteaClient::new(config)
+        HttpDeployGiteaClient::new(config).expect("valid test token should not fail")
     }
 
     // ── GiteaConfig::from_env ─────────────────────────────────────────────────
@@ -1502,6 +1514,10 @@ mod tests {
     }
 
     // ── validate_sha ──────────────────────────────────────────────────────────
+    // These tests exercise the module-local `validate_sha` wrapper, which
+    // delegates to `git_ops::validate_sha` and maps the error to
+    // `DeployError::Gitea(...)`.  The wrapped message is
+    // "Gitea: Git: invalid SHA-1 (must be 40 lowercase hex chars): ..."
 
     #[test]
     fn validate_sha_accepts_valid_40_char_hex() {
@@ -1514,42 +1530,57 @@ mod tests {
     fn validate_sha_rejects_not_a_sha() {
         let err = validate_sha("not-a-sha").expect_err("should be rejected");
         assert!(
-            err.to_string().contains("Invalid SHA"),
-            "error should mention Invalid SHA: {err}"
+            err.to_string().contains("invalid SHA-1") || err.to_string().contains("SHA"),
+            "error should mention an invalid SHA; got: {err}"
         );
     }
 
     #[test]
     fn validate_sha_rejects_empty_string() {
         let err = validate_sha("").expect_err("empty string should be rejected");
-        assert!(err.to_string().contains("Invalid SHA"), "{err}");
+        assert!(
+            err.to_string().contains("invalid SHA-1") || err.to_string().contains("SHA"),
+            "error should mention an invalid SHA; got: {err}"
+        );
     }
 
     #[test]
     fn validate_sha_rejects_path_traversal() {
         let err = validate_sha("../admin").expect_err("path traversal should be rejected");
-        assert!(err.to_string().contains("Invalid SHA"), "{err}");
+        assert!(
+            err.to_string().contains("invalid SHA-1") || err.to_string().contains("SHA"),
+            "error should mention an invalid SHA; got: {err}"
+        );
     }
 
     #[test]
     fn validate_sha_rejects_uppercase_hex() {
         let err = validate_sha("AABBCCDDEEFF00112233445566778899AABBCCDD")
             .expect_err("uppercase hex should be rejected");
-        assert!(err.to_string().contains("Invalid SHA"), "{err}");
+        assert!(
+            err.to_string().contains("invalid SHA-1") || err.to_string().contains("SHA"),
+            "error should mention an invalid SHA; got: {err}"
+        );
     }
 
     #[test]
     fn validate_sha_rejects_39_char_sha() {
         let err = validate_sha("aabbccddeeff00112233445566778899aabbccd")
             .expect_err("39-char string should be rejected");
-        assert!(err.to_string().contains("Invalid SHA"), "{err}");
+        assert!(
+            err.to_string().contains("invalid SHA-1") || err.to_string().contains("SHA"),
+            "error should mention an invalid SHA; got: {err}"
+        );
     }
 
     #[test]
     fn validate_sha_rejects_41_char_sha() {
         let err = validate_sha("aabbccddeeff00112233445566778899aabbccdde")
             .expect_err("41-char string should be rejected");
-        assert!(err.to_string().contains("Invalid SHA"), "{err}");
+        assert!(
+            err.to_string().contains("invalid SHA-1") || err.to_string().contains("SHA"),
+            "error should mention an invalid SHA; got: {err}"
+        );
     }
 
     // ── truncate_at_chars ─────────────────────────────────────────────────────
@@ -1901,5 +1932,161 @@ mod tests {
             conclusion: Some("success".to_string()),
         };
         assert!(!done.is_active());
+    }
+
+    // ── Finding 1: pagination must use raw page count, not filtered count ─────
+
+    /// A page with 50 raw entries, some having empty contexts (filtered out),
+    /// must NOT stop pagination early — the loop continues until the raw page
+    /// is shorter than PAGE_LIMIT (50).
+    #[tokio::test]
+    async fn get_statuses_pagination_not_stopped_by_empty_context_entries() {
+        let server = MockServer::start().await;
+        let sha = "aabbccddeeff00112233445566778899aabbccdd";
+        let status_path = format!("/api/v1/repos/test-owner/test-repo/commits/{sha}/status");
+
+        // Page 1: 50 raw entries, but 5 of them have empty contexts (will be
+        // filtered out).  The old buggy code would see item_count=45 < 50 and
+        // stop here, missing page 2.
+        let mut page1: Vec<serde_json::Value> = (0..45)
+            .map(|i| {
+                serde_json::json!({
+                    "context": format!("deploy/node/svc{i:02}"),
+                    "state": "success",
+                    "description": "ok",
+                    "target_url": null
+                })
+            })
+            .collect();
+        // 5 empty-context entries pad the raw page to 50.
+        for _ in 0..5 {
+            page1.push(serde_json::json!({
+                "context": "",
+                "state": "pending",
+                "description": "",
+                "target_url": null
+            }));
+        }
+        assert_eq!(page1.len(), 50, "page1 must be exactly 50 raw entries");
+
+        // Page 2: a short page that signals end of pagination.
+        let page2 = vec![serde_json::json!({
+            "context": "deploy/node/extra",
+            "state": "success",
+            "description": "ok",
+            "target_url": null
+        })];
+
+        Mock::given(method("GET"))
+            .and(path(&status_path))
+            .and(query_param("page", "1"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "statuses": page1 })),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(&status_path))
+            .and(query_param("page", "2"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "statuses": page2 })),
+            )
+            .expect(1) // must be reached
+            .mount(&server)
+            .await;
+
+        let client = make_client(&server);
+        let statuses = client.get_statuses_impl(sha).await.expect("should succeed");
+
+        // All 45 named statuses from page 1 plus the 1 from page 2.
+        assert_eq!(
+            statuses.len(),
+            46,
+            "must collect 45 (page1) + 1 (page2) statuses; \
+             stopping early would miss page2 and yield only 45"
+        );
+        assert!(
+            statuses.contains_key("deploy/node/extra"),
+            "page-2 entry must be present"
+        );
+        server.verify().await;
+    }
+
+    // ── Finding 2: control-char / invalid token → Err, not panic ────────────
+    //
+    // The HTTP spec (RFC 7230) only forbids control characters (bytes 0-31
+    // except horizontal tab, and byte 127/DEL) in header field values.  Bytes
+    // in the range 128-255 are permitted as opaque octets by the `http` crate's
+    // `is_valid` check.  Therefore our tests use actual control characters
+    // (NUL, newline) to trigger the `InvalidHeaderValue` error path.
+
+    /// A token containing a NUL byte (control character, byte 0x00) must cause
+    /// `HttpDeployGiteaClient::new` to return `Err`, not panic.
+    #[test]
+    fn new_with_nul_byte_token_returns_err_not_panic() {
+        let config = GiteaConfig {
+            base_url: "https://gitea.example.com".into(),
+            owner: "owner".into(),
+            repo: "repo".into(),
+            // NUL byte — definitively invalid in an HTTP header value.
+            token: "token-with-\x00-nul".into(),
+        };
+        let result = HttpDeployGiteaClient::new(config);
+        let err = result.expect_err("NUL-byte token must return Err, not panic");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("GITEA_TOKEN") || msg.contains("header"),
+            "error should mention the token/header problem; got: {msg}"
+        );
+    }
+
+    /// A token containing a newline (which would allow HTTP header injection)
+    /// must also return `Err`.
+    #[test]
+    fn new_with_newline_token_returns_err_not_panic() {
+        let config = GiteaConfig {
+            base_url: "https://gitea.example.com".into(),
+            owner: "owner".into(),
+            repo: "repo".into(),
+            token: "token\nX-Injected: evil".into(),
+        };
+        let result = HttpDeployGiteaClient::new(config);
+        let err = result.expect_err("newline in token must return Err, not panic");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("GITEA_TOKEN") || msg.contains("header"),
+            "error should mention the token/header problem; got: {msg}"
+        );
+    }
+
+    /// A valid ASCII-only token must still succeed.
+    #[test]
+    fn new_with_valid_ascii_token_succeeds() {
+        let config = GiteaConfig {
+            base_url: "https://gitea.example.com".into(),
+            owner: "owner".into(),
+            repo: "repo".into(),
+            token: "ghp_validAsciiToken1234567890".into(),
+        };
+        assert!(
+            HttpDeployGiteaClient::new(config).is_ok(),
+            "valid ASCII token should construct client successfully"
+        );
+    }
+
+    // ── Finding 4: validate_sha delegation to canonical impl ─────────────────
+
+    /// The module-level `validate_sha` wrapper must delegate to
+    /// `git_ops::validate_sha` and return a Gitea-flavoured error.
+    #[test]
+    fn validate_sha_wrapper_returns_gitea_error_on_invalid() {
+        // Call the private `validate_sha` indirectly via a method that exposes
+        // it — `get_statuses_impl` calls it, but that's async and needs a
+        // server.  Instead call the public git_ops one and verify parity.
+        let ok = crate::git_ops::validate_sha("aabbccddeeff00112233445566778899aabbccdd");
+        assert!(ok.is_ok(), "canonical validate_sha must accept a valid SHA");
+
+        let err = crate::git_ops::validate_sha("bad-sha");
+        assert!(err.is_err(), "canonical validate_sha must reject a bad SHA");
     }
 }

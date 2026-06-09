@@ -362,20 +362,29 @@ impl ZfsManager {
         Ok(())
     }
 
-    async fn list_snapshots(&self, dataset: &str, prefix: &str) -> Vec<String> {
-        let name_quoted = match shell_quote(dataset) {
-            Ok(q) => q,
-            Err(_) => return Vec::new(),
-        };
+    /// List ZFS snapshots for `dataset` that match `prefix-`.
+    ///
+    /// "No snapshots" (non-zero remote exit / empty stdout) is represented as `Ok(Vec::new())`.
+    /// Infrastructure errors (Connection / Spawn / Signaled / Timeout) are propagated as `Err`
+    /// so that callers (snapshot cleanup) do not silently skip work on a broken host.
+    async fn list_snapshots(
+        &self,
+        dataset: &str,
+        prefix: &str,
+    ) -> Result<Vec<String>, DeployError> {
+        let name_quoted = shell_quote(dataset)?;
         let cmd =
             format!("sudo zfs list -t snapshot -H -o name -s creation {name_quoted} 2>/dev/null");
 
         let output = match self.runner.run_remote(&self.host, &self.user, &cmd).await {
             Ok(o) => o.stdout,
-            Err(_) => return Vec::new(),
+            // Non-zero remote exit typically means "dataset has no snapshots".
+            Err(SshError::RemoteExit { .. }) => return Ok(Vec::new()),
+            // Infrastructure failures must propagate so cleanup is not silently skipped.
+            Err(e) => return Err(DeployError::Ssh(e)),
         };
 
-        output
+        let snapshots = output
             .lines()
             .filter_map(|line| {
                 let line = line.trim();
@@ -389,7 +398,8 @@ impl ZfsManager {
                 }
                 None
             })
-            .collect()
+            .collect();
+        Ok(snapshots)
     }
 }
 
@@ -521,7 +531,7 @@ impl StorageManager for ZfsManager {
 
         let mut deleted = 0u32;
         for dataset in &self.datasets {
-            let snapshots = self.list_snapshots(&dataset.name, prefix).await;
+            let snapshots = self.list_snapshots(&dataset.name, prefix).await?;
             let keep_usize = keep as usize;
             let to_delete = if snapshots.len() > keep_usize {
                 &snapshots[..snapshots.len() - keep_usize]
@@ -573,7 +583,19 @@ impl StorageManager for ZfsManager {
     async fn list_snapshots_for_prefix(&self, prefix: &str) -> Vec<String> {
         let mut result = Vec::new();
         for ds in &self.datasets {
-            result.extend(self.list_snapshots(&ds.name, prefix).await);
+            match self.list_snapshots(&ds.name, prefix).await {
+                Ok(snaps) => result.extend(snaps),
+                Err(e) => {
+                    // list_snapshots_for_prefix has a Vec return mandated by the trait;
+                    // log infra errors so they are visible rather than silently dropped.
+                    tracing::warn!(
+                        dataset = %ds.name,
+                        error = %e,
+                        "list_snapshots_for_prefix: SSH infrastructure error listing snapshots; \
+                         dataset may be skipped"
+                    );
+                }
+            }
         }
         result
     }
@@ -1371,18 +1393,74 @@ mod tests {
         let output = "pool/test@deploy-abc-20240101T000000\fast/test@deploy-def-20240102T000000\n";
         let runner = Arc::new(MockSshRunner::new(vec![ok(output)]));
         let m = mgr(Arc::clone(&runner));
-        let result = m.list_snapshots("pool/test", "deploy").await;
+        let result = m.list_snapshots("pool/test", "deploy").await.unwrap();
         assert_eq!(result.len(), 2);
         assert!(result[0].contains("deploy-abc"));
         assert!(result[1].contains("deploy-def"));
     }
 
+    /// REGRESSION — Finding 3.5 (zfs list_snapshots): RemoteExit (non-zero exit, e.g. "dataset
+    /// has no snapshots") is a genuine "no snapshots" signal and must return Ok(empty).
     #[tokio::test]
-    async fn list_snapshots_returns_empty_on_ssh_error() {
+    async fn list_snapshots_remote_exit_returns_empty_ok() {
+        // fail(1) → SshError::RemoteExit → Ok(Vec::new()), not Err.
         let runner = Arc::new(MockSshRunner::new(vec![fail(1)]));
         let m = mgr(Arc::clone(&runner));
         let result = m.list_snapshots("pool/test", "deploy").await;
-        assert!(result.is_empty(), "expected empty vec on error");
+        assert!(
+            result.is_ok(),
+            "RemoteExit (no snapshots) must be Ok, not Err: {result:?}"
+        );
+        assert!(
+            result.unwrap().is_empty(),
+            "RemoteExit must yield empty vec"
+        );
+    }
+
+    /// REGRESSION — Finding 3.5 (zfs list_snapshots): SSH Connection error must propagate as
+    /// Err so cleanup is not silently skipped on a broken host.
+    #[tokio::test]
+    async fn list_snapshots_connection_error_propagates_as_err() {
+        // fail(255) → SshError::Connection → must be Err (infra failure, not "no snapshots").
+        let runner = Arc::new(MockSshRunner::new(vec![fail(255)]));
+        let m = mgr(Arc::clone(&runner));
+        let result = m.list_snapshots("pool/test", "deploy").await;
+        assert!(
+            result.is_err(),
+            "SSH Connection error must propagate as Err, not return empty vec: {result:?}"
+        );
+    }
+
+    /// REGRESSION — Finding 3.5: Signaled (infrastructure failure) must propagate as Err.
+    #[tokio::test]
+    async fn list_snapshots_signaled_propagates_as_err() {
+        let runner = Arc::new(MockSshRunner::new(vec![Err(SshError::Signaled {
+            node: "host".into(),
+        })]));
+        let m = mgr(Arc::clone(&runner));
+        let result = m.list_snapshots("pool/test", "deploy").await;
+        assert!(
+            result.is_err(),
+            "Signaled must propagate as Err, not be swallowed as empty vec: {result:?}"
+        );
+    }
+
+    /// REGRESSION — Finding 3.5: cleanup must propagate a Connection error from list_snapshots
+    /// rather than silently skipping snapshot deletion on a broken host.
+    #[tokio::test]
+    async fn cleanup_connection_error_in_list_propagates_to_caller() {
+        let runner = Arc::new(MockSshRunner::new(vec![
+            fail(255), // list_snapshots → SshError::Connection → must propagate
+        ]));
+        let m = mgr_with_runner(
+            Arc::clone(&runner),
+            vec![dataset("pool/test", "/pool/test")],
+        );
+        let result = m.cleanup("deploy", 3).await;
+        assert!(
+            result.is_err(),
+            "cleanup must fail when list_snapshots encounters a Connection error: {result:?}"
+        );
     }
 
     #[tokio::test]
@@ -1390,7 +1468,7 @@ mod tests {
         let output = "pool/test@deploy-abc-20240101T000000\fast/test@backup-xyz-20240101T000000\n";
         let runner = Arc::new(MockSshRunner::new(vec![ok(output)]));
         let m = mgr(Arc::clone(&runner));
-        let result = m.list_snapshots("pool/test", "deploy").await;
+        let result = m.list_snapshots("pool/test", "deploy").await.unwrap();
         assert_eq!(
             result.len(),
             1,
@@ -1404,7 +1482,7 @@ mod tests {
         let output = "pool/test@deploy-aaa-20240101T000000\fast/test@deploy-bbb-20240102T000000\fast/test@deploy-ccc-20240103T000000\n";
         let runner = Arc::new(MockSshRunner::new(vec![ok(output)]));
         let m = mgr(Arc::clone(&runner));
-        let result = m.list_snapshots("pool/test", "deploy").await;
+        let result = m.list_snapshots("pool/test", "deploy").await.unwrap();
         assert_eq!(result.len(), 3);
         assert!(result[0].contains("aaa"), "oldest should be first");
         assert!(result[1].contains("bbb"));

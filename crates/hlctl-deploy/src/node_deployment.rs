@@ -357,32 +357,11 @@ impl NodeDeployer {
                     not_attempted.join(", ")
                 ));
 
-                for proj_name in &not_attempted {
-                    let context = format!("deploy/{}/{}", self.node, proj_name);
-                    let desc = format!("aborted due to earlier failure in {}", abort_cause);
-                    // Add to deployed_statuses so the aggregate sees this Failure.
-                    deployed_statuses.insert(
-                        context.clone(),
-                        CommitStatus {
-                            context: context.clone(),
-                            state: StatusState::Failure,
-                            description: desc.clone(),
-                            target_url: None,
-                        },
-                    );
-                    // Also flip the individual Gitea status (Pending → Failure).
-                    if let Some(ref client) = gitea
-                        && let Some(ref current_sha) = self.config.current_sha
-                        && !self.config.dry_run
-                        && let Err(e) = client
-                            .set_status(current_sha, &context, StatusState::Failure, &desc, None)
-                            .await
-                    {
-                        output::log_warn(&format!(
-                            "Failed to flip pending status for {context}: {e}"
-                        ));
-                    }
-                }
+                // build_abort_statuses is the sole writer for not-attempted projects.
+                // Phase 8b (write_statuses) issues ONE Gitea API call per entry in
+                // deployed_statuses — no direct set_status call is made here.
+                let abort_entries = build_abort_statuses(&self.node, &not_attempted, abort_cause);
+                deployed_statuses.extend(abort_entries);
             }
         }
 
@@ -457,24 +436,38 @@ impl NodeDeployer {
             return (false, None);
         }
 
-        let project_path = format!("nodes/{}/{}", self.node, project_info.name);
-        let changed = match git_ops::tree_changed(
-            &project_path,
-            self.config.previous_sha.as_deref().unwrap(),
-            self.config.current_sha.as_deref().unwrap(),
-            Some(&self.root),
-        )
-        .await
-        {
-            Ok(c) => c,
-            Err(e) => {
+        // Extract SHAs; treat a missing SHA as "don't skip" (proceed with deploy).
+        // state_tracking_enabled() guards the early return above and implies both
+        // are Some, but we handle None defensively here so that any future refactor
+        // of that invariant cannot introduce a panic.
+        let (prev_sha, current_sha) = match (
+            self.config.previous_sha.as_deref(),
+            self.config.current_sha.as_deref(),
+        ) {
+            (Some(p), Some(c)) => (p, c),
+            _ => {
                 output::log_warn(&format!(
-                    "Tree change check failed for {}: {e}",
+                    "Deploying {}: missing SHA — cannot check for changes, proceeding",
                     project_info.name
                 ));
                 return (false, None);
             }
         };
+
+        let project_path = format!("nodes/{}/{}", self.node, project_info.name);
+        let changed =
+            match git_ops::tree_changed(&project_path, prev_sha, current_sha, Some(&self.root))
+                .await
+            {
+                Ok(c) => c,
+                Err(e) => {
+                    output::log_warn(&format!(
+                        "Tree change check failed for {}: {e}",
+                        project_info.name
+                    ));
+                    return (false, None);
+                }
+            };
 
         if changed {
             let prev = prev_statuses.get(context);
@@ -908,6 +901,48 @@ where
     }
 
     (all_results, first_error)
+}
+
+// ---------------------------------------------------------------------------
+// build_abort_statuses — Phase 8a helper (pure / testable)
+// ---------------------------------------------------------------------------
+
+/// Build the `deployed_statuses` entries for projects that were never attempted
+/// because an earlier project in the same (or a lower-priority) group failed.
+///
+/// Each not-attempted project gets a single [`CommitStatus`] with
+/// `state = Failure` and a description that names the abort cause.
+/// Inserting into `deployed_statuses` via this helper is the **only** write for
+/// not-attempted projects: Phase 8b (`write_statuses`) iterates over
+/// `deployed_statuses` and issues one Gitea API call per entry.  Callers must
+/// NOT call `set_status` directly for the same projects — that was the
+/// double-write bug this helper was introduced to fix.
+///
+/// `node` — the node name used to build the `deploy/<node>/<project>` context.
+/// `not_attempted` — project names that were enabled but never started.
+/// `abort_cause` — name of the project whose failure triggered the abort.
+///
+/// Returns a map of `context → CommitStatus` for the not-attempted projects.
+pub(crate) fn build_abort_statuses(
+    node: &str,
+    not_attempted: &[&str],
+    abort_cause: &str,
+) -> HashMap<String, CommitStatus> {
+    let mut statuses = HashMap::new();
+    for proj_name in not_attempted {
+        let context = format!("deploy/{}/{}", node, proj_name);
+        let desc = format!("aborted due to earlier failure in {}", abort_cause);
+        statuses.insert(
+            context.clone(),
+            CommitStatus {
+                context,
+                state: StatusState::Failure,
+                description: desc,
+                target_url: None,
+            },
+        );
+    }
+    statuses
 }
 
 // ---------------------------------------------------------------------------
@@ -1485,5 +1520,143 @@ mod tests {
             }
         }
         StatusState::Success
+    }
+
+    // ── should_skip_deploy: None SHA does not panic ────────────────────────────
+
+    /// Regression test for the latent `unwrap()` on `previous_sha` / `current_sha`
+    /// in `should_skip_deploy`.
+    ///
+    /// When either SHA is `None`, `state_tracking_enabled()` returns `false` and
+    /// the function must return `(false, None)` without panicking.  Tests all three
+    /// None-SHA combinations.
+    #[tokio::test]
+    async fn should_skip_deploy_none_sha_returns_proceed_no_panic() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // Build a NodeDeployer with the given SHAs and call should_skip_deploy.
+        macro_rules! run_skip {
+            ($prev:expr, $cur:expr) => {{
+                let config = RunConfig {
+                    node: Some("testnode".to_string()),
+                    base_dir: Some(dir.path().to_path_buf()),
+                    previous_sha: $prev.map(String::from),
+                    current_sha: $cur.map(String::from),
+                    ..RunConfig::default()
+                };
+                let deployer = NodeDeployer::new(config).unwrap();
+                let project = make_project("myproject", 1, true);
+                let context = "deploy/testnode/myproject";
+                let prev_statuses: HashMap<String, CommitStatus> = HashMap::new();
+                deployer
+                    .should_skip_deploy(&project, context, &prev_statuses, false)
+                    .await
+            }};
+        }
+
+        // Case 1: both SHAs None → state_tracking_enabled() == false → early return
+        let (skip, carry) = run_skip!(None::<&str>, None::<&str>);
+        assert!(!skip, "both None: must not skip (proceed)");
+        assert!(carry.is_none(), "both None: no status to carry");
+
+        // Case 2: previous_sha None → state_tracking_enabled() == false
+        let (skip, carry) = run_skip!(None::<&str>, Some("abc123"));
+        assert!(!skip, "prev None: must not skip (proceed)");
+        assert!(carry.is_none(), "prev None: no status to carry");
+
+        // Case 3: current_sha None → state_tracking_enabled() == false
+        let (skip, carry) = run_skip!(Some("abc123"), None::<&str>);
+        assert!(!skip, "cur None: must not skip (proceed)");
+        assert!(carry.is_none(), "cur None: no status to carry");
+    }
+
+    // ── abort: not-attempted projects appear exactly once with Failure state ─────
+    //
+    // Regression test for the double-write bug: old phase 8a called set_status
+    // directly for not-attempted projects AND inserted them into deployed_statuses;
+    // phase 8b then called write_statuses which wrote every deployed_statuses entry
+    // again — resulting in two terminal Gitea writes per not-attempted project.
+    //
+    // The fix introduces `build_abort_statuses`, which is now the sole writer for
+    // not-attempted projects.  This test calls the real production helper and
+    // asserts that each not-attempted project appears exactly once with Failure
+    // state and a description that names the abort cause.
+    //
+    // Full HTTP-level verification (counting actual Gitea API calls) requires a
+    // wiremock mock server and is deferred to Wave 9 integration tests.
+    #[test]
+    fn abort_not_attempted_project_appears_once_in_deployed_statuses() {
+        // Start with "alpha" already in deployed_statuses (attempted and failed).
+        let mut deployed_statuses: HashMap<String, CommitStatus> = HashMap::new();
+        deployed_statuses.insert(
+            "deploy/node/alpha".to_string(),
+            CommitStatus {
+                context: "deploy/node/alpha".to_string(),
+                state: StatusState::Failure,
+                description: "Failed: something went wrong".to_string(),
+                target_url: None,
+            },
+        );
+
+        // "beta" was enabled but never attempted.
+        let not_attempted = vec!["beta"];
+        let abort_cause = "alpha";
+
+        // Call the real production helper — this is what deploy_all Phase 8a uses.
+        let abort_entries = build_abort_statuses("node", &not_attempted, abort_cause);
+
+        // Merge into deployed_statuses exactly as deploy_all does.
+        deployed_statuses.extend(abort_entries);
+
+        // One entry per enabled project, no duplicates.
+        assert_eq!(
+            deployed_statuses.len(),
+            2,
+            "expected exactly 2 entries (alpha + beta), got {}",
+            deployed_statuses.len()
+        );
+
+        let beta = deployed_statuses
+            .get("deploy/node/beta")
+            .expect("beta must be present after build_abort_statuses");
+        assert_eq!(
+            beta.state,
+            StatusState::Failure,
+            "not-attempted beta must have Failure state"
+        );
+        assert!(
+            beta.description.contains("alpha"),
+            "beta's description must name the abort cause (alpha): got {:?}",
+            beta.description
+        );
+    }
+
+    // ── build_abort_statuses: each project gets exactly one entry ─────────────
+
+    #[test]
+    fn build_abort_statuses_returns_one_entry_per_project() {
+        let not_attempted = vec!["beta", "gamma", "delta"];
+        let statuses = build_abort_statuses("mynode", &not_attempted, "alpha");
+
+        assert_eq!(statuses.len(), 3, "one entry per not-attempted project");
+        for name in &not_attempted {
+            let ctx = format!("deploy/mynode/{name}");
+            let s = statuses.get(&ctx).unwrap_or_else(|| {
+                panic!("missing entry for {name} in abort statuses: {statuses:?}")
+            });
+            assert_eq!(s.state, StatusState::Failure, "{name} must be Failure");
+            assert!(
+                s.description.contains("alpha"),
+                "{name}'s description must name the abort cause: {:?}",
+                s.description
+            );
+            assert_eq!(s.context, ctx, "CommitStatus.context must match map key");
+        }
+    }
+
+    #[test]
+    fn build_abort_statuses_empty_returns_empty_map() {
+        let statuses = build_abort_statuses("mynode", &[], "alpha");
+        assert!(statuses.is_empty(), "no not-attempted projects → empty map");
     }
 }

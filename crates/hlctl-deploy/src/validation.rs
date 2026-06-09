@@ -95,11 +95,7 @@ pub async fn validate_compose(compose_file: &Path, strict: bool) -> Result<(), D
     // Ignore the strict-mode error here — the compose error takes precedence.
     let _ = print_unset_var_warnings(&filtered.unset_vars, strict);
 
-    let error_msg = if filtered.critical.is_empty() {
-        stderr.to_string()
-    } else {
-        filtered.critical.join("\n")
-    };
+    let error_msg = build_error_message(&filtered, &stderr);
     output::log_error(&format!("Compose file has critical errors:\n{error_msg}"));
     Err(DeployError::Validation(format!(
         "Compose file has critical errors:\n{error_msg}"
@@ -147,6 +143,20 @@ pub(crate) struct FilteredStderr<'a> {
     pub critical: Vec<&'a str>,
     /// Variable names extracted from "variable is not set" lines.
     pub unset_vars: Vec<String>,
+}
+
+/// Build the error message for a non-zero docker compose exit.
+///
+/// When `filtered.critical` is non-empty the specific critical lines are used.
+/// When it is empty (no recognized keywords in stderr), the raw stderr is used
+/// as the fallback so that operators always receive actionable output even for
+/// unfamiliar error messages.
+pub(crate) fn build_error_message(filtered: &FilteredStderr<'_>, raw_stderr: &str) -> String {
+    if filtered.critical.is_empty() {
+        raw_stderr.to_string()
+    } else {
+        filtered.critical.join("\n")
+    }
 }
 
 /// Split docker compose stderr into critical errors and unset-var warnings.
@@ -373,7 +383,69 @@ error: variable is not set: ALSO_UNSET
         );
     }
 
-    // ── --strict flag tests ───────────────────────────────────────────────────
+    /// Regression: when docker compose exits non-zero with stderr that contains
+    /// no recognized keyword (error/invalid/unknown/deprecated), the error
+    /// message must fall back to the raw stderr rather than producing a blank
+    /// failure that gives the operator no information.
+    ///
+    /// This calls `build_error_message` — the real helper used by `validate_compose`
+    /// — so the assertion guards the actual fallback branch.
+    #[test]
+    fn test_keyword_free_stderr_falls_back_to_raw_content() {
+        // Simulated non-zero exit output with no recognized keywords.
+        let raw = "something went completely sideways\nstatus: exit code 1";
+        let lines: Vec<&str> = raw.lines().collect();
+        let filtered = filter_critical_stderr(&lines);
+
+        // Pre-condition: no critical lines found (no recognized keyword).
+        assert!(
+            filtered.critical.is_empty(),
+            "expected no critical lines for keyword-free stderr, got: {:?}",
+            filtered.critical
+        );
+
+        // Call the real production helper — must fall back to raw stderr.
+        let error_msg = build_error_message(&filtered, raw);
+
+        assert!(
+            !error_msg.is_empty(),
+            "fallback error message must not be empty when stderr has no keywords"
+        );
+        assert!(
+            error_msg.contains("something went completely sideways"),
+            "fallback message must include raw stderr content, got: {error_msg:?}"
+        );
+    }
+
+    /// When critical lines ARE present, build_error_message must return those
+    /// lines joined — not the raw stderr — so the operator sees the most
+    /// actionable output first.
+    #[test]
+    fn test_build_error_message_prefers_critical_lines() {
+        let raw = "noise\nerror: service web missing image\nmore noise";
+        let lines: Vec<&str> = raw.lines().collect();
+        let filtered = filter_critical_stderr(&lines);
+
+        assert!(
+            !filtered.critical.is_empty(),
+            "pre-condition: critical line must be detected"
+        );
+
+        let error_msg = build_error_message(&filtered, raw);
+
+        // Must contain the actionable critical line.
+        assert!(
+            error_msg.contains("error: service web missing image"),
+            "error message must contain the critical line: {error_msg:?}"
+        );
+        // Must NOT contain the raw noise that would obscure the real error.
+        assert!(
+            !error_msg.contains("more noise"),
+            "error message must not include non-critical lines: {error_msg:?}"
+        );
+    }
+
+    // ── --strict flag tests ──────────────────────────────────────────────────
 
     #[test]
     fn test_print_unset_var_warnings_non_strict_returns_ok() {

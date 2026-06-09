@@ -309,12 +309,13 @@ impl BtrfsManager {
     ///
     /// Fix 2: replaced `ls -1t` (mtime-based) with `btrfs subvolume list -o` + Rust sort.
     /// Fix 3: prefix filtering is done entirely in Rust to avoid regex metacharacter injection.
-    async fn list_snapshots(&self, subvolume_path: &str, prefix: &str) -> Vec<String> {
+    async fn list_snapshots(
+        &self,
+        subvolume_path: &str,
+        prefix: &str,
+    ) -> Result<Vec<String>, DeployError> {
         let snapshots_dir = format!("{subvolume_path}/.snapshots");
-        let snap_quoted = match shell_quote(&snapshots_dir) {
-            Ok(q) => q,
-            Err(_) => return Vec::new(),
-        };
+        let snap_quoted = shell_quote(&snapshots_dir)?;
 
         // `btrfs subvolume list -o <parent>` lists only direct children of <parent>.
         // `--sort=gen` orders by btree generation (creation order), but we rely on our
@@ -323,7 +324,10 @@ impl BtrfsManager {
 
         let output = match self.runner.run_remote(&self.host, &self.user, &cmd).await {
             Ok(o) => o.stdout,
-            Err(_) => return Vec::new(),
+            // A non-zero remote exit typically means "no .snapshots dir / no snapshots".
+            Err(SshError::RemoteExit { .. }) => return Ok(Vec::new()),
+            // Infrastructure failures must propagate so cleanup is not silently skipped.
+            Err(e) => return Err(DeployError::Ssh(e)),
         };
 
         // Each line from `btrfs subvolume list` looks like:
@@ -359,7 +363,7 @@ impl BtrfsManager {
         // Sort lexicographically on the full path; because the timestamp is the rightmost
         // component and uses a sortable format, this gives oldest-first ordering.
         snapshots.sort();
-        snapshots
+        Ok(snapshots)
     }
 
     /// Delete all btrfs subvolumes rooted at `root_path`, deepest-first, then delete root.
@@ -856,8 +860,14 @@ impl StorageManager for BtrfsManager {
         }
 
         let mut deleted = 0u32;
+        // Collect per-snapshot delete failures so they are surfaced as an aggregated
+        // error rather than silently swallowed (finding 3.5 — btrfs cleanup).
+        let mut delete_failures: Vec<String> = Vec::new();
+
         for subvolume in &self.subvolumes {
-            let snapshots = self.list_snapshots(&subvolume.path, prefix).await;
+            // Propagate infra errors: a connection failure must abort cleanup, not be
+            // silently read as "no snapshots" (which would skip cleanup entirely).
+            let snapshots = self.list_snapshots(&subvolume.path, prefix).await?;
             let keep_usize = keep as usize;
             let to_delete = if snapshots.len() > keep_usize {
                 &snapshots[..snapshots.len() - keep_usize]
@@ -872,10 +882,21 @@ impl StorageManager for BtrfsManager {
                         deleted += 1;
                     }
                     Err(e) => {
-                        output::log_warn(&format!("  Failed to delete snapshot {snapshot}: {e}"));
+                        let msg = format!("{snapshot}: {e}");
+                        output::log_warn(&format!("  Failed to delete snapshot {msg}"));
+                        delete_failures.push(msg);
                     }
                 }
             }
+        }
+
+        if !delete_failures.is_empty() {
+            return Err(DeployError::Btrfs(format!(
+                "Btrfs cleanup: {} snapshot deletion(s) failed (deleted {} successfully): [{}]",
+                delete_failures.len(),
+                deleted,
+                delete_failures.join("; ")
+            )));
         }
 
         Ok(deleted)
@@ -892,7 +913,19 @@ impl StorageManager for BtrfsManager {
     async fn list_snapshots_for_prefix(&self, prefix: &str) -> Vec<String> {
         let mut result = Vec::new();
         for sv in &self.subvolumes {
-            result.extend(self.list_snapshots(&sv.path, prefix).await);
+            match self.list_snapshots(&sv.path, prefix).await {
+                Ok(snaps) => result.extend(snaps),
+                Err(e) => {
+                    // list_snapshots_for_prefix has a Vec return mandated by the trait;
+                    // log infra errors so they are visible rather than silently dropped.
+                    tracing::warn!(
+                        subvolume = %sv.path,
+                        error = %e,
+                        "list_snapshots_for_prefix: SSH infrastructure error listing snapshots; \
+                         subvolume may be skipped"
+                    );
+                }
+            }
         }
         result
     }
@@ -1439,7 +1472,7 @@ ID 259 gen 43 top level 256 path .snapshots/deploy-b-20240102T000000\n\
 ID 261 gen 46 top level 256 path .snapshots/other-x-20240101T000000\n";
         let runner = Arc::new(MockSshRunner::new(vec![ok(btrfs_output)]));
         let m = mgr(Arc::clone(&runner), vec![subvol()]);
-        let snaps = m.list_snapshots("/data/myapp", "deploy").await;
+        let snaps = m.list_snapshots("/data/myapp", "deploy").await.unwrap();
         assert_eq!(snaps.len(), 3, "should have 3 deploy snapshots");
         assert!(
             snaps[0].ends_with("deploy-a-20240101T000000"),
@@ -1467,7 +1500,7 @@ ID 260 gen 44 top level 256 path .snapshots/app[0]-20240101T000000\n\
 ID 261 gen 45 top level 256 path .snapshots/app0-20240101T000000\n";
         let runner = Arc::new(MockSshRunner::new(vec![ok(btrfs_output)]));
         let m = mgr(Arc::clone(&runner), vec![subvol()]);
-        let snaps_dot = m.list_snapshots("/data/myapp", "app.v1").await;
+        let snaps_dot = m.list_snapshots("/data/myapp", "app.v1").await.unwrap();
         assert_eq!(
             snaps_dot.len(),
             1,
@@ -1478,7 +1511,7 @@ ID 261 gen 45 top level 256 path .snapshots/app0-20240101T000000\n";
 
         let runner2 = Arc::new(MockSshRunner::new(vec![ok(btrfs_output)]));
         let m2 = mgr(Arc::clone(&runner2), vec![subvol()]);
-        let snaps_bracket = m2.list_snapshots("/data/myapp", "app[0]").await;
+        let snaps_bracket = m2.list_snapshots("/data/myapp", "app[0]").await.unwrap();
         assert_eq!(
             snaps_bracket.len(),
             1,
@@ -1489,11 +1522,33 @@ ID 261 gen 45 top level 256 path .snapshots/app0-20240101T000000\n";
     }
 
     #[tokio::test]
-    async fn test_list_snapshots_returns_empty_on_error() {
+    async fn test_list_snapshots_remote_exit_returns_empty_ok() {
+        // A non-zero remote exit means "no .snapshots / no snapshots" → Ok(empty).
         let runner = Arc::new(MockSshRunner::new(vec![fail(1)]));
         let m = mgr(Arc::clone(&runner), vec![subvol()]);
-        let snaps = m.list_snapshots("/data/myapp", "deploy").await;
+        let snaps = m.list_snapshots("/data/myapp", "deploy").await.unwrap();
         assert!(snaps.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_list_snapshots_connection_error_propagates_as_err() {
+        // An SSH infrastructure failure must propagate so cleanup is not silently
+        // skipped (treating an unreachable host as "no snapshots").
+        let runner = Arc::new(MockSshRunner::new(vec![fail(255)]));
+        let m = mgr(Arc::clone(&runner), vec![subvol()]);
+        assert!(
+            m.list_snapshots("/data/myapp", "deploy").await.is_err(),
+            "a connection error must propagate, not be swallowed as empty"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_cleanup_connection_error_in_list_propagates_to_caller() {
+        // cleanup must abort (Err) when list_snapshots hits an infra error, rather
+        // than silently treating the host as snapshot-free and returning Ok(0).
+        let runner = Arc::new(MockSshRunner::new(vec![fail(255)]));
+        let m = mgr(Arc::clone(&runner), vec![subvol()]);
+        assert!(m.cleanup("deploy", 3).await.is_err());
     }
 
     #[tokio::test]
@@ -1501,7 +1556,7 @@ ID 261 gen 45 top level 256 path .snapshots/app0-20240101T000000\n";
         let btrfs_output = "ID 258 gen 42 top level 256 path .snapshots/deploy-a 20240101T000000\n";
         let runner = Arc::new(MockSshRunner::new(vec![ok(btrfs_output)]));
         let m = mgr(Arc::clone(&runner), vec![subvol()]);
-        let snaps = m.list_snapshots("/data/myapp", "deploy").await;
+        let snaps = m.list_snapshots("/data/myapp", "deploy").await.unwrap();
         assert_eq!(snaps.len(), 1, "expected one snapshot: {:?}", snaps);
         assert!(
             snaps[0].ends_with("deploy-a 20240101T000000"),
@@ -1641,6 +1696,91 @@ ID 261 gen 46 top level 256 path data/myapp.old/.snapshots\n";
         assert!(
             root_del.contains("deploy-a-20240101T000000"),
             "root deleted last: {root_del}"
+        );
+    }
+
+    /// REGRESSION — Finding 3.5 (btrfs cleanup): a persistent delete failure must
+    /// surface as an aggregated error rather than being silently ignored, preventing
+    /// unbounded snapshot accumulation.
+    ///
+    /// Three snapshots with keep=1 → 2 deletions attempted.
+    /// First delete fails; second succeeds.  cleanup() must return Err naming the
+    /// failed snapshot and report the count of successful deletions.
+    #[tokio::test]
+    async fn test_cleanup_delete_failure_returns_aggregated_error() {
+        let btrfs_output = "\
+ID 258 gen 42 top level 256 path .snapshots/deploy-a-20240101T000000\n\
+ID 259 gen 43 top level 256 path .snapshots/deploy-b-20240102T000000\n\
+ID 260 gen 44 top level 256 path .snapshots/deploy-c-20240103T000000\n";
+        let runner = Arc::new(MockSshRunner::new(vec![
+            ok(btrfs_output), // list_snapshots
+            ok("/"),          // delete snap-a: findmnt
+            ok(""),           // delete snap-a: list nested → empty
+            // delete snap-a root → FAIL (e.g. subvolume is busy)
+            Err(SshError::RemoteExit {
+                node: "host".into(),
+                code: 1,
+                stderr: "ERROR: cannot delete 'deploy-a-20240101T000000': Device or resource busy"
+                    .into(),
+            }),
+            ok("/"), // delete snap-b: findmnt
+            ok(""),  // delete snap-b: list nested → empty
+            ok(""),  // delete snap-b root → ok
+        ]));
+        let m = mgr(Arc::clone(&runner), vec![subvol()]);
+        let result = m.cleanup("deploy", 1).await;
+        assert!(
+            result.is_err(),
+            "cleanup must return Err when any snapshot deletion fails: {result:?}"
+        );
+        let err_msg = match result.unwrap_err() {
+            DeployError::Btrfs(msg) => msg,
+            other => panic!("expected Btrfs error, got {other:?}"),
+        };
+        assert!(
+            err_msg.contains("deploy-a-20240101T000000"),
+            "error must name the failed snapshot: {err_msg}"
+        );
+        // snap-b succeeded → 1 deletion counted before error is returned
+        assert!(
+            err_msg.contains("deleted 1") || err_msg.contains("(deleted 1"),
+            "error should report 1 successful deletion: {err_msg}"
+        );
+    }
+
+    /// REGRESSION — Finding 3.5: when ALL deletions fail, cleanup must still return Err
+    /// naming every failed snapshot (no silent accumulation).
+    #[tokio::test]
+    async fn test_cleanup_all_deletes_fail_returns_aggregated_error() {
+        let btrfs_output = "\
+ID 258 gen 42 top level 256 path .snapshots/deploy-a-20240101T000000\n\
+ID 259 gen 43 top level 256 path .snapshots/deploy-b-20240102T000000\n";
+        let runner = Arc::new(MockSshRunner::new(vec![
+            ok(btrfs_output), // list_snapshots (keep=0 → both to delete)
+            ok("/"),          // delete snap-a: findmnt
+            ok(""),           // delete snap-a: list nested → empty
+            fail(1),          // delete snap-a root → FAIL
+            ok("/"),          // delete snap-b: findmnt
+            ok(""),           // delete snap-b: list nested → empty
+            fail(1),          // delete snap-b root → FAIL
+        ]));
+        let m = mgr(Arc::clone(&runner), vec![subvol()]);
+        let result = m.cleanup("deploy", 0).await;
+        assert!(
+            result.is_err(),
+            "cleanup must return Err when all deletions fail: {result:?}"
+        );
+        let err_msg = match result.unwrap_err() {
+            DeployError::Btrfs(msg) => msg,
+            other => panic!("expected Btrfs error, got {other:?}"),
+        };
+        assert!(
+            err_msg.contains("deploy-a-20240101T000000"),
+            "error must name first failed snapshot: {err_msg}"
+        );
+        assert!(
+            err_msg.contains("deploy-b-20240102T000000"),
+            "error must name second failed snapshot: {err_msg}"
         );
     }
 

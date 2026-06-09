@@ -7,6 +7,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
+use tempfile::NamedTempFile;
 
 use crate::error::DeployError;
 use crate::healthcheck::CheckEvidence;
@@ -62,6 +63,15 @@ impl Default for RollbackInfo {
 }
 
 /// The top-level report emitted at the end of every deploy.
+///
+/// # Stale-field guard
+///
+/// `overall_passed` is intentionally `pub(crate)` rather than `pub`. Callers
+/// outside this crate must read it via the [`HealthcheckReport::overall_passed`]
+/// accessor method. Within the crate, the field is written exactly once via
+/// [`HealthcheckReport::compute_overall_passed`] in `deployment.rs` after all
+/// checks have been accumulated. This prevents external code from ever reading
+/// an uninitialized / placeholder value.
 #[derive(Debug, Clone, Serialize)]
 pub struct HealthcheckReport {
     pub node: String,
@@ -69,7 +79,7 @@ pub struct HealthcheckReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sha: Option<String>,
     pub deployed_at: String,
-    pub overall_passed: bool,
+    pub(crate) overall_passed: bool,
     pub total_duration_seconds: f64,
     pub checks: Vec<CheckResult>,
     pub rollback: RollbackInfo,
@@ -95,10 +105,49 @@ fn html_escape(s: &str) -> String {
 }
 
 // ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+/// Write `content` to `dir/<final_name>` atomically.
+///
+/// Creates a [`NamedTempFile`] inside `dir` (same filesystem, so `rename` is
+/// atomic on POSIX), writes all bytes, then renames into `final_name`.
+/// Callers therefore never observe a partially-written file.
+fn atomic_write(dir: &Path, final_name: &str, content: &[u8]) -> Result<(), DeployError> {
+    let tmp = NamedTempFile::new_in(dir).map_err(|e| {
+        std::io::Error::new(
+            e.kind(),
+            format!("atomic_write: failed to create temp file in {dir:?}: {e}"),
+        )
+    })?;
+    fs::write(tmp.path(), content).map_err(|e| {
+        std::io::Error::new(
+            e.kind(),
+            format!("atomic_write: failed to write temp file: {e}"),
+        )
+    })?;
+    let dest = dir.join(final_name);
+    tmp.persist(&dest).map_err(|e| {
+        std::io::Error::other(format!("atomic_write: rename to {dest:?} failed: {e}"))
+    })?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
 // Methods on HealthcheckReport
 // ---------------------------------------------------------------------------
 
 impl HealthcheckReport {
+    /// Return the final overall-passed value stored in the report.
+    ///
+    /// The field is `pub(crate)` to prevent external code from accidentally
+    /// reading the placeholder `true` that is present before
+    /// [`compute_overall_passed`] is called during the deploy.  This accessor
+    /// is the only public reading path.
+    pub fn overall_passed(&self) -> bool {
+        self.overall_passed
+    }
+
     /// Compute whether the deploy as a whole passed.
     ///
     /// A deploy passes when (a) the deploy itself succeeded (`deploy_succeeded`)
@@ -374,7 +423,7 @@ impl HealthcheckReport {
     }
 
     /// Write the report to `dir` as `{base}.json` and `{base}.html`, and also
-    /// overwrite `latest.json` and `latest.html`.
+    /// overwrite `latest.json` and `latest.html` atomically.
     ///
     /// Returns the two timestamped paths `(json_path, html_path)`.
     pub fn write_to_dir(&self, dir: &Path) -> Result<(PathBuf, PathBuf), DeployError> {
@@ -409,10 +458,14 @@ impl HealthcheckReport {
         fs::write(&json_path, &json_content)?;
         fs::write(&html_path, &html_content)?;
 
-        // Overwrite latest symlinks as plain copies (no symlink required; keeps
-        // it simple and works on all platforms including Windows).
-        fs::write(dir.join("latest.json"), &json_content)?;
-        fs::write(dir.join("latest.html"), &html_content)?;
+        // Atomically overwrite latest.json and latest.html.
+        //
+        // Write to a temp file in the *same directory* (guarantees same
+        // filesystem so that std::fs::rename is atomic), then rename into
+        // place.  This prevents a concurrent reader from observing a
+        // half-written file.
+        atomic_write(dir, "latest.json", json_content.as_bytes())?;
+        atomic_write(dir, "latest.html", html_content.as_bytes())?;
 
         Ok((json_path, html_path))
     }
@@ -764,5 +817,131 @@ mod tests {
     fn test_html_escape_clean_string_unchanged() {
         let s = "hello world 123";
         assert_eq!(html_escape(s), s);
+    }
+
+    // --- atomic_write / latest-file atomicity ---
+
+    /// `atomic_write` must produce a file whose content is exactly what was
+    /// passed in — i.e. no partial writes are observable.
+    #[test]
+    fn test_atomic_write_content_is_complete() {
+        let tmp = TempDir::new().expect("tempdir");
+        let dir = tmp.path();
+        let content = b"hello atomic world";
+
+        atomic_write(dir, "out.txt", content).expect("atomic_write failed");
+
+        let got = fs::read(dir.join("out.txt")).expect("read out.txt");
+        assert_eq!(got, content, "file content must match exactly");
+    }
+
+    /// `atomic_write` must leave no leftover temp file in the directory after
+    /// a successful rename — the only file present should be the final name.
+    #[test]
+    fn test_atomic_write_no_leftover_temp_file() {
+        let tmp = TempDir::new().expect("tempdir");
+        let dir = tmp.path();
+
+        atomic_write(dir, "latest.json", b"{}").expect("atomic_write failed");
+
+        let entries: Vec<_> = fs::read_dir(dir)
+            .expect("read_dir")
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        // Exactly one file: latest.json. The NamedTempFile was renamed away.
+        assert_eq!(
+            entries,
+            vec!["latest.json"],
+            "only the final file should remain, got: {entries:?}"
+        );
+    }
+
+    /// `write_to_dir` must produce a `latest.json` whose content is valid JSON
+    /// and matches the full report (no truncation / corruption).
+    #[test]
+    fn test_write_to_dir_latest_json_is_valid_and_complete() {
+        let tmp = TempDir::new().expect("tempdir");
+        let report = sample_report();
+        report
+            .write_to_dir(tmp.path())
+            .expect("write_to_dir failed");
+
+        let raw = fs::read_to_string(tmp.path().join("latest.json")).expect("read latest.json");
+
+        // Must be parseable JSON.
+        let v: serde_json::Value =
+            serde_json::from_str(&raw).expect("latest.json must be valid JSON");
+
+        // Spot-check a few fields to guard against truncation.
+        assert_eq!(v["node"], "charlie");
+        assert_eq!(v["project"], "myapp");
+        assert_eq!(v["overall_passed"], false);
+    }
+
+    /// `write_to_dir` must produce a `latest.html` whose content is a complete
+    /// HTML document (has closing `</html>` tag — a truncated write would omit it).
+    #[test]
+    fn test_write_to_dir_latest_html_is_complete() {
+        let tmp = TempDir::new().expect("tempdir");
+        let report = sample_report();
+        report
+            .write_to_dir(tmp.path())
+            .expect("write_to_dir failed");
+
+        let raw = fs::read_to_string(tmp.path().join("latest.html")).expect("read latest.html");
+
+        assert!(
+            raw.contains("</html>"),
+            "latest.html must contain closing </html> tag (truncation guard)"
+        );
+        // The embedded JSON script tag must be present.
+        assert!(
+            raw.contains(r#"<script type="application/json" id="report-data">"#),
+            "latest.html must embed the JSON data island"
+        );
+    }
+
+    // --- overall_passed accessor / stale-field guard ---
+
+    /// `overall_passed()` must return the value that was last written via the
+    /// `pub(crate)` field assignment in deployment.rs.  When `compute_overall_passed`
+    /// is called and its result stored, the accessor must reflect that — not
+    /// the initial placeholder.
+    #[test]
+    fn test_overall_passed_accessor_reflects_stored_value() {
+        let mut report = report_with_checks(vec![check(CheckPhase::Verification, true)]);
+        // Before finalization the placeholder is false (set in report_with_checks).
+        assert!(
+            !report.overall_passed(),
+            "initial placeholder must be false"
+        );
+
+        // Simulate what deployment.rs does:
+        let computed = report.compute_overall_passed(true);
+        report.overall_passed = computed; // pub(crate) write
+
+        // Now the accessor must return the computed value.
+        assert!(
+            report.overall_passed(),
+            "accessor must return computed value after field update"
+        );
+    }
+
+    /// Accessing `overall_passed()` before the field is updated (placeholder
+    /// `false`) must not silently return a wrong result — the accessor returns
+    /// the stored value, so callers can detect a pre-finalization read by
+    /// checking whether the field matches a freshly computed value.
+    #[test]
+    fn test_overall_passed_placeholder_is_detectable() {
+        let report = report_with_checks(vec![check(CheckPhase::Verification, true)]);
+        // Placeholder is false, but a successful deploy would compute true.
+        let placeholder = report.overall_passed();
+        let computed = report.compute_overall_passed(true);
+        // They differ — this is how callers can detect a stale read.
+        assert_ne!(
+            placeholder, computed,
+            "placeholder must differ from computed value to make staleness detectable"
+        );
     }
 }

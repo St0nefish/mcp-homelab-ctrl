@@ -54,17 +54,8 @@ fn detect_build_id() -> Option<String> {
     None
 }
 
-/// Validate that `sha` is a full 40-character lowercase hex SHA-1.
-fn validate_sha(sha: &str) -> Result<(), DeployError> {
-    let valid = sha.len() == 40 && sha.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f'));
-    if valid {
-        Ok(())
-    } else {
-        Err(DeployError::Git(format!(
-            "invalid SHA-1 (must be 40 lowercase hex chars): {sha:?}"
-        )))
-    }
-}
+// NOTE: `validate_sha` has been consolidated into `crate::git_ops::validate_sha` (the
+// canonical, public implementation).  All callers in this file use that directly.
 
 /// Resolve `HEAD` in the current working directory (or `cwd` if provided).
 fn get_current_sha(cwd: Option<&std::path::Path>) -> Result<String, DeployError> {
@@ -87,7 +78,7 @@ fn get_current_sha(cwd: Option<&std::path::Path>) -> Result<String, DeployError>
 
 /// Resolve `HEAD^` (parent of `sha`).
 fn get_parent_sha(sha: &str, cwd: Option<&std::path::Path>) -> Result<Option<String>, DeployError> {
-    validate_sha(sha)?;
+    crate::git_ops::validate_sha(sha)?;
     let mut cmd = std::process::Command::new("git");
     cmd.args(["rev-parse", &format!("{sha}^")]);
     if let Some(dir) = cwd {
@@ -247,6 +238,10 @@ impl RunConfig {
     ///
     /// 1. **`DEPLOY_PREV_SHA` env var** — validated 40-char lowercase hex SHA-1.
     /// 2. **`HEAD~1` fallback** — with a WARN explaining the limitation.
+    ///
+    /// Both `git rev-parse HEAD` and the `HEAD^` fallback are run inside
+    /// `base_dir` (when provided) so that a `--base-dir` flag that differs
+    /// from the process CWD resolves the correct SHA.
     pub fn for_ci(
         node: &str,
         base_dir: Option<PathBuf>,
@@ -255,13 +250,16 @@ impl RunConfig {
         let mut current_sha = None;
         let mut previous_sha = None;
 
-        if let Ok(sha) = get_current_sha(None) {
+        // Run git in base_dir if given, so the resolved HEAD belongs to the
+        // configured repo and not to whatever directory the process happened to
+        // start in.
+        if let Ok(sha) = get_current_sha(base_dir.as_deref()) {
             current_sha = Some(sha);
         }
 
         match env::var("DEPLOY_PREV_SHA") {
             Ok(val) => {
-                validate_sha(&val).map_err(|_| {
+                crate::git_ops::validate_sha(&val).map_err(|_| {
                     DeployError::Git(format!(
                         "DEPLOY_PREV_SHA is not a valid 40-char lowercase hex SHA-1: {val:?}"
                     ))
@@ -276,7 +274,7 @@ impl RunConfig {
                      Set DEPLOY_PREV_SHA to the last successfully deployed SHA for reliable CI.",
                 );
                 if let Some(ref sha) = current_sha
-                    && let Ok(parent) = get_parent_sha(sha, None)
+                    && let Ok(parent) = get_parent_sha(sha, base_dir.as_deref())
                 {
                     previous_sha = parent;
                 }
@@ -315,13 +313,22 @@ impl RunConfig {
     /// clone then inherits the same `Arc` without an extra `HttpDeployGiteaClient::new`
     /// call.
     ///
-    /// No-ops when state tracking is disabled or when Gitea env vars are absent.
+    /// No-ops when state tracking is disabled or when Gitea env vars are absent
+    /// or when the token is invalid.
     pub fn build_gitea_client(&mut self) {
         if !self.state_tracking_enabled() {
             return;
         }
         if let Ok(config) = GiteaConfig::from_env() {
-            self.gitea_client = Some(Arc::new(HttpDeployGiteaClient::new(config)));
+            match HttpDeployGiteaClient::new(config) {
+                Ok(client) => self.gitea_client = Some(Arc::new(client)),
+                Err(e) => {
+                    log_warn(&format!(
+                        "build_gitea_client: failed to construct Gitea HTTP client \
+                         (state tracking disabled): {e}"
+                    ));
+                }
+            }
         }
     }
 
@@ -333,6 +340,15 @@ impl RunConfig {
     /// `build_gitea_client` first.  Callers that go through `cli.rs` will have
     /// `build_gitea_client` called once, so the fallback is never triggered in
     /// production.
+    ///
+    /// NOTE (Finding 5): the fallback path constructs a fresh `reqwest::Client`
+    /// (and thus a fresh connection pool) on every call.  This is intentional:
+    /// the fallback is only hit by callers that skip `build_gitea_client`, and
+    /// caching a client across calls would require either a `Mutex<Option<Arc>>`
+    /// field or interior mutability — neither is worth the complexity given that
+    /// the production path (CLI → `build_gitea_client` → `with_project` clones)
+    /// already reuses a single `Arc`.  If the fallback is ever called on a hot
+    /// path, promote it to a regular `build_gitea_client` call instead.
     pub fn resolve_gitea_client(&self) -> Option<Arc<dyn DeployGiteaClient>> {
         if let Some(ref client) = self.gitea_client {
             return Some(client.clone());
@@ -341,7 +357,9 @@ impl RunConfig {
             return None;
         }
         match GiteaConfig::from_env() {
-            Ok(config) => Some(Arc::new(HttpDeployGiteaClient::new(config))),
+            Ok(config) => HttpDeployGiteaClient::new(config)
+                .ok()
+                .map(|c| Arc::new(c) as Arc<dyn DeployGiteaClient>),
             Err(_) => None,
         }
     }
@@ -668,13 +686,15 @@ mod tests {
     /// `Arc` pointers via `Arc::ptr_eq`.
     #[test]
     fn test_with_project_clones_share_same_gitea_client_arc() {
-        let client: Arc<dyn DeployGiteaClient> =
-            Arc::new(HttpDeployGiteaClient::new(GiteaConfig {
+        let client: Arc<dyn DeployGiteaClient> = Arc::new(
+            HttpDeployGiteaClient::new(GiteaConfig {
                 base_url: "https://gitea.example.com".into(),
                 owner: "owner".into(),
                 repo: "repo".into(),
                 token: "token".into(),
-            }));
+            })
+            .expect("valid test config should build client"),
+        );
 
         let base = RunConfig {
             node: Some("charlie".into()),
@@ -701,5 +721,81 @@ mod tests {
         );
         assert_eq!(clone_a.project.as_deref(), Some("projectA"));
         assert_eq!(clone_b.project.as_deref(), Some("projectB"));
+    }
+
+    // ── Finding 3: for_ci must run git in base_dir ────────────────────────────
+
+    /// When a `base_dir` is given, `for_ci` must resolve `current_sha` from
+    /// that directory, not from the process CWD.
+    ///
+    /// We create two separate git repos with different HEAD SHAs and verify
+    /// that `for_ci` returns the SHA from the repo we passed as `base_dir`.
+    #[test]
+    fn for_ci_resolves_sha_from_base_dir_not_process_cwd() {
+        let _guard = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe { std::env::remove_var(DEPLOY_PREV_SHA_VAR) };
+
+        // Build a small repo in a temp directory.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let run = |args: &[&str]| {
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(tmp.path())
+                .output()
+                .unwrap()
+        };
+        run(&["init"]);
+        run(&["config", "user.email", "test@test.com"]);
+        run(&["config", "user.name", "Test"]);
+        std::fs::write(tmp.path().join("f.txt"), "hello").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-m", "init"]);
+        let expected_sha = String::from_utf8(
+            std::process::Command::new("git")
+                .args(["rev-parse", "HEAD"])
+                .current_dir(tmp.path())
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_string();
+
+        let config = RunConfig::for_ci("testnode", Some(tmp.path().to_path_buf()), false)
+            .expect("for_ci should succeed");
+
+        // The resolved current_sha must match the HEAD of the repo we created
+        // in tmp, not whatever HEAD the test process happens to sit on.
+        assert_eq!(
+            config.current_sha.as_deref(),
+            Some(expected_sha.as_str()),
+            "current_sha must come from base_dir, not process CWD"
+        );
+    }
+
+    // ── Finding 4: canonical validate_sha tests ───────────────────────────────
+
+    /// The canonical `git_ops::validate_sha` is used everywhere; verify its
+    /// behaviour directly from this module (belt-and-suspenders).
+    #[test]
+    fn git_ops_validate_sha_canonical_accepts_valid_sha() {
+        assert!(crate::git_ops::validate_sha("a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2").is_ok());
+        assert!(crate::git_ops::validate_sha("0000000000000000000000000000000000000000").is_ok());
+    }
+
+    #[test]
+    fn git_ops_validate_sha_canonical_rejects_uppercase() {
+        assert!(crate::git_ops::validate_sha("A1B2C3D4E5F6A1B2C3D4E5F6A1B2C3D4E5F6A1B2").is_err());
+    }
+
+    #[test]
+    fn git_ops_validate_sha_canonical_rejects_short() {
+        assert!(crate::git_ops::validate_sha("abc").is_err());
+    }
+
+    #[test]
+    fn git_ops_validate_sha_canonical_rejects_injection() {
+        assert!(crate::git_ops::validate_sha("$(evil)aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").is_err());
     }
 }

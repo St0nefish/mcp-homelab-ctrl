@@ -313,6 +313,11 @@ impl OtpGate {
     // -----------------------------------------------------------------------
 
     /// Remove the session window if it has expired (absolute cap OR idle TTL).
+    ///
+    /// Used for the "ride window" path (empty OTP, Window class) where a
+    /// separate lock acquisition for the expiry check is acceptable because
+    /// the follow-up operation (update `last_write`) happens in the same branch
+    /// without an additional lock drop.
     fn prune_session(&self, session_id: &str, now: Instant) {
         let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(w) = sessions.get(session_id) {
@@ -326,38 +331,59 @@ impl OtpGate {
 
     /// Open a new session window OR refresh `last_write` of an existing one.
     ///
-    /// Never resets `opened_at` or `cap_deadline` of an existing window —
-    /// a valid OTP does not extend the absolute cap of an already-open window.
+    /// **Atomically** (under one lock acquisition):
+    /// 1. Prunes any expired window for `session_id` so a stale-then-new OTP
+    ///    cannot inherit a stale `cap_deadline`.
+    /// 2. If the window now exists (freshly opened by a concurrent thread or
+    ///    previously valid), refreshes `last_write` only.
+    /// 3. If the window does not exist, enforces `MAX_SESSIONS` (evicts oldest
+    ///    by `opened_at`) and creates a fresh window.
     ///
-    /// Enforces `MAX_SESSIONS` by evicting the entry with the oldest
-    /// `opened_at` when the map would otherwise exceed the cap.
+    /// Combining the expiry check and the insert under ONE lock acquisition
+    /// closes the TOCTOU between a separate `prune_session` call and this
+    /// function: without this, a concurrent thread could re-insert the session
+    /// after `prune_session` removes it but before `open_or_refresh` re-checks,
+    /// causing the new window to inherit a stale `cap_deadline` from the
+    /// reinserted entry.  With the in-place re-check the caller's OTP always
+    /// either refreshes an entry it can observe, or inserts a brand-new one.
     fn open_or_refresh(&self, session_id: &str, now: Instant) {
         let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(w) = sessions.get_mut(session_id) {
-            // Window exists: only refresh idle timer.
-            w.last_write = now;
-        } else {
-            // Evict the oldest session if we are at the cap.
-            if sessions.len() >= MAX_SESSIONS {
-                // Find the key with the smallest opened_at (oldest entry).
-                if let Some(oldest_key) = sessions
-                    .iter()
-                    .min_by_key(|(_, w)| w.opened_at)
-                    .map(|(k, _)| k.clone())
-                {
-                    sessions.remove(&oldest_key);
-                }
+
+        // Re-check expiry under the lock so prune + insert are atomic.
+        // This is the key fix: a concurrent thread may have re-inserted this
+        // session between the earlier prune_session call and here; or the
+        // window may have expired since prune_session ran.
+        if let Some(w) = sessions.get(session_id) {
+            let idle_expired = now >= w.last_write + self.idle_ttl;
+            let cap_expired = now >= w.cap_deadline;
+            if idle_expired || cap_expired {
+                sessions.remove(session_id);
+                // Fall through to insert a fresh window below.
+            } else {
+                // Window is still valid: refresh idle timer only.
+                sessions.get_mut(session_id).unwrap().last_write = now;
+                return;
             }
-            // No window: create one.
-            sessions.insert(
-                session_id.to_string(),
-                SessionWindow {
-                    opened_at: now,
-                    last_write: now,
-                    cap_deadline: now + self.absolute_cap,
-                },
-            );
         }
+
+        // No live window for this session — create one.
+        // Enforce the session cap: evict the entry with the oldest opened_at.
+        if sessions.len() >= MAX_SESSIONS
+            && let Some(oldest_key) = sessions
+                .iter()
+                .min_by_key(|(_, w)| w.opened_at)
+                .map(|(k, _)| k.clone())
+        {
+            sessions.remove(&oldest_key);
+        }
+        sessions.insert(
+            session_id.to_string(),
+            SessionWindow {
+                opened_at: now,
+                last_write: now,
+                cap_deadline: now + self.absolute_cap,
+            },
+        );
     }
 
     /// Check brute-force state for a session before a verification attempt.
@@ -1069,5 +1095,113 @@ mod tests {
             matches!(result_b, Err(HlError::WriteLocked)),
             "session B must not ride session A's window; got: {result_b:?}"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // Test 19: open_or_refresh re-checks expiry under lock and creates a fresh
+    //          window with a new cap_deadline when the existing entry is stale.
+    //
+    // This tests the TOCTOU fix: if prune_session ran and then (in a real race)
+    // a stale entry was re-inserted before open_or_refresh acquires the lock,
+    // the in-place re-check inside open_or_refresh detects the expiry and
+    // replaces it rather than refreshing the stale cap_deadline.
+    //
+    // We simulate the race by directly inserting an already-expired SessionWindow
+    // into the sessions map BEFORE calling open_or_refresh (bypassing
+    // prune_session), then verifying that open_or_refresh evicts and replaces it.
+    // -----------------------------------------------------------------------
+    #[test]
+    fn open_or_refresh_evicts_stale_entry_and_opens_fresh_window() {
+        // absolute_cap = 5s so the stale entry will have an expired cap_deadline.
+        let gate = make_gate(300, 5);
+        let base_now = Instant::now();
+
+        // Insert an already-expired window manually (opened 10s ago, cap was 5s).
+        let stale_opened_at = base_now - Duration::from_secs(10);
+        let stale_cap_deadline = stale_opened_at + Duration::from_secs(5); // already expired
+        {
+            let mut sessions = gate.sessions.lock().unwrap();
+            sessions.insert(
+                "sess-stale".to_string(),
+                SessionWindow {
+                    opened_at: stale_opened_at,
+                    last_write: stale_opened_at,
+                    cap_deadline: stale_cap_deadline,
+                },
+            );
+        }
+
+        // Now call open_or_refresh at "now" — this should detect the stale entry,
+        // remove it, and insert a fresh one with cap_deadline = now + absolute_cap.
+        let now = base_now;
+        gate.open_or_refresh("sess-stale", now);
+
+        // Verify the session now has a fresh cap_deadline.
+        let sessions = gate.sessions.lock().unwrap();
+        let w = sessions
+            .get("sess-stale")
+            .expect("session should exist after open_or_refresh");
+        assert!(
+            w.cap_deadline > stale_cap_deadline,
+            "cap_deadline must be refreshed — stale entry evicted and new window created; \
+             stale={stale_cap_deadline:?} new={:?}",
+            w.cap_deadline
+        );
+        assert_eq!(
+            w.opened_at, now,
+            "opened_at for the fresh window must be 'now', not the old stale value"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Test 20: open_or_refresh cap is bounded — inserting N+1 sessions when
+    //          the map is at MAX_SESSIONS never exceeds the cap.
+    //
+    // This is a single-threaded proxy for the concurrent cap-enforcement
+    // guarantee: every insert path in open_or_refresh checks len >= MAX_SESSIONS
+    // atomically before inserting, so the cap cannot be exceeded.
+    // -----------------------------------------------------------------------
+    #[test]
+    fn open_or_refresh_single_threaded_cap_never_exceeded() {
+        let gate = make_gate(300, 1800);
+        let base_unix: u64 = 1_700_010_000;
+
+        // Fill map to MAX_SESSIONS via check_or_open_at.
+        for i in 0..MAX_SESSIONS {
+            let unix_now = base_unix + (i as u64) * 30 + 1;
+            let otp = gate.totp.generate(unix_now);
+            let now = Instant::now();
+            let _ = gate.check_or_open_at(
+                &format!("cap-sess-{i}"),
+                OtpClass::Window,
+                &otp,
+                now,
+                unix_now,
+            );
+        }
+
+        {
+            let sessions = gate.sessions.lock().unwrap();
+            assert!(
+                sessions.len() <= MAX_SESSIONS,
+                "after filling: sessions.len()={} must not exceed MAX_SESSIONS={}",
+                sessions.len(),
+                MAX_SESSIONS
+            );
+        }
+
+        // Insert 10 more sessions directly via open_or_refresh.  Each must
+        // evict one entry, keeping the count at MAX_SESSIONS.
+        let now = Instant::now();
+        for i in 0..10usize {
+            gate.open_or_refresh(&format!("cap-extra-{i}"), now);
+            let sessions = gate.sessions.lock().unwrap();
+            assert!(
+                sessions.len() <= MAX_SESSIONS,
+                "after extra insert {i}: sessions.len()={} must not exceed MAX_SESSIONS={}",
+                sessions.len(),
+                MAX_SESSIONS
+            );
+        }
     }
 }

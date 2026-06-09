@@ -1022,16 +1022,33 @@ pub async fn run() -> Result<(), DeployError> {
 
             unsafe { std::env::remove_var("GIT_CRYPT_KEY") };
 
-            let key_bytes =
-                base64::Engine::decode(&base64::engine::general_purpose::STANDARD, &key).map_err(
-                    |e| {
-                        DeployError::Deployment(format!(
+            // Decode the base64 key into raw bytes; zero the base64 string
+            // immediately after decoding so the text form of the key does not
+            // linger in freed heap memory.
+            let mut key_bytes = {
+                use zeroize::Zeroize as _;
+                let mut key_mut = key;
+                let decoded = match base64::Engine::decode(
+                    &base64::engine::general_purpose::STANDARD,
+                    &key_mut,
+                ) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        // Zero the base64 text on the error path too, so the key
+                        // form does not linger in freed heap memory.
+                        key_mut.zeroize();
+                        return Err(DeployError::Deployment(format!(
                             "Failed to decode base64 key from GIT_CRYPT_KEY: {e}"
-                        ))
-                    },
-                )?;
+                        )));
+                    }
+                };
+                key_mut.zeroize();
+                decoded
+            };
 
             if is_git_crypt_already_unlocked() {
+                use zeroize::Zeroize as _;
+                key_bytes.zeroize();
                 output::log_info("git-crypt: repository is already unlocked, skipping unlock step");
                 return Ok(());
             }
@@ -1043,6 +1060,13 @@ pub async fn run() -> Result<(), DeployError> {
                 std::fs::set_permissions(key_file.path(), std::fs::Permissions::from_mode(0o600))?;
             }
             std::fs::write(key_file.path(), &key_bytes)?;
+            // Zero the key bytes from heap memory as soon as they are written
+            // to the temp file; the file itself is deleted when `key_file`
+            // drops at the end of this arm.
+            {
+                use zeroize::Zeroize as _;
+                key_bytes.zeroize();
+            }
 
             let result = Command::new("git-crypt")
                 .args(["unlock", &key_file.path().to_string_lossy()])
@@ -1306,14 +1330,21 @@ pub async fn run() -> Result<(), DeployError> {
                 Vec::new()
             };
 
+            // Sort all snapshots newest-first *before* picking the default.
+            // `list_snapshots_for_prefix` may return snapshots from multiple
+            // datasets in an unspecified order; picking `.last()` on the raw
+            // list would give a snapshot from whichever dataset happened to be
+            // iterated last rather than the globally newest one.
+            let mut snapshots_newest_first = snapshots.clone();
+            sort_snapshots_newest_first(&mut snapshots_newest_first);
+
             let snapshot_id = if let Some(id) = to {
                 if !snapshots.contains(&id) {
-                    let available = if snapshots.is_empty() {
+                    let available = if snapshots_newest_first.is_empty() {
                         "  (none)".to_string()
                     } else {
-                        snapshots
+                        snapshots_newest_first
                             .iter()
-                            .rev()
                             .map(|s| format!("  {s}"))
                             .collect::<Vec<_>>()
                             .join("\n")
@@ -1324,7 +1355,7 @@ pub async fn run() -> Result<(), DeployError> {
                 }
                 id
             } else {
-                match snapshots.last() {
+                match snapshots_newest_first.first() {
                     Some(s) => s.clone(),
                     None => {
                         return Err(DeployError::Deployment(format!(
@@ -1333,9 +1364,6 @@ pub async fn run() -> Result<(), DeployError> {
                     }
                 }
             };
-
-            let mut snapshots_newest_first = snapshots.clone();
-            sort_snapshots_newest_first(&mut snapshots_newest_first);
             let context_block =
                 format_rollback_context(&snapshots_newest_first, &snapshot_id, chrono::Utc::now());
             eprintln!("{context_block}");
@@ -1705,14 +1733,16 @@ pub async fn run() -> Result<(), DeployError> {
             let gitea_client: Option<Box<dyn crate::gitea_deploy::DeployGiteaClient>> =
                 match (std::env::var("GITEA_URL"), std::env::var("GITEA_TOKEN")) {
                     (Ok(url), Ok(token)) if !url.trim().is_empty() && !token.trim().is_empty() => {
-                        Some(Box::new(crate::gitea_deploy::HttpDeployGiteaClient::new(
+                        crate::gitea_deploy::HttpDeployGiteaClient::new(
                             crate::gitea_deploy::GiteaConfig {
                                 base_url: url.trim().trim_end_matches('/').to_string(),
                                 owner: String::new(),
                                 repo: String::new(),
                                 token,
                             },
-                        )))
+                        )
+                        .ok()
+                        .map(|c| Box::new(c) as Box<dyn crate::gitea_deploy::DeployGiteaClient>)
                     }
                     _ => None,
                 };
@@ -2422,4 +2452,55 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires live VM — Wave 9"]
     async fn test_clear_lock_vm() {}
+
+    // ---- rollback default snapshot selection --------------------------------
+
+    /// Multi-dataset snapshot lists arrive in unordered order from the storage
+    /// backend.  Without a sort, `.last()` would pick an arbitrary entry.
+    /// After the fix, the default target must be the globally newest snapshot
+    /// across all datasets.
+    #[test]
+    fn rollback_default_picks_newest_across_datasets() {
+        // Simulate two ZFS datasets whose snapshots are interleaved in an
+        // arbitrary (non-chronological) order, as they would be returned by a
+        // multi-dataset list command.
+        let snapshots = vec![
+            // dataset B — older timestamp
+            "tank/data@deploy-abc-20230101T120000".to_string(),
+            // dataset A — newest timestamp (should be selected)
+            "tank/app@deploy-xyz-20230202T090000".to_string(),
+            // dataset B — middle timestamp
+            "tank/data@deploy-def-20230115T080000".to_string(),
+        ];
+
+        let mut sorted = snapshots.clone();
+        sort_snapshots_newest_first(&mut sorted);
+
+        // The first entry after sorting (i.e. `.first()` which the fixed code
+        // uses) must be the globally newest snapshot.
+        assert_eq!(
+            sorted.first().map(String::as_str),
+            Some("tank/app@deploy-xyz-20230202T090000"),
+            "expected the globally newest snapshot to be selected as the default rollback target"
+        );
+
+        // Verify the old `.last()` on the unsorted list would have given the
+        // wrong answer (dataset B middle entry), confirming the bug was real.
+        assert_ne!(
+            snapshots.last().map(String::as_str),
+            Some("tank/app@deploy-xyz-20230202T090000"),
+            "unsorted .last() should NOT have returned the newest snapshot (regression guard)"
+        );
+    }
+
+    // ── git-crypt key zeroing ─────────────────────────────────────────────────
+    //
+    // The production fix ensures the base64 key string is zeroized on BOTH the
+    // success path and the decode-error path (see `run_unlock_secrets`).
+    // Unit-testing zeroization of the real key bytes requires a live `git-crypt`
+    // binary; the zeroization itself is exercised end-to-end via the
+    // `unlock-secrets` integration flow.
+    //
+    // Replacing the previous test (`key_bytes_can_be_zeroized`) which tested the
+    // `zeroize` crate's own behaviour rather than any production code path.
 }

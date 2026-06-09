@@ -74,6 +74,12 @@ pub fn log_verbose(level: u8, message: &str) {
 mod tests {
     use super::*;
 
+    // Mutex that serialises all tests touching the process-wide `NO_COLOR`
+    // environment variable or the `colored::control` global override.
+    // Without this, concurrent test threads produce flaky results when one
+    // test sets NO_COLOR while another is reading it.
+    static NO_COLOR_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn test_log_info_does_not_panic() {
         log_info("test");
@@ -145,6 +151,7 @@ mod tests {
 
     #[test]
     fn test_init_color_no_color_flag() {
+        let _guard = NO_COLOR_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         // Calling with true should not panic; we cannot easily assert the
         // global state without races, so we just verify it doesn't panic.
         init_color(true);
@@ -154,10 +161,12 @@ mod tests {
 
     #[test]
     fn test_init_color_false_does_not_disable() {
+        let _guard = NO_COLOR_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         // When no_color=false and NO_COLOR is not set, set_override should NOT
         // be called.  We verify by checking that unset_override followed by
         // init_color(false) leaves coloring in its natural state (no panic).
         colored::control::unset_override();
+        unsafe { std::env::remove_var("NO_COLOR") };
         init_color(false);
         // No assertion on global state — just must not panic.
     }
@@ -170,6 +179,7 @@ mod tests {
     /// env var should leave the override unset.
     #[test]
     fn test_init_color_empty_no_color_env_does_not_disable() {
+        let _guard = NO_COLOR_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         // Unset override so we start from a known state.
         colored::control::unset_override();
         unsafe { std::env::set_var("NO_COLOR", "") };
@@ -194,6 +204,7 @@ mod tests {
     /// NO_COLOR=1 (non-empty) MUST disable color.
     #[test]
     fn test_init_color_nonempty_no_color_env_disables() {
+        let _guard = NO_COLOR_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         colored::control::unset_override();
         unsafe { std::env::set_var("NO_COLOR", "1") };
         init_color(false);
@@ -208,6 +219,7 @@ mod tests {
     /// NO_COLOR=anything (non-empty) MUST disable color.
     #[test]
     fn test_init_color_no_color_env_any_value_disables() {
+        let _guard = NO_COLOR_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         colored::control::unset_override();
         unsafe { std::env::set_var("NO_COLOR", "anything") };
         init_color(false);

@@ -82,6 +82,27 @@ fn has_parent_dir_component(path: &str) -> bool {
 }
 
 pub type ZfsProperties = HashMap<String, String>;
+/// Annotate a validation `DeployError` with a file path without double-wrapping.
+///
+/// `validate()` returns `DeployError::Config(ConfigError::Validation(msg))`.
+/// If `from_file` naively formats `"{} (in {})", e, path`, the `Display` of
+/// `e` already starts with "Config: Config validation error: …", producing a
+/// doubled prefix.  This helper instead peels the inner message out of the
+/// `Config(Validation(_))` variant and re-wraps it with the path appended,
+/// yielding exactly one "Config validation error: … (in …)" in the output.
+/// Non-`Config(Validation(_))` errors (should not arise from `validate()`)
+/// are returned unchanged so no information is lost.
+fn annotate_validation_error(e: DeployError, path: &Path) -> DeployError {
+    if let DeployError::Config(ConfigError::Validation(msg)) = e {
+        DeployError::Config(ConfigError::Validation(format!(
+            "{} (in {})",
+            msg,
+            path.display()
+        )))
+    } else {
+        e
+    }
+}
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -139,13 +160,9 @@ impl GlobalConfig {
             .map_err(|e| ConfigError::NotFound(format!("{}: {e}", path.display())))?;
         let config: Self = serde_json::from_str(&content)
             .map_err(|e| ConfigError::Parse(format!("{} (in {})", e, path.display())))?;
-        config.validate().map_err(|e| {
-            DeployError::Config(ConfigError::Validation(format!(
-                "{} (in {})",
-                e,
-                path.display()
-            )))
-        })?;
+        config
+            .validate()
+            .map_err(|e| annotate_validation_error(e, path))?;
         Ok(config)
     }
 
@@ -182,13 +199,9 @@ impl NodeConfig {
             .map_err(|e| ConfigError::NotFound(format!("{}: {e}", path.display())))?;
         let config: Self = serde_json::from_str(&content)
             .map_err(|e| ConfigError::Parse(format!("{} (in {})", e, path.display())))?;
-        config.validate().map_err(|e| {
-            DeployError::Config(ConfigError::Validation(format!(
-                "{} (in {})",
-                e,
-                path.display()
-            )))
-        })?;
+        config
+            .validate()
+            .map_err(|e| annotate_validation_error(e, path))?;
         Ok(config)
     }
 
@@ -198,6 +211,16 @@ impl NodeConfig {
         }
         if self.user.is_empty() {
             return Err(ConfigError::Validation("user must not be empty".into()).into());
+        }
+        // Validate the SSH login user against the POSIX portable character set.
+        // Colons, spaces, and similar characters would corrupt `chown`/`sudo -u`
+        // invocations at runtime; catch them early at config load.
+        if !is_valid_unix_username(&self.user) {
+            return Err(ConfigError::Validation(format!(
+                "user {:?} is invalid: must match [A-Za-z0-9._-]+ (max 32 chars, no leading dot)",
+                self.user
+            ))
+            .into());
         }
         // port is u16 so 0..=65535 by type; reject 0 explicitly.
         if self.port == 0 {
@@ -785,13 +808,9 @@ impl ProjectConfig {
             .map_err(|e| ConfigError::NotFound(format!("{}: {e}", path.display())))?;
         let config: Self = serde_json::from_str(&content)
             .map_err(|e| ConfigError::Parse(format!("{} (in {})", e, path.display())))?;
-        config.validate().map_err(|e| {
-            DeployError::Config(ConfigError::Validation(format!(
-                "{} (in {})",
-                e,
-                path.display()
-            )))
-        })?;
+        config
+            .validate()
+            .map_err(|e| annotate_validation_error(e, path))?;
         Ok(config)
     }
 
@@ -3681,6 +3700,157 @@ mod tests {
         assert!(
             cfg.validate().is_ok(),
             "no owner/group must pass validation"
+        );
+    }
+
+    // =====================================================================
+    // Fix: from_file validation error double-wrap (#cfg_error_1)
+    // =====================================================================
+
+    /// `from_file` must not double-wrap the validation prefix.
+    ///
+    /// Before the fix, `validate()` produced "Config: Config validation error: …"
+    /// and `from_file` wrapped it again, yielding
+    /// "Config: Config validation error: Config: Config validation error: … (in …)".
+    /// After the fix the prefix appears exactly once.
+    #[test]
+    fn test_from_file_validation_error_not_doubled_project() {
+        use std::io::Write;
+        let mut tmp = tempfile::NamedTempFile::new().unwrap();
+        // path must be relative (not absolute) — that triggers a validation error.
+        write!(tmp, r#"{{"path": "relative/no-slash"}}"#).unwrap();
+        let err = ProjectConfig::from_file(tmp.path())
+            .unwrap_err()
+            .to_string();
+        // "Config validation error:" should appear at most once.
+        let occurrences = err.matches("Config validation error:").count();
+        assert_eq!(
+            occurrences, 1,
+            "validation prefix must appear exactly once (was doubled); full error: {err}"
+        );
+        // The file path must still appear (annotation not dropped).
+        assert!(
+            err.contains(tmp.path().to_str().unwrap()),
+            "error must include the file path: {err}"
+        );
+    }
+
+    #[test]
+    fn test_from_file_validation_error_not_doubled_node() {
+        use std::io::Write;
+        let mut tmp = tempfile::NamedTempFile::new().unwrap();
+        write!(tmp, r#"{{"host": "", "user": "deploy"}}"#).unwrap();
+        let err = NodeConfig::from_file(tmp.path()).unwrap_err().to_string();
+        let occurrences = err.matches("Config validation error:").count();
+        assert_eq!(
+            occurrences, 1,
+            "NodeConfig validation prefix must appear exactly once; full error: {err}"
+        );
+        assert!(
+            err.contains(tmp.path().to_str().unwrap()),
+            "error must include the file path: {err}"
+        );
+    }
+
+    #[test]
+    fn test_from_file_validation_error_not_doubled_global() {
+        use std::io::Write;
+        let mut tmp = tempfile::NamedTempFile::new().unwrap();
+        write!(tmp, r#"{{"snapshots": {{"keep": 0, "prefix": "deploy"}}}}"#).unwrap();
+        let err = GlobalConfig::from_file(tmp.path()).unwrap_err().to_string();
+        let occurrences = err.matches("Config validation error:").count();
+        assert_eq!(
+            occurrences, 1,
+            "GlobalConfig validation prefix must appear exactly once; full error: {err}"
+        );
+        assert!(
+            err.contains(tmp.path().to_str().unwrap()),
+            "error must include the file path: {err}"
+        );
+    }
+
+    // =====================================================================
+    // Fix: NodeConfig.user unix-username charset validation (#cfg_error_2)
+    // =====================================================================
+
+    #[test]
+    fn test_node_user_with_colon_injection_is_rejected() {
+        // "root:backdoor" would corrupt `sudo -u root:backdoor` or `chown` at runtime.
+        let config: NodeConfig =
+            serde_json::from_str(r#"{"host":"myhost","user":"root:backdoor"}"#).unwrap();
+        let err = config.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("user"),
+            "validation error should mention 'user'; got: {err}"
+        );
+    }
+
+    #[test]
+    fn test_node_user_with_space_is_rejected() {
+        let config: NodeConfig =
+            serde_json::from_str(r#"{"host":"myhost","user":"bad user"}"#).unwrap();
+        let err = config.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("user"),
+            "user with space should be rejected; got: {err}"
+        );
+    }
+
+    #[test]
+    fn test_node_user_leading_dot_is_rejected() {
+        // Leading dot is rejected by useradd and would create a hidden home directory.
+        let config: NodeConfig =
+            serde_json::from_str(r#"{"host":"myhost","user":".hidden"}"#).unwrap();
+        let err = config.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("user"),
+            "user with leading dot should be rejected; got: {err}"
+        );
+    }
+
+    #[test]
+    fn test_node_user_too_long_is_rejected() {
+        // Linux useradd enforces a 32-char limit on usernames.
+        let long_user = "a".repeat(33);
+        let json = format!(r#"{{"host":"myhost","user":"{long_user}"}}"#);
+        let config: NodeConfig = serde_json::from_str(&json).unwrap();
+        let err = config.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("user"),
+            "user longer than 32 chars should be rejected; got: {err}"
+        );
+    }
+
+    #[test]
+    fn test_node_user_valid_names_pass() {
+        let valid_users = ["deploy", "root", "ci_bot", "user.name", "user-99"];
+        for user in &valid_users {
+            let json = format!(r#"{{"host":"myhost","user":"{user}"}}"#);
+            let config: NodeConfig = serde_json::from_str(&json).unwrap();
+            assert!(
+                config.validate().is_ok(),
+                "user {user:?} should pass validation"
+            );
+        }
+    }
+
+    #[test]
+    fn test_node_user_with_colon_rejected_via_from_file() {
+        use std::io::Write;
+        let mut tmp = tempfile::NamedTempFile::new().unwrap();
+        write!(
+            tmp,
+            r#"{{"host":"myhost","user":"root:backdoor","port":22}}"#
+        )
+        .unwrap();
+        let err = NodeConfig::from_file(tmp.path()).unwrap_err().to_string();
+        assert!(
+            err.contains("user"),
+            "from_file should surface user charset error; got: {err}"
+        );
+        assert!(
+            err.contains(tmp.path().to_str().unwrap()),
+            "from_file error must include the file path: {err}"
         );
     }
 }

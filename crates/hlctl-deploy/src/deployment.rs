@@ -93,6 +93,20 @@ pub(crate) fn effective_snapshot_config(
 }
 
 // ---------------------------------------------------------------------------
+// Snapshot cleanup gate
+// ---------------------------------------------------------------------------
+
+/// Returns `true` when the snapshot-cleanup step (Step 13) should run.
+///
+/// Cleanup runs when the storage backend supports snapshots and the deploy is
+/// not a dry-run.  Notably it does NOT require `baseline_healthy == Some(true)`;
+/// that gate was the pre-fix behaviour that prevented projects without a
+/// healthcheck from ever pruning their snapshots.
+pub(crate) fn should_run_snapshot_cleanup(supports_snapshots: bool, dry_run: bool) -> bool {
+    supports_snapshots && !dry_run
+}
+
+// ---------------------------------------------------------------------------
 // Healthcheck type label
 // ---------------------------------------------------------------------------
 
@@ -871,11 +885,13 @@ impl Deployer {
         }
 
         // ---- Step 13: Cleanup old snapshots ------------------------------------
-        // Only prune when baseline_healthy == Some(true).
-        if baseline_healthy == Some(true)
-            && let Some(ref sm) = storage
-            && sm.supports_snapshots()
-            && !self.config.dry_run
+        // Prune old snapshots unconditionally after a successful deploy.
+        // Previously this was gated on `baseline_healthy == Some(true)`, which
+        // meant projects without a healthcheck (baseline_healthy stays None)
+        // never pruned snapshots and let them accumulate without bound.
+        // The gating decision is isolated in `should_run_snapshot_cleanup`.
+        if let Some(ref sm) = storage
+            && should_run_snapshot_cleanup(sm.supports_snapshots(), self.config.dry_run)
         {
             let snapshot_config = self.get_effective_snapshot_config();
             let deleted = sm
@@ -1677,7 +1693,7 @@ fn compute_container_actions(
 
     for name in before.keys() {
         if !after.contains_key(name) {
-            actions.insert(name.clone(), "removed".to_string());
+            actions.insert(name.clone(), "Removed".to_string());
         }
     }
 
@@ -1686,7 +1702,7 @@ fn compute_container_actions(
 
 /// Print a human-readable healthcheck summary after every deploy.
 fn log_healthcheck_summary(report: &HealthcheckReport) {
-    let status = if report.overall_passed {
+    let status = if report.overall_passed() {
         "PASSED"
     } else {
         "FAILED"
@@ -2974,4 +2990,137 @@ mod tests {
     // NOTE: rollback trigger 2 (post-deploy healthcheck failure → rollback) is covered
     // by the VM integration suite (tests/integration), not offline — see
     // lifecycle_tests / multi_backend for the post-deploy-healthcheck-failure rollback path.
+
+    // ---- compute_container_actions — casing regression tests -------------------
+
+    fn make_container_state(state: &str, created_at: &str) -> crate::docker_ops::ContainerState {
+        crate::docker_ops::ContainerState {
+            name: "app".to_string(),
+            service: "app".to_string(),
+            image: "alpine:latest".to_string(),
+            state: state.to_string(),
+            created_at: created_at.to_string(),
+        }
+    }
+
+    /// Regression: before this fix, the "removed" action used lowercase, while
+    /// all other actions (Created, Recreated, Started, Unchanged) used PascalCase.
+    #[test]
+    fn container_action_removed_is_pascal_case() {
+        let mut before = HashMap::new();
+        before.insert(
+            "app".to_string(),
+            make_container_state("running", "2024-01-01T00:00:00Z"),
+        );
+        let after = HashMap::new();
+        let actions = compute_container_actions(&before, &after);
+        let action = actions.get("app").expect("app must have an action");
+        assert_eq!(
+            action, "Removed",
+            "Removed must be PascalCase; got: {action:?}"
+        );
+    }
+
+    #[test]
+    fn container_action_created_is_pascal_case() {
+        let before = HashMap::new();
+        let mut after = HashMap::new();
+        after.insert(
+            "app".to_string(),
+            make_container_state("running", "2024-01-01T00:00:00Z"),
+        );
+        let actions = compute_container_actions(&before, &after);
+        assert_eq!(actions["app"], "Created");
+    }
+
+    #[test]
+    fn container_action_recreated_is_pascal_case() {
+        let mut before = HashMap::new();
+        before.insert(
+            "app".to_string(),
+            make_container_state("running", "2024-01-01T00:00:00Z"),
+        );
+        let mut after = HashMap::new();
+        after.insert(
+            "app".to_string(),
+            make_container_state("running", "2024-01-02T00:00:00Z"),
+        );
+        let actions = compute_container_actions(&before, &after);
+        assert_eq!(actions["app"], "Recreated");
+    }
+
+    #[test]
+    fn container_action_started_is_pascal_case() {
+        let mut before = HashMap::new();
+        before.insert(
+            "app".to_string(),
+            make_container_state("exited", "2024-01-01T00:00:00Z"),
+        );
+        let mut after = HashMap::new();
+        after.insert(
+            "app".to_string(),
+            make_container_state("running", "2024-01-01T00:00:00Z"),
+        );
+        let actions = compute_container_actions(&before, &after);
+        assert_eq!(actions["app"], "Started");
+    }
+
+    #[test]
+    fn container_action_unchanged_is_pascal_case() {
+        let state = make_container_state("running", "2024-01-01T00:00:00Z");
+        let mut before = HashMap::new();
+        before.insert("app".to_string(), state.clone());
+        let mut after = HashMap::new();
+        after.insert("app".to_string(), state);
+        let actions = compute_container_actions(&before, &after);
+        assert_eq!(actions["app"], "Unchanged");
+    }
+
+    // ---- should_run_snapshot_cleanup -------------------------------------------
+
+    /// Regression test for the snapshot-accumulation fix.
+    ///
+    /// Before the fix, Step 13 was gated on `baseline_healthy == Some(true)`.
+    /// Projects without a healthcheck never set `baseline_healthy` to `Some(true)`
+    /// (it stayed `None`), so their snapshots accumulated without bound.
+    ///
+    /// The fix removes the `baseline_healthy` guard entirely and delegates the
+    /// gating decision to `should_run_snapshot_cleanup(supports_snapshots, dry_run)`.
+    /// These tests exercise that predicate directly, guarding the real logic.
+    #[test]
+    fn snapshot_cleanup_runs_without_healthcheck() {
+        // No healthcheck configured — baseline_healthy is None in production.
+        // Cleanup must run regardless: supports_snapshots=true, dry_run=false.
+        assert!(
+            should_run_snapshot_cleanup(true, false),
+            "cleanup must run when storage supports snapshots and not a dry-run, \
+             regardless of healthcheck presence"
+        );
+    }
+
+    #[test]
+    fn snapshot_cleanup_skipped_when_no_snapshot_support() {
+        // Storage backend that does not support snapshots → no cleanup.
+        assert!(
+            !should_run_snapshot_cleanup(false, false),
+            "cleanup must not run when storage does not support snapshots"
+        );
+    }
+
+    #[test]
+    fn snapshot_cleanup_skipped_on_dry_run() {
+        // Dry-run deploys must never delete snapshots.
+        assert!(
+            !should_run_snapshot_cleanup(true, true),
+            "cleanup must not run on a dry-run deploy"
+        );
+    }
+
+    #[test]
+    fn snapshot_cleanup_skipped_when_both_false() {
+        assert!(
+            !should_run_snapshot_cleanup(false, true),
+            "cleanup must not run when neither condition is met"
+        );
+    }
 }
