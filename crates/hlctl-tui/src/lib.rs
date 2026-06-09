@@ -195,6 +195,49 @@ pub async fn run_tui(
     Ok(outcome)
 }
 
+// ──────────────────────────────────────────────────────────────────────────────
+// Home-loop event classification helper (testable, reused by run_home_tui)
+// ──────────────────────────────────────────────────────────────────────────────
+
+/// What `run_home_tui`'s event loop should do after receiving a timeout result.
+#[derive(Debug, PartialEq)]
+pub(crate) enum HomeLoopAction {
+    /// Terminal has closed (EOF / SIGHUP) or an unrecoverable IO error occurred.
+    /// The loop must return `Ok(None)` to avoid spinning at near-zero latency.
+    TerminalClose,
+    /// The 100 ms tick fired — just redraw, no input to process.
+    Tick,
+    /// A key-press event is ready to be dispatched to `handle_home_key`.
+    Key(crossterm::event::KeyEvent),
+    /// Any other event (resize, focus, mouse, non-press key) — ignore.
+    Other,
+}
+
+/// Classify the result of `tokio::time::timeout(…, input_stream.next())`.
+///
+/// This is the central decision point that keeps `run_home_tui` from spinning
+/// when the terminal closes (defect 2-N3): `Ok(None)` and `Ok(Some(Err(_)))`
+/// must map to [`HomeLoopAction::TerminalClose`], not silently fall through to
+/// `Other` (which would redraw and immediately repeat with 0 ms latency).
+pub(crate) fn classify_home_timeout(
+    result: Result<Option<Result<crossterm::event::Event, io::Error>>, tokio::time::error::Elapsed>,
+) -> HomeLoopAction {
+    match result {
+        // Timeout elapsed — normal 100 ms tick.
+        Err(_elapsed) => HomeLoopAction::Tick,
+        // Terminal closed or unrecoverable IO error.
+        Ok(ref inner) if event::is_terminal_close(inner) => HomeLoopAction::TerminalClose,
+        // A real key-press.
+        Ok(Some(Ok(crossterm::event::Event::Key(key))))
+            if key.kind == crossterm::event::KeyEventKind::Press =>
+        {
+            HomeLoopAction::Key(key)
+        }
+        // Anything else (resize, focus, mouse, non-press key).
+        Ok(_) => HomeLoopAction::Other,
+    }
+}
+
 /// Run the home-screen project/action picker.
 ///
 /// Returns `None` when the user quits without confirming; returns `Some(sel)`
@@ -210,13 +253,13 @@ pub async fn run_home_tui(
         guard.terminal.draw(|f| home_ui::draw_home(f, &app))?;
 
         use futures::StreamExt;
-        let maybe =
+        let timeout_result =
             tokio::time::timeout(std::time::Duration::from_millis(100), input_stream.next()).await;
 
-        if let Ok(Some(Ok(crossterm::event::Event::Key(key)))) = maybe
-            && key.kind == crossterm::event::KeyEventKind::Press
-        {
-            home::handle_home_key(&mut app, key);
+        match classify_home_timeout(timeout_result) {
+            HomeLoopAction::TerminalClose => return Ok(None),
+            HomeLoopAction::Key(key) => home::handle_home_key(&mut app, key),
+            HomeLoopAction::Tick | HomeLoopAction::Other => {}
         }
 
         if app.quit {
@@ -225,5 +268,68 @@ pub async fn run_home_tui(
         if app.confirmed.is_some() {
             return Ok(app.confirmed.take());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossterm::event::{KeyCode, KeyEventKind, KeyEventState, KeyModifiers};
+
+    // ── classify_home_timeout: terminal-close paths (defect 2-N3) ─────────────
+
+    #[test]
+    fn classify_home_timeout_eof_is_terminal_close() {
+        // Ok(None) = EOF / SIGHUP — the stream is dead; must quit, not spin.
+        let result: Result<Option<Result<crossterm::event::Event, io::Error>>, _> = Ok(None);
+        assert_eq!(classify_home_timeout(result), HomeLoopAction::TerminalClose,);
+    }
+
+    #[test]
+    fn classify_home_timeout_io_error_is_terminal_close() {
+        // Ok(Some(Err(_))) = unrecoverable IO error — must quit, not spin.
+        let result: Result<Option<Result<crossterm::event::Event, io::Error>>, _> =
+            Ok(Some(Err(io::Error::new(io::ErrorKind::BrokenPipe, "hup"))));
+        assert_eq!(classify_home_timeout(result), HomeLoopAction::TerminalClose,);
+    }
+
+    // ── classify_home_timeout: normal event paths ─────────────────────────────
+
+    #[test]
+    fn classify_home_timeout_key_press_is_key() {
+        let key_event = crossterm::event::KeyEvent {
+            code: KeyCode::Char('q'),
+            modifiers: KeyModifiers::NONE,
+            kind: KeyEventKind::Press,
+            state: KeyEventState::NONE,
+        };
+        let result: Result<Option<Result<crossterm::event::Event, io::Error>>, _> =
+            Ok(Some(Ok(crossterm::event::Event::Key(key_event))));
+        assert_eq!(
+            classify_home_timeout(result),
+            HomeLoopAction::Key(key_event),
+        );
+    }
+
+    #[test]
+    fn classify_home_timeout_key_release_is_other() {
+        // Non-press key events must NOT be dispatched (they would double-fire
+        // on terminals that report release events).
+        let result: Result<Option<Result<crossterm::event::Event, io::Error>>, _> = Ok(Some(Ok(
+            crossterm::event::Event::Key(crossterm::event::KeyEvent {
+                code: KeyCode::Char('q'),
+                modifiers: KeyModifiers::NONE,
+                kind: KeyEventKind::Release,
+                state: KeyEventState::NONE,
+            }),
+        )));
+        assert_eq!(classify_home_timeout(result), HomeLoopAction::Other);
+    }
+
+    #[test]
+    fn classify_home_timeout_resize_is_other() {
+        let result: Result<Option<Result<crossterm::event::Event, io::Error>>, _> =
+            Ok(Some(Ok(crossterm::event::Event::Resize(80, 24))));
+        assert_eq!(classify_home_timeout(result), HomeLoopAction::Other);
     }
 }

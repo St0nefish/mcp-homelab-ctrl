@@ -541,6 +541,22 @@ fn build_all_snapshot_ids(
 // SSH known_hosts helper (setup-ssh)
 // ---------------------------------------------------------------------------
 
+/// Validate that a successful `ssh-keyscan` run actually returned host keys.
+///
+/// ssh-keyscan can exit 0 with empty stdout when the host is unreachable or
+/// offers no keys.  Silently writing nothing to known_hosts would leave the
+/// host unconfigured while falsely reporting success.  This helper is called
+/// on the TOFU path (no --expected-fingerprint) only.
+fn validate_keyscan_stdout(stdout: &[u8], host: &str) -> Result<(), DeployError> {
+    let text = String::from_utf8_lossy(stdout);
+    if text.trim().is_empty() {
+        return Err(DeployError::Deployment(format!(
+            "ssh-keyscan succeeded but returned no host keys for {host}"
+        )));
+    }
+    Ok(())
+}
+
 fn dedupe_known_hosts(path: &std::path::Path, host: &str, port: u16) -> Result<(), DeployError> {
     if !path.exists() {
         return Ok(());
@@ -1241,6 +1257,12 @@ pub async fn run() -> Result<(), DeployError> {
                         "Fingerprint verified for {node} ({host}): {actual_fp}"
                     ));
                 } else {
+                    // TOFU path: no fingerprint to verify against.
+                    // Guard against ssh-keyscan exiting 0 with empty stdout
+                    // (host unreachable or returned no keys).  Writing nothing
+                    // to known_hosts would falsely report success.
+                    validate_keyscan_stdout(&scan_result.stdout, &host)?;
+
                     output::log_warn(&format!(
                         "TOFU: no --expected-fingerprint provided for {node} ({host}). \
                          The host key has been accepted without verification."
@@ -2503,4 +2525,45 @@ mod tests {
     //
     // Replacing the previous test (`key_bytes_can_be_zeroized`) which tested the
     // `zeroize` crate's own behaviour rather than any production code path.
+
+    // ── setup-ssh TOFU empty-keyscan guard ────────────────────────────────────
+
+    /// ssh-keyscan exits 0 with empty stdout when the host is unreachable or
+    /// returns no keys.  The TOFU path must reject this instead of writing
+    /// nothing (or whitespace) to known_hosts and falsely reporting success.
+    #[test]
+    fn setup_ssh_tofu_empty_keyscan_stdout_returns_error() {
+        // Completely empty output.
+        let err = validate_keyscan_stdout(b"", "test-host").unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("no host keys"),
+            "error should mention missing host keys; got: {msg}"
+        );
+        assert!(
+            msg.contains("test-host"),
+            "error should include hostname; got: {msg}"
+        );
+    }
+
+    #[test]
+    fn setup_ssh_tofu_whitespace_only_keyscan_stdout_returns_error() {
+        // Whitespace/newlines only — still no actual key data.
+        let err = validate_keyscan_stdout(b"  \n  \t  \n", "test-host").unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("no host keys"),
+            "whitespace-only output should be treated as empty; got: {msg}"
+        );
+    }
+
+    #[test]
+    fn setup_ssh_tofu_valid_keyscan_stdout_succeeds() {
+        // A real keyscan line must pass validation without error.
+        let keyscan_line = b"test-host ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI...\n";
+        assert!(
+            validate_keyscan_stdout(keyscan_line, "test-host").is_ok(),
+            "valid keyscan output should pass validation"
+        );
+    }
 }

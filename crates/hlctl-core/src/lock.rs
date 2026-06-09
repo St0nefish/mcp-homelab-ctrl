@@ -146,6 +146,12 @@ impl LockMeta {
     }
 
     /// True when the lock is older than its TTL — the time-based orphan signal.
+    ///
+    /// DELIBERATE: an unparseable `acquired_at` yields `age_secs() = None`, which
+    /// maps to `false` here (not stale).  We intentionally do NOT auto-declare a
+    /// lock stale when we cannot trust its timestamp — force-clearing a
+    /// possibly-live lock is worse than leaving a potentially stale one for the
+    /// TTL watchdog to reclaim.
     pub fn is_stale(&self) -> bool {
         self.age_secs().map(|a| a > self.ttl_secs).unwrap_or(false)
     }
@@ -500,14 +506,21 @@ impl LockGuard {
     ///
     /// Removes `meta.json` first (so `rmdir` finds an empty directory), then
     /// removes the lock directory.  Returns `Err` if the SSH rmdir call fails
-    /// so the caller can log or retry; a second call is always `Ok(())` (idempotent).
+    /// so the caller can log or retry; a subsequent call will re-attempt the
+    /// remote release (retryable on transient SSH failure).
+    ///
+    /// Once a release succeeds, `released` is set to `true` and all further
+    /// calls return `Ok(())` without issuing another SSH call (idempotent).
     ///
     /// The [`Drop`] path still swallows errors (it cannot propagate them) —
     /// explicit `release().await` is the preferred path for correctness.
     pub async fn release(&self) -> Result<()> {
-        if self.released.swap(true, Ordering::SeqCst) {
-            return Ok(()); // already released — idempotent
+        // Cheap idempotency guard: if we already succeeded, short-circuit.
+        if self.released.load(Ordering::SeqCst) {
+            return Ok(());
         }
+        // Attempt the remote release.  On failure, leave `released = false` so
+        // the caller can retry and Drop can make a best-effort attempt too.
         release_remote(
             self.runner.as_ref(),
             &self.host,
@@ -515,7 +528,10 @@ impl LockGuard {
             &self.lock_path,
         )
         .await
-        .map_err(HlError::Ssh)
+        .map_err(HlError::Ssh)?;
+        // Only mark released AFTER the remote operation succeeds.
+        self.released.store(true, Ordering::SeqCst);
+        Ok(())
     }
 }
 
@@ -1228,20 +1244,28 @@ mod tests {
         guard_b.release().await.expect("release B");
     }
 
-    // ---- release() error propagation ---------------------------------------------
+    // ---- release() error propagation and retry ------------------------------------
 
-    /// release() must return Err when the SSH rmdir call fails.
+    /// release() must return Err when the SSH rmdir call fails AND leave the
+    /// guard retryable — a subsequent release() must re-attempt the SSH call
+    /// rather than short-circuiting to Ok(()) with no SSH call.
+    ///
+    /// This guards against the pre-fix bug where `released` was set to `true`
+    /// before calling release_remote, so a failed release could never be retried
+    /// (the lock was stranded until the TTL watchdog reclaimed it).
     #[tokio::test]
-    async fn release_propagates_ssh_error() {
+    async fn release_propagates_ssh_error_and_stays_retryable() {
         let (mock, runner) = make_mock(vec![
             Ok(SshOutput::ok("")), // acquire mkdir
             Ok(SshOutput::ok("")), // watchdog spawn
-            // release: rmdir fails
+            // first release attempt: rmdir fails (e.g. transient SSH error)
             Err(SshError::RemoteExit {
                 node: "host".into(),
                 code: 1,
-                stderr: "rmdir: failed to remove: No such file or directory".into(),
+                stderr: "rmdir: failed to remove: connection reset".into(),
             }),
+            // second release attempt: succeeds (retry path)
+            Ok(SshOutput::ok("")),
         ]);
 
         let (_, lock_path) = deploy_lock_path("/store/docker/data", "svc");
@@ -1256,19 +1280,20 @@ mod tests {
             "release() must return Err when SSH rmdir fails; got: {result:?}"
         );
 
-        // Second release — guard already marked released — must be Ok (idempotent).
+        // After failure, guard must still be retryable (released flag is still false).
+        // Second release must re-issue the SSH call, not short-circuit to Ok(()).
         let result2 = guard.release().await;
         assert!(
             result2.is_ok(),
-            "second release() must be Ok (idempotent); got: {result2:?}"
+            "second release() (retry after transient failure) must succeed; got: {result2:?}"
         );
 
-        // Only 3 calls: acquire + watchdog + one release attempt.
+        // acquire + watchdog + first release attempt + second release attempt = 4 calls
         let calls = mock.recorded_calls();
         assert_eq!(
             calls.len(),
-            3,
-            "second release() must not issue another SSH call; got: {calls:?}"
+            4,
+            "retry must issue a second SSH release call; got calls: {calls:?}"
         );
     }
 

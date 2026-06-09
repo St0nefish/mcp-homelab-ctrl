@@ -5,6 +5,45 @@
 > context compaction. **Read this + `docs/deep-code-review.md` (findings) +
 > `docs/ssh-migration-blueprint.md` (SSH design) to reload context.**
 
+## Wave 8 — post-re-review residual fixes (COMPLETE)
+
+The deep review was re-run (`docs/deep-code-review-v2.md`): the 7-wave campaign
+closed 36/42 tracked items but left **1 security regression + 5 partial fixes + 4
+new defects**. Wave 8 fixed the 9 verified findings (adversarially verified + full
+workspace gate green: fmt + clippy `-D warnings` + 1502 tests, 0 failed):
+
+- **2.4 (HIGH, security regression)** `env_merger.rs` — a `PROJECT_BASE_PATH=` line
+  in a user `.env` overrode the injected value (project section appended last).
+  Fix: `strip_project_base_path()` filters the assignment from all user sections
+  (handles `export`/indent, boundary-checks `PROJECT_BASE_PATH_EXTRA`) **and** the
+  injected section is moved last as defense-in-depth.
+- **2-N1 (HIGH)** `healthcheck/sidecar_hc.rs` — `run_probe_loop` called `run_remote`
+  bare; wrapped in `tokio::time::timeout(remaining, ..)` mirroring command_*_hc.
+- **2-N3 (HIGH)** `tui/lib.rs` — `run_home_tui` spun at 100% CPU on terminal close;
+  factored to a testable `classify_home_timeout` using `event::is_terminal_close`.
+- **2-N4 (MED)** `core/git.rs` — added `.kill_on_drop(true)` (orphan git on timeout).
+- **Rmi (MED)** `compose/model.rs` — `ComposeCmd::Rmi` added to `needs_reverse_deps`
+  (`down --rmi all` is a teardown; must run in reverse dep order).
+- **3.2 (MED)** `core/lock.rs` — `release()` now marks `released` only AFTER the SSH
+  rmdir succeeds, so a transient failure stays retryable (Drop best-efforts too).
+- **2.9 (MED)** `deploy/cli.rs` — `setup-ssh` TOFU path now rejects empty
+  `ssh-keyscan` stdout instead of writing nothing and reporting success.
+- **rsync BatchMode (MED)** `deploy/ssh_push.rs` — added `BatchMode=yes` (fail fast
+  instead of hanging on a password prompt).
+- **btrfs (MED, data-safety)** `storage/btrfs.rs` — `delete_subvolume_tree` now
+  propagates connection/transport SSH errors from `findmnt`/`subvolume list`
+  (was `.unwrap_or_default()`); only `RemoteExit` maps to the legit empty case.
+
+**Excluded with reason:** rollback exit-code "bug" (cli.rs:1452) was a **false
+positive** — `run_remote` already returns `Err(RemoteExit)` on any non-zero exit;
+rsync `--delete` deferred (destructive behavior change, needs user decision);
+2.13 `is_stale` flip to `unwrap_or(true)` rejected (would force-clear a possibly-live
+lock) — kept behavior, added a documenting comment.
+
+**Resume marker:** Wave 8 COMPLETE (committed). Remaining: **#42 test harness** —
+design it to backstop these regression classes: sidecar-timeout, env-injection,
+terminal-close, lock-release-retry, btrfs-error-prop.
+
 ## Goal (user's intent)
 
 Fix **everything** in the deep code review (35 confirmed high/crit + 89 med/low),

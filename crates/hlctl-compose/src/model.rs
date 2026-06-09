@@ -38,7 +38,7 @@ impl ComposeCmd {
     }
     /// Ops that must run in REVERSE dependency order (stop order).
     pub fn needs_reverse_deps(&self) -> bool {
-        matches!(self, ComposeCmd::Stop | ComposeCmd::Down)
+        matches!(self, ComposeCmd::Stop | ComposeCmd::Down | ComposeCmd::Rmi)
     }
 }
 
@@ -171,6 +171,13 @@ mod tests {
     #[test]
     fn needs_reverse_deps_down() {
         assert!(ComposeCmd::Down.needs_reverse_deps());
+    }
+
+    #[test]
+    fn needs_reverse_deps_rmi() {
+        // Rmi maps to `down --rmi all` — a strict superset of Down, so it must
+        // also run in reverse dependency order to avoid ENOTEMPTY races.
+        assert!(ComposeCmd::Rmi.needs_reverse_deps());
     }
 
     #[test]

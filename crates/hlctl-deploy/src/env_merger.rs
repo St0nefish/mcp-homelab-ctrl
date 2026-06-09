@@ -29,6 +29,44 @@ fn read_env_file(path: &Path) -> Result<String, io::Error> {
     }
 }
 
+/// Strip any `PROJECT_BASE_PATH` assignment lines from user-supplied env
+/// content.
+///
+/// A line is treated as a `PROJECT_BASE_PATH` assignment when, after trimming
+/// leading whitespace and an optional `export ` prefix, it starts with the
+/// literal string `PROJECT_BASE_PATH` followed immediately by optional
+/// whitespace and `=`.
+///
+/// The check uses a prefix-boundary comparison so `PROJECT_BASE_PATH_EXTRA=x`
+/// is **not** stripped — only the canonical variable name is matched.
+///
+/// All other lines are returned verbatim.
+fn strip_project_base_path(content: &str) -> String {
+    content
+        .lines()
+        .filter(|line| {
+            // Trim leading whitespace, then strip an optional `export ` prefix.
+            let stripped = line.trim_start();
+            let stripped = stripped.strip_prefix("export ").unwrap_or(stripped);
+            let stripped = stripped.trim_start(); // spaces after `export`
+            // The line is a PROJECT_BASE_PATH assignment if the remaining text
+            // starts with `PROJECT_BASE_PATH` and the very next non-space char
+            // is `=`.
+            if let Some(rest) = stripped.strip_prefix("PROJECT_BASE_PATH") {
+                // Ensure the boundary: next char (after optional spaces) must
+                // be `=`, not more identifier chars (e.g. `_EXTRA`).
+                let next = rest.trim_start_matches(' ');
+                if next.starts_with('=') {
+                    // This is a PROJECT_BASE_PATH assignment — drop it.
+                    return false;
+                }
+            }
+            true
+        })
+        .collect::<Vec<&str>>()
+        .join("\n")
+}
+
 /// Validate that a `PROJECT_BASE_PATH` value is safe to embed in a `.env`
 /// file.  Newlines, `=`, and null bytes would either corrupt the file or
 /// inject extra variable definitions.
@@ -82,8 +120,14 @@ pub fn env_var_names(content: &str) -> Vec<String> {
 /// `PROJECT_BASE_PATH` line.
 ///
 /// The output is a multi-section `.env` file with labeled headers in the
-/// order: global → node → PROJECT_BASE_PATH → project.  Later sections take
-/// precedence when the file is sourced by a shell.
+/// order: global → node → project → PROJECT_BASE_PATH.  The injected
+/// `PROJECT_BASE_PATH` is placed **last** so it wins in any last-definition-
+/// wins parser (shell `source`, docker-compose `--env-file`, etc.).
+///
+/// Additionally, any `PROJECT_BASE_PATH` assignment found in the
+/// user-supplied sections (global, node, or project) is stripped before
+/// inclusion.  This makes the injected value authoritative regardless of
+/// section order and regardless of what the user's .env files contain.
 ///
 /// Returns `Err` if any provided file exists but cannot be read, or if
 /// `project_path` contains characters that would corrupt the output.
@@ -100,7 +144,10 @@ pub fn merge_env(
     if let Some(path) = global_env {
         match read_env_file(path) {
             Ok(content) if !content.is_empty() => {
-                sections.push(format!("{GLOBAL_HEADER}\n{content}"));
+                let sanitized = strip_project_base_path(&content);
+                if !sanitized.is_empty() {
+                    sections.push(format!("{GLOBAL_HEADER}\n{sanitized}"));
+                }
             }
             Ok(_) => {}
             Err(e) => {
@@ -112,7 +159,10 @@ pub fn merge_env(
     if let Some(path) = node_env {
         match read_env_file(path) {
             Ok(content) if !content.is_empty() => {
-                sections.push(format!("{NODE_HEADER}\n{content}"));
+                let sanitized = strip_project_base_path(&content);
+                if !sanitized.is_empty() {
+                    sections.push(format!("{NODE_HEADER}\n{sanitized}"));
+                }
             }
             Ok(_) => {}
             Err(e) => {
@@ -120,15 +170,14 @@ pub fn merge_env(
             }
         }
     }
-
-    sections.push(format!(
-        "{PROJECT_PATH_HEADER}\nPROJECT_BASE_PATH={project_path}"
-    ));
 
     if let Some(path) = project_env {
         match read_env_file(path) {
             Ok(content) if !content.is_empty() => {
-                sections.push(format!("{PROJECT_HEADER}\n{content}"));
+                let sanitized = strip_project_base_path(&content);
+                if !sanitized.is_empty() {
+                    sections.push(format!("{PROJECT_HEADER}\n{sanitized}"));
+                }
             }
             Ok(_) => {}
             Err(e) => {
@@ -136,6 +185,12 @@ pub fn merge_env(
             }
         }
     }
+
+    // Injected PROJECT_BASE_PATH is always last so it is authoritative in any
+    // last-definition-wins parser.
+    sections.push(format!(
+        "{PROJECT_PATH_HEADER}\nPROJECT_BASE_PATH={project_path}"
+    ));
 
     Ok(sections.join("\n\n"))
 }
@@ -330,7 +385,7 @@ mod tests {
     }
 
     #[test]
-    fn test_merge_section_ordering_global_before_node_before_project() {
+    fn test_merge_section_ordering_global_before_node_before_project_before_path() {
         let dir = tempfile::tempdir().unwrap();
         let global = dir.path().join("global.env");
         let node = dir.path().join("node.env");
@@ -347,8 +402,17 @@ mod tests {
         let project_pos = result
             .find("# Project-specific environment variables")
             .unwrap();
+        let path_pos = result
+            .find("# Project deployment path (from deploy.json)")
+            .unwrap();
         assert!(global_pos < node_pos);
         assert!(node_pos < project_pos);
+        // The injected PROJECT_BASE_PATH section must come LAST.
+        assert!(
+            project_pos < path_pos,
+            "injected path section must follow all user sections; \
+             project_pos={project_pos} path_pos={path_pos}"
+        );
     }
 
     #[test]
@@ -705,5 +769,142 @@ mod tests {
         let mut sorted = names.clone();
         sorted.sort();
         assert_eq!(names, sorted, "env_var_names must return sorted output");
+    }
+
+    // ── Security: PROJECT_BASE_PATH injection prevention ──────────────────────
+
+    /// (a) A plain `PROJECT_BASE_PATH=/evil` in the project .env must be
+    /// stripped; the only definition in the merged output must be the injected
+    /// canonical value.
+    #[test]
+    fn test_project_env_cannot_override_project_base_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project.env");
+        std::fs::write(&project, "PROJECT_BASE_PATH=/evil\nOTHER_VAR=ok").unwrap();
+
+        let result = merge_env(None, None, Some(&project), "/safe/path").unwrap();
+
+        // Must contain the injected value exactly once.
+        let count = result.matches("PROJECT_BASE_PATH=").count();
+        assert_eq!(
+            count, 1,
+            "expected exactly one PROJECT_BASE_PATH= in merged output; got {count}: {result:?}"
+        );
+        assert!(
+            result.contains("PROJECT_BASE_PATH=/safe/path"),
+            "injected value must be present: {result:?}"
+        );
+        assert!(
+            !result.contains("PROJECT_BASE_PATH=/evil"),
+            "attacker value must have been stripped: {result:?}"
+        );
+        // Unrelated var must survive.
+        assert!(
+            result.contains("OTHER_VAR=ok"),
+            "benign var must pass through: {result:?}"
+        );
+    }
+
+    /// (b) `export PROJECT_BASE_PATH=/evil` and leading-whitespace variants are
+    /// also stripped.
+    #[test]
+    fn test_export_and_indented_project_base_path_stripped() {
+        let dir = tempfile::tempdir().unwrap();
+        let global = dir.path().join("global.env");
+        let node = dir.path().join("node.env");
+        let project = dir.path().join("project.env");
+
+        std::fs::write(&global, "export PROJECT_BASE_PATH=/from-global\nG=1").unwrap();
+        std::fs::write(&node, "  PROJECT_BASE_PATH=/from-node\nN=1").unwrap();
+        std::fs::write(&project, "  export PROJECT_BASE_PATH=/from-project\nP=1").unwrap();
+
+        let result = merge_env(
+            Some(&global),
+            Some(&node),
+            Some(&project),
+            "/canonical/path",
+        )
+        .unwrap();
+
+        let count = result.matches("PROJECT_BASE_PATH=").count();
+        assert_eq!(
+            count, 1,
+            "all user-supplied PROJECT_BASE_PATH lines must be stripped; \
+             found {count} occurrences: {result:?}"
+        );
+        assert!(
+            result.contains("PROJECT_BASE_PATH=/canonical/path"),
+            "canonical value must be present: {result:?}"
+        );
+        // Benign vars must survive.
+        assert!(result.contains("G=1"), "G=1 must survive: {result:?}");
+        assert!(result.contains("N=1"), "N=1 must survive: {result:?}");
+        assert!(result.contains("P=1"), "P=1 must survive: {result:?}");
+    }
+
+    /// (c) `PROJECT_BASE_PATH_EXTRA=x` (prefix-boundary) must NOT be stripped.
+    #[test]
+    fn test_project_base_path_extra_not_stripped() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project.env");
+        std::fs::write(&project, "PROJECT_BASE_PATH_EXTRA=keep-me\nOTHER=ok").unwrap();
+
+        let result = merge_env(None, None, Some(&project), "/safe/path").unwrap();
+
+        assert!(
+            result.contains("PROJECT_BASE_PATH_EXTRA=keep-me"),
+            "prefix-only match must NOT be stripped: {result:?}"
+        );
+    }
+
+    /// (d) Normal project vars pass through untouched.
+    #[test]
+    fn test_normal_project_vars_pass_through() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project.env");
+        std::fs::write(&project, "APP_PORT=8080\nDB_HOST=localhost\nDEBUG=true").unwrap();
+
+        let result = merge_env(None, None, Some(&project), "/opt/app").unwrap();
+
+        assert!(
+            result.contains("APP_PORT=8080"),
+            "APP_PORT must pass through: {result:?}"
+        );
+        assert!(
+            result.contains("DB_HOST=localhost"),
+            "DB_HOST must pass through: {result:?}"
+        );
+        assert!(
+            result.contains("DEBUG=true"),
+            "DEBUG must pass through: {result:?}"
+        );
+    }
+
+    /// The injected PROJECT_BASE_PATH section must be the LAST section in the
+    /// merged output (defense-in-depth ordering).
+    #[test]
+    fn test_injected_project_base_path_is_last_section() {
+        let dir = tempfile::tempdir().unwrap();
+        let global = dir.path().join("global.env");
+        let node = dir.path().join("node.env");
+        let project = dir.path().join("project.env");
+        std::fs::write(&global, "G=1").unwrap();
+        std::fs::write(&node, "N=1").unwrap();
+        std::fs::write(&project, "P=1").unwrap();
+
+        let result = merge_env(Some(&global), Some(&node), Some(&project), "/opt/app").unwrap();
+
+        let path_section_pos = result
+            .find("# Project deployment path (from deploy.json)")
+            .expect("path section header must be present");
+        let project_section_pos = result
+            .find("# Project-specific environment variables")
+            .expect("project section header must be present");
+
+        assert!(
+            path_section_pos > project_section_pos,
+            "injected path section must appear after project section; \
+             path_pos={path_section_pos} project_pos={project_section_pos}: {result:?}"
+        );
     }
 }

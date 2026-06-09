@@ -381,22 +381,47 @@ impl BtrfsManager {
         // Fix #93: determine the actual mount point of the btrfs filesystem containing
         // root_path, so that rel_paths from `btrfs subvolume list` can be correctly
         // resolved to absolute paths.
+        //
+        // Theme 3.5 fix: distinguish a genuine "not a mountpoint" (RemoteExit) from
+        // an SSH/transport failure (Connection, Signaled, Spawn, Timeout, Quote).
+        // An infrastructure error must NOT be silently coerced to an empty mount point
+        // because that would cause reconstruct_abs_path to operate on the wrong path,
+        // potentially deleting the wrong subvolume.
         let findmnt_cmd = format!("findmnt -n -o TARGET --target {root_quoted} 2>/dev/null");
-        let mount_point = self
+        let mount_point = match self
             .runner
             .run_remote(&self.host, &self.user, &findmnt_cmd)
             .await
-            .map(|s| s.stdout.trim().to_string())
-            .unwrap_or_default();
+        {
+            Ok(out) => out.stdout.trim().to_string(),
+            // A non-zero remote exit means "path is not a mountpoint" → use empty
+            // string so reconstruct_abs_path falls back to the / mount-point logic.
+            Err(SshError::RemoteExit { .. }) => String::new(),
+            // Infrastructure failures must propagate — a connection drop here must
+            // not silently turn into a wrong-path delete.
+            Err(e) => return Err(DeployError::Ssh(e)),
+        };
 
         // List all subvolumes nested under root_path.
+        //
+        // Theme 3.5 fix: an infrastructure error here must NOT be swallowed into an
+        // empty string — that would silently skip nested-subvolume deletes and cause
+        // the root `btrfs subvolume delete` to fail with ENOTEMPTY, or worse skip
+        // all nested deletes on a broken/unreachable host.
         let list_cmd = format!("sudo btrfs subvolume list -o {root_quoted} 2>/dev/null");
-        let list_output = self
+        let list_output = match self
             .runner
             .run_remote(&self.host, &self.user, &list_cmd)
             .await
-            .map(|o| o.stdout)
-            .unwrap_or_default();
+        {
+            Ok(out) => out.stdout,
+            // A non-zero remote exit means "no nested subvolumes" → empty output,
+            // same as list_snapshots.
+            Err(SshError::RemoteExit { .. }) => String::new(),
+            // Infrastructure failures must propagate so nested-subvolume cleanup
+            // is not silently skipped.
+            Err(e) => return Err(DeployError::Ssh(e)),
+        };
 
         // Collect nested subvolume paths (relative to the filesystem root).
         // Use split_once(" path ") instead of split_whitespace().last() so that subvolume
@@ -1621,6 +1646,106 @@ ID 261 gen 46 top level 256 path data/myapp.old/.snapshots\n";
             }
             other => panic!("expected Btrfs error, got {other:?}"),
         }
+    }
+
+    // --- delete_subvolume_tree: Theme 3.5 SSH error propagation ---
+
+    /// Theme 3.5: a connection/transport error from `findmnt` must propagate as Err
+    /// rather than being coerced to an empty mount point.  An empty mount point would
+    /// cause reconstruct_abs_path to produce a wrong absolute path, potentially
+    /// deleting the wrong subvolume.
+    #[tokio::test]
+    async fn test_delete_subvolume_tree_findmnt_connection_error_propagates() {
+        let runner = Arc::new(MockSshRunner::new(vec![
+            // findmnt → SSH connection failure (not just a non-zero exit)
+            Err(SshError::Connection {
+                node: "host".into(),
+                message: "connection refused".into(),
+            }),
+            // btrfs subvolume list and all deletes must NOT be reached
+        ]));
+        let m = mgr(Arc::clone(&runner), vec![subvol()]);
+        let result = m.delete_subvolume_tree("/data/myapp.old").await;
+        assert!(
+            result.is_err(),
+            "findmnt connection error must propagate as Err, not proceed with wrong mount point: {result:?}"
+        );
+        // Only the findmnt call should have been issued — delete must not proceed.
+        assert_eq!(
+            runner.recorded_calls().len(),
+            1,
+            "only findmnt should be called before error propagation"
+        );
+    }
+
+    /// Theme 3.5: a connection/transport error from `btrfs subvolume list -o` must
+    /// propagate as Err rather than being coerced to empty output.  Empty output
+    /// would silently skip all nested-subvolume deletes, causing the root
+    /// `btrfs subvolume delete` to fail with ENOTEMPTY.
+    #[tokio::test]
+    async fn test_delete_subvolume_tree_list_connection_error_propagates() {
+        let runner = Arc::new(MockSshRunner::new(vec![
+            ok("/"), // findmnt → ok (mount point is /)
+            // btrfs subvolume list -o → SSH connection failure
+            Err(SshError::Connection {
+                node: "host".into(),
+                message: "connection refused".into(),
+            }),
+            // delete root must NOT be reached
+        ]));
+        let m = mgr(Arc::clone(&runner), vec![subvol()]);
+        let result = m.delete_subvolume_tree("/data/myapp.old").await;
+        assert!(
+            result.is_err(),
+            "subvolume list connection error must propagate as Err, not proceed with skipped nested deletes: {result:?}"
+        );
+        // findmnt + list = 2 calls; the delete must not be reached.
+        assert_eq!(
+            runner.recorded_calls().len(),
+            2,
+            "only findmnt + list should be called before error propagation"
+        );
+    }
+
+    /// Theme 3.5: a genuine RemoteExit (non-zero exit) from either `findmnt` or
+    /// `btrfs subvolume list` is the legitimate "nothing found" case and must NOT
+    /// block the delete — it should produce the same result as an empty response.
+    #[tokio::test]
+    async fn test_delete_subvolume_tree_remote_exit_treated_as_empty() {
+        let runner = Arc::new(MockSshRunner::new(vec![
+            // findmnt RemoteExit → treated as empty mount point (legitimate)
+            Err(SshError::RemoteExit {
+                node: "host".into(),
+                code: 1,
+                stderr: String::new(),
+            }),
+            // btrfs subvolume list RemoteExit → treated as no nested subvolumes
+            Err(SshError::RemoteExit {
+                node: "host".into(),
+                code: 1,
+                stderr: String::new(),
+            }),
+            // delete root → ok
+            ok(""),
+        ]));
+        let m = mgr(Arc::clone(&runner), vec![subvol()]);
+        // Must succeed: RemoteExit on findmnt/list is the "nothing found" path.
+        m.delete_subvolume_tree("/data/myapp.old").await.unwrap();
+        let recorded = runner.recorded_calls();
+        assert_eq!(
+            recorded.len(),
+            3,
+            "expected findmnt + list + root delete = 3 calls"
+        );
+        let del_cmd = &recorded[2].2;
+        assert!(
+            del_cmd.contains("btrfs subvolume delete"),
+            "call[2] must be the root subvolume delete: {del_cmd}"
+        );
+        assert!(
+            del_cmd.contains("myapp.old"),
+            "delete must target the root path: {del_cmd}"
+        );
     }
 
     // --- cleanup ---

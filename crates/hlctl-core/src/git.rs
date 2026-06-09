@@ -24,8 +24,16 @@ impl GitRepo {
     /// Run `git -C <dir> <args...>`, returning trimmed stdout on success.
     ///
     /// On non-zero exit, returns `HlError::Git` with the trimmed stderr.
+    ///
+    /// `kill_on_drop(true)` ensures that if the owning future is cancelled (e.g.
+    /// a webhook pull wrapped in a `tokio::time::timeout`), the child git process
+    /// is sent SIGKILL rather than being orphaned.  Without this flag, a dropped
+    /// future detaches the child from the async runtime and the process
+    /// accumulates silently, eventually exhausting process-table slots under
+    /// sustained webhook load.
     async fn run_git(&self, args: &[&str]) -> Result<String> {
         let output = tokio::process::Command::new("git")
+            .kill_on_drop(true)
             .arg("-C")
             .arg(&self.dir)
             .args(args)

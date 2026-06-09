@@ -500,6 +500,10 @@ pub(crate) fn build_rsync_args(
         // Match the defaults from hlctl-core::SshOpts (Default impl):
         //   connect_timeout = 30, server_alive_interval = 15, server_alive_count_max = 3
         // Without these, rsync to an unresponsive host hangs forever.
+        // BatchMode=yes prevents rsync from hanging on an interactive password
+        // prompt when key-based auth is not configured — fail fast instead.
+        ssh_parts.push("-o".to_string());
+        ssh_parts.push(shell_quote("BatchMode=yes")?);
         ssh_parts.push("-o".to_string());
         ssh_parts.push(shell_quote("ConnectTimeout=30")?);
         ssh_parts.push("-o".to_string());
@@ -739,6 +743,35 @@ mod tests {
         assert!(
             ssh_arg.contains("ServerAliveCountMax=3"),
             "ServerAliveCountMax=3 not in ssh arg: {ssh_arg}"
+        );
+    }
+
+    #[test]
+    fn rsync_args_batch_mode_in_standalone_transport() {
+        // BatchMode=yes must be present in the standalone -e ssh transport string
+        // so that rsync fails fast instead of hanging on an interactive password
+        // prompt when key-based auth is not configured.
+        let args = build_rsync_args(
+            Path::new("/src"),
+            Path::new("/dst"),
+            &[],
+            "755",
+            "644",
+            None,
+            None,
+            "host",
+            "user",
+            None,
+            None,
+            true,
+            None, // no control socket — standalone transport path
+        )
+        .unwrap();
+        let e_pos = args.iter().position(|a| a == "-e").expect("-e not found");
+        let ssh_arg = &args[e_pos + 1];
+        assert!(
+            ssh_arg.contains("BatchMode=yes"),
+            "BatchMode=yes not in ssh arg: {ssh_arg}"
         );
     }
 

@@ -52,7 +52,7 @@ fn as_mouse(event: &crossterm::event::Event) -> Option<MouseEvent> {
 /// Whether a poll of the input stream means the terminal has gone away: `None`
 /// is EOF/SIGHUP, `Some(Err(_))` is an unrecoverable read error.  In either case
 /// the run loop must quit rather than spin on a no-op `Tick`.
-fn is_terminal_close(
+pub fn is_terminal_close(
     maybe_event: &Option<Result<crossterm::event::Event, std::io::Error>>,
 ) -> bool {
     matches!(maybe_event, None | Some(Err(_)))
