@@ -96,7 +96,22 @@ expand tests throughout.
   net/volume namespace split, unnamed-resource owner, multi-owner edge preserve,
   empty-digest false-update, stopped-container skip, ARM variant match, percent
   f64-tolerant, missing docker_root surfaced, all-invalid-glob warn. 1346 tests
-  green. ✅ **← PAUSE POINT: resume at Wave 5.**
+  green. ✅
+- `87edf98` Wave 5 — healthchecks + docker_ops: per-probe tokio::time::timeout
+  (**2.19**), false-positive-healthy crash-before-poll fixed incl. service-filter
+  path (**2.23**), host/container deadline semantics aligned + accurate timeout
+  message (**427**), shlex no-unquoted-fallback (**422**), docker stderr surfaced +
+  dead exit-code guards removed (**2.17**), build_override_up_cmd compose-filename
+  param (**2.18** structural; full pipeline wiring deferred — see below), override
+  nonce (**425**), get_image_digests chunking + inspect-error propagation (**426**).
+  1385 tests green. ✅ **← PAUSE POINT: resume at Wave 6.**
+
+  > **2.18 follow-up (Wave 7 / feature):** the hlctl-deploy pipeline hardcodes
+  > `docker-compose.yml` in local path construction (deployment.rs ~426,
+  > cli.rs ~958, node_deployment.rs ~611). build_override_up_cmd is now
+  > parameterized, but end-to-end alternate-filename support (compose.yaml etc.)
+  > needs a configurable compose_file threaded through discovery/ProjectConfig/
+  > validation/deploy. Tracked, not yet done.
 - **VM-validated**: run **1429** fully green (build + integration-tests vs charlie VM,
   release skipped) on commit `8fc3b03` — i.e. Wave 0a/0b + 2.10 are proven on real hardware.
   (Wave 1 + 2 not yet VM-run; planned final VM validation before PR.)
