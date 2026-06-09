@@ -1,6 +1,10 @@
 /target
 # Cargo.lock is committed for workspace binaries
 
+# Stray Rust build artifacts emitted outside target/ (e.g. ad-hoc rustc/cargo runs)
+*.rlib
+*.rmeta
+
 # Local Claude Code config
 /.claude/
 
