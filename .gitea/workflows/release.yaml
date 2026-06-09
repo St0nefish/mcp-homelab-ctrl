@@ -522,7 +522,10 @@ jobs:
       # requiring a separate secret.
       - name: Cargo publish crates (dependency order)
         env:
-          CARGO_REGISTRIES_GITEA_TOKEN: ${{ secrets.PACKAGE_REGISTRY_TOKEN }}
+          # cargo sends this value verbatim as the Authorization header, and the
+          # Gitea cargo registry requires the "Bearer " scheme prefix (a 401
+          # otherwise). PACKAGE_REGISTRY_TOKEN is the raw token, so prefix it.
+          CARGO_REGISTRIES_GITEA_TOKEN: "Bearer ${{ secrets.PACKAGE_REGISTRY_TOKEN }}"
         run: |
           cargo publish -p hlctl-core    --registry gitea || echo "skip: hlctl-core already published or unchanged"
           cargo publish -p hlctl-compose --registry gitea || echo "skip: hlctl-compose already published or unchanged"
