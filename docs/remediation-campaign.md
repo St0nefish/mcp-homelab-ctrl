@@ -82,7 +82,14 @@ expand tests throughout.
   (2.5, 2.12, 2.20, 2.21, 2.24 + OTP/MCP_BIND mediums) ✅
 - `e82b553` Wave 2 — lock correctness: watchdog nonce identity guard (**2.2**),
   release() error propagation, watchdog-spawn-failure warn, fallback-watchdog +
-  lock.rs:293 RemoteCmd. ✅ **← PAUSE POINT: resume at Wave 3.**
+  lock.rs:293 RemoteCmd. ✅
+- `fbba461` Wave 3 — storage/rollback data-safety: docker compose stop before
+  zfs/btrfs rollback + up -d restart on every path (**2.1**), git-rollback uses
+  rollback config not current (**2.7**), delete_subvolume_tree sorts by depth
+  (**2.15**), btrfs step-3 staging cleanup (**2.16**), `stat --printf` ownership
+  fix in zfs/btrfs/ssh_push (**theme 3.6**), subvolume_exists/glob_exists infra-
+  error propagation, zfs absent-mountpoint error + snapshot-exists precheck.
+  +DockerOps::stop. 1334 tests green. ✅ **← PAUSE POINT: resume at Wave 4.**
 - **VM-validated**: run **1429** fully green (build + integration-tests vs charlie VM,
   release skipped) on commit `8fc3b03` — i.e. Wave 0a/0b + 2.10 are proven on real hardware.
   (Wave 1 + 2 not yet VM-run; planned final VM validation before PR.)
