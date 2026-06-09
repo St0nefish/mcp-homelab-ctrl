@@ -25,6 +25,10 @@ WORKDIR /build
 # hlctl-deploy depends on hlctl-core and hlctl-compose; all other members are
 # stubbed too so the workspace resolver doesn't fail.
 COPY Cargo.toml Cargo.lock ./
+# Defines the `gitea` registry referenced by the intra-workspace deps'
+# `registry = "gitea"`. Needed only to PARSE the manifests — path deps build
+# from the local path, so no registry network access or token is required here.
+COPY .cargo/config.toml .cargo/config.toml
 COPY crates/hlctl-core/Cargo.toml    crates/hlctl-core/Cargo.toml
 COPY crates/hlctl-compose/Cargo.toml crates/hlctl-compose/Cargo.toml
 COPY crates/hlctl-deploy/Cargo.toml  crates/hlctl-deploy/Cargo.toml
