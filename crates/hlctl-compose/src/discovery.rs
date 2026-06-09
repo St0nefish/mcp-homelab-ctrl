@@ -41,6 +41,16 @@ pub struct DiscoveredProject {
 // Command building (pure, unit-testable)
 // ---------------------------------------------------------------------------
 
+/// Build the remote `test -d` command that checks whether `docker_root` exists
+/// on the node.
+///
+/// Returns a command that exits 0 if the directory exists, non-zero otherwise.
+/// The path is shell-quoted for safety.
+pub fn build_test_dir_command(docker_root: &str) -> Result<String> {
+    let quoted_root = shell_quote(docker_root)?;
+    Ok(format!("test -d {quoted_root}"))
+}
+
 /// Build the remote `find` command that lists candidate compose files under
 /// `docker_root`.
 ///
@@ -173,12 +183,20 @@ pub fn parse_find_output(
 // Public async entry point
 // ---------------------------------------------------------------------------
 
-/// List all compose projects under a node's `docker_root` via one SSH command.
+/// List all compose projects under a node's `docker_root` via SSH.
 ///
-/// Issues a single `find` command (one round-trip) that lists all candidate
-/// compose files at depth 2 under `docker_root`.  The results are grouped by
-/// their immediate project directory; within each directory the highest-priority
-/// filename in `COMPOSE_FILENAMES` wins.
+/// Issues two SSH commands (two round-trips):
+///
+/// 1. `test -d <docker_root>` — probes whether the directory exists.  A
+///    missing `docker_root` is a likely misconfiguration; it is logged as a
+///    `tracing::warn!` and `Ok(vec![])` is returned so the caller can
+///    distinguish it from the normal "dir exists but contains no projects" case
+///    at the log level.
+/// 2. `find <docker_root> -mindepth 2 -maxdepth 2 ...` — only issued when the
+///    directory is confirmed to exist.
+///
+/// The results are grouped by their immediate project directory; within each
+/// directory the highest-priority filename in `COMPOSE_FILENAMES` wins.
 ///
 /// Hidden directories (starting with `.`) and those in `DEFAULT_IGNORE_DIRS`
 /// (`.git`, `repositories`, `archive`, `.deployer`) are silently skipped.
@@ -190,20 +208,39 @@ pub async fn discover_projects_on_node(
     ssh_user: &str,
     docker_root: &str,
 ) -> Result<Vec<DiscoveredProject>> {
-    let command = build_find_command(docker_root)?;
+    // --- Step 1: probe directory existence ---
+    let test_cmd = build_test_dir_command(docker_root)?;
+    match runner.run_remote(ssh_host, ssh_user, &test_cmd).await {
+        Ok(_) => {
+            // Directory exists — proceed to find.
+        }
+        Err(hlctl_core::error::SshError::RemoteExit { code, .. }) => {
+            // `test -d` exited non-zero: the directory is absent or not a
+            // directory.  This is a misconfiguration worth surfacing.
+            tracing::warn!(
+                host = %ssh_host,
+                user = %ssh_user,
+                docker_root = %docker_root,
+                exit_code = code,
+                "docker_root does not exist on node; skipping discovery (likely misconfiguration)"
+            );
+            return Ok(Vec::new());
+        }
+        Err(e) => return Err(e.into()),
+    }
 
-    // Errors here are SSH-level failures; propagate as HlError::Ssh.
+    // --- Step 2: enumerate compose files ---
+    let find_cmd = build_find_command(docker_root)?;
+
     // A non-zero exit from `find` (e.g. permission denied on a subdirectory)
-    // is treated as an empty result (the output lines we did receive are still
-    // processed).  We use run_remote and tolerate Command errors by falling
-    // back to whatever stdout was captured — but MockSshRunner returns stdout
-    // only on Ok, so we handle both arms.
-    let stdout = match runner.run_remote(ssh_host, ssh_user, &command).await {
+    // is treated as a partial result — the output lines we did receive are
+    // still processed.  MockSshRunner's RemoteExit carries no stdout, so we
+    // get an empty result in that edge case.
+    let stdout = match runner.run_remote(ssh_host, ssh_user, &find_cmd).await {
         Ok(out) => out.stdout,
         Err(hlctl_core::error::SshError::RemoteExit { .. }) => {
             // find exited non-zero (e.g. partial permission errors) — use
-            // whatever output was available.  In practice MockSshRunner's
-            // RemoteExit error carries no stdout, so we get an empty result.
+            // whatever output was available.
             String::new()
         }
         Err(e) => return Err(e.into()),
@@ -219,6 +256,7 @@ pub async fn discover_projects_on_node(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hlctl_core::error::SshError;
     use hlctl_core::ssh::{MockSshRunner, SshOutput};
 
     // -----------------------------------------------------------------------
@@ -414,14 +452,54 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // discover_projects_on_node — MockSshRunner tests
+    // build_test_dir_command — pure tests
     // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_build_test_dir_command_basic() {
+        let cmd = build_test_dir_command("/docker").unwrap();
+        assert_eq!(cmd, "test -d /docker");
+    }
+
+    #[test]
+    fn test_build_test_dir_command_quotes_path_with_space() {
+        let cmd = build_test_dir_command("/my docker root").unwrap();
+        assert!(
+            cmd.contains("'/my docker root'"),
+            "expected single-quoted path; got: {cmd}"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // discover_projects_on_node — MockSshRunner tests
+    //
+    // Each call now issues TWO SSH commands in order:
+    //   1. `test -d <docker_root>`   (directory probe)
+    //   2. `find <docker_root> ...`  (compose file enumeration)
+    //
+    // Tests must enqueue a response for each command in the mock queue.
+    // -----------------------------------------------------------------------
+
+    /// Convenience: an Ok reply for `test -d` (dir exists).
+    fn dir_exists() -> std::result::Result<SshOutput, SshError> {
+        Ok(SshOutput::ok(""))
+    }
+
+    /// Convenience: a RemoteExit(1) reply simulating `test -d` failure (dir missing).
+    fn dir_missing() -> std::result::Result<SshOutput, SshError> {
+        Err(SshError::RemoteExit {
+            node: "testhost".to_string(),
+            code: 1,
+            stderr: String::new(),
+        })
+    }
 
     #[tokio::test]
     async fn test_discover_basic_projects() {
         let find_output = "/docker/alpha/docker-compose.yml\n\
                            /docker/beta/compose.yaml\n";
-        let mock = MockSshRunner::new(vec![Ok(SshOutput::ok(find_output))]);
+        // Queue: [test -d response, find response]
+        let mock = MockSshRunner::new(vec![dir_exists(), Ok(SshOutput::ok(find_output))]);
 
         let projects = discover_projects_on_node(&mock, "host", "deploy", "/docker")
             .await
@@ -436,36 +514,51 @@ mod tests {
 
     #[tokio::test]
     async fn test_discover_ssh_command_shape() {
-        let mock = MockSshRunner::new(vec![Ok(SshOutput::ok(""))]);
+        // Queue two responses: one for `test -d`, one for `find`.
+        let mock = MockSshRunner::new(vec![dir_exists(), Ok(SshOutput::ok(""))]);
 
         discover_projects_on_node(&mock, "charlie.lan", "deploy", "/opt/docker")
             .await
             .unwrap();
 
         let calls = mock.recorded_calls();
-        assert_eq!(calls.len(), 1);
-        let (_host, _user, command) = &calls[0];
+        // Two round-trips: test -d probe + find.
+        assert_eq!(calls.len(), 2, "expected 2 SSH calls; got: {calls:?}");
 
-        // Should be directed at the correct host/user.
-        assert_eq!(_host, "charlie.lan");
-        assert_eq!(_user, "deploy");
+        // Both calls must be directed at the same host/user.
+        for (host, user, _) in &calls {
+            assert_eq!(host, "charlie.lan");
+            assert_eq!(user, "deploy");
+        }
 
-        // Command must contain the expected shape.
+        // First call: `test -d` probe.
+        let (_, _, test_cmd) = &calls[0];
         assert!(
-            command.contains("find"),
-            "command must contain 'find'; got: {command}"
+            test_cmd.starts_with("test -d"),
+            "first command must be a 'test -d' probe; got: {test_cmd}"
         );
         assert!(
-            command.contains("/opt/docker"),
-            "command must contain the docker_root; got: {command}"
+            test_cmd.contains("/opt/docker"),
+            "test -d must reference docker_root; got: {test_cmd}"
+        );
+
+        // Second call: `find` enumeration.
+        let (_, _, find_cmd) = &calls[1];
+        assert!(
+            find_cmd.contains("find"),
+            "second command must contain 'find'; got: {find_cmd}"
         );
         assert!(
-            command.contains("-mindepth 2") && command.contains("-maxdepth 2"),
-            "command must limit depth to 2; got: {command}"
+            find_cmd.contains("/opt/docker"),
+            "find must contain the docker_root; got: {find_cmd}"
         );
         assert!(
-            command.contains("docker-compose.yml"),
-            "command must search for docker-compose.yml; got: {command}"
+            find_cmd.contains("-mindepth 2") && find_cmd.contains("-maxdepth 2"),
+            "find must limit depth to 2; got: {find_cmd}"
+        );
+        assert!(
+            find_cmd.contains("docker-compose.yml"),
+            "find must search for docker-compose.yml; got: {find_cmd}"
         );
     }
 
@@ -476,7 +569,7 @@ mod tests {
                            /docker/repositories/docker-compose.yml\n\
                            /docker/.deployer/docker-compose.yml\n\
                            /docker/myapp/docker-compose.yml\n";
-        let mock = MockSshRunner::new(vec![Ok(SshOutput::ok(find_output))]);
+        let mock = MockSshRunner::new(vec![dir_exists(), Ok(SshOutput::ok(find_output))]);
 
         let projects = discover_projects_on_node(&mock, "h", "u", "/docker")
             .await
@@ -490,7 +583,7 @@ mod tests {
     async fn test_discover_priority_selection() {
         // A dir with both docker-compose.yml and compose.yaml: docker-compose.yml wins.
         let find_output = "/docker/proj/compose.yaml\n/docker/proj/docker-compose.yml\n";
-        let mock = MockSshRunner::new(vec![Ok(SshOutput::ok(find_output))]);
+        let mock = MockSshRunner::new(vec![dir_exists(), Ok(SshOutput::ok(find_output))]);
 
         let projects = discover_projects_on_node(&mock, "h", "u", "/docker")
             .await
@@ -505,7 +598,7 @@ mod tests {
         let find_output = "/docker/zebra/docker-compose.yml\n\
                            /docker/alpha/docker-compose.yml\n\
                            /docker/mango/docker-compose.yml\n";
-        let mock = MockSshRunner::new(vec![Ok(SshOutput::ok(find_output))]);
+        let mock = MockSshRunner::new(vec![dir_exists(), Ok(SshOutput::ok(find_output))]);
 
         let projects = discover_projects_on_node(&mock, "h", "u", "/docker")
             .await
@@ -517,7 +610,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_discover_empty_result_on_empty_output() {
-        let mock = MockSshRunner::new(vec![Ok(SshOutput::ok(""))]);
+        // Dir exists but `find` returns nothing — quiet Ok(empty).
+        let mock = MockSshRunner::new(vec![dir_exists(), Ok(SshOutput::ok(""))]);
         let projects = discover_projects_on_node(&mock, "h", "u", "/docker")
             .await
             .unwrap();
@@ -532,11 +626,14 @@ mod tests {
         let docker_root = "/opt/docker";
         let find_output =
             format!("{docker_root}/myapp/docker-compose.yml\n{docker_root}/web/compose.yaml\n");
-        let mock = MockSshRunner::new(vec![Ok(SshOutput {
-            stdout: find_output,
-            stderr: String::new(),
-            exit_code: 0,
-        })]);
+        let mock = MockSshRunner::new(vec![
+            dir_exists(),
+            Ok(SshOutput {
+                stdout: find_output,
+                stderr: String::new(),
+                exit_code: 0,
+            }),
+        ]);
 
         let projects = discover_projects_on_node(&mock, "host", "deploy", docker_root)
             .await
@@ -557,7 +654,7 @@ mod tests {
     async fn test_discover_docker_root_with_trailing_slash() {
         // docker_root with trailing slash should be handled correctly.
         let find_output = "/docker/proj/docker-compose.yml\n";
-        let mock = MockSshRunner::new(vec![Ok(SshOutput::ok(find_output))]);
+        let mock = MockSshRunner::new(vec![dir_exists(), Ok(SshOutput::ok(find_output))]);
 
         let projects = discover_projects_on_node(&mock, "h", "u", "/docker/")
             .await
@@ -566,5 +663,100 @@ mod tests {
         // The path stripping must handle the trailing slash correctly.
         assert_eq!(projects.len(), 1);
         assert_eq!(projects[0].project, "proj");
+    }
+
+    // -----------------------------------------------------------------------
+    // Missing docker_root regression tests (fix: bug #1)
+    // -----------------------------------------------------------------------
+
+    /// When `test -d` returns non-zero, `discover_projects_on_node` must return
+    /// `Ok(vec![])` — not an error — so callers see an empty result rather than
+    /// a hard failure.  The warning is emitted at the tracing level (not tested
+    /// here since tracing subscriber setup is complex in unit tests, but the
+    /// code path is covered).
+    #[tokio::test]
+    async fn test_discover_missing_docker_root_returns_empty() {
+        // Only one response enqueued: the `test -d` failure.
+        // No second response for `find` because it must NOT be issued.
+        let mock = MockSshRunner::new(vec![dir_missing()]);
+
+        let projects = discover_projects_on_node(&mock, "host", "deploy", "/nonexistent")
+            .await
+            .unwrap(); // must NOT be Err
+
+        assert!(
+            projects.is_empty(),
+            "missing docker_root must yield Ok(empty); got: {projects:?}"
+        );
+    }
+
+    /// When `test -d` fails, `find` must NOT be issued (only 1 SSH call total).
+    #[tokio::test]
+    async fn test_discover_missing_docker_root_issues_only_test_d_probe() {
+        let mock = MockSshRunner::new(vec![dir_missing()]);
+
+        discover_projects_on_node(&mock, "myhost", "deploy", "/missing")
+            .await
+            .unwrap();
+
+        let calls = mock.recorded_calls();
+        assert_eq!(
+            calls.len(),
+            1,
+            "only `test -d` should be issued when dir is missing; got: {calls:?}"
+        );
+        let (_, _, cmd) = &calls[0];
+        assert!(
+            cmd.starts_with("test -d"),
+            "the sole command must be the test -d probe; got: {cmd}"
+        );
+    }
+
+    /// Confirm the test -d probe IS issued before find for the normal (dir
+    /// exists) case — regression guard ensuring the probe is never skipped.
+    #[tokio::test]
+    async fn test_discover_existing_dir_issues_test_d_probe_first() {
+        let mock = MockSshRunner::new(vec![dir_exists(), Ok(SshOutput::ok(""))]);
+
+        discover_projects_on_node(&mock, "h", "u", "/docker")
+            .await
+            .unwrap();
+
+        let calls = mock.recorded_calls();
+        assert_eq!(calls.len(), 2, "expected probe + find; got: {calls:?}");
+        let (_, _, first) = &calls[0];
+        assert!(
+            first.starts_with("test -d"),
+            "first call must be the test -d probe; got: {first}"
+        );
+    }
+
+    /// Missing dir is distinguishable from existing-but-empty dir: missing
+    /// issues only 1 SSH call, empty-dir issues 2 (probe + find).
+    #[tokio::test]
+    async fn test_discover_missing_vs_empty_dir_distinction() {
+        // Case A: directory missing — 1 call total.
+        let mock_missing = MockSshRunner::new(vec![dir_missing()]);
+        let result_missing = discover_projects_on_node(&mock_missing, "h", "u", "/missing")
+            .await
+            .unwrap();
+        assert!(result_missing.is_empty());
+        assert_eq!(
+            mock_missing.recorded_calls().len(),
+            1,
+            "missing dir: expected 1 SSH call"
+        );
+
+        // Case B: directory exists but empty — 2 calls, still Ok(empty).
+        let mock_empty = MockSshRunner::new(vec![dir_exists(), Ok(SshOutput::ok(""))]);
+        let result_empty = discover_projects_on_node(&mock_empty, "h", "u", "/docker")
+            .await
+            .unwrap();
+        assert!(result_empty.is_empty());
+        assert_eq!(
+            mock_empty.recorded_calls().len(),
+            2,
+            "empty dir: expected 2 SSH calls"
+        );
     }
 }

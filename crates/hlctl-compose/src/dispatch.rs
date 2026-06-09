@@ -33,8 +33,11 @@ struct DockerProgress {
     current: Option<u64>,
     #[serde(default)]
     total: Option<u64>,
+    // Buildkit can emit floats (e.g. 45.6) or out-of-range ints (e.g. 250).
+    // Accept f64 here so serde never drops the whole record on such values;
+    // the conversion to Option<u8> happens at the RunEvent::Progress site below.
     #[serde(default)]
-    percent: Option<u8>,
+    percent: Option<f64>,
 }
 
 /// A warning / informational record emitted by `docker compose --progress json`
@@ -97,7 +100,7 @@ fn parse_line(key: &str, line: &str, is_stderr: bool) -> Option<RunEvent> {
                 text: p.text,
                 current: p.current,
                 total: p.total,
-                percent: p.percent,
+                percent: p.percent.map(|v| v.clamp(0.0, 100.0).round() as u8),
             });
         }
         // Fall through to DockerWarning / plain Output below.
@@ -727,6 +730,106 @@ mod tests {
         assert_eq!(stderr_output_count, 1, "expected 1 stderr Output event");
         assert!(result.success);
         assert_eq!(result.exit_code, 0);
+    }
+
+    // -----------------------------------------------------------------------
+    // DockerProgress.percent — float / OOR / clamping regression tests
+    //
+    // These tests exercise parse_line directly rather than the full streaming
+    // stack to keep them fast and deterministic.
+    // -----------------------------------------------------------------------
+
+    /// Helper: call parse_line with a JSON progress record and extract the
+    /// resulting percent value from RunEvent::Progress.  Panics if the line
+    /// was dropped (returned None) or produced an Output event instead.
+    fn parse_progress_percent(json: &str) -> Option<u8> {
+        match parse_line("k", json, false) {
+            Some(RunEvent::Progress { percent, .. }) => percent,
+            Some(other) => panic!("expected Progress event; got: {other:?}"),
+            None => panic!("parse_line returned None — progress record was dropped"),
+        }
+    }
+
+    // Float percent (e.g. 45.6) is accepted and rounded to the nearest integer.
+    // Rust's `f64::round()` uses round-half-away-from-zero, so 45.6 → 46.
+    #[test]
+    fn progress_float_percent_parses_and_rounds() {
+        let json = r#"{"id":"x","status":"Pulling","text":"t","percent":45.6}"#;
+        let got = parse_progress_percent(json);
+        assert_eq!(got, Some(46), "45.6 should round to 46; got: {got:?}");
+    }
+
+    // Out-of-range value (250) clamps to 100.
+    #[test]
+    fn progress_oor_percent_clamps_to_100() {
+        let json = r#"{"id":"x","status":"Pulling","text":"t","percent":250}"#;
+        let got = parse_progress_percent(json);
+        assert_eq!(got, Some(100), "250 should clamp to 100; got: {got:?}");
+    }
+
+    // A plain integer (30) is still accepted and passes through as-is.
+    #[test]
+    fn progress_integer_percent_unchanged() {
+        let json = r#"{"id":"x","status":"Pulling","text":"t","percent":30}"#;
+        let got = parse_progress_percent(json);
+        assert_eq!(
+            got,
+            Some(30),
+            "integer 30 should yield Some(30); got: {got:?}"
+        );
+    }
+
+    // Missing percent field yields None (not a parse failure).
+    #[test]
+    fn progress_missing_percent_yields_none() {
+        let json = r#"{"id":"x","status":"Done","text":"t"}"#;
+        let got = parse_progress_percent(json);
+        assert_eq!(got, None, "absent percent should yield None; got: {got:?}");
+    }
+
+    // Explicit null percent yields None (not a parse failure).
+    #[test]
+    fn progress_null_percent_yields_none() {
+        let json = r#"{"id":"x","status":"Done","text":"t","percent":null}"#;
+        let got = parse_progress_percent(json);
+        assert_eq!(got, None, "null percent should yield None; got: {got:?}");
+    }
+
+    // A float that would previously cause serde to fail the whole record
+    // (because u8 can't represent 45.6) must NOT fall through to a plain
+    // Output event — it must remain a Progress event.
+    #[test]
+    fn progress_float_percent_does_not_produce_output_event() {
+        let json = r#"{"id":"x","status":"Pulling","text":"t","percent":45.6}"#;
+        match parse_line("k", json, false) {
+            Some(RunEvent::Progress { .. }) => {} // correct
+            Some(RunEvent::Output { .. }) => panic!(
+                "float percent must NOT fall through to Output; the whole record was being dropped"
+            ),
+            other => panic!("unexpected result: {other:?}"),
+        }
+    }
+
+    // Edge: percent exactly 0 passes through as Some(0).
+    #[test]
+    fn progress_zero_percent() {
+        let json = r#"{"id":"x","status":"Waiting","text":"t","percent":0}"#;
+        assert_eq!(parse_progress_percent(json), Some(0));
+    }
+
+    // Edge: percent exactly 100 passes through as Some(100).
+    #[test]
+    fn progress_hundred_percent() {
+        let json = r#"{"id":"x","status":"Complete","text":"t","percent":100}"#;
+        assert_eq!(parse_progress_percent(json), Some(100));
+    }
+
+    // Edge: negative value clamps to 0.
+    #[test]
+    fn progress_negative_percent_clamps_to_zero() {
+        let json = r#"{"id":"x","status":"Waiting","text":"t","percent":-5}"#;
+        let got = parse_progress_percent(json);
+        assert_eq!(got, Some(0), "-5 should clamp to 0; got: {got:?}");
     }
 
     // containers_affected counts distinct progress ids seen

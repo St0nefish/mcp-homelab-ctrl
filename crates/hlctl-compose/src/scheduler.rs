@@ -7,21 +7,28 @@
 //!  ┌──────────────────────────────────────────────────────────────┐
 //!  │  Scheduler::run()                                            │
 //!  │                                                              │
+//!  │  0. Validate unique keys; detect dep cycles (topo_sort)     │
+//!  │     → early Completed(fail) for all targets on either error │
 //!  │  1. Select gating graph (forward / reverse / empty)         │
 //!  │  2. Create one watch::channel per target key                │
 //!  │     (None=pending, Some(true)=ok, Some(false)=fail/skip)    │
 //!  │  3. tokio::spawn one task per target                        │
 //!  │     a. Emit Waiting if any dep edges exist                  │
-//!  │     b. Await each dep watch → skip if any Some(false)       │
-//!  │     c. Acquire global_permit (OwnedSemaphorePermit)         │
-//!  │     d. Acquire node_permit   (OwnedSemaphorePermit)         │
-//!  │        ↑ always global-before-node to prevent deadlock      │
-//!  │     e. Emit Started{slot}                                   │
-//!  │     f. acquire(runner, host, user, lock_path)               │
+//!  │     b. Await each dep watch → Skipped if any Some(false)    │
+//!  │     c. Derive lock_path from compose_path (no permit)       │
+//!  │     d. acquire(runner, host, user, lock_path)               │
 //!  │        → on Locked/err: Completed(fail), signal watch=false │
-//!  │        → on Ok(guard): run_compose_streaming(...)           │
-//!  │          → Completed(result), signal watch=result.success   │
-//!  │          → drop(guard) releases lock                        │
+//!  │        ↑ no permit held during SSH lock round-trips         │
+//!  │     e. Acquire global_permit (OwnedSemaphorePermit)         │
+//!  │     f. Acquire node_permit   (OwnedSemaphorePermit)         │
+//!  │        ↑ always global-before-node to prevent deadlock      │
+//!  │     g. Emit Started{slot}  ← only after lock acquired       │
+//!  │     h. run_compose_streaming(...)                           │
+//!  │     i. drop(global_permit); drop(node_permit)               │
+//!  │        ↑ permit dropped BEFORE watch signal                 │
+//!  │     j. Emit Completed(result)                               │
+//!  │     k. signal watch = result.success                        │
+//!  │     l. guard.release() — lock teardown outside permit scope │
 //!  │  4. Await all handles → Vec<ComposeResult> in target order  │
 //!  └──────────────────────────────────────────────────────────────┘
 //! ```
@@ -38,7 +45,7 @@
 //!   lock-fail, op-fail, op-ok) so no dependent can wait forever even if a
 //!   producer panics — see the `JoinError` handler in `run`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -107,6 +114,51 @@ impl Scheduler {
         graph: &ProjectGraph,
         tx: mpsc::Sender<RunEvent>,
     ) -> Vec<ComposeResult> {
+        // -- [FIX 2] Detect duplicate target keys up front. --------------------
+        //
+        // A dep graph keyed by non-unique target keys is ambiguous: watch channels
+        // are keyed by `target.key`, so a duplicate would mean two tasks share the
+        // same watch sender/receivers and results would overwrite each other in
+        // result_map.  Fail early with a clear diagnostic rather than silently
+        // dropping results.
+        {
+            let mut seen = HashSet::with_capacity(targets.len());
+            for t in &targets {
+                if !seen.insert(t.key.as_str()) {
+                    // Synthesise failure results for every target and return
+                    // immediately — emitting a Completed(fail) for each so
+                    // consumers always receive one terminal event per target.
+                    let msg = format!(
+                        "duplicate target key \"{}\": target keys must be unique \
+                         within a single scheduler run",
+                        t.key
+                    );
+                    let mut results = Vec::with_capacity(targets.len());
+                    for tgt in &targets {
+                        let result = ComposeResult {
+                            key: tgt.key.clone(),
+                            node: tgt.node.clone(),
+                            project: tgt.project.clone(),
+                            success: false,
+                            exit_code: -1,
+                            stdout: String::new(),
+                            stderr: msg.clone(),
+                            duration_ms: 0,
+                            containers_affected: 0,
+                            lock_busy: false,
+                        };
+                        let _ = tx
+                            .send(RunEvent::Completed {
+                                result: result.clone(),
+                            })
+                            .await;
+                        results.push(result);
+                    }
+                    return results;
+                }
+            }
+        }
+
         // -- Clamp concurrency to ≥ 1 so no zero-permit semaphore is created. --
         let global_cap = self.cfg.global_concurrency.max(1);
         let node_cap = self.cfg.node_concurrency.max(1);
@@ -119,7 +171,7 @@ impl Scheduler {
             targets
                 .iter()
                 .map(|t| t.node.clone())
-                .collect::<std::collections::HashSet<_>>()
+                .collect::<HashSet<_>>()
                 .into_iter()
                 .map(|node| (node, Arc::new(Semaphore::new(node_cap))))
                 .collect(),
@@ -138,8 +190,7 @@ impl Scheduler {
         //    consumers that must stop before this owner stops)
         // no-gating ops (Pull/Rm/Rmi): empty deps everywhere
         let active_graph: HashMap<String, Vec<String>> = {
-            let target_keys: std::collections::HashSet<&str> =
-                targets.iter().map(|t| t.key.as_str()).collect();
+            let target_keys: HashSet<&str> = targets.iter().map(|t| t.key.as_str()).collect();
 
             if cmd.needs_forward_deps() {
                 targets
@@ -184,6 +235,52 @@ impl Scheduler {
                     .collect()
             }
         };
+
+        // -- [FIX 1] Cycle detection before entering the scheduling loop. ------
+        //
+        // A dependency cycle causes permanent starvation: no target ever reaches
+        // in-degree 0, so the ready-queue never drains and the scheduler hangs.
+        // Detect the cycle now by running topo_sort on the active (filtered)
+        // subgraph and fail fast with a clear error message naming the involved
+        // targets, rather than letting spawned tasks block forever on watch
+        // channels that will never resolve.
+        {
+            use std::collections::BTreeMap;
+            use std::collections::BTreeSet;
+            let cycle_graph = crate::deps::ProjectGraph {
+                deps: active_graph
+                    .iter()
+                    .map(|(k, vs)| (k.clone(), vs.iter().cloned().collect::<BTreeSet<String>>()))
+                    .collect::<BTreeMap<_, _>>(),
+            };
+            if let Err(cycle_err) = cycle_graph.topo_sort() {
+                // Emit a Completed(fail) for every target so consumers receive
+                // exactly one terminal event per target even on early-exit.
+                let msg = format!("scheduler aborted: {cycle_err}");
+                let mut results = Vec::with_capacity(targets.len());
+                for tgt in &targets {
+                    let result = ComposeResult {
+                        key: tgt.key.clone(),
+                        node: tgt.node.clone(),
+                        project: tgt.project.clone(),
+                        success: false,
+                        exit_code: -1,
+                        stdout: String::new(),
+                        stderr: msg.clone(),
+                        duration_ms: 0,
+                        containers_affected: 0,
+                        lock_busy: false,
+                    };
+                    let _ = tx
+                        .send(RunEvent::Completed {
+                            result: result.clone(),
+                        })
+                        .await;
+                    results.push(result);
+                }
+                return results;
+            }
+        }
 
         // -- Per-target watch channels. ----------------------------------------
         //
@@ -317,36 +414,28 @@ impl Scheduler {
                     }
                 }
 
-                // ---- Phase 2: acquire permits (global → node, fixed order) --
+                // ---- Phase 2: derive lock path (no permit held) -------------
                 //
-                // Always global first, then node. This fixed ordering prevents
-                // the two-resource deadlock: no task can hold a node permit
-                // while blocking on the global permit.
-                let _global_permit = global_sem
-                    .acquire_owned()
-                    .await
-                    .expect("global semaphore closed — impossible (never closed)");
-
-                let node_sem = node_sems
-                    .get(&target.node)
-                    .expect("node semaphore missing — all nodes must be pre-populated");
-                let _node_permit = Arc::clone(node_sem)
-                    .acquire_owned()
-                    .await
-                    .expect("node semaphore closed — impossible (never closed)");
-
-                // ---- Phase 3: emit Started with a TUI slot hint --------------
-                let slot = slot_counter.fetch_add(1, Ordering::Relaxed) % global_cap_copy;
-                let _ = tx
-                    .send(RunEvent::Started {
-                        key: target.key.clone(),
-                        node: target.node.clone(),
-                        project: target.project.clone(),
-                        slot,
-                    })
-                    .await;
-
-                // ---- Phase 4: acquire deploy lock ----------------------------
+                // [FIX 3+4] Permit lifetime: the permits bound only the actual
+                // compose-op execution, NOT the lock acquire/release phases
+                // (which involve network round-trips for SSH commands).  Holding
+                // permits across lock acquire/watchdog/release would throttle on
+                // network latency instead of compute concurrency.
+                //
+                // New permit lifetime:
+                //   derive lock path (no permit held) →
+                //   acquire SSH deploy lock (no permit held) →  [FIX 4]
+                //   acquire global_permit + node_permit →
+                //   emit Started (lock held, permits held) →    [FIX 6]
+                //   run compose op (lock held, permits held) →
+                //   DROP permits ← [FIX 3: drop BEFORE signalling watch]
+                //   emit Completed →
+                //   signal watch channel → dependents unblock after permit freed
+                //   release SSH deploy lock (no permit held)
+                //
+                // Invariant: a woken dependent tries to acquire the global
+                // semaphore only AFTER the current holder has dropped it, so it
+                // does not immediately stall on a still-held permit.
                 //
                 // Lock path derivation (canonical scheme):
                 //   compose_path = <docker_root>/<service>/docker-compose.yml
@@ -379,6 +468,7 @@ impl Scheduler {
                             // Compose path has too few components to derive docker_root.
                             // Fail closed: refuse to deploy without a lock rather than
                             // silently bypassing the mutex with a sentinel path.
+                            // No permit is held here, so no permit ordering concern.
                             let msg = format!(
                                 "cannot derive docker_root from compose_path '{}' \
                                  — refusing to deploy without a lock",
@@ -406,6 +496,16 @@ impl Scheduler {
                     }
                 };
 
+                // ---- Phase 3: acquire SSH deploy lock (no permit held) ------
+                //
+                // [FIX 4] Acquire the lock before the concurrency permits so
+                // permits are held only while the compose workload runs, not
+                // while waiting on SSH round-trips for lock acquire/watchdog.
+                //
+                // [FIX 6] Do NOT emit Started before we know the lock is held.
+                // A target that fails to acquire the lock never runs; emitting
+                // Started before acquire would mislead consumers.  Started is
+                // emitted AFTER successful lock acquisition below.
                 let guard = match acquire(
                     Arc::clone(&runner),
                     &target.ssh_host,
@@ -417,6 +517,8 @@ impl Scheduler {
                 {
                     Ok(g) => g,
                     Err(e) => {
+                        // Lock not acquired — no permit was ever held; emit the
+                        // terminal Completed event and return.
                         let (lock_busy, msg) = match e {
                             HlError::Locked { message } => (true, message),
                             other => (false, format!("lock acquire failed: {other}")),
@@ -442,7 +544,40 @@ impl Scheduler {
                     }
                 };
 
-                // ---- Phase 5: run the compose op -----------------------------
+                // ---- Phase 4: acquire permits (global → node, fixed order) --
+                //
+                // Lock is held; now acquire concurrency permits.  Fixed ordering
+                // (global before node) prevents the two-resource deadlock.
+                // The permits bound only the compose execution window. [FIX 4]
+                let global_permit = global_sem
+                    .acquire_owned()
+                    .await
+                    .expect("global semaphore closed — impossible (never closed)");
+
+                let node_sem = node_sems
+                    .get(&target.node)
+                    .expect("node semaphore missing — all nodes must be pre-populated");
+                let node_permit = Arc::clone(node_sem)
+                    .acquire_owned()
+                    .await
+                    .expect("node semaphore closed — impossible (never closed)");
+
+                // ---- Phase 5: emit Started (lock held, permits held) --------
+                //
+                // [FIX 6] Started is emitted only after the lock is successfully
+                // acquired (Phase 3).  A lock-fail target emits only Completed(fail)
+                // above — it never emits Started.
+                let slot = slot_counter.fetch_add(1, Ordering::Relaxed) % global_cap_copy;
+                let _ = tx
+                    .send(RunEvent::Started {
+                        key: target.key.clone(),
+                        node: target.node.clone(),
+                        project: target.project.clone(),
+                        slot,
+                    })
+                    .await;
+
+                // ---- Phase 6: run the compose op (lock held, permits held) --
                 let op_result =
                     match run_compose_streaming(runner.as_ref(), &target, cmd, tx.clone()).await {
                         Ok(r) => r,
@@ -460,18 +595,41 @@ impl Scheduler {
                         },
                     };
 
-                // Release the deploy lock (RAII drop also covers panics).
-                let _ = guard.release().await;
-
                 let succeeded = op_result.success;
+
+                // ---- Phase 7: drop permits, emit terminal event, signal -----
+                //
+                // [FIX 3] Drop permits BEFORE signalling the watch channel.
+                // If the watch signal fired while permits are still held, a
+                // woken dependent would immediately try to acquire the global
+                // semaphore and stall — it would see the permit count as zero
+                // until the current task's async block returns and RAII drops
+                // the guards.  Explicit drop ensures the permit slot is
+                // available the instant the dependent wakes.
+                //
+                // [FIX 4] Permits are dropped before the lock-release SSH
+                // round-trip, so network latency during teardown does not count
+                // against the concurrency cap.
+                drop(global_permit);
+                drop(node_permit);
+
+                // Emit the terminal Completed event and signal the watch channel.
                 let _ = tx
                     .send(RunEvent::Completed {
                         result: op_result.clone(),
                     })
                     .await;
 
-                finish!(op_result, succeeded)
-                // _global_permit and _node_permit are dropped here (RAII).
+                // Signal dependents (watch send happens after permits are dropped).
+                let result = finish!(op_result, succeeded);
+
+                // ---- Phase 8: release deploy lock (no permit held) ----------
+                //
+                // Lock teardown is outside the permit window; any SSH latency
+                // here does not stall other tasks waiting on the semaphore.
+                let _ = guard.release().await;
+
+                result
             });
 
             handles.push((target_key, handle));
@@ -523,7 +681,10 @@ impl Scheduler {
                     if let Some(wtx) = watch_senders.get(&key) {
                         let _ = wtx.send(Some(false));
                     }
-                    ComposeResult {
+                    // [FIX 5] Emit a terminal Completed(fail) event so every
+                    // target produces exactly one terminal RunEvent, even when
+                    // the task panicked before it could emit one itself.
+                    let panic_result = ComposeResult {
                         key: key.clone(),
                         node: key
                             .split_once('/')
@@ -540,7 +701,13 @@ impl Scheduler {
                         duration_ms: 0,
                         containers_affected: 0,
                         lock_busy: false,
-                    }
+                    };
+                    let _ = tx
+                        .send(RunEvent::Completed {
+                            result: panic_result.clone(),
+                        })
+                        .await;
+                    panic_result
                 }
             };
             result_map.insert(key, result);
@@ -548,9 +715,27 @@ impl Scheduler {
 
         // Reassemble in the original `targets` order so the caller receives a
         // deterministic Vec<ComposeResult> that matches the input slice.
+        //
+        // Use `map` rather than `filter_map` so a missing key is loud rather
+        // than silently shortening the Vec.  Under normal operation every
+        // spawned task inserts exactly one entry into result_map, so a missing
+        // key is an internal invariant violation that should not be swallowed.
         targets
             .iter()
-            .filter_map(|t| result_map.remove(&t.key))
+            .map(|t| {
+                result_map.remove(&t.key).unwrap_or_else(|| ComposeResult {
+                    key: t.key.clone(),
+                    node: t.node.clone(),
+                    project: t.project.clone(),
+                    success: false,
+                    exit_code: -1,
+                    stdout: String::new(),
+                    stderr: format!("internal error: no result recorded for {}", t.key),
+                    duration_ms: 0,
+                    containers_affected: 0,
+                    lock_busy: false,
+                })
+            })
             .collect()
     }
 }
@@ -1224,7 +1409,7 @@ mod tests {
             global_concurrency: 4,
             node_concurrency: 4,
         });
-        let (tx, _rx) = mpsc::channel(256);
+        let (tx, mut rx) = mpsc::channel(256);
 
         // A short timeout: if we deadlock we fail loudly rather than hanging
         // forever.
@@ -1260,6 +1445,20 @@ mod tests {
         assert!(
             !starts.contains(&"charlie/b".to_string()),
             "B's streaming op should not have run; start_order: {starts:?}"
+        );
+
+        // The JoinError arm (FIX 5) must have emitted exactly one terminal
+        // Completed event for the panicked target "charlie/a".
+        let events = drain_events(&mut rx).await;
+        let completed_for_a: Vec<_> = events
+            .iter()
+            .filter(|e| matches!(e, RunEvent::Completed { result } if result.key == "charlie/a"))
+            .collect();
+        assert_eq!(
+            completed_for_a.len(),
+            1,
+            "JoinError arm must emit exactly one Completed event for the panicked \
+             target 'charlie/a'; events: {events:?}"
         );
     }
 
@@ -1829,6 +2028,273 @@ mod tests {
         assert!(
             starts.is_empty(),
             "compose op must not run when lock cannot be derived; starts: {starts:?}"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Regression: FIX 1 — Cycle returns Err within timeout (not a hang)
+    // -----------------------------------------------------------------------
+    /// A 2-node dependency cycle (A depends on B, B depends on A) must produce
+    /// failure results quickly instead of hanging forever.  The pre-loop cycle
+    /// detection (topo_sort on the active graph) should catch this and return
+    /// synthetic failure ComposeResults without ever spawning tasks.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_cycle_returns_error_not_hang() {
+        let state = RunnerState::new(10);
+        let runner: Arc<dyn SshRunner> = Arc::new(InstrumentedRunner::new(Arc::clone(&state)));
+
+        let a = make_target("charlie", "a");
+        let b = make_target("charlie", "b");
+        let targets = vec![a.clone(), b.clone()];
+
+        // Cycle: a depends on b AND b depends on a.
+        let graph = graph_with_deps(&[("charlie/a", &["charlie/b"]), ("charlie/b", &["charlie/a"])]);
+
+        let scheduler = Scheduler::new(SchedulerConfig {
+            global_concurrency: 4,
+            node_concurrency: 4,
+        });
+        let (tx, mut rx) = mpsc::channel(256);
+
+        // A short timeout: if we hang we fail loudly rather than running forever.
+        let results = timeout(
+            Duration::from_secs(3),
+            scheduler.run(runner, targets, ComposeCmd::Up, &graph, tx),
+        )
+        .await
+        .expect("cycle detection must return within timeout, not hang");
+
+        // Both targets must get failure results.
+        assert_eq!(results.len(), 2, "expected 2 results from cycle-abort");
+        for r in &results {
+            assert!(!r.success, "cyclic targets must fail; got: {:?}", r);
+            assert!(
+                r.stderr.contains("cycle") || r.stderr.contains("Cycle"),
+                "stderr must mention cycle; got: {}",
+                r.stderr
+            );
+        }
+
+        // No compose op should have run.
+        let starts = state.start_order.lock().unwrap().clone();
+        assert!(
+            starts.is_empty(),
+            "compose ops must not run when a cycle is detected; starts: {starts:?}"
+        );
+
+        // Every target must have received a terminal Completed(fail) event.
+        let events = drain_events(&mut rx).await;
+        let completed_keys: Vec<&str> = events
+            .iter()
+            .filter_map(|e| {
+                if let RunEvent::Completed { result } = e {
+                    Some(result.key.as_str())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert!(
+            completed_keys.contains(&"charlie/a"),
+            "charlie/a must have a Completed event; events: {events:?}"
+        );
+        assert!(
+            completed_keys.contains(&"charlie/b"),
+            "charlie/b must have a Completed event; events: {events:?}"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Regression: FIX 2 — Duplicate target keys return an error
+    // -----------------------------------------------------------------------
+    /// Passing two targets with the same key must yield failure results for all
+    /// targets rather than silently dropping one result.
+    #[tokio::test]
+    async fn test_duplicate_target_key_returns_error() {
+        let state = RunnerState::new(5);
+        let runner: Arc<dyn SshRunner> = Arc::new(InstrumentedRunner::new(Arc::clone(&state)));
+
+        // Two targets with identical key "charlie/svc".
+        let t1 = make_target("charlie", "svc");
+        let t2 = make_target("charlie", "svc"); // same key
+        let targets = vec![t1, t2];
+
+        let graph = empty_graph(&["charlie/svc"]);
+        let scheduler = Scheduler::new(SchedulerConfig::default());
+        let (tx, mut rx) = mpsc::channel(64);
+
+        let results = timeout(
+            Duration::from_secs(3),
+            scheduler.run(runner, targets, ComposeCmd::Up, &graph, tx),
+        )
+        .await
+        .expect("duplicate-key scheduler must not hang");
+
+        // Both positions must return a result (no silent drop).
+        assert_eq!(
+            results.len(),
+            2,
+            "expected 2 results for 2 targets with dup key"
+        );
+        for r in &results {
+            assert!(
+                !r.success,
+                "duplicate-key result must be failure; got: {:?}",
+                r
+            );
+            assert!(
+                r.stderr.contains("duplicate"),
+                "stderr must mention 'duplicate'; got: {}",
+                r.stderr
+            );
+        }
+
+        // No compose op should have run (early-abort before spawning).
+        let starts = state.start_order.lock().unwrap().clone();
+        assert!(
+            starts.is_empty(),
+            "compose ops must not run on duplicate-key abort; starts: {starts:?}"
+        );
+
+        // Every target must have received a terminal Completed(fail) event.
+        let events = drain_events(&mut rx).await;
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, RunEvent::Completed { .. }))
+                .count(),
+            2,
+            "expected 2 Completed events; events: {events:?}"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Regression: FIX 5 — Skipped target emits terminal Skipped event
+    // -----------------------------------------------------------------------
+    /// When a target is skipped because a dependency failed, it must emit
+    /// exactly one terminal RunEvent::Skipped so event-count consumers that
+    /// expect one terminal event per target do not break.
+    ///
+    /// This overlaps Test 6 (dep_failure_skips_dependent) but focuses
+    /// specifically on the event being emitted rather than the result shape.
+    #[tokio::test]
+    async fn test_skipped_target_emits_terminal_event() {
+        let state = RunnerState::new(10);
+        state.set_fail("charlie/a");
+        let runner: Arc<dyn SshRunner> = Arc::new(InstrumentedRunner::new(Arc::clone(&state)));
+
+        let a = make_target("charlie", "a");
+        let b = make_target("charlie", "b");
+        let c = make_target("charlie", "c"); // c depends on b which depends on a
+        let targets = vec![a.clone(), b.clone(), c.clone()];
+
+        let graph = graph_with_deps(&[
+            ("charlie/a", &[]),
+            ("charlie/b", &["charlie/a"]),
+            ("charlie/c", &["charlie/b"]),
+        ]);
+
+        let scheduler = Scheduler::new(SchedulerConfig {
+            global_concurrency: 4,
+            node_concurrency: 4,
+        });
+        let (tx, mut rx) = mpsc::channel(256);
+
+        let results = timeout(
+            Duration::from_secs(10),
+            scheduler.run(runner, targets, ComposeCmd::Up, &graph, tx),
+        )
+        .await
+        .expect("scheduler timed out");
+
+        assert_eq!(results.len(), 3);
+
+        // Drain all events.
+        let events = drain_events(&mut rx).await;
+
+        // Count terminal events (Completed + Skipped) — must equal target count.
+        let terminal_count = events
+            .iter()
+            .filter(|e| matches!(e, RunEvent::Completed { .. } | RunEvent::Skipped { .. }))
+            .count();
+        assert_eq!(
+            terminal_count, 3,
+            "expected 3 terminal events (one per target); events: {events:?}"
+        );
+
+        // a must have Completed(fail).
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, RunEvent::Completed { result } if result.key == "charlie/a" && !result.success)),
+            "charlie/a must have Completed(fail); events: {events:?}"
+        );
+
+        // b must have Skipped (dep a failed).
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, RunEvent::Skipped { key, .. } if key == "charlie/b")),
+            "charlie/b must have Skipped event; events: {events:?}"
+        );
+
+        // c must have Skipped (dep b was skipped/failed).
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, RunEvent::Skipped { key, .. } if key == "charlie/c")),
+            "charlie/c must have Skipped event; events: {events:?}"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Regression: FIX 6 — Lock-fail target does NOT emit Started
+    // -----------------------------------------------------------------------
+    /// A target that fails to acquire the deploy lock must emit Completed(fail)
+    /// with lock_busy=true but must NOT emit RunEvent::Started, because the
+    /// compose op never actually starts.
+    #[tokio::test]
+    async fn test_lock_fail_does_not_emit_started() {
+        let state = RunnerState::new(5);
+        state.set_lock_fail("charlie/locked");
+        let runner: Arc<dyn SshRunner> = Arc::new(InstrumentedRunner::new(Arc::clone(&state)));
+
+        let target = make_target("charlie", "locked");
+        let graph = empty_graph(&["charlie/locked"]);
+        let scheduler = Scheduler::new(SchedulerConfig::default());
+        let (tx, mut rx) = mpsc::channel(64);
+
+        let results = timeout(
+            Duration::from_secs(5),
+            scheduler.run(runner, vec![target], ComposeCmd::Up, &graph, tx),
+        )
+        .await
+        .expect("scheduler timed out");
+
+        assert_eq!(results.len(), 1);
+        let r = &results[0];
+        assert!(!r.success, "lock-fail target must not succeed");
+        assert!(r.lock_busy, "lock_busy must be true");
+
+        let events = drain_events(&mut rx).await;
+
+        // Must NOT have emitted Started.
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, RunEvent::Started { key, .. } if key == "charlie/locked")),
+            "lock-fail target must not emit Started; events: {events:?}"
+        );
+
+        // Must have emitted exactly one terminal Completed(fail).
+        let completed: Vec<_> = events
+            .iter()
+            .filter(|e| matches!(e, RunEvent::Completed { result } if result.key == "charlie/locked"))
+            .collect();
+        assert_eq!(
+            completed.len(),
+            1,
+            "expected exactly one Completed event; events: {events:?}"
         );
     }
 }

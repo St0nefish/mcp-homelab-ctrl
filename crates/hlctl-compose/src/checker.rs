@@ -17,7 +17,7 @@
 //!
 //! 4. `docker manifest inspect --verbose <image_ref>`
 //!    → JSON manifest (single-arch or multi-arch list)
-//! 5. (multi-arch only) `docker inspect --format '{{.Os}}/{{.Architecture}}' <image_ref>`
+//! 5. (multi-arch only) `docker inspect --format '{{.Os}}/{{.Architecture}}/{{.Variant}}' <image_ref>`
 //!    → detect local platform, then pick the right manifest entry
 //! 6. (multi-arch only, if needed) `docker manifest inspect --verbose <image_ref@digest>`
 //!    → platform-specific manifest for the config-digest
@@ -77,9 +77,13 @@ fn compute_is_stale(container_digest: &str, local_digest: &str) -> bool {
     !container_digest.is_empty() && !local_digest.is_empty() && container_digest != local_digest
 }
 
-/// `true` if `local_digest != registry_digest` (local must be non-empty).
+/// `true` if `local_digest != registry_digest` (both must be non-empty).
+///
+/// An empty `registry_digest` means the registry lookup failed or returned no
+/// result — it does NOT mean "the registry has an empty image".  Treat it as
+/// "unknown" and return `false` rather than spuriously reporting an update.
 fn compute_update_available(local_digest: &str, registry_digest: &str) -> bool {
-    !local_digest.is_empty() && registry_digest != local_digest
+    !local_digest.is_empty() && !registry_digest.is_empty() && registry_digest != local_digest
 }
 
 /// `true` when the image ref is pinned to a specific digest (`image@sha256:…`).
@@ -115,11 +119,16 @@ pub fn cmd_manifest_inspect(image_ref: &str) -> Result<String> {
     Ok(format!("docker manifest inspect --verbose {qref}"))
 }
 
-/// Build: `docker inspect --format '{{.Os}}/{{.Architecture}}' <image_ref>`
+/// Build: `docker inspect --format '{{.Os}}/{{.Architecture}}/{{.Variant}}' <image_ref>`
+///
+/// `.Variant` is included so multi-arch ARM images report e.g. `linux/arm/v7`
+/// rather than an ambiguous `linux/arm`. When the image has no variant the Go
+/// template renders an empty final component (`linux/amd64/`), which the
+/// `splitn(3, '/')` parse in `get_registry_config_digest` treats as "no variant".
 pub fn cmd_inspect_platform(image_ref: &str) -> Result<String> {
     let qref = shell_quote(image_ref).map_err(HlError::Ssh)?;
     Ok(format!(
-        "docker inspect --format '{{{{.Os}}}}/{{{{.Architecture}}}}' {qref}"
+        "docker inspect --format '{{{{.Os}}}}/{{{{.Architecture}}}}/{{{{.Variant}}}}' {qref}"
     ))
 }
 
@@ -208,7 +217,13 @@ async fn get_registry_config_digest(
             .map(|o| o.stdout.trim().to_string())
             .unwrap_or_else(|_| "linux/amd64".to_string());
 
-        let (target_os, target_arch) = platform.split_once('/').unwrap_or(("linux", "amd64"));
+        // Platform string from `docker inspect` is "os/arch" or "os/arch/variant"
+        // (e.g. "linux/amd64", "linux/arm/v7", "linux/arm64/v8").
+        // Split into at most three components; the variant is optional.
+        let mut parts = platform.splitn(3, '/');
+        let target_os = parts.next().unwrap_or("linux");
+        let target_arch = parts.next().unwrap_or("amd64");
+        let target_variant: Option<&str> = parts.next().filter(|s| !s.is_empty());
 
         for entry in manifests {
             let descriptor = &entry["Descriptor"];
@@ -218,6 +233,17 @@ async fn get_registry_config_digest(
 
             if os != target_os || arch != target_arch {
                 continue;
+            }
+
+            // When we have a target variant (e.g. "v7"), the manifest entry
+            // must also carry the same variant.  Entries with a different
+            // variant (or no variant when we need one) are skipped so that
+            // e.g. linux/arm/v6 is not mistakenly used for linux/arm/v7.
+            if let Some(tv) = target_variant {
+                let entry_variant = plat["variant"].as_str().unwrap_or_default();
+                if entry_variant != tv {
+                    continue;
+                }
             }
 
             // Some multi-arch entries already carry the full SchemaV2Manifest.
@@ -322,6 +348,22 @@ pub async fn check_project(
             Some(n) if !n.is_empty() => n.to_string(),
             _ => continue,
         };
+
+        // Skip containers that are not in the "running" state (e.g. exited,
+        // created, dead, paused).  A stopped container cannot be meaningfully
+        // checked for staleness — its local image may already have been
+        // removed, and raising a stale/update alert for it would be spurious.
+        let state = container["State"].as_str().unwrap_or_default();
+        if state != "running" {
+            tracing::debug!(
+                target = %target.key,
+                container = %container_name,
+                state = %state,
+                "skipping container: not in running state"
+            );
+            continue;
+        }
+
         let service = container["Service"]
             .as_str()
             .unwrap_or_default()
@@ -512,7 +554,7 @@ mod tests {
         let cmd = cmd_inspect_platform("nginx:latest").unwrap();
         assert_eq!(
             cmd,
-            "docker inspect --format '{{.Os}}/{{.Architecture}}' nginx:latest"
+            "docker inspect --format '{{.Os}}/{{.Architecture}}/{{.Variant}}' nginx:latest"
         );
     }
 
@@ -607,7 +649,8 @@ mod tests {
 
     #[tokio::test]
     async fn current_container_not_stale() {
-        let ps_json = r#"[{"Name":"myapp-web-1","Service":"web","Image":"nginx:latest"}]"#;
+        let ps_json =
+            r#"[{"Name":"myapp-web-1","Service":"web","State":"running","Image":"nginx:latest"}]"#;
         let digest = "sha256:abc123def456";
         let mock = MockSshRunner::new(vec![
             Ok(SshOutput::ok(ps_json)), // docker compose ps
@@ -634,7 +677,8 @@ mod tests {
 
     #[tokio::test]
     async fn stale_container_detected() {
-        let ps_json = r#"[{"Name":"myapp-web-1","Service":"web","Image":"nginx:latest"}]"#;
+        let ps_json =
+            r#"[{"Name":"myapp-web-1","Service":"web","State":"running","Image":"nginx:latest"}]"#;
         let container_digest = "sha256:old000000000";
         let local_digest = "sha256:new111111111";
         let mock = MockSshRunner::new(vec![
@@ -657,7 +701,8 @@ mod tests {
 
     #[tokio::test]
     async fn registry_update_available() {
-        let ps_json = r#"[{"Name":"myapp-web-1","Service":"web","Image":"nginx:latest"}]"#;
+        let ps_json =
+            r#"[{"Name":"myapp-web-1","Service":"web","State":"running","Image":"nginx:latest"}]"#;
         let local_digest = "sha256:localdigest000";
         let registry_config_digest = "sha256:newregistry111";
         // Simulate a single-arch manifest response.
@@ -703,7 +748,7 @@ mod tests {
 
     #[tokio::test]
     async fn ps_json_array_shape_parsed() {
-        let ps_json = r#"[{"Name":"c1","Service":"svc","Image":"img:latest"}]"#;
+        let ps_json = r#"[{"Name":"c1","Service":"svc","State":"running","Image":"img:latest"}]"#;
         let digest = "sha256:digest1";
         let mock = MockSshRunner::new(vec![
             Ok(SshOutput::ok(ps_json)),
@@ -722,7 +767,8 @@ mod tests {
 
     #[tokio::test]
     async fn ps_ndjson_shape_parsed() {
-        let ps_ndjson = "{\"Name\":\"c1\",\"Service\":\"svc\",\"Image\":\"img:latest\"}";
+        let ps_ndjson =
+            "{\"Name\":\"c1\",\"Service\":\"svc\",\"State\":\"running\",\"Image\":\"img:latest\"}";
         let digest = "sha256:digest2";
         let mock = MockSshRunner::new(vec![
             Ok(SshOutput::ok(ps_ndjson)),
@@ -742,8 +788,8 @@ mod tests {
     #[tokio::test]
     async fn multi_service_project() {
         let ps_json = r#"[
-            {"Name":"myapp-web-1","Service":"web","Image":"nginx:latest"},
-            {"Name":"myapp-db-1","Service":"db","Image":"postgres:15"}
+            {"Name":"myapp-web-1","Service":"web","State":"running","Image":"nginx:latest"},
+            {"Name":"myapp-db-1","Service":"db","State":"running","Image":"postgres:15"}
         ]"#;
         let web_digest = "sha256:webdigest111";
         let db_digest = "sha256:dbdigest222";
@@ -774,7 +820,8 @@ mod tests {
 
     #[tokio::test]
     async fn commands_are_correctly_shaped() {
-        let ps_json = r#"[{"Name":"myapp-web-1","Service":"web","Image":"nginx:latest"}]"#;
+        let ps_json =
+            r#"[{"Name":"myapp-web-1","Service":"web","State":"running","Image":"nginx:latest"}]"#;
         let digest = "sha256:abc";
         let mock = MockSshRunner::new(vec![
             Ok(SshOutput::ok(ps_json)),
@@ -858,7 +905,7 @@ mod tests {
             "deploy",
             "/opt/my project/docker-compose.yml",
         );
-        let ps_json = r#"[{"Name":"c1","Service":"svc","Image":"img:latest"}]"#;
+        let ps_json = r#"[{"Name":"c1","Service":"svc","State":"running","Image":"img:latest"}]"#;
         let digest = "sha256:digest";
         let mock = MockSshRunner::new(vec![
             Ok(SshOutput::ok(ps_json)),
@@ -901,7 +948,8 @@ mod tests {
     async fn per_container_inspect_failure_skips_container() {
         // ps succeeds, but docker inspect .Image fails → container is skipped,
         // function returns Ok(empty Vec) rather than Err.
-        let ps_json = r#"[{"Name":"myapp-web-1","Service":"web","Image":"nginx:latest"}]"#;
+        let ps_json =
+            r#"[{"Name":"myapp-web-1","Service":"web","State":"running","Image":"nginx:latest"}]"#;
         let mock = MockSshRunner::new(vec![
             Ok(SshOutput::ok(ps_json)),
             Err(SshError::RemoteExit {
@@ -925,7 +973,8 @@ mod tests {
     #[tokio::test]
     async fn check_targets_returns_per_target_results() {
         // Two targets, each with one healthy container.
-        let ps_json = r#"[{"Name":"web-1","Service":"web","Image":"nginx:latest"}]"#;
+        let ps_json =
+            r#"[{"Name":"web-1","Service":"web","State":"running","Image":"nginx:latest"}]"#;
         let digest = "sha256:same";
 
         let t1 = ComposeTarget::new("node1", "app", "n1.lan", "deploy", "/opt/app/compose.yml");
@@ -957,7 +1006,8 @@ mod tests {
 
     #[tokio::test]
     async fn registry_no_update_when_digests_match() {
-        let ps_json = r#"[{"Name":"myapp-web-1","Service":"web","Image":"nginx:latest"}]"#;
+        let ps_json =
+            r#"[{"Name":"myapp-web-1","Service":"web","State":"running","Image":"nginx:latest"}]"#;
         let local_digest = "sha256:current000000";
         let manifest_json =
             format!(r#"{{"SchemaV2Manifest":{{"config":{{"digest":"{local_digest}"}}}}}}"#);
@@ -975,5 +1025,210 @@ mod tests {
         assert!(!check.is_stale);
         assert!(!check.update_available);
         assert_eq!(check.registry_digest.as_deref(), Some(local_digest));
+    }
+
+    // -----------------------------------------------------------------------
+    // FIX 1: empty registry digest → NOT update_available
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn no_update_when_registry_digest_empty() {
+        // An empty registry digest means "lookup failed / unknown", not "newer".
+        // compute_update_available must return false in that case.
+        assert!(
+            !compute_update_available("sha256:localdigest", ""),
+            "empty registry digest must not be treated as an update"
+        );
+    }
+
+    #[test]
+    fn update_available_requires_both_digests_non_empty() {
+        // Sanity: both non-empty and differing → true; empty registry → false.
+        assert!(compute_update_available("sha256:old", "sha256:new"));
+        assert!(!compute_update_available("sha256:old", ""));
+        assert!(!compute_update_available("", "sha256:new"));
+        assert!(!compute_update_available("", ""));
+    }
+
+    #[tokio::test]
+    async fn empty_registry_digest_does_not_trigger_update() {
+        // Simulate a registry manifest that parses to None (unknown digest).
+        // The check_project registry phase should leave update_available=false.
+        let ps_json =
+            r#"[{"Name":"myapp-web-1","Service":"web","State":"running","Image":"nginx:latest"}]"#;
+        let local_digest = "sha256:localdigest";
+        // Return an empty manifest body (not a valid manifest) — get_registry_config_digest
+        // will fail to parse and return Ok(None), which maps to update_available=false.
+        let mock = MockSshRunner::new(vec![
+            Ok(SshOutput::ok(ps_json)),
+            Ok(SshOutput::ok(local_digest)), // inspect .Image
+            Ok(SshOutput::ok(local_digest)), // inspect .Id
+            Err(hlctl_core::error::SshError::RemoteExit {
+                node: "charlie.lan".into(),
+                code: 1,
+                stderr: "manifest unknown".into(),
+            }), // manifest inspect fails → registry error → update_available stays false
+        ]);
+
+        let result = check_project(&mock, &target(), true).await.unwrap();
+        assert_eq!(result.len(), 1);
+        assert!(
+            !result[0].update_available,
+            "registry failure must not set update_available=true"
+        );
+        assert!(result[0].registry_digest.is_none());
+    }
+
+    // -----------------------------------------------------------------------
+    // FIX 2: stopped/exited containers are skipped
+    // -----------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn exited_containers_are_skipped() {
+        // One running container and one exited container in the ps output.
+        // Only the running one should be inspected and produce a ContainerCheck.
+        let ps_json = r#"[
+            {"Name":"myapp-web-1","Service":"web","State":"running","Image":"nginx:latest"},
+            {"Name":"myapp-db-1","Service":"db","State":"exited","Image":"postgres:15"}
+        ]"#;
+        let digest = "sha256:webdigest";
+
+        let mock = MockSshRunner::new(vec![
+            Ok(SshOutput::ok(ps_json)), // ps
+            Ok(SshOutput::ok(digest)),  // inspect web container .Image
+            Ok(SshOutput::ok(digest)),  // inspect web image .Id
+                                        // No further calls expected — db container is skipped.
+        ]);
+
+        let result = check_project(&mock, &target(), false).await.unwrap();
+        assert_eq!(
+            result.len(),
+            1,
+            "only the running container should produce a ContainerCheck"
+        );
+        assert_eq!(result[0].service, "web");
+    }
+
+    #[tokio::test]
+    async fn created_and_dead_containers_are_skipped() {
+        // "created" and "dead" states must also be excluded.
+        let ps_json = r#"[
+            {"Name":"c-created","Service":"init","State":"created","Image":"busybox:latest"},
+            {"Name":"c-dead","Service":"defunct","State":"dead","Image":"busybox:latest"},
+            {"Name":"c-running","Service":"app","State":"running","Image":"busybox:latest"}
+        ]"#;
+        let digest = "sha256:busybox";
+
+        let mock = MockSshRunner::new(vec![
+            Ok(SshOutput::ok(ps_json)),
+            Ok(SshOutput::ok(digest)), // running container .Image
+            Ok(SshOutput::ok(digest)), // running image .Id
+        ]);
+
+        let result = check_project(&mock, &target(), false).await.unwrap();
+        assert_eq!(result.len(), 1, "only the running container should appear");
+        assert_eq!(result[0].service, "app");
+    }
+
+    // -----------------------------------------------------------------------
+    // FIX 3: ARM variant matching (linux/arm/v7)
+    // -----------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn arm_v7_platform_matches_correct_manifest_entry() {
+        // Verify that a linux/arm/v7 platform string selects the entry with
+        // os=linux, architecture=arm, variant=v7 — and not the v6 entry.
+        let ps_json =
+            r#"[{"Name":"armapp-1","Service":"app","State":"running","Image":"myimage:latest"}]"#;
+        let local_digest = "sha256:armlocal";
+        let registry_arm_v7_digest = "sha256:armv7registry";
+
+        // Multi-arch manifest list: two ARM entries, v6 and v7.
+        // Only the v7 entry should be selected.
+        let manifest_json = format!(
+            r#"[
+                {{
+                    "Descriptor": {{
+                        "digest": "sha256:armv6manifest",
+                        "platform": {{"os": "linux", "architecture": "arm", "variant": "v6"}}
+                    }},
+                    "SchemaV2Manifest": {{
+                        "config": {{"digest": "sha256:armv6config"}}
+                    }}
+                }},
+                {{
+                    "Descriptor": {{
+                        "digest": "sha256:armv7manifest",
+                        "platform": {{"os": "linux", "architecture": "arm", "variant": "v7"}}
+                    }},
+                    "SchemaV2Manifest": {{
+                        "config": {{"digest": "{registry_arm_v7_digest}"}}
+                    }}
+                }}
+            ]"#
+        );
+
+        let mock = MockSshRunner::new(vec![
+            Ok(SshOutput::ok(ps_json)),        // ps
+            Ok(SshOutput::ok(local_digest)),   // inspect .Image
+            Ok(SshOutput::ok(local_digest)),   // inspect .Id
+            Ok(SshOutput::ok(&manifest_json)), // manifest inspect (multi-arch)
+            Ok(SshOutput::ok("linux/arm/v7")), // inspect platform
+        ]);
+
+        let result = check_project(&mock, &target(), true).await.unwrap();
+        assert_eq!(result.len(), 1);
+        let check = &result[0];
+        assert_eq!(
+            check.registry_digest.as_deref(),
+            Some(registry_arm_v7_digest),
+            "should select the arm/v7 manifest entry, not arm/v6"
+        );
+        assert!(
+            check.update_available,
+            "local digest differs from arm/v7 registry digest → update_available"
+        );
+    }
+
+    #[tokio::test]
+    async fn arm_v7_does_not_match_v6_entry() {
+        // When the only manifest entry is arm/v6, a linux/arm/v7 host must NOT
+        // pick it up — update_available should remain false (no matching entry).
+        let ps_json =
+            r#"[{"Name":"armapp-1","Service":"app","State":"running","Image":"myimage:latest"}]"#;
+        let local_digest = "sha256:armlocal";
+
+        // Only a v6 entry in the manifest.
+        let manifest_json = r#"[
+            {
+                "Descriptor": {
+                    "digest": "sha256:armv6manifest",
+                    "platform": {"os": "linux", "architecture": "arm", "variant": "v6"}
+                },
+                "SchemaV2Manifest": {
+                    "config": {"digest": "sha256:armv6config"}
+                }
+            }
+        ]"#;
+
+        let mock = MockSshRunner::new(vec![
+            Ok(SshOutput::ok(ps_json)),
+            Ok(SshOutput::ok(local_digest)),
+            Ok(SshOutput::ok(local_digest)),
+            Ok(SshOutput::ok(manifest_json)),  // manifest inspect
+            Ok(SshOutput::ok("linux/arm/v7")), // local platform is v7
+        ]);
+
+        let result = check_project(&mock, &target(), true).await.unwrap();
+        assert_eq!(result.len(), 1);
+        let check = &result[0];
+        assert!(
+            check.registry_digest.is_none(),
+            "no v7 entry in manifest → registry_digest should be None"
+        );
+        assert!(
+            !check.update_available,
+            "no matching manifest entry → update_available must be false"
+        );
     }
 }
