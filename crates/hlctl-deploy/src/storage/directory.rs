@@ -125,9 +125,9 @@ mod tests {
     }
 
     fn stat_fail() -> Result<SshOutput, SshError> {
-        Err(SshError::Command {
-            message: "stat: not found".into(),
-            returncode: 1,
+        Err(SshError::RemoteExit {
+            node: "test-host".into(),
+            code: 1,
             stderr: String::new(),
         })
     }

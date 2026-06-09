@@ -788,10 +788,10 @@ mod tests {
                 let key = Self::extract_key_from_acquire_cmd(command);
 
                 if self.state.lock_fail_keys.lock().unwrap().contains(&key) {
-                    return Err(SshError::Command {
-                        message: "mkdir: cannot create directory: File exists".to_string(),
-                        returncode: 1,
-                        stderr: "File exists".to_string(),
+                    return Err(SshError::RemoteExit {
+                        node: host.to_string(),
+                        code: 1,
+                        stderr: "mkdir: cannot create directory: File exists".to_string(),
                     });
                 }
                 return Ok(SshOutput::ok(""));
@@ -808,20 +808,20 @@ mod tests {
                     return Ok(SshOutput::ok(""));
                 }
                 // Not a lock_fail target → not held
-                return Err(SshError::Command {
-                    message: "test: not a directory".into(),
-                    returncode: 1,
-                    stderr: String::new(),
+                return Err(SshError::RemoteExit {
+                    node: host.to_string(),
+                    code: 1,
+                    stderr: "test: not a directory".into(),
                 });
             }
 
             // meta.json read (describe_held_lock)
             if command.starts_with("sudo cat ") {
                 // No meta available in tests.
-                return Err(SshError::Command {
-                    message: "No such file".into(),
-                    returncode: 1,
-                    stderr: String::new(),
+                return Err(SshError::RemoteExit {
+                    node: host.to_string(),
+                    code: 1,
+                    stderr: "No such file".into(),
                 });
             }
 
@@ -861,7 +861,7 @@ mod tests {
         /// The actual "compose op": track in-flight counts, sleep, then return.
         async fn run_remote_streaming(
             &self,
-            _host: &str,
+            host: &str,
             _user: &str,
             command: &str,
             _tx: tokio::sync::mpsc::Sender<SshLine>,
@@ -955,9 +955,9 @@ mod tests {
 
             // Return failure if this key is in fail_keys.
             if self.state.fail_keys.lock().unwrap().contains(&compose_key) {
-                return Err(SshError::Command {
-                    message: "compose failed".to_string(),
-                    returncode: 1,
+                return Err(SshError::RemoteExit {
+                    node: host.to_string(),
+                    code: 1,
                     stderr: "compose error".to_string(),
                 });
             }

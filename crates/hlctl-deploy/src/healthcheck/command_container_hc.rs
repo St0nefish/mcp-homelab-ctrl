@@ -149,22 +149,18 @@ impl Healthcheck for CommandContainerHealthcheckRunner {
                     });
                 }
                 // Transport failure — do not retry; surface immediately.
-                Err(hlctl_core::error::SshError::Connection { node, message }) => {
-                    return Err(DeployError::Ssh(format!(
-                        "SSH connection lost during healthcheck: {message} (node: {node})"
-                    )));
+                Err(e @ hlctl_core::error::SshError::Connection { .. }) => {
+                    return Err(e.into());
                 }
                 Err(e) => {
-                    // Extract the returncode from the structured SshError *before*
+                    // Extract the exit code from the structured SshError *before*
                     // converting to string so the exit code is not lost.
                     let probe_code = match &e {
-                        hlctl_core::error::SshError::Command { returncode, .. } => {
-                            Some(*returncode)
-                        }
+                        hlctl_core::error::SshError::RemoteExit { code, .. } => Some(*code),
                         _ => None,
                     };
-                    last_error = probe_stderr(&DeployError::Ssh(e.to_string()));
-                    let de = DeployError::Ssh(e.to_string());
+                    let de: DeployError = e.into();
+                    last_error = probe_stderr(&de);
                     let (out, err, _code) = probe_evidence(&de);
                     last_probe_out = out.map(|s| truncate_bytes(&s, MAX_PROBE_BYTES));
                     last_probe_err = err.map(|s| truncate_bytes(&s, MAX_PROBE_BYTES));
@@ -248,9 +244,9 @@ mod tests {
     }
 
     fn err_response() -> std::result::Result<SshOutput, SshError> {
-        Err(SshError::Command {
-            message: "Remote command failed (exit 1): command failed".to_string(),
-            returncode: 1,
+        Err(SshError::RemoteExit {
+            node: "test-host".to_string(),
+            code: 1,
             stderr: "command failed".to_string(),
         })
     }
@@ -367,15 +363,15 @@ mod tests {
         );
     }
 
-    /// Regression: a probe whose SSH runner returns `SshError::Command { returncode: 7, .. }`
+    /// Regression: a probe whose SSH runner returns `SshError::RemoteExit { code: 7, .. }`
     /// must produce evidence with `exit_code == Some(7)` and `healthy == false`.
     /// Prior to the fix the exit code was lost when `SshError` was converted to a plain
     /// `DeployError::Ssh(String)`, leaving `exit_code: None` in the report evidence.
     #[tokio::test]
     async fn test_probe_exit_code_preserved_in_evidence() {
-        let mock = Arc::new(MockSshRunner::new(vec![Err(SshError::Command {
-            message: "command exited 7".to_string(),
-            returncode: 7,
+        let mock = Arc::new(MockSshRunner::new(vec![Err(SshError::RemoteExit {
+            node: "test-host".to_string(),
+            code: 7,
             stderr: "probe failed with code 7".to_string(),
         })]));
         let config = make_config("sh -c 'exit 7'", "app");

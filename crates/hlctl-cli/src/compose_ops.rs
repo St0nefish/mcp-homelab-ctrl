@@ -512,10 +512,10 @@ pub mod tests {
                 if h_match && c_match {
                     return match ok_resp {
                         Some(s) => Ok(SshOutput::ok(s.as_str())),
-                        None => Err(SshError::Command {
-                            message: "scripted runner: error response".to_string(),
-                            returncode: 1,
-                            stderr: "error".to_string(),
+                        None => Err(SshError::RemoteExit {
+                            node: host.to_string(),
+                            code: 1,
+                            stderr: "scripted runner: error response".to_string(),
                         }),
                     };
                 }

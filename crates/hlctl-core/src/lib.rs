@@ -8,6 +8,7 @@ pub mod gitea;
 pub mod inventory;
 pub mod remote_cmd;
 pub mod ssh;
+pub mod ssh_pool;
 
 // Wave 3 — feature modules
 pub mod changelog;

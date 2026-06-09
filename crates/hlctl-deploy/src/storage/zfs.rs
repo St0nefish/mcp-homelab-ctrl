@@ -522,12 +522,10 @@ impl StorageManager for ZfsManager {
                             out.exit_code, out.stderr
                         ));
                     }
-                    Err(SshError::Command {
-                        stderr, returncode, ..
-                    }) => {
+                    Err(SshError::RemoteExit { stderr, code, .. }) => {
                         output::log_warn(&format!(
                             "  Failed to destroy snapshot {snapshot} \
-                             (exit {returncode}): {stderr}"
+                             (exit {code}): {stderr}"
                         ));
                     }
                     Err(e) => {
@@ -579,18 +577,18 @@ mod tests {
                 message: "connection refused".into(),
             })
         } else {
-            Err(SshError::Command {
-                message: format!("exit {code}"),
-                returncode: code,
+            Err(SshError::RemoteExit {
+                node: "host".into(),
+                code,
                 stderr: String::new(),
             })
         }
     }
 
     fn fail_with_stderr(code: i32, stderr: &str) -> Result<SshOutput, SshError> {
-        Err(SshError::Command {
-            message: format!("exit {code}"),
-            returncode: code,
+        Err(SshError::RemoteExit {
+            node: "host".into(),
+            code,
             stderr: stderr.to_string(),
         })
     }

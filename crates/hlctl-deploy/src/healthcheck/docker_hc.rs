@@ -478,9 +478,9 @@ mod tests {
     }
 
     fn err_response() -> std::result::Result<SshOutput, SshError> {
-        Err(SshError::Command {
-            message: "error".to_string(),
-            returncode: 1,
+        Err(SshError::RemoteExit {
+            node: "test-host".to_string(),
+            code: 1,
             stderr: "error".to_string(),
         })
     }

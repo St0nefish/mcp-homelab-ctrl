@@ -883,9 +883,9 @@ mod tests {
     #[tokio::test]
     async fn ps_command_failure_returns_err() {
         // SSH error from docker compose ps → HlError::Ssh
-        let mock = MockSshRunner::new(vec![Err(SshError::Command {
-            message: "docker not found".into(),
-            returncode: 127,
+        let mock = MockSshRunner::new(vec![Err(SshError::RemoteExit {
+            node: "charlie.lan".into(),
+            code: 127,
             stderr: "command not found: docker".into(),
         })]);
 
@@ -904,9 +904,9 @@ mod tests {
         let ps_json = r#"[{"Name":"myapp-web-1","Service":"web","Image":"nginx:latest"}]"#;
         let mock = MockSshRunner::new(vec![
             Ok(SshOutput::ok(ps_json)),
-            Err(SshError::Command {
-                message: "inspect failed".into(),
-                returncode: 1,
+            Err(SshError::RemoteExit {
+                node: "charlie.lan".into(),
+                code: 1,
                 stderr: "no such container".into(),
             }),
         ]);

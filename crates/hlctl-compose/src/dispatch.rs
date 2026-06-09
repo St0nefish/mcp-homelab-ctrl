@@ -142,7 +142,7 @@ fn parse_line(key: &str, line: &str, is_stderr: bool) -> Option<RunEvent> {
 /// | SSH result                         | Return value                          |
 /// |------------------------------------|---------------------------------------|
 /// | `Ok(SshOutput{exit_code: 0})`      | `Ok(ComposeResult{success:true, ..})`  |
-/// | `Err(SshError::Command{returncode,stderr})`  | `Ok(ComposeResult{success:false, exit_code:returncode, ..})` |
+/// | `Err(SshError::RemoteExit{code,stderr})`     | `Ok(ComposeResult{success:false, exit_code:code, ..})` |
 /// | `Err(SshError::Connection{..})`    | `Err(HlError::Ssh(SshError::Connection{..}))` |
 /// | `Err(SshError::Quote(..))`         | `Err(HlError::Ssh(SshError::Quote(..)))` (before SSH) |
 ///
@@ -234,9 +234,7 @@ pub async fn run_compose_streaming(
                 lock_busy: false,
             })
         }
-        Err(SshError::Command {
-            returncode, stderr, ..
-        }) => {
+        Err(SshError::RemoteExit { code, stderr, .. }) => {
             // Compose exited non-zero (exit 1..254): a successful SSH dispatch
             // that ran a failing compose op.  Return Ok with success=false so
             // the scheduler can decide what to do.
@@ -245,7 +243,7 @@ pub async fn run_compose_streaming(
                 node: target.node.clone(),
                 project: target.project.clone(),
                 success: false,
-                exit_code: returncode,
+                exit_code: code,
                 stdout: String::new(), // stdout already consumed by the streaming channel
                 stderr,
                 duration_ms,
@@ -253,13 +251,12 @@ pub async fn run_compose_streaming(
                 lock_busy: false,
             })
         }
-        Err(e @ SshError::Connection { .. }) => {
-            // Host unreachable / exit 255: a true connection failure.
-            Err(HlError::Ssh(e))
-        }
-        Err(e @ SshError::Quote(_)) => {
-            // Should not happen here (build_command would have failed first),
-            // but propagate defensively.
+        Err(e @ SshError::Connection { .. })
+        | Err(e @ SshError::Signaled { .. })
+        | Err(e @ SshError::Spawn { .. })
+        | Err(e @ SshError::Timeout { .. })
+        | Err(e @ SshError::Quote(_)) => {
+            // Transport-level or spawn failure — propagate as HlError::Ssh.
             Err(HlError::Ssh(e))
         }
     }
@@ -540,14 +537,14 @@ mod tests {
     //
     // MockSshRunner's run_remote_streaming uses the default trait impl which calls
     // run_remote.  run_remote pops from the response queue.  If the queue contains
-    // Err(SshError::Command{returncode:1,..}), run_remote returns that Err, and the
+    // Err(SshError::RemoteExit{code:1,..}), run_remote returns that Err, and the
     // default streaming impl propagates it through.  So run_compose_streaming must
-    // handle Err(SshError::Command) → Ok(ComposeResult{success:false}).
+    // handle Err(SshError::RemoteExit) → Ok(ComposeResult{success:false}).
     #[tokio::test]
     async fn test_nonzero_exit_returns_ok_result_not_err() {
-        let mock = MockSshRunner::new(vec![Err(SshError::Command {
-            message: "docker compose exited 1".to_string(),
-            returncode: 1,
+        let mock = MockSshRunner::new(vec![Err(SshError::RemoteExit {
+            node: "charlie.lan".to_string(),
+            code: 1,
             stderr: "compose error output".to_string(),
         })]);
         let target = make_target();
@@ -567,12 +564,12 @@ mod tests {
     // 5b. Test with exit_code != 0 also via Ok(SshOutput{exit_code:N}) path
     // NOTE: MockSshRunner → classify_exit maps Ok(SshOutput) only for exit_code==0
     // (all other codes come back as Err from classify_exit inside run_remote).
-    // This test validates the Err(SshError::Command) recovery path with returncode:2.
+    // This test validates the Err(SshError::RemoteExit) recovery path with code:2.
     #[tokio::test]
     async fn test_nonzero_exit_code_2_returns_ok_result() {
-        let mock = MockSshRunner::new(vec![Err(SshError::Command {
-            message: "docker compose exited 2".to_string(),
-            returncode: 2,
+        let mock = MockSshRunner::new(vec![Err(SshError::RemoteExit {
+            node: "charlie.lan".to_string(),
+            code: 2,
             stderr: "service failed to start".to_string(),
         })]);
         let target = make_target();

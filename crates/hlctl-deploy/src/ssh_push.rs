@@ -107,14 +107,20 @@ impl SshPush {
             .args(&args[1..]) // args[0] is "rsync" (program name placeholder)
             .output()
             .await
-            .map_err(|e| DeployError::Ssh(format!("failed to spawn rsync: {e}")))?;
+            .map_err(|e| hlctl_core::error::SshError::Spawn {
+                node: self.host.clone(),
+                reason: format!("failed to spawn rsync: {e}"),
+            })?;
 
         if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
+            let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
             let code = output.status.code().unwrap_or(1);
-            return Err(DeployError::Ssh(format!(
-                "rsync failed with exit code {code}: {stderr}"
-            )));
+            return Err(hlctl_core::error::SshError::RemoteExit {
+                node: self.host.clone(),
+                code,
+                stderr: format!("rsync failed with exit code {code}: {stderr}"),
+            }
+            .into());
         }
 
         tracing::info!(host = %self.host, "rsync: files synced successfully");
@@ -142,9 +148,11 @@ impl SshPush {
         // Validate that mode_str is octal-only (defense-in-depth; mode is u32
         // so this is essentially always true, but makes the invariant explicit).
         if !mode_str.bytes().all(|b| b.is_ascii_digit() && b < b'8') {
-            return Err(DeployError::Ssh(format!(
-                "write_remote_file: invalid octal mode string: {mode_str}"
-            )));
+            return Err(hlctl_core::error::SshError::Spawn {
+                node: self.host.clone(),
+                reason: format!("write_remote_file: invalid octal mode string: {mode_str}"),
+            }
+            .into());
         }
 
         let path_quoted = shell_quote(remote_path)?;
@@ -169,10 +177,15 @@ impl SshPush {
             .await?;
 
         if out.exit_code != 0 {
-            return Err(DeployError::Ssh(format!(
-                "remote file write failed on {}: exit {}\nstderr: {}",
-                self.host, out.exit_code, out.stderr
-            )));
+            return Err(hlctl_core::error::SshError::RemoteExit {
+                node: self.host.clone(),
+                code: out.exit_code,
+                stderr: format!(
+                    "remote file write failed on {}: exit {}\nstderr: {}",
+                    self.host, out.exit_code, out.stderr
+                ),
+            }
+            .into());
         }
 
         Ok(())
@@ -251,13 +264,9 @@ impl SshPush {
                 }
                 // stat output not parseable — fall through to create
             }
-            Err(hlctl_core::error::SshError::Connection { .. }) => {
-                // Exit 255 from a probe run: reclassify as a connection error
-                // so callers get a clear diagnostic.
-                return Err(DeployError::Ssh(format!(
-                    "prepare_directory: connection failed to {} while probing {path}",
-                    self.host
-                )));
+            Err(e @ hlctl_core::error::SshError::Connection { .. }) => {
+                // Exit 255 from a probe run: propagate as a structured connection error.
+                return Err(e.into());
             }
             Err(_e) => {
                 // Non-zero exit (directory does not exist) or other error:
@@ -285,10 +294,15 @@ impl SshPush {
             .await?;
 
         if out.exit_code != 0 {
-            return Err(DeployError::Ssh(format!(
-                "prepare_directory: mkdir failed on {}: exit {}\nstderr: {}",
-                self.host, out.exit_code, out.stderr
-            )));
+            return Err(hlctl_core::error::SshError::RemoteExit {
+                node: self.host.clone(),
+                code: out.exit_code,
+                stderr: format!(
+                    "prepare_directory: mkdir failed on {}: exit {}\nstderr: {}",
+                    self.host, out.exit_code, out.stderr
+                ),
+            }
+            .into());
         }
 
         let mode_str = mode.map(|m| format!(", mode {m}")).unwrap_or_default();
@@ -320,10 +334,15 @@ impl SshPush {
         let out = self.runner.run_remote(&self.host, &self.user, &cmd).await?;
 
         if out.exit_code != 0 {
-            return Err(DeployError::Ssh(format!(
-                "apply_ownership: chown failed on {}: exit {}\nstderr: {}",
-                self.host, out.exit_code, out.stderr
-            )));
+            return Err(hlctl_core::error::SshError::RemoteExit {
+                node: self.host.clone(),
+                code: out.exit_code,
+                stderr: format!(
+                    "apply_ownership: chown failed on {}: exit {}\nstderr: {}",
+                    self.host, out.exit_code, out.stderr
+                ),
+            }
+            .into());
         }
         Ok(())
     }
@@ -359,10 +378,15 @@ impl SshPush {
                 let cmd = format!("sudo chown {ownership_quoted} {path_quoted}");
                 let out = self.runner.run_remote(&self.host, &self.user, &cmd).await?;
                 if out.exit_code != 0 {
-                    return Err(DeployError::Ssh(format!(
-                        "apply_file_permissions: chown failed on {}: exit {}\nstderr: {}",
-                        self.host, out.exit_code, out.stderr
-                    )));
+                    return Err(hlctl_core::error::SshError::RemoteExit {
+                        node: self.host.clone(),
+                        code: out.exit_code,
+                        stderr: format!(
+                            "apply_file_permissions: chown failed on {}: exit {}\nstderr: {}",
+                            self.host, out.exit_code, out.stderr
+                        ),
+                    }
+                    .into());
                 }
             }
 
@@ -372,10 +396,15 @@ impl SshPush {
                 let cmd = format!("sudo chmod {mode_quoted} {path_quoted}");
                 let out = self.runner.run_remote(&self.host, &self.user, &cmd).await?;
                 if out.exit_code != 0 {
-                    return Err(DeployError::Ssh(format!(
-                        "apply_file_permissions: chmod failed on {}: exit {}\nstderr: {}",
-                        self.host, out.exit_code, out.stderr
-                    )));
+                    return Err(hlctl_core::error::SshError::RemoteExit {
+                        node: self.host.clone(),
+                        code: out.exit_code,
+                        stderr: format!(
+                            "apply_file_permissions: chmod failed on {}: exit {}\nstderr: {}",
+                            self.host, out.exit_code, out.stderr
+                        ),
+                    }
+                    .into());
                 }
             }
         }
@@ -430,9 +459,9 @@ pub(crate) fn build_rsync_args(
 
     if let Some(key) = identity_file {
         ssh_parts.push("-i".to_string());
-        let key_str = key
-            .to_str()
-            .ok_or_else(|| DeployError::Ssh("identity_file path is not valid UTF-8".to_string()))?;
+        let key_str = key.to_str().ok_or_else(|| {
+            DeployError::Validation("identity_file path is not valid UTF-8".to_string())
+        })?;
         ssh_parts.push(shell_quote(key_str)?);
     }
 
@@ -901,9 +930,9 @@ mod tests {
         // stat fails (non-zero) → directory absent → mkdir/chown/chmod
         let mock = Arc::new(MockSshRunner::new(vec![
             // stat probe fails
-            Err(hlctl_core::error::SshError::Command {
-                message: "stat: not found".into(),
-                returncode: 1,
+            Err(hlctl_core::error::SshError::RemoteExit {
+                node: "test-host".into(),
+                code: 1,
                 stderr: String::new(),
             }),
             // mkdir + chown + chmod succeeds
@@ -952,10 +981,10 @@ mod tests {
             "connection error on stat probe must propagate"
         );
         match result.unwrap_err() {
-            DeployError::Ssh(msg) => {
+            DeployError::Ssh(e) => {
                 assert!(
-                    msg.contains("connection failed"),
-                    "error must mention connection failure: {msg}"
+                    e.to_string().contains("connection failed"),
+                    "error must mention connection failure: {e}"
                 );
             }
             other => panic!("expected DeployError::Ssh, got {other:?}"),

@@ -659,9 +659,9 @@ mod tests {
     }
 
     fn err_resp() -> std::result::Result<SshOutput, hlctl_core::error::SshError> {
-        Err(hlctl_core::error::SshError::Command {
-            message: "simulated error".into(),
-            returncode: 1,
+        Err(hlctl_core::error::SshError::RemoteExit {
+            node: "test-host".into(),
+            code: 1,
             stderr: "simulated error".into(),
         })
     }

@@ -328,13 +328,12 @@ pub async fn acquire(
                     message: format!("deploy lock held at {lock_path}{detail}"),
                 })
             } else {
-                Err(HlError::Ssh(SshError::Command {
-                    message: format!(
+                Err(HlError::Ssh(SshError::Spawn {
+                    node: host.to_string(),
+                    reason: format!(
                         "Failed to acquire deploy lock: could not create {lock_path} \
                          (is {locks_dir} a writable path on the remote host?)"
                     ),
-                    returncode: -1,
-                    stderr: String::new(),
                 }))
             }
         }
@@ -753,18 +752,18 @@ mod tests {
     async fn acquire_when_held_returns_locked_error() {
         // acquire fails → test -d succeeds (held) → cat meta.json fails → stat
         let (_mock, runner) = make_mock(vec![
-            Err(SshError::Command {
-                message: "mkdir: cannot create directory: File exists".into(),
-                returncode: 1,
-                stderr: String::new(),
+            Err(SshError::RemoteExit {
+                node: "myhost".into(),
+                code: 1,
+                stderr: "mkdir: cannot create directory: File exists".into(),
             }),
             // sudo test -d (is it held?) → Ok (yes)
             Ok(SshOutput::ok("")),
             // sudo cat meta.json → fails (no meta)
-            Err(SshError::Command {
-                message: "No such file".into(),
-                returncode: 1,
-                stderr: String::new(),
+            Err(SshError::RemoteExit {
+                node: "myhost".into(),
+                code: 1,
+                stderr: "No such file".into(),
             }),
             // sudo stat (fallback age)
             Ok(SshOutput::ok("1700000000")),
@@ -801,10 +800,10 @@ mod tests {
         let meta_json = serde_json::to_string(&meta).unwrap();
 
         let (_mock, runner) = make_mock(vec![
-            Err(SshError::Command {
-                message: "File exists".into(),
-                returncode: 1,
-                stderr: String::new(),
+            Err(SshError::RemoteExit {
+                node: "myhost".into(),
+                code: 1,
+                stderr: "File exists".into(),
             }),
             // sudo test -d → held
             Ok(SshOutput::ok("")),

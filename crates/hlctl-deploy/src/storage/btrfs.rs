@@ -897,9 +897,9 @@ mod tests {
                 message: "connection refused".into(),
             })
         } else {
-            Err(SshError::Command {
-                message: format!("exit {code}"),
-                returncode: code,
+            Err(SshError::RemoteExit {
+                node: "host".into(),
+                code,
                 stderr: String::new(),
             })
         }

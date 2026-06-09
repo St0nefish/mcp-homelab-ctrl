@@ -89,26 +89,19 @@ pub(crate) fn timeout_message(base: &str, last_error: &str) -> String {
 
 /// Extract the probe stderr from a `DeployError` for inclusion in failure
 /// messages.
-///
-/// For `DeployError::Ssh`, the string payload already contains the message
-/// from the SSH error (since `SshError` is converted to `String` on the way
-/// in via `From<SshError>`). We just return it trimmed. For other variants we
-/// fall back to the full `to_string()` representation.
 pub(crate) fn probe_stderr(e: &DeployError) -> String {
     e.to_string()
 }
 
 /// Extract stdout, stderr, and exit code from a probe error.
 ///
-/// Because `DeployError::Ssh` stores a plain string (the `From<SshError>`
-/// conversion), we cannot recover structured fields. We return:
-/// - `stdout`: `None`
-/// - `stderr`: `Some(e.to_string())`
-/// - `exit_code`: `None` (not recoverable from string)
-///
-/// This is intentionally conservative: the full error text is surfaced as
-/// stderr so the operator still sees it in `CheckEvidence`.
+/// For `DeployError::Ssh(SshError::RemoteExit { code, stderr, .. })` we return
+/// the structured exit code and stderr.  For all other variants we fall back
+/// to the `to_string()` representation with `exit_code: None`.
 pub(crate) fn probe_evidence(e: &DeployError) -> (Option<String>, Option<String>, Option<i32>) {
+    if let DeployError::Ssh(hlctl_core::error::SshError::RemoteExit { code, stderr, .. }) = e {
+        return (None, Some(stderr.clone()), Some(*code));
+    }
     (None, Some(e.to_string()), None)
 }
 
@@ -260,19 +253,23 @@ mod tests {
         );
     }
 
-    // --- probe_evidence tests (adapted for DeployError::Ssh(String)) ---
+    // --- probe_evidence tests ---
 
     #[test]
-    fn test_probe_evidence_returns_message_as_stderr() {
-        let e = DeployError::Ssh("command failed exit 1".to_string());
+    fn test_probe_evidence_remote_exit_returns_structured_fields() {
+        let e = DeployError::Ssh(hlctl_core::error::SshError::RemoteExit {
+            node: "test-host".into(),
+            code: 1,
+            stderr: "command failed".into(),
+        });
         let (out, err, code) = probe_evidence(&e);
-        assert!(out.is_none(), "stdout must be None (not recoverable)");
+        assert!(out.is_none(), "stdout must be None");
         assert!(err.is_some(), "stderr must be Some with the error message");
         assert!(
             err.unwrap().contains("command failed"),
             "stderr must contain the error text"
         );
-        assert!(code.is_none(), "exit_code must be None (not recoverable)");
+        assert_eq!(code, Some(1), "exit_code must be recovered from RemoteExit");
     }
 
     #[test]

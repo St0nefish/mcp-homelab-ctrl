@@ -6,14 +6,25 @@
 
 #[derive(Debug, thiserror::Error)]
 pub enum SshError {
-    #[error("connection failed (node {node}, exit 255): {message}")]
+    /// SSH transport-level connection failure (refused, timeout, exit 255, etc.).
+    #[error("connection failed (node {node}): {message}")]
     Connection { node: String, message: String },
-    #[error("command failed (exit {returncode}): {message}")]
-    Command {
-        message: String,
-        returncode: i32,
+    /// Remote command exited with a non-zero status code.
+    #[error("remote command failed on {node} (exit {code}): {stderr}")]
+    RemoteExit {
+        node: String,
+        code: i32,
         stderr: String,
     },
+    /// Remote process was killed by a signal (exit status absent).
+    #[error("remote process signaled on {node}")]
+    Signaled { node: String },
+    /// Failed to spawn the remote command (local or mux-level error).
+    #[error("failed to spawn remote command on {node}: {reason}")]
+    Spawn { node: String, reason: String },
+    /// Remote command timed out.
+    #[error("remote command timed out on {node}")]
+    Timeout { node: String },
     #[error("quote error: {0}")]
     Quote(String),
 }
@@ -135,13 +146,39 @@ mod tests {
     }
 
     #[test]
-    fn ssh_command_display() {
-        let e = SshError::Command {
-            message: "oops".into(),
-            returncode: 1,
+    fn ssh_remote_exit_display() {
+        let e = SshError::RemoteExit {
+            node: "charlie".into(),
+            code: 1,
             stderr: "err".into(),
         };
-        assert!(e.to_string().contains("command failed"), "got: {e}");
+        assert!(e.to_string().contains("remote command failed"), "got: {e}");
+        assert!(e.to_string().contains("exit 1"), "got: {e}");
+    }
+
+    #[test]
+    fn ssh_signaled_display() {
+        let e = SshError::Signaled {
+            node: "charlie".into(),
+        };
+        assert!(e.to_string().contains("signaled"), "got: {e}");
+    }
+
+    #[test]
+    fn ssh_spawn_display() {
+        let e = SshError::Spawn {
+            node: "charlie".into(),
+            reason: "mux error".into(),
+        };
+        assert!(e.to_string().contains("spawn"), "got: {e}");
+    }
+
+    #[test]
+    fn ssh_timeout_display() {
+        let e = SshError::Timeout {
+            node: "charlie".into(),
+        };
+        assert!(e.to_string().contains("timed out"), "got: {e}");
     }
 
     #[test]

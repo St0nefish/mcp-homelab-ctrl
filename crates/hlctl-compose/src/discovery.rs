@@ -200,10 +200,10 @@ pub async fn discover_projects_on_node(
     // only on Ok, so we handle both arms.
     let stdout = match runner.run_remote(ssh_host, ssh_user, &command).await {
         Ok(out) => out.stdout,
-        Err(hlctl_core::error::SshError::Command { .. }) => {
+        Err(hlctl_core::error::SshError::RemoteExit { .. }) => {
             // find exited non-zero (e.g. partial permission errors) — use
             // whatever output was available.  In practice MockSshRunner's
-            // Command error carries no stdout, so we get an empty result.
+            // RemoteExit error carries no stdout, so we get an empty result.
             String::new()
         }
         Err(e) => return Err(e.into()),

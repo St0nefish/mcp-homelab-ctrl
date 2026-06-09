@@ -277,8 +277,8 @@ async fn test_down_removes_containers() {
 /// A compose op against a non-existent image returns a non-zero `ComposeResult`
 /// but does NOT propagate a transport error.
 ///
-/// Background: `run_compose_streaming` maps `SshError::Command{returncode}` →
-/// `Ok(ComposeResult{success:false, exit_code:returncode})`.  The engine
+/// Background: `run_compose_streaming` maps `SshError::RemoteExit{code}` →
+/// `Ok(ComposeResult{success:false, exit_code:code})`.  The engine
 /// distinguishes "the compose command itself failed" (recoverable) from "the SSH
 /// connection failed" (hard error).  This test confirms the former path.
 ///

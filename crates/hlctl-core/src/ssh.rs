@@ -145,10 +145,9 @@ pub trait SshRunner: Send + Sync {
         stdin: &[u8],
     ) -> std::result::Result<SshOutput, SshError> {
         let _ = (host, user, command, stdin);
-        Err(SshError::Command {
-            message: "run_remote_with_stdin not supported by this runner".into(),
-            returncode: -1,
-            stderr: String::new(),
+        Err(SshError::Spawn {
+            node: host.to_string(),
+            reason: "run_remote_with_stdin not supported by this runner".into(),
         })
     }
 }
@@ -207,15 +206,13 @@ fn classify_exit(
             node: host.to_string(),
             message: stderr,
         }),
-        Some(n) => Err(SshError::Command {
-            message: format!("ssh command exited {n}"),
-            returncode: n,
+        Some(n) => Err(SshError::RemoteExit {
+            node: host.to_string(),
+            code: n,
             stderr,
         }),
-        None => Err(SshError::Command {
-            message: "killed by signal".to_string(),
-            returncode: -1,
-            stderr,
+        None => Err(SshError::Signaled {
+            node: host.to_string(),
         }),
     }
 }
@@ -305,10 +302,9 @@ impl SshRunner for SystemSshRunner {
             .args(&args)
             .output()
             .await
-            .map_err(|e| SshError::Command {
-                message: format!("failed to execute ssh: {e}"),
-                returncode: -1,
-                stderr: String::new(),
+            .map_err(|e| SshError::Spawn {
+                node: host.to_string(),
+                reason: format!("failed to execute ssh: {e}"),
             })?;
 
         let stdout = String::from_utf8_lossy(&output.stdout)
@@ -345,10 +341,9 @@ impl SshRunner for SystemSshRunner {
             .stdin(Stdio::null())
             .kill_on_drop(true)
             .spawn()
-            .map_err(|e| SshError::Command {
-                message: format!("failed to execute ssh: {e}"),
-                returncode: -1,
-                stderr: String::new(),
+            .map_err(|e| SshError::Spawn {
+                node: host.to_string(),
+                reason: format!("failed to execute ssh: {e}"),
             })?;
 
         pump_child(child, host, tx).await
@@ -377,17 +372,15 @@ impl SshRunner for SystemSshRunner {
             .stdin(Stdio::piped())
             .kill_on_drop(true)
             .spawn()
-            .map_err(|e| SshError::Command {
-                message: format!("failed to execute ssh: {e}"),
-                returncode: -1,
-                stderr: String::new(),
+            .map_err(|e| SshError::Spawn {
+                node: host.to_string(),
+                reason: format!("failed to execute ssh: {e}"),
             })?;
 
         // Take the stdin handle before moving child into wait_with_output.
-        let mut child_stdin = child.stdin.take().ok_or_else(|| SshError::Command {
-            message: "failed to open stdin pipe".into(),
-            returncode: -1,
-            stderr: String::new(),
+        let mut child_stdin = child.stdin.take().ok_or_else(|| SshError::Spawn {
+            node: host.to_string(),
+            reason: "failed to open stdin pipe".into(),
         })?;
 
         // Write stdin on a separate task to prevent the large-write deadlock:
@@ -406,10 +399,9 @@ impl SshRunner for SystemSshRunner {
         let output = child
             .wait_with_output()
             .await
-            .map_err(|e| SshError::Command {
-                message: format!("failed to wait for ssh: {e}"),
-                returncode: -1,
-                stderr: String::new(),
+            .map_err(|e| SshError::Spawn {
+                node: host.to_string(),
+                reason: format!("failed to wait for ssh: {e}"),
             })?;
 
         // Surface any stdin-write error (best-effort — the command already ran).
@@ -626,10 +618,9 @@ impl MockSshRunner {
     fn pop_response(&self) -> std::result::Result<SshOutput, SshError> {
         let mut queue = self.responses.lock().unwrap();
         queue.pop_front().unwrap_or_else(|| {
-            Err(SshError::Command {
-                message: "MockSshRunner: response queue exhausted".to_string(),
-                returncode: -1,
-                stderr: String::new(),
+            Err(SshError::Spawn {
+                node: "mock".to_string(),
+                reason: "MockSshRunner: response queue exhausted".to_string(),
             })
         })
     }
@@ -903,9 +894,9 @@ mod tests {
         let mock = MockSshRunner::new(vec![
             Ok(SshOutput::ok("first")),
             Ok(SshOutput::ok("second")),
-            Err(SshError::Command {
-                message: "oops".into(),
-                returncode: 1,
+            Err(SshError::RemoteExit {
+                node: "h".into(),
+                code: 1,
                 stderr: "bad".into(),
             }),
         ]);
@@ -942,10 +933,8 @@ mod tests {
             "exhausted mock must return Err; got: {result:?}"
         );
         match result.unwrap_err() {
-            SshError::Command { returncode, .. } => {
-                assert_eq!(returncode, -1);
-            }
-            other => panic!("expected Command error; got: {other:?}"),
+            SshError::Spawn { .. } => {}
+            other => panic!("expected Spawn error; got: {other:?}"),
         }
     }
 
@@ -1080,9 +1069,9 @@ mod tests {
         assert_eq!(lines, vec![SshLine::Stdout("no-newline".to_string())]);
     }
 
-    /// Non-zero exit code → `SshError::Command` with correct `returncode`.
+    /// Non-zero exit code → `SshError::RemoteExit` with correct `code`.
     #[tokio::test]
-    async fn pump_child_nonzero_exit_is_command_error() {
+    async fn pump_child_nonzero_exit_is_remote_exit_error() {
         let (child, host) = spawn_sh("printf 'out\\n'; printf 'err\\n' 1>&2; exit 3").await;
 
         let (tx, _rx) = tokio::sync::mpsc::channel(16);
@@ -1091,8 +1080,8 @@ mod tests {
             .expect("timed out");
 
         match result {
-            Err(SshError::Command { returncode, .. }) => assert_eq!(returncode, 3),
-            other => panic!("expected Command(3); got: {other:?}"),
+            Err(SshError::RemoteExit { code, .. }) => assert_eq!(code, 3),
+            other => panic!("expected RemoteExit(3); got: {other:?}"),
         }
     }
 
@@ -1129,10 +1118,10 @@ mod tests {
             .expect("timed out (child hung after receiver drop)");
 
         match result {
-            Err(SshError::Command { returncode, .. }) => {
-                assert_eq!(returncode, 7, "expected returncode 7 from real exit");
+            Err(SshError::RemoteExit { code, .. }) => {
+                assert_eq!(code, 7, "expected code 7 from real exit");
             }
-            other => panic!("expected Command(7); got: {other:?}"),
+            other => panic!("expected RemoteExit(7); got: {other:?}"),
         }
     }
 

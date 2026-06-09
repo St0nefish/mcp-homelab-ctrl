@@ -21,6 +21,7 @@ chrono        = { workspace = true }
 regex         = { workspace = true }
 futures       = { workspace = true }
 tracing       = { workspace = true }
+openssh       = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

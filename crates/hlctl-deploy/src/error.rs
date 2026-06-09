@@ -2,8 +2,9 @@ use std::io;
 
 #[derive(Debug, thiserror::Error)]
 pub enum DeployError {
+    /// Structured SSH error — preserves the full `SshError` variant chain.
     #[error("SSH: {0}")]
-    Ssh(String),
+    Ssh(#[from] hlctl_core::error::SshError),
 
     #[error("Docker: {0}")]
     Docker(String),
@@ -20,8 +21,13 @@ pub enum DeployError {
     #[error("Validation: {0}")]
     Validation(String),
 
+    /// Free-form deployment-phase error (non-HlCore).
     #[error("Deployment: {0}")]
     Deployment(String),
+
+    /// Structured hlctl-core error — preserves the full `HlError` variant chain.
+    #[error("Core: {0}")]
+    Core(#[from] hlctl_core::error::HlError),
 
     #[error("Git: {0}")]
     Git(String),
@@ -39,18 +45,6 @@ pub enum DeployError {
     /// (no filesystem snapshots and no Gitea credentials).
     #[error("Rollback not configured: {0}")]
     RollbackNotConfigured(String),
-}
-
-impl From<hlctl_core::error::HlError> for DeployError {
-    fn from(e: hlctl_core::error::HlError) -> Self {
-        DeployError::Deployment(e.to_string())
-    }
-}
-
-impl From<hlctl_core::error::SshError> for DeployError {
-    fn from(e: hlctl_core::error::SshError) -> Self {
-        DeployError::Ssh(e.to_string())
-    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -126,8 +120,8 @@ mod tests {
         let hl = hlctl_core::error::HlError::WriteLocked;
         let de: DeployError = hl.into();
         assert!(
-            matches!(de, DeployError::Deployment(_)),
-            "HlError should convert to DeployError::Deployment"
+            matches!(de, DeployError::Core(_)),
+            "HlError should convert to DeployError::Core (structural chain preserved)"
         );
     }
 
