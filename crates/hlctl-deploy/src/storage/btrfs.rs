@@ -1,4 +1,4 @@
-//! Btrfs snapshot backend — async port of `staging/homelab-deployer/src/storage/btrfs.rs`.
+//! Btrfs snapshot backend — async port of the legacy homelab-deployer `storage/btrfs.rs`.
 //!
 //! THE ROLLBACK SEQUENCE IS PRESERVED BYTE-FOR-BYTE.  Do not reorder steps.
 //! The atomic-swap logic in `rollback_one` is safety-critical; any reordering

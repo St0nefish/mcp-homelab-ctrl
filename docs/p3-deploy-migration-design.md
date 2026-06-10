@@ -1,6 +1,8 @@
 # P3 Deploy Migration Design: `hlctl-deploy`
 
-> Absorb `staging/homelab-deployer` (~57k LOC, sync) into a new async workspace crate `hlctl-deploy` (lib + bin). Authored as the P3 design gate; execution follows in delegated waves.
+> Absorb the legacy `homelab-deployer` (~57k LOC, sync) into a new async workspace crate `hlctl-deploy` (lib + bin). Authored as the P3 design gate; execution follows in delegated waves.
+>
+> **Note (post-migration):** The `staging/` vendored copies referenced throughout this document have been removed — migration is complete. Paths like `staging/homelab-deployer/...` are historical records of where source files were ported from.
 
 ---
 
@@ -14,7 +16,7 @@ The remote deploy lock is **upgraded** from `hlctl-core::lock`'s colocated schem
 
 Infra reuse verdict: SSH command execution reuses `hlctl-core::SshRunner`; the file-push layer (rsync, `write_remote_file`, `prepare_directory`) is ported into `hlctl-deploy` as a thin `SshPush` module wrapping `&Arc<dyn SshRunner>`. Docker pull/up reuses `hlctl-compose::dispatch::run_compose_streaming`; inspection/digest/rollback is ported into `hlctl-deploy::docker_ops`. Gitea deploy-ops and git utilities are ported into `hlctl-deploy` (orthogonal to core's PR-lifecycle gitea). Deploy-specific subsystems (healthcheck, storage, env_merger, validation, report, progress, output) port wholesale with mechanical sync→async conversion.
 
-The deployer integration test harness is rewritten from `docker exec deployer-container homelab-deploy …` to directly invoking the `hlctl-deploy` binary via `CARGO_BIN_EXE_hlctl_deploy`, mirroring the existing `hlctl-cli` harness. Storage tests require a VM image with two extra disks (ZFS on vdb, btrfs on vdc); a new packer variant extends the current single-disk image. The `docker/deploy/` image packages the statically-linked `hlctl-deploy` binary on Alpine, mirroring the current `staging/homelab-deployer/Dockerfile`.
+The deployer integration test harness is rewritten from `docker exec deployer-container homelab-deploy …` to directly invoking the `hlctl-deploy` binary via `CARGO_BIN_EXE_hlctl_deploy`, mirroring the existing `hlctl-cli` harness. Storage tests require a VM image with two extra disks (ZFS on vdb, btrfs on vdc); a new packer variant extends the current single-disk image. The `docker/deploy/` image packages the statically-linked `hlctl-deploy` binary on Alpine, mirroring the legacy `homelab-deployer/Dockerfile`.
 
 Config/inventory convergence (`node.json`, `deploy.json`, `global.json`, `RunConfig`) is **deferred to P5**. P3 preserves the deployer's config model as-is, ported into `hlctl-deploy::config`. The only cross-crate config seam in P3 is that `docker_root` (from the project's `path` field) flows to the lock path formula.
 
@@ -743,11 +745,15 @@ Review focus: test harness completeness, fixture parity, removed-behavior flags.
 
 ## Critical Files for Implementation
 
-- `/path/to/homelab-ctl/.claude/worktrees/enhancement-deploy-lock-mutex/crates/hlctl-core/src/lock.rs`
-- `/path/to/homelab-ctl/.claude/worktrees/enhancement-deploy-lock-mutex/staging/homelab-deployer/src/deployment.rs`
-- `/path/to/homelab-ctl/.claude/worktrees/enhancement-deploy-lock-mutex/crates/hlctl-core/src/ssh.rs`
-- `/path/to/homelab-ctl/.claude/worktrees/enhancement-deploy-lock-mutex/crates/hlctl-compose/src/scheduler.rs`
-- `/path/to/homelab-ctl/.claude/worktrees/enhancement-deploy-lock-mutex/staging/homelab-deployer/tests/integration/common/deploy.rs`
+> **Note:** These paths referenced a worktree (`enhancement-deploy-lock-mutex`) and the
+> vendored `staging/` copies used during design; both have since been removed. The ported
+> equivalents now live in `crates/hlctl-deploy/src/`.
+
+- `crates/hlctl-core/src/lock.rs`
+- `crates/hlctl-deploy/src/deployment.rs` (ported from the legacy homelab-deployer `deployment.rs`)
+- `crates/hlctl-core/src/ssh.rs`
+- `crates/hlctl-compose/src/scheduler.rs`
+- `crates/hlctl-deploy/tests/integration/common/` (ported from the legacy homelab-deployer test harness)
 
 ---
 

@@ -1,4 +1,4 @@
-//! ZFS snapshot backend — async port of `staging/homelab-deployer/src/storage/zfs.rs`.
+//! ZFS snapshot backend — async port of the legacy homelab-deployer `storage/zfs.rs`.
 //!
 //! Every `self.ssh.run_remote(…)` call is replaced by
 //! `self.runner.run_remote(&self.host, &self.user, …).await`.

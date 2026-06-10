@@ -6,7 +6,7 @@
 //! does NOT go through `run_compose_streaming` (it uses a special on-the-fly
 //! override file).
 //!
-//! Ported from `staging/homelab-deployer/src/docker.rs`, approximately
+//! Ported from the legacy homelab-deployer `docker.rs`, approximately
 //! lines 25–582.
 
 use std::collections::{BTreeMap, HashMap};

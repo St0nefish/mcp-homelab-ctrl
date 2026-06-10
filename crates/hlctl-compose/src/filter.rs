@@ -1,6 +1,6 @@
 //! Glob-based include/exclude filtering over project keys.
 //!
-//! Ported from `staging/docker-compose-controller/src/filter.rs`.
+//! Ported from the legacy docker-compose-controller `filter.rs`.
 //! Adapted to operate on `ComposeTarget` instead of the dcc `Project` config
 //! type.  Glob patterns match against the `key` field (`"<node>/<project>"`),
 //! enabling both node-scoped patterns (e.g. `charlie/*`) and project-scoped

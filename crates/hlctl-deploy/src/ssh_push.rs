@@ -3,7 +3,7 @@
 //! Provides rsync-based directory sync, atomic remote file writes, directory
 //! preparation, ownership application, and per-file permission application.
 //!
-//! Ported from `staging/homelab-deployer/src/ssh.rs` (the file-push half,
+//! Ported from the legacy homelab-deployer `ssh.rs` (the file-push half,
 //! approximately lines 469–798).  The sync deployer's `CommandRunner` is
 //! replaced by the async `SshRunner` trait from `hlctl-core`.
 

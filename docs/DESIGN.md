@@ -324,7 +324,7 @@ Scoped to `homelab-ctl`. (Dev-host/transport decisions live in the `devbox` doc.
 | Decision | Chosen | Rejected (why) |
 | --- | --- | --- |
 | Code structure | `hlctl-core` lib → `hlctl-compose` engine → `hlctl-tui` → `hlctl-cli` binary; separate `hlctl-mcp` binary | one binary w/ `hlctl mcp` subcommand (accidental server start); MCP-binary shelling out to CLI binary (`rust→shell→rust`) |
-| Compose engine home | dedicated `hlctl-compose` crate (absorbed from `staging/docker-compose-controller`) | in `hlctl-core` (would bloat the core shared by MCP); separate standalone binary (friction + IPC overhead) |
+| Compose engine home | dedicated `hlctl-compose` crate (absorbed from the legacy `docker-compose-controller`) | in `hlctl-core` (would bloat the core shared by MCP); separate standalone binary (friction + IPC overhead) |
 | Compose dispatch | SSH-first: `docker compose --progress json -f <remote> <op>` over `SshRunner` | docker contexts + path-equivalence bind mounts (extra container config; reimplements what the deployer already does) |
 | Compose concurrency | two-level semaphores (global + per-node), always acquired global-then-node | single global cap (starves small-node runs); per-node only (no global bound) |
 | Compose dep ordering | forward graph for `up`/`restart`, reverse for `down`, no gating for `pull`/`rm`/`rmi` | no ordering (breaks start order); uniform direction (wrong for teardown) |

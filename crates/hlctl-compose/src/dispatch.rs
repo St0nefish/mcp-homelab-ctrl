@@ -1,7 +1,7 @@
 //! SSH dispatch of `docker compose` commands, streaming output as `RunEvent`.
 //!
 //! This module replaces the vendored `docker --context` dispatch from
-//! `staging/docker-compose-controller/src/docker.rs` with SSH-first execution.
+//! the legacy docker-compose-controller `docker.rs` with SSH-first execution.
 //! The JSON-progress parsing logic is ported directly; the execution mechanism
 //! is replaced with `SshRunner::run_remote_streaming`.
 
@@ -18,7 +18,7 @@ use crate::model::{ComposeCmd, ComposeTarget};
 
 // ---------------------------------------------------------------------------
 // Docker progress / warning wire types
-// (ported from staging/docker-compose-controller/src/docker.rs)
+// (ported from the legacy docker-compose-controller docker.rs)
 // ---------------------------------------------------------------------------
 
 /// One JSON record emitted by `docker compose --progress json` on stdout.

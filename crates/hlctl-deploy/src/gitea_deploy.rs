@@ -1,7 +1,7 @@
 //! Async Gitea client — `DeployGiteaClient` trait + `HttpDeployGiteaClient` impl.
 //!
 //! `GiteaConfig` + `HttpDeployGiteaClient` are ported from
-//! `staging/homelab-deployer/src/gitea.rs` with the following systematic
+//! the legacy homelab-deployer `gitea.rs` with the following systematic
 //! changes:
 //! - `reqwest::blocking::Client` → `reqwest::Client` (async).
 //! - `std::thread::sleep` in the retry wrapper → `tokio::time::sleep(...).await`.

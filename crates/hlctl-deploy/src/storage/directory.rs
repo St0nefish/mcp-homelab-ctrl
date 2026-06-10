@@ -1,5 +1,5 @@
 //! Directory (no-snapshot) storage backend — async port of
-//! `staging/homelab-deployer/src/storage/directory.rs`.
+//! the legacy homelab-deployer `storage/directory.rs`.
 //!
 //! `prepare()` delegates to `SshPush::prepare_directory`.
 //! `snapshot`, `cleanup`, and `list_snapshots_for_prefix` are no-ops.

@@ -1,6 +1,6 @@
 //! Deployer — per-project async deploy pipeline (14 steps).
 //!
-//! Ported from `staging/homelab-deployer/src/deployment.rs` (sync → async).
+//! Async port of the legacy homelab-deployer `deployment.rs` (sync → async).
 //! Systematic changes:
 //!   - `SshClient` replaced by `Arc<dyn SshRunner>` + `SshPush`.
 //!   - `DeployLockGuard` replaced by `hlctl_core::lock::{acquire, LockMeta}`.

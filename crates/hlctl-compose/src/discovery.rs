@@ -1,6 +1,6 @@
 //! Remote project enumeration: lists compose projects on a node over SSH.
 //!
-//! Ported from `staging/docker-compose-controller/src/discovery.rs`.
+//! Ported from the legacy docker-compose-controller `discovery.rs`.
 //! The local `std::fs` walk is replaced with a single SSH round-trip that
 //! runs `find` on the remote node.
 

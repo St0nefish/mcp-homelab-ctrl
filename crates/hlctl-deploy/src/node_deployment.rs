@@ -1,7 +1,7 @@
 //! NodeDeployer (multi-project, drives scheduler).
 //!
 //! Wave 7: async NodeDeployer orchestrator ported from
-//! `staging/homelab-deployer/src/node_deployment.rs` with per-project
+//! the legacy homelab-deployer `node_deployment.rs` with per-project
 //! concurrency (bounded by `node_concurrency`, default 1).
 //!
 //! ## Concurrency model
@@ -76,7 +76,7 @@ impl NodeDeployer {
 
     /// Deploy all enabled projects on this node, grouped by priority.
     ///
-    /// Phase summary (line references into staging deployer):
+    /// Phase summary (line references into the legacy homelab-deployer):
     /// 1. Load NodeConfig; validate enabled (~42-58).
     /// 2. discover_projects (~62-67).
     /// 3. Fetch previous Gitea statuses (~81-98).
@@ -416,7 +416,7 @@ impl NodeDeployer {
 
     /// Returns `(should_skip, status_to_carry)`.
     ///
-    /// Ported faithfully from `should_skip_deploy` in the staging deployer.
+    /// Ported faithfully from `should_skip_deploy` in the legacy homelab-deployer.
     async fn should_skip_deploy(
         &self,
         project_info: &ProjectInfo,
@@ -1485,7 +1485,7 @@ mod tests {
     // ── abort/skip semantics — TODO Wave 9 (requires real SSH/VM) ─────────────
     //
     // The deployer's exact abort-and-flip-skipped-to-failure behavior is tested
-    // end-to-end in staging deployer's `deploy_node_abort_flips_skipped_project_pending_to_failure`.
+    // end-to-end in the legacy homelab-deployer's `deploy_node_abort_flips_skipped_project_pending_to_failure`.
     // The equivalent async Wave 9 test requires a wiremock Gitea + project layout
     // with real Deployer::new (SSH refused at lock-acquire), which needs a tokio
     // runtime and network stack.  Tracked as Wave 9 integration test.

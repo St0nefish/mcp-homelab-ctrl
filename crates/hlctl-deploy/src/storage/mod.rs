@@ -1,6 +1,6 @@
 //! Storage/snapshot backends (async).
 //!
-//! Ported from `staging/homelab-deployer/src/storage/` — sync→async conversion,
+//! Ported from the legacy homelab-deployer `storage/` — sync→async conversion,
 //! `SshClient` replaced by `Arc<dyn SshRunner>` + host/user parameters.
 
 pub mod btrfs;

@@ -1,6 +1,6 @@
 //! Dependency graph for compose projects and topological ordering.
 //!
-//! Ported from `staging/docker-compose-controller/src/deps.rs` with one
+//! Ported from the legacy docker-compose-controller `deps.rs` with one
 //! adaptation: keys here are `"<node>/<project>"`.  External networks and
 //! volumes are node-local resources, so an ownership edge between two projects
 //! is only valid when they share the **same node prefix** (everything before
