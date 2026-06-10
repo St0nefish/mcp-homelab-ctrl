@@ -1,8 +1,0 @@
-# Local config overrides — never commit
-vm.conf.local
-
-# Ephemeral run IDs persisted by vm-test.sh
-.run_id_*
-
-# SSH key cache (generated per developer)
-/.vm_ssh_keys/
