@@ -35,6 +35,10 @@ COPY crates/hlctl-deploy/Cargo.toml  crates/hlctl-deploy/Cargo.toml
 COPY crates/hlctl-cli/Cargo.toml     crates/hlctl-cli/Cargo.toml
 COPY crates/hlctl-mcp/Cargo.toml     crates/hlctl-mcp/Cargo.toml
 COPY crates/hlctl-tui/Cargo.toml     crates/hlctl-tui/Cargo.toml
+# Dev-only harness crate: a workspace member, so its manifest must be present
+# for the workspace to resolve, even though it is never built for the release
+# binary (it is a dev-dependency only).
+COPY crates/hlctl-test-harness/Cargo.toml crates/hlctl-test-harness/Cargo.toml
 
 # Stub sources: lib crates need lib.rs; binary crates need main.rs; the deploy
 # crate has both a lib and a [[bin]], so both stubs are required.
@@ -44,14 +48,16 @@ RUN mkdir -p \
         crates/hlctl-deploy/src/bin \
         crates/hlctl-cli/src \
         crates/hlctl-mcp/src \
-        crates/hlctl-tui/src && \
+        crates/hlctl-tui/src \
+        crates/hlctl-test-harness/src && \
     echo 'pub fn _stub() {}' > crates/hlctl-core/src/lib.rs && \
     echo 'pub fn _stub() {}' > crates/hlctl-compose/src/lib.rs && \
     echo 'pub fn _stub() {}' > crates/hlctl-deploy/src/lib.rs && \
     echo 'fn main() {}' > crates/hlctl-deploy/src/bin/hlctl_deploy.rs && \
     echo 'fn main() {}' > crates/hlctl-cli/src/main.rs && \
     echo 'fn main() {}' > crates/hlctl-mcp/src/main.rs && \
-    echo 'pub fn _stub() {}' > crates/hlctl-tui/src/lib.rs
+    echo 'pub fn _stub() {}' > crates/hlctl-tui/src/lib.rs && \
+    echo 'pub fn _stub() {}' > crates/hlctl-test-harness/src/lib.rs
 
 # Also stub build.rs for hlctl-deploy so the dep build doesn't fail trying to
 # run the real build script (which calls `git rev-parse`).
