@@ -280,28 +280,47 @@ async fn get_registry_config_digest(
 
 // The registry-digest fetcher used by check_project takes an explicit
 // `image_refs` slice so ContainerCheck doesn't need to carry the image string.
+//
+// CM-6 fix: per-image manifest-inspect calls run concurrently via `join_all`
+// rather than sequentially.  Each `get_registry_config_digest` call can issue
+// 2–3 SSH round-trips; for a project with N unique images the sequential loop
+// paid N × (2–3) serial round-trips.  With `join_all` all images are inspected
+// in parallel — the latency is now max(per-image latency) rather than sum().
+//
+// Correctness: all futures share the same `runner` reference (not spawned, so
+// no `Send` bound is needed) and each produces an `(image, result)` pair.
+// The pairs are collected into the HashMap preserving every entry exactly once.
 async fn fetch_registry_digests_for(
     runner: &dyn SshRunner,
     host: &str,
     user: &str,
     image_refs: &[String],
 ) -> HashMap<String, std::result::Result<Option<String>, String>> {
-    let mut results = HashMap::new();
-    for image in image_refs {
-        if is_digest_pinned(image) {
-            continue;
-        }
-        let result = get_registry_config_digest(runner, host, user, image).await;
-        match result {
-            Ok(digest) => {
-                results.insert(image.clone(), Ok(digest));
-            }
-            Err(e) => {
-                results.insert(image.clone(), Err(e.to_string()));
-            }
-        }
-    }
-    results
+    use futures::future::join_all;
+
+    // Build one future per non-pinned image.  The futures borrow `runner`,
+    // `host`, and `user` directly (no `move`), which is fine because
+    // `join_all` drives them all within this async frame — no spawning.
+    let futures: Vec<_> = image_refs
+        .iter()
+        .filter(|img| !is_digest_pinned(img))
+        .map(|image| async move {
+            let result = get_registry_config_digest(runner, host, user, image).await;
+            (image.clone(), result)
+        })
+        .collect();
+
+    join_all(futures)
+        .await
+        .into_iter()
+        .map(|(image, result)| {
+            let mapped = match result {
+                Ok(digest) => Ok(digest),
+                Err(e) => Err(e.to_string()),
+            };
+            (image, mapped)
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -999,6 +1018,178 @@ mod tests {
             assert_eq!(res.as_ref().unwrap().len(), 1);
         }
     }
+
+    // -----------------------------------------------------------------------
+    // TG-5: check_targets mixed success + SSH error — per-target isolation
+    // -----------------------------------------------------------------------
+    /// One target succeeds, another fails with an SSH transport error.
+    /// The per-target results must be independent: the failure of target 2 must
+    /// not corrupt or abort target 1's result, and both slots must be populated.
+    #[tokio::test]
+    async fn check_targets_mixed_success_and_ssh_error() {
+        let ps_json =
+            r#"[{"Name":"web-1","Service":"web","State":"running","Image":"nginx:latest"}]"#;
+        let digest = "sha256:ok";
+
+        let t1 = ComposeTarget::new("node1", "app", "n1.lan", "deploy", "/opt/app/compose.yml");
+        let t2 = ComposeTarget::new(
+            "node2",
+            "broken",
+            "n2.lan",
+            "deploy",
+            "/opt/broken/compose.yml",
+        );
+
+        // target 1: normal 3-call sequence (ps + 2× inspect) → success
+        // target 2: ps call fails with SSH error → Err result
+        //
+        // MockSshRunner serves calls in FIFO order across all concurrent futures.
+        // Because check_targets drives both futures concurrently via join_all,
+        // we must supply enough responses for whichever interleaving occurs.
+        // To keep the mock deterministic we give target 1 its 3 responses first,
+        // then target 2's error.  In practice the join_all schedules them
+        // cooperatively on the single-threaded test runtime, so target 1's calls
+        // are issued first (it appears first in the Vec).
+        let mock = MockSshRunner::new(vec![
+            // target 1 — success
+            Ok(SshOutput::ok(ps_json)),
+            Ok(SshOutput::ok(digest)),
+            Ok(SshOutput::ok(digest)),
+            // target 2 — SSH error on ps
+            Err(SshError::RemoteExit {
+                node: "n2.lan".into(),
+                code: 255,
+                stderr: "Connection refused".into(),
+            }),
+        ]);
+
+        let runner: Arc<dyn SshRunner> = Arc::new(mock);
+        let results = check_targets(runner, vec![t1, t2], false).await;
+
+        assert_eq!(results.len(), 2, "must have one result per target");
+
+        // Target 1 must have succeeded with one ContainerCheck.
+        let r1 = &results[0];
+        assert!(
+            r1.is_ok(),
+            "target 1 (success) must not be an error; got: {:?}",
+            r1
+        );
+        assert_eq!(
+            r1.as_ref().unwrap().len(),
+            1,
+            "target 1 must have one container check"
+        );
+
+        // Target 2 must have returned an error (SSH failure on ps).
+        let r2 = &results[1];
+        assert!(
+            r2.is_err(),
+            "target 2 (ssh error) must return Err; got: {:?}",
+            r2
+        );
+        // The error from target 2 must be an SSH error, not a compose error.
+        match r2.as_ref().unwrap_err() {
+            HlError::Ssh(_) => {}
+            other => panic!("expected HlError::Ssh for target 2, got: {other:?}"),
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // CM-6: fetch_registry_digests_for — all digests collected for N images
+    // -----------------------------------------------------------------------
+    /// With multiple unique images, `fetch_registry_digests_for` (now concurrent)
+    /// must still collect all results correctly.  This test asserts correctness
+    /// of the result map with two images; the concurrency is structural (all
+    /// futures driven by `join_all` in a single task) and is verified by
+    /// asserting that BOTH results appear in the output regardless of scheduling
+    /// order.  The MockSshRunner is sequential so timing concurrency is not
+    /// observable, but the result-correctness invariant covers the CM-6 change.
+    #[tokio::test]
+    async fn fetch_registry_digests_concurrent_collects_all_images() {
+        let ps_json = r#"[
+            {"Name":"svc1-1","Service":"svc1","State":"running","Image":"nginx:latest"},
+            {"Name":"svc2-1","Service":"svc2","State":"running","Image":"redis:7"}
+        ]"#;
+        let local_digest_nginx = "sha256:nginxlocal";
+        let local_digest_redis = "sha256:redislocal";
+        let reg_digest_nginx = "sha256:nginxreg111";
+        let reg_digest_redis = "sha256:redisreg222";
+
+        let manifest_nginx =
+            format!(r#"{{"SchemaV2Manifest":{{"config":{{"digest":"{reg_digest_nginx}"}}}}}}"#);
+        let manifest_redis =
+            format!(r#"{{"SchemaV2Manifest":{{"config":{{"digest":"{reg_digest_redis}"}}}}}}"#);
+
+        // Call order:
+        //   1. docker compose ps
+        //   2. inspect .Image for svc1 container
+        //   3. inspect .Id  for nginx:latest
+        //   4. inspect .Image for svc2 container
+        //   5. inspect .Id  for redis:7
+        //   6. manifest inspect nginx:latest
+        //   7. manifest inspect redis:7
+        let mock = MockSshRunner::new(vec![
+            Ok(SshOutput::ok(ps_json)),
+            Ok(SshOutput::ok(local_digest_nginx)), // svc1 container digest
+            Ok(SshOutput::ok(local_digest_nginx)), // nginx local image id
+            Ok(SshOutput::ok(local_digest_redis)), // svc2 container digest
+            Ok(SshOutput::ok(local_digest_redis)), // redis local image id
+            Ok(SshOutput::ok(&manifest_nginx)),    // registry: nginx
+            Ok(SshOutput::ok(&manifest_redis)),    // registry: redis
+        ]);
+
+        let result = check_project(&mock, &target(), true).await.unwrap();
+        assert_eq!(result.len(), 2, "expected one check per service");
+
+        let nginx_check = result.iter().find(|c| c.service == "svc1").unwrap();
+        let redis_check = result.iter().find(|c| c.service == "svc2").unwrap();
+
+        // Both registry digests must be populated.
+        assert_eq!(
+            nginx_check.registry_digest.as_deref(),
+            Some(reg_digest_nginx),
+            "nginx registry_digest mismatch"
+        );
+        assert_eq!(
+            redis_check.registry_digest.as_deref(),
+            Some(reg_digest_redis),
+            "redis registry_digest mismatch"
+        );
+
+        // Both must show update_available (local != registry).
+        assert!(
+            nginx_check.update_available,
+            "nginx should have update_available=true"
+        );
+        assert!(
+            redis_check.update_available,
+            "redis should have update_available=true"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // TG-8 feasibility note: diamond discover→build→run integration test
+    // -----------------------------------------------------------------------
+    // A full end-to-end test combining `discover_projects_on_node` +
+    // `ProjectGraph::build` + `Scheduler::run` on a diamond topology (projects
+    // A and B both depend on C which owns a shared network) requires either:
+    //
+    //   (a) A real remote VM with Docker installed (the discovery SSH commands
+    //       parse actual docker-compose.yml files), or
+    //   (b) An extended MockSshRunner that emits realistic `docker compose ps`
+    //       and `find` stdout for a fake filesystem layout.
+    //
+    // The existing MockSshRunner (sequential response queue) can model the
+    // scheduler's SSH calls (compose ps, inspect, manifest) but cannot model
+    // the `find` + `test -d` + `cat docker-compose.yml` sequence that
+    // `discover_projects_on_node` issues, because those responses depend on
+    // a filesystem that does not exist in tests.
+    //
+    // Decision: do NOT fake it.  This integration scenario is recorded here
+    // as a comment and left for the integration test harness (which provisions
+    // a real or containerised Docker host).  The unit coverage of each module
+    // independently is comprehensive.
 
     // -----------------------------------------------------------------------
     // check_registry=true with a registry_digest matching local → no update

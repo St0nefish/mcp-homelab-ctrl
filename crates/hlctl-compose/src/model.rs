@@ -37,6 +37,18 @@ impl ComposeCmd {
         )
     }
     /// Ops that must run in REVERSE dependency order (stop order).
+    ///
+    /// `Rm` is intentionally excluded: `docker compose rm -f` only removes
+    /// **already-stopped** containers.  When services are stopped, there is no
+    /// live dependency relationship to honour — no consumer is holding a
+    /// connection to the owner, and no network/volume teardown is in progress.
+    /// Enforcing reverse-dep order for Rm would add latency with no safety gain.
+    ///
+    /// If `Rm` is invoked against running containers the underlying `docker
+    /// compose rm -f` will skip or error on them anyway (behaviour is Docker
+    /// version dependent), making dep ordering moot.  Users who need to bring
+    /// a running stack down before removing it should use `Down` or `Stop`
+    /// first, both of which DO enforce reverse-dep order.
     pub fn needs_reverse_deps(&self) -> bool {
         matches!(self, ComposeCmd::Stop | ComposeCmd::Down | ComposeCmd::Rmi)
     }
