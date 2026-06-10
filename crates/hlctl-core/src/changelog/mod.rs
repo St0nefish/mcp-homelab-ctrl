@@ -771,7 +771,10 @@ nodes:
         std::fs::create_dir_all(tmp.path().join("changes")).unwrap();
         let cfg = Config::with_data_root(tmp.path());
         let err = changelog_show(&cfg, "nonexistent").expect_err("should fail");
-        matches!(err, HlError::NotFound { .. });
+        assert!(
+            matches!(err, HlError::NotFound { .. }),
+            "expected NotFound, got: {err:?}"
+        );
     }
 
     // ── changelog_show path-traversal security tests (finding 2.12) ──────────
@@ -874,7 +877,10 @@ nodes:
 
         let cfg = Config::with_data_root(tmp.path());
         let err = changelog_show(&cfg, "jellyfin").expect_err("should fail");
-        matches!(err, HlError::Ambiguous { .. });
+        assert!(
+            matches!(err, HlError::Ambiguous { .. }),
+            "expected Ambiguous, got: {err:?}"
+        );
     }
 
     // ── changelog_validate tests ──────────────────────────────────────────────

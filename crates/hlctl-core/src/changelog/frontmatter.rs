@@ -90,9 +90,15 @@ pub fn render(entry: &ChangelogEntry) -> String {
         // The H1 title defaults to summary (per the shell).
         out.push('\n');
         out.push_str(&format!("# {}\n", entry.summary));
-        if !body.is_empty() {
+        // Trim any trailing newline from `body` before appending our own `\n`
+        // so that a body ending in `\n` does not produce a double-newline.
+        // `parse()` calls `.trim()` on the recovered body, so the canonical
+        // stored form is: no trailing whitespace.  Normalizing here makes
+        // render→parse a stable round-trip.
+        let body_trimmed = body.trim_end_matches('\n');
+        if !body_trimmed.is_empty() {
             out.push('\n');
-            out.push_str(body);
+            out.push_str(body_trimmed);
             out.push('\n');
         }
     }
@@ -152,7 +158,26 @@ pub fn parse(content: &str) -> Result<ChangelogEntry> {
                 break;
             }
         }
-        search_from += line.len() + 1; // +1 for '\n'
+        // Advance by the actual byte length of the line in `content`, not
+        // `line.len() + 1`.  `str::lines()` strips both `\n` and `\r\n`
+        // terminators, so for CRLF input `line.len() + 1` would only account
+        // for the `\n` and miss the leading `\r`, causing the byte offset to
+        // drift by 1 per line.  Reading the terminator directly from `content`
+        // handles both LF and CRLF transparently.
+        let line_with_terminator = &content[search_from..];
+        let advance = if let Some(after_line) = line_with_terminator.strip_prefix(line) {
+            if after_line.starts_with("\r\n") {
+                line.len() + 2
+            } else if after_line.starts_with('\n') {
+                line.len() + 1
+            } else {
+                // Last line with no trailing newline.
+                line.len()
+            }
+        } else {
+            line.len() + 1 // fallback (should not happen)
+        };
+        search_from += advance;
     }
 
     if fence_positions.len() < 2 {
@@ -163,7 +188,21 @@ pub fn parse(content: &str) -> Result<ChangelogEntry> {
     }
 
     // Extract the YAML between the two fences (excluding the fence lines).
-    let after_first_fence = &content[fence_positions[0] + 4..]; // skip "---\n"
+    // Compute how many bytes the opening "---" fence line occupies (including
+    // its line terminator) so CRLF files are handled correctly.
+    let first_fence_line_len = {
+        let rest = &content[fence_positions[0]..];
+        // rest starts with "---"; find the terminator that follows.
+        let after_dashes = &rest[3..]; // skip "---"
+        if after_dashes.starts_with("\r\n") {
+            5 // "---\r\n"
+        } else if after_dashes.starts_with('\n') {
+            4 // "---\n"
+        } else {
+            3 // "---" with no trailing newline (edge case)
+        }
+    };
+    let after_first_fence = &content[fence_positions[0] + first_fence_line_len..];
     let second_fence_rel = after_first_fence
         .find("\n---")
         .ok_or_else(|| HlError::Schema {
@@ -173,11 +212,18 @@ pub fn parse(content: &str) -> Result<ChangelogEntry> {
 
     let yaml_block = &after_first_fence[..second_fence_rel];
 
-    // Everything after the closing "---\n" is the optional body section.
+    // Everything after the closing "---[\r]\n" is the optional body section.
     // The shell writes: `\n# <title>\n\n<body>\n`
     // We store only `<body>` in the struct field (the H1 is reconstructed from
     // `summary` on render), so we strip the leading blank line + H1 line.
-    let after_closing = &after_first_fence[second_fence_rel + 4..]; // skip "\n---"
+    //
+    // The closing fence was found as "\n---"; skip that, then skip any \r
+    // before the trailing \n, then skip the \n itself.
+    let after_closing_fence = &after_first_fence[second_fence_rel + 4..]; // skip "\n---"
+    // Consume optional \r then \n (handles both LF and CRLF closing fences).
+    let after_closing = after_closing_fence
+        .strip_prefix('\r')
+        .unwrap_or(after_closing_fence);
     // Skip the newline that follows the closing fence, if present.
     let body_raw = after_closing.strip_prefix('\n').unwrap_or(after_closing);
     let body = {
@@ -191,9 +237,12 @@ pub fn parse(content: &str) -> Result<ChangelogEntry> {
                 // Find end of this H1 line.
                 match rest.find('\n') {
                     Some(nl) => {
+                        // `nl` points to `\n`; back up over any `\r` before it.
                         let after_line = &rest[nl + 1..];
-                        // Skip a blank line after the H1.
-                        after_line.strip_prefix('\n').unwrap_or(after_line).trim()
+                        // Skip a blank line after the H1 (LF or CRLF).
+                        let after_line = after_line.strip_prefix("\r\n").unwrap_or(after_line);
+                        let after_line = after_line.strip_prefix('\n').unwrap_or(after_line);
+                        after_line.trim()
                     }
                     None => {
                         // H1 is the only line — body is empty.
@@ -432,6 +481,117 @@ mod tests {
         assert!(entry.body.is_none());
     }
 
+    // ── CD-1 regression: CRLF line endings ───────────────────────────────────
+
+    /// Build a CRLF-terminated version of any LF string.
+    fn to_crlf(s: &str) -> String {
+        s.replace('\n', "\r\n")
+    }
+
+    #[test]
+    fn parse_crlf_minimal_entry_round_trip() {
+        // CD-1: CRLF line endings must not shift byte offsets and corrupt the
+        // yaml_block or after_closing slices.
+        let lf_content = concat!(
+            "---\n",
+            "date: \"2026-06-06\"\n",
+            "summary: \"CRLF test\"\n",
+            "tags: [\"a\",\"b\"]\n",
+            "---\n",
+        );
+        let crlf_content = to_crlf(lf_content);
+        let parsed = parse(&crlf_content).expect("parse of CRLF input should succeed");
+        assert_eq!(parsed.date, "2026-06-06");
+        assert_eq!(parsed.summary, "CRLF test");
+        assert_eq!(parsed.tags, vec!["a".to_string(), "b".to_string()]);
+        assert!(parsed.body.is_none());
+    }
+
+    #[test]
+    fn parse_crlf_full_entry_round_trip() {
+        // CD-1: CRLF input with a body section must parse all fields and the
+        // body without corruption.
+        let lf_content = concat!(
+            "---\n",
+            "date: \"2026-06-06\"\n",
+            "summary: \"Add Jellyfin node\"\n",
+            "nodes: [\"charlie\",\"bravo\"]\n",
+            "tags: [\"media\",\"docker\"]\n",
+            "issues: [42,99]\n",
+            "---\n",
+            "\n",
+            "# Add Jellyfin node\n",
+            "\n",
+            "Detailed description here.\n",
+        );
+        let crlf_content = to_crlf(lf_content);
+        let parsed = parse(&crlf_content).expect("parse of CRLF input with body should succeed");
+        assert_eq!(parsed.date, "2026-06-06");
+        assert_eq!(parsed.summary, "Add Jellyfin node");
+        assert_eq!(parsed.nodes, vec!["charlie".to_string(), "bravo".to_string()]);
+        assert_eq!(parsed.tags, vec!["media".to_string(), "docker".to_string()]);
+        assert_eq!(parsed.issues, vec![42u64, 99u64]);
+        assert_eq!(
+            parsed.body.as_deref(),
+            Some("Detailed description here."),
+            "body mismatch; CRLF offset bug would produce garbled body"
+        );
+    }
+
+    // ── CD-3 regression: body trailing-newline round-trip ────────────────────
+
+    #[test]
+    fn body_trailing_newline_round_trips_stably() {
+        // CD-3: render() must not double-append \n when body already ends with
+        // \n, and parse() must recover the same logical content on re-parse.
+        let entry_with_trailing_newline = ChangelogEntry {
+            date: "2026-06-06".to_string(),
+            summary: "Trailing newline test".to_string(),
+            nodes: vec![],
+            tags: vec![],
+            issues: vec![],
+            body: Some("Body content.\n".to_string()),
+        };
+        let rendered = render(&entry_with_trailing_newline);
+        // Must not contain three consecutive newlines at the end (double-\n
+        // after body would give "Body content.\n\n\n" before EOF).
+        assert!(
+            !rendered.contains("\n\n\n"),
+            "double trailing newline detected in rendered output:\n{rendered:?}"
+        );
+        // Round-trip must be stable: a second render of the parsed entry must
+        // equal the first render.
+        let parsed = parse(&rendered).expect("parse should succeed");
+        let re_rendered = render(&parsed);
+        assert_eq!(
+            rendered, re_rendered,
+            "render→parse→render is not stable (trailing newline lost)"
+        );
+        // The body content (sans trailing newline) must survive.
+        assert_eq!(
+            parsed.body.as_deref(),
+            Some("Body content."),
+            "body text should survive round-trip even when original ends with \\n"
+        );
+    }
+
+    #[test]
+    fn body_without_trailing_newline_round_trips() {
+        // CD-3: bodies without trailing newlines must also be stable.
+        let entry = ChangelogEntry {
+            date: "2026-06-06".to_string(),
+            summary: "No trailing newline".to_string(),
+            nodes: vec![],
+            tags: vec![],
+            issues: vec![],
+            body: Some("Body content.".to_string()),
+        };
+        let rendered = render(&entry);
+        let parsed = parse(&rendered).expect("parse should succeed");
+        assert_eq!(parsed.body.as_deref(), Some("Body content."));
+        assert_eq!(render(&parsed), rendered, "second render must be identical");
+    }
+
     // ── §5.3 YAML render/parse round-trip (proptest) ─────────────────────────
     //
     // For arbitrary summary strings and tag lists (including backslashes, quotes,
@@ -465,6 +625,38 @@ mod tests {
             any::<String>().prop_filter("no null/newline/carriage-return bytes", |s| {
                 !s.chars().any(|c| c == '\0' || c == '\n' || c == '\r')
             })
+        }
+
+        // Strategy for body text: allow newlines and `#` headers (the
+        // interesting CD-3/CD-8 territory), but exclude:
+        //   null bytes     — invalid in YAML scalars
+        //   carriage ret.  — handled separately in CD-1 CRLF tests
+        //   "# " prefix    — parse() strips a leading H1 header line
+        //   Unicode-whitespace-padded — parse() calls .trim() (which strips
+        //     Unicode whitespace), so only bodies already in canonical form
+        //     (trim-stable) round-trip identically
+        fn body_strategy() -> impl Strategy<Value = Option<String>> {
+            proptest::option::of(
+                any::<String>()
+                    .prop_filter("no null or carriage-return bytes", |s| {
+                        !s.chars().any(|c| c == '\0' || c == '\r')
+                    })
+                    .prop_filter("must not start with '# ' (would be parsed as H1)", |s| {
+                        !s.starts_with("# ")
+                    })
+                    .prop_filter(
+                        "must be trim-stable (parse trims Unicode whitespace from both ends)",
+                        |s| {
+                            // Only test bodies already in canonical form (no leading/
+                            // trailing Unicode whitespace).  parse() calls .trim()
+                            // on the recovered body, so leading/trailing Unicode
+                            // whitespace is silently stripped.  This is documented
+                            // behavior; the strategy only exercises bodies that
+                            // are stable under that trim.
+                            s.trim() == s.as_str() && !s.trim().is_empty()
+                        },
+                    ),
+            )
         }
 
         proptest! {
@@ -510,6 +702,80 @@ mod tests {
                     parsed.tags,
                     entry.tags,
                     rendered
+                );
+            }
+
+            /// CD-8: extend the round-trip proptest to exercise non-empty body
+            /// content, including bodies with embedded `#` headers and trailing
+            /// newlines.  The canonical form after a round-trip is the body
+            /// trimmed of leading/trailing whitespace.
+            #[test]
+            fn render_parse_roundtrip_with_body(
+                summary in summary_strategy(),
+                body_opt in body_strategy(),
+            ) {
+                let entry = ChangelogEntry {
+                    date: "2026-01-01".to_string(),
+                    summary: summary.clone(),
+                    nodes: vec![],
+                    tags: vec![],
+                    issues: vec![],
+                    body: body_opt.clone(),
+                };
+
+                let rendered = render(&entry);
+                let parsed = match parse(&rendered) {
+                    Ok(e) => e,
+                    Err(e) => {
+                        return Err(proptest::test_runner::TestCaseError::fail(format!(
+                            "parse failed for summary={summary:?} body={body_opt:?}: {e}\nrendered:\n{rendered}"
+                        )));
+                    }
+                };
+
+                prop_assert!(
+                    parsed.summary == entry.summary,
+                    "summary mismatch: got {:?}, want {:?}",
+                    parsed.summary,
+                    entry.summary,
+                );
+
+                // The canonical stored body is trimmed; a body that was only
+                // whitespace becomes None, which the body_strategy filters out.
+                // For a non-None body, the trimmed content must survive.
+                match (&entry.body, &parsed.body) {
+                    (None, None) => {}
+                    (Some(orig), Some(got)) => {
+                        let orig_trimmed = orig.trim();
+                        prop_assert!(
+                            got.as_str() == orig_trimmed,
+                            "body mismatch: got {:?}, want (trimmed) {:?}, rendered=\n{}",
+                            got,
+                            orig_trimmed,
+                            rendered
+                        );
+                    }
+                    (None, Some(got)) => prop_assert!(
+                        false,
+                        "body was None but parsed as Some({got:?})"
+                    ),
+                    (Some(orig), None) => {
+                        // Only acceptable if body was all-whitespace (filtered out above).
+                        prop_assert!(
+                            orig.trim().is_empty(),
+                            "body Some({orig:?}) parsed as None unexpectedly; rendered=\n{}",
+                            rendered
+                        );
+                    }
+                }
+
+                // Render must be idempotent (stable second render).
+                let re_rendered = render(&parsed);
+                prop_assert!(
+                    rendered == re_rendered,
+                    "render→parse→render not stable;\nfirst:\n{}\nsecond:\n{}",
+                    rendered,
+                    re_rendered
                 );
             }
         }

@@ -2,12 +2,18 @@
 //!
 //! Ports `cmd_changelog validate` from `hl-changelog.sh` (~lines 470-531).
 
+use std::sync::LazyLock;
+
 use regex::Regex;
 
 use crate::error::{HlError, Result};
 use crate::inventory::Inventory;
 
 use super::frontmatter::ChangelogEntry;
+
+/// Regex that validates `YYYY-MM-DD` date format — compiled once.
+static DATE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\d{4}-\d{2}-\d{2}$").expect("static regex is valid"));
 
 /// Validate a [`ChangelogEntry`] against the schema and the node inventory.
 ///
@@ -17,8 +23,7 @@ use super::frontmatter::ChangelogEntry;
 /// - `UnknownNode { node }` — a node in `entry.nodes` is not in the inventory.
 pub fn validate_entry(entry: &ChangelogEntry, inv: &Inventory) -> Result<()> {
     // Validate date format.
-    let date_re = Regex::new(r"^\d{4}-\d{2}-\d{2}$").expect("static regex is valid");
-    if !date_re.is_match(&entry.date) {
+    if !DATE_RE.is_match(&entry.date) {
         return Err(HlError::Schema {
             field: "date".to_string(),
             message: format!("must match YYYY-MM-DD (got {:?})", entry.date),

@@ -4,8 +4,17 @@
 //! `hl-changelog.sh`.
 
 use std::collections::HashSet;
+use std::sync::LazyLock;
 
 use regex::Regex;
+
+/// Regex that matches parenthetical groups `(...)` — compiled once.
+static PAREN_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\([^)]*\)").expect("static regex is valid"));
+
+/// Regex that matches runs of characters that are not `[a-z0-9]` — compiled once.
+static NON_ALNUM_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[^a-z0-9]+").expect("static regex is valid"));
 
 /// Derive a URL-safe slug from free text.
 ///
@@ -20,15 +29,13 @@ use regex::Regex;
 /// Returns `"entry"` when the result would otherwise be empty.
 pub fn derive_slug(summary: &str) -> String {
     // Step 1: strip parenthetical groups.
-    let paren_re = Regex::new(r"\([^)]*\)").expect("static regex is valid");
-    let s = paren_re.replace_all(summary, "");
+    let s = PAREN_RE.replace_all(summary, "");
 
     // Step 2: lowercase.
     let s = s.to_lowercase();
 
     // Step 3: replace runs of non-[a-z0-9] with '-'.
-    let non_alnum_re = Regex::new(r"[^a-z0-9]+").expect("static regex is valid");
-    let s = non_alnum_re.replace_all(&s, "-");
+    let s = NON_ALNUM_RE.replace_all(&s, "-");
 
     // Step 4: trim leading/trailing '-'.
     let s = s.trim_matches('-').to_string();
