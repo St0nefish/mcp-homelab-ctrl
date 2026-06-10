@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "enabled": true,
+  "pull": false,
+  "path": "/tmp/test-deploy/healthcheck-cmd-container-timeout",
+  "priority": 10,
+  "directories": {
+    "paths": [
+      {
+        "path": "/tmp/test-deploy/healthcheck-cmd-container-timeout",
+        "owner": "deploy",
+        "group": "deploy"
+      }
+    ]
+  },
+  "healthcheck": {
+    "type": "command-container",
+    "service": "app",
+    "command": "exit 1",
+    "timeout": 5,
+    "retries": 2,
+    "interval": 1,
+    "start_period": 0
+  }
+}

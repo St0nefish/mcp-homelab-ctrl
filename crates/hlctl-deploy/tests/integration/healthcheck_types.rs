@@ -308,6 +308,120 @@ fn test_command_container_healthcheck_with_timeout_config_succeeds_when_app_heal
 // Per-service healthchecks list tests
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// Command-container healthcheck failure / timeout tests
+// ---------------------------------------------------------------------------
+
+/// test_command_container_healthcheck_timeout_fires: the command-container
+/// healthcheck failure/timeout path causes the deployer to exit non-zero and
+/// emit a message indicating the healthcheck failed or timed out.
+///
+/// ## Coverage gap filled
+///
+/// The other command-container tests (`test_command_container_healthcheck_success`,
+/// `test_command_container_healthcheck_with_timeout_config_succeeds_when_app_healthy`)
+/// exercise only the SUCCESS path.  This test exercises the FAILURE path, matching
+/// the pattern of `test_sidecar_healthcheck_detects_failure` for the sidecar type.
+///
+/// ## Fixture design
+///
+/// `error-scenarios/nodes/vm-node/healthcheck-cmd-container-timeout/deploy.json`:
+///   - `type: "command-container"`, `service: "app"`, `command: "exit 1"`
+///   - `timeout: 5`, `retries: 2`, `interval: 1`, `start_period: 0`
+///
+/// The container (`docker-compose.yml`) runs `alpine:3.21` with `tail -f /dev/null`.
+/// The healthcheck command `exit 1` always returns non-zero, so after 2 retries
+/// (or the 5-second timeout) the deployer declares failure.
+///
+/// ## Assertions
+///
+/// - Deployer exits non-zero.
+/// - Output mentions "healthcheck" (confirms the healthcheck ran).
+/// - Output mentions "failed", "unhealthy", or "timeout" (confirms failure detected).
+/// - Output mentions "Running healthcheck in container service" (the log_step line
+///   from `command_container_hc.rs`, confirming the command-container branch ran).
+#[test]
+#[ignore]
+#[serial(dir)]
+fn test_command_container_healthcheck_timeout_fires() {
+    let vm = crate::common::vm::vm_node();
+    let _dir = DirBase::new(vm, "/tmp/test-deploy");
+
+    // Clean up any previous container from this project.
+    ssh(
+        vm,
+        "docker rm -f healthcheck-cmd-container-timeout-app 2>/dev/null || true",
+    );
+
+    let report_dir = "/tmp/hc-report-cmd-container-timeout";
+    let out = DeployOutput::from_output(run_deploy_project_fixture(
+        "error-scenarios",
+        vm,
+        "vm-node",
+        "healthcheck-cmd-container-timeout",
+        &["--report-dir", report_dir],
+    ));
+
+    // Deployer must exit non-zero when the command-container healthcheck fails.
+    assert!(
+        out.status != 0,
+        "Deploy should exit non-zero when command-container healthcheck fails\n\
+         stdout: {}\nstderr: {}",
+        out.stdout,
+        out.stderr
+    );
+
+    let combined = out.combined_lower();
+
+    // The command-container healthcheck runner emits this log_step line before
+    // running any probes.  Its presence proves the command-container branch ran,
+    // not a sidecar or docker healthcheck.
+    assert!(
+        combined.contains("running healthcheck in container service"),
+        "Output must mention 'Running healthcheck in container service' to confirm \
+         the command-container healthcheck branch executed.\noutput: {}{}",
+        out.stdout,
+        out.stderr
+    );
+
+    // The healthcheck must have been detected as failed/unhealthy/timed-out.
+    assert!(
+        combined.contains("failed")
+            || combined.contains("unhealthy")
+            || combined.contains("timeout")
+            || combined.contains("timed out"),
+        "Output must indicate healthcheck failure or timeout.\noutput: {}{}",
+        out.stdout,
+        out.stderr
+    );
+
+    // Verify the deploy report was written and records overall_passed=false.
+    let report_json = read_deployer_file(Path::new(&format!("{report_dir}/latest.json")))
+        .expect("failed deploy must still write latest.json to the report dir");
+    assert!(
+        report_json.contains("\"overall_passed\": false"),
+        "failed deploy report must be overall_passed=false\njson: {report_json}"
+    );
+    assert!(
+        report_json.contains("\"passed\": false"),
+        "report must record at least one failed check\njson: {report_json}"
+    );
+
+    // Verify the HTML report exists and contains FAILED.
+    let report_html = read_deployer_file(Path::new(&format!("{report_dir}/latest.html")))
+        .expect("failed deploy must still write latest.html to the report dir");
+    assert!(
+        report_html.contains("FAILED"),
+        "HTML report must show a FAILED badge for an unhealthy deploy"
+    );
+
+    eprintln!(
+        "test_command_container_healthcheck_timeout_fires: \
+         command-container failure path verified (status={})",
+        out.status
+    );
+}
+
 /// test_healthchecks_list_per_service: a `healthchecks` list with two services
 /// (web + cache) and three total entries all pass, demonstrating AND-aggregation
 /// and per-service scoping of the healthchecks list form.

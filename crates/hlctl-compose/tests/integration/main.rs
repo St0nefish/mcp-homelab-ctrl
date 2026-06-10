@@ -26,7 +26,7 @@ pub mod common {
     pub use hlctl_test_harness::{compose, ssh, vm};
 }
 
-mod dispatch;
 mod discovery;
+mod dispatch;
 mod scheduler;
 mod smoke;

@@ -1,0 +1,16 @@
+# Container for the command-container healthcheck timeout/failure test.
+# The app container runs indefinitely; the deploy.json healthcheck uses
+# type: "command-container" with command "exit 1" (always fails) and a
+# short timeout (5s) so the deployer quickly detects failure without
+# waiting for the Docker healthcheck interval loop.
+
+services:
+  app:
+    image: alpine:3.21
+    container_name: healthcheck-cmd-container-timeout-app
+    restart: unless-stopped
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        echo "healthcheck-cmd-container-timeout app running (command-container hc will fail)"
+        tail -f /dev/null

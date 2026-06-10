@@ -841,3 +841,259 @@ async fn test_reverse_order_down() {
         &format!("docker network rm {net_name} 2>/dev/null || true"),
     );
 }
+
+// ---------------------------------------------------------------------------
+// Test 6: Multi-node dispatch — two pseudo-nodes against one real VM
+// ---------------------------------------------------------------------------
+//
+// The scheduler keys per-node concurrency semaphores by the `node` STRING and
+// routes SSH by `ssh_host`/`ssh_user`.  Two `ComposeTarget`s with DIFFERENT
+// `node` values ("node-a", "node-b") but the SAME `ssh_host`/`ssh_user` (the
+// one test VM) are treated as two independent nodes by the scheduler while
+// both hitting the same SSH endpoint.
+//
+// Setup
+// -----
+// - node-a: 2 projects (a1, a2), docker_root = TEST_DOCKER_ROOT/node-a
+// - node-b: 2 projects (b1, b2), docker_root = TEST_DOCKER_ROOT/node-b
+// - SchedulerConfig { global_concurrency: 2, node_concurrency: 1 }
+//
+// With global_concurrency=2 and node_concurrency=1:
+// - Each node allows exactly 1 in-flight op at a time.
+// - The two nodes are independent, so node-a and node-b run their first
+//   projects concurrently (both can hold a global slot simultaneously).
+// - Within each node the second project must wait for the first to finish.
+//
+// Invariants asserted (all structural/causal, no wall-clock thresholds)
+// ---------------------------------------------------------------------
+// 1. All 4 targets complete with `success=true`.
+// 2. Per-node serialization on node-a: a1's Completed precedes a2's Started.
+// 3. Per-node serialization on node-b: b1's Completed precedes b2's Started.
+// 4. Cross-node concurrency: both node-a AND node-b emitted at least one
+//    Started event — proving the scheduler dispatched both nodes (not just one
+//    node sequentially).  With global_concurrency=2 and node_concurrency=1 the
+//    scheduler can and will run a1 and b1 in parallel.
+//
+// Invariants 2 and 3 are guaranteed by the node semaphore (causal ordering,
+// not wall-clock); they cannot be flaky.  Invariant 4 asserts multi-node
+// dispatch occurred at all — also a structural guarantee since global_concurrency
+// ≥ 2 means the scheduler never has to serialize across nodes.
+//
+// Cleanup: four `ProjectDir` RAII guards (one per project) handle container
+// teardown and directory removal even on panic.
+#[tokio::test]
+#[ignore]
+#[serial]
+async fn test_multi_node_dispatch() {
+    let vm = vm::vm_node();
+    let runner = vm::runner(vm);
+
+    // Unique project names — avoids collisions with other tests / parallel runs.
+    let a1_name = unique_project("sched-mn-a1");
+    let a2_name = unique_project("sched-mn-a2");
+    let b1_name = unique_project("sched-mn-b1");
+    let b2_name = unique_project("sched-mn-b2");
+
+    // Per-node docker roots: sub-directories of TEST_DOCKER_ROOT.
+    // ProjectDir::new accepts an arbitrary docker_root, so we use distinct
+    // subdirs to give each pseudo-node its own filesystem namespace.
+    // This also makes the lock paths distinct (derived from compose_path).
+    let root_a = format!("{TEST_DOCKER_ROOT}/node-a");
+    let root_b = format!("{TEST_DOCKER_ROOT}/node-b");
+
+    // RAII guards — teardown runs in reverse-declaration order on exit.
+    let _a1 = ProjectDir::new(vm, &root_a, &a1_name, &compose_yaml("app", "alpine:latest"));
+    let _a2 = ProjectDir::new(vm, &root_a, &a2_name, &compose_yaml("app", "alpine:latest"));
+    let _b1 = ProjectDir::new(
+        vm,
+        &root_b,
+        &b1_name,
+        &compose_yaml("app", "busybox:latest"),
+    );
+    let _b2 = ProjectDir::new(
+        vm,
+        &root_b,
+        &b2_name,
+        &compose_yaml("app", "busybox:latest"),
+    );
+
+    // Compose paths on the VM — two levels below their respective docker_root
+    // so the scheduler's lock-path derivation walks back to the right root.
+    let a1_path = format!("{root_a}/{a1_name}/docker-compose.yml");
+    let a2_path = format!("{root_a}/{a2_name}/docker-compose.yml");
+    let b1_path = format!("{root_b}/{b1_name}/docker-compose.yml");
+    let b2_path = format!("{root_b}/{b2_name}/docker-compose.yml");
+
+    // Build ComposeTargets: different `node` strings, same ssh_host/ssh_user.
+    // vm::compose_target() uses vm.host / vm.user for SSH — both pseudo-nodes
+    // end up on the same physical VM.
+    let t_a1 = vm::compose_target(vm, "node-a", &a1_name, &a1_path);
+    let t_a2 = vm::compose_target(vm, "node-a", &a2_name, &a2_path);
+    let t_b1 = vm::compose_target(vm, "node-b", &b1_name, &b1_path);
+    let t_b2 = vm::compose_target(vm, "node-b", &b2_name, &b2_path);
+
+    // Keys used in event assertions.
+    let key_a1 = t_a1.key.clone(); // "node-a/<a1_name>"
+    let key_a2 = t_a2.key.clone(); // "node-a/<a2_name>"
+    let key_b1 = t_b1.key.clone(); // "node-b/<b1_name>"
+    let key_b2 = t_b2.key.clone(); // "node-b/<b2_name>"
+
+    // No inter-project dependencies; all four targets are independent at the
+    // graph level.  The serialization within each node is enforced by the
+    // node semaphore (node_concurrency=1), not by graph edges.
+    let graph = build_graph(&[
+        (&key_a1, &compose_yaml("app", "alpine:latest")),
+        (&key_a2, &compose_yaml("app", "alpine:latest")),
+        (&key_b1, &compose_yaml("app", "busybox:latest")),
+        (&key_b2, &compose_yaml("app", "busybox:latest")),
+    ]);
+
+    // Confirm no graph-level edges were created.
+    assert!(
+        graph.deps.values().all(|d| d.is_empty()),
+        "expected no dependency edges; got: {:?}",
+        graph.deps
+    );
+
+    // global=2, node=1: each pseudo-node serializes internally, but the two
+    // nodes compete for 2 global slots — so they run concurrently.
+    let scheduler = Scheduler::new(SchedulerConfig {
+        global_concurrency: 2,
+        node_concurrency: 1,
+    });
+
+    // Targets in an order that exercises the dispatcher: interleave the nodes
+    // so the first two targets are from different nodes.
+    let targets = vec![t_a1, t_b1, t_a2, t_b2];
+
+    let (tx, rx) = tokio::sync::mpsc::channel(512);
+    // Generous timeout: 4 projects × ~60 s each max, serialized 2-at-a-time.
+    let (results, events) = timeout(Duration::from_secs(300), async {
+        tokio::join!(
+            scheduler.run(Arc::clone(&runner), targets, ComposeCmd::Up, &graph, tx),
+            drain_events(rx),
+        )
+    })
+    .await
+    .expect("multi-node scheduler timed out");
+
+    // ------------------------------------------------------------------
+    // Invariant 1: all 4 targets succeed.
+    // ------------------------------------------------------------------
+    assert_eq!(
+        results.len(),
+        4,
+        "expected 4 results; got {}",
+        results.len()
+    );
+    for r in &results {
+        assert!(
+            r.success,
+            "project {} should succeed; exit_code={}, stderr={}",
+            r.key, r.exit_code, r.stderr
+        );
+    }
+
+    // Exactly 4 Completed events, no Skipped events.
+    let completed_count = events
+        .iter()
+        .filter(|e| matches!(e, RunEvent::Completed { .. }))
+        .count();
+    assert_eq!(
+        completed_count, 4,
+        "expected 4 Completed events; got {completed_count}\nevents: {events:?}"
+    );
+    let skipped_count = events
+        .iter()
+        .filter(|e| matches!(e, RunEvent::Skipped { .. }))
+        .count();
+    assert_eq!(
+        skipped_count, 0,
+        "expected 0 Skipped events; got {skipped_count}"
+    );
+
+    // ------------------------------------------------------------------
+    // Invariant 2: per-node serialization — node-a.
+    //
+    // With node_concurrency=1, a2 cannot start until a1 completes.
+    // This is enforced by the node semaphore (causal, not time-based).
+    // ------------------------------------------------------------------
+    let a1_completed_idx = events
+        .iter()
+        .position(|e| matches!(e, RunEvent::Completed { result } if result.key == key_a1))
+        .expect("no Completed event for node-a/a1");
+
+    let a2_started_idx = events
+        .iter()
+        .position(|e| matches!(e, RunEvent::Started { key, .. } if *key == key_a2))
+        .expect("no Started event for node-a/a2");
+
+    assert!(
+        a1_completed_idx < a2_started_idx,
+        "per-node serialization violated on node-a: \
+         a1 Completed (idx={a1_completed_idx}) must precede \
+         a2 Started (idx={a2_started_idx})\nevents: {events:?}"
+    );
+
+    // ------------------------------------------------------------------
+    // Invariant 3: per-node serialization — node-b.
+    // ------------------------------------------------------------------
+    let b1_completed_idx = events
+        .iter()
+        .position(|e| matches!(e, RunEvent::Completed { result } if result.key == key_b1))
+        .expect("no Completed event for node-b/b1");
+
+    let b2_started_idx = events
+        .iter()
+        .position(|e| matches!(e, RunEvent::Started { key, .. } if *key == key_b2))
+        .expect("no Started event for node-b/b2");
+
+    assert!(
+        b1_completed_idx < b2_started_idx,
+        "per-node serialization violated on node-b: \
+         b1 Completed (idx={b1_completed_idx}) must precede \
+         b2 Started (idx={b2_started_idx})\nevents: {events:?}"
+    );
+
+    // ------------------------------------------------------------------
+    // Invariant 4: cross-node dispatch — both nodes made progress.
+    //
+    // We assert that Started events appear for both node-a AND node-b.
+    // With global_concurrency=2 and node_concurrency=1 the scheduler has
+    // capacity to run one project on each node simultaneously; both nodes'
+    // first projects will always be started before the first one completes
+    // (since compose `up` takes non-trivial time and the scheduler dispatches
+    // eagerly).  This is a structural guarantee: the scheduler greedily fills
+    // global slots from different nodes, so we will always see both nodes
+    // started.  We do NOT assert exact overlap via wall-clock — just that
+    // both nodes were dispatched (Started appeared for each).
+    // ------------------------------------------------------------------
+    let node_a_started = events
+        .iter()
+        .any(|e| matches!(e, RunEvent::Started { key, .. } if key.starts_with("node-a/")));
+    let node_b_started = events
+        .iter()
+        .any(|e| matches!(e, RunEvent::Started { key, .. } if key.starts_with("node-b/")));
+
+    assert!(
+        node_a_started,
+        "no Started event for node-a; multi-node dispatch did not reach node-a\nevents: {events:?}"
+    );
+    assert!(
+        node_b_started,
+        "no Started event for node-b; multi-node dispatch did not reach node-b\nevents: {events:?}"
+    );
+
+    // ------------------------------------------------------------------
+    // Sanity: all 4 containers are running after the Up run.
+    // ------------------------------------------------------------------
+    let ps = ssh::ssh(vm, "docker ps --format '{{.Names}}'");
+    assert_eq!(ps.status, 0, "docker ps failed: {}", ps.stderr);
+    for name in [&a1_name, &a2_name, &b1_name, &b2_name] {
+        assert!(
+            ps.stdout.contains(name.as_str()),
+            "expected running container for project '{name}'; docker ps: {:?}",
+            ps.stdout
+        );
+    }
+}

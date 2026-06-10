@@ -252,6 +252,316 @@ fn test_compose_restart_e2e() {
 }
 
 // ---------------------------------------------------------------------------
+// E2E test: successful up
+// ---------------------------------------------------------------------------
+
+/// Full end-to-end test: deploy → ensure down → MCP up → verify container running.
+///
+/// `up` is a Window-class op that also requires a `reason`.
+///
+/// Requires `VM_GUEST_ADDR`, `VM_GUEST_PORT`, `VM_GUEST_USER`, `VM_GUEST_SSH_KEY`.
+#[test]
+#[ignore]
+#[serial(vm)]
+fn test_compose_up_e2e() {
+    let vm = crate::common::vm::vm_node();
+
+    // Clean up any leftover state.
+    cleanup_mcp_testapp(vm);
+
+    // Step 1: deploy the fixture (deploy brings the container up).
+    deploy_mcp_testapp(vm);
+
+    // Bring the container down so we have something to "up".
+    let down = ssh(
+        vm,
+        &format!("cd {DEPLOY_PATH} && docker compose down --timeout 10"),
+    );
+    assert!(
+        down.status == 0,
+        "pre-test docker compose down failed: {}",
+        down.stderr
+    );
+
+    // Confirm the container is NOT running before we call MCP up.
+    let absent = ssh(
+        vm,
+        &format!("docker ps --filter name={CONTAINER_NAME} --format '{{{{.Names}}}}'"),
+    );
+    assert!(
+        !absent.stdout.contains(CONTAINER_NAME),
+        "Container {CONTAINER_NAME} should be stopped before the up test, but docker ps shows: {}",
+        absent.stdout
+    );
+    eprintln!("[test] container confirmed stopped before up");
+
+    // Step 2: start hlctl-mcp pointed at a temp inventory.
+    let tmp = TempDir::new().expect("failed to create temp dir");
+    let server = start_server_for_vm(&tmp, vm, NODE_NAME, DOCKER_ROOT);
+    let client = McpClient::new(&server.base_url);
+
+    let session_id = client.initialize();
+    eprintln!("[test] session_id: {session_id}");
+
+    // Step 3: mint a fresh OTP and call homelab_compose up.
+    let otp = mint_otp();
+    let response = client.call_tool(
+        "homelab_compose",
+        json!({
+            "service": SERVICE_NAME,
+            "node": NODE_NAME,
+            "operation": "up",
+            "otp": otp,
+            "reason": "integration test up"
+        }),
+        &session_id,
+    );
+
+    eprintln!("[test] tool response: {response:#}");
+
+    let result = McpClient::extract_tool_result(&response)
+        .expect("tool response did not contain parseable JSON content");
+
+    assert_eq!(
+        result.get("ok").and_then(|v| v.as_bool()),
+        Some(true),
+        "homelab_compose up must return ok:true; got: {result:#}"
+    );
+    assert_eq!(
+        result.get("operation").and_then(|v| v.as_str()),
+        Some("up"),
+        "operation field must be 'up'"
+    );
+    assert_eq!(
+        result.get("service").and_then(|v| v.as_str()),
+        Some(SERVICE_NAME),
+    );
+
+    // Step 4: SSH-verify the container is now running.
+    // Poll because docker compose up is async — the container may take a moment to appear.
+    let running = crate::common::ssh::poll_until(
+        vm,
+        &format!("docker ps --filter name={CONTAINER_NAME} --format '{{{{.Names}}}}'"),
+        |out| out.stdout.contains(CONTAINER_NAME),
+        30,
+    );
+    assert!(
+        running.stdout.contains(CONTAINER_NAME),
+        "Container {CONTAINER_NAME} must appear in `docker ps` after MCP up; got: {}",
+        running.stdout
+    );
+    eprintln!("[test] container confirmed running after up");
+
+    // Cleanup.
+    cleanup_mcp_testapp(vm);
+}
+
+// ---------------------------------------------------------------------------
+// E2E test: successful down
+// ---------------------------------------------------------------------------
+
+/// Full end-to-end test: deploy (container running) → MCP down → verify container stopped.
+///
+/// `down` is a Fresh-class op: it requires a valid OTP on every call (cannot
+/// ride an existing open window).  It also requires a `reason`.
+///
+/// Requires `VM_GUEST_ADDR`, `VM_GUEST_PORT`, `VM_GUEST_USER`, `VM_GUEST_SSH_KEY`.
+#[test]
+#[ignore]
+#[serial(vm)]
+fn test_compose_down_e2e() {
+    let vm = crate::common::vm::vm_node();
+
+    // Clean up any leftover state.
+    cleanup_mcp_testapp(vm);
+
+    // Step 1: deploy the fixture so the container is running.
+    deploy_mcp_testapp(vm);
+
+    // Confirm the container is running before the down call.
+    let running = ssh(
+        vm,
+        &format!("docker inspect -f '{{{{.State.Running}}}}' {CONTAINER_NAME}"),
+    );
+    assert!(
+        running.stdout.trim() == "true",
+        "Container {CONTAINER_NAME} is not running after deploy: {}",
+        running.stdout
+    );
+    eprintln!("[test] container confirmed running before down");
+
+    // Step 2: start hlctl-mcp pointed at a temp inventory.
+    let tmp = TempDir::new().expect("failed to create temp dir");
+    let server = start_server_for_vm(&tmp, vm, NODE_NAME, DOCKER_ROOT);
+    let client = McpClient::new(&server.base_url);
+
+    let session_id = client.initialize();
+    eprintln!("[test] session_id: {session_id}");
+
+    // Step 3: mint a fresh OTP and call homelab_compose down.
+    // `down` is OtpClass::Fresh — it requires an explicit OTP on every call.
+    let otp = mint_otp();
+    let response = client.call_tool(
+        "homelab_compose",
+        json!({
+            "service": SERVICE_NAME,
+            "node": NODE_NAME,
+            "operation": "down",
+            "otp": otp,
+            "reason": "integration test down"
+        }),
+        &session_id,
+    );
+
+    eprintln!("[test] tool response: {response:#}");
+
+    let result = McpClient::extract_tool_result(&response)
+        .expect("tool response did not contain parseable JSON content");
+
+    assert_eq!(
+        result.get("ok").and_then(|v| v.as_bool()),
+        Some(true),
+        "homelab_compose down must return ok:true; got: {result:#}"
+    );
+    assert_eq!(
+        result.get("operation").and_then(|v| v.as_str()),
+        Some("down"),
+        "operation field must be 'down'"
+    );
+    assert_eq!(
+        result.get("service").and_then(|v| v.as_str()),
+        Some(SERVICE_NAME),
+    );
+
+    // Step 4: SSH-verify the container is no longer in `docker ps` (running list).
+    // Poll to allow docker compose down to complete.
+    let stopped = crate::common::ssh::poll_until(
+        vm,
+        &format!("docker ps --filter name={CONTAINER_NAME} --format '{{{{.Names}}}}'"),
+        |out| !out.stdout.contains(CONTAINER_NAME),
+        30,
+    );
+    assert!(
+        !stopped.stdout.contains(CONTAINER_NAME),
+        "Container {CONTAINER_NAME} must NOT appear in `docker ps` after MCP down; got: {}",
+        stopped.stdout
+    );
+    eprintln!("[test] container confirmed absent from docker ps after down");
+
+    // Cleanup.
+    cleanup_mcp_testapp(vm);
+}
+
+// ---------------------------------------------------------------------------
+// E2E test: successful stop
+// ---------------------------------------------------------------------------
+
+/// Full end-to-end test: deploy (container running) → MCP stop → verify container stopped.
+///
+/// `stop` is a Window-class op.  Unlike `down`, it stops the container but does
+/// NOT remove it — the container remains in `docker ps -a` but not in `docker ps`.
+///
+/// Requires `VM_GUEST_ADDR`, `VM_GUEST_PORT`, `VM_GUEST_USER`, `VM_GUEST_SSH_KEY`.
+#[test]
+#[ignore]
+#[serial(vm)]
+fn test_compose_stop_e2e() {
+    let vm = crate::common::vm::vm_node();
+
+    // Clean up any leftover state.
+    cleanup_mcp_testapp(vm);
+
+    // Step 1: deploy the fixture so the container is running.
+    deploy_mcp_testapp(vm);
+
+    // Confirm the container is running before stop.
+    let running = ssh(
+        vm,
+        &format!("docker inspect -f '{{{{.State.Running}}}}' {CONTAINER_NAME}"),
+    );
+    assert!(
+        running.stdout.trim() == "true",
+        "Container {CONTAINER_NAME} is not running after deploy: {}",
+        running.stdout
+    );
+    eprintln!("[test] container confirmed running before stop");
+
+    // Step 2: start hlctl-mcp pointed at a temp inventory.
+    let tmp = TempDir::new().expect("failed to create temp dir");
+    let server = start_server_for_vm(&tmp, vm, NODE_NAME, DOCKER_ROOT);
+    let client = McpClient::new(&server.base_url);
+
+    let session_id = client.initialize();
+    eprintln!("[test] session_id: {session_id}");
+
+    // Step 3: mint a fresh OTP and call homelab_compose stop.
+    // `stop` is OtpClass::Window — a single OTP opens the window for this session.
+    let otp = mint_otp();
+    let response = client.call_tool(
+        "homelab_compose",
+        json!({
+            "service": SERVICE_NAME,
+            "node": NODE_NAME,
+            "operation": "stop",
+            "otp": otp,
+            "reason": "integration test stop"
+        }),
+        &session_id,
+    );
+
+    eprintln!("[test] tool response: {response:#}");
+
+    let result = McpClient::extract_tool_result(&response)
+        .expect("tool response did not contain parseable JSON content");
+
+    assert_eq!(
+        result.get("ok").and_then(|v| v.as_bool()),
+        Some(true),
+        "homelab_compose stop must return ok:true; got: {result:#}"
+    );
+    assert_eq!(
+        result.get("operation").and_then(|v| v.as_str()),
+        Some("stop"),
+        "operation field must be 'stop'"
+    );
+    assert_eq!(
+        result.get("service").and_then(|v| v.as_str()),
+        Some(SERVICE_NAME),
+    );
+
+    // Step 4a: SSH-verify the container does NOT appear in `docker ps` (running only).
+    // Poll to allow docker compose stop to complete.
+    let not_running = crate::common::ssh::poll_until(
+        vm,
+        &format!("docker ps --filter name={CONTAINER_NAME} --format '{{{{.Names}}}}'"),
+        |out| !out.stdout.contains(CONTAINER_NAME),
+        30,
+    );
+    assert!(
+        !not_running.stdout.contains(CONTAINER_NAME),
+        "Container {CONTAINER_NAME} must NOT appear in `docker ps` (running) after MCP stop; got: {}",
+        not_running.stdout
+    );
+    eprintln!("[test] container absent from running list after stop");
+
+    // Step 4b: container must still exist in `docker ps -a` (stopped, not removed).
+    let exists = ssh(
+        vm,
+        &format!("docker ps -a --filter name={CONTAINER_NAME} --format '{{{{.Names}}}}'"),
+    );
+    assert!(
+        exists.stdout.contains(CONTAINER_NAME),
+        "Container {CONTAINER_NAME} must still appear in `docker ps -a` after stop \
+         (stop does not remove the container); got: {}",
+        exists.stdout
+    );
+    eprintln!("[test] container still present in docker ps -a after stop (correct)");
+
+    // Cleanup.
+    cleanup_mcp_testapp(vm);
+}
+
+// ---------------------------------------------------------------------------
 // Negative gate: empty OTP returns write_locked
 // ---------------------------------------------------------------------------
 
