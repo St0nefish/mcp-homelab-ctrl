@@ -488,6 +488,13 @@ fn test_priority_ordering_respected() {
 ///    files (v1 = healthy nginx compose, v2 = broken healthcheck) are committed
 ///    in two separate commits.  HEAD is left at v2 (broken).
 ///
+///    The v1 compose and deploy.json are byte-for-byte copies of the proven
+///    `git-rollback` fixture that passes on the VM (same docker_root, same
+///    healthcheck, same volume+html structure).  The ONLY difference is the
+///    container name and host port, chosen to be distinct from
+///    `test_git_rollback_lifecycle` so both tests can run serially in the same
+///    `#[serial(dir)]` group without any naming collision.
+///
 /// 2. A wiremock server stands in for the Gitea API.  It responds to the exact
 ///    HTTP request `find_last_successful_sha_impl` makes:
 ///
@@ -495,7 +502,7 @@ fn test_priority_ordering_respected() {
 ///
 ///    The response body (Gitea API v1 shape):
 ///    ```json
-///    { "statuses": [{ "context": "deploy/vm-node/git-rollback-app",
+///    { "statuses": [{ "context": "deploy/vm-node/git-rollback-success-app",
 ///                     "state": "success",
 ///                     "description": "deployed ok",
 ///                     "target_url": null }] }
@@ -514,7 +521,7 @@ fn test_priority_ordering_respected() {
 ///
 /// 4. The deploy fails (v2 is broken) → rollback is triggered → the deployer
 ///    calls `execute_git_rollback_with_client` → queries wiremock → gets v1 SHA
-///    → `git checkout <v1-sha> -- nodes/vm-node/git-rollback-app/` → re-deploys.
+///    → `git checkout <v1-sha> -- nodes/vm-node/git-rollback-success-app/` → re-deploys.
 ///
 /// ## Critical assertion
 ///
@@ -522,6 +529,20 @@ fn test_priority_ordering_respected() {
 /// exact `output::log_info` line emitted at `deployment.rs:1487` when the git
 /// rollback actually EXECUTES.  This proves the success path ran, not just that
 /// the rollback was skipped or failed.
+///
+/// ## Why this test uses the same infrastructure as `test_git_rollback_lifecycle`
+///
+/// The proven `git-rollback` fixture that passes on the VM uses:
+///   - `docker_root`: `/tmp/git-rollback-test`  (a `DirBase`-managed directory)
+///   - `path`:        `/tmp/git-rollback-test/git-rollback-app`
+///   - compose:       nginx with `${PROJECT_BASE_PATH}/html` volume + index.html
+///   - healthcheck:   `wget -q --spider http://localhost/`
+///
+/// This test mirrors ALL of those decisions (different sub-path to avoid naming
+/// collision: `git-rollback-success-app` instead of `git-rollback-app`), but uses
+/// the same healthcheck, same volume+html layout, same DirBase convention.  The
+/// only additions are the temp git repo (needed so the deployer can `git checkout`
+/// a prior commit) and the wiremock Gitea stub.
 ///
 /// ## Human review checklist
 ///
@@ -554,10 +575,27 @@ fn test_git_rollback_success_path() {
     let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
 
     let vm = crate::common::vm::vm_node();
+
+    // Use a distinct DirBase path so this test does not collide with
+    // `test_git_rollback_lifecycle` (which uses /tmp/git-rollback-test).
+    // DirBase::drop runs `docker rm -f $(docker ps -aq)` + `rm -rf <path>` so
+    // every test starts with a clean slate.
     let _dir = DirBase::new(vm, "/tmp/git-rollback-success-test");
 
     // -------------------------------------------------------------------------
     // Step 1: Create a temp git repo with v1 (healthy) and v2 (broken) commits.
+    //
+    // Layout mirrors the proven `git-rollback` fixture exactly:
+    //   nodes/vm-node/deploy.json          — node config (host/port)
+    //   nodes/vm-node/node.env             — node env
+    //   nodes/vm-node/git-rollback-success-app/deploy.json   — project config
+    //   nodes/vm-node/git-rollback-success-app/docker-compose.yml
+    //   nodes/vm-node/git-rollback-success-app/html/index.html
+    //
+    // The `html/` subdirectory is required because the compose file mounts
+    // `${PROJECT_BASE_PATH}/html` as the nginx document root — without a real
+    // html directory nginx cannot start and the Docker HEALTHCHECK returns 404.
+    // This mirrors what the proven `git-rollback` fixture does.
     // -------------------------------------------------------------------------
     let tmp = tempfile::tempdir().expect("create temp dir for git repo");
     let repo = tmp.path();
@@ -581,9 +619,10 @@ fn test_git_rollback_success_path() {
     git(&["config", "user.email", "test@example.com"]);
     git(&["config", "user.name", "Test Runner"]);
 
-    // Write node deploy.json (shared across v1 and v2).
+    // ---- Node files (unchanged across v1 and v2) ----------------------------
     let node_dir = repo.join("nodes/vm-node");
     fs::create_dir_all(&node_dir).expect("create node dir");
+    // node deploy.json — matches the proven fixture (host/user/port only)
     fs::write(
         node_dir.join("deploy.json"),
         r#"{"host":"localhost","user":"deploy","port":2222}"#,
@@ -592,21 +631,28 @@ fn test_git_rollback_success_path() {
     fs::write(node_dir.join("node.env"), "NODE_VAR=git-rollback-success\n")
         .expect("write node.env");
 
-    // Write v1 project files: a healthy nginx compose + deploy.json.
-    let project_dir = node_dir.join("git-rollback-app");
+    // ---- V1 project files: proven healthy nginx compose ---------------------
+    // project name: git-rollback-success-app  (distinct from git-rollback-app
+    // used by test_git_rollback_lifecycle, avoids container/lock collisions)
+    let project_dir = node_dir.join("git-rollback-success-app");
     fs::create_dir_all(&project_dir).expect("create project dir");
+
+    // deploy.json mirrors the proven git-rollback fixture's project deploy.json
+    // verbatim — same structure, same healthcheck type/timeout/interval — the
+    // only difference is the `path` (and directories entry) which uses the
+    // DirBase path /tmp/git-rollback-success-test/git-rollback-success-app.
     fs::write(
         project_dir.join("deploy.json"),
         r#"{
   "version": 1,
   "enabled": true,
   "pull": false,
-  "path": "/tmp/git-rollback-success-test/git-rollback-app",
+  "path": "/tmp/git-rollback-success-test/git-rollback-success-app",
   "priority": 1,
   "directories": {
     "paths": [
       {
-        "path": "/tmp/git-rollback-success-test/git-rollback-app",
+        "path": "/tmp/git-rollback-success-test/git-rollback-success-app",
         "owner": "deploy",
         "group": "deploy"
       }
@@ -621,6 +667,12 @@ fn test_git_rollback_success_path() {
     )
     .expect("write v1 project deploy.json");
 
+    // docker-compose.yml mirrors the proven git-rollback v1 fixture exactly:
+    //   - same healthcheck: wget -q --spider http://localhost/
+    //   - same volume structure: ${PROJECT_BASE_PATH}/html → nginx document root
+    //   - distinct container name (git-rollback-success-web) and host port (8242)
+    //     so this test does not conflict with test_git_rollback_lifecycle's
+    //     git-rollback-web container on port 8240.
     fs::write(
         project_dir.join("docker-compose.yml"),
         r#"services:
@@ -629,7 +681,9 @@ fn test_git_rollback_success_path() {
     container_name: git-rollback-success-web
     restart: unless-stopped
     ports:
-      - "8241:80"
+      - "8242:80"
+    volumes:
+      - ${PROJECT_BASE_PATH}/html:/usr/share/nginx/html:ro
     healthcheck:
       test: ["CMD", "wget", "-q", "--spider", "http://localhost/"]
       interval: 3s
@@ -640,11 +694,25 @@ fn test_git_rollback_success_path() {
     )
     .expect("write v1 docker-compose.yml");
 
+    // html/index.html — required for the nginx volume mount to serve a 200.
+    // Without this file the mounted directory is empty and nginx returns 404,
+    // causing the Docker HEALTHCHECK to fail and the v1 baseline to never
+    // become healthy.  Mirrors what the proven git-rollback fixture provides.
+    let html_dir = project_dir.join("html");
+    fs::create_dir_all(&html_dir).expect("create html dir");
+    fs::write(
+        html_dir.join("index.html"),
+        "<!DOCTYPE html><html><body><h1>Git Rollback Success Test - Version 1</h1></body></html>\n",
+    )
+    .expect("write v1 index.html");
+
     git(&["add", "."]);
     git(&["commit", "-m", "v1: healthy nginx"]);
     let v1_sha = git(&["rev-parse", "HEAD"]);
 
-    // Write v2: broken healthcheck (always fails — nonexistent URL).
+    // ---- V2 project files: broken healthcheck (always fails) ----------------
+    // Mirrors the proven git-rollback-broken fixture: same compose structure,
+    // same volume, same container name — ONLY the healthcheck URL is broken.
     fs::write(
         project_dir.join("docker-compose.yml"),
         r#"services:
@@ -653,9 +721,12 @@ fn test_git_rollback_success_path() {
     container_name: git-rollback-success-web
     restart: unless-stopped
     ports:
-      - "8241:80"
+      - "8242:80"
+    volumes:
+      - ${PROJECT_BASE_PATH}/html:/usr/share/nginx/html:ro
     healthcheck:
-      test: ["CMD", "wget", "-q", "--spider", "http://localhost/nonexistent-broken-v2"]
+      # BROKEN: checks a nonexistent path — always fails
+      test: ["CMD", "wget", "-q", "--spider", "http://localhost/nonexistent-v2-broken"]
       interval: 2s
       timeout: 2s
       retries: 2
@@ -664,11 +735,18 @@ fn test_git_rollback_success_path() {
     )
     .expect("write v2 docker-compose.yml (broken)");
 
+    // Update html/index.html so the v2 commit has a distinct tree object.
+    fs::write(
+        html_dir.join("index.html"),
+        "<!DOCTYPE html><html><body><h1>Git Rollback Success Test - Version 2 (BROKEN)</h1></body></html>\n",
+    )
+    .expect("write v2 index.html");
+
     git(&["add", "."]);
     git(&["commit", "-m", "v2: broken healthcheck"]);
     let v2_sha = git(&["rev-parse", "HEAD"]);
 
-    // Sanity: v1 is the parent of v2.
+    // Sanity: v1 is the direct parent of v2.
     let v2_parent = git(&["rev-parse", "HEAD^"]);
     assert_eq!(
         v2_parent, v1_sha,
@@ -686,7 +764,8 @@ fn test_git_rollback_success_path() {
     //                    "target_url": ... }] }
     //
     // The context must exactly match `format!("deploy/{node}/{project}")` —
-    // i.e. "deploy/vm-node/git-rollback-app" — for the SHA to be returned.
+    // i.e. "deploy/vm-node/git-rollback-success-app" — for the SHA to be
+    // returned.
     // -------------------------------------------------------------------------
     let mock_server = rt.block_on(MockServer::start());
 
@@ -704,7 +783,7 @@ fn test_git_rollback_success_path() {
                 //         statuses[].target_url
                 // See: crates/hlctl-deploy/src/gitea_deploy.rs get_statuses_impl()
                 "statuses": [{
-                    "context": "deploy/vm-node/git-rollback-app",
+                    "context": "deploy/vm-node/git-rollback-success-app",
                     "state": "success",
                     "description": "deployed ok (v1)",
                     "target_url": null
@@ -713,9 +792,9 @@ fn test_git_rollback_success_path() {
             .mount(&mock_server)
             .await;
 
-        // Also mount a catch-all for any other commit-status calls (e.g. for
-        // other SHAs that might be probed) — return empty statuses so no false
-        // positives leak through.
+        // Catch-all for any other commit-status calls (e.g. for other SHAs
+        // probed during the walk) — return empty statuses so no false positives
+        // leak through.
         Mock::given(method("GET"))
             .and(wiremock::matchers::path_regex(
                 r"/api/v1/repos/.+/.+/commits/.+/status",
@@ -728,24 +807,38 @@ fn test_git_rollback_success_path() {
     });
 
     // -------------------------------------------------------------------------
-    // Step 3: Deploy v1 first (must succeed — establishes the healthy baseline
-    // that the deployer checks before initiating rollback).
+    // Step 3: Deploy v1 (must succeed — establishes the healthy baseline).
+    //
+    // The deployer is invoked with `--ci` so `RunConfig::for_ci` resolves
+    // `current_sha` from `git rev-parse HEAD` inside --base-dir (= v1_sha,
+    // because the temp repo is at v1 commit when we run this) and
+    // `previous_sha` from `DEPLOY_PREV_SHA=<v1_sha>`.
+    //
+    // `deploy project` goes through `Deployer::deploy()` directly — it does
+    // NOT call `NodeDeployer::should_skip_deploy` — so even though current_sha
+    // == previous_sha the deploy is NOT skipped; the full pipeline executes.
+    //
+    // After v1 completes successfully the VM has:
+    //   - /tmp/git-rollback-success-test/git-rollback-success-app/ (synced files)
+    //   - git-rollback-success-web container: running and healthy
+    //
+    // This healthy baseline is what makes `baseline_healthy = Some(true)` during
+    // the v2 deploy, enabling rollback when v2's healthcheck fails.
     // -------------------------------------------------------------------------
-
-    // Phase 3a: Deploy v1 using the static fixture (not the temp git repo,
-    // because we only need the temp repo for the --ci git SHA resolution).
-    // We use the static git-rollback fixture which points to the same VM path.
-    // However, v1 needs to be deployed from the temp repo so the vm-side files
-    // match what the git-based rollback will restore.  Deploy from tmp repo.
     let key = vm.ssh_key_path.to_string_lossy().to_string();
     let port_str = vm.port.to_string();
+
+    // Move HEAD to v1 before deploying v1 (HEAD is currently at v2 because we
+    // committed v2 above).  Checkout the v1 commit in the temp repo so that
+    // `git rev-parse HEAD` inside base-dir resolves to v1_sha.
+    git(&["checkout", &v1_sha]);
 
     let v1_deploy = Command::new(crate::common::deploy::hlctl_deploy_bin())
         .args([
             "deploy",
             "project",
             "vm-node",
-            "git-rollback-app",
+            "git-rollback-success-app",
             "--base-dir",
             repo.to_str().expect("repo path is valid UTF-8"),
             "--host",
@@ -761,7 +854,10 @@ fn test_git_rollback_success_path() {
         .env("GITEA_OWNER", "test-owner")
         .env("GITEA_REPO", "test-repo")
         .env("GITEA_TOKEN", "dummy-token-for-test")
-        .env("DEPLOY_PREV_SHA", &v1_sha) // v1 → v1: prev = v1 itself (a valid SHA)
+        // DEPLOY_PREV_SHA must be a valid 40-char hex SHA-1.  We use v1_sha
+        // itself — current == previous is fine; `Deployer::deploy()` does not
+        // skip on identical SHAs (only NodeDeployer does).
+        .env("DEPLOY_PREV_SHA", &v1_sha)
         .output()
         .expect("failed to spawn hlctl-deploy for v1");
 
@@ -794,12 +890,15 @@ fn test_git_rollback_success_path() {
         health.stdout
     );
 
+    // Move HEAD back to v2 so the deployer resolves current_sha = v2_sha.
+    git(&["checkout", &v2_sha]);
+
     // -------------------------------------------------------------------------
     // Step 4: Deploy v2 (broken) — expect non-zero exit + rollback EXECUTED.
     //
     // The deployer subprocess is invoked with:
     //   --ci            → enables state tracking (current_sha = v2_sha from git)
-    //   DEPLOY_PREV_SHA = v2_sha  → previous_sha = v2_sha so state_tracking_enabled()
+    //   DEPLOY_PREV_SHA = v1_sha  → previous_sha = v1_sha so state_tracking_enabled()
     //                               returns true (both current and previous are set).
     //   GITEA_URL       → wiremock server URI
     //   GITEA_TOKEN     → dummy (wiremock doesn't validate it)
@@ -809,22 +908,24 @@ fn test_git_rollback_success_path() {
     // The deployer will:
     //   1. Run `git rev-parse HEAD` in --base-dir → gets v2_sha (current_sha).
     //   2. state_tracking_enabled() = true → build_gitea_client() succeeds.
-    //   3. Deploy v2 → docker healthcheck fails → rollback triggered.
-    //   4. execute_git_rollback_with_client → get_current_sha → v2_sha.
-    //   5. find_last_successful_sha("deploy/vm-node/git-rollback-app", v2_sha, 50)
+    //   3. Baseline healthcheck: container is healthy → baseline_healthy = Some(true).
+    //   4. Deploy v2 → docker healthcheck for /nonexistent-v2-broken fails.
+    //   5. execute_git_rollback_with_client → get_current_sha → v2_sha.
+    //   6. find_last_successful_sha("deploy/vm-node/git-rollback-success-app",
+    //        v2_sha, 50)
     //        → get_parent_sha(v2_sha) → v1_sha
     //        → GET /api/v1/repos/.../commits/<v1_sha>/status → "success" match
     //        → returns v1_sha.
-    //   6. log_info("Rolling back to commit <v1_sha[..8]>")  ← CRITICAL assertion
-    //   7. git checkout <v1_sha> -- nodes/vm-node/git-rollback-app/
-    //   8. Sync v1 files to VM → docker compose up -d.
+    //   7. log_info("Rolling back to commit <v1_sha[..8]>")  ← CRITICAL assertion
+    //   8. git checkout <v1_sha> -- nodes/vm-node/git-rollback-success-app/
+    //   9. Sync v1 files to VM → docker compose up -d (v1 image + healthcheck).
     // -------------------------------------------------------------------------
     let v2_deploy = Command::new(crate::common::deploy::hlctl_deploy_bin())
         .args([
             "deploy",
             "project",
             "vm-node",
-            "git-rollback-app",
+            "git-rollback-success-app",
             "--base-dir",
             repo.to_str().expect("repo path is valid UTF-8"),
             "--host",
@@ -840,10 +941,10 @@ fn test_git_rollback_success_path() {
         .env("GITEA_OWNER", "test-owner")
         .env("GITEA_REPO", "test-repo")
         .env("GITEA_TOKEN", "dummy-token-for-test")
-        // DEPLOY_PREV_SHA = v2_sha so state_tracking_enabled() = true.
-        // (current_sha = HEAD in temp repo = v2_sha; previous_sha = v2_sha here —
-        // both being set is all that state_tracking_enabled() requires.)
-        .env("DEPLOY_PREV_SHA", &v2_sha)
+        // DEPLOY_PREV_SHA = v1_sha: this is the last successfully deployed SHA,
+        // which is what CI would normally supply.  current_sha = v2_sha (from HEAD).
+        // Both are set → state_tracking_enabled() = true → Gitea client built.
+        .env("DEPLOY_PREV_SHA", &v1_sha)
         .output()
         .expect("failed to spawn hlctl-deploy for v2");
 
@@ -902,7 +1003,8 @@ fn test_git_rollback_success_path() {
 
     // -------------------------------------------------------------------------
     // Step 5 (optional): Verify the VM is running the v1 (healthy) container.
-    // After a successful git rollback + re-deploy, the container should be back.
+    // After a successful git rollback + re-deploy, the container must still be
+    // present (rolled back to v1 nginx image).
     // -------------------------------------------------------------------------
     let ps_after = ssh(vm, "docker ps --format '{{.Names}}'");
     assert!(
