@@ -1,7 +1,0 @@
-target/
-.git/
-.claude/
-.vm_ssh_keys/
-docs/
-tests/
-*.md

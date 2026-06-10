@@ -1,8 +1,0 @@
-# Override for running VM tests on the same host as QEMU VM
-# QEMU user-mode networking only responds properly via localhost,
-# so we need host networking to reach it.
-#
-# Usage: docker compose -f docker-compose.dev.yml -f docker-compose.vm-local.yml run --rm vm-test
-services:
-  vm-test:
-    network_mode: host

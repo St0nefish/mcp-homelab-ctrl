@@ -120,14 +120,21 @@ jobs:
         if: steps.changes.outputs.source == 'true'
         run: cargo test --workspace
 
-      # Compile-check the integration test harnesses without a VM.
-      # This ensures a broken test file fails the PR gate even though the full
-      # VM integration suite only runs on master (release.yaml). `--no-run`
-      # compiles the test binary but does not execute any tests.
-      - name: Integration harness compile-check (no VM)
+      # Compile ALL test targets across the workspace — unit tests, integration
+      # test harnesses, and any other test binaries — without executing them.
+      # `--all-targets --no-run` catches type errors and import failures in
+      # integration suites (hlctl-deploy, hlctl-mcp, hlctl-cli) even though the
+      # actual VM-backed tests are #[ignore]'d and never run here.
+      #
+      # NOTE: Integration tests are NOT run in PR CI — they are all #[ignore]'d
+      # and require a live VM (QEMU + SSH + Docker). The full VM-backed
+      # integration suite (all three crates) runs only in the release pipeline
+      # (release.yaml) on the charlie-backed runner.  This step only guarantees
+      # the test binaries compile cleanly.
+      - name: Compile all test targets (no VM — compile only)
         if: steps.changes.outputs.source == 'true'
         run: |
-          cargo test -p hlctl-deploy -p hlctl-mcp --test integration --no-run
+          cargo test --workspace --all-targets --no-run
 
   auto-merge:
     # Named auto-merge (not merge) to dodge a Gitea per-PR "skipped" state cache

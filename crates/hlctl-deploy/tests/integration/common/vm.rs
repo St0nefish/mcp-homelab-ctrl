@@ -191,26 +191,45 @@ fn validate_infrastructure(vm: &VmNode) -> (bool, bool) {
 // Skip helpers for storage tests
 // ---------------------------------------------------------------------------
 
-/// Panic with a skip message if /dev/vdb (ZFS disk) is absent from the VM.
+/// Fail loudly if /dev/vdb (ZFS disk) is absent from the VM.
 ///
 /// Call this at the top of any test that requires a ZFS pool on /dev/vdb.
-/// When using `#[ignore]`, the test will only run when explicitly requested;
-/// this guard provides an informative failure if the VM image is single-disk.
+/// Because Rust's test harness has no native skip mechanism, a missing disk
+/// causes a panic (reported as FAILED), NOT a silent pass.  The eprintln!
+/// ensures the reason is visible in `cargo test` output even with --nocapture
+/// off, so the FAILED entry is clearly a capability skip rather than a real
+/// regression.
+///
+/// If this test is expected to show FAILED on a single-disk VM, that is
+/// correct behaviour — the test should not silently pass without doing its work.
 pub fn require_zfs_disk(vm: &VmNode) {
-    assert!(
-        vm.has_zfs_disk,
-        "Test requires /dev/vdb (ZFS disk) on the VM — \
-         boot a two-disk VM image (see Wave 9c docs)"
-    );
+    if !vm.has_zfs_disk {
+        eprintln!(
+            "\n!!! SKIPPING TEST: /dev/vdb (ZFS disk) not present on VM — \
+             boot a two-disk VM image (see Wave 9c docs).  \
+             This test will be reported as FAILED by the test harness. !!!\n"
+        );
+        panic!(
+            "SKIP: Test requires /dev/vdb (ZFS disk) on the VM — \
+             boot a two-disk VM image (see Wave 9c docs)"
+        );
+    }
 }
 
-/// Panic with a skip message if /dev/vdc (btrfs disk) is absent from the VM.
+/// Fail loudly if /dev/vdc (btrfs disk) is absent from the VM.
 ///
 /// Call this at the top of any test that requires a formatted btrfs volume.
+/// See `require_zfs_disk` doc comment for the skip-vs-fail rationale.
 pub fn require_btrfs_disk(vm: &VmNode) {
-    assert!(
-        vm.has_btrfs_disk,
-        "Test requires /dev/vdc (btrfs disk) and mkfs.btrfs on the VM — \
-         boot a two-disk VM image (see Wave 9c docs)"
-    );
+    if !vm.has_btrfs_disk {
+        eprintln!(
+            "\n!!! SKIPPING TEST: /dev/vdc (btrfs disk) not present on VM — \
+             boot a two-disk VM image (see Wave 9c docs).  \
+             This test will be reported as FAILED by the test harness. !!!\n"
+        );
+        panic!(
+            "SKIP: Test requires /dev/vdc (btrfs disk) and mkfs.btrfs on the VM — \
+             boot a two-disk VM image (see Wave 9c docs)"
+        );
+    }
 }

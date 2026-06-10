@@ -162,6 +162,11 @@ jobs:
 
                 echo "  Rebase FAILED — conflicts in: ${CONFLICT_FILES}"
 
+                # Record the failure so the overall exit code reflects that at
+                # least one PR could not be rebased.  The loop continues so
+                # remaining PRs are still attempted.
+                OVERALL_STATUS=1
+
                 # Post a comment on the PR via the comments API.
                 COMMENT_BODY="Auto-rebase failed: textual conflicts in \`${CONFLICT_FILES}\`. Manual rebase needed."
                 HTTP_CODE=$(curl -s -o /tmp/comment_response -w '%{http_code}' -X POST \
@@ -176,7 +181,7 @@ jobs:
                   cat /tmp/comment_response || true
                 fi
 
-                # Do not fail the whole job — other PRs can still be rebased.
+                # Continue to the next PR — other PRs can still be rebased.
               fi
 
               # Clean up temp dir for this PR before the next iteration.

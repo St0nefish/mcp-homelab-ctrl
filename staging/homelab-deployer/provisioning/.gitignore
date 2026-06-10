@@ -1,9 +1,0 @@
-# Real, environment-specific files — keep these local.
-# Only the committed *.example counterparts belong in git.
-inventory.ini
-inventory.yml
-group_vars/all.yml
-host_vars/
-files/
-*.retry
-.vault_pass*

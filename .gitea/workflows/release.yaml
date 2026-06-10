@@ -515,9 +515,15 @@ jobs:
             ${{ env.DEPLOY_IMAGE }}:${{ needs.build.outputs.short_sha }}
 
       # Publish all workspace crates in dependency order.
-      # The `|| echo "skip: ..."` makes each step tolerant of a version that was
-      # already published (e.g. a master push without a version bump). The pipeline
-      # does NOT fail in that case — the images were still promoted above.
+      # A version that was already published (e.g. a master push without a
+      # version bump) is treated as an acceptable skip — the images were still
+      # promoted above. Any OTHER failure (auth error, network error, malformed
+      # manifest) is a genuine problem and must fail the job.
+      #
+      # publish_crate() captures stderr, checks for the "already uploaded"
+      # message that Gitea's cargo registry emits for duplicate versions, and
+      # re-exits with the original code for all other errors.
+      #
       # cargo reads CARGO_REGISTRIES_GITEA_TOKEN automatically for the "gitea"
       # registry in .cargo/config.toml. The Gitea cargo registry is part of the
       # same packages system as the container registry, so we reuse the existing
@@ -530,12 +536,46 @@ jobs:
           # otherwise). PACKAGE_REGISTRY_TOKEN is the raw token, so prefix it.
           CARGO_REGISTRIES_GITEA_TOKEN: "Bearer ${{ secrets.PACKAGE_REGISTRY_TOKEN }}"
         run: |
-          cargo publish -p hlctl-core    --registry gitea || echo "skip: hlctl-core already published or unchanged"
-          cargo publish -p hlctl-compose --registry gitea || echo "skip: hlctl-compose already published or unchanged"
-          cargo publish -p hlctl-tui     --registry gitea || echo "skip: hlctl-tui already published or unchanged"
-          cargo publish -p hlctl-deploy  --registry gitea || echo "skip: hlctl-deploy already published or unchanged"
-          cargo publish -p hlctl-mcp     --registry gitea || echo "skip: hlctl-mcp already published or unchanged"
-          cargo publish -p hlctl-cli     --registry gitea || echo "skip: hlctl-cli already published or unchanged"
+          # Explicit so any publish_crate failure aborts the step regardless of
+          # the runner's default shell flags (otherwise only the last call's
+          # status would be observed).
+          set -eo pipefail
+          publish_crate() {
+            local crate="$1"
+            local stderr_file exit_code
+            stderr_file=$(mktemp)
+            # Capture cargo's real exit code. The `|| exit_code=$?` form is both
+            # set -e safe (the command is "checked") and captures the genuine
+            # failure code — unlike `if cargo …; then …; fi; rc=$?`, where a
+            # false condition with no else-branch yields rc=0 and would mask
+            # real failures.
+            exit_code=0
+            cargo publish -p "${crate}" --registry gitea 2>"${stderr_file}" || exit_code=$?
+            cat "${stderr_file}" >&2
+            if [ "${exit_code}" -eq 0 ]; then
+              rm -f "${stderr_file}"
+              return 0
+            fi
+            # Gitea's cargo registry emits "already uploaded"/"already exists"
+            # when a crate version already exists. cargo surfaces this as e.g.
+            # "error: ... crate ... already uploaded". Tolerate ONLY this case
+            # (idempotent re-run without a version bump); fail on anything else.
+            if grep -qiE "already (uploaded|exists)" "${stderr_file}"; then
+              echo "skip: ${crate} — version already published on registry (idempotent re-run)"
+              rm -f "${stderr_file}"
+              return 0
+            fi
+            rm -f "${stderr_file}"
+            echo "ERROR: cargo publish -p ${crate} failed (exit ${exit_code}) — see stderr above"
+            return "${exit_code}"
+          }
+
+          publish_crate hlctl-core
+          publish_crate hlctl-compose
+          publish_crate hlctl-tui
+          publish_crate hlctl-deploy
+          publish_crate hlctl-mcp
+          publish_crate hlctl-cli
 
       # Push the git tag. Skip silently when it already exists — a re-push at
       # the same version (no version bump on this commit) is idempotent.
