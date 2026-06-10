@@ -212,25 +212,34 @@ pub fn verify_and_decide(
     }
 
     // 3. Replay check using X-Gitea-Delivery UUID.
+    //
+    // MC-1 fix: a missing or empty X-Gitea-Delivery header is a hard rejection.
+    // Previously the `if let Some(...)` guard silently skipped replay protection
+    // when the header was absent, allowing unlimited replays of any valid signed
+    // webhook body.  Gitea always sets this header on real deliveries; an absent
+    // header is a crafted or malformed request and must be rejected outright.
+    let delivery_id = match delivery_header.filter(|d| !d.is_empty()) {
+        Some(id) => id,
+        None => return WebhookDecision::Unauthorized,
+    };
+
     //    Prune stale entries first (entries older than DELIVERY_WINDOW).
     seen_deliveries.retain(|_, arrived| now.saturating_duration_since(*arrived) < DELIVERY_WINDOW);
 
-    if let Some(delivery_id) = delivery_header.filter(|d| !d.is_empty()) {
-        if seen_deliveries.contains_key(delivery_id) {
-            // Already processed this delivery — return idempotent success.
-            return WebhookDecision::AlreadySeen;
-        }
-        // Record the delivery.  Evict oldest if at cap.
-        if seen_deliveries.len() >= MAX_DELIVERY_CACHE
-            && let Some(oldest_key) = seen_deliveries
-                .iter()
-                .min_by_key(|(_, t)| *t)
-                .map(|(k, _)| k.clone())
-        {
-            seen_deliveries.remove(&oldest_key);
-        }
-        seen_deliveries.insert(delivery_id.to_string(), now);
+    if seen_deliveries.contains_key(delivery_id) {
+        // Already processed this delivery — return idempotent success.
+        return WebhookDecision::AlreadySeen;
     }
+    // Record the delivery.  Evict oldest if at cap.
+    if seen_deliveries.len() >= MAX_DELIVERY_CACHE
+        && let Some(oldest_key) = seen_deliveries
+            .iter()
+            .min_by_key(|(_, t)| *t)
+            .map(|(k, _)| k.clone())
+    {
+        seen_deliveries.remove(&oldest_key);
+    }
+    seen_deliveries.insert(delivery_id.to_string(), now);
 
     // 4. Only act on push events.
     if event_header != Some("push") {
@@ -652,6 +661,43 @@ mod tests {
             second,
             WebhookDecision::Pull,
             "a different delivery UUID must not be blocked by replay protection"
+        );
+    }
+
+    // MC-1 regression: missing X-Gitea-Delivery header is a hard rejection, not a
+    // silent replay-protection bypass.
+    //
+    // Non-vacuous: before the fix, `decide(…, None, &body)` with a valid
+    // signature and a push to the target branch would return `Pull` (replay
+    // protection silently skipped).  After the fix it must return `Unauthorized`.
+    // If the fix were reverted the assertion would fire because the result would
+    // be `Pull` instead of `Unauthorized`.
+    #[test]
+    fn missing_delivery_id_is_rejected() {
+        let body = push_body(BRANCH);
+        let sig = make_sig(SECRET, &body);
+
+        // No delivery header at all → must be rejected, not processed.
+        let result = decide(Some(&sig), Some("push"), None, &body);
+        assert_eq!(
+            result,
+            WebhookDecision::Unauthorized,
+            "missing X-Gitea-Delivery must be rejected (Unauthorized), not silently processed"
+        );
+    }
+
+    // MC-1 companion: empty delivery ID is also rejected.
+    #[test]
+    fn empty_delivery_id_is_rejected() {
+        let body = push_body(BRANCH);
+        let sig = make_sig(SECRET, &body);
+
+        // Empty delivery header value → must be rejected.
+        let result = decide(Some(&sig), Some("push"), Some(""), &body);
+        assert_eq!(
+            result,
+            WebhookDecision::Unauthorized,
+            "empty X-Gitea-Delivery must be rejected (Unauthorized), not bypass replay protection"
         );
     }
 

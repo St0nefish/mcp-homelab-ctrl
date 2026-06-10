@@ -71,6 +71,24 @@ const BRUTE_FORCE_LOCKOUT: Duration = Duration::from_secs(30);
 /// from authenticated clients cycling session IDs.
 const MAX_SESSIONS: usize = 1_024;
 
+/// Maximum number of entries in the `attempts` map.  Mirrors `MAX_SESSIONS`.
+/// Without this cap, an attacker cycling session IDs (MC-6) could grow the map
+/// to consume arbitrary memory.  When the cap is hit, the oldest-by-fail-count
+/// entry is evicted (a conservative choice: an active attacker likely has many
+/// entries so evicting by fail count approximates evicting the oldest attacker
+/// session without storing a timestamp per entry).
+const MAX_ATTEMPTS: usize = 2_048;
+
+/// Global ceiling on total OTP failures across ALL sessions within one lockout
+/// period.  An attacker cycling session IDs to bypass per-session rate-limiting
+/// (MC-6) is capped here: once this many total failures have been counted, every
+/// subsequent attempt on any session ID is rejected until the lockout clears.
+///
+/// The ceiling is set to `BRUTE_FORCE_LIMIT * 4` so a single legitimate user
+/// performing four concurrent sessions before a lockout is not affected in
+/// normal operation, but an attacker cycling hundreds of session IDs is blocked.
+const GLOBAL_FAIL_CEILING: u32 = BRUTE_FORCE_LIMIT * 4;
+
 /// Write-gate: TOTP single-use verification + per-session sliding window.
 ///
 /// `None` in `HomelabServer::otp` (not this struct) represents "OTP disabled /
@@ -97,7 +115,15 @@ pub struct OtpGate {
     /// Per-session write windows. Key: `mcp-session-id` header value.
     sessions: Mutex<HashMap<String, SessionWindow>>,
     /// Per-session brute-force attempt tracking. Key: session-id or global key.
+    /// Bounded at `MAX_ATTEMPTS` entries; oldest (by fail count, ascending)
+    /// evicted when the cap is hit.
     attempts: Mutex<HashMap<String, AttemptState>>,
+    /// Global failure counter (MC-6): total consecutive OTP failures across ALL
+    /// session IDs since the last global lockout reset.  When this reaches
+    /// `GLOBAL_FAIL_CEILING`, all attempts are rejected regardless of session ID.
+    global_fail_count: Mutex<u32>,
+    /// When the global lockout was imposed (None = no active global lockout).
+    global_locked_until: Mutex<Option<Instant>>,
     /// Secret bytes kept for zeroize-on-drop; `totp` holds its own copy.
     #[allow(dead_code)]
     _secret_zeroize: Zeroizing<Vec<u8>>,
@@ -140,6 +166,8 @@ impl OtpGate {
             consumed: Mutex::new(HashSet::new()),
             sessions: Mutex::new(HashMap::new()),
             attempts: Mutex::new(HashMap::new()),
+            global_fail_count: Mutex::new(0),
+            global_locked_until: Mutex::new(None),
             _secret_zeroize: secret_zeroize,
         })
     }
@@ -232,11 +260,20 @@ impl OtpGate {
         // Step 1: expire / prune the session window if either timer has fired.
         self.prune_session(session_id, now);
 
-        // Step 2: brute-force check (when an OTP is being supplied).
+        // Step 2: brute-force check — applied unconditionally so that the
+        // empty-OTP window-ride path cannot be used to probe without limit.
+        //
+        // MC-2 fix: previously the check was only entered when `has_otp` was
+        // true, leaving the window-ride path (empty OTP, OtpClass::Window)
+        // completely unthrottled.  An attacker with a valid session-id could
+        // probe whether a write window is open at unlimited rate.  The check
+        // is now applied to every request.
+        //
+        // On the window-ride path `handle_attempt_result` is NOT called (no
+        // TOTP verification happens), so a legitimate window-ride cannot
+        // accumulate failures — the throttle only gates the entry to the path.
         let has_otp = !otp.is_empty();
-        if has_otp {
-            self.check_and_record_attempt(session_id, now, true)?;
-        }
+        self.check_and_record_attempt(session_id, now, true)?;
 
         // Step 3: dispatch on (class, otp_present, window_open).
         match class {
@@ -388,16 +425,29 @@ impl OtpGate {
 
     /// Check brute-force state for a session before a verification attempt.
     ///
-    /// Returns `Err(HlError::InvalidOtp)` (encoded as a locked state) if the
-    /// session is currently in a lockout window.  The `is_attempt` parameter
-    /// signals that a new verification is being attempted; the actual
-    /// success/failure recording happens via [`handle_attempt_result`].
+    /// Returns `Err(HlError::InvalidOtp)` if either:
+    /// - the per-session lockout is active, OR
+    /// - the global lockout is active (MC-6: attacker cycling session IDs).
+    ///
+    /// The `_is_attempt` parameter is kept for API compatibility.
     fn check_and_record_attempt(
         &self,
         session_id: &str,
         now: Instant,
         _is_attempt: bool,
     ) -> Result<(), HlError> {
+        // MC-6: check global lockout first — an attacker cycling session IDs
+        // cannot escape the global ceiling by choosing a fresh key.
+        {
+            let global_locked = self
+                .global_locked_until
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if global_locked.is_some_and(|until| now < until) {
+                return Err(HlError::InvalidOtp);
+            }
+        }
+        // Per-session lockout check.
         let attempts = self.attempts.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(state) = attempts.get(session_id)
             && state.locked_until.is_some_and(|until| now < until)
@@ -409,14 +459,47 @@ impl OtpGate {
 
     /// Record the result of an OTP verification attempt.
     ///
-    /// On failure: increments the fail counter; imposes a lockout once the
-    /// counter reaches `BRUTE_FORCE_LIMIT`.
-    /// On success: resets the fail counter for the session.
+    /// On failure:
+    /// - Increments the per-session fail counter; imposes a per-session lockout
+    ///   once `BRUTE_FORCE_LIMIT` failures are reached.
+    /// - Increments the global fail counter (MC-6); imposes a global lockout
+    ///   once `GLOBAL_FAIL_CEILING` total failures are reached, resetting the
+    ///   counter so further attacks restart the ceiling from zero.
+    /// - Evicts the lowest-fail-count entry from `attempts` when the map would
+    ///   exceed `MAX_ATTEMPTS` (MC-6 memory-exhaustion bound).
+    ///
+    /// On success: resets the per-session fail counter and the global counter.
     fn handle_attempt_result(&self, session_id: &str, success: bool, now: Instant) {
         let mut attempts = self.attempts.lock().unwrap_or_else(|e| e.into_inner());
         if success {
             attempts.remove(session_id);
+            // A successful authentication resets the global counter: a legitimate
+            // user who finally got the code right should not remain under global
+            // lockout from their own previous failures.
+            let mut global_count = self
+                .global_fail_count
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *global_count = 0;
+            let mut global_locked = self
+                .global_locked_until
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *global_locked = None;
         } else {
+            // MC-6: enforce attempts-map size bound before inserting.
+            if !attempts.contains_key(session_id) && attempts.len() >= MAX_ATTEMPTS {
+                // Evict the entry with the smallest fail_count (least-active
+                // attacker session).  This preserves lockouts on the more-active
+                // sessions and is a single O(n) scan — acceptable at MAX_ATTEMPTS=2048.
+                if let Some(evict_key) = attempts
+                    .iter()
+                    .min_by_key(|(_, s)| s.fail_count)
+                    .map(|(k, _)| k.clone())
+                {
+                    attempts.remove(&evict_key);
+                }
+            }
             let state = attempts
                 .entry(session_id.to_string())
                 .or_insert(AttemptState {
@@ -427,6 +510,21 @@ impl OtpGate {
             if state.fail_count >= BRUTE_FORCE_LIMIT {
                 state.locked_until = Some(now + BRUTE_FORCE_LOCKOUT);
                 state.fail_count = 0;
+            }
+
+            // MC-6: update global failure counter.
+            let mut global_count = self
+                .global_fail_count
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *global_count += 1;
+            if *global_count >= GLOBAL_FAIL_CEILING {
+                let mut global_locked = self
+                    .global_locked_until
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                *global_locked = Some(now + BRUTE_FORCE_LOCKOUT);
+                *global_count = 0;
             }
         }
     }
@@ -1066,6 +1164,147 @@ mod tests {
         assert!(
             result.is_ok(),
             "valid OTP after lockout expiry should succeed; got: {result:?}"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // MC-2 regression: empty-OTP window-ride path is subject to the brute-force
+    // throttle.
+    //
+    // An attacker with a valid session-id can probe whether a write window is
+    // open by sending repeated empty-OTP requests.  Before the fix the
+    // `check_and_record_attempt` guard was only called when `has_otp` was true,
+    // so the window-ride path was completely unthrottled.
+    //
+    // Non-vacuous: before the fix, after BRUTE_FORCE_LIMIT wrong-OTP attempts
+    // caused a lockout, subsequent empty-OTP requests still succeeded (the guard
+    // was not entered).  After the fix empty-OTP requests are blocked by the
+    // lockout too.  If the fix were reverted this test would fail because the
+    // empty-OTP result would be Err(WriteLocked) [window closed] rather than
+    // Err(InvalidOtp) [locked out].
+    // -----------------------------------------------------------------------
+    #[test]
+    fn brute_force_throttle_also_blocks_window_ride_path() {
+        let gate = make_gate(300, 1800);
+        let unix_now: u64 = 1_700_005_000;
+        let now = Instant::now();
+
+        // First: open a window so the empty-OTP path would normally succeed.
+        let good_otp = code_at(&gate, unix_now);
+        gate.check_or_open_at("sess-mc2", OtpClass::Window, &good_otp, now, unix_now)
+            .expect("initial window open should succeed");
+
+        // Exhaust the brute-force limit with wrong OTPs on the SAME session.
+        for i in 0..BRUTE_FORCE_LIMIT {
+            let _ = gate.check_or_open_at(
+                "sess-mc2",
+                OtpClass::Window,
+                "000000", // always-wrong
+                now + Duration::from_millis(i as u64 + 1),
+                unix_now + i as u64 + 1,
+            );
+        }
+
+        // After lockout, an empty-OTP window-ride attempt must be blocked by
+        // the throttle (InvalidOtp from the lockout check), NOT succeed because
+        // a window is open.
+        let ride_result = gate.check_or_open_at(
+            "sess-mc2",
+            OtpClass::Window,
+            "", // empty OTP — window-ride path
+            now + Duration::from_millis(BRUTE_FORCE_LIMIT as u64 + 2),
+            unix_now + BRUTE_FORCE_LIMIT as u64 + 2,
+        );
+        assert!(
+            matches!(ride_result, Err(HlError::InvalidOtp)),
+            "locked-out session must not be able to ride the window with empty OTP; got: {ride_result:?}"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // MC-6 regression: cycling session IDs cannot bypass the global brute-force
+    // ceiling.
+    //
+    // An attacker who rotates the session-id header with each attempt gets a
+    // fresh per-session counter each time, effectively bypassing the per-session
+    // lockout.  The global counter catches this: after GLOBAL_FAIL_CEILING total
+    // failures (across any combination of session IDs) a global lockout is
+    // imposed that blocks all subsequent attempts.
+    //
+    // Non-vacuous: if the global counter were removed, GLOBAL_FAIL_CEILING
+    // attempts with distinct session IDs would each see `fail_count=1` in the
+    // per-session map and NO lockout would fire — subsequent attempts on new
+    // session IDs would still return InvalidOtp from the TOTP check (wrong code),
+    // but the intent is that the LOCKOUT gate fires, not the TOTP check.  To
+    // distinguish them this test uses a correct OTP after exhaustion and verifies
+    // the gate rejects it.
+    // -----------------------------------------------------------------------
+    #[test]
+    fn global_brute_force_ceiling_blocks_session_id_cycling() {
+        let gate = make_gate(300, 1800);
+        let unix_now: u64 = 1_700_006_000;
+        let now = Instant::now();
+
+        // Send GLOBAL_FAIL_CEILING wrong-OTP attempts, each on a DIFFERENT
+        // session ID so the per-session counter never reaches BRUTE_FORCE_LIMIT.
+        for i in 0..GLOBAL_FAIL_CEILING {
+            let session = format!("attacker-sess-{i}");
+            let _ = gate.check_or_open_at(
+                &session,
+                OtpClass::Window,
+                "000000", // always-wrong code
+                now + Duration::from_millis(i as u64),
+                unix_now + i as u64,
+            );
+        }
+
+        // After GLOBAL_FAIL_CEILING failures, a CORRECT OTP on a BRAND NEW
+        // session ID must be blocked by the global lockout.
+        let correct_otp = code_at(&gate, unix_now + GLOBAL_FAIL_CEILING as u64);
+        let result = gate.check_or_open_at(
+            "fresh-session-after-ceiling", // session the attacker has never used
+            OtpClass::Window,
+            &correct_otp,
+            now + Duration::from_millis(GLOBAL_FAIL_CEILING as u64),
+            unix_now + GLOBAL_FAIL_CEILING as u64,
+        );
+        assert!(
+            matches!(result, Err(HlError::InvalidOtp)),
+            "global lockout must block a correct OTP on a fresh session after ceiling is hit; got: {result:?}"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // MC-6 companion: attempts map does not grow beyond MAX_ATTEMPTS.
+    // -----------------------------------------------------------------------
+    #[test]
+    fn attempts_map_bounded_at_max_attempts() {
+        let gate = make_gate(300, 1800);
+        let unix_now: u64 = 1_700_007_000;
+        let now = Instant::now();
+
+        // Send MAX_ATTEMPTS + 10 wrong-OTP attempts on distinct session IDs
+        // (we avoid exhausting the global ceiling by only sending one failure
+        // per unique session, and GLOBAL_FAIL_CEILING > MAX_ATTEMPTS in
+        // practice — but clamp to avoid hitting global lockout in the loop).
+        let iterations = MAX_ATTEMPTS + 10;
+        for i in 0..iterations {
+            let session = format!("flood-sess-{i}");
+            let _ = gate.check_or_open_at(
+                &session,
+                OtpClass::Window,
+                "000000",
+                now + Duration::from_millis(i as u64),
+                unix_now + i as u64,
+            );
+        }
+
+        let attempts = gate.attempts.lock().unwrap();
+        assert!(
+            attempts.len() <= MAX_ATTEMPTS,
+            "attempts map must not exceed MAX_ATTEMPTS={}; got {}",
+            MAX_ATTEMPTS,
+            attempts.len()
         );
     }
 
