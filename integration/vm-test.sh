@@ -610,18 +610,31 @@ compose_test() {
   # --ignored: run tests gated with #[ignore] (the VM-dependent tests).
   # --test-threads=1: avoid race conditions from concurrent deploys/SSH sessions.
   # --nocapture: surface eprintln! infrastructure validation output in CI logs.
+  #
+  # All five suites run even if an earlier one fails, then the step fails at the
+  # end if any did. Fail-fast (set -e) would hide later suites' failures behind
+  # the first, turning each red suite into a separate ~40-min CI cycle to find.
+  # Each test is #[serial] with RAII teardown, so suites don't contaminate.
   docker compose -p "${COMPOSE_PROJECT}" -f "${COMPOSE_FILE}" run --rm ci-test \
-    sh -c 'set -e
-           echo "=== [1/5] deploy ==="
-           /workspace/integration-deploy --ignored --test-threads=1 --nocapture
-           echo "=== [2/5] mcp ==="
-           /workspace/integration-mcp --ignored --test-threads=1 --nocapture
-           echo "=== [3/5] compose ==="
-           /workspace/integration-compose --ignored --test-threads=1 --nocapture
-           echo "=== [4/5] core ==="
-           /workspace/integration-core --ignored --test-threads=1 --nocapture
-           echo "=== [5/5] cli ==="
-           /workspace/integration-cli --ignored --test-threads=1 --nocapture'
+    sh -c '
+      rc=0
+      run_suite() {
+        echo "=== $1 ==="
+        if "$2" --ignored --test-threads=1 --nocapture; then
+          echo "=== $1: PASS ==="
+        else
+          echo "=== $1: FAIL (exit $?) ==="
+          rc=1
+        fi
+      }
+      run_suite "[1/5] deploy"  /workspace/integration-deploy
+      run_suite "[2/5] mcp"     /workspace/integration-mcp
+      run_suite "[3/5] compose" /workspace/integration-compose
+      run_suite "[4/5] core"    /workspace/integration-core
+      run_suite "[5/5] cli"     /workspace/integration-cli
+      echo "=== SUITE SUMMARY: overall $( [ $rc -eq 0 ] && echo PASS || echo FAIL ) (rc=$rc) ==="
+      exit $rc
+    '
 }
 
 compose_down() {

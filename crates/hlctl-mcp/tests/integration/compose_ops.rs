@@ -255,9 +255,23 @@ fn test_compose_restart_e2e() {
 // E2E test: successful up
 // ---------------------------------------------------------------------------
 
-/// Full end-to-end test: deploy → ensure down → MCP up → verify container running.
+/// Full end-to-end test: deploy → stop container → MCP up → verify container running.
 ///
 /// `up` is a Window-class op that also requires a `reason`.
+///
+/// # Why `docker compose stop` and not `docker compose down`
+///
+/// `discovery::which` resolves a service by running `docker ps -a --filter
+/// label=com.docker.compose.project=<service>` (and sibling strategies) over
+/// SSH.  `docker compose down` **removes** the containers entirely, so they
+/// vanish from `docker ps -a` and `which` returns an empty match set → the
+/// server replies `{"error":"not_found"}` before it can even attempt the `up`.
+///
+/// `docker compose stop` only **stops** the containers; they remain visible in
+/// `docker ps -a` (with state "exited"), so `which` can still resolve the
+/// service and the MCP server can run `docker compose up` against it.  This
+/// is the valid "stopped but not removed" scenario that `up` is designed to
+/// handle, and it exactly mirrors how `test_compose_stop_e2e` leaves things.
 ///
 /// Requires `VM_GUEST_ADDR`, `VM_GUEST_PORT`, `VM_GUEST_USER`, `VM_GUEST_SSH_KEY`.
 #[test]
@@ -272,18 +286,25 @@ fn test_compose_up_e2e() {
     // Step 1: deploy the fixture (deploy brings the container up).
     deploy_mcp_testapp(vm);
 
-    // Bring the container down so we have something to "up".
-    let down = ssh(
+    // Stop (do NOT remove) the container so we have something to "up".
+    //
+    // `docker compose stop` leaves the container in `docker ps -a` with state
+    // "exited".  This keeps it resolvable by `discovery::which` (which uses
+    // `docker ps -a --filter label=...`), so the MCP server can find it and
+    // run `docker compose up` against it.  Using `docker compose down` here
+    // would remove the containers entirely, causing `which` to return
+    // not_found before the compose command ever runs.
+    let stop = ssh(
         vm,
-        &format!("cd {DEPLOY_PATH} && docker compose down --timeout 10"),
+        &format!("cd {DEPLOY_PATH} && docker compose stop --timeout 10"),
     );
     assert!(
-        down.status == 0,
-        "pre-test docker compose down failed: {}",
-        down.stderr
+        stop.status == 0,
+        "pre-test docker compose stop failed: {}",
+        stop.stderr
     );
 
-    // Confirm the container is NOT running before we call MCP up.
+    // Confirm the container is NOT running (not in `docker ps` running list).
     let absent = ssh(
         vm,
         &format!("docker ps --filter name={CONTAINER_NAME} --format '{{{{.Names}}}}'"),
@@ -293,7 +314,19 @@ fn test_compose_up_e2e() {
         "Container {CONTAINER_NAME} should be stopped before the up test, but docker ps shows: {}",
         absent.stdout
     );
-    eprintln!("[test] container confirmed stopped before up");
+
+    // Confirm it IS still present in `docker ps -a` (stopped, not removed) —
+    // this is what makes it resolvable by `discovery::which`.
+    let exists = ssh(
+        vm,
+        &format!("docker ps -a --filter name={CONTAINER_NAME} --format '{{{{.Names}}}}'"),
+    );
+    assert!(
+        exists.stdout.contains(CONTAINER_NAME),
+        "Container {CONTAINER_NAME} must be in `docker ps -a` (stopped) before the up test; got: {}",
+        exists.stdout
+    );
+    eprintln!("[test] container confirmed stopped (exited) but still present before up");
 
     // Step 2: start hlctl-mcp pointed at a temp inventory.
     let tmp = TempDir::new().expect("failed to create temp dir");
