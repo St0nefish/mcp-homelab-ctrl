@@ -18,6 +18,7 @@ use std::{
 };
 
 use totp_rs::{Algorithm, Secret, TOTP};
+use tracing::error;
 use zeroize::Zeroizing;
 
 use hlctl_core::HlError;
@@ -130,6 +131,31 @@ pub struct OtpGate {
 }
 
 // ---------------------------------------------------------------------------
+// Mutex poison recovery helper
+// ---------------------------------------------------------------------------
+
+/// Recover from a poisoned mutex, logging an error so the operator knows
+/// that a panic occurred inside a critical section.
+///
+/// Rust's poison mechanism is conservative: recovery via `into_inner()` is
+/// safe when the data structure itself is not in a partially-mutated
+/// inconsistent state.  Hash-table operations in `std` are either fully
+/// committed or abandoned on panic, so recovery is safe here.  We log at
+/// `error!` level so the operator is alerted that a panic occurred and can
+/// investigate the root cause.
+///
+/// MC-11: previously all mutex poison recovery was silent (`into_inner()`
+/// without any logging).  This helper adds the required log line.
+fn recover_poisoned<T>(e: std::sync::PoisonError<T>, ctx: &'static str) -> T {
+    error!(
+        context = ctx,
+        "OtpGate mutex poisoned (a previous panic occurred inside a critical \
+         section); recovering from poisoned state — data may be inconsistent"
+    );
+    e.into_inner()
+}
+
+// ---------------------------------------------------------------------------
 // Implementation
 // ---------------------------------------------------------------------------
 
@@ -215,7 +241,10 @@ impl OtpGate {
     ///   flow which calls `record_write` after `scheduler.run().await`).
     pub fn record_write(&self, session_id: &str) {
         let now = Instant::now();
-        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let mut sessions = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|e| recover_poisoned(e, std::panic::Location::caller().file()));
         if let Some(w) = sessions.get_mut(session_id) {
             w.last_write = now;
         }
@@ -305,7 +334,9 @@ impl OtpGate {
                     // A single lock acquisition atomically checks presence/expiry
                     // AND updates last_write, eliminating the TOCTOU window that
                     // would arise from two separate lock acquisitions.
-                    let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut sessions = self.sessions.lock().unwrap_or_else(|e| {
+                        recover_poisoned(e, std::panic::Location::caller().file())
+                    });
                     if let Some(w) = sessions.get_mut(session_id) {
                         w.last_write = now;
                         Ok(())
@@ -330,7 +361,10 @@ impl OtpGate {
     /// This accessor holds the `sessions` mutex for a synchronous hash-table
     /// lookup only — it is NOT held across any `.await` point.
     pub fn window_remaining(&self, session_id: &str, now: Instant) -> Option<Duration> {
-        let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let sessions = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|e| recover_poisoned(e, std::panic::Location::caller().file()));
         let w = sessions.get(session_id)?;
 
         // Both expiry checks mirror `prune_session`.
@@ -356,7 +390,10 @@ impl OtpGate {
     /// the follow-up operation (update `last_write`) happens in the same branch
     /// without an additional lock drop.
     fn prune_session(&self, session_id: &str, now: Instant) {
-        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let mut sessions = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|e| recover_poisoned(e, std::panic::Location::caller().file()));
         if let Some(w) = sessions.get(session_id) {
             let idle_expired = now >= w.last_write + self.idle_ttl;
             let cap_expired = now >= w.cap_deadline;
@@ -384,7 +421,10 @@ impl OtpGate {
     /// reinserted entry.  With the in-place re-check the caller's OTP always
     /// either refreshes an entry it can observe, or inserts a brand-new one.
     fn open_or_refresh(&self, session_id: &str, now: Instant) {
-        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let mut sessions = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|e| recover_poisoned(e, std::panic::Location::caller().file()));
 
         // Re-check expiry under the lock so prune + insert are atomic.
         // This is the key fix: a concurrent thread may have re-inserted this
@@ -442,13 +482,16 @@ impl OtpGate {
             let global_locked = self
                 .global_locked_until
                 .lock()
-                .unwrap_or_else(|e| e.into_inner());
+                .unwrap_or_else(|e| recover_poisoned(e, std::panic::Location::caller().file()));
             if global_locked.is_some_and(|until| now < until) {
                 return Err(HlError::InvalidOtp);
             }
         }
         // Per-session lockout check.
-        let attempts = self.attempts.lock().unwrap_or_else(|e| e.into_inner());
+        let attempts = self
+            .attempts
+            .lock()
+            .unwrap_or_else(|e| recover_poisoned(e, std::panic::Location::caller().file()));
         if let Some(state) = attempts.get(session_id)
             && state.locked_until.is_some_and(|until| now < until)
         {
@@ -470,7 +513,10 @@ impl OtpGate {
     ///
     /// On success: resets the per-session fail counter and the global counter.
     fn handle_attempt_result(&self, session_id: &str, success: bool, now: Instant) {
-        let mut attempts = self.attempts.lock().unwrap_or_else(|e| e.into_inner());
+        let mut attempts = self
+            .attempts
+            .lock()
+            .unwrap_or_else(|e| recover_poisoned(e, std::panic::Location::caller().file()));
         if success {
             attempts.remove(session_id);
             // A successful authentication resets the global counter: a legitimate
@@ -479,12 +525,12 @@ impl OtpGate {
             let mut global_count = self
                 .global_fail_count
                 .lock()
-                .unwrap_or_else(|e| e.into_inner());
+                .unwrap_or_else(|e| recover_poisoned(e, std::panic::Location::caller().file()));
             *global_count = 0;
             let mut global_locked = self
                 .global_locked_until
                 .lock()
-                .unwrap_or_else(|e| e.into_inner());
+                .unwrap_or_else(|e| recover_poisoned(e, std::panic::Location::caller().file()));
             *global_locked = None;
         } else {
             // MC-6: enforce attempts-map size bound before inserting.
@@ -516,13 +562,13 @@ impl OtpGate {
             let mut global_count = self
                 .global_fail_count
                 .lock()
-                .unwrap_or_else(|e| e.into_inner());
+                .unwrap_or_else(|e| recover_poisoned(e, std::panic::Location::caller().file()));
             *global_count += 1;
             if *global_count >= GLOBAL_FAIL_CEILING {
                 let mut global_locked = self
                     .global_locked_until
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner());
+                    .unwrap_or_else(|e| recover_poisoned(e, std::panic::Location::caller().file()));
                 *global_locked = Some(now + BRUTE_FORCE_LOCKOUT);
                 *global_count = 0;
             }
@@ -555,7 +601,10 @@ impl OtpGate {
         let key = format!("{now_step}/{otp}");
 
         // 3. Lock consumed-set, prune stale entries, check for replay.
-        let mut consumed = self.consumed.lock().unwrap_or_else(|e| e.into_inner());
+        let mut consumed = self
+            .consumed
+            .lock()
+            .unwrap_or_else(|e| recover_poisoned(e, std::panic::Location::caller().file()));
 
         // Prune entries older than the ±1 skew window (now_step - 2 and older).
         let cutoff = now_step.saturating_sub(2);
@@ -1509,5 +1558,60 @@ mod tests {
                 "empty-string session-id must not have a window entry"
             );
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // MC-11: Mutex poison recovery leaves OtpGate usable.
+    //
+    // This test verifies that the `recover_poisoned` helper (MC-11 fix) allows
+    // `OtpGate` to continue functioning after a panic inside a critical section
+    // poisons one of its mutexes.
+    //
+    // Non-vacuous: if the `unwrap_or_else(|e| e.into_inner())` pattern were
+    // replaced with a plain `.unwrap()`, the second `check_or_open_at` call
+    // after the panic would panic again (the mutex is poisoned), causing the
+    // test to fail.  With the recovery helper the gate survives and returns a
+    // meaningful result.
+    //
+    // We can't easily assert that `error!` was emitted (tracing subscriber
+    // capture would require a test-subscriber shim), but the correctness of
+    // the recovery path is what prevents a cascading crash.
+    // -----------------------------------------------------------------------
+    #[test]
+    fn mutex_poison_recovery_gate_remains_usable() {
+        let gate = std::sync::Arc::new(make_gate(300, 1800));
+        let gate_clone = gate.clone();
+
+        // Spawn a thread that acquires the sessions lock and then panics while
+        // holding it, poisoning the mutex.
+        let join = std::thread::spawn(move || {
+            // Lock sessions manually to simulate a panic in a critical section.
+            let _guard = gate_clone.sessions.lock().unwrap();
+            panic!("intentional panic to poison sessions mutex");
+        });
+
+        // The thread must have panicked (join returns Err).
+        assert!(
+            join.join().is_err(),
+            "spawned thread must have panicked to poison the mutex"
+        );
+
+        // The sessions mutex is now poisoned.  Verify the gate still works —
+        // recover_poisoned unlocks it and the gate can accept a new OTP.
+        let now = Instant::now();
+        let unix_now: u64 = 1_700_030_000;
+        let otp = code_at(&gate, unix_now);
+
+        // This call acquires the poisoned sessions mutex via recover_poisoned.
+        // It must not panic, and must return a meaningful result.
+        let result =
+            gate.check_or_open_at("sess-poison-test", OtpClass::Window, &otp, now, unix_now);
+        // The gate should successfully open a new window (or return an error,
+        // but NOT panic).
+        assert!(
+            result.is_ok()
+                || matches!(result, Err(HlError::WriteLocked) | Err(HlError::InvalidOtp)),
+            "gate must return a result (not panic) after mutex poison recovery; got: {result:?}"
+        );
     }
 }

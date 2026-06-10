@@ -297,10 +297,15 @@ pub async fn handle(
 
     // Acquire the delivery-cache lock briefly to call verify_and_decide.
     let decision = {
-        let mut seen = state
-            .seen_deliveries
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        // MC-11: log at error level when recovering from a poisoned mutex so
+        // the operator is alerted that a panic occurred inside a critical section.
+        let mut seen = state.seen_deliveries.lock().unwrap_or_else(|e| {
+            error!(
+                "webhook seen_deliveries mutex poisoned (a previous panic occurred \
+                 inside a critical section); recovering — delivery cache may be inconsistent"
+            );
+            e.into_inner()
+        });
         verify_and_decide(
             &secret,
             sig,
