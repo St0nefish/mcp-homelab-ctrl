@@ -45,9 +45,20 @@ const TEST_NODE_NAME: &str = "hlctl-vm";
 // Helpers
 // ---------------------------------------------------------------------------
 
-/// Path to the compiled `hlctl` binary (set by Cargo at compile time).
-fn hl_bin() -> &'static str {
-    env!("CARGO_BIN_EXE_hlctl")
+/// Path to the compiled `hlctl` binary.
+///
+/// Resolution order:
+/// 1. `HLCTL_BIN` environment variable — CI override pointing at the pre-built
+///    binary copied into the shared volume (`/workspace/target/debug/hlctl`).
+///    Without this, `env!("CARGO_BIN_EXE_hlctl")` bakes the build-host path,
+///    which does not exist inside the ci-test container.
+/// 2. `env!("CARGO_BIN_EXE_hlctl")` — compile-time path, valid for local
+///    `cargo test` runs on the same host that built the binary.
+fn hl_bin() -> String {
+    if let Ok(p) = std::env::var("HLCTL_BIN") {
+        return p;
+    }
+    env!("CARGO_BIN_EXE_hlctl").to_string()
 }
 
 /// Build a temporary data-root directory that contains `inventory/nodes.yaml`

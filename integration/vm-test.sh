@@ -576,8 +576,12 @@ compose_up() {
   # The volume must contain:
   #   target/debug/hlctl-deploy    — hlctl-deploy binary
   #   target/debug/hlctl-mcp       — hlctl-mcp binary
+  #   target/debug/hlctl           — hlctl app binary (used by the cli suite via HLCTL_BIN)
   #   integration-deploy            — stripped integration test binary (hlctl-deploy suite)
   #   integration-mcp               — stripped integration test binary (hlctl-mcp suite)
+  #   integration-compose           — stripped integration test binary (hlctl-compose suite)
+  #   integration-core              — stripped integration test binary (hlctl-core suite)
+  #   integration-cli               — stripped integration test binary (hlctl-cli suite)
   #   .vm_ssh_keys/id_ed25519       — SSH private key for the test VM
   #   crates/hlctl-deploy/tests/integration/fixtures/  — fixture trees
   # These are produced by CI steps before calling compose_up; this function
@@ -602,13 +606,22 @@ compose_up() {
 compose_test() {
   echo "==> Running integration tests via docker-compose (project: ${COMPOSE_PROJECT})..."
 
-  # Run both test suites sequentially inside the ci-test container.
+  # Run all five test suites sequentially inside the ci-test container.
   # --ignored: run tests gated with #[ignore] (the VM-dependent tests).
   # --test-threads=1: avoid race conditions from concurrent deploys/SSH sessions.
   # --nocapture: surface eprintln! infrastructure validation output in CI logs.
   docker compose -p "${COMPOSE_PROJECT}" -f "${COMPOSE_FILE}" run --rm ci-test \
-    sh -c '/workspace/integration-deploy --ignored --test-threads=1 --nocapture \
-           && /workspace/integration-mcp --ignored --test-threads=1 --nocapture'
+    sh -c 'set -e
+           echo "=== [1/5] deploy ==="
+           /workspace/integration-deploy --ignored --test-threads=1 --nocapture
+           echo "=== [2/5] mcp ==="
+           /workspace/integration-mcp --ignored --test-threads=1 --nocapture
+           echo "=== [3/5] compose ==="
+           /workspace/integration-compose --ignored --test-threads=1 --nocapture
+           echo "=== [4/5] core ==="
+           /workspace/integration-core --ignored --test-threads=1 --nocapture
+           echo "=== [5/5] cli ==="
+           /workspace/integration-cli --ignored --test-threads=1 --nocapture'
 }
 
 compose_down() {
@@ -645,6 +658,16 @@ run_test_local() {
 
   echo "  Running hlctl-mcp integration tests..."
   cargo test -p hlctl-mcp --test integration -- --ignored --test-threads=1 --nocapture
+
+  echo "  Running hlctl-compose integration tests..."
+  cargo test -p hlctl-compose --test integration -- --ignored --test-threads=1 --nocapture
+
+  echo "  Running hlctl-core integration tests..."
+  cargo test -p hlctl-core --test integration -- --ignored --test-threads=1 --nocapture
+
+  echo "  Running hlctl-cli integration tests..."
+  export HLCTL_BIN="${WORKSPACE_ROOT}/target/debug/hlctl"
+  cargo test -p hlctl-cli --test integration -- --ignored --test-threads=1 --nocapture
 }
 
 # ============================================================================

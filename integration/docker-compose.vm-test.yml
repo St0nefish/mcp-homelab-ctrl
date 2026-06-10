@@ -9,8 +9,10 @@
 #
 # The shared volume (ci-workspace-${VM_NAMESPACE}) contains:
 # - Full repo checkout (including fixtures) — populated by vm-test.sh compose_up
-# - Pre-built binaries at target/debug/hlctl-deploy and target/debug/hlctl-mcp
-# - Stripped integration test binaries at integration-deploy and integration-mcp
+# - Pre-built binaries at target/debug/hlctl-deploy, target/debug/hlctl-mcp,
+#   and target/debug/hlctl (app binary used by the cli suite)
+# - Stripped integration test binaries at integration-deploy, integration-mcp,
+#   integration-compose, integration-core, and integration-cli
 # - SSH keys at .vm_ssh_keys/id_ed25519
 #
 # Lifecycle (managed by vm-test.sh):
@@ -44,6 +46,7 @@ services:
       # the pre-built binaries copied into the volume by compose_up.
       - HLCTL_DEPLOY_BIN=/workspace/target/debug/hlctl-deploy
       - HLCTL_MCP_BIN=/workspace/target/debug/hlctl-mcp
+      - HLCTL_BIN=/workspace/target/debug/hlctl
       # Fixtures override: CARGO_MANIFEST_DIR bakes build-host paths; redirect
       # to the fixtures directory copied into the volume.
       - HLCTL_FIXTURES_DIR=/workspace/crates/hlctl-deploy/tests/integration/fixtures

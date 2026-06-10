@@ -324,7 +324,7 @@ jobs:
           set -euo pipefail
 
           # Build app binaries (needed in the ci-test container volume)
-          cargo build -p hlctl-deploy -p hlctl-mcp
+          cargo build -p hlctl-deploy -p hlctl-mcp -p hlctl-cli
 
           # Build integration test binary for hlctl-deploy; capture executable path
           # NOTE: no `2>&1` — cargo emits structured JSON on stdout and human
@@ -355,6 +355,45 @@ jobs:
           strip "$MCP_BIN" -o "${GITHUB_WORKSPACE}/integration-mcp"
           chmod +x "${GITHUB_WORKSPACE}/integration-mcp"
           echo "hlctl-mcp integration binary: $(ls -lh ${GITHUB_WORKSPACE}/integration-mcp)"
+
+          # Build integration test binary for hlctl-compose; capture executable path
+          COMPOSE_BIN=$(cargo test -p hlctl-compose --test integration --no-run \
+            --message-format=json \
+            | jq -r 'select(.reason == "compiler-artifact" and (.target.kind[]? == "test") and (.target.name == "integration") and (.package_id | contains("hlctl-compose"))) | .executable // empty' \
+            | tail -1)
+          if [ -z "$COMPOSE_BIN" ]; then
+            echo "ERROR: hlctl-compose integration test binary not found"
+            exit 1
+          fi
+          strip "$COMPOSE_BIN" -o "${GITHUB_WORKSPACE}/integration-compose"
+          chmod +x "${GITHUB_WORKSPACE}/integration-compose"
+          echo "hlctl-compose integration binary: $(ls -lh ${GITHUB_WORKSPACE}/integration-compose)"
+
+          # Build integration test binary for hlctl-core; capture executable path
+          CORE_BIN=$(cargo test -p hlctl-core --test integration --no-run \
+            --message-format=json \
+            | jq -r 'select(.reason == "compiler-artifact" and (.target.kind[]? == "test") and (.target.name == "integration") and (.package_id | contains("hlctl-core"))) | .executable // empty' \
+            | tail -1)
+          if [ -z "$CORE_BIN" ]; then
+            echo "ERROR: hlctl-core integration test binary not found"
+            exit 1
+          fi
+          strip "$CORE_BIN" -o "${GITHUB_WORKSPACE}/integration-core"
+          chmod +x "${GITHUB_WORKSPACE}/integration-core"
+          echo "hlctl-core integration binary: $(ls -lh ${GITHUB_WORKSPACE}/integration-core)"
+
+          # Build integration test binary for hlctl-cli; capture executable path
+          CLI_BIN=$(cargo test -p hlctl-cli --test integration --no-run \
+            --message-format=json \
+            | jq -r 'select(.reason == "compiler-artifact" and (.target.kind[]? == "test") and (.target.name == "integration") and (.package_id | contains("hlctl-cli"))) | .executable // empty' \
+            | tail -1)
+          if [ -z "$CLI_BIN" ]; then
+            echo "ERROR: hlctl-cli integration test binary not found"
+            exit 1
+          fi
+          strip "$CLI_BIN" -o "${GITHUB_WORKSPACE}/integration-cli"
+          chmod +x "${GITHUB_WORKSPACE}/integration-cli"
+          echo "hlctl-cli integration binary: $(ls -lh ${GITHUB_WORKSPACE}/integration-cli)"
 
       - name: Setup SSH
         run: |
@@ -451,9 +490,10 @@ jobs:
 
       - name: Run integration tests (both suites)
         run: ./integration/vm-test.sh --compose-test
-        # 40m: two suites (hlctl-deploy + hlctl-mcp) run sequentially inside the
-        # ci-test container; each suite includes VM healthchecks on every deploy.
-        timeout-minutes: 40
+        # 70m: five suites (deploy → mcp → compose → core → cli) run sequentially
+        # inside the ci-test container; each suite includes VM healthchecks on every
+        # deploy.  Increased from 40m to accommodate the three new engine suites.
+        timeout-minutes: 70
         env:
           VM_SSH_PRIVATE_KEY: ${{ github.workspace }}/.vm_ssh_keys/id_ed25519
           CI_TEST_IMAGE: ${{ env.CI_TEST_IMAGE }}
