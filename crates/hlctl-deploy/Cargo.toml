@@ -39,6 +39,7 @@ name = "integration"
 path = "tests/integration/main.rs"
 
 [dev-dependencies]
+hlctl-test-harness = { path = "../hlctl-test-harness" }
 tempfile    = { workspace = true }
 tokio       = { workspace = true, features = ["test-util"] }
 serial_test = "3"

@@ -23,6 +23,13 @@ tracing       = { workspace = true }
 openssh       = { workspace = true }
 
 [dev-dependencies]
-tempfile = { workspace = true }
-insta    = { workspace = true }
-proptest = "1"
+hlctl-test-harness = { path = "../hlctl-test-harness" }
+tempfile   = { workspace = true }
+insta      = { workspace = true }
+proptest   = "1"
+tokio      = { workspace = true, features = ["rt-multi-thread", "macros"] }
+serial_test = "3"
+
+[[test]]
+name = "integration"
+path = "tests/integration/main.rs"

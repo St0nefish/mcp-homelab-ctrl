@@ -41,6 +41,7 @@ name = "integration"
 path = "tests/integration/main.rs"
 
 [dev-dependencies]
+hlctl-test-harness = { path = "../hlctl-test-harness" }
 reqwest    = { workspace = true, features = ["blocking"] }
 totp-rs    = { version = "5", default-features = false }
 serde_json = { workspace = true }

@@ -1,4 +1,4 @@
-//! VM integration test entry point for the hlctl-compose SSH-first engine.
+//! VM integration test entry point for the hlctl CLI binary.
 //!
 //! These tests require a live QEMU VM with Docker.  They are ALL marked
 //! `#[ignore]` and must be run explicitly via the shell harness:
@@ -24,11 +24,8 @@
 // would fail during --no-run compilation.
 #![allow(dead_code)]
 
-pub mod common;
+pub mod common {
+    pub use hlctl_test_harness::{compose, ssh, vm};
+}
 
 mod cli;
-mod discovery;
-mod dispatch;
-mod lock;
-mod scheduler;
-mod smoke;

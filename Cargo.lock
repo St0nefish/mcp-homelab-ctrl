@@ -854,6 +854,7 @@ dependencies = [
  "futures",
  "hlctl-compose",
  "hlctl-core",
+ "hlctl-test-harness",
  "hlctl-tui",
  "serde",
  "serde_json",
@@ -866,13 +867,16 @@ name = "hlctl-compose"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "base64",
  "chrono",
  "futures",
  "glob",
  "hlctl-core",
+ "hlctl-test-harness",
  "serde",
  "serde_json",
  "serde_yaml_ng",
+ "serial_test",
  "tempfile",
  "tokio",
  "tracing",
@@ -885,6 +889,7 @@ dependencies = [
  "async-trait",
  "chrono",
  "futures",
+ "hlctl-test-harness",
  "indexmap",
  "insta",
  "openssh",
@@ -894,6 +899,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml_ng",
+ "serial_test",
  "shlex 1.3.0",
  "tempfile",
  "thiserror",
@@ -915,6 +921,7 @@ dependencies = [
  "ctrlc",
  "hlctl-compose",
  "hlctl-core",
+ "hlctl-test-harness",
  "libc",
  "predicates",
  "proptest",
@@ -943,6 +950,7 @@ dependencies = [
  "hex",
  "hlctl-compose",
  "hlctl-core",
+ "hlctl-test-harness",
  "hmac",
  "http",
  "reqwest",
@@ -959,6 +967,17 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "zeroize",
+]
+
+[[package]]
+name = "hlctl-test-harness"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "hlctl-compose",
+ "hlctl-core",
+ "serial_test",
+ "tokio",
 ]
 
 [[package]]

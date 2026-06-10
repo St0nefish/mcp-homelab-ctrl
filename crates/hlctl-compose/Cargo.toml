@@ -19,5 +19,12 @@ async-trait   = { workspace = true }
 tracing       = { workspace = true }
 
 [dev-dependencies]
-tempfile = { workspace = true }
-tokio    = { workspace = true }
+hlctl-test-harness = { path = "../hlctl-test-harness" }
+tempfile   = { workspace = true }
+tokio      = { workspace = true, features = ["rt-multi-thread", "macros"] }
+serial_test = "3"
+base64     = "0.22"
+
+[[test]]
+name = "integration"
+path = "tests/integration/main.rs"

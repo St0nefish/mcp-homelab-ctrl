@@ -4,15 +4,23 @@
 //! once per test binary run, not once per test.  All tests call `vm_node()`
 //! and get the same `&'static VmNode`.
 //!
-//! This VM is a two-disk guest that provides Docker, ZFS (/dev/vdb), and
-//! btrfs (/dev/vdc) — unlike the hlctl-cli VM which is Docker-only.
+//! This is the SUPERSET harness: it includes storage-disk fields from the
+//! deploy harness AND the engine runner/target helpers from the cli harness.
+//! The 5-step infrastructure validation (Docker + /dev/vdb + /dev/vdc + ZFS
+//! tools) runs unconditionally; `has_zfs_disk` / `has_btrfs_disk` record
+//! presence so storage-specific tests can skip via `require_zfs_disk()` /
+//! `require_btrfs_disk()`.
 
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use super::ssh;
+use hlctl_compose::model::ComposeTarget;
+use hlctl_core::ssh::{OpenSshRunner, SshOpts, SshRunner};
+use hlctl_core::ssh_pool::SessionPool;
+
+use crate::ssh;
 
 /// Connection parameters for the test VM guest.
 pub struct VmNode {
@@ -78,7 +86,7 @@ pub fn vm_node() -> &'static VmNode {
             .status();
 
         eprintln!("\n{}", "=".repeat(60));
-        eprintln!("VALIDATING VM INFRASTRUCTURE (hlctl-deploy)");
+        eprintln!("VALIDATING VM INFRASTRUCTURE (hlctl-test-harness)");
         eprintln!("{}", "=".repeat(60));
 
         let partial = VmNode {
@@ -232,4 +240,47 @@ pub fn require_btrfs_disk(vm: &VmNode) {
              boot a two-disk VM image (see Wave 9c docs)"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// Engine runner factory
+// ---------------------------------------------------------------------------
+
+/// Build an `OpenSshRunner` pre-configured for the test VM.
+///
+/// This is what integration tests use to drive `hlctl-compose` against the VM —
+/// it uses the VM's SSH port and identity key so the engine under test reaches
+/// the same guest as the raw `ssh()` helpers.
+///
+/// ```rust,ignore
+/// let vm  = vm_node();
+/// let run = runner(vm);
+/// let result = run_compose_streaming(&*run, &target, ComposeCmd::Up, tx).await;
+/// ```
+pub fn runner(vm: &VmNode) -> Arc<dyn SshRunner> {
+    let pool = SessionPool::new(SshOpts {
+        port: Some(vm.port),
+        identity_file: Some(vm.ssh_key_path.clone()),
+        strict_host_checking: false,
+        // Use defaults for timeouts / keepalive / control-persist; the
+        // individual test run is short-lived so the defaults are fine.
+        ..Default::default()
+    });
+    Arc::new(OpenSshRunner::new(pool))
+}
+
+// ---------------------------------------------------------------------------
+// Compose target convenience
+// ---------------------------------------------------------------------------
+
+/// Build a `ComposeTarget` pointing at a project on the test VM.
+///
+/// `node`         — logical node name (e.g. `"hlctl-vm"`, used in the key)
+/// `project`      — compose project name (directory under `docker_root`)
+/// `compose_path` — absolute path to `docker-compose.yml` ON the guest
+///
+/// `ssh_host` and `ssh_user` are taken from `vm` so the engine uses the same
+/// address the test harness uses for raw `ssh()` calls.
+pub fn compose_target(vm: &VmNode, node: &str, project: &str, compose_path: &str) -> ComposeTarget {
+    ComposeTarget::new(node, project, &vm.host, &vm.user, compose_path)
 }

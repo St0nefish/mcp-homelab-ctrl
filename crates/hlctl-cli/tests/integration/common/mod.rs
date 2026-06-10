@@ -1,3 +1,1 @@
-pub mod compose;
-pub mod ssh;
-pub mod vm;
+pub use hlctl_test_harness::{compose, ssh, vm};
