@@ -190,6 +190,7 @@ impl Config {
             server_alive_count_max: self.server_alive_count_max,
             control_persist: self.control_persist,
             strict_host_checking: self.strict_host_checking,
+            command_timeout: None, // uses DEFAULT_COMMAND_TIMEOUT (5 minutes)
         }
     }
 

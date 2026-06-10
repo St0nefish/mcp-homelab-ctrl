@@ -12,12 +12,24 @@
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::sync::mpsc::Sender;
 
 use crate::error::SshError;
 use crate::ssh_pool::SessionPool;
+
+/// Default per-command execution timeout.
+///
+/// If a remote command does not complete within this window the slot is freed
+/// and `SshError::Timeout` is returned.  Callers that need a different bound
+/// should wrap `run_remote` in their own `tokio::time::timeout`.
+///
+/// 5 minutes is generous enough for slow `docker compose pull` operations but
+/// still short enough to prevent a single hung node from blocking the pool
+/// slot for the entire process lifetime (CE-5).
+const DEFAULT_COMMAND_TIMEOUT: Duration = Duration::from_secs(300);
 
 // ---------------------------------------------------------------------------
 // Options
@@ -40,6 +52,13 @@ pub struct SshOpts {
     pub control_persist: u32,
     /// When `false`, adds `-o StrictHostKeyChecking=accept-new` (default true).
     pub strict_host_checking: bool,
+    /// Per-command execution timeout.  `None` uses [`DEFAULT_COMMAND_TIMEOUT`]
+    /// (5 minutes).  Set to `Some(Duration::MAX)` to disable entirely.
+    ///
+    /// Applied to each `run_remote` / `run_remote_streaming` call.  A hung
+    /// remote command that exceeds this budget returns `SshError::Timeout` and
+    /// frees the pool slot (CE-5).
+    pub command_timeout: Option<Duration>,
 }
 
 impl Default for SshOpts {
@@ -52,6 +71,7 @@ impl Default for SshOpts {
             server_alive_count_max: 3,
             control_persist: 60,
             strict_host_checking: true,
+            command_timeout: None,
         }
     }
 }
@@ -477,20 +497,30 @@ pub fn classify_output(
 ///
 /// # Session borrowing strategy
 ///
-/// `openssh::Session` is not `Clone`.  `Session::shell()` returns
-/// `OwningCommand<&Session>` — a borrow — which cannot escape a sync
-/// `Mutex` guard across an `.await`.  For buffered commands we therefore
-/// *take* the `Session` out of the slot, run the command, then put it back.
-/// For streaming commands we wrap the taken `Session` in `Arc` and use
-/// `arc_command`, so the spawned `Child` owns the session for its lifetime.
+/// `get_or_connect` returns an `Arc<Session>` with the per-slot lock already
+/// dropped.  Multiple concurrent callers to the same host each receive a clone
+/// of the same `Arc<Session>` and run commands concurrently over the native-mux
+/// channel — the slot lock is never held during command execution.
 pub struct OpenSshRunner {
     pool: Arc<SessionPool>,
+    /// Per-command execution timeout (CE-5).
+    command_timeout: Duration,
 }
 
 impl OpenSshRunner {
     /// Create a new runner wrapping `pool`.
+    ///
+    /// The per-command timeout is taken from `pool`'s `SshOpts::command_timeout`;
+    /// if unset, [`DEFAULT_COMMAND_TIMEOUT`] (5 minutes) is used.
     pub fn new(pool: Arc<SessionPool>) -> Self {
-        Self { pool }
+        let command_timeout = pool
+            .opts()
+            .command_timeout
+            .unwrap_or(DEFAULT_COMMAND_TIMEOUT);
+        Self {
+            pool,
+            command_timeout,
+        }
     }
 }
 
@@ -500,43 +530,49 @@ impl SshRunner for OpenSshRunner {
     ///
     /// Uses `session.shell(command).output()` so that `command` is wrapped
     /// in `sh -c` — callers pass full shell pipelines.
+    ///
+    /// `get_or_connect` returns an `Arc<Session>` with the per-slot lock
+    /// already dropped, so concurrent same-host commands run over the
+    /// native-mux channel without serialisation (CE-1/CE-2 fix preserved,
+    /// throughput regression from previous design eliminated).  A per-command
+    /// timeout (CE-5) returns `SshError::Timeout` if the command hangs.
     async fn run_remote(
         &self,
         host: &str,
         user: &str,
         command: &str,
     ) -> std::result::Result<SshOutput, SshError> {
-        let slot = self
+        // get_or_connect acquires the slot lock only for connect/health-check,
+        // then drops it and returns Arc<Session>.  The lock is NOT held here.
+        let session = self
             .pool
             .get_or_connect(user, host)
             .await
             .map_err(|e| classify_openssh_error(host, &e))?;
 
-        // Take the Session out of the slot so we can call the async
-        // shell().output() without holding a sync Mutex across .await.
-        let session: openssh::Session = {
-            let mut guard = slot.lock().unwrap();
-            guard.take().expect("slot is Some after get_or_connect")
-        };
+        // Arc<Session> derefs to &Session — session.shell(...) works directly.
+        // CE-5: wrap command execution in a per-command timeout.
+        let result =
+            tokio::time::timeout(self.command_timeout, session.shell(command).output()).await;
 
-        let result = session.shell(command).output().await;
+        // session (Arc<Session>) dropped here — no guard to release.
 
-        // Return the session to the slot regardless of outcome.
-        {
-            let mut guard = slot.lock().unwrap();
-            if guard.is_none() {
-                *guard = Some(session);
-            }
+        match result {
+            Err(_elapsed) => Err(SshError::Timeout {
+                node: host.to_string(),
+            }),
+            Ok(Err(e)) => Err(classify_openssh_error(host, &e)),
+            Ok(Ok(output)) => classify_output(host, output),
         }
-
-        let output = result.map_err(|e| classify_openssh_error(host, &e))?;
-        classify_output(host, output)
     }
 
     /// Stream `command` output to `tx` in real time via the multiplexed session.
     ///
-    /// Uses `arc_command` so the [`openssh::Child`] owns an `Arc<Session>`
-    /// and does not need the slot lock during streaming.
+    /// `get_or_connect` now returns an `Arc<Session>` directly (slot lock
+    /// already dropped), so there is no take-and-put-back dance and no guard
+    /// held during streaming.  The `Arc<Session>` is passed to `arc_command`
+    /// so the `Child` keeps the session alive for the duration of the stream.
+    /// A per-command timeout (CE-5) cancels if the command hangs.
     async fn run_remote_streaming(
         &self,
         host: &str,
@@ -546,19 +582,16 @@ impl SshRunner for OpenSshRunner {
     ) -> std::result::Result<SshOutput, SshError> {
         use openssh::Stdio as OStdio;
 
-        let slot = self
+        // get_or_connect returns Arc<Session> with the slot lock already dropped.
+        // No guard is held from this point forward.
+        let arc_sess = self
             .pool
             .get_or_connect(user, host)
             .await
             .map_err(|e| classify_openssh_error(host, &e))?;
 
-        // Take the session and wrap in Arc for arc_command.
-        let session: openssh::Session = {
-            let mut guard = slot.lock().unwrap();
-            guard.take().expect("slot is Some after get_or_connect")
-        };
-        let arc_sess = Arc::new(session);
-
+        // arc_sess is Arc<Session> — pass a clone to arc_command so the Child
+        // holds a reference to the session independently of our local Arc.
         let spawn_result = arc_sess
             .clone()
             .arc_command("sh")
@@ -572,27 +605,15 @@ impl SshRunner for OpenSshRunner {
 
         let mut child = match spawn_result {
             Ok(c) => c,
-            Err(e) => {
-                // Spawn failed; try to return the session to the pool.
-                // arc_sess still has refcount ≥1 here (the clone was consumed
-                // into arc_command but the original arc_sess is still live).
-                if let Ok(sess) = Arc::try_unwrap(arc_sess) {
-                    let mut guard = slot.lock().unwrap();
-                    if guard.is_none() {
-                        *guard = Some(sess);
-                    }
-                }
-                return Err(classify_openssh_error(host, &e));
-            }
+            Err(e) => return Err(classify_openssh_error(host, &e)),
         };
 
         let stdout_pipe = child.stdout().take().expect("stdout was piped");
         let stderr_pipe = child.stderr().take().expect("stderr was piped");
 
-        // Inline the classify logic for the openssh backend:
-        // None → Signaled, 0 → Ok, n → RemoteExit (no 255→Connection).
+        // CE-5: wrap streaming in a per-command timeout.
         let host_owned = host.to_string();
-        let result = pump_streams(
+        let pump_fut = pump_streams(
             stdout_pipe,
             stderr_pipe,
             &host_owned,
@@ -618,26 +639,22 @@ impl SshRunner for OpenSshRunner {
                     Err(_) => None,
                 }
             },
-        )
-        .await;
+        );
 
-        // Try to return the Arc<Session> to the slot once the child is done.
-        // At this point child has been moved into the wait future, so arc_sess
-        // may be the last holder — try_unwrap succeeds if so.
-        if let Ok(sess) = Arc::try_unwrap(arc_sess) {
-            let mut guard = slot.lock().unwrap();
-            if guard.is_none() {
-                *guard = Some(sess);
-            }
+        // arc_sess (our local clone) and the child's internal clone are both
+        // dropped after this block — no guard, no put-back needed.
+        match tokio::time::timeout(self.command_timeout, pump_fut).await {
+            Err(_elapsed) => Err(SshError::Timeout { node: host_owned }),
+            Ok(r) => r,
         }
-
-        result
     }
 
     /// Pipe `stdin` bytes to `command` over the multiplexed session.
     ///
     /// Uses `arc_command` + a writer task (deadlock-prevention: concurrent
-    /// stdin write and stdout/stderr drain).
+    /// stdin write and stdout/stderr drain).  `get_or_connect` returns
+    /// `Arc<Session>` with the slot lock already dropped — no guard is held
+    /// during command execution.  A per-command timeout (CE-5) applies.
     async fn run_remote_with_stdin(
         &self,
         host: &str,
@@ -647,17 +664,13 @@ impl SshRunner for OpenSshRunner {
     ) -> std::result::Result<SshOutput, SshError> {
         use openssh::Stdio as OStdio;
 
-        let slot = self
+        // get_or_connect returns Arc<Session> with the slot lock already dropped.
+        let arc_sess = self
             .pool
             .get_or_connect(user, host)
             .await
             .map_err(|e| classify_openssh_error(host, &e))?;
 
-        let session: openssh::Session = {
-            let mut guard = slot.lock().unwrap();
-            guard.take().expect("slot is Some after get_or_connect")
-        };
-        let arc_sess = Arc::new(session);
         let stdin_bytes = stdin.to_vec();
 
         let spawn_result = arc_sess
@@ -673,15 +686,7 @@ impl SshRunner for OpenSshRunner {
 
         let mut child = match spawn_result {
             Ok(c) => c,
-            Err(e) => {
-                if let Ok(sess) = Arc::try_unwrap(arc_sess) {
-                    let mut guard = slot.lock().unwrap();
-                    if guard.is_none() {
-                        *guard = Some(sess);
-                    }
-                }
-                return Err(classify_openssh_error(host, &e));
-            }
+            Err(e) => return Err(classify_openssh_error(host, &e)),
         };
 
         // Take stdin handle before the writer task runs.
@@ -699,27 +704,26 @@ impl SshRunner for OpenSshRunner {
             Ok::<(), std::io::Error>(())
         });
 
-        let output = child
-            .wait_with_output()
-            .await
-            .map_err(|e| SshError::Spawn {
-                node: host.to_string(),
-                reason: format!("failed to wait for ssh command: {e}"),
-            })?;
+        // CE-5: timeout on the wait-with-output call.
+        let wait_result =
+            tokio::time::timeout(self.command_timeout, child.wait_with_output()).await;
 
         if let Ok(Err(e)) = write_task.await {
             tracing::warn!("stdin write to openssh subprocess failed: {e}");
         }
 
-        // Return the session to the slot.
-        if let Ok(sess) = Arc::try_unwrap(arc_sess) {
-            let mut guard = slot.lock().unwrap();
-            if guard.is_none() {
-                *guard = Some(sess);
-            }
-        }
+        // arc_sess dropped here — no guard, no put-back needed.
 
-        classify_output(host, output)
+        match wait_result {
+            Err(_elapsed) => Err(SshError::Timeout {
+                node: host.to_string(),
+            }),
+            Ok(Err(e)) => Err(SshError::Spawn {
+                node: host.to_string(),
+                reason: format!("failed to wait for ssh command: {e}"),
+            }),
+            Ok(Ok(output)) => classify_output(host, output),
+        }
     }
 
     /// Return the ControlMaster socket path for `(user, host)` subprocess reuse.

@@ -8,6 +8,48 @@ use std::path::PathBuf;
 
 use crate::error::{HlError, Result};
 
+// ---------------------------------------------------------------------------
+// CE-4: Git argument injection guard
+// ---------------------------------------------------------------------------
+
+/// Validate a git ref/branch name or pathspec against flag injection.
+///
+/// git interprets exec arguments that start with `-` as option flags, not
+/// refs.  A config-supplied branch name like `--force` would silently alter
+/// the git command's behaviour (e.g. `git checkout --force`).
+///
+/// Rules enforced:
+/// - Must not be empty.
+/// - Must not start with `-` (would be parsed as a git option flag).
+/// - Must not contain `..` (ambiguous range / path traversal in refs).
+///
+/// Returns `Err(HlError::InvalidInput)` on violation so callers can surface
+/// a clear message instead of silently running an unintended git operation.
+pub fn validate_git_ref(name: &str) -> Result<()> {
+    if name.is_empty() {
+        return Err(HlError::InvalidInput {
+            message: "git ref/branch name must not be empty".into(),
+        });
+    }
+    if name.starts_with('-') {
+        return Err(HlError::InvalidInput {
+            message: format!(
+                "git ref/branch name {name:?} starts with '-' and would be \
+                 interpreted as a git option flag (CE-4 flag injection guard)"
+            ),
+        });
+    }
+    if name.contains("..") {
+        return Err(HlError::InvalidInput {
+            message: format!(
+                "git ref/branch name {name:?} contains '..' which is ambiguous \
+                 in git ref syntax and may enable path traversal"
+            ),
+        });
+    }
+    Ok(())
+}
+
 /// A handle to a local git repository rooted at `dir`.
 #[derive(Debug, Clone)]
 pub struct GitRepo {
@@ -56,20 +98,44 @@ impl GitRepo {
     }
 
     /// `git checkout -b <name>` — create and switch to a new branch.
+    ///
+    /// `name` is validated by [`validate_git_ref`] to reject flag injection
+    /// (CE-4): a name starting with `-` would be parsed as a git option flag.
+    ///
+    /// Note: `--` is NOT used here because `git checkout -b -- <name>` treats
+    /// the name as a pathspec/starting-point, not a branch name.  The
+    /// `validate_git_ref` check (rejects leading `-` and `..`) is the guard.
     pub async fn checkout_new_branch(&self, name: &str) -> Result<()> {
+        validate_git_ref(name)?;
         self.run_git(&["checkout", "-b", name]).await?;
         Ok(())
     }
 
     /// `git checkout <name>` — switch to an existing branch or ref.
+    ///
+    /// `name` is validated by [`validate_git_ref`] to reject flag injection
+    /// (CE-4).
+    ///
+    /// Note: `--` is NOT used here because `git checkout -- <name>` treats
+    /// the name as a pathspec (file restore), not a branch name.  The
+    /// `validate_git_ref` check is the guard.
     pub async fn checkout(&self, name: &str) -> Result<()> {
+        validate_git_ref(name)?;
         self.run_git(&["checkout", name]).await?;
         Ok(())
     }
 
     /// `git add <pathspec>` — stage changes matching `pathspec`.
+    ///
+    /// `pathspec` is validated by [`validate_git_ref`] to reject flag
+    /// injection (CE-4): `--all`, `-A`, etc. would be parsed as git options.
+    /// The `--` separator is used to ensure the argument is treated as a
+    /// pathspec even if it starts with a non-`-` character that git might
+    /// otherwise misinterpret.
     pub async fn add(&self, pathspec: &str) -> Result<()> {
-        self.run_git(&["add", pathspec]).await?;
+        validate_git_ref(pathspec)?;
+        // `--` separates options from pathspecs; safe for `git add`.
+        self.run_git(&["add", "--", pathspec]).await?;
         Ok(())
     }
 
@@ -80,7 +146,11 @@ impl GitRepo {
     }
 
     /// `git push -u origin <branch>` — push `branch` and set its upstream.
+    ///
+    /// `branch` is validated by [`validate_git_ref`] to reject flag injection
+    /// (CE-4): `--delete`, `--force`, etc. would alter push semantics.
     pub async fn push(&self, branch: &str) -> Result<()> {
+        validate_git_ref(branch)?;
         self.run_git(&["push", "-u", "origin", branch]).await?;
         Ok(())
     }
@@ -191,5 +261,156 @@ mod tests {
         } else {
             panic!("expected HlError::Git");
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // CE-4 regression: git flag injection guard (validate_git_ref)
+    //
+    // These tests confirm that branch/pathspec arguments starting with '-'
+    // are rejected BEFORE they reach the git binary.  Under the old code,
+    // a name like "--force" would be passed verbatim to git and alter command
+    // behaviour silently.
+    // -----------------------------------------------------------------------
+
+    /// `validate_git_ref` must reject names starting with `-`.
+    #[test]
+    fn validate_git_ref_rejects_flag_like_names() {
+        let bad_names = ["--force", "-f", "--delete", "--all", "--detach", "-b", "--"];
+        for name in bad_names {
+            let result = validate_git_ref(name);
+            assert!(
+                result.is_err(),
+                "validate_git_ref must reject {name:?} (starts with '-'); got Ok"
+            );
+            match result.unwrap_err() {
+                HlError::InvalidInput { message } => {
+                    assert!(
+                        message.contains("CE-4") || message.contains("flag"),
+                        "error message should mention injection guard; got: {message}"
+                    );
+                }
+                other => panic!("expected InvalidInput for {name:?}; got: {other:?}"),
+            }
+        }
+    }
+
+    /// `validate_git_ref` must reject names containing `..`.
+    #[test]
+    fn validate_git_ref_rejects_dotdot() {
+        let bad_names = ["main..feature", "a..b", "../etc", "foo/.."];
+        for name in bad_names {
+            let result = validate_git_ref(name);
+            assert!(
+                result.is_err(),
+                "validate_git_ref must reject {name:?} (contains '..'); got Ok"
+            );
+        }
+    }
+
+    /// `validate_git_ref` must reject empty strings.
+    #[test]
+    fn validate_git_ref_rejects_empty() {
+        let result = validate_git_ref("");
+        assert!(
+            result.is_err(),
+            "validate_git_ref must reject empty string; got Ok"
+        );
+    }
+
+    /// `validate_git_ref` must accept valid branch names.
+    #[test]
+    fn validate_git_ref_accepts_valid_refs() {
+        let good_names = [
+            "main",
+            "master",
+            "feature/my-branch",
+            "release-1.0",
+            "v2.3.4",
+            "changelog/2026-06",
+            "HEAD",
+            "origin/main",
+        ];
+        for name in good_names {
+            let result = validate_git_ref(name);
+            assert!(
+                result.is_ok(),
+                "validate_git_ref must accept {name:?}; got: {result:?}"
+            );
+        }
+    }
+
+    /// CE-4 end-to-end: `checkout` with a flag-like name must return
+    /// `HlError::InvalidInput` before spawning git, NOT silently pass the
+    /// flag to the git binary.
+    ///
+    /// Under the old code, `checkout("--force")` would run
+    /// `git -C <dir> checkout --force` which silently force-discards local
+    /// changes.  With the fix it returns Err immediately.
+    #[tokio::test]
+    async fn checkout_rejects_flag_injection() {
+        let tmp = tempfile::tempdir().unwrap();
+        init_repo(tmp.path());
+        let repo = GitRepo::new(tmp.path());
+
+        let flag_names = ["--force", "-f", "--detach", "--orphan"];
+        for name in flag_names {
+            let result = repo.checkout(name).await;
+            assert!(
+                result.is_err(),
+                "checkout({name:?}) must return Err (flag injection); got Ok"
+            );
+            match result.unwrap_err() {
+                HlError::InvalidInput { .. } => {}
+                other => panic!("expected InvalidInput for checkout({name:?}); got: {other:?}"),
+            }
+        }
+    }
+
+    /// CE-4 end-to-end: `push` with a flag-like branch name must return Err.
+    #[tokio::test]
+    async fn push_rejects_flag_injection() {
+        let tmp = tempfile::tempdir().unwrap();
+        init_repo(tmp.path());
+        let repo = GitRepo::new(tmp.path());
+
+        let result = repo.push("--delete").await;
+        assert!(
+            result.is_err(),
+            "push(\"--delete\") must return Err (flag injection); got Ok"
+        );
+        match result.unwrap_err() {
+            HlError::InvalidInput { .. } => {}
+            other => panic!("expected InvalidInput for push(\"--delete\"); got: {other:?}"),
+        }
+    }
+
+    /// CE-4 end-to-end: `add` with a flag-like pathspec must return Err.
+    #[tokio::test]
+    async fn add_rejects_flag_injection() {
+        let tmp = tempfile::tempdir().unwrap();
+        init_repo(tmp.path());
+        let repo = GitRepo::new(tmp.path());
+
+        for name in ["--all", "-A", "--update"] {
+            let result = repo.add(name).await;
+            assert!(
+                result.is_err(),
+                "add({name:?}) must return Err (flag injection); got Ok"
+            );
+        }
+    }
+
+    /// CE-4 end-to-end: `checkout_new_branch` with a flag-like name must return Err.
+    #[tokio::test]
+    async fn checkout_new_branch_rejects_flag_injection() {
+        let tmp = tempfile::tempdir().unwrap();
+        init_repo(tmp.path());
+        let repo = GitRepo::new(tmp.path());
+
+        let result = repo.checkout_new_branch("--orphan").await;
+        assert!(
+            result.is_err(),
+            "checkout_new_branch(\"--orphan\") must return Err; got Ok"
+        );
     }
 }
