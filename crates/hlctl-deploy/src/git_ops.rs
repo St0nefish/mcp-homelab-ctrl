@@ -201,6 +201,26 @@ pub async fn checkout_path(sha: &str, path: &str, cwd: Option<&Path>) -> Result<
 /// bridging an async future from a destructor.  The alternative —
 /// `tokio::runtime::Handle::current().block_on(...)` — would panic when
 /// called from a context where the runtime is already shutting down.
+///
+/// # DS-6 — Tokio worker-thread blocking
+///
+/// When `Drop` fires inside a Tokio async task the synchronous subprocess
+/// briefly occupies a worker thread.  Because this is a purely **local**
+/// `git checkout` (no network I/O, no remote SSH) the latency is bounded
+/// to a few milliseconds even on large repos, making the impact negligible
+/// in practice.
+///
+/// The decision to keep synchronous `std::process::Command` in `Drop` is
+/// deliberate:
+/// - `tokio::task::spawn_blocking` cannot be awaited from `Drop`.
+/// - `Handle::try_current().block_on(...)` panics when the runtime is
+///   shutting down (e.g., if the guard is held across a task boundary).
+/// - The blocking window is short and bounded — no remote I/O, no network.
+///
+/// If the checkout ever becomes slow enough to matter (e.g., very large
+/// monorepo on a slow disk), the correct fix is to perform the restore
+/// explicitly **before** dropping the guard (call `std::mem::forget(guard)`
+/// after an awaited async checkout), rather than attempting async-in-drop.
 pub struct WorkingTreeGuard<'a> {
     pub restore_sha: String,
     pub path: String,

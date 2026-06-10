@@ -70,6 +70,27 @@ fn is_valid_unix_username(s: &str) -> bool {
         .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
 }
 
+/// Validate an SSH target host (hostname, FQDN, or IPv4/IPv6 address literal).
+///
+/// Allowed characters: ASCII alphanumerics, `.`, `-`, `_`, `:` (for IPv6), `[`, `]`
+/// (for bracketed IPv6 literals like `[::1]`).
+///
+/// The first character must NOT be `-`, which would be interpreted by `ssh` as a
+/// command-line option.  Whitespace and shell metacharacters (`;`, `$`, `&`, `|`,
+/// `>`, `<`, `` ` ``, `!`, `(`, `)`, `{`, `}`, `\`) are also rejected to prevent
+/// SSH option-injection via crafted hostnames.
+fn is_valid_ssh_host(s: &str) -> bool {
+    if s.is_empty() {
+        return false;
+    }
+    // A leading `-` would be interpreted by ssh(1) as a flag.
+    if s.starts_with('-') {
+        return false;
+    }
+    s.chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':' | '[' | ']'))
+}
+
 /// Returns `true` if the path contains any `..` (`Component::ParentDir`) components.
 ///
 /// Used by every absolute-path validator to block traversal attacks such as
@@ -208,6 +229,17 @@ impl NodeConfig {
     pub fn validate(&self) -> Result<(), DeployError> {
         if self.host.is_empty() {
             return Err(ConfigError::Validation("host must not be empty".into()).into());
+        }
+        // Validate the SSH target host to prevent option-injection and shell
+        // metacharacter attacks (e.g. a host starting with `-` is interpreted
+        // as an ssh flag; whitespace or `;` would enable command injection).
+        if !is_valid_ssh_host(&self.host) {
+            return Err(ConfigError::Validation(format!(
+                "host {:?} is invalid: must match [A-Za-z0-9.\\-_:\\[\\]]+ \
+                 with no leading `-`, whitespace, or shell metacharacters",
+                self.host
+            ))
+            .into());
         }
         if self.user.is_empty() {
             return Err(ConfigError::Validation("user must not be empty".into()).into());
@@ -3851,6 +3883,107 @@ mod tests {
         assert!(
             err.contains(tmp.path().to_str().unwrap()),
             "from_file error must include the file path: {err}"
+        );
+    }
+
+    // =====================================================================
+    // DC-5 — NodeConfig.host SSH option-injection validation
+    // =====================================================================
+
+    fn make_node_config(host: &str) -> NodeConfig {
+        NodeConfig {
+            enabled: true,
+            host: host.to_string(),
+            user: "deploy".to_string(),
+            port: 22,
+            snapshots: None,
+        }
+    }
+
+    // --- is_valid_ssh_host unit tests ---
+
+    #[test]
+    fn dc5_host_valid_simple_hostname() {
+        assert!(make_node_config("myhost").validate().is_ok());
+    }
+
+    #[test]
+    fn dc5_host_valid_fqdn() {
+        assert!(make_node_config("myhost.example.com").validate().is_ok());
+    }
+
+    #[test]
+    fn dc5_host_valid_ipv4() {
+        assert!(make_node_config("192.168.1.100").validate().is_ok());
+    }
+
+    #[test]
+    fn dc5_host_valid_ipv6_bracketed() {
+        assert!(make_node_config("[::1]").validate().is_ok());
+    }
+
+    #[test]
+    fn dc5_host_valid_hyphen_in_name() {
+        assert!(make_node_config("my-host-01").validate().is_ok());
+    }
+
+    /// DC-5 regression: a hostname starting with `-` would be interpreted by
+    /// ssh(1) as a command-line option (e.g. `-oProxyCommand=...`).
+    #[test]
+    fn dc5_host_leading_dash_rejected() {
+        let err = make_node_config("-oProxyCommand=evil")
+            .validate()
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("host"),
+            "DC-5: leading-dash host should be rejected with 'host' in error: {err}"
+        );
+    }
+
+    /// DC-5 regression: whitespace in hostname enables SSH option injection.
+    #[test]
+    fn dc5_host_space_rejected() {
+        let err = make_node_config("a b").validate().unwrap_err().to_string();
+        assert!(
+            err.contains("host"),
+            "DC-5: space in host should be rejected: {err}"
+        );
+    }
+
+    /// DC-5 regression: semicolon in hostname enables shell injection.
+    #[test]
+    fn dc5_host_semicolon_rejected() {
+        let err = make_node_config("a;b").validate().unwrap_err().to_string();
+        assert!(
+            err.contains("host"),
+            "DC-5: semicolon in host should be rejected: {err}"
+        );
+    }
+
+    /// DC-5 regression: newline in hostname enables SSH option injection.
+    #[test]
+    fn dc5_host_newline_rejected() {
+        let err = make_node_config("host\nevil=1")
+            .validate()
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("host"),
+            "DC-5: newline in host should be rejected: {err}"
+        );
+    }
+
+    /// DC-5 regression: dollar-sign in hostname could enable shell expansion.
+    #[test]
+    fn dc5_host_dollar_sign_rejected() {
+        let err = make_node_config("$(id)")
+            .validate()
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("host"),
+            "DC-5: shell metachar in host should be rejected: {err}"
         );
     }
 }

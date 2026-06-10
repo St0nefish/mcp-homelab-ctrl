@@ -221,9 +221,20 @@ impl RunConfig {
     }
 
     pub fn root_dir(&self) -> PathBuf {
-        self.base_dir
-            .clone()
-            .unwrap_or_else(|| env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
+        self.base_dir.clone().unwrap_or_else(|| {
+            env::current_dir().unwrap_or_else(|e| {
+                // DC-7: current_dir() failure should be loud, not silent.
+                // Returning "." would redirect all path operations to an
+                // unpredictable directory. Warn loudly so the operator sees it.
+                log_warn(&format!(
+                    "root_dir: current_dir() failed ({e}); \
+                     falling back to \".\". \
+                     All relative-path deploy operations may silently misdirect. \
+                     Set --base-dir explicitly to avoid this."
+                ));
+                PathBuf::from(".")
+            })
+        })
     }
 
     /// Return the directory to write deploy reports into.

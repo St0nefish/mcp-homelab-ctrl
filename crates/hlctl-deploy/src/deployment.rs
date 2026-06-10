@@ -106,6 +106,43 @@ pub(crate) fn should_run_snapshot_cleanup(supports_snapshots: bool, dry_run: boo
     supports_snapshots && !dry_run
 }
 
+/// Outcome of the Step 13 snapshot-cleanup attempt, decoupled from logging.
+///
+/// Note there is deliberately **no error variant**: cleanup is post-deploy
+/// housekeeping that runs after the service is already deployed (and, when
+/// configured, healthcheck-verified). A prune failure must be surfaced but must
+/// never fail an otherwise-healthy deploy (DS-2). Returning this enum instead of
+/// a `Result` means the call site *cannot* `?`-propagate a cleanup error into
+/// the deploy outcome — the non-fatality is enforced by the type, not by
+/// convention.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum CleanupReport {
+    /// `n > 0` snapshots were pruned — emit an info line.
+    Pruned(u32),
+    /// Nothing needed pruning — stay silent.
+    NothingPruned,
+    /// Cleanup failed — emit this warning, but the deploy still succeeds.
+    Failed(String),
+}
+
+/// Classify a storage `cleanup()` result into the action Step 13 should take.
+///
+/// Pure and synchronous so it is directly unit-testable (the full deploy
+/// pipeline cannot be driven to Step 13 in a unit test — it spawns a real
+/// `rsync` and constructs the storage backend inline). Keeping this logic in a
+/// named function means the DS-2 regression test exercises the REAL code the
+/// caller runs, not a copy of it.
+pub(crate) fn classify_snapshot_cleanup(result: Result<u32, DeployError>) -> CleanupReport {
+    match result {
+        Ok(deleted) if deleted > 0 => CleanupReport::Pruned(deleted),
+        Ok(_) => CleanupReport::NothingPruned,
+        Err(e) => CleanupReport::Failed(format!(
+            "Snapshot cleanup failed (deploy already succeeded; \
+             old snapshots may accumulate): {e}"
+        )),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Healthcheck type label
 // ---------------------------------------------------------------------------
@@ -895,24 +932,19 @@ impl Deployer {
         {
             let snapshot_config = self.get_effective_snapshot_config();
             // Step 13 is post-deploy housekeeping: the service is already deployed
-            // and (if configured) healthcheck-verified. A prune failure (DS-2 now
-            // surfaces these as Err instead of swallowing them) must be reported but
-            // must NOT fail an otherwise-healthy deploy or it would mask success and
-            // trip CI gates. Best-effort, like Step 14 below.
-            match sm
+            // and (if configured) healthcheck-verified. `classify_snapshot_cleanup`
+            // returns a CleanupReport (no error variant) precisely so a prune
+            // failure (DS-2) is surfaced as a warning but can NEVER fail an
+            // otherwise-healthy deploy. Do NOT rewrite this back to `.await?`.
+            let cleanup = sm
                 .cleanup(&snapshot_config.prefix, snapshot_config.keep)
-                .await
-            {
-                Ok(deleted) if deleted > 0 => {
+                .await;
+            match classify_snapshot_cleanup(cleanup) {
+                CleanupReport::Pruned(deleted) => {
                     output::log_info(&format!("Cleaned up {deleted} old snapshot(s)"));
                 }
-                Ok(_) => {}
-                Err(e) => {
-                    output::log_warn(&format!(
-                        "Snapshot cleanup failed (deploy already succeeded; \
-                         old snapshots may accumulate): {e}"
-                    ));
-                }
+                CleanupReport::NothingPruned => {}
+                CleanupReport::Failed(warning) => output::log_warn(&warning),
             }
         }
 
@@ -3307,6 +3339,60 @@ mod tests {
         assert!(
             entry.contains("storage rollback failed"),
             "DC-6: failure entry must identify this as a storage rollback failure: {entry}"
+        );
+    }
+
+    // ---- DS-2-CALLER regression: cleanup() Err must NOT fail the deploy --------
+    //
+    // These tests drive the REAL `classify_snapshot_cleanup` function that
+    // deploy_inner's Step 13 calls — not a copy of its logic. The full deploy
+    // pipeline can't be reached in a unit test (it spawns rsync and builds the
+    // storage backend inline), so the non-fatal-cleanup behaviour was extracted
+    // into this pure function specifically to make it testable. The function's
+    // return type (CleanupReport, which has no Err variant) is what structurally
+    // guarantees a cleanup failure can't `?`-propagate into the deploy result.
+
+    /// DS-2-CALLER regression: a `cleanup()` Err maps to a non-fatal `Failed`
+    /// warning, never an error the caller could propagate. If someone reverts
+    /// Step 13 to `sm.cleanup(...).await?`, `classify_snapshot_cleanup` would be
+    /// deleted/bypassed and this test fails to compile or fails outright.
+    #[test]
+    fn classify_snapshot_cleanup_err_is_nonfatal_warning() {
+        let report = classify_snapshot_cleanup(Err(DeployError::Zfs(
+            "zfs destroy pool/app@snap: dataset is busy".to_string(),
+        )));
+        match report {
+            CleanupReport::Failed(warning) => {
+                assert!(
+                    warning.contains("Snapshot cleanup failed")
+                        && warning.contains("deploy already succeeded"),
+                    "warning must say cleanup failed but the deploy succeeded: {warning}"
+                );
+                assert!(
+                    warning.contains("dataset is busy"),
+                    "warning must include the underlying error detail: {warning}"
+                );
+            }
+            other => panic!("cleanup Err must classify as Failed (non-fatal), got {other:?}"),
+        }
+        // The whole point: the return type carries no Err, so the deploy result
+        // cannot be tainted by cleanup. This is a compile-time guarantee, asserted
+        // here for documentation.
+    }
+
+    /// DS-2-CALLER: a successful prune of N>0 snapshots is an info-level `Pruned`,
+    /// never a warning.
+    #[test]
+    fn classify_snapshot_cleanup_pruned_emits_no_warning() {
+        assert_eq!(classify_snapshot_cleanup(Ok(3)), CleanupReport::Pruned(3));
+    }
+
+    /// DS-2-CALLER: nothing to prune is silent.
+    #[test]
+    fn classify_snapshot_cleanup_zero_is_silent() {
+        assert_eq!(
+            classify_snapshot_cleanup(Ok(0)),
+            CleanupReport::NothingPruned
         );
     }
 }

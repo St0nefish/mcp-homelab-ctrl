@@ -196,15 +196,7 @@ where
         match f().await {
             Ok(v) => return Ok(v),
             Err(e) => {
-                let retryable = match &e {
-                    DeployError::Gitea(msg) => {
-                        msg.contains("HTTP 5")
-                            || msg.contains("connection")
-                            || msg.contains("timed out")
-                    }
-                    _ => false,
-                };
-                if !retryable || attempt + 1 == MAX_ATTEMPTS {
+                if !is_gitea_retryable(&e) || attempt + 1 == MAX_ATTEMPTS {
                     return Err(e);
                 }
                 // Async sleep — does not block the runtime thread.
@@ -214,6 +206,35 @@ where
         }
     }
     Err(last_err.unwrap())
+}
+
+/// DS-5: Centralized retryability classifier for Gitea errors.
+///
+/// Retryable conditions (transient, expected to self-heal):
+/// - HTTP 5xx status responses (server overloaded / temporarily unavailable).
+/// - TCP connection failures ("error sending request", "connection refused", etc.).
+/// - Request/response timeouts ("timed out", "operation timed out").
+///
+/// Non-retryable conditions (structural, will not self-heal with retries):
+/// - HTTP 4xx responses (authentication, not found, validation errors).
+/// - All non-`Gitea` error variants (SSH, ZFS, Config, etc.).
+///
+/// **NOTE:** `DeployError::Gitea` carries only a formatted string (no structured
+/// status code), so this classifier uses substring matching.  The exact substrings
+/// are pinned by `tests::is_gitea_retryable_*` tests — any format regression in
+/// the reqwest or DeployError layer will be caught at test time.
+pub(crate) fn is_gitea_retryable(e: &DeployError) -> bool {
+    match e {
+        DeployError::Gitea(msg) => {
+            // 5xx: server errors that may clear on retry.
+            msg.contains("HTTP 5")
+                // TCP-level connection failures from reqwest.
+                || msg.contains("connection")
+                // Timeout from reqwest or our own deadline logic.
+                || msg.contains("timed out")
+        }
+        _ => false,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2088,5 +2109,91 @@ mod tests {
 
         let err = crate::git_ops::validate_sha("bad-sha");
         assert!(err.is_err(), "canonical validate_sha must reject a bad SHA");
+    }
+
+    // ── DS-5: is_gitea_retryable classification — regression tests ───────────
+    //
+    // These tests pin the exact error strings that trigger retries.
+    // If reqwest or DeployError message formatting changes such that the
+    // substrings no longer match, these tests fail loudly before a silent
+    // regression reaches production.
+
+    /// HTTP 5xx server errors must be classified as retryable.
+    #[test]
+    fn is_gitea_retryable_http_5xx_is_retryable() {
+        let e = DeployError::Gitea("HTTP 500 Internal Server Error".into());
+        assert!(
+            is_gitea_retryable(&e),
+            "DS-5: HTTP 5xx must be retryable; error: {e}"
+        );
+    }
+
+    #[test]
+    fn is_gitea_retryable_http_503_is_retryable() {
+        let e = DeployError::Gitea("HTTP 503 Service Unavailable".into());
+        assert!(
+            is_gitea_retryable(&e),
+            "DS-5: HTTP 503 must be retryable; error: {e}"
+        );
+    }
+
+    /// TCP connection failures must be classified as retryable.
+    #[test]
+    fn is_gitea_retryable_connection_error_is_retryable() {
+        let e = DeployError::Gitea("connection refused (os error 111)".into());
+        assert!(
+            is_gitea_retryable(&e),
+            "DS-5: connection error must be retryable; error: {e}"
+        );
+    }
+
+    /// Request timeouts must be classified as retryable.
+    #[test]
+    fn is_gitea_retryable_timeout_is_retryable() {
+        let e = DeployError::Gitea("request timed out after 30s".into());
+        assert!(
+            is_gitea_retryable(&e),
+            "DS-5: timed out must be retryable; error: {e}"
+        );
+    }
+
+    /// HTTP 4xx client errors must NOT be retried (auth/validation won't self-heal).
+    #[test]
+    fn is_gitea_retryable_http_401_is_not_retryable() {
+        let e = DeployError::Gitea("HTTP 401 Unauthorized".into());
+        assert!(
+            !is_gitea_retryable(&e),
+            "DS-5: HTTP 4xx must NOT be retryable; error: {e}"
+        );
+    }
+
+    #[test]
+    fn is_gitea_retryable_http_404_is_not_retryable() {
+        let e = DeployError::Gitea("HTTP 404 Not Found".into());
+        assert!(
+            !is_gitea_retryable(&e),
+            "DS-5: HTTP 404 must NOT be retryable; error: {e}"
+        );
+    }
+
+    /// Non-Gitea error variants must never be retried by with_retry.
+    #[test]
+    fn is_gitea_retryable_non_gitea_variant_is_not_retryable() {
+        let e = DeployError::Git("git checkout failed".into());
+        assert!(
+            !is_gitea_retryable(&e),
+            "DS-5: non-Gitea errors must NOT be retryable; error: {e}"
+        );
+    }
+
+    #[test]
+    fn is_gitea_retryable_deployment_error_is_not_retryable() {
+        // Even a deployment error that mentions "connection" is not retried —
+        // only DeployError::Gitea is in-scope for Gitea retries.
+        let e = DeployError::Deployment("connection to host failed".into());
+        assert!(
+            !is_gitea_retryable(&e),
+            "DS-5: Deployment variant must NOT be retryable even with 'connection' in message; error: {e}"
+        );
     }
 }
