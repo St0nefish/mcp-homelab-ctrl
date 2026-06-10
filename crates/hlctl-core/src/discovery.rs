@@ -323,8 +323,10 @@ pub async fn which(
 
 /// Query container status across nodes.
 ///
-/// Never fails at the top level — unreachable nodes produce a
-/// `NodeStatus { reachable: false, error: Some(...) }` entry.
+/// Returns `Err(HlError::UnknownNode)` when `node` names a node that is not
+/// present (or not enabled) in the inventory — mirrors the `which()` contract.
+/// Unreachable *known* nodes produce a `NodeStatus { reachable: false, error: Some(...) }`
+/// entry rather than failing at the top level.
 pub async fn status(
     runner: &dyn SshRunner,
     inv: &Inventory,
@@ -332,14 +334,22 @@ pub async fn status(
     node: Option<&str>,
     match_name: Option<&str>,
     include_all: bool,
-) -> StatusResult {
+) -> Result<StatusResult> {
     let user = cfg.deploy_user.as_str();
 
     let targets: Vec<(&str, _)> = match node {
-        Some(name) => match inv.get(name) {
-            Some(entry) if entry.enabled => vec![(name, entry)],
-            _ => vec![],
-        },
+        Some(name) => {
+            // CD-7: mirror which() — unknown/disabled node is an explicit error,
+            // not a silent empty result that the operator reads as "success".
+            match inv.get(name) {
+                Some(entry) if entry.enabled => vec![(name, entry)],
+                _ => {
+                    return Err(HlError::UnknownNode {
+                        node: name.to_string(),
+                    });
+                }
+            }
+        }
         None => inv.enabled_nodes().collect(),
     };
 
@@ -384,7 +394,7 @@ pub async fn status(
         .collect();
 
     let nodes = join_all(futs).await;
-    StatusResult { nodes }
+    Ok(StatusResult { nodes })
 }
 
 // ---------------------------------------------------------------------------
@@ -863,7 +873,9 @@ nodes:
 
         let inv = test_inv();
         let cfg = test_cfg();
-        let result = status(&runner, &inv, &cfg, None, None, false).await;
+        let result = status(&runner, &inv, &cfg, None, None, false)
+            .await
+            .expect("status with valid node must succeed");
 
         assert_eq!(result.nodes.len(), 2);
 
@@ -948,5 +960,67 @@ nodes:
             matches: vec![m1, m2],
         };
         assert_eq!(wr.matches.len(), 2, "WhichResult holds all matches");
+    }
+
+    // -----------------------------------------------------------------------
+    // CD-7 regression: status() unknown node
+    // -----------------------------------------------------------------------
+
+    /// CD-7 regression: `status(node=Some("typo"))` must return
+    /// `Err(HlError::UnknownNode)` instead of an empty `StatusResult`.
+    ///
+    /// Previously the function returned `Ok(StatusResult { nodes: [] })` for
+    /// both "node not found" and "node disabled", silently swallowing the
+    /// operator's typo.
+    #[tokio::test]
+    async fn status_unknown_node_returns_err() {
+        let runner = ScriptedRunner::new(vec![]);
+        let inv = test_inv();
+        let cfg = test_cfg();
+
+        let result = status(&runner, &inv, &cfg, Some("does-not-exist"), None, false).await;
+        assert!(
+            result.is_err(),
+            "CD-7: status with unknown node must return Err, not empty Ok"
+        );
+        match result.unwrap_err() {
+            HlError::UnknownNode { node } => {
+                assert_eq!(
+                    node, "does-not-exist",
+                    "CD-7: UnknownNode must name the bad node"
+                );
+            }
+            other => panic!("CD-7: expected UnknownNode, got {other:?}"),
+        }
+    }
+
+    /// CD-7 companion: status with a valid, enabled node must still succeed.
+    #[tokio::test]
+    async fn status_known_node_succeeds() {
+        let row = ps_row(
+            "jellyfin",
+            "running",
+            "Up 1 day",
+            "jellyfin/jellyfin:latest",
+            "",
+            "",
+            "jellyfin",
+            "jellyfin",
+            "",
+        );
+        let row_static = Box::leak(row.into_boxed_str()) as &'static str;
+        let runner = ScriptedRunner::new(vec![(Some("nodea"), None, Ok(row_static))]);
+
+        let inv = test_inv();
+        let cfg = test_cfg();
+
+        let result = status(&runner, &inv, &cfg, Some("nodeA"), None, false).await;
+        assert!(
+            result.is_ok(),
+            "CD-7: status with a known node must succeed: {result:?}"
+        );
+        let sr = result.unwrap();
+        assert_eq!(sr.nodes.len(), 1, "one node expected");
+        assert_eq!(sr.nodes[0].node, "nodeA");
     }
 }

@@ -485,9 +485,12 @@ impl HomelabServer {
             p.all,
         )
         .await;
-        Json(ToolOutput::ok(
-            serde_json::to_value(result).unwrap_or_else(|_| json!({})),
-        ))
+        match result {
+            Ok(r) => Json(ToolOutput::ok(
+                serde_json::to_value(r).unwrap_or_else(|_| json!({})),
+            )),
+            Err(e) => Json(ToolOutput::err(&e)),
+        }
     }
 
     #[tool(

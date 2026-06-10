@@ -276,9 +276,23 @@ impl SshPush {
                 // Exit 255 from a probe run: propagate as a structured connection error.
                 return Err(e.into());
             }
+            // DS-4: genuine infrastructure errors (Signaled, Timeout, Spawn) must
+            // propagate rather than falling through to mkdir on a broken host.
+            // Only RemoteExit (non-zero exit) means "directory absent" and should
+            // fall through to the creation path.
+            Err(e @ hlctl_core::error::SshError::Signaled { .. })
+            | Err(e @ hlctl_core::error::SshError::Timeout { .. })
+            | Err(e @ hlctl_core::error::SshError::Spawn { .. }) => {
+                return Err(e.into());
+            }
+            Err(hlctl_core::error::SshError::RemoteExit { .. }) => {
+                // Non-zero exit means the directory does not exist (stat failed):
+                // fall through to create it.
+            }
             Err(_e) => {
-                // Non-zero exit (directory does not exist) or other error:
-                // fall through to create the directory.
+                // Any other error variant: fall through to attempt creation.
+                // (e.g. Quote errors — these should never occur for a path that
+                // already passed shell_quote above, but be defensive.)
             }
         }
 
@@ -1341,6 +1355,61 @@ mod tests {
             calls.len(),
             1,
             "only chown expected when no mode specified: {calls:?}"
+        );
+    }
+
+    // ── DS-4 regression: Signaled/Timeout during stat probe must propagate ────
+
+    /// DS-4 regression: `Signaled` during the stat probe must propagate as
+    /// `Err`, not fall through to mkdir on a possibly-broken host.
+    #[tokio::test]
+    async fn prepare_directory_signaled_during_stat_propagates_err() {
+        let mock = Arc::new(MockSshRunner::new(vec![Err(
+            hlctl_core::error::SshError::Signaled {
+                node: "test-host".into(),
+            },
+        )]));
+        let push = make_push(Arc::clone(&mock));
+
+        let result = push
+            .prepare_directory("/srv/app", "deploy", "deploy", None)
+            .await;
+        assert!(
+            result.is_err(),
+            "DS-4: Signaled stat probe must propagate as Err, not fall through to mkdir"
+        );
+        // Only 1 call (the stat probe) — no mkdir attempt.
+        let calls = mock.recorded_calls();
+        assert_eq!(
+            calls.len(),
+            1,
+            "DS-4: only the stat probe call expected, no mkdir on Signaled: {calls:?}"
+        );
+    }
+
+    /// DS-4 regression: `Timeout` during the stat probe must propagate as
+    /// `Err`, not fall through to mkdir on a possibly-broken host.
+    #[tokio::test]
+    async fn prepare_directory_timeout_during_stat_propagates_err() {
+        let mock = Arc::new(MockSshRunner::new(vec![Err(
+            hlctl_core::error::SshError::Timeout {
+                node: "test-host".into(),
+            },
+        )]));
+        let push = make_push(Arc::clone(&mock));
+
+        let result = push
+            .prepare_directory("/srv/app", "deploy", "deploy", None)
+            .await;
+        assert!(
+            result.is_err(),
+            "DS-4: Timeout stat probe must propagate as Err, not fall through to mkdir"
+        );
+        let calls = mock.recorded_calls();
+        assert_eq!(
+            calls.len(),
+            1,
+            "DS-4: only the stat probe call expected, no mkdir on Timeout: {calls:?}"
         );
     }
 }

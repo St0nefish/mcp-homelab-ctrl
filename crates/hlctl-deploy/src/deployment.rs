@@ -894,11 +894,25 @@ impl Deployer {
             && should_run_snapshot_cleanup(sm.supports_snapshots(), self.config.dry_run)
         {
             let snapshot_config = self.get_effective_snapshot_config();
-            let deleted = sm
+            // Step 13 is post-deploy housekeeping: the service is already deployed
+            // and (if configured) healthcheck-verified. A prune failure (DS-2 now
+            // surfaces these as Err instead of swallowing them) must be reported but
+            // must NOT fail an otherwise-healthy deploy or it would mask success and
+            // trip CI gates. Best-effort, like Step 14 below.
+            match sm
                 .cleanup(&snapshot_config.prefix, snapshot_config.keep)
-                .await?;
-            if deleted > 0 {
-                output::log_info(&format!("Cleaned up {deleted} old snapshot(s)"));
+                .await
+            {
+                Ok(deleted) if deleted > 0 => {
+                    output::log_info(&format!("Cleaned up {deleted} old snapshot(s)"));
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    output::log_warn(&format!(
+                        "Snapshot cleanup failed (deploy already succeeded; \
+                         old snapshots may accumulate): {e}"
+                    ));
+                }
             }
         }
 
@@ -1271,7 +1285,9 @@ impl Deployer {
             && let Err(e) = sm.rollback(snapshots).await
         {
             output::log_warn(&format!("Storage rollback failed: {e}"));
-            failures.extend(snapshots.iter().cloned());
+            // DC-6: push the error text so the report carries the actual failure
+            // reason, not just the snapshot names (which were ambiguous).
+            failures.push(format!("storage rollback failed: {e}"));
         }
 
         // ---- Restart containers (always, even on rollback failure) -----------
@@ -1419,14 +1435,19 @@ impl Deployer {
         {
             Ok(Some(sha)) => sha,
             Ok(None) => {
-                output::log_warn(&format!(
-                    "Cannot rollback: no previous successful deployment found for {context}"
-                ));
-                return Ok(());
+                // DC-3: no history means rollback cannot proceed.  Return a
+                // structured error so the caller records outcome "not_attempted"
+                // rather than "success".
+                return Err(DeployError::RollbackNotConfigured(format!(
+                    "no prior successful deployment SHA found for {context}"
+                )));
             }
             Err(e) => {
-                output::log_warn(&format!("Failed to find rollback SHA: {e}"));
-                return Ok(());
+                // DC-3: Gitea API error — propagate so the operator sees "failed"
+                // rather than a spurious "success".
+                return Err(DeployError::Deployment(format!(
+                    "could not query Gitea for rollback SHA: {e}"
+                )));
             }
         };
 
@@ -1442,13 +1463,12 @@ impl Deployer {
 
         if let Err(e) = git_ops::checkout_path(&rollback_sha, &project_path, Some(&self.root)).await
         {
-            output::log_warn(&format!("Failed to checkout rollback files: {e}"));
-            // Deliberate port of the deployer's behavior: a failed checkout
-            // leaves the working tree consistent because WorkingTreeGuard
-            // restores HEAD on drop.  We report rollback as a no-op success
-            // rather than propagating an error, which would obscure the
-            // original deploy failure and prevent the report from being written.
-            return Ok(());
+            // DC-1: propagate the checkout failure so the caller records
+            // outcome "failed" rather than "success".  WorkingTreeGuard still
+            // fires on drop and restores HEAD, keeping the local repo consistent.
+            return Err(DeployError::Deployment(format!(
+                "git checkout failed during rollback (local repo restored by guard): {e}"
+            )));
         }
 
         output::log_info(&format!(
@@ -1521,7 +1541,9 @@ impl Deployer {
         );
 
         if !digests.is_empty() {
-            if let Err(e) = docker_ops
+            // DC-2: propagate container-up failure so the caller records
+            // outcome "failed" rather than "success".
+            docker_ops
                 .deploy_with_digests(
                     digests,
                     &rollback_project_config.services,
@@ -1529,9 +1551,11 @@ impl Deployer {
                     "docker-compose.yml",
                 )
                 .await
-            {
-                output::log_warn(&format!("Failed to redeploy previous images: {e}"));
-            }
+                .map_err(|e| {
+                    DeployError::Deployment(format!(
+                        "docker rollback (digest repin) failed — containers may be down: {e}"
+                    ))
+                })?;
         } else {
             let up_cmd = match RemoteCmd::new("docker")
                 .map(|c| c.push_literal("compose up -d"))
@@ -1540,27 +1564,27 @@ impl Deployer {
             {
                 Ok(c) => c.build(),
                 Err(e) => {
-                    output::log_warn(&format!("Failed to build rollback up command: {e}"));
-                    return Ok(());
+                    // Command construction failed — treat as a hard error.
+                    return Err(DeployError::Deployment(format!(
+                        "failed to build rollback up command — containers may be down: {e}"
+                    )));
                 }
             };
+            // DC-2: propagate run errors so the caller records "failed" not "success".
             let out = self
                 .runner
                 .run_remote(&self.host, &self.user, &up_cmd)
-                .await;
-            match out {
-                Ok(o) if o.exit_code != 0 => {
-                    output::log_warn(&format!(
-                        "Failed to bring up containers during rollback: {}",
-                        o.stderr
-                    ));
-                }
-                Err(e) => {
-                    output::log_warn(&format!(
-                        "Failed to bring up containers during rollback: {e}"
-                    ));
-                }
-                Ok(_) => {}
+                .await
+                .map_err(|e| {
+                    DeployError::Deployment(format!(
+                        "docker compose up failed during rollback — containers may be down: {e}"
+                    ))
+                })?;
+            if out.exit_code != 0 {
+                return Err(DeployError::Deployment(format!(
+                    "docker compose up exited {} during rollback — containers may be down: {}",
+                    out.exit_code, out.stderr
+                )));
             }
         }
 
@@ -2473,8 +2497,12 @@ mod tests {
         );
     }
 
+    /// DC-3 regression: when there is no prior successful SHA ("first deploy"
+    /// scenario), `execute_git_rollback_with_client` must return
+    /// `Err(RollbackNotConfigured)` so the caller records "not_attempted",
+    /// not "success".
     #[tokio::test]
-    async fn git_rollback_no_parent_returns_ok_without_ssh_calls() {
+    async fn git_rollback_no_parent_returns_rollback_not_configured() {
         let (dir, _parent_sha, _head_sha) = make_rollback_repo();
 
         let gitea = MockDeployGiteaClient {
@@ -2486,17 +2514,29 @@ mod tests {
 
         let result = deployer.execute_git_rollback_with_client(&gitea, &[]).await;
         assert!(
-            result.is_ok(),
-            "no-parent should return Ok gracefully: {result:?}"
+            result.is_err(),
+            "DC-3: no-parent must return Err, not Ok (would record 'success' in report)"
         );
+        match result.unwrap_err() {
+            DeployError::RollbackNotConfigured(msg) => {
+                assert!(
+                    msg.contains("no prior") || msg.contains("SHA"),
+                    "DC-3: error should describe the no-history reason: {msg}"
+                );
+            }
+            other => panic!("DC-3: expected RollbackNotConfigured, got {other:?}"),
+        }
         assert!(
             runner.recorded_calls().is_empty(),
             "no SSH calls expected when no rollback SHA found"
         );
     }
 
+    /// DC-3 regression: a Gitea API error must propagate as Err, not Ok.
+    /// The old code swallowed the error and reported "success" in the deploy
+    /// report even though nothing was rolled back.
     #[tokio::test]
-    async fn git_rollback_gitea_error_returns_ok_gracefully() {
+    async fn git_rollback_gitea_error_propagates_as_err() {
         let (dir, _parent_sha, _head_sha) = make_rollback_repo();
 
         let gitea = MockDeployGiteaClient {
@@ -2508,8 +2548,13 @@ mod tests {
 
         let result = deployer.execute_git_rollback_with_client(&gitea, &[]).await;
         assert!(
-            result.is_ok(),
-            "gitea error should return Ok gracefully: {result:?}"
+            result.is_err(),
+            "DC-3: Gitea API error must return Err, not Ok (would record 'success')"
+        );
+        let msg = result.unwrap_err().to_string();
+        assert!(
+            msg.contains("Gitea") || msg.contains("gitea") || msg.contains("rollback SHA"),
+            "DC-3: error must mention Gitea query failure: {msg}"
         );
         assert!(
             runner.recorded_calls().is_empty(),
@@ -2576,9 +2621,12 @@ mod tests {
         );
     }
 
+    /// DC-2 regression: `docker compose up` failure during git rollback must
+    /// propagate as Err so the caller records "failed" not "success".
+    /// Previously the error was only logged and the function returned Ok.
     #[tokio::test]
     #[ignore = "requires real SSH/rsync connectivity to test-host (Wave 9)"]
-    async fn git_rollback_redeploy_failure_returns_ok_with_warning() {
+    async fn git_rollback_redeploy_failure_propagates_err() {
         let (dir, parent_sha, _head_sha) = make_rollback_repo();
 
         let gitea = MockDeployGiteaClient {
@@ -2598,9 +2646,15 @@ mod tests {
         );
 
         let result = deployer.execute_git_rollback_with_client(&gitea, &[]).await;
+        // DC-2: must be Err so the report records "failed", not "success".
         assert!(
-            result.is_ok(),
-            "redeploy failure should be logged but return Ok: {result:?}"
+            result.is_err(),
+            "DC-2: docker up failure during rollback must return Err: {result:?}"
+        );
+        let msg = result.unwrap_err().to_string();
+        assert!(
+            msg.contains("containers may be down") || msg.contains("docker"),
+            "DC-2: error should describe the container-down risk: {msg}"
         );
 
         let all_calls = runner.recorded_calls();
@@ -3183,6 +3237,76 @@ mod tests {
         assert!(
             !should_run_snapshot_cleanup(false, true),
             "cleanup must not run when neither condition is met"
+        );
+    }
+
+    // ---- DC-1 regression: git checkout failure during rollback -----------------
+
+    /// DC-1 regression: when `git checkout` fails during rollback, the function
+    /// must return `Err`, not `Ok(())`.  Previously the checkout error was only
+    /// logged and the function returned Ok, causing the report to record "success"
+    /// even though nothing was rolled back.
+    ///
+    /// We trigger the checkout failure by attempting to check out an invalid SHA
+    /// (all-zeros is not a valid object in the freshly created test repo).
+    #[tokio::test]
+    async fn git_rollback_checkout_failure_propagates_err() {
+        let (dir, _parent_sha, _head_sha) = make_rollback_repo();
+
+        // Use an invalid SHA so checkout will fail.
+        let bad_sha = "0".repeat(40);
+        let gitea = MockDeployGiteaClient {
+            sha_response: Some(bad_sha),
+            gitea_error: false,
+        };
+
+        // No SSH calls expected (checkout fails before sync_files).
+        let (deployer, runner) = make_git_rollback_deployer(vec![], dir.path());
+
+        let result = deployer.execute_git_rollback_with_client(&gitea, &[]).await;
+        assert!(
+            result.is_err(),
+            "DC-1: checkout failure must propagate as Err, not Ok (would record 'success')"
+        );
+        let msg = result.unwrap_err().to_string();
+        assert!(
+            msg.contains("checkout") || msg.contains("rollback"),
+            "DC-1: error should describe the checkout failure: {msg}"
+        );
+        // No SSH calls should have been made (rollback aborted at checkout).
+        assert!(
+            runner.recorded_calls().is_empty(),
+            "DC-1: no SSH calls expected after checkout failure: {:?}",
+            runner.recorded_calls()
+        );
+    }
+
+    // ---- DC-6 regression: failures vec must hold error text, not snapshot names
+
+    /// DC-6 regression: when storage rollback fails, the `failures` vec must
+    /// contain the error message, not just the snapshot names.
+    ///
+    /// This is a unit test of the data in the failures vec rather than the
+    /// full deploy pipeline.  We assert the fix at the data level by verifying
+    /// the format! used in the dc-6 fix produces the error string.
+    #[test]
+    fn dc6_failures_contain_error_text_not_just_snapshot_names() {
+        // Simulate what execute_rollback does after sm.rollback fails.
+        let mut failures: Vec<String> = Vec::new();
+        let e = DeployError::Zfs("pool I/O error: device not responding".to_string());
+        // DC-6 fix: push the error string, not snapshot names.
+        failures.push(format!("storage rollback failed: {e}"));
+
+        // The failure entry must contain the error text, not just a snapshot name.
+        assert_eq!(failures.len(), 1);
+        let entry = &failures[0];
+        assert!(
+            entry.contains("I/O error") || entry.contains("device not responding"),
+            "DC-6: failure entry must contain the error text: {entry}"
+        );
+        assert!(
+            entry.contains("storage rollback failed"),
+            "DC-6: failure entry must identify this as a storage rollback failure: {entry}"
         );
     }
 }

@@ -449,7 +449,16 @@ impl BtrfsManager {
         let mut failures: Vec<String> = Vec::new();
 
         for rel_path in &nested {
-            let abs_path = reconstruct_abs_path(root_path, rel_path, &mount_point);
+            // DS-3: use the fallible wrapper so a prefix-mismatch returns Err
+            // rather than deleting a wrong path derived from only the last component.
+            let abs_path = match try_reconstruct_abs_path(root_path, rel_path, &mount_point) {
+                Ok(p) => p,
+                Err(e) => {
+                    output::log_warn(&format!("  {e}"));
+                    failures.push(format!("path reconstruction failed for {rel_path}: {e}"));
+                    continue;
+                }
+            };
             let abs_quoted = shell_quote(&abs_path)?;
             let del_cmd = format!("sudo btrfs subvolume delete {abs_quoted}");
             match self
@@ -707,18 +716,26 @@ impl BtrfsManager {
 /// We strip it from the *absolute* root path to get the part of `root_path` that is
 /// relative to the mount point, then use that stripped component for the prefix match.
 ///
+/// Returns `Err` when `rel_path` does not begin with the expected `root_rel` prefix.
+/// DS-3: using only the last path component as a fallback produces a wrong absolute
+/// path for nested subvolumes and can cause the wrong subvolume to be deleted.
+///
 /// Example (filesystem at /mnt/ssd):
 ///   root_path   = "/mnt/ssd/myapp.old"
 ///   mount_point = "/mnt/ssd"
 ///   rel_path    = "myapp.old/.snapshots/deploy-abc"   ← relative to /mnt/ssd
-///   result      = "/mnt/ssd/myapp.old/.snapshots/deploy-abc"
+///   result      = Ok("/mnt/ssd/myapp.old/.snapshots/deploy-abc")
 ///
 /// Example (filesystem at /):
 ///   root_path   = "/data/myapp.old"
 ///   mount_point = "/"  (or empty)
 ///   rel_path    = "data/myapp.old/.snapshots/deploy-abc"
-///   result      = "/data/myapp.old/.snapshots/deploy-abc"
-fn reconstruct_abs_path(root_path: &str, rel_path: &str, mount_point: &str) -> String {
+///   result      = Ok("/data/myapp.old/.snapshots/deploy-abc")
+fn try_reconstruct_abs_path(
+    root_path: &str,
+    rel_path: &str,
+    mount_point: &str,
+) -> Result<String, DeployError> {
     // Build the path of root relative to the mount point.
     // e.g. root="/mnt/ssd/myapp.old", mount="/mnt/ssd"  →  root_rel="myapp.old"
     //      root="/data/myapp.old",    mount="/"          →  root_rel="data/myapp.old"
@@ -739,11 +756,16 @@ fn reconstruct_abs_path(root_path: &str, rel_path: &str, mount_point: &str) -> S
         } else {
             format!("{mount_stripped}/")
         };
-        return format!("{mount_prefix}{root_rel}{after}");
+        return Ok(format!("{mount_prefix}{root_rel}{after}"));
     }
-    // Fallback: the last path component of rel_path, rooted under root_path.
-    let name = rel_path.rsplit('/').next().unwrap_or(rel_path);
-    format!("{root_path}/{name}")
+
+    // DS-3 fix: reject rather than guessing from the last path component.
+    Err(DeployError::Btrfs(format!(
+        "cannot reconstruct absolute path for subvolume: \
+         rel_path {rel_path:?} does not start with expected prefix {root_rel:?} \
+         (root_path={root_path:?}, mount_point={mount_point:?}); \
+         skipping to avoid deleting the wrong subvolume"
+    )))
 }
 
 #[async_trait]
@@ -1909,54 +1931,88 @@ ID 259 gen 43 top level 256 path .snapshots/deploy-b-20240102T000000\n";
         );
     }
 
-    // --- reconstruct_abs_path ---
+    // --- reconstruct_abs_path (now try_reconstruct_abs_path) ---
 
     #[test]
     fn test_reconstruct_abs_path_typical() {
         let abs =
-            reconstruct_abs_path("/data/myapp.old", "data/myapp.old/.snapshots/deploy-a", "/");
+            try_reconstruct_abs_path("/data/myapp.old", "data/myapp.old/.snapshots/deploy-a", "/")
+                .unwrap();
         assert_eq!(abs, "/data/myapp.old/.snapshots/deploy-a");
     }
 
     #[test]
     fn test_reconstruct_abs_path_empty_mount() {
-        let abs = reconstruct_abs_path("/data/myapp.old", "data/myapp.old/.snapshots/deploy-a", "");
+        let abs =
+            try_reconstruct_abs_path("/data/myapp.old", "data/myapp.old/.snapshots/deploy-a", "")
+                .unwrap();
         assert_eq!(abs, "/data/myapp.old/.snapshots/deploy-a");
     }
 
+    /// DS-3 regression: when the prefix strip fails, `try_reconstruct_abs_path`
+    /// must return Err rather than silently using the last path component.
+    /// The old code would have returned `/data/myapp.old/deploy-a` (wrong for
+    /// a nested subvolume like `some/other/deploy-a`).
     #[test]
-    fn test_reconstruct_abs_path_fallback() {
-        let abs = reconstruct_abs_path("/data/myapp.old", "some/other/deploy-a", "/");
-        assert_eq!(abs, "/data/myapp.old/deploy-a");
+    fn test_reconstruct_abs_path_fallback_returns_err() {
+        let result = try_reconstruct_abs_path("/data/myapp.old", "some/other/deploy-a", "/");
+        assert!(
+            result.is_err(),
+            "prefix mismatch must return Err to avoid deleting the wrong subvolume"
+        );
+        let msg = result.unwrap_err().to_string();
+        assert!(
+            msg.contains("does not start with"),
+            "error must explain the prefix mismatch: {msg}"
+        );
+    }
+
+    /// DS-3 regression: nested subvolume whose path does NOT share the expected
+    /// root_rel prefix must not produce a dangerously wrong absolute path.
+    #[test]
+    fn test_reconstruct_abs_path_nested_prefix_mismatch_is_err() {
+        // Scenario: btrfs is mounted at /mnt/ssd, root_path is /mnt/ssd/myapp.old
+        // (root_rel = "myapp.old"), but btrfs lists a subvol from a different tree:
+        // "otherapp/nested/data".  The old fallback would have produced
+        // "/mnt/ssd/myapp.old/data" — wrong directory, potential data loss.
+        let result =
+            try_reconstruct_abs_path("/mnt/ssd/myapp.old", "otherapp/nested/data", "/mnt/ssd");
+        assert!(
+            result.is_err(),
+            "nested prefix mismatch must Err not silently produce wrong path"
+        );
     }
 
     #[test]
     fn test_reconstruct_abs_path_non_root_mount() {
-        let abs = reconstruct_abs_path(
+        let abs = try_reconstruct_abs_path(
             "/mnt/ssd/myapp.old",
             "myapp.old/.snapshots/deploy-abc",
             "/mnt/ssd",
-        );
+        )
+        .unwrap();
         assert_eq!(abs, "/mnt/ssd/myapp.old/.snapshots/deploy-abc");
     }
 
     #[test]
     fn test_reconstruct_abs_path_non_root_mount_trailing_slash() {
-        let abs = reconstruct_abs_path(
+        let abs = try_reconstruct_abs_path(
             "/mnt/ssd/myapp.old",
             "myapp.old/.snapshots/deploy-abc",
             "/mnt/ssd/",
-        );
+        )
+        .unwrap();
         assert_eq!(abs, "/mnt/ssd/myapp.old/.snapshots/deploy-abc");
     }
 
     #[test]
     fn test_reconstruct_abs_path_deep_mount() {
-        let abs = reconstruct_abs_path(
+        let abs = try_reconstruct_abs_path(
             "/mnt/storage/btrfs/myapp.old",
             "myapp.old/.snapshots/snap-1",
             "/mnt/storage/btrfs",
-        );
+        )
+        .unwrap();
         assert_eq!(abs, "/mnt/storage/btrfs/myapp.old/.snapshots/snap-1");
     }
 

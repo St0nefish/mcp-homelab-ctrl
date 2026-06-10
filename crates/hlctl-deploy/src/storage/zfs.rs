@@ -46,11 +46,19 @@ impl ZfsManager {
         let cmd = format!("sudo zfs list -H -o name {quoted} 2>/dev/null");
         match self.runner.run_remote(&self.host, &self.user, &cmd).await {
             Ok(_) => Ok(true),
+            // Exit 1 from `zfs list` means the dataset is absent — not an error.
+            Err(SshError::RemoteExit { code: 1, .. }) => Ok(false),
+            // Transport/infrastructure failures must propagate — they must NOT be
+            // misread as "dataset absent", which would cause a spurious `zfs create`
+            // on a broken host.  DS-1: mirror the btrfs.rs subvolume_exists pattern.
             Err(SshError::Connection { .. }) => Err(DeployError::Zfs(format!(
                 "SSH connection failed to {}",
                 self.host
             ))),
-            Err(_) => Ok(false),
+            Err(e) => Err(DeployError::Zfs(format!(
+                "dataset_exists check for {name} failed on {}: {e}",
+                self.host
+            ))),
         }
     }
 
@@ -530,6 +538,11 @@ impl StorageManager for ZfsManager {
         }
 
         let mut deleted = 0u32;
+        // DS-2: collect destroy failures so the caller can distinguish "nothing
+        // to clean up" from "all deletes failed".  Accumulate errors rather than
+        // short-circuiting so we still attempt every snapshot.
+        let mut destroy_errors: Vec<String> = Vec::new();
+
         for dataset in &self.datasets {
             let snapshots = self.list_snapshots(&dataset.name, prefix).await?;
             let keep_usize = keep as usize;
@@ -542,7 +555,7 @@ impl StorageManager for ZfsManager {
             for snapshot in to_delete {
                 let name_quoted = shell_quote(snapshot)?;
                 let cmd = format!("sudo zfs destroy {name_quoted}");
-                // Fix 2: capture stderr/exit-code from failed destroy and surface it as a
+                // Capture stderr/exit-code from failed destroy and surface it as a
                 // structured WARN naming both the snapshot and the ZFS error message.
                 match self.runner.run_remote(&self.host, &self.user, &cmd).await {
                     Ok(out) if out.exit_code == 0 => {
@@ -550,23 +563,33 @@ impl StorageManager for ZfsManager {
                         deleted += 1;
                     }
                     Ok(out) => {
-                        output::log_warn(&format!(
-                            "  Failed to destroy snapshot {snapshot} \
-                             (exit {}): {}",
+                        let msg = format!(
+                            "destroy snapshot {snapshot} (exit {}): {}",
                             out.exit_code, out.stderr
-                        ));
+                        );
+                        output::log_warn(&format!("  Failed to {msg}"));
+                        destroy_errors.push(msg);
                     }
                     Err(SshError::RemoteExit { stderr, code, .. }) => {
-                        output::log_warn(&format!(
-                            "  Failed to destroy snapshot {snapshot} \
-                             (exit {code}): {stderr}"
-                        ));
+                        let msg = format!("destroy snapshot {snapshot} (exit {code}): {stderr}");
+                        output::log_warn(&format!("  Failed to {msg}"));
+                        destroy_errors.push(msg);
                     }
                     Err(e) => {
-                        output::log_warn(&format!("  Failed to destroy snapshot {snapshot}: {e}"));
+                        let msg = format!("destroy snapshot {snapshot}: {e}");
+                        output::log_warn(&format!("  Failed to {msg}"));
+                        destroy_errors.push(msg);
                     }
                 }
             }
+        }
+
+        if !destroy_errors.is_empty() {
+            return Err(DeployError::Zfs(format!(
+                "snapshot cleanup: {} destroy(s) failed (deleted {deleted} successfully):\n  {}",
+                destroy_errors.len(),
+                destroy_errors.join("\n  ")
+            )));
         }
 
         Ok(deleted)
@@ -701,6 +724,53 @@ mod tests {
         let result = m.dataset_exists("pool/test").await;
         assert!(result.is_err());
         assert!(matches!(result.unwrap_err(), DeployError::Zfs(_)));
+    }
+
+    /// DS-1 regression: `Signaled` must propagate as Err, not silently become
+    /// `Ok(false)` which would trigger a spurious `zfs create` on a broken host.
+    #[tokio::test]
+    async fn dataset_exists_signaled_returns_err() {
+        let runner = Arc::new(MockSshRunner::new(vec![Err(SshError::Signaled {
+            node: "host".into(),
+        })]));
+        let m = mgr(Arc::clone(&runner));
+        let result = m.dataset_exists("pool/test").await;
+        assert!(
+            result.is_err(),
+            "DS-1: Signaled error must propagate as Err, not Ok(false)"
+        );
+    }
+
+    /// DS-1 regression: `Timeout` must propagate as Err, not silently become
+    /// `Ok(false)` which would trigger a spurious `zfs create` on a broken host.
+    #[tokio::test]
+    async fn dataset_exists_timeout_returns_err() {
+        let runner = Arc::new(MockSshRunner::new(vec![Err(SshError::Timeout {
+            node: "host".into(),
+        })]));
+        let m = mgr(Arc::clone(&runner));
+        let result = m.dataset_exists("pool/test").await;
+        assert!(
+            result.is_err(),
+            "DS-1: Timeout error must propagate as Err, not Ok(false)"
+        );
+    }
+
+    /// DS-1 regression: `RemoteExit { code: 1 }` must still return `Ok(false)`
+    /// (this is the "dataset not found" case from `zfs list`).
+    #[tokio::test]
+    async fn dataset_exists_remote_exit_1_returns_false() {
+        let runner = Arc::new(MockSshRunner::new(vec![fail(1)]));
+        let m = mgr(Arc::clone(&runner));
+        let result = m.dataset_exists("pool/test").await;
+        assert!(
+            result.is_ok(),
+            "DS-1: RemoteExit(1) is 'not found' and must return Ok(false)"
+        );
+        assert!(
+            !result.unwrap(),
+            "DS-1: RemoteExit(1) must return Ok(false)"
+        );
     }
 
     // ── prepare ───────────────────────────────────────────────────────────────
@@ -1582,8 +1652,11 @@ mod tests {
         );
     }
 
+    /// DS-2 regression: when any `zfs destroy` fails, `cleanup` must return
+    /// `Err` so the caller can detect snapshot accumulation.  Previously cleanup
+    /// always returned `Ok(deleted_count)` even when all destroys failed.
     #[tokio::test]
-    async fn cleanup_destroy_failure_counts_only_successes() {
+    async fn cleanup_destroy_failure_returns_err() {
         let list_output = "pool/test@deploy-aaa-20240101T000000\fast/test@deploy-bbb-20240102T000000\fast/test@deploy-ccc-20240103T000000\n";
         let runner = Arc::new(MockSshRunner::new(vec![
             ok(list_output),                        // list_snapshots
@@ -1595,12 +1668,21 @@ mod tests {
             vec![dataset("pool/test", "/pool/test")],
         );
         let result = m.cleanup("deploy", 1).await;
+        // DS-2: must be Err so callers know cleanup was not fully successful.
         assert!(
-            result.is_ok(),
-            "cleanup must not return Err on failed destroy"
+            result.is_err(),
+            "DS-2: cleanup must return Err when any destroy fails (got Ok)"
         );
-        let deleted = result.unwrap();
-        assert_eq!(deleted, 1, "only the successful deletion should be counted");
+        let msg = result.unwrap_err().to_string();
+        assert!(
+            msg.contains("deploy-aaa") || msg.contains("busy") || msg.contains("failed"),
+            "DS-2: error should describe which destroy failed: {msg}"
+        );
+        // The error message should also report that 1 deletion succeeded.
+        assert!(
+            msg.contains("deleted 1") || msg.contains("(deleted 1"),
+            "DS-2: error should report count of successful deletions: {msg}"
+        );
     }
 
     #[tokio::test]

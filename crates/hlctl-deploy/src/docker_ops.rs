@@ -498,10 +498,13 @@ impl DockerOps {
                 match serde_json::from_str(&inspect_out.stdout) {
                     Ok(c) => c,
                     Err(e) => {
-                        tracing::warn!(
-                            "get_image_digests: failed to parse docker inspect output: {e}"
-                        );
-                        return Ok(Vec::new());
+                        // DC-4: return Err consistent with the SSH-error path above.
+                        // Returning Ok(vec![]) would silently degrade rollback to
+                        // `:latest` instead of pinned digests.
+                        return Err(DeployError::Deployment(format!(
+                            "docker inspect: invalid JSON — cannot collect image digests for \
+                             rollback pinning: {e}"
+                        )));
                     }
                 };
             containers.extend(chunk_containers);
@@ -1485,6 +1488,32 @@ mod tests {
         assert!(
             result.is_err(),
             "docker inspect SSH error must propagate as Err, got: {result:?}"
+        );
+    }
+
+    /// DC-4 regression: `docker inspect` returning non-JSON output (exit 0) must
+    /// now propagate as `Err`, not silently return `Ok(vec![])`.
+    ///
+    /// Previously the JSON parse error was swallowed and the function returned
+    /// `Ok(Vec::new())`, causing rollback to silently fall back to `:latest`
+    /// images instead of the pinned pre-deploy digests.
+    #[tokio::test]
+    async fn get_image_digests_json_parse_error_propagates_as_err() {
+        // Sequence: ps -q succeeds → docker inspect exits 0 with non-JSON stdout.
+        let mock = Arc::new(MockSshRunner::new(vec![
+            ok("abc123"),   // ps -q — one container ID
+            ok("not-json"), // docker inspect — exits 0 but stdout is not JSON
+        ]));
+        let ops = make_ops(Arc::clone(&mock));
+        let result = ops.get_image_digests(&[]).await;
+        assert!(
+            result.is_err(),
+            "DC-4: JSON parse error must propagate as Err (not Ok(vec![])), got: {result:?}"
+        );
+        let msg = result.unwrap_err().to_string();
+        assert!(
+            msg.contains("JSON") || msg.contains("json") || msg.contains("parse"),
+            "DC-4: error must describe the JSON parse failure: {msg}"
         );
     }
 }

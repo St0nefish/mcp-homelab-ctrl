@@ -299,7 +299,7 @@ async fn main() -> Result<()> {
                 match_name.as_deref(),
                 all,
             )
-            .await;
+            .await?;
             emit(out, &result);
         }
 
@@ -509,6 +509,11 @@ async fn run_compose_cmd(
         )
         .await;
 
+        // CT-2: track whether any target produced an error so we can exit
+        // non-zero.  JSON output is preserved intact ({"error":...} entries
+        // remain for machine consumption); the exit code is the CI gate.
+        let any_errors = results.iter().any(|r| r.is_err());
+
         let check_output: Vec<serde_json::Value> = results
             .iter()
             .flat_map(|r| match r {
@@ -535,6 +540,9 @@ async fn run_compose_cmd(
 
         let wrapped = serde_json::json!({ "checks": check_output });
         emit(out, &wrapped);
+        if any_errors {
+            process::exit(1);
+        }
         return Ok(());
     }
 
@@ -609,19 +617,23 @@ async fn run_compose_cmd(
         );
 
         // Print a short post-TUI summary.
-        match tui_outcome {
+        // CT-1: TUI io::Error must cause a non-zero exit so the failure is
+        // visible to callers/CI rather than silently exiting 0.
+        let tui_failed = match tui_outcome {
             Ok(outcome) => {
                 eprintln!(
                     "compose {op_label}: {}/{} succeeded",
                     outcome.succeeded, outcome.total
                 );
+                false
             }
             Err(e) => {
                 eprintln!("TUI error: {e}");
+                true
             }
-        }
+        };
 
-        let any_failed = sched_results.iter().any(|r| !r.success);
+        let any_failed = sched_results.iter().any(|r| !r.success) || tui_failed;
         if any_failed {
             process::exit(1);
         }
@@ -958,5 +970,55 @@ mod tests {
     fn test_parse_line_range_equal_start_end() {
         let result = parse_line_range("3-3");
         assert_eq!(result.unwrap(), (3u32, 3u32));
+    }
+
+    // ── CT-2 regression: compose check exits non-zero when any target errored ──
+
+    /// CT-2 regression: `any_errors` is true when the check_targets results
+    /// contain at least one `Err`, which must drive a non-zero exit.
+    ///
+    /// We cannot call `process::exit(1)` in a unit test, so we verify the
+    /// flag computation logic directly: `results.iter().any(|r| r.is_err())`.
+    #[test]
+    fn ct2_any_errors_true_when_results_contain_err() {
+        // Simulate the results Vec that check_targets returns.
+        type CheckResult = Result<Vec<i32>>; // simplified stand-in
+        let results: Vec<CheckResult> = vec![
+            Ok(vec![1, 2]),
+            Err(anyhow::anyhow!("SSH error: connection refused")),
+        ];
+        let any_errors = results.iter().any(|r| r.is_err());
+        assert!(
+            any_errors,
+            "CT-2: any_errors must be true when at least one result is Err"
+        );
+    }
+
+    /// CT-2 regression: `any_errors` is false when all results are Ok.
+    #[test]
+    fn ct2_any_errors_false_when_all_results_ok() {
+        type CheckResult = Result<Vec<i32>>;
+        let results: Vec<CheckResult> = vec![Ok(vec![1]), Ok(vec![])];
+        let any_errors = results.iter().any(|r| r.is_err());
+        assert!(
+            !any_errors,
+            "CT-2: any_errors must be false when all results are Ok"
+        );
+    }
+
+    // ── CT-1 regression: TUI failure contributes to exit code ─────────────────
+
+    /// CT-1 regression: a TUI io::Error must be treated as a failure.
+    /// We verify the logic: `tui_failed = true` when `tui_outcome` is `Err`.
+    #[test]
+    fn ct1_tui_err_sets_failed_flag() {
+        let tui_outcome: std::result::Result<(), std::io::Error> =
+            Err(std::io::Error::other("tty broken"));
+        // Mirror the logic in cmd_compose.
+        let tui_failed = tui_outcome.is_err();
+        assert!(
+            tui_failed,
+            "CT-1: TUI io::Error must set tui_failed=true to contribute to exit code"
+        );
     }
 }
