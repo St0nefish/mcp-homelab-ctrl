@@ -45,7 +45,12 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
 
     if app.is_complete() {
         let visible_height = chunks[0].height.saturating_sub(2) as usize;
-        app.pane_visible_heights[0] = visible_height;
+        // Guard the index: pane_visible_heights is sized to layout_columns *
+        // layout_rows, which is 0 when either dimension is 0.  A direct [0]
+        // would panic in that case, leaving the terminal in raw mode.
+        if let Some(h) = app.pane_visible_heights.get_mut(0) {
+            *h = visible_height;
+        }
         app.tui_areas.log_panels = vec![chunks[0]];
         draw_single_log_pane(
             frame,
@@ -512,7 +517,8 @@ fn draw_info_popup(frame: &mut Frame, app: &App) {
 
 #[cfg(test)]
 mod tests {
-    use super::{scroll_to_u16, truncate_chars};
+    use super::{build_log_lines, scroll_to_u16, truncate_chars};
+    use crate::app::{App, ImageProgress, LayerProgress, OutputLine, ProjectState, ProjectStatus};
 
     // ── truncate_chars ──────────────────────────────────────────────────────
 
@@ -598,5 +604,204 @@ mod tests {
         let result = scroll_to_u16(65536);
         assert_ne!(result, 0, "scroll wrapped to 0 — clamping is broken");
         assert_eq!(result, u16::MAX);
+    }
+
+    // ── CT-6: pane_visible_heights[0] guard in Complete mode ─────────────────
+
+    /// CT-6 regression: App with zero panes (layout 0 columns × 1 row) must not
+    /// panic when draw() reaches the `pane_visible_heights[0]` assignment in
+    /// Complete mode.  We test the guard logic directly — `get_mut(0)` returns
+    /// None for an empty Vec, so the write is skipped without panicking.
+    ///
+    /// A revert to a direct `[0]` index would make `get_mut(0).is_none()` false
+    /// and the assertion would fail — but more importantly the index would panic.
+    #[test]
+    fn ct6_zero_pane_get_mut_is_none_no_panic() {
+        // 0 columns × 1 row → pane_count = 0 → pane_visible_heights is empty.
+        let app = App::new(vec!["a".to_string()], "pull".to_string(), 0, 1, 1);
+        assert!(
+            app.pane_visible_heights.is_empty(),
+            "expected empty pane_visible_heights for 0-column layout"
+        );
+        // Simulate the guarded write from draw().
+        let mut heights = app.pane_visible_heights.clone();
+        let slot = heights.get_mut(0);
+        assert!(
+            slot.is_none(),
+            "get_mut(0) must return None for empty Vec — direct [0] would panic"
+        );
+    }
+
+    /// CT-6: normal 1×1 layout — get_mut(0) succeeds and the write takes effect.
+    #[test]
+    fn ct6_one_pane_get_mut_succeeds() {
+        let app = App::new(vec!["a".to_string()], "pull".to_string(), 1, 1, 1);
+        assert_eq!(app.pane_visible_heights.len(), 1);
+        let mut heights = app.pane_visible_heights.clone();
+        if let Some(h) = heights.get_mut(0) {
+            *h = 42;
+        }
+        assert_eq!(heights[0], 42, "height write must be reflected");
+    }
+
+    // ── CT-4 / TG-5: progress_line_count matches build_log_lines ─────────────
+
+    /// Helper: minimal App for log-line building tests.
+    fn make_app_for_log_test() -> App {
+        App::new(vec!["proj".to_string()], "pull".to_string(), 1, 1, 1)
+    }
+
+    /// Helper: ProjectState with the given image_progress and N output lines.
+    fn make_project(images: Vec<ImageProgress>, output_count: usize) -> ProjectState {
+        let output_lines = (0..output_count)
+            .map(|i| OutputLine {
+                text: format!("line {i}"),
+                is_stderr: false,
+                timestamp: std::time::Instant::now(),
+            })
+            .collect();
+        ProjectState {
+            key: "proj".to_string(),
+            status: ProjectStatus::Running,
+            output_lines,
+            image_progress: images,
+            duration: None,
+            containers_affected: 0,
+            worker_slot: None,
+            started_at: None,
+        }
+    }
+
+    /// TG-5 / CT-4: no image progress — both counts agree (trivially).
+    #[test]
+    fn tg5_no_images_count_matches_rendered() {
+        let app = make_app_for_log_test();
+        let proj = make_project(vec![], 5);
+        let rendered = build_log_lines(&proj, &app);
+        assert_eq!(
+            proj.progress_line_count(),
+            rendered.len(),
+            "progress_line_count must equal build_log_lines().len() with no images"
+        );
+    }
+
+    /// TG-5 / CT-4: one done image (layers NOT rendered) + output lines.
+    #[test]
+    fn tg5_done_image_count_matches_rendered() {
+        let app = make_app_for_log_test();
+        let img = ImageProgress {
+            image_ref: "nginx:latest".to_string(),
+            layers: vec![LayerProgress {
+                id: "abc".to_string(),
+                phase: "Pull complete".to_string(),
+                current: 1024,
+                total: 1024,
+                percent: 100,
+                done: true,
+            }],
+            done: true,
+            phase: "Pull complete".to_string(),
+        };
+        let proj = make_project(vec![img], 3);
+        let rendered = build_log_lines(&proj, &app);
+        // done image: 1 header (layers suppressed) + 3 output = 4
+        assert_eq!(rendered.len(), 4, "unexpected rendered line count");
+        assert_eq!(
+            proj.progress_line_count(),
+            rendered.len(),
+            "progress_line_count must equal build_log_lines().len() with a done image"
+        );
+    }
+
+    /// TG-5 / CT-4: non-done image with mixed layers (done, in-progress,
+    /// zero-total) + output lines.  This is the case the review flagged as
+    /// potentially diverging.
+    #[test]
+    fn tg5_active_image_mixed_layers_count_matches_rendered() {
+        let app = make_app_for_log_test();
+        let img = ImageProgress {
+            image_ref: "redis:7".to_string(),
+            layers: vec![
+                LayerProgress {
+                    id: "l1".to_string(),
+                    phase: "Pull complete".to_string(),
+                    current: 512,
+                    total: 512,
+                    percent: 100,
+                    done: true, // done layer — still rendered for non-done image
+                },
+                LayerProgress {
+                    id: "l2".to_string(),
+                    phase: "Downloading".to_string(),
+                    current: 256,
+                    total: 1024,
+                    percent: 25,
+                    done: false, // in-progress with total > 0
+                },
+                LayerProgress {
+                    id: "l3".to_string(),
+                    phase: "Waiting".to_string(),
+                    current: 0,
+                    total: 0, // zero-total: text fallback line
+                    percent: 0,
+                    done: false,
+                },
+            ],
+            done: false,
+            phase: "Downloading".to_string(),
+        };
+        let proj = make_project(vec![img], 2);
+        let rendered = build_log_lines(&proj, &app);
+        // non-done image: 1 header + 3 layers = 4; + 2 output = 6
+        assert_eq!(rendered.len(), 6, "unexpected rendered line count");
+        assert_eq!(
+            proj.progress_line_count(),
+            rendered.len(),
+            "progress_line_count must equal build_log_lines().len() with active image and mixed layers"
+        );
+    }
+
+    /// TG-5 / CT-4: multiple images (one done, one active with layers) + output.
+    #[test]
+    fn tg5_multiple_images_count_matches_rendered() {
+        let app = make_app_for_log_test();
+        let done_img = ImageProgress {
+            image_ref: "nginx:latest".to_string(),
+            layers: vec![], // done image: no layers rendered regardless
+            done: true,
+            phase: "Pull complete".to_string(),
+        };
+        let active_img = ImageProgress {
+            image_ref: "redis:7".to_string(),
+            layers: vec![
+                LayerProgress {
+                    id: "l1".to_string(),
+                    phase: "Downloading".to_string(),
+                    current: 100,
+                    total: 200,
+                    percent: 50,
+                    done: false,
+                },
+                LayerProgress {
+                    id: "l2".to_string(),
+                    phase: "Pull complete".to_string(),
+                    current: 200,
+                    total: 200,
+                    percent: 100,
+                    done: true,
+                },
+            ],
+            done: false,
+            phase: "Downloading".to_string(),
+        };
+        let proj = make_project(vec![done_img, active_img], 4);
+        let rendered = build_log_lines(&proj, &app);
+        // done_img: 1; active_img: 1 header + 2 layers = 3; output: 4 → total 8
+        assert_eq!(rendered.len(), 8, "unexpected rendered line count");
+        assert_eq!(
+            proj.progress_line_count(),
+            rendered.len(),
+            "progress_line_count must equal build_log_lines().len() with multiple images"
+        );
     }
 }

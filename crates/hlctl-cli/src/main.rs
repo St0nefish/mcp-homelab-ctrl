@@ -376,14 +376,22 @@ async fn main() -> Result<()> {
 
             ChangelogCmd::Validate => {
                 let report = changelog_validate(&cfg, &inv)?;
+                // Convention: human-readable progress/errors go to stderr;
+                // machine-readable final verdict goes to stdout so callers can
+                // capture it independently of error detail.
                 eprintln!("Checked {} entries.", report.checked);
                 if report.errors.is_empty() {
+                    // stdout: machine-readable success signal
                     println!("OK — all entries valid.");
                 } else {
+                    // stderr: full error detail for human review
                     eprintln!("{} error(s):", report.errors.len());
                     for e in &report.errors {
                         eprintln!("  {e}");
                     }
+                    // stdout: machine-readable failure signal (consistent with
+                    // the success path writing to stdout)
+                    println!("FAIL — {} error(s) found.", report.errors.len());
                     std::process::exit(1);
                 }
             }
@@ -778,8 +786,27 @@ fn print_table<T: Serialize>(value: &T) {
 }
 
 fn print_table_value(v: &serde_json::Value) {
+    print!("{}", format_table_value(v));
+}
+
+/// Format a JSON value as a human-readable table string.
+///
+/// This is the testable core of the table rendering logic. `print_table_value`
+/// delegates here; tests call this directly to inspect the output without
+/// capturing stdout.
+fn format_table_value(v: &serde_json::Value) -> String {
+    use std::fmt::Write as FmtWrite;
+    let mut out = String::new();
+
     // nodes result
     if let Some(nodes) = v.get("nodes").and_then(|n| n.as_array()) {
+        // Empty nodes array: emit a clear "no results" message and return.
+        // Without this guard the code falls through to later matchers (or the
+        // JSON fallback) and silently prints something unexpected.
+        if nodes.is_empty() {
+            out.push_str("(no nodes found)\n");
+            return out;
+        }
         // Could be NodesResult or StatusResult — distinguish by first element shape.
         if let Some(first) = nodes.first() {
             if first.get("ssh_host").is_some() {
@@ -799,9 +826,9 @@ fn print_table_value(v: &serde_json::Value) {
                         roles.join(", ")
                     };
                     let flag = if enabled { "" } else { " [disabled]" };
-                    println!("{name:<20} {host:<30} {roles_str}{flag}");
+                    let _ = writeln!(out, "{name:<20} {host:<30} {roles_str}{flag}");
                 }
-                return;
+                return out;
             }
             if first.get("reachable").is_some() {
                 // StatusResult
@@ -818,20 +845,20 @@ fn print_table_value(v: &serde_json::Value) {
                             .map(|a| a.as_slice())
                             .unwrap_or(&[]);
                         if containers.is_empty() {
-                            println!("{node}: (no containers)");
+                            let _ = writeln!(out, "{node}: (no containers)");
                         }
                         for c in containers {
                             let name = str_field(c, "name");
                             let state = str_field(c, "state");
                             let status = str_field(c, "status");
-                            println!("{node}  {name:<30} {state:<12} {status}");
+                            let _ = writeln!(out, "{node}  {name:<30} {state:<12} {status}");
                         }
                     } else {
                         let err = str_field(ns, "error");
-                        println!("{node}: UNREACHABLE — {err}");
+                        let _ = writeln!(out, "{node}: UNREACHABLE — {err}");
                     }
                 }
-                return;
+                return out;
             }
         }
     }
@@ -841,16 +868,19 @@ fn print_table_value(v: &serde_json::Value) {
         v.get("query").and_then(|q| q.as_str()),
         v.get("matches").and_then(|m| m.as_array()),
     ) {
-        println!("query: {query}");
+        let _ = writeln!(out, "query: {query}");
         for m in matches {
             let service = str_field(m, "service");
             let node = str_field(m, "node");
             let container = str_field(m, "container");
             let state = str_field(m, "state");
             let status = str_field(m, "status");
-            println!("  {node}/{service}  container={container}  {state}  {status}");
+            let _ = writeln!(
+                out,
+                "  {node}/{service}  container={container}  {state}  {status}"
+            );
         }
-        return;
+        return out;
     }
 
     // ChangelogListResult
@@ -874,12 +904,12 @@ fn print_table_value(v: &serde_json::Value) {
                 .collect::<Vec<_>>()
                 .join("  ");
             if meta.is_empty() {
-                println!("{date} — {summary}");
+                let _ = writeln!(out, "{date} — {summary}");
             } else {
-                println!("{date} — {summary}  [{meta}]");
+                let _ = writeln!(out, "{date} — {summary}  [{meta}]");
             }
         }
-        return;
+        return out;
     }
 
     // ChangelogAddResult
@@ -888,14 +918,14 @@ fn print_table_value(v: &serde_json::Value) {
         let pr = v.get("pr_number").and_then(|p| p.as_u64());
         let url = v.get("url").and_then(|u| u.as_str()).unwrap_or("");
         if landed {
-            println!("Landed: {file}");
+            let _ = writeln!(out, "Landed: {file}");
             if let Some(n) = pr {
-                println!("PR #{n}: {url}");
+                let _ = writeln!(out, "PR #{n}: {url}");
             }
         } else {
-            println!("Written: {file} (not landed)");
+            let _ = writeln!(out, "Written: {file} (not landed)");
         }
-        return;
+        return out;
     }
 
     // ComposeReadResult
@@ -903,15 +933,16 @@ fn print_table_value(v: &serde_json::Value) {
         let service = str_field(v, "service");
         let node = str_field(v, "node");
         let target = v.get("target").and_then(|t| t.as_str()).unwrap_or("whole");
-        println!("# {service} @ {node} [{target}]");
-        print!("{content}");
-        return;
+        let _ = writeln!(out, "# {service} @ {node} [{target}]");
+        out.push_str(content);
+        return out;
     }
 
     // Fallback: pretty-print JSON
     if let Ok(s) = serde_json::to_string_pretty(v) {
-        println!("{s}");
+        let _ = writeln!(out, "{s}");
     }
+    out
 }
 
 fn str_field<'a>(v: &'a serde_json::Value, key: &str) -> &'a str {
@@ -1019,6 +1050,297 @@ mod tests {
         assert!(
             tui_failed,
             "CT-1: TUI io::Error must set tui_failed=true to contribute to exit code"
+        );
+    }
+
+    // ── TG-3: format_table_value unit tests ───────────────────────────────────
+
+    /// NodesResult — has `ssh_host` field: name, host, roles rendered per row.
+    #[test]
+    fn tg3_nodes_result_renders_name_and_host() {
+        let v = serde_json::json!({
+            "nodes": [
+                {
+                    "name": "charlie",
+                    "ssh_host": "10.0.0.1",
+                    "enabled": true,
+                    "roles": ["docker", "storage"]
+                },
+                {
+                    "name": "bravo",
+                    "ssh_host": "10.0.0.2",
+                    "enabled": false,
+                    "roles": []
+                }
+            ]
+        });
+        let rendered = format_table_value(&v);
+        assert!(
+            rendered.contains("charlie"),
+            "expected node name 'charlie' in output: {rendered:?}"
+        );
+        assert!(
+            rendered.contains("10.0.0.1"),
+            "expected ssh_host '10.0.0.1' in output: {rendered:?}"
+        );
+        assert!(
+            rendered.contains("docker"),
+            "expected role 'docker' in output: {rendered:?}"
+        );
+        assert!(
+            rendered.contains("[disabled]"),
+            "expected '[disabled]' for disabled node: {rendered:?}"
+        );
+    }
+
+    /// StatusResult — has `reachable` field: reachable nodes show containers.
+    #[test]
+    fn tg3_status_result_renders_reachable_containers() {
+        let v = serde_json::json!({
+            "nodes": [
+                {
+                    "node": "charlie",
+                    "reachable": true,
+                    "containers": [
+                        {"name": "web", "state": "running", "status": "Up 2h"}
+                    ]
+                },
+                {
+                    "node": "dead",
+                    "reachable": false,
+                    "error": "connection refused"
+                }
+            ]
+        });
+        let rendered = format_table_value(&v);
+        assert!(
+            rendered.contains("web"),
+            "expected container name 'web' in output: {rendered:?}"
+        );
+        assert!(
+            rendered.contains("running"),
+            "expected state 'running' in output: {rendered:?}"
+        );
+        assert!(
+            rendered.contains("UNREACHABLE"),
+            "expected UNREACHABLE for dead node: {rendered:?}"
+        );
+        assert!(
+            rendered.contains("connection refused"),
+            "expected error text in output: {rendered:?}"
+        );
+    }
+
+    /// StatusResult — reachable node with zero containers.
+    #[test]
+    fn tg3_status_result_no_containers_message() {
+        let v = serde_json::json!({
+            "nodes": [
+                {
+                    "node": "charlie",
+                    "reachable": true,
+                    "containers": []
+                }
+            ]
+        });
+        let rendered = format_table_value(&v);
+        assert!(
+            rendered.contains("no containers"),
+            "expected '(no containers)' message: {rendered:?}"
+        );
+    }
+
+    /// NodesResult — empty nodes array emits explicit "no nodes found" message,
+    /// not raw JSON. This is the CT-5 fix regression guard.
+    #[test]
+    fn tg3_ct5_empty_nodes_emits_no_nodes_message() {
+        let v = serde_json::json!({ "nodes": [] });
+        let rendered = format_table_value(&v);
+        assert!(
+            rendered.contains("no nodes found"),
+            "expected 'no nodes found' message for empty nodes array: {rendered:?}"
+        );
+        // Must NOT fall through to JSON fallback.
+        assert!(
+            !rendered.contains('{'),
+            "must not contain raw JSON: {rendered:?}"
+        );
+    }
+
+    /// WhichResult — has `query` and `matches` fields.
+    #[test]
+    fn tg3_which_result_renders_query_and_matches() {
+        let v = serde_json::json!({
+            "query": "grafana",
+            "matches": [
+                {
+                    "service": "grafana",
+                    "node": "charlie",
+                    "container": "monitoring_grafana_1",
+                    "state": "running",
+                    "status": "Up 3d"
+                }
+            ]
+        });
+        let rendered = format_table_value(&v);
+        assert!(
+            rendered.contains("query: grafana"),
+            "expected 'query: grafana' line: {rendered:?}"
+        );
+        assert!(
+            rendered.contains("charlie/grafana"),
+            "expected 'charlie/grafana' in match line: {rendered:?}"
+        );
+        assert!(
+            rendered.contains("monitoring_grafana_1"),
+            "expected container name: {rendered:?}"
+        );
+    }
+
+    /// ChangelogListResult — has `entries` array with date and summary.
+    #[test]
+    fn tg3_changelog_list_result_renders_date_and_summary() {
+        let v = serde_json::json!({
+            "entries": [
+                {
+                    "date": "2026-01-15",
+                    "summary": "Updated Traefik config",
+                    "nodes": ["bravo"],
+                    "tags": ["traefik"]
+                },
+                {
+                    "date": "2026-01-10",
+                    "summary": "Bumped Grafana",
+                    "nodes": [],
+                    "tags": []
+                }
+            ]
+        });
+        let rendered = format_table_value(&v);
+        assert!(
+            rendered.contains("2026-01-15"),
+            "expected date in output: {rendered:?}"
+        );
+        assert!(
+            rendered.contains("Updated Traefik config"),
+            "expected summary in output: {rendered:?}"
+        );
+        assert!(
+            rendered.contains("[bravo"),
+            "expected node in brackets: {rendered:?}"
+        );
+        assert!(
+            rendered.contains("traefik"),
+            "expected tag in output: {rendered:?}"
+        );
+        // Entry without nodes/tags: no brackets.
+        assert!(
+            rendered.contains("Bumped Grafana"),
+            "expected second entry summary: {rendered:?}"
+        );
+    }
+
+    /// ChangelogAddResult — landed=true shows "Landed:" with optional PR.
+    #[test]
+    fn tg3_changelog_add_result_landed_shows_file_and_pr() {
+        let v = serde_json::json!({
+            "file": "changes/2026-01-15-traefik.md",
+            "landed": true,
+            "pr_number": 42,
+            "url": "https://gitea.example.com/pr/42"
+        });
+        let rendered = format_table_value(&v);
+        assert!(
+            rendered.contains("Landed:"),
+            "expected 'Landed:' prefix: {rendered:?}"
+        );
+        assert!(
+            rendered.contains("2026-01-15-traefik.md"),
+            "expected file name: {rendered:?}"
+        );
+        assert!(
+            rendered.contains("PR #42"),
+            "expected PR number: {rendered:?}"
+        );
+    }
+
+    /// ChangelogAddResult — landed=false shows "Written: ... (not landed)".
+    #[test]
+    fn tg3_changelog_add_result_not_landed() {
+        let v = serde_json::json!({
+            "file": "changes/2026-01-15-traefik.md",
+            "landed": false,
+            "pr_number": null,
+            "url": ""
+        });
+        let rendered = format_table_value(&v);
+        assert!(
+            rendered.contains("Written:"),
+            "expected 'Written:' prefix: {rendered:?}"
+        );
+        assert!(
+            rendered.contains("not landed"),
+            "expected '(not landed)': {rendered:?}"
+        );
+    }
+
+    /// ComposeReadResult — has `content` field.
+    #[test]
+    fn tg3_compose_read_result_renders_header_and_content() {
+        let v = serde_json::json!({
+            "content": "version: '3'\nservices:\n  web:\n    image: nginx\n",
+            "service": "web",
+            "node": "charlie",
+            "target": "whole"
+        });
+        let rendered = format_table_value(&v);
+        assert!(
+            rendered.contains("# web @ charlie [whole]"),
+            "expected header line: {rendered:?}"
+        );
+        assert!(
+            rendered.contains("nginx"),
+            "expected YAML content: {rendered:?}"
+        );
+    }
+
+    // ── TG-8: parse_line_range edge cases ─────────────────────────────────────
+
+    /// No hyphen at all — must return Err, not silently succeed.
+    #[test]
+    fn tg8_parse_line_range_no_hyphen_is_err() {
+        let result = parse_line_range("120");
+        assert!(
+            result.is_err(),
+            "expected Err for input without hyphen: {result:?}"
+        );
+    }
+
+    /// Empty string — must return Err.
+    #[test]
+    fn tg8_parse_line_range_empty_is_err() {
+        let result = parse_line_range("");
+        assert!(result.is_err(), "expected Err for empty input: {result:?}");
+    }
+
+    /// Extra hyphen "1-2-3" — splitn(2) gives "1" and "2-3"; "2-3".parse::<u32>()
+    /// fails.  Must return Err.
+    #[test]
+    fn tg8_parse_line_range_extra_hyphen_is_err() {
+        let result = parse_line_range("10-20-30");
+        assert!(
+            result.is_err(),
+            "expected Err for extra-hyphen input: {result:?}"
+        );
+    }
+
+    /// Trailing hyphen "1-" — empty end, must return Err.
+    #[test]
+    fn tg8_parse_line_range_trailing_hyphen_is_err() {
+        let result = parse_line_range("1-");
+        assert!(
+            result.is_err(),
+            "expected Err for trailing hyphen: {result:?}"
         );
     }
 }
