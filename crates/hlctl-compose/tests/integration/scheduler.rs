@@ -1013,47 +1013,40 @@ async fn test_multi_node_dispatch() {
     );
 
     // ------------------------------------------------------------------
-    // Invariant 2: per-node serialization — node-a.
+    // Invariant 2 & 3: per-node serialization (node-a and node-b).
     //
-    // With node_concurrency=1, a2 cannot start until a1 completes.
-    // This is enforced by the node semaphore (causal, not time-based).
+    // With node_concurrency=1, a node's two projects must NOT overlap — but the
+    // scheduler does not guarantee WHICH of the two runs first (dispatch order is
+    // not fixed). So the correct invariant is non-overlap in EITHER order: one
+    // project's Completed must precede the other's Started.
     // ------------------------------------------------------------------
-    let a1_completed_idx = events
-        .iter()
-        .position(|e| matches!(e, RunEvent::Completed { result } if result.key == key_a1))
-        .expect("no Completed event for node-a/a1");
+    let started_idx = |k: &str| {
+        events
+            .iter()
+            .position(|e| matches!(e, RunEvent::Started { key, .. } if key == k))
+            .unwrap_or_else(|| panic!("no Started event for {k}\nevents: {events:?}"))
+    };
+    let completed_idx = |k: &str| {
+        events
+            .iter()
+            .position(|e| matches!(e, RunEvent::Completed { result } if result.key == k))
+            .unwrap_or_else(|| panic!("no Completed event for {k}\nevents: {events:?}"))
+    };
 
-    let a2_started_idx = events
-        .iter()
-        .position(|e| matches!(e, RunEvent::Started { key, .. } if *key == key_a2))
-        .expect("no Started event for node-a/a2");
+    let assert_no_overlap = |node: &str, x: &str, y: &str| {
+        let (xs, xc) = (started_idx(x), completed_idx(x));
+        let (ys, yc) = (started_idx(y), completed_idx(y));
+        // Non-overlap: x finished before y started, OR y finished before x started.
+        assert!(
+            xc < ys || yc < xs,
+            "per-node serialization violated on {node}: projects {x} \
+             (started {xs}, completed {xc}) and {y} (started {ys}, completed {yc}) \
+             overlapped with node_concurrency=1\nevents: {events:?}"
+        );
+    };
 
-    assert!(
-        a1_completed_idx < a2_started_idx,
-        "per-node serialization violated on node-a: \
-         a1 Completed (idx={a1_completed_idx}) must precede \
-         a2 Started (idx={a2_started_idx})\nevents: {events:?}"
-    );
-
-    // ------------------------------------------------------------------
-    // Invariant 3: per-node serialization — node-b.
-    // ------------------------------------------------------------------
-    let b1_completed_idx = events
-        .iter()
-        .position(|e| matches!(e, RunEvent::Completed { result } if result.key == key_b1))
-        .expect("no Completed event for node-b/b1");
-
-    let b2_started_idx = events
-        .iter()
-        .position(|e| matches!(e, RunEvent::Started { key, .. } if *key == key_b2))
-        .expect("no Started event for node-b/b2");
-
-    assert!(
-        b1_completed_idx < b2_started_idx,
-        "per-node serialization violated on node-b: \
-         b1 Completed (idx={b1_completed_idx}) must precede \
-         b2 Started (idx={b2_started_idx})\nevents: {events:?}"
-    );
+    assert_no_overlap("node-a", &key_a1, &key_a2);
+    assert_no_overlap("node-b", &key_b1, &key_b2);
 
     // ------------------------------------------------------------------
     // Invariant 4: cross-node dispatch — both nodes made progress.

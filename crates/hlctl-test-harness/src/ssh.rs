@@ -26,51 +26,92 @@ pub struct SshOutput {
     pub status: i32,
 }
 
+/// Max attempts for an SSH call that fails at the transport/auth layer (exit 255).
+const MAX_SSH_ATTEMPTS: u32 = 4;
+
+const CONTROL_PATH: &str = "/tmp/.hlctl-shared-ci-ssh-%C";
+
+/// The shared `-o`/`-i`/`-p` options used by every SSH invocation.
+fn ssh_opts(vm: &VmNode) -> Vec<String> {
+    vec![
+        "-i".into(),
+        vm.ssh_key_path.to_string_lossy().into_owned(),
+        "-p".into(),
+        vm.port.to_string(),
+        "-o".into(),
+        "StrictHostKeyChecking=no".into(),
+        "-o".into(),
+        "UserKnownHostsFile=/dev/null".into(),
+        "-o".into(),
+        "BatchMode=yes".into(),
+        "-o".into(),
+        "ServerAliveInterval=5".into(),
+        "-o".into(),
+        "ServerAliveCountMax=3".into(),
+        "-o".into(),
+        "ConnectTimeout=10".into(),
+        // Multiplex every test SSH over a single persistent connection.
+        // The integration suite opens many short-lived SSH sessions
+        // (per-command checks + poll_until); reusing one TCP connection cuts
+        // per-session handshake overhead and keeps the guest's sshd from
+        // churning through MaxStartups.  %C keeps the socket path short and
+        // unique per host/port/user combination.
+        "-o".into(),
+        "ControlMaster=auto".into(),
+        "-o".into(),
+        format!("ControlPath={CONTROL_PATH}"),
+        "-o".into(),
+        "ControlPersist=600".into(),
+    ]
+}
+
+/// Tear down any (possibly wedged) ControlMaster connection so the next call
+/// establishes a fresh one. Best-effort; ignores failure.
+fn clear_control_master(vm: &VmNode) {
+    let _ = Command::new("ssh")
+        .args(ssh_opts(vm))
+        .args(["-O", "exit", &format!("{}@{}", vm.user, vm.host)])
+        .output();
+}
+
 /// Run a command on the VM via the system `ssh` binary.
 ///
-/// Returns the output regardless of exit code.  Use `ssh_check` when you want
-/// to assert success inline.
+/// Returns the output regardless of the *remote command's* exit code. Use
+/// `ssh_check` when you want to assert success inline.
+///
+/// Exit code 255 is ssh's own transport/auth failure code (distinct from any
+/// remote command's 0–254). On a busy VM these are transient — a ControlMaster
+/// hiccup, a momentary `Permission denied` auth race, or MaxStartups throttling.
+/// We retry such failures a few times (tearing down a wedged master first), which
+/// cannot mask a real remote-command failure (those return 0–254, never 255).
 pub fn ssh(vm: &VmNode, cmd: &str) -> SshOutput {
-    let result = Command::new("ssh")
-        .args([
-            "-i",
-            vm.ssh_key_path.to_str().unwrap(),
-            "-p",
-            &vm.port.to_string(),
-            "-o",
-            "StrictHostKeyChecking=no",
-            "-o",
-            "UserKnownHostsFile=/dev/null",
-            "-o",
-            "BatchMode=yes",
-            "-o",
-            "ServerAliveInterval=5",
-            "-o",
-            "ServerAliveCountMax=3",
-            "-o",
-            "ConnectTimeout=10",
-            // Multiplex every test SSH over a single persistent connection.
-            // The integration suite opens many short-lived SSH sessions
-            // (per-command checks + poll_until); reusing one TCP connection cuts
-            // per-session handshake overhead and keeps the guest's sshd from
-            // churning through MaxStartups.  %C keeps the socket path short and
-            // unique per host/port/user combination.
-            "-o",
-            "ControlMaster=auto",
-            "-o",
-            "ControlPath=/tmp/.hlctl-shared-ci-ssh-%C",
-            "-o",
-            "ControlPersist=600",
-            &format!("{}@{}", vm.user, vm.host),
-            cmd,
-        ])
-        .output()
-        .expect("failed to execute ssh command");
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        let result = Command::new("ssh")
+            .args(ssh_opts(vm))
+            .arg(format!("{}@{}", vm.user, vm.host))
+            .arg(cmd)
+            .output()
+            .expect("failed to execute ssh command");
 
-    SshOutput {
-        stdout: String::from_utf8_lossy(&result.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&result.stderr).into_owned(),
-        status: result.status.code().unwrap_or(-1),
+        let out = SshOutput {
+            stdout: String::from_utf8_lossy(&result.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&result.stderr).into_owned(),
+            status: result.status.code().unwrap_or(-1),
+        };
+
+        if out.status == 255 && attempt < MAX_SSH_ATTEMPTS {
+            eprintln!(
+                "[harness] ssh transport failure (exit 255, attempt {attempt}/{MAX_SSH_ATTEMPTS}), \
+                 clearing control master and retrying: {}",
+                out.stderr.trim()
+            );
+            clear_control_master(vm);
+            thread::sleep(Duration::from_millis(500 * u64::from(attempt)));
+            continue;
+        }
+        return out;
     }
 }
 
