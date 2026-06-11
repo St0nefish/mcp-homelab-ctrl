@@ -12,6 +12,19 @@ users:
       - {{ extra_ssh_key }}
 
 runcmd:
+  # Raise sshd connection/session limits. The integration suite opens many
+  # short-lived SSH sessions (per-command checks, poll_until probes) and the
+  # deployer multiplexes many channels over one connection; the stock
+  # MaxStartups (10:30:100) / MaxSessions (10) throttle under that load, which
+  # surfaces as "Permission denied (publickey)" / "Connection reset by port 22"
+  # flakes. This is an ephemeral test VM, so the generous limits are safe.
+  - |
+    mkdir -p /etc/ssh/sshd_config.d
+    cat > /etc/ssh/sshd_config.d/99-ci-limits.conf <<'EOF'
+    MaxStartups 200:30:500
+    MaxSessions 200
+    EOF
+    systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null || systemctl restart ssh 2>/dev/null || true
   - systemctl enable --now docker
   - mkdir -p /opt/homelab/deployments
   - chown deploy:deploy /opt/homelab/deployments
