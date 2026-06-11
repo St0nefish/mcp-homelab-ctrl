@@ -17,6 +17,7 @@
 //! | `SSH_ALIVE_INTERVAL` | `15` | `ServerAliveInterval` (seconds) |
 //! | `SSH_ALIVE_COUNT` | `3` | `ServerAliveCountMax` |
 //! | `SSH_CONTROL_PERSIST` | `60` | `ControlPersist` (seconds) |
+//! | `SSH_MAX_CHANNELS_PER_HOST` | `8` | Max concurrent channels per host (stay below sshd `MaxSessions`) |
 //! | `SSH_STRICT_HOST_CHECKING` | `false` | `true` → strict; `false` → accept-new (DESIGN §9) |
 //! | `SSH_PORT` | _(none)_ | Global SSH port override; absent → ssh default (22) |
 //! | `GITEA_URL` | _(none)_ | All four must be set or none |
@@ -54,6 +55,11 @@ pub struct Config {
     pub server_alive_count_max: u32,
     /// `ControlPersist` in seconds (default 60).
     pub control_persist: u32,
+    /// Maximum concurrent SSH channels per host (default 8).  Keeps the tool
+    /// below the remote sshd's `MaxSessions` (stock 10) so a busy deploy never
+    /// trips channel-open failures without per-node sshd tuning.  Set via
+    /// `SSH_MAX_CHANNELS_PER_HOST`.
+    pub max_channels_per_host: usize,
     /// When `true`, enforce strict host-key checking; when `false` (default,
     /// DESIGN §9), use `StrictHostKeyChecking=accept-new`.
     pub strict_host_checking: bool,
@@ -80,6 +86,7 @@ impl Config {
             server_alive_interval: 15,
             server_alive_count_max: 3,
             control_persist: 60,
+            max_channels_per_host: crate::ssh::DEFAULT_MAX_CHANNELS_PER_HOST,
             // DESIGN §9: accept-new by default.
             strict_host_checking: false,
             ssh_port: None,
@@ -132,6 +139,11 @@ impl Config {
             parse_u32_opt(get("SSH_ALIVE_INTERVAL"), "SSH_ALIVE_INTERVAL", 15)?;
         let server_alive_count_max = parse_u32_opt(get("SSH_ALIVE_COUNT"), "SSH_ALIVE_COUNT", 3)?;
         let control_persist = parse_u32_opt(get("SSH_CONTROL_PERSIST"), "SSH_CONTROL_PERSIST", 60)?;
+        let max_channels_per_host = parse_u32_opt(
+            get("SSH_MAX_CHANNELS_PER_HOST"),
+            "SSH_MAX_CHANNELS_PER_HOST",
+            crate::ssh::DEFAULT_MAX_CHANNELS_PER_HOST as u32,
+        )? as usize;
 
         // ── strict_host_checking ──────────────────────────────────────────────
         // DESIGN §9: default is false (accept-new).  Set SSH_STRICT_HOST_CHECKING=true
@@ -156,6 +168,7 @@ impl Config {
             server_alive_interval,
             server_alive_count_max,
             control_persist,
+            max_channels_per_host,
             strict_host_checking,
             ssh_port,
             gitea,
@@ -191,6 +204,7 @@ impl Config {
             control_persist: self.control_persist,
             strict_host_checking: self.strict_host_checking,
             command_timeout: None, // uses DEFAULT_COMMAND_TIMEOUT (5 minutes)
+            max_channels_per_host: self.max_channels_per_host,
         }
     }
 

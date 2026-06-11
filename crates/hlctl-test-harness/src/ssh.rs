@@ -26,10 +26,23 @@ pub struct SshOutput {
     pub status: i32,
 }
 
-/// Max attempts for an SSH call that fails at the transport/auth layer (exit 255).
-const MAX_SSH_ATTEMPTS: u32 = 4;
+/// Default max attempts for an SSH call that fails at the transport/auth layer
+/// (exit 255).  Override with `HLCTL_TEST_SSH_RETRIES` (clamped to >= 1).
+const DEFAULT_MAX_SSH_ATTEMPTS: u32 = 4;
 
 const CONTROL_PATH: &str = "/tmp/.hlctl-shared-ci-ssh-%C";
+
+/// Resolve the transport-failure retry budget from the environment, falling
+/// back to [`DEFAULT_MAX_SSH_ATTEMPTS`].  A configurable limit (rather than a
+/// hardcoded constant) lets CI dial retries up on a contended runner or down
+/// when debugging without a recompile.  Values below 1 are ignored.
+fn max_ssh_attempts() -> u32 {
+    std::env::var("HLCTL_TEST_SSH_RETRIES")
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok())
+        .filter(|&n| n >= 1)
+        .unwrap_or(DEFAULT_MAX_SSH_ATTEMPTS)
+}
 
 /// The shared `-o`/`-i`/`-p` options used by every SSH invocation.
 fn ssh_opts(vm: &VmNode) -> Vec<String> {
@@ -82,10 +95,23 @@ fn clear_control_master(vm: &VmNode) {
 /// Exit code 255 is ssh's own transport/auth failure code (distinct from any
 /// remote command's 0–254). On a busy VM these are transient — a ControlMaster
 /// hiccup, a momentary `Permission denied` auth race, or MaxStartups throttling.
-/// We retry such failures a few times (tearing down a wedged master first), which
-/// cannot mask a real remote-command failure (those return 0–254, never 255).
+/// We retry such failures a few times, which cannot mask a real remote-command
+/// failure (those return 0–254, never 255).
+///
+/// # Why we tear down the master *at most once*
+///
+/// A wedged ControlMaster socket makes every retry fail identically, so the
+/// first transport failure tears it down once to force a fresh master.  But
+/// tearing it down on *every* retry is actively harmful: each teardown forces a
+/// brand-new TCP connection, and under load those reconnects pile up and trip
+/// the guest's `MaxStartups` — the very throttle that caused the 255 in the
+/// first place.  (An earlier revision did exactly that and amplified a handful
+/// of failures into dozens.)  After the one teardown we just back off and let
+/// `ControlMaster=auto` reuse or re-establish the master on its own.
 pub fn ssh(vm: &VmNode, cmd: &str) -> SshOutput {
+    let max_attempts = max_ssh_attempts();
     let mut attempt = 0;
+    let mut cleared_master = false;
     loop {
         attempt += 1;
         let result = Command::new("ssh")
@@ -101,13 +127,18 @@ pub fn ssh(vm: &VmNode, cmd: &str) -> SshOutput {
             status: result.status.code().unwrap_or(-1),
         };
 
-        if out.status == 255 && attempt < MAX_SSH_ATTEMPTS {
+        if out.status == 255 && attempt < max_attempts {
+            // Clear a (possibly wedged) master exactly once; subsequent retries
+            // back off without churning new connections — see fn-level docs.
+            if !cleared_master {
+                clear_control_master(vm);
+                cleared_master = true;
+            }
             eprintln!(
-                "[harness] ssh transport failure (exit 255, attempt {attempt}/{MAX_SSH_ATTEMPTS}), \
-                 clearing control master and retrying: {}",
+                "[harness] ssh transport failure (exit 255, attempt {attempt}/{max_attempts}), \
+                 backing off and retrying: {}",
                 out.stderr.trim()
             );
-            clear_control_master(vm);
             thread::sleep(Duration::from_millis(500 * u64::from(attempt)));
             continue;
         }

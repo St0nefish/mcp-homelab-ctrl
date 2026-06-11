@@ -31,6 +31,21 @@ use crate::ssh_pool::SessionPool;
 /// slot for the entire process lifetime (CE-5).
 const DEFAULT_COMMAND_TIMEOUT: Duration = Duration::from_secs(300);
 
+/// Default per-host concurrent-channel cap.
+///
+/// OpenSSH's stock `MaxSessions` (the number of channels a single connection
+/// may multiplex) defaults to 10.  The deployer fans out concurrent channels
+/// over one master connection per host (compose checker manifest probes,
+/// scheduler node concurrency, health checks), and exceeding `MaxSessions`
+/// surfaces as "open failed: administratively prohibited" / connection resets.
+///
+/// Capping ourselves at 8 keeps the tool comfortably below the stock limit so
+/// it self-throttles **in code** regardless of any per-node sshd tuning — an
+/// operator never has to remember to raise `MaxSessions` on a new node.  Tune
+/// via `SSH_MAX_CHANNELS_PER_HOST` for nodes deliberately configured higher (or
+/// lower).
+pub const DEFAULT_MAX_CHANNELS_PER_HOST: usize = 8;
+
 // ---------------------------------------------------------------------------
 // Options
 // ---------------------------------------------------------------------------
@@ -59,6 +74,12 @@ pub struct SshOpts {
     /// remote command that exceeds this budget returns `SshError::Timeout` and
     /// frees the pool slot (CE-5).
     pub command_timeout: Option<Duration>,
+    /// Maximum concurrent channels multiplexed over a single host's master
+    /// connection.  Defaults to [`DEFAULT_MAX_CHANNELS_PER_HOST`] (8), keeping
+    /// the tool below OpenSSH's stock `MaxSessions` (10) so it never trips
+    /// channel-open failures without per-node sshd tuning.  A value of `0` is
+    /// treated as 1 (at least one channel must be allowed).
+    pub max_channels_per_host: usize,
 }
 
 impl Default for SshOpts {
@@ -72,6 +93,7 @@ impl Default for SshOpts {
             control_persist: 60,
             strict_host_checking: true,
             command_timeout: None,
+            max_channels_per_host: DEFAULT_MAX_CHANNELS_PER_HOST,
         }
     }
 }
@@ -550,12 +572,16 @@ impl SshRunner for OpenSshRunner {
             .await
             .map_err(|e| classify_openssh_error(host, &e))?;
 
+        // Bound concurrent channels per host below sshd's MaxSessions.  Held
+        // until the command completes (function return); dropping frees a slot.
+        let _channel = self.pool.acquire_channel(user, host).await;
+
         // Arc<Session> derefs to &Session — session.shell(...) works directly.
         // CE-5: wrap command execution in a per-command timeout.
         let result =
             tokio::time::timeout(self.command_timeout, session.shell(command).output()).await;
 
-        // session (Arc<Session>) dropped here — no guard to release.
+        // session (Arc<Session>) + _channel permit dropped here.
 
         match result {
             Err(_elapsed) => Err(SshError::Timeout {
@@ -589,6 +615,11 @@ impl SshRunner for OpenSshRunner {
             .get_or_connect(user, host)
             .await
             .map_err(|e| classify_openssh_error(host, &e))?;
+
+        // Bound concurrent channels per host below sshd's MaxSessions.  Held
+        // for the full stream lifetime — the function awaits pump_fut to
+        // completion before returning, so the permit is not freed early.
+        let _channel = self.pool.acquire_channel(user, host).await;
 
         // arc_sess is Arc<Session> — pass a clone to arc_command so the Child
         // holds a reference to the session independently of our local Arc.
@@ -670,6 +701,10 @@ impl SshRunner for OpenSshRunner {
             .get_or_connect(user, host)
             .await
             .map_err(|e| classify_openssh_error(host, &e))?;
+
+        // Bound concurrent channels per host below sshd's MaxSessions.  Held
+        // until the command completes (function return).
+        let _channel = self.pool.acquire_channel(user, host).await;
 
         let stdin_bytes = stdin.to_vec();
 

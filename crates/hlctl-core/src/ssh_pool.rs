@@ -88,6 +88,16 @@ type PooledSession = Arc<tokio::sync::Mutex<Option<Arc<Session>>>>;
 pub struct SessionPool {
     opts: SshOpts,
     sessions: Mutex<HashMap<NodeKey, PooledSession>>,
+    /// Per-host channel-concurrency limiter.  One `Semaphore` per [`NodeKey`],
+    /// each with `max_channels` permits, bounds how many channels (commands)
+    /// run concurrently over a single host's master connection so the tool
+    /// stays below the remote sshd's `MaxSessions` (see [`acquire_channel`]).
+    ///
+    /// [`acquire_channel`]: SessionPool::acquire_channel
+    channels: Mutex<HashMap<NodeKey, Arc<tokio::sync::Semaphore>>>,
+    /// Permits per host's channel semaphore (from `opts.max_channels_per_host`,
+    /// floored at 1).
+    max_channels: usize,
     /// Base directory for ControlMaster sockets (unique per-process).
     control_dir: std::path::PathBuf,
 }
@@ -109,9 +119,15 @@ impl SessionPool {
             );
         }
 
+        // Floor at 1: a cap of 0 would deadlock every command on an empty
+        // semaphore.  `SshOpts` documents 0 as "treated as 1".
+        let max_channels = opts.max_channels_per_host.max(1);
+
         Arc::new(Self {
             opts,
             sessions: Mutex::new(HashMap::new()),
+            channels: Mutex::new(HashMap::new()),
+            max_channels,
             control_dir,
         })
     }
@@ -237,6 +253,42 @@ impl SessionPool {
         let arc_session = guard.as_ref().expect("set above").clone();
         drop(guard);
         Ok(arc_session)
+    }
+
+    /// Acquire a permit to open one channel (run one command) on `(user, host)`.
+    ///
+    /// Bounds concurrent channels multiplexed over a single host's master
+    /// connection to `max_channels` (from `SshOpts::max_channels_per_host`),
+    /// keeping the tool below the remote sshd's `MaxSessions` (stock default
+    /// 10).  Without this, a wide fan-out — the compose checker's per-image
+    /// manifest probes (`join_all`) or the scheduler running several projects
+    /// per node — can open more channels than sshd allows, surfacing as
+    /// "open failed (administratively prohibited)" / connection resets.  The
+    /// cap is enforced **in code**, so it holds regardless of per-node sshd
+    /// tuning.
+    ///
+    /// The returned permit MUST be held for the channel's lifetime (i.e. until
+    /// the command completes); dropping it frees the slot for the next caller.
+    /// Permits are per-`NodeKey`, so different hosts never contend, and the
+    /// limiter never blocks cross-host concurrency.
+    pub async fn acquire_channel(
+        &self,
+        user: &str,
+        host: &str,
+    ) -> tokio::sync::OwnedSemaphorePermit {
+        let key = self.node_key_for(user, host);
+        let sem = {
+            let mut map = self.channels.lock().unwrap();
+            map.entry(key)
+                .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(self.max_channels)))
+                .clone()
+        };
+        // The semaphore is never closed for the pool's lifetime, so acquire
+        // cannot fail; the only error variant is `AcquireError` on a closed
+        // semaphore.
+        sem.acquire_owned()
+            .await
+            .expect("channel semaphore is never closed")
     }
 
     /// Close all open sessions (best-effort; errors are logged, not propagated).
@@ -558,5 +610,113 @@ mod tests {
             h.await
                 .expect("task panicked — slot-always-Some regression");
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Per-host channel semaphore (MaxSessions self-throttle)
+    //
+    // acquire_channel must bound concurrent channels per host to
+    // max_channels_per_host so the tool stays below sshd's MaxSessions
+    // (stock 10) without per-node sshd tuning.  These tests exercise the real
+    // SessionPool::acquire_channel seam (no network — the semaphore is local).
+    // -----------------------------------------------------------------------
+
+    /// N concurrent channel acquisitions on the SAME host must never have more
+    /// than `max_channels_per_host` permits held at once.  FAILS if the cap is
+    /// removed (peak would reach N) or if acquire_channel stops gating.
+    #[tokio::test]
+    async fn acquire_channel_caps_concurrency_per_host() {
+        const CAP: usize = 3;
+        const N: usize = 12;
+
+        let pool = SessionPool::new(SshOpts {
+            max_channels_per_host: CAP,
+            ..SshOpts::default()
+        });
+
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::with_capacity(N);
+
+        for _ in 0..N {
+            let pool = Arc::clone(&pool);
+            let active = Arc::clone(&active);
+            let peak = Arc::clone(&peak);
+            handles.push(tokio::spawn(async move {
+                let permit = pool.acquire_channel("deploy", "charlie.lan").await;
+                // Inside the permit: record concurrent high-water mark.
+                let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(now, Ordering::SeqCst);
+                // Overlap with other holders so the cap is actually exercised.
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                active.fetch_sub(1, Ordering::SeqCst);
+                drop(permit);
+            }));
+        }
+
+        for h in handles {
+            h.await.expect("channel task panicked");
+        }
+
+        let peak = peak.load(Ordering::SeqCst);
+        assert!(
+            peak <= CAP,
+            "per-host concurrent channels ({peak}) exceeded the cap ({CAP}) — \
+             MaxSessions self-throttle regression"
+        );
+        // And it must allow genuine concurrency up to the cap (not serialise to 1).
+        assert!(
+            peak >= 2,
+            "expected the limiter to allow concurrent channels up to the cap; \
+             peak was {peak} (limiter serialised to 1?)"
+        );
+    }
+
+    /// A host whose channel budget is fully held must not block channels to a
+    /// DIFFERENT host — the limiter is per-NodeKey, so cross-host concurrency
+    /// is preserved.  FAILS if a single global semaphore were used instead.
+    #[tokio::test]
+    async fn acquire_channel_is_per_host_not_global() {
+        let pool = SessionPool::new(SshOpts {
+            max_channels_per_host: 1,
+            ..SshOpts::default()
+        });
+
+        // Exhaust host A's single permit and hold it.
+        let held = pool.acquire_channel("deploy", "node-a.lan").await;
+
+        // Host B must still acquire immediately despite A being saturated.
+        let acquired_b = tokio::time::timeout(
+            Duration::from_secs(2),
+            pool.acquire_channel("deploy", "node-b.lan"),
+        )
+        .await;
+        assert!(
+            acquired_b.is_ok(),
+            "channel to node-b blocked while node-a was saturated — limiter is \
+             global, not per-host"
+        );
+
+        drop(held);
+    }
+
+    /// A configured cap of 0 must be floored to 1, not deadlock on an empty
+    /// semaphore.  FAILS (hangs → test timeout) if `max(1)` is dropped.
+    #[tokio::test]
+    async fn acquire_channel_zero_cap_floored_to_one() {
+        let pool = SessionPool::new(SshOpts {
+            max_channels_per_host: 0,
+            ..SshOpts::default()
+        });
+
+        let got = tokio::time::timeout(
+            Duration::from_secs(2),
+            pool.acquire_channel("deploy", "charlie.lan"),
+        )
+        .await;
+        assert!(
+            got.is_ok(),
+            "acquire_channel deadlocked with cap=0 — the 0→1 floor is missing"
+        );
     }
 }
