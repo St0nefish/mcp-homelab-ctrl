@@ -488,7 +488,17 @@ pub async fn check_project(
 // check_targets
 // ---------------------------------------------------------------------------
 
-/// Check all `targets` concurrently.
+/// Maximum number of targets checked concurrently in [`check_targets`].
+///
+/// Each in-flight target opens 2–3 SSH connections (ps + inspect × N), so an
+/// unbounded `join_all` over many projects fires dozens of concurrent SSH
+/// commands at the same host, risking mux-daemon saturation.  Eight concurrent
+/// target checks is a sensible upper bound for read-only staleness polling;
+/// it doubles the scheduler's global deploy cap (4) to reflect the lighter
+/// per-command cost of read-only docker inspect vs. a full compose-up.
+const MAX_CONCURRENT_CHECKS: usize = 8;
+
+/// Check all `targets` concurrently, bounded by [`MAX_CONCURRENT_CHECKS`].
 ///
 /// Returns one `Result<Vec<ContainerCheck>>` per target, in input order.
 /// Per-target errors are preserved (not flattened) so the caller can decide
@@ -500,11 +510,23 @@ pub async fn check_targets(
     targets: Vec<ComposeTarget>,
     check_registry: bool,
 ) -> Vec<Result<Vec<ContainerCheck>>> {
+    let semaphore = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_CHECKS));
+
     let futures: Vec<_> = targets
         .into_iter()
         .map(|target| {
             let runner = Arc::clone(&runner);
-            async move { check_project(runner.as_ref(), &target, check_registry).await }
+            let sem = Arc::clone(&semaphore);
+            async move {
+                // Acquire a permit before opening any SSH connections for this
+                // target.  The permit is released when `_permit` drops (i.e. when
+                // check_project returns), so the slot is freed promptly.
+                let _permit = sem
+                    .acquire_owned()
+                    .await
+                    .expect("check_targets semaphore unexpectedly closed");
+                check_project(runner.as_ref(), &target, check_registry).await
+            }
         })
         .collect();
 

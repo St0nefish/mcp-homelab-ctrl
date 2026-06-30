@@ -9,6 +9,7 @@ use futures::future::join_all;
 use crate::config::Config;
 use crate::error::{HlError, Result, SshError};
 use crate::inventory::Inventory;
+use crate::remote_cmd::validate_identifier;
 use crate::ssh::{SshRunner, shell_quote};
 use crate::types::{ContainerInfo, NodeStatus, ServiceMatch, StatusResult, WhichResult};
 
@@ -171,6 +172,10 @@ pub async fn which(
     service: &str,
     node: Option<&str>,
 ) -> Result<WhichResult> {
+    // CE-4: reject service names that start with '-' or contain characters
+    // outside [A-Za-z0-9._-] before they can reach any docker --filter string.
+    validate_identifier("service", service).map_err(HlError::from)?;
+
     // Determine target nodes.
     let targets: Vec<(&str, _)> = match node {
         Some(name) => {
@@ -1022,5 +1027,57 @@ nodes:
         let sr = result.unwrap();
         assert_eq!(sr.nodes.len(), 1, "one node expected");
         assert_eq!(sr.nodes[0].node, "nodeA");
+    }
+
+    // -----------------------------------------------------------------------
+    // CE-4 regression: which() rejects invalid service names at entry
+    // -----------------------------------------------------------------------
+
+    /// CE-4: `which()` must reject a service name that begins with '-' before
+    /// issuing any SSH command, so the value can never reach a docker --filter
+    /// string as a flag.
+    #[tokio::test]
+    async fn which_rejects_leading_dash_service_name() {
+        // No SSH responses needed — the guard fires before any network call.
+        let runner = ScriptedRunner::new(vec![]);
+        let inv = test_inv();
+        let cfg = test_cfg();
+        let result = which(&runner, &inv, &cfg, "--no-deps", None).await;
+        assert!(
+            result.is_err(),
+            "CE-4: service name '--no-deps' must be rejected before any SSH call; got: {:?}",
+            result
+        );
+    }
+
+    /// CE-4: a service name with a shell metacharacter (outside [A-Za-z0-9._-])
+    /// must also be rejected at the entry of `which()`.
+    #[tokio::test]
+    async fn which_rejects_shell_metachar_service_name() {
+        let runner = ScriptedRunner::new(vec![]);
+        let inv = test_inv();
+        let cfg = test_cfg();
+        let result = which(&runner, &inv, &cfg, "svc;rm -rf /", None).await;
+        assert!(
+            result.is_err(),
+            "CE-4: service name with shell metachar must be rejected; got: {:?}",
+            result
+        );
+    }
+
+    /// CE-4 inverse: a valid service name must still pass through `which()` normally.
+    #[tokio::test]
+    async fn which_accepts_valid_service_name() {
+        // Both nodes return nothing — we just want to confirm the guard doesn't
+        // fire for a well-formed name.
+        let runner = ScriptedRunner::new(vec![]);
+        let inv = test_inv();
+        let cfg = test_cfg();
+        let result = which(&runner, &inv, &cfg, "my-app_1", None).await;
+        assert!(
+            result.is_ok(),
+            "CE-4: valid service name 'my-app_1' must not be rejected; got: {:?}",
+            result
+        );
     }
 }

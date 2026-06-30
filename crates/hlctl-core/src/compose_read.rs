@@ -70,6 +70,17 @@ pub async fn compose_read(
     // use only the first (primary) path for reading.
     let path = pick_compose_path(&path)?;
 
+    // ── 2b. Validate path containment within docker_root ─────────────────────
+    // The `config_files` label is attacker-settable by anyone who can run a
+    // container on the node.  Even with shell-quoting preventing injection, an
+    // unconstrained `cat <path>` is an arbitrary file-read.  Enforce:
+    //   • absolute path
+    //   • no `..` components
+    //   • compose extension (.yaml / .yml) only
+    //   • path is under the node's docker_root
+    let docker_root = inv.get(&m.node).and_then(|e| e.docker_root.as_deref());
+    validate_compose_path(&path, docker_root)?;
+
     // ── 3. Read file over SSH ────────────────────────────────────────────────
     let host = inv
         .get(&m.node)
@@ -96,8 +107,65 @@ pub async fn compose_read(
 }
 
 // ---------------------------------------------------------------------------
-// Path guard
+// Path guards
 // ---------------------------------------------------------------------------
+
+/// Validate that `path` is safe to pass to `cat` on the remote host.
+///
+/// Checks (in order):
+/// 1. Path must be absolute (starts with `/`).
+/// 2. No `/`-split component may be `..`.
+/// 3. Path must end with `.yaml` or `.yml` (compose file extension only).
+/// 4. The node must have a `docker_root` that is neither empty nor `/`.
+/// 5. Path must begin with `<docker_root>/` (containment check).
+///
+/// Returns [`HlError::Config`] on any violation.
+fn validate_compose_path(path: &str, docker_root: Option<&str>) -> Result<()> {
+    // 1. Absolute path check.
+    if !path.starts_with('/') {
+        return Err(HlError::Config(format!(
+            "compose path must be absolute: {path}"
+        )));
+    }
+
+    // 2. Reject path traversal via `..`.
+    if path.split('/').any(|c| c == "..") {
+        return Err(HlError::Config(format!(
+            "compose path must not contain '..': {path}"
+        )));
+    }
+
+    // 3. Extension allowlist — only compose file extensions.
+    let file_name = path.rsplit('/').next().unwrap_or(path);
+    if !file_name.ends_with(".yaml") && !file_name.ends_with(".yml") {
+        return Err(HlError::Config(format!(
+            "compose path must end in .yaml or .yml: {path}"
+        )));
+    }
+
+    // 4. Require a usable docker_root.
+    let root = docker_root.ok_or_else(|| {
+        HlError::Config("node has no docker_root; cannot validate compose path".to_string())
+    })?;
+    let root_trimmed = root.trim_end_matches('/');
+    // A root that is "" after trimming (i.e. the literal "/") would make the
+    // prefix check trivially pass for every absolute path — reject it.
+    if root_trimmed.is_empty() {
+        return Err(HlError::Config(
+            "node docker_root is '/' or empty; refusing arbitrary file read".to_string(),
+        ));
+    }
+
+    // 5. Containment check: path must begin with "<docker_root>/".
+    let prefix = format!("{root_trimmed}/");
+    if !path.starts_with(&prefix) {
+        return Err(HlError::Config(format!(
+            "compose path {path:?} is not under docker_root {root_trimmed:?}"
+        )));
+    }
+
+    Ok(())
+}
 
 /// Return `Err(HlError::Config)` if `path` looks like a `.env` file.
 fn refuse_env_path(path: &str) -> Result<()> {
@@ -649,6 +717,104 @@ volumes:
         // The path stored in the result should be the primary (first) file only.
         assert_eq!(result.path, "/data/docker/web/compose.yaml");
         assert_eq!(result.content, COMPOSE_YAML);
+    }
+
+    // ── Unit tests for validate_compose_path ─────────────────────────────────
+
+    // F1 finding: a poisoned label pointing outside docker_root must be refused.
+    #[test]
+    fn validate_path_rejects_etc_shadow() {
+        let err = validate_compose_path("/etc/shadow", Some("/data/docker"))
+            .expect_err("/etc/shadow must be refused");
+        assert!(
+            matches!(err, HlError::Config(_)),
+            "expected Config error; got: {err:?}"
+        );
+    }
+
+    // A `..` component anywhere must be rejected regardless of apparent prefix.
+    #[test]
+    fn validate_path_rejects_dotdot_component() {
+        let err =
+            validate_compose_path("/data/docker/web/../../../etc/passwd", Some("/data/docker"))
+                .expect_err("path with .. must be refused");
+        assert!(
+            matches!(err, HlError::Config(_)),
+            "expected Config error; got: {err:?}"
+        );
+        assert!(
+            err.to_string().contains(".."),
+            "error should mention '..'; got: {err}"
+        );
+    }
+
+    // A well-formed compose path under the node's docker_root must be accepted.
+    #[test]
+    fn validate_path_accepts_legit_path_under_docker_root() {
+        validate_compose_path(
+            "/fast/docker/data/jellyfin/compose.yaml",
+            Some("/fast/docker/data"),
+        )
+        .expect("legit path under docker_root must be accepted");
+    }
+
+    // When the inventory has no docker_root for the node, refuse the read.
+    #[test]
+    fn validate_path_rejects_node_without_docker_root() {
+        let err = validate_compose_path("/data/docker/web/compose.yaml", None)
+            .expect_err("missing docker_root must be refused");
+        assert!(
+            matches!(err, HlError::Config(_)),
+            "expected Config error; got: {err:?}"
+        );
+        assert!(
+            err.to_string().contains("no docker_root"),
+            "error should mention 'no docker_root'; got: {err}"
+        );
+    }
+
+    // docker_root of "/" must not make every absolute path pass.
+    #[test]
+    fn validate_path_rejects_slash_docker_root() {
+        let err = validate_compose_path("/etc/shadow", Some("/"))
+            .expect_err("docker_root='/' must be rejected to prevent arbitrary reads");
+        assert!(
+            matches!(err, HlError::Config(_)),
+            "expected Config error; got: {err:?}"
+        );
+    }
+
+    // Non-absolute paths must be rejected.
+    #[test]
+    fn validate_path_rejects_relative_path() {
+        let err = validate_compose_path("data/docker/web/compose.yaml", Some("/data/docker"))
+            .expect_err("relative path must be refused");
+        assert!(
+            matches!(err, HlError::Config(_)),
+            "expected Config error; got: {err:?}"
+        );
+        assert!(
+            err.to_string().contains("absolute"),
+            "error should mention 'absolute'; got: {err}"
+        );
+    }
+
+    // Extension allowlist: files that are not .yaml / .yml must be refused.
+    #[test]
+    fn validate_path_rejects_non_compose_extension() {
+        let err = validate_compose_path("/data/docker/web/secrets.txt", Some("/data/docker"))
+            .expect_err("non-.yaml/.yml extension must be refused");
+        assert!(
+            matches!(err, HlError::Config(_)),
+            "expected Config error; got: {err:?}"
+        );
+    }
+
+    // .yml extension must be accepted (docker-compose.yml is the classic name).
+    #[test]
+    fn validate_path_accepts_yml_extension() {
+        validate_compose_path("/data/docker/web/docker-compose.yml", Some("/data/docker"))
+            .expect(".yml compose file must be accepted");
     }
 
     // ── Lines label clamping ──────────────────────────────────────────────────

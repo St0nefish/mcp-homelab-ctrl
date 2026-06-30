@@ -603,24 +603,18 @@ impl StorageManager for ZfsManager {
         &self.snapshots.prefix
     }
 
-    async fn list_snapshots_for_prefix(&self, prefix: &str) -> Vec<String> {
+    async fn list_snapshots_for_prefix(&self, prefix: &str) -> Result<Vec<String>, DeployError> {
         let mut result = Vec::new();
         for ds in &self.datasets {
-            match self.list_snapshots(&ds.name, prefix).await {
-                Ok(snaps) => result.extend(snaps),
-                Err(e) => {
-                    // list_snapshots_for_prefix has a Vec return mandated by the trait;
-                    // log infra errors so they are visible rather than silently dropped.
-                    tracing::warn!(
-                        dataset = %ds.name,
-                        error = %e,
-                        "list_snapshots_for_prefix: SSH infrastructure error listing snapshots; \
-                         dataset may be skipped"
-                    );
-                }
-            }
+            let snaps = self.list_snapshots(&ds.name, prefix).await.map_err(|e| {
+                DeployError::Zfs(format!(
+                    "SSH error listing snapshots for dataset '{}': {e}",
+                    ds.name
+                ))
+            })?;
+            result.extend(snaps);
         }
-        result
+        Ok(result)
     }
 }
 

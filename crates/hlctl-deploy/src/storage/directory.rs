@@ -79,8 +79,8 @@ impl StorageManager for DirectoryStorageManager {
         ""
     }
 
-    async fn list_snapshots_for_prefix(&self, _prefix: &str) -> Vec<String> {
-        Vec::new()
+    async fn list_snapshots_for_prefix(&self, _prefix: &str) -> Result<Vec<String>, DeployError> {
+        Ok(Vec::new())
     }
 }
 

@@ -36,7 +36,10 @@ pub trait StorageManager: Send + Sync {
     fn supports_snapshots(&self) -> bool;
     fn snapshot_prefix(&self) -> &str;
     /// List snapshot identifiers for the given prefix, oldest-first.
-    async fn list_snapshots_for_prefix(&self, prefix: &str) -> Vec<String>;
+    ///
+    /// Returns `Err` on SSH/infrastructure failures so callers can distinguish
+    /// a real communication error from a legitimate "zero snapshots" result.
+    async fn list_snapshots_for_prefix(&self, prefix: &str) -> Result<Vec<String>, DeployError>;
 }
 
 /// Select and construct the appropriate storage manager for `config`.

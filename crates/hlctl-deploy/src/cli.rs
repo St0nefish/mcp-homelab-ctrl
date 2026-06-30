@@ -1330,7 +1330,7 @@ pub async fn run() -> Result<(), DeployError> {
 
             if list {
                 let mut snapshots = if let Some(ref sm) = storage {
-                    sm.list_snapshots_for_prefix(&prefix).await
+                    sm.list_snapshots_for_prefix(&prefix).await?
                 } else {
                     Vec::new()
                 };
@@ -1347,7 +1347,7 @@ pub async fn run() -> Result<(), DeployError> {
             }
 
             let snapshots = if let Some(ref sm) = storage {
-                sm.list_snapshots_for_prefix(&prefix).await
+                sm.list_snapshots_for_prefix(&prefix).await?
             } else {
                 Vec::new()
             };
@@ -1671,7 +1671,7 @@ pub async fn run() -> Result<(), DeployError> {
                 .unwrap_or_else(|| "deploy".to_string());
 
             let mut snapshots = if let Some(ref sm) = storage {
-                sm.list_snapshots_for_prefix(&prefix).await
+                sm.list_snapshots_for_prefix(&prefix).await?
             } else {
                 Vec::new()
             };

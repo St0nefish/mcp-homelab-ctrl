@@ -957,24 +957,18 @@ impl StorageManager for BtrfsManager {
         &self.snapshots.prefix
     }
 
-    async fn list_snapshots_for_prefix(&self, prefix: &str) -> Vec<String> {
+    async fn list_snapshots_for_prefix(&self, prefix: &str) -> Result<Vec<String>, DeployError> {
         let mut result = Vec::new();
         for sv in &self.subvolumes {
-            match self.list_snapshots(&sv.path, prefix).await {
-                Ok(snaps) => result.extend(snaps),
-                Err(e) => {
-                    // list_snapshots_for_prefix has a Vec return mandated by the trait;
-                    // log infra errors so they are visible rather than silently dropped.
-                    tracing::warn!(
-                        subvolume = %sv.path,
-                        error = %e,
-                        "list_snapshots_for_prefix: SSH infrastructure error listing snapshots; \
-                         subvolume may be skipped"
-                    );
-                }
-            }
+            let snaps = self.list_snapshots(&sv.path, prefix).await.map_err(|e| {
+                DeployError::Btrfs(format!(
+                    "SSH error listing snapshots for subvolume '{}': {e}",
+                    sv.path
+                ))
+            })?;
+            result.extend(snaps);
         }
-        result
+        Ok(result)
     }
 }
 

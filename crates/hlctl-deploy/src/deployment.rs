@@ -49,10 +49,22 @@ pub type ContainerActions = HashMap<String, String>;
 /// Validate that an identifier contains only characters safe for filesystem
 /// path components and shell arguments.  Rejects empty strings and any
 /// character outside `[A-Za-z0-9_-]`.
+///
+/// Used for **node** and **project** names, which become directory-name
+/// components on the remote host.  Dots are intentionally excluded: a name
+/// like `..` would be a path-traversal component; the strict charset catches
+/// this as a side-effect.  Use [`validate_service_name`] for Docker Compose
+/// service names, which are CLI positional args (not filesystem paths) and
+/// may legitimately contain dots.
 pub(crate) fn validate_identifier(value: &str, label: &str) -> Result<(), DeployError> {
     if value.is_empty() {
         return Err(DeployError::Validation(format!(
             "{label} must not be empty"
+        )));
+    }
+    if value.starts_with('-') {
+        return Err(DeployError::Validation(format!(
+            "{label} '{value}' must not start with '-' (would be interpreted as a flag)"
         )));
     }
     if !value
@@ -61,6 +73,35 @@ pub(crate) fn validate_identifier(value: &str, label: &str) -> Result<(), Deploy
     {
         return Err(DeployError::Validation(format!(
             "{label} '{value}' contains invalid characters (allowed: [A-Za-z0-9_-])"
+        )));
+    }
+    Ok(())
+}
+
+/// Validate a Docker Compose **service name** for use as a shell positional
+/// argument.
+///
+/// Docker Compose's own specification allows `[a-zA-Z0-9._-]`, so dots are
+/// permitted here.  Services are passed as positional args (never used as
+/// filesystem-path components), so `..` carries no traversal risk — but we
+/// retain the leading-`-` guard to prevent flag injection.
+pub(crate) fn validate_service_name(value: &str) -> Result<(), DeployError> {
+    if value.is_empty() {
+        return Err(DeployError::Validation(
+            "service name must not be empty".to_string(),
+        ));
+    }
+    if value.starts_with('-') {
+        return Err(DeployError::Validation(format!(
+            "service '{value}' must not start with '-' (would be interpreted as a flag)"
+        )));
+    }
+    if !value
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.')
+    {
+        return Err(DeployError::Validation(format!(
+            "service '{value}' contains invalid characters (allowed: [A-Za-z0-9._-])"
         )));
     }
     Ok(())
@@ -263,6 +304,14 @@ impl Deployer {
 
         let node_config = NodeConfig::from_file(&node_config_path)?;
         let project_config = ProjectConfig::from_file(&project_config_path)?;
+
+        // Validate service names before they reach `docker compose` arguments.
+        // Uses validate_service_name (not validate_identifier) so that dotted
+        // names like "web.api" or "db.primary" — valid per the Compose spec —
+        // are accepted.  The leading-'-' flag-injection guard is still enforced.
+        for svc in &project_config.services {
+            validate_service_name(svc)?;
+        }
 
         let ssh_host = config
             .ssh_host
@@ -1884,6 +1933,74 @@ mod tests {
         let err = validate_identifier("bad/name", "project").unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("project"), "error should mention label: {msg}");
+    }
+
+    #[test]
+    fn validate_identifier_rejects_leading_dash() {
+        // A leading '-' makes the value look like a CLI flag to docker compose.
+        assert!(validate_identifier("-no-deps", "service").is_err());
+        assert!(validate_identifier("--no-deps", "service").is_err());
+        assert!(validate_identifier("-", "service").is_err());
+    }
+
+    #[test]
+    fn validate_identifier_flag_like_service_rejected_before_compose_cmd() {
+        // Demonstrate that a flag-like service name is caught at config load time,
+        // before it could be forwarded as a positional arg to `docker compose`.
+        // Inner hyphens are fine; only a leading '-' is rejected.
+        assert!(validate_identifier("web-api", "service").is_ok());
+        assert!(validate_identifier("app_v2", "service").is_ok());
+        let err = validate_identifier("--no-deps", "service").unwrap_err();
+        assert!(
+            err.to_string().contains("flag"),
+            "error should mention flag injection risk: {err}"
+        );
+    }
+
+    // ---- validate_service_name -------------------------------------------------
+
+    #[test]
+    fn validate_service_name_accepts_dotted_name() {
+        // Docker Compose spec allows [a-zA-Z0-9._-]; these must pass.
+        assert!(validate_service_name("web.api").is_ok());
+        assert!(validate_service_name("db.primary").is_ok());
+        assert!(validate_service_name("app.v2").is_ok());
+        assert!(validate_service_name("web-api").is_ok());
+        assert!(validate_service_name("app_v2").is_ok());
+    }
+
+    #[test]
+    fn validate_service_name_rejects_leading_dash() {
+        // Leading '-' would be interpreted as a docker compose flag.
+        assert!(validate_service_name("-no-deps").is_err());
+        assert!(validate_service_name("--no-deps").is_err());
+        assert!(validate_service_name("-").is_err());
+        let err = validate_service_name("--no-deps").unwrap_err();
+        assert!(
+            err.to_string().contains("flag"),
+            "error should mention flag injection risk: {err}"
+        );
+    }
+
+    #[test]
+    fn validate_service_name_rejects_empty() {
+        assert!(validate_service_name("").is_err());
+    }
+
+    #[test]
+    fn validate_service_name_rejects_shell_metacharacters() {
+        assert!(validate_service_name("web; rm -rf /").is_err());
+        assert!(validate_service_name("web|cat").is_err());
+        assert!(validate_service_name("web$HOME").is_err());
+    }
+
+    #[test]
+    fn validate_identifier_still_rejects_dotdot_for_node_project() {
+        // Confirm validate_identifier (used for node/project directory components)
+        // remains strict — dots still rejected, so '..' traversal is caught.
+        assert!(validate_identifier("..", "node").is_err());
+        assert!(validate_identifier("my.node", "node").is_err());
+        assert!(validate_identifier("my.project", "project").is_err());
     }
 
     // ---- effective_snapshot_config ---------------------------------------------

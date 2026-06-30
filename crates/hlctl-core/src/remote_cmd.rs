@@ -136,6 +136,15 @@ pub fn validate_identifier(kind: &str, value: &str) -> Result<(), SshError> {
             value.len()
         )));
     }
+    // CE-4: flag injection guard — mirrors validate_git_ref.
+    // A value that starts with '-' would be parsed as a flag/option by the
+    // downstream CLI (docker, docker compose) rather than as a positional
+    // argument, even though the string passes the charset check.
+    if value.starts_with('-') {
+        return Err(SshError::Quote(format!(
+            "invalid {kind} identifier {value:?}: must not start with '-' (CE-4 flag injection guard)"
+        )));
+    }
     if !value
         .chars()
         .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-')
@@ -454,6 +463,43 @@ mod tests {
             ),
             other => panic!("expected SshError::Quote; got: {other:?}"),
         }
+    }
+
+    // CE-4 flag injection guard tests
+    #[test]
+    fn validate_identifier_rejects_double_dash_flag() {
+        // CE-4: "--no-deps" starts with '-' — must be rejected to prevent flag injection
+        // when the value is passed as a positional argument to docker/docker compose.
+        let result = validate_identifier("service", "--no-deps");
+        assert!(result.is_err(), "--no-deps must be rejected");
+        match result.unwrap_err() {
+            SshError::Quote(msg) => {
+                assert!(
+                    msg.contains("flag injection") || msg.contains("'-'"),
+                    "error message should mention the leading-dash guard; got: {msg:?}"
+                );
+            }
+            other => panic!("expected SshError::Quote; got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn validate_identifier_rejects_single_dash_flag() {
+        // CE-4: short flags like "-f" must also be rejected.
+        let result = validate_identifier("service", "-f");
+        assert!(
+            result.is_err(),
+            "-f must be rejected (flag injection guard)"
+        );
+    }
+
+    #[test]
+    fn validate_identifier_accepts_names_with_internal_dash() {
+        // A dash that is NOT in the leading position must still be accepted
+        // (e.g. "my-app_1", "node-01").
+        assert!(validate_identifier("service", "my-app_1").is_ok());
+        assert!(validate_identifier("node", "node-01").is_ok());
+        assert!(validate_identifier("service", "a-b-c").is_ok());
     }
 
     // -----------------------------------------------------------------------

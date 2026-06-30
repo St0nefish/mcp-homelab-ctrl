@@ -80,10 +80,17 @@ pub fn classify_pull_error(msg: &str) -> PullError {
     let lower = msg.to_ascii_lowercase();
 
     // Non-ff / diverged history — check first (unambiguous git message).
+    //
+    // "rejected" alone is deliberately NOT included here.  A bare
+    // `.contains("rejected")` also matches "remote rejected" (pre-receive hook
+    // decline, push policy, etc.) which is a TRANSIENT server-side error — not a
+    // permanent divergence that requires manual `git reset`.  Misclassifying it
+    // as DivergentHistory makes Gitea stop retrying, so the deploy clone silently
+    // falls behind.  The genuine non-fast-forward rejection from git fetch already
+    // contains "non-fast-forward", which is an unambiguous match for divergence.
     if lower.contains("not possible to fast-forward")
         || lower.contains("non-fast-forward")
         || lower.contains("diverged")
-        || lower.contains("rejected")
     {
         return PullError::DivergentHistory;
     }
@@ -503,6 +510,49 @@ mod tests {
             classify_pull_error(msg),
             PullError::Other,
             "unrecognised git error must classify as Other"
+        );
+    }
+
+    // C8. Pre-receive hook rejection ("remote rejected") → NOT DivergentHistory.
+    //
+    // A Gitea/GitHub pre-receive hook decline is a transient server-side policy
+    // error, not a local-branch divergence.  Classifying it as DivergentHistory
+    // would return 409 Conflict and stop Gitea from redelivering the webhook,
+    // silently leaving the deploy clone behind.
+    //
+    // Before the fix the bare `lower.contains("rejected")` arm matched this
+    // message and returned DivergentHistory.  After the fix the arm is removed,
+    // so the message falls through to PullError::Other (retryable via 500).
+    #[test]
+    fn classify_pre_receive_hook_rejection_is_not_divergent() {
+        let msg = "git [\"pull\", \"--ff-only\"] failed: ! [remote rejected] main -> main (pre-receive hook declined)";
+        assert_ne!(
+            classify_pull_error(msg),
+            PullError::DivergentHistory,
+            "pre-receive hook rejection must NOT be treated as permanent divergence"
+        );
+        assert_eq!(
+            classify_pull_error(msg),
+            PullError::Other,
+            "pre-receive hook rejection falls through to Other (retryable)"
+        );
+    }
+
+    // C9. Genuine non-fast-forward divergence spelled out in error text → DivergentHistory.
+    //
+    // git outputs a message that includes both "rejected" AND "non-fast-forward"
+    // (or a standalone message mentioning "non-fast-forward") for a true divergence.
+    // The fix retains this classification via the `"non-fast-forward"` arm.
+    #[test]
+    fn classify_updates_rejected_non_fast_forward_returns_divergent() {
+        let msg = "git [\"pull\", \"--ff-only\"] failed: Updates were rejected because the tip \
+                   of your current branch is behind its remote counterpart. \
+                   Integrate the remote changes (e.g. 'git pull ...') before pushing again. \
+                   See the 'Note about fast-forwards' (non-fast-forward) for details.";
+        assert_eq!(
+            classify_pull_error(msg),
+            PullError::DivergentHistory,
+            "a non-fast-forward divergence description must still be classified as DivergentHistory"
         );
     }
 
