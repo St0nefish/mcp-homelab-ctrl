@@ -62,6 +62,24 @@ struct AttemptState {
     locked_until: Option<Instant>,
 }
 
+/// Escalating-lockout bookkeeping for the global write-gate limiter.
+///
+/// Tracks how many consecutive global lockout cycles have occurred without an
+/// intervening clean window, so each subsequent cycle can impose a longer
+/// lockout duration.  A "clean window" is defined as at least
+/// `LOCKOUT_DECAY_PERIOD` of no new global lockout after the previous one ends,
+/// OR a successful OTP authentication.
+struct GlobalEscalationState {
+    /// Number of consecutive global lockout cycles (not separated by a clean
+    /// window).  Resets to 0 on a successful auth or after `LOCKOUT_DECAY_PERIOD`
+    /// elapses past the previous lockout end with no new lockout imposed.
+    lockout_count: u32,
+    /// When the current (or most recent) global lockout period ends.  Persists
+    /// after the lockout expires so the decay check can be performed when the
+    /// next lockout fires.  `None` = no prior global lockout this instance.
+    lockout_ends_at: Option<Instant>,
+}
+
 /// Maximum consecutive OTP failures before a lockout is imposed.
 const BRUTE_FORCE_LIMIT: u32 = 10;
 /// How long a brute-force lockout lasts.
@@ -89,6 +107,20 @@ const MAX_ATTEMPTS: usize = 2_048;
 /// performing four concurrent sessions before a lockout is not affected in
 /// normal operation, but an attacker cycling hundreds of session IDs is blocked.
 const GLOBAL_FAIL_CEILING: u32 = BRUTE_FORCE_LIMIT * 4;
+
+/// Maximum duration for an escalated global write-gate lockout.  After the cap
+/// is reached each subsequent consecutive cycle keeps this ceiling duration
+/// rather than doubling further.
+const MAX_GLOBAL_LOCKOUT: Duration = Duration::from_secs(15 * 60); // 15 minutes
+
+/// How long after a global lockout ends — with no new lockout imposed — before
+/// the consecutive-lockout counter decays to zero (fresh escalation sequence).
+///
+/// Set equal to `MAX_GLOBAL_LOCKOUT` so an attacker who waits out the maximum
+/// cap still faces a full base-duration lockout on their next burst, rather
+/// than immediately re-entering an already-escalated state.  Legitimate users
+/// who successfully authenticate reset the counter instantly.
+const LOCKOUT_DECAY_PERIOD: Duration = MAX_GLOBAL_LOCKOUT;
 
 /// Write-gate: TOTP single-use verification + per-session sliding window.
 ///
@@ -125,6 +157,10 @@ pub struct OtpGate {
     global_fail_count: Mutex<u32>,
     /// When the global lockout was imposed (None = no active global lockout).
     global_locked_until: Mutex<Option<Instant>>,
+    /// Escalating-lockout state for consecutive global lockout cycles.
+    /// Tracks how many consecutive cycles have occurred and when the last one
+    /// ends, so repeated attack bursts face geometrically increasing lockouts.
+    global_escalation: Mutex<GlobalEscalationState>,
     /// Secret bytes kept for zeroize-on-drop; `totp` holds its own copy.
     #[allow(dead_code)]
     _secret_zeroize: Zeroizing<Vec<u8>>,
@@ -153,6 +189,34 @@ fn recover_poisoned<T>(e: std::sync::PoisonError<T>, ctx: &'static str) -> T {
          section); recovering from poisoned state — data may be inconsistent"
     );
     e.into_inner()
+}
+
+// ---------------------------------------------------------------------------
+// Escalating lockout helper
+// ---------------------------------------------------------------------------
+
+/// Compute the global lockout duration for the n-th consecutive lockout cycle.
+///
+/// Formula: `BRUTE_FORCE_LOCKOUT × 2^(count − 1)`, capped at
+/// `MAX_GLOBAL_LOCKOUT`.  `count = 0` is treated the same as `count = 1`.
+///
+/// | count | duration        |
+/// |-------|-----------------|
+/// |   0   |  30 s (= base)  |
+/// |   1   |  30 s           |
+/// |   2   |  60 s           |
+/// |   3   | 120 s           |
+/// |   4   | 240 s           |
+/// |   5   | 480 s           |
+/// |  6+   | 900 s (cap)     |
+fn compute_global_lockout_duration(count: u32) -> Duration {
+    // Use (count − 1) as the doubling exponent so count=1 → base × 2^0 = base.
+    // Cap at 10 so `1u32 << exponent` never overflows (2^10 = 1024;
+    // 30 s × 1024 >> 900 s cap, so any exponent above ~5 hits the cap anyway).
+    let exponent = count.saturating_sub(1).min(10);
+    BRUTE_FORCE_LOCKOUT
+        .saturating_mul(1u32 << exponent)
+        .min(MAX_GLOBAL_LOCKOUT)
 }
 
 // ---------------------------------------------------------------------------
@@ -194,6 +258,10 @@ impl OtpGate {
             attempts: Mutex::new(HashMap::new()),
             global_fail_count: Mutex::new(0),
             global_locked_until: Mutex::new(None),
+            global_escalation: Mutex::new(GlobalEscalationState {
+                lockout_count: 0,
+                lockout_ends_at: None,
+            }),
             _secret_zeroize: secret_zeroize,
         })
     }
@@ -505,13 +573,18 @@ impl OtpGate {
     /// On failure:
     /// - Increments the per-session fail counter; imposes a per-session lockout
     ///   once `BRUTE_FORCE_LIMIT` failures are reached.
-    /// - Increments the global fail counter (MC-6); imposes a global lockout
-    ///   once `GLOBAL_FAIL_CEILING` total failures are reached, resetting the
-    ///   counter so further attacks restart the ceiling from zero.
+    /// - Increments the global fail counter (MC-6); imposes an **escalating**
+    ///   global lockout once `GLOBAL_FAIL_CEILING` total failures are reached.
+    ///   Duration = `BRUTE_FORCE_LOCKOUT × 2^(cycle − 1)` capped at
+    ///   `MAX_GLOBAL_LOCKOUT`, where `cycle` counts consecutive lockout cycles
+    ///   not separated by a `LOCKOUT_DECAY_PERIOD` clean window.  First cycle:
+    ///   30 s; second: 60 s; third: 120 s; … up to the cap (900 s / 15 min).
     /// - Evicts the lowest-fail-count entry from `attempts` when the map would
     ///   exceed `MAX_ATTEMPTS` (MC-6 memory-exhaustion bound).
     ///
-    /// On success: resets the per-session fail counter and the global counter.
+    /// On success: resets the per-session fail counter, the global counter, and
+    /// the consecutive-lockout escalation counter so a legitimate user who
+    /// finally authenticates correctly is not permanently penalised.
     fn handle_attempt_result(&self, session_id: &str, success: bool, now: Instant) {
         let mut attempts = self
             .attempts
@@ -519,9 +592,8 @@ impl OtpGate {
             .unwrap_or_else(|e| recover_poisoned(e, std::panic::Location::caller().file()));
         if success {
             attempts.remove(session_id);
-            // A successful authentication resets the global counter: a legitimate
-            // user who finally got the code right should not remain under global
-            // lockout from their own previous failures.
+            // Successful auth resets the global failure counter and lifts any
+            // remaining global lockout so the legitimate user is unblocked.
             let mut global_count = self
                 .global_fail_count
                 .lock()
@@ -532,6 +604,15 @@ impl OtpGate {
                 .lock()
                 .unwrap_or_else(|e| recover_poisoned(e, std::panic::Location::caller().file()));
             *global_locked = None;
+            // Also reset the escalation counter: a successful auth signals a
+            // legitimate session owner; they should not face escalated lockouts
+            // from any previous brute-force burst.
+            let mut esc = self
+                .global_escalation
+                .lock()
+                .unwrap_or_else(|e| recover_poisoned(e, std::panic::Location::caller().file()));
+            esc.lockout_count = 0;
+            esc.lockout_ends_at = None;
         } else {
             // MC-6: enforce attempts-map size bound before inserting.
             if !attempts.contains_key(session_id) && attempts.len() >= MAX_ATTEMPTS {
@@ -558,18 +639,40 @@ impl OtpGate {
                 state.fail_count = 0;
             }
 
-            // MC-6: update global failure counter.
+            // MC-6: update global failure counter and impose an escalating lockout
+            // when the ceiling is hit.
             let mut global_count = self
                 .global_fail_count
                 .lock()
                 .unwrap_or_else(|e| recover_poisoned(e, std::panic::Location::caller().file()));
             *global_count += 1;
             if *global_count >= GLOBAL_FAIL_CEILING {
+                // Determine whether this is a fresh escalation sequence or a
+                // continuation of a prior one.  "Fresh" means enough quiet time
+                // has elapsed after the last lockout ended (LOCKOUT_DECAY_PERIOD),
+                // OR there was no prior lockout at all.
+                let mut esc = self
+                    .global_escalation
+                    .lock()
+                    .unwrap_or_else(|e| recover_poisoned(e, std::panic::Location::caller().file()));
+                let is_fresh = esc
+                    .lockout_ends_at
+                    .map(|ends| now > ends + LOCKOUT_DECAY_PERIOD)
+                    .unwrap_or(true);
+                if is_fresh {
+                    esc.lockout_count = 1;
+                } else {
+                    esc.lockout_count = esc.lockout_count.saturating_add(1);
+                }
+                let duration = compute_global_lockout_duration(esc.lockout_count);
+                let lockout_until = now + duration;
+                esc.lockout_ends_at = Some(lockout_until);
+
                 let mut global_locked = self
                     .global_locked_until
                     .lock()
                     .unwrap_or_else(|e| recover_poisoned(e, std::panic::Location::caller().file()));
-                *global_locked = Some(now + BRUTE_FORCE_LOCKOUT);
+                *global_locked = Some(lockout_until);
                 *global_count = 0;
             }
         }
@@ -1558,6 +1661,420 @@ mod tests {
                 "empty-string session-id must not have a window entry"
             );
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // compute_global_lockout_duration: formula produces expected values
+    // -----------------------------------------------------------------------
+    #[test]
+    fn compute_lockout_duration_escalates_and_caps() {
+        // count=0 treated same as count=1 (saturating_sub(1) = 0 → 2^0 = 1).
+        assert_eq!(
+            compute_global_lockout_duration(0),
+            BRUTE_FORCE_LOCKOUT,
+            "count=0 should give base duration"
+        );
+        assert_eq!(
+            compute_global_lockout_duration(1),
+            BRUTE_FORCE_LOCKOUT,
+            "count=1 → base × 2^0 = base"
+        );
+        assert_eq!(
+            compute_global_lockout_duration(2),
+            BRUTE_FORCE_LOCKOUT * 2,
+            "count=2 → base × 2^1"
+        );
+        assert_eq!(
+            compute_global_lockout_duration(3),
+            BRUTE_FORCE_LOCKOUT * 4,
+            "count=3 → base × 2^2"
+        );
+        assert_eq!(
+            compute_global_lockout_duration(4),
+            BRUTE_FORCE_LOCKOUT * 8,
+            "count=4 → base × 2^3"
+        );
+        assert_eq!(
+            compute_global_lockout_duration(5),
+            BRUTE_FORCE_LOCKOUT * 16,
+            "count=5 → base × 2^4"
+        );
+        // count=6: base × 2^5 = 30s × 32 = 960s > 900s cap → capped.
+        assert_eq!(
+            compute_global_lockout_duration(6),
+            MAX_GLOBAL_LOCKOUT,
+            "count=6 → cap (960s > 900s)"
+        );
+        assert_eq!(
+            compute_global_lockout_duration(100),
+            MAX_GLOBAL_LOCKOUT,
+            "high count always returns cap"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Single global lockout cycle uses base duration (30 s).
+    // -----------------------------------------------------------------------
+    #[test]
+    fn global_lockout_first_cycle_uses_base_duration() {
+        let gate = make_gate(300, 1800);
+        let base_now = Instant::now();
+        let base_unix: u64 = 1_700_100_000;
+
+        // Trigger exactly one ceiling's worth of failures.
+        for i in 0..GLOBAL_FAIL_CEILING {
+            let _ = gate.check_or_open_at(
+                &format!("base-dur-{i}"),
+                OtpClass::Window,
+                "000000",
+                base_now + Duration::from_millis(i as u64),
+                base_unix + i as u64,
+            );
+        }
+        // The lockout is imposed on the 40th failure (index 39).
+        let trigger_now = base_now + Duration::from_millis(GLOBAL_FAIL_CEILING as u64 - 1);
+
+        // Verify global_locked_until = trigger_now + BRUTE_FORCE_LOCKOUT (exact,
+        // because `now` passed to check_or_open_at is synthetic / deterministic).
+        let locked_until = gate.global_locked_until.lock().unwrap().unwrap();
+        assert_eq!(
+            locked_until,
+            trigger_now + BRUTE_FORCE_LOCKOUT,
+            "first global lockout must be exactly BRUTE_FORCE_LOCKOUT from the trigger point"
+        );
+
+        // Verify escalation counter.
+        let esc = gate.global_escalation.lock().unwrap();
+        assert_eq!(
+            esc.lockout_count, 1,
+            "first cycle must set lockout_count to 1"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Consecutive cycles produce escalating durations.
+    //
+    // Non-vacuous: if `esc.lockout_count` were not incremented (i.e. the bug
+    // were present), every cycle would use BRUTE_FORCE_LOCKOUT and the second-
+    // cycle assertion on `locked_until` would fail (60 s expected, 30 s actual).
+    // -----------------------------------------------------------------------
+    #[test]
+    fn global_lockout_escalates_on_consecutive_cycles() {
+        let gate = make_gate(300, 1800);
+        let base_now = Instant::now();
+        let base_unix: u64 = 1_700_200_000;
+
+        // ---- Cycle 1 ----
+        for i in 0..GLOBAL_FAIL_CEILING {
+            let _ = gate.check_or_open_at(
+                &format!("esc-c1-{i}"),
+                OtpClass::Window,
+                "000000",
+                base_now + Duration::from_millis(i as u64),
+                base_unix + i as u64,
+            );
+        }
+        let c1_trigger = base_now + Duration::from_millis(GLOBAL_FAIL_CEILING as u64 - 1);
+        // lockout_ends_at = c1_trigger + 30 s.
+        assert_eq!(
+            gate.global_locked_until.lock().unwrap().unwrap(),
+            c1_trigger + BRUTE_FORCE_LOCKOUT,
+            "cycle 1 lockout must be base duration"
+        );
+
+        // ---- Cycle 2: advance just past the c1 lockout, well inside decay period ----
+        // Decay check: now > lockout_ends_at + LOCKOUT_DECAY_PERIOD
+        //            = c1_trigger + 30s + 900s.
+        // c2_start = c1_trigger + 31s → past lockout, within decay window → count increments.
+        let c2_start = c1_trigger + BRUTE_FORCE_LOCKOUT + Duration::from_secs(1);
+        let c2_unix = base_unix + BRUTE_FORCE_LOCKOUT.as_secs() + 1;
+        for i in 0..GLOBAL_FAIL_CEILING {
+            let _ = gate.check_or_open_at(
+                &format!("esc-c2-{i}"),
+                OtpClass::Window,
+                "000000",
+                c2_start + Duration::from_millis(i as u64),
+                c2_unix + i as u64,
+            );
+        }
+        let c2_trigger = c2_start + Duration::from_millis(GLOBAL_FAIL_CEILING as u64 - 1);
+        // Expected: c2_trigger + 60 s (BRUTE_FORCE_LOCKOUT × 2).
+        assert_eq!(
+            gate.global_locked_until.lock().unwrap().unwrap(),
+            c2_trigger + BRUTE_FORCE_LOCKOUT * 2,
+            "cycle 2 lockout must be 2× base duration (escalation)"
+        );
+        assert_eq!(
+            gate.global_escalation.lock().unwrap().lockout_count,
+            2,
+            "lockout_count must be 2 after second consecutive cycle"
+        );
+
+        // ---- Cycle 3: advance just past c2 lockout, still inside decay period ----
+        let c3_start = c2_trigger + BRUTE_FORCE_LOCKOUT * 2 + Duration::from_secs(1);
+        let c3_unix = c2_unix + (BRUTE_FORCE_LOCKOUT * 2).as_secs() + 1;
+        for i in 0..GLOBAL_FAIL_CEILING {
+            let _ = gate.check_or_open_at(
+                &format!("esc-c3-{i}"),
+                OtpClass::Window,
+                "000000",
+                c3_start + Duration::from_millis(i as u64),
+                c3_unix + i as u64,
+            );
+        }
+        let c3_trigger = c3_start + Duration::from_millis(GLOBAL_FAIL_CEILING as u64 - 1);
+        // Expected: c3_trigger + 120 s (BRUTE_FORCE_LOCKOUT × 4).
+        assert_eq!(
+            gate.global_locked_until.lock().unwrap().unwrap(),
+            c3_trigger + BRUTE_FORCE_LOCKOUT * 4,
+            "cycle 3 lockout must be 4× base duration"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // After enough cycles the lockout duration caps at MAX_GLOBAL_LOCKOUT.
+    // -----------------------------------------------------------------------
+    #[test]
+    fn global_lockout_capped_at_max_global_lockout() {
+        let gate = make_gate(300, 1800);
+        let base_now = Instant::now();
+        let base_unix: u64 = 1_700_250_000;
+        let mut now = base_now;
+        let mut unix_t = base_unix;
+
+        // Drive through enough cycles to hit the cap.
+        // At count=6: 30s × 2^5 = 960s > 900s cap.
+        for cycle in 0..7u32 {
+            for i in 0..GLOBAL_FAIL_CEILING {
+                let _ = gate.check_or_open_at(
+                    &format!("cap-c{cycle}-{i}"),
+                    OtpClass::Window,
+                    "000000",
+                    now + Duration::from_millis(i as u64),
+                    unix_t + i as u64,
+                );
+            }
+            let trigger = now + Duration::from_millis(GLOBAL_FAIL_CEILING as u64 - 1);
+            // Advance just past the current lockout duration (base * 2^cycle, capped).
+            let lockout_dur = compute_global_lockout_duration(cycle + 1);
+            now = trigger + lockout_dur + Duration::from_secs(1);
+            unix_t += lockout_dur.as_secs() + 1;
+        }
+
+        // After 7 cycles, lockout_count >= 6 and duration must be capped.
+        let locked_until = gate.global_locked_until.lock().unwrap().unwrap();
+        let trigger_last = now - Duration::from_secs(1); // approximately
+        // The lockout_until must be ≤ trigger_last + MAX_GLOBAL_LOCKOUT + some slack.
+        assert!(
+            locked_until <= trigger_last + MAX_GLOBAL_LOCKOUT + Duration::from_millis(100),
+            "lockout duration must not exceed MAX_GLOBAL_LOCKOUT; got locked_until={locked_until:?}"
+        );
+        // And it must be at least the cap (not some shorter value).
+        assert_eq!(
+            gate.global_escalation.lock().unwrap().lockout_count,
+            7,
+            "escalation count should be 7 after 7 consecutive cycles"
+        );
+        assert_eq!(
+            compute_global_lockout_duration(7),
+            MAX_GLOBAL_LOCKOUT,
+            "at count=7, duration must equal MAX_GLOBAL_LOCKOUT"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Escalation counter resets after a clean window (LOCKOUT_DECAY_PERIOD).
+    //
+    // Non-vacuous: if the decay branch were removed (always incrementing), the
+    // second cycle would produce lockout_count=2 and duration=60s instead of
+    // the expected 30s, and the assert_eq on locked_until would fail.
+    // -----------------------------------------------------------------------
+    #[test]
+    fn global_lockout_count_resets_after_decay_window() {
+        let gate = make_gate(300, 1800);
+        let base_now = Instant::now();
+        let base_unix: u64 = 1_700_400_000;
+
+        // ---- Cycle 1: lockout_count becomes 1, lockout_ends_at = trigger + 30s ----
+        for i in 0..GLOBAL_FAIL_CEILING {
+            let _ = gate.check_or_open_at(
+                &format!("decay-c1-{i}"),
+                OtpClass::Window,
+                "000000",
+                base_now + Duration::from_millis(i as u64),
+                base_unix + i as u64,
+            );
+        }
+        let c1_trigger = base_now + Duration::from_millis(GLOBAL_FAIL_CEILING as u64 - 1);
+        // lockout_ends_at = c1_trigger + 30s.
+
+        // ---- Advance PAST decay period ----
+        // Decay check: now > lockout_ends_at + LOCKOUT_DECAY_PERIOD
+        //            = c1_trigger + 30s + 900s = c1_trigger + 930s.
+        // → advance by 930s + 1s = 931s from trigger.
+        let after_decay =
+            c1_trigger + BRUTE_FORCE_LOCKOUT + LOCKOUT_DECAY_PERIOD + Duration::from_secs(1);
+        let after_decay_unix =
+            base_unix + BRUTE_FORCE_LOCKOUT.as_secs() + LOCKOUT_DECAY_PERIOD.as_secs() + 1;
+
+        // ---- Cycle 2: fresh sequence — lockout_count should reset to 1 ----
+        for i in 0..GLOBAL_FAIL_CEILING {
+            let _ = gate.check_or_open_at(
+                &format!("decay-c2-{i}"),
+                OtpClass::Window,
+                "000000",
+                after_decay + Duration::from_millis(i as u64),
+                after_decay_unix + i as u64,
+            );
+        }
+        let c2_trigger = after_decay + Duration::from_millis(GLOBAL_FAIL_CEILING as u64 - 1);
+
+        // Must use base duration (30s), not the escalated 60s.
+        assert_eq!(
+            gate.global_locked_until.lock().unwrap().unwrap(),
+            c2_trigger + BRUTE_FORCE_LOCKOUT,
+            "after LOCKOUT_DECAY_PERIOD clean window, lockout should reset to base duration"
+        );
+        assert_eq!(
+            gate.global_escalation.lock().unwrap().lockout_count,
+            1,
+            "lockout_count must reset to 1 after clean window"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Escalation counter resets on successful authentication.
+    //
+    // Non-vacuous: if the success path did not reset esc.lockout_count, the
+    // count would remain at 1 after the first cycle and cycle 2 would produce
+    // a 60s lockout instead of 30s, failing the assert_eq on locked_until.
+    // -----------------------------------------------------------------------
+    #[test]
+    fn global_lockout_count_resets_on_successful_auth() {
+        let gate = make_gate(300, 1800);
+        let base_now = Instant::now();
+        let base_unix: u64 = 1_700_500_000;
+
+        // ---- Cycle 1: lockout_count becomes 1 ----
+        for i in 0..GLOBAL_FAIL_CEILING {
+            let _ = gate.check_or_open_at(
+                &format!("auth-reset-c1-{i}"),
+                OtpClass::Window,
+                "000000",
+                base_now + Duration::from_millis(i as u64),
+                base_unix + i as u64,
+            );
+        }
+        assert_eq!(
+            gate.global_escalation.lock().unwrap().lockout_count,
+            1,
+            "sanity: lockout_count must be 1 after first cycle"
+        );
+
+        // ---- Advance past the lockout, but NOT past the decay period ----
+        let after_lockout = base_now + BRUTE_FORCE_LOCKOUT + Duration::from_secs(1);
+        let after_lockout_unix = base_unix + BRUTE_FORCE_LOCKOUT.as_secs() + 1;
+
+        // ---- Successful auth resets the counter ----
+        let valid_otp = code_at(&gate, after_lockout_unix);
+        gate.check_or_open_at(
+            "auth-reset-good",
+            OtpClass::Window,
+            &valid_otp,
+            after_lockout,
+            after_lockout_unix,
+        )
+        .expect("valid OTP after lockout expiry should succeed");
+
+        assert_eq!(
+            gate.global_escalation.lock().unwrap().lockout_count,
+            0,
+            "lockout_count must reset to 0 after successful auth"
+        );
+
+        // ---- Cycle 2: starts fresh (count=0 → is_fresh → count set to 1) ----
+        let c2_start = after_lockout + Duration::from_secs(1);
+        let c2_unix = after_lockout_unix + 1;
+        for i in 0..GLOBAL_FAIL_CEILING {
+            let _ = gate.check_or_open_at(
+                &format!("auth-reset-c2-{i}"),
+                OtpClass::Window,
+                "000000",
+                c2_start + Duration::from_millis(i as u64),
+                c2_unix + i as u64,
+            );
+        }
+        let c2_trigger = c2_start + Duration::from_millis(GLOBAL_FAIL_CEILING as u64 - 1);
+
+        // Must use base duration (30s), not the escalated 60s.
+        assert_eq!(
+            gate.global_locked_until.lock().unwrap().unwrap(),
+            c2_trigger + BRUTE_FORCE_LOCKOUT,
+            "after successful auth, second cycle must use base (not escalated) duration"
+        );
+        assert_eq!(
+            gate.global_escalation.lock().unwrap().lockout_count,
+            1,
+            "after auth reset, second cycle sets lockout_count to 1"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Legitimate auth still works after a global lockout expires.
+    //
+    // Regression guard: escalation must not inadvertently extend a lockout
+    // that has already expired.
+    // -----------------------------------------------------------------------
+    #[test]
+    fn legitimate_auth_succeeds_after_global_lockout_expires() {
+        let gate = make_gate(300, 1800);
+        let base_now = Instant::now();
+        let base_unix: u64 = 1_700_600_000;
+
+        // Trigger one lockout cycle (base duration 30s).
+        for i in 0..GLOBAL_FAIL_CEILING {
+            let _ = gate.check_or_open_at(
+                &format!("legit-fail-{i}"),
+                OtpClass::Window,
+                "000000",
+                base_now + Duration::from_millis(i as u64),
+                base_unix + i as u64,
+            );
+        }
+
+        // A correct OTP WITHIN the lockout must still be blocked.
+        let within_lockout = base_now + Duration::from_secs(5);
+        let within_unix = base_unix + 5;
+        let otp_within = code_at(&gate, within_unix);
+        assert!(
+            matches!(
+                gate.check_or_open_at(
+                    "legit-blocked",
+                    OtpClass::Window,
+                    &otp_within,
+                    within_lockout,
+                    within_unix,
+                ),
+                Err(HlError::InvalidOtp)
+            ),
+            "correct OTP within lockout window must still be blocked"
+        );
+
+        // After BRUTE_FORCE_LOCKOUT + 1s the lockout must have expired.
+        let after = base_now + BRUTE_FORCE_LOCKOUT + Duration::from_secs(1);
+        let after_unix = base_unix + BRUTE_FORCE_LOCKOUT.as_secs() + 1;
+        let otp_after = code_at(&gate, after_unix);
+        assert!(
+            gate.check_or_open_at(
+                "legit-after",
+                OtpClass::Window,
+                &otp_after,
+                after,
+                after_unix
+            )
+            .is_ok(),
+            "valid OTP after first-cycle lockout expiry must succeed"
+        );
     }
 
     // -----------------------------------------------------------------------

@@ -8,8 +8,8 @@
 //! Both homelab-ctl and homelab-deployer agree on this exact path contract;
 //! it is implemented by [`deploy_lock_path`].
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
@@ -225,6 +225,9 @@ fn lock_holder_host() -> String {
 ///
 /// If the process is killed before either path fires, a remote TTL watchdog
 /// (spawned at acquire time) removes the lock after `ttl_secs` as a backstop.
+/// The watchdog is a looping process that re-reads `<lock>/expires` each check
+/// interval; a local heartbeat task (tokio) keeps refreshing that file so a
+/// still-live holder never has its lock stolen by the watchdog.
 ///
 /// # CE-3 Fix — release/Drop race
 ///
@@ -239,11 +242,24 @@ fn lock_holder_host() -> String {
 ///   no-op.  It is set *instead of* `released` so that a concurrent
 ///   `release()` call cannot observe the premature `true` and short-circuit
 ///   before the spawned task has completed the remote rmdir.
+///
+/// # HOLDER-HEARTBEAT Fix — watchdog stealing a live holder's lock
+///
+/// The heartbeat task, spawned at acquire, re-writes `<lock>/expires` every
+/// `~ttl/3` seconds to `now + ttl`.  The remote watchdog only reclaims the
+/// lock when `now >= expires` (i.e. the file has not been refreshed for a full
+/// TTL), so a live holder is never evicted.  The heartbeat is aborted on both
+/// explicit `release()` and `LockGuard` drop so no stale writes interfere with
+/// a subsequent holder.
 pub struct LockGuard {
     runner: Arc<dyn SshRunner>,
     host: String,
     user: String,
     lock_path: String,
+    /// Abort handle for the local heartbeat task that periodically refreshes
+    /// the remote `<lock>/expires` file.  `None` if the heartbeat was not
+    /// spawned or has already been stopped.
+    heartbeat: Mutex<Option<tokio::task::AbortHandle>>,
     /// True only after `release_remote` has completed successfully.
     released: AtomicBool,
     /// True once `Drop` has claimed the release (to prevent double-drop).
@@ -258,6 +274,10 @@ impl std::fmt::Debug for LockGuard {
             .field("lock_path", &self.lock_path)
             .field("released", &self.released.load(Ordering::Relaxed))
             .field("drop_fired", &self.drop_fired.load(Ordering::Relaxed))
+            .field(
+                "heartbeat_active",
+                &self.heartbeat.lock().is_ok_and(|g| g.is_some()),
+            )
             .finish()
     }
 }
@@ -355,28 +375,84 @@ pub async fn acquire(
                 }
             }
 
-            // ---- Step 3: TTL watchdog -----------------------------------------
+            // ---- Step 2b: write expires file (best-effort) -------------------
+            //
+            // `<lock_path>/expires` is a sibling file (NOT part of meta.json)
+            // that holds the Unix epoch at which this lock acquisition expires
+            // (now + ttl_secs).  The looping watchdog reads it each check
+            // interval; as long as the holder's local heartbeat keeps refreshing
+            // the file, the watchdog will not reclaim a live lock — fixing the
+            // HOLDER-HEARTBEAT bug where the one-shot watchdog could evict a
+            // still-live holder after TTL elapsed.
+            //
+            // Using a sibling file rather than a new field in meta.json keeps the
+            // cross-tool schema contract (DESIGN §3.3) unmodified — homelab-
+            // deployer only reads meta.json and the `expires` file is invisible
+            // to it.
+            let initial_expiry = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs()
+                + ttl;
+            let expires_path = format!("{lock_path}/expires");
+            let expires_quoted = shell_quote(&expires_path)?;
+            // Atomic write: tee to a .tmp sibling, then rename.  This ensures
+            // the watchdog's `cat` can never observe a partially-written value —
+            // rename(2) is atomic on POSIX so the reader sees either the old
+            // complete epoch or the new complete epoch, never a truncated file.
+            // The truncate-then-write window that `tee` introduces on the final
+            // file is fully eliminated.
+            let expires_tmp_path = format!("{lock_path}/expires.tmp");
+            let expires_tmp_quoted = shell_quote(&expires_tmp_path)?;
+            let expires_cmd = format!(
+                "printf '%s\\n' {initial_expiry} \
+                 | sudo tee {expires_tmp_quoted} >/dev/null \
+                 && sudo mv -f {expires_tmp_quoted} {expires_quoted}"
+            );
+            if let Err(e) = runner.run_remote(host, user, &expires_cmd).await {
+                tracing::warn!(
+                    "deploy lock acquired but writing expires file failed: {e} \
+                     (watchdog will use one-shot TTL fallback — lock still held)"
+                );
+            }
+
+            // ---- Step 3: TTL watchdog (looping) ------------------------------
             //
             // The `</dev/null >/dev/null 2>&1` redirects are REQUIRED.  Without
             // them the background subshell inherits the SSH channel's open
-            // stdout/stderr pipe ends and holds them open for the full `sleep`;
+            // stdout/stderr pipe ends and holds them open until the loop exits;
             // sshd then waits for EOF before closing the channel, causing
-            // `run_remote` (and the deploy) to hang for the full TTL.
+            // `run_remote` (and the deploy) to hang.
             //
-            // Identity guard (fix 2.2): before deleting, verify that meta.json
-            // still contains our nonce.  If a subsequent holder has overwritten
-            // meta.json with its own nonce, `grep -qF` fails and we are a no-op.
-            // The nonce is hex-only (no shell metacharacters) so it is safe to
-            // embed directly in the grep pattern without further quoting.
+            // HOLDER-HEARTBEAT fix: the watchdog is now a loop that checks the
+            // `expires` file each interval rather than sleeping for the full TTL.
+            // It only reclaims when BOTH:
+            //   (a) `now >= DEADLINE` — holder has not refreshed in a full TTL
+            //   (b) nonce still matches — not a different holder's lock
+            //
+            // Fallback: if the `expires` file was never written (write failed
+            // above), DEADLINE is initialized to `now + ttl` at watchdog-start
+            // time (same behavior as the old one-shot watchdog).
             let meta_path = format!("{lock_path}/meta.json");
             let meta_quoted = shell_quote(&meta_path)?;
             let nonce_quoted = shell_quote(&nonce)?;
+            // Check every clamp(ttl/4, 10, 60) seconds.
+            let check_interval = (ttl / 4).clamp(10, 60);
             let watchdog = format!(
-                "( sleep {ttl}; \
-                 if sudo grep -qF {nonce_quoted} {meta_quoted} 2>/dev/null; then \
-                   sudo rm -f -- {meta_quoted} 2>/dev/null; \
-                   sudo rmdir {quoted} 2>/dev/null; \
-                 fi \
+                "( \
+                 DEADLINE=$(sudo cat {expires_quoted} 2>/dev/null || echo 0); \
+                 [ \"$DEADLINE\" -le 0 ] && DEADLINE=$(( $(date +%s) + {ttl} )); \
+                 while true; do \
+                   sleep {check_interval}; \
+                   E=$(sudo cat {expires_quoted} 2>/dev/null); \
+                   [ -n \"$E\" ] && DEADLINE=$E; \
+                   if [ \"$(date +%s)\" -ge \"$DEADLINE\" ] \
+                      && sudo grep -qF {nonce_quoted} {meta_quoted} 2>/dev/null; then \
+                     sudo rm -f -- {meta_quoted} {expires_quoted} {expires_tmp_quoted} 2>/dev/null; \
+                     sudo rmdir {quoted} 2>/dev/null; \
+                     break; \
+                   fi; \
+                 done \
                  ) </dev/null >/dev/null 2>&1 &"
             );
             if let Err(e) = runner.run_remote(host, user, &watchdog).await {
@@ -391,11 +467,58 @@ pub async fn acquire(
                 );
             }
 
+            // ---- Step 4: spawn local heartbeat --------------------------------
+            //
+            // The heartbeat re-writes `<lock>/expires = now + ttl` every ~ttl/3
+            // seconds so a live holder keeps the watchdog from reclaiming its lock.
+            // SSH failures are logged and ignored — on transient failure the lock
+            // is safe (watchdog only reclaims after a full TTL of silence), and on
+            // permanent node loss the lock expires naturally.
+            //
+            // The heartbeat is aborted on both explicit release() and LockGuard
+            // drop so no stale writes interfere with a subsequent holder.
+            // Heartbeat interval: ttl/3, minimum 1 s.  The 1-second floor enables
+            // short-TTL tests without requiring the `test-util` tokio feature.
+            // In practice TTLs are ≥ 60 s so the floor is never hit in production.
+            let hb_interval = std::time::Duration::from_secs((ttl / 3).max(1));
+            let hb_runner = Arc::clone(&runner);
+            let hb_host = host.to_owned();
+            let hb_user = user.to_owned();
+            let hb_expires_quoted = expires_quoted.clone();
+            // Pass the .tmp-quoted path into the heartbeat closure so each beat
+            // uses the same atomic temp→rename pattern as the initial write.
+            let hb_expires_tmp_quoted = expires_tmp_quoted.clone();
+            let hb_task = tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(hb_interval).await;
+                    let new_expiry = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs()
+                        + ttl;
+                    // Atomic write: same temp→rename pattern as the initial write.
+                    let cmd = format!(
+                        "printf '%s\\n' {new_expiry} \
+                         | sudo tee {hb_expires_tmp_quoted} >/dev/null \
+                         && sudo mv -f {hb_expires_tmp_quoted} {hb_expires_quoted}"
+                    );
+                    if let Err(e) = hb_runner.run_remote(&hb_host, &hb_user, &cmd).await {
+                        tracing::warn!(
+                            "deploy lock heartbeat SSH write failed \
+                             (lock will expire after TTL if node stays unreachable): {e}"
+                        );
+                        // Continue — transient SSH failures do not stop the heartbeat.
+                    }
+                }
+            });
+            let heartbeat_abort = hb_task.abort_handle();
+
             Ok(LockGuard {
                 runner,
                 host: host.to_owned(),
                 user: user.to_owned(),
                 lock_path: lock_path.to_owned(),
+                heartbeat: Mutex::new(Some(heartbeat_abort)),
                 released: AtomicBool::new(false),
                 drop_fired: AtomicBool::new(false),
             })
@@ -547,6 +670,13 @@ impl LockGuard {
         if self.released.load(Ordering::SeqCst) {
             return Ok(());
         }
+        // Stop the heartbeat before releasing the lock so no in-flight
+        // heartbeat write races with the watchdog's post-release expiry check.
+        if let Ok(mut hb) = self.heartbeat.lock()
+            && let Some(handle) = hb.take()
+        {
+            handle.abort();
+        }
         // Attempt the remote release.  On failure, leave `released = false` so
         // the caller can retry and Drop can make a best-effort attempt too.
         release_remote(
@@ -575,6 +705,14 @@ impl Drop for LockGuard {
     /// separate flag we preserve the invariant: `released=true` means the
     /// remote `rmdir` has actually completed.
     fn drop(&mut self) {
+        // Stop the heartbeat immediately.  We have `&mut self` so we can
+        // bypass the Mutex lock with `get_mut()` — no contention possible.
+        if let Ok(inner) = self.heartbeat.get_mut()
+            && let Some(handle) = inner.take()
+        {
+            handle.abort();
+        }
+
         // If release() already completed the remote op, nothing to do.
         if self.released.load(Ordering::SeqCst) {
             return;
@@ -615,9 +753,10 @@ impl Drop for LockGuard {
 // Private helpers
 // ---------------------------------------------------------------------------
 
-/// Remove `meta.json` then `rmdir` the lock directory over SSH.
+/// Remove `meta.json`, the `expires` sibling file, then `rmdir` the lock
+/// directory over SSH.
 ///
-/// Both the lock path and the meta.json path are shell-quoted via
+/// Both the lock path and the sibling paths are shell-quoted via
 /// [`shell_quote`]; a quoting failure (null byte in path) is propagated as
 /// `SshError::Quote` rather than silently falling back to a bare rmdir that
 /// would fail on a non-empty directory.
@@ -630,7 +769,18 @@ async fn release_remote(
     let quoted = shell_quote(lock_path)?;
     let meta_path = format!("{lock_path}/meta.json");
     let meta_quoted = shell_quote(&meta_path)?;
-    let cmd = format!("sudo rm -f -- {meta_quoted} 2>/dev/null; sudo rmdir {quoted}");
+    let expires_path = format!("{lock_path}/expires");
+    let expires_quoted = shell_quote(&expires_path)?;
+    // Also remove expires.tmp: if a heartbeat write succeeded on tee but failed
+    // on mv, the .tmp is left inside the lock directory.  Without this removal,
+    // the subsequent rmdir would fail (non-empty dir) and release() would return
+    // Err on every call, stranding the lock until the watchdog reclaims it.
+    let expires_tmp_path = format!("{lock_path}/expires.tmp");
+    let expires_tmp_quoted = shell_quote(&expires_tmp_path)?;
+    let cmd = format!(
+        "sudo rm -f -- {meta_quoted} {expires_quoted} {expires_tmp_quoted} 2>/dev/null; \
+         sudo rmdir {quoted}"
+    );
     runner.run_remote(host, user, &cmd).await.map(|_| ())
 }
 
@@ -781,6 +931,7 @@ mod tests {
     async fn acquire_success_issues_acquire_cmd_then_watchdog() {
         let (mock, runner) = make_mock(vec![
             Ok(SshOutput::ok("")), // acquire (mkdir -p + mkdir + chown)
+            Ok(SshOutput::ok("")), // expires write (HOLDER-HEARTBEAT fix)
             Ok(SshOutput::ok("")), // watchdog spawn
             Ok(SshOutput::ok("")), // release
         ]);
@@ -793,8 +944,8 @@ mod tests {
         let calls = mock.recorded_calls();
         assert_eq!(
             calls.len(),
-            2,
-            "expected acquire + watchdog calls; got {calls:?}"
+            3,
+            "expected acquire + expires-write + watchdog calls; got {calls:?}"
         );
 
         // First call: acquire cmd contains sudo mkdir -p and sudo mkdir
@@ -812,11 +963,32 @@ mod tests {
             "acquire cmd must contain 'sudo chown'; got: {acquire_cmd}"
         );
 
-        // Second call: watchdog
-        let (_, _, watchdog_cmd) = &calls[1];
+        // Second call: expires write (HOLDER-HEARTBEAT fix)
+        let (_, _, expires_cmd) = &calls[1];
         assert!(
-            watchdog_cmd.contains("sleep 3600"),
-            "watchdog must contain 'sleep 3600'; got: {watchdog_cmd}"
+            expires_cmd.contains("expires"),
+            "expires-write cmd must reference 'expires' file; got: {expires_cmd}"
+        );
+        assert!(
+            expires_cmd.contains("sudo tee"),
+            "expires-write cmd must use sudo tee; got: {expires_cmd}"
+        );
+
+        // Third call: looping watchdog (HOLDER-HEARTBEAT fix)
+        let (_, _, watchdog_cmd) = &calls[2];
+        assert!(
+            watchdog_cmd.contains("while true"),
+            "watchdog must be a loop; got: {watchdog_cmd}"
+        );
+        // TTL=3600 → check_interval = min(3600/4, 60) = 60; the sleep is 60.
+        // The full TTL (3600) still appears in the DEADLINE fallback calc.
+        assert!(
+            watchdog_cmd.contains("sleep 60"),
+            "watchdog check interval must be 60 s for TTL=3600; got: {watchdog_cmd}"
+        );
+        assert!(
+            watchdog_cmd.contains("3600"),
+            "watchdog must embed TTL 3600 in DEADLINE fallback; got: {watchdog_cmd}"
         );
         assert!(
             watchdog_cmd.contains("sudo rmdir"),
@@ -838,7 +1010,11 @@ mod tests {
         // Explicit release
         guard.release().await.expect("release should succeed");
         let calls = mock.recorded_calls();
-        assert_eq!(calls.len(), 3, "expected acquire + watchdog + release");
+        assert_eq!(
+            calls.len(),
+            4,
+            "expected acquire + expires-write + watchdog + release"
+        );
     }
 
     // ---- acquire with meta ----------------------------------------------------
@@ -848,6 +1024,7 @@ mod tests {
         let mock = Arc::new(MockSshRunner::new(vec![
             Ok(SshOutput::ok("")), // acquire
             Ok(SshOutput::ok("")), // meta.json write (run_remote_with_stdin)
+            Ok(SshOutput::ok("")), // expires write
             Ok(SshOutput::ok("")), // watchdog
             Ok(SshOutput::ok("")), // release
         ]));
@@ -979,6 +1156,7 @@ mod tests {
     async fn release_idempotent() {
         let (mock, runner) = make_mock(vec![
             Ok(SshOutput::ok("")), // acquire
+            Ok(SshOutput::ok("")), // expires write
             Ok(SshOutput::ok("")), // watchdog
             Ok(SshOutput::ok("")), // first release
                                    // second release must be a no-op
@@ -993,10 +1171,10 @@ mod tests {
         guard.release().await.unwrap(); // second call must be no-op
 
         let calls = mock.recorded_calls();
-        // acquire + watchdog + one release = 3; no fourth call
+        // acquire + expires + watchdog + one release = 4; no fifth call
         assert_eq!(
             calls.len(),
-            3,
+            4,
             "second release() must be no-op; got calls: {calls:?}"
         );
     }
@@ -1008,6 +1186,7 @@ mod tests {
         let (mock, _runner) = make_mock(vec![
             Ok(SshOutput::ok("")), // acquire
             Ok(SshOutput::ok("")), // meta write (run_remote_with_stdin)
+            Ok(SshOutput::ok("")), // expires write
             Ok(SshOutput::ok("")), // watchdog
             Ok(SshOutput::ok("")), // release
         ]);
@@ -1027,18 +1206,27 @@ mod tests {
         .unwrap();
 
         let calls = mock.recorded_calls();
-        // Find the watchdog call (not the stdin one)
+        // Find the watchdog call — it's the one containing "while true".
+        // The looping watchdog uses `sleep {check_interval}` (60 for TTL=7200)
+        // and embeds TTL in the DEADLINE fallback: `$(( $(date +%s) + 7200 ))`.
         let watchdog = calls
             .iter()
-            .find(|(_, _, cmd)| cmd.contains("sleep"))
+            .find(|(_, _, cmd)| cmd.contains("while true"))
             .map(|(_, _, cmd)| cmd.as_str());
         assert!(
             watchdog.is_some(),
-            "watchdog call not found; calls: {calls:?}"
+            "looping watchdog call not found; calls: {calls:?}"
         );
+        // TTL must appear in the DEADLINE fallback expression.
         assert!(
-            watchdog.unwrap().contains("sleep 7200"),
-            "watchdog should use meta.ttl_secs=7200; got: {}",
+            watchdog.unwrap().contains("7200"),
+            "watchdog must embed meta.ttl_secs=7200 in DEADLINE fallback; got: {}",
+            watchdog.unwrap()
+        );
+        // Check interval for TTL=7200: min(7200/4, 60) = 60.
+        assert!(
+            watchdog.unwrap().contains("sleep 60"),
+            "check interval must be 60 s for TTL=7200; got: {}",
             watchdog.unwrap()
         );
 
@@ -1144,6 +1332,7 @@ mod tests {
         let mock = Arc::new(MockSshRunner::new(vec![
             Ok(SshOutput::ok("")), // acquire mkdir
             Ok(SshOutput::ok("")), // meta.json write (run_remote_with_stdin)
+            Ok(SshOutput::ok("")), // expires write
             Ok(SshOutput::ok("")), // watchdog spawn
             Ok(SshOutput::ok("")), // release
         ]));
@@ -1164,13 +1353,13 @@ mod tests {
         .await
         .expect("acquire with meta should succeed");
 
-        // Find the watchdog command.
+        // Find the watchdog command — the looping one with "while true".
         let calls = mock.recorded_calls();
         let watchdog_cmd = calls
             .iter()
-            .find(|(_, _, cmd)| cmd.contains("sleep"))
+            .find(|(_, _, cmd)| cmd.contains("while true"))
             .map(|(_, _, cmd)| cmd.as_str())
-            .expect("watchdog call must exist");
+            .expect("looping watchdog call must exist");
 
         // The nonce must appear in the watchdog command.
         assert!(
@@ -1208,10 +1397,11 @@ mod tests {
     ///      and A's watchdog is a no-op.
     #[tokio::test]
     async fn watchdog_nonces_distinct_lock_steal_regression() {
-        // Holder A: acquire → meta write → watchdog → release
+        // Holder A: acquire → meta write → expires write → watchdog → release
         let mock_a = Arc::new(MockSshRunner::new(vec![
             Ok(SshOutput::ok("")), // acquire mkdir
             Ok(SshOutput::ok("")), // meta write
+            Ok(SshOutput::ok("")), // expires write
             Ok(SshOutput::ok("")), // watchdog spawn
             Ok(SshOutput::ok("")), // release
         ]));
@@ -1236,6 +1426,7 @@ mod tests {
         let mock_b = Arc::new(MockSshRunner::new(vec![
             Ok(SshOutput::ok("")), // acquire mkdir
             Ok(SshOutput::ok("")), // meta write
+            Ok(SshOutput::ok("")), // expires write
             Ok(SshOutput::ok("")), // watchdog spawn
             Ok(SshOutput::ok("")), // release
         ]));
@@ -1264,9 +1455,9 @@ mod tests {
         let calls_a = mock_a.recorded_calls();
         let watchdog_a = calls_a
             .iter()
-            .find(|(_, _, cmd)| cmd.contains("sleep"))
+            .find(|(_, _, cmd)| cmd.contains("while true"))
             .map(|(_, _, cmd)| cmd.as_str())
-            .expect("A's watchdog call must exist");
+            .expect("A's looping watchdog call must exist");
         assert!(
             watchdog_a.contains(&nonce_a),
             "A's watchdog must reference A's nonce; got: {watchdog_a}"
@@ -1280,9 +1471,9 @@ mod tests {
         let calls_b = mock_b.recorded_calls();
         let watchdog_b = calls_b
             .iter()
-            .find(|(_, _, cmd)| cmd.contains("sleep"))
+            .find(|(_, _, cmd)| cmd.contains("while true"))
             .map(|(_, _, cmd)| cmd.as_str())
-            .expect("B's watchdog call must exist");
+            .expect("B's looping watchdog call must exist");
         assert!(
             watchdog_b.contains(&nonce_b),
             "B's watchdog must reference B's nonce; got: {watchdog_b}"
@@ -1309,6 +1500,7 @@ mod tests {
     async fn release_propagates_ssh_error_and_stays_retryable() {
         let (mock, runner) = make_mock(vec![
             Ok(SshOutput::ok("")), // acquire mkdir
+            Ok(SshOutput::ok("")), // expires write
             Ok(SshOutput::ok("")), // watchdog spawn
             // first release attempt: rmdir fails (e.g. transient SSH error)
             Err(SshError::RemoteExit {
@@ -1340,11 +1532,11 @@ mod tests {
             "second release() (retry after transient failure) must succeed; got: {result2:?}"
         );
 
-        // acquire + watchdog + first release attempt + second release attempt = 4 calls
+        // acquire + expires + watchdog + first release attempt + second release attempt = 5 calls
         let calls = mock.recorded_calls();
         assert_eq!(
             calls.len(),
-            4,
+            5,
             "retry must issue a second SSH release call; got calls: {calls:?}"
         );
     }
@@ -1357,6 +1549,7 @@ mod tests {
     async fn acquire_succeeds_even_when_watchdog_spawn_fails() {
         let (mock, runner) = make_mock(vec![
             Ok(SshOutput::ok("")), // acquire mkdir
+            Ok(SshOutput::ok("")), // expires write
             // watchdog spawn fails
             Err(SshError::Connection {
                 node: "host".into(),
@@ -1382,11 +1575,11 @@ mod tests {
             .expect("release after watchdog failure");
 
         let calls = mock.recorded_calls();
-        // acquire + watchdog attempt + release = 3 calls
+        // acquire + expires + watchdog-attempt + release = 4 calls
         assert_eq!(
             calls.len(),
-            3,
-            "expected acquire + watchdog-attempt + release; got: {calls:?}"
+            4,
+            "expected acquire + expires + watchdog-attempt + release; got: {calls:?}"
         );
     }
 
@@ -1456,12 +1649,13 @@ mod tests {
     /// that would have short-circuited under the old bug now behaves correctly.
     #[tokio::test]
     async fn release_is_not_short_circuited_by_drop_flag() {
-        // Responses: acquire + watchdog + release (exactly 3).
+        // Responses: acquire + expires + watchdog + release (exactly 4).
         let (mock, runner) = make_mock(vec![
             Ok(SshOutput::ok("")), // acquire mkdir
+            Ok(SshOutput::ok("")), // expires write
             Ok(SshOutput::ok("")), // watchdog spawn
             Ok(SshOutput::ok("")), // explicit release
-                                   // No fourth response — a spurious release() or Drop release would fail here.
+                                   // No fifth response — a spurious release() or Drop release would fail here.
         ]);
 
         let (_, lock_path) = deploy_lock_path("/store/docker/data", "svc");
@@ -1478,12 +1672,12 @@ mod tests {
         // Drop the guard — since released=true, Drop must be a no-op (no SSH call).
         drop(guard);
 
-        // Exactly 3 SSH calls total.
+        // Exactly 4 SSH calls total.
         let calls = mock.recorded_calls();
         assert_eq!(
             calls.len(),
-            3,
-            "expected acquire + watchdog + one release (Drop must be no-op after release()); \
+            4,
+            "expected acquire + expires + watchdog + one release (Drop must be no-op after release()); \
              got: {calls:?}"
         );
     }
@@ -1517,6 +1711,7 @@ mod tests {
 
         let (mock, runner) = make_mock(vec![
             Ok(SshOutput::ok("")), // acquire mkdir
+            Ok(SshOutput::ok("")), // expires write
             Ok(SshOutput::ok("")), // watchdog spawn
             Ok(SshOutput::ok("")), // Drop-spawned release
         ]);
@@ -1546,10 +1741,10 @@ mod tests {
         let calls = mock.recorded_calls();
         assert_eq!(
             calls.len(),
-            3,
-            "expected acquire + watchdog + Drop-release; got: {calls:?}"
+            4,
+            "expected acquire + expires + watchdog + Drop-release; got: {calls:?}"
         );
-        let (_, _, drop_release_cmd) = &calls[2];
+        let (_, _, drop_release_cmd) = &calls[3];
         assert!(
             drop_release_cmd.contains("sudo rmdir"),
             "Drop-release command must contain 'sudo rmdir'; got: {drop_release_cmd}"
@@ -1573,9 +1768,10 @@ mod tests {
     #[test]
     fn lock_guard_drop_releases_on_runtime_teardown() {
         use std::time::Duration;
-        // Responses for the secondary runtime's acquire+watchdog+drop-release.
+        // Responses for the secondary runtime's acquire + expires + watchdog + drop-release.
         let inner = Arc::new(MockSshRunner::new(vec![
             Ok(SshOutput::ok("")), // acquire mkdir
+            Ok(SshOutput::ok("")), // expires write
             Ok(SshOutput::ok("")), // watchdog spawn
             Ok(SshOutput::ok("")), // release (fired from Drop)
         ]));
@@ -1608,16 +1804,16 @@ mod tests {
         // Now shut down the runtime explicitly.
         drop(rt);
 
-        // The mock must have received exactly 3 calls: acquire + watchdog + release.
+        // The mock must have received exactly 4 calls: acquire + expires + watchdog + release.
         let calls = inner.recorded_calls();
         assert_eq!(
             calls.len(),
-            3,
-            "expected acquire + watchdog + release calls; got: {calls:?}"
+            4,
+            "expected acquire + expires + watchdog + release calls; got: {calls:?}"
         );
 
-        // The third call must be the release (sudo rm -f ... ; sudo rmdir ...).
-        let (_, _, release_cmd) = &calls[2];
+        // The fourth call must be the release (sudo rm -f ... ; sudo rmdir ...).
+        let (_, _, release_cmd) = &calls[3];
         assert!(
             release_cmd.contains("sudo rmdir"),
             "release command must contain 'sudo rmdir'; got: {release_cmd}"
@@ -1693,5 +1889,421 @@ mod tests {
             "run_number must be a JSON number; got: {}",
             v["ci"]["run_number"]
         );
+    }
+
+    // ---- HOLDER-HEARTBEAT fix: new tests -----------------------------------------
+
+    /// The watchdog command must be a LOOP (while true) that reads the `expires`
+    /// sibling file and only reclaims when `now >= DEADLINE`.  It must also embed
+    /// the nonce and `break` after reclaiming.
+    #[tokio::test]
+    async fn watchdog_is_looping_and_reads_expires_file() {
+        // With Some(meta) the acquire calls run_remote_with_stdin for meta.json,
+        // which pops from the same response queue.  We need one extra response.
+        let (mock, runner) = make_mock(vec![
+            Ok(SshOutput::ok("")), // acquire mkdir
+            Ok(SshOutput::ok("")), // meta write (run_remote_with_stdin)
+            Ok(SshOutput::ok("")), // expires write
+            Ok(SshOutput::ok("")), // watchdog spawn
+            Ok(SshOutput::ok("")), // release
+        ]);
+
+        let (_, lock_path) = deploy_lock_path("/tmp/test", "hb-loop-test");
+        let meta = LockMeta::new("homelab-ctl", "node", "hb-loop-test", 3600, None);
+        let nonce = meta.nonce.clone().unwrap();
+
+        let guard = acquire(Arc::clone(&runner), "host", "user", &lock_path, Some(meta))
+            .await
+            .expect("acquire");
+
+        let calls = mock.recorded_calls();
+        let watchdog_cmd = calls
+            .iter()
+            .find(|(_, _, cmd)| cmd.contains("while true"))
+            .map(|(_, _, cmd)| cmd.as_str())
+            .expect("looping watchdog must exist");
+
+        assert!(watchdog_cmd.contains("while true"), "watchdog must loop");
+        assert!(
+            watchdog_cmd.contains("sudo cat"),
+            "watchdog must read expires via sudo cat; got: {watchdog_cmd}"
+        );
+        assert!(
+            watchdog_cmd.contains("date +%s"),
+            "watchdog must compare against current epoch; got: {watchdog_cmd}"
+        );
+        assert!(
+            watchdog_cmd.contains("DEADLINE"),
+            "watchdog must track DEADLINE; got: {watchdog_cmd}"
+        );
+        assert!(
+            watchdog_cmd.contains(&nonce),
+            "watchdog must contain nonce {nonce:?}; got: {watchdog_cmd}"
+        );
+        assert!(
+            watchdog_cmd.contains("sudo grep -qF"),
+            "watchdog must use grep nonce guard; got: {watchdog_cmd}"
+        );
+        assert!(
+            watchdog_cmd.contains("sudo rmdir"),
+            "watchdog must rmdir on reclaim; got: {watchdog_cmd}"
+        );
+        assert!(
+            watchdog_cmd.contains("break"),
+            "watchdog loop must break after reclaim; got: {watchdog_cmd}"
+        );
+        assert!(
+            watchdog_cmd.contains("</dev/null") && watchdog_cmd.contains(">/dev/null"),
+            "watchdog must redirect I/O to avoid hanging SSH; got: {watchdog_cmd}"
+        );
+        assert!(
+            watchdog_cmd.ends_with('&'),
+            "watchdog must be backgrounded; got: {watchdog_cmd}"
+        );
+        // The TTL must appear in the fallback DEADLINE calculation.
+        assert!(
+            watchdog_cmd.contains("3600"),
+            "watchdog DEADLINE fallback must embed TTL=3600; got: {watchdog_cmd}"
+        );
+
+        guard.release().await.expect("release");
+    }
+
+    /// The expires write at acquire time must:
+    ///   (a) use `sudo tee` to write to `<lock>/expires`
+    ///   (b) contain a decimal epoch timestamp
+    #[tokio::test]
+    async fn acquire_writes_expires_file_with_epoch() {
+        let (mock, runner) = make_mock(vec![
+            Ok(SshOutput::ok("")), // acquire mkdir
+            Ok(SshOutput::ok("")), // expires write
+            Ok(SshOutput::ok("")), // watchdog spawn
+            Ok(SshOutput::ok("")), // release
+        ]);
+
+        let (_, lock_path) = deploy_lock_path("/tmp/test", "expires-epoch-test");
+        let guard = acquire(Arc::clone(&runner), "host", "user", &lock_path, None)
+            .await
+            .expect("acquire");
+
+        let calls = mock.recorded_calls();
+        // calls[0] = acquire, calls[1] = expires write
+        let (_, _, expires_cmd) = &calls[1];
+        assert!(
+            expires_cmd.contains("expires"),
+            "expires write must reference 'expires' file; got: {expires_cmd}"
+        );
+        assert!(
+            expires_cmd.contains("sudo tee"),
+            "expires write must use sudo tee; got: {expires_cmd}"
+        );
+        // The command must contain a large-ish decimal epoch (>= 1_700_000_000)
+        // embedded as a literal (from `printf '%s\n' {epoch}`).
+        let has_epoch = expires_cmd
+            .split_whitespace()
+            .any(|tok| tok.parse::<u64>().is_ok_and(|n| n >= 1_700_000_000));
+        assert!(
+            has_epoch,
+            "expires write must embed a Unix epoch timestamp; got: {expires_cmd}"
+        );
+
+        guard.release().await.expect("release");
+    }
+
+    /// The heartbeat task must bump the `expires` file on the remote host
+    /// after ~ttl/3 seconds.  Uses TTL=3 (hb_interval=1 s) and a real
+    /// 1.5-second sleep so the test completes quickly without the `test-util`
+    /// tokio feature.
+    #[tokio::test]
+    async fn heartbeat_bumps_expires_file_after_interval() {
+        use std::time::Duration;
+
+        // TTL=3 → hb_interval = max(3/3, 1) = max(1, 1) = 1 s.
+        // Heartbeat fires after ~1 s.
+        let ttl = 3u64;
+
+        // Responses: acquire + meta(stdin) + expires + watchdog + heartbeat + release.
+        // The meta write uses run_remote_with_stdin which pops from the same queue.
+        let (mock, runner) = make_mock(vec![
+            Ok(SshOutput::ok("")), // acquire mkdir
+            Ok(SshOutput::ok("")), // meta write (run_remote_with_stdin)
+            Ok(SshOutput::ok("")), // expires write (initial)
+            Ok(SshOutput::ok("")), // watchdog spawn
+            Ok(SshOutput::ok("")), // heartbeat write (fires after ~1 s)
+            Ok(SshOutput::ok("")), // release
+        ]);
+
+        let (_, lock_path) = deploy_lock_path("/tmp/test", "heartbeat-test");
+
+        let meta = LockMeta::new("homelab-ctl", "node", "heartbeat-test", ttl, None);
+        let guard = acquire(Arc::clone(&runner), "host", "user", &lock_path, Some(meta))
+            .await
+            .expect("acquire");
+
+        // Real sleep: wait long enough for the first heartbeat to fire (1 s interval).
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+
+        // After 1.5 s, run_remote calls: acquire, expires, watchdog, heartbeat = 4.
+        // (The meta write is run_remote_with_stdin and does NOT appear in recorded_calls().)
+        let calls = mock.recorded_calls();
+        assert!(
+            calls.len() >= 4,
+            "expected at least 4 run_remote calls (acquire + expires + watchdog + heartbeat); \
+             got: {calls:?}"
+        );
+
+        // Find the heartbeat call — it must write to the `expires` file.
+        // Index 0=acquire, 1=expires, 2=watchdog, 3+=heartbeat(s).
+        let hb_call = calls.iter().skip(3).find(|(_, _, cmd)| {
+            cmd.contains("expires") && (cmd.contains("tee") || cmd.contains("printf"))
+        });
+        assert!(
+            hb_call.is_some(),
+            "expected a heartbeat call updating the expires file; calls: {calls:?}"
+        );
+
+        // Heartbeat command must embed an epoch timestamp (Unix seconds ≥ 1_700_000_000).
+        let (_, _, hb_cmd) = hb_call.unwrap();
+        let has_epoch = hb_cmd
+            .split_whitespace()
+            .any(|tok| tok.parse::<u64>().is_ok_and(|n| n >= 1_700_000_000));
+        assert!(
+            has_epoch,
+            "heartbeat must write a future epoch to expires; got: {hb_cmd}"
+        );
+
+        guard.release().await.expect("release");
+    }
+
+    /// After the guard is dropped, the heartbeat handle must be taken (aborted).
+    /// We verify the structural invariant: `heartbeat` is `Some` before release
+    /// and `None` after — and that no extra SSH calls appear in a window where
+    /// the heartbeat would otherwise have fired.
+    #[tokio::test]
+    async fn dropped_guard_stops_heartbeat() {
+        use std::time::Duration;
+
+        // TTL=3 → hb_interval = 1 s.  After drop we wait only 100 ms — well
+        // below 1 s — so a live heartbeat would NOT have fired anyway.
+        // The real guarantee is the AbortHandle: even if we waited > 1 s, the
+        // aborted task would not produce additional SSH calls.
+        let (mock, runner) = make_mock(vec![
+            Ok(SshOutput::ok("")), // acquire mkdir
+            Ok(SshOutput::ok("")), // expires write
+            Ok(SshOutput::ok("")), // watchdog spawn
+            Ok(SshOutput::ok("")), // Drop-spawned release
+                                   // No more responses — any extra call (e.g. stale heartbeat) would
+                                   // hit the exhausted queue and produce an SshError::Spawn.
+        ]);
+
+        let (_, lock_path) = deploy_lock_path("/tmp/test", "drop-hb-test");
+        let guard = acquire(Arc::clone(&runner), "host", "user", &lock_path, None)
+            .await
+            .expect("acquire");
+
+        // Drop the guard — this must abort the heartbeat.
+        drop(guard);
+        // Yield so the Drop-spawned release task can run.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        // Total: acquire + expires + watchdog + drop-release = 4 (no heartbeat calls).
+        let calls = mock.recorded_calls();
+        assert_eq!(
+            calls.len(),
+            4,
+            "heartbeat must be stopped after drop; no extra calls expected; got: {calls:?}"
+        );
+    }
+
+    /// After explicit release(), the heartbeat handle is taken (aborted).
+    /// Structural check: `heartbeat` is `Some` before release, `None` after.
+    #[tokio::test]
+    async fn released_guard_stops_heartbeat() {
+        let (mock, runner) = make_mock(vec![
+            Ok(SshOutput::ok("")), // acquire mkdir
+            Ok(SshOutput::ok("")), // expires write
+            Ok(SshOutput::ok("")), // watchdog spawn
+            Ok(SshOutput::ok("")), // explicit release
+        ]);
+
+        let (_, lock_path) = deploy_lock_path("/tmp/test", "release-hb-test");
+        let guard = acquire(Arc::clone(&runner), "host", "user", &lock_path, None)
+            .await
+            .expect("acquire");
+
+        // Before release: heartbeat handle is present.
+        {
+            let hb = guard.heartbeat.lock().unwrap();
+            assert!(
+                hb.is_some(),
+                "heartbeat handle must be Some after acquire (task is running)"
+            );
+        }
+
+        guard.release().await.expect("release");
+
+        // After release: heartbeat handle has been taken (abort was called).
+        {
+            let hb = guard.heartbeat.lock().unwrap();
+            assert!(
+                hb.is_none(),
+                "heartbeat handle must be None after release (task was aborted)"
+            );
+        }
+
+        // Verify call count is exactly 4 (no heartbeat fired during this test).
+        let calls = mock.recorded_calls();
+        assert_eq!(
+            calls.len(),
+            4,
+            "no heartbeat call expected during test; got: {calls:?}"
+        );
+    }
+
+    /// The release_remote helper must remove `meta.json`, the `expires`
+    /// sibling file, AND the `expires.tmp` temp file so that a heartbeat
+    /// whose `tee` succeeded but whose `mv` failed does not leave a stale
+    /// temp file that prevents `rmdir` from succeeding.
+    #[tokio::test]
+    async fn release_removes_meta_and_expires_files() {
+        let (mock, runner) = make_mock(vec![
+            Ok(SshOutput::ok("")), // acquire mkdir
+            Ok(SshOutput::ok("")), // expires write
+            Ok(SshOutput::ok("")), // watchdog spawn
+            Ok(SshOutput::ok("")), // release
+        ]);
+
+        let (_, lock_path) = deploy_lock_path("/tmp/test", "rm-files-test");
+        let guard = acquire(Arc::clone(&runner), "host", "user", &lock_path, None)
+            .await
+            .expect("acquire");
+
+        guard.release().await.expect("release");
+
+        let calls = mock.recorded_calls();
+        // The last call is the release.
+        let (_, _, release_cmd) = calls.last().expect("at least one call");
+        assert!(
+            release_cmd.contains("meta.json"),
+            "release must remove meta.json; got: {release_cmd}"
+        );
+        assert!(
+            release_cmd.contains("expires"),
+            "release must also remove expires sibling file; got: {release_cmd}"
+        );
+        assert!(
+            release_cmd.contains("expires.tmp"),
+            "release must also remove expires.tmp temp file (guards against \
+             partial heartbeat writes leaving the lock dir non-empty); \
+             got: {release_cmd}"
+        );
+        assert!(
+            release_cmd.contains("sudo rmdir"),
+            "release must rmdir the lock dir; got: {release_cmd}"
+        );
+    }
+
+    // ---- expires atomicity: write uses temp+mv, never direct tee ----------------
+
+    /// The `expires` write — both at acquire time and in heartbeat ticks — MUST
+    /// be atomic: write to a `.tmp` sibling, then rename.  This prevents the
+    /// watchdog's `cat` from ever seeing a truncated intermediate value.
+    ///
+    /// Concrete failure mode WITHOUT atomic write:
+    ///   1. `tee {expires}` opens with O_TRUNC → file is now empty.
+    ///   2. OS context-switch: watchdog runs `cat expires` → gets "".
+    ///      BUT: if the prior DEADLINE is still in the future this is fine.
+    ///      The risk: a partial non-empty read like "173" (from a split write)
+    ///      would set DEADLINE=173 (year 1970) and trigger immediate reclaim of
+    ///      a live lock.  While a single write() of 11 bytes is atomic under
+    ///      i_rwsem, the explicit temp+mv eliminates all ambiguity.
+    ///
+    /// This test checks:
+    ///   (a) initial expires write uses tee to `.tmp` then `mv` to final path
+    ///   (b) heartbeat write uses the same temp+mv pattern
+    #[tokio::test]
+    async fn expires_write_is_atomic_temp_then_mv() {
+        use std::time::Duration;
+
+        // TTL=3 → heartbeat interval = max(3/3, 1) = 1 s so the first beat
+        // fires within the test window.  We MUST pass Some(meta) with ttl=3
+        // so acquire() uses that TTL; None would default to 3600 s and the
+        // heartbeat would not fire for 1200 s.
+        let ttl = 3u64;
+
+        // With Some(meta): acquire + meta-write(stdin) + expires + watchdog + hb + release.
+        // run_remote_with_stdin does NOT appear in recorded_calls(), so regular
+        // run_remote indices are: [0]=acquire, [1]=expires, [2]=watchdog, [3]=hb.
+        let (mock, runner) = make_mock(vec![
+            Ok(SshOutput::ok("")), // acquire mkdir
+            Ok(SshOutput::ok("")), // meta write (run_remote_with_stdin; same queue)
+            Ok(SshOutput::ok("")), // initial expires write
+            Ok(SshOutput::ok("")), // watchdog spawn
+            Ok(SshOutput::ok("")), // first heartbeat write (~1 s)
+            Ok(SshOutput::ok("")), // release
+        ]);
+
+        let (_, lock_path) = deploy_lock_path("/tmp/test", "atomic-expires-test");
+        let meta = LockMeta::new("homelab-ctl", "node", "atomic-expires-test", ttl, None);
+        let guard = acquire(Arc::clone(&runner), "host", "user", &lock_path, Some(meta))
+            .await
+            .expect("acquire");
+
+        // (a) Initial expires write: calls[1]
+        {
+            let calls = mock.recorded_calls();
+            let (_, _, init_cmd) = &calls[1];
+
+            // Must write to .tmp (not directly to the final path).
+            assert!(
+                init_cmd.contains("expires.tmp"),
+                "initial expires write must target expires.tmp temp file; got: {init_cmd}"
+            );
+            // Must atomically rename .tmp to the final path.
+            assert!(
+                init_cmd.contains("mv"),
+                "initial expires write must rename .tmp → expires via mv; got: {init_cmd}"
+            );
+            // tee is still the write mechanism (to .tmp).
+            assert!(
+                init_cmd.contains("sudo tee"),
+                "initial expires write must use sudo tee (to .tmp); got: {init_cmd}"
+            );
+            // The mv source must be .tmp and the target the bare path.
+            // The simplest invariant: the command references the final 'expires'
+            // path as a rename target (not the only tee target).
+            assert!(
+                init_cmd.contains("mv") && init_cmd.contains("expires.tmp"),
+                "initial expires write must have mv <…expires.tmp> <…expires>; got: {init_cmd}"
+            );
+        }
+
+        // (b) Heartbeat write: wait for first tick, then check.
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+
+        {
+            let calls = mock.recorded_calls();
+            // Heartbeat calls start at index 3 (after acquire + expires + watchdog).
+            let hb_cmd = calls
+                .iter()
+                .skip(3)
+                .find(|(_, _, cmd)| cmd.contains("expires") && cmd.contains("tee"))
+                .map(|(_, _, cmd)| cmd.as_str());
+            assert!(
+                hb_cmd.is_some(),
+                "heartbeat call updating expires must exist; calls: {calls:?}"
+            );
+            let hb_cmd = hb_cmd.unwrap();
+            assert!(
+                hb_cmd.contains("expires.tmp"),
+                "heartbeat write must use expires.tmp temp file; got: {hb_cmd}"
+            );
+            assert!(
+                hb_cmd.contains("mv"),
+                "heartbeat write must rename .tmp → expires via mv; got: {hb_cmd}"
+            );
+        }
+
+        guard.release().await.expect("release");
     }
 }

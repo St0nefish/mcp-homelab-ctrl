@@ -1594,7 +1594,15 @@ impl Deployer {
             Ok(c) => c,
             Err(e) => {
                 output::log_error(&format!("Failed to merge env files during rollback: {e}"));
-                return Err(e);
+                // Config files were already synced to the remote by sync_files_with_config
+                // above. .env has NOT been written yet, so containers are still running the
+                // previous version. Re-running rollback is safe and will complete the sync.
+                return Err(DeployError::Deployment(format!(
+                    "env merge failed during rollback: {e}; config files were already synced \
+                    to remote but .env has not been written — containers are still running the \
+                    previous version. Run `homelab-deploy rollback {} {}` to retry the rollback.",
+                    self.node, self.project
+                )));
             }
         };
 
@@ -2767,6 +2775,48 @@ mod tests {
         assert!(
             !docker_up_called,
             "docker compose up must not be called when .env write failed; calls: {all_calls:?}"
+        );
+    }
+
+    /// When sync_files_with_config succeeds but merge_env_files subsequently fails,
+    /// the error must state that config files were already synced to the remote and
+    /// instruct the operator to re-run rollback to complete the operation.
+    ///
+    /// Requires real SSH/rsync because sync_files_with_config spawns a real rsync
+    /// process that cannot be intercepted by MockSshRunner.
+    #[tokio::test]
+    #[ignore = "requires real SSH/rsync connectivity to test-host (Wave 9)"]
+    async fn git_rollback_merge_env_failure_mentions_partial_sync() {
+        let (dir, parent_sha, _head_sha) = make_rollback_repo();
+
+        let gitea = MockDeployGiteaClient {
+            sha_response: Some(parent_sha),
+            gitea_error: false,
+        };
+
+        // Make global.env a directory so env_merger::merge_env fails when it
+        // tries to read it as a file — triggered after rsync has already succeeded.
+        let global_env_path = dir.path().join("global.env");
+        std::fs::create_dir_all(&global_env_path).unwrap();
+
+        // rsync succeeds (real SSH required); merge_env_files then fails on the
+        // directory-as-file, returning before write_remote_file is attempted.
+        let (deployer, _runner) = make_git_rollback_deployer(vec![ok_resp()], dir.path());
+
+        let result = deployer.execute_git_rollback_with_client(&gitea, &[]).await;
+        assert!(
+            result.is_err(),
+            "merge_env failure after sync must propagate as Err: {result:?}"
+        );
+
+        let err_msg = result.unwrap_err().to_string();
+        assert!(
+            err_msg.contains("homelab-deploy rollback"),
+            "error must contain recovery hint after partial sync: {err_msg}"
+        );
+        assert!(
+            err_msg.contains("already synced") || err_msg.contains("config files"),
+            "error must mention that config files were already synced to remote: {err_msg}"
         );
     }
 
