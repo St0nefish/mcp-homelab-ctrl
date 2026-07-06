@@ -166,18 +166,21 @@ Validate, write, commit, and land an entry. (Also invoked internally by
 - **Args:** `summary` (string, required), `nodes` (string[], optional — validated
   against inventory), `tags` (string[], optional), `issues` (int[], optional),
   `body` (string markdown, optional), `date` (string, optional — default today).
-- **Behavior:** schema + node-name validation in `hlctl-core`; on success writes
-  the entry file and lands it in git (path per DESIGN.md §7 open question —
-  PR+auto-merge vs direct).
+- **Behavior:** schema + node-name validation in `hlctl-core`; on success syncs
+  to the remote tip, writes the entry file (high-entropy filename suffix so
+  concurrent writers never collide), commits, and **direct-pushes to the
+  changelog branch** (`master`), rebasing-and-retrying on non-fast-forward
+  (entries are additive, so concurrent adds always merge). See DESIGN.md §7.
 - **Returns:**
 
   ```json
-  { "file": "changes/2026-06-02-build-devbox.md", "landed": true,
-    "via": "pr", "pr_number": 145,
-    "url": "https://git.example.org/.../pulls/145" }
+  { "file": "changes/2026-06-02-120000-build-devbox-a1b2c3.md",
+    "landed": true, "via": "push" }
   ```
 
-- **Errors:** `schema` (with field detail), `unknown_node`.
+- **Errors:** `schema` — includes a **server-side pre-receive hook rejection**
+  (e.g. markdown validation), distinct from a retryable non-fast-forward — and
+  `unknown_node`.
 
 ---
 
@@ -273,6 +276,7 @@ Operator-set policy; all overridable.
 ## Open choices
 
 - **Tool prefix:** `homelab_*` vs bare names (MCP server already namespaces).
-- **Changelog landing:** PR+auto-merge vs direct-to-`master` (DESIGN.md §7).
+- ~~**Changelog landing:** PR+auto-merge vs direct-to-`master`~~ — **resolved:**
+  direct-push to `master` (DESIGN.md §7).
 - **Image provenance:** how `image_before/after` is determined for `up`
   (registry digest vs tag) so the diff is meaningful.

@@ -291,13 +291,23 @@ available on no-`op` hosts so paste-to-write works.
   frontmatter (`date`, `summary`, optional `nodes`/`tags`/`issues`), optional
   body. No monolithic `CHANGELOG.md`.
 - `changelog_add` validates schema + node names (logic lives in `hlctl-core`,
-  shared by the CLI and the MCP), writes the entry, commits, and **pushes to
-  git** — append-only and git-tracked, so a bad entry is revertible rather than
-  gate-reviewed.
-- Needs a **scoped git credential** on the alpha MCP host to push.
-- **Open:** write path — reuse branch → PR → auto-merge (respects branch
-  protection, ~45s to land) vs direct-to-`master` with a scoped bot key
-  (simpler, requires loosening protection for the bot). Leaning PR+auto-merge.
+  shared by the CLI and the MCP), then **direct-pushes** the entry to the
+  changelog branch (`HL_CHANGELOG_BRANCH`, default `master`) — append-only and
+  git-tracked, so a bad entry is revertible rather than gate-reviewed. The
+  changelog repo enforces correctness with a **server-side pre-receive hook**
+  (markdown validation); a hook rejection surfaces to the caller as a schema
+  error (distinguished from a retryable non-fast-forward).
+- **Resolved (was: PR+auto-merge vs direct):** **direct-push to `master`.**
+  Entries are file-per-entry and purely additive, so concurrent writers never
+  conflict on content. The flow syncs to the remote tip (`fetch` +
+  `reset --hard origin/<base>`, which also self-heals an orphan commit from a
+  crashed run), computes a filename with a high-entropy suffix (so same-second /
+  same-slug entries from different writers get distinct paths), writes, commits,
+  and pushes with a **rebase-and-retry** on non-fast-forward — so concurrent
+  additive entries always merge.
+- Needs only **push access** to the changelog repo on the alpha MCP host — a
+  git push credential (deploy key or push token), **not** a Gitea API token (the
+  PR/auto-merge path was dropped).
 
 ---
 
@@ -344,8 +354,8 @@ Scoped to `homelab-ctl`. (Dev-host/transport decisions live in the `devbox` doc.
 
 - Tool inventory drafted in [`TOOLS.md`](TOOLS.md); remaining per-tool choices
   tracked in its "Open choices" section.
-- Changelog write path: PR+auto-merge vs direct + scoped bot key.
-- Scoped git credential for the MCP host (Gitea user key vs deploy keys).
+- ~~Changelog write path: PR+auto-merge vs direct + scoped bot key.~~ —
+  **resolved:** direct-push to `master` with a push credential (§7).
 - Transport specifics: SSE vs streamable HTTP; internal hostname; TLS wiring.
 - 1Password auto-lock timeout value (~10 min) and whether to enforce as policy.
 - Whether to ship the read/write endpoint split as polish or skip it.
