@@ -46,14 +46,12 @@ use rmcp::{
 use hlctl_core::{
     HlError,
     changelog::{
-        ChangelogAddParams, ChangelogFilter, changelog_land, changelog_list, changelog_show,
-        changelog_stage,
+        ChangelogAddParams, ChangelogFilter, changelog_add, changelog_list, changelog_show,
     },
     compose_read::{ComposeTarget, compose_read},
     config::Config,
     discovery,
     git::GitRepo,
-    gitea::HttpGiteaClient,
     inventory::Inventory,
     logs::logs,
     ssh::{OpenSshRunner, SshRunner},
@@ -800,69 +798,45 @@ impl HomelabServer {
         };
 
         // ---- Step 5c: synchronous changelog (non-fatal on failure) ----
+        //
+        // The entire changelog_add (checkout/pull/commit/push) runs under the
+        // write guard because it mutates the local working tree.  Concurrent
+        // changelog operations on the same checkout would corrupt each other.
         let op_str = op_str(&p.operation);
         let changelog_result: Value = if let Some(ref reason) = p.reason {
             if !reason.trim().is_empty() {
-                match self.cfg.require_gitea() {
-                    Ok(gitea_cfg) => match HttpGiteaClient::new(gitea_cfg.clone()) {
-                        Ok(gitea_client) => {
-                            // Take write guard, stage the changelog entry, then drop it
-                            // before the network-bound PR-land call.
-                            let staged_result = {
-                                let _guard = self.data_guard.write().await;
-                                let inv = match Inventory::load(&self.cfg.inventory_path()) {
-                                    Ok(i) => i,
-                                    Err(e) => {
-                                        warn!("changelog: failed to load inventory: {}", e);
-                                        return Json(ToolOutput::ok(build_compose_success(
-                                            op_str,
-                                            &p.service,
-                                            &target_node,
-                                            &result,
-                                            &window_expires_at,
-                                            json!({"logged": false, "error": e.to_string()}),
-                                        )));
-                                    }
-                                };
-                                let git = GitRepo::new(&self.cfg.data_root);
-                                let cl_params = ChangelogAddParams {
-                                    summary: reason.clone(),
-                                    nodes: vec![target_node.clone()],
-                                    tags: vec!["docker".to_string(), op_str.to_string()],
-                                    issues: vec![],
-                                    body: None,
-                                    date: None,
-                                };
-                                changelog_stage(&self.cfg, &inv, &git, cl_params).await
-                                // write guard dropped here
-                            };
-
-                            match staged_result {
-                                Ok(staged) => match changelog_land(&gitea_client, staged).await {
-                                    Ok(add_result) => {
-                                        json!({
-                                            "logged": true,
-                                            "file": add_result.file,
-                                            "url": add_result.url,
-                                        })
-                                    }
-                                    Err(e) => {
-                                        warn!("changelog: land failed: {}", e);
-                                        json!({"logged": false, "error": e.to_string()})
-                                    }
-                                },
-                                Err(e) => {
-                                    warn!("changelog: stage failed: {}", e);
-                                    json!({"logged": false, "error": e.to_string()})
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            warn!("changelog: gitea client init failed: {}", e);
-                            json!({"logged": false, "error": e.to_string()})
-                        }
-                    },
-                    Err(_) => json!({"logged": false, "reason": "not configured"}),
+                let _guard = self.data_guard.write().await;
+                let inv = match Inventory::load(&self.cfg.inventory_path()) {
+                    Ok(i) => i,
+                    Err(e) => {
+                        warn!("changelog: failed to load inventory: {}", e);
+                        return Json(ToolOutput::ok(build_compose_success(
+                            op_str,
+                            &p.service,
+                            &target_node,
+                            &result,
+                            &window_expires_at,
+                            json!({"logged": false, "error": e.to_string()}),
+                        )));
+                    }
+                };
+                let git = GitRepo::new(&self.cfg.data_root);
+                let cl_params = ChangelogAddParams {
+                    summary: reason.clone(),
+                    nodes: vec![target_node.clone()],
+                    tags: vec!["docker".to_string(), op_str.to_string()],
+                    issues: vec![],
+                    body: None,
+                    date: None,
+                };
+                match changelog_add(&self.cfg, &inv, &git, cl_params).await {
+                    Ok(add_result) => {
+                        json!({"logged": true, "file": add_result.file})
+                    }
+                    Err(e) => {
+                        warn!("changelog: add failed: {}", e);
+                        json!({"logged": false, "error": e.to_string()})
+                    }
                 }
             } else {
                 json!({"logged": false, "reason": "no reason"})
@@ -883,8 +857,8 @@ impl HomelabServer {
 
     #[tool(
         name = "homelab_changelog_add",
-        description = "Write and land a new changelog entry via a Gitea PR. Requires GITEA_* env vars \
-                       and an OTP code from HOMELAB_MCP_OTP_SECRET (this tool performs a git write operation)."
+        description = "Write and land a new changelog entry via direct push to the changelog branch. \
+                       Requires an OTP code from HOMELAB_MCP_OTP_SECRET (this tool performs a git write operation)."
     )]
     async fn homelab_changelog_add(
         &self,
@@ -893,8 +867,8 @@ impl HomelabServer {
     ) -> Json<ToolOutput> {
         // ---- OTP gate (mirrors homelab_compose) ----
         //
-        // changelog_add performs git checkout/commit/push + Gitea PR, so it is
-        // a write operation that MUST be OTP-gated (finding 2.5).
+        // changelog_add performs git checkout/commit/push, so it is a write
+        // operation that MUST be OTP-gated (finding 2.5).
         let gate = match &self.otp {
             Some(g) => g.clone(),
             None => return Json(ToolOutput::err(&HlError::WriteLocked)),
@@ -913,49 +887,25 @@ impl HomelabServer {
             return Json(ToolOutput::err(&e));
         }
 
-        // `require_gitea` and `HttpGiteaClient::new` read only config — they do
-        // not touch the working tree, so they run outside the guard.
-        let gitea_cfg = match self.cfg.require_gitea() {
-            Ok(g) => g.clone(),
+        // WRITE guard: the entire direct-push operation (checkout/pull/commit/push)
+        // mutates the local working tree and must run under the write lock.
+        // Concurrent changelog_add calls on the same checkout would corrupt each other.
+        let _guard = self.data_guard.write().await;
+        let inv = match Inventory::load(&self.cfg.inventory_path()) {
+            Ok(i) => i,
             Err(e) => return Json(ToolOutput::err(&e)),
         };
-        let gitea_client = match HttpGiteaClient::new(gitea_cfg) {
-            Ok(c) => c,
-            Err(e) => {
-                return Json(ToolOutput::ok(json!({
-                    "error": "gitea",
-                    "message": e.to_string(),
-                })));
-            }
+        let git = GitRepo::new(&self.cfg.data_root);
+        let params = ChangelogAddParams {
+            summary: p.summary,
+            nodes: p.nodes,
+            tags: p.tags,
+            issues: p.issues,
+            body: p.body,
+            date: p.date,
         };
 
-        // WRITE guard: scoped to the working-tree mutation only
-        // (`Inventory::load` reads `data_root`; `changelog_stage` checkouts /
-        // commits / pushes).  The guard is released as soon as `changelog_stage`
-        // returns the `StagedChangelog`, so the subsequent Gitea PR network
-        // round-trip (`changelog_land`) does not stall other queued ops.
-        let staged = {
-            let _guard = self.data_guard.write().await;
-            let inv = match Inventory::load(&self.cfg.inventory_path()) {
-                Ok(i) => i,
-                Err(e) => return Json(ToolOutput::err(&e)),
-            };
-            let git = GitRepo::new(&self.cfg.data_root);
-            let params = ChangelogAddParams {
-                summary: p.summary,
-                nodes: p.nodes,
-                tags: p.tags,
-                issues: p.issues,
-                body: p.body,
-                date: p.date,
-            };
-            match changelog_stage(&self.cfg, &inv, &git, params).await {
-                Ok(s) => s,
-                Err(e) => return Json(ToolOutput::err(&e)),
-            }
-        }; // _guard dropped here — PR landing is lock-free
-
-        match changelog_land(&gitea_client, staged).await {
+        match changelog_add(&self.cfg, &inv, &git, params).await {
             Ok(v) => {
                 // Record the write so the idle window slides correctly.
                 gate.record_write(&session_id);

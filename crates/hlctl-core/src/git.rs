@@ -9,6 +9,62 @@ use std::path::PathBuf;
 use crate::error::{HlError, Result};
 
 // ---------------------------------------------------------------------------
+// Push failure classification
+// ---------------------------------------------------------------------------
+
+/// Classification of a git push failure for the direct-push changelog landing.
+#[derive(Debug, PartialEq, Eq)]
+pub enum PushFailureKind {
+    /// The remote rejected the push via a pre-receive hook.  This is a
+    /// **permanent** server-side decision (e.g. markdown schema validation) —
+    /// do NOT retry.
+    HookRejected,
+    /// The remote has newer commits that were not in the local branch when the
+    /// push was attempted (a concurrent push landed first).  **Retryable** via
+    /// `git pull --rebase`.
+    NonFastForward,
+    /// Some other push error (network failure, auth, etc.).
+    Other,
+}
+
+/// Classify the stderr produced by a failing `git push` into a
+/// [`PushFailureKind`].
+///
+/// # Pattern rationale
+/// - **Hook rejection**: git appends `(pre-receive hook declined)` to the
+///   `[remote rejected]` line, and sometimes prints the hook's own output
+///   under a `remote:` prefix.  Both substrings are matched.
+/// - **Non-fast-forward**: git prints `[rejected]` (not `[remote rejected]`)
+///   with `(fetch first)` or `(non-fast-forward)` when the remote simply has
+///   newer commits.  Hint text also mentions "updates were rejected".
+pub fn classify_push_stderr(stderr: &str) -> PushFailureKind {
+    let lower = stderr.to_ascii_lowercase();
+
+    // Pre-receive hook — permanent.  Checked first: "pre-receive hook declined"
+    // is unambiguous regardless of the "[remote rejected]" prefix.
+    if lower.contains("pre-receive hook declined") || lower.contains("pre-receive hook") {
+        return PushFailureKind::HookRejected;
+    }
+
+    // "[remote rejected]" without NFF indicators = server policy / hook.
+    // Note: "[rejected]" (without "remote") is the NFF form; "[remote rejected]"
+    // is the hook/policy form.
+    if lower.contains("[remote rejected]") {
+        return PushFailureKind::HookRejected;
+    }
+
+    // Non-fast-forward — retryable.
+    if lower.contains("fetch first")
+        || lower.contains("non-fast-forward")
+        || lower.contains("updates were rejected")
+    {
+        return PushFailureKind::NonFastForward;
+    }
+
+    PushFailureKind::Other
+}
+
+// ---------------------------------------------------------------------------
 // CE-4: Git argument injection guard
 // ---------------------------------------------------------------------------
 
@@ -94,6 +150,38 @@ impl GitRepo {
     /// `git pull --ff-only` — fast-forward the current branch from remote.
     pub async fn pull(&self) -> Result<()> {
         self.run_git(&["pull", "--ff-only"]).await?;
+        Ok(())
+    }
+
+    /// `git pull --rebase` — rebase the current branch on top of the remote.
+    ///
+    /// Used by the changelog direct-push retry path when a concurrent push
+    /// lands first (non-fast-forward).
+    pub async fn pull_rebase(&self) -> Result<()> {
+        self.run_git(&["pull", "--rebase"]).await?;
+        Ok(())
+    }
+
+    /// `git fetch origin <branch>` — fetch the named branch from origin.
+    ///
+    /// `branch` is validated by [`validate_git_ref`] to reject flag injection.
+    /// Used before `reset_hard origin/<branch>` to ensure the local FETCH_HEAD
+    /// and remote-tracking refs are up-to-date before the hard reset.
+    pub async fn fetch(&self, branch: &str) -> Result<()> {
+        validate_git_ref(branch)?;
+        self.run_git(&["fetch", "origin", branch]).await?;
+        Ok(())
+    }
+
+    /// `git reset --hard <refspec>` — hard-reset the working tree and index to
+    /// `refspec`.
+    ///
+    /// `refspec` is validated by [`validate_git_ref`] to reject flag injection.
+    /// Used as a rollback when a changelog push fails terminally to ensure the
+    /// checkout is not left with an unpushed commit ahead of origin.
+    pub async fn reset_hard(&self, refspec: &str) -> Result<()> {
+        validate_git_ref(refspec)?;
+        self.run_git(&["reset", "--hard", refspec]).await?;
         Ok(())
     }
 
@@ -412,5 +500,185 @@ mod tests {
             result.is_err(),
             "checkout_new_branch(\"--orphan\") must return Err; got Ok"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // classify_push_stderr tests
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn classify_push_pre_receive_hook_declined() {
+        let stderr = "To file:///repo.git\n ! [remote rejected] master -> master (pre-receive hook declined)\nerror: failed to push some refs";
+        assert_eq!(
+            classify_push_stderr(stderr),
+            PushFailureKind::HookRejected,
+            "should classify pre-receive hook as HookRejected"
+        );
+    }
+
+    #[test]
+    fn classify_push_remote_rejected_without_nff() {
+        let stderr = "To file:///repo.git\n ! [remote rejected] master -> master (deny push)\nerror: failed to push some refs";
+        assert_eq!(classify_push_stderr(stderr), PushFailureKind::HookRejected);
+    }
+
+    #[test]
+    fn classify_push_non_fast_forward_fetch_first() {
+        let stderr = "To file:///repo.git\n ! [rejected]        master -> master (fetch first)\nerror: failed to push some refs\nhint: Updates were rejected";
+        assert_eq!(
+            classify_push_stderr(stderr),
+            PushFailureKind::NonFastForward,
+            "should classify fetch-first as NonFastForward"
+        );
+    }
+
+    #[test]
+    fn classify_push_non_fast_forward_explicit() {
+        let stderr = "To file:///repo.git\n ! [rejected]        master -> master (non-fast-forward)\nerror: failed to push some refs";
+        assert_eq!(
+            classify_push_stderr(stderr),
+            PushFailureKind::NonFastForward
+        );
+    }
+
+    #[test]
+    fn classify_push_updates_were_rejected() {
+        let stderr = "error: failed to push some refs\nhint: Updates were rejected because the remote contains work";
+        assert_eq!(
+            classify_push_stderr(stderr),
+            PushFailureKind::NonFastForward
+        );
+    }
+
+    #[test]
+    fn classify_push_other_error() {
+        let stderr = "fatal: unable to access 'https://git.example.com/': Could not resolve host: git.example.com";
+        // Network error — classified as Other (not retried via rebase).
+        assert_eq!(classify_push_stderr(stderr), PushFailureKind::Other);
+    }
+
+    #[test]
+    fn classify_push_case_insensitive() {
+        // Classification should be case-insensitive.
+        let stderr = "REMOTE REJECTED: PRE-RECEIVE HOOK DECLINED";
+        assert_eq!(classify_push_stderr(stderr), PushFailureKind::HookRejected);
+    }
+
+    // -----------------------------------------------------------------------
+    // reset_hard tests
+    // -----------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn reset_hard_removes_committed_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        init_repo(tmp.path());
+        let repo = GitRepo::new(tmp.path());
+
+        // Record HEAD before our new commit.
+        let original_head = repo
+            .run_git(&["rev-parse", "HEAD"])
+            .await
+            .expect("rev-parse HEAD");
+
+        // Commit a new file.
+        let new_file = tmp.path().join("new.md");
+        std::fs::write(&new_file, "content").unwrap();
+        repo.add("new.md").await.expect("add");
+        repo.commit("add new.md").await.expect("commit");
+
+        assert!(new_file.exists(), "file should exist after commit");
+
+        // Reset back to the original HEAD.
+        repo.reset_hard(&original_head)
+            .await
+            .expect("reset_hard should succeed");
+
+        // The committed file must have been removed from the working tree.
+        assert!(
+            !new_file.exists(),
+            "file should be gone after reset_hard to pre-commit HEAD"
+        );
+    }
+
+    #[tokio::test]
+    async fn reset_hard_rejects_flag_injection() {
+        let tmp = tempfile::tempdir().unwrap();
+        init_repo(tmp.path());
+        let repo = GitRepo::new(tmp.path());
+
+        let result = repo.reset_hard("--hard").await;
+        assert!(
+            result.is_err(),
+            "reset_hard(\"--hard\") must reject flag injection"
+        );
+        match result.unwrap_err() {
+            HlError::InvalidInput { .. } => {}
+            other => panic!("expected InvalidInput, got: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn fetch_updates_remote_tracking_ref() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bare = tmp.path().join("bare.git");
+        let work = tmp.path().join("work");
+        let other = tmp.path().join("other");
+
+        std::fs::create_dir_all(&bare).unwrap();
+        git_sync(&bare, &["init", "--bare"]);
+        git_sync(tmp.path(), &["clone", bare.to_str().unwrap(), "work"]);
+        git_sync(&work, &["config", "user.email", "test@example.com"]);
+        git_sync(&work, &["config", "user.name", "Test User"]);
+        std::fs::write(work.join("README.md"), "hello").unwrap();
+        git_sync(&work, &["add", "README.md"]);
+        git_sync(&work, &["commit", "-m", "init"]);
+        git_sync(&work, &["push", "-u", "origin", "master"]);
+
+        // A second clone pushes a new commit.
+        git_sync(tmp.path(), &["clone", bare.to_str().unwrap(), "other"]);
+        git_sync(&other, &["config", "user.email", "other@example.com"]);
+        git_sync(&other, &["config", "user.name", "Other"]);
+        std::fs::write(other.join("new.txt"), "new").unwrap();
+        git_sync(&other, &["add", "new.txt"]);
+        git_sync(&other, &["commit", "-m", "other: add new.txt"]);
+        git_sync(&other, &["push", "origin", "master"]);
+
+        // work's remote-tracking ref is stale; fetch should update it.
+        let repo = GitRepo::new(&work);
+        repo.fetch("master").await.expect("fetch should succeed");
+
+        // After fetch, origin/master in work should include the new commit.
+        let log = std::process::Command::new("git")
+            .args([
+                "-C",
+                work.to_str().unwrap(),
+                "log",
+                "--oneline",
+                "origin/master",
+            ])
+            .output()
+            .unwrap();
+        let log_str = String::from_utf8_lossy(&log.stdout);
+        assert!(
+            log_str.contains("other: add new.txt"),
+            "origin/master should include the new commit after fetch: {log_str}"
+        );
+    }
+
+    #[tokio::test]
+    async fn fetch_rejects_flag_injection() {
+        let tmp = tempfile::tempdir().unwrap();
+        init_repo(tmp.path());
+        let repo = GitRepo::new(tmp.path());
+
+        let result = repo.fetch("--all").await;
+        assert!(
+            result.is_err(),
+            "fetch(\"--all\") must reject flag injection"
+        );
+        match result.unwrap_err() {
+            HlError::InvalidInput { .. } => {}
+            other => panic!("expected InvalidInput, got: {other:?}"),
+        }
     }
 }

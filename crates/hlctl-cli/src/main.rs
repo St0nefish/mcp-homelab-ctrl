@@ -29,7 +29,6 @@ use hlctl_core::compose_read::{ComposeTarget as CoreComposeTarget, compose_read}
 use hlctl_core::config::Config;
 use hlctl_core::discovery;
 use hlctl_core::git::GitRepo;
-use hlctl_core::gitea::HttpGiteaClient;
 use hlctl_core::inventory::Inventory;
 use hlctl_core::logs::logs;
 use hlctl_core::ssh::OpenSshRunner;
@@ -232,7 +231,7 @@ enum ChangelogCmd {
     /// Validate all entries in changes/.
     Validate,
 
-    /// Write and land a new changelog entry via Gitea PR.
+    /// Write and land a new changelog entry via direct push to the changelog branch.
     #[command(group = ArgGroup::new("body_src").multiple(false))]
     Add {
         /// One-line summary.
@@ -405,14 +404,6 @@ async fn main() -> Result<()> {
                 body_file,
                 date,
             } => {
-                // Require Gitea config before doing any work.
-                let gitea_cfg = cfg.require_gitea().map_err(|e| {
-                    anyhow!(
-                        "{e}\n\nChangelog `add` requires GITEA_URL, GITEA_OWNER, GITEA_REPO, \
-                         and GITEA_TOKEN to be set in the environment."
-                    )
-                })?;
-
                 let body_text = match (body, body_file) {
                     (Some(b), _) => Some(b),
                     (_, Some(path)) => {
@@ -424,8 +415,6 @@ async fn main() -> Result<()> {
                 };
 
                 let git = GitRepo::new(&cfg.data_root);
-                let gitea_client = HttpGiteaClient::new(gitea_cfg.clone())
-                    .map_err(|e| anyhow!("failed to build Gitea client: {e}"))?;
 
                 let params = ChangelogAddParams {
                     summary,
@@ -436,7 +425,7 @@ async fn main() -> Result<()> {
                     date,
                 };
 
-                let result = changelog_add(&cfg, &inv, &git, &gitea_client, params).await?;
+                let result = changelog_add(&cfg, &inv, &git, params).await?;
                 emit(out, &result);
             }
         },

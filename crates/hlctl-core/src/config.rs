@@ -20,16 +20,11 @@
 //! | `SSH_MAX_CHANNELS_PER_HOST` | `8` | Max concurrent channels per host (stay below sshd `MaxSessions`) |
 //! | `SSH_STRICT_HOST_CHECKING` | `false` | `true` → strict; `false` → accept-new (DESIGN §9) |
 //! | `SSH_PORT` | _(none)_ | Global SSH port override; absent → ssh default (22) |
-//! | `GITEA_URL` | _(none)_ | All four must be set or none |
-//! | `GITEA_OWNER` | _(none)_ | |
-//! | `GITEA_REPO` | _(none)_ | |
-//! | `GITEA_TOKEN` | _(none)_ | |
-//! | `GITEA_CHANGELOG_BRANCH` | `master` | Only used when Gitea vars are set |
+//! | `HL_CHANGELOG_BRANCH` | `master` | Base branch for direct-push changelog landing |
 
 use std::path::PathBuf;
 
 use crate::error::{HlError, Result};
-use crate::gitea::GiteaConfig;
 use crate::ssh::SshOpts;
 
 // ---------------------------------------------------------------------------
@@ -66,9 +61,9 @@ pub struct Config {
     /// Global SSH port override (`SSH_PORT`).  `None` uses the ssh default (22).
     /// Applies to ALL nodes — there is no per-node port today.
     pub ssh_port: Option<u16>,
-    /// Gitea coordinates for changelog PR landing.  `None` when `GITEA_*`
-    /// environment variables are absent (read-only CLI use).
-    pub gitea: Option<GiteaConfig>,
+    /// Base branch for direct-push changelog landing (default `"master"`).
+    /// Set via `HL_CHANGELOG_BRANCH`.
+    pub changelog_branch: String,
 }
 
 impl Config {
@@ -90,7 +85,7 @@ impl Config {
             // DESIGN §9: accept-new by default.
             strict_host_checking: false,
             ssh_port: None,
-            gitea: None,
+            changelog_branch: "master".to_string(),
         }
     }
 
@@ -156,8 +151,8 @@ impl Config {
         // ── ssh_port ──────────────────────────────────────────────────────────
         let ssh_port = parse_u16_opt(get("SSH_PORT"), "SSH_PORT")?;
 
-        // ── Gitea ─────────────────────────────────────────────────────────────
-        let gitea = build_gitea_config(&get)?;
+        // ── changelog_branch ──────────────────────────────────────────────────
+        let changelog_branch = get("HL_CHANGELOG_BRANCH").unwrap_or_else(|| "master".to_string());
 
         Ok(Self {
             data_root,
@@ -171,7 +166,7 @@ impl Config {
             max_channels_per_host,
             strict_host_checking,
             ssh_port,
-            gitea,
+            changelog_branch,
         })
     }
 
@@ -207,19 +202,6 @@ impl Config {
             max_channels_per_host: self.max_channels_per_host,
         }
     }
-
-    // ── Gitea helpers ─────────────────────────────────────────────────────────
-
-    /// Return a reference to the [`GiteaConfig`] or an error if Gitea
-    /// coordinates were not provided.
-    ///
-    /// Used by the changelog write path to enforce that `GITEA_*` variables
-    /// are set before attempting to land a PR.
-    pub fn require_gitea(&self) -> Result<&GiteaConfig> {
-        self.gitea.as_ref().ok_or_else(|| {
-            HlError::Config("changelog landing requires GITEA_* configuration".to_string())
-        })
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -249,43 +231,6 @@ fn parse_u16_opt(value: Option<String>, name: &str) -> Result<Option<u16>> {
                 "invalid value for {name}: {s:?} (expected a port number 1–65535)"
             ))
         }),
-    }
-}
-
-/// Construct the optional [`GiteaConfig`] from the env getter.
-///
-/// Returns:
-/// - `Ok(None)` — none of the four required vars are set.
-/// - `Ok(Some(_))` — all four are set.
-/// - `Err(HlError::Config)` — some but not all of the four required vars are
-///   set.
-fn build_gitea_config(get: &impl Fn(&str) -> Option<String>) -> Result<Option<GiteaConfig>> {
-    let url = get("GITEA_URL");
-    let owner = get("GITEA_OWNER");
-    let repo = get("GITEA_REPO");
-    let token = get("GITEA_TOKEN");
-
-    let present_count = [&url, &owner, &repo, &token]
-        .iter()
-        .filter(|v| v.is_some())
-        .count();
-
-    match present_count {
-        0 => Ok(None),
-        4 => {
-            let changelog_branch =
-                get("GITEA_CHANGELOG_BRANCH").unwrap_or_else(|| "master".to_string());
-            Ok(Some(GiteaConfig {
-                base_url: url.unwrap(),
-                owner: owner.unwrap(),
-                repo: repo.unwrap(),
-                token: token.unwrap(),
-                changelog_branch,
-            }))
-        }
-        _ => Err(HlError::Config(
-            "partial GITEA_* config: set all of GITEA_URL/OWNER/REPO/TOKEN or none".to_string(),
-        )),
     }
 }
 
@@ -326,9 +271,9 @@ mod tests {
     }
 
     #[test]
-    fn with_data_root_gitea_is_none() {
+    fn with_data_root_changelog_branch_default_master() {
         let cfg = Config::with_data_root("/srv/homelab-admin");
-        assert!(cfg.gitea.is_none());
+        assert_eq!(cfg.changelog_branch, "master");
     }
 
     #[test]
@@ -377,67 +322,29 @@ mod tests {
         assert_eq!(cfg.server_alive_interval, 15);
         assert_eq!(cfg.server_alive_count_max, 3);
         assert_eq!(cfg.control_persist, 60);
-        assert!(cfg.gitea.is_none());
+        assert_eq!(cfg.changelog_branch, "master");
     }
 
-    // ── from_getter — all GITEA_* set ────────────────────────────────────────
+    // ── HL_CHANGELOG_BRANCH ───────────────────────────────────────────────────
 
     #[test]
-    fn from_getter_all_gitea_some() {
+    fn from_getter_hl_changelog_branch_default_master() {
+        let map = HashMap::from([("HL_DATA_REPO", "/data/homelab-admin")]);
+        let cfg = Config::from_getter(map_getter(map)).expect("should succeed");
+        assert_eq!(
+            cfg.changelog_branch, "master",
+            "HL_CHANGELOG_BRANCH must default to 'master'"
+        );
+    }
+
+    #[test]
+    fn from_getter_hl_changelog_branch_honored_when_set() {
         let map = HashMap::from([
             ("HL_DATA_REPO", "/data/homelab-admin"),
-            ("GITEA_URL", "https://git.example.com"),
-            ("GITEA_OWNER", "stonefish"),
-            ("GITEA_REPO", "homelab-admin"),
-            ("GITEA_TOKEN", "tok123"),
+            ("HL_CHANGELOG_BRANCH", "production"),
         ]);
         let cfg = Config::from_getter(map_getter(map)).expect("should succeed");
-        assert!(cfg.gitea.is_some());
-    }
-
-    #[test]
-    fn from_getter_gitea_changelog_branch_default_master() {
-        let map = HashMap::from([
-            ("HL_DATA_REPO", "/data/homelab-admin"),
-            ("GITEA_URL", "https://git.example.com"),
-            ("GITEA_OWNER", "stonefish"),
-            ("GITEA_REPO", "homelab-admin"),
-            ("GITEA_TOKEN", "tok123"),
-        ]);
-        let cfg = Config::from_getter(map_getter(map)).expect("should succeed");
-        assert_eq!(cfg.gitea.unwrap().changelog_branch, "master");
-    }
-
-    #[test]
-    fn from_getter_gitea_changelog_branch_honored_when_set() {
-        let map = HashMap::from([
-            ("HL_DATA_REPO", "/data/homelab-admin"),
-            ("GITEA_URL", "https://git.example.com"),
-            ("GITEA_OWNER", "stonefish"),
-            ("GITEA_REPO", "homelab-admin"),
-            ("GITEA_TOKEN", "tok123"),
-            ("GITEA_CHANGELOG_BRANCH", "production"),
-        ]);
-        let cfg = Config::from_getter(map_getter(map)).expect("should succeed");
-        assert_eq!(cfg.gitea.unwrap().changelog_branch, "production");
-    }
-
-    // ── from_getter — partial GITEA_* ─────────────────────────────────────────
-
-    #[test]
-    fn from_getter_partial_gitea_returns_err() {
-        let map = HashMap::from([
-            ("HL_DATA_REPO", "/data/homelab-admin"),
-            ("GITEA_URL", "https://git.example.com"),
-            // GITEA_OWNER, GITEA_REPO, GITEA_TOKEN intentionally absent
-        ]);
-        let err = Config::from_getter(map_getter(map)).expect_err("should fail");
-        match err {
-            HlError::Config(msg) => {
-                assert!(msg.contains("partial GITEA_*"), "unexpected message: {msg}")
-            }
-            other => panic!("expected HlError::Config, got {other:?}"),
-        }
+        assert_eq!(cfg.changelog_branch, "production");
     }
 
     // ── from_getter — no HL_DATA_REPO but HOME set ────────────────────────────
@@ -480,34 +387,6 @@ mod tests {
             HlError::Config(msg) => {
                 assert!(msg.contains("LOG_TAIL_MAX"), "unexpected message: {msg}")
             }
-            other => panic!("expected HlError::Config, got {other:?}"),
-        }
-    }
-
-    // ── require_gitea ─────────────────────────────────────────────────────────
-
-    #[test]
-    fn require_gitea_ok_when_set() {
-        let map = HashMap::from([
-            ("HL_DATA_REPO", "/data/homelab-admin"),
-            ("GITEA_URL", "https://git.example.com"),
-            ("GITEA_OWNER", "stonefish"),
-            ("GITEA_REPO", "homelab-admin"),
-            ("GITEA_TOKEN", "tok123"),
-        ]);
-        let cfg = Config::from_getter(map_getter(map)).expect("should succeed");
-        assert!(cfg.require_gitea().is_ok());
-    }
-
-    #[test]
-    fn require_gitea_err_when_absent() {
-        let cfg = Config::with_data_root("/data/homelab-admin");
-        let err = cfg.require_gitea().expect_err("should fail");
-        match err {
-            HlError::Config(msg) => assert!(
-                msg.contains("changelog landing requires GITEA_*"),
-                "unexpected message: {msg}"
-            ),
             other => panic!("expected HlError::Config, got {other:?}"),
         }
     }

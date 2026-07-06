@@ -15,12 +15,13 @@ async-trait   = { workspace = true }
 serde_yaml_ng = { workspace = true }
 indexmap      = { workspace = true }
 shlex         = { workspace = true }
-reqwest       = { workspace = true }
 chrono        = { workspace = true }
 regex         = { workspace = true }
 futures       = { workspace = true }
 tracing       = { workspace = true }
 openssh       = { workspace = true }
+sha2          = { workspace = true }
+hex           = { workspace = true }
 
 [dev-dependencies]
 hlctl-test-harness = { path = "../hlctl-test-harness" }
