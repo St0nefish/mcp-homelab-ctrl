@@ -8,8 +8,8 @@
     "paths": [
       {
         "path": "/tmp/test-deploy/dir-basic",
-        "owner": "deploy",
-        "group": "deploy"
+        "owner": "deployer",
+        "group": "deployer"
       }
     ]
   },

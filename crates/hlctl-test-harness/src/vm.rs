@@ -26,7 +26,7 @@ use crate::ssh;
 pub struct VmNode {
     /// Hostname or IP of the guest (value of `VM_GUEST_ADDR`).
     pub host: String,
-    /// SSH login user inside the VM (value of `VM_GUEST_USER`, default `deploy`).
+    /// SSH login user inside the VM (value of `VM_GUEST_USER`, default `deployer`).
     pub user: String,
     /// SSH port on the guest (value of `VM_GUEST_PORT`).
     pub port: u16,
@@ -64,7 +64,7 @@ pub fn vm_node() -> &'static VmNode {
             .expect("VM_GUEST_PORT not set")
             .parse()
             .expect("VM_GUEST_PORT is not a valid port number");
-        let user = std::env::var("VM_GUEST_USER").unwrap_or_else(|_| "deploy".to_string());
+        let user = std::env::var("VM_GUEST_USER").unwrap_or_else(|_| "deployer".to_string());
         let ssh_key_path =
             PathBuf::from(std::env::var("VM_GUEST_SSH_KEY").expect("VM_GUEST_SSH_KEY not set"));
 

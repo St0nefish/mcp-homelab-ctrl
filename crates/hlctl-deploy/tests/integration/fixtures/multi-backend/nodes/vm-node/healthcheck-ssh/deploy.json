@@ -8,13 +8,13 @@
     "paths": [
       {
         "path": "/tmp/test-deploy/healthcheck-ssh",
-        "owner": "deploy",
-        "group": "deploy"
+        "owner": "deployer",
+        "group": "deployer"
       },
       {
         "path": "/tmp/test-deploy/healthcheck-ssh/data",
-        "owner": "deploy",
-        "group": "deploy"
+        "owner": "deployer",
+        "group": "deployer"
       }
     ]
   },

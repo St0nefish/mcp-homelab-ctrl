@@ -8,8 +8,8 @@
     "subvolumes": [
       {
         "path": "/testbtrfs/btrfs-webapp-rollback",
-        "owner": "deploy",
-        "group": "deploy"
+        "owner": "deployer",
+        "group": "deployer"
       }
     ],
     "snapshots": {

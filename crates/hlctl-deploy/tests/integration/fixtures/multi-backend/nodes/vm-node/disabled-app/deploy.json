@@ -7,8 +7,8 @@
     "paths": [
       {
         "path": "/tmp/test-deploy/disabled-app",
-        "owner": "deploy",
-        "group": "deploy"
+        "owner": "deployer",
+        "group": "deployer"
       }
     ]
   }

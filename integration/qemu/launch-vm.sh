@@ -222,7 +222,7 @@ QEMU_ARGS+=(
 )
 
 echo "==> Booting VM..."
-echo "    SSH (localhost): ssh -i ${SSH_PRIVATE_KEY} -p ${VM_GUEST_PORT} deploy@localhost"
+echo "    SSH (localhost): ssh -i ${SSH_PRIVATE_KEY} -p ${VM_GUEST_PORT} deployer@localhost"
 
 case "$MODE" in
   foreground)
@@ -237,7 +237,7 @@ case "$MODE" in
     "${SCRIPT_DIR}/wait-for-ssh.sh" --port "$VM_GUEST_PORT" --key "$SSH_PRIVATE_KEY"
     echo ""
     echo "VM is ready. Connect with:"
-    echo "  ssh -i ${SSH_PRIVATE_KEY} -o StrictHostKeyChecking=no -p ${VM_GUEST_PORT} deploy@localhost"
+    echo "  ssh -i ${SSH_PRIVATE_KEY} -o StrictHostKeyChecking=no -p ${VM_GUEST_PORT} deployer@localhost"
     echo ""
     echo "Stop VM with:"
     echo "  kill $(cat "$PID_FILE")"
@@ -252,7 +252,7 @@ case "$MODE" in
       -o StrictHostKeyChecking=no \
       -o UserKnownHostsFile=/dev/null \
       -p "$VM_GUEST_PORT" \
-      deploy@localhost
+      deployer@localhost
     echo "==> Shutting down VM..."
     kill "$QEMU_PID" 2>/dev/null || true
     wait "$QEMU_PID" 2>/dev/null || true

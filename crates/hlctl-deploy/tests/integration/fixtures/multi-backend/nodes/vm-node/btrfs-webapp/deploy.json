@@ -8,8 +8,8 @@
     "subvolumes": [
       {
         "path": "/testbtrfs/btrfs-webapp",
-        "owner": "deploy",
-        "group": "deploy"
+        "owner": "deployer",
+        "group": "deployer"
       },
       {
         "path": "/testbtrfs/btrfs-webapp/redis-data",

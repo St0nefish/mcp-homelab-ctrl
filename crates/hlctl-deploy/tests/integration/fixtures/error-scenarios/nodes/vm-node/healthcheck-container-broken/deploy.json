@@ -8,8 +8,8 @@
     "paths": [
       {
         "path": "/tmp/test-deploy/healthcheck-container-broken",
-        "owner": "deploy",
-        "group": "deploy"
+        "owner": "deployer",
+        "group": "deployer"
       }
     ]
   },

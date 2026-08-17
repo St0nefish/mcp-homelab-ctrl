@@ -7,8 +7,8 @@
     "paths": [
       {
         "path": "/tmp/test-deploy/good-project",
-        "owner": "deploy",
-        "group": "deploy"
+        "owner": "deployer",
+        "group": "deployer"
       }
     ]
   }

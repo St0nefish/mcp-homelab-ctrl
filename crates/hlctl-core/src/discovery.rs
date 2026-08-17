@@ -1,6 +1,6 @@
 //! Service discovery: `which` and `status` over SSH-exec.
 //!
-//! Each node operation is run as `ssh deploy@<ssh_host> 'docker ps ...'` via
+//! Each node operation is run as `ssh <HL_SSH_USER>@<ssh_host> 'docker ps ...'` via
 //! the [`SshRunner`] trait.  This intentionally differs from `docker --context`
 //! (DESIGN §3.3).
 

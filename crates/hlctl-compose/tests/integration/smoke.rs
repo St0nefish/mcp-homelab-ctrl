@@ -53,7 +53,7 @@ async fn test_docker_available() {
 }
 
 /// Verify that the `docker compose` v2 plugin is installed and accessible for
-/// the deploy user (without sudo).
+/// the deployer user (without sudo).
 #[tokio::test]
 #[ignore]
 #[serial]

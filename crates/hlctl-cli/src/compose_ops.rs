@@ -756,7 +756,12 @@ nodes:
 
         let myapp = targets.iter().find(|t| t.project == "myapp").unwrap();
         assert_eq!(myapp.ssh_host, "charlie.lan");
-        assert_eq!(myapp.ssh_user, "deploy");
+        // The connection user comes from `Config::deploy_user` (HL_SSH_USER),
+        // NOT from the node's inventory `ssh_user` — the fixture deliberately
+        // sets charlie's inventory ssh_user to "alice" so this assertion fails if
+        // the two sources are ever transposed.  Inventory's `ssh_user` is the
+        // *human* login (inventory.rs) and must never reach an ssh invocation.
+        assert_eq!(myapp.ssh_user, "deployer");
         assert_eq!(myapp.compose_path, "/docker/myapp/docker-compose.yml");
     }
 

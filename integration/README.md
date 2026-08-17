@@ -18,7 +18,7 @@ All test suites use the same four env vars to reach the VM:
 |----------|-------------|
 | `VM_GUEST_ADDR` | Hostname or IP of the guest (usually the QEMU host addr) |
 | `VM_GUEST_PORT` | SSH port (QEMU user-mode port-forward) |
-| `VM_GUEST_USER` | SSH login user inside the VM (`deploy`) |
+| `VM_GUEST_USER` | SSH login user inside the VM (`deployer`) |
 | `VM_GUEST_SSH_KEY` | Path to the private SSH key authorised in the VM |
 
 ---
@@ -44,7 +44,7 @@ integration/
       meta-data
       user-data
     scripts/
-      provision.sh        Installs Docker + ZFS + btrfs + deploy user + pre-pulled images
+      provision.sh        Installs Docker + ZFS + btrfs + deployer user + pre-pulled images
       cleanup.sh          Minimises image size (apt cache, logs, Docker credentials)
   cloud-init/             Per-run cloud-init (generates testpool, btrfs, SSH keys)
     user-data.yaml.j2     Template (variables: {{ ssh_public_key }}, {{ extra_ssh_key }})
@@ -172,7 +172,7 @@ after ZFS pool and btrfs mount are ready).
 ```bash
 export VM_GUEST_ADDR="<kvm-host>"   # already set via vm.conf / env
 export VM_GUEST_PORT="2222"          # already set via vm.conf / env
-export VM_GUEST_USER="deploy"
+export VM_GUEST_USER="deployer"
 export VM_GUEST_SSH_KEY="/tmp/vm-test-key"
 
 cargo test -p hlctl-deploy --test integration -- --ignored --test-threads=1 --nocapture
@@ -243,7 +243,7 @@ or environment variables.
 | `VM_HOST_SSH_KEY` | _(empty)_ | Path to SSH key for hypervisor access (empty = agent) |
 | `VM_GUEST_ADDR` | `localhost` | How to reach the VM guest (usually = VM_HOST_ADDR) |
 | `VM_GUEST_PORT` | `2222` | SSH port on the VM guest (port-forward target) |
-| `VM_GUEST_USER` | `deploy` | SSH login user inside the VM |
+| `VM_GUEST_USER` | `deployer` | SSH login user inside the VM |
 | `VM_QEMU_FWD_PORT` | _(empty)_ | Host port QEMU forwards to VM:22 (empty = no forward) |
 | `VM_IMAGE_DIR` | `/var/lib/qemu/images` | Base image storage on hypervisor |
 | `VM_RUN_DIR` | `/var/lib/qemu/transient` | Ephemeral disk storage on hypervisor |

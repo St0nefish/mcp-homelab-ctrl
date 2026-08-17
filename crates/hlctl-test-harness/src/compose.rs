@@ -17,8 +17,8 @@
 //!
 //! # Docker root
 //!
-//! Tests write to `TEST_DOCKER_ROOT = /home/deploy/hlctl-itest`.
-//! The `deploy` user owns its home directory and can create subdirectories there
+//! Tests write to `TEST_DOCKER_ROOT = /home/deployer/hlctl-itest`.
+//! The `deployer` user owns its home directory and can create subdirectories there
 //! without `sudo`.  `/opt` would require privilege escalation to create
 //! directories; `$HOME` does not.
 
@@ -33,10 +33,10 @@ use crate::vm::VmNode;
 
 /// Root directory under which test compose projects are created on the VM.
 ///
-/// The `deploy` user owns its home directory, so no `sudo` is required to
+/// The `deployer` user owns its home directory, so no `sudo` is required to
 /// create or remove subdirectories here.  Keeping tests out of `/opt` also
 /// avoids polluting the system-managed compose root.
-pub const TEST_DOCKER_ROOT: &str = "/home/deploy/hlctl-itest";
+pub const TEST_DOCKER_ROOT: &str = "/home/deployer/hlctl-itest";
 
 // ---------------------------------------------------------------------------
 // Canned compose YAML fragments

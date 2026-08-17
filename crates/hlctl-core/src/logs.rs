@@ -1,7 +1,7 @@
 //! logs — tail a service's container logs over SSH.
 //!
 //! Resolves the service to a single node+container via [`crate::discovery`],
-//! then runs `docker logs` over SSH as the deploy user.
+//! then runs `docker logs` over SSH as the connection user (`HL_SSH_USER`).
 
 use crate::config::Config;
 use crate::discovery::{resolve_target, which};
@@ -20,7 +20,7 @@ use crate::types::LogsResult;
 ///
 /// * `runner`  – SSH execution backend.
 /// * `inv`     – Node inventory.
-/// * `cfg`     – Runtime configuration (deploy user, tail cap, …).
+/// * `cfg`     – Runtime configuration (connection user, tail cap, …).
 /// * `service` – Service name to look up via `which`.
 /// * `node`    – Optional node constraint; `None` searches all enabled nodes.
 /// * `tail`    – Number of log lines to fetch (capped at `cfg.log_tail_max`).

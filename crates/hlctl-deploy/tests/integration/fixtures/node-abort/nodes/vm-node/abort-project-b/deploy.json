@@ -8,8 +8,8 @@
     "paths": [
       {
         "path": "/tmp/node-abort-test/project-b",
-        "owner": "deploy",
-        "group": "deploy"
+        "owner": "deployer",
+        "group": "deployer"
       }
     ]
   }

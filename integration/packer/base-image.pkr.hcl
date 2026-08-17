@@ -59,7 +59,7 @@ build {
     destination = "/tmp/docker-config.json"
   }
 
-  # Install Docker, ZFS, btrfs, deploy user, pre-pull test images
+  # Install Docker, ZFS, btrfs, deployer user, pre-pull test images
   provisioner "shell" {
     script          = "${path.root}/scripts/provision.sh"
     execute_command = "echo 'ubuntu' | sudo -S bash '{{.Path}}'"

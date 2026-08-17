@@ -21,7 +21,7 @@ use hlctl_compose::discovery::discover_projects_on_node;
 
 /// Root directory used by every discovery test — isolated from other tests.
 /// Must track TEST_DOCKER_ROOT: if TEST_DOCKER_ROOT changes, update this too.
-const DISCO_ROOT: &str = "/home/deploy/hlctl-itest/disco";
+const DISCO_ROOT: &str = "/home/deployer/hlctl-itest/disco";
 
 // ---------------------------------------------------------------------------
 // Tests
@@ -135,7 +135,7 @@ async fn test_permission_denied_subdir_does_not_mask_node() {
     let _svc1 = ProjectDir::new(vm, &root, "svc1", COMPOSE_SINGLE);
     let _svc2 = ProjectDir::new(vm, &root, "svc2", COMPOSE_SINGLE);
 
-    // Create a sibling dir the deploy user cannot traverse.
+    // Create a sibling dir the deployer user cannot traverse.
     ssh_check(
         vm,
         &format!("mkdir -p {root}/secret && chmod 000 {root}/secret"),

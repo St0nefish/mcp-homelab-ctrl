@@ -8,7 +8,7 @@
 #   - Docker Engine + compose plugin
 #   - ZFS (zfsutils-linux) -- triggers DKMS kernel module compile
 #   - btrfs userspace tools (btrfs-progs)
-#   - deploy user (docker group, passwordless sudo, pre-seeded .ssh dir)
+#   - deployer user (docker group, passwordless sudo, pre-seeded .ssh dir)
 #   - Pre-pulled test container images
 #   - Dual-NIC netplan config (eth-internal + eth-lan, MAC-based)
 
@@ -49,18 +49,18 @@ apt-get install -y \
   git \
   python3
 
-echo "==> Creating deploy user..."
+echo "==> Creating deployer user..."
 # This is the user all tests SSH in as.
-useradd -m -s /bin/bash deploy
-echo "deploy ALL=(ALL) NOPASSWD:ALL" >/etc/sudoers.d/deploy
-usermod -aG docker deploy
+useradd -m -s /bin/bash deployer
+echo "deployer ALL=(ALL) NOPASSWD:ALL" >/etc/sudoers.d/deployer
+usermod -aG docker deployer
 
 # Pre-create .ssh dir so cloud-init can add authorized_keys
-mkdir -p /home/deploy/.ssh
-chmod 700 /home/deploy/.ssh
-touch /home/deploy/.ssh/authorized_keys
-chmod 600 /home/deploy/.ssh/authorized_keys
-chown -R deploy:deploy /home/deploy/.ssh
+mkdir -p /home/deployer/.ssh
+chmod 700 /home/deployer/.ssh
+touch /home/deployer/.ssh/authorized_keys
+chmod 600 /home/deployer/.ssh/authorized_keys
+chown -R deployer:deployer /home/deployer/.ssh
 
 echo "==> Enabling services..."
 systemctl enable docker

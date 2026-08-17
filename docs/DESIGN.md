@@ -81,45 +81,69 @@ dataset `store/docker/data/homelab-ctl-mcp`; the deployment `compose.yaml` lives
 on alpha's share (the deployed state), per the homelab model.
 
 - **Network:** internal-only HTTP/SSE, **never internet-exposed** — behind
-  alpha's Traefik under an internal name (e.g. `mcp.alpha.example.org`,
-  HAProxy-fronted, internal DNS only; tailnet/LAN reachable).
-- **Packaging:** the `homelab-ctl` repo holds the source + Dockerfile; CI builds
-  and pushes the image to the Gitea registry; alpha's compose pulls it.
+  alpha's Traefik at `homelab-ctl.alpha.example.org` (HAProxy-fronted,
+  internal DNS only; tailnet/LAN reachable). The name is the *service*, not the
+  protocol — alpha may host other MCP servers later, so a generic `mcp.` name
+  would not stay unambiguous. No DNS or HAProxy work is needed: the existing
+  `*.alpha.example.org` wildcard and its TLS cert already cover it, and
+  HAProxy forwards unmatched hosts to alpha's Traefik.
+- **Packaging:** the `homelab-ctl` repo holds the source + `docker/mcp/Dockerfile`
+  (`docker/deploy/Dockerfile` builds the `hlctl-deploy` image); CI builds and
+  pushes both to the Gitea registry; alpha's compose pulls them.
 
-### 3.1 How it reaches nodes — SSH-first, as `deploy`
+### 3.1 How it reaches nodes — SSH-first, as `deployer`
 
 The container uses **no docker contexts and no path-equivalent bind mounts**. It
-runs ops **on the node over SSH** — `ssh deploy@<node> 'docker compose -f <path>
+runs ops **on the node over SSH** — `ssh deployer@<node> 'docker compose -f <path>
 <op>'` — reading the compose file where it already lives on the node. This
 mirrors homelab-deployer, needs no local copy of the file (so no mounts), and
 lifecycle verbs (`restart`/`start`/`stop`) don't even need the file (they act by
 container name).
 
+The connection user is a **single global value** — `Config::deploy_user`, from
+`HL_SSH_USER` (default `deployer`). It is deliberately *not* taken from
+`nodes.yaml`'s per-node `ssh_user`, which records the **human** login for that
+host and never reaches an ssh invocation.
+
 What the container holds (the standing credentials of §6.5):
 
-- the shared **`deploy` SSH key** (§3.2) — its standing node access;
+- the shared **`deployer` SSH key** (§3.2) — its standing node access;
 - a **scoped git push credential** for changelog landing (§7);
 - **server-side secrets:** the base-auth token and the **TOTP shared secret**
   (held to *verify* codes — the same seed 1Password generates from);
 - **policy config:** the per-op `auth_policy`/`require_reason` table and window
   timers (TOOLS.md §Configuration).
 
-No NFS mounts, no docker contexts, no socket bind — just SSH out as `deploy`.
+No NFS mounts, no docker contexts, no socket bind — just SSH out as `deployer`.
 
-### 3.2 Remote node identity — reuse homelab-deployer's `deploy`
+### 3.2 Remote node identity — the `deployer` user
 
-homelab-ctl authenticates to nodes as the **`deploy` user** already provisioned
-by **homelab-deployer** (Ansible; in the `docker` group, so `docker compose`
-needs no sudo), using the **same `homelab-deploy` SSH key**. No new account or
-key — host comes from inventory (`nodes.yaml` `ssh_host`), user is `deploy`.
+> **Status: intended state, not yet provisioned.** As of this writing no
+> `deployer` account exists on alpha or delta, and the one on charlie was created
+> by hand (its `authorized_keys` carries `stonefish@1password` and
+> `charlie-workspace`, not a dedicated key). homelab-deployer ships an Ansible
+> play for this — `provisioning/bootstrap.yml` — but its real `inventory.yml`
+> and `group_vars/all.yml` are gitignored, absent, and there is no evidence the
+> play has ever been run. Treat everything below as the target design and
+> provision it before relying on it.
 
-- **Single shared key** today (matching the deployer). **Cert-per-node** stays a
-  future option for both tools at no code cost — a per-node `IdentityFile` in the
-  container's `ssh_config` plus N keys; the tool only runs `ssh deploy@<node> …`
-  and lets ssh select the identity.
+homelab-ctl authenticates to nodes as a dedicated **`deployer` user**, in the
+`docker` group so `docker compose` needs no sudo. The host comes from inventory
+(`nodes.yaml` `ssh_host`); the user comes from `HL_SSH_USER`.
+
+The account is intended to be provisioned by **homelab-deployer**'s Ansible
+(`provisioning/bootstrap.yml`, which creates `{{ deploy_user }}` and installs
+`{{ deployer_pubkey_file }}` into its `authorized_keys`), keeping one account
+and one key shared between the two tools.
+
+- **Single shared key.** Note this is necessarily a *file-based* key: the rest
+  of the homelab authenticates through the 1Password SSH agent, which a
+  container cannot use. The `deployer` key is therefore a standing on-disk
+  credential and should be scoped and rotated accordingly.
+- **Cert-per-node** stays a future option for both tools at no code cost — a
+  per-node `IdentityFile` in the container's `ssh_config` plus N keys; the tool
+  only runs `ssh deployer@<node> …` and lets ssh select the identity.
 - The key mounts as a container secret (the §6.5 standing credential).
-  Provisioning is already handled by the deployer's Ansible (pubkey in
-  `~deploy/.ssh/authorized_keys`).
 
 ### 3.3 Relationship to homelab-deployer
 
@@ -134,7 +158,7 @@ file at the node path:
   path.
 
 File changes flow through the deployer; image-refresh, lifecycle, observation,
-and changelog flow through homelab-ctl. They share the `deploy` identity (§3.2)
+and changelog flow through homelab-ctl. They share the `deployer` identity (§3.2)
 and coordinate via a **colocated lock mutex** at `<docker_root>/<service>/`
 that both acquire/respect (homelab-ctl folds the check into the same SSH call) —
 reworked from the deployer's `/tmp` lock; tracked in `infra-tracker#145`.
@@ -273,7 +297,7 @@ available on no-`op` hosts so paste-to-write works.
 - Internal-only, tailnet/LAN, **never internet-exposed**; whole server is
   authed.
 - The **MCP container** holds standing write-capable docker access to all nodes
-  (the shared `deploy` SSH key, required to *execute* writes), plus the
+  (the shared `deployer` SSH key, required to *execute* writes), plus the
   base-auth token and the TOTP verifier seed. The auth layer gates *callers*,
   not the container's own capability — so a compromise of the container **from
   inside the tailnet** yields that access (and the seed to mint OTPs, though by
@@ -345,8 +369,8 @@ Scoped to `homelab-ctl`. (Dev-host/transport decisions live in the `devbox` doc.
 | Per-op auth | configurable `auth_policy` — `window` vs `fresh` (`down`=`fresh`) | one gate for all writes (under-gates `down`, over-gates `restart`) |
 | Changelog coupling | optional `reason` on a write auto-logs it | separate mandatory `changelog_add` step (the cross-machine seam) |
 | Window shape | sliding (idle TTL) + absolute cap, both configurable | fixed window (interrupts legit chains); pure sliding (runs forever) |
-| Node connection | SSH-exec as homelab-deployer's `deploy` user (no mounts, no contexts) | docker contexts + path-equivalence bind mounts |
-| Deployer integration | producer/consumer of the in-place file; shared `deploy` user + colocated lock mutex (#145) | duplicate deploy paths; competing source-of-truth |
+| Node connection | SSH-exec as homelab-deployer's `deployer` user (no mounts, no contexts) | docker contexts + path-equivalence bind mounts |
+| Deployer integration | producer/consumer of the in-place file; shared `deployer` user + colocated lock mutex (#145) | duplicate deploy paths; competing source-of-truth |
 
 ---
 

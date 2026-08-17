@@ -3,8 +3,12 @@
 # Runtime environment variables:
 #   HOMELAB_MCP_TOKEN           Bearer token required on every request (unset → loopback-only, no auth)
 #   MCP_BIND                    Override bind address (default: 0.0.0.0:8080 if token set, else 127.0.0.1:8080)
-#   HL_DATA_REPO                URL of the homelab-admin git repo to clone/pull
-#   HL_SSH_USER                 SSH user for node operations (default: root)
+#   HL_DATA_REPO                Filesystem PATH to an existing homelab-admin working tree
+#                               (default: $HOME/homelab-admin).  NOT a URL: nothing in
+#                               hlctl clones it.  The clone must be created and mounted
+#                               by the operator before first start; the Gitea webhook
+#                               only runs `git pull --ff-only` on an existing checkout.
+#   HL_SSH_USER                 SSH user for node operations (default: deployer)
 #   SSH_IDENTITY_FILE           Path to the SSH private key (e.g. /run/secrets/id_ed25519)
 #   SSH_PORT                    SSH port for node connections (default: 22)
 #   HOMELAB_MCP_OTP_SECRET      TOTP base32 secret for the write-gate (unset → write tools locked)

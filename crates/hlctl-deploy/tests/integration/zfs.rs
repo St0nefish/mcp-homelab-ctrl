@@ -102,7 +102,7 @@ fn test_creates_new_dataset() {
     let dataset_name = format!("{}/testdata", pool.name);
     let mountpoint = format!("/{}/testdata", pool.name);
 
-    zfs_create_dataset(vm, &dataset_name, &mountpoint, "deploy", "deploy", None);
+    zfs_create_dataset(vm, &dataset_name, &mountpoint, "deployer", "deployer", None);
 
     // Verify dataset exists
     assert!(
@@ -119,7 +119,7 @@ fn test_creates_new_dataset() {
 
     // Verify ownership
     let out = ssh_check(vm, &format!("stat -c '%U:%G' {mountpoint}"));
-    assert_eq!(out.stdout.trim(), "deploy:deploy", "Ownership mismatch");
+    assert_eq!(out.stdout.trim(), "deployer:deployer", "Ownership mismatch");
 
     // pool drops automatically, destroying the pool and all datasets
 }
@@ -330,7 +330,7 @@ fn test_rollback_restores_data() {
         &format!("sudo zfs create -o mountpoint={mountpoint} {dataset_name}"),
     );
     // Make mountpoint writable by deploy user
-    ssh_check(vm, &format!("sudo chown deploy:deploy {mountpoint}"));
+    ssh_check(vm, &format!("sudo chown deployer:deployer {mountpoint}"));
 
     // Create initial file
     ssh_check(vm, &format!("echo 'original' > {mountpoint}/test.txt"));

@@ -96,8 +96,8 @@ impl BtrfsMount {
             out.stderr
         );
 
-        // Make the mount point writable by the deploy user.
-        ssh::ssh(vm, &format!("sudo chown deploy:deploy {mount_point}"));
+        // Make the mount point writable by the deployer user.
+        ssh::ssh(vm, &format!("sudo chown deployer:deployer {mount_point}"));
 
         Self {
             path: mount_point.to_string(),
@@ -127,11 +127,11 @@ pub struct DirBase {
 }
 
 impl DirBase {
-    /// Create a fresh directory at `base_path`, owned by the deploy user.
+    /// Create a fresh directory at `base_path`, owned by the deployer user.
     pub fn new(vm: &'static VmNode, base_path: &str) -> Self {
         ssh::ssh(vm, &format!("sudo rm -rf {base_path}"));
         ssh::ssh(vm, &format!("sudo mkdir -p {base_path}"));
-        ssh::ssh(vm, &format!("sudo chown deploy:deploy {base_path}"));
+        ssh::ssh(vm, &format!("sudo chown deployer:deployer {base_path}"));
 
         Self {
             path: base_path.to_string(),

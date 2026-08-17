@@ -7,7 +7,7 @@
 //! Required environment variables (read via `common::vm::vm_node()`):
 //!   - `VM_GUEST_ADDR`    — IP or hostname of the QEMU guest
 //!   - `VM_GUEST_PORT`    — SSH port on the guest
-//!   - `VM_GUEST_USER`    — login user (default: `deploy`)
+//!   - `VM_GUEST_USER`    — login user (default: `deployer`)
 //!   - `VM_GUEST_SSH_KEY` — path to the private key authorised in the VM
 //!
 //! ## Non-vacuousness contract (kept in test bodies)

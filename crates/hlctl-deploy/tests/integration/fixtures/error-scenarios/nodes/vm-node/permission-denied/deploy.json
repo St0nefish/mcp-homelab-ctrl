@@ -8,8 +8,8 @@
     "paths": [
       {
         "path": "/root/deploy-test-permission-denied",
-        "owner": "deploy",
-        "group": "deploy"
+        "owner": "deployer",
+        "group": "deployer"
       }
     ]
   }

@@ -8,8 +8,8 @@
     "subvolumes": [
       {
         "path": "/testbtrfs/btrfs-basic",
-        "owner": "deploy",
-        "group": "deploy"
+        "owner": "deployer",
+        "group": "deployer"
       }
     ]
   },

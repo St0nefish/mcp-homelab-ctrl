@@ -91,6 +91,29 @@ fn is_digest_pinned(image: &str) -> bool {
     image.contains("@sha256:")
 }
 
+/// Extract the config digest from a `docker manifest inspect --verbose` entry,
+/// tolerating both manifest shapes.
+///
+/// The embedded manifest is keyed by its media type: images pushed as
+/// `application/vnd.docker.distribution.manifest.v2+json` appear under
+/// `SchemaV2Manifest`, while OCI images
+/// (`application/vnd.oci.image.manifest.v1+json`) appear under `OCIManifest`.
+///
+/// OCI is now what buildx and most upstream registries emit by default — as of
+/// this writing every image running in the homelab reports `OCIManifest`,
+/// including `traefik:latest`. Probing only `SchemaV2Manifest` therefore
+/// returned `None` for effectively every image, which the caller could not
+/// distinguish from "the registry has nothing newer".
+fn config_digest_from_manifest(v: &serde_json::Value) -> Option<String> {
+    [
+        "/SchemaV2Manifest/config/digest",
+        "/OCIManifest/config/digest",
+    ]
+    .iter()
+    .find_map(|p| v.pointer(p).and_then(|d| d.as_str()))
+    .map(str::to_string)
+}
+
 // ---------------------------------------------------------------------------
 // Command builders (pure fns — trivially unit-testable)
 // ---------------------------------------------------------------------------
@@ -200,12 +223,9 @@ async fn get_registry_config_digest(
     let manifest: serde_json::Value = serde_json::from_str(&out.stdout)
         .map_err(|e| HlError::Compose(format!("manifest inspect parse error for {image}: {e}")))?;
 
-    // Single-platform manifest: `{ SchemaV2Manifest: { config: { digest: "…" } } }`
-    if let Some(config_digest) = manifest
-        .pointer("/SchemaV2Manifest/config/digest")
-        .and_then(|v| v.as_str())
-    {
-        return Ok(Some(config_digest.to_string()));
+    // Single-platform manifest: `{ SchemaV2Manifest|OCIManifest: { config: { digest: "…" } } }`
+    if let Some(config_digest) = config_digest_from_manifest(&manifest) {
+        return Ok(Some(config_digest));
     }
 
     // Multi-platform manifest list: array of per-platform entries.
@@ -246,12 +266,9 @@ async fn get_registry_config_digest(
                 }
             }
 
-            // Some multi-arch entries already carry the full SchemaV2Manifest.
-            if let Some(config_digest) = entry
-                .pointer("/SchemaV2Manifest/config/digest")
-                .and_then(|v| v.as_str())
-            {
-                return Ok(Some(config_digest.to_string()));
+            // Some multi-arch entries already carry the full embedded manifest.
+            if let Some(config_digest) = config_digest_from_manifest(entry) {
+                return Ok(Some(config_digest));
             }
 
             // Otherwise fetch the platform-specific manifest by digest.
@@ -265,11 +282,8 @@ async fn get_registry_config_digest(
                             "platform manifest parse error for {platform_ref}: {e}"
                         ))
                     })?;
-                if let Some(config_digest) = plat_manifest
-                    .pointer("/SchemaV2Manifest/config/digest")
-                    .and_then(|v| v.as_str())
-                {
-                    return Ok(Some(config_digest.to_string()));
+                if let Some(config_digest) = config_digest_from_manifest(&plat_manifest) {
+                    return Ok(Some(config_digest));
                 }
             }
         }
@@ -471,10 +485,24 @@ pub async fn check_project(
                     }
                     Ok(None) => {
                         // Unknown registry digest — leave update_available=false.
+                        // Logged because a silent None is indistinguishable from
+                        // "no update available" in the output, which is exactly
+                        // how the OCIManifest gap went unnoticed.
+                        tracing::warn!(
+                            target = %target.key,
+                            image = %image_ref,
+                            "registry digest unavailable: manifest carried no recognised config digest"
+                        );
                     }
-                    Err(_) => {
+                    Err(e) => {
                         // Registry error — leave update_available=false.
-                        // (Error detail is not surfaced in ContainerCheck per spec.)
+                        // ContainerCheck has no field for the detail, so the
+                        // error is logged rather than discarded outright.
+                        tracing::warn!(
+                            target = %target.key,
+                            image = %image_ref,
+                            "registry digest lookup failed: {e}"
+                        );
                     }
                 }
             }
@@ -588,6 +616,61 @@ mod tests {
     fn cmd_manifest_inspect_plain() {
         let cmd = cmd_manifest_inspect("nginx:latest").unwrap();
         assert_eq!(cmd, "docker manifest inspect --verbose nginx:latest");
+    }
+
+    // ── config_digest_from_manifest ───────────────────────────────────────────
+    //
+    // Regression coverage for the OCI gap: `docker manifest inspect --verbose`
+    // keys the embedded manifest by media type, and probing only
+    // `SchemaV2Manifest` returned None for every OCI image (which is what every
+    // image in the homelab actually reports, `traefik:latest` included). The
+    // caller could not distinguish that None from "no update available", so the
+    // whole registry comparison silently no-op'd.
+
+    #[test]
+    fn config_digest_reads_schema_v2_manifest() {
+        let v = serde_json::json!({
+            "SchemaV2Manifest": { "config": { "digest": "sha256:aaa" } }
+        });
+        assert_eq!(
+            config_digest_from_manifest(&v).as_deref(),
+            Some("sha256:aaa")
+        );
+    }
+
+    #[test]
+    fn config_digest_reads_oci_manifest() {
+        let v = serde_json::json!({
+            "OCIManifest": { "config": { "digest": "sha256:bbb" } }
+        });
+        assert_eq!(
+            config_digest_from_manifest(&v).as_deref(),
+            Some("sha256:bbb")
+        );
+    }
+
+    #[test]
+    fn config_digest_prefers_schema_v2_when_both_present() {
+        let v = serde_json::json!({
+            "SchemaV2Manifest": { "config": { "digest": "sha256:aaa" } },
+            "OCIManifest":      { "config": { "digest": "sha256:bbb" } }
+        });
+        assert_eq!(
+            config_digest_from_manifest(&v).as_deref(),
+            Some("sha256:aaa")
+        );
+    }
+
+    #[test]
+    fn config_digest_none_when_neither_key_present() {
+        // Non-vacuous: a manifest entry carrying only Descriptor/Ref (the
+        // shape of a multi-arch index entry) must yield None so the caller
+        // falls through to fetching the platform-specific manifest by digest.
+        let v = serde_json::json!({
+            "Ref": "docker.io/library/nginx:latest",
+            "Descriptor": { "digest": "sha256:ccc" }
+        });
+        assert_eq!(config_digest_from_manifest(&v), None);
     }
 
     #[test]

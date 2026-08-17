@@ -9,8 +9,8 @@
       {
         "name": "testpool/zfs-basic",
         "mountpoint": "/testpool/zfs-basic",
-        "owner": "deploy",
-        "group": "deploy",
+        "owner": "deployer",
+        "group": "deployer",
         "properties": {
           "compression": "lz4"
         }

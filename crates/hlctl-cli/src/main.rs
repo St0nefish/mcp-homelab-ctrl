@@ -195,6 +195,12 @@ enum Cmd {
         /// Emit each event as a single NDJSON line (implies --no-tui).
         #[arg(long)]
         json: bool,
+
+        /// `check` only: also query each image's registry for a newer digest,
+        /// populating `registry_digest` / `update_available`.  Costs one
+        /// `docker manifest inspect` per non-pinned image, so it is opt-in.
+        #[arg(long)]
+        registry: bool,
     },
 }
 
@@ -441,6 +447,7 @@ async fn main() -> Result<()> {
             node_concurrency,
             no_tui,
             json,
+            registry,
         } => {
             let selection = TargetSelection::validate(service, node, all_nodes, include, exclude)
                 .context("invalid target selection")?;
@@ -459,6 +466,7 @@ async fn main() -> Result<()> {
                 no_tui,
                 json,
                 out,
+                registry,
             )
             .await?;
         }
@@ -487,6 +495,7 @@ async fn run_compose_cmd(
     no_tui: bool,
     json_mode: bool,
     out: OutputFormat,
+    check_registry: bool,
 ) -> Result<()> {
     // ------------------------------------------------------------------
     // Step 1: Build targets
@@ -502,7 +511,7 @@ async fn run_compose_cmd(
         let results = check_targets(
             Arc::clone(&runner) as Arc<dyn hlctl_core::ssh::SshRunner>,
             targets,
-            false,
+            check_registry,
         )
         .await;
 
@@ -528,6 +537,13 @@ async fn run_compose_cmd(
                             "container_digest": c.container_digest,
                             "local_digest": c.local_digest,
                             "registry_digest": c.registry_digest,
+                            // Without this, `update_available: false` is
+                            // ambiguous: it reads as "the registry has nothing
+                            // newer" when it may only mean "the registry was
+                            // never consulted" (the default, unless --registry
+                            // is passed).  Machine consumers need to tell a
+                            // real negative from an unperformed check.
+                            "registry_checked": check_registry,
                         })
                     })
                     .collect::<Vec<_>>(),

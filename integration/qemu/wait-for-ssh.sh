@@ -7,7 +7,7 @@
 # Options:
 #   --host HOST      Host to connect to (default: localhost)
 #   --port PORT      SSH port (default: 2222)
-#   --user USER      SSH user (default: deploy)
+#   --user USER      SSH user (default: deployer)
 #   --key PATH       SSH private key (required)
 #   --timeout SECS   Timeout in seconds (default: 120)
 
@@ -16,7 +16,7 @@ set -euo pipefail
 # Defaults
 HOST="localhost"
 PORT="2222"
-USER="deploy"
+USER="deployer"
 SSH_KEY=""
 TIMEOUT=120
 

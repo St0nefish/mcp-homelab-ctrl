@@ -129,6 +129,34 @@ Read a compose file, optionally targeting part of it. **Compose YAML only** —
 - **Returns:** `{ "service": "...", "node": "...", "path": "...",
   "target": "service:daedalus", "content": "..." }`.
 
+### `homelab_check`
+
+Image-staleness check for a service. **Read-only** — starts, stops, and pulls
+nothing; issues only `docker compose ps`, `docker inspect`, and (when
+`registry` is set) `docker manifest inspect`.
+
+Deliberately its own tool rather than a `homelab_compose` operation: that tool
+sits behind the TOTP write-window, and a read has no business forcing an OTP
+prompt just to *look* at whether an update is pending.
+
+- **Args:** `service` (required), `node` (optional), `registry` (bool, default
+  `false` — when true, also queries each non-pinned image's registry, costing
+  one `docker manifest inspect` per unique image).
+- **Returns:** `{ "checks": [ ... ], "errors": [ ... ] }`, one check per running
+  container with `key`, `node`, `project`, `service`, `container_name`,
+  `container_digest`, `local_digest`, `is_stale`, `registry_digest`,
+  `update_available`, `registry_checked`.
+- **`is_stale`** — the container is running an older image than the one now
+  present locally; `docker compose up -d` would adopt it.
+- **`update_available`** — the registry holds a newer image than the local one;
+  `docker compose pull` would fetch it. Only meaningful when
+  `registry_checked` is true.
+- **Note:** unlike the write path this does **not** reject an ambiguous service
+  name — checking every node a service runs on is a sensible read, and each
+  result carries its own `node`/`key`. Always read `registry_checked` before
+  trusting `update_available`: when it is `false` the registry was never
+  consulted, which is not the same as "nothing newer".
+
 ---
 
 ## Changelog tools — tier: base — phase: v1

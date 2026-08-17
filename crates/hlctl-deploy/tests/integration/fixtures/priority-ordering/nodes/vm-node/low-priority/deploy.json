@@ -8,13 +8,13 @@
     "paths": [
       {
         "path": "/tmp/test-priority/low-priority",
-        "owner": "deploy",
-        "group": "deploy"
+        "owner": "deployer",
+        "group": "deployer"
       },
       {
         "path": "/tmp/test-priority/shared",
-        "owner": "deploy",
-        "group": "deploy"
+        "owner": "deployer",
+        "group": "deployer"
       }
     ]
   }

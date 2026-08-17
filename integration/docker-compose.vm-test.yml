@@ -25,7 +25,7 @@
 #   VM_NAMESPACE      Namespace for isolation (e.g. "ci-12345" or "local")
 #   VM_GUEST_ADDR     Hostname/IP of the test VM on the LAN bridge
 #   VM_GUEST_PORT     SSH port on the test VM (default 22)
-#   VM_GUEST_USER     SSH login user inside the VM (default deploy)
+#   VM_GUEST_USER     SSH login user inside the VM (default deployer)
 
 services:
   ci-test:
@@ -39,7 +39,7 @@ services:
       # VM connectivity — passed straight through to the Rust test harness
       - VM_GUEST_ADDR=${VM_GUEST_ADDR:-localhost}
       - VM_GUEST_PORT=${VM_GUEST_PORT:-22}
-      - VM_GUEST_USER=${VM_GUEST_USER:-deploy}
+      - VM_GUEST_USER=${VM_GUEST_USER:-deployer}
       # SSH key path inside the volume
       - VM_GUEST_SSH_KEY=/workspace/.vm_ssh_keys/id_ed25519
       # Binary overrides: CARGO_BIN_EXE_* bakes build-host paths; redirect to

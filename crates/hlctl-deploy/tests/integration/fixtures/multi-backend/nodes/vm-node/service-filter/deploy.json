@@ -9,8 +9,8 @@
     "paths": [
       {
         "path": "/tmp/test-deploy/service-filter",
-        "owner": "deploy",
-        "group": "deploy"
+        "owner": "deployer",
+        "group": "deployer"
       }
     ]
   }

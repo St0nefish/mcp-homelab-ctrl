@@ -9,8 +9,8 @@
       {
         "name": "testpool/ssh-hc-app",
         "mountpoint": "/testpool/ssh-hc-app",
-        "owner": "deploy",
-        "group": "deploy",
+        "owner": "deployer",
+        "group": "deployer",
         "properties": {
           "compression": "lz4"
         }
@@ -18,8 +18,8 @@
       {
         "name": "testpool/ssh-hc-app-data",
         "mountpoint": "/testpool/ssh-hc-app-data",
-        "owner": "deploy",
-        "group": "deploy",
+        "owner": "deployer",
+        "group": "deployer",
         "properties": {
           "compression": "lz4"
         }

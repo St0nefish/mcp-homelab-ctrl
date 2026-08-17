@@ -10,7 +10,7 @@
 //! Required environment variables:
 //! - `VM_GUEST_ADDR`    — IP or hostname of the QEMU guest
 //! - `VM_GUEST_PORT`    — SSH port on the guest
-//! - `VM_GUEST_USER`    — SSH login user (default: `deploy`)
+//! - `VM_GUEST_USER`    — SSH login user (default: `deployer`)
 //! - `VM_GUEST_SSH_KEY` — path to the private key for VM access
 //!
 //! Every test is additionally `#[serial]` (single global group): they all share

@@ -121,7 +121,7 @@ fn test_creates_new_subvolume() {
 
     let subvol_path = format!("{}/testdata", mount.path);
 
-    btrfs_create_subvolume(vm, &subvol_path, "deploy", "deploy");
+    btrfs_create_subvolume(vm, &subvol_path, "deployer", "deployer");
 
     // Verify subvolume exists
     assert!(
@@ -131,7 +131,7 @@ fn test_creates_new_subvolume() {
 
     // Verify ownership
     let out = ssh_check(vm, &format!("stat -c '%U:%G' {subvol_path}"));
-    assert_eq!(out.stdout.trim(), "deploy:deploy", "Ownership mismatch");
+    assert_eq!(out.stdout.trim(), "deployer:deployer", "Ownership mismatch");
 
     // Verify .snapshots directory was created
     let out = ssh(vm, &format!("ls -la {subvol_path}/.snapshots"));
@@ -233,7 +233,7 @@ fn test_creates_snapshot() {
     ssh_check(vm, &format!("sudo mkdir -p {subvol_path}/.snapshots"));
     ssh_check(
         vm,
-        &format!("sudo chown deploy:deploy {subvol_path} {subvol_path}/.snapshots"),
+        &format!("sudo chown deployer:deployer {subvol_path} {subvol_path}/.snapshots"),
     );
 
     let snapshot_name = format!("{subvol_path}/.snapshots/deploy-123-20250101T000000");
@@ -282,7 +282,7 @@ fn test_list_snapshots_filters_by_prefix() {
     ssh_check(vm, &format!("sudo mkdir -p {subvol_path}/.snapshots"));
     ssh_check(
         vm,
-        &format!("sudo chown deploy:deploy {subvol_path} {subvol_path}/.snapshots"),
+        &format!("sudo chown deployer:deployer {subvol_path} {subvol_path}/.snapshots"),
     );
 
     // Create snapshots with different prefixes
@@ -359,7 +359,7 @@ fn test_rollback_restores_data() {
     ssh_check(vm, &format!("sudo mkdir -p {subvol_path}/.snapshots"));
     ssh_check(
         vm,
-        &format!("sudo chown deploy:deploy {subvol_path} {subvol_path}/.snapshots"),
+        &format!("sudo chown deployer:deployer {subvol_path} {subvol_path}/.snapshots"),
     );
 
     // Create initial file
@@ -426,7 +426,7 @@ fn test_cleanup_keeps_n_most_recent() {
     ssh_check(vm, &format!("sudo mkdir -p {subvol_path}/.snapshots"));
     ssh_check(
         vm,
-        &format!("sudo chown deploy:deploy {subvol_path} {subvol_path}/.snapshots"),
+        &format!("sudo chown deployer:deployer {subvol_path} {subvol_path}/.snapshots"),
     );
 
     // Create 5 snapshots
@@ -480,7 +480,7 @@ fn test_cleanup_ignores_other_prefixes() {
     ssh_check(vm, &format!("sudo mkdir -p {subvol_path}/.snapshots"));
     ssh_check(
         vm,
-        &format!("sudo chown deploy:deploy {subvol_path} {subvol_path}/.snapshots"),
+        &format!("sudo chown deployer:deployer {subvol_path} {subvol_path}/.snapshots"),
     );
 
     // Create deploy snapshots

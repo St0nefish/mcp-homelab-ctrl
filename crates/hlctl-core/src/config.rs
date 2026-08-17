@@ -10,7 +10,7 @@
 //! | Variable | Default | Notes |
 //! |---|---|---|
 //! | `HL_DATA_REPO` | `$HOME/homelab-admin` | Path to `homelab-admin` clone |
-//! | `HL_SSH_USER` | `deploy` | SSH login user (DESIGN §3.1) |
+//! | `HL_SSH_USER` | `deployer` | SSH login user (DESIGN §3.1) |
 //! | `SSH_IDENTITY_FILE` | _(none)_ | Optional `-i` key path |
 //! | `LOG_TAIL_MAX` | `500` | Hard cap for `homelab_logs` |
 //! | `SSH_CONNECT_TIMEOUT` | `30` | `ConnectTimeout` (seconds) |
@@ -36,7 +36,7 @@ use crate::ssh::SshOpts;
 pub struct Config {
     /// Path to the `homelab-admin` clone / checkout.
     pub data_root: PathBuf,
-    /// SSH login user (default `"deploy"`).  Set via `HL_SSH_USER` (DESIGN §3.1).
+    /// SSH login user (default `"deployer"`).  Set via `HL_SSH_USER` (DESIGN §3.1).
     pub deploy_user: String,
     /// Optional path to an SSH identity file.
     pub identity_file: Option<PathBuf>,
@@ -74,7 +74,7 @@ impl Config {
     pub fn with_data_root(data_root: impl Into<PathBuf>) -> Self {
         Self {
             data_root: data_root.into(),
-            deploy_user: "deploy".to_string(),
+            deploy_user: "deployer".to_string(),
             identity_file: None,
             log_tail_max: 500,
             connect_timeout: 30,
@@ -115,7 +115,7 @@ impl Config {
 
         // ── deploy_user ───────────────────────────────────────────────────────
         // DESIGN §3.1: the container sets HL_SSH_USER.
-        let deploy_user = get("HL_SSH_USER").unwrap_or_else(|| "deploy".to_string());
+        let deploy_user = get("HL_SSH_USER").unwrap_or_else(|| "deployer".to_string());
 
         // ── identity_file ─────────────────────────────────────────────────────
         // An empty string is treated the same as an absent variable: both
@@ -261,7 +261,7 @@ mod tests {
     #[test]
     fn with_data_root_deploy_user_default() {
         let cfg = Config::with_data_root("/srv/homelab-admin");
-        assert_eq!(cfg.deploy_user, "deploy");
+        assert_eq!(cfg.deploy_user, "deployer");
     }
 
     #[test]
@@ -315,7 +315,7 @@ mod tests {
         let cfg = Config::from_getter(map_getter(map)).expect("should succeed");
 
         assert_eq!(cfg.data_root, PathBuf::from("/data/homelab-admin"));
-        assert_eq!(cfg.deploy_user, "deploy");
+        assert_eq!(cfg.deploy_user, "deployer");
         assert!(cfg.identity_file.is_none());
         assert_eq!(cfg.log_tail_max, 500);
         assert_eq!(cfg.connect_timeout, 30);

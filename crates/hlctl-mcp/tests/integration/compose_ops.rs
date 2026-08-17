@@ -86,7 +86,7 @@ fn deploy_mcp_testapp(vm: &crate::common::vm::VmNode) {
     // Ensure the deploy base directory exists on the VM.
     let mkdir = ssh(
         vm,
-        &format!("sudo mkdir -p {DOCKER_ROOT} && sudo chown deploy:deploy {DOCKER_ROOT}"),
+        &format!("sudo mkdir -p {DOCKER_ROOT} && sudo chown deployer:deployer {DOCKER_ROOT}"),
     );
     assert!(
         mkdir.status == 0,

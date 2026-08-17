@@ -8,8 +8,8 @@
     "paths": [
       {
         "path": "/tmp/test-deploy/healthcheck-cmd-container-timeout",
-        "owner": "deploy",
-        "group": "deploy"
+        "owner": "deployer",
+        "group": "deployer"
       }
     ]
   },

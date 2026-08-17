@@ -227,11 +227,11 @@ fn test_zfs_webapp_nested_datasets() {
         r.stdout
     );
 
-    // Parent dataset must be owned by deploy:deploy.
+    // Parent dataset must be owned by deployer:deployer.
     let r = ssh(vm, &format!("stat -c '%U:%G' /{}/zfs-webapp", pool.name));
     assert_eq!(
         r.stdout.trim(),
-        "deploy:deploy",
+        "deployer:deployer",
         "Parent dataset ownership incorrect: {}",
         r.stdout
     );
@@ -396,9 +396,9 @@ fn test_btrfs_webapp_nested_subvolumes() {
     );
     assert!(r.status == 0, "Child subvolume (redis-data) not created");
 
-    // Parent must be owned by deploy:deploy.
+    // Parent must be owned by deployer:deployer.
     let r = ssh(vm, &format!("stat -c '%U:%G' {}/btrfs-webapp", btrfs.path));
-    assert_eq!(r.stdout.trim(), "deploy:deploy");
+    assert_eq!(r.stdout.trim(), "deployer:deployer");
 
     // Redis subvolume must be owned by 999:999.
     let r = ssh(
@@ -460,9 +460,9 @@ fn test_dir_basic_deployment() {
     let r = ssh(vm, &format!("test -d {}/dir-basic && echo ok", dir.path));
     assert!(r.stdout.contains("ok"), "Directory not created");
 
-    // Directory must be owned by deploy:deploy.
+    // Directory must be owned by deployer:deployer.
     let r = ssh(vm, &format!("stat -c '%U:%G' {}/dir-basic", dir.path));
-    assert_eq!(r.stdout.trim(), "deploy:deploy");
+    assert_eq!(r.stdout.trim(), "deployer:deployer");
 
     // Container must be healthy.
     let r = ssh(

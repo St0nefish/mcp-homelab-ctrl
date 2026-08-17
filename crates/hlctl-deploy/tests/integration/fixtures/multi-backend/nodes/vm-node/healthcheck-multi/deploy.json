@@ -8,8 +8,8 @@
     "paths": [
       {
         "path": "/tmp/test-deploy/healthcheck-multi",
-        "owner": "deploy",
-        "group": "deploy"
+        "owner": "deployer",
+        "group": "deployer"
       }
     ]
   },

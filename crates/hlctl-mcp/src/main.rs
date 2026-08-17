@@ -59,6 +59,7 @@ use hlctl_core::{
 };
 
 use hlctl_compose::{
+    checker::check_targets,
     deps::ProjectGraph,
     model::{ComposeCmd, ComposeTarget as SchedulerTarget},
     scheduler::{Scheduler, SchedulerConfig},
@@ -273,6 +274,20 @@ struct LogsParams {
 
 fn default_tail() -> u32 {
     200
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct CheckParams {
+    /// Service name.
+    service: String,
+    /// Restrict to a single node (optional).
+    #[serde(default)]
+    node: Option<String>,
+    /// Also query each image's registry for a newer digest, populating
+    /// `registry_digest` / `update_available`.  Costs one `docker manifest
+    /// inspect` per non-pinned image, so it is opt-in.
+    #[serde(default)]
+    registry: bool,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -508,6 +523,101 @@ impl HomelabServer {
         Json(ToolOutput::ok(
             serde_json::to_value(result).unwrap_or_else(|_| json!({})),
         ))
+    }
+
+    /// Image-staleness check for one service.
+    ///
+    /// Read-only, and therefore deliberately its own tool rather than another
+    /// `homelab_compose` operation: `homelab_compose` is gated behind the TOTP
+    /// write-window, and putting a read behind that gate would force an OTP
+    /// prompt just to *look* at whether an update is pending.  It issues only
+    /// `docker compose ps` / `docker inspect` / `docker manifest inspect`.
+    #[tool(
+        name = "homelab_check",
+        description = "Check whether a service's running containers are behind their local image \
+                       (is_stale), and optionally whether the registry has a newer image \
+                       (update_available). Read-only: no containers are started, stopped, or pulled."
+    )]
+    async fn homelab_check(&self, Parameters(p): Parameters<CheckParams>) -> Json<ToolOutput> {
+        let targets =
+            {
+                let _guard = self.data_guard.read().await;
+                let inv = match Inventory::load(&self.cfg.inventory_path()) {
+                    Ok(i) => i,
+                    Err(e) => return Json(ToolOutput::err(&e)),
+                };
+                let runner: &dyn SshRunner = self.runner.as_ref();
+                let which_result =
+                    match discovery::which(runner, &inv, &self.cfg, &p.service, p.node.as_deref())
+                        .await
+                    {
+                        Ok(r) => r,
+                        Err(e) => return Json(ToolOutput::err(&e)),
+                    };
+
+                if which_result.matches.is_empty() {
+                    return Json(ToolOutput::err(&HlError::NotFound {
+                        message: format!("service '{}' not found on any node", p.service),
+                    }));
+                }
+
+                // Unlike the write path this does NOT reject an ambiguous match:
+                // checking every node a service runs on is a sensible read, and
+                // each result carries its own `node`/`key` so the caller can tell
+                // them apart.
+                let mut targets = Vec::with_capacity(which_result.matches.len());
+                for m in &which_result.matches {
+                    let node_entry = match inv.get(&m.node) {
+                        Some(e) => e.clone(),
+                        None => {
+                            return Json(ToolOutput::err(&HlError::UnknownNode {
+                                node: m.node.clone(),
+                            }));
+                        }
+                    };
+                    targets.push(SchedulerTarget::new(
+                        &m.node,
+                        &m.service,
+                        &node_entry.ssh_host,
+                        &self.cfg.deploy_user,
+                        &m.compose_path,
+                    ));
+                }
+                targets
+            };
+
+        let results = check_targets(
+            Arc::clone(&self.runner) as Arc<dyn SshRunner>,
+            targets,
+            p.registry,
+        )
+        .await;
+
+        let mut checks: Vec<Value> = Vec::new();
+        let mut errors: Vec<Value> = Vec::new();
+        for r in &results {
+            match r {
+                Ok(cs) => {
+                    for c in cs {
+                        let mut v = serde_json::to_value(c).unwrap_or_else(|_| json!({}));
+                        // Distinguish "registry consulted, nothing newer" from
+                        // "registry never consulted" — without this an
+                        // `update_available: false` reads as the former in both
+                        // cases.
+                        if let Some(obj) = v.as_object_mut() {
+                            obj.insert("registry_checked".to_string(), json!(p.registry));
+                        }
+                        checks.push(v);
+                    }
+                }
+                Err(e) => errors.push(json!(e.to_string())),
+            }
+        }
+
+        Json(ToolOutput::ok(json!({
+            "checks": checks,
+            "errors": errors,
+        })))
     }
 
     #[tool(

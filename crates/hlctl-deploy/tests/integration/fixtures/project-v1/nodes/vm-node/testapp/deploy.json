@@ -10,8 +10,8 @@
       {
         "name": "testpool/testapp",
         "mountpoint": "/testpool/testapp",
-        "owner": "deploy",
-        "group": "deploy",
+        "owner": "deployer",
+        "group": "deployer",
         "properties": {
           "compression": "lz4"
         }
@@ -19,8 +19,8 @@
       {
         "name": "testpool/testapp-data",
         "mountpoint": "/testpool/testapp-data",
-        "owner": "deploy",
-        "group": "deploy",
+        "owner": "deployer",
+        "group": "deployer",
         "properties": {
           "compression": "lz4"
         }

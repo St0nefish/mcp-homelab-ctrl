@@ -4,7 +4,7 @@
 //! Run via:
 //!   cargo test -p hlctl-cli --test integration lock -- --ignored --test-threads=1
 //!
-//! Lock paths are built under TEST_DOCKER_ROOT so the deploy user can create
+//! Lock paths are built under TEST_DOCKER_ROOT so the deployer user can create
 //! and remove them without privilege escalation (via the sudo rules installed
 //! in the VM by the test harness).
 //!
