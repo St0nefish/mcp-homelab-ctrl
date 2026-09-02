@@ -15,6 +15,15 @@
 //! The `homelab_compose` write tool is gated by a TOTP write-window.
 //! Implementation lives in `otp.rs`.  The gate is wired into `HomelabServer`
 //! via `HOMELAB_MCP_OTP_SECRET`; see `main()` for the fail-closed startup path.
+//!
+//! # Secret delivery
+//! Every secret this binary consumes accepts a `_FILE` variant naming a file to
+//! read the value from — `HOMELAB_MCP_TOKEN_FILE`,
+//! `HOMELAB_MCP_OTP_SECRET_FILE`, `HL_DATA_WEBHOOK_SECRET_FILE`.  Docker
+//! Compose `secrets:` mount files under `/run/secrets/` rather than setting
+//! environment variables, so without this the secrets would have to travel as
+//! plaintext env or an `env_file` on the share.  See [`secret_from_env`].
+//! (`SSH_IDENTITY_FILE` needs no such variant — it is already a path.)
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -1189,6 +1198,50 @@ fn apply_auth_layer(inner: Router, token: Option<String>) -> Router {
 }
 
 // ---------------------------------------------------------------------------
+// Secret loading
+// ---------------------------------------------------------------------------
+
+/// Read a secret from `var`, falling back to the file named by `<var>_FILE`.
+///
+/// Docker Compose `secrets:` mount files rather than setting environment
+/// variables, so each secret accepts both forms.  Setting **both** is rejected
+/// rather than silently preferring one — a deployment that does so is
+/// misconfigured and the operator should be told which value would have won.
+///
+/// Values are trimmed.  This matters for the file form (a secret file written
+/// by any ordinary means ends with a newline, which would otherwise be part of
+/// the token and break the constant-time comparison for non-obvious reasons),
+/// and it is applied to the env form too so the two paths cannot disagree.
+/// A value that is empty — or becomes empty after trimming — is treated as
+/// unset, preserving the existing fail-closed behavior at each call site.
+fn secret_from_env(var: &str) -> anyhow::Result<Option<String>> {
+    let file_var = format!("{var}_FILE");
+
+    let direct = std::env::var(var).ok().filter(|s| !s.trim().is_empty());
+    let path = std::env::var(&file_var)
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+
+    match (direct, path) {
+        (Some(_), Some(p)) => anyhow::bail!(
+            "{var} and {file_var} are both set (file: {p}) — set exactly one, \
+             not both"
+        ),
+        (Some(v), None) => Ok(Some(v.trim().to_string())),
+        (None, Some(p)) => {
+            let raw = std::fs::read_to_string(&p)
+                .with_context(|| format!("{file_var}={p}: failed to read secret file"))?;
+            let v = raw.trim().to_string();
+            if v.is_empty() {
+                anyhow::bail!("{file_var}={p}: secret file is empty");
+            }
+            Ok(Some(v))
+        }
+        (None, None) => Ok(None),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Entry point
 // ---------------------------------------------------------------------------
 
@@ -1213,16 +1266,15 @@ async fn main() -> anyhow::Result<()> {
     // MC-5 fix: `.ok()` alone yields `Some("")` when the variable is set to an
     // empty string, which would (a) suppress the warning, (b) cause the server
     // to bind 0.0.0.0, and (c) accept any `Authorization: Bearer ` request with
-    // an empty token.  The `.filter(|s| !s.is_empty())` pattern already used for
-    // `HOMELAB_MCP_OTP_SECRET` is applied here for the same reason.
-    let token = std::env::var("HOMELAB_MCP_TOKEN")
-        .ok()
-        .filter(|s| !s.is_empty());
+    // an empty token.  `secret_from_env` filters empty values on both the env
+    // and the `_FILE` path, so the MC-5 guarantee holds for either form.
+    let token = secret_from_env("HOMELAB_MCP_TOKEN")?;
     if token.is_none() {
         error!(
             "HOMELAB_MCP_TOKEN is not set — auth is DISABLED. \
              Binding to loopback (127.0.0.1) only. \
-             Set HOMELAB_MCP_TOKEN for any non-local deployment."
+             Set HOMELAB_MCP_TOKEN (or HOMELAB_MCP_TOKEN_FILE) for any \
+             non-local deployment."
         );
     }
 
@@ -1266,9 +1318,7 @@ async fn main() -> anyhow::Result<()> {
     };
 
     // OTP gate — fail-closed if secret unset or invalid.
-    let otp_secret = std::env::var("HOMELAB_MCP_OTP_SECRET")
-        .ok()
-        .filter(|s| !s.trim().is_empty());
+    let otp_secret = secret_from_env("HOMELAB_MCP_OTP_SECRET")?;
     let write_idle_ttl: u64 = std::env::var("HOMELAB_MCP_WRITE_IDLE_TTL_SECS")
         .ok()
         .and_then(|s| s.parse().ok())
@@ -1292,7 +1342,8 @@ async fn main() -> anyhow::Result<()> {
         None => {
             error!(
                 "HOMELAB_MCP_OTP_SECRET is not set — write tools are LOCKED. \
-                 Set this variable to enable homelab_compose."
+                 Set this variable (or HOMELAB_MCP_OTP_SECRET_FILE) to enable \
+                 homelab_compose."
             );
             None
         }
@@ -1304,14 +1355,12 @@ async fn main() -> anyhow::Result<()> {
     let server = HomelabServer::new(cfg, otp_gate, scheduler);
 
     // Webhook config: read env vars BEFORE cloning the server's data_guard.
-    let webhook_secret = std::env::var("HL_DATA_WEBHOOK_SECRET")
-        .ok()
-        .filter(|s| !s.trim().is_empty());
+    let webhook_secret = secret_from_env("HL_DATA_WEBHOOK_SECRET")?;
     if webhook_secret.is_none() {
         warn!(
             "HL_DATA_WEBHOOK_SECRET is not set — the /webhook/gitea route is mounted but \
-             will return 503 on every request. Set this variable to enable push-triggered \
-             git pull."
+             will return 503 on every request. Set this variable (or \
+             HL_DATA_WEBHOOK_SECRET_FILE) to enable push-triggered git pull."
         );
     }
     let webhook_branch =
@@ -1380,6 +1429,153 @@ async fn main() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // -----------------------------------------------------------------------
+    // secret_from_env — env / _FILE indirection (docker secrets support)
+    //
+    // These tests mutate process environment, so they are `#[serial]` and use
+    // a Drop guard to restore prior values.  The same unsafe-env pattern as
+    // hlctl-core::lock's tests; Rust 2024 requires the caller to guarantee no
+    // concurrent env access, which `#[serial]` provides.
+    // -----------------------------------------------------------------------
+
+    struct SecretEnvGuard {
+        keys: Vec<(String, Option<String>)>,
+    }
+
+    impl SecretEnvGuard {
+        fn set(pairs: &[(&str, Option<&str>)]) -> Self {
+            let mut keys = Vec::new();
+            for (k, v) in pairs {
+                keys.push(((*k).to_string(), std::env::var(k).ok()));
+                // SAFETY: single-threaded via #[serial]; no concurrent env access.
+                unsafe {
+                    match v {
+                        Some(val) => std::env::set_var(k, val),
+                        None => std::env::remove_var(k),
+                    }
+                }
+            }
+            Self { keys }
+        }
+    }
+
+    impl Drop for SecretEnvGuard {
+        fn drop(&mut self) {
+            for (k, old) in &self.keys {
+                // SAFETY: as above.
+                unsafe {
+                    match old {
+                        Some(v) => std::env::set_var(k, v),
+                        None => std::env::remove_var(k),
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn secret_from_env_reads_plain_env() {
+        let _g = SecretEnvGuard::set(&[
+            ("HL_TEST_SECRET", Some("shhh")),
+            ("HL_TEST_SECRET_FILE", None),
+        ]);
+        assert_eq!(
+            secret_from_env("HL_TEST_SECRET").unwrap().as_deref(),
+            Some("shhh")
+        );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn secret_from_env_unset_is_none() {
+        let _g = SecretEnvGuard::set(&[("HL_TEST_SECRET", None), ("HL_TEST_SECRET_FILE", None)]);
+        assert!(secret_from_env("HL_TEST_SECRET").unwrap().is_none());
+    }
+
+    // Empty / whitespace-only must read as unset, not as a usable secret —
+    // this is the MC-5 guarantee, now covering the trimming path too.
+    #[test]
+    #[serial_test::serial]
+    fn secret_from_env_blank_env_is_none() {
+        let _g = SecretEnvGuard::set(&[
+            ("HL_TEST_SECRET", Some("   ")),
+            ("HL_TEST_SECRET_FILE", None),
+        ]);
+        assert!(secret_from_env("HL_TEST_SECRET").unwrap().is_none());
+    }
+
+    // The whole point of the feature: a docker secret is a FILE, and a file
+    // written by any ordinary means ends with a newline.  If the newline were
+    // not trimmed the constant-time comparison would fail for reasons no
+    // operator would guess from the logs.
+    #[test]
+    #[serial_test::serial]
+    fn secret_from_env_reads_file_and_trims_trailing_newline() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("token");
+        std::fs::write(&path, "from-a-file\n").expect("write secret file");
+
+        let _g = SecretEnvGuard::set(&[
+            ("HL_TEST_SECRET", None),
+            ("HL_TEST_SECRET_FILE", Some(path.to_str().unwrap())),
+        ]);
+        assert_eq!(
+            secret_from_env("HL_TEST_SECRET").unwrap().as_deref(),
+            Some("from-a-file")
+        );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn secret_from_env_rejects_both_forms_set() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("token");
+        std::fs::write(&path, "from-a-file\n").expect("write secret file");
+
+        let _g = SecretEnvGuard::set(&[
+            ("HL_TEST_SECRET", Some("from-env")),
+            ("HL_TEST_SECRET_FILE", Some(path.to_str().unwrap())),
+        ]);
+        let err = secret_from_env("HL_TEST_SECRET").expect_err("both forms must be rejected");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("HL_TEST_SECRET") && msg.contains("HL_TEST_SECRET_FILE"),
+            "error must name both variables so the operator can fix it: {msg}"
+        );
+    }
+
+    // An empty secret file is an operator error, not a silent "no secret" —
+    // fail loudly rather than starting with auth disabled.
+    #[test]
+    #[serial_test::serial]
+    fn secret_from_env_rejects_empty_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("token");
+        std::fs::write(&path, "\n  \n").expect("write secret file");
+
+        let _g = SecretEnvGuard::set(&[
+            ("HL_TEST_SECRET", None),
+            ("HL_TEST_SECRET_FILE", Some(path.to_str().unwrap())),
+        ]);
+        let err = secret_from_env("HL_TEST_SECRET").expect_err("empty file must be rejected");
+        assert!(err.to_string().contains("empty"), "got: {err}");
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn secret_from_env_missing_file_is_an_error() {
+        let _g = SecretEnvGuard::set(&[
+            ("HL_TEST_SECRET", None),
+            ("HL_TEST_SECRET_FILE", Some("/nonexistent/hlctl/secret")),
+        ]);
+        let err = secret_from_env("HL_TEST_SECRET").expect_err("missing file must be an error");
+        assert!(
+            err.to_string().contains("HL_TEST_SECRET_FILE"),
+            "error must name the variable: {err}"
+        );
+    }
 
     // -----------------------------------------------------------------------
     // §5.5 / 2.24 — the write-path handlers reject a missing OR empty
