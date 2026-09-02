@@ -18,11 +18,17 @@
 #   HL_DATA_WEBHOOK_BRANCH      Branch that triggers git pull (default: master)
 
 # --- Builder: compile workspace dependencies then source ---
-# Pin to the same minor series as the workspace root Dockerfile (rust:1.88-alpine).
-# Using rust:1-alpine here would float to whatever latest 1.x is at build time;
-# pinning to a specific Rust version avoids silent toolchain drift between the
-# mcp image and the workspace CI build. Update together with root Dockerfile.
-FROM rust:1.88-alpine AS builder
+# Rust version is pinned to match rust-toolchain.toml exactly, so the compiler
+# that ships these binaries is the same one CI validates against. It previously
+# read 1.88 while CI tested on 1.98 — ten minor versions apart, meaning nothing
+# verified what actually shipped. Update this together with rust-toolchain.toml
+# and the dtolnay/rust-toolchain refs in .gitea/workflows/.
+#
+# The alpine series is pinned to 3.21 to match the runtime stage below. The
+# builder must not use a newer Alpine than the runtime: the binary links musl
+# dynamically, so building against a newer musl than the runtime provides is an
+# ABI mismatch waiting to happen.
+FROM rust:1.98.0-alpine3.21 AS builder
 
 RUN apk add --no-cache \
         musl-dev \

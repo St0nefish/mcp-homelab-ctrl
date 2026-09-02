@@ -10,13 +10,18 @@
 # 1.98.0 is the version the last green run used (rustc 1.98.0, 88d9e12ae,
 # 2026-08-18).
 #
-# Keep this in sync with the `dtolnay/rust-toolchain@<version>` refs in
-# .gitea/workflows/ci.yaml and .gitea/workflows/release.yaml — bumping the
-# toolchain means editing both this file and those four workflow steps.
+# Bumping the toolchain means editing all three of these together:
+#   1. this file
+#   2. the `dtolnay/rust-toolchain@<version>` refs in .gitea/workflows/ci.yaml
+#      and .gitea/workflows/release.yaml (four steps)
+#   3. the `FROM rust:<version>-alpine3.21` builder stages in
+#      docker/deploy/Dockerfile and docker/mcp/Dockerfile
 #
-# NOTE: this does NOT govern the release container images. docker/deploy and
-# docker/mcp build on `rust:1.88-alpine` and COPY only Cargo.toml/Cargo.lock/
-# crates/, so this file never enters their build context.
+# (3) is a separate edit rather than automatic because those images build from
+# an explicit COPY list — Cargo.toml, Cargo.lock, crates/ — so this file never
+# enters their build context and cannot govern them implicitly. They are pinned
+# to the same version deliberately, so the compiler that ships the release
+# binaries is the one CI validated.
 
 [toolchain]
 channel = "1.98.0"
