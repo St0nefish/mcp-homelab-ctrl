@@ -518,9 +518,7 @@ impl App {
     }
 
     fn reset_log_scrolls(&mut self) {
-        for s in &mut self.log_scrolls {
-            *s = 0;
-        }
+        self.log_scrolls.fill(0);
     }
 
     pub fn cycle_focus(&mut self) {
