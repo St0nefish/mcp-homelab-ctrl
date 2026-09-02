@@ -33,7 +33,7 @@
   },
   "healthcheck": {
     "type": "docker",
-    "timeout": 15,
+    "timeout": 60,
     "interval": 1
   }
 }
