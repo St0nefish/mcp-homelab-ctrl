@@ -74,6 +74,20 @@ RUN_ID="$(date +%s)-$$"
 VM_NAMESPACE="${VM_NAMESPACE:-local}"
 TAP_DEV="tap-vm-${VM_NAMESPACE}"
 
+# MAC for the bridge NIC, derived from the namespace so concurrent VMs differ.
+#
+# This MUST be unique per running VM. pfSense keys DHCP leases by MAC and
+# Unbound registers one hostname per lease, so two VMs sharing a MAC contend
+# for a single lease and only one of their hostnames resolves — the other gets
+# NXDOMAIN until it times out. That is not hypothetical: it took down the
+# release run for fef99c5, whose VM never resolved while a concurrent run's
+# did, with both booting in the same second.
+#
+# Keeps QEMU's 52:54:00 prefix and takes the low three bytes from a hash of the
+# namespace (ci-<run_id> in CI, "local" otherwise), so the address is stable for
+# a given namespace and distinct across concurrent runs.
+BRIDGE_MAC="52:54:00:$(printf '%s' "$VM_NAMESPACE" | md5sum | sed 's/\(..\)\(..\)\(..\).*/\1:\2:\3/')"
+
 # Ephemeral disk paths
 OVERLAY_DISK="${VM_RUN_DIR}/overlay-${RUN_ID}.qcow2"
 ZFS_DISK="${VM_RUN_DIR}/zfs-disk-${RUN_ID}.qcow2"
@@ -208,11 +222,17 @@ QEMU_ARGS=(
   -device "virtio-net-pci,netdev=net0,mac=52:54:00:00:00:01"
 )
 
-# NIC 2: tap on bridge (optional -- local interactive debugging only)
+# NIC 2: tap on the LAN bridge. Present whenever VM_BRIDGE is set, which CI
+# does (br-ci0) -- this is the interface the suite actually reaches the guest
+# on, via the DHCP-registered hostname, not just a local debugging aid.
+#
+# Unlike NIC 1 above, this MAC must be unique: NIC 1 is user-mode (SLIRP), whose
+# network is private to each QEMU process, so a fixed MAC there cannot collide.
+# This one is on a real shared L2 segment.
 if [[ -n "${VM_BRIDGE:-}" ]]; then
   QEMU_ARGS+=(
     -netdev "tap,id=net1,ifname=${TAP_DEV},script=no,downscript=no"
-    -device "virtio-net-pci,netdev=net1,mac=52:54:00:00:00:02"
+    -device "virtio-net-pci,netdev=net1,mac=${BRIDGE_MAC}"
   )
 fi
 
