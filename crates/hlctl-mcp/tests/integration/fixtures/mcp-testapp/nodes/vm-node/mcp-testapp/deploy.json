@@ -8,8 +8,8 @@
     "paths": [
       {
         "path": "/tmp/test-mcp-deploy/mcp-testapp",
-        "owner": "deploy",
-        "group": "deploy"
+        "owner": "deployer",
+        "group": "deployer"
       }
     ]
   },

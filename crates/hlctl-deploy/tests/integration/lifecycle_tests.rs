@@ -625,7 +625,7 @@ fn test_git_rollback_success_path() {
     // node deploy.json — matches the proven fixture (host/user/port only)
     fs::write(
         node_dir.join("deploy.json"),
-        r#"{"host":"localhost","user":"deploy","port":2222}"#,
+        r#"{"host":"localhost","user":"deployer","port":2222}"#,
     )
     .expect("write node deploy.json");
     fs::write(node_dir.join("node.env"), "NODE_VAR=git-rollback-success\n")
@@ -653,8 +653,8 @@ fn test_git_rollback_success_path() {
     "paths": [
       {
         "path": "/tmp/git-rollback-success-test/git-rollback-success-app",
-        "owner": "deploy",
-        "group": "deploy"
+        "owner": "deployer",
+        "group": "deployer"
       }
     ]
   },

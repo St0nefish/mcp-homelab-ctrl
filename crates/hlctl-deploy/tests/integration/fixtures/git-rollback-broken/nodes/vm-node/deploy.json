@@ -1,5 +1,5 @@
 {
   "host": "localhost",
-  "user": "deploy",
+  "user": "deployer",
   "port": 2222
 }
