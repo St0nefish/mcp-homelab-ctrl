@@ -146,6 +146,7 @@ impl Scheduler {
                             duration_ms: 0,
                             containers_affected: 0,
                             lock_busy: false,
+                            lock_failed: false,
                         };
                         let _ = tx
                             .send(RunEvent::Completed {
@@ -270,6 +271,7 @@ impl Scheduler {
                         duration_ms: 0,
                         containers_affected: 0,
                         lock_busy: false,
+                        lock_failed: false,
                     };
                     let _ = tx
                         .send(RunEvent::Completed {
@@ -376,6 +378,7 @@ impl Scheduler {
                                     duration_ms: 0,
                                     containers_affected: 0,
                                     lock_busy: false,
+                                    lock_failed: false,
                                 };
                                 return finish!(result, false);
                             }
@@ -405,6 +408,7 @@ impl Scheduler {
                                         duration_ms: 0,
                                         containers_affected: 0,
                                         lock_busy: false,
+                                        lock_failed: false,
                                     };
                                     return finish!(result, false);
                                 }
@@ -485,6 +489,7 @@ impl Scheduler {
                                 duration_ms: 0,
                                 containers_affected: 0,
                                 lock_busy: false,
+                                lock_failed: false,
                             };
                             let _ = tx
                                 .send(RunEvent::Completed {
@@ -534,6 +539,10 @@ impl Scheduler {
                             duration_ms: 0,
                             containers_affected: 0,
                             lock_busy,
+                            // Every non-busy failure here is a lock-phase infra
+                            // failure: `stderr` is our own diagnostic, not raw
+                            // compose output.
+                            lock_failed: !lock_busy,
                         };
                         let _ = tx
                             .send(RunEvent::Completed {
@@ -592,6 +601,7 @@ impl Scheduler {
                             duration_ms: 0,
                             containers_affected: 0,
                             lock_busy: false,
+                            lock_failed: false,
                         },
                     };
 
@@ -706,6 +716,7 @@ impl Scheduler {
                         duration_ms: 0,
                         containers_affected: 0,
                         lock_busy: false,
+                        lock_failed: false,
                     };
                     let _ = tx
                         .send(RunEvent::Completed {
@@ -739,6 +750,7 @@ impl Scheduler {
                     duration_ms: 0,
                     containers_affected: 0,
                     lock_busy: false,
+                    lock_failed: false,
                 })
             })
             .collect()
@@ -787,6 +799,9 @@ mod tests {
         remote_calls: std::sync::Mutex<Vec<(String, String, String)>>,
         /// Keys that should simulate lock failure.
         lock_fail_keys: std::sync::Mutex<std::collections::HashSet<String>>,
+        /// Keys whose lock acquire AND held-probe both fail at the transport
+        /// layer, i.e. the node was never reached (issue #41).
+        lock_unreachable_keys: std::sync::Mutex<std::collections::HashSet<String>>,
         /// Keys that should return a non-zero exit code (compose failure).
         fail_keys: std::sync::Mutex<std::collections::HashSet<String>>,
         /// Keys that should PANIC inside run_remote_streaming.
@@ -814,6 +829,7 @@ mod tests {
                 start_order: std::sync::Mutex::new(Vec::new()),
                 remote_calls: std::sync::Mutex::new(Vec::new()),
                 lock_fail_keys: std::sync::Mutex::new(std::collections::HashSet::new()),
+                lock_unreachable_keys: std::sync::Mutex::new(std::collections::HashSet::new()),
                 fail_keys: std::sync::Mutex::new(std::collections::HashSet::new()),
                 panic_keys: std::sync::Mutex::new(std::collections::HashSet::new()),
                 release_barrier: None,
@@ -836,6 +852,7 @@ mod tests {
                 start_order: std::sync::Mutex::new(Vec::new()),
                 remote_calls: std::sync::Mutex::new(Vec::new()),
                 lock_fail_keys: std::sync::Mutex::new(std::collections::HashSet::new()),
+                lock_unreachable_keys: std::sync::Mutex::new(std::collections::HashSet::new()),
                 fail_keys: std::sync::Mutex::new(std::collections::HashSet::new()),
                 panic_keys: std::sync::Mutex::new(std::collections::HashSet::new()),
                 release_barrier: Some(rx),
@@ -846,6 +863,13 @@ mod tests {
 
         fn set_lock_fail(&self, key: &str) {
             self.lock_fail_keys.lock().unwrap().insert(key.to_string());
+        }
+
+        fn set_lock_unreachable(&self, key: &str) {
+            self.lock_unreachable_keys
+                .lock()
+                .unwrap()
+                .insert(key.to_string());
         }
 
         fn set_fail(&self, key: &str) {
@@ -984,6 +1008,18 @@ mod tests {
                         stderr: "mkdir: cannot create directory: File exists".to_string(),
                     });
                 }
+                if self
+                    .state
+                    .lock_unreachable_keys
+                    .lock()
+                    .unwrap()
+                    .contains(&key)
+                {
+                    return Err(SshError::Connection {
+                        node: host.to_string(),
+                        message: "failed to connect to the remote host".to_string(),
+                    });
+                }
                 return Ok(SshOutput::ok(""));
             }
 
@@ -994,6 +1030,20 @@ mod tests {
                 let quoted_path = command.strip_prefix("sudo test -d ").unwrap_or("").trim();
                 let path = unquote(quoted_path);
                 let key = Self::key_from_lock_path(&path);
+                if self
+                    .state
+                    .lock_unreachable_keys
+                    .lock()
+                    .unwrap()
+                    .contains(&key)
+                {
+                    // Same transport failure that broke the acquire: the probe
+                    // learns nothing.
+                    return Err(SshError::Connection {
+                        node: host.to_string(),
+                        message: "failed to connect to the remote host".to_string(),
+                    });
+                }
                 if self.state.lock_fail_keys.lock().unwrap().contains(&key) {
                     return Ok(SshOutput::ok(""));
                 }
@@ -1794,6 +1844,65 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
+    // Test 8b: Lock acquire failure — node unreachable (issue #41)
+    // -----------------------------------------------------------------------
+    /// When the node cannot be reached, the acquire error must reach the caller
+    /// intact and be flagged as `lock_failed` (not `lock_busy`).  Before #41
+    /// this reported "is <dir> a writable path on the remote host?", sending
+    /// operators to inspect filesystem permissions that were never the problem.
+    #[tokio::test]
+    async fn test_lock_acquire_unreachable_reports_real_cause() {
+        let state = RunnerState::new(10);
+        state.set_lock_unreachable("charlie/offline");
+        let runner: Arc<dyn SshRunner> = Arc::new(InstrumentedRunner::new(Arc::clone(&state)));
+
+        let target = make_target("charlie", "offline");
+        let graph = graph_with_deps(&[("charlie/offline", &[])]);
+
+        let scheduler = Scheduler::new(SchedulerConfig::default());
+        let (tx, _rx) = mpsc::channel(64);
+
+        let results = timeout(
+            Duration::from_secs(5),
+            scheduler.run(runner, vec![target], ComposeCmd::Up, &graph, tx),
+        )
+        .await
+        .expect("scheduler timed out");
+
+        let r = results
+            .iter()
+            .find(|r| r.key == "charlie/offline")
+            .expect("result for charlie/offline");
+
+        assert!(!r.success, "unreachable target should not succeed");
+        assert!(
+            !r.lock_busy,
+            "an unreachable node is not a busy mutex; result: {r:?}"
+        );
+        assert!(
+            r.lock_failed,
+            "lock_failed must be true for a lock-phase infra failure; result: {r:?}"
+        );
+        assert!(
+            r.stderr.contains("failed to connect to the remote host"),
+            "the real transport error must survive to the caller; got: {}",
+            r.stderr
+        );
+        assert!(
+            !r.stderr.contains("writable"),
+            "must not claim a writability problem it never tested; got: {}",
+            r.stderr
+        );
+
+        // The compose op itself must never have run.
+        let starts = state.start_order.lock().unwrap().clone();
+        assert!(
+            !starts.contains(&"charlie/offline".to_string()),
+            "unreachable target's op should not run; starts: {starts:?}"
+        );
+    }
+
+    // -----------------------------------------------------------------------
     // Test 8: Lock acquire failure — mutex held (HlError::Locked)
     // -----------------------------------------------------------------------
     /// A target whose deploy mutex is held by another operation yields
@@ -1836,6 +1945,13 @@ mod tests {
         assert!(
             locked_result.lock_busy,
             "lock_busy must be true when the deploy mutex is held; result: {:?}",
+            locked_result
+        );
+        // lock_busy and lock_failed are mutually exclusive: the mutex being held
+        // is a normal outcome, not an infrastructure failure.
+        assert!(
+            !locked_result.lock_failed,
+            "lock_failed must be false when the mutex is merely held; result: {:?}",
             locked_result
         );
         // The stderr must NOT carry the old "lock:" prefix — it is the raw held message.

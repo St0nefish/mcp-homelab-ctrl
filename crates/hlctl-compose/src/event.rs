@@ -20,6 +20,16 @@ pub struct ComposeResult {
     /// Distinct from any other SSH/infrastructure error during lock acquisition.
     #[serde(default)]
     pub lock_busy: bool,
+    /// True when lock acquisition itself failed for infrastructure reasons —
+    /// the node was unreachable, or the acquire command ran and failed.
+    /// Mutually exclusive with `lock_busy`: that one means "someone else holds
+    /// it", this one means "we could not find out / could not take it".
+    ///
+    /// Consumers use this to tell a lock-phase failure (where `stderr` is an
+    /// hlctl-generated diagnostic) from a compose-command failure (where
+    /// `stderr` is raw remote output).
+    #[serde(default)]
+    pub lock_failed: bool,
 }
 
 /// Live events emitted as the engine runs. Consumers match work by `key`.
@@ -74,6 +84,7 @@ mod tests {
             duration_ms: 1234,
             containers_affected: 2,
             lock_busy: false,
+            lock_failed: false,
         }
     }
 

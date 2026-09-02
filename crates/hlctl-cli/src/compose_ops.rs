@@ -1023,6 +1023,7 @@ nodes:
                 duration_ms: 1234,
                 containers_affected: 2,
                 lock_busy: false,
+                lock_failed: false,
             },
         };
         let s = render_event(&ev).unwrap();
@@ -1046,6 +1047,7 @@ nodes:
                 duration_ms: 500,
                 containers_affected: 0,
                 lock_busy: false,
+                lock_failed: false,
             },
         };
         let s = render_event(&ev).unwrap();

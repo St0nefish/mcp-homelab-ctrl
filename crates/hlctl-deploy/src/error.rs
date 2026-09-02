@@ -29,6 +29,13 @@ pub enum DeployError {
     #[error("Core: {0}")]
     Core(#[from] hlctl_core::error::HlError),
 
+    /// Deploy-mutex acquisition failed.  Carries the underlying `HlError` so the
+    /// real cause (lock held, SSH transport failure, remote command exit) stays
+    /// inspectable, while naming the phase that failed.  Deliberately not
+    /// `#[from]`: only the lock-acquire call site should produce it.
+    #[error("Deploy lock: {0}")]
+    Lock(#[source] hlctl_core::error::HlError),
+
     #[error("Git: {0}")]
     Git(String),
 

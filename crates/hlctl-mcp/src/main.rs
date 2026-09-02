@@ -866,6 +866,7 @@ impl HomelabServer {
                     duration_ms: 0,
                     containers_affected: 0,
                     lock_busy: false,
+                    lock_failed: false,
                 });
 
         if !result.success {
@@ -875,11 +876,38 @@ impl HomelabServer {
                     message: result.stderr.clone(),
                 }));
             }
-            // MC-10 fix: do NOT echo raw stderr to the MCP client.  SSH/docker
-            // stderr may contain internal hostnames, file paths, registry URLs,
-            // and SSH connection errors that aid attacker reconnaissance.  Log
-            // the detail server-side at `warn` level and return only a generic,
-            // non-revealing failure summary to the client.
+            // Lock acquisition failed for infrastructure reasons (issue #41).
+            // This is echoed verbatim rather than redacted: without it the
+            // client is told "compose operation failed" for a failure that
+            // never reached the compose command at all, which sends operators
+            // to the wrong subsystem.  Same treatment `lock_busy` above already
+            // gets — that message likewise carries the full lock path.
+            if result.lock_failed {
+                warn!(
+                    service = %p.service,
+                    node = %target_node,
+                    stderr = %result.stderr,
+                    "homelab_compose: deploy lock acquisition failed"
+                );
+                return Json(ToolOutput::ok(json!({
+                    "ok": false,
+                    "operation": op_str(&p.operation),
+                    "service": p.service,
+                    "node": target_node,
+                    "exit_code": result.exit_code,
+                    "error": "lock_acquire_failed",
+                    "message": result.stderr,
+                    "duration_ms": result.duration_ms,
+                })));
+            }
+            // MC-10 fix: do NOT echo raw stdout/stderr from the compose command
+            // itself to the MCP client.  Docker stderr may contain internal
+            // hostnames, file paths and registry URLs that aid attacker
+            // reconnaissance.  Log the detail server-side at `warn` level and
+            // return only a generic, non-revealing failure summary.
+            //
+            // Scope note: this applies to compose-command output.  Lock-phase
+            // diagnostics are handled above and are deliberately not redacted.
             warn!(
                 service = %p.service,
                 node = %target_node,

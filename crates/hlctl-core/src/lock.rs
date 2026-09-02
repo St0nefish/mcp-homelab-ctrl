@@ -286,6 +286,22 @@ impl std::fmt::Debug for LockGuard {
 // acquire
 // ---------------------------------------------------------------------------
 
+/// Outcome of the "is the lock directory already there?" probe run after a
+/// failed acquire.
+///
+/// `Unknown` is a distinct state, not a synonym for `NotHeld`: if the probe
+/// itself could not reach the host, we learned nothing about the lock, and any
+/// claim about the remote filesystem would be an untested guess.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LockProbe {
+    /// `test -d` succeeded — the lock directory exists.
+    Held,
+    /// The probe ran and reported the directory absent.
+    NotHeld,
+    /// The probe never produced an answer (transport/spawn/timeout failure).
+    Unknown,
+}
+
 /// Attempt to acquire the remote deploy lock at `lock_path`.
 ///
 /// Steps:
@@ -297,8 +313,11 @@ impl std::fmt::Debug for LockGuard {
 ///    nonce in `meta.json` still matches the one written at acquire time before
 ///    removing the lock, so a stale watchdog from a previous holder cannot
 ///    evict a new holder's live lock (fix 2.2).
-/// 4. On failure, distinguish "held" from "infra failure"; surface lock holder
-///    info from `meta.json` or mtime.
+/// 4. On failure, distinguish "held" from "infra failure" with a tri-state
+///    probe.  Held → [`HlError::Locked`] with holder info from `meta.json` or
+///    mtime.  Otherwise the acquire error is propagated verbatim as
+///    [`HlError::Ssh`] — we report what actually failed rather than asserting a
+///    cause we never tested.
 pub async fn acquire(
     runner: Arc<dyn SshRunner>,
     host: &str,
@@ -524,28 +543,49 @@ pub async fn acquire(
             })
         }
 
-        Err(_acquire_err) => {
+        Err(acquire_err) => {
             // ---- Step 4: surface who holds the lock --------------------------
             //
             // Distinguish "held (EEXIST)" from infra failure via sudo test -d.
-            let held = runner
+            //
+            // The probe is tri-state on purpose.  Collapsing it to a bool
+            // (`.is_ok()`) cannot tell "the lock is not held" from "we could not
+            // reach the host to ask" — and when SSH is down the probe fails for
+            // exactly the same reason the acquire did.  That is how a bad SSH
+            // user once got reported as a filesystem-permissions problem.
+            let probe = match runner
                 .run_remote(host, user, &format!("sudo test -d {quoted}"))
                 .await
-                .is_ok();
+            {
+                // `test -d` succeeded: the lock directory exists, so it is held.
+                Ok(_) => LockProbe::Held,
+                // The command demonstrably ran and reported the path absent.
+                Err(SshError::RemoteExit { .. }) => LockProbe::NotHeld,
+                // Transport/spawn/timeout failure — we never got an answer.
+                Err(_) => LockProbe::Unknown,
+            };
 
-            if held {
-                let detail = describe_held_lock(runner.as_ref(), host, user, lock_path).await;
-                Err(HlError::Locked {
-                    message: format!("deploy lock held at {lock_path}{detail}"),
-                })
-            } else {
-                Err(HlError::Ssh(SshError::Spawn {
-                    node: host.to_string(),
-                    reason: format!(
-                        "Failed to acquire deploy lock: could not create {lock_path} \
-                         (is {locks_dir} a writable path on the remote host?)"
-                    ),
-                }))
+            match probe {
+                LockProbe::Held => {
+                    let detail = describe_held_lock(runner.as_ref(), host, user, lock_path).await;
+                    Err(HlError::Locked {
+                        message: format!("deploy lock held at {lock_path}{detail}"),
+                    })
+                }
+                // Not held, or we could not determine it.  Either way the only
+                // thing we actually know is why the acquire failed, so report
+                // that verbatim rather than guessing at a cause.  Callers add
+                // the "lock acquire failed" context.
+                LockProbe::NotHeld | LockProbe::Unknown => {
+                    if matches!(probe, LockProbe::Unknown) {
+                        tracing::warn!(
+                            "deploy lock acquire failed at {lock_path} and the held/not-held \
+                             probe was inconclusive (the host did not answer); reporting the \
+                             acquire error as-is: {acquire_err}"
+                        );
+                    }
+                    Err(HlError::Ssh(acquire_err))
+                }
             }
         }
     }
@@ -593,14 +633,23 @@ async fn describe_held_lock(
 async fn fetch_lock_age(runner: &dyn SshRunner, host: &str, user: &str, lock_path: &str) -> String {
     let quoted = match shell_quote(lock_path) {
         Ok(q) => q,
-        Err(_) => return String::new(),
+        Err(e) => {
+            tracing::debug!("lock age lookup skipped: cannot quote {lock_path}: {e}");
+            return String::new();
+        }
     };
     let stat_cmd = format!("sudo stat -c %Y {quoted}");
     match runner.run_remote(host, user, &stat_cmd).await {
         Ok(out) => {
             let mtime: u64 = match out.stdout.trim().parse() {
                 Ok(v) => v,
-                Err(_) => return String::new(),
+                Err(e) => {
+                    tracing::debug!(
+                        "lock age lookup skipped: unparseable stat output {:?}: {e}",
+                        out.stdout
+                    );
+                    return String::new();
+                }
             };
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -609,7 +658,12 @@ async fn fetch_lock_age(runner: &dyn SshRunner, host: &str, user: &str, lock_pat
             let age_secs = now.saturating_sub(mtime);
             format!(", created {}", format_age(age_secs))
         }
-        Err(_) => String::new(),
+        Err(e) => {
+            // Best-effort decoration only — the caller's "lock held" message is
+            // correct without it.  Logged so an SSH failure here is not silent.
+            tracing::debug!("lock age lookup failed for {lock_path} on {host}: {e}");
+            String::new()
+        }
     }
 }
 
@@ -737,7 +791,16 @@ impl Drop for LockGuard {
             let user = self.user.clone();
             let path = self.lock_path.clone();
             handle.spawn(async move {
-                let _ = release_remote(runner.as_ref(), &host, &user, &path).await;
+                // Drop has already returned by the time this runs, so there is
+                // no caller to return an error to — but a silently failed
+                // release leaves a stale lock until the TTL watchdog reclaims
+                // it, which is worth saying out loud.
+                if let Err(e) = release_remote(runner.as_ref(), &host, &user, &path).await {
+                    tracing::warn!(
+                        "deploy lock release on drop failed for {path} on {host}; the lock \
+                         will persist until the TTL watchdog reclaims it: {e}"
+                    );
+                }
                 // Note: we intentionally do NOT set `released` here because
                 // the LockGuard may already be gone (Drop has returned) and
                 // there is no safe way to update it from the spawned task.
@@ -1148,6 +1211,143 @@ mod tests {
             }
             other => panic!("expected HlError::Locked; got: {other:?}"),
         }
+    }
+
+    // ---- acquire when NOT held (infra failure) --------------------------------
+    //
+    // Regression coverage for issue #41.  This branch previously discarded the
+    // real error and returned a fixed `SshError::Spawn` claiming the remote path
+    // might not be writable — a cause it never tested.  An SSH auth failure was
+    // reported as a filesystem-permissions problem.
+
+    #[tokio::test]
+    async fn acquire_connection_failure_propagates_ssh_error() {
+        // The node was never reached, so the probe fails for the same reason.
+        let (_mock, runner) = make_mock(vec![
+            // acquire mkdir → transport failure (bad user / DNS / refused)
+            Err(SshError::Connection {
+                node: "myhost".into(),
+                message: "failed to connect to the remote host".into(),
+            }),
+            // sudo test -d probe → fails identically; we learn nothing
+            Err(SshError::Connection {
+                node: "myhost".into(),
+                message: "failed to connect to the remote host".into(),
+            }),
+        ]);
+
+        let (_, lock_path) = deploy_lock_path("/store/docker/data", "mysvc");
+        let result = acquire(Arc::clone(&runner), "myhost", "deploy", &lock_path, None).await;
+
+        let err = result.expect_err("acquire should fail when the node is unreachable");
+        match &err {
+            HlError::Ssh(SshError::Connection { node, .. }) => {
+                assert_eq!(node, "myhost");
+            }
+            other => panic!("expected HlError::Ssh(SshError::Connection); got: {other:?}"),
+        }
+        // The core of #41: we must not assert a cause we never tested.
+        let rendered = err.to_string();
+        assert!(
+            !rendered.contains("writable"),
+            "unreachable node must not be reported as a writability problem; got: {rendered}"
+        );
+    }
+
+    #[tokio::test]
+    async fn acquire_remote_exit_surfaces_stderr_verbatim() {
+        // The command demonstrably ran and failed — its stderr is the diagnosis.
+        let (_mock, runner) = make_mock(vec![
+            // acquire mkdir → ran, exited nonzero
+            Err(SshError::RemoteExit {
+                node: "myhost".into(),
+                code: 1,
+                stderr: "mkdir: cannot create directory '/store/docker/data/.deployer/locks': \
+                         Permission denied"
+                    .into(),
+            }),
+            // sudo test -d probe → ran, directory absent (not held)
+            Err(SshError::RemoteExit {
+                node: "myhost".into(),
+                code: 1,
+                stderr: String::new(),
+            }),
+        ]);
+
+        let (_, lock_path) = deploy_lock_path("/store/docker/data", "mysvc");
+        let result = acquire(Arc::clone(&runner), "myhost", "deploy", &lock_path, None).await;
+
+        let err = result.expect_err("acquire should fail when mkdir is denied");
+        match &err {
+            HlError::Ssh(SshError::RemoteExit { code, .. }) => assert_eq!(*code, 1),
+            other => panic!("expected HlError::Ssh(SshError::RemoteExit); got: {other:?}"),
+        }
+        let rendered = err.to_string();
+        assert!(
+            rendered.contains("Permission denied"),
+            "the real stderr must reach the caller; got: {rendered}"
+        );
+    }
+
+    #[tokio::test]
+    async fn acquire_timeout_propagates_timeout_variant() {
+        let (_mock, runner) = make_mock(vec![
+            // acquire mkdir → timed out
+            Err(SshError::Timeout {
+                node: "myhost".into(),
+            }),
+            // sudo test -d probe → also times out
+            Err(SshError::Timeout {
+                node: "myhost".into(),
+            }),
+        ]);
+
+        let (_, lock_path) = deploy_lock_path("/store/docker/data", "mysvc");
+        let result = acquire(Arc::clone(&runner), "myhost", "deploy", &lock_path, None).await;
+
+        match result.unwrap_err() {
+            // Must NOT be re-wrapped as Spawn — nothing failed to spawn.
+            HlError::Ssh(SshError::Timeout { node }) => assert_eq!(node, "myhost"),
+            other => panic!("expected HlError::Ssh(SshError::Timeout); got: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn acquire_inconclusive_probe_does_not_claim_not_held() {
+        // The acquire ran and failed, but the probe never answered, so we cannot
+        // tell held from not-held.  Report the acquire error, invent nothing.
+        let (_mock, runner) = make_mock(vec![
+            // acquire mkdir → ran, EEXIST
+            Err(SshError::RemoteExit {
+                node: "myhost".into(),
+                code: 1,
+                stderr: "mkdir: cannot create directory: File exists".into(),
+            }),
+            // sudo test -d probe → transport died mid-flight; no answer
+            Err(SshError::Connection {
+                node: "myhost".into(),
+                message: "failed to connect to the remote host".into(),
+            }),
+        ]);
+
+        let (_, lock_path) = deploy_lock_path("/store/docker/data", "mysvc");
+        let result = acquire(Arc::clone(&runner), "myhost", "deploy", &lock_path, None).await;
+
+        let err = result.expect_err("acquire should fail when the probe is inconclusive");
+        match &err {
+            HlError::Ssh(SshError::RemoteExit { stderr, .. }) => {
+                assert!(
+                    stderr.contains("File exists"),
+                    "the acquire error must be the one propagated; got: {stderr}"
+                );
+            }
+            other => panic!("expected the acquire error propagated as-is; got: {other:?}"),
+        }
+        let rendered = err.to_string();
+        assert!(
+            !rendered.contains("writable"),
+            "an inconclusive probe must not produce a writability claim; got: {rendered}"
+        );
     }
 
     // ---- release idempotent ---------------------------------------------------

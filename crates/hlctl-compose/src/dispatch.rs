@@ -235,6 +235,7 @@ pub async fn run_compose_streaming(
                 // the live-streaming discipline.
                 containers_affected: seen_ids.len(),
                 lock_busy: false,
+                lock_failed: false,
             })
         }
         Err(SshError::RemoteExit { code, stderr, .. }) => {
@@ -252,6 +253,7 @@ pub async fn run_compose_streaming(
                 duration_ms,
                 containers_affected: seen_ids.len(),
                 lock_busy: false,
+                lock_failed: false,
             })
         }
         Err(e @ SshError::Connection { .. })

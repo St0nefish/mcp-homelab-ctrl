@@ -257,6 +257,15 @@ Run a compose operation against a service's stack via SSH
 
 - **Errors:** `write_locked`, `invalid_otp`, `reason_required`, `ambiguous`
   (+`candidates`), `unreachable`.
+- **Lock-phase failures** are reported separately from compose-command failures,
+  because they mean the operation never ran at all:
+  - `locked` — the deploy mutex is held by another operation; `message` names
+    the holder and how long it has been held.
+  - `lock_acquire_failed` (+`message`) — acquisition failed for infrastructure
+    reasons: the node was not reached, or the acquire command ran and failed.
+    `message` carries the underlying error verbatim (transport error, or the
+    remote command's exit code and stderr) rather than a guessed cause.
+    Compose-command output remains redacted to the server log; this does not.
 
 ---
 

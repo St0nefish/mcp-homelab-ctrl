@@ -507,7 +507,8 @@ impl Deployer {
                     &lock_path,
                     Some(meta),
                 )
-                .await?,
+                .await
+                .map_err(DeployError::Lock)?,
             )
         } else {
             None
