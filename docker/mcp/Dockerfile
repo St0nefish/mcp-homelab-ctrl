@@ -16,6 +16,13 @@
 #   HOMELAB_MCP_WRITE_ABSOLUTE_CAP_SECS Write window absolute cap in seconds (default: 1800)
 #   HL_DATA_WEBHOOK_SECRET      HMAC-SHA256 secret for Gitea push webhook (unset → webhook returns 503)
 #   HL_DATA_WEBHOOK_BRANCH      Branch that triggers git pull (default: master)
+#
+# Secret delivery: each of HOMELAB_MCP_TOKEN, HOMELAB_MCP_OTP_SECRET and
+# HL_DATA_WEBHOOK_SECRET also accepts a `_FILE` variant naming a file to read
+# the value from. Docker Compose `secrets:` mount files under /run/secrets/
+# rather than setting env vars, so the _FILE form is what a compose deployment
+# should use. Values are trimmed (a secret file ends with a newline). Setting
+# both forms of one secret is an error and the container refuses to start.
 
 # --- Builder: compile workspace dependencies then source ---
 # Rust version is pinned to match rust-toolchain.toml exactly, so the compiler
