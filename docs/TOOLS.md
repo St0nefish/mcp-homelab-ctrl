@@ -29,6 +29,12 @@ back the `hlctl` CLI (see DESIGN.md §5.1 for the `hlctl compose` CLI surface).
   Notable codes: `not_found`, `ambiguous` (+`candidates`), `unreachable`
   (+`node`), `write_locked` (no OTP/window), `invalid_otp`, `reason_required`,
   `schema` (changelog validation).
+  - `unreachable` vs `ssh`: these split on whether the remote command ever ran.
+    A transport or timeout failure — the node was not reached, so nothing
+    executed — is `unreachable` and always names the `node`. A command that ran
+    and failed (non-zero exit, killed by a signal) is `ssh`, and its `message`
+    carries the remote exit code and stderr. Treat `unreachable` as "check the
+    host/network"; treat `ssh` as "the operation itself failed".
 - **No generic passthrough:** there is no "run arbitrary docker/compose" verb.
   Only the specific verbs/operations below; args are bounded values, never
   shell-spliced.

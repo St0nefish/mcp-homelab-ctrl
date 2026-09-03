@@ -796,10 +796,18 @@ nodes:
             result
         );
         let err = result.unwrap_err();
-        assert!(
-            matches!(err, HlError::Ssh(SshError::Connection { .. })),
-            "expected Ssh(Connection), got: {err}"
-        );
+        // A transport failure means the node was never reached, so it is
+        // classified as `unreachable` (the TOOLS.md code), not a generic ssh
+        // error — see `impl From<SshError> for HlError`.
+        match &err {
+            HlError::Unreachable { node, .. } => {
+                assert!(
+                    node.contains("nodeb"),
+                    "the unreachable node must be named; got: {node}"
+                );
+            }
+            other => panic!("expected HlError::Unreachable; got: {other}"),
+        }
     }
 
     /// A `RemoteExit` (docker ran, found nothing, exited non-zero) must yield
@@ -845,10 +853,14 @@ nodes:
             "Connection error must propagate, not silently yield empty matches"
         );
         let err = result.unwrap_err();
-        assert!(
-            matches!(err, HlError::Ssh(SshError::Connection { .. })),
-            "expected Ssh(Connection), got: {err}"
-        );
+        // Classified as `unreachable`, not a generic ssh error: the node was
+        // never reached, which is what the operator needs to know.
+        match &err {
+            HlError::Unreachable { node, .. } => {
+                assert!(!node.is_empty(), "the unreachable node must be named")
+            }
+            other => panic!("expected HlError::Unreachable; got: {other}"),
+        }
     }
 
     // -----------------------------------------------------------------------
