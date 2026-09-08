@@ -87,8 +87,10 @@ pub enum Commands {
         /// Expected SSH host key fingerprint (SHA256 format, e.g. SHA256:abc...).
         #[arg(long = "expected-fingerprint", value_name = "FINGERPRINT")]
         expected_fingerprint: Option<String>,
-        /// SSH directory (defaults to ~/.ssh)
-        #[arg(long, hide = true)]
+        /// SSH directory (defaults to ~/.ssh).  The private key is always written
+        /// here; the known_hosts path can be moved independently by setting
+        /// SSH_KNOWN_HOSTS_FILE, which takes precedence over this directory.
+        #[arg(long)]
         ssh_dir: Option<PathBuf>,
         /// Base directory containing nodes/ (used to locate deploy.json files)
         #[arg(long, value_name = "DIR")]
@@ -315,6 +317,20 @@ fn resolve_pull(pull: bool, no_pull: bool) -> Option<bool> {
         Some(false)
     } else {
         None
+    }
+}
+
+/// Resolve where `setup-ssh` should write `known_hosts`.
+///
+/// `SSH_KNOWN_HOSTS_FILE` wins when set, so provisioning lands in the same
+/// trust store the runtime SSH paths read.  Otherwise it falls back to
+/// `<ssh_dir>/known_hosts`.  Note the knob names a *file* while `ssh_dir` is a
+/// *directory* that also holds the private key, so only the known_hosts path
+/// moves — never the key.
+fn resolve_known_hosts_path(ssh_dir: &std::path::Path, env_override: Option<&str>) -> PathBuf {
+    match env_override.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(path) => PathBuf::from(path),
+        None => ssh_dir.join("known_hosts"),
     }
 }
 
@@ -1269,7 +1285,10 @@ pub async fn run() -> Result<(), DeployError> {
                     ));
                 }
 
-                let known_hosts = ssh_dir.join("known_hosts");
+                let known_hosts = resolve_known_hosts_path(
+                    &ssh_dir,
+                    std::env::var("SSH_KNOWN_HOSTS_FILE").ok().as_deref(),
+                );
                 dedupe_known_hosts(&known_hosts, &host, port)?;
                 use std::io::Write;
                 let mut f = std::fs::OpenOptions::new()
@@ -1791,6 +1810,40 @@ pub async fn run() -> Result<(), DeployError> {
 
 #[cfg(test)]
 mod tests {
+    // ── resolve_known_hosts_path ─────────────────────────────────────────────
+
+    #[test]
+    fn known_hosts_path_falls_back_to_ssh_dir() {
+        let path = super::resolve_known_hosts_path(std::path::Path::new("/root/.ssh"), None);
+        assert_eq!(path, std::path::PathBuf::from("/root/.ssh/known_hosts"));
+    }
+
+    #[test]
+    fn known_hosts_path_env_override_wins() {
+        // setup-ssh must provision into the same trust store the runtime SSH
+        // paths read, otherwise the pin lands somewhere nothing consults.
+        let path = super::resolve_known_hosts_path(
+            std::path::Path::new("/root/.ssh"),
+            Some("/var/lib/hlctl/known_hosts"),
+        );
+        assert_eq!(path, std::path::PathBuf::from("/var/lib/hlctl/known_hosts"));
+    }
+
+    #[test]
+    fn known_hosts_path_blank_env_falls_back() {
+        // An empty or whitespace-only value is treated as absent so the key
+        // directory stays authoritative rather than resolving to "".
+        for blank in ["", "   "] {
+            let path =
+                super::resolve_known_hosts_path(std::path::Path::new("/root/.ssh"), Some(blank));
+            assert_eq!(
+                path,
+                std::path::PathBuf::from("/root/.ssh/known_hosts"),
+                "blank SSH_KNOWN_HOSTS_FILE ({blank:?}) must fall back"
+            );
+        }
+    }
+
     use super::*;
     use hlctl_core::lock::{CiLockInfo, LockMeta};
 

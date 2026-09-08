@@ -67,6 +67,13 @@ pub struct SshOpts {
     pub control_persist: u32,
     /// When `false`, adds `-o StrictHostKeyChecking=accept-new` (default true).
     pub strict_host_checking: bool,
+    /// Path to the `known_hosts` file (`-o UserKnownHostsFile`).  `None` leaves
+    /// OpenSSH's default resolution (`~/.ssh/known_hosts`) in place.
+    ///
+    /// Set via `SSH_KNOWN_HOSTS_FILE`.  Exists so the trust store can live on a
+    /// persistent path: in the release images `$HOME/.ssh` is the container's
+    /// writable layer, which is discarded on every image update (DESIGN §6.6).
+    pub known_hosts_file: Option<PathBuf>,
     /// Per-command execution timeout.  `None` uses [`DEFAULT_COMMAND_TIMEOUT`]
     /// (5 minutes).  Set to `Some(Duration::MAX)` to disable entirely.
     ///
@@ -92,6 +99,7 @@ impl Default for SshOpts {
             server_alive_count_max: 3,
             control_persist: 60,
             strict_host_checking: true,
+            known_hosts_file: None,
             command_timeout: None,
             max_channels_per_host: DEFAULT_MAX_CHANNELS_PER_HOST,
         }
@@ -902,6 +910,16 @@ mod tests {
     use tokio::time::timeout;
 
     use super::*;
+
+    // --- SshOpts defaults ---
+
+    #[test]
+    fn ssh_opts_default_leaves_known_hosts_unpinned() {
+        // Default must not pin a path: ssh_pool only calls
+        // user_known_hosts_file when this is Some, so None preserves
+        // OpenSSH's own ~/.ssh/known_hosts resolution.
+        assert!(SshOpts::default().known_hosts_file.is_none());
+    }
 
     // --- shell_quote ---
 

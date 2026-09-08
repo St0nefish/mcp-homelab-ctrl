@@ -307,6 +307,42 @@ available on no-`op` hosts so paste-to-write works.
   **rejected** — write verbs (restart/deploy) are required and a read-only
   enforcement layer fights that.
 
+### 6.6 SSH host-key trust
+
+Caller auth (§6.1-§6.4) gates who may ask for work. This section covers the
+other direction: how the control plane decides the node it reached is the
+node it meant to reach.
+
+- **Policy is accept-new (TOFU) by default.** `SSH_STRICT_HOST_CHECKING`
+  defaults to `false`, which maps to `StrictHostKeyChecking=accept-new`: an
+  unknown host is pinned on first contact, and a *changed* key is refused.
+  Set it to `true` to require the pin to exist up front. See the §9 log.
+- **The pin is only worth as much as the store that holds it.** accept-new
+  buys nothing if the trust store is discarded between connections — every
+  node is then "unknown" again and re-pinned without complaint, which is
+  indistinguishable from an attacker substituting a key.
+- **Where the store lives.** By default OpenSSH resolves
+  `$HOME/.ssh/known_hosts`; in both release images that is `/root/.ssh`,
+  which is **container-writable-layer state**. `SSH_KNOWN_HOSTS_FILE`
+  overrides the path for the session pool, the standalone rsync transport,
+  and `hlctl-deploy setup-ssh` alike.
+- **What happens on container replacement.** A restart preserves the writable
+  layer, so pins survive. A `compose up` that recreates the container, or any
+  image pull, does **not** — without a mount, every node silently re-TOFUs on
+  the next connect. Both images therefore declare `VOLUME /root/.ssh`, but a
+  `VOLUME` alone is a signpost, not a guarantee: an anonymous volume dies with
+  `docker rm -v`, `compose down -v`, or a prune. **A durable deployment must
+  bind-mount a host path (or a named volume) at `/root/.ssh`, or point
+  `SSH_KNOWN_HOSTS_FILE` at a persistent path.**
+- ControlMaster sockets live under `/tmp/homelab-ctl-mux-<pid>`, not in
+  `~/.ssh`, so that directory carries only `known_hosts` and the mounted key
+  and is safe to mount wholesale.
+- **Recovery.** When re-establishing a store, carry existing pins over rather
+  than re-TOFUing, verifying each against an independent source (the host's
+  own `/etc/ssh/ssh_host_ed25519_key.pub`, or a pin already held elsewhere).
+  `ssh -o StrictHostKeyChecking=yes` from inside the container refuses to
+  TOFU, so a successful connection proves the pin was already trusted.
+
 ---
 
 ## 7. Changelog subsystem
@@ -370,6 +406,7 @@ Scoped to `homelab-ctl`. (Dev-host/transport decisions live in the `devbox` doc.
 | Changelog coupling | optional `reason` on a write auto-logs it | separate mandatory `changelog_add` step (the cross-machine seam) |
 | Window shape | sliding (idle TTL) + absolute cap, both configurable | fixed window (interrupts legit chains); pure sliding (runs forever) |
 | Node connection | SSH-exec as homelab-deployer's `deployer` user (no mounts, no contexts) | docker contexts + path-equivalence bind mounts |
+| Host-key policy | accept-new (TOFU) by default, `SSH_STRICT_HOST_CHECKING=true` to harden; trust store path overridable via `SSH_KNOWN_HOSTS_FILE` (§6.6) | strict-by-default (every new node needs an out-of-band pin before first contact); `StrictHostKeyChecking=no` (accepts changed keys — no MITM protection at all) |
 | Deployer integration | producer/consumer of the in-place file; shared `deployer` user + colocated lock mutex (#145) | duplicate deploy paths; competing source-of-truth |
 
 ---

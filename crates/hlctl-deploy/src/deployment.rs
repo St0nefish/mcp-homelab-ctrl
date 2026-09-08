@@ -324,6 +324,7 @@ impl Deployer {
             port: ssh_port,
             identity_file: config.ssh_identity_file.clone(),
             strict_host_checking: config.ssh_strict_host_checking,
+            known_hosts_file: config.ssh_known_hosts_file.clone(),
             ..SshOpts::default()
         };
 
@@ -337,7 +338,8 @@ impl Deployer {
             ssh_port,
             config.ssh_identity_file.clone(),
             config.ssh_strict_host_checking,
-        );
+        )
+        .with_known_hosts_file(config.ssh_known_hosts_file.clone());
 
         let user = node_config.user.clone();
 
@@ -577,7 +579,8 @@ impl Deployer {
                 self.config.ssh_port.or(Some(self.node_config.port)),
                 self.config.ssh_identity_file.clone(),
                 self.config.ssh_strict_host_checking,
-            )),
+            )
+            .with_known_hosts_file(self.config.ssh_known_hosts_file.clone())),
         );
 
         // ---- Step 3: Prepare storage -------------------------------------------
@@ -1353,14 +1356,17 @@ impl Deployer {
             Arc::clone(&self.runner),
             self.host.clone(),
             self.user.clone(),
-            Some(SshPush::new(
-                Arc::clone(&self.runner),
-                self.host.clone(),
-                self.user.clone(),
-                self.config.ssh_port.or(Some(self.node_config.port)),
-                self.config.ssh_identity_file.clone(),
-                self.config.ssh_strict_host_checking,
-            )),
+            Some(
+                SshPush::new(
+                    Arc::clone(&self.runner),
+                    self.host.clone(),
+                    self.user.clone(),
+                    self.config.ssh_port.or(Some(self.node_config.port)),
+                    self.config.ssh_identity_file.clone(),
+                    self.config.ssh_strict_host_checking,
+                )
+                .with_known_hosts_file(self.config.ssh_known_hosts_file.clone()),
+            ),
         );
         if let Some(sm) = rollback_sm
             && !snapshots.is_empty()

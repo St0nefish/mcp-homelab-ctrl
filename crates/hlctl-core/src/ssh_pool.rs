@@ -174,6 +174,8 @@ impl SessionPool {
     /// - `control_persist` → **dropped** (openssh manages the master lifetime; no SessionBuilder
     ///   equivalent)
     /// - `strict_host_checking`   → `.known_hosts_check(KnownHosts::Strict | ::Add)`
+    /// - `known_hosts_file`      → `.user_known_hosts_file(path)` when `Some` (omitted when
+    ///   `None`, leaving OpenSSH's `~/.ssh/known_hosts` default)
     fn builder(&self, user: &str) -> SessionBuilder {
         let mut b = SessionBuilder::default();
         b.user(user.to_string());
@@ -193,6 +195,12 @@ impl SessionPool {
         } else {
             KnownHosts::Add
         });
+        // Pin the trust store to a caller-chosen path when configured.  Left unset
+        // the ssh client resolves $HOME/.ssh/known_hosts, which in the release
+        // images is ephemeral container state (DESIGN §6.6).
+        if let Some(ref known_hosts) = self.opts.known_hosts_file {
+            b.user_known_hosts_file(known_hosts);
+        }
         b.control_directory(&self.control_dir);
         b
     }

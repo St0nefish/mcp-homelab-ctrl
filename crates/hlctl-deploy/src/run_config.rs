@@ -113,6 +113,10 @@ pub struct RunConfig {
 
     pub ssh_identity_file: Option<PathBuf>,
     pub ssh_strict_host_checking: bool,
+    /// Path to the `known_hosts` file, from `SSH_KNOWN_HOSTS_FILE`.
+    /// `None` leaves OpenSSH's `~/.ssh/known_hosts` default in place, which
+    /// in the release image is ephemeral container state (DESIGN §6.6).
+    pub ssh_known_hosts_file: Option<PathBuf>,
     pub ssh_host: Option<String>,
     pub ssh_port: Option<u16>,
 
@@ -147,6 +151,7 @@ impl std::fmt::Debug for RunConfig {
             .field("pull_override", &self.pull_override)
             .field("ssh_identity_file", &self.ssh_identity_file)
             .field("ssh_strict_host_checking", &self.ssh_strict_host_checking)
+            .field("ssh_known_hosts_file", &self.ssh_known_hosts_file)
             .field("ssh_host", &self.ssh_host)
             .field("ssh_port", &self.ssh_port)
             .field("current_sha", &self.current_sha)
@@ -162,6 +167,19 @@ impl std::fmt::Debug for RunConfig {
     }
 }
 
+/// Resolve the `known_hosts` path from `SSH_KNOWN_HOSTS_FILE`.
+///
+/// `RunConfig` is built from clap arguments rather than [`hlctl_core::config::Config`],
+/// so the environment variable would otherwise never reach the deploy binary.
+/// An empty value is treated as absent, matching `Config::from_getter`, so a
+/// bare `-o UserKnownHostsFile=` is never handed to ssh.
+fn known_hosts_file_from_env() -> Option<PathBuf> {
+    std::env::var("SSH_KNOWN_HOSTS_FILE")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+}
+
 impl Default for RunConfig {
     fn default() -> Self {
         Self {
@@ -173,6 +191,7 @@ impl Default for RunConfig {
             pull_override: None,
             ssh_identity_file: None,
             ssh_strict_host_checking: true,
+            ssh_known_hosts_file: known_hosts_file_from_env(),
             ssh_host: None,
             ssh_port: None,
             current_sha: None,

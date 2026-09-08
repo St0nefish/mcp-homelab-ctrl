@@ -33,6 +33,9 @@ pub struct SshPush {
     pub port: Option<u16>,
     pub identity_file: Option<PathBuf>,
     pub strict_host_checking: bool,
+    /// Path to the `known_hosts` file for the standalone rsync transport.
+    /// `None` leaves OpenSSH's `~/.ssh/known_hosts` default in place.
+    pub known_hosts_file: Option<PathBuf>,
 }
 
 impl SshPush {
@@ -51,7 +54,18 @@ impl SshPush {
             port,
             identity_file,
             strict_host_checking,
+            known_hosts_file: None,
         }
+    }
+
+    /// Pin the `known_hosts` file used by the standalone rsync transport.
+    ///
+    /// Kept separate from [`SshPush::new`] so the call sites that do not care
+    /// (chiefly test helpers) keep their existing signature.
+    #[must_use]
+    pub fn with_known_hosts_file(mut self, known_hosts_file: Option<PathBuf>) -> Self {
+        self.known_hosts_file = known_hosts_file;
+        self
     }
 
     // -------------------------------------------------------------------------
@@ -103,6 +117,7 @@ impl SshPush {
             self.identity_file.as_deref(),
             self.strict_host_checking,
             socket.as_deref(),
+            self.known_hosts_file.as_deref(),
         )?;
 
         let output = tokio::process::Command::new("rsync")
@@ -475,6 +490,7 @@ pub(crate) fn build_rsync_args(
     identity_file: Option<&Path>,
     strict_host_checking: bool,
     control_socket: Option<&Path>,
+    known_hosts_file: Option<&Path>,
 ) -> Result<Vec<String>, DeployError> {
     // Build the -e ssh transport string.
     let mut ssh_parts: Vec<String> = Vec::new();
@@ -509,6 +525,21 @@ pub(crate) fn build_rsync_args(
         if !strict_host_checking {
             ssh_parts.push("-o".to_string());
             ssh_parts.push(shell_quote("StrictHostKeyChecking=accept-new")?);
+        }
+
+        // Pin the trust store when configured.  Unset, ssh resolves
+        // $HOME/.ssh/known_hosts, which is ephemeral container state in the
+        // release images (DESIGN §6.6).  Deliberately not emitted on the
+        // ControlMaster path above: that rides a master connection which has
+        // already done its own host-key check.
+        if let Some(known_hosts) = known_hosts_file {
+            let known_hosts_str = known_hosts.to_str().ok_or_else(|| {
+                DeployError::Validation("known_hosts_file path is not valid UTF-8".to_string())
+            })?;
+            ssh_parts.push("-o".to_string());
+            ssh_parts.push(shell_quote(&format!(
+                "UserKnownHostsFile={known_hosts_str}"
+            ))?);
         }
 
         // Match the defaults from hlctl-core::SshOpts (Default impl):
@@ -608,6 +639,7 @@ mod tests {
             None,
             true,
             None, // no control socket
+            None,
         )
         .unwrap();
         assert_eq!(args[0], "rsync");
@@ -629,6 +661,7 @@ mod tests {
             None,
             true,
             None, // no control socket
+            None,
         )
         .unwrap();
         assert!(args.contains(&"-rl".to_string()), "missing -rl: {args:?}");
@@ -659,6 +692,7 @@ mod tests {
             None,
             true,
             None, // no control socket
+            None,
         )
         .unwrap();
         let e_pos = args.iter().position(|a| a == "-e").expect("-e not found");
@@ -685,6 +719,7 @@ mod tests {
             Some(Path::new("/home/deploy/.ssh/id_ed25519")),
             true,
             None, // no control socket
+            None,
         )
         .unwrap();
         let e_pos = args.iter().position(|a| a == "-e").expect("-e not found");
@@ -711,6 +746,7 @@ mod tests {
             None,
             false, // not strict
             None,  // no control socket
+            None,
         )
         .unwrap();
         let e_pos = args.iter().position(|a| a == "-e").expect("-e not found");
@@ -718,6 +754,96 @@ mod tests {
         assert!(
             ssh_arg.contains("accept-new"),
             "StrictHostKeyChecking=accept-new not in ssh arg: {ssh_arg}"
+        );
+    }
+
+    #[test]
+    fn rsync_args_pin_known_hosts_when_configured() {
+        let args = build_rsync_args(
+            Path::new("/src"),
+            Path::new("/dst"),
+            &[],
+            "755",
+            "644",
+            None,
+            None,
+            "host",
+            "user",
+            None,
+            None,
+            false,
+            None, // no control socket -> standalone transport
+            Some(Path::new("/var/lib/hlctl/known_hosts")),
+        )
+        .unwrap();
+        let e_pos = args.iter().position(|a| a == "-e").expect("-e not found");
+        let ssh_arg = &args[e_pos + 1];
+        assert!(
+            ssh_arg.contains("UserKnownHostsFile=/var/lib/hlctl/known_hosts"),
+            "UserKnownHostsFile not in ssh arg: {ssh_arg}"
+        );
+    }
+
+    #[test]
+    fn rsync_args_omit_known_hosts_when_unset() {
+        // Unset must leave ssh's own ~/.ssh/known_hosts resolution untouched
+        // rather than emitting a bare `-o UserKnownHostsFile=`.
+        let args = build_rsync_args(
+            Path::new("/src"),
+            Path::new("/dst"),
+            &[],
+            "755",
+            "644",
+            None,
+            None,
+            "host",
+            "user",
+            None,
+            None,
+            false,
+            None,
+            None,
+        )
+        .unwrap();
+        let e_pos = args.iter().position(|a| a == "-e").expect("-e not found");
+        assert!(
+            !args[e_pos + 1].contains("UserKnownHostsFile"),
+            "UserKnownHostsFile must be absent when unconfigured"
+        );
+    }
+
+    #[test]
+    fn rsync_args_omit_known_hosts_on_control_master_path() {
+        // Regression guard for a deliberate asymmetry: the ControlMaster path
+        // rides a master connection that already did its own host-key check, so
+        // pinning the trust store there would be inert.  If someone later moves
+        // the emission out of the standalone branch, this fails.
+        let args = build_rsync_args(
+            Path::new("/src"),
+            Path::new("/dst"),
+            &[],
+            "755",
+            "644",
+            None,
+            None,
+            "host",
+            "user",
+            None,
+            None,
+            false,
+            Some(Path::new("/tmp/homelab-ctl-mux-1/socket")),
+            Some(Path::new("/var/lib/hlctl/known_hosts")),
+        )
+        .unwrap();
+        let e_pos = args.iter().position(|a| a == "-e").expect("-e not found");
+        let ssh_arg = &args[e_pos + 1];
+        assert!(
+            !ssh_arg.contains("UserKnownHostsFile"),
+            "UserKnownHostsFile must not be emitted on the ControlMaster path: {ssh_arg}"
+        );
+        assert!(
+            ssh_arg.contains("ControlPath="),
+            "expected the ControlMaster transport: {ssh_arg}"
         );
     }
 
@@ -742,6 +868,7 @@ mod tests {
             None,
             true,
             None, // no control socket
+            None,
         )
         .unwrap();
         let e_pos = args.iter().position(|a| a == "-e").expect("-e not found");
@@ -779,6 +906,7 @@ mod tests {
             None,
             true,
             None, // no control socket — standalone transport path
+            None,
         )
         .unwrap();
         let e_pos = args.iter().position(|a| a == "-e").expect("-e not found");
@@ -805,6 +933,7 @@ mod tests {
             None,
             true,
             None, // no control socket
+            None,
         )
         .unwrap();
         assert!(
@@ -837,6 +966,7 @@ mod tests {
             None,
             true,
             None, // no control socket
+            None,
         )
         .unwrap();
         let chown = args
@@ -862,6 +992,7 @@ mod tests {
             None,
             true,
             None, // no control socket
+            None,
         )
         .unwrap();
         assert!(
@@ -886,6 +1017,7 @@ mod tests {
             None,
             true,
             None, // no control socket
+            None,
         )
         .unwrap();
         let excl: Vec<usize> = args
@@ -914,6 +1046,7 @@ mod tests {
             None,
             true,
             None, // no control socket
+            None,
         )
         .unwrap();
         // Second-to-last arg: src trailing slash
@@ -948,6 +1081,7 @@ mod tests {
             None,
             true,
             Some(socket),
+            None,
         )
         .unwrap();
         let e_pos = args.iter().position(|a| a == "-e").expect("-e not found");
@@ -991,6 +1125,7 @@ mod tests {
             None,
             None,
             true,
+            None,
             None,
         )
         .unwrap();

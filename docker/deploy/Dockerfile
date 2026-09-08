@@ -116,6 +116,19 @@ RUN apk add --no-cache \
 # Create .ssh directory for root user (SSH key is mounted at runtime)
 RUN mkdir -p /root/.ssh && chmod 700 /root/.ssh
 
+# /root/.ssh holds known_hosts, the SSH trust store.  Without a volume it
+# lives in the container's writable layer and is discarded on every image
+# update, at which point the default accept-new policy silently re-TOFUs
+# every node -- erasing exactly the MITM protection accept-new provides.
+#
+# This VOLUME makes the requirement visible, but it is NOT durability on its
+# own: an anonymous volume does not survive `docker rm -v`, `compose down -v`
+# or a prune.  A durable deployment MUST bind-mount a host path or a named
+# volume here, or point SSH_KNOWN_HOSTS_FILE at a persistent path elsewhere.
+# ControlMaster sockets live under /tmp, not here, so this path carries
+# known_hosts (and the mounted key) only.  See DESIGN.md §6.6.
+VOLUME ["/root/.ssh"]
+
 COPY --from=builder /usr/local/bin/hlctl-deploy /usr/local/bin/hlctl-deploy
 
 WORKDIR /workspace

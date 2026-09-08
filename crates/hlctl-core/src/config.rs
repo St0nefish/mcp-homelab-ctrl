@@ -19,6 +19,7 @@
 //! | `SSH_CONTROL_PERSIST` | `60` | `ControlPersist` (seconds) |
 //! | `SSH_MAX_CHANNELS_PER_HOST` | `8` | Max concurrent channels per host (stay below sshd `MaxSessions`) |
 //! | `SSH_STRICT_HOST_CHECKING` | `false` | `true` → strict; `false` → accept-new (DESIGN §9) |
+//! | `SSH_KNOWN_HOSTS_FILE` | _(none)_ | `UserKnownHostsFile` path; absent → `~/.ssh/known_hosts` (DESIGN §6.6) |
 //! | `SSH_PORT` | _(none)_ | Global SSH port override; absent → ssh default (22) |
 //! | `HL_CHANGELOG_BRANCH` | `master` | Base branch for direct-push changelog landing |
 
@@ -58,6 +59,13 @@ pub struct Config {
     /// When `true`, enforce strict host-key checking; when `false` (default,
     /// DESIGN §9), use `StrictHostKeyChecking=accept-new`.
     pub strict_host_checking: bool,
+    /// Path to the `known_hosts` file (`SSH_KNOWN_HOSTS_FILE`).  `None` uses
+    /// OpenSSH's default (`~/.ssh/known_hosts`).
+    ///
+    /// The release images keep `$HOME/.ssh` in the container's writable layer,
+    /// so an unset knob means the trust store is lost on every image update and
+    /// every node silently re-TOFUs.  See DESIGN §6.6.
+    pub known_hosts_file: Option<PathBuf>,
     /// Global SSH port override (`SSH_PORT`).  `None` uses the ssh default (22).
     /// Applies to ALL nodes — there is no per-node port today.
     pub ssh_port: Option<u16>,
@@ -84,6 +92,7 @@ impl Config {
             max_channels_per_host: crate::ssh::DEFAULT_MAX_CHANNELS_PER_HOST,
             // DESIGN §9: accept-new by default.
             strict_host_checking: false,
+            known_hosts_file: None,
             ssh_port: None,
             changelog_branch: "master".to_string(),
         }
@@ -148,6 +157,13 @@ impl Config {
             .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
             .unwrap_or(false);
 
+        // ── known_hosts_file ─────────────────────────────────────────────────
+        // Empty string is treated as absent, exactly as SSH_IDENTITY_FILE is:
+        // it keeps a bare `-o UserKnownHostsFile=` off the ssh command line.
+        let known_hosts_file = get("SSH_KNOWN_HOSTS_FILE")
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+
         // ── ssh_port ──────────────────────────────────────────────────────────
         let ssh_port = parse_u16_opt(get("SSH_PORT"), "SSH_PORT")?;
 
@@ -165,6 +181,7 @@ impl Config {
             control_persist,
             max_channels_per_host,
             strict_host_checking,
+            known_hosts_file,
             ssh_port,
             changelog_branch,
         })
@@ -198,6 +215,7 @@ impl Config {
             server_alive_count_max: self.server_alive_count_max,
             control_persist: self.control_persist,
             strict_host_checking: self.strict_host_checking,
+            known_hosts_file: self.known_hosts_file.clone(),
             command_timeout: None, // uses DEFAULT_COMMAND_TIMEOUT (5 minutes)
             max_channels_per_host: self.max_channels_per_host,
         }
@@ -405,6 +423,48 @@ mod tests {
             opts.identity_file,
             Some(PathBuf::from("/home/user/.ssh/id_ed25519"))
         );
+    }
+
+    // ── known_hosts_file (SSH_KNOWN_HOSTS_FILE) ───────────────────────────────
+
+    #[test]
+    fn known_hosts_file_defaults_to_none() {
+        // Absent knob must leave OpenSSH's own ~/.ssh/known_hosts resolution
+        // alone rather than pinning a path of our choosing.
+        let map = HashMap::from([("HL_DATA_REPO", "/data/homelab-admin")]);
+        let cfg = Config::from_getter(map_getter(map)).expect("should succeed");
+        assert!(cfg.known_hosts_file.is_none());
+        assert!(cfg.ssh_opts().known_hosts_file.is_none());
+    }
+
+    #[test]
+    fn known_hosts_file_propagated_to_ssh_opts() {
+        let map = HashMap::from([
+            ("HL_DATA_REPO", "/data/homelab-admin"),
+            ("SSH_KNOWN_HOSTS_FILE", "/var/lib/hlctl/known_hosts"),
+        ]);
+        let cfg = Config::from_getter(map_getter(map)).expect("should succeed");
+        assert_eq!(
+            cfg.ssh_opts().known_hosts_file,
+            Some(PathBuf::from("/var/lib/hlctl/known_hosts")),
+            "SSH_KNOWN_HOSTS_FILE must reach SshOpts, which is what ssh_pool reads"
+        );
+    }
+
+    #[test]
+    fn empty_known_hosts_file_treated_as_none() {
+        // Mirrors SSH_IDENTITY_FILE: an empty value would otherwise become a
+        // bare `-o UserKnownHostsFile=` on the ssh command line.
+        let map = HashMap::from([
+            ("HL_DATA_REPO", "/data/homelab-admin"),
+            ("SSH_KNOWN_HOSTS_FILE", ""),
+        ]);
+        let cfg = Config::from_getter(map_getter(map)).expect("should succeed");
+        assert!(
+            cfg.known_hosts_file.is_none(),
+            "empty SSH_KNOWN_HOSTS_FILE must be treated as None"
+        );
+        assert!(cfg.ssh_opts().known_hosts_file.is_none());
     }
 
     #[test]
