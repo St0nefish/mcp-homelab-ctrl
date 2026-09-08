@@ -438,3 +438,5 @@ predecessor. Migration plan (TBD, own doc):
 - **Skills** (n8n, pfsense, discovery, changelog) → re-expressed as MCP tools or
   retired.
 - Decide cutover point and whether `homelab-admin` is archived or deleted.
+
+<!-- verify-merge-a: inert doc comment for concurrent-PR verification test -->
