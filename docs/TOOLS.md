@@ -323,3 +323,5 @@ Operator-set policy; all overridable.
   direct-push to `master` (DESIGN.md §7).
 - **Image provenance:** how `image_before/after` is determined for `up`
   (registry digest vs tag) so the diff is meaningful.
+
+<!-- verify-merge-b: inert doc comment for concurrent-PR verification test -->
