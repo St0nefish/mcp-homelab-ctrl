@@ -85,13 +85,34 @@ This is a **Gitea** repository — use the `tea` CLI for remote operations
 (issues, PRs, CI). `gh` talks only to GitHub and will not work against this
 host.
 
-Changes land via PRs into `master` (commit history is entirely merge
-commits from numbered PRs, no direct pushes to `master` for code changes).
-Gitea Actions CI (`.gitea/workflows/ci.yaml`) gates each PR with a `gate` job
-(workflow YAML lint, `cargo fmt --check`, clippy, `cargo test --workspace`,
-and an integration-test compile-check — all skipped for docs/workflow-only
-diffs); on green, an `auto-merge` job rebases and merges the PR via the
-Gitea API automatically. `auto-rebase.yaml` keeps open PRs current as
-`master` moves. `release.yaml` runs on push to `master`, executes the full
-VM-backed integration suite, and publishes crates + Docker images on
-success.
+**Workflow: Pattern A (CI-gated).** `master` is protected and takes no direct
+pushes for code changes. All work goes on a branch and lands through a PR.
+
+Gitea Actions CI (`.gitea/workflows/ci.yaml`) gates each PR with a single
+`ci-pass` job (workflow YAML lint always; `cargo fmt --check`, clippy,
+`cargo test --workspace`, and an integration-test compile-check gated on
+changed paths — the YAML lint step runs unconditionally so docs/workflow-only
+PRs still produce a status). `ci-pass` is the single required status check,
+`CI / ci-pass (pull_request)`; on green, the `auto-merge` job squash-merges
+the PR via the Gitea API.
+
+Merges are **squash** merges, titled `<PR title> (#<number>)`, and the source
+branch is deleted automatically.
+
+PR branches do **not** need to be up to date with `master`
+(`block_on_outdated_branch: false`). Concurrent PRs opened from the same base
+commit land in any order without being rebased — **do not rebase a PR branch
+just because `master` moved, and do not re-add a bot that force-pushes open
+PRs.** The `auto-rebase.yaml` bot that used to do this was deliberately
+removed as part of the Pattern A migration; it existed only to satisfy
+`block_on_outdated_branch: true`, which is now off. Refresh a branch only when
+the workflow file itself changed on `master` (Gitea reads the workflow from
+the PR branch HEAD) or to resolve a real conflict.
+
+`post-merge.yml` re-runs fmt/clippy/test on `master` after each merge,
+catching the semantic conflicts that non-strict merging permits. `release.yaml`
+runs on push to `master` (path-filtered to source changes), executes the full
+VM-backed integration suite, and publishes crates + Docker images on success —
+it is a publish pipeline, not the post-merge verification.
+
+See the knowledge base: `dev/tools/repo-workflow-patterns.md`.
