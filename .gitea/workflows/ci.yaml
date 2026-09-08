@@ -143,6 +143,9 @@ jobs:
     # that can permanently pin a renamed/re-gated job to skipped. See the same
     # note in homelab-deployer's ci.yaml.
     needs: ci-pass
+    # Only the owner's PRs auto-merge; anyone else's requires manual review
+    # and merge.
+    if: ${{ github.event.pull_request.user.login == 'stonefish' }}
     runs-on: ubuntu-latest
     steps:
       - name: Merge PR

@@ -94,7 +94,9 @@ Gitea Actions CI (`.gitea/workflows/ci.yaml`) gates each PR with a single
 changed paths — the YAML lint step runs unconditionally so docs/workflow-only
 PRs still produce a status). `ci-pass` is the single required status check,
 `CI / ci-pass (pull_request)`; on green, the `auto-merge` job squash-merges
-the PR via the Gitea API.
+the PR via the Gitea API. `auto-merge` also carries an author gate
+(`github.event.pull_request.user.login == 'stonefish'`): only the repo
+owner's PRs auto-merge, everyone else's requires manual review and merge.
 
 Merges are **squash** merges, titled `<PR title> (#<number>)`, and the source
 branch is deleted automatically.
