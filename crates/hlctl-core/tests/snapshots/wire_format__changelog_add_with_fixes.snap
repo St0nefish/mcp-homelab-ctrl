@@ -1,0 +1,13 @@
+---
+source: crates/hlctl-core/tests/wire_format.rs
+expression: resp
+---
+{
+  "file": "changes/2026-06-02-153000-traefik-tls.md",
+  "landed": true,
+  "via": "push",
+  "rules_applied": [
+    "MD009",
+    "MD032"
+  ]
+}

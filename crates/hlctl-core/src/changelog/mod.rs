@@ -11,6 +11,7 @@
 //! [`MAX_PUSH_RETRIES`] total attempts.
 
 mod frontmatter;
+pub mod mdfix;
 mod slug;
 pub mod validate;
 
@@ -163,7 +164,42 @@ pub async fn changelog_add(
     let changes_dir = cfg.changes_dir();
     std::fs::create_dir_all(&changes_dir)?;
 
-    let content = frontmatter::render(&entry);
+    // Normalise the rendered entry before anything derives from it.
+    //
+    // `validate_entry` above is the hard gate on frontmatter *values*; this is
+    // the other axis — markdown body formatting, which is auto-fixable and so
+    // gets fixed rather than rejected.  It must run before `entropy_suffix`,
+    // which hashes the content into the filename: fixing afterwards would leave
+    // the name deriving from bytes that were never written.
+    let rendered = frontmatter::render(&entry);
+    let fixed = mdfix::fix(&rendered)?;
+    let content = fixed.content;
+
+    // Guard: auto-fix is allowed to reformat the body, never to touch
+    // frontmatter.  Re-parse and compare field-by-field.  Today rumdl cannot
+    // rewrite frontmatter (MD072, the only rule that would, is off by default),
+    // so this should be unreachable — which is exactly why it is cheap
+    // insurance against a future rumdl bump silently rewriting the corpus.
+    let reparsed = frontmatter::parse(&content)?;
+    if reparsed.date != entry.date
+        || reparsed.summary != entry.summary
+        || reparsed.nodes != entry.nodes
+        || reparsed.tags != entry.tags
+        || reparsed.issues != entry.issues
+    {
+        return Err(HlError::Schema {
+            field: "frontmatter".to_string(),
+            message: format!(
+                "markdown auto-fix altered frontmatter (rules: {}); refusing to write",
+                if fixed.rules_applied.is_empty() {
+                    "none".to_string()
+                } else {
+                    fixed.rules_applied.join(", ")
+                }
+            ),
+        });
+    }
+
     let entropy = slug::entropy_suffix(&content);
     let existing: HashSet<String> = collect_entry_filenames(&changes_dir);
     let filename = slug::unique_filename(&date_str, &hms, &slug, &entropy, &existing);
@@ -185,6 +221,7 @@ pub async fn changelog_add(
             via: "push".to_string(),
             pr_number: None,
             url: None,
+            rules_applied: fixed.rules_applied,
         })
 }
 
@@ -1064,6 +1101,155 @@ nodes:
         assert!(
             log_str.contains("changelog:"),
             "HEAD commit should be changelog: commit, got: {log_str}"
+        );
+    }
+
+    /// The local schema gate must reject before any git work happens.
+    ///
+    /// Previously untested: every `changelog_add` test used a valid entry, so
+    /// nothing proved the write path blocks a bad entry locally rather than
+    /// relying on the server-side pre-receive hook.
+    #[tokio::test]
+    async fn changelog_add_rejects_unknown_node_before_touching_git() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (_, work) = setup_git_repo(&tmp);
+
+        let cfg = Config::with_data_root(&work);
+        let inv = make_inv();
+        let git = GitRepo::new(&work);
+
+        let head_before = std::process::Command::new("git")
+            .args(["-C", work.to_str().unwrap(), "rev-parse", "HEAD"])
+            .output()
+            .unwrap();
+
+        let err = changelog_add(
+            &cfg,
+            &inv,
+            &git,
+            ChangelogAddParams {
+                summary: "Touch a machine that does not exist".to_string(),
+                nodes: vec!["nonexistent-node".to_string()],
+                tags: vec![],
+                issues: vec![],
+                body: None,
+                date: None,
+            },
+        )
+        .await
+        .expect_err("unknown node must be rejected");
+
+        assert!(
+            matches!(&err, HlError::UnknownNode { node } if node == "nonexistent-node"),
+            "expected UnknownNode, got: {err:?}"
+        );
+
+        // Nothing was written and no commit was made.
+        let changes = work.join("changes");
+        let written = std::fs::read_dir(&changes)
+            .map(|d| d.filter_map(std::result::Result::ok).count())
+            .unwrap_or(0);
+        assert_eq!(written, 0, "no entry file should have been written");
+
+        let head_after = std::process::Command::new("git")
+            .args(["-C", work.to_str().unwrap(), "rev-parse", "HEAD"])
+            .output()
+            .unwrap();
+        assert_eq!(
+            head_before.stdout, head_after.stdout,
+            "HEAD must not move when validation fails"
+        );
+    }
+
+    /// End-to-end: a messy body is normalised on the way to disk, the applied
+    /// rules are reported, and the frontmatter is untouched.
+    #[tokio::test]
+    async fn changelog_add_normalises_body_and_reports_rules() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (_, work) = setup_git_repo(&tmp);
+
+        let cfg = Config::with_data_root(&work);
+        let inv = make_inv();
+        let git = GitRepo::new(&work);
+
+        let result = changelog_add(
+            &cfg,
+            &inv,
+            &git,
+            ChangelogAddParams {
+                summary: "Messy body gets tidied".to_string(),
+                nodes: vec!["charlie".to_string()],
+                tags: vec![],
+                issues: vec![],
+                // Trailing whitespace (MD009), a blank-line run (MD012), and a
+                // list not surrounded by blank lines (MD032).
+                body: Some("Intro line.   \n\n\n\nSome text.\n- one\n- two".to_string()),
+                date: None,
+            },
+        )
+        .await
+        .expect("changelog_add should succeed");
+
+        let content = std::fs::read_to_string(work.join(&result.file)).unwrap();
+
+        assert!(
+            !content.contains("   \n"),
+            "trailing spaces remain:\n{content}"
+        );
+        assert!(
+            !content.contains("\n\n\n"),
+            "blank-line run remains:\n{content}"
+        );
+        assert!(
+            content.contains("Some text.\n\n- one"),
+            "list should be surrounded by a blank line:\n{content}"
+        );
+
+        for rule in ["MD009", "MD012", "MD032"] {
+            assert!(
+                result.rules_applied.contains(&rule.to_string()),
+                "{rule} should be reported, got {:?}",
+                result.rules_applied
+            );
+        }
+
+        // Frontmatter survived intact.
+        let parsed = frontmatter::parse(&content).expect("should parse");
+        assert_eq!(parsed.summary, "Messy body gets tidied");
+        assert_eq!(parsed.nodes, vec!["charlie"]);
+
+        // The stored bytes are a fixed point: re-fixing changes nothing.
+        let refixed = mdfix::fix(&content).expect("refix");
+        assert_eq!(refixed.content, content, "stored content must be stable");
+    }
+
+    /// A clean body reports no rules, so `rules_applied` stays absent on the
+    /// wire for the common case.
+    #[tokio::test]
+    async fn changelog_add_clean_body_reports_no_rules() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (_, work) = setup_git_repo(&tmp);
+
+        let result = changelog_add(
+            &Config::with_data_root(&work),
+            &make_inv(),
+            &GitRepo::new(&work),
+            ChangelogAddParams {
+                summary: "Already tidy".to_string(),
+                nodes: vec!["charlie".to_string()],
+                tags: vec![],
+                issues: vec![],
+                body: Some("A single clean paragraph.".to_string()),
+                date: None,
+            },
+        )
+        .await
+        .expect("changelog_add should succeed");
+
+        assert!(
+            result.rules_applied.is_empty(),
+            "clean body should need no fixes, got {:?}",
+            result.rules_applied
         );
     }
 

@@ -219,7 +219,25 @@ fn changelog_add() {
         via: "write-only".to_string(),
         pr_number: None,
         url: None,
+        rules_applied: Vec::new(),
     };
 
     insta::assert_json_snapshot!("changelog_add", resp);
+}
+
+// An entry whose body was normalised on the way in. `rules_applied` is omitted
+// entirely when empty (above), so adding it is wire-compatible for existing
+// clients; this pins the shape when it is present.
+#[test]
+fn changelog_add_with_fixes() {
+    let resp = ChangelogAddResult {
+        file: "changes/2026-06-02-153000-traefik-tls.md".to_string(),
+        landed: true,
+        via: "push".to_string(),
+        pr_number: None,
+        url: None,
+        rules_applied: vec!["MD009".to_string(), "MD032".to_string()],
+    };
+
+    insta::assert_json_snapshot!("changelog_add_with_fixes", resp);
 }

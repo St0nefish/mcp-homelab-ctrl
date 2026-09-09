@@ -165,10 +165,17 @@ prompt just to *look* at whether an update is pending.
 
 ---
 
-## Changelog tools — tier: base — phase: v1
+## Changelog tools — tier: base (reads) / write (adds) — phase: v1
 
-Changelog writes are **git** writes, not infra mutations → base tier (no OTP).
-Schema-enforced, append-only, git-tracked, revertible.
+Reads (`_list`, `_show`) are base tier. `homelab_changelog_add` is a **git**
+write rather than an infra mutation, but it still mutates a shared checkout and
+pushes, so it is OTP-gated at `OtpClass::Fresh` — a new code on every call, no
+window-riding. Entries are schema-enforced, append-only, git-tracked and
+revertible.
+
+> Earlier revisions of this document described the whole group as "base tier
+> (no OTP)". That has not matched the implementation since `homelab_changelog_add`
+> was gated; see the rationale comment in `crates/hlctl-mcp/src/main.rs`.
 
 ### `homelab_changelog_list`
 
@@ -200,21 +207,36 @@ Validate, write, commit, and land an entry. (Also invoked internally by
 - **Args:** `summary` (string, required), `nodes` (string[], optional — validated
   against inventory), `tags` (string[], optional), `issues` (int[], optional),
   `body` (string markdown, optional), `date` (string, optional — default today).
-- **Behavior:** schema + node-name validation in `hlctl-core`; on success syncs
-  to the remote tip, writes the entry file (high-entropy filename suffix so
-  concurrent writers never collide), commits, and **direct-pushes to the
-  changelog branch** (`master`), rebasing-and-retrying on non-fast-forward
-  (entries are additive, so concurrent adds always merge). See DESIGN.md §7.
+- **Behavior:** two validation axes run before anything is written, both in
+  `hlctl-core`:
+  1. **Frontmatter schema** (`date` format, `summary` present and single-line,
+     every `node` known to inventory) is a **hard gate** — an invalid entry is
+     rejected, never repaired. Values cannot be guessed safely.
+  2. **Markdown body formatting** is **auto-fixed**, not rejected, using the
+     same `rumdl` rule set the data repo lints with (standard flavor, `MD013`
+     disabled). Fixing is idempotent and provably leaves frontmatter untouched;
+     if a fix ever altered frontmatter, the write is refused rather than
+     landed.
+
+  On success it syncs to the remote tip, writes the normalised entry file
+  (high-entropy filename suffix so concurrent writers never collide), commits,
+  and **direct-pushes to the changelog branch** (`master`), rebasing-and-retrying
+  on non-fast-forward (entries are additive, so concurrent adds always merge).
+  See DESIGN.md §7.
 - **Returns:**
 
   ```json
   { "file": "changes/2026-06-02-120000-build-devbox-a1b2c3.md",
-    "landed": true, "via": "push" }
+    "landed": true, "via": "push", "rules_applied": ["MD009", "MD032"] }
   ```
 
-- **Errors:** `schema` — includes a **server-side pre-receive hook rejection**
-  (e.g. markdown validation), distinct from a retryable non-fast-forward — and
-  `unknown_node`.
+  `rules_applied` lists the markdown rules that changed the submitted body, and
+  is **omitted entirely** when nothing needed fixing. Read it: a non-empty list
+  means the stored entry differs from what you sent.
+- **Errors:** `schema` — covers an invalid frontmatter field, a body whose
+  auto-fix fails to converge, and a **server-side pre-receive hook rejection**
+  (distinct from a retryable non-fast-forward) — plus `unknown_node`,
+  `write_locked` and `invalid_otp` from the write gate.
 
 ---
 

@@ -22,6 +22,7 @@ tracing       = { workspace = true }
 openssh       = { workspace = true }
 sha2          = { workspace = true }
 hex           = { workspace = true }
+rumdl         = { workspace = true }
 
 [dev-dependencies]
 hlctl-test-harness = { path = "../hlctl-test-harness" }

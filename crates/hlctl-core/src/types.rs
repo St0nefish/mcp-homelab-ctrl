@@ -125,6 +125,15 @@ pub struct ChangelogAddResult {
     pub pr_number: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
+    /// Markdown rules that auto-fix applied to the body before writing, e.g.
+    /// `["MD009", "MD032"]`.  Empty (and omitted from JSON) when the entry was
+    /// already clean.
+    ///
+    /// Surfaced because the stored entry may differ from what the caller
+    /// submitted — an MCP client that sent a body with trailing whitespace gets
+    /// told it was rewritten rather than having to diff the file to find out.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rules_applied: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -236,6 +245,7 @@ mod tests {
             via: "direct".into(),
             pr_number: None,
             url: None,
+            rules_applied: Vec::new(),
         };
         let json = serde_json::to_string(&r).expect("serialize");
         assert!(

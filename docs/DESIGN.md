@@ -350,13 +350,41 @@ node it meant to reach.
 - Carried over from `homelab-admin`'s model: **file-per-entry**, YAML
   frontmatter (`date`, `summary`, optional `nodes`/`tags`/`issues`), optional
   body. No monolithic `CHANGELOG.md`.
-- `changelog_add` validates schema + node names (logic lives in `hlctl-core`,
-  shared by the CLI and the MCP), then **direct-pushes** the entry to the
-  changelog branch (`HL_CHANGELOG_BRANCH`, default `master`) — append-only and
-  git-tracked, so a bad entry is revertible rather than gate-reviewed. The
+- `changelog_add` validates and normalises the entry before writing (logic lives
+  in `hlctl-core`, shared by the CLI and the MCP), then **direct-pushes** it to
+  the changelog branch (`HL_CHANGELOG_BRANCH`, default `master`) — append-only
+  and git-tracked, so a bad entry is revertible rather than gate-reviewed. The
   changelog repo enforces correctness with a **server-side pre-receive hook**
   (markdown validation); a hook rejection surfaces to the caller as a schema
   error (distinguished from a retryable non-fast-forward).
+- **Validation has two axes, handled differently on purpose** (`changelog::validate`
+  and `changelog::mdfix`):
+  - **Frontmatter schema** — date format, summary presence, node names against
+    inventory. A **hard gate**: rejected, never repaired, because a wrong value
+    cannot be inferred. This runs before any git operation, so an invalid entry
+    never reaches the remote hook.
+  - **Markdown body formatting** — **auto-fixed** rather than rejected, using
+    `rumdl` as a library with the same rule set the data repo lints with
+    (standard flavor, `MD013` disabled, mirrored in `.rumdl.toml`). Formatting
+    is mechanically recoverable, so a malformed body simply cannot be written.
+
+  The split follows a hard constraint: `rumdl` has **no frontmatter-schema
+  awareness** — it accepts an invalid date, an unknown node, or a missing
+  summary without complaint. It can only repair markdown structure. Conversely
+  the schema validator has no opinion on formatting. Neither tool can cover the
+  other's axis.
+- Auto-fix is applied **before** the filename's content hash is computed, so the
+  stored name always derives from the bytes actually written, and the fixed
+  content is re-parsed and compared field-by-field before landing: auto-fix may
+  reformat a body, never alter frontmatter. That guard is currently unreachable
+  (MD072, the only rule that would reorder keys, is off by rumdl default) and is
+  kept as insurance — enabling it would break byte-compatibility with
+  `hl-changelog.sh`'s fixed `date, summary, nodes, tags, issues` key order across
+  the entire corpus. The `rumdl` dependency is pinned to an exact version for the
+  same reason: its fix behaviour defines the bytes we store.
+- `ChangelogAddResult.rules_applied` reports which markdown rules changed the
+  submitted body (omitted when none did), so a caller can tell that the stored
+  entry differs from what it sent.
 - **Resolved (was: PR+auto-merge vs direct):** **direct-push to `master`.**
   Entries are file-per-entry and purely additive, so concurrent writers never
   conflict on content. The flow syncs to the remote tip (`fetch` +
