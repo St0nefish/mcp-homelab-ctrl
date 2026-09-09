@@ -11,6 +11,16 @@
 # ABI mismatch waiting to happen.
 FROM rust:1.98.0-alpine3.21 AS builder
 
+# `make` is required by tikv-jemalloc-sys, which builds jemalloc from C source
+# via an autotools makefile and panics with "failed to execute command: No such
+# file or directory" without it.  It arrives transitively: hlctl-core depends on
+# rumdl (changelog markdown auto-fix), and rumdl declares tikv-jemallocator as a
+# non-optional, target-gated dependency for every non-msvc, non-wasm target.
+#
+# Nothing here USES jemalloc — rumdl registers it as a #[global_allocator] only
+# in its binary's main.rs, not in the library we link — but cargo builds
+# dependencies per package, so the C build runs regardless. The cost is build
+# time in this stage, not image size.
 RUN apk add --no-cache \
         musl-dev \
         pkgconfig \
@@ -18,7 +28,8 @@ RUN apk add --no-cache \
         openssl-libs-static \
         perl \
         clang \
-        mold
+        mold \
+        make
 
 ENV RUSTFLAGS="-C link-arg=-fuse-ld=mold"
 
