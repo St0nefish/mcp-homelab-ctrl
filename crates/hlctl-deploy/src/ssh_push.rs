@@ -10,6 +10,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use hlctl_core::remote_cmd::RemoteCmd;
 use hlctl_core::ssh::{SshRunner, shell_quote};
 
 use crate::config::FilePermissionConfig;
@@ -172,14 +173,16 @@ impl SshPush {
             .into());
         }
 
-        let path_quoted = shell_quote(remote_path)?;
-
         // #72: atomic create-with-mode via `install`, avoiding the TOCTOU
         // window of the old `cat > path && chmod mode path` two-step.
         // Targets are deploy-user-owned (prepare_directory chowns them);
         // no sudo — sudo would root-own .env/override and break reads.
         // The root-owned lock meta.json is written separately in hlctl-core::lock.
-        let remote_cmd = format!("install -m {mode_str} /dev/stdin {path_quoted}");
+        let remote_cmd = RemoteCmd::new("install")?
+            .push_literal("-m")
+            .arg(&mode_str)?
+            .push_literal("/dev/stdin")
+            .arg(remote_path)?;
 
         tracing::debug!(
             host = %self.host,
@@ -228,15 +231,16 @@ impl SshPush {
         group: &str,
         mode: Option<&str>,
     ) -> Result<bool, DeployError> {
-        let path_quoted = shell_quote(path)?;
-
         // Use `--printf` so GNU stat interprets `\t` as a real tab character.
         // `stat -c` does NOT expand `\t` (only `--printf` does), so the old
         // `-c '%U\t%G\t%a'` form produced literal backslash-t in the output,
         // making `split('\t')` yield one element and silently deadening the
         // ownership/mode mismatch checks.  `--printf` also suppresses the
         // trailing newline; the existing `.trim()` downstream handles that fine.
-        let check_cmd = format!("stat --printf '%U\\t%G\\t%a' {path_quoted} 2>/dev/null");
+        let check_cmd = RemoteCmd::new("stat")?
+            .push_literal("--printf '%U\\t%G\\t%a'")
+            .arg(path)?
+            .push_literal("2>/dev/null");
 
         match self
             .runner
@@ -314,15 +318,15 @@ impl SshPush {
         // Create directory
         tracing::info!(path, host = %self.host, "prepare_directory: creating directory");
 
-        let owner_quoted = shell_quote(owner)?;
-        let group_quoted = shell_quote(group)?;
-        let mut mkdir_cmd = format!(
-            "sudo mkdir -p {path_quoted} && sudo chown {owner_quoted}:{group_quoted} {path_quoted}"
-        );
+        let mut mkdir_cmd = RemoteCmd::new("sudo")?
+            .push_literal("mkdir -p")
+            .arg(path)?
+            .push_literal("&& sudo chown")
+            .arg(&format!("{owner}:{group}"))?
+            .arg(path)?;
 
         if let Some(m) = mode {
-            let mode_quoted = shell_quote(m)?;
-            mkdir_cmd.push_str(&format!(" && sudo chmod {mode_quoted} {path_quoted}"));
+            mkdir_cmd = mkdir_cmd.push_literal("&& sudo chmod").arg(m)?.arg(path)?;
         }
 
         let out = self
@@ -362,11 +366,11 @@ impl SshPush {
         group: &str,
         recursive: bool,
     ) -> Result<(), DeployError> {
-        let path_quoted = shell_quote(path)?;
-        let owner_quoted = shell_quote(owner)?;
-        let group_quoted = shell_quote(group)?;
-        let r_flag = if recursive { "-R " } else { "" };
-        let cmd = format!("sudo chown {r_flag}{owner_quoted}:{group_quoted} {path_quoted}");
+        let mut cmd = RemoteCmd::new("sudo")?.push_literal("chown");
+        if recursive {
+            cmd = cmd.push_literal("-R");
+        }
+        let cmd = cmd.arg(&format!("{owner}:{group}"))?.arg(path)?;
 
         let out = self.runner.run_remote(&self.host, &self.user, &cmd).await?;
 
@@ -400,7 +404,6 @@ impl SshPush {
     ) -> Result<(), DeployError> {
         for fc in file_configs {
             let full_path = format!("{base_path}/{}", fc.path);
-            let path_quoted = shell_quote(&full_path)?;
 
             // chown if owner or group specified
             let owner_str = fc.owner.as_deref().unwrap_or("");
@@ -411,8 +414,10 @@ impl SshPush {
                 } else {
                     format!("{owner_str}:{group_str}")
                 };
-                let ownership_quoted = shell_quote(&ownership)?;
-                let cmd = format!("sudo chown {ownership_quoted} {path_quoted}");
+                let cmd = RemoteCmd::new("sudo")?
+                    .push_literal("chown")
+                    .arg(&ownership)?
+                    .arg(&full_path)?;
                 let out = self.runner.run_remote(&self.host, &self.user, &cmd).await?;
                 if out.exit_code != 0 {
                     return Err(hlctl_core::error::SshError::RemoteExit {
@@ -429,8 +434,10 @@ impl SshPush {
 
             // chmod if mode specified
             if let Some(ref m) = fc.mode {
-                let mode_quoted = shell_quote(m)?;
-                let cmd = format!("sudo chmod {mode_quoted} {path_quoted}");
+                let cmd = RemoteCmd::new("sudo")?
+                    .push_literal("chmod")
+                    .arg(m)?
+                    .arg(&full_path)?;
                 let out = self.runner.run_remote(&self.host, &self.user, &cmd).await?;
                 if out.exit_code != 0 {
                     return Err(hlctl_core::error::SshError::RemoteExit {

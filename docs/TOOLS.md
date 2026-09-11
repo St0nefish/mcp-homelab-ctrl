@@ -1,6 +1,5 @@
 # homelab-ctl — MCP tool inventory
 
-**Status:** Draft · iterate before implementation
 **Companion to:** [`DESIGN.md`](DESIGN.md) (esp. §5 tool surface, §6 auth)
 
 The agent-facing tools exposed by the `hlctl-mcp` server. Each is a thin
@@ -14,27 +13,86 @@ back the `hlctl` CLI (see DESIGN.md §5.1 for the `hlctl compose` CLI surface).
 - **Naming:** tools are prefixed `homelab_` so they're unambiguous in an agent's
   tool set alongside other MCPs. (Open choice — see §"Open choices".)
 - **Auth tiers** (see DESIGN.md §6):
-  - **base** — every call requires the base server auth header. All read tools
-    and changelog writes.
-  - **write** — additionally requires a single-use **OTP**, per the operation's
-    `auth_policy` (§Configuration): `window`-class ops can ride an open sliding
-    window; `fresh`-class ops require a new code every call. Infra mutation only.
+  - **base** — every call requires the base server auth header. All read tools.
+  - **write** — additionally requires a single-use **OTP**. `homelab_compose`
+    gates per-operation (§Configuration): `window`-class ops can ride an open
+    sliding window; `fresh`-class ops require a new code every call.
+    `homelab_changelog_add` is also write-tier — it is a **git** write rather
+    than an infra mutation, but it still mutates a shared checkout and pushes,
+    so it is unconditionally `fresh`-class: a new OTP on every call, no
+    window-riding.
 - **Return format:** structured JSON (MCP structured output). Shapes below are
   illustrative.
 - **Target resolution:** `service` is resolved across nodes via the same logic
-  as `homelab_which`. Read tools return *all* matches; **write ops require an
-  unambiguous target** — if a service matches on multiple nodes, the call errors
-  with `ambiguous` + candidates and must be re-issued with `node`.
+  as `homelab_which`. `homelab_which` and `homelab_status` return *all*
+  matches. Every other tool that targets one service — `homelab_logs`,
+  `homelab_compose_read`, and the write tool `homelab_compose` — **requires an
+  unambiguous target**: if the service matches on multiple nodes and `node` is
+  not given, the call errors with `ambiguous` + `candidates` and must be
+  re-issued with `node`. `homelab_check` is a deliberate exception to this
+  (see its own section): it checks every node a match runs on instead of
+  requiring disambiguation.
 - **Error model:** failures return `{ "error": "<code>", "message": "...", ... }`.
-  Notable codes: `not_found`, `ambiguous` (+`candidates`), `unreachable`
-  (+`node`), `write_locked` (no OTP/window), `invalid_otp`, `reason_required`,
-  `schema` (changelog validation).
+  Codes emitted by the error mapper (`err_json`):
+  - `not_found` — no match for the given service/query.
+  - `ambiguous` (+`candidates`) — service matched on multiple nodes; re-issue
+    with `node`.
+  - `unreachable` (+`node`) — the node was never reached (transport/timeout).
+  - `write_locked` — no OTP and no open window.
+  - `invalid_otp` — a non-empty `otp` was rejected or already consumed (never
+    silently downgraded to a window-ride).
+  - `reason_required` — the operation requires `reason` and none was given.
+  - `schema` (+`field`) — changelog frontmatter/body validation failure (see
+    `homelab_changelog_add`).
+  - `unknown_node` (+`node`) — a node name isn't in the inventory (e.g. a
+    changelog entry's `nodes` list).
+  - `locked` — the deploy mutex is held by another operation (`homelab_compose`
+    only); `message` names the holder and how long it has been held.
+  - `git` — a git command outside the retryable changelog push path failed to
+    spawn or exited non-zero.
+  - `config` — malformed or incomplete node/compose configuration (e.g. a node
+    missing `docker_root`, or a compose file that fails to parse) —
+    surfaced by `homelab_compose_read`.
+  - `ssh` — a remote command ran and failed (non-zero exit or killed by a
+    signal); `message` carries the exit code and stderr. See the
+    `unreachable` vs `ssh` split below. **Quirk:** an invalid `service`
+    identifier (empty, >64 chars, leading `-`, or a character outside
+    `[A-Za-z0-9._-]`) is rejected locally, before any SSH command runs, but
+    also comes back as `ssh` (wrapping `SshError::Quote`) rather than
+    `invalid_input` — despite nothing having executed remotely.
+  - `io` — an underlying filesystem operation failed (e.g. reading the
+    changelog directory).
+  - `compose` — an internal `hlctl-compose` dependency-graph or image-check
+    error. Not currently reachable through this envelope from any MCP tool:
+    `homelab_check`'s own per-target failures are returned as plain strings in
+    its `errors[]` array instead (see `homelab_check`).
+  - `fs` — an `hlctl_core::fs` (ZFS/btrfs backend) error that isn't one of the
+    more specific codes above: a parse failure on backend command output, a
+    path-guard denial, or (for `homelab_dataset_list`) a live SSH/command
+    failure on the one node it targeted, flattened to its display text in
+    `message`. When the backend attached context to a failure ("Failed to
+    create dataset tank/app"), `message` carries the context **and** the cause
+    it was attached to, joined as `ZFS: <context>: <cause>`; when several items
+    of one operation failed (snapshot cleanup, multi-dataset rollback),
+    `message` is a summary line followed by one indented line per failed item,
+    each naming what it concerned and why. Never a count without the detail.
+  - `invalid_input` — input that was rejected before it could reach a shell
+    command or git ref (e.g. a `homelab_changelog_show` `file` argument
+    containing a path-traversal segment).
+  - `gitea` — reserved for Gitea API failures; defined in the error type but
+    not currently raised by any tool handler.
   - `unreachable` vs `ssh`: these split on whether the remote command ever ran.
     A transport or timeout failure — the node was not reached, so nothing
     executed — is `unreachable` and always names the `node`. A command that ran
     and failed (non-zero exit, killed by a signal) is `ssh`, and its `message`
     carries the remote exit code and stderr. Treat `unreachable` as "check the
     host/network"; treat `ssh` as "the operation itself failed".
+  - **The code follows the cause, not the wrapper.** A filesystem-layer failure
+    that names the object it concerned still classifies on the transport error
+    underneath it: a `zfs create` that never reached the node comes back as
+    `unreachable` (with the dataset named in `message`), not as `fs`. An agent
+    branching on `unreachable` to skip a down node therefore does not have to
+    know which layer produced the failure, or parse `message` to find out.
 - **No generic passthrough:** there is no "run arbitrary docker/compose" verb.
   Only the specific verbs/operations below; args are bounded values, never
   shell-spliced.
@@ -67,8 +125,10 @@ Locate a service across nodes.
   }
   ```
 
-- `compose_path` is derived from the node's `docker_root` + service, so it's
-  ready to hand to `homelab_compose`.
+- `compose_path` is derived from the node's `docker_root` + service. It's
+  informational — the same path `homelab_compose_read` and `homelab_compose`
+  resolve internally from `service` (+`node`); there is no argument on either
+  tool to pass a path back in directly (see Deferred / candidate tools).
 
 ### `homelab_status`
 
@@ -104,10 +164,34 @@ Static inventory from `nodes.yaml`. No node access required (pure data).
       { "name": "charlie", "context": "charlie", "ssh_host": "charlie",
         "ssh_user": "stonefish", "ssh_aliases": [],
         "docker_root": "/fast/docker/data", "zfs": true,
-        "roles": ["media", "ai-inference", "..."], "enabled": true }
+        "filesystem": "zfs",
+        "roles": ["media", "ai-inference", "..."], "enabled": true,
+        "fs_rules": {
+          "allow_datasets": ["fast/docker/data"],
+          "allow_paths": ["/fast/docker/data"],
+          "block_datasets_count": 1,
+          "block_paths_count": 0
+        } }
     ]
   }
   ```
+
+- **`fs_rules`:** the node's filesystem allow/block configuration, or `null`
+  when the node declares none (it then runs under the unconfigured guard:
+  reads broad, every mutating operation refused).
+
+  The **allow** lists are returned as written. They describe the surface the
+  node's operations may reach — the same surface `homelab_dataset_list` and
+  `homelab_subvolume_list` enumerate — so they disclose nothing those tools
+  withhold, and they are what an operator needs to see to explain a refusal.
+
+  The **block** lists are returned as counts (`block_datasets_count`,
+  `block_paths_count`), never as their entries. This is the same rule the
+  enumeration tools follow: a denial reports a count, not identities. An
+  operator who blocks a dataset to keep it out of `homelab_dataset_list` gets
+  the same treatment here, so the two tools cannot contradict each other about
+  the same policy. That *something* is blocked, and how much, is still
+  reported; what is blocked is not.
 
 ### `homelab_logs`
 
@@ -125,13 +209,16 @@ Tail a service's container logs.
 Read a compose file, optionally targeting part of it. **Compose YAML only** —
 **refuses sibling `.env` files** (secrets live there, by convention).
 
-- **Args:** `service` (required — or explicit `path`), `node` (optional), and
-  at most one target:
+- **Args:** `service` (required), `node` (optional), and at most one target:
   - `service_block` (string) — the `services.<name>` block,
   - `network` / `volume` (string) — that block,
   - `block` (string) — a top-level key (`services`/`networks`/`volumes`/`x-*`),
   - `lines` (string, e.g. `40-60`) — a raw line range.
-  With no target, returns the whole compose file.
+  With no target, returns the whole compose file. If more than one target is
+  given, there is no validation error — the first match wins in this order:
+  `service_block` > `network` > `volume` > `block` > `lines`.
+- Like `homelab_logs`, this resolves to a single target: an ambiguous
+  `service` without `node` errors with `ambiguous` rather than picking one.
 - **Returns:** `{ "service": "...", "node": "...", "path": "...",
   "target": "service:daedalus", "content": "..." }`.
 
@@ -163,6 +250,132 @@ prompt just to *look* at whether an update is pending.
   trusting `update_available`: when it is `false` the registry was never
   consulted, which is not the same as "nothing newer".
 
+### `homelab_dataset_list`
+
+List ZFS datasets or btrfs subvolumes on one node. **Read-only** — issues only
+`zpool list` / `zfs list` (ZFS) or `btrfs filesystem show` / `btrfs filesystem
+usage` / `btrfs subvolume list` (btrfs); nothing is created, destroyed,
+snapshotted, or mounted. Deliberately the first tool exercising the
+`hlctl-core` pool→node resolution path (`fs::resolve::resolve_node_for_pool`),
+ahead of any destructive dataset tooling — like `homelab_check`, it needs
+neither an OTP nor a session id.
+
+Internally this is a thin wrapper: it resolves the target node (directly from
+`node`, or by looking up `pool`), then delegates the actual enumeration to the
+same `fs::report::build_storage_report` builder `hlctl storage` uses, and — if
+`pool` was given — narrows the result down to that one pool.
+
+- **Args:**
+  - `node` (string, optional if `pool` resolves to exactly one node).
+  - `pool` (string, optional if `node` is given) — a ZFS pool name. When
+    `node` is omitted, `pool` is resolved to its hosting node first (this is
+    the `resolve_node_for_pool` path: `ambiguous` if two or more enabled
+    ZFS-backed nodes report a pool with this name, `not_found` if none do).
+    When `node` **is** given, `pool` instead filters that node's own pool
+    list down to the match (`not_found` if that specific node doesn't have
+    it). `pool` is a lookup key, matched against pool names this call itself
+    discovers via `zpool list` — never spliced into a command — and a
+    wildcard (`*`, `?`, `[`) is rejected before any SSH call is made, never
+    expanded.
+  - `depth` (int, optional, default `1`) — `zfs list -d <depth>` recursion
+    depth. Ignored on a btrfs-backed node, which has no depth-limited
+    subvolume listing.
+  - At least one of `node`/`pool` is required (`invalid_input` if both are
+    omitted).
+- **Backend dispatch:** the target node's backend is read from inventory
+  (`filesystem: "zfs"|"btrfs"`, falling back to the legacy `zfs: true` boolean
+  when `filesystem` is unset). `pool` has no meaning on a btrfs-backed node —
+  btrfs has no pool concept — so supplying it together with a btrfs `node` is
+  `invalid_input` rather than being silently ignored.
+- **btrfs's mount limitation:** btrfs has no whole-node "list every
+  mountpoint" primitive, so the only mount this tool knows about is the
+  node's inventory `docker_root`. A btrfs node **without** a configured
+  `docker_root` returns its device-level filesystem list only, with no
+  `mount`/subvolume data — not an error, just an absent `mount` key.
+- **Returns**, ZFS (`status: "zfs"`):
+
+  ```json
+  {
+    "node": "charlie", "backend": "zfs", "status": "zfs",
+    "pools": [
+      { "name": "tank", "size": 4000787030016, "alloc": 1000196757504,
+        "free": 3000590272512, "capacity": 25, "health": "ONLINE",
+        "datasets": [
+          { "name": "tank/docker", "used": 1073741824, "avail": 500000000,
+            "mountpoint": "/tank/docker" }
+        ],
+        "hidden_datasets": 0 }
+    ],
+    "hidden_pools": 0
+  }
+  ```
+
+  `pools` lists every pool on the node, unless `pool` was supplied — then it
+  is narrowed to that single entry. `capacity`/`avail` are `null` (never `0`)
+  when ZFS itself reports them as not applicable (`-`).
+
+  `hidden_pools` (per node) and `hidden_datasets` (per pool) are the ZFS
+  counterparts of btrfs's `hidden_subvolumes` below: a pool or dataset the
+  node's `fs_rules` block is dropped from the rows and **counted** here, so a
+  partial listing never reads as a complete one. They are always present and
+  are `0` when nothing was withheld. They are counts and nothing more — the
+  identities of hidden entries are deliberately not disclosed, which is the
+  same policy `homelab_nodes` applies to `fs_rules.block_*` (returned as
+  `block_datasets_count` / `block_paths_count`). `hidden_pools` describes the
+  node's full pool listing and is **not** rewritten when `pool` narrows the
+  result to one entry.
+- **Returns**, btrfs (`status: "btrfs"`):
+
+  ```json
+  {
+    "node": "desk", "backend": "btrfs", "status": "btrfs",
+    "filesystems": [
+      { "label": "mypool", "uuid": "1a2b3c4d-...", "total_devices": 1,
+        "fs_bytes_used": 5368709120, "device_size_total": 10737418240 },
+      { "label": null, "uuid": "deadbeef-...", "total_devices": 2,
+        "fs_bytes_used": 5368709120, "device_size_total": null }
+    ],
+    "mount": {
+      "mount": "/mnt/data", "device_size": 10737418240, "used": 5368709120,
+      "free_estimated": 4294967296,
+      "subvolumes": [
+        { "id": 258, "path": "docker", "used": null, "avail": null }
+      ],
+      "hidden_subvolumes": 0
+    }
+  }
+  ```
+
+  `mount` is omitted entirely when the node has no `docker_root` configured.
+  A subvolume's `used`/`avail` are **always** `null`, never `0` — btrfs cannot
+  report per-subvolume space without qgroups, which this project never
+  auto-enables.
+
+  A filesystem's `total_devices` and `fs_bytes_used` are `null` (never `0`)
+  when `btrfs filesystem show`'s `Total devices N FS bytes used M` line could
+  not be read — a truncated or reformatted line yields "unknown", not a
+  fabricated zero. The filesystem entry itself is still returned: dropping it
+  would make a whole filesystem vanish from the listing, which is worse than
+  reporting one unreadable field.
+
+  `device_size_total` is the sum of every device's `size`, and is `null`
+  (never `0`) whenever that sum is provably incomplete: a `devid` row printed
+  in a shape the parser does not model is dropped, and a `Total devices N`
+  that disagrees with the number of rows actually present means the output
+  itself is short a device. A filesystem that genuinely reports no devices
+  still returns `0`, because that zero was read rather than assumed.
+
+  `hidden_subvolumes` counts the direct-child subvolumes the node's
+  `fs_rules` hid from `subvolumes`, on the same count-not-identities policy as
+  ZFS's `hidden_pools`/`hidden_datasets` above.
+- **Errors:** `invalid_input` (missing `node`+`pool`, a wildcard in either, or
+  `pool` on a btrfs node), `unknown_node` (`node` absent from inventory or
+  disabled), `not_found` (a `pool`-only lookup matches no node, or a `pool`
+  given alongside `node` doesn't exist on that node), `ambiguous`
+  (+`candidates`, each `{"node": ..., "pool": ...}` — a `pool`-only lookup
+  matches two or more nodes), plus `unreachable`/`fs` for a live SSH/command
+  failure on the resolved node.
+
 ---
 
 ## Changelog tools — tier: base (reads) / write (adds) — phase: v1
@@ -172,10 +385,6 @@ write rather than an infra mutation, but it still mutates a shared checkout and
 pushes, so it is OTP-gated at `OtpClass::Fresh` — a new code on every call, no
 window-riding. Entries are schema-enforced, append-only, git-tracked and
 revertible.
-
-> Earlier revisions of this document described the whole group as "base tier
-> (no OTP)". That has not matched the implementation since `homelab_changelog_add`
-> was gated; see the rationale comment in `crates/hlctl-mcp/src/main.rs`.
 
 ### `homelab_changelog_list`
 
@@ -196,17 +405,24 @@ revertible.
 
 ### `homelab_changelog_show`
 
-- **Args:** `file` (string, required — or an entry id).
-- **Returns:** the full entry incl. `body`.
+- **Args:** `file` (string, required — slug/stem or substring of the entry
+  filename).
+- **Returns:** `{ "content": "..." }` — the raw Markdown file content
+  (YAML frontmatter and body together, unparsed).
 
 ### `homelab_changelog_add`
 
-Validate, write, commit, and land an entry. (Also invoked internally by
-`homelab_compose` when a `reason` is supplied — see below.)
+Validate, write, commit, and land an entry. The same underlying `changelog_add`
+function is invoked directly — not through this tool, so no separate OTP is
+needed — when `homelab_compose` runs with a `reason` (see below).
 
 - **Args:** `summary` (string, required), `nodes` (string[], optional — validated
   against inventory), `tags` (string[], optional), `issues` (int[], optional),
-  `body` (string markdown, optional), `date` (string, optional — default today).
+  `body` (string markdown, optional), `date` (string, optional — default today),
+  `otp` (string, schema-optional — defaults to an empty string, but this tool
+  is unconditionally `fresh`-class, so an empty/omitted `otp` gets
+  `write_locked` and an invalid one gets `invalid_otp`; a valid, unused code
+  is required on every call).
 - **Behavior:** two validation axes run before anything is written, both in
   `hlctl-core`:
   1. **Frontmatter schema** (`date` format, `summary` present and single-line,
@@ -220,7 +436,8 @@ Validate, write, commit, and land an entry. (Also invoked internally by
 
   On success it syncs to the remote tip, writes the normalised entry file
   (high-entropy filename suffix so concurrent writers never collide), commits,
-  and **direct-pushes to the changelog branch** (`master`), rebasing-and-retrying
+  and **direct-pushes to the changelog branch** (`cfg.changelog_branch`,
+  default `master`, overridable via `HL_CHANGELOG_BRANCH`), rebasing-and-retrying
   on non-fast-forward (entries are additive, so concurrent adds always merge).
   See DESIGN.md §7.
 - **Returns:**
@@ -252,12 +469,13 @@ Run a compose operation against a service's stack via SSH
 (`docker compose --progress json -f <compose_path> <op>` on the target node).
 
 - **Args:**
-  - `operation` (enum, required) — `up | down | start | stop | restart`.
-  - `service` (required — or explicit `path`), `node` (optional — required if
-    ambiguous).
-  - `pull` (bool, default true on `up`) / `build` (bool, default false) — `up`
-    flags; `up` with `pull`/`build` is the "deploy the latest version" path.
-  - `otp` (string, optional) — see auth below.
+  - `operation` (enum, required) — `up | down | start | stop | restart`. This
+    is the full set; `hlctl compose` exposes more ops (`pull`, `rebuild`,
+    `rm`, `rmi`, `check`) at the CLI, but none of those are wired into this
+    tool. `up` always runs `docker compose up -d` — there is no `pull` or
+    `build` flag on this tool.
+  - `service` (required), `node` (optional — required if ambiguous).
+  - `otp` (string, optional, defaults to empty) — see auth below.
   - `reason` (string, optional unless `require_reason` is set for the op) —
     when present, auto-writes a changelog entry (below).
 - **Auth (per-operation `auth_policy`, §Configuration):**
@@ -267,39 +485,60 @@ Run a compose operation against a service's stack via SSH
     call**; an open window never satisfies it. A valid code here still refreshes
     the window for `window`-class ops.
   - non-empty invalid `otp` → `invalid_otp` (never silently downgraded).
-- **Auto-changelog:** if `reason` is supplied, after a *successful* op the tool
-  writes a changelog entry (`operation`, `service`, `node`, image before/after,
-  `reason` as summary) via the `homelab_changelog_add` path. A changelog failure
-  does **not** fail the op (it already happened) — it's reported in the result.
-- **Returns:**
+- **Auto-changelog:** if `reason` is supplied and non-blank, after a
+  *successful* op the tool calls the same `changelog_add` core function
+  `homelab_changelog_add` uses (no separate OTP needed — this write is already
+  covered by the compose gate) with `summary: reason`, `nodes: [node]`,
+  `tags: ["docker", <operation>]`, and no body. A changelog failure does
+  **not** fail the op (it already happened) — it's reported in the `changelog`
+  field of the result.
+- **Returns** (on success — `result.success` true):
 
   ```json
-  { "operation": "up", "service": "daedalus", "node": "alpha",
-    "pulled": true, "built": false,
-    "image_before": "git.example.org/.../daedalus:abc123",
-    "image_after":  "git.example.org/.../daedalus:def456",
-    "ok": true, "window_expires_at": "2026-06-02T11:35:00Z",
-    "changelog": { "logged": true, "file": "changes/2026-06-02-....md",
-                   "url": "https://git.example.org/.../pulls/146" } }
+  { "ok": true, "operation": "up", "service": "daedalus", "node": "alpha",
+    "exit_code": 0, "stdout": "...",
+    "containers_affected": 1, "duration_ms": 4213,
+    "window_expires_at": "2026-06-02T11:35:00Z",
+    "changelog": { "logged": true, "file": "changes/2026-06-02-....md" } }
   ```
 
-- **Errors:** `write_locked`, `invalid_otp`, `reason_required`, `ambiguous`
-  (+`candidates`), `unreachable`.
-- **Lock-phase failures** are reported separately from compose-command failures,
-  because they mean the operation never ran at all:
-  - `locked` — the deploy mutex is held by another operation; `message` names
-    the holder and how long it has been held.
-  - `lock_acquire_failed` (+`message`) — acquisition failed for infrastructure
-    reasons: the node was not reached, or the acquire command ran and failed.
-    `message` carries the underlying error verbatim (transport error, or the
-    remote command's exit code and stderr) rather than a guessed cause.
-    Compose-command output remains redacted to the server log; this does not.
+  `changelog` is one of: `{"logged": true, "file": "..."}` on a successful
+  auto-changelog write, `{"logged": false, "error": "..."}` if it failed, or
+  `{"logged": false, "reason": "no reason"}` when `reason` was omitted/blank.
+  There is no `pulled`, `built`, `image_before`, `image_after`, or changelog
+  `url` field — none of these exist in the implementation.
+- **Gate errors** (standard `{ "error": "<code>", ... }` envelope, before the
+  op ever runs): `write_locked`, `invalid_otp`, `reason_required`.
+- **Target-resolution errors** (same envelope, before the op runs):
+  `not_found`, `ambiguous` (+`candidates`), `unknown_node`, `unreachable`
+  (querying a node to locate the service failed), and — for a malformed
+  `service` string — `ssh` (see the quirk noted in the Conventions error list
+  above).
+- **Lock-phase failures** mean the operation never ran at all, and split by
+  shape:
+  - `locked` — the deploy mutex is held by another operation; goes through the
+    standard error envelope: `{ "error": "locked", "message": "..." }`, where
+    `message` names the holder and how long it has been held.
+  - `lock_acquire_failed` — acquisition failed for infrastructure reasons (the
+    node was not reached, or the acquire command ran and failed). This does
+    **not** use the standard error envelope: it is a normal (`ok: false`)
+    tool result carrying `operation`, `service`, `node`, `exit_code`,
+    `duration_ms`, `error: "lock_acquire_failed"`, and `message` (the
+    underlying error verbatim — transport error, or the remote command's exit
+    code and stderr — rather than a guessed cause). Compose-command output
+    remains redacted to the server log; this does not.
+- **Compose-command failure** (the op ran but `docker compose` exited
+  non-zero or was killed): also an `ok: false` tool result, not the standard
+  error envelope: `{ "ok": false, "operation", "service", "node", "exit_code",
+  "duration_ms", "error": "compose operation failed; check server logs for
+  details" }`. That `error` value is a fixed human-readable message, not a
+  stable code — `stdout`/`stderr` from the compose command are deliberately
+  **not** returned to the client (they may contain internal hostnames, paths,
+  or registry URLs); the real detail is logged server-side at `warn` level.
 
 ---
 
 ## Configuration
-
-Operator-set policy; all overridable.
 
 ### Per-operation policy
 
@@ -312,21 +551,33 @@ Operator-set policy; all overridable.
 | `stop` | `window` | no |
 
 - **`auth_policy`** — `window` (sliding-window eligible) or `fresh` (new OTP
-  every call). Move any op between classes.
+  every call).
 - **`require_reason`** — when true the op must carry `reason` (→ auto-changelog),
   else `reason_required`.
+- This table is **hardcoded**, not operator/config-file driven: it mirrors
+  `op_class` and `require_reason` in `crates/hlctl-mcp/src/main.rs:415-425`.
+  Moving an op between classes means editing those match arms and rebuilding,
+  not flipping a config value.
 
 ### Window timers (govern the `window` class)
 
-- **`idle_ttl`** — sliding re-lock after this much write inactivity
-  (default ~5 min).
-- **`absolute_cap`** — hard expiry this long after the opening OTP regardless of
-  activity (default ~30 min). Whichever fires first re-locks.
-- **Scope:** per MCP connection/session.
+These *are* genuinely operator-set, via environment variables read once at
+startup (`crates/hlctl-mcp/src/main.rs`, `main()`):
+
+- **`idle_ttl`** (`HOMELAB_MCP_WRITE_IDLE_TTL_SECS`, default 300s / 5 min) —
+  sliding re-lock after this much write inactivity.
+- **`absolute_cap`** (`HOMELAB_MCP_WRITE_ABSOLUTE_CAP_SECS`, default 1800s /
+  30 min) — hard expiry this long after the opening OTP regardless of
+  activity. Whichever fires first re-locks.
+- **Scope:** per MCP connection/session (keyed by the `mcp-session-id`
+  header).
 
 ---
 
 ## Deferred / candidate tools
+
+None of the following exist in the implementation. They're kept separate from
+the sections above so the shipped tool contract stays unambiguous.
 
 - `homelab_inspect` — `docker inspect` (config/mounts/env). Deferred: env often
   holds secrets; would need field filtering before it's safe to surface.
@@ -335,15 +586,20 @@ Operator-set policy; all overridable.
 - Compose **editing** — out of MCP scope. Edits happen on the filesystem where
   path-equivalence exists (devbox/workstations); `homelab_compose_read` is
   inspection only.
+- Targeting a compose file by an explicit `path` argument (bypassing service
+  discovery) — not implemented on any tool today. `homelab_which`,
+  `homelab_compose_read`, and `homelab_compose` all resolve strictly through
+  `service` (+`node`); there is no `path` parameter to hand them a
+  `compose_path` directly.
+- Image provenance on `homelab_compose` (an `image_before`/`image_after` pair
+  for `up`) — not implemented; the response has no such fields today (see its
+  Returns section). Open question if it's ever built: registry digest vs. tag
+  for the diff.
 
 ---
 
 ## Open choices
 
 - **Tool prefix:** `homelab_*` vs bare names (MCP server already namespaces).
-- ~~**Changelog landing:** PR+auto-merge vs direct-to-`master`~~ — **resolved:**
-  direct-push to `master` (DESIGN.md §7).
-- **Image provenance:** how `image_before/after` is determined for `up`
-  (registry digest vs tag) so the diff is meaningful.
 
 <!-- verify-merge-b: inert doc comment for concurrent-PR verification test -->

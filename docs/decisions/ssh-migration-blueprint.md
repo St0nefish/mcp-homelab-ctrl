@@ -1,5 +1,14 @@
 # Wave 0b Implementation Blueprint — openssh Crate Migration
 
+**Status:** Historical decision record — implemented. This was the pre-implementation
+blueprint for migrating `hlctl-core::ssh` off hand-rolled `ssh`/`rsync` subprocess
+management onto the `openssh` crate's native-mux transport. The migration is complete:
+`crates/hlctl-core/src/ssh.rs` implements `OpenSshRunner` and `classify_openssh_error`
+exactly as designed, and `crates/hlctl-core/src/ssh_pool.rs` implements the `SessionPool`
+this document specifies (two-level locking, lazy connect, `get_or_connect`). Kept for the
+API-mapping and error-classification rationale still worth citing, not as a contract for
+future work.
+
 **Target crate:** `openssh` v0.11.x (jonhoo/openssh-rs)
 **Scope:** `crates/hlctl-core/src/ssh.rs`, `crates/hlctl-core/src/error.rs`,
 `crates/hlctl-deploy/src/error.rs`, `crates/hlctl-deploy/src/ssh_push.rs`,

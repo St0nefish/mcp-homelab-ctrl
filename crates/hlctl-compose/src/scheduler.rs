@@ -772,6 +772,7 @@ mod tests {
     use tokio::time::timeout;
 
     use hlctl_core::error::SshError;
+    use hlctl_core::remote_cmd::RemoteCmd;
     use hlctl_core::ssh::{SshLine, SshOutput, SshRunner};
 
     use crate::deps::ProjectGraph;
@@ -986,8 +987,9 @@ mod tests {
             &self,
             host: &str,
             user: &str,
-            command: &str,
+            command: &RemoteCmd,
         ) -> std::result::Result<SshOutput, SshError> {
+            let command = command.to_command_string();
             self.state.remote_calls.lock().unwrap().push((
                 host.to_string(),
                 user.to_string(),
@@ -999,7 +1001,7 @@ mod tests {
                 // Extract the lock_path from the compound command.
                 // The pattern is: sudo mkdir -p <locks_dir> && sudo mkdir <lock_path> && ...
                 // We parse the lock_path from the second `sudo mkdir` segment.
-                let key = Self::extract_key_from_acquire_cmd(command);
+                let key = Self::extract_key_from_acquire_cmd(&command);
 
                 if self.state.lock_fail_keys.lock().unwrap().contains(&key) {
                     return Err(SshError::RemoteExit {
@@ -1091,7 +1093,7 @@ mod tests {
             &self,
             _host: &str,
             _user: &str,
-            _command: &str,
+            _command: &RemoteCmd,
             _stdin: &[u8],
         ) -> std::result::Result<SshOutput, SshError> {
             // meta.json write — succeed silently in tests.
@@ -1103,9 +1105,10 @@ mod tests {
             &self,
             host: &str,
             _user: &str,
-            command: &str,
+            command: &RemoteCmd,
             _tx: tokio::sync::mpsc::Sender<SshLine>,
         ) -> std::result::Result<SshOutput, SshError> {
+            let command = command.to_command_string();
             // Derive the key + node from the command (contains the compose path).
             // Command format: "docker compose --progress json -f <path> <args>"
             let compose_key = {

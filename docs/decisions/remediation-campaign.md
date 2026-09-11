@@ -1,3 +1,15 @@
+> **Historical artifact.** A working state/resume doc for the multi-wave
+> campaign (Waves 0–8 plus the `#42` test-harness pass) that fixed the
+> findings in `docs/decisions/deep-code-review.md` and
+> `docs/decisions/deep-code-review-v2.md`, all landed on 2026-06-09. It was
+> written to survive context compaction during that
+> session, not as lasting documentation — it describes a specific working
+> checkout/branch state (e.g. "the main checkout", "no PR open yet") that no
+> longer reflects reality; the work described here has since merged to
+> `master`. A further, undocumented review cycle (Waves A–E) continued the
+> same effort on 2026-06-10. Do not use this document to judge the current
+> state of the code or the repository's working conventions.
+
 # Deep-Review Remediation Campaign — State & Resume Guide
 
 > Working doc for the multi-wave campaign that fixes everything in

@@ -1,5 +1,9 @@
 # Homelab unification plan
 
+**Status:** P0–P4 complete (verified against the current tree — see Phases below).
+P5 (config/inventory convergence) has not been started; it remains a live commitment,
+not a completed step of this plan.
+
 ## Goal
 
 Collapse three intertwined Rust projects into **one workspace rooted at `homelab-ctl`**,
@@ -71,8 +75,10 @@ enforces this split — it stores "pointers and policy, never homelab data". Git
 Two write classes, opposite conflict behavior:
 
 - **Append-only log** — unique-named files, never edited in place → **conflict-free by
-  construction**. The changelog write path (`hlctl-core::changelog`) already works this way
-  (pull → branch → commit → push → PR → merge).
+  construction**. The changelog write path (`hlctl-core::changelog`) works this way: sync
+  the local clone, derive a unique filename, commit, then push directly to the base branch
+  (default `master`), rebasing and retrying on a non-fast-forward conflict. There is no
+  branch/PR/merge step in the landing path — that is tracked as open issue #45.
 - **Mutable shared state** — `nodes.yaml` / `deploy.json`. **Sharded one file per entity**
   so edits to different nodes/projects never touch the same file → conflict-free in
   practice; a genuine collision surfaces at PR time, never as silent corruption.
@@ -116,11 +122,15 @@ reads** (an `RwLock` around the clone, or pull-into-fresh + atomic swap).
 `docker-compose-controller` into the workspace via `git subtree` (history preserved),
 under staging paths, not yet wired. Workspace compiles; CI builds all members.
 *Risk: low (mechanical).*
+**Status: Done.** The `hlctl-core`/`hlctl-cli`/`hlctl-mcp` crates exist under their
+target names; the vendored `staging/` copies have since been fully absorbed and removed.
 
 **P1 — Streaming SSH in `hlctl-core`.** Add `run_remote_streaming` beside the buffered
 `run_remote`: spawn `ssh`, surface stdout/stderr as a live line stream (the substrate the
 TUI + live progress ride on). Get cancellation / EOF / channel-close correct.
 *Risk: medium — the one genuinely new capability.*
+**Status: Done.** `SshRunner::run_remote_streaming` exists in `crates/hlctl-core/src/ssh.rs`
+alongside buffered `run_remote`.
 
 **P2 — Absorb dcc → `hlctl-compose` + `hlctl-tui`; wire into `hlctl`.** Lift dcc's
 `runner`/`docker`/`deps` into `hlctl-compose` (scheduler, `ComposeCmd` vocab, `RunEvent`
@@ -130,6 +140,9 @@ dependency graph** (compose `depends_on` + explicit priority/`after`, every path
 through it). Lift `tui/` into `hlctl-tui`, fixing the upward `notify` coupling. Wire both
 into `hlctl-cli`. Retire dcc.
 *Risk: medium — dispatch rewiring + TUI decoupling.*
+**Status: Done.** `crates/hlctl-compose` (scheduler, deps, dispatch, event, model) and
+`crates/hlctl-tui` both exist and are wired into `hlctl-cli`; `docker-compose-controller`
+is retired.
 
 **P3 — Absorb the deployer → `hlctl-deploy` (async + parallel).** Bring `homelab-deployer`
 in as `hlctl-deploy` (lib+bin). Migrate it to **tokio** and onto `hlctl-core` (SSH, gitea,
@@ -138,6 +151,11 @@ lock). Refactor multi-project node deploys onto `hlctl-compose`'s scheduler so d
 (the old cross-repo lock issue dissolves). Build `docker/deploy`.
 *Risk: highest — async migration touches the deployer's load-bearing code; staged last
 among absorptions, after the engine it rides on is proven in `hlctl`.*
+**Status: Done.** `crates/hlctl-deploy` is async throughout (`deployment.rs`'s 14-step
+pipeline, `storage/` ZFS/btrfs/directory backends, `node_deployment.rs`'s per-node
+concurrency); the canonical lock lives in `hlctl-core::lock` (`deploy_lock_path`,
+`LockMeta`); `docker/deploy` exists. See `docs/decisions/p3-deploy-migration-design.md`
+for the design record.
 
 **P4 — MCP write path + image.** Implement the compose **write** tool in `hlctl-mcp`
 driving `hlctl-compose`; let the server trigger deploys in-process via the `hlctl-deploy`
@@ -146,6 +164,13 @@ gated**) plus append-only deploy history — it never edits inventory/config (se
 plane**). It holds a **read-only `homelab-admin` clone**, refreshed via a Gitea push-webhook
 (HMAC-verified) on its existing HTTP listener. Build `docker/mcp`.
 *Risk: medium.*
+**Status: Done, with one deferred sub-piece.** The `homelab_compose` write tool, the
+`OtpGate` write-window (`crates/hlctl-mcp/src/otp.rs`), and the HMAC-verified webhook
+puller (`crates/hlctl-mcp/src/webhook.rs`) are all implemented; `docker/mcp` exists.
+Triggering deploys **in-process via the `hlctl-deploy` lib** was explicitly descoped as a
+separate follow-on during P4's own design (see
+`docs/decisions/p4-mcp-write-path-design.md`) and has not been picked up since — `hlctl-mcp`
+does not depend on or call into `hlctl-deploy`. This remains open.
 
 **P5 — Convergence cleanup.** Converge the deployer's per-directory config and the
 inventory models into **`homelab-admin`** under the **sharded layout** (per-node,
@@ -154,6 +179,13 @@ conflict-free. Add CLI write commands (`hlctl node add/edit`, deploy-config edit
 via Gitea (auto-merged PR, reusing the changelog machinery). Drop local-bind-mount-path
 assumptions; dedupe gitea client scopes; delete `deploy-lock.md` (now an internal module,
 not a cross-repo contract); archive the old repos.
+**Status: Not started.** `hlctl-core::inventory` still loads a single `inventory/nodes.yaml`
+(`crates/hlctl-core/src/config.rs:192-194`, `crates/hlctl-core/src/inventory.rs:1`), not the
+sharded per-node layout described above; `hlctl-deploy` still carries its own
+`node.json`/`deploy.json`/`global.json` config model unconverged with inventory
+(`crates/hlctl-deploy/src/config.rs`); `hlctl-cli` has no `node add`/`node edit`/deploy-config
+write commands (`crates/hlctl-cli/src/main.rs` and `compose_ops.rs` are its only source
+files). This is the one open phase of this plan.
 *Risk: low-medium — mostly deletion + consolidation.*
 
 ### Critical path

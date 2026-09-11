@@ -60,6 +60,7 @@ use hlctl_core::{
     compose_read::{ComposeTarget, compose_read},
     config::Config,
     discovery,
+    fs::{report, resolve},
     git::GitRepo,
     inventory::Inventory,
     logs::logs,
@@ -127,7 +128,13 @@ impl ToolOutput {
 #[derive(Clone)]
 struct HomelabServer {
     cfg: Arc<Config>,
-    runner: Arc<OpenSshRunner>,
+    /// `Arc<dyn SshRunner>` rather than the concrete `Arc<OpenSshRunner>` so
+    /// tests can construct a `HomelabServer` (via a plain struct literal —
+    /// this module's `mod tests` is a descendant of the defining module, so
+    /// private fields are reachable) backed by `MockSshRunner` instead of a
+    /// real SSH pool. `HomelabServer::new` still wires up the real
+    /// `OpenSshRunner` for production.
+    runner: Arc<dyn SshRunner>,
     /// Protects concurrent access to the `data_root` working tree.
     data_guard: Arc<tokio::sync::RwLock<()>>,
     /// OTP write-gate. `None` = secret not configured → fail-closed (WriteLocked).
@@ -155,6 +162,23 @@ impl HomelabServer {
 // ---------------------------------------------------------------------------
 
 /// Map an [`HlError`] to a structured JSON error body matching TOOLS.md.
+///
+/// **This is one of the two edges** `CLAUDE.md`'s *Errors Keep Their
+/// Structure* allows a typed error to become text (the other is the CLI
+/// renderer). Everything below this boundary keeps its variant; here the
+/// variant becomes the `error` code an agent branches on, and the message
+/// becomes prose.
+///
+/// Two properties the filesystem layer depends on:
+///
+/// - The code comes from the *cause*, not the wrapper. `From<FsError> for
+///   HlError` classifies a nested `SshError::Connection`/`Timeout` as
+///   `HlError::Unreachable` even when a backend added "which dataset" on the
+///   way up, so `"error": "unreachable"` survives the added context.
+/// - The message carries the whole chain. `FsError`'s `Display` embeds its
+///   `#[source]` (`ZFS: {context}: {source}`) and renders one line per item
+///   for a multi-item failure, so an operator gets "failed to create dataset
+///   tank/app" *and* "connection refused" — never one without the other.
 fn err_json(e: &HlError) -> Value {
     match e {
         HlError::NotFound { message } => json!({
@@ -227,6 +251,10 @@ fn err_json(e: &HlError) -> Value {
             "error": "invalid_input",
             "message": message,
         }),
+        HlError::Fs(msg) => json!({
+            "error": "fs",
+            "message": msg,
+        }),
     }
 }
 
@@ -297,6 +325,27 @@ struct CheckParams {
     /// inspect` per non-pinned image, so it is opt-in.
     #[serde(default)]
     registry: bool,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct DatasetListParams {
+    /// Restrict to a single node by name (optional if `pool` is given —
+    /// then the node is resolved from the pool instead).
+    #[serde(default)]
+    node: Option<String>,
+    /// ZFS pool name to scope the listing to. When `node` is omitted, the
+    /// pool is resolved to its hosting node first (`ambiguous`/`not_found`
+    /// if it isn't hosted on exactly one enabled node). Meaningless for a
+    /// btrfs-backed node — btrfs has no pool concept — so supplying `pool`
+    /// together with a btrfs `node` is rejected (`invalid_input`) rather
+    /// than silently ignored.
+    #[serde(default)]
+    pool: Option<String>,
+    /// `zfs list -d <depth>` recursion depth (default 1 — immediate
+    /// children of each pool). Ignored on a btrfs-backed node, which has no
+    /// depth-limited subvolume listing.
+    #[serde(default)]
+    depth: Option<u32>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -462,6 +511,52 @@ fn single_target_graph(key: &str) -> ProjectGraph {
     ProjectGraph { deps }
 }
 
+/// The block-list keys inside a node's `fs_rules`, and the count key each is
+/// replaced by.
+const FS_BLOCK_LIST_KEYS: [(&str, &str); 2] = [
+    ("block_datasets", "block_datasets_count"),
+    ("block_paths", "block_paths_count"),
+];
+
+/// Replace every `fs_rules.block_*` array in a `homelab_nodes` result with a
+/// count of its entries.
+///
+/// The guard's enumeration principle is that a denial reports a **count, not
+/// identities**: `homelab_dataset_list` drops a blocked dataset from its rows
+/// and returns only `hidden`, precisely so that blocking
+/// `fast/docker/data/vault-secrets` keeps that name out of a tool result.
+/// `NodeInfo` serialises `fs_rules` verbatim, so before this the same agent
+/// could read the exact name straight out of `homelab_nodes` in the same
+/// session, and the two tools contradicted each other about the same policy.
+///
+/// The allow lists stay as they are. They describe the surface a node's
+/// operations may reach — the same surface `homelab_dataset_list` will happily
+/// enumerate — so they disclose nothing the enumeration tools withhold, and an
+/// operator debugging why a deploy was refused needs to see them. What a
+/// caller loses is only the identity of what was blocked; that something *is*
+/// blocked, and how much, is still reported.
+///
+/// Done on the serialised value rather than on `NodeInfo` because the count
+/// shape has no field to live in on that struct, and `hlctl_core::inventory`
+/// is the wrong place to encode one tool surface's disclosure policy.
+fn redact_fs_block_lists(value: &mut Value) {
+    let Some(nodes) = value.get_mut("nodes").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for node in nodes {
+        let Some(rules) = node.get_mut("fs_rules").and_then(Value::as_object_mut) else {
+            continue;
+        };
+        for (list_key, count_key) in FS_BLOCK_LIST_KEYS {
+            let count = rules
+                .remove(list_key)
+                .and_then(|v| v.as_array().map(Vec::len))
+                .unwrap_or(0);
+            rules.insert(count_key.to_string(), json!(count));
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Tool implementations
 // ---------------------------------------------------------------------------
@@ -529,9 +624,9 @@ impl HomelabServer {
         if let Some(ref name) = p.node {
             result.nodes.retain(|n| &n.name == name);
         }
-        Json(ToolOutput::ok(
-            serde_json::to_value(result).unwrap_or_else(|_| json!({})),
-        ))
+        let mut value = serde_json::to_value(result).unwrap_or_else(|_| json!({}));
+        redact_fs_block_lists(&mut value);
+        Json(ToolOutput::ok(value))
     }
 
     /// Image-staleness check for one service.
@@ -595,12 +690,7 @@ impl HomelabServer {
                 targets
             };
 
-        let results = check_targets(
-            Arc::clone(&self.runner) as Arc<dyn SshRunner>,
-            targets,
-            p.registry,
-        )
-        .await;
+        let results = check_targets(Arc::clone(&self.runner), targets, p.registry).await;
 
         let mut checks: Vec<Value> = Vec::new();
         let mut errors: Vec<Value> = Vec::new();
@@ -627,6 +717,136 @@ impl HomelabServer {
             "checks": checks,
             "errors": errors,
         })))
+    }
+
+    /// List ZFS datasets or btrfs subvolumes on a node.
+    ///
+    /// Read-only, no OTP, no session id — the same read-only template as
+    /// `homelab_status` above: `Parameters<T>` only, no `Extension(parts)`.
+    /// This is deliberately the first tool exercising `hlctl_core::fs`'s
+    /// node-resolution path (`fs::resolve::resolve_node_for_pool`), ahead of
+    /// any destructive dataset tooling.
+    ///
+    /// Delegates the actual per-node enumeration to
+    /// `hlctl_core::fs::report::build_storage_report` — the same builder
+    /// `hlctl storage` uses — rather than re-implementing ZFS/btrfs
+    /// dispatch here; this tool's own job is strictly: reject wildcards,
+    /// resolve `pool` to a node when `node` is absent, and (when `pool` was
+    /// given) narrow the resulting pool list down to the one match.
+    #[tool(
+        name = "homelab_dataset_list",
+        description = "List ZFS datasets or btrfs subvolumes on a node. Read-only: issues only \
+                       `zpool list` / `zfs list` (ZFS) or `btrfs filesystem show` / `btrfs \
+                       filesystem usage` / `btrfs subvolume list` (btrfs) — nothing is created, \
+                       destroyed, snapshotted, or mounted."
+    )]
+    async fn homelab_dataset_list(
+        &self,
+        Parameters(p): Parameters<DatasetListParams>,
+    ) -> Json<ToolOutput> {
+        if let Some(pool) = p.pool.as_deref()
+            && let Err(e) = resolve::reject_wildcard("pool", pool)
+        {
+            return Json(ToolOutput::err(&e));
+        }
+        if let Some(node) = p.node.as_deref()
+            && let Err(e) = resolve::reject_wildcard("node", node)
+        {
+            return Json(ToolOutput::err(&e));
+        }
+        if p.node.is_none() && p.pool.is_none() {
+            return Json(ToolOutput::err(&HlError::InvalidInput {
+                message: "at least one of node, pool must be supplied".to_string(),
+            }));
+        }
+
+        let _guard = self.data_guard.read().await;
+        let inv = match Inventory::load(&self.cfg.inventory_path()) {
+            Ok(i) => i,
+            Err(e) => return Json(ToolOutput::err(&e)),
+        };
+
+        let depth = p.depth.unwrap_or(1);
+
+        let target_node: String = match p.node.clone() {
+            Some(n) => n,
+            None => {
+                // Unreachable: guarded above (node.is_none() && pool.is_none()
+                // already returned).
+                let pool = p.pool.as_deref().expect("pool present when node absent");
+                match resolve::resolve_node_for_pool(
+                    &inv,
+                    &self.runner,
+                    &self.cfg.deploy_user,
+                    pool,
+                )
+                .await
+                {
+                    Ok(n) => n,
+                    Err(e) => return Json(ToolOutput::err(&e)),
+                }
+            }
+        };
+
+        let mut volume = match report::build_storage_report(
+            Arc::clone(&self.runner),
+            &inv,
+            &self.cfg,
+            Some(&target_node),
+            depth,
+        )
+        .await
+        {
+            // `Some(node)` always yields exactly one entry (or an `Err`
+            // above) — see `build_storage_report`'s doc comment.
+            Ok(r) => r.volumes.into_iter().next().expect(
+                "build_storage_report with Some(node) returns exactly one volume on success",
+            ),
+            Err(e) => return Json(ToolOutput::err(&e)),
+        };
+
+        // A per-node SSH/command failure surfaces as `NodeVolumesResult::Error`
+        // rather than an `Err` from `build_storage_report` (it tolerates
+        // per-node failure so a whole-inventory fan-out doesn't die on one bad
+        // node) — but with a single targeted node there is nothing else in
+        // the response to salvage, so this tool reports it as a proper
+        // top-level error rather than an `ok: true` body carrying
+        // `"status": "error"`.
+        if let report::NodeVolumesResult::Error { message } = &volume.result {
+            return Json(ToolOutput::err(&HlError::Fs(message.clone())));
+        }
+
+        if let Some(pool) = p.pool.as_deref() {
+            match &mut volume.result {
+                // `hidden_pools` is left exactly as `build_storage_report`
+                // computed it — narrowing to one pool must not rewrite the
+                // count of what the guard hid from the node's full listing.
+                report::NodeVolumesResult::Zfs { pools, .. } => {
+                    let Some(idx) = pools.iter().position(|pr| pr.name == pool) else {
+                        return Json(ToolOutput::err(&HlError::NotFound {
+                            message: format!("node {target_node:?} has no pool named {pool:?}"),
+                        }));
+                    };
+                    let matched = pools.swap_remove(idx);
+                    *pools = vec![matched];
+                }
+                report::NodeVolumesResult::Btrfs { .. } => {
+                    return Json(ToolOutput::err(&HlError::InvalidInput {
+                        message: format!(
+                            "node {target_node:?} is btrfs-backed; pool has no meaning there \
+                             (btrfs has no pool concept) — omit pool"
+                        ),
+                    }));
+                }
+                report::NodeVolumesResult::Error { .. } => {
+                    unreachable!("handled above before the pool-filter match is reached")
+                }
+            }
+        }
+
+        Json(ToolOutput::ok(
+            serde_json::to_value(&volume).unwrap_or_else(|_| json!({})),
+        ))
     }
 
     #[tool(
@@ -842,13 +1062,7 @@ impl HomelabServer {
 
         let results = self
             .scheduler
-            .run(
-                Arc::clone(&self.runner) as Arc<dyn SshRunner>,
-                vec![target],
-                cmd,
-                &graph,
-                tx,
-            )
+            .run(Arc::clone(&self.runner), vec![target], cmd, &graph, tx)
             .await;
 
         let result =
@@ -1977,5 +2191,581 @@ mod tests {
             failure_response.get("stdout").is_none(),
             "compose failure response must NOT expose 'stdout' either"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // homelab_dataset_list
+    //
+    // These construct a `HomelabServer` directly via a struct literal — this
+    // module is a descendant of the module that defines `HomelabServer`, so
+    // its private fields are reachable here even though `new()` only ever
+    // builds a real `OpenSshRunner`. That is exactly why the `runner` field
+    // is `Arc<dyn SshRunner>` rather than the concrete `Arc<OpenSshRunner>`:
+    // it lets these tests inject a `MockSshRunner`.
+    // -----------------------------------------------------------------------
+
+    use hlctl_core::ssh::{MockSshRunner, SshOutput};
+
+    /// Write `<dir>/inventory/nodes.yaml`, matching `Config::inventory_path`.
+    fn write_inventory(dir: &std::path::Path, yaml: &str) {
+        let inventory_dir = dir.join("inventory");
+        std::fs::create_dir_all(&inventory_dir).expect("create inventory dir");
+        std::fs::write(inventory_dir.join("nodes.yaml"), yaml).expect("write nodes.yaml");
+    }
+
+    /// Build a `HomelabServer` pointed at `dir` (which must already have
+    /// `inventory/nodes.yaml` written under it — see [`write_inventory`]),
+    /// backed by `runner` instead of a real SSH pool, with no OTP gate
+    /// configured and a default no-op scheduler.
+    fn test_server(dir: &std::path::Path, runner: Arc<dyn SshRunner>) -> HomelabServer {
+        HomelabServer {
+            cfg: Arc::new(Config::with_data_root(dir)),
+            runner,
+            data_guard: Arc::new(tokio::sync::RwLock::new(())),
+            otp: None,
+            scheduler: Arc::new(Scheduler::new(SchedulerConfig::default())),
+        }
+    }
+
+    fn zfs_node_yaml(name: &str, host: &str) -> String {
+        format!(
+            "  {name}:\n    ssh_host: {host}\n    ssh_user: admin\n    zfs: true\n    \
+             filesystem: zfs\n    enabled: true\n"
+        )
+    }
+
+    fn btrfs_node_yaml(name: &str, host: &str, docker_root: &str) -> String {
+        format!(
+            "  {name}:\n    ssh_host: {host}\n    ssh_user: admin\n    docker_root: \
+             {docker_root}\n    zfs: false\n    filesystem: btrfs\n    enabled: true\n"
+        )
+    }
+
+    /// The tool's `Parameters<T>`-only signature already proves at the type
+    /// level that it takes no `Extension(parts)` and no session id; this
+    /// exercises that in practice by invoking it with neither an OTP nor any
+    /// header/session context at all (there is nowhere on the handler to put
+    /// either) and confirming it still succeeds against a plain ZFS node.
+    #[tokio::test]
+    async fn dataset_list_succeeds_with_no_otp_and_no_session_id() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_inventory(
+            dir.path(),
+            &format!("nodes:\n{}", zfs_node_yaml("charlie", "charlie-host")),
+        );
+
+        let zpool_line = "tank\t4000787030016\t1000196757504\t3000590272512\t25\tONLINE\t3\n";
+        let dataset_line =
+            "tank/docker\t1073741824\t500000000\t900000000\t50000\t/tank/docker\tyes\n";
+        let mock = Arc::new(MockSshRunner::new(vec![
+            Ok(SshOutput::ok(zpool_line)),
+            Ok(SshOutput::ok(dataset_line)),
+        ]));
+        let runner: Arc<dyn SshRunner> = mock;
+        let server = test_server(dir.path(), runner);
+
+        let Json(out) = server
+            .homelab_dataset_list(Parameters(DatasetListParams {
+                node: Some("charlie".to_string()),
+                pool: None,
+                depth: None,
+            }))
+            .await;
+
+        assert!(
+            out.0.get("error").is_none(),
+            "must succeed with no otp/session input at all: {:?}",
+            out.0
+        );
+        assert_eq!(out.0["node"], "charlie");
+        assert_eq!(out.0["status"], "zfs");
+    }
+
+    /// A btrfs node's per-subvolume `used`/`avail` must serialize as JSON
+    /// `null`, never `0` — btrfs cannot report per-subvolume space without
+    /// qgroups, which this project never auto-enables.
+    #[tokio::test]
+    async fn dataset_list_btrfs_subvolume_used_avail_are_null() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_inventory(
+            dir.path(),
+            &format!(
+                "nodes:\n{}",
+                btrfs_node_yaml("desk", "desk-host", "/mnt/data")
+            ),
+        );
+
+        let fs_show = "\
+Label: 'mypool'  uuid: 1a2b3c4d-5678-90ab-cdef-1234567890ab
+\tTotal devices 1 FS bytes used 5368709120
+\tdevid    1 size 10737418240 used 6442450944 path /dev/sda1
+";
+        let fs_usage = "\
+Overall:
+    Device size:\t\t\t  10737418240
+    Used:\t\t\t\t\t5368709120
+    Free (estimated):\t\t\t 4294967296      (min: 4294967296)
+";
+        let subvol_list = "ID 258 gen 42 top level 5 path docker\n";
+
+        let mock = Arc::new(MockSshRunner::new(vec![
+            Ok(SshOutput::ok(fs_show)),
+            Ok(SshOutput::ok(fs_usage)),
+            Ok(SshOutput::ok(subvol_list)),
+        ]));
+        let runner: Arc<dyn SshRunner> = mock;
+        let server = test_server(dir.path(), runner);
+
+        let Json(out) = server
+            .homelab_dataset_list(Parameters(DatasetListParams {
+                node: Some("desk".to_string()),
+                pool: None,
+                depth: None,
+            }))
+            .await;
+
+        assert!(out.0.get("error").is_none(), "must succeed: {:?}", out.0);
+        let subvols = out.0["mount"]["subvolumes"]
+            .as_array()
+            .expect("mount.subvolumes must be present");
+        assert_eq!(subvols.len(), 1);
+        assert_eq!(subvols[0]["path"], "docker");
+        assert!(
+            subvols[0]["used"].is_null(),
+            "used must serialize as null, never 0: {:?}",
+            subvols[0]
+        );
+        assert!(
+            subvols[0]["avail"].is_null(),
+            "avail must serialize as null, never 0: {:?}",
+            subvols[0]
+        );
+    }
+
+    /// A btrfs filesystem whose `Total devices` line could not be read must
+    /// report `null` for both derived fields, not `0` — and the filesystem
+    /// entry itself must survive, since a vanished filesystem is worse than
+    /// one unreadable field.
+    #[tokio::test]
+    async fn dataset_list_btrfs_unreadable_total_devices_line_is_null() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_inventory(
+            dir.path(),
+            &format!(
+                "nodes:\n{}",
+                btrfs_node_yaml("desk", "desk-host", "/mnt/data")
+            ),
+        );
+
+        // `Total devices` truncated: neither the count nor the byte total is
+        // readable off it.
+        let fs_show = "\
+Label: 'mypool'  uuid: 1a2b3c4d-5678-90ab-cdef-1234567890ab
+\tTotal devices
+\tdevid    1 size 10737418240 used 6442450944 path /dev/sda1
+";
+        let mock = Arc::new(MockSshRunner::new(vec![
+            Ok(SshOutput::ok(fs_show)),
+            Ok(SshOutput::ok("")),
+            Ok(SshOutput::ok("")),
+        ]));
+        let runner: Arc<dyn SshRunner> = mock;
+        let server = test_server(dir.path(), runner);
+
+        let Json(out) = server
+            .homelab_dataset_list(Parameters(DatasetListParams {
+                node: Some("desk".to_string()),
+                pool: None,
+                depth: None,
+            }))
+            .await;
+
+        assert!(out.0.get("error").is_none(), "must succeed: {:?}", out.0);
+        let filesystems = out.0["filesystems"].as_array().expect("filesystems array");
+        assert_eq!(filesystems.len(), 1, "the filesystem must not be dropped");
+        assert!(
+            filesystems[0]["total_devices"].is_null(),
+            "an unreadable device count must be null, never 0: {:?}",
+            filesystems[0]
+        );
+        assert!(
+            filesystems[0]["fs_bytes_used"].is_null(),
+            "an unreadable byte count must be null, never 0: {:?}",
+            filesystems[0]
+        );
+    }
+
+    /// The enumeration contract end-to-end on the ZFS path: a dataset the
+    /// node's `fs_rules` block is dropped from the rows, the drop is reported
+    /// as `hidden_datasets`, and the blocked name appears nowhere in the
+    /// payload. Before this the count was computed and thrown away, so the
+    /// listing looked complete.
+    #[tokio::test]
+    async fn dataset_list_zfs_reports_hidden_counts_without_naming_them() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_inventory(
+            dir.path(),
+            "\
+nodes:
+  charlie:
+    ssh_host: charlie-host
+    ssh_user: admin
+    zfs: true
+    filesystem: zfs
+    enabled: true
+    fs_rules:
+      block_datasets: [tank/vault-secrets]
+",
+        );
+
+        let zpool_line = "tank\t100\t50\t50\t50\tONLINE\t3\n";
+        let dataset_lines = "\
+tank/docker\t10\t5\t5\t0\t/tank/docker\tyes
+tank/vault-secrets\t10\t5\t5\t0\t/tank/vault-secrets\tyes
+";
+        let mock = Arc::new(MockSshRunner::new(vec![
+            Ok(SshOutput::ok(zpool_line)),
+            Ok(SshOutput::ok(dataset_lines)),
+        ]));
+        let runner: Arc<dyn SshRunner> = mock;
+        let server = test_server(dir.path(), runner);
+
+        let Json(out) = server
+            .homelab_dataset_list(Parameters(DatasetListParams {
+                node: Some("charlie".to_string()),
+                pool: None,
+                depth: None,
+            }))
+            .await;
+
+        assert!(out.0.get("error").is_none(), "must succeed: {:?}", out.0);
+        let pools = out.0["pools"].as_array().expect("pools array");
+        assert_eq!(pools.len(), 1);
+        let datasets = pools[0]["datasets"].as_array().expect("datasets array");
+        assert_eq!(datasets.len(), 1, "the blocked dataset must be hidden");
+        assert_eq!(datasets[0]["name"], "tank/docker");
+        assert_eq!(
+            pools[0]["hidden_datasets"], 1,
+            "the hidden dataset must be counted, not silently dropped: {:?}",
+            pools[0]
+        );
+        assert_eq!(out.0["hidden_pools"], 0, "no pool was blocked");
+
+        let rendered = serde_json::to_string(&out.0).expect("serialise");
+        assert!(
+            !rendered.contains("vault-secrets"),
+            "a hidden entry's identity must never appear in the payload: {rendered}"
+        );
+    }
+
+    /// `pool` given for a btrfs-backed node is rejected — btrfs has no pool
+    /// concept, so silently ignoring the parameter would hide a caller
+    /// mistake rather than failing closed.
+    #[tokio::test]
+    async fn dataset_list_pool_on_btrfs_node_is_invalid_input() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_inventory(
+            dir.path(),
+            &format!(
+                "nodes:\n{}",
+                btrfs_node_yaml("desk", "desk-host", "/mnt/data")
+            ),
+        );
+        let fs_show = "Label: none  uuid: deadbeef-0000-1111-2222-333344445555\n\
+                       \tTotal devices 1 FS bytes used 1024\n\
+                       \tdevid    1 size 2048 used 1024 path /dev/sdc1\n";
+        let fs_usage = "Overall:\n    Used:\t\t\t\t\t1024\n";
+        let subvol_list = "";
+        let mock = Arc::new(MockSshRunner::new(vec![
+            Ok(SshOutput::ok(fs_show)),
+            Ok(SshOutput::ok(fs_usage)),
+            Ok(SshOutput::ok(subvol_list)),
+        ]));
+        let runner: Arc<dyn SshRunner> = mock;
+        let server = test_server(dir.path(), runner);
+
+        let Json(out) = server
+            .homelab_dataset_list(Parameters(DatasetListParams {
+                node: Some("desk".to_string()),
+                pool: Some("tank".to_string()),
+                depth: None,
+            }))
+            .await;
+
+        assert_eq!(out.0["error"], "invalid_input", "got: {:?}", out.0);
+    }
+
+    /// A wildcard in `pool` is rejected before any SSH call is made, for the
+    /// full tool handler (not just the underlying `resolve` helper).
+    #[tokio::test]
+    async fn dataset_list_wildcard_pool_rejected_before_any_ssh_call() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_inventory(
+            dir.path(),
+            &format!("nodes:\n{}", zfs_node_yaml("charlie", "charlie-host")),
+        );
+        let mock = Arc::new(MockSshRunner::new(vec![]));
+        let runner: Arc<dyn SshRunner> = mock.clone();
+        let server = test_server(dir.path(), runner);
+
+        let Json(out) = server
+            .homelab_dataset_list(Parameters(DatasetListParams {
+                node: None,
+                pool: Some("tan*".to_string()),
+                depth: None,
+            }))
+            .await;
+
+        assert_eq!(out.0["error"], "invalid_input", "got: {:?}", out.0);
+        assert!(
+            mock.recorded_calls().is_empty(),
+            "a wildcard pool must never reach SSH"
+        );
+    }
+
+    /// `pool` alone (no `node`) resolves via `resolve_node_for_pool`, and the
+    /// dataset listing is narrowed to just the matched pool.
+    #[tokio::test]
+    async fn dataset_list_resolves_node_from_pool_alone() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_inventory(
+            dir.path(),
+            &format!("nodes:\n{}", zfs_node_yaml("charlie", "charlie-host")),
+        );
+
+        let zpool_line = "tank\t100\t50\t50\t50\tONLINE\t3\n";
+        // Second call: `build_storage_report`'s own `list_pools` + `list_datasets`.
+        let dataset_line = "tank/docker\t10\t5\t5\t0\t/tank/docker\tyes\n";
+        let mock = Arc::new(MockSshRunner::new(vec![
+            Ok(SshOutput::ok(zpool_line)),   // resolve_node_for_pool's scan
+            Ok(SshOutput::ok(zpool_line)),   // build_storage_report's list_pools
+            Ok(SshOutput::ok(dataset_line)), // build_storage_report's list_datasets
+        ]));
+        let runner: Arc<dyn SshRunner> = mock;
+        let server = test_server(dir.path(), runner);
+
+        let Json(out) = server
+            .homelab_dataset_list(Parameters(DatasetListParams {
+                node: None,
+                pool: Some("tank".to_string()),
+                depth: None,
+            }))
+            .await;
+
+        assert!(out.0.get("error").is_none(), "must succeed: {:?}", out.0);
+        assert_eq!(out.0["node"], "charlie");
+        let pools = out.0["pools"].as_array().expect("pools array");
+        assert_eq!(pools.len(), 1, "must be narrowed to just the matched pool");
+        assert_eq!(pools[0]["name"], "tank");
+    }
+
+    // -----------------------------------------------------------------------
+    // homelab_nodes must not disclose block-list contents
+    // -----------------------------------------------------------------------
+
+    const FS_RULES_NODE_YAML: &str = "\
+nodes:
+  bravo:
+    ssh_host: bravo-host
+    ssh_user: admin
+    zfs: true
+    filesystem: zfs
+    enabled: true
+    fs_rules:
+      allow_datasets: [fast/docker/data]
+      block_datasets: [fast/docker/data/vault-secrets]
+      allow_paths: [/fast/docker/data]
+      block_paths: [/fast/docker/data/vault-secrets, /fast/docker/data/backup-keys]
+";
+
+    /// The guard's enumeration principle is that a denial reports a **count,
+    /// not identities** — `homelab_dataset_list` hides a blocked dataset and
+    /// returns only `hidden`. `NodeInfo` serialises `fs_rules` verbatim, so an
+    /// operator who blocked `fast/docker/data/vault-secrets` to keep it out
+    /// of one tool could read the exact name out of the other in the same
+    /// session, and the two tools contradicted each other about the same
+    /// policy.
+    #[tokio::test]
+    async fn nodes_reports_block_list_counts_not_block_list_contents() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_inventory(dir.path(), FS_RULES_NODE_YAML);
+        let runner: Arc<dyn SshRunner> = Arc::new(MockSshRunner::new(vec![]));
+        let server = test_server(dir.path(), runner);
+
+        let Json(out) = server
+            .homelab_nodes(Parameters(NodesParams {
+                node: None,
+                enabled_only: false,
+            }))
+            .await;
+
+        let rendered = serde_json::to_string(&out.0).expect("serialise");
+        assert!(
+            !rendered.contains("vault-secrets") && !rendered.contains("backup-keys"),
+            "a blocked object's identity must never appear in homelab_nodes: {rendered}"
+        );
+
+        let rules = &out.0["nodes"][0]["fs_rules"];
+        assert_eq!(rules["block_datasets_count"], 1);
+        assert_eq!(rules["block_paths_count"], 2);
+        assert!(
+            rules.get("block_datasets").is_none() && rules.get("block_paths").is_none(),
+            "the block arrays themselves must be gone: {rules}"
+        );
+
+        // The allow lists stay: they describe the surface the enumeration
+        // tools will happily list anyway, and an operator debugging a refusal
+        // needs to see them.
+        assert_eq!(rules["allow_datasets"][0], "fast/docker/data");
+        assert_eq!(rules["allow_paths"][0], "/fast/docker/data");
+    }
+
+    /// A node with no `fs_rules:` block at all serialises the key as `null`,
+    /// and the redaction must leave that alone rather than inventing an
+    /// object with counts in it.
+    #[tokio::test]
+    async fn nodes_leaves_a_node_without_fs_rules_untouched() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_inventory(
+            dir.path(),
+            &format!("nodes:\n{}", zfs_node_yaml("charlie", "charlie-host")),
+        );
+        let runner: Arc<dyn SshRunner> = Arc::new(MockSshRunner::new(vec![]));
+        let server = test_server(dir.path(), runner);
+
+        let Json(out) = server
+            .homelab_nodes(Parameters(NodesParams {
+                node: None,
+                enabled_only: false,
+            }))
+            .await;
+
+        assert_eq!(out.0["nodes"][0]["name"], "charlie");
+        assert!(out.0["nodes"][0]["fs_rules"].is_null());
+    }
+
+    /// The redaction is on the shape, not on a particular tool call: an empty
+    /// block list still reports a count of zero, so "nothing is blocked" and
+    /// "something is blocked" are both answerable without either being named.
+    #[test]
+    fn redact_fs_block_lists_reports_zero_for_an_empty_list() {
+        let mut value = json!({
+            "nodes": [{
+                "name": "bravo",
+                "fs_rules": {
+                    "allow_datasets": ["fast/docker/data"],
+                    "block_datasets": [],
+                    "allow_paths": [],
+                    "block_paths": ["/fast/docker/data/vault-secrets"],
+                }
+            }]
+        });
+        redact_fs_block_lists(&mut value);
+        let rules = &value["nodes"][0]["fs_rules"];
+        assert_eq!(rules["block_datasets_count"], 0);
+        assert_eq!(rules["block_paths_count"], 1);
+        assert!(!value.to_string().contains("vault-secrets"), "{value}");
+    }
+
+    // -----------------------------------------------------------------------
+    // err_json — the edge where a typed error becomes text
+    //
+    // `CLAUDE.md`'s *Errors Keep Their Structure* names this envelope and the
+    // CLI renderer as the only two places allowed to flatten. These tests pin
+    // both halves of that: the `error` code still comes from the *cause*
+    // (a node that was never reached is `unreachable`, whatever context the
+    // filesystem layer added on the way up), and the `message` carries the
+    // whole chain, not just the outermost frame.
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn err_json_keeps_unreachable_for_a_contextual_fs_error() {
+        let fs_err = hlctl_core::fs::error::FsError::zfs_op(
+            "Failed to create dataset tank/app",
+            hlctl_core::error::SshError::Connection {
+                node: "charlie".into(),
+                message: "connection refused".into(),
+            },
+        );
+        let hl: HlError = fs_err.into();
+        let body = err_json(&hl);
+
+        assert_eq!(body["error"], "unreachable", "{body}");
+        assert_eq!(body["node"], "charlie", "{body}");
+        let message = body["message"].as_str().expect("message must be a string");
+        assert!(
+            message.contains("Failed to create dataset tank/app"),
+            "the context must reach the operator: {message}"
+        );
+        assert!(
+            message.contains("connection refused"),
+            "the cause must reach the operator: {message}"
+        );
+    }
+
+    #[test]
+    fn err_json_renders_context_and_cause_for_a_failed_fs_command() {
+        let fs_err = hlctl_core::fs::error::FsError::btrfs_op(
+            "Failed to create subvolume /data/app",
+            hlctl_core::error::SshError::RemoteExit {
+                node: "charlie".into(),
+                code: 1,
+                stderr: "no space left on device".into(),
+            },
+        );
+        let hl: HlError = fs_err.into();
+        let body = err_json(&hl);
+
+        assert_eq!(body["error"], "fs", "{body}");
+        let message = body["message"].as_str().expect("message must be a string");
+        assert!(
+            message.contains("Failed to create subvolume /data/app"),
+            "context lost: {message}"
+        );
+        assert!(
+            message.contains("no space left on device"),
+            "cause lost: {message}"
+        );
+    }
+
+    /// A multi-item failure reaches the envelope with every item's context and
+    /// cause, not just a count.
+    #[test]
+    fn err_json_renders_every_item_of_a_multi_fs_error() {
+        use hlctl_core::fs::error::{FsError, FsFailure};
+
+        let fs_err = FsError::ZfsMulti {
+            summary: "snapshot cleanup: 2 destroy(s) failed (deleted 0 successfully)".into(),
+            failures: vec![
+                FsFailure::new(
+                    "destroy snapshot pool/a@deploy-x",
+                    hlctl_core::error::SshError::RemoteExit {
+                        node: "charlie".into(),
+                        code: 1,
+                        stderr: "dataset is busy".into(),
+                    },
+                ),
+                FsFailure::new(
+                    "destroy snapshot pool/b@deploy-y",
+                    hlctl_core::error::SshError::Connection {
+                        node: "charlie".into(),
+                        message: "connection refused".into(),
+                    },
+                ),
+            ],
+        };
+        let hl: HlError = fs_err.into();
+        let body = err_json(&hl);
+
+        assert_eq!(body["error"], "fs", "{body}");
+        let message = body["message"].as_str().expect("message must be a string");
+        for expected in [
+            "pool/a@deploy-x",
+            "dataset is busy",
+            "pool/b@deploy-y",
+            "connection refused",
+        ] {
+            assert!(message.contains(expected), "{expected} lost: {message}");
+        }
     }
 }

@@ -1,0 +1,38 @@
+//! Filesystem foundation: a layered trait family over ZFS/btrfs storage
+//! backends, generalised from `hlctl-deploy`'s deploy-scoped `StorageManager`
+//! (see `docs/operation-safety-architecture.md` for the governing design).
+//!
+//! Every module below is pre-declared up front, most as stubs still owned by
+//! later chunks of the build, so those chunks can each own one file without
+//! conflicting on this one's `mod` list.
+//!
+//! - `spec` — plain-data storage specs (dataset/subvolume/retention configs),
+//!   relocated from `hlctl-deploy::config`.
+//! - `error` — filesystem-layer error type(s).
+//! - `guard` — pure path-guard safety checks: a default-deny allow/block
+//!   model that makes anything nobody allow-listed unreachable for mutating
+//!   ops.
+//! - `path` — path/identifier parsing and validation shared by backends.
+//! - `model` — plain-data result/enumeration types (deliberately not
+//!   `types.rs` — that name is already `hlctl_core::types`).
+//! - `traits` — the object-safe filesystem manager trait family.
+//! - `zfs` / `btrfs` — backend implementations.
+//! - `observer` — event-sink seam so library code never prints to stdout.
+//! - `zfs_extras` / `btrfs_extras` — enumeration/property-read extensions
+//!   beyond the original deploy-scoped surface.
+//! - `resolve` — turns specs/identifiers into concrete backend targets.
+//! - `report` — read-only reporting shapes (CLI/MCP-facing).
+
+pub mod btrfs;
+pub mod btrfs_extras;
+pub mod error;
+pub mod guard;
+pub mod model;
+pub mod observer;
+pub mod path;
+pub mod report;
+pub mod resolve;
+pub mod spec;
+pub mod traits;
+pub mod zfs;
+pub mod zfs_extras;

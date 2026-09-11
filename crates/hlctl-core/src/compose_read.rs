@@ -7,7 +7,8 @@ use crate::config::Config;
 use crate::discovery::{resolve_target, which};
 use crate::error::{HlError, Result};
 use crate::inventory::Inventory;
-use crate::ssh::{SshRunner, shell_quote};
+use crate::remote_cmd::RemoteCmd;
+use crate::ssh::SshRunner;
 use crate::types::ComposeReadResult;
 
 // ---------------------------------------------------------------------------
@@ -88,8 +89,7 @@ pub async fn compose_read(
         .unwrap_or(&m.node);
     let user = cfg.deploy_user.as_str();
 
-    let quoted = shell_quote(&path)?;
-    let cmd = format!("cat {quoted}");
+    let cmd = RemoteCmd::new("cat")?.operand(&path)?;
     let output = runner.run_remote(host, user, &cmd).await?;
     let full_content = output.stdout;
 
@@ -341,8 +341,9 @@ mod tests {
             &self,
             host: &str,
             _user: &str,
-            command: &str,
+            command: &RemoteCmd,
         ) -> std::result::Result<SshOutput, SshError> {
+            let command = command.to_command_string();
             for (host_sub, cmd_sub, response) in &self.rules {
                 let host_match = host_sub.is_none_or(|h| host.contains(h));
                 let cmd_match = cmd_sub.is_none_or(|c| command.contains(c));

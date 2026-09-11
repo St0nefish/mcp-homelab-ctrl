@@ -9,8 +9,8 @@ use futures::future::join_all;
 use crate::config::Config;
 use crate::error::{HlError, Result, SshError};
 use crate::inventory::Inventory;
-use crate::remote_cmd::validate_identifier;
-use crate::ssh::{SshRunner, shell_quote};
+use crate::remote_cmd::{RemoteCmd, validate_identifier};
+use crate::ssh::SshRunner;
 use crate::types::{ContainerInfo, NodeStatus, ServiceMatch, StatusResult, WhichResult};
 
 // ---------------------------------------------------------------------------
@@ -121,23 +121,20 @@ impl PsRow {
 // Command builders
 // ---------------------------------------------------------------------------
 
-/// Build a `docker ps -a --filter <filter> --format <fmt>` command string.
+/// Build a `docker ps -a --filter <filter> --format <fmt>` command.
 /// If `filter` is `None`, omits `--filter` and uses `-a` only when `include_all`.
 fn build_docker_ps_cmd(
     filter: Option<&str>,
     include_all: bool,
-) -> std::result::Result<String, SshError> {
-    let fmt = shell_quote(PS_FORMAT)?;
-    let mut cmd = String::from("docker ps");
+) -> std::result::Result<RemoteCmd, SshError> {
+    let mut cmd = RemoteCmd::new("docker")?.push_literal("ps");
     if include_all || filter.is_some() {
-        cmd.push_str(" -a");
+        cmd = cmd.push_literal("-a");
     }
     if let Some(f) = filter {
-        let fq = shell_quote(f)?;
-        cmd.push_str(&format!(" --filter {}", fq));
+        cmd = cmd.push_literal("--filter").arg(f)?;
     }
-    cmd.push_str(&format!(" --format {}", fmt));
-    Ok(cmd)
+    cmd.push_literal("--format").arg(PS_FORMAT)
 }
 
 /// Run a docker ps command on one node and parse rows.
@@ -493,8 +490,9 @@ mod tests {
             &self,
             host: &str,
             _user: &str,
-            command: &str,
+            command: &RemoteCmd,
         ) -> std::result::Result<SshOutput, SshError> {
+            let command = command.to_command_string();
             for (host_sub, cmd_sub, response) in &self.rules {
                 let host_match = host_sub.is_none_or(|h| host.contains(h));
                 let cmd_match = cmd_sub.is_none_or(|c| command.contains(c));

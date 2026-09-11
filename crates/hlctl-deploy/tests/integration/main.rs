@@ -31,3 +31,10 @@ mod lifecycle_tests;
 mod multi_backend;
 mod status_list_rollback;
 mod zfs;
+
+// Empirical filesystem measurements: what `zfs`/`btrfs` actually permit an
+// unprivileged user to do, and whether real tool output matches the parsers in
+// `hlctl_core::fs`.  These answer questions `docs/filesystem-privileges.md`
+// asserts from documentation rather than measurement.
+mod fs_privileges;
+mod fs_real_output;

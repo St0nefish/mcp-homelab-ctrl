@@ -10,6 +10,7 @@
 //! All tests are `#[ignore]` (no VM in CI by default) and `#[serial]` (one VM,
 //! one Docker daemon — no concurrent test execution).
 
+use hlctl_core::remote_cmd::RemoteCmd;
 use serial_test::serial;
 
 use crate::common::ssh;
@@ -89,7 +90,11 @@ async fn test_engine_runner_round_trips() {
     // Drive the engine's SSH transport directly — this is the actual path the
     // compose engine takes, not the test helper's `ssh()` call.
     let result = runner
-        .run_remote(&vm.host, &vm.user, "echo from-engine")
+        .run_remote(
+            &vm.host,
+            &vm.user,
+            &RemoteCmd::new("echo").unwrap().arg("from-engine").unwrap(),
+        )
         .await;
 
     assert!(

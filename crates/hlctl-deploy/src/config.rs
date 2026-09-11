@@ -1,9 +1,24 @@
-use std::collections::HashMap;
 use std::path::Path;
 
 use serde::Deserialize;
 
 use crate::error::{ConfigError, DeployError};
+
+// `DatasetConfig`, `SubvolumeConfig`, `SnapshotRetentionConfig` and
+// `ZfsProperties` used to be defined here. They moved to
+// `hlctl_core::fs::spec` (identical field names, same JSON shape) as part of
+// the filesystem foundation build so the rest of `hlctl-core`'s filesystem
+// layer can share the same vocabulary. Re-exported below so every existing
+// `crate::config::DatasetConfig`-style path in this crate keeps working.
+//
+// Their `validate()` methods could not move with them: validation here
+// returns `DeployError`, which is deploy-crate-specific. The `ValidateSpec`
+// trait further down restores `.validate()` method-call syntax on the
+// relocated (now foreign) types via free functions that preserve every
+// error message string verbatim.
+pub use hlctl_core::fs::spec::{
+    DatasetConfig, SnapshotRetentionConfig, SubvolumeConfig, ZfsProperties,
+};
 
 /// Maximum schema version this binary understands.  Configs with a higher
 /// `version` field were written for a future binary and must be rejected so
@@ -14,10 +29,64 @@ const MAX_SUPPORTED_VERSION: u32 = 1;
 // Using a hand-rolled check instead of pulling in a `regex` crate so we stay
 // dependency-light.  The patterns are simple enough to validate by hand.
 
+/// Whether `s` is a usable ZFS dataset name.
+///
+/// Checked **component-wise**, not as one flat character-set test, because the
+/// flat test admits shapes that are not names at all: `-rf` (a leading `-`,
+/// which `zfs` would read as a flag), `/tank/app` (a leading separator), and
+/// `tank/app/` / `tank//app` (empty components).
+///
+/// `-rf`, `tank/-rf`, `/tank/app` and `""` are refused later by
+/// [`DatasetName::parse`](hlctl_core::fs::path::DatasetName::parse) too, so for
+/// those this is purely diagnostics: the flat test never let anything unsafe
+/// through, it just deferred the complaint to deploy time where the operator
+/// saw an `FsError::Parse` mentioning neither the file nor the field.
+///
+/// The empty-component shapes are a small tightening rather than pure
+/// diagnostics, and worth being explicit about. `DatasetName::parse`
+/// *normalises* `tank/app/` and `tank//app` to `tank/app`, so the guard check
+/// passes — but `ZfsManager` hands the raw config string to `zfs create` /
+/// `zfs snapshot`, where neither is a valid name. Such a config never
+/// deployed; it failed at the node instead of at load. It is refused here so
+/// the error names the field.
+///
+/// The character set is `[A-Za-z0-9_.-]` per component, unchanged, and
+/// deliberately a little tighter than `DatasetName`'s (which also admits `:`
+/// and space): erring narrow at config-load time fails closed.
 fn is_valid_zfs_name(s: &str) -> bool {
-    !s.is_empty()
-        && s.chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '/' | '-'))
+    // `"".split('/')` yields one empty component, so the empty name is
+    // rejected by the component rule rather than needing its own check.
+    s.split('/').all(|component| {
+        !component.is_empty()
+            && !component.starts_with('-')
+            && component
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+    })
+}
+
+/// The first glob metacharacter in `s`, or `None` if it holds none.
+///
+/// Applied to `datasets[].mountpoint`, `subvolumes[].path` and
+/// `directories[].path` — the three `deploy.json` fields that become
+/// [`PathGuard`](hlctl_core::fs::guard::PathGuard) allow entries *and* get
+/// interpolated into `sudo` command lines.
+///
+/// Those entries are built with `allow_literal`, so a `*` here is already
+/// harmless to the guard: it matches a directory actually named `*` and
+/// widens nothing. This check is defence in depth on top of that, and it buys
+/// two things. It turns a silent semantic surprise into a config error naming
+/// the field — an operator who wrote `"mountpoint": "/**"` meant a wildcard,
+/// and under literal semantics would otherwise get a guard entry for a
+/// directory named `**` and a deploy-time denial that never mentions why. And
+/// it keeps these values shell-metacharacter-free at the source rather than
+/// relying on every present and future call site quoting them correctly.
+///
+/// The cost is refusing a genuinely-named path containing `*`, `?` or `[`.
+/// That is a legal Linux filename and an implausible deploy target; the
+/// tradeoff is taken knowingly.
+fn glob_metacharacter(s: &str) -> Option<char> {
+    s.chars().find(|c| matches!(c, '*' | '?' | '['))
 }
 
 /// ZFS property names must match `^[a-zA-Z0-9][a-zA-Z0-9:._-]*$`.
@@ -102,7 +171,6 @@ fn has_parent_dir_component(path: &str) -> bool {
         .any(|c| c == std::path::Component::ParentDir)
 }
 
-pub type ZfsProperties = HashMap<String, String>;
 /// Annotate a validation `DeployError` with a file path without double-wrapping.
 ///
 /// `validate()` returns `DeployError::Config(ConfigError::Validation(msg))`.
@@ -125,48 +193,42 @@ fn annotate_validation_error(e: DeployError, path: &Path) -> DeployError {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SnapshotRetentionConfig {
-    #[serde(default = "default_keep")]
-    pub keep: u32,
-    #[serde(default = "default_prefix")]
-    pub prefix: String,
+/// Extension trait restoring `.validate()` method-call syntax on the
+/// storage-spec structs now defined in `hlctl_core::fs::spec`.
+///
+/// Their original inherent `validate()` methods returned `DeployError`,
+/// which is deploy-crate-specific and could not move with the structs into
+/// `hlctl-core`. Implementing a local trait for the (now foreign) types is
+/// allowed under Rust's orphan rules and keeps every existing call site
+/// (`ds.validate()`, `sv.validate()`, `snapshots.validate()`) compiling
+/// unchanged. The actual logic lives in the free functions below
+/// (`validate_snapshot_retention`, `validate_dataset`, `validate_subvolume`),
+/// which preserve every error message string verbatim from before the move.
+trait ValidateSpec {
+    fn validate(&self) -> Result<(), DeployError>;
 }
 
-fn default_keep() -> u32 {
-    5
-}
-fn default_prefix() -> String {
-    "deploy".to_string()
-}
-
-impl Default for SnapshotRetentionConfig {
-    fn default() -> Self {
-        Self {
-            keep: 5,
-            prefix: "deploy".to_string(),
-        }
+impl ValidateSpec for SnapshotRetentionConfig {
+    fn validate(&self) -> Result<(), DeployError> {
+        validate_snapshot_retention(self)
     }
 }
 
-impl SnapshotRetentionConfig {
-    pub fn validate(&self) -> Result<(), DeployError> {
-        if self.keep < 1 {
-            return Err(ConfigError::Validation(
-                "snapshots.keep must be >= 1 (zero would delete all snapshots; be explicit)".into(),
-            )
-            .into());
-        }
-        if !is_valid_snapshot_prefix(&self.prefix) {
-            return Err(ConfigError::Validation(format!(
-                "snapshots.prefix {:?} is invalid: must match [A-Za-z0-9_.-]+",
-                self.prefix
-            ))
-            .into());
-        }
-        Ok(())
+fn validate_snapshot_retention(config: &SnapshotRetentionConfig) -> Result<(), DeployError> {
+    if config.keep < 1 {
+        return Err(ConfigError::Validation(
+            "snapshots.keep must be >= 1 (zero would delete all snapshots; be explicit)".into(),
+        )
+        .into());
     }
+    if !is_valid_snapshot_prefix(&config.prefix) {
+        return Err(ConfigError::Validation(format!(
+            "snapshots.prefix {:?} is invalid: must match [A-Za-z0-9_.-]+",
+            config.prefix
+        ))
+        .into());
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -265,153 +327,163 @@ impl NodeConfig {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct DatasetConfig {
-    pub name: String,
-    pub mountpoint: String,
-    #[serde(default = "default_root")]
-    pub owner: String,
-    #[serde(default = "default_root")]
-    pub group: String,
-    #[serde(default)]
-    pub properties: ZfsProperties,
-}
-
+// `DatasetConfig` and `SubvolumeConfig` moved to `hlctl_core::fs::spec` (see
+// the re-export and `ValidateSpec` note at the top of this file); their
+// owner/group default still needs a local `default_root` because
+// `DirectoryConfig` below also uses it and did not move.
 fn default_root() -> String {
     "root".to_string()
 }
 
-impl DatasetConfig {
-    pub fn validate(&self) -> Result<(), DeployError> {
-        if !is_valid_zfs_name(&self.name) {
-            return Err(ConfigError::Validation(format!(
-                "datasets[].name {:?} is invalid: must match [A-Za-z0-9_./-]+",
-                self.name
-            ))
-            .into());
-        }
-        if self.mountpoint.is_empty() {
-            return Err(
-                ConfigError::Validation("datasets[].mountpoint must not be empty".into()).into(),
-            );
-        }
-        if !self.mountpoint.starts_with('/') {
-            return Err(ConfigError::Validation(format!(
-                "datasets[].mountpoint {:?} must be an absolute path (start with /)",
-                self.mountpoint
-            ))
-            .into());
-        }
-        // Fix #229: reject `..` to prevent path traversal under sudo operations.
-        if has_parent_dir_component(&self.mountpoint) {
-            return Err(ConfigError::Validation(format!(
-                "datasets[].mountpoint {:?} must not contain '..' components",
-                self.mountpoint
-            ))
-            .into());
-        }
-        // Fix #245: owner/group must match the POSIX portable user-name character
-        // set.  This catches "root:backdoor", unicode homoglyphs, and other inputs
-        // that would either produce a misleading chown error at runtime or silently
-        // target the wrong account.
-        if !is_valid_unix_username(&self.owner) {
-            return Err(ConfigError::Validation(format!(
-                "datasets[].owner {:?} is invalid: must match [A-Za-z0-9._-]+ \
-                 (max 32 chars, no leading dot)",
-                self.owner
-            ))
-            .into());
-        }
-        if !is_valid_unix_username(&self.group) {
-            return Err(ConfigError::Validation(format!(
-                "datasets[].group {:?} is invalid: must match [A-Za-z0-9._-]+ \
-                 (max 32 chars, no leading dot)",
-                self.group
-            ))
-            .into());
-        }
-        // #137: validate property keys — they are interpolated into shell commands at
-        // runtime, so restrict to the set ZFS accepts: [a-zA-Z0-9:_-]+.
-        for key in self.properties.keys() {
-            if !is_valid_zfs_property_key(key) {
-                return Err(ConfigError::Validation(format!(
-                    "datasets[].properties key {:?} is invalid: must match [a-zA-Z0-9:_-]+",
-                    key
-                ))
-                .into());
-            }
-        }
-        Ok(())
+impl ValidateSpec for DatasetConfig {
+    fn validate(&self) -> Result<(), DeployError> {
+        validate_dataset(self)
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SubvolumeConfig {
-    pub path: String,
-    #[serde(default = "default_root")]
-    pub owner: String,
-    #[serde(default = "default_root")]
-    pub group: String,
+fn validate_dataset(dataset: &DatasetConfig) -> Result<(), DeployError> {
+    if !is_valid_zfs_name(&dataset.name) {
+        return Err(ConfigError::Validation(format!(
+            "datasets[].name {:?} is invalid: '/'-separated components matching \
+             [A-Za-z0-9_.-]+, none empty and none starting with '-'",
+            dataset.name
+        ))
+        .into());
+    }
+    if dataset.mountpoint.is_empty() {
+        return Err(
+            ConfigError::Validation("datasets[].mountpoint must not be empty".into()).into(),
+        );
+    }
+    if !dataset.mountpoint.starts_with('/') {
+        return Err(ConfigError::Validation(format!(
+            "datasets[].mountpoint {:?} must be an absolute path (start with /)",
+            dataset.mountpoint
+        ))
+        .into());
+    }
+    // Fix #229: reject `..` to prevent path traversal under sudo operations.
+    if has_parent_dir_component(&dataset.mountpoint) {
+        return Err(ConfigError::Validation(format!(
+            "datasets[].mountpoint {:?} must not contain '..' components",
+            dataset.mountpoint
+        ))
+        .into());
+    }
+    // This value becomes a path-guard allow entry and a `sudo` argument; see
+    // `glob_metacharacter`.
+    if let Some(c) = glob_metacharacter(&dataset.mountpoint) {
+        return Err(ConfigError::Validation(format!(
+            "datasets[].mountpoint {:?} must not contain the glob metacharacter {c:?} \
+             (it is taken literally as a path-guard allow entry, so it would name a \
+             directory actually called that, not a wildcard)",
+            dataset.mountpoint
+        ))
+        .into());
+    }
+    // Fix #245: owner/group must match the POSIX portable user-name character
+    // set.  This catches "root:backdoor", unicode homoglyphs, and other inputs
+    // that would either produce a misleading chown error at runtime or silently
+    // target the wrong account.
+    if !is_valid_unix_username(&dataset.owner) {
+        return Err(ConfigError::Validation(format!(
+            "datasets[].owner {:?} is invalid: must match [A-Za-z0-9._-]+ \
+             (max 32 chars, no leading dot)",
+            dataset.owner
+        ))
+        .into());
+    }
+    if !is_valid_unix_username(&dataset.group) {
+        return Err(ConfigError::Validation(format!(
+            "datasets[].group {:?} is invalid: must match [A-Za-z0-9._-]+ \
+             (max 32 chars, no leading dot)",
+            dataset.group
+        ))
+        .into());
+    }
+    // #137: validate property keys — they are interpolated into shell commands at
+    // runtime, so restrict to the set ZFS accepts: [a-zA-Z0-9:_-]+.
+    for key in dataset.properties.keys() {
+        if !is_valid_zfs_property_key(key) {
+            return Err(ConfigError::Validation(format!(
+                "datasets[].properties key {:?} is invalid: must match [a-zA-Z0-9:_-]+",
+                key
+            ))
+            .into());
+        }
+    }
+    Ok(())
 }
 
-impl SubvolumeConfig {
-    pub fn validate(&self) -> Result<(), DeployError> {
-        if self.path.is_empty() {
-            return Err(
-                ConfigError::Validation("subvolumes[].path must not be empty".into()).into(),
-            );
-        }
-        if !self.path.starts_with('/') {
-            return Err(ConfigError::Validation(format!(
-                "subvolumes[].path {:?} must be an absolute path (start with /)",
-                self.path
-            ))
-            .into());
-        }
-        // Fix #229: reject `..` to prevent path traversal under sudo operations.
-        if has_parent_dir_component(&self.path) {
-            return Err(ConfigError::Validation(format!(
-                "subvolumes[].path {:?} must not contain '..' components",
-                self.path
-            ))
-            .into());
-        }
-        // Fix #150: subvolume paths must not contain "/.snapshots" as a substring.
-        //
-        // The rollback parser uses `rsplitn(2, "/.snapshots/")` to extract the subvolume
-        // path from a snapshot ID.  If the subvolume path itself contains "/.snapshots",
-        // that split becomes ambiguous and the wrong prefix is returned.  Rejecting such
-        // paths at config load time prevents the parse from ever being reached with
-        // ambiguous input.
-        if self.path.contains("/.snapshots") {
-            return Err(ConfigError::Validation(format!(
-                "subvolumes[].path {:?} must not contain '/.snapshots' \
-                 (reserved for snapshot storage; choose a different path)",
-                self.path
-            ))
-            .into());
-        }
-        // Fix #245: owner/group character-class validation.
-        if !is_valid_unix_username(&self.owner) {
-            return Err(ConfigError::Validation(format!(
-                "subvolumes[].owner {:?} is invalid: must match [A-Za-z0-9._-]+ \
-                 (max 32 chars, no leading dot)",
-                self.owner
-            ))
-            .into());
-        }
-        if !is_valid_unix_username(&self.group) {
-            return Err(ConfigError::Validation(format!(
-                "subvolumes[].group {:?} is invalid: must match [A-Za-z0-9._-]+ \
-                 (max 32 chars, no leading dot)",
-                self.group
-            ))
-            .into());
-        }
-        Ok(())
+impl ValidateSpec for SubvolumeConfig {
+    fn validate(&self) -> Result<(), DeployError> {
+        validate_subvolume(self)
     }
+}
+
+fn validate_subvolume(subvolume: &SubvolumeConfig) -> Result<(), DeployError> {
+    if subvolume.path.is_empty() {
+        return Err(ConfigError::Validation("subvolumes[].path must not be empty".into()).into());
+    }
+    if !subvolume.path.starts_with('/') {
+        return Err(ConfigError::Validation(format!(
+            "subvolumes[].path {:?} must be an absolute path (start with /)",
+            subvolume.path
+        ))
+        .into());
+    }
+    // Fix #229: reject `..` to prevent path traversal under sudo operations.
+    if has_parent_dir_component(&subvolume.path) {
+        return Err(ConfigError::Validation(format!(
+            "subvolumes[].path {:?} must not contain '..' components",
+            subvolume.path
+        ))
+        .into());
+    }
+    // This value becomes a path-guard allow entry and a `sudo` argument; see
+    // `glob_metacharacter`.
+    if let Some(c) = glob_metacharacter(&subvolume.path) {
+        return Err(ConfigError::Validation(format!(
+            "subvolumes[].path {:?} must not contain the glob metacharacter {c:?} \
+             (it is taken literally as a path-guard allow entry, so it would name a \
+             directory actually called that, not a wildcard)",
+            subvolume.path
+        ))
+        .into());
+    }
+    // Fix #150: subvolume paths must not contain "/.snapshots" as a substring.
+    //
+    // The rollback parser uses `rsplitn(2, "/.snapshots/")` to extract the subvolume
+    // path from a snapshot ID.  If the subvolume path itself contains "/.snapshots",
+    // that split becomes ambiguous and the wrong prefix is returned.  Rejecting such
+    // paths at config load time prevents the parse from ever being reached with
+    // ambiguous input.
+    if subvolume.path.contains("/.snapshots") {
+        return Err(ConfigError::Validation(format!(
+            "subvolumes[].path {:?} must not contain '/.snapshots' \
+             (reserved for snapshot storage; choose a different path)",
+            subvolume.path
+        ))
+        .into());
+    }
+    // Fix #245: owner/group character-class validation.
+    if !is_valid_unix_username(&subvolume.owner) {
+        return Err(ConfigError::Validation(format!(
+            "subvolumes[].owner {:?} is invalid: must match [A-Za-z0-9._-]+ \
+             (max 32 chars, no leading dot)",
+            subvolume.owner
+        ))
+        .into());
+    }
+    if !is_valid_unix_username(&subvolume.group) {
+        return Err(ConfigError::Validation(format!(
+            "subvolumes[].group {:?} is invalid: must match [A-Za-z0-9._-]+ \
+             (max 32 chars, no leading dot)",
+            subvolume.group
+        ))
+        .into());
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -448,6 +520,17 @@ impl DirectoryConfig {
         if has_parent_dir_component(&self.path) {
             return Err(ConfigError::Validation(format!(
                 "directories[].path {:?} must not contain '..' components",
+                self.path
+            ))
+            .into());
+        }
+        // This value becomes a path-guard allow entry and a `sudo` argument;
+        // see `glob_metacharacter`.
+        if let Some(c) = glob_metacharacter(&self.path) {
+            return Err(ConfigError::Validation(format!(
+                "directories[].path {:?} must not contain the glob metacharacter {c:?} \
+                 (it is taken literally as a path-guard allow entry, so it would name a \
+                 directory actually called that, not a wildcard)",
                 self.path
             ))
             .into());
@@ -974,6 +1057,8 @@ impl ProjectConfig {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use super::*;
 
     #[test]
@@ -1640,6 +1725,188 @@ mod tests {
             properties: Default::default(),
         };
         assert!(ds.validate().is_ok());
+    }
+
+    // --- is_valid_zfs_name: component-wise, not a flat charset test --------
+
+    /// F4, the pure-diagnostics half. Each of these passed the old flat
+    /// character-set test and then died at deploy time in `DatasetName::parse`
+    /// with an `FsError::Parse` naming neither the file nor the field. They
+    /// fail closed either way — all that changes is which error the operator
+    /// sees, which the second assertion pins down.
+    #[test]
+    fn test_dataset_name_shapes_that_die_later_are_refused_at_config_time() {
+        for name in [
+            "-rf",       // a leading '-' reads as a flag to `zfs`
+            "tank/-rf",  // ...at any depth
+            "/tank/app", // a leading separator: a `DatasetName` is relative
+            "",          // empty
+        ] {
+            let ds = DatasetConfig {
+                name: name.into(),
+                mountpoint: "/tank/app".into(),
+                owner: "root".into(),
+                group: "root".into(),
+                properties: Default::default(),
+            };
+            let err = ds.validate().unwrap_err().to_string();
+            assert!(
+                err.contains("datasets[].name"),
+                "{name:?} must be refused by a message naming the field, got: {err}"
+            );
+            assert!(
+                hlctl_core::fs::path::DatasetName::parse(name).is_err(),
+                "{name:?} is supposed to be a diagnostics-only case: the later parse \
+                 must refuse it too"
+            );
+        }
+    }
+
+    /// The other half of F4, and the honest place to say so: these two shapes
+    /// are a small *behaviour* change, not just a better message.
+    ///
+    /// `DatasetName::parse` normalises empty components away, so it accepts
+    /// `tank/app/` and `tank//app` as `tank/app` and the guard check passes —
+    /// contrary to the report, they do *not* fail closed there. But the guard
+    /// is not what the command carries: `ZfsManager` passes the raw
+    /// `datasets[].name` string to `zfs create` / `zfs snapshot`, where
+    /// neither shape is a valid name. So such a config never deployed; it
+    /// failed at the node with a `zfs` error rather than at load with a config
+    /// one. Refusing it here is a deliberate tightening. No fixture uses
+    /// either shape.
+    #[test]
+    fn test_dataset_names_with_empty_components_are_now_refused_at_config_time() {
+        for name in ["tank/app/", "tank//app"] {
+            let ds = DatasetConfig {
+                name: name.into(),
+                mountpoint: "/tank/app".into(),
+                owner: "root".into(),
+                group: "root".into(),
+                properties: Default::default(),
+            };
+            let err = ds.validate().unwrap_err().to_string();
+            assert!(
+                err.contains("datasets[].name"),
+                "{name:?} must be refused by a message naming the field, got: {err}"
+            );
+            // Documenting the asymmetry that makes this a tightening rather
+            // than a diagnostics change.
+            assert!(
+                hlctl_core::fs::path::DatasetName::parse(name).is_ok(),
+                "{name:?} is expected to normalise cleanly — that is exactly why the \
+                 config check has to catch it"
+            );
+        }
+    }
+
+    /// The shapes that were already fine must stay fine — the check got
+    /// structural, not narrower in character set.
+    #[test]
+    fn test_ordinary_dataset_names_still_pass() {
+        for name in [
+            "testpool",
+            "testpool/zfs-basic",
+            "testpool/testapp-data",
+            "fast/docker/data/hl-ctl",
+            "tank/my-app_data.01",
+        ] {
+            let ds = DatasetConfig {
+                name: name.into(),
+                mountpoint: "/tank/app".into(),
+                owner: "root".into(),
+                group: "root".into(),
+                properties: Default::default(),
+            };
+            assert!(ds.validate().is_ok(), "{name:?} should validate");
+        }
+    }
+
+    // --- glob metacharacters in path-shaped fields ------------------------
+
+    /// F1, defence in depth. `project_guard` reads these values literally, so
+    /// a `*` no longer widens anything — but an operator who wrote one meant a
+    /// wildcard, and without this they would get a guard entry for a directory
+    /// named `**` plus a deploy-time denial that never says why.
+    #[test]
+    fn test_glob_metacharacters_are_refused_in_path_shaped_fields() {
+        for value in ["/**", "/*", "/tank/*", "/tank/a?b", "/tank/[ab]"] {
+            let ds = DatasetConfig {
+                name: "tank/app".into(),
+                mountpoint: value.into(),
+                owner: "root".into(),
+                group: "root".into(),
+                properties: Default::default(),
+            };
+            let err = ds.validate().unwrap_err().to_string();
+            assert!(
+                err.contains("datasets[].mountpoint") && err.contains("glob metacharacter"),
+                "mountpoint {value:?}: {err}"
+            );
+
+            let sv = SubvolumeConfig {
+                path: value.into(),
+                owner: "root".into(),
+                group: "root".into(),
+            };
+            let err = sv.validate().unwrap_err().to_string();
+            assert!(
+                err.contains("subvolumes[].path") && err.contains("glob metacharacter"),
+                "subvolume {value:?}: {err}"
+            );
+
+            let dir = DirectoryConfig {
+                path: value.into(),
+                owner: "root".into(),
+                group: "root".into(),
+                mode: "755".into(),
+            };
+            let err = dir.validate().unwrap_err().to_string();
+            assert!(
+                err.contains("directories[].path") && err.contains("glob metacharacter"),
+                "directory {value:?}: {err}"
+            );
+        }
+    }
+
+    /// The two-dataset `deploy.json` from the escalation report. It used to
+    /// pass `validate()` and then hand the run `sudo chown 'root:root' '/etc'`
+    /// by way of the `/**` sibling. It is now refused at load, naming the
+    /// field that is wrong.
+    #[test]
+    fn test_the_glob_mountpoint_escalation_config_no_longer_loads() {
+        let json = r#"{
+            "path": "/srv/app",
+            "zfs": {"datasets": [
+              {"name": "tank/app",  "mountpoint": "/**",  "owner": "root", "group": "root"},
+              {"name": "tank/app2", "mountpoint": "/etc", "owner": "root", "group": "root"}]}
+        }"#;
+        let config: ProjectConfig = serde_json::from_str(json).expect("shape is valid JSON");
+        let err = config.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("datasets[].mountpoint") && err.contains("\"/**\""),
+            "the error must name the offending field and value: {err}"
+        );
+    }
+
+    /// Ordinary paths — including every shape the integration fixtures use —
+    /// are untouched.
+    #[test]
+    fn test_ordinary_paths_are_unaffected_by_the_metacharacter_check() {
+        for value in [
+            "/testpool/zfs-basic",
+            "/tmp/test-deploy/dir-webapp",
+            "/root/abort-test-project-a",
+            "/testbtrfs/btrfs-webapp/redis-data",
+            "/opt/my-app_1.0",
+        ] {
+            let dir = DirectoryConfig {
+                path: value.into(),
+                owner: "root".into(),
+                group: "root".into(),
+                mode: "755".into(),
+            };
+            assert!(dir.validate().is_ok(), "{value:?} should validate");
+        }
     }
 
     #[test]

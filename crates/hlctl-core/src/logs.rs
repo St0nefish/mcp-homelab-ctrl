@@ -7,7 +7,8 @@ use crate::config::Config;
 use crate::discovery::{resolve_target, which};
 use crate::error::{HlError, Result};
 use crate::inventory::Inventory;
-use crate::ssh::{SshRunner, shell_quote};
+use crate::remote_cmd::RemoteCmd;
+use crate::ssh::SshRunner;
 use crate::types::LogsResult;
 
 // ---------------------------------------------------------------------------
@@ -55,15 +56,14 @@ pub async fn logs(
     let n = tail.min(cfg.log_tail_max);
 
     // Step 4: build the remote docker logs command.
-    let quoted_container = shell_quote(&m.container)?;
-    let mut cmd = format!("docker logs --tail {n}");
+    let mut cmd = RemoteCmd::new("docker")?
+        .push_literal("logs")
+        .push_literal("--tail")
+        .arg(&n.to_string())?;
     if let Some(s) = since {
-        let quoted_since = shell_quote(s)?;
-        cmd.push_str(&format!(" --since {quoted_since}"));
+        cmd = cmd.push_literal("--since").arg(s)?;
     }
-    cmd.push(' ');
-    cmd.push_str(&quoted_container);
-    cmd.push_str(" 2>&1");
+    let cmd = cmd.operand(&m.container)?.push_literal("2>&1");
 
     // Step 5: execute and collect lines.
     let output = runner.run_remote(host, &cfg.deploy_user, &cmd).await?;
@@ -118,8 +118,9 @@ mod tests {
             &self,
             host: &str,
             _user: &str,
-            command: &str,
+            command: &RemoteCmd,
         ) -> std::result::Result<SshOutput, SshError> {
+            let command = command.to_command_string();
             for (host_sub, cmd_sub, response) in &self.rules {
                 let host_match = host_sub.is_none_or(|h| host.contains(h));
                 let cmd_match = cmd_sub.is_none_or(|c| command.contains(c));
@@ -249,9 +250,12 @@ nodes:
                 &self,
                 host: &str,
                 user: &str,
-                command: &str,
+                command: &RemoteCmd,
             ) -> std::result::Result<SshOutput, SshError> {
-                self.commands.lock().unwrap().push(command.to_string());
+                self.commands
+                    .lock()
+                    .unwrap()
+                    .push(command.to_command_string());
                 self.inner.run_remote(host, user, command).await
             }
         }
@@ -318,9 +322,12 @@ nodes:
                 &self,
                 host: &str,
                 user: &str,
-                command: &str,
+                command: &RemoteCmd,
             ) -> std::result::Result<SshOutput, SshError> {
-                self.commands.lock().unwrap().push(command.to_string());
+                self.commands
+                    .lock()
+                    .unwrap()
+                    .push(command.to_command_string());
                 self.inner.run_remote(host, user, command).await
             }
         }
@@ -385,9 +392,12 @@ nodes:
                 &self,
                 host: &str,
                 user: &str,
-                command: &str,
+                command: &RemoteCmd,
             ) -> std::result::Result<SshOutput, SshError> {
-                self.commands.lock().unwrap().push(command.to_string());
+                self.commands
+                    .lock()
+                    .unwrap()
+                    .push(command.to_command_string());
                 self.inner.run_remote(host, user, command).await
             }
         }

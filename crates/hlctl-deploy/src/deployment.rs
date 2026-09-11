@@ -17,9 +17,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::Utc;
+use hlctl_core::fs::model::SnapshotId;
 use hlctl_core::lock::{LockMeta, deploy_lock_path};
 use hlctl_core::remote_cmd::RemoteCmd;
-use hlctl_core::ssh::{OpenSshRunner, SshOpts, SshRunner, shell_quote};
+use hlctl_core::ssh::{OpenSshRunner, SshOpts, SshRunner};
 use hlctl_core::ssh_pool::SessionPool;
 
 use crate::config::{GlobalConfig, NodeConfig, ProjectConfig, SnapshotRetentionConfig};
@@ -479,7 +480,7 @@ impl Deployer {
         }
 
         let mut baseline_healthy: Option<bool> = None;
-        let mut pre_deploy_snapshots: Vec<String> = Vec::new();
+        let mut pre_deploy_snapshots: Vec<SnapshotId> = Vec::new();
         let mut pre_deploy_digests: Vec<ImageDigest> = Vec::new();
         let deploy_path = &self.project_config.path;
 
@@ -989,9 +990,14 @@ impl Deployer {
             // returns a CleanupReport (no error variant) precisely so a prune
             // failure (DS-2) is surfaced as a warning but can NEVER fail an
             // otherwise-healthy deploy. Do NOT rewrite this back to `.await?`.
+            // The backend now returns `FsError` (it lives in `hlctl_core::fs`);
+            // convert to `DeployError` here so `classify_snapshot_cleanup` and
+            // its regression tests keep operating on the deploy error type. The
+            // mapping is variant-for-variant and preserves the message text.
             let cleanup = sm
                 .cleanup(&snapshot_config.prefix, snapshot_config.keep)
-                .await;
+                .await
+                .map_err(DeployError::from);
             match classify_snapshot_cleanup(cleanup) {
                 CleanupReport::Pruned(deleted) => {
                     output::log_info(&format!("Cleaned up {deleted} old snapshot(s)"));
@@ -1114,11 +1120,11 @@ impl Deployer {
 
     /// Pull images and bring up containers.  Returns container actions map.
     async fn deploy_fast(&self, pull: bool) -> Result<ContainerActions, DeployError> {
-        let dir_quoted = shell_quote(&self.project_config.path)?;
-
         // Validate compose config remotely.
         if !self.config.dry_run {
-            let validate_cmd = format!("cd {dir_quoted} && docker compose config");
+            let validate_cmd = RemoteCmd::new("docker")?
+                .push_literal("compose config")
+                .in_dir(&self.project_config.path)?;
             let out = self
                 .runner
                 .run_remote(&self.host, &self.user, &validate_cmd)
@@ -1146,8 +1152,7 @@ impl Deployer {
             let pull_cmd = RemoteCmd::new("docker")?
                 .push_literal("compose pull")
                 .args(self.project_config.services.iter().map(String::as_str))?
-                .in_dir(&self.project_config.path)?
-                .build();
+                .in_dir(&self.project_config.path)?;
             let out = self
                 .runner
                 .run_remote(&self.host, &self.user, &pull_cmd)
@@ -1166,8 +1171,7 @@ impl Deployer {
             let up_cmd = RemoteCmd::new("docker")?
                 .push_literal("compose up -d")
                 .args(self.project_config.services.iter().map(String::as_str))?
-                .in_dir(&self.project_config.path)?
-                .build();
+                .in_dir(&self.project_config.path)?;
             let out = self
                 .runner
                 .run_remote(&self.host, &self.user, &up_cmd)
@@ -1322,7 +1326,7 @@ impl Deployer {
     /// never be left down after this method returns.
     async fn execute_rollback(
         &self,
-        snapshots: &[String],
+        snapshots: &[SnapshotId],
         digests: &[ImageDigest],
         deploy_path: &str,
     ) -> Result<(), DeployError> {
@@ -1408,8 +1412,7 @@ impl Deployer {
                     .and_then(|c| c.args(self.project_config.services.iter().map(String::as_str)))
                     .and_then(|c| c.in_dir(deploy_path))
                 {
-                    Ok(cmd) => {
-                        let up_cmd = cmd.build();
+                    Ok(up_cmd) => {
                         match self
                             .runner
                             .run_remote(&self.host, &self.user, &up_cmd)
@@ -1658,7 +1661,7 @@ impl Deployer {
                 .and_then(|c| c.args(rollback_project_config.services.iter().map(String::as_str)))
                 .and_then(|c| c.in_dir(rollback_deploy_path))
             {
-                Ok(c) => c.build(),
+                Ok(c) => c,
                 Err(e) => {
                     // Command construction failed — treat as a hard error.
                     return Err(DeployError::Deployment(format!(
@@ -2305,6 +2308,16 @@ mod tests {
 
     // ---- execute_rollback unit tests -------------------------------------------
 
+    /// A snapshot id built the way production code builds one — through
+    /// `SnapshotId::parse` with a guard. There is no other constructor, not
+    /// even for tests.
+    fn sid(raw: &str) -> SnapshotId {
+        use hlctl_core::fs::guard::PathGuard;
+        use hlctl_core::fs::model::Backend;
+        SnapshotId::parse(Backend::Zfs, raw, &PathGuard::new())
+            .unwrap_or_else(|e| panic!("test snapshot id {raw:?} must parse: {e}"))
+    }
+
     fn zfs_project_config() -> ProjectConfig {
         use crate::config::{DatasetConfig, ZfsConfig, ZfsProperties};
         ProjectConfig {
@@ -2357,9 +2370,7 @@ mod tests {
             std::path::PathBuf::from("/nonexistent"),
         );
 
-        let result = d
-            .execute_rollback(&[SNAP.to_string()], &[], "/srv/test")
-            .await;
+        let result = d.execute_rollback(&[sid(SNAP)], &[], "/srv/test").await;
         assert!(
             result.is_ok(),
             "expected Ok when rollback succeeds: {result:?}"
@@ -2404,9 +2415,7 @@ mod tests {
             std::path::PathBuf::from("/nonexistent"),
         );
 
-        let result = d
-            .execute_rollback(&[SNAP.to_string()], &[], "/srv/test")
-            .await;
+        let result = d.execute_rollback(&[sid(SNAP)], &[], "/srv/test").await;
         assert!(result.is_err(), "expected Err when snapshot rollback fails");
         let msg = result.unwrap_err().to_string();
         assert!(
@@ -2446,9 +2455,7 @@ mod tests {
             std::path::PathBuf::from("/nonexistent"),
         );
 
-        let result = d
-            .execute_rollback(&[SNAP.to_string()], &[], "/srv/test")
-            .await;
+        let result = d.execute_rollback(&[sid(SNAP)], &[], "/srv/test").await;
         assert!(
             result.is_ok(),
             "rollback should still succeed when stop fails: {result:?}"

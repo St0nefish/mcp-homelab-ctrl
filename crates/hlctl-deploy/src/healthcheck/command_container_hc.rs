@@ -14,6 +14,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use tokio::time::Instant;
 
+use hlctl_core::remote_cmd::RemoteCmd;
 use hlctl_core::ssh::SshRunner;
 
 use crate::config::CommandContainerHealthcheck;
@@ -90,7 +91,7 @@ impl Healthcheck for CommandContainerHealthcheckRunner {
 
         // Build the remote command: cd to compose dir, then docker compose exec.
         // shell_quote returns Err on null bytes; propagate as DeployError.
-        let remote_cmd = hlctl_core::remote_cmd::RemoteCmd::new("docker")
+        let remote_cmd = RemoteCmd::new("docker")
             .map_err(DeployError::from)?
             .push_literal("compose exec -T")
             .arg(service)
@@ -99,8 +100,7 @@ impl Healthcheck for CommandContainerHealthcheckRunner {
             .arg(&self.config.command)
             .map_err(DeployError::from)?
             .in_dir(&self.compose_dir)
-            .map_err(DeployError::from)?
-            .build();
+            .map_err(DeployError::from)?;
 
         let mut last_error = String::new();
         let mut last_probe_out: Option<String> = None;
@@ -119,7 +119,7 @@ impl Healthcheck for CommandContainerHealthcheckRunner {
                     &last_error,
                 );
                 let evidence = build_probe_evidence(
-                    &remote_cmd,
+                    &remote_cmd.to_command_string(),
                     last_probe_out.as_deref(),
                     last_probe_err.as_deref(),
                     last_probe_code,
@@ -158,7 +158,7 @@ impl Healthcheck for CommandContainerHealthcheckRunner {
                         &last_error,
                     );
                     let evidence = build_probe_evidence(
-                        &remote_cmd,
+                        &remote_cmd.to_command_string(),
                         last_probe_out.as_deref(),
                         last_probe_err.as_deref(),
                         last_probe_code,
@@ -230,7 +230,7 @@ impl Healthcheck for CommandContainerHealthcheckRunner {
                 &last_error,
             );
             let evidence = build_probe_evidence(
-                &remote_cmd,
+                &remote_cmd.to_command_string(),
                 last_probe_out.as_deref(),
                 last_probe_err.as_deref(),
                 last_probe_code,
@@ -246,7 +246,7 @@ impl Healthcheck for CommandContainerHealthcheckRunner {
 
         let duration = start.elapsed().as_secs_f64();
         let evidence = build_probe_evidence(
-            &remote_cmd,
+            &remote_cmd.to_command_string(),
             last_probe_out.as_deref(),
             last_probe_err.as_deref(),
             last_probe_code,
@@ -516,7 +516,7 @@ mod tests {
                 &self,
                 _host: &str,
                 _user: &str,
-                _command: &str,
+                _command: &RemoteCmd,
             ) -> std::result::Result<SshOutput, SshError> {
                 tokio::time::sleep(Duration::from_secs(3600)).await;
                 Ok(SshOutput {
@@ -642,7 +642,7 @@ mod tests {
                 &self,
                 _host: &str,
                 _user: &str,
-                _command: &str,
+                _command: &RemoteCmd,
             ) -> std::result::Result<SshOutput, SshError> {
                 tokio::time::sleep(Duration::from_secs(3600)).await;
                 Ok(SshOutput {

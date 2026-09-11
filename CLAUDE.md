@@ -79,6 +79,163 @@ cargo test -p hlctl-deploy --test integration -- --ignored --test-threads=1 --no
   (`.cargo/config.toml`, registry `gitea`); every member crate sets
   `publish = ["gitea"]` so `cargo publish` can never reach crates.io.
 
+## Errors Keep Their Structure
+
+**Preserve the structured error; flatten to a string only where it is shown to
+a human.** A `format!("… {e}")` that discards a typed error is a lossy
+conversion performed too early, and everything downstream — the caller, the
+MCP error code, an agent deciding whether to retry — is left parsing prose.
+
+- **Transport failures keep their `SshError`.** `Connection` and `Timeout`
+  classify to `HlError::Unreachable`, which is what lets a caller skip a node
+  that is down. `Signaled`, `Spawn` and `RemoteExit` are equally worth keeping;
+  a caller that wants to know *how* something failed should not have to grep a
+  message.
+- **Context is added, not substituted.** When a failure needs saying which
+  dataset or subvolume it concerned, attach the context and keep the cause as a
+  `#[source]`. Do not replace the cause with a sentence mentioning it.
+- **Stringify at the edge.** The CLI renderer and the MCP error envelope are
+  where a typed error becomes text. Nothing below that boundary should be
+  deciding how an error reads.
+
+The failure this prevents is concrete and has already happened here more than
+once: a helper deliberately preserved `FsError::Ssh`, a caller one frame up
+re-wrapped it in `FsError::Zfs(format!(…))`, and a powered-off node stopped
+being reportable as `unreachable` — while a second caller of the same helper
+still classified it correctly. Two callers, one helper, two different answers.
+
+## Docs Stay In Sync With The Code
+
+Documentation is part of the change, not a follow-up. A PR that alters
+behaviour and leaves the docs describing the old behaviour is incomplete.
+
+- **`docs/DESIGN.md`** — architecture and auth model. Update when the shape of
+  the system changes.
+- **`docs/TOOLS.md`** — the MCP tool contract. Update in the same commit as any
+  change to a tool's name, arguments, response shape, auth tier, or error codes.
+  Spec it from the code, never from a neighbouring entry.
+- **`docs/operation-safety-architecture.md`** — the safety contract: layering,
+  the operation catalogue, reversibility, approval, the path guard. Update when
+  any of those change. Its *Implementation status* table must reflect reality.
+- **`docs/filesystem-privileges.md`** — what privileges the tooling needs on a
+  node, and why. Update when a new command needs elevation, or stops needing it.
+
+Two rules for how, not just whether:
+
+1. **Specs describe what the system is — never how it got there.** No rejected
+   alternatives, no evolution narratives, no "previously this said X", no
+   document-history sections. Git holds the history. A reader hunting the actual
+   contract should not have to skip past what was considered and discarded.
+2. **A doc that has rotted is worse than a missing one**, because it is trusted.
+   If a claim cannot be verified against the code, either verify and fix it, or
+   mark it explicitly as unverified. Point-in-time records — completed migration
+   plans, review write-ups, campaign trackers — belong in `docs/decisions/`,
+   not alongside the living specs.
+
+## Remote Command Construction (project-wide, non-negotiable)
+
+Every command this project runs on a managed node is executed via a remote
+shell (`SshRunner::run_remote` → `openssh`'s `session.shell()` → `sh -c`).
+That shell interprets metacharacters, so **any unescaped value spliced into a
+command string is a remote code execution bug**. `ls <path>` with `<path>` set
+to `.; rm -rf /` must never be expressible.
+
+These rules apply to **all** remote operations — ZFS, Docker, NFS, systemd,
+file management, anything added later — not only to the areas that happen to
+have prompted them.
+
+**1. Build commands with `RemoteCmd`, never with `format!`.**
+`hlctl_core::remote_cmd::RemoteCmd` (`crates/hlctl-core/src/remote_cmd.rs`)
+shell-quotes every runtime value passed to `.arg()` / `.args()` / `.in_dir()`.
+Its `push_literal` takes `&'static str`, which is a *compile-time* guarantee
+that a runtime string cannot be injected unquoted. Prefer it over hand-quoting
+with `shell_quote` + `format!`: manual quoting is correct only while everyone
+remembers, and one missing `_quoted` suffix is a silent hole.
+
+This is **structurally enforced**, not conventional: `SshRunner::run_remote`,
+`run_remote_streaming` and `run_remote_with_stdin` take a `&RemoteCmd`, so a
+`format!`-built `String` does not compile. The builder's surface:
+
+- `new(program)` / `literal(&'static str)` — open a command with a program
+  name, or with shell syntax such as a subshell `(`.
+- `push_literal(&'static str)` — structure: operators, redirections, fixed
+  sub-commands.
+- `arg` / `args` / `in_dir` — values, shell-quoted.
+- `operand(value)` — a value that must never be read as a flag: like `arg`,
+  but rejects a leading `-`. Pair it with `push_literal("--")` wherever the
+  target program honours the separator.
+- `arg_glued(prefix, value, suffix)` — for punctuation that must abut a value
+  (`sleep 60;`, `mountpoint=/srv/x`); prefix and suffix stay `&'static str`.
+- `append(other)` — splice a separately-built fragment.
+- `operator_script(&str)` — **the one escape hatch**: an entire shell command
+  the operator wrote in this project's own config (`healthcheck.command`).
+  Nothing is quoted. Never valid for MCP input, a discovered name, or a
+  compose label. `grep operator_script` enumerates every such site.
+
+**2. The caller never chooses the verb — only fills typed holes.**
+Destructiveness is a property of the *verb*, not the argument. `systemctl
+status` cannot destroy anything regardless of what is handed to it, so the
+operation is safe by construction and the argument only has to be stopped from
+escaping its position. Every remote operation is therefore a **fixed command
+shape** with typed holes:
+
+```rust
+RemoteCmd::new("systemctl")?
+    .push_literal("status")   // &'static str — a caller CANNOT supply this
+    .push_literal("--")       // ends option parsing
+    .arg(unit.as_str())?      // shell-quoted, operand position only
+```
+
+`push_literal`'s `&'static str` bound is what enforces this at compile time.
+Structure goes through `push_literal`; values go through `.arg()`. Never the
+reverse.
+
+There are **three** distinct escapes to close, and they are commonly
+conflated — closing one does nothing for the others:
+
+- **Shell metacharacters** (`.; rm -rf /`) — closed by quoting, i.e. `.arg()`.
+- **Flag injection** (a value like `--now` read as an option) — quoting does
+  nothing here. Emit `--` before caller-supplied operands, and reject values
+  with a leading `-`.
+- **The target program's own argument semantics** — `systemctl status 'foo*'`
+  glob-matches *inside systemctl*, long after the shell is finished; `docker`,
+  `zfs` and `find` each have their own such behaviours. Only per-operation
+  knowledge closes this, which is why operations belong in a catalogue with
+  their validation attached, never behind a generic "run any command" helper.
+
+**3. Where an enumeration exists, resolve as well as escape.**
+For mutating operations on objects the system can discover — datasets, pools,
+nodes, services, containers, snapshots — treat a caller-supplied name as a
+**lookup key** against a set this codebase enumerated itself, and send *our*
+value to the command, never theirs. A hostile string then fails to match and
+yields a clean not-found. `homelab_compose` already works this way:
+`operation` is a Rust enum and `service` is resolved via `discovery::which`
+against running containers. This is a strengthening on top of rule 2, not a
+replacement for it, and it does not generalize — plenty of legitimate
+operations (systemd unit status, arbitrary path stat) have no enumeration to
+resolve against, and rule 2 alone must carry them.
+
+Also, at the MCP boundary specifically:
+
+- **Closed value sets are Rust enums.** If the set is finite, the agent picks
+  from an enum and cannot express anything outside it.
+- **Reject wildcards** (`*`, `?`, `[`) rather than expanding them.
+- **Values become validated newtypes at the handler boundary**, not deeper. A
+  raw `String` from a request must not travel more than a few lines before it
+  is a parsed type or an error.
+- **Values used in path positions get canonicalize-and-contain checks**, not
+  just character validation — the check applied to a filename must also be
+  applied to any value spliced into a path.
+- **Fail closed; never sanitize.** Reject a bad parameter. Do not strip
+  characters and continue — that turns "was it rejected?" into "what did it
+  become?"
+
+**4. Destructive operations carry structural guards, not conventional ones.**
+Prefer making a dangerous thing *unrepresentable* over checking for it at
+runtime: no code path that can emit a recursive flag, a constructor that
+cannot be called without a guard, an API that offers no way to widen a
+deny-list. A check someone can forget to call is not a guard.
+
 ## Workflow
 
 This is a **Gitea** repository — use the `tea` CLI for remote operations

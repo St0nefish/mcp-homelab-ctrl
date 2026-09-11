@@ -13,6 +13,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use tokio::time::Instant;
 
+use hlctl_core::remote_cmd::RemoteCmd;
 use hlctl_core::ssh::SshRunner;
 
 use crate::config::CommandHostHealthcheck;
@@ -84,6 +85,13 @@ impl Healthcheck for CommandHostHealthcheckRunner {
             tokio::time::sleep(start_period_dur.min(remaining)).await;
         }
 
+        // `command` is an operator-authored shell command from the project's
+        // own `deploy.json` — a shell pipeline by design — so it is wrapped
+        // verbatim rather than quoted as an operand.  See
+        // [`RemoteCmd::operator_script`] for why that is the one sanctioned
+        // unquoted path.
+        let probe_cmd = RemoteCmd::operator_script(&self.config.command);
+
         let mut last_error = String::new();
         let mut last_probe_out: Option<String> = None;
         let mut last_probe_err: Option<String> = None;
@@ -122,8 +130,7 @@ impl Healthcheck for CommandHostHealthcheckRunner {
             let remaining = deadline.saturating_duration_since(Instant::now());
             let probe_result = tokio::time::timeout(
                 remaining,
-                self.runner
-                    .run_remote(&self.host, &self.user, &self.config.command),
+                self.runner.run_remote(&self.host, &self.user, &probe_cmd),
             )
             .await;
 
@@ -626,7 +633,7 @@ mod tests {
                 &self,
                 _host: &str,
                 _user: &str,
-                _command: &str,
+                _command: &RemoteCmd,
             ) -> std::result::Result<SshOutput, SshError> {
                 tokio::time::sleep(Duration::from_secs(3600)).await;
                 Ok(SshOutput {
@@ -687,7 +694,7 @@ mod tests {
                 &self,
                 _host: &str,
                 _user: &str,
-                _command: &str,
+                _command: &RemoteCmd,
             ) -> std::result::Result<SshOutput, SshError> {
                 tokio::time::sleep(Duration::from_secs(3600)).await;
                 Ok(SshOutput {

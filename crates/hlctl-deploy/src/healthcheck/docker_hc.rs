@@ -10,6 +10,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use tokio::time::Instant;
 
+use hlctl_core::remote_cmd::RemoteCmd;
 use hlctl_core::ssh::SshRunner;
 
 use crate::config::DockerHealthcheck;
@@ -69,10 +70,13 @@ impl DockerHealthcheckRunner {
             // contain null bytes, so this error path is unreachable in practice.
             // This is a diagnostic helper (returns String, not Result) so we cannot
             // propagate errors; skipping an unquotable name is the correct behavior here.
-            let Ok(quoted) = shlex::try_quote(name) else {
+            let Ok(cmd) = RemoteCmd::new("docker").and_then(|c| {
+                c.push_literal("inspect")
+                    .push_literal("--format='{{json .State.Health}}'")
+                    .arg(name)
+            }) else {
                 continue;
             };
-            let cmd = format!("docker inspect --format='{{{{json .State.Health}}}}' {quoted}");
             let Ok(output) = self.runner.run_remote(&self.host, &self.user, &cmd).await else {
                 continue;
             };
@@ -120,10 +124,15 @@ impl DockerHealthcheckRunner {
             // FINDING 422: same as fetch_health_log_entries — shlex::try_quote only fails
             // for null bytes, which cannot appear in Docker container names. Unreachable in
             // practice; skipping is correct for this best-effort diagnostic helper.
-            let Ok(quoted) = shlex::try_quote(name) else {
+            let Ok(cmd) = RemoteCmd::new("docker").and_then(|c| {
+                Ok(c.push_literal("logs --tail")
+                    .arg(&LOG_TAIL_LINES.to_string())?
+                    .push_literal("--timestamps")
+                    .arg(name)?
+                    .push_literal("2>&1"))
+            }) else {
                 continue;
             };
-            let cmd = format!("docker logs --tail {LOG_TAIL_LINES} --timestamps {quoted} 2>&1");
             let Ok(output) = self.runner.run_remote(&self.host, &self.user, &cmd).await else {
                 continue;
             };
@@ -149,12 +158,11 @@ impl DockerHealthcheckRunner {
     pub(crate) async fn get_health_statuses(
         &self,
     ) -> Result<std::collections::HashMap<String, (String, bool, String)>, DeployError> {
-        let names_cmd = hlctl_core::remote_cmd::RemoteCmd::new("docker")
+        let names_cmd = RemoteCmd::new("docker")
             .map_err(DeployError::from)?
             .push_literal("compose ps -q")
             .in_dir(&self.compose_dir)
-            .map_err(DeployError::from)?
-            .build();
+            .map_err(DeployError::from)?;
         // Propagate SSH errors instead of silently returning an empty map.
         let output = self
             .runner
@@ -170,16 +178,17 @@ impl DockerHealthcheckRunner {
             return Ok(std::collections::HashMap::new());
         }
 
-        let ids_arg: Vec<String> = container_ids
-            .iter()
-            .map(|id| hlctl_core::ssh::shell_quote(id.trim()).map_err(DeployError::from))
-            .collect::<Result<Vec<String>, DeployError>>()?;
+        let ids: Vec<&str> = container_ids.iter().map(|id| id.trim()).collect();
 
         // Chunk into groups of 20 to avoid ARG_MAX on large stacks.
         const INSPECT_CHUNK_SIZE: usize = 20;
         let mut containers: Vec<serde_json::Value> = Vec::new();
-        for chunk in ids_arg.chunks(INSPECT_CHUNK_SIZE) {
-            let inspect_cmd = format!("docker inspect {}", chunk.join(" "));
+        for chunk in ids.chunks(INSPECT_CHUNK_SIZE) {
+            let inspect_cmd = RemoteCmd::new("docker")
+                .map_err(DeployError::from)?
+                .push_literal("inspect")
+                .args(chunk.iter().copied())
+                .map_err(DeployError::from)?;
             let inspect_output = self
                 .runner
                 .run_remote(&self.host, &self.user, &inspect_cmd)
@@ -1400,7 +1409,7 @@ mod tests {
                 &self,
                 _host: &str,
                 _user: &str,
-                _command: &str,
+                _command: &RemoteCmd,
             ) -> std::result::Result<SshOutput, hlctl_core::error::SshError> {
                 tokio::time::sleep(Duration::from_secs(3600)).await;
                 Ok(SshOutput {

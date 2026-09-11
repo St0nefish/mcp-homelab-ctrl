@@ -1,0 +1,563 @@
+# Operation Safety Architecture
+
+**Status:** Design. Extends `DESIGN.md`.
+
+Defines how `hlctl` exposes operations to an AI agent over MCP: the layering, the
+contract every operation declares, and the controls on command construction,
+secrets, and irreversible actions.
+
+---
+
+## 1. Threat model
+
+The actor designed against is a **capable, well-intentioned agent that can be
+wrong**: it misreads an instruction and targets the wrong object, takes a
+destructive action to verify a code path, or is steered by content it read.
+
+A deliberately hostile agent is **out of scope** while the agent participates in
+building and deploying this service. Controls whose only purpose is to stop a
+hostile insider are deferred; controls that stop mistakes becoming permanent are
+the priority.
+
+**The runtime privilege model is an input, not a threat surface.** The design
+assumes only that the identity the MCP server runs as can execute the commands in
+the catalogue (§10). How that is granted — group membership, scoped sudoers, ZFS
+delegation, a NixOS module — is a deployment concern that varies by node and
+changes over time. No part of this design may depend on which mechanism is in use.
+
+**Client-side approval prompts are not the boundary.** The server cannot observe
+whether one occurred, they display the agent's arguments rather than resolved
+consequences, and auto-approve mode disables them precisely where mutation
+happens. The server enforces independently, assuming none occurred.
+
+**Secrets logged by an application to its own stdout** will surface through the
+logs tool. Out of scope; not filtered here.
+
+---
+
+## 2. Layering
+
+Each layer knows only about the one below it.
+
+| Layer | Responsibility | Key types |
+|---|---|---|
+| **Transport** | Run a command on a node; return stdout/stderr/exit code | `SshRunner`, `SshOutput`, `SshError` |
+| **Command construction** | Build a command that cannot be injected into | `RemoteCmd`, validated newtypes |
+| **Operation catalogue** | The complete declared set of operations | `Operation`, `OpClass`, `DataFlow` |
+| **Policy** | Path guard, node capability, reversibility | `PathGuard`, `Backend` |
+| **Approval** | Bind a human decision to a resolved plan | `Plan`, `PlanHash`, `ApprovalToken` |
+| **Audit** | Durable record of what ran and why | changelog, structured logs |
+| **Surface** | MCP tools and CLI commands | derived from the catalogue |
+
+**The surface is derived from the catalogue, never written alongside it.** An
+operation cannot appear as an MCP tool without having declared its class,
+validators, and data-flow category. A tool that omits them is not expressible.
+
+---
+
+## 3. Command construction
+
+Binding rules live in `CLAUDE.md` under *Remote Command Construction* and apply
+to every remote operation in the project.
+
+**The caller never chooses the verb.** Destructiveness is a property of the verb,
+not the argument, so an operation is safe by construction and the argument only
+has to be prevented from escaping its position.
+
+```rust
+RemoteCmd::new("systemctl")?
+    .push_literal("status")   // &'static str — a caller CANNOT supply this
+    .push_literal("--")       // ends option parsing
+    .arg(unit.as_str())?      // shell-quoted, operand position only
+```
+
+`push_literal`'s `&'static str` bound enforces this at compile time. Structure
+goes through `push_literal`; values go through `.arg()`. Never the reverse.
+
+**`SshRunner::run_remote` takes a `&RemoteCmd`**, not a string, so quoting is
+structural rather than conventional.
+
+Three distinct escapes must each be closed; closing one does nothing for the
+others:
+
+1. **Shell metacharacters** (`.; rm -rf /`) — closed by quoting.
+2. **Flag injection** (a value read as an option) — quoting does nothing. Closed
+   by `--` before operands, and rejecting a leading `-`.
+3. **The target program's argument semantics** — `systemctl status 'foo*'`
+   glob-matches inside `systemctl`, after the shell is done; `zfs`, `docker` and
+   `find` each have their own such behaviour. Closed only by per-operation
+   knowledge, which is why operations carry their own validators rather than
+   sitting behind a generic command runner.
+
+---
+
+## 4. The operation catalogue
+
+Every operation declares three things. None is inferable from the others.
+
+### 4.1 Mutation class
+
+```rust
+enum OpClass {
+    ReadOnly,
+    Reversible,    // a filesystem snapshot can undo it
+    Irreversible,  // nothing can
+}
+```
+
+### 4.2 Data-flow class
+
+```rust
+enum DataFlow {
+    Read,             // content returns to the agent
+    Write,            // the agent supplies the content
+    WriteByReference, // the agent supplies a POINTER; the server resolves it
+}
+```
+
+`WriteByReference` writes a secret without the agent holding its plaintext: the
+tool takes an `op://vault/item/field` reference, the server resolves it through
+the operator's 1Password socket, and the value never enters the agent's context.
+
+### 4.3 Parameter contract
+
+- **Closed value sets are Rust enums.** No value outside the set is expressible.
+- **Named objects are resolved against a discovery pass** where an enumeration
+  exists — datasets, pools, nodes, services, containers, snapshots. The supplied
+  string is a *lookup key*; the value reaching the command is the one this
+  codebase discovered. A hostile string fails to match and yields not-found.
+  Wildcards (`*`, `?`, `[`) are rejected, never expanded.
+- **Where no enumeration exists** (a systemd unit, an arbitrary path), §3's
+  fixed-shape rules carry it, plus a character allow-list matched to the target
+  program.
+- **Values become validated newtypes at the handler boundary.** A raw `String`
+  from a request travels no further than a few lines before it is a parsed type
+  or an error.
+- **Fail closed; never sanitize.** Reject a bad parameter rather than stripping
+  characters and continuing.
+
+---
+
+## 5. Reversibility
+
+Every administered node runs ZFS or btrfs. macOS is not an administered target.
+Reversibility is therefore a **static property of the verb**:
+
+| Backend | Irreversible operations |
+|---|---|
+| **ZFS** | `zfs destroy` (dataset), `zfs destroy` (snapshot), `zfs rollback`, `zpool destroy` / `zpool remove` |
+| **btrfs** | `btrfs subvolume delete`, snapshot delete |
+
+Everything else is snapshot-recoverable and proceeds without per-call approval.
+`zfs rollback` is irreversible because it destroys every snapshot newer than its
+target — recovery is itself a gated operation.
+
+**Reversible requires a snapshot to exist.** Where the pre-operation snapshot
+failed, the operation is not recoverable and must not take the unattended path:
+
+- Snapshot succeeded → proceed unattended.
+- Snapshot failed → operation is irreversible → require approval.
+
+This is enforced by construction. A `RecoveryProof` is obtainable only from a
+verified successful snapshot, and the unattended execution path requires one in
+its signature.
+
+**Recovery is bounded by the snapshot TTL.** `fs-dredge` reaps `pre-`-prefixed
+snapshots on datasets carrying `dredge:ttl`. Beyond that window the operation is
+no longer reversible. `zfs hold` pins a snapshot against expiry.
+
+**Classify by whether an action can be undone, not by whether it deletes bytes.**
+Outbound effects — pushing to a remote, rotating a credential, a propagating DNS
+or certificate change, a firewall rule that removes access — are irreversible.
+
+---
+
+## 6. Approval
+
+Irreversible operations require the operator. The gate is two-step and bound to a
+resolved plan.
+
+**Step 1 — preflight.** Read-only, ungated. Resolves the target and returns facts
+the server discovered: size, snapshot count, holds, clones, `sharenfs`,
+mountpoint, container holders, and a `zfs destroy -n` dry-run. Computes a
+**`PlanHash`** over the resolved plan.
+
+**Step 2 — execute.** Requires the OTP **and** a matching `PlanHash`.
+
+Required properties:
+
+- The operator decides from tool output, not from an agent-authored summary.
+- A code authorizes an *operation*, never a *call*. If any element of the
+  resolved plan differs from the preflight, the hash mismatches and the call is
+  refused.
+- Single-use, short expiry. Consumption is **atomic** (compare-and-swap on the
+  pending record); read-check-write carries a TOCTOU window.
+- Execution re-verifies that the world still matches the plan. An approval for a
+  target that has since changed is refused.
+- Fail closed: unknown plan, expired code, consumed record, and hash mismatch all
+  deny, and a denial never mutates state.
+
+**Invariant — the OTP seed must be unreachable.** The model holds exactly as long
+as the service's TOTP seed cannot be read through any path (file reads,
+compose-file reads, log tails) and **no exec-shaped tool exists**. The operator's
+copy lives in 1Password behind biometric/PIN unlock. Introducing an exec-shaped
+tool breaks this design and requires revisiting it.
+
+---
+
+## 7. Secrets and configuration
+
+**Secrets live in Docker secrets; `.env` is ordinary configuration.**
+
+This is a separation of concerns, not a cryptographic boundary — a compose secret
+is a host file bind-mounted to `/run/secrets/<name>`, so enforcement is a path
+deny rule either way. Its value is that the rule becomes unambiguous: secrets
+occupy one identifiable location, so denial needs no heuristics.
+
+- **`.env` is readable and editable** by file tooling; service settings legitimately
+  live there.
+- **Secret paths are never readable**, by any tool, on any path.
+- **Secrets are writable by reference** (§4.2), via an `op://` pointer.
+
+**Drift risk — unmitigated.** Nothing detects a secret that lands in `.env`, so the
+separation rests on operator discipline and will rot silently. A lint over `.env`
+keys matching `PASSWORD|TOKEN|SECRET|KEY|_PW`, or over high-entropy values, would
+close this; it is not built (§12).
+
+---
+
+## 8. Path guard
+
+A pure module — no I/O, no async — evaluated before any command is built.
+
+**Default-deny, an allow-list that inherits, a block-list that overrides it.**
+Reachability is a property of configuration, not of shape. There is no depth
+rule: a pool root is not special, and `<pool>/<app>` — the shape every deploy
+dataset has — needs no exception.
+
+- An **allow** entry admits the object it names *and every descendant of it, at
+  any depth*. Allowing `fast/docker/data` admits
+  `fast/docker/data/hl-ctl/db/wal`.
+- A **block** entry refuses the object it names and every descendant.
+- **Any block covering the target denies it**, whatever allow entries also
+  cover it and whatever shape either entry was written in. A block is not
+  outranked by a deeper allow, and a `**` segment does not weaken it:
+  `block_datasets: ["**/secrets"]` refuses `fast/apps/secrets` under
+  `allow_datasets: ["fast/apps"]`, and the depth-independent idiom the
+  compiled-in table uses for itself (`**/docker/system/**`) behaves the same
+  way when an operator writes it. The rule states in one sentence, cannot be
+  got the wrong way round, and fails safe — which is what a deny-list is for.
+  The price is that an allowed exception cannot be carved *inside* a blocked
+  subtree; to reach one object under a block, narrow the block.
+- **Specificity settles nothing but which block is named in a denial.** Every
+  allow covering a target says the same thing, so there is no allow-vs-allow
+  contest to resolve. Specificity — the count of segments that pin a component
+  of their own, `**` counting for none — picks the most informative of several
+  covering blocks for the error message and does not enter the decision.
+- Resolution is over the *set* of covering entries, never insertion order: the
+  same set of entries in any order yields the same decisions.
+
+**Reads are broad; mutations are default-deny.** The resolution above is
+identical for every operation. Only the fallthrough — what happens when no
+entry matches — differs:
+
+| Operation class | Target matches no entry |
+|---|---|
+| `Enumerate`, `Read` | Permitted |
+| `Snapshot`, `Mutate`, `Destroy` | Refused |
+
+The asymmetry is deliberate. Enumeration surfaces (`hlctl storage`,
+`homelab_dataset_list`) exist to answer *what is out there* across the whole
+fleet, including datasets nobody has written a rule about; default-deny reads
+would make them report an empty fleet until every dataset had been enumerated
+in configuration, and an operator would work around that by allowing
+everything. A read is also recoverable in a way a `zfs destroy` is not.
+
+**An entry is written in one of two languages, and the caller says which.**
+There is no default: `*`, `**`, `?` and `[` are either syntax or data, and
+nothing decides that implicitly.
+
+| Constructor | Input is | `*` and `**` |
+|---|---|---|
+| `allow_literal` / `block_literal` | a **value** — a mountpoint, a dataset name, a subvolume path out of a config file | ordinary characters, matching only themselves |
+| `allow_pattern` / `block_pattern` | a **component-glob expression** — an operator's `fs_rules:` entry, the compiled-in table | wildcards: one whole component, and zero or more |
+
+The split exists because the glob grammar has no escape for a literal `*`, so
+a caller holding a value cannot say "exactly this" through it. Routed through
+the pattern constructor, a `deploy.json` carrying `{"mountpoint": "/**"}`
+becomes an allow entry over every path on the node — mutate and destroy
+included — and the same shape appears as `/*` and `/<project>/*`. Taken
+literally, that entry names the directory actually called `**` and nothing
+else. Having two names, neither of them the bare `allow`, is what makes the
+fail-open reading unwritable rather than merely discouraged.
+
+The choice changes metacharacter *interpretation* and nothing else.
+Subtree inheritance, case folding, allow-vs-block resolution and the
+fallthrough are properties of the rule: a literal allow of `/srv/app` covers
+`/srv/app/data` exactly as the pattern entry `/srv/app` does. A literal entry
+is split and validated by the same `NormPath` / `DatasetName` parsers every
+*target* goes through, so it inherits their rejections — `..`, control
+characters, a relative path, an absolute dataset name, an out-of-charset
+dataset component. A dataset value may not contain `*` at all: it is outside
+the ZFS name charset, so such an entry could never match and is refused as the
+dead rule it is.
+
+**Other invariants:**
+
+- **Component-glob patterns matched component-wise**, never string-prefix
+  matching. `/tank` must not match `/tankX`. Inheritance is one implicit
+  trailing `**`, which matches zero or more *whole* components, so it does not
+  reintroduce prefix matching.
+- **Two namespaces**, `Path` and `Dataset`, evaluated independently. An entry
+  written in one never matches a target in the other, because resolving a path
+  to the dataset mounted there requires reading the node. Rules that must cover
+  the same object in both namespaces ship in pairs.
+- **Normalization rejects `..` outright** rather than resolving it: lexical
+  resolution is wrong under symlinks, and correct resolution requires a remote
+  `realpath`.
+- **Case folding follows the safe direction.** Block entries fold ASCII case
+  (matching more is safe); allow entries do not (Linux paths and ZFS names are
+  case-sensitive, so folding would admit a genuinely different object).
+- **A malformed entry is an error, never a dropped rule.** A dropped allow
+  fails closed and is noticed the first time an operation is refused; a dropped
+  block fails open and is noticed by nobody. An entry that *parses* but could
+  never match counts as dropped and is refused for the same reason: a literal
+  segment in a dataset pattern must be a legal dataset component, so
+  `block_datasets: ["tank/data@nightly"]` is a parse error rather than a rule
+  that refuses nothing.
+- **The root is not a rule target.** Every entry covers its whole subtree, so a
+  path entry of `/` would mean every path on the node. It is refused by both
+  constructors, and the refusal names *narrowing* as the remedy — it does not
+  suggest `/**`, which is the same fleet-wide grant spelled differently and is
+  exactly what a literal-valued caller would then write. A rule that really is
+  meant to cover the whole node is a pattern entry, written by a caller that
+  chose pattern semantics on purpose. Walking up a path stops before the root
+  for the same reason — `NormPath::parent()` is `None` at depth 1, so a scope
+  derived by taking a parent can never widen to everything.
+
+**Compiled in, liftable by no configuration.** Consulted first, before any
+configured entry is reachable. The table is deliberately tiny — keeping objects
+out of reach is the allow-list's job — and an entry earns a place in it only
+when a *broad* allow an operator would reasonably write, such as `fast/**`,
+would otherwise sweep in something that is not theirs to manage:
+
+- `**/docker/system/**`, both namespaces — dockerd's own datasets. Their
+  numeric snapshots are live clone origins for the image layers of running
+  containers; destroying one breaks the image store. The leading `**` makes it
+  depth-independent, because dockerd's data root is configurable.
+- `/run/secrets/**` — where a Docker secret is bind-mounted. §7: secret paths
+  are never readable, by any tool. This is the one compiled-in rule that exists
+  for the read side.
+
+**Configuration source.** Entries come from a node's `fs_rules:` block in
+`nodes.yaml` (`allow_datasets`, `block_datasets`, `allow_paths`,
+`block_paths`), mirrored to `NodeInfo`. The block is optional; a node without
+one gets the unconfigured guard. It carries `deny_unknown_fields`, and it is
+the only struct in the inventory that does — a typo inside it is a hard parse
+error rather than a silently dropped rule.
+
+`NodeEntry` itself stays tolerant of unknown keys, because the real
+`nodes.yaml` lives in another repository and carries fields this tool has no
+opinion about. The one exception is the key that opens the rules block: an
+unknown node key within two edits of `fs_rules` (case and `_`/`-` folded away
+first) is a parse error naming the remedy. Without it, `fs_rule:` would
+deserialise as an ordinary unknown field, `fs_rules` would default to empty,
+and the subtree the operator meant to hide would be enumerated normally —
+`deny_unknown_fields` one level too shallow to catch it.
+
+A `hlctl-deploy` run does not read the inventory; its allow-list is derived
+from the storage its own `deploy.json` declares — dataset names and their
+mountpoints, btrfs subvolume paths, and directory paths, each as a **literal**
+entry. That declaration is already the statement of what the project owns, so
+there is no second place to write it and nothing for the two to drift apart on.
+
+The rollback swap's staging paths — `<path>.old` and `<path>.new-<nonce>` —
+are siblings rather than descendants of the subvolume, so no allow entry covers
+them. They are not granted by widening the entry to the parent directory, which
+would admit every sibling; `BtrfsManager` derives the two names from the
+subvolume and proves each one's shape before use.
+
+**The bound is the declaration, not operator policy.** This guard stops a run
+escaping the storage it declared; it does not constrain what a `deploy.json`
+may declare. A declared `/etc` — as a directory path or a ZFS mountpoint —
+contributes its own allow entry and is permitted. Only the compiled-in blocks
+refuse a declaration outright. Making the deploy path additionally consult a
+node's `fs_rules:` would be a change to the security model, not a bug fix.
+
+**Denial semantics per operation.** Each requires its own test:
+
+| Operation | On denial |
+|---|---|
+| `Enumerate` | Skip silently; count hidden entries. One denied entry must not fail a listing, and naming what was hidden leaks it. |
+| `Read` | Error. The caller named a specific object; silently returning nothing is a lie. |
+| `Snapshot` | Error. A non-ZFS node is a *capability* question, not a guard denial — conflating them would silently leave a denied dataset un-snapshotted while the caller believes it has a rollback point. |
+| `Mutate` | Error. |
+| `Destroy` | Error, recorded in the preflight's blocking reasons so it is visible before an OTP is requested. |
+
+---
+
+## 9. Filesystem backends
+
+**ZFS is the reference model; btrfs implements what it can.** btrfs serves hosts
+running a kernel where ZFS DKMS is risky — desktops, not servers. The capability
+asymmetry is intended: the trait follows ZFS's model, and btrfs reports what it
+has and returns absent for what it does not. Neither side is bent toward a false
+middle.
+
+### 9.1 Command surface
+
+Native tools only. `df` and `findmnt` are not used for space accounting: `df`
+misreports on ZFS (available space shifts with sibling datasets, snapshot-referenced
+space is invisible, "used" is post-compression) and on btrfs (blind to the
+data/metadata allocation split and RAID profile overhead).
+
+**ZFS** — `-p` throughout, for exact bytes:
+
+```text
+zpool list -Hp -o name,size,alloc,free,capacity,health,fragmentation
+zfs   list -Hp -t filesystem -d N -o name,used,avail,refer,usedsnap,mountpoint,mounted
+zfs   list -Hp -t snapshot -o name,used,refer,creation -s creation
+zfs   get  -Hp -o property,value <props> <dataset>
+zfs   holds -H <snapshot>
+```
+
+**btrfs** — `--raw`, for exact bytes:
+
+```text
+btrfs filesystem show --raw
+btrfs filesystem usage --raw <mount>
+btrfs subvolume list -o <mount>
+btrfs subvolume show <path>
+```
+
+Path→volume resolution uses `zfs list -o name,mountpoint` (longest mountpoint
+prefix, matched component-wise) and `btrfs subvolume show`.
+
+### 9.2 Capability gaps
+
+- **btrfs has no per-subvolume space accounting without qgroups**, normally
+  disabled for their performance cost. `used`/`avail` per subvolume report as
+  unavailable rather than guessed. **Qgroups are never auto-enabled** — that
+  would be a mutation performed to satisfy a read, with a standing cost.
+- btrfs has no user properties, no holds, and no dry-run destroy. `dredge:ttl`
+  and hold-based pinning are ZFS-only.
+- Snapshot identity differs structurally: ZFS `dataset@name` versus a btrfs path
+  under `.snapshots/`. An opaque `SnapshotId` newtype carries the backend tag so
+  nothing parses `@`, and its only constructor takes a `&PathGuard`, making guard
+  evaluation unskippable. Construction evaluates `Read` — *may this be named?* —
+  and `SnapshotId::token_for` is the only route to the raw string, taking the
+  guard and the operation about to run, so the mutating check cannot be skipped
+  at a command-building site either.
+- **btrfs enumeration requires root**, unlike ZFS. `btrfs subvolume` and `btrfs
+  filesystem` work through privileged ioctls rather than readable metadata, so
+  those commands carry `sudo` while the ZFS equivalents carry none. Read-only
+  work is therefore permission-free on a ZFS node but not on a btrfs one; see
+  `filesystem-privileges.md` §1.1.
+- **No filesystem-to-mountpoint mapping on btrfs.** `BtrfsExtras::filesystem_show`
+  enumerates a node's btrfs filesystems by device and UUID, but nothing maps them
+  to their mount paths, and every other btrfs primitive takes a mount path. So
+  surfaces enumerate subvolumes only under the mount known from inventory
+  (`docker_root`); a btrfs node holding data on another filesystem will not show
+  those subvolumes, even though the filesystem itself appears.
+- **Depth is ZFS-only.** `zfs list -d N` has no btrfs equivalent — `btrfs
+  subvolume list -o` returns direct children only — so a `--depth` argument
+  applies to ZFS and is ignored elsewhere.
+- **Pool is a ZFS concept.** Surfaces accepting a `pool` argument reject it for a
+  btrfs target rather than reinterpreting it as a mount path; accepting a
+  caller-supplied path there would create an unvalidated path surface for no
+  gain. btrfs targets are addressed by node.
+
+These follow from the stated posture — **ZFS first-class, btrfs fallback** — and
+are accepted boundaries, not defects to engineer away. A btrfs backend that
+reported a plausible-looking number where it has none would be worse than one
+that reports nothing.
+
+### 9.3 Snapshot naming
+
+Format: `pre-<slug>-<YYYYmmdd-HHMMSS>`.
+
+**What hlctl emits is narrower than what it accepts.** A snapshot on a managed
+dataset may have been created by anything — `zfs-auto-snapshot`, an operator at
+a shell, a replication tool — so the accepted set is the set the backends
+themselves permit: exactly the characters a dataset component may hold
+(`[A-Za-z0-9_.:-]` plus space, no leading `-`), with `.` and `..` refused as
+whole names because a btrfs id renders as `<subvolume>/.snapshots/<name>` and
+those two would name the wrong object. Any narrower set is not a clean
+rejection at the boundary: a name hlctl refuses but the backend produced makes
+an enumeration of its owner hard-fail, and leaves a retention pass re-selecting
+the same unparseable row as "oldest" on every run.
+
+**A denial withholds the token under every operation.** `Enumerate`'s denial is
+a skip rather than an error, which is right for a listing and wrong for
+`SnapshotId`: there is nothing to hide the id in. Both `SnapshotId::parse` and
+`SnapshotId::token_for` treat any non-permitting outcome as an error, so the
+operation being evaluated cannot change whether a denial is honoured.
+
+The `pre-` prefix is a **contract with fs-dredge**, whose allow-list is anchored:
+dredge destroys nothing it does not recognise, so a snapshot named outside the
+convention is never reaped and becomes permanent debris. The dataset must carry
+or inherit `dredge:ttl` or dredge skips it.
+
+**No code path emits `zfs snapshot -r`.** Recursive snapshots near a pool root
+fan out across every descendant dataset. The prohibition is enforced by the
+absence of a recursive code path, not by a runtime check. (`zfs rollback -r` in
+the deploy path is a different operation and is unaffected.)
+
+---
+
+## 10. Privilege requirements
+
+Full record in `docs/filesystem-privileges.md`.
+
+**Sudoers scopes which verbs are reachable; it cannot constrain their flags.** A
+bare command rule permits only that exact invocation with no arguments. Adding a
+wildcard to allow an operand also matches across argument boundaries, so
+`zfs snapshot *@pre-*` equally permits `zfs snapshot -r`. Flag-level guarantees
+live in this codebase, not in sudoers.
+
+**Read-only enumeration requires no elevation.** `zpool list`, `zfs list`,
+`zfs get`, `zfs holds`, `du`, `find` and `stat` run unprivileged. Elevation is
+required only for snapshot/hold/release, destroy, and the mount-namespace holder
+scan — which reads `/proc/<pid>/mountinfo` and `/proc/<pid>/ns/mnt` across all
+processes and does not reduce to a command allow-list.
+
+The durable artifact is the requirements record, not a provisioning mechanism;
+the requirements translate to Ansible or to a NixOS module.
+
+---
+
+## 11. Open decisions
+
+- **Snapshot prefix unification.** The deploy path uses
+  `{prefix}-{build_id}-{YYYYmmddTHHMMSS}`; dredge's contract wants `pre-`.
+  Unifying makes dredge's TTL reap deploy's rollback points and renders deploy's
+  foreign-prefix rollback guard inert, since that guard keys on the prefix. A
+  prefix-independent replacement must land first.
+- **Node-global filesystem locking.** The deploy lock is per-project. Snapshot
+  operations are node-global, mitigated today by per-node concurrency of 1 —
+  which covers a single scheduler and does not serialize `hlctl-mcp` against
+  `hlctl-deploy`.
+- **CI gating for destructive code.** `ci-pass` compile-checks integration tests
+  without executing them; the VM suite runs post-merge and auto-merge lands the
+  owner's PRs on green. Destructive filesystem code would reach `master` having
+  never run against real ZFS.
+
+---
+
+## 12. Implementation status
+
+Normative above; current state here.
+
+| Item | Status |
+|---|---|
+| `RemoteCmd` builder | Done. §3's mandatory-builder signature is enforced: all three `SshRunner` methods take a `&RemoteCmd`, so a `format!`-built string does not compile, and every call site in the workspace is converted. `operand()` rejects a leading `-`. The one unquoted path is `operator_script()`, used once, for the operator-authored `healthcheck.command`. Emitting `--` before operands on the *existing* command shapes is still outstanding: it changes emitted command strings, which the byte-for-byte golden tests deliberately pin. |
+| Path guard | Done. `hlctl_core::fs::guard` implements §8 in full: default-deny for mutations, inheriting allow entries, block entries that override by specificity, the two hardcoded blocks, component-wise matching, and per-operation denial semantics. Pure — no I/O, no async. Entries come from `nodes.yaml`'s `fs_rules:` block and, for a deploy run, from the storage its `deploy.json` declares. |
+| Path-guard enforcement | Done in both backends. `ZfsManager` and `BtrfsManager` evaluate every mutating path before the first command is emitted, including the config-supplied dataset name and mountpoint that reach `zfs create` and `chown`; enumeration reads go through `PathGuard::enumeration`, which hides denied entries and reports the count. |
+| `SnapshotId` | Done. Opaque newtype, backend-tagged, no `Deref`/`AsRef`/`Deserialize`. `parse` is the only constructor and takes a `&PathGuard`; `token_for` is the only route to the raw string and takes the guard plus the operation about to run. |
+| Filesystem trait family | Done. `FsBase` / `FsSnapshots` / `ZfsExtras` / `BtrfsExtras`, object-safe, with `FsObserver` as the narration seam so library code never prints to stdout. |
+| Enumeration backends | Done for both. `zfs_extras` and `btrfs_extras` implement pools, datasets, subvolumes, snapshots, properties and path→volume resolution over the native commands in §9.1. The gaps in §9.2 — btrfs qgroup accounting, btrfs mount enumeration, ZFS-only depth and pool arguments — are the stated boundaries, not missing work. |
+| Operation catalogue | Not implemented. Tools are hand-written; `homelab_compose` already resolves `service` through discovery and takes `operation` as an enum. |
+| `OpClass` / `DataFlow` | Not implemented. |
+| Approval | OTP exists with `Window`/`Fresh` classes. Plan-hash binding and atomic consumption are **not implemented**. |
+| Hold-based pinning and generic destroy | Not implemented. `zfs holds` is read back (`ZfsExtras::list_holds`) but nothing places or releases a hold; there is no generic dataset-destroy operation and no `dredge:ttl` reaper. Destroy today is scoped to snapshot retention and the btrfs rollback swap. |
+| Secrets separation | Partial. The guard blocks `/run/secrets/**` for every operation, `compose_read` refuses `.env`, and `hlctl-mcp` reads its own secrets via `*_FILE`. `WriteByReference` (§4.2) is not implemented. |

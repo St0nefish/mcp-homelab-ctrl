@@ -5,7 +5,8 @@
 //! runs `find` on the remote node.
 
 use hlctl_core::error::Result;
-use hlctl_core::ssh::{SshRunner, shell_quote};
+use hlctl_core::remote_cmd::RemoteCmd;
+use hlctl_core::ssh::SshRunner;
 
 // ---------------------------------------------------------------------------
 // Constants (mirroring dcc's ordering and defaults)
@@ -46,9 +47,10 @@ pub struct DiscoveredProject {
 ///
 /// Returns a command that exits 0 if the directory exists, non-zero otherwise.
 /// The path is shell-quoted for safety.
-pub fn build_test_dir_command(docker_root: &str) -> Result<String> {
-    let quoted_root = shell_quote(docker_root)?;
-    Ok(format!("test -d {quoted_root}"))
+pub fn build_test_dir_command(docker_root: &str) -> Result<RemoteCmd> {
+    Ok(RemoteCmd::new("test")?
+        .push_literal("-d")
+        .operand(docker_root)?)
 }
 
 /// Build the remote `find` command that lists candidate compose files under
@@ -68,22 +70,21 @@ pub fn build_test_dir_command(docker_root: &str) -> Result<String> {
 ///
 /// The `docker_root` path is shell-quoted so paths containing spaces or
 /// special characters are handled safely.
-pub fn build_find_command(docker_root: &str) -> Result<String> {
-    let quoted_root = shell_quote(docker_root)?;
+pub fn build_find_command(docker_root: &str) -> Result<RemoteCmd> {
+    let mut cmd = RemoteCmd::new("find")?
+        .operand(docker_root)?
+        .push_literal("-mindepth 2 -maxdepth 2")
+        .push_literal("\\(");
 
     // Build the -name alternation: -name "docker-compose.yml" -o -name ... etc.
-    // COMPOSE_FILENAMES are static strings; shell_quote should never fail on them,
-    // but we propagate the error rather than using an unquoted fallback.
-    let mut name_parts: Vec<String> = Vec::with_capacity(COMPOSE_FILENAMES.len() * 2);
+    // COMPOSE_FILENAMES are `&'static str`, so they are structure rather than
+    // caller data and go through push_literal.
     for (i, f) in COMPOSE_FILENAMES.iter().enumerate() {
-        let quoted = shell_quote(f)?;
-        if i == 0 {
-            name_parts.push(format!("-name {quoted}"));
-        } else {
-            name_parts.push(format!("-o -name {quoted}"));
+        if i > 0 {
+            cmd = cmd.push_literal("-o");
         }
+        cmd = cmd.push_literal("-name").push_literal(f);
     }
-    let name_expr = name_parts.join(" ");
 
     // `find <root> -mindepth 2 -maxdepth 2 \( <name-expr> \) -print 2>/dev/null || true`
     // The parentheses group the alternations so that -mindepth/-maxdepth
@@ -91,9 +92,9 @@ pub fn build_find_command(docker_root: &str) -> Result<String> {
     // `2>/dev/null || true` suppresses "Permission denied" noise from
     // unreadable subdirs and forces exit 0 so the SSH runner always gets
     // stdout back (the paths that were accessible) rather than an error.
-    Ok(format!(
-        "find {quoted_root} -mindepth 2 -maxdepth 2 \\( {name_expr} \\) -print 2>/dev/null || true"
-    ))
+    Ok(cmd
+        .push_literal("\\)")
+        .push_literal("-print 2>/dev/null || true"))
 }
 
 // ---------------------------------------------------------------------------
@@ -265,7 +266,7 @@ mod tests {
 
     #[test]
     fn test_build_find_command_contains_root() {
-        let cmd = build_find_command("/docker").unwrap();
+        let cmd = build_find_command("/docker").unwrap().build();
         assert!(
             cmd.contains("/docker"),
             "expected root in command; got: {cmd}"
@@ -274,7 +275,7 @@ mod tests {
 
     #[test]
     fn test_build_find_command_depth_flags() {
-        let cmd = build_find_command("/docker").unwrap();
+        let cmd = build_find_command("/docker").unwrap().build();
         assert!(
             cmd.contains("-mindepth 2"),
             "expected -mindepth 2; got: {cmd}"
@@ -287,7 +288,7 @@ mod tests {
 
     #[test]
     fn test_build_find_command_contains_all_filenames() {
-        let cmd = build_find_command("/docker").unwrap();
+        let cmd = build_find_command("/docker").unwrap().build();
         for f in COMPOSE_FILENAMES {
             assert!(cmd.contains(f), "expected '{f}' in command; got: {cmd}");
         }
@@ -295,7 +296,7 @@ mod tests {
 
     #[test]
     fn test_build_find_command_quotes_path_with_space() {
-        let cmd = build_find_command("/my docker root").unwrap();
+        let cmd = build_find_command("/my docker root").unwrap().build();
         // The path contains a space so it must be single-quoted.
         assert!(
             cmd.contains("'/my docker root'"),
@@ -305,7 +306,7 @@ mod tests {
 
     #[test]
     fn test_build_find_command_plain_path_unquoted() {
-        let cmd = build_find_command("/docker").unwrap();
+        let cmd = build_find_command("/docker").unwrap().build();
         // Plain paths with no special chars appear unquoted.
         assert!(
             cmd.contains("/docker"),
@@ -315,7 +316,7 @@ mod tests {
 
     #[test]
     fn test_build_find_command_ends_with_redirect_and_true() {
-        let cmd = build_find_command("/docker").unwrap();
+        let cmd = build_find_command("/docker").unwrap().build();
         assert!(
             cmd.ends_with("2>/dev/null || true"),
             "command must end with '2>/dev/null || true' so find always exits 0; got: {cmd}"
@@ -457,13 +458,13 @@ mod tests {
 
     #[test]
     fn test_build_test_dir_command_basic() {
-        let cmd = build_test_dir_command("/docker").unwrap();
+        let cmd = build_test_dir_command("/docker").unwrap().build();
         assert_eq!(cmd, "test -d /docker");
     }
 
     #[test]
     fn test_build_test_dir_command_quotes_path_with_space() {
-        let cmd = build_test_dir_command("/my docker root").unwrap();
+        let cmd = build_test_dir_command("/my docker root").unwrap().build();
         assert!(
             cmd.contains("'/my docker root'"),
             "expected single-quoted path; got: {cmd}"

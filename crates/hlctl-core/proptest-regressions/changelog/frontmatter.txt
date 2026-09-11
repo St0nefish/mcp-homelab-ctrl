@@ -5,3 +5,4 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc 867d95f29d5d9a838212044029d0c319b49b0ee1ec11ed002825db0d15f34915 # shrinks to summary = "", body_opt = Some("\u{a0}ￂ")
+cc 112e4813931e2328a1bb212381e556514af6708d2d4c5b8242fd676a2c87f6fe # shrinks to summary = "", tags = [" \u{2028}"]

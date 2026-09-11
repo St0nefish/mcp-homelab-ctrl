@@ -1,7 +1,17 @@
 # P4: `hlctl-mcp` Write Path — Implementation Design
 
-**Status:** Design (pre-implementation)
-**Scope:** OTP write-gate (`OtpGate` module) + `homelab_compose` write tool
+**Status:** Historical decision record — implemented. This was the pre-implementation
+design for the OTP write-gate (`OtpGate`) and the `homelab_compose` write tool. Both are
+now shipped as designed: `crates/hlctl-mcp/src/otp.rs` implements `OtpGate` (per-session
+sliding window + absolute cap, single-use TOTP consumed-set) and `crates/hlctl-mcp/src/
+main.rs` implements the `homelab_compose` tool and its OTP/reason gating exactly per the
+truth table in §1 Q3. The HMAC-verified webhook puller this document assumes is also
+shipped, in `crates/hlctl-mcp/src/webhook.rs`. Kept for the design rationale (OTP window
+semantics, lock-ordering analysis, consumed-set mechanics) still worth citing, not as a
+contract for future work. The one piece explicitly out of scope here — triggering deploys
+in-process via the `hlctl-deploy` lib — was never picked up; see `docs/unification-plan.md`
+P4 for that open item.
+**Original scope:** OTP write-gate (`OtpGate` module) + `homelab_compose` write tool
 **Out of scope (separate follow-ons):** in-process deploy-lib trigger; `docker/mcp` image
 **Spec sources:** `docs/DESIGN.md` §5.3, §6.2, §6.3, §9; `docs/TOOLS.md` §Write tool, §Configuration
 

@@ -1,8 +1,16 @@
 # P3 Deploy Migration Design: `hlctl-deploy`
 
-> Absorb the legacy `homelab-deployer` (~57k LOC, sync) into a new async workspace crate `hlctl-deploy` (lib + bin). Authored as the P3 design gate; execution follows in delegated waves.
->
-> **Note (post-migration):** The `staging/` vendored copies referenced throughout this document have been removed — migration is complete. Paths like `staging/homelab-deployer/...` are historical records of where source files were ported from.
+**Status:** Historical decision record. This document was the pre-implementation design
+gate for absorbing the legacy `homelab-deployer` (~57k LOC, sync) into the async workspace
+crate `crates/hlctl-deploy` (lib + bin). **The work it describes is complete** — the
+`StorageManager` trait (ZFS/btrfs/directory backends), the 14-step async `deploy_inner`
+pipeline, per-node concurrency via `node_deployment.rs`, and the `hlctl-core::lock`
+lock-unification it specifies all exist in the tree as designed. It is kept for the design
+rationale still worth citing (e.g. the per-node concurrency default of 1, justified by
+ZFS/btrfs snapshot operations being node-global — see §6.2), not as a contract for future
+work. The `staging/` vendored copies referenced throughout have since been removed; paths
+like `staging/homelab-deployer/...` are historical records of where source files were
+ported from.
 
 ---
 

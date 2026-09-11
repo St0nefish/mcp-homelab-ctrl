@@ -58,8 +58,8 @@ pub fn render(entry: &ChangelogEntry) -> String {
     // date — always double-quoted.
     out.push_str(&format!("date: \"{}\"\n", entry.date));
 
-    // summary — double-quoted; escape backslash first, then '"'.
-    let sum_esc = entry.summary.replace('\\', "\\\\").replace('"', "\\\"");
+    // summary — double-quoted, fully escaped (see `escape_yaml_scalar`).
+    let sum_esc = escape_yaml_scalar(&entry.summary);
     out.push_str(&format!("summary: \"{sum_esc}\"\n"));
 
     // nodes — inline array of double-quoted strings, no spaces after commas.
@@ -111,13 +111,68 @@ pub fn render(entry: &ChangelogEntry) -> String {
 fn yaml_str_list(items: &[String]) -> String {
     let inner = items
         .iter()
-        .map(|s| {
-            let esc = s.replace('\\', "\\\\").replace('"', "\\\"");
-            format!("\"{esc}\"")
-        })
+        .map(|s| format!("\"{}\"", escape_yaml_scalar(s)))
         .collect::<Vec<_>>()
         .join(",");
     format!("[{inner}]")
+}
+
+/// Escape a string for embedding inside a double-quoted YAML scalar so that
+/// *any* input survives a `render()` → `parse()` round trip.
+///
+/// Two independent hazards exist for a naive "only escape `\` and `\"`"
+/// approach, both confirmed empirically against `serde_yaml_ng`:
+///
+/// 1. **Outright parse failure.** A raw C0 control character (other than
+///    tab) embedded unescaped in a double-quoted scalar is rejected by the
+///    YAML reader with "control characters are not allowed" — the whole
+///    frontmatter block fails to parse.
+/// 2. **Silent data loss.** YAML (per YAML 1.1, which `serde_yaml_ng`
+///    follows here) treats NEL (U+0085), LINE SEPARATOR (U+2028), and
+///    PARAGRAPH SEPARATOR (U+2029) as line-break characters even inside a
+///    double-quoted flow scalar, exactly like an embedded LF. Flow scalar
+///    line-folding then strips whitespace adjacent to that "line break" and
+///    folds it away. A raw `" \u{2028}"` (space + U+2028) round-trips back
+///    as `"\u{2028}"` — the leading space is silently dropped — and a raw
+///    `"\u{85}"` alone folds all the way down to a plain space. This is the
+///    literal mechanism behind the `tags = [" \u{2028}"]` regression: the
+///    old code wrote these characters raw because it only ever escaped `\`
+///    and `"`.
+///
+/// The fix is to never write either hazard class raw: every C0 control
+/// character, DEL, and the three Unicode line-break-equivalent characters
+/// above are escaped with a YAML escape sequence. Everything else (tab,
+/// non-breaking space, and printable Unicode generally) passes through raw
+/// — verified not to be reinterpreted by the parser.
+fn escape_yaml_scalar(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\0' => out.push_str("\\0"),
+            '\x07' => out.push_str("\\a"),
+            '\x08' => out.push_str("\\b"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\x0B' => out.push_str("\\v"),
+            '\x0C' => out.push_str("\\f"),
+            '\r' => out.push_str("\\r"),
+            '\x1B' => out.push_str("\\e"),
+            // NEL, LINE SEPARATOR, PARAGRAPH SEPARATOR: YAML line-break
+            // equivalents that must never appear raw in a quoted scalar
+            // (see hazard #2 above).
+            '\u{85}' | '\u{2028}' | '\u{2029}' => {
+                out.push_str(&format!("\\u{:04X}", c as u32));
+            }
+            // Any other C0 control character or DEL (see hazard #1 above).
+            c if (c as u32) < 0x20 || c as u32 == 0x7F => {
+                out.push_str(&format!("\\x{:02X}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -433,6 +488,67 @@ mod tests {
         );
     }
 
+    // ── CD-? regression: Unicode line-break-equivalent chars in tags/summary ──
+    //
+    // U+2028 (LINE SEPARATOR), U+2029 (PARAGRAPH SEPARATOR), and U+0085 (NEL)
+    // are treated by YAML as line breaks even inside a double-quoted flow
+    // scalar. Writing them raw let YAML's line-folding silently eat adjacent
+    // whitespace on parse. This is the exact case proptest found:
+    // tags = [" \u{2028}"] rendered raw and parsed back as ["\u{2028}"] —
+    // the leading space vanished.
+
+    #[test]
+    fn tag_with_leading_space_and_line_separator_round_trips() {
+        let entry = ChangelogEntry {
+            date: "2026-01-01".to_string(),
+            summary: "normal".to_string(),
+            nodes: vec![],
+            tags: vec![" \u{2028}".to_string()],
+            issues: vec![],
+            body: None,
+        };
+        let rendered = render(&entry);
+        let parsed = parse(&rendered).expect("parse should succeed");
+        assert_eq!(
+            parsed.tags, entry.tags,
+            "leading space before U+2028 was lost; rendered=\n{rendered}"
+        );
+    }
+
+    #[test]
+    fn summary_with_line_separator_and_nel_round_trips() {
+        let entry = ChangelogEntry {
+            date: "2026-01-01".to_string(),
+            summary: " \u{2028}\u{2029}\u{85} ".to_string(),
+            nodes: vec![],
+            tags: vec![],
+            issues: vec![],
+            body: None,
+        };
+        let rendered = render(&entry);
+        let parsed = parse(&rendered).expect("parse should succeed");
+        assert_eq!(parsed.summary, entry.summary, "rendered=\n{rendered}");
+    }
+
+    #[test]
+    fn tag_with_raw_control_char_does_not_break_parsing() {
+        // Before the fix, a raw (unescaped) C0 control character other than
+        // tab made serde_yaml_ng reject the whole frontmatter block with
+        // "control characters are not allowed" — not just a lossy round
+        // trip, an outright parse failure.
+        let entry = ChangelogEntry {
+            date: "2026-01-01".to_string(),
+            summary: "normal".to_string(),
+            nodes: vec![],
+            tags: vec!["a\u{1}b".to_string()],
+            issues: vec![],
+            body: None,
+        };
+        let rendered = render(&entry);
+        let parsed = parse(&rendered).expect("parse should succeed");
+        assert_eq!(parsed.tags, entry.tags, "rendered=\n{rendered}");
+    }
+
     #[test]
     fn backslash_in_tag_round_trips() {
         let entry = ChangelogEntry {
@@ -594,14 +710,19 @@ mod tests {
 
     // ── §5.3 YAML render/parse round-trip (proptest) ─────────────────────────
     //
-    // For arbitrary summary strings and tag lists (including backslashes, quotes,
-    // Unicode, and most control characters), render(entry) must produce output
-    // that parse() can read back to an identical ChangelogEntry.
+    // For arbitrary summary strings and tag lists — any `String` a caller can
+    // construct, no exclusions — render(entry) must produce output that
+    // parse() can read back to an identical ChangelogEntry.
     //
     // This test FAILS if the render function introduces a quoting bug — for
     // example, failing to escape a backslash or a double quote in summary/tags
     // would cause serde_yaml_ng to parse a different value back, breaking the
-    // round-trip assertion.
+    // round-trip assertion. It also caught (see
+    // `proptest-regressions/changelog/frontmatter.txt`) a subtler bug: raw
+    // Unicode line-break-equivalent characters (NEL, U+2028, U+2029) written
+    // unescaped into a double-quoted scalar are folded/eaten by YAML's flow
+    // scalar line-folding, silently dropping adjacent whitespace. Fixed by
+    // `escape_yaml_scalar` in the parent module.
 
     #[cfg(test)]
     mod prop_roundtrip {
@@ -609,22 +730,28 @@ mod tests {
 
         use super::super::{ChangelogEntry, parse, render};
 
-        // Strategy for a summary/tag string:
-        // Include backslashes, double quotes, Unicode, and most control chars,
-        // but exclude:
-        //   \x00 (null — YAML does not permit null bytes in scalar values)
-        //   \n, \r (newlines — would break the single-line YAML value format)
+        // Strategy for a summary/tag string: fully arbitrary Unicode text,
+        // no exclusions.
+        //
+        // `escape_yaml_scalar` (see `frontmatter.rs`) escapes every character
+        // that could otherwise break parsing (raw C0 control chars) or be
+        // silently reinterpreted by YAML's line-folding (NEL, U+2028, U+2029
+        // — the mechanism behind the `tags = [" \u{2028}"]` regression this
+        // test caught), so there is nothing left to exclude at this layer:
+        // any `String` a caller can construct must round-trip.
+        //
+        // Business-level rules (e.g. `validate_entry` rejecting a summary
+        // containing `\n`/`\r` because a changelog summary must be a single
+        // line) are enforced upstream of `render`/`parse` and are exercised
+        // separately in `changelog::validate`; they are not a reason to
+        // narrow this generator, which tests the frontmatter codec itself.
         fn summary_strategy() -> impl Strategy<Value = String> {
-            any::<String>().prop_filter("no null/newline/carriage-return bytes", |s| {
-                !s.chars().any(|c| c == '\0' || c == '\n' || c == '\r')
-            })
+            any::<String>()
         }
 
-        // Strategy for a tag: same restrictions.
+        // Strategy for a tag: same reasoning as `summary_strategy`.
         fn tag_strategy() -> impl Strategy<Value = String> {
-            any::<String>().prop_filter("no null/newline/carriage-return bytes", |s| {
-                !s.chars().any(|c| c == '\0' || c == '\n' || c == '\r')
-            })
+            any::<String>()
         }
 
         // Strategy for body text: allow newlines and `#` headers (the

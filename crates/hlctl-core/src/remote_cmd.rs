@@ -13,9 +13,17 @@
 //! runtime-owned `String` cannot be passed, so the classic "forgot to quote
 //! the last field" class of bugs is unrepresentable.
 //!
+//! The builder is not optional: every [`SshRunner`] method takes a
+//! `&RemoteCmd`, never a `&str`, so a `format!`-built command string cannot
+//! reach a remote shell at all — the mismatch is a compile error.  The one
+//! sanctioned unquoted path is [`operator_script`][RemoteCmd::operator_script],
+//! which is named so it can be grepped.
+//!
 //! [`validate_identifier`] provides a strict allowlist check for
 //! node/project/service/owner/group names, intended for use at config-parse
 //! time.
+//!
+//! [`SshRunner`]: crate::ssh::SshRunner
 
 use crate::error::SshError;
 use crate::ssh::shell_quote;
@@ -67,6 +75,40 @@ impl RemoteCmd {
         })
     }
 
+    /// Start a command with a literal, unquoted shell fragment.
+    ///
+    /// The `&'static str` bound is the same compile-time guarantee as
+    /// [`push_literal`][Self::push_literal]: only a string literal can open
+    /// the command.  Use it when the first token is shell syntax rather than
+    /// a program name — e.g. a subshell `(` or a `for`/`while` opener.
+    pub fn literal(fragment: &'static str) -> Self {
+        Self {
+            parts: vec![fragment.to_string()],
+        }
+    }
+
+    /// Wrap a whole operator-authored shell command **verbatim**, unquoted.
+    ///
+    /// This is the one deliberate escape hatch in this type, and it exists for
+    /// exactly one shape of input: a command the operator wrote in this
+    /// project's own configuration and intends the remote `sh -c` to
+    /// interpret as shell — `healthcheck.command` in a project's
+    /// `deploy.json`, for instance, which is a shell pipeline by design.
+    ///
+    /// It is **never** valid for a value that arrived from an MCP request, a
+    /// discovered object name, a compose label, or any other runtime input:
+    /// nothing here is quoted, so the caller owns the entire shell text and
+    /// every consequence of it.  Everything else builds through
+    /// [`new`][Self::new] + [`push_literal`][Self::push_literal] + [`arg`][Self::arg].
+    ///
+    /// Named rather than implicit so `grep operator_script` enumerates every
+    /// place in the workspace where unquoted text reaches a remote shell.
+    pub fn operator_script(script: &str) -> Self {
+        Self {
+            parts: vec![script.to_string()],
+        }
+    }
+
     /// Append a single shell-quoted argument.
     pub fn arg(mut self, arg: &str) -> Result<Self, SshError> {
         self.parts.push(shell_quote(arg)?);
@@ -96,6 +138,17 @@ impl RemoteCmd {
         self
     }
 
+    /// Append every token of `other` to this command.
+    ///
+    /// For composing a command out of a shared, separately-built fragment
+    /// without either half having to fall back to string formatting.  `other`
+    /// was itself built through this API, so its tokens are already quoted.
+    #[must_use]
+    pub fn append(mut self, other: RemoteCmd) -> Self {
+        self.parts.extend(other.parts);
+        self
+    }
+
     /// Prepend `cd <quoted_dir> &&` before the command parts built so far.
     ///
     /// `dir` is shell-quoted; returns `Err` if quoting fails.
@@ -105,9 +158,62 @@ impl RemoteCmd {
         Ok(self)
     }
 
+    /// Append one token assembled from a literal prefix, a shell-quoted
+    /// value, and a literal suffix, with **no separating spaces**.
+    ///
+    /// For the cases where shell punctuation has to abut a value —
+    /// `sleep 60;`, `--filter=name=web` — and a plain
+    /// [`push_literal`][Self::push_literal] / [`arg`][Self::arg] pair would
+    /// emit a space between them.  Both `prefix` and `suffix` carry the same
+    /// `&'static str` bound as `push_literal`, so only the middle is runtime
+    /// data and it is still shell-quoted.
+    pub fn arg_glued(
+        mut self,
+        prefix: &'static str,
+        value: &str,
+        suffix: &'static str,
+    ) -> Result<Self, SshError> {
+        let quoted = shell_quote(value)?;
+        self.parts.push(format!("{prefix}{quoted}{suffix}"));
+        Ok(self)
+    }
+
+    /// Append a caller-supplied **operand** (a value, never a flag).
+    ///
+    /// Identical to [`arg`][Self::arg] except that a value beginning with
+    /// `-` is rejected outright.  Quoting closes shell-metacharacter
+    /// injection but does nothing about *flag* injection: `rm 'x'` is safe,
+    /// `rm '-rf'` is not, because the target program parses the option after
+    /// the shell has finished.  Emit [`push_literal("--")`][Self::push_literal]
+    /// before the first operand wherever the target program honours it, and
+    /// use this method for every value that came from outside this codebase.
+    pub fn operand(self, value: &str) -> Result<Self, SshError> {
+        if value.starts_with('-') {
+            return Err(SshError::Quote(format!(
+                "invalid operand {value:?}: must not start with '-' (flag injection guard)"
+            )));
+        }
+        self.arg(value)
+    }
+
+    /// Render the command without consuming the builder.
+    ///
+    /// This is what [`SshRunner::run_remote`] sends to the remote `sh -c`.
+    ///
+    /// [`SshRunner::run_remote`]: crate::ssh::SshRunner::run_remote
+    pub fn to_command_string(&self) -> String {
+        self.parts.join(" ")
+    }
+
     /// Consume the builder and return the final shell command string.
     pub fn build(self) -> String {
         self.parts.join(" ")
+    }
+}
+
+impl std::fmt::Display for RemoteCmd {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.to_command_string())
     }
 }
 
@@ -382,6 +488,135 @@ mod tests {
             .unwrap()
             .build();
         assert_eq!(cmd, "true && 'echo hello'");
+    }
+
+    // -----------------------------------------------------------------------
+    // operand — flag-injection guard
+    // -----------------------------------------------------------------------
+
+    /// Quoting closes shell-metacharacter injection but does nothing about a
+    /// value the *target program* reads as an option, so an operand starting
+    /// with `-` is refused at construction.
+    #[test]
+    fn operand_rejects_leading_dash() {
+        for hostile in ["-rf", "--force", "--rmi=all", "-"] {
+            let result = RemoteCmd::new("rm").unwrap().operand(hostile);
+            assert!(
+                result.is_err(),
+                "operand {hostile:?} must be rejected as a flag"
+            );
+            match result.err().unwrap() {
+                SshError::Quote(msg) => assert!(
+                    msg.contains("flag injection"),
+                    "error should name the guard; got: {msg:?}"
+                ),
+                other => panic!("expected SshError::Quote; got: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn operand_accepts_ordinary_values_and_quotes_them() {
+        let cmd = RemoteCmd::new("cat")
+            .unwrap()
+            .operand("/srv/my app/compose.yml")
+            .unwrap()
+            .build();
+        assert_eq!(cmd, "cat '/srv/my app/compose.yml'");
+    }
+
+    /// A dash anywhere but the front is a legitimate part of a name.
+    #[test]
+    fn operand_accepts_internal_dash() {
+        let cmd = RemoteCmd::new("docker")
+            .unwrap()
+            .push_literal("inspect")
+            .operand("myapp-web-1")
+            .unwrap()
+            .build();
+        assert_eq!(cmd, "docker inspect myapp-web-1");
+    }
+
+    /// A `--` separator plus `operand` is the documented pair: the separator
+    /// ends the program's option parsing, the guard stops the value ever
+    /// looking like an option in the first place.
+    #[test]
+    fn operand_after_double_dash_separator() {
+        let cmd = RemoteCmd::new("rm")
+            .unwrap()
+            .push_literal("-f")
+            .push_literal("--")
+            .operand("/tmp/some file")
+            .unwrap()
+            .build();
+        assert_eq!(cmd, "rm -f -- '/tmp/some file'");
+    }
+
+    // -----------------------------------------------------------------------
+    // literal / append / arg_glued / to_command_string
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn literal_opens_a_command_with_shell_syntax() {
+        let cmd = RemoteCmd::literal("( echo").arg("hi").unwrap().build();
+        assert_eq!(cmd, "( echo hi");
+    }
+
+    #[test]
+    fn arg_glued_abuts_prefix_and_suffix_without_spaces() {
+        let cmd = RemoteCmd::literal("while true; do sleep")
+            .arg_glued("", "60", ";")
+            .unwrap()
+            .push_literal("done")
+            .build();
+        assert_eq!(cmd, "while true; do sleep 60; done");
+    }
+
+    #[test]
+    fn arg_glued_still_quotes_the_value() {
+        let cmd = RemoteCmd::new("zfs")
+            .unwrap()
+            .push_literal("create -o")
+            .arg_glued("mountpoint=", "/srv/my app", "")
+            .unwrap()
+            .build();
+        assert_eq!(cmd, "zfs create -o mountpoint='/srv/my app'");
+    }
+
+    #[test]
+    fn append_concatenates_two_builders() {
+        let tail = RemoteCmd::literal("-f").arg("compose.yml").unwrap();
+        let cmd = RemoteCmd::new("docker")
+            .unwrap()
+            .push_literal("compose")
+            .append(tail)
+            .push_literal("up -d")
+            .build();
+        assert_eq!(cmd, "docker compose -f compose.yml up -d");
+    }
+
+    /// `to_command_string` must render exactly what `build` would, without
+    /// consuming the builder — `SshRunner` calls it on a `&RemoteCmd`.
+    #[test]
+    fn to_command_string_matches_build() {
+        let cmd = RemoteCmd::new("docker")
+            .unwrap()
+            .push_literal("logs --tail")
+            .arg("50")
+            .unwrap()
+            .arg("web 1")
+            .unwrap();
+        let rendered = cmd.to_command_string();
+        assert_eq!(rendered, cmd.to_string());
+        assert_eq!(rendered, cmd.build());
+    }
+
+    /// The escape hatch is verbatim by design; the test pins that so a future
+    /// change to it is a deliberate one.
+    #[test]
+    fn operator_script_is_verbatim() {
+        let script = "curl -fsS localhost:8080/health | grep -q ok";
+        assert_eq!(RemoteCmd::operator_script(script).build(), script);
     }
 
     // -----------------------------------------------------------------------

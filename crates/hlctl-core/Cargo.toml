@@ -23,6 +23,7 @@ openssh       = { workspace = true }
 sha2          = { workspace = true }
 hex           = { workspace = true }
 rumdl         = { workspace = true }
+colored       = "2"
 
 [dev-dependencies]
 hlctl-test-harness = { path = "../hlctl-test-harness" }

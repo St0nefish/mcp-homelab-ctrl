@@ -131,10 +131,10 @@ impl Drop for SpawnOnDrop {
         let user = self.user.clone();
         let name = self.container_name.clone();
         handle.spawn(async move {
-            let Ok(quoted) = shlex::try_quote(&name) else {
+            let Ok(cmd) = RemoteCmd::new("docker").and_then(|c| c.push_literal("rm -f").arg(&name))
+            else {
                 return;
             };
-            let cmd = format!("docker rm -f {quoted}");
             let _ = runner.run_remote(&host, &user, &cmd).await;
         });
     }
@@ -171,14 +171,15 @@ impl SidecarHealthcheckRunner {
     /// Logs a warning on failure but NEVER returns an error so that cleanup
     /// failures never mask the probe result.
     async fn cleanup_sidecar(&self, container_name: &str) {
-        let Ok(quoted) = shlex::try_quote(container_name) else {
+        let Ok(cmd) =
+            RemoteCmd::new("docker").and_then(|c| c.push_literal("rm -f").arg(container_name))
+        else {
             output::log_warn(&format!(
                 "SidecarHealthcheck: cannot clean up sidecar {container_name} \
                  (name contains unquotable characters)"
             ));
             return;
         };
-        let cmd = format!("docker rm -f {quoted}");
         if let Err(e) = self.runner.run_remote(&self.host, &self.user, &cmd).await {
             output::log_warn(&format!(
                 "Failed to remove sidecar container {container_name}: {e}"
@@ -217,7 +218,10 @@ impl SidecarHealthcheckRunner {
             .push_literal("sh -c")
             .arg(&self.config.command)?;
 
-        let remote_cmd: String = cmd_builder.build();
+        let remote_cmd = cmd_builder;
+        // Rendered once for the failure-evidence payload; the builder itself is
+        // what actually reaches the wire.
+        let remote_cmd_text = remote_cmd.to_command_string();
 
         let mut last_error = String::new();
         let mut last_probe_out: Option<String> = None;
@@ -232,7 +236,7 @@ impl SidecarHealthcheckRunner {
                     &last_error,
                 );
                 let evidence = build_probe_evidence(
-                    &remote_cmd,
+                    &remote_cmd_text,
                     last_probe_out.as_deref(),
                     last_probe_err.as_deref(),
                     last_probe_code,
@@ -271,7 +275,7 @@ impl SidecarHealthcheckRunner {
                         &last_error,
                     );
                     let evidence = build_probe_evidence(
-                        &remote_cmd,
+                        &remote_cmd_text,
                         last_probe_out.as_deref(),
                         last_probe_err.as_deref(),
                         last_probe_code,
@@ -340,7 +344,7 @@ impl SidecarHealthcheckRunner {
                 &last_error,
             );
             let evidence = build_probe_evidence(
-                &remote_cmd,
+                &remote_cmd_text,
                 last_probe_out.as_deref(),
                 last_probe_err.as_deref(),
                 last_probe_code,
@@ -356,7 +360,7 @@ impl SidecarHealthcheckRunner {
 
         let duration = start.elapsed().as_secs_f64();
         let evidence = build_probe_evidence(
-            &remote_cmd,
+            &remote_cmd_text,
             last_probe_out.as_deref(),
             last_probe_err.as_deref(),
             last_probe_code,
@@ -1164,7 +1168,7 @@ mod tests {
                 &self,
                 _host: &str,
                 _user: &str,
-                _command: &str,
+                _command: &RemoteCmd,
             ) -> std::result::Result<SshOutput, SshError> {
                 // Sleep for 1 hour — should be cancelled by the per-probe timeout.
                 tokio::time::sleep(Duration::from_secs(3600)).await;

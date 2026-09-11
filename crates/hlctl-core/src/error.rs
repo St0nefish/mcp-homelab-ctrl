@@ -75,6 +75,23 @@ pub enum HlError {
     Config(String),
     #[error("compose: {0}")]
     Compose(String),
+    /// Filesystem-layer error (`hlctl_core::fs`), flattened to its display
+    /// text — this is the edge where an `FsError` becomes prose.
+    ///
+    /// `From<FsError>` re-classifies transport failures via the same
+    /// `SshError` -> `HlError` path as everything else (see
+    /// `From<SshError> for HlError` below) rather than routing them through
+    /// this variant, so a filesystem-layer connection/timeout failure still
+    /// reports as `unreachable` — whether it arrived bare (`FsError::Ssh`) or
+    /// wrapped in a contextual variant (`FsError::ZfsOp`/`BtrfsOp`).
+    ///
+    /// The text stored here is the `FsError`'s own `Display`, which for the
+    /// contextual variants is `ZFS: {context}: {source}` and for the `Multi`
+    /// ones is the summary plus one line per failed item. So the whole chain
+    /// — context *and* cause — reaches the operator, not just the outermost
+    /// message.
+    #[error("fs: {0}")]
+    Fs(String),
 }
 
 /// Classify an [`SshError`] on its way into [`HlError`].
@@ -101,6 +118,60 @@ impl From<SshError> for HlError {
                 message: "remote command timed out".to_string(),
             },
             other => HlError::Ssh(other),
+        }
+    }
+}
+
+/// Classify a [`crate::fs::error::FsError`] on its way into [`HlError`].
+///
+/// Classification follows the *cause*, never the wrapper, so adding context to
+/// a failure never costs a caller the `unreachable` code:
+///
+/// - `FsError::Ssh` — a bare transport failure — is routed through
+///   `From<SshError> for HlError` above, so a filesystem-layer connection or
+///   timeout failure classifies as [`HlError::Unreachable`].
+/// - `FsError::ZfsOp` / `FsError::BtrfsOp` carry a context *and* an
+///   `SshError` cause. A nested `Connection`/`Timeout` classifies as
+///   [`HlError::Unreachable`] exactly like the bare form, with the context
+///   prefixed onto the message so neither half is lost — the failure this
+///   guards against is an operator reading "failed to create dataset
+///   tank/app" with no "connection refused", or an agent reading
+///   "connection refused" with no idea which dataset.
+/// - Everything else becomes [`HlError::Fs`], whose display text is the
+///   `FsError`'s own and therefore already contains context *and* cause for
+///   the contextual variants (`ZFS: {context}: {source}`) and every per-item
+///   cause for the `Multi` ones. `HlError::Ssh` is deliberately *not* used for
+///   a contextual non-transport cause: it would keep the `SshError` variant
+///   but throw the context away, which is the substitution the rule forbids.
+impl From<crate::fs::error::FsError> for HlError {
+    fn from(e: crate::fs::error::FsError) -> Self {
+        use crate::fs::error::FsError;
+
+        // Decided on a borrow first: the `ZFS:`/`Btrfs:` label lives in the
+        // variant, so destructuring before knowing the answer would lose it.
+        let reached_nobody = match &e {
+            FsError::ZfsOp { context, source } | FsError::BtrfsOp { context, source } => {
+                match source {
+                    SshError::Connection { node, message } => Some(HlError::Unreachable {
+                        node: node.clone(),
+                        message: format!("{context}: {message}"),
+                    }),
+                    SshError::Timeout { node } => Some(HlError::Unreachable {
+                        node: node.clone(),
+                        message: format!("{context}: remote command timed out"),
+                    }),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        if let Some(unreachable) = reached_nobody {
+            return unreachable;
+        }
+
+        match e {
+            FsError::Ssh(ssh) => ssh.into(),
+            other => HlError::Fs(other.to_string()),
         }
     }
 }
@@ -302,5 +373,184 @@ mod tests {
         let ssh = SshError::Quote("bad char".into());
         let hl: HlError = ssh.into();
         assert!(hl.to_string().contains("ssh:"), "got: {hl}");
+    }
+
+    #[test]
+    fn fs_display_contains_code() {
+        let e = HlError::Fs("ZFS: pool tank not found".into());
+        assert!(e.to_string().contains("fs:"), "got: {e}");
+        assert!(e.to_string().contains("pool tank not found"), "got: {e}");
+    }
+
+    #[test]
+    fn fs_error_zfs_flattens_to_fs_variant() {
+        let hl: HlError = crate::fs::error::FsError::Zfs("boom".into()).into();
+        match &hl {
+            HlError::Fs(msg) => assert_eq!(msg, "ZFS: boom"),
+            other => panic!("expected HlError::Fs; got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn fs_error_ssh_connection_preserves_unreachable_classification() {
+        // A filesystem-layer SSH connection failure must classify exactly
+        // like a bare SshError::Connection — HlError::Unreachable, not
+        // HlError::Fs — so downstream `unreachable` handling still applies.
+        let fs_err = crate::fs::error::FsError::Ssh(SshError::Connection {
+            node: "charlie".into(),
+            message: "refused".into(),
+        });
+        let hl: HlError = fs_err.into();
+        match &hl {
+            HlError::Unreachable { node, message } => {
+                assert_eq!(node, "charlie");
+                assert_eq!(message, "refused");
+            }
+            other => panic!("expected HlError::Unreachable; got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn fs_error_ssh_remote_exit_stays_ssh_not_fs() {
+        let fs_err = crate::fs::error::FsError::Ssh(SshError::RemoteExit {
+            node: "charlie".into(),
+            code: 1,
+            stderr: "denied".into(),
+        });
+        let hl: HlError = fs_err.into();
+        assert!(
+            matches!(hl, HlError::Ssh(SshError::RemoteExit { .. })),
+            "got: {hl:?}"
+        );
+    }
+
+    // ---- contextual FsError variants classify on their *cause* -------------
+    //
+    // These are the tests the whole `ZfsOp`/`BtrfsOp` shape exists for. A bare
+    // `FsError::Ssh(Connection)` classifying as `unreachable` was already
+    // covered above; what regressed repeatedly was the *wrapped* case, where a
+    // caller added "which dataset" and the node-was-never-reached signal went
+    // out with the typed error.
+
+    #[test]
+    fn fs_error_zfs_op_connection_still_classifies_as_unreachable() {
+        let fs_err = crate::fs::error::FsError::zfs_op(
+            "Failed to create dataset tank/app",
+            SshError::Connection {
+                node: "charlie".into(),
+                message: "connection refused".into(),
+            },
+        );
+        let hl: HlError = fs_err.into();
+        match &hl {
+            HlError::Unreachable { node, message } => {
+                assert_eq!(node, "charlie");
+                // Context *and* cause: an operator told only "failed to create
+                // dataset tank/app" is worse off than before this change.
+                assert!(
+                    message.contains("Failed to create dataset tank/app"),
+                    "the added context must survive: {message}"
+                );
+                assert!(
+                    message.contains("connection refused"),
+                    "the cause must survive: {message}"
+                );
+            }
+            other => panic!("expected HlError::Unreachable; got: {other:?}"),
+        }
+        assert!(hl.to_string().contains("unreachable"), "got: {hl}");
+    }
+
+    #[test]
+    fn fs_error_btrfs_op_timeout_still_classifies_as_unreachable() {
+        let fs_err = crate::fs::error::FsError::btrfs_op(
+            "Failed to create subvolume /data/app",
+            SshError::Timeout {
+                node: "alpha".into(),
+            },
+        );
+        let hl: HlError = fs_err.into();
+        match &hl {
+            HlError::Unreachable { node, message } => {
+                assert_eq!(node, "alpha");
+                assert!(
+                    message.contains("Failed to create subvolume /data/app"),
+                    "the added context must survive: {message}"
+                );
+                assert!(
+                    message.contains("timed out"),
+                    "the cause must survive: {message}"
+                );
+            }
+            other => panic!("expected HlError::Unreachable; got: {other:?}"),
+        }
+    }
+
+    /// A command that *ran* and failed is not an unreachable node — and the
+    /// flattened message must still carry both halves.
+    #[test]
+    fn fs_error_zfs_op_remote_exit_is_not_unreachable_and_keeps_both_halves() {
+        let fs_err = crate::fs::error::FsError::zfs_op(
+            "Failed to create dataset tank/app",
+            SshError::RemoteExit {
+                node: "charlie".into(),
+                code: 1,
+                stderr: "permission denied".into(),
+            },
+        );
+        let hl: HlError = fs_err.into();
+        match &hl {
+            HlError::Fs(msg) => {
+                assert!(
+                    msg.contains("Failed to create dataset tank/app"),
+                    "context lost: {msg}"
+                );
+                assert!(msg.contains("permission denied"), "cause lost: {msg}");
+            }
+            other => panic!("expected HlError::Fs; got: {other:?}"),
+        }
+        assert!(
+            !hl.to_string().contains("unreachable"),
+            "a failed remote command must not be reported as unreachable; got: {hl}"
+        );
+    }
+
+    /// The `Multi` variants have one cause per item, so they do not classify
+    /// to a single node — but every item's context and cause must reach the
+    /// rendered message.
+    #[test]
+    fn fs_error_multi_flattens_with_every_item_intact() {
+        use crate::fs::error::{FsError, FsFailure};
+
+        let fs_err = FsError::ZfsMulti {
+            summary: "snapshot cleanup: 2 destroy(s) failed (deleted 0 successfully)".into(),
+            failures: vec![
+                FsFailure::new(
+                    "destroy snapshot pool/a@deploy-x",
+                    SshError::RemoteExit {
+                        node: "charlie".into(),
+                        code: 1,
+                        stderr: "dataset is busy".into(),
+                    },
+                ),
+                FsFailure::new(
+                    "destroy snapshot pool/b@deploy-y",
+                    SshError::Connection {
+                        node: "charlie".into(),
+                        message: "connection refused".into(),
+                    },
+                ),
+            ],
+        };
+        let hl: HlError = fs_err.into();
+        match &hl {
+            HlError::Fs(msg) => {
+                assert!(msg.contains("pool/a@deploy-x"), "item 1 lost: {msg}");
+                assert!(msg.contains("dataset is busy"), "cause 1 lost: {msg}");
+                assert!(msg.contains("pool/b@deploy-y"), "item 2 lost: {msg}");
+                assert!(msg.contains("connection refused"), "cause 2 lost: {msg}");
+            }
+            other => panic!("expected HlError::Fs; got: {other:?}"),
+        }
     }
 }

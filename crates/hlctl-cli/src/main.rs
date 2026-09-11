@@ -28,6 +28,7 @@ use hlctl_core::changelog::{
 use hlctl_core::compose_read::{ComposeTarget as CoreComposeTarget, compose_read};
 use hlctl_core::config::Config;
 use hlctl_core::discovery;
+use hlctl_core::fs::report::build_storage_report;
 use hlctl_core::git::GitRepo;
 use hlctl_core::inventory::Inventory;
 use hlctl_core::logs::logs;
@@ -143,6 +144,17 @@ enum Cmd {
         /// Extract line range A-B (inclusive, 1-indexed). Format: "A-B".
         #[arg(long, group = "target")]
         lines: Option<String>,
+    },
+
+    /// Show live pool and dataset/subvolume usage per node (read-only).
+    Storage {
+        /// Limit to a single node.
+        #[arg(long)]
+        node: Option<String>,
+        /// Dataset/subvolume enumeration depth (ZFS only — btrfs
+        /// `list_subvolumes` is always direct-children-only).
+        #[arg(long, default_value = "1")]
+        depth: u32,
     },
 
     /// Changelog operations.
@@ -342,6 +354,22 @@ async fn main() -> Result<()> {
             let target = build_compose_target(service_block, network, volume, block, lines)?;
             let result =
                 compose_read(&runner, &inv, &cfg, &service, node.as_deref(), target).await?;
+            emit(out, &result);
+        }
+
+        Cmd::Storage { node, depth } => {
+            // build_storage_report constructs ZfsManager/BtrfsManager per
+            // node, which store `Arc<dyn SshRunner>` long-term — a fresh
+            // Arc-wrapped runner, same as the Compose arm below.
+            let runner = Arc::new(OpenSshRunner::new(SessionPool::new(cfg.ssh_opts())));
+            let result = build_storage_report(
+                runner as Arc<dyn hlctl_core::ssh::SshRunner>,
+                &inv,
+                &cfg,
+                node.as_deref(),
+                depth,
+            )
+            .await?;
             emit(out, &result);
         }
 
@@ -794,6 +822,31 @@ fn print_table_value(v: &serde_json::Value) {
     print!("{}", format_table_value(v));
 }
 
+/// Append a `(N <noun>s hidden by filesystem rules)` line when `value`'s
+/// `key` is a non-zero count.
+///
+/// `Operation::Enumerate` hides a guard-denied entry and **counts** it, so a
+/// listing that omitted something has to say so — otherwise `hlctl storage`
+/// renders a partial listing that looks complete. A zero count adds nothing
+/// and is not printed, and the identities are never available here to print:
+/// the wire format carries a count and nothing else, by design.
+fn write_hidden_note(
+    out: &mut String,
+    value: &serde_json::Value,
+    key: &str,
+    indent: usize,
+    noun: &str,
+) {
+    use std::fmt::Write as FmtWrite;
+    let n = value.get(key).and_then(|h| h.as_u64()).unwrap_or(0);
+    if n == 0 {
+        return;
+    }
+    let plural = if n == 1 { "" } else { "s" };
+    let pad = " ".repeat(indent);
+    let _ = writeln!(out, "{pad}({n} {noun}{plural} hidden by filesystem rules)");
+}
+
 /// Format a JSON value as a human-readable table string.
 ///
 /// This is the testable core of the table rendering logic. `print_table_value`
@@ -802,6 +855,125 @@ fn print_table_value(v: &serde_json::Value) {
 fn format_table_value(v: &serde_json::Value) -> String {
     use std::fmt::Write as FmtWrite;
     let mut out = String::new();
+
+    // StorageReport — keyed `volumes`, deliberately distinct from `nodes` so
+    // it can never be mistaken for NodesResult/StatusResult below (see the
+    // module-level warning on `hlctl_core::fs::report`).
+    if let Some(volumes) = v.get("volumes").and_then(|n| n.as_array()) {
+        if volumes.is_empty() {
+            out.push_str("(no volumes found)\n");
+            return out;
+        }
+        for nv in volumes {
+            let node = str_field(nv, "node");
+            let status = str_field(nv, "status");
+            let _ = writeln!(out, "{node}");
+            match status {
+                "zfs" => {
+                    let pools = nv
+                        .get("pools")
+                        .and_then(|p| p.as_array())
+                        .map(|a| a.as_slice())
+                        .unwrap_or(&[]);
+                    for pool in pools {
+                        let name = str_field(pool, "name");
+                        let size = pool.get("size").and_then(|s| s.as_u64()).unwrap_or(0);
+                        let cap = pool
+                            .get("capacity")
+                            .and_then(|c| c.as_u64())
+                            .map(|c| format!("{c}% used"))
+                            .unwrap_or_else(|| "-".to_string());
+                        let _ = writeln!(out, "  {name:<10}{:>8}   {cap}", human_bytes(size));
+                        let datasets = pool
+                            .get("datasets")
+                            .and_then(|d| d.as_array())
+                            .map(|a| a.as_slice())
+                            .unwrap_or(&[]);
+                        for ds in datasets {
+                            let dname = str_field(ds, "name");
+                            let mp = str_field(ds, "mountpoint");
+                            let _ = writeln!(out, "    {dname:<24} {mp}");
+                        }
+                        write_hidden_note(&mut out, pool, "hidden_datasets", 4, "dataset");
+                    }
+                    write_hidden_note(&mut out, nv, "hidden_pools", 2, "pool");
+                }
+                "btrfs" => {
+                    match nv.get("mount").filter(|m| !m.is_null()) {
+                        Some(mount) => {
+                            let mount_path = str_field(mount, "mount");
+                            let size = mount.get("device_size").and_then(|s| s.as_u64());
+                            let used = mount.get("used").and_then(|s| s.as_u64());
+                            let pct = match (used, size) {
+                                (Some(u), Some(s)) if s > 0 => {
+                                    format!("{}% used", u.saturating_mul(100) / s)
+                                }
+                                _ => "-".to_string(),
+                            };
+                            let size_str = size.map(human_bytes).unwrap_or_else(|| "-".to_string());
+                            let _ = writeln!(out, "  {mount_path:<10}{size_str:>8}   {pct}");
+                            let subvols = mount
+                                .get("subvolumes")
+                                .and_then(|s| s.as_array())
+                                .map(|a| a.as_slice())
+                                .unwrap_or(&[]);
+                            for sv in subvols {
+                                let path = str_field(sv, "path");
+                                // btrfs cannot report per-subvolume used/avail
+                                // without qgroups: render `-`, never `0`.
+                                let used = sv
+                                    .get("used")
+                                    .and_then(|u| u.as_u64())
+                                    .map(|u| u.to_string())
+                                    .unwrap_or_else(|| "-".to_string());
+                                let _ = writeln!(out, "    {path:<24} {used}");
+                            }
+                            write_hidden_note(&mut out, mount, "hidden_subvolumes", 4, "subvolume");
+                        }
+                        None => {
+                            let filesystems = nv
+                                .get("filesystems")
+                                .and_then(|f| f.as_array())
+                                .map(|a| a.as_slice())
+                                .unwrap_or(&[]);
+                            for fs in filesystems {
+                                let uuid = str_field(fs, "uuid");
+                                let label = fs.get("label").and_then(|l| l.as_str()).unwrap_or("-");
+                                // A `Total devices ... FS bytes used ...` line
+                                // this parser could not read yields `null`,
+                                // not `0` — render it as `-`, exactly like the
+                                // per-subvolume `used` above, rather than
+                                // printing a fabricated `0 B`.
+                                let used = fs
+                                    .get("fs_bytes_used")
+                                    .and_then(|u| u.as_u64())
+                                    .map(human_bytes)
+                                    .unwrap_or_else(|| "-".to_string());
+                                // Same contract for the device total: a
+                                // `devid` row `btrfs filesystem show` printed
+                                // in a shape the parser could not read is
+                                // dropped, so the sum over what survived is
+                                // `null` rather than a partial figure dressed
+                                // up as the filesystem's size.
+                                let size = fs
+                                    .get("device_size_total")
+                                    .and_then(|s| s.as_u64())
+                                    .map(human_bytes)
+                                    .unwrap_or_else(|| "-".to_string());
+                                let _ = writeln!(out, "  {label} ({uuid})  {used} used of {size}");
+                            }
+                        }
+                    }
+                }
+                "error" => {
+                    let msg = str_field(nv, "message");
+                    let _ = writeln!(out, "  ERROR: {msg}");
+                }
+                _ => {}
+            }
+        }
+        return out;
+    }
 
     // nodes result
     if let Some(nodes) = v.get("nodes").and_then(|n| n.as_array()) {
@@ -954,6 +1126,28 @@ fn str_field<'a>(v: &'a serde_json::Value, key: &str) -> &'a str {
     v.get(key).and_then(|f| f.as_str()).unwrap_or("")
 }
 
+/// Humanise a raw byte count for table display (base-1024, 3 significant
+/// figures — e.g. `3.36T`, `81.8T`). JSON output always keeps the exact
+/// integer; this is a table-rendering convenience only.
+fn human_bytes(n: u64) -> String {
+    const UNITS: [&str; 7] = ["B", "K", "M", "G", "T", "P", "E"];
+    let mut value = n as f64;
+    let mut unit = 0usize;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    let decimals = if unit == 0 || value >= 100.0 {
+        0
+    } else if value >= 10.0 {
+        1
+    } else {
+        2
+    };
+    let suffix = UNITS[unit];
+    format!("{value:.decimals$}{suffix}")
+}
+
 // ---------------------------------------------------------------------------
 // Unit tests
 // ---------------------------------------------------------------------------
@@ -1056,6 +1250,88 @@ mod tests {
             tui_failed,
             "CT-1: TUI io::Error must set tui_failed=true to contribute to exit code"
         );
+    }
+
+    // ── Error rendering: the CLI is an edge, and prints the whole chain ──────
+    //
+    // `CLAUDE.md`'s *Errors Keep Their Structure* names this renderer and the
+    // MCP error envelope as the only two places a typed error may become text.
+    // `main` returns `anyhow::Result`, so a propagated error is printed via
+    // anyhow's `Debug` — the message plus its `Caused by:` chain. These tests
+    // pin that a filesystem failure arrives here with *both* halves: which
+    // dataset the command concerned and why the node refused it. An operator
+    // shown "failed to create dataset tank/app" with no "connection refused"
+    // is worse off than before the structured variants existed.
+
+    /// A contextual `FsError` reaching `main` via `?` renders context *and*
+    /// cause, whether the reader looks at the message or the chain.
+    #[test]
+    fn fs_error_reaches_the_cli_with_context_and_cause() {
+        use hlctl_core::fs::error::FsError;
+
+        let fs_err = FsError::zfs_op(
+            "Failed to create dataset tank/app",
+            hlctl_core::error::SshError::Connection {
+                node: "charlie".into(),
+                message: "connection refused".into(),
+            },
+        );
+        // The same two hops a CLI command takes: FsError -> HlError -> anyhow.
+        let hl: hlctl_core::error::HlError = fs_err.into();
+        let rendered = format!("{:?}", anyhow::Error::new(hl));
+
+        assert!(
+            rendered.contains("Failed to create dataset tank/app"),
+            "the context must reach the operator: {rendered}"
+        );
+        assert!(
+            rendered.contains("connection refused"),
+            "the cause must reach the operator: {rendered}"
+        );
+        // A node that was never reached is still reported as such.
+        assert!(
+            rendered.contains("unreachable"),
+            "classification must survive the added context: {rendered}"
+        );
+    }
+
+    /// A multi-item failure renders one line per failed item, each naming what
+    /// it concerned and why — not a count the operator has to go look up.
+    #[test]
+    fn fs_multi_error_reaches_the_cli_with_every_item() {
+        use hlctl_core::fs::error::{FsError, FsFailure};
+
+        let fs_err = FsError::ZfsMulti {
+            summary: "snapshot cleanup: 2 destroy(s) failed (deleted 1 successfully)".into(),
+            failures: vec![
+                FsFailure::new(
+                    "destroy snapshot pool/a@deploy-x",
+                    hlctl_core::error::SshError::RemoteExit {
+                        node: "charlie".into(),
+                        code: 1,
+                        stderr: "dataset is busy".into(),
+                    },
+                ),
+                FsFailure::new(
+                    "destroy snapshot pool/b@deploy-y",
+                    hlctl_core::error::SshError::Signaled {
+                        node: "charlie".into(),
+                    },
+                ),
+            ],
+        };
+        let hl: hlctl_core::error::HlError = fs_err.into();
+        let rendered = format!("{:?}", anyhow::Error::new(hl));
+
+        for expected in [
+            "pool/a@deploy-x",
+            "dataset is busy",
+            "pool/b@deploy-y",
+            "signaled",
+            "deleted 1 successfully",
+        ] {
+            assert!(rendered.contains(expected), "{expected} lost: {rendered}");
+        }
     }
 
     // ── TG-3: format_table_value unit tests ───────────────────────────────────
@@ -1307,6 +1583,380 @@ mod tests {
             rendered.contains("nginx"),
             "expected YAML content: {rendered:?}"
         );
+    }
+
+    // ── StorageReport table rendering ──────────────────────────────────────────
+
+    /// CRITICAL regression: a `hlctl storage` result must never render through
+    /// the StatusResult branch (`v.get("nodes")` + first element's
+    /// `reachable` field). `StorageReport` is keyed `volumes`, not `nodes`,
+    /// specifically so it cannot match that dispatch arm — this constructs
+    /// the real serialized shape (an unreachable-style error entry included)
+    /// and asserts none of the StatusResult-only markers ("UNREACHABLE",
+    /// "no containers") ever appear, while storage-specific content does.
+    #[test]
+    fn storage_result_does_not_render_through_status_result_branch() {
+        let v = serde_json::json!({
+            "volumes": [
+                {
+                    "node": "charlie",
+                    "backend": "zfs",
+                    "status": "zfs",
+                    "pools": [
+                        {
+                            "name": "fast",
+                            "size": 3_690_987_541_708u64,
+                            "alloc": 369_098_754_170u64,
+                            "free": 3_321_888_787_538u64,
+                            "capacity": 10,
+                            "health": "ONLINE",
+                            "datasets": [
+                                {
+                                    "name": "fast/docker",
+                                    "used": 123,
+                                    "avail": 456,
+                                    "mountpoint": "/fast/docker"
+                                }
+                            ]
+                        }
+                    ]
+                },
+                {
+                    "node": "bad",
+                    "backend": "zfs",
+                    "status": "error",
+                    "message": "unreachable: bad: connection refused"
+                }
+            ]
+        });
+
+        // Sanity check on the fixture itself: this is genuinely a
+        // `nodes`-free shape, which is *why* the collision is structurally
+        // impossible, not just avoided by luck.
+        assert!(
+            v.get("nodes").is_none(),
+            "fixture must have no top-level 'nodes' key"
+        );
+
+        let rendered = format_table_value(&v);
+
+        // Must not carry any StatusResult-branch marker text.
+        assert!(
+            !rendered.contains("UNREACHABLE"),
+            "storage output must not render via the StatusResult branch: {rendered:?}"
+        );
+        assert!(
+            !rendered.contains("no containers"),
+            "storage output must not render via the StatusResult branch: {rendered:?}"
+        );
+
+        // Must render its own, storage-specific content instead.
+        assert!(
+            rendered.contains("charlie"),
+            "expected node name in output: {rendered:?}"
+        );
+        assert!(
+            rendered.contains("fast"),
+            "expected pool name in output: {rendered:?}"
+        );
+        assert!(
+            rendered.contains("fast/docker"),
+            "expected dataset name in output: {rendered:?}"
+        );
+        assert!(
+            rendered.contains("10% used"),
+            "expected humanised capacity in output: {rendered:?}"
+        );
+        assert!(
+            rendered.contains("ERROR"),
+            "expected the per-node error entry to render: {rendered:?}"
+        );
+        assert!(
+            rendered.contains("connection refused"),
+            "expected the per-node error message in output: {rendered:?}"
+        );
+    }
+
+    /// btrfs with a known mount: usage row plus subvolumes, `-` for the
+    /// unavailable per-subvolume used/avail (never `0`).
+    #[test]
+    fn storage_result_renders_btrfs_mount_and_subvolumes() {
+        let v = serde_json::json!({
+            "volumes": [
+                {
+                    "node": "desk",
+                    "backend": "btrfs",
+                    "status": "btrfs",
+                    "filesystems": [
+                        {
+                            "label": "mypool",
+                            "uuid": "1a2b3c4d-5678-90ab-cdef-1234567890ab",
+                            "total_devices": 1,
+                            "fs_bytes_used": 5_368_709_120u64,
+                            "device_size_total": 10_737_418_240u64
+                        }
+                    ],
+                    "mount": {
+                        "mount": "/mnt/data",
+                        "device_size": 10_737_418_240u64,
+                        "used": 5_368_709_120u64,
+                        "free_estimated": 4_294_967_296u64,
+                        "subvolumes": [
+                            {"id": 258, "path": "docker", "used": null, "avail": null}
+                        ],
+                        "hidden_subvolumes": 0
+                    }
+                }
+            ]
+        });
+        let rendered = format_table_value(&v);
+        assert!(
+            rendered.contains("/mnt/data"),
+            "expected mount path in output: {rendered:?}"
+        );
+        assert!(
+            rendered.contains("50% used"),
+            "expected computed usage percentage: {rendered:?}"
+        );
+        assert!(
+            rendered.contains("docker"),
+            "expected subvolume path in output: {rendered:?}"
+        );
+        // Never faked as 0 — btrfs cannot report per-subvolume used/avail
+        // without qgroups.
+        let subvol_line = rendered
+            .lines()
+            .find(|l| l.trim_start().starts_with("docker"))
+            .expect("subvolume line present");
+        assert!(
+            subvol_line.trim_end().ends_with('-'),
+            "expected '-' for unavailable per-subvolume used, got: {subvol_line:?}"
+        );
+    }
+
+    /// btrfs with no known mount (no `docker_root`): falls back to the raw
+    /// `filesystem_show` listing.
+    #[test]
+    fn storage_result_renders_btrfs_filesystems_without_mount() {
+        let v = serde_json::json!({
+            "volumes": [
+                {
+                    "node": "desk",
+                    "backend": "btrfs",
+                    "status": "btrfs",
+                    "filesystems": [
+                        {
+                            "label": null,
+                            "uuid": "deadbeef-0000-1111-2222-333344445555",
+                            "total_devices": 1,
+                            "fs_bytes_used": 1024,
+                            "device_size_total": 2048
+                        }
+                    ],
+                    "mount": null
+                }
+            ]
+        });
+        let rendered = format_table_value(&v);
+        assert!(
+            rendered.contains("deadbeef-0000-1111-2222-333344445555"),
+            "expected filesystem uuid in output: {rendered:?}"
+        );
+    }
+
+    /// A `null` `fs_bytes_used` (the `Total devices` line was unreadable)
+    /// must render `-`, matching the per-subvolume `used` column — never a
+    /// fabricated `0 B`.
+    #[test]
+    fn storage_result_renders_dash_for_unknown_fs_bytes_used() {
+        let v = serde_json::json!({
+            "volumes": [
+                {
+                    "node": "desk",
+                    "backend": "btrfs",
+                    "status": "btrfs",
+                    "filesystems": [
+                        {
+                            "label": null,
+                            "uuid": "deadbeef",
+                            "total_devices": null,
+                            "fs_bytes_used": null,
+                            "device_size_total": 2048
+                        }
+                    ],
+                    "mount": null
+                }
+            ]
+        });
+        let rendered = format_table_value(&v);
+        assert!(
+            rendered.contains("- used"),
+            "expected '-' for an unreadable fs_bytes_used: {rendered:?}"
+        );
+        assert!(
+            !rendered.contains("0 B used"),
+            "must not fabricate a zero byte count: {rendered:?}"
+        );
+    }
+
+    /// F1: a `null` `device_size_total` (a `devid` row the parser could not
+    /// read was dropped, so the sum is not the filesystem's total) renders
+    /// `-`, on exactly the same terms as `fs_bytes_used` beside it.
+    #[test]
+    fn storage_result_renders_dash_for_unknown_device_size_total() {
+        let v = serde_json::json!({
+            "volumes": [
+                {
+                    "node": "desk",
+                    "backend": "btrfs",
+                    "status": "btrfs",
+                    "filesystems": [
+                        {
+                            "label": "mypool",
+                            "uuid": "deadbeef",
+                            "total_devices": 2,
+                            "fs_bytes_used": 5_368_709_120u64,
+                            "device_size_total": null
+                        }
+                    ],
+                    "mount": null
+                }
+            ]
+        });
+        let rendered = format_table_value(&v);
+        assert!(
+            rendered.contains("of -"),
+            "expected '-' for an unreadable device total: {rendered:?}"
+        );
+        assert!(
+            !rendered.contains("of 0 B"),
+            "must not fabricate a zero device total: {rendered:?}"
+        );
+    }
+
+    /// The guard hides a denied entry and **counts** it; the count has to
+    /// reach the operator or the listing reads as complete when it is not.
+    #[test]
+    fn storage_result_renders_zfs_hidden_counts() {
+        let v = serde_json::json!({
+            "volumes": [
+                {
+                    "node": "charlie",
+                    "backend": "zfs",
+                    "status": "zfs",
+                    "hidden_pools": 1,
+                    "pools": [
+                        {
+                            "name": "fast", "size": 1000, "alloc": 100,
+                            "free": 900, "capacity": 10, "health": "ONLINE",
+                            "datasets": [
+                                {"name": "fast/docker", "used": 1, "avail": 2,
+                                 "mountpoint": "/fast/docker"}
+                            ],
+                            "hidden_datasets": 2
+                        }
+                    ]
+                }
+            ]
+        });
+        let rendered = format_table_value(&v);
+        assert!(
+            rendered.contains("(2 datasets hidden by filesystem rules)"),
+            "expected the hidden-dataset count: {rendered:?}"
+        );
+        assert!(
+            rendered.contains("(1 pool hidden by filesystem rules)"),
+            "expected the hidden-pool count, singular: {rendered:?}"
+        );
+        // A count, never an identity.
+        assert!(
+            !rendered.contains("secret"),
+            "the hidden entries must not be named: {rendered:?}"
+        );
+    }
+
+    /// Zero hidden entries must add no line at all — the common case must not
+    /// grow noise.
+    #[test]
+    fn storage_result_omits_hidden_note_when_count_is_zero() {
+        let v = serde_json::json!({
+            "volumes": [
+                {
+                    "node": "charlie",
+                    "backend": "zfs",
+                    "status": "zfs",
+                    "hidden_pools": 0,
+                    "pools": [
+                        {
+                            "name": "fast", "size": 1000, "alloc": 100,
+                            "free": 900, "capacity": 10, "health": "ONLINE",
+                            "datasets": [],
+                            "hidden_datasets": 0
+                        }
+                    ]
+                }
+            ]
+        });
+        let rendered = format_table_value(&v);
+        assert!(
+            !rendered.contains("hidden"),
+            "a zero hidden count must render nothing: {rendered:?}"
+        );
+    }
+
+    /// btrfs's `hidden_subvolumes` — the count that already existed on the
+    /// wire but was never rendered — now reaches the table too.
+    #[test]
+    fn storage_result_renders_btrfs_hidden_subvolume_count() {
+        let v = serde_json::json!({
+            "volumes": [
+                {
+                    "node": "desk",
+                    "backend": "btrfs",
+                    "status": "btrfs",
+                    "filesystems": [],
+                    "mount": {
+                        "mount": "/mnt/data",
+                        "device_size": 100,
+                        "used": 50,
+                        "free_estimated": 50,
+                        "subvolumes": [],
+                        "hidden_subvolumes": 3
+                    }
+                }
+            ]
+        });
+        let rendered = format_table_value(&v);
+        assert!(
+            rendered.contains("(3 subvolumes hidden by filesystem rules)"),
+            "expected the hidden-subvolume count: {rendered:?}"
+        );
+    }
+
+    /// Empty `volumes` array renders an explicit message, not raw JSON.
+    #[test]
+    fn storage_result_empty_volumes_emits_no_volumes_message() {
+        let v = serde_json::json!({ "volumes": [] });
+        let rendered = format_table_value(&v);
+        assert!(
+            rendered.contains("no volumes found"),
+            "expected 'no volumes found' message: {rendered:?}"
+        );
+        assert!(
+            !rendered.contains('{'),
+            "must not contain raw JSON: {rendered:?}"
+        );
+    }
+
+    // ── human_bytes ─────────────────────────────────────────────────────────
+
+    #[test]
+    fn human_bytes_matches_expected_precision() {
+        assert_eq!(human_bytes(0), "0B");
+        assert_eq!(human_bytes(500), "500B");
+        // 3.36 TiB and 81.8 TiB, matching the task's sample output precision.
+        assert_eq!(human_bytes(3_694_211_798_302), "3.36T");
+        assert_eq!(human_bytes(89_930_143_776_522), "81.8T");
     }
 
     // ── TG-8: parse_line_range edge cases ─────────────────────────────────────

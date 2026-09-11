@@ -11,7 +11,8 @@ use std::time::Instant;
 use tokio::sync::mpsc;
 
 use hlctl_core::error::{HlError, Result, SshError};
-use hlctl_core::ssh::{SshLine, SshRunner, shell_quote};
+use hlctl_core::remote_cmd::RemoteCmd;
+use hlctl_core::ssh::{SshLine, SshRunner};
 
 use crate::event::{ComposeResult, RunEvent};
 use crate::model::{ComposeCmd, ComposeTarget};
@@ -62,12 +63,17 @@ struct DockerWarning {
 ///
 /// Returns `Err(HlError::Ssh(SshError::Quote(..)))` if `compose_path` contains
 /// a character that cannot be safely shell-quoted (e.g. a NUL byte).
-pub fn build_command(target: &ComposeTarget, cmd: ComposeCmd) -> Result<String> {
-    let quoted_path = shell_quote(&target.compose_path)?;
-    let op_args = cmd.args().join(" ");
-    Ok(format!(
-        "docker compose --progress json -f {quoted_path} {op_args}"
-    ))
+pub fn build_command(target: &ComposeTarget, cmd: ComposeCmd) -> Result<RemoteCmd> {
+    let mut out = RemoteCmd::new("docker")?
+        .push_literal("compose --progress json -f")
+        .arg(&target.compose_path)?;
+    // `ComposeCmd::args` yields `&'static str` operation tokens, so they go
+    // through `push_literal`: the caller picks the enum variant, never the
+    // command text.
+    for op_arg in cmd.args() {
+        out = out.push_literal(op_arg);
+    }
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -294,7 +300,7 @@ mod tests {
     #[test]
     fn build_command_contains_docker_compose_progress_json() {
         let target = make_target();
-        let cmd = build_command(&target, ComposeCmd::Up).unwrap();
+        let cmd = build_command(&target, ComposeCmd::Up).unwrap().build();
         assert!(
             cmd.contains("docker compose --progress json"),
             "expected 'docker compose --progress json'; got: {cmd}"
@@ -304,7 +310,7 @@ mod tests {
     #[test]
     fn build_command_contains_quoted_compose_path() {
         let target = make_target();
-        let cmd = build_command(&target, ComposeCmd::Up).unwrap();
+        let cmd = build_command(&target, ComposeCmd::Up).unwrap().build();
         // Plain path with no special chars should appear unquoted.
         assert!(
             cmd.contains("/opt/myapp/docker-compose.yml"),
@@ -315,7 +321,7 @@ mod tests {
     #[test]
     fn build_command_contains_op_args_up() {
         let target = make_target();
-        let cmd = build_command(&target, ComposeCmd::Up).unwrap();
+        let cmd = build_command(&target, ComposeCmd::Up).unwrap().build();
         assert!(
             cmd.ends_with("up -d"),
             "expected 'up -d' at end; got: {cmd}"
@@ -325,14 +331,14 @@ mod tests {
     #[test]
     fn build_command_contains_op_args_pull() {
         let target = make_target();
-        let cmd = build_command(&target, ComposeCmd::Pull).unwrap();
+        let cmd = build_command(&target, ComposeCmd::Pull).unwrap().build();
         assert!(cmd.ends_with("pull"), "expected 'pull' at end; got: {cmd}");
     }
 
     #[test]
     fn build_command_path_with_spaces_is_quoted() {
         let target = ComposeTarget::new("n", "p", "h", "u", "/opt/my app/docker-compose.yml");
-        let cmd = build_command(&target, ComposeCmd::Stop).unwrap();
+        let cmd = build_command(&target, ComposeCmd::Stop).unwrap().build();
         assert!(
             cmd.contains("'/opt/my app/docker-compose.yml'"),
             "path with space must be single-quoted; got: {cmd}"
@@ -352,7 +358,7 @@ mod tests {
     #[test]
     fn build_command_rmi_has_all_args() {
         let target = make_target();
-        let cmd = build_command(&target, ComposeCmd::Rmi).unwrap();
+        let cmd = build_command(&target, ComposeCmd::Rmi).unwrap().build();
         assert!(
             cmd.ends_with("down --rmi all"),
             "expected 'down --rmi all' at end; got: {cmd}"
@@ -880,7 +886,7 @@ mod tests {
             &self,
             _host: &str,
             _user: &str,
-            _command: &str,
+            _command: &RemoteCmd,
         ) -> std::result::Result<hlctl_core::ssh::SshOutput, hlctl_core::error::SshError> {
             // Never called — run_remote_streaming is overridden below.
             Ok(hlctl_core::ssh::SshOutput {
@@ -894,7 +900,7 @@ mod tests {
             &self,
             _host: &str,
             _user: &str,
-            _command: &str,
+            _command: &RemoteCmd,
             tx: tokio::sync::mpsc::Sender<hlctl_core::ssh::SshLine>,
         ) -> std::result::Result<hlctl_core::ssh::SshOutput, hlctl_core::error::SshError> {
             // Emit LIVENESS_LINE_COUNT plain-text lines with inter-line sleeps so

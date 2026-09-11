@@ -102,8 +102,10 @@ fn nodes_result() {
                 ssh_aliases: vec!["10.0.0.10".to_string()],
                 docker_root: Some("/fast/docker".to_string()),
                 zfs: true,
+                filesystem: None,
                 roles: vec!["media".to_string(), "storage".to_string()],
                 enabled: true,
+                fs_rules: None,
             },
             NodeInfo {
                 name: "gateway".to_string(),
@@ -113,8 +115,10 @@ fn nodes_result() {
                 ssh_aliases: vec![],
                 docker_root: None,
                 zfs: false,
+                filesystem: None,
                 roles: vec!["firewall".to_string()],
                 enabled: true,
+                fs_rules: None,
             },
         ],
     };

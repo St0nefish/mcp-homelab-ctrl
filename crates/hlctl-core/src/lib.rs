@@ -5,6 +5,7 @@ pub mod types;
 pub mod config;
 pub mod git;
 pub mod inventory;
+pub mod output;
 pub mod remote_cmd;
 pub mod ssh;
 pub mod ssh_pool;
@@ -13,6 +14,7 @@ pub mod ssh_pool;
 pub mod changelog;
 pub mod compose_read;
 pub mod discovery;
+pub mod fs;
 pub mod lock;
 pub mod logs;
 

@@ -24,7 +24,8 @@ use hlctl_compose::model::{ComposeCmd, ComposeTarget};
 use hlctl_core::config::Config;
 use hlctl_core::discovery;
 use hlctl_core::inventory::Inventory;
-use hlctl_core::ssh::{SshRunner, shell_quote};
+use hlctl_core::remote_cmd::RemoteCmd;
+use hlctl_core::ssh::SshRunner;
 
 // ---------------------------------------------------------------------------
 // ComposeOp value-enum
@@ -365,8 +366,8 @@ pub async fn fetch_yaml_for_targets(
             let ssh_user = t.ssh_user.clone();
             let compose_path = t.compose_path.clone();
             async move {
-                let quoted = match shell_quote(&compose_path) {
-                    Ok(q) => q,
+                let cmd = match RemoteCmd::new("cat").and_then(|c| c.operand(&compose_path)) {
+                    Ok(c) => c,
                     Err(e) => {
                         eprintln!(
                             "warning: could not shell-quote compose path for '{}' ({}): {}",
@@ -375,7 +376,6 @@ pub async fn fetch_yaml_for_targets(
                         return (key, String::new());
                     }
                 };
-                let cmd = format!("cat {quoted}");
                 match runner.run_remote(&ssh_host, &ssh_user, &cmd).await {
                     Ok(out) => (key, out.stdout),
                     Err(e) => {
@@ -449,6 +449,7 @@ pub fn render_event(ev: &RunEvent) -> Option<String> {
 pub mod tests {
     use super::*;
     use hlctl_core::error::SshError;
+    use hlctl_core::remote_cmd::RemoteCmd;
     use hlctl_core::ssh::{SshLine, SshOutput, SshRunner};
 
     // -----------------------------------------------------------------------
@@ -498,8 +499,9 @@ pub mod tests {
             &self,
             host: &str,
             _user: &str,
-            command: &str,
+            command: &RemoteCmd,
         ) -> std::result::Result<SshOutput, SshError> {
+            let command = command.to_command_string();
             for (host_sub, cmd_sub, ok_resp) in &self.rules {
                 let h_match = host_sub
                     .as_deref()
@@ -527,7 +529,7 @@ pub mod tests {
             &self,
             host: &str,
             user: &str,
-            command: &str,
+            command: &RemoteCmd,
             _tx: tokio::sync::mpsc::Sender<SshLine>,
         ) -> std::result::Result<SshOutput, SshError> {
             self.run_remote(host, user, command).await

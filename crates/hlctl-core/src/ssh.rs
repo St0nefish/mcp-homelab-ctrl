@@ -18,6 +18,7 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::sync::mpsc::Sender;
 
 use crate::error::SshError;
+use crate::remote_cmd::RemoteCmd;
 use crate::ssh_pool::SessionPool;
 
 /// Default per-command execution timeout.
@@ -147,13 +148,28 @@ pub enum SshLine {
 // Trait
 // ---------------------------------------------------------------------------
 
+/// Transport layer: run a [`RemoteCmd`] on a node and return its output.
+///
+/// Every method takes a `&RemoteCmd`, never a `&str`.  That is the structural
+/// half of the *Remote Command Construction* rules in `CLAUDE.md`: a command
+/// string can only reach the wire by way of the builder, so shell quoting is
+/// not something a call site can forget to do.  Passing a bare string does not
+/// compile:
+///
+/// ```compile_fail
+/// use hlctl_core::ssh::{MockSshRunner, SshRunner};
+///
+/// let runner = MockSshRunner::new(vec![]);
+/// // error[E0308]: expected `&RemoteCmd`, found `&str`
+/// let _ = runner.run_remote("node", "deploy", "rm -rf /");
+/// ```
 #[async_trait::async_trait]
 pub trait SshRunner: Send + Sync {
     async fn run_remote(
         &self,
         host: &str,
         user: &str,
-        command: &str,
+        command: &RemoteCmd,
     ) -> std::result::Result<SshOutput, SshError>;
 
     /// Run `command` on `host` as `user`, streaming each output line to `tx`
@@ -167,7 +183,7 @@ pub trait SshRunner: Send + Sync {
         &self,
         host: &str,
         user: &str,
-        command: &str,
+        command: &RemoteCmd,
         tx: tokio::sync::mpsc::Sender<SshLine>,
     ) -> std::result::Result<SshOutput, SshError> {
         let out = self.run_remote(host, user, command).await?;
@@ -194,7 +210,7 @@ pub trait SshRunner: Send + Sync {
         &self,
         host: &str,
         user: &str,
-        command: &str,
+        command: &RemoteCmd,
         stdin: &[u8],
     ) -> std::result::Result<SshOutput, SshError> {
         let _ = (host, user, command, stdin);
@@ -570,8 +586,9 @@ impl SshRunner for OpenSshRunner {
         &self,
         host: &str,
         user: &str,
-        command: &str,
+        command: &RemoteCmd,
     ) -> std::result::Result<SshOutput, SshError> {
+        let command = command.to_command_string();
         // get_or_connect acquires the slot lock only for connect/health-check,
         // then drops it and returns Arc<Session>.  The lock is NOT held here.
         let session = self
@@ -587,7 +604,7 @@ impl SshRunner for OpenSshRunner {
         // Arc<Session> derefs to &Session — session.shell(...) works directly.
         // CE-5: wrap command execution in a per-command timeout.
         let result =
-            tokio::time::timeout(self.command_timeout, session.shell(command).output()).await;
+            tokio::time::timeout(self.command_timeout, session.shell(&command).output()).await;
 
         // session (Arc<Session>) + _channel permit dropped here.
 
@@ -611,10 +628,12 @@ impl SshRunner for OpenSshRunner {
         &self,
         host: &str,
         user: &str,
-        command: &str,
+        command: &RemoteCmd,
         tx: tokio::sync::mpsc::Sender<SshLine>,
     ) -> std::result::Result<SshOutput, SshError> {
         use openssh::Stdio as OStdio;
+
+        let command = command.to_command_string();
 
         // get_or_connect returns Arc<Session> with the slot lock already dropped.
         // No guard is held from this point forward.
@@ -635,7 +654,7 @@ impl SshRunner for OpenSshRunner {
             .clone()
             .arc_command("sh")
             .arg("-c")
-            .arg(command)
+            .arg(&command)
             .stdout(OStdio::piped())
             .stderr(OStdio::piped())
             .stdin(OStdio::null())
@@ -698,10 +717,12 @@ impl SshRunner for OpenSshRunner {
         &self,
         host: &str,
         user: &str,
-        command: &str,
+        command: &RemoteCmd,
         stdin: &[u8],
     ) -> std::result::Result<SshOutput, SshError> {
         use openssh::Stdio as OStdio;
+
+        let command = command.to_command_string();
 
         // get_or_connect returns Arc<Session> with the slot lock already dropped.
         let arc_sess = self
@@ -841,7 +862,9 @@ impl MockSshRunner {
     }
 
     /// Return all recorded `(host, user, command)` tuples in call order
-    /// (from `run_remote` only).
+    /// (from `run_remote` only).  `command` is the rendered
+    /// [`RemoteCmd`] — exactly the string the remote `sh -c` would receive —
+    /// so assertions on exact command strings are unaffected by the builder.
     pub fn recorded_calls(&self) -> Vec<(String, String, String)> {
         self.calls.lock().unwrap().clone()
     }
@@ -870,12 +893,13 @@ impl SshRunner for MockSshRunner {
         &self,
         host: &str,
         user: &str,
-        command: &str,
+        command: &RemoteCmd,
     ) -> std::result::Result<SshOutput, SshError> {
-        self.calls
-            .lock()
-            .unwrap()
-            .push((host.to_string(), user.to_string(), command.to_string()));
+        self.calls.lock().unwrap().push((
+            host.to_string(),
+            user.to_string(),
+            command.to_command_string(),
+        ));
 
         self.pop_response()
     }
@@ -884,13 +908,13 @@ impl SshRunner for MockSshRunner {
         &self,
         host: &str,
         user: &str,
-        command: &str,
+        command: &RemoteCmd,
         stdin: &[u8],
     ) -> std::result::Result<SshOutput, SshError> {
         self.stdin_calls.lock().unwrap().push((
             host.to_string(),
             user.to_string(),
-            command.to_string(),
+            command.to_command_string(),
             stdin.to_vec(),
         ));
 
@@ -910,6 +934,16 @@ mod tests {
     use tokio::time::timeout;
 
     use super::*;
+
+    /// A one-token command, for tests that only care about the recorded text.
+    fn cmd(program: &str) -> RemoteCmd {
+        RemoteCmd::new(program).expect("test program must be quotable")
+    }
+
+    /// `echo <word>`, for tests that assert on the rendered command string.
+    fn echo(word: &str) -> RemoteCmd {
+        cmd("echo").arg(word).expect("test arg must be quotable")
+    }
 
     // --- SshOpts defaults ---
 
@@ -1013,13 +1047,13 @@ mod tests {
             }),
         ]);
 
-        let r1 = mock.run_remote("h", "u", "cmd1").await.unwrap();
+        let r1 = mock.run_remote("h", "u", &cmd("cmd1")).await.unwrap();
         assert_eq!(r1.stdout, "first");
 
-        let r2 = mock.run_remote("h", "u", "cmd2").await.unwrap();
+        let r2 = mock.run_remote("h", "u", &cmd("cmd2")).await.unwrap();
         assert_eq!(r2.stdout, "second");
 
-        let r3 = mock.run_remote("h", "u", "cmd3").await;
+        let r3 = mock.run_remote("h", "u", &cmd("cmd3")).await;
         assert!(r3.is_err());
     }
 
@@ -1027,8 +1061,8 @@ mod tests {
     async fn mock_records_calls() {
         let mock = MockSshRunner::new(vec![Ok(SshOutput::ok("ok")), Ok(SshOutput::ok("ok"))]);
 
-        mock.run_remote("host1", "alice", "echo 1").await.unwrap();
-        mock.run_remote("host2", "bob", "echo 2").await.unwrap();
+        mock.run_remote("host1", "alice", &echo("1")).await.unwrap();
+        mock.run_remote("host2", "bob", &echo("2")).await.unwrap();
 
         let calls = mock.recorded_calls();
         assert_eq!(calls.len(), 2);
@@ -1036,10 +1070,43 @@ mod tests {
         assert_eq!(calls[1], ("host2".into(), "bob".into(), "echo 2".into()));
     }
 
+    /// `recorded_calls` reports the command exactly as the remote `sh -c`
+    /// would receive it, so tests that assert on command strings are
+    /// unaffected by the builder sitting in front of the transport.
+    #[tokio::test]
+    async fn mock_records_the_rendered_command_string() {
+        let mock = MockSshRunner::new(vec![Ok(SshOutput::ok(""))]);
+
+        let command = RemoteCmd::new("sudo")
+            .unwrap()
+            .push_literal("btrfs subvolume delete")
+            .arg("/data/my app.old")
+            .unwrap();
+        mock.run_remote("host", "deploy", &command).await.unwrap();
+
+        let calls = mock.recorded_calls();
+        assert_eq!(
+            calls[0].2, "sudo btrfs subvolume delete '/data/my app.old'",
+            "recorded command must be the rendered RemoteCmd"
+        );
+    }
+
+    /// A hostile value cannot escape its operand position: the metacharacters
+    /// land inside one quoted token instead of becoming shell syntax.
+    #[tokio::test]
+    async fn mock_records_a_hostile_value_as_one_quoted_token() {
+        let mock = MockSshRunner::new(vec![Ok(SshOutput::ok(""))]);
+
+        let command = RemoteCmd::new("cat").unwrap().arg(".; rm -rf /").unwrap();
+        mock.run_remote("host", "deploy", &command).await.unwrap();
+
+        assert_eq!(mock.recorded_calls()[0].2, "cat '.; rm -rf /'");
+    }
+
     #[tokio::test]
     async fn mock_exhausted_returns_command_error() {
         let mock = MockSshRunner::new(vec![]);
-        let result = mock.run_remote("h", "u", "cmd").await;
+        let result = mock.run_remote("h", "u", &cmd("cmd")).await;
         assert!(
             result.is_err(),
             "exhausted mock must return Err; got: {result:?}"
@@ -1054,7 +1121,7 @@ mod tests {
     async fn mock_via_trait_object() {
         // Verify the trait can be used as a dyn reference (object safety).
         let mock: Box<dyn SshRunner> = Box::new(MockSshRunner::new(vec![Ok(SshOutput::ok("hi"))]));
-        let out = mock.run_remote("host", "user", "echo hi").await.unwrap();
+        let out = mock.run_remote("host", "user", &echo("hi")).await.unwrap();
         assert_eq!(out.stdout, "hi");
         assert_eq!(out.exit_code, 0);
     }
@@ -1083,7 +1150,7 @@ mod tests {
 
         let (tx, mut rx) = tokio::sync::mpsc::channel(64);
         let out = mock
-            .run_remote_streaming("h", "u", "cmd", tx)
+            .run_remote_streaming("h", "u", &cmd("cmd"), tx)
             .await
             .expect("should succeed");
 

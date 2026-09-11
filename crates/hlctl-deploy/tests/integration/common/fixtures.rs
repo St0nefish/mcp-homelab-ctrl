@@ -146,3 +146,288 @@ impl Drop for DirBase {
         ssh::ssh(self.vm, &format!("sudo rm -rf {}", self.path));
     }
 }
+
+// ---------------------------------------------------------------------------
+// Test-scope guards
+// ---------------------------------------------------------------------------
+//
+// Every fixture below mutates or destroys storage on the guest.  The guest is
+// a throwaway VM, but a typo in a dataset name (`testpool` -> `tank`) or a
+// mount path would still reach whatever the guest does have, so each
+// destructive helper asserts its operand is inside the test scope *before*
+// issuing the command.  The assertion is cheap, and it is the only thing
+// standing between a fat-fingered constant and a `zfs destroy -r` on something
+// that matters.
+
+/// The only ZFS pool these tests may create, mutate, or destroy.
+pub const TEST_POOL: &str = "testpool";
+
+/// The only btrfs mount point these tests may create, mutate, or destroy under.
+pub const TEST_BTRFS_MOUNT: &str = "/testbtrfs";
+
+/// Panic unless `name` is [`TEST_POOL`] itself or a dataset/snapshot beneath it.
+///
+/// Call before any mutating `zfs` command built from a computed name.
+pub fn assert_scoped_dataset(name: &str) {
+    let owner = name.split_once('@').map_or(name, |(dataset, _)| dataset);
+    assert!(
+        owner == TEST_POOL || owner.starts_with(&format!("{TEST_POOL}/")),
+        "REFUSING to touch ZFS name {name:?}: integration fixtures may only mutate \
+         `{TEST_POOL}` and its children"
+    );
+}
+
+/// Panic unless `path` is strictly beneath [`TEST_BTRFS_MOUNT`].
+///
+/// The mount point itself is excluded: it is the filesystem root, and nothing
+/// here should ever delete it.
+pub fn assert_scoped_path(path: &str) {
+    assert!(
+        path.starts_with(&format!("{TEST_BTRFS_MOUNT}/")),
+        "REFUSING to touch path {path:?}: integration fixtures may only mutate paths \
+         under `{TEST_BTRFS_MOUNT}/`"
+    );
+}
+
+/// Single-quote `s` for a POSIX shell.
+///
+/// Needed because several of these tests deliberately use names containing a
+/// space — the point of the trailing-space round-trip tests — and the `ssh()`
+/// helper hands the command string to the guest's shell verbatim.
+pub fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', r"'\''"))
+}
+
+// ---------------------------------------------------------------------------
+// ZfsDataset
+// ---------------------------------------------------------------------------
+
+/// RAII guard for a single dataset inside [`TEST_POOL`].
+///
+/// Destroyed recursively on drop.  Declare the [`ZfsPool`] first and the
+/// datasets after it so the datasets drop — and are destroyed — before the
+/// pool they live in.
+pub struct ZfsDataset {
+    pub name: String,
+    vm: &'static VmNode,
+}
+
+impl ZfsDataset {
+    /// Create the dataset, returning the raw `zfs create` stderr on failure.
+    ///
+    /// Fallible rather than panicking because one caller — the trailing-space
+    /// round-trip test — treats "ZFS refused this name" as a *result* to
+    /// report, not as a test failure.
+    pub fn try_new(
+        vm: &'static VmNode,
+        name: &str,
+        properties: &[(&str, &str)],
+    ) -> Result<Self, String> {
+        assert_scoped_dataset(name);
+
+        let mut cmd = String::from("sudo zfs create");
+        for (key, value) in properties {
+            cmd.push_str(&format!(" -o {key}={value}"));
+        }
+        cmd.push(' ');
+        cmd.push_str(&shell_quote(name));
+
+        let out = ssh::ssh(vm, &cmd);
+        if out.status != 0 {
+            return Err(format!(
+                "`{cmd}` exited {}: {}",
+                out.status,
+                out.stderr.trim()
+            ));
+        }
+        Ok(Self {
+            name: name.to_string(),
+            vm,
+        })
+    }
+
+    /// [`try_new`](Self::try_new), panicking on failure.
+    pub fn new(vm: &'static VmNode, name: &str, properties: &[(&str, &str)]) -> Self {
+        match Self::try_new(vm, name, properties) {
+            Ok(dataset) => dataset,
+            Err(e) => panic!("failed to create dataset {name:?}: {e}"),
+        }
+    }
+}
+
+impl Drop for ZfsDataset {
+    fn drop(&mut self) {
+        assert_scoped_dataset(&self.name);
+        ssh::ssh(
+            self.vm,
+            &format!("sudo zfs destroy -r {}", shell_quote(&self.name)),
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ZfsSnapshot
+// ---------------------------------------------------------------------------
+
+/// RAII guard for one `dataset@snapshot` inside [`TEST_POOL`].
+pub struct ZfsSnapshot {
+    pub name: String,
+    vm: &'static VmNode,
+}
+
+impl ZfsSnapshot {
+    /// Take the snapshot, returning the raw `zfs snapshot` stderr on failure.
+    pub fn try_new(vm: &'static VmNode, name: &str) -> Result<Self, String> {
+        assert_scoped_dataset(name);
+        assert!(
+            name.contains('@'),
+            "snapshot name {name:?} must contain '@'"
+        );
+
+        let cmd = format!("sudo zfs snapshot {}", shell_quote(name));
+        let out = ssh::ssh(vm, &cmd);
+        if out.status != 0 {
+            return Err(format!(
+                "`{cmd}` exited {}: {}",
+                out.status,
+                out.stderr.trim()
+            ));
+        }
+        Ok(Self {
+            name: name.to_string(),
+            vm,
+        })
+    }
+
+    /// [`try_new`](Self::try_new), panicking on failure.
+    pub fn new(vm: &'static VmNode, name: &str) -> Self {
+        match Self::try_new(vm, name) {
+            Ok(snapshot) => snapshot,
+            Err(e) => panic!("failed to create snapshot {name:?}: {e}"),
+        }
+    }
+}
+
+impl Drop for ZfsSnapshot {
+    fn drop(&mut self) {
+        assert_scoped_dataset(&self.name);
+        ssh::ssh(
+            self.vm,
+            &format!("sudo zfs destroy {}", shell_quote(&self.name)),
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ZfsHold
+// ---------------------------------------------------------------------------
+
+/// RAII guard for a `zfs hold` tag on a snapshot inside [`TEST_POOL`].
+///
+/// Released on drop: a held snapshot cannot be destroyed, so leaving one in
+/// place would make the owning [`ZfsSnapshot`]'s teardown fail.
+pub struct ZfsHold {
+    pub tag: String,
+    pub snapshot: String,
+    vm: &'static VmNode,
+}
+
+impl ZfsHold {
+    /// Place the hold, returning the raw `zfs hold` stderr on failure.
+    pub fn try_new(vm: &'static VmNode, tag: &str, snapshot: &str) -> Result<Self, String> {
+        assert_scoped_dataset(snapshot);
+
+        let cmd = format!(
+            "sudo zfs hold {} {}",
+            shell_quote(tag),
+            shell_quote(snapshot)
+        );
+        let out = ssh::ssh(vm, &cmd);
+        if out.status != 0 {
+            return Err(format!(
+                "`{cmd}` exited {}: {}",
+                out.status,
+                out.stderr.trim()
+            ));
+        }
+        Ok(Self {
+            tag: tag.to_string(),
+            snapshot: snapshot.to_string(),
+            vm,
+        })
+    }
+}
+
+impl Drop for ZfsHold {
+    fn drop(&mut self) {
+        assert_scoped_dataset(&self.snapshot);
+        ssh::ssh(
+            self.vm,
+            &format!(
+                "sudo zfs release {} {}",
+                shell_quote(&self.tag),
+                shell_quote(&self.snapshot)
+            ),
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// BtrfsSubvolume
+// ---------------------------------------------------------------------------
+
+/// RAII guard for a subvolume beneath [`TEST_BTRFS_MOUNT`].
+///
+/// Deleted on drop.  Declare the [`BtrfsMount`] first and subvolumes after it
+/// so the subvolumes are deleted before the filesystem is unmounted.
+pub struct BtrfsSubvolume {
+    pub path: String,
+    vm: &'static VmNode,
+}
+
+impl BtrfsSubvolume {
+    /// Create the subvolume, returning the raw `btrfs` stderr on failure.
+    ///
+    /// Fallible for the same reason as [`ZfsDataset::try_new`]: "btrfs refused
+    /// this name" is a result the trailing-space test reports rather than a
+    /// failure.
+    pub fn try_new(vm: &'static VmNode, path: &str) -> Result<Self, String> {
+        assert_scoped_path(path);
+
+        let cmd = format!("sudo btrfs subvolume create {}", shell_quote(path));
+        let out = ssh::ssh(vm, &cmd);
+        if out.status != 0 {
+            return Err(format!(
+                "`{cmd}` exited {}: {}",
+                out.status,
+                out.stderr.trim()
+            ));
+        }
+        ssh::ssh(
+            vm,
+            &format!("sudo chown deployer:deployer {}", shell_quote(path)),
+        );
+        Ok(Self {
+            path: path.to_string(),
+            vm,
+        })
+    }
+
+    /// [`try_new`](Self::try_new), panicking on failure.
+    pub fn new(vm: &'static VmNode, path: &str) -> Self {
+        match Self::try_new(vm, path) {
+            Ok(subvolume) => subvolume,
+            Err(e) => panic!("failed to create subvolume {path:?}: {e}"),
+        }
+    }
+}
+
+impl Drop for BtrfsSubvolume {
+    fn drop(&mut self) {
+        assert_scoped_path(&self.path);
+        ssh::ssh(
+            self.vm,
+            &format!("sudo btrfs subvolume delete {}", shell_quote(&self.path)),
+        );
+    }
+}

@@ -13,7 +13,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use hlctl_core::ssh::{SshRunner, shell_quote};
+use hlctl_core::remote_cmd::RemoteCmd;
+use hlctl_core::ssh::SshRunner;
 use serde::Serialize;
 
 use crate::error::DeployError;
@@ -129,9 +130,14 @@ impl DockerOps {
     // Helper: run a remote docker compose subcommand
     // -------------------------------------------------------------------------
 
-    async fn run_compose(&self, subcmd: &str) -> Result<String, DeployError> {
-        let dir_quoted = shell_quote(&self.compose_dir)?;
-        let full_cmd = format!("cd {dir_quoted} && docker compose {subcmd}");
+    async fn run_compose(&self, subcmd: &'static str) -> Result<String, DeployError> {
+        // `subcmd` is `&'static str` so the sub-command is structure, never a
+        // runtime value: it goes through `push_literal` like every other fixed
+        // fragment.
+        let full_cmd = RemoteCmd::new("docker")?
+            .push_literal("compose")
+            .push_literal(subcmd)
+            .in_dir(&self.compose_dir)?;
         // `run_remote` returns Err(SshError::RemoteExit { stderr, .. }) on any
         // non-zero exit; the `?` here propagates it as DeployError::Ssh, which
         // carries the remote stderr via RemoteExit's Display.  No redundant
@@ -251,12 +257,13 @@ impl DockerOps {
     ///
     /// Ported from deployer's docker.rs:150.
     pub async fn get_container_health_infos(&self) -> Vec<ContainerHealthInfo> {
-        let dir_quoted = match shell_quote(&self.compose_dir) {
-            Ok(q) => q,
+        let ps_cmd = match RemoteCmd::new("docker")
+            .map(|c| c.push_literal("compose ps -q"))
+            .and_then(|c| c.in_dir(&self.compose_dir))
+        {
+            Ok(c) => c,
             Err(_) => return Vec::new(),
         };
-
-        let ps_cmd = format!("cd {dir_quoted} && docker compose ps -q");
         let ps_output = match self
             .runner
             .run_remote(&self.host, &self.user, &ps_cmd)
@@ -275,26 +282,22 @@ impl DockerOps {
             return Vec::new();
         }
 
-        // Shell-quote each container ID before chunking.
-        // On quoting failure (null byte in ID) skip the entire list rather than
-        // injecting an unquoted ID into the shell command.
-        let ids_quoted: Vec<String> = {
-            let mut quoted = Vec::with_capacity(container_ids.len());
-            for id in &container_ids {
-                match shell_quote(id.trim()) {
-                    Ok(q) => quoted.push(q),
-                    Err(_) => return Vec::new(),
-                }
-            }
-            quoted
-        };
+        let ids: Vec<&str> = container_ids.iter().map(|id| id.trim()).collect();
 
         // Chunk into groups of 20 to avoid ARG_MAX on large stacks (#238).
         const INSPECT_CHUNK_SIZE: usize = 20;
         let mut containers: Vec<serde_json::Value> = Vec::new();
 
-        for chunk in ids_quoted.chunks(INSPECT_CHUNK_SIZE) {
-            let inspect_cmd = format!("docker inspect {}", chunk.join(" "));
+        for chunk in ids.chunks(INSPECT_CHUNK_SIZE) {
+            // On a quoting failure (null byte in an ID) skip the entire list
+            // rather than issuing a partial inspect.
+            let inspect_cmd = match RemoteCmd::new("docker")
+                .map(|c| c.push_literal("inspect"))
+                .and_then(|c| c.args(chunk.iter().copied()))
+            {
+                Ok(c) => c,
+                Err(_) => return Vec::new(),
+            };
             let inspect_output = match self
                 .runner
                 .run_remote(&self.host, &self.user, &inspect_cmd)
@@ -444,8 +447,9 @@ impl DockerOps {
         &self,
         services: &[String],
     ) -> Result<Vec<ImageDigest>, DeployError> {
-        let dir_quoted = shell_quote(&self.compose_dir)?;
-        let ps_cmd = format!("cd {dir_quoted} && docker compose ps -q");
+        let ps_cmd = RemoteCmd::new("docker")?
+            .push_literal("compose ps -q")
+            .in_dir(&self.compose_dir)?;
         // `?` propagates RemoteExit (with stderr) on non-zero exit — no
         // redundant exit-code check required.
         let ps_out = self
@@ -462,18 +466,17 @@ impl DockerOps {
             return Ok(Vec::new());
         }
 
-        let ids_quoted: Vec<String> = container_ids
-            .iter()
-            .map(|id| shell_quote(id.trim()))
-            .collect::<Result<Vec<_>, _>>()?;
+        let ids: Vec<&str> = container_ids.iter().map(|id| id.trim()).collect();
 
         // Chunk into groups of INSPECT_CHUNK_SIZE to avoid ARG_MAX on large
         // stacks (#426), identical to the chunking in get_container_health_infos.
         const INSPECT_CHUNK_SIZE: usize = 20;
         let mut containers: Vec<serde_json::Value> = Vec::new();
 
-        for chunk in ids_quoted.chunks(INSPECT_CHUNK_SIZE) {
-            let inspect_cmd = format!("docker inspect {}", chunk.join(" "));
+        for chunk in ids.chunks(INSPECT_CHUNK_SIZE) {
+            let inspect_cmd = RemoteCmd::new("docker")?
+                .push_literal("inspect")
+                .args(chunk.iter().copied())?;
             let inspect_out = match self
                 .runner
                 .run_remote(&self.host, &self.user, &inspect_cmd)
@@ -534,10 +537,11 @@ impl DockerOps {
 
             let mut digest = String::new();
             if !image_id.is_empty() {
-                let id_quoted = shell_quote(image_id)?;
-                let img_cmd = format!(
-                    "docker image inspect {id_quoted} --format '{{{{index .RepoDigests 0}}}}'"
-                );
+                let img_cmd = RemoteCmd::new("docker")?
+                    .push_literal("image inspect")
+                    .arg(image_id)?
+                    .push_literal("--format")
+                    .arg("{{index .RepoDigests 0}}")?;
                 if let Ok(img_out) = self
                     .runner
                     .run_remote(&self.host, &self.user, &img_cmd)
@@ -638,9 +642,13 @@ impl DockerOps {
         // Run `docker compose -f <base_compose_file> -f <override> up -d`.
         // Pass the actual base compose filename so stacks using compose.yaml /
         // compose.yml / docker-compose.yaml are handled correctly (#2.18).
-        let up_cmd_suffix = build_override_up_cmd(base_compose_file, &override_filename)?;
-        let dir_quoted = shell_quote(&self.compose_dir)?;
-        let up_cmd = format!("cd {dir_quoted} && docker compose {up_cmd_suffix}");
+        let up_cmd = RemoteCmd::new("docker")?
+            .push_literal("compose")
+            .append(build_override_up_cmd(
+                base_compose_file,
+                &override_filename,
+            )?)
+            .in_dir(&self.compose_dir)?;
 
         let up_result = self
             .runner
@@ -648,10 +656,12 @@ impl DockerOps {
             .await;
 
         // Clean up override file regardless of success/failure.
-        let rm_path = shell_quote(&override_path)?;
+        let rm_cmd = RemoteCmd::new("rm")?
+            .push_literal("-f")
+            .arg(&override_path)?;
         let _ = self
             .runner
-            .run_remote(&self.host, &self.user, &format!("rm -f {rm_path}"))
+            .run_remote(&self.host, &self.user, &rm_cmd)
             .await;
 
         // Propagate any error from the up command.  `run_remote` already returns
@@ -676,10 +686,12 @@ impl DockerOps {
 pub(crate) fn build_override_up_cmd(
     base_compose_file: &str,
     override_filename: &str,
-) -> Result<String, DeployError> {
-    let base_quoted = shell_quote(base_compose_file)?;
-    let override_quoted = shell_quote(override_filename)?;
-    Ok(format!("-f {base_quoted} -f {override_quoted} up -d"))
+) -> Result<RemoteCmd, DeployError> {
+    Ok(RemoteCmd::literal("-f")
+        .arg(base_compose_file)?
+        .push_literal("-f")
+        .arg(override_filename)?
+        .push_literal("up -d"))
 }
 
 // ---------------------------------------------------------------------------
@@ -808,7 +820,8 @@ mod tests {
     #[test]
     fn build_override_up_cmd_structure() {
         let cmd = build_override_up_cmd("docker-compose.yml", ".docker-compose.rollback.12345.yml")
-            .unwrap();
+            .unwrap()
+            .build();
         assert!(cmd.starts_with("-f docker-compose.yml -f "), "got: {cmd}");
         assert!(cmd.ends_with(" up -d"), "got: {cmd}");
     }
@@ -817,8 +830,9 @@ mod tests {
     fn build_override_up_cmd_alternate_base_filename() {
         // Regression for #2.18: stacks using compose.yaml must not emit
         // `-f docker-compose.yml` but the actual base filename.
-        let cmd =
-            build_override_up_cmd("compose.yaml", ".docker-compose.rollback.999.yml").unwrap();
+        let cmd = build_override_up_cmd("compose.yaml", ".docker-compose.rollback.999.yml")
+            .unwrap()
+            .build();
         assert!(
             cmd.starts_with("-f compose.yaml -f "),
             "must use compose.yaml as base; got: {cmd}"
@@ -834,7 +848,9 @@ mod tests {
     #[test]
     fn build_override_up_cmd_quotes_metachar_filename() {
         let hostile = "'; touch /tmp/pwn; #";
-        let cmd = build_override_up_cmd("docker-compose.yml", hostile).unwrap();
+        let cmd = build_override_up_cmd("docker-compose.yml", hostile)
+            .unwrap()
+            .build();
         assert!(cmd.starts_with("-f docker-compose.yml -f "), "got: {cmd}");
         assert!(cmd.ends_with(" up -d"), "got: {cmd}");
         // Extract the quoted token.

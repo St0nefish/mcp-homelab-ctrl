@@ -1,3 +1,14 @@
+> **Historical artifact.** Records a re-verification pass, dated 2026-06-09,
+> of the 7-wave remediation campaign that followed
+> `docs/decisions/deep-code-review.md` (same day). It reports 36 of 42
+> tracked findings fixed and lists the
+> residual/new defects that drove the campaign's Wave 8. It is a point-in-time
+> snapshot, not a current assessment: the codebase has moved on considerably
+> since (Wave 8, a `#42` test-harness pass, and an undocumented later
+> review cycle — Waves A–E, landed 2026-06-10 — fixed most of what this
+> document lists as open). Do not use it to judge the current state of the
+> code.
+
 # Deep Code Review v2 — Post-Campaign Verification
 
 **Date:** 2026-06-09

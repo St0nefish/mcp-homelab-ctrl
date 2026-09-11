@@ -14,7 +14,8 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{HlError, Result, SshError};
-use crate::ssh::{SshRunner, shell_quote};
+use crate::remote_cmd::RemoteCmd;
+use crate::ssh::SshRunner;
 
 // ---------------------------------------------------------------------------
 // Per-process acquire counter — used to compose unique nonces without
@@ -325,25 +326,25 @@ pub async fn acquire(
     lock_path: &str,
     meta: Option<LockMeta>,
 ) -> Result<LockGuard> {
-    let quoted = shell_quote(lock_path)?;
-
     // Derive locks_dir = parent of lock_path.
     let locks_dir = std::path::Path::new(lock_path)
         .parent()
         .map(|p| p.to_string_lossy().into_owned())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| ".".to_string());
-    let parent_quoted = shell_quote(&locks_dir)?;
 
     // ---- Step 1: atomic acquire -----------------------------------------------
     //
     // sudo mkdir -p <locks_dir>  — idempotent, creates parent chain
     // sudo mkdir <lock_path>     — the mutex (fails with EEXIST if held)
     // sudo chown "$user:$group"  — so release/meta-write work without sudo
-    let acquire_cmd = format!(
-        "sudo mkdir -p {parent_quoted} && sudo mkdir {quoted} && \
-         sudo chown \"$(id -un):$(id -gn)\" {quoted}"
-    );
+    let acquire_cmd = RemoteCmd::new("sudo")?
+        .push_literal("mkdir -p")
+        .arg(&locks_dir)?
+        .push_literal("&& sudo mkdir")
+        .arg(lock_path)?
+        .push_literal("&& sudo chown \"$(id -un):$(id -gn)\"")
+        .arg(lock_path)?;
 
     match runner.run_remote(host, user, &acquire_cmd).await {
         Ok(_) => {
@@ -364,12 +365,12 @@ pub async fn acquire(
                 match serde_json::to_vec_pretty(m) {
                     Ok(json_bytes) => {
                         let meta_path = format!("{lock_path}/meta.json");
-                        // shell_quote is infallible for well-formed filesystem paths; if it
+                        // Quoting is infallible for well-formed filesystem paths; if it
                         // somehow fails the path contains a null byte — skip write, warn.
-                        match shell_quote(&meta_path) {
-                            Ok(meta_quoted) => {
-                                let install_cmd =
-                                    format!("sudo install -m 644 /dev/stdin {meta_quoted}");
+                        match RemoteCmd::new("sudo").and_then(|c| {
+                            c.push_literal("install -m 644 /dev/stdin").arg(&meta_path)
+                        }) {
+                            Ok(install_cmd) => {
                                 if let Err(e) = runner
                                     .run_remote_with_stdin(host, user, &install_cmd, &json_bytes)
                                     .await
@@ -414,7 +415,6 @@ pub async fn acquire(
                 .as_secs()
                 + ttl;
             let expires_path = format!("{lock_path}/expires");
-            let expires_quoted = shell_quote(&expires_path)?;
             // Atomic write: tee to a .tmp sibling, then rename.  This ensures
             // the watchdog's `cat` can never observe a partially-written value —
             // rename(2) is atomic on POSIX so the reader sees either the old
@@ -422,12 +422,14 @@ pub async fn acquire(
             // The truncate-then-write window that `tee` introduces on the final
             // file is fully eliminated.
             let expires_tmp_path = format!("{lock_path}/expires.tmp");
-            let expires_tmp_quoted = shell_quote(&expires_tmp_path)?;
-            let expires_cmd = format!(
-                "printf '%s\\n' {initial_expiry} \
-                 | sudo tee {expires_tmp_quoted} >/dev/null \
-                 && sudo mv -f {expires_tmp_quoted} {expires_quoted}"
-            );
+            let expires_cmd = RemoteCmd::new("printf")?
+                .push_literal("'%s\\n'")
+                .arg(&initial_expiry.to_string())?
+                .push_literal("| sudo tee")
+                .arg(&expires_tmp_path)?
+                .push_literal(">/dev/null && sudo mv -f")
+                .arg(&expires_tmp_path)?
+                .arg(&expires_path)?;
             if let Err(e) = runner.run_remote(host, user, &expires_cmd).await {
                 tracing::warn!(
                     "deploy lock acquired but writing expires file failed: {e} \
@@ -453,27 +455,29 @@ pub async fn acquire(
             // above), DEADLINE is initialized to `now + ttl` at watchdog-start
             // time (same behavior as the old one-shot watchdog).
             let meta_path = format!("{lock_path}/meta.json");
-            let meta_quoted = shell_quote(&meta_path)?;
-            let nonce_quoted = shell_quote(&nonce)?;
             // Check every clamp(ttl/4, 10, 60) seconds.
             let check_interval = (ttl / 4).clamp(10, 60);
-            let watchdog = format!(
-                "( \
-                 DEADLINE=$(sudo cat {expires_quoted} 2>/dev/null || echo 0); \
-                 [ \"$DEADLINE\" -le 0 ] && DEADLINE=$(( $(date +%s) + {ttl} )); \
-                 while true; do \
-                   sleep {check_interval}; \
-                   E=$(sudo cat {expires_quoted} 2>/dev/null); \
-                   [ -n \"$E\" ] && DEADLINE=$E; \
-                   if [ \"$(date +%s)\" -ge \"$DEADLINE\" ] \
-                      && sudo grep -qF {nonce_quoted} {meta_quoted} 2>/dev/null; then \
-                     sudo rm -f -- {meta_quoted} {expires_quoted} {expires_tmp_quoted} 2>/dev/null; \
-                     sudo rmdir {quoted} 2>/dev/null; \
-                     break; \
-                   fi; \
-                 done \
-                 ) </dev/null >/dev/null 2>&1 &"
-            );
+            // Assembled with `push_literal` for every fixed fragment and
+            // `arg`/`arg_glued` for every runtime value, so the shell text is
+            // structurally fixed and only the paths/nonce/intervals vary.
+            let watchdog = RemoteCmd::literal("( DEADLINE=$(sudo cat")
+                .arg(&expires_path)?
+                .push_literal("2>/dev/null || echo 0); [ \"$DEADLINE\" -le 0 ] && DEADLINE=$(( $(date +%s) +")
+                .arg(&ttl.to_string())?
+                .push_literal(")); while true; do sleep")
+                .arg_glued("", &check_interval.to_string(), ";")?
+                .push_literal("E=$(sudo cat")
+                .arg(&expires_path)?
+                .push_literal("2>/dev/null); [ -n \"$E\" ] && DEADLINE=$E; if [ \"$(date +%s)\" -ge \"$DEADLINE\" ] && sudo grep -qF")
+                .arg(&nonce)?
+                .arg(&meta_path)?
+                .push_literal("2>/dev/null; then sudo rm -f --")
+                .arg(&meta_path)?
+                .arg(&expires_path)?
+                .arg(&expires_tmp_path)?
+                .push_literal("2>/dev/null; sudo rmdir")
+                .arg(lock_path)?
+                .push_literal("2>/dev/null; break; fi; done ) </dev/null >/dev/null 2>&1 &");
             if let Err(e) = runner.run_remote(host, user, &watchdog).await {
                 // The lock IS held (mkdir succeeded) but there is no TTL
                 // backstop.  This is a degraded-but-safe state: the operator
@@ -503,10 +507,10 @@ pub async fn acquire(
             let hb_runner = Arc::clone(&runner);
             let hb_host = host.to_owned();
             let hb_user = user.to_owned();
-            let hb_expires_quoted = expires_quoted.clone();
-            // Pass the .tmp-quoted path into the heartbeat closure so each beat
-            // uses the same atomic temp→rename pattern as the initial write.
-            let hb_expires_tmp_quoted = expires_tmp_quoted.clone();
+            let hb_expires_path = expires_path.clone();
+            // Pass the .tmp path into the heartbeat closure so each beat uses
+            // the same atomic temp→rename pattern as the initial write.
+            let hb_expires_tmp_path = expires_tmp_path.clone();
             let hb_task = tokio::spawn(async move {
                 loop {
                     tokio::time::sleep(hb_interval).await;
@@ -516,11 +520,22 @@ pub async fn acquire(
                         .as_secs()
                         + ttl;
                     // Atomic write: same temp→rename pattern as the initial write.
-                    let cmd = format!(
-                        "printf '%s\\n' {new_expiry} \
-                         | sudo tee {hb_expires_tmp_quoted} >/dev/null \
-                         && sudo mv -f {hb_expires_tmp_quoted} {hb_expires_quoted}"
-                    );
+                    let cmd = RemoteCmd::new("printf").and_then(|c| {
+                        c.push_literal("'%s\\n'")
+                            .arg(&new_expiry.to_string())?
+                            .push_literal("| sudo tee")
+                            .arg(&hb_expires_tmp_path)?
+                            .push_literal(">/dev/null && sudo mv -f")
+                            .arg(&hb_expires_tmp_path)?
+                            .arg(&hb_expires_path)
+                    });
+                    let cmd = match cmd {
+                        Ok(c) => c,
+                        Err(e) => {
+                            tracing::warn!("deploy lock heartbeat command could not be built: {e}");
+                            continue;
+                        }
+                    };
                     if let Err(e) = hb_runner.run_remote(&hb_host, &hb_user, &cmd).await {
                         tracing::warn!(
                             "deploy lock heartbeat SSH write failed \
@@ -553,10 +568,10 @@ pub async fn acquire(
             // reach the host to ask" — and when SSH is down the probe fails for
             // exactly the same reason the acquire did.  That is how a bad SSH
             // user once got reported as a filesystem-permissions problem.
-            let probe = match runner
-                .run_remote(host, user, &format!("sudo test -d {quoted}"))
-                .await
-            {
+            let probe_cmd = RemoteCmd::new("sudo")?
+                .push_literal("test -d")
+                .arg(lock_path)?;
+            let probe = match runner.run_remote(host, user, &probe_cmd).await {
                 // `test -d` succeeded: the lock directory exists, so it is held.
                 Ok(_) => LockProbe::Held,
                 // The command demonstrably ran and reported the path absent.
@@ -602,10 +617,8 @@ async fn describe_held_lock(
 ) -> String {
     // Try meta.json first.
     let meta_path = format!("{lock_path}/meta.json");
-    if let Ok(meta_quoted) = shell_quote(&meta_path)
-        && let Ok(out) = runner
-            .run_remote(host, user, &format!("sudo cat {meta_quoted}"))
-            .await
+    if let Ok(cat_cmd) = RemoteCmd::new("sudo").and_then(|c| c.push_literal("cat").arg(&meta_path))
+        && let Ok(out) = runner.run_remote(host, user, &cat_cmd).await
         && let Ok(meta) = serde_json::from_str::<LockMeta>(&out.stdout)
     {
         let mut parts = vec![format!("held by {}", meta.holder_tool)];
@@ -631,14 +644,14 @@ async fn describe_held_lock(
 
 /// Return `", created <age>"` if stat succeeds, else `""`.
 async fn fetch_lock_age(runner: &dyn SshRunner, host: &str, user: &str, lock_path: &str) -> String {
-    let quoted = match shell_quote(lock_path) {
-        Ok(q) => q,
-        Err(e) => {
-            tracing::debug!("lock age lookup skipped: cannot quote {lock_path}: {e}");
-            return String::new();
-        }
-    };
-    let stat_cmd = format!("sudo stat -c %Y {quoted}");
+    let stat_cmd =
+        match RemoteCmd::new("sudo").and_then(|c| c.push_literal("stat -c %Y").arg(lock_path)) {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::debug!("lock age lookup skipped: cannot quote {lock_path}: {e}");
+                return String::new();
+            }
+        };
     match runner.run_remote(host, user, &stat_cmd).await {
         Ok(out) => {
             let mtime: u64 = match out.stdout.trim().parse() {
@@ -829,21 +842,20 @@ async fn release_remote(
     user: &str,
     lock_path: &str,
 ) -> std::result::Result<(), SshError> {
-    let quoted = shell_quote(lock_path)?;
     let meta_path = format!("{lock_path}/meta.json");
-    let meta_quoted = shell_quote(&meta_path)?;
     let expires_path = format!("{lock_path}/expires");
-    let expires_quoted = shell_quote(&expires_path)?;
     // Also remove expires.tmp: if a heartbeat write succeeded on tee but failed
     // on mv, the .tmp is left inside the lock directory.  Without this removal,
     // the subsequent rmdir would fail (non-empty dir) and release() would return
     // Err on every call, stranding the lock until the watchdog reclaims it.
     let expires_tmp_path = format!("{lock_path}/expires.tmp");
-    let expires_tmp_quoted = shell_quote(&expires_tmp_path)?;
-    let cmd = format!(
-        "sudo rm -f -- {meta_quoted} {expires_quoted} {expires_tmp_quoted} 2>/dev/null; \
-         sudo rmdir {quoted}"
-    );
+    let cmd = RemoteCmd::new("sudo")?
+        .push_literal("rm -f --")
+        .arg(&meta_path)?
+        .arg(&expires_path)?
+        .arg(&expires_tmp_path)?
+        .push_literal("2>/dev/null; sudo rmdir")
+        .arg(lock_path)?;
     runner.run_remote(host, user, &cmd).await.map(|_| ())
 }
 

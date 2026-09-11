@@ -7,6 +7,9 @@ use std::process::Command;
 use std::sync::Arc;
 
 use clap::{ArgAction, Parser, Subcommand};
+use hlctl_core::fs::error::FsError;
+use hlctl_core::fs::guard::PathGuard;
+use hlctl_core::fs::model::{Backend, SnapshotId};
 use hlctl_core::lock::{LockMeta, deploy_lock_path};
 use hlctl_core::remote_cmd::RemoteCmd;
 use hlctl_core::ssh::{OpenSshRunner, SshOpts};
@@ -525,31 +528,47 @@ fn format_rollback_context(
     lines.join("\n")
 }
 
+/// Fan a chosen rollback target out to the sibling snapshots taken in the
+/// same pass, so a multi-dataset project is rolled back as a unit.
+///
+/// ZFS ids share a `@<suffix>` across every dataset snapshotted together, so
+/// the fan-out rebuilds one id per configured dataset — each through the
+/// guard-evaluating parse, so a dataset the guard refuses cannot be reached
+/// by way of a sibling that it admits.
+///
+/// What that check is worth depends entirely on which guard is passed in, and
+/// the caller in `run()` used to pass `PathGuard::new()` — an *unconfigured*
+/// guard, which refuses nothing a configured one would. It now receives the
+/// run's own [`project_guard`](crate::storage::project_guard), the same
+/// derivation the storage manager is built with, so the sentence above
+/// describes what is actually in force. Be precise about how much that is:
+/// `SnapshotId::parse` evaluates [`Operation::Read`], whose fallthrough is
+/// *permit*, so what bites here is [`ALWAYS_BLOCKED`] and any block entry —
+/// not the allow-list. The destroy-side enforcement that makes a rollback
+/// safe is the backend's own `Operation::Destroy` check, not this one; this
+/// is the earlier, cheaper refusal that keeps a dockerd-owned dataset out of
+/// the fan-out in the first place.
+///
+/// [`Operation::Read`]: hlctl_core::fs::guard::Operation::Read
+/// [`ALWAYS_BLOCKED`]: hlctl_core::fs::guard::ALWAYS_BLOCKED
+///
+/// A btrfs id carries no such shared suffix (each subvolume's snapshots live
+/// under its own `.snapshots/`), and the string-based version this replaced
+/// returned the target alone for one — its `split_once('@')` never matched a
+/// btrfs path. That behaviour is preserved.
 fn build_all_snapshot_ids(
-    snapshot_id: &str,
+    target: &SnapshotId,
     project_config: &crate::config::ProjectConfig,
-) -> Vec<String> {
-    let suffix = match snapshot_id.split_once('@') {
-        Some((_, s)) => s,
-        None => return vec![snapshot_id.to_string()],
+    guard: &PathGuard,
+) -> Result<Vec<SnapshotId>, FsError> {
+    let datasets = match (target.backend(), project_config.zfs.as_ref()) {
+        (Backend::Zfs, Some(zfs)) if !zfs.datasets.is_empty() => &zfs.datasets,
+        _ => return Ok(vec![target.clone()]),
     };
-    let mut dataset_names: Vec<String> = Vec::new();
-    if let Some(ref zfs) = project_config.zfs {
-        for ds in &zfs.datasets {
-            dataset_names.push(ds.name.clone());
-        }
-    }
-    if let Some(ref btrfs) = project_config.btrfs {
-        for sv in &btrfs.subvolumes {
-            dataset_names.push(sv.path.clone());
-        }
-    }
-    if dataset_names.is_empty() {
-        return vec![snapshot_id.to_string()];
-    }
-    dataset_names
-        .into_iter()
-        .map(|ds| format!("{ds}@{suffix}"))
+    let suffix = target.name();
+    datasets
+        .iter()
+        .map(|ds| SnapshotId::parse(Backend::Zfs, &format!("{}@{suffix}", ds.name), guard))
         .collect()
 }
 
@@ -662,18 +681,19 @@ async fn remove_lock_dir(
     user: &str,
     lock_path: &str,
 ) -> Result<(), DeployError> {
-    let dir_quoted = shlex::try_quote(lock_path).map_err(|_| {
-        DeployError::Deployment(format!(
-            "lock path cannot be safely shell-quoted: {lock_path}"
-        ))
-    })?;
     let meta_path = format!("{lock_path}/meta.json");
-    let meta_quoted = shlex::try_quote(&meta_path).map_err(|_| {
-        DeployError::Deployment(format!(
-            "lock metadata path cannot be safely shell-quoted: {meta_path}"
-        ))
-    })?;
-    let cmd = format!("sudo rm -f -- {meta_quoted} 2>/dev/null; sudo rmdir -- {dir_quoted}");
+    let cmd = RemoteCmd::new("sudo")
+        .and_then(|c| {
+            c.push_literal("rm -f --")
+                .arg(&meta_path)?
+                .push_literal("2>/dev/null; sudo rmdir --")
+                .arg(lock_path)
+        })
+        .map_err(|_| {
+            DeployError::Deployment(format!(
+                "lock path cannot be safely shell-quoted: {lock_path}"
+            ))
+        })?;
     match runner.run_remote(host, user, &cmd).await {
         Ok(_) => {
             output::log_success(&format!(
@@ -716,24 +736,35 @@ async fn clear_remote_lock(
     gitea: Option<&dyn crate::gitea_deploy::DeployGiteaClient>,
 ) -> Result<(), DeployError> {
     let meta_path = format!("{lock_path}/meta.json");
-    let dir_quoted = shlex::try_quote(lock_path).map_err(|_| {
-        DeployError::Deployment(format!(
-            "lock path cannot be safely shell-quoted: {lock_path}"
-        ))
-    })?;
-    let meta_quoted = shlex::try_quote(&meta_path).map_err(|_| {
-        DeployError::Deployment(format!(
-            "lock metadata path cannot be safely shell-quoted: {meta_path}"
-        ))
-    })?;
 
     const NO_META: &str = "__NO_META__";
     const NO_LOCK: &str = "__NO_LOCK__";
-    let probe = format!(
-        "if sudo test -f {meta_quoted}; then sudo cat {meta_quoted} 2>/dev/null || printf '{NO_META}'; \
-         elif sudo test -d {dir_quoted}; then printf '{NO_META}'; \
-         else printf '{NO_LOCK}'; fi"
-    );
+    // The `printf` fragments are whole `&'static str` literals rather than
+    // `format!`-interpolated sentinels so that every byte of shell structure
+    // reaches `push_literal`.  `probe_sentinels_match_printf_fragments` pins
+    // them to NO_META / NO_LOCK.
+    const PRINTF_NO_META: &str = "printf '__NO_META__';";
+    const PRINTF_NO_LOCK: &str = "printf '__NO_LOCK__';";
+    let probe = RemoteCmd::literal("if sudo test -f")
+        .arg_glued("", &meta_path, ";")
+        .and_then(|c| {
+            c.push_literal("then sudo cat")
+                .arg(&meta_path)?
+                .push_literal("2>/dev/null ||")
+                .push_literal(PRINTF_NO_META)
+                .push_literal("elif sudo test -d")
+                .arg_glued("", lock_path, ";")
+        })
+        .map_err(|_| {
+            DeployError::Deployment(format!(
+                "lock path cannot be safely shell-quoted: {lock_path}"
+            ))
+        })?
+        .push_literal("then")
+        .push_literal(PRINTF_NO_META)
+        .push_literal("else")
+        .push_literal(PRINTF_NO_LOCK)
+        .push_literal("fi");
     let probe_out = runner.run_remote(host, user, &probe).await?;
     let state = probe_out.stdout.trim().to_string();
 
@@ -1348,8 +1379,16 @@ pub async fn run() -> Result<(), DeployError> {
                 .unwrap_or_else(|| "deploy".to_string());
 
             if list {
-                let mut snapshots = if let Some(ref sm) = storage {
-                    sm.list_snapshots_for_prefix(&prefix).await?
+                // `list_snapshots_for_prefix` returns typed, guard-evaluated
+                // `SnapshotId`s. Render them once here: the ordering helper
+                // and the listing below are both text-keyed, and nothing on
+                // this path issues a command.
+                let mut snapshots: Vec<String> = if let Some(ref sm) = storage {
+                    sm.list_snapshots_for_prefix(&prefix)
+                        .await?
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect()
                 } else {
                     Vec::new()
                 };
@@ -1371,16 +1410,23 @@ pub async fn run() -> Result<(), DeployError> {
                 Vec::new()
             };
 
+            // The typed ids drive `rollback`; this rendering drives the
+            // ordering, the `--to` lookup and every line the operator reads.
+            // A `--to` value is a *lookup key*, never a command argument
+            // (§4.3): the id that reaches the backend is always one this
+            // codebase discovered, matched by text.
+            let rendered: Vec<String> = snapshots.iter().map(ToString::to_string).collect();
+
             // Sort all snapshots newest-first *before* picking the default.
             // `list_snapshots_for_prefix` may return snapshots from multiple
             // datasets in an unspecified order; picking `.last()` on the raw
             // list would give a snapshot from whichever dataset happened to be
             // iterated last rather than the globally newest one.
-            let mut snapshots_newest_first = snapshots.clone();
+            let mut snapshots_newest_first = rendered.clone();
             sort_snapshots_newest_first(&mut snapshots_newest_first);
 
             let snapshot_id = if let Some(id) = to {
-                if !snapshots.contains(&id) {
+                if !rendered.contains(&id) {
                     let available = if snapshots_newest_first.is_empty() {
                         "  (none)".to_string()
                     } else {
@@ -1452,8 +1498,39 @@ pub async fn run() -> Result<(), DeployError> {
                         "Could not stop containers before snapshot rollback (proceeding anyway): {e}"
                     ));
                 }
-                let all_ids = build_all_snapshot_ids(&snapshot_id, &project_config);
-                sm.rollback(&all_ids).await
+                // Resolve the operator's choice back to the discovered id
+                // rather than re-parsing their text.
+                //
+                // Every failure below folds into `rollback_result` rather than
+                // returning: the containers were just stopped, and the `up -d`
+                // after this block is what brings them back. An early return
+                // here would leave the stack down.
+                match snapshots.iter().find(|s| s.to_string() == snapshot_id) {
+                    Some(target) => {
+                        // The run's own guard, derived from the same
+                        // `deploy.json` the storage manager above was built
+                        // from. `PathGuard::new()` used to be passed here,
+                        // which refuses nothing a configured guard would —
+                        // making `build_all_snapshot_ids`'s doc comment
+                        // describe a check that was not in force. The
+                        // manager's guard is not reachable through `dyn
+                        // FsSnapshots`, so it is re-derived rather than
+                        // borrowed; `project_guard` is a pure function of the
+                        // config, so the two cannot disagree.
+                        let guard = crate::storage::project_guard(
+                            project_config.zfs.as_ref(),
+                            project_config.btrfs.as_ref(),
+                            project_config.directories.as_ref(),
+                        );
+                        match build_all_snapshot_ids(target, &project_config, &guard) {
+                            Ok(all_ids) => sm.rollback(&all_ids).await,
+                            Err(e) => Err(e),
+                        }
+                    }
+                    None => Err(FsError::NotFound(format!(
+                        "Snapshot not found: {snapshot_id}"
+                    ))),
+                }
             } else {
                 // No storage backend configured: nothing was stopped and there is
                 // nothing to roll back, so there is no stack to restart.  Return
@@ -1467,8 +1544,7 @@ pub async fn run() -> Result<(), DeployError> {
             // failed, so the node is never left with the stack down.
             let up_cmd = RemoteCmd::new("docker")?
                 .push_literal("compose up -d")
-                .in_dir(&project_config.path)?
-                .build();
+                .in_dir(&project_config.path)?;
             let up_result = docker
                 .runner
                 .run_remote(&docker.host, &docker.user, &up_cmd)
@@ -1689,8 +1765,12 @@ pub async fn run() -> Result<(), DeployError> {
                 .map(|s| s.snapshot_prefix().to_string())
                 .unwrap_or_else(|| "deploy".to_string());
 
-            let mut snapshots = if let Some(ref sm) = storage {
-                sm.list_snapshots_for_prefix(&prefix).await?
+            let mut snapshots: Vec<String> = if let Some(ref sm) = storage {
+                sm.list_snapshots_for_prefix(&prefix)
+                    .await?
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect()
             } else {
                 Vec::new()
             };
@@ -2439,6 +2519,184 @@ mod tests {
         assert_eq!(snaps[0], "pool/app@deploy-def-20230201T120000");
         assert_eq!(snaps[1], "pool/app@deploy-ghi-20230103T120000");
         assert_eq!(snaps[2], "pool/app@deploy-abc-20230101T120000");
+    }
+
+    // ---- build_all_snapshot_ids ---------------------------------------------
+
+    fn sid(backend: Backend, raw: &str) -> SnapshotId {
+        SnapshotId::parse(backend, raw, &PathGuard::new())
+            .unwrap_or_else(|e| panic!("test snapshot id {raw:?} must parse: {e}"))
+    }
+
+    fn project_config_json(json: &str) -> crate::config::ProjectConfig {
+        serde_json::from_str(json).expect("test project config must deserialize")
+    }
+
+    /// A ZFS deploy snapshots every configured dataset under one shared
+    /// suffix, so a rollback has to name all of them or the datasets end up at
+    /// different points in time.
+    #[test]
+    fn build_all_snapshot_ids_fans_a_zfs_target_out_to_every_dataset() {
+        let cfg = project_config_json(
+            r#"{
+                "path": "/srv/app",
+                "zfs": {
+                    "datasets": [
+                        {"name": "tank/app/data", "mountpoint": "/srv/app/data",
+                         "owner": "deploy", "group": "deploy"},
+                        {"name": "tank/app/db", "mountpoint": "/srv/app/db",
+                         "owner": "deploy", "group": "deploy"}
+                    ]
+                }
+            }"#,
+        );
+        let target = sid(Backend::Zfs, "tank/app/data@deploy-abc-20240101T000000");
+        let ids = build_all_snapshot_ids(&target, &cfg, &PathGuard::new()).unwrap();
+        let rendered: Vec<String> = ids.iter().map(ToString::to_string).collect();
+        assert_eq!(
+            rendered,
+            vec![
+                "tank/app/data@deploy-abc-20240101T000000",
+                "tank/app/db@deploy-abc-20240101T000000",
+            ]
+        );
+    }
+
+    #[test]
+    fn build_all_snapshot_ids_returns_the_target_alone_without_zfs_config() {
+        let cfg = project_config_json(r#"{"path": "/srv/app"}"#);
+        let target = sid(Backend::Zfs, "tank/app/data@deploy-abc-20240101T000000");
+        let ids = build_all_snapshot_ids(&target, &cfg, &PathGuard::new()).unwrap();
+        assert_eq!(ids, vec![target]);
+    }
+
+    /// btrfs ids carry no shared suffix across subvolumes, so a btrfs target
+    /// fans out to nothing — the behaviour the string-based version had, where
+    /// `split_once('@')` never matched a btrfs path.
+    #[test]
+    fn build_all_snapshot_ids_returns_a_btrfs_target_alone() {
+        let cfg = project_config_json(
+            r#"{
+                "path": "/srv/app",
+                "btrfs": {
+                    "subvolumes": [
+                        {"path": "/data/myapp", "owner": "deploy", "group": "deploy"},
+                        {"path": "/data/otherapp", "owner": "deploy", "group": "deploy"}
+                    ]
+                }
+            }"#,
+        );
+        let target = sid(
+            Backend::Btrfs,
+            "/data/myapp/.snapshots/deploy-abc-20240101T000000",
+        );
+        let ids = build_all_snapshot_ids(&target, &cfg, &PathGuard::new()).unwrap();
+        assert_eq!(ids, vec![target]);
+    }
+
+    /// The fan-out mints new ids, so each one goes through the guard. A
+    /// dockerd-owned dataset must not become reachable just because a sibling
+    /// dataset in the same project is legitimate.
+    ///
+    /// Note precisely what does the refusing here. `SnapshotId::parse`
+    /// evaluates `Operation::Read`, whose fallthrough is *permit*, so the
+    /// allow-list is not what bites — `ALWAYS_BLOCKED` is, and it applies under
+    /// every guard including an unconfigured one. That is why this case is
+    /// stated with `PathGuard::new()`: it isolates the compiled-in rule.
+    /// `build_all_snapshot_ids_refuses_under_the_projects_own_guard` below
+    /// covers the same shape with the guard the caller in `run()` actually
+    /// passes.
+    #[test]
+    fn build_all_snapshot_ids_propagates_a_guard_denial() {
+        let cfg = project_config_json(
+            r#"{
+                "path": "/srv/app",
+                "zfs": {
+                    "datasets": [
+                        {"name": "tank/app/data", "mountpoint": "/srv/app/data",
+                         "owner": "deploy", "group": "deploy"},
+                        {"name": "tank/docker/system/9f8e7d6c", "mountpoint": "/none",
+                         "owner": "deploy", "group": "deploy"}
+                    ]
+                }
+            }"#,
+        );
+        let target = sid(Backend::Zfs, "tank/app/data@deploy-abc-20240101T000000");
+        let err = build_all_snapshot_ids(&target, &cfg, &PathGuard::new())
+            .expect_err("a dockerd-owned dataset must not be reachable via fan-out");
+        assert!(
+            err.to_string().contains("dockerd-owned"),
+            "denial should name the hardcoded block: {err}"
+        );
+    }
+
+    /// The guard `run()` passes is the run's own `project_guard`, not
+    /// `PathGuard::new()`. Declaring a dockerd-owned dataset in the very
+    /// `deploy.json` the allow-list is derived from must still not make it
+    /// reachable — the compiled-in table is consulted before any configured
+    /// entry, so a project cannot declare its way past it.
+    #[test]
+    fn build_all_snapshot_ids_refuses_under_the_projects_own_guard() {
+        let cfg = project_config_json(
+            r#"{
+                "path": "/srv/app",
+                "zfs": {
+                    "datasets": [
+                        {"name": "tank/app/data", "mountpoint": "/srv/app/data",
+                         "owner": "deploy", "group": "deploy"},
+                        {"name": "tank/docker/system/9f8e7d6c", "mountpoint": "/srv/app/sys",
+                         "owner": "deploy", "group": "deploy"}
+                    ]
+                }
+            }"#,
+        );
+        let guard = crate::storage::project_guard(
+            cfg.zfs.as_ref(),
+            cfg.btrfs.as_ref(),
+            cfg.directories.as_ref(),
+        );
+        let target = sid(Backend::Zfs, "tank/app/data@deploy-abc-20240101T000000");
+        let err = build_all_snapshot_ids(&target, &cfg, &guard)
+            .expect_err("a declared dockerd-owned dataset is still unreachable");
+        assert!(
+            err.to_string().contains("dockerd-owned"),
+            "denial should name the hardcoded block: {err}"
+        );
+    }
+
+    /// The ordinary case under the same guard: a project's own datasets fan
+    /// out intact, one id per declared dataset, all sharing the target's
+    /// suffix.
+    #[test]
+    fn build_all_snapshot_ids_fans_out_under_the_projects_own_guard() {
+        let cfg = project_config_json(
+            r#"{
+                "path": "/srv/app",
+                "zfs": {
+                    "datasets": [
+                        {"name": "testpool/testapp", "mountpoint": "/testpool/testapp",
+                         "owner": "deploy", "group": "deploy"},
+                        {"name": "testpool/testapp-data", "mountpoint": "/testpool/testapp-data",
+                         "owner": "deploy", "group": "deploy"}
+                    ]
+                }
+            }"#,
+        );
+        let guard = crate::storage::project_guard(
+            cfg.zfs.as_ref(),
+            cfg.btrfs.as_ref(),
+            cfg.directories.as_ref(),
+        );
+        let target = sid(Backend::Zfs, "testpool/testapp@deploy-abc-20240101T000000");
+        let ids = build_all_snapshot_ids(&target, &cfg, &guard).unwrap();
+        let rendered: Vec<String> = ids.iter().map(|i| i.to_string()).collect();
+        assert_eq!(
+            rendered,
+            vec![
+                "testpool/testapp@deploy-abc-20240101T000000".to_string(),
+                "testpool/testapp-data@deploy-abc-20240101T000000".to_string(),
+            ]
+        );
     }
 
     #[test]

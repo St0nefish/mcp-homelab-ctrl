@@ -38,7 +38,8 @@ use serde::Serialize;
 
 use crate::model::ComposeTarget;
 use hlctl_core::error::{HlError, Result};
-use hlctl_core::ssh::{SshOutput, SshRunner, shell_quote};
+use hlctl_core::remote_cmd::RemoteCmd;
+use hlctl_core::ssh::{SshOutput, SshRunner};
 
 // ---------------------------------------------------------------------------
 // ContainerCheck
@@ -119,27 +120,40 @@ fn config_digest_from_manifest(v: &serde_json::Value) -> Option<String> {
 // ---------------------------------------------------------------------------
 
 /// Build: `docker compose -f <compose_path> ps --format json`
-pub fn cmd_ps(compose_path: &str) -> Result<String> {
-    let qpath = shell_quote(compose_path).map_err(HlError::Ssh)?;
-    Ok(format!("docker compose -f {qpath} ps --format json"))
+pub fn cmd_ps(compose_path: &str) -> Result<RemoteCmd> {
+    Ok(RemoteCmd::new("docker")
+        .and_then(|c| c.push_literal("compose -f").arg(compose_path))
+        .map_err(HlError::Ssh)?
+        .push_literal("ps --format json"))
 }
 
 /// Build: `docker inspect --format '{{.Image}}' <container_name>`
-pub fn cmd_inspect_image_ref(container_name: &str) -> Result<String> {
-    let qname = shell_quote(container_name).map_err(HlError::Ssh)?;
-    Ok(format!("docker inspect --format '{{{{.Image}}}}' {qname}"))
+pub fn cmd_inspect_image_ref(container_name: &str) -> Result<RemoteCmd> {
+    RemoteCmd::new("docker")
+        .and_then(|c| {
+            c.push_literal("inspect --format")
+                .arg("{{.Image}}")?
+                .arg(container_name)
+        })
+        .map_err(HlError::Ssh)
 }
 
 /// Build: `docker inspect --format '{{.Id}}' <image_ref>`
-pub fn cmd_inspect_id(image_ref: &str) -> Result<String> {
-    let qref = shell_quote(image_ref).map_err(HlError::Ssh)?;
-    Ok(format!("docker inspect --format '{{{{.Id}}}}' {qref}"))
+pub fn cmd_inspect_id(image_ref: &str) -> Result<RemoteCmd> {
+    RemoteCmd::new("docker")
+        .and_then(|c| {
+            c.push_literal("inspect --format")
+                .arg("{{.Id}}")?
+                .arg(image_ref)
+        })
+        .map_err(HlError::Ssh)
 }
 
 /// Build: `docker manifest inspect --verbose <image_ref>`
-pub fn cmd_manifest_inspect(image_ref: &str) -> Result<String> {
-    let qref = shell_quote(image_ref).map_err(HlError::Ssh)?;
-    Ok(format!("docker manifest inspect --verbose {qref}"))
+pub fn cmd_manifest_inspect(image_ref: &str) -> Result<RemoteCmd> {
+    RemoteCmd::new("docker")
+        .and_then(|c| c.push_literal("manifest inspect --verbose").arg(image_ref))
+        .map_err(HlError::Ssh)
 }
 
 /// Build: `docker inspect --format '{{.Os}}/{{.Architecture}}/{{.Variant}}' <image_ref>`
@@ -148,11 +162,14 @@ pub fn cmd_manifest_inspect(image_ref: &str) -> Result<String> {
 /// rather than an ambiguous `linux/arm`. When the image has no variant the Go
 /// template renders an empty final component (`linux/amd64/`), which the
 /// `splitn(3, '/')` parse in `get_registry_config_digest` treats as "no variant".
-pub fn cmd_inspect_platform(image_ref: &str) -> Result<String> {
-    let qref = shell_quote(image_ref).map_err(HlError::Ssh)?;
-    Ok(format!(
-        "docker inspect --format '{{{{.Os}}}}/{{{{.Architecture}}}}/{{{{.Variant}}}}' {qref}"
-    ))
+pub fn cmd_inspect_platform(image_ref: &str) -> Result<RemoteCmd> {
+    RemoteCmd::new("docker")
+        .and_then(|c| {
+            c.push_literal("inspect --format")
+                .arg("{{.Os}}/{{.Architecture}}/{{.Variant}}")?
+                .arg(image_ref)
+        })
+        .map_err(HlError::Ssh)
 }
 
 // ---------------------------------------------------------------------------
@@ -195,7 +212,12 @@ fn parse_ps_output(stdout: &str) -> Vec<serde_json::Value> {
 // ---------------------------------------------------------------------------
 
 /// Run `cmd` over SSH and return trimmed stdout, or an `HlError`.
-async fn ssh_exec(runner: &dyn SshRunner, host: &str, user: &str, cmd: &str) -> Result<SshOutput> {
+async fn ssh_exec(
+    runner: &dyn SshRunner,
+    host: &str,
+    user: &str,
+    cmd: &RemoteCmd,
+) -> Result<SshOutput> {
     runner
         .run_remote(host, user, cmd)
         .await
@@ -577,7 +599,7 @@ mod tests {
 
     #[test]
     fn cmd_ps_plain_path() {
-        let cmd = cmd_ps("/opt/app/docker-compose.yml").unwrap();
+        let cmd = cmd_ps("/opt/app/docker-compose.yml").unwrap().build();
         assert_eq!(
             cmd,
             "docker compose -f /opt/app/docker-compose.yml ps --format json"
@@ -586,7 +608,7 @@ mod tests {
 
     #[test]
     fn cmd_ps_path_with_spaces() {
-        let cmd = cmd_ps("/opt/my app/docker-compose.yml").unwrap();
+        let cmd = cmd_ps("/opt/my app/docker-compose.yml").unwrap().build();
         assert_eq!(
             cmd,
             "docker compose -f '/opt/my app/docker-compose.yml' ps --format json"
@@ -595,26 +617,26 @@ mod tests {
 
     #[test]
     fn cmd_inspect_image_ref_plain() {
-        let cmd = cmd_inspect_image_ref("myapp-web-1").unwrap();
+        let cmd = cmd_inspect_image_ref("myapp-web-1").unwrap().build();
         assert_eq!(cmd, "docker inspect --format '{{.Image}}' myapp-web-1");
     }
 
     #[test]
     fn cmd_inspect_image_ref_with_special_chars() {
-        let cmd = cmd_inspect_image_ref("my-app_web.1").unwrap();
+        let cmd = cmd_inspect_image_ref("my-app_web.1").unwrap().build();
         // shlex safe: only alphanumeric, hyphen, underscore, dot — no quoting needed
         assert!(cmd.contains("my-app_web.1"));
     }
 
     #[test]
     fn cmd_inspect_id_plain() {
-        let cmd = cmd_inspect_id("nginx:latest").unwrap();
+        let cmd = cmd_inspect_id("nginx:latest").unwrap().build();
         assert_eq!(cmd, "docker inspect --format '{{.Id}}' nginx:latest");
     }
 
     #[test]
     fn cmd_manifest_inspect_plain() {
-        let cmd = cmd_manifest_inspect("nginx:latest").unwrap();
+        let cmd = cmd_manifest_inspect("nginx:latest").unwrap().build();
         assert_eq!(cmd, "docker manifest inspect --verbose nginx:latest");
     }
 
@@ -675,7 +697,7 @@ mod tests {
 
     #[test]
     fn cmd_inspect_platform_plain() {
-        let cmd = cmd_inspect_platform("nginx:latest").unwrap();
+        let cmd = cmd_inspect_platform("nginx:latest").unwrap().build();
         assert_eq!(
             cmd,
             "docker inspect --format '{{.Os}}/{{.Architecture}}/{{.Variant}}' nginx:latest"
