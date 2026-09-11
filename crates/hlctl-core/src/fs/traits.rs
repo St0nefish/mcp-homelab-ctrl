@@ -617,6 +617,6 @@ mod tests {
             .into_iter()
             .map(|(_, _, cmd)| cmd)
             .collect();
-        assert_eq!(commands, ["sudo btrfs filesystem show --raw"]);
+        assert_eq!(commands, ["btrfs filesystem show --raw"]);
     }
 }

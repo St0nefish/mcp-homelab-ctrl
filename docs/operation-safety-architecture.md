@@ -448,11 +448,15 @@ prefix, matched component-wise) and `btrfs subvolume show`.
   and `SnapshotId::token_for` is the only route to the raw string, taking the
   guard and the operation about to run, so the mutating check cannot be skipped
   at a command-building site either.
-- **btrfs enumeration requires root**, unlike ZFS. `btrfs subvolume` and `btrfs
-  filesystem` work through privileged ioctls rather than readable metadata, so
-  those commands carry `sudo` while the ZFS equivalents carry none. Read-only
-  work is therefore permission-free on a ZFS node but not on a btrfs one; see
-  `filesystem-privileges.md` §1.1.
+- **btrfs enumeration is half-gated**, unlike ZFS. Measured on kernel
+  6.8.0-137-generic / btrfs-progs v6.6.3: `btrfs filesystem show` and `btrfs
+  filesystem usage` succeed unprivileged and carry no `sudo`, like the ZFS
+  equivalents; `btrfs subvolume list` and `btrfs subvolume show` go through
+  ioctls that carry their own privilege check, fail unprivileged, and keep
+  `sudo`. Read-only work is therefore permission-free on a ZFS node, and on a
+  btrfs one only down to the subvolume boundary. The split is a per-version
+  property worth re-checking per node class; see `filesystem-privileges.md`
+  §1.1.
 - **No filesystem-to-mountpoint mapping on btrfs.** `BtrfsExtras::filesystem_show`
   enumerates a node's btrfs filesystems by device and UUID, but nothing maps them
   to their mount paths, and every other btrfs primitive takes a mount path. So

@@ -1395,8 +1395,13 @@ impl BtrfsExtras for BtrfsManager {
     ///
     /// Takes no path argument, so there is nothing here for the path guard
     /// to evaluate; every filesystem the command reports is returned.
+    ///
+    /// Emitted **without** `sudo`: measured to succeed unprivileged on
+    /// kernel 6.8.0-137-generic / btrfs-progs v6.6.3 — see
+    /// `docs/filesystem-privileges.md` §1.1 and the VM integration test that
+    /// pins the split (`hlctl-deploy/tests/integration/fs_privileges.rs`).
     async fn filesystem_show(&self) -> Result<FilesystemShow, FsError> {
-        let show_cmd = cmd("sudo")?.push_literal("btrfs filesystem show --raw");
+        let show_cmd = cmd("btrfs")?.push_literal("filesystem show --raw");
         let out = self
             .runner
             .run_remote(&self.host, &self.user, &show_cmd)
@@ -1418,14 +1423,18 @@ impl BtrfsExtras for BtrfsManager {
     /// command runs; a denied mount is skipped (`Ok(None)`), never an error.
     /// This is filesystem-level usage, a different thing from
     /// per-subvolume usage — see [`crate::fs::btrfs_extras`]'s module docs.
+    ///
+    /// Emitted **without** `sudo`, for the same measured reason as
+    /// [`BtrfsExtras::filesystem_show`]. The two *subvolume* commands below
+    /// keep theirs: their ioctls do require elevation.
     async fn filesystem_usage(&self, mount: &str) -> Result<Option<FilesystemUsage>, FsError> {
         let mount_norm = NormPath::parse(mount)?;
         if !self.guard.permits_path(&mount_norm, Operation::Enumerate)? {
             return Ok(None);
         }
 
-        let usage_cmd = cmd("sudo")?
-            .push_literal("btrfs filesystem usage --raw")
+        let usage_cmd = cmd("btrfs")?
+            .push_literal("filesystem usage --raw")
             .arg(mount)
             .map_err(quote_err)?;
         let out = self
@@ -4696,7 +4705,7 @@ ID 261 gen 46 top level 256 path data/myapp.old/x/y\n";
         m.filesystem_show().await.unwrap();
         let recorded = runner.recorded_calls();
         assert_eq!(recorded.len(), 1);
-        assert_eq!(recorded[0].2, "sudo btrfs filesystem show --raw");
+        assert_eq!(recorded[0].2, "btrfs filesystem show --raw");
     }
 
     #[tokio::test]
@@ -4738,10 +4747,7 @@ Label: 'pool'  uuid: uuid-1
         m.filesystem_usage("/data/myapp").await.unwrap();
         let recorded = runner.recorded_calls();
         assert_eq!(recorded.len(), 1);
-        assert_eq!(
-            recorded[0].2,
-            "sudo btrfs filesystem usage --raw /data/myapp"
-        );
+        assert_eq!(recorded[0].2, "btrfs filesystem usage --raw /data/myapp");
     }
 
     #[tokio::test]
@@ -4753,10 +4759,7 @@ Label: 'pool'  uuid: uuid-1
         // spaces are the adversarial case that's still expressible.
         m.filesystem_usage("/data/my app").await.unwrap();
         let recorded = runner.recorded_calls();
-        assert_eq!(
-            recorded[0].2,
-            "sudo btrfs filesystem usage --raw '/data/my app'"
-        );
+        assert_eq!(recorded[0].2, "btrfs filesystem usage --raw '/data/my app'");
     }
 
     #[tokio::test]

@@ -51,34 +51,55 @@ ship `/dev/zfs` as `root:root 0660`, which would make even read-only `zfs`
 commands fail for a non-root user. Confirm with `ls -l /dev/zfs` when adding a
 node; the VM integration suite asserts it for the test guest.
 
-### 1.1 btrfs enumeration DOES require elevation
+### 1.1 btrfs enumeration is split: filesystem-level reads are free, subvolume ioctls need root
 
-Unlike their ZFS counterparts, the btrfs enumeration commands require root:
+Only **half** of the btrfs enumeration surface requires elevation. Measured, not
+asserted:
 
-```text
-btrfs filesystem show --raw
-btrfs filesystem usage --raw <mount>
-btrfs subvolume list -o <mount>
-btrfs subvolume show <path>
-```
+| Command | Unprivileged | With `sudo` |
+|---|---|---|
+| `btrfs filesystem show --raw` | `rc=0` — **succeeds** | `rc=0` |
+| `btrfs filesystem usage --raw <mount>` | `rc=0` — **succeeds** | `rc=0` |
+| `btrfs subvolume list -o <mount>` | `rc=1` — **needs elevation** | `rc=0` |
+| `btrfs subvolume show <path>` | `rc=1` — **needs elevation** | `rc=0` |
 
-`btrfs subvolume` and `btrfs filesystem` operate through privileged ioctls on
-the filesystem and its block devices rather than by reading metadata a normal
-user may see, so they fail for an unprivileged caller. There is no btrfs
-equivalent of ZFS's unprivileged read path. The implementation reflects this:
-these commands are emitted with a `sudo` prefix
-(`crates/hlctl-core/src/fs/btrfs.rs`), while the ZFS enumeration in
-`crates/hlctl-core/src/fs/zfs_extras.rs` emits none.
+The split falls exactly on `btrfs filesystem …` versus `btrfs subvolume …`. The
+filesystem-level commands read superblock/device metadata a normal user may
+already see; the two subvolume commands go through ioctls that carry their own
+privilege check, and fail for an unprivileged caller. So btrfs does have a
+partial equivalent of ZFS's unprivileged read path — it just stops at the
+subvolume boundary.
 
-**Consequence:** on a btrfs node, even read-only enumeration needs an elevation
-grant. Since btrfs is the fallback backend for hosts where ZFS DKMS is risky —
-in practice desktops rather than servers — this affects a small set of nodes,
-but it means "read-only work needs no permissions" is **not** true fleet-wide.
+The implementation reflects the measured split
+(`crates/hlctl-core/src/fs/btrfs.rs`): `filesystem_show` and `filesystem_usage`
+are emitted with **no** `sudo` prefix, matching what
+`crates/hlctl-core/src/fs/zfs_extras.rs` does for ZFS; `list_subvolumes` and
+`subvolume_show` keep theirs.
 
-**Verification status:** asserted from the btrfs CLI's privilege model, not
-confirmed against a live node in this environment. Worth checking with an
-unprivileged `btrfs subvolume list` on a real btrfs host before relying on it —
-if some subset turns out to work unprivileged, the grant can be narrowed.
+**Consequence:** on a btrfs node, read-only enumeration needs an elevation grant
+only for the two subvolume commands. Whole-filesystem capacity and device
+reporting — the part an inventory or a `storage` listing needs first — is
+unblocked with no permission changes. "Read-only work needs no permissions" is
+still **not** true fleet-wide, but the grant a btrfs node needs is two commands,
+not four.
+
+**Verification status: verified.** Measured on the VM integration guest, kernel
+`6.8.0-137-generic`, btrfs-progs `v6.6.3`, as uid 1001 `deployer` (groups
+`deployer docker`, **not** in `sudo`), on the first release-pipeline run of the
+VM suite. This corrected an earlier version of this section, which asserted from
+the btrfs CLI's privilege model that all four commands required root — a claim
+that turned out to be half wrong.
+
+**This split is a per-version property, not a fixed property of btrfs.** `btrfs
+subvolume show` gained an unprivileged path (`BTRFS_IOC_INO_LOOKUP_USER`) in
+Linux 4.18, so a different kernel / btrfs-progs pair can move a command in
+either direction; re-check it when adding a btrfs node on a different distro or
+kernel series. The VM suite now pins it in both directions —
+`btrfs_enumeration_privileges_match_the_measured_split` in
+`crates/hlctl-deploy/tests/integration/fs_privileges.rs` fails CI if a command
+that needed no elevation starts failing, *or* if a command that needed
+elevation starts succeeding, and names which one moved. When it does move, §1.1
+and the `sudo` prefixes in `crates/hlctl-core/src/fs/btrfs.rs` change together.
 
 **Existing inconsistency to resolve, not a reason to require sudo elsewhere:**
 `dataset_exists` in `crates/hlctl-core/src/fs/zfs.rs` runs `sudo zfs list -H -o

@@ -2,27 +2,26 @@
 //!
 //! `docs/filesystem-privileges.md` is the input to the infra-repo issues that
 //! will grant elevation on real nodes.  Most of it is reasoned from the CLI
-//! tools' documented privilege models rather than measured, and one claim —
-//! §1.1, "btrfs enumeration DOES require elevation" — carries an explicit
-//! "asserted from the btrfs CLI's privilege model, not confirmed against a
-//! live node" caveat.  This module turns those claims into assertions against
-//! the real thing.
+//! tools' documented privilege models rather than measured; this module turns
+//! the claims that matter into assertions against the real thing.
 //!
-//! Two different jobs live here and they are deliberately not mixed:
+//! Every test here now **pins a verified fact** — but they were verified in
+//! different places, and that is worth keeping straight:
 //!
 //! - [`zfs_reads_succeed_without_sudo`] and [`dev_zfs_is_world_accessible`]
-//!   **pin a verified fact**.  Both were confirmed by hand on a production ZFS
-//!   node (charlie) as the `deployer` identity before this test existed; the
-//!   test exists so a packaging change that tightens `/dev/zfs` — or an
-//!   OpenZFS change that starts gating read ioctls — fails CI instead of a
-//!   deploy.
-//! - [`btrfs_enumeration_requires_elevation`] **asserts a documented
-//!   expectation that has never been measured**.  It is written to assert what
-//!   §1.1 claims, and its failure message reports exactly which commands
-//!   actually worked unprivileged.  A green run confirms the doc; a red run
-//!   says the doc is wrong and names the commands that need no grant.  Do not
-//!   "fix" a red run by relaxing the assertion — the observation is the
-//!   deliverable, and it narrows the elevation grant the infra issue asks for.
+//!   were confirmed by hand on a production ZFS node (charlie) as the `deployer`
+//!   identity before these tests existed; they exist so a packaging change
+//!   that tightens `/dev/zfs` — or an OpenZFS change that starts gating read
+//!   ioctls — fails CI instead of a deploy.
+//! - [`btrfs_enumeration_privileges_match_the_measured_split`] was verified by
+//!   this suite itself, on the guest, on its first release-pipeline run.  The
+//!   measurement contradicted §1.1's then-unmeasured claim that all four btrfs
+//!   enumeration commands require root: the two *filesystem*-level commands
+//!   need nothing, only the two *subvolume* ioctls are gated.  §1.1 and the
+//!   `sudo` prefixes in `crates/hlctl-core/src/fs/btrfs.rs` were corrected to
+//!   match, and the test now pins the split in both directions.  Do not "fix"
+//!   a red run by relaxing the assertion — the observation is the deliverable,
+//!   and it is what sizes the elevation grant the infra issue asks for.
 //!
 //! Every test here runs as the guest's ordinary SSH login user with **no**
 //! `sudo`, and asserts up front that that user is not root — without that
@@ -246,19 +245,40 @@ fn dev_zfs_is_world_accessible() {
 }
 
 // ---------------------------------------------------------------------------
-// 2. btrfs enumeration  (asserts a DOCUMENTED expectation, never measured)
+// 2. btrfs enumeration  (pins a MEASURED split)
 // ---------------------------------------------------------------------------
 
-/// The four btrfs enumeration commands all fail for an unprivileged user.
+/// btrfs *filesystem*-level enumeration needs no elevation; the *subvolume*
+/// ioctls do.
 ///
-/// **Status: unmeasured expectation.** `docs/filesystem-privileges.md` §1.1
-/// claims these require root and flags the claim as "asserted from the btrfs
-/// CLI's privilege model, not confirmed against a live node".  This test
-/// encodes the claim; the guest decides whether it survives.
+/// **Status: verified.**  Measured on the VM guest — kernel
+/// `6.8.0-137-generic`, btrfs-progs `v6.6.3` — as uid 1001 `deployer` (groups
+/// `deployer docker`, not in `sudo`), on the first release-pipeline run of
+/// this suite:
+///
+/// ```text
+/// btrfs filesystem show  --raw           rc=0   SUCCEEDED unprivileged
+/// btrfs filesystem usage --raw <mount>   rc=0   SUCCEEDED unprivileged
+/// btrfs subvolume list -o <mount>        rc=1   FAILED (needs elevation)
+/// btrfs subvolume show <path>            rc=1   FAILED (needs elevation)
+/// ```
+///
+/// All four succeed with `sudo`.  That measurement replaced the earlier
+/// unmeasured expectation — that every btrfs enumeration command requires
+/// root — which this test used to encode and which was half wrong.
+///
+/// The split is a **per-version property** of the kernel / btrfs-progs pair,
+/// not a fixed property of btrfs: `btrfs subvolume show` gained an
+/// unprivileged path (`BTRFS_IOC_INO_LOOKUP_USER`) in Linux 4.18, so a later
+/// pair could move a command in either direction.  So this test pins the split
+/// in **both** directions — a command that starts needing root, and one that
+/// stops needing it, each fail CI and are named in the report.  When it moves,
+/// two places change together: `docs/filesystem-privileges.md` §1.1 and the
+/// `sudo` prefixes in `crates/hlctl-core/src/fs/btrfs.rs`.
 ///
 /// The commands are written exactly as `BtrfsExtras` emits them
-/// (`crates/hlctl-core/src/fs/btrfs.rs`) minus the `sudo` prefix, so a
-/// succeeding probe means that specific emitted invocation needs no grant.
+/// (`crates/hlctl-core/src/fs/btrfs.rs`) minus any `sudo` prefix, so a probe
+/// measures the invocation the production code actually makes.
 ///
 /// Two controls keep a red run interpretable:
 ///
@@ -274,7 +294,7 @@ fn dev_zfs_is_world_accessible() {
 #[test]
 #[ignore]
 #[serial(btrfs)]
-fn btrfs_enumeration_requires_elevation() {
+fn btrfs_enumeration_privileges_match_the_measured_split() {
     let vm = vm_node();
     require_btrfs_disk(vm);
     let identity = assert_unprivileged_identity(vm);
@@ -303,35 +323,44 @@ fn btrfs_enumeration_requires_elevation() {
         control.report_line()
     );
 
-    let commands: Vec<(&'static str, String)> = vec![
+    // `needs_elevation` is the MEASURED expectation, not a guess: `false` for
+    // the two filesystem-level commands, `true` for the two subvolume ioctls.
+    // The flag is also what `crates/hlctl-core/src/fs/btrfs.rs` encodes as the
+    // presence or absence of a `sudo` prefix on the same invocation, so the
+    // two must be changed together.
+    let commands: Vec<(&'static str, String, bool)> = vec![
         (
             "btrfs filesystem show",
             "btrfs filesystem show --raw".to_string(),
+            false,
         ),
         (
             "btrfs filesystem usage",
             format!("btrfs filesystem usage --raw {}", shell_quote(&mount.path)),
+            false,
         ),
         (
             "btrfs subvolume list",
             format!("btrfs subvolume list -o {}", shell_quote(&mount.path)),
+            true,
         ),
         (
             "btrfs subvolume show",
             format!("btrfs subvolume show {}", shell_quote(&subvolume.path)),
+            true,
         ),
     ];
 
     let unprivileged: Vec<Probe> = commands
         .iter()
-        .map(|(label, cmd)| probe(vm, label, cmd))
+        .map(|(label, cmd, _)| probe(vm, label, cmd))
         .collect();
 
     // Control 2: with sudo, all four must work — otherwise the fixture, not
     // the privilege boundary, is what the unprivileged run measured.
     let privileged: Vec<Probe> = commands
         .iter()
-        .map(|(label, cmd)| probe(vm, label, &format!("sudo {cmd}")))
+        .map(|(label, cmd, _)| probe(vm, label, &format!("sudo {cmd}")))
         .collect();
 
     let unprivileged_report = render(&unprivileged);
@@ -353,30 +382,47 @@ fn btrfs_enumeration_requires_elevation() {
          with sudo:\n{privileged_report}\n\nwithout sudo:\n{unprivileged_report}"
     );
 
-    let worked_unprivileged: Vec<&str> = unprivileged
+    // A command measured as needing NO elevation that now fails: the grant has
+    // to widen, and btrfs.rs has to grow a `sudo` prefix for it.
+    let newly_gated: Vec<&str> = commands
         .iter()
-        .filter(|p| p.succeeded())
-        .map(|p| p.label)
+        .zip(&unprivileged)
+        .filter(|((_, _, needs_elevation), p)| !*needs_elevation && !p.succeeded())
+        .map(|((label, _, _), _)| *label)
+        .collect();
+
+    // A command measured as needing elevation that now works without it: the
+    // grant can narrow, and btrfs.rs can drop a `sudo` prefix.
+    let newly_open: Vec<&str> = commands
+        .iter()
+        .zip(&unprivileged)
+        .filter(|((_, _, needs_elevation), p)| *needs_elevation && p.succeeded())
+        .map(|((label, _, _), _)| *label)
         .collect();
 
     assert!(
-        worked_unprivileged.is_empty(),
-        "MEASUREMENT DISAGREES WITH THE DOC.\n\n\
-         docs/filesystem-privileges.md §1.1 states that btrfs enumeration requires root, \
-         flagged there as \"asserted from the btrfs CLI's privilege model, not confirmed \
-         against a live node\".  On this guest the following succeeded for the \
-         unprivileged user {identity}, with no elevation: {worked_unprivileged:?}\n\n\
+        newly_gated.is_empty() && newly_open.is_empty(),
+        "THE MEASURED btrfs PRIVILEGE SPLIT HAS MOVED.\n\n\
+         docs/filesystem-privileges.md §1.1 records, as verified on kernel \
+         6.8.0-137-generic / btrfs-progs v6.6.3, that `btrfs filesystem show` and \
+         `btrfs filesystem usage` succeed unprivileged while `btrfs subvolume list` and \
+         `btrfs subvolume show` need elevation.  On this guest ({versions}), as \
+         {identity}, that is no longer what happens:\n\n\
+         commands that needed NO elevation and now FAIL without it: {newly_gated:?}\n\
+         commands that needed elevation and now SUCCEED without it: {newly_open:?}\n\n\
          full unprivileged results:\n{unprivileged_report}\n\n\
-         This is a RESULT, not a regression.  Act on it:\n\
-         1. Update §1.1 to say which commands measurably need root and which do not.\n\
-         2. Narrow the elevation grant the infra-repo issue asks for to only the \
-         commands that failed above.\n\
-         3. Drop the `sudo` prefix in crates/hlctl-core/src/fs/btrfs.rs for the \
-         invocations that turned out unprivileged, matching what \
-         crates/hlctl-core/src/fs/zfs_extras.rs already does for ZFS.\n\
-         4. Change this assertion to pin the measured split.\n\n\
+         with sudo (all four must pass, and did):\n{privileged_report}\n\n\
+         This is a RESULT, not a regression.  Act on it, changing both places \
+         together:\n\
+         1. Update §1.1's measured table — the commands, the verdicts, and the \
+         kernel / btrfs-progs versions that produced them.\n\
+         2. Add or drop the `sudo` prefix in crates/hlctl-core/src/fs/btrfs.rs for each \
+         command that moved, and fix the unit tests asserting those command strings.\n\
+         3. Widen or narrow the elevation grant the infra-repo issue asks for to match.\n\
+         4. Update the `needs_elevation` flags in this test's command table.\n\n\
          Note the kernel dependency: `btrfs subvolume show` gained an unprivileged path \
-         (BTRFS_IOC_INO_LOOKUP_USER) in Linux 4.18, so this result is specific to \
-         {versions} — record that alongside the finding."
+         (BTRFS_IOC_INO_LOOKUP_USER) in Linux 4.18, so this split is specific to the \
+         kernel / btrfs-progs pair and is expected to move — record {versions} alongside \
+         whatever you write down."
     );
 }

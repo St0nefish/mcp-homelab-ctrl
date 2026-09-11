@@ -125,6 +125,56 @@ fn log_tool_versions(vm: &VmNode) {
     );
 }
 
+/// Render captured output so a trailing space cannot be lost in the reading.
+///
+/// The two trailing-space round-trip tests below can fail in a way that a
+/// parsed result alone cannot explain — `parsed paths: ["deploy-1",
+/// "deploy-1"]` says the space is gone, not *where* it went.  A bare
+/// `eprintln!` of the raw output does not settle it either: a terminal, a log
+/// viewer and every CI renderer swallow a space before a newline.
+///
+/// So each line is printed three ways — Rust debug escaping (`"deploy-1 "` is
+/// visibly distinct from `"deploy-1"`), the line's byte length, and the hex of
+/// its final bytes.  A trailing `0x20` is then unmissable in a CI log.
+fn escaped(label: &str, text: &str) -> String {
+    if text.is_empty() {
+        return format!("    {label}: <empty>");
+    }
+    let mut out = format!("    {label} ({} bytes total):", text.len());
+    for line in text.lines() {
+        let tail: Vec<String> = line
+            .as_bytes()
+            .iter()
+            .rev()
+            .take(6)
+            .rev()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        out.push_str(&format!(
+            "\n      {line:?}  len={}  last bytes: [{}]",
+            line.len(),
+            tail.join(" ")
+        ));
+    }
+    out
+}
+
+/// Run one command over raw SSH and render its exit status, stdout and stderr
+/// with [`escaped`].
+///
+/// Deliberately raw SSH rather than the `hlctl-core` managers: the point is to
+/// see the bytes *before* any parser touches them, so that a red run can say
+/// whether the filesystem or the parser dropped a character.
+fn byte_probe(vm: &VmNode, label: &str, cmd: &str) -> String {
+    let out = ssh(vm, cmd);
+    format!(
+        "  [{label}]\n    $ {cmd}\n    exit: {}\n{}\n{}",
+        out.status,
+        escaped("stdout", &out.stdout),
+        escaped("stderr", &out.stderr)
+    )
+}
+
 // ---------------------------------------------------------------------------
 // 1. Format agreement
 // ---------------------------------------------------------------------------
@@ -595,6 +645,74 @@ fn a_trailing_space_in_a_zfs_mountpoint_survives_the_last_field_parse() {
         return;
     }
 
+    // ── Evidence, captured before any assertion ──────────────────────────
+    //
+    // This test has failed with `zfs set mountpoint='/testpool/spaced mount '`
+    // succeeding and the value coming back as `/testpool/spaced mount`: the
+    // interior space survived, the trailing one did not.  The parser is not
+    // the obvious suspect — `get_properties` uses `trim_row`, which strips
+    // only `\r` — but the parsed value alone cannot distinguish "`zfs set`
+    // normalised the property" from "the parse lost the byte".  So capture
+    // both sides first:
+    //
+    //   (a) the raw bytes `zfs get` prints, in the exact invocation the
+    //       production parser consumes, plus an `od -c` rendering that cannot
+    //       hide a trailing 0x20;
+    //   (b) the `zfs list -Hp -o name,mountpoint` row path resolution matches
+    //       against;
+    //   (c) the directory entry ZFS created for the mountpoint, read with
+    //       `find -printf` outside ZFS tooling entirely.
+    //
+    // Raw output HAS the space, parsed value lacks it  => the parser dropped it.
+    // Raw output LACKS it, `zfs set` still exited 0    => ZFS normalised the
+    //                                                     property on write.
+    let pool_root = format!("/{}", pool.name);
+    let evidence = format!(
+        "the mountpoint this test asked for: {mountpoint:?}\n\n\
+         {}\n\n{}\n\n{}\n\n{}\n\n{}",
+        byte_probe(
+            vm,
+            "zfs get -Hp -o property,value (what the production parser consumes)",
+            &format!(
+                "zfs get -Hp -o property,value mountpoint {}",
+                shell_quote(&dataset.name)
+            ),
+        ),
+        byte_probe(
+            vm,
+            "zfs get -Hp -o value (the value alone)",
+            &format!(
+                "zfs get -Hp -o value mountpoint {}",
+                shell_quote(&dataset.name)
+            ),
+        ),
+        byte_probe(
+            vm,
+            "zfs get -Hp -o value | od -c (byte-level, cannot hide a trailing space)",
+            &format!(
+                "zfs get -Hp -o value mountpoint {} | od -c",
+                shell_quote(&dataset.name)
+            ),
+        ),
+        byte_probe(
+            vm,
+            "zfs list -Hp -o name,mountpoint (what path resolution matches against)",
+            &format!(
+                "zfs list -Hp -o name,mountpoint {}",
+                shell_quote(&dataset.name)
+            ),
+        ),
+        byte_probe(
+            vm,
+            "find -printf (the directory entry itself, bracketed; no ZFS tooling involved)",
+            &format!(
+                "sudo find {} -maxdepth 1 -mindepth 1 -printf '[%f]\\n'",
+                shell_quote(&pool_root)
+            ),
+        ),
+    );
+    eprintln!("\ntrailing-space evidence for the ZFS mountpoint:\n{evidence}\n");
+
     let zfs = zfs_manager(vm);
     rt().block_on(async {
         // `zfs get -Hp -o property,value` — value is the last field.
@@ -607,7 +725,13 @@ fn a_trailing_space_in_a_zfs_mountpoint_survives_the_last_field_parse() {
             Some(mountpoint.as_str()),
             "`zfs get` lost the mountpoint's trailing space: {props:?}\n\
              The value is the last field of the row and runs to end-of-line, so trimming \
-             the line eats a character that belongs to the path."
+             the line eats a character that belongs to the path.\n\n\
+             Compare the parsed value above against the raw bytes below.  If the raw \
+             `zfs get` stdout ends in `20` (a space) then the parser dropped it and the \
+             bug is in hlctl-core; if it does not, `zfs set` normalised the property on \
+             write and the hazard is unreachable through ZFS properties — record that in \
+             docs/filesystem-privileges.md rather than changing the parser.\n\n\
+             {evidence}"
         );
 
         // `zfs list -Hp -o name,mountpoint` — mountpoint is the last field, and
@@ -622,7 +746,10 @@ fn a_trailing_space_in_a_zfs_mountpoint_survives_the_last_field_parse() {
             "path resolution did not find the dataset mounted at {mountpoint:?}: \
              {resolved:?}\n\
              A trimmed mountpoint column makes the stored path one character short, so \
-             the component-wise prefix match fails — or matches a different dataset."
+             the component-wise prefix match fails — or matches a different dataset.\n\n\
+             The `zfs list -Hp -o name,mountpoint` probe below is the exact row this \
+             resolution reads; its last bytes say whether the space ever reached the \
+             parser.\n\n{evidence}"
         );
     });
 
@@ -670,6 +797,55 @@ fn a_trailing_space_in_a_btrfs_subvolume_path_survives_enumeration() {
         }
     };
 
+    // ── Evidence, captured before any assertion ──────────────────────────
+    //
+    // This test has failed with BOTH creates succeeding — no early return via
+    // `report_unreachable_hazard` — and `parsed paths: ["deploy-1",
+    // "deploy-1"]`.  The parser is not the suspect: `parse_subvolume_list_line`
+    // uses `trim_row`, which strips only `\r`, and its unit test
+    // `subvolume_list_line_preserves_a_trailing_space_in_the_path` passes.  So
+    // the space is absent from the row btrfs emitted — but that could be btrfs
+    // normalising the name at `subvolume create`, or `subvolume list`
+    // rendering a stored name without it.  A parsed result cannot tell those
+    // apart, so capture both sides:
+    //
+    //   (a) the raw bytes `btrfs subvolume list -o` printed — run with `sudo`,
+    //       because the subvolume ioctls need it (docs/filesystem-privileges.md
+    //       §1.1);
+    //   (b) what the directory actually holds, read with `find -printf` and
+    //       `ls -1b` — no btrfs tooling in the path at all.
+    //
+    // (a) has the space, (b) has it  => the parser dropped it; fix hlctl-core.
+    // (a) lacks it, (b) has it       => `subvolume list` renders the name
+    //                                   without its trailing space; the name on
+    //                                   disk is fine and enumeration is lossy.
+    // (a) lacks it, (b) lacks it     => `subvolume create` normalised the name;
+    //                                   the hazard is unreachable on this
+    //                                   btrfs-progs, which is itself a result.
+    let evidence = format!(
+        "the subvolume this test asked for: {:?} (twin: {trimmed_path:?})\n\n{}\n\n{}\n\n{}",
+        subvolume.path,
+        byte_probe(
+            vm,
+            "btrfs subvolume list -o (the rows the production parser consumes)",
+            &format!("sudo btrfs subvolume list -o {}", shell_quote(&mount.path)),
+        ),
+        byte_probe(
+            vm,
+            "find -printf (directory entries, bracketed; a trailing space sits before `]`)",
+            &format!(
+                "sudo find {} -maxdepth 1 -mindepth 1 -printf '[%f]\\n'",
+                shell_quote(&mount.path)
+            ),
+        ),
+        byte_probe(
+            vm,
+            "ls -1b (same entries, with whitespace backslash-escaped by ls itself)",
+            &format!("sudo ls -1b {}", shell_quote(&mount.path)),
+        ),
+    );
+    eprintln!("\ntrailing-space evidence for the btrfs subvolume:\n{evidence}\n");
+
     let btrfs = btrfs_manager(vm);
     rt().block_on(async {
         let subvolumes = btrfs
@@ -685,13 +861,19 @@ fn a_trailing_space_in_a_btrfs_subvolume_path_survives_enumeration() {
              The path is the last field of the row and runs to end-of-line; trimming it \
              yields `deploy-1`, which is a DIFFERENT subvolume that exists here.  The \
              same split feeds snapshot retention, where the substitution deletes the \
-             wrong subvolume.",
+             wrong subvolume.\n\n\
+             Read the evidence below before concluding anything.  Compare the last bytes \
+             of the `subvolume list` row against the bracketed `find -printf` entry: if \
+             the raw row ends in `20` the parser dropped the space, if the row lacks it \
+             but the directory entry has it then `btrfs subvolume list` renders it away, \
+             and if neither has it then `btrfs subvolume create` normalised the name and \
+             the hazard is unreachable on this btrfs-progs.\n\n{evidence}",
             subvolume.path
         );
         assert!(
             paths.contains(&"deploy-1"),
             "the control subvolume `deploy-1` is missing, so the assertion above proves \
-             nothing: {paths:?}"
+             nothing: {paths:?}\n\n{evidence}"
         );
         assert_eq!(
             subvolumes.hidden, 0,
