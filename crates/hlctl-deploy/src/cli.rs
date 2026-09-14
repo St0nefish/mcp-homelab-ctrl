@@ -584,6 +584,9 @@ fn build_all_snapshot_ids(
 /// on the TOFU path (no --expected-fingerprint) only.
 fn validate_keyscan_stdout(stdout: &[u8], host: &str) -> Result<(), DeployError> {
     let text = String::from_utf8_lossy(stdout);
+    // A predicate, not a strip: the caller writes `stdout` to known_hosts
+    // byte-for-byte, and `.trim()` here only asks whether the run produced
+    // anything but whitespace. No byte of a host key is discarded.
     if text.trim().is_empty() {
         return Err(DeployError::Deployment(format!(
             "ssh-keyscan succeeded but returned no host keys for {host}"
@@ -737,14 +740,32 @@ async fn clear_remote_lock(
 ) -> Result<(), DeployError> {
     let meta_path = format!("{lock_path}/meta.json");
 
-    const NO_META: &str = "__NO_META__";
-    const NO_LOCK: &str = "__NO_LOCK__";
-    // The `printf` fragments are whole `&'static str` literals rather than
-    // `format!`-interpolated sentinels so that every byte of shell structure
-    // reaches `push_literal`.  `probe_sentinels_match_printf_fragments` pins
-    // them to NO_META / NO_LOCK.
-    const PRINTF_NO_META: &str = "printf '__NO_META__';";
-    const PRINTF_NO_LOCK: &str = "printf '__NO_LOCK__';";
+    // The `printf` fragments must be whole `&'static str` literals so that
+    // every byte of shell structure reaches `push_literal` — a
+    // `format!`-interpolated sentinel would not compile there, which is the
+    // point of that bound.
+    //
+    // That would ordinarily mean spelling each sentinel twice, once alone and
+    // once inside its `printf`, with nothing tying the two together: if they
+    // drifted the probe would still run and still parse, it would simply never
+    // match, and every lock would read as present.  Declaring each sentinel as
+    // a macro expanding to a literal removes the second spelling — `concat!`
+    // builds the fragment from the same token at compile time, so the two
+    // cannot disagree and both remain literals.
+    macro_rules! no_meta {
+        () => {
+            "__NO_META__"
+        };
+    }
+    macro_rules! no_lock {
+        () => {
+            "__NO_LOCK__"
+        };
+    }
+    const NO_META: &str = no_meta!();
+    const NO_LOCK: &str = no_lock!();
+    const PRINTF_NO_META: &str = concat!("printf '", no_meta!(), "';");
+    const PRINTF_NO_LOCK: &str = concat!("printf '", no_lock!(), "';");
     let probe = RemoteCmd::literal("if sudo test -f")
         .arg_glued("", &meta_path, ";")
         .and_then(|c| {
@@ -766,7 +787,11 @@ async fn clear_remote_lock(
         .push_literal(PRINTF_NO_LOCK)
         .push_literal("fi");
     let probe_out = runner.run_remote(host, user, &probe).await?;
-    let state = probe_out.stdout.trim().to_string();
+    // The sentinels are `printf`ed without a newline and the metadata branch
+    // is a `cat` of the lock's JSON, whose one trailing line ending the
+    // transport already removed. Nothing further is stripped: `state` is
+    // either a sentinel compared byte-for-byte, or JSON handed to serde.
+    let state = probe_out.stdout;
 
     if state == NO_LOCK {
         output::log_info(&format!(
@@ -2282,6 +2307,60 @@ mod tests {
             ttl_secs,
             ci,
         }
+    }
+
+    // ---- clear-lock probe: stdout is consumed as the transport left it ------
+
+    /// The `__NO_LOCK__` sentinel is `printf`ed without a newline, so it
+    /// arrives byte-for-byte and must compare equal with nothing stripped.
+    #[tokio::test]
+    async fn clear_remote_lock_matches_sentinel_without_trimming() {
+        use hlctl_core::ssh::{MockSshRunner, SshOutput};
+        let mock = std::sync::Arc::new(MockSshRunner::new(vec![Ok(SshOutput {
+            stdout: "__NO_LOCK__".to_string(),
+            stderr: String::new(),
+            exit_code: 0,
+        })]));
+        super::clear_remote_lock(mock.clone(), "charlie", "deploy", "/srv/x.lock", false, None)
+            .await
+            .expect("no lock present is not an error");
+        assert_eq!(
+            mock.recorded_calls().len(),
+            1,
+            "sentinel must short-circuit before any removal"
+        );
+    }
+
+    /// The metadata branch is a `cat` of `meta.json`. The transport removes
+    /// one line ending; a file that ends in a blank line therefore still
+    /// arrives with a newline, and serde must be handed it unmodified rather
+    /// than a pre-trimmed copy.
+    #[tokio::test]
+    async fn clear_remote_lock_parses_metadata_with_residual_newline() {
+        use hlctl_core::ssh::{MockSshRunner, SshOutput};
+        let meta = make_meta("2000-01-01T00:00:00Z", 3600, None);
+        let json = format!("{}\n", serde_json::to_string(&meta).unwrap());
+        let mock = std::sync::Arc::new(MockSshRunner::new(vec![
+            Ok(SshOutput {
+                stdout: json,
+                stderr: String::new(),
+                exit_code: 0,
+            }),
+            // The lock is stale, so the probe is followed by the removal.
+            Ok(SshOutput {
+                stdout: String::new(),
+                stderr: String::new(),
+                exit_code: 0,
+            }),
+        ]));
+        super::clear_remote_lock(mock.clone(), "charlie", "deploy", "/srv/x.lock", false, None)
+            .await
+            .expect("stale lock metadata must parse and clear");
+        assert_eq!(
+            mock.recorded_calls().len(),
+            2,
+            "expected probe + removal, so the JSON parsed"
+        );
     }
 
     /// A very old lock with no CI info is stale → orphaned.

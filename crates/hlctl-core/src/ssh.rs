@@ -18,6 +18,7 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::sync::mpsc::Sender;
 
 use crate::error::SshError;
+use crate::line::{strip_line_ending, strip_line_ending_bytes};
 use crate::remote_cmd::RemoteCmd;
 use crate::ssh_pool::SessionPool;
 
@@ -271,34 +272,22 @@ where
         match reader.read_until(b'\n', &mut buf).await {
             Ok(0) => break, // genuine EOF — clean exit
             Ok(_) => {
-                // For the emitted SshLine, strip the trailing newline (\n or \r\n)
-                // so callers receive clean display lines.
-                let display_bytes = if buf.ends_with(b"\n") {
-                    let without_lf = &buf[..buf.len() - 1];
-                    if without_lf.ends_with(b"\r") {
-                        &without_lf[..without_lf.len() - 1]
-                    } else {
-                        without_lf
-                    }
-                } else {
-                    &buf[..]
-                };
+                // For the emitted SshLine, strip the trailing line ending so
+                // callers receive clean display lines.  Same rule as the
+                // buffered path applies to a whole stream — one shared
+                // definition, in the byte representation this loop has.
+                let display_bytes = strip_line_ending_bytes(&buf);
                 let display_line = String::from_utf8_lossy(display_bytes).into_owned();
 
-                // For accumulation, preserve embedded \r (matching run_remote's
-                // from_utf8_lossy behaviour on the raw byte stream); only strip
-                // the final \n so lines join cleanly with '\n'.
-                let acc_bytes = if buf.ends_with(b"\n") {
-                    &buf[..buf.len() - 1]
-                } else {
-                    &buf[..]
-                };
-                let acc_line = String::from_utf8_lossy(acc_bytes).into_owned();
-
-                if !accumulated.is_empty() {
-                    accumulated.push('\n');
-                }
-                accumulated.push_str(&acc_line);
+                // For accumulation, append the chunk **verbatim** — line
+                // endings, trailing spaces and all.  `accumulated` is then a
+                // byte-exact reconstruction of the raw stream (chunks split on
+                // `\n`, which can never fall inside a multi-byte UTF-8
+                // sequence, so per-chunk `from_utf8_lossy` matches a
+                // whole-stream one).  `pump_streams` then applies exactly the
+                // same final trim as `classify_output`, which is what makes the
+                // streaming and buffered paths agree byte-for-byte.
+                accumulated.push_str(&String::from_utf8_lossy(&buf));
 
                 if *sending {
                     // send().await gives TRUE backpressure: it awaits when the
@@ -340,11 +329,15 @@ where
 ///   per-pipe `sending` flag is cleared and further sends are skipped, but pipe
 ///   draining and accumulation continue uninterrupted. The remote command runs
 ///   to completion.
-/// - **Trailing-newline / trim_end parity**: the accumulated strings are
-///   `trim_end()`-ed before being passed to the classifier, matching the
-///   observable behaviour of the buffered `run_remote` path.  Embedded `\r`
-///   characters are preserved in the accumulation (matching `run_remote`);
-///   only the trailing `\r\n` is stripped before emitting an `SshLine`.
+/// - **Trailing-newline parity**: the accumulated strings are verbatim
+///   reconstructions of the raw streams, and exactly one trailing line ending
+///   (`\n`, or a `\r\n` pair) is stripped before they are passed to the
+///   classifier — byte-for-byte what the buffered `run_remote` path does via
+///   [`crate::line::strip_line_ending`].  Trailing spaces, tabs and blank
+///   lines survive on both paths.  Emitted `SshLine`s are separately stripped
+///   of their own trailing `\n` / `\r\n`, by the same rule's byte twin
+///   [`crate::line::strip_line_ending_bytes`], so callers get clean display
+///   lines.
 /// - **kill_on_drop**: the caller should set this on the `Child` before passing
 ///   it here; cancellation of the `pump_child` future will then SIGKILL the
 ///   subprocess automatically.
@@ -433,9 +426,12 @@ where
     let stdout_acc = stdout_result?;
     let stderr_acc = stderr_result?;
 
-    // Trim accumulated strings to match run_remote's .trim_end() semantics.
-    let stdout = stdout_acc.trim_end().to_string();
-    let stderr = stderr_acc.trim_end().to_string();
+    // Strip the trailing line ending — and only that — to match
+    // `classify_output`'s semantics exactly.  The accumulations are verbatim
+    // copies of the raw streams, so this yields byte-identical `SshOutput`
+    // fields to the buffered `run_remote` path.
+    let stdout = strip_line_ending(&stdout_acc).to_string();
+    let stderr = strip_line_ending(&stderr_acc).to_string();
 
     classify(host, code, stdout, stderr)
 }
@@ -513,12 +509,8 @@ pub fn classify_output(
     host: &str,
     output: std::process::Output,
 ) -> std::result::Result<SshOutput, SshError> {
-    let stdout = String::from_utf8_lossy(&output.stdout)
-        .trim_end()
-        .to_string();
-    let stderr = String::from_utf8_lossy(&output.stderr)
-        .trim_end()
-        .to_string();
+    let stdout = strip_line_ending(&String::from_utf8_lossy(&output.stdout)).to_string();
+    let stderr = strip_line_ending(&String::from_utf8_lossy(&output.stderr)).to_string();
     match output.status.code() {
         Some(0) => Ok(SshOutput {
             stdout,
@@ -1248,6 +1240,64 @@ mod tests {
         assert_eq!(lines, vec![SshLine::Stdout("no-newline".to_string())]);
     }
 
+    /// The streaming path must not over-trim either: it accumulates the raw
+    /// stream and applies the same single-line-ending strip as
+    /// `classify_output`.  Regression for the transport-layer trailing-space
+    /// cut, which `pump_streams` reproduced via its own `.trim_end()`.
+    #[tokio::test]
+    async fn pump_child_preserves_trailing_whitespace() {
+        let (child, host) =
+            spawn_sh("printf 'mountpoint\\t/testpool/spaced mount \\n'; printf 'err  \\n' 1>&2")
+                .await;
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        let result = timeout(Duration::from_secs(5), pump_child(child, &host, tx))
+            .await
+            .expect("timed out")
+            .expect("should succeed");
+
+        assert_eq!(
+            result.stdout, "mountpoint\t/testpool/spaced mount ",
+            "streaming accumulation must keep the trailing space"
+        );
+        assert_eq!(result.stdout.as_bytes().last(), Some(&0x20));
+        assert_eq!(result.stderr, "err  ");
+
+        rx.close();
+        while rx.recv().await.is_some() {}
+    }
+
+    /// Streaming and buffered paths must produce byte-identical `stdout` for
+    /// the same raw bytes — including trailing blank lines and CRLF.
+    #[tokio::test]
+    async fn pump_child_matches_classify_output_byte_for_byte() {
+        for (script, raw) in [
+            ("printf 'a \\n\\n'", "a \n\n"),
+            ("printf 'a\\r\\n'", "a\r\n"),
+            ("printf 'a\\tb\\t\\n'", "a\tb\t\n"),
+            ("printf ''", ""),
+            ("printf '\\n'", "\n"),
+            ("printf 'a\\r\\n\\r\\n'", "a\r\n\r\n"),
+        ] {
+            let (child, host) = spawn_sh(script).await;
+            let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+            let streamed = timeout(Duration::from_secs(5), pump_child(child, &host, tx))
+                .await
+                .expect("timed out")
+                .expect("should succeed");
+            rx.close();
+            while rx.recv().await.is_some() {}
+
+            let buffered = classify_output("localhost", make_output(Some(0), raw, ""))
+                .expect("exit 0 must be Ok");
+
+            assert_eq!(
+                streamed.stdout, buffered.stdout,
+                "streaming/buffered divergence for {script:?}"
+            );
+        }
+    }
+
     /// Non-zero exit code → `SshError::RemoteExit` with correct `code`.
     #[tokio::test]
     async fn pump_child_nonzero_exit_is_remote_exit_error() {
@@ -1585,13 +1635,116 @@ mod tests {
         }
     }
 
-    /// classify_output trims trailing whitespace on stdout and stderr.
+    // -----------------------------------------------------------------------
+    // classify_output — trailing-whitespace preservation
+    // -----------------------------------------------------------------------
+    //
+    // `classify_output` runs at the transport layer, underneath every parser in
+    // the workspace.  It used to call `.trim_end()`, which removed *all*
+    // trailing whitespace from every remote command's output.  That destroyed
+    // data no downstream parser could recover: a ZFS `mountpoint` of
+    // `/testpool/spaced mount ` (trailing space preserved by ZFS itself) came
+    // back as `/testpool/spaced mount`.  It must now strip exactly one trailing
+    // line ending and nothing more.
+
+    /// The line ending goes; a trailing space does not.
+    ///
+    /// This is the exact byte sequence the VM suite observed for
+    /// `zfs get -Hp -o property,value mountpoint testpool/spacedmount`.
     #[test]
-    fn classify_output_trims_trailing_whitespace() {
-        let out = make_output(Some(0), "output\n\n", "  \n");
+    fn classify_output_preserves_trailing_space_strips_line_ending() {
+        let raw = "mountpoint\t/testpool/spaced mount \n";
+        let out = make_output(Some(0), raw, "");
         let ssh_out = classify_output("h", out).expect("exit 0 must be Ok");
-        assert_eq!(ssh_out.stdout, "output", "stdout should be trimmed");
-        assert_eq!(ssh_out.stderr, "", "stderr should be trimmed");
+
+        assert_eq!(
+            ssh_out.stdout, "mountpoint\t/testpool/spaced mount ",
+            "the trailing space is ZFS data and must survive the transport"
+        );
+        let bytes = ssh_out.stdout.as_bytes();
+        assert_eq!(
+            bytes.last(),
+            Some(&0x20),
+            "last byte must still be 0x20 (space); got {:02x?}",
+            &bytes[bytes.len().saturating_sub(6)..]
+        );
+        assert!(
+            !ssh_out.stdout.ends_with('\n'),
+            "the trailing newline must still be stripped"
+        );
+    }
+
+    /// A `\r\n` pair is stripped as a unit — no stray `\r` left behind.
+    #[test]
+    fn classify_output_strips_crlf_as_a_unit() {
+        let out = make_output(Some(0), "value \r\n", "");
+        let ssh_out = classify_output("h", out).expect("exit 0 must be Ok");
+        assert_eq!(
+            ssh_out.stdout, "value ",
+            "\\r\\n must go together, leaving the trailing space"
+        );
+    }
+
+    /// A bare trailing `\r` with no `\n` is data, not a line ending.
+    #[test]
+    fn classify_output_keeps_lone_trailing_cr() {
+        let out = make_output(Some(0), "value\r", "");
+        let ssh_out = classify_output("h", out).expect("exit 0 must be Ok");
+        assert_eq!(ssh_out.stdout, "value\r");
+    }
+
+    /// A trailing tab survives.
+    #[test]
+    fn classify_output_preserves_trailing_tab() {
+        let out = make_output(Some(0), "a\tb\t\n", "");
+        let ssh_out = classify_output("h", out).expect("exit 0 must be Ok");
+        assert_eq!(ssh_out.stdout, "a\tb\t");
+        assert_eq!(ssh_out.stdout.as_bytes().last(), Some(&0x09));
+    }
+
+    /// Only ONE line ending is removed: genuine trailing blank lines survive.
+    #[test]
+    fn classify_output_preserves_trailing_blank_lines() {
+        let out = make_output(Some(0), "output\n\n", "");
+        let ssh_out = classify_output("h", out).expect("exit 0 must be Ok");
+        assert_eq!(
+            ssh_out.stdout, "output\n",
+            "only the final newline is an artifact; the blank line is output"
+        );
+    }
+
+    /// Genuinely empty output stays empty (and does not panic on the strip).
+    #[test]
+    fn classify_output_empty_output_stays_empty() {
+        let out = make_output(Some(0), "", "");
+        let ssh_out = classify_output("h", out).expect("exit 0 must be Ok");
+        assert_eq!(ssh_out.stdout, "");
+        assert_eq!(ssh_out.stderr, "");
+    }
+
+    /// A lone newline — a command that printed nothing but a line ending —
+    /// collapses to empty, so `is_empty()` callers are unaffected.
+    #[test]
+    fn classify_output_lone_newline_becomes_empty() {
+        let out = make_output(Some(0), "\n", "");
+        let ssh_out = classify_output("h", out).expect("exit 0 must be Ok");
+        assert_eq!(ssh_out.stdout, "");
+    }
+
+    /// stderr gets identical treatment to stdout: the line ending goes, the
+    /// whitespace before it stays.  stderr is carried verbatim into
+    /// `SshError::RemoteExit` and renderers `.trim()` it themselves.
+    #[test]
+    fn classify_output_stderr_gets_identical_treatment() {
+        let out = make_output(Some(0), "", "  warning:  \n");
+        let ssh_out = classify_output("h", out).expect("exit 0 must be Ok");
+        assert_eq!(ssh_out.stderr, "  warning:  ");
+
+        let err_out = make_output(Some(1), "", "boom  \n");
+        match classify_output("h", err_out) {
+            Err(SshError::RemoteExit { stderr, .. }) => assert_eq!(stderr, "boom  "),
+            other => panic!("expected RemoteExit; got: {other:?}"),
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -1696,7 +1849,10 @@ mod tests {
             result.is_ok(),
             "pump_stream must return Ok on clean EOF; got: {result:?}"
         );
-        assert_eq!(result.unwrap(), "line1\nline2");
+        // `pump_stream` accumulates the raw stream verbatim, line endings
+        // included; the single trailing-line-ending strip happens once in
+        // `pump_streams`, so it matches `classify_output` exactly.
+        assert_eq!(result.unwrap(), "line1\nline2\n");
 
         rx.close();
         let mut lines = Vec::new();

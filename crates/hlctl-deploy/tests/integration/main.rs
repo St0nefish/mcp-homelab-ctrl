@@ -24,6 +24,7 @@ mod smoke;
 
 // Wave 9b: ported integration test modules
 mod btrfs;
+mod btrfs_manager_lifecycle;
 mod deployment;
 mod error_scenarios;
 mod healthcheck_types;

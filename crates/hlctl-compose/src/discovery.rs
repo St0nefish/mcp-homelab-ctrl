@@ -127,6 +127,12 @@ pub fn parse_find_output(
     let mut candidates: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
 
     for line in find_output.lines() {
+        // `.trim()` here looks like a re-trim of `str::lines()` output, but
+        // it cannot reach the project name: the line's start is anchored to
+        // `docker_root` and its end to one of the fixed `COMPOSE_FILENAMES`
+        // strings, neither of which starts or ends in whitespace, so this
+        // only ever strips stray blank-line artifacts, never the `<project>`
+        // component in the middle.
         let line = line.trim();
         if line.is_empty() {
             continue;

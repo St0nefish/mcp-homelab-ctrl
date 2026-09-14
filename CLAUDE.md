@@ -104,6 +104,58 @@ re-wrapped it in `FsError::Zfs(format!(…))`, and a powered-off node stopped
 being reportable as `unreachable` — while a second caller of the same helper
 still classified it correctly. Two callers, one helper, two different answers.
 
+## Whitespace Belongs To The Data (project-wide, non-negotiable)
+
+**Exactly one place decides what a line ending is, and nothing re-decides it
+downstream.** That place is `hlctl_core::line` — `strip_line_ending` for
+`&str`, `strip_line_ending_bytes` for the streaming read path. A line ending
+is one `\n`, optionally preceded by one `\r`. Nothing else: not a trailing
+space, not a tab, not a second `\r`, not a blank line.
+
+The rule holds for **every** stream this project reads — SSH output, local
+subprocess output, file contents, anything added later — not only the paths
+that happened to prompt it.
+
+**1. The splitter strips; the parser trusts.** A byte passes through at most
+one strip:
+
+- **The transport**, for whole-output text — `classify_output` and the
+  streaming pump each remove one trailing line ending per captured stream.
+- **The splitter**, for rows within an output — `str::lines()`, whose contract
+  is exactly the rule above.
+
+A per-line parse function therefore removes nothing. Every byte it receives is
+data. **Do not wrap `str::lines()` and do not re-trim its output** — a
+defensive trim layered on the splitter is not belt-and-braces, it is a second,
+subtly different rule applied to bytes the splitter already ruled on. That is
+not hypothetical: four private `trim_row` helpers, one per backend file, each
+stripping *all* trailing `\r` rather than one, disagreed with the transport on
+`"a\r\r\n"`.
+
+**2. Trimming a stream is not the same as trimming a value.** `.trim()` is
+correct on a value whose surrounding whitespace is known to be noise — a
+`y/n` answer typed at a terminal, a trailing `/` on a configured URL, leading
+indentation in a config line. It is wrong on command output, where the
+trailing byte may be the last field's own content. Before writing `.trim()` on
+anything derived from a command, state which of the two it is; if the answer
+is "a stream", use `hlctl_core::line` and let the value keep its whitespace.
+
+**3. An over-trim below the parser is unrecoverable.** A caller that wants
+aggressive trimming can always call `.trim()` on what it received. Nothing can
+restore a byte a lower layer already discarded — which is why the minimum is
+the only safe default at the transport, and why this is a project rule rather
+than a per-parser preference.
+
+**4. The danger is silence, not failure.** A row with a trailing space used to
+fail name validation and raise a loud parse error. Now that ZFS dataset names
+and btrfs subvolume names legitimately admit spaces, the same row parses — so
+an over-trim produces a confident wrong answer instead of a visible error:
+a rollback pre-check reporting a snapshot the node never listed, retention
+handing a trimmed name to `zfs destroy` and reaping the wrong snapshot
+irreversibly, a recursive subvolume delete mis-trimming a child into a
+sibling's name. The consequences land on destructive operations, which is why
+this sits alongside the command-construction rules rather than under style.
+
 ## Docs Stay In Sync With The Code
 
 Documentation is part of the change, not a follow-up. A PR that alters

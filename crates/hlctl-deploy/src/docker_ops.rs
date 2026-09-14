@@ -273,16 +273,17 @@ impl DockerOps {
             Err(_) => return Vec::new(),
         };
 
-        let container_ids: Vec<&str> = ps_output
+        // `str::lines()` is the splitter; the rows it yields are taken
+        // verbatim. The filter drops blank rows only — it is a row filter,
+        // not a strip, and no ID reaches `docker inspect` altered.
+        let ids: Vec<&str> = ps_output
             .stdout
             .lines()
             .filter(|l| !l.trim().is_empty())
             .collect();
-        if container_ids.is_empty() {
+        if ids.is_empty() {
             return Vec::new();
         }
-
-        let ids: Vec<&str> = container_ids.iter().map(|id| id.trim()).collect();
 
         // Chunk into groups of 20 to avoid ARG_MAX on large stacks (#238).
         const INSPECT_CHUNK_SIZE: usize = 20;
@@ -457,16 +458,16 @@ impl DockerOps {
             .run_remote(&self.host, &self.user, &ps_cmd)
             .await?;
 
-        let container_ids: Vec<&str> = ps_out
+        // Rows come from `str::lines()` verbatim; the filter drops blank rows
+        // only. See `get_container_health_infos` for the same shape.
+        let ids: Vec<&str> = ps_out
             .stdout
             .lines()
             .filter(|l| !l.trim().is_empty())
             .collect();
-        if container_ids.is_empty() {
+        if ids.is_empty() {
             return Ok(Vec::new());
         }
-
-        let ids: Vec<&str> = container_ids.iter().map(|id| id.trim()).collect();
 
         // Chunk into groups of INSPECT_CHUNK_SIZE to avoid ARG_MAX on large
         // stacks (#426), identical to the chunking in get_container_health_infos.
@@ -549,7 +550,12 @@ impl DockerOps {
                     && img_out.stdout.contains("@sha256:")
                     && let Some(d) = img_out.stdout.split('@').nth(1)
                 {
-                    digest = d.trim().to_string();
+                    // The transport already removed the one line ending
+                    // `--format` emits, so the tail after `@` is the digest
+                    // itself. It is pinned into a compose `image:` on the
+                    // rollback path, so it is sent exactly as the daemon
+                    // reported it.
+                    digest = d.to_string();
                 }
             }
 

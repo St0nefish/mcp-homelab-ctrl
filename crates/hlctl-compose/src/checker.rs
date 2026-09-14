@@ -183,27 +183,26 @@ pub fn cmd_inspect_platform(image_ref: &str) -> Result<RemoteCmd> {
 /// Returns one `serde_json::Value` per container.  Silently drops lines that
 /// fail to parse (so a partially-populated project is not an error).
 fn parse_ps_output(stdout: &str) -> Vec<serde_json::Value> {
-    let trimmed = stdout.trim();
-    if trimmed.is_empty() {
+    if stdout.trim().is_empty() {
         return Vec::new();
     }
 
-    // Attempt JSON array first.
-    if let Ok(arr) = serde_json::from_str::<Vec<serde_json::Value>>(trimmed) {
+    // Attempt JSON array first. `serde_json::from_str` already skips leading
+    // and trailing whitespace around the value it parses, so `stdout` is
+    // passed as received rather than a separately-trimmed copy.
+    if let Ok(arr) = serde_json::from_str::<Vec<serde_json::Value>>(stdout) {
         return arr;
     }
 
-    // Fall back to NDJSON (one object per line).
-    trimmed
+    // Fall back to NDJSON (one object per line). No trim is layered over
+    // `str::lines()` here: a JSON object is self-delimiting (it always ends
+    // in `}`), so surrounding whitespace on a row is never part of the data,
+    // and a blank/whitespace-only row simply fails to parse and is dropped
+    // by `.ok()` like any other malformed line — the same outcome the old
+    // explicit blank-line check produced.
+    stdout
         .lines()
-        .filter_map(|line| {
-            let line = line.trim();
-            if line.is_empty() {
-                None
-            } else {
-                serde_json::from_str(line).ok()
-            }
-        })
+        .filter_map(|line| serde_json::from_str(line).ok())
         .collect()
 }
 
@@ -253,6 +252,12 @@ async fn get_registry_config_digest(
     // Multi-platform manifest list: array of per-platform entries.
     if let Some(manifests) = manifest.as_array() {
         // Detect local platform from the image already pulled.
+        //
+        // `.trim()` on whole command output is a stream-trim in general, but
+        // this value's grammar is "os/arch[/variant]" — `docker inspect`
+        // never emits a literal space in an os/arch/variant component, so
+        // unlike a ZFS/btrfs name (see `hlctl_core::line`) there is no
+        // legitimate trailing whitespace here to lose.
         let plat_cmd = cmd_inspect_platform(image)?;
         let plat_out = ssh_exec(runner, host, user, &plat_cmd).await;
         let platform = plat_out
@@ -435,6 +440,12 @@ pub async fn check_project(
         }
 
         // Step 2: running container's image ID (what it was started from).
+        //
+        // `.trim()` here strips only the transport's line ending plus
+        // whatever else surrounds it — safe because a `sha256:<hex>` digest
+        // has no character set that admits whitespace, so there is no data
+        // to lose (contrast the ZFS/btrfs row formats in `hlctl_core::line`,
+        // whose last field legitimately can contain one).
         let inspect_ref_cmd = cmd_inspect_image_ref(&container_name)?;
         let container_digest = match ssh_exec(runner, host, user, &inspect_ref_cmd).await {
             Ok(o) => o.stdout.trim().to_string(),
@@ -448,7 +459,8 @@ pub async fn check_project(
             }
         };
 
-        // Step 3: current local image digest.
+        // Step 3: current local image digest — same digest grammar as Step 2,
+        // so the same `.trim()` justification applies.
         let inspect_id_cmd = cmd_inspect_id(&image_ref)?;
         let local_digest = match ssh_exec(runner, host, user, &inspect_id_cmd).await {
             Ok(o) => o.stdout.trim().to_string(),

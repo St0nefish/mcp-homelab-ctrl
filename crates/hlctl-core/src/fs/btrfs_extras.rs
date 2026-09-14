@@ -361,23 +361,6 @@ pub struct SubvolumeList {
     /// that count, with no indication of which entries they were.
     pub hidden: usize,
 }
-/// Strip a line-ending `\r` from a `btrfs subvolume list` row — and *only*
-/// that.
-///
-/// A local copy of `crate::fs::btrfs::trim_row` (private to its module; this
-/// file does not widen its visibility unilaterally), applied here for the same
-/// reason. The subvolume path is the **last** field of the row and runs to
-/// end-of-line, so `line.trim()` eats whitespace that belongs to the name: a
-/// subvolume genuinely named `deploy-x-20240101T000000 ` is recorded as
-/// `deploy-x-20240101T000000`, which may be a *different* existing subvolume.
-///
-/// The consequence here is narrower than in `btrfs.rs` — `list_subvolumes` is
-/// read-only reporting, not a delete path — but the reconstructed absolute
-/// path is what the enumeration guard evaluates, so a mis-trimmed row can
-/// admit an entry whose real path is blocked, or hide one that is permitted.
-fn trim_row(line: &str) -> &str {
-    line.trim_end_matches('\r')
-}
 
 /// Parse one line of `btrfs subvolume list -o <mount>` output, e.g.:
 ///
@@ -387,8 +370,20 @@ fn trim_row(line: &str) -> &str {
 ///
 /// Returns `None` for a line that does not match this shape (blank line,
 /// unexpected format) rather than erroring — callers skip such lines.
+///
+/// # Input contract
+///
+/// `line` is **one row with its line ending already removed** — what
+/// `str::lines()` yields. Every byte of it is data, and this function strips
+/// nothing: the subvolume path is the last field and runs to end-of-line, so a
+/// trailing space belongs to the name, and a trailing `\r` that survived the
+/// splitter does too. Mis-trimming a row here records a *different* existing
+/// subvolume's name; `list_subvolumes` is read-only reporting rather than a
+/// delete path, but the reconstructed absolute path is what the enumeration
+/// guard evaluates, so the wrong name can admit an entry whose real path is
+/// blocked, or hide one that is permitted. See [`crate::line`] for the
+/// splitter-owns-line-endings rule.
 pub(crate) fn parse_subvolume_list_line(line: &str) -> Option<SubvolumeListEntry> {
-    let line = trim_row(line);
     if line.is_empty() {
         return None;
     }
@@ -517,12 +512,33 @@ mod tests {
     }
 
     /// A `\r` from a CRLF-terminated row is a line ending, not part of the
-    /// name — that is the one thing `trim_row` may strip.
+    /// name — and removing it is the **splitter's** job, not the parser's.
+    /// Asserted at the layer that owns it: the raw output goes through
+    /// `str::lines()`, exactly as `list_subvolumes` splits it.
     #[test]
-    fn subvolume_list_line_strips_only_a_line_ending_carriage_return() {
-        let row = "ID 258 gen 42 top level 256 path .snapshots/deploy-x\r";
-        let entry = parse_subvolume_list_line(row).expect("row must parse");
-        assert_eq!(entry.path, ".snapshots/deploy-x");
+    fn subvolume_list_rows_lose_their_line_ending_at_the_splitter() {
+        let output = "ID 258 gen 42 top level 256 path .snapshots/deploy-x\r\n";
+        let paths: Vec<String> = output
+            .lines()
+            .filter_map(parse_subvolume_list_line)
+            .map(|e| e.path)
+            .collect();
+        assert_eq!(paths, vec![".snapshots/deploy-x".to_string()]);
+    }
+
+    /// The other half of the same contract: a `\r` that is *not* a line ending
+    /// is data and reaches the parser intact. `"…deploy-x\r\r\n"` is a name
+    /// ending in `\r`, and a parser that stripped every trailing `\r` would
+    /// record `…deploy-x` — a different subvolume.
+    #[test]
+    fn subvolume_list_row_keeps_a_carriage_return_that_is_not_the_line_ending() {
+        let output = "ID 258 gen 42 top level 256 path .snapshots/deploy-x\r\r\n";
+        let paths: Vec<String> = output
+            .lines()
+            .filter_map(parse_subvolume_list_line)
+            .map(|e| e.path)
+            .collect();
+        assert_eq!(paths, vec![".snapshots/deploy-x\r".to_string()]);
     }
 
     // --- filesystem_show ---

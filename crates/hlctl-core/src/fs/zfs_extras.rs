@@ -303,29 +303,6 @@ fn parse_u64(field: &str, value: &str) -> Result<u64, FsError> {
         .map_err(|e| FsError::Parse(format!("invalid {field} {value:?}: {e}")))
 }
 
-/// Strip a line-ending `\r` from a `-H` output row — and *only* that.
-///
-/// Every tab-delimited loop in this module used to open with `line.trim()`,
-/// which also eats whitespace belonging to the row's **last field**. A space
-/// is legal in a ZFS name (OpenZFS `valid_char()` permits it, and both
-/// validators here now accept it), so the dataset `tank/data ` mounted at
-/// `/tank/data ` arrives as `"tank/data \t/tank/data "` and trimmed to
-/// `"tank/data \t/tank/data"` — a candidate claiming the mountpoint
-/// `/tank/data`, which belongs to `tank`. [`resolve_volume_for_path`] then
-/// answered `tank/data ` for `/tank/data/x`, a dataset holding none of that
-/// path's data, and a caller snapshotting it held a rollback point covering
-/// nothing it cared about. Before names could contain spaces the same row
-/// failed `DatasetName::parse` and raised [`FsError::Parse`]; widening the
-/// character set turned that loud failure into a silent wrong answer.
-///
-/// Trailing whitespace inside a numeric column is likewise no longer papered
-/// over: it reaches [`parse_u64`] and fails loudly, which is the intent.
-///
-/// [`resolve_volume_for_path`]: ZfsExtras::resolve_volume_for_path
-fn trim_row(line: &str) -> &str {
-    line.trim_end_matches('\r')
-}
-
 /// As [`parse_u64`], but `-` means "not applicable" and must not become `0`.
 fn parse_optional_u64(field: &str, value: &str) -> Result<Option<u64>, FsError> {
     if value == "-" {
@@ -439,8 +416,8 @@ impl ZfsExtras for ZfsManager {
         let mut pools = Vec::new();
         let mut filter = self.guard().enumeration();
         for line in out.stdout.lines() {
-            // Only the line ending — never the last field's own spaces. See `trim_row`.
-            let line = trim_row(line);
+            // No further trim: `lines()` removed the line ending, and the
+            // last field's own spaces are data. See [`crate::line`].
             if line.is_empty() {
                 continue;
             }
@@ -527,8 +504,8 @@ impl ZfsExtras for ZfsManager {
         let mut datasets = Vec::new();
         let mut filter = self.guard().enumeration();
         for line in stdout.lines() {
-            // Only the line ending — never the last field's own spaces. See `trim_row`.
-            let line = trim_row(line);
+            // No further trim: `lines()` removed the line ending, and the
+            // last field's own spaces are data. See [`crate::line`].
             if line.is_empty() {
                 continue;
             }
@@ -610,8 +587,8 @@ impl ZfsExtras for ZfsManager {
         let mut snapshots = Vec::new();
         let mut filter = self.guard().enumeration();
         for line in stdout.lines() {
-            // Only the line ending — never the last field's own spaces. See `trim_row`.
-            let line = trim_row(line);
+            // No further trim: `lines()` removed the line ending, and the
+            // last field's own spaces are data. See [`crate::line`].
             if line.is_empty() {
                 continue;
             }
@@ -721,8 +698,8 @@ impl ZfsExtras for ZfsManager {
 
         let mut properties = HashMap::new();
         for line in stdout.lines() {
-            // Only the line ending — never the last field's own spaces. See `trim_row`.
-            let line = trim_row(line);
+            // No further trim: `lines()` removed the line ending, and the
+            // last field's own spaces are data. See [`crate::line`].
             if line.is_empty() {
                 continue;
             }
@@ -789,8 +766,8 @@ impl ZfsExtras for ZfsManager {
 
         let mut holds = Vec::new();
         for line in stdout.lines() {
-            // Only the line ending — never the last field's own spaces. See `trim_row`.
-            let line = trim_row(line);
+            // No further trim: `lines()` removed the line ending, and the
+            // last field's own spaces are data. See [`crate::line`].
             if line.is_empty() {
                 continue;
             }
@@ -871,8 +848,8 @@ impl ZfsExtras for ZfsManager {
         let mut denied: Vec<String> = Vec::new();
         let mut filter = self.guard().enumeration();
         for line in stdout.lines() {
-            // Only the line ending — never the last field's own spaces. See `trim_row`.
-            let line = trim_row(line);
+            // No further trim: `lines()` removed the line ending, and the
+            // last field's own spaces are data. See [`crate::line`].
             if line.is_empty() {
                 continue;
             }

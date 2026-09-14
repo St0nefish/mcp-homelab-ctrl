@@ -7,6 +7,7 @@
 use std::path::PathBuf;
 
 use crate::error::{HlError, Result};
+use crate::line::strip_line_ending;
 
 // ---------------------------------------------------------------------------
 // Push failure classification
@@ -119,9 +120,17 @@ impl GitRepo {
         Self { dir: dir.into() }
     }
 
-    /// Run `git -C <dir> <args...>`, returning trimmed stdout on success.
+    /// Run `git -C <dir> <args...>`, returning stdout on success with its
+    /// trailing line ending removed.
     ///
-    /// On non-zero exit, returns `HlError::Git` with the trimmed stderr.
+    /// On non-zero exit, returns `HlError::Git` with stderr, its trailing line
+    /// ending likewise removed.
+    ///
+    /// This is a local subprocess, not the SSH transport, so nothing upstream
+    /// has stripped its output yet — `git`'s stdout gets the same one-line-ending
+    /// minimum via [`strip_line_ending`] that `classify_output` applies to a
+    /// remote command, rather than a `.trim()` that would eat whitespace `git`
+    /// meant to print (e.g. inside a commit message echoed back in an error).
     ///
     /// `kill_on_drop(true)` ensures that if the owning future is cancelled (e.g.
     /// a webhook pull wrapped in a `tokio::time::timeout`), the child git process
@@ -140,9 +149,11 @@ impl GitRepo {
             .map_err(|e| HlError::Git(format!("failed to spawn git: {e}")))?;
 
         if output.status.success() {
-            Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            Ok(strip_line_ending(&stdout).to_string())
         } else {
-            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let stderr = strip_line_ending(&stderr);
             Err(HlError::Git(format!("git {args:?} failed: {stderr}")))
         }
     }
@@ -337,6 +348,30 @@ mod tests {
             .expect("checkout should succeed");
         let back = repo.current_branch().await.unwrap();
         assert_eq!(back, original);
+    }
+
+    /// `run_git` is a local subprocess, not the SSH transport — nothing
+    /// upstream has stripped its output, so it must apply the same
+    /// one-line-ending minimum itself rather than `.trim()`'s full sweep.
+    /// A git config value is stored verbatim (unlike a commit message, which
+    /// git's own cleanup would strip), so a trailing space here is real data
+    /// that a `.trim()` would have silently eaten.
+    #[tokio::test]
+    async fn run_git_stdout_keeps_trailing_space_strips_only_line_ending() {
+        let tmp = tempfile::tempdir().unwrap();
+        init_repo(tmp.path());
+        let repo = GitRepo::new(tmp.path());
+
+        git_sync(tmp.path(), &["config", "test.value", "foo "]);
+
+        let value = repo
+            .run_git(&["config", "--get", "test.value"])
+            .await
+            .expect("git config --get should succeed");
+        assert_eq!(
+            value, "foo ",
+            "trailing space in a config value is data, not a line-ending artifact"
+        );
     }
 
     #[tokio::test]

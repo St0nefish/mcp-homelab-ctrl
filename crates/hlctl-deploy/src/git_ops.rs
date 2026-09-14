@@ -7,9 +7,22 @@
 //! and does not touch the network, so a brief synchronous subprocess in Drop
 //! is acceptable and much simpler than spawning an async task from a
 //! destructor.
+//!
+//! # Whitespace
+//!
+//! A local subprocess is a transport in the sense of
+//! [`hlctl_core::line`]: nothing strips its output before this module does,
+//! so these functions occupy the same position `classify_output` occupies for
+//! SSH. They therefore remove **one** line ending with
+//! [`strip_line_ending`] and nothing else. Whole-output values (a SHA) are
+//! stripped once here; row values (a pathname from `--name-only`) are left to
+//! `str::lines()`, which applies the same rule per row. Neither is trimmed
+//! afterwards — a pathname's last byte may legitimately be a space, and git
+//! does not quote one.
 
 use std::path::Path;
 
+use hlctl_core::line::strip_line_ending;
 use tokio::process::Command;
 
 use crate::error::DeployError;
@@ -85,7 +98,7 @@ pub async fn get_current_sha(cwd: Option<&Path>) -> Result<String, DeployError> 
         )));
     }
 
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    Ok(strip_line_ending(&String::from_utf8_lossy(&output.stdout)).to_string())
 }
 
 /// Resolve the parent of `sha` (`sha^`).
@@ -107,7 +120,7 @@ pub async fn get_parent_sha(sha: &str, cwd: Option<&Path>) -> Result<Option<Stri
 
     if output.status.success() {
         Ok(Some(
-            String::from_utf8_lossy(&output.stdout).trim().to_string(),
+            strip_line_ending(&String::from_utf8_lossy(&output.stdout)).to_string(),
         ))
     } else {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -124,6 +137,11 @@ pub async fn get_parent_sha(sha: &str, cwd: Option<&Path>) -> Result<Option<Stri
 }
 
 /// Return the list of files changed between `from_sha` and `to_sha`.
+///
+/// One pathname per row, each row taken verbatim from `str::lines()`. git
+/// only C-quotes a pathname containing control or non-ASCII bytes, so a name
+/// ending in a space arrives unquoted and that space is part of the name —
+/// the rows are not trimmed.
 pub async fn get_changed_files(
     from_sha: &str,
     to_sha: &str,
@@ -150,7 +168,6 @@ pub async fn get_changed_files(
     }
 
     Ok(String::from_utf8_lossy(&output.stdout)
-        .trim()
         .lines()
         .filter(|l| !l.is_empty())
         .map(|l| l.to_string())
@@ -473,6 +490,43 @@ mod tests {
         assert!(
             files.contains(&"file.txt".to_string()),
             "expected file.txt in changed files, got: {files:?}"
+        );
+    }
+
+    /// git C-quotes a pathname only for control or non-ASCII bytes, so a name
+    /// ending in a space arrives as its own last row, space included. Trimming
+    /// the output would rename it to a path that may also exist, and the
+    /// per-path deploy filters would then answer about the wrong file.
+    #[tokio::test]
+    async fn get_changed_files_preserves_trailing_space_in_pathname() {
+        let (dir, sha1) = make_test_repo();
+        let path = dir.path();
+
+        // Sorts last, so its trailing space is the final byte of the output —
+        // exactly the byte a whole-output trim removes.
+        let odd_name = "zz-endspace ";
+        std::fs::write(path.join(odd_name), "x").unwrap();
+        std::process::Command::new("git")
+            .args(["add", "-A"])
+            .current_dir(path)
+            .output()
+            .unwrap();
+        std::process::Command::new("git")
+            .args(["commit", "-m", "add odd name"])
+            .current_dir(path)
+            .output()
+            .unwrap();
+        let output = std::process::Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(path)
+            .output()
+            .unwrap();
+        let sha2 = String::from_utf8_lossy(&output.stdout).trim().to_string();
+
+        let files = get_changed_files(&sha1, &sha2, Some(path)).await.unwrap();
+        assert!(
+            files.contains(&odd_name.to_string()),
+            "trailing space was stripped from the pathname, got: {files:?}"
         );
     }
 

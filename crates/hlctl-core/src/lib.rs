@@ -5,6 +5,7 @@ pub mod types;
 pub mod config;
 pub mod git;
 pub mod inventory;
+pub mod line;
 pub mod output;
 pub mod remote_cmd;
 pub mod ssh;

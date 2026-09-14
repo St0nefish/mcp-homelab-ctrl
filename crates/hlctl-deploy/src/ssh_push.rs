@@ -235,8 +235,10 @@ impl SshPush {
         // `stat -c` does NOT expand `\t` (only `--printf` does), so the old
         // `-c '%U\t%G\t%a'` form produced literal backslash-t in the output,
         // making `split('\t')` yield one element and silently deadening the
-        // ownership/mode mismatch checks.  `--printf` also suppresses the
-        // trailing newline; the existing `.trim()` downstream handles that fine.
+        // ownership/mode mismatch checks.  `--printf` emits no trailing
+        // newline, so stdout is exactly the three tab-separated fields: it is
+        // split verbatim, and the mismatch checks compare the account names
+        // the node reported rather than a normalized copy of them.
         let check_cmd = RemoteCmd::new("stat")?
             .push_literal("--printf '%U\\t%G\\t%a'")
             .arg(path)?
@@ -248,8 +250,7 @@ impl SshPush {
             .await
         {
             Ok(stat_out) => {
-                let trimmed = stat_out.stdout.trim();
-                let parts: Vec<&str> = trimmed.split('\t').collect();
+                let parts: Vec<&str> = stat_out.stdout.split('\t').collect();
                 if parts.len() == 3 {
                     let (current_owner, current_group, current_mode) =
                         (parts[0], parts[1], parts[2]);

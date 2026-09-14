@@ -92,6 +92,10 @@ impl DockerHealthcheckRunner {
                 .unwrap_or_default();
 
             for entry in &log_entries {
+                // A healthcheck's captured `Output` is free-form text destined
+                // only for an operator-facing message, never for a comparison
+                // or a remote command. Trimming it is presentation, not
+                // parsing: nothing downstream can be misled by the bytes lost.
                 let entry_output = entry
                     .get("Output")
                     .and_then(|v| v.as_str())
@@ -136,6 +140,10 @@ impl DockerHealthcheckRunner {
             let Ok(output) = self.runner.run_remote(&self.host, &self.user, &cmd).await else {
                 continue;
             };
+            // `docker logs` output is a diagnostic snippet pasted into a
+            // failure message. It is displayed, never parsed or compared, so
+            // trimming it is presentation. The blank check is the same test:
+            // a log that is only whitespace carries nothing worth showing.
             if output.stdout.trim().is_empty() {
                 continue;
             }
@@ -169,16 +177,16 @@ impl DockerHealthcheckRunner {
             .run_remote(&self.host, &self.user, &names_cmd)
             .await?;
 
-        let container_ids: Vec<&str> = output
+        // Rows come from `str::lines()` verbatim; the filter drops blank rows
+        // only, it does not strip the rows it keeps.
+        let ids: Vec<&str> = output
             .stdout
             .lines()
             .filter(|l| !l.trim().is_empty())
             .collect();
-        if container_ids.is_empty() {
+        if ids.is_empty() {
             return Ok(std::collections::HashMap::new());
         }
-
-        let ids: Vec<&str> = container_ids.iter().map(|id| id.trim()).collect();
 
         // Chunk into groups of 20 to avoid ARG_MAX on large stacks.
         const INSPECT_CHUNK_SIZE: usize = 20;

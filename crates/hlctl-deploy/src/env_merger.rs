@@ -21,6 +21,24 @@ const PROJECT_HEADER: &str = "# Project-specific environment variables";
 /// File-level leading and trailing whitespace (including newlines) is stripped
 /// with `.trim()` before returning.  Individual lines are returned **verbatim**
 /// — per-line trailing or leading spaces are **not** removed.
+///
+/// This is a deliberate exception to the project's line-ending rule
+/// (`CLAUDE.md`, *Whitespace Belongs To The Data*), which would otherwise say
+/// to remove one line ending and nothing else.  The exception is safe because
+/// of what a `.env` file means rather than what it contains:
+///
+/// - The only value the file-level trim can reach is the **last line's**
+///   trailing whitespace, and only when that line is an unquoted assignment.
+///   Compose's own dotenv parser strips trailing whitespace from an unquoted
+///   value, so `FOO=bar ` and `FOO=bar` already name the same value downstream
+///   — trimming here does not change what the deployed service sees.
+/// - A value that genuinely needs its whitespace is written quoted
+///   (`FOO="bar "`), which puts the whitespace inside the quotes and the quote
+///   at end-of-line.  The trim cannot reach it.
+///
+/// The merge concatenates these fragments under generated headers, so the trim
+/// is also what keeps blank lines from accumulating between sections on every
+/// round-trip.
 fn read_env_file(path: &Path) -> Result<String, io::Error> {
     match std::fs::read_to_string(path) {
         Ok(content) => Ok(content.trim().to_string()),

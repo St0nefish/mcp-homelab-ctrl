@@ -19,6 +19,15 @@
 //!    ending in a space and assert it survives enumeration byte-for-byte.  Seven
 //!    parse sites were fixed because `line.trim()` ate exactly that space, and in
 //!    one case that made retention destroy a *different, existing* snapshot.
+//!    The hazard was never confined to the parsers, though: the **transport**
+//!    trimmed too.  `classify_output` in `hlctl-core/src/ssh.rs` ran
+//!    `.trim_end()` over every remote command's stdout and stderr, cutting
+//!    trailing whitespace off the final line before any parser was reached — so
+//!    a clean parser could not save a value whose significant byte was the last
+//!    one in the output.  It now strips exactly one trailing line ending.  That
+//!    is why the failures these tests found were specifically the *last-field,
+//!    last-row* cases; the same name sitting anywhere but the end of stdout came
+//!    through fine.
 //!    Those fixes are asserted today only against literals; these assert them
 //!    against names a real filesystem actually holds.  If the filesystem refuses
 //!    such a name, the test reports that and stops — "the hazard is unreachable
@@ -542,7 +551,8 @@ fn a_trailing_space_in_a_zfs_dataset_name_survives_enumeration() {
              space intact.\nparsed names: {names:?}\n\n\
              A parse site that trims the whole line rewrites this name into {sibling:?}, \
              which is a DIFFERENT dataset that also exists here — that substitution is \
-             the bug the `\\r`-only `trim_row` was introduced to prevent.",
+             what `hlctl_core::line`'s contract exists to prevent: the row's last field \
+             runs to end-of-line, so its trailing space is part of the name.",
             dataset.name
         );
         assert!(
@@ -649,11 +659,17 @@ fn a_trailing_space_in_a_zfs_mountpoint_survives_the_last_field_parse() {
     //
     // This test has failed with `zfs set mountpoint='/testpool/spaced mount '`
     // succeeding and the value coming back as `/testpool/spaced mount`: the
-    // interior space survived, the trailing one did not.  The parser is not
-    // the obvious suspect — `get_properties` uses `trim_row`, which strips
-    // only `\r` — but the parsed value alone cannot distinguish "`zfs set`
-    // normalised the property" from "the parse lost the byte".  So capture
-    // both sides first:
+    // interior space survived, the trailing one did not.  `get_properties` was
+    // never the suspect — it strips nothing, and `str::lines()` removes the
+    // row's line ending and nothing else.  The cut
+    // was one layer lower, in the SSH transport: `classify_output` ran
+    // `.trim_end()` over the whole of stdout, so the final line's trailing
+    // space was gone before any parser ran.  That is fixed; the transport now
+    // strips a single trailing line ending and nothing else.
+    //
+    // The evidence below is kept because a parsed value alone still cannot
+    // distinguish "`zfs set` normalised the property" from "something in our
+    // pipeline lost the byte".  So capture both sides:
     //
     //   (a) the raw bytes `zfs get` prints, in the exact invocation the
     //       production parser consumes, plus an `od -c` rendering that cannot
@@ -663,7 +679,10 @@ fn a_trailing_space_in_a_zfs_mountpoint_survives_the_last_field_parse() {
     //   (c) the directory entry ZFS created for the mountpoint, read with
     //       `find -printf` outside ZFS tooling entirely.
     //
-    // Raw output HAS the space, parsed value lacks it  => the parser dropped it.
+    // Raw output HAS the space, parsed value lacks it  => our pipeline dropped
+    //                                                     it — transport first
+    //                                                     (`classify_output`),
+    //                                                     then the parser.
     // Raw output LACKS it, `zfs set` still exited 0    => ZFS normalised the
     //                                                     property on write.
     let pool_root = format!("/{}", pool.name);
@@ -802,12 +821,20 @@ fn a_trailing_space_in_a_btrfs_subvolume_path_survives_enumeration() {
     // This test has failed with BOTH creates succeeding — no early return via
     // `report_unreachable_hazard` — and `parsed paths: ["deploy-1",
     // "deploy-1"]`.  The parser is not the suspect: `parse_subvolume_list_line`
-    // uses `trim_row`, which strips only `\r`, and its unit test
-    // `subvolume_list_line_preserves_a_trailing_space_in_the_path` passes.  So
-    // the space is absent from the row btrfs emitted — but that could be btrfs
-    // normalising the name at `subvolume create`, or `subvolume list`
-    // rendering a stored name without it.  A parsed result cannot tell those
-    // apart, so capture both sides:
+    // strips nothing — `str::lines()` removes the row's line ending and
+    // nothing else — and its unit test
+    // `subvolume_list_line_preserves_a_trailing_space_in_the_path` passes.
+    //
+    // "The space is absent from the row btrfs emitted" does NOT follow from
+    // that, and the earlier reading of this failure which assumed it was
+    // wrong.  A third cause sat between the two: the SSH transport.
+    // `classify_output` ran `.trim_end()` over the whole of stdout, so the
+    // trailing space of the *last row* was cut before `list_subvolumes` split
+    // the output into lines.  `subvolume list -o` orders by subvolume id, and
+    // `deploy-1 ` is created after its trimmed twin, so it is the last row —
+    // exactly the position the transport trimmed.  That trim is now gone.
+    //
+    // The probes below still distinguish the remaining causes:
     //
     //   (a) the raw bytes `btrfs subvolume list -o` printed — run with `sudo`,
     //       because the subvolume ioctls need it (docs/filesystem-privileges.md
@@ -815,7 +842,11 @@ fn a_trailing_space_in_a_btrfs_subvolume_path_survives_enumeration() {
     //   (b) what the directory actually holds, read with `find -printf` and
     //       `ls -1b` — no btrfs tooling in the path at all.
     //
-    // (a) has the space, (b) has it  => the parser dropped it; fix hlctl-core.
+    // (a) has the space, (b) has it  => our pipeline dropped it; fix
+    //                                   hlctl-core — check the transport
+    //                                   (`classify_output`) as well as the
+    //                                   parser, and note whether the row was
+    //                                   the last one in stdout.
     // (a) lacks it, (b) has it       => `subvolume list` renders the name
     //                                   without its trailing space; the name on
     //                                   disk is fine and enumeration is lossy.

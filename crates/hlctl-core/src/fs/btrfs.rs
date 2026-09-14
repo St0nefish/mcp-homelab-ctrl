@@ -130,30 +130,6 @@ fn require(guard: &PathGuard, target: Target<'_>, op: Operation) -> Result<(), F
     }
 }
 
-/// Strip a line-ending `\r` from a `btrfs subvolume list` row — and *only*
-/// that.
-///
-/// A local copy of `crate::fs::zfs_extras::trim_row` (private to its module,
-/// and this file does not widen its visibility unilaterally), applied here for
-/// the same reason. `btrfs subvolume list` prints one row as
-/// `ID %llu gen %llu top level %llu path %s`, with the subvolume path **last
-/// and unquoted**, running to end-of-line. `line.trim()` therefore eats
-/// whitespace that belongs to the path: a subvolume genuinely named
-/// `deploy-x-20240101T000000 ` — a legal name, since btrfs-progs
-/// `test_issubvolname()` refuses only an empty name, `.`, `..` and anything
-/// containing `/`, and [`NormPath`] admits spaces too — is recorded as
-/// `deploy-x-20240101T000000`, which may be a *different* existing subvolume.
-/// Those names are delete targets (`cleanup` → `delete_subvolume_tree`, and
-/// the nested sweep in `delete_subvolume_recursive`), so the trim turns a
-/// listing error into an irreversible delete of the wrong subvolume.
-///
-/// Stripping only `\r` is what preserves the last field. The inner
-/// `p.trim()` on the extracted path has to go with it — leaving it in place
-/// would re-apply exactly the trim this removes.
-fn trim_row(line: &str) -> &str {
-    line.trim_end_matches('\r')
-}
-
 /// The suffix the rollback swap moves the live subvolume aside to.
 const SWAP_OLD_SUFFIX: &str = ".old";
 
@@ -785,11 +761,13 @@ impl BtrfsManager {
         let mut names: Vec<String> = output
             .lines()
             .filter_map(|line| {
-                // `trim_row`, not `trim()`: the path field is last on the row
-                // and runs to end-of-line, so trimming the line renames a
-                // subvolume that legitimately ends in whitespace. These names
-                // become delete targets in `cleanup`. See `trim_row`'s docs.
-                let line = trim_row(line);
+                // The row comes off `lines()` with its line ending already
+                // gone, and is not trimmed further: the path field is last on
+                // the row and runs to end-of-line, so trimming the line
+                // renames a subvolume that legitimately ends in whitespace.
+                // These names become delete targets in `cleanup`. See
+                // [`crate::line`].
+                //
                 // `btrfs subvolume list` output format:
                 //   ID 258 gen 42 top level 256 path some/path with spaces
                 // We split on the literal token " path " (with surrounding spaces) and
@@ -798,9 +776,10 @@ impl BtrfsManager {
                 // the last space-delimited word.
                 //
                 // Fix #157 R1#9: replace split_whitespace().last() with split_once(" path ")
-                // The extracted path is taken verbatim — a `.trim()` here would
-                // undo `trim_row` above, and `btrfs` emits exactly one space
-                // after `path`, so there is no leading whitespace to strip.
+                // The extracted path is taken verbatim — a `.trim()` here
+                // would eat exactly the trailing whitespace the row preserved,
+                // and `btrfs` emits exactly one space after `path`, so there is
+                // no leading whitespace to strip.
                 let reported = line.split_once(" path ").map(|(_, p)| p)?;
                 // F5: keep only entries that are *directly* inside
                 // `.snapshots`. `-o` reports descendants at any depth, and the
@@ -901,11 +880,11 @@ impl BtrfsManager {
             .run_remote(&self.host, &self.user, &findmnt_cmd)
             .await
         {
-            // `.trim()` on purpose, and it is not the `trim_row` case. This is
-            // whole-command stdout, not a row: `findmnt -n` terminates its
-            // answer with a newline that has to come off, and `trim_row`
-            // (which strips only `\r`) would leave it attached and break every
-            // prefix comparison below.
+            // `.trim()` on purpose, and it is not the row case. This is
+            // whole-command stdout, not a row, and the transport has already
+            // taken the line ending off it (see [`crate::line`]) — what is
+            // left is a deliberate belt-and-braces normalisation of a value
+            // that is only ever used in the prefix comparisons below.
             //
             // A mount point whose last component ends in whitespace is
             // therefore still truncated here — but unlike the listing rows, it
@@ -953,14 +932,14 @@ impl BtrfsManager {
         // Use split_once(" path ") instead of split_whitespace().last() so that subvolume
         // paths containing spaces are captured in full (Fix #157 R1#9).
         //
-        // The path is taken verbatim — `trim_row` strips a line-ending `\r`
-        // and nothing else. A `.trim()` here truncated a nested subvolume whose
-        // name ends in whitespace to a *different* sibling's name, so the sweep
-        // deleted that sibling twice and never deleted the real one, leaving the
-        // root delete to fail with ENOTEMPTY. See `trim_row`'s docs.
+        // The path is taken verbatim — `lines()` removes the line ending and
+        // nothing else, and no further trim is applied. A `.trim()` here
+        // truncates a nested subvolume whose name ends in whitespace to a
+        // *different* sibling's name, so the sweep deletes that sibling twice
+        // and never deletes the real one, leaving the root delete to fail with
+        // ENOTEMPTY. See [`crate::line`].
         let mut nested: Vec<String> = list_output
             .lines()
-            .map(trim_row)
             .filter_map(|line| {
                 let token = line.split_once(" path ").map(|(_, p)| p)?;
                 if token.is_empty() {

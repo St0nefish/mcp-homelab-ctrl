@@ -42,29 +42,6 @@ use crate::fs::traits::{FsBase, StorageManager, ZfsExtras};
 use crate::remote_cmd::RemoteCmd;
 use crate::ssh::SshRunner;
 
-/// Strip a line-ending `\r` from a `zfs … -H` output row — and *only* that.
-///
-/// A deliberate twin of `crate::fs::zfs_extras::trim_row` (see that function's
-/// docs for the full rationale); it is private to its module, and this file
-/// does not widen its visibility unilaterally. The rule is the same one:
-/// `line.trim()` also eats whitespace belonging to the row's **last field**,
-/// and in `-H -o name` output the last field *is* the whole name. A space is
-/// legal in a ZFS name — OpenZFS `valid_char()` permits it, and both
-/// [`DatasetName::parse`] and `fs::model`'s snapshot-name validator now accept
-/// it — so the snapshot `pool/app@deploy-x ` arrives as `"pool/app@deploy-x "`
-/// and `trim()` records it as `pool/app@deploy-x`, a *different* snapshot that
-/// may also exist. `cleanup` then hands that trimmed name to `zfs destroy` and
-/// the wrong snapshot is destroyed irreversibly, while the one retention meant
-/// to reap survives.
-///
-/// Before the character set was widened the same row failed
-/// [`DatasetName::parse`] and raised a loud [`FsError::Parse`]-class error;
-/// widening it turned that loud failure into a silent wrong answer, which is
-/// why the trim has to go rather than the widening.
-fn trim_row(line: &str) -> &str {
-    line.trim_end_matches('\r')
-}
-
 pub struct ZfsManager {
     runner: Arc<dyn SshRunner>,
     host: String,
@@ -482,16 +459,16 @@ impl ZfsManager {
 
         // Filter to exact target dataset in case ZFS returns unrelated lines.
         let target_dataset_prefix = format!("{dataset}@");
-        // `trim_row`, not `str::trim`: each row is a snapshot name whose last
-        // field is the name itself, so trimming invents a name the node never
-        // reported. The membership test below would then answer "present" for
-        // a snapshot that does not exist (the node has `…@deploy-x `, the
-        // caller asked about `…@deploy-x`), and `zfs rollback` — which uses
-        // the caller's own string — would fail remotely with no hint that the
-        // pre-check was the thing that was wrong. See `trim_row`'s docs.
+        // `lines()` and nothing further: each row is a snapshot name whose
+        // last field is the name itself, so trimming invents a name the node
+        // never reported. The membership test below would then answer
+        // "present" for a snapshot that does not exist (the node has
+        // `…@deploy-x `, the caller asked about `…@deploy-x`), and `zfs
+        // rollback` — which uses the caller's own string — would fail remotely
+        // with no hint that the pre-check was the thing that was wrong. See
+        // [`crate::line`] for the splitter-owns-line-endings rule.
         let all_snapshots: Vec<&str> = list_output
             .lines()
-            .map(trim_row)
             .filter(|l| !l.is_empty() && l.starts_with(target_dataset_prefix.as_str()))
             .collect();
 
@@ -621,12 +598,12 @@ impl ZfsManager {
         let snapshots = output
             .lines()
             .filter_map(|line| {
-                // `trim_row`, not `trim()`: the row is the snapshot's whole
-                // name and it is what `cleanup` hands to `zfs destroy`.
-                // Trimming it would rename `pool/app@deploy-x ` to
-                // `pool/app@deploy-x` — a snapshot that may itself exist — and
-                // destroy that one instead. See `trim_row`'s docs.
-                let line = trim_row(line);
+                // The row is taken verbatim from `lines()`, with no further
+                // trim: it is the snapshot's whole name and it is what
+                // `cleanup` hands to `zfs destroy`. Trimming it would rename
+                // `pool/app@deploy-x ` to `pool/app@deploy-x` — a snapshot
+                // that may itself exist — and destroy that one instead. See
+                // [`crate::line`].
                 if line.is_empty() {
                     return None;
                 }

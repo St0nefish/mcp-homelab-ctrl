@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{HlError, Result, SshError};
+use crate::line::strip_line_ending;
 use crate::remote_cmd::RemoteCmd;
 use crate::ssh::SshRunner;
 
@@ -207,7 +208,12 @@ fn lock_holder_host() -> String {
     if let Ok(out) = std::process::Command::new("hostname").output()
         && out.status.success()
     {
-        let h = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        // A local subprocess, not the SSH transport, so nothing has stripped
+        // its output yet: remove only the trailing line ending `hostname`
+        // appends, not `.trim()`'s full whitespace sweep — same reasoning as
+        // `git::GitRepo::run_git`.
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let h = strip_line_ending(&stdout).to_string();
         if !h.is_empty() {
             return h;
         }
@@ -654,7 +660,17 @@ async fn fetch_lock_age(runner: &dyn SshRunner, host: &str, user: &str, lock_pat
         };
     match runner.run_remote(host, user, &stat_cmd).await {
         Ok(out) => {
-            let mtime: u64 = match out.stdout.trim().parse() {
+            // `out.stdout` has already had its one trailing line ending
+            // stripped by the SSH transport (`classify_output`) — re-trimming
+            // here would be a second, more aggressive strip on top of that.
+            // `stat -c %Y` prints nothing but digits, so a parse failure means
+            // the output was not what this code thinks it is.  This function
+            // is best-effort by contract: the caller loses the `, created …`
+            // suffix on its lock message and nothing else.  That is a better
+            // outcome than a trim quietly reshaping unexpected output into a
+            // number, which would report an age derived from bytes nobody
+            // examined.
+            let mtime: u64 = match out.stdout.parse() {
                 Ok(v) => v,
                 Err(e) => {
                     tracing::debug!(
@@ -1481,6 +1497,38 @@ mod tests {
     fn format_age_days() {
         // 2 days + 1 hour = 2 * 86400 + 3600 = 176400 secs
         assert_eq!(format_age(176_400), "2d 1h ago");
+    }
+
+    // ---- fetch_lock_age ---------------------------------------------------
+
+    #[tokio::test]
+    async fn fetch_lock_age_parses_clean_stat_output() {
+        // `out.stdout` here simulates what the SSH transport hands callers
+        // after `classify_output` has already stripped the one trailing line
+        // ending — exactly digits, nothing else.
+        let (_mock, runner) = make_mock(vec![Ok(SshOutput::ok("1700000000"))]);
+        let result = fetch_lock_age(runner.as_ref(), "host", "user", "/lock/path").await;
+        assert!(
+            result.starts_with(", created "),
+            "expected a created-age suffix; got: {result:?}"
+        );
+    }
+
+    /// Regression: `out.stdout` has already been through the transport's
+    /// `classify_output`, so a leftover trailing space is not a line-ending
+    /// artifact to clean up — it is a genuine anomaly.  Before this fix, a
+    /// `.trim()` layered on top silently absorbed it and returned a
+    /// (wrong-looking-right) age; now the integer parse fails loudly and the
+    /// caller gets the documented best-effort empty string instead of a
+    /// number that happened to still parse.
+    #[tokio::test]
+    async fn fetch_lock_age_rejects_stray_trailing_whitespace_instead_of_silently_stripping() {
+        let (_mock, runner) = make_mock(vec![Ok(SshOutput::ok("1700000000 "))]);
+        let result = fetch_lock_age(runner.as_ref(), "host", "user", "/lock/path").await;
+        assert_eq!(
+            result, "",
+            "stray trailing whitespace on already-classified stdout must fail the parse, not be silently trimmed"
+        );
     }
 
     // ---- env guard helper (unsafe but scoped to single-threaded tests) --------

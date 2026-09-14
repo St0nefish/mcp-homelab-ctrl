@@ -4,6 +4,8 @@ use std::env;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use hlctl_core::line::strip_line_ending;
+
 use crate::error::DeployError;
 use crate::gitea_deploy::{DeployGiteaClient, GiteaConfig, HttpDeployGiteaClient};
 use crate::output::log_warn;
@@ -58,6 +60,9 @@ fn detect_build_id() -> Option<String> {
 // canonical, public implementation).  All callers in this file use that directly.
 
 /// Resolve `HEAD` in the current working directory (or `cwd` if provided).
+///
+/// The subprocess is the transport here, so exactly one line ending is
+/// removed and nothing else — see the whitespace note on [`crate::git_ops`].
 fn get_current_sha(cwd: Option<&std::path::Path>) -> Result<String, DeployError> {
     let mut cmd = std::process::Command::new("git");
     cmd.args(["rev-parse", "HEAD"]);
@@ -73,7 +78,7 @@ fn get_current_sha(cwd: Option<&std::path::Path>) -> Result<String, DeployError>
             "Failed to get current SHA: {stderr}"
         )));
     }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    Ok(strip_line_ending(&String::from_utf8_lossy(&output.stdout)).to_string())
 }
 
 /// Resolve `HEAD^` (parent of `sha`).
@@ -89,7 +94,7 @@ fn get_parent_sha(sha: &str, cwd: Option<&std::path::Path>) -> Result<Option<Str
         .map_err(|e| DeployError::Git(format!("Failed to run git: {e}")))?;
     if output.status.success() {
         Ok(Some(
-            String::from_utf8_lossy(&output.stdout).trim().to_string(),
+            strip_line_ending(&String::from_utf8_lossy(&output.stdout)).to_string(),
         ))
     } else {
         let stderr = String::from_utf8_lossy(&output.stderr);
