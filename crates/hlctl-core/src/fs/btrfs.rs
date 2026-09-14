@@ -1375,12 +1375,20 @@ impl BtrfsExtras for BtrfsManager {
     /// Takes no path argument, so there is nothing here for the path guard
     /// to evaluate; every filesystem the command reports is returned.
     ///
-    /// Emitted **without** `sudo`: measured to succeed unprivileged on
-    /// kernel 6.8.0-137-generic / btrfs-progs v6.6.3 — see
+    /// Emitted **with** `sudo`. Unprivileged, `btrfs filesystem show --raw`
+    /// exits **0 and prints nothing**: it enumerates by scanning block
+    /// devices, and a caller that cannot open `/dev/vdc` simply finds no
+    /// filesystems rather than reporting an error. An exit code is therefore
+    /// not evidence that this command worked — only non-empty output is.
+    /// Measured on kernel 6.8.0-137-generic / btrfs-progs v6.6.3; see
     /// `docs/filesystem-privileges.md` §1.1 and the VM integration test that
     /// pins the split (`hlctl-deploy/tests/integration/fs_privileges.rs`).
+    ///
+    /// `filesystem usage` below is the genuine unprivileged case and keeps
+    /// its plain invocation — it reads a mounted filesystem through a path,
+    /// not by scanning devices.
     async fn filesystem_show(&self) -> Result<FilesystemShow, FsError> {
-        let show_cmd = cmd("btrfs")?.push_literal("filesystem show --raw");
+        let show_cmd = cmd("sudo")?.push_literal("btrfs filesystem show --raw");
         let out = self
             .runner
             .run_remote(&self.host, &self.user, &show_cmd)
@@ -4684,7 +4692,10 @@ ID 261 gen 46 top level 256 path data/myapp.old/x/y\n";
         m.filesystem_show().await.unwrap();
         let recorded = runner.recorded_calls();
         assert_eq!(recorded.len(), 1);
-        assert_eq!(recorded[0].2, "btrfs filesystem show --raw");
+        // `sudo` is load-bearing: unprivileged this command exits 0 and prints
+        // nothing, so dropping it yields an empty filesystem list rather than
+        // an error. See `BtrfsExtras::filesystem_show`.
+        assert_eq!(recorded[0].2, "sudo btrfs filesystem show --raw");
     }
 
     #[tokio::test]

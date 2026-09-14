@@ -51,44 +51,47 @@ ship `/dev/zfs` as `root:root 0660`, which would make even read-only `zfs`
 commands fail for a non-root user. Confirm with `ls -l /dev/zfs` when adding a
 node; the VM integration suite asserts it for the test guest.
 
-### 1.1 btrfs enumeration is split: filesystem-level reads are free, subvolume ioctls need root
+### 1.1 btrfs enumeration: only `filesystem usage` is free
 
-Only **half** of the btrfs enumeration surface requires elevation. Measured, not
-asserted:
+**One** btrfs enumeration command runs unprivileged. Measured, not asserted —
+and measured on *output*, not on exit status:
 
 | Command | Unprivileged | With `sudo` |
 |---|---|---|
-| `btrfs filesystem show --raw` | `rc=0` — **succeeds** | `rc=0` |
+| `btrfs filesystem show --raw` | `rc=0`, **empty output** — needs elevation | `rc=0`, lists devices |
 | `btrfs filesystem usage --raw <mount>` | `rc=0` — **succeeds** | `rc=0` |
 | `btrfs subvolume list -o <mount>` | `rc=1` — **needs elevation** | `rc=0` |
 | `btrfs subvolume show <path>` | `rc=1` — **needs elevation** | `rc=0` |
 
-The split falls exactly on `btrfs filesystem …` versus `btrfs subvolume …`. The
-filesystem-level commands read superblock/device metadata a normal user may
-already see; the two subvolume commands go through ioctls that carry their own
-privilege check, and fail for an unprivileged caller. So btrfs does have a
-partial equivalent of ZFS's unprivileged read path — it just stops at the
-subvolume boundary.
+**`filesystem show` exits 0 and prints nothing when it cannot see the devices.**
+It enumerates by scanning block devices, so an unprivileged caller finds no
+filesystems — which is not an error condition, and is reported as success. An
+exit code is therefore not evidence that this command worked; only non-empty
+output is. Everything else in this table can be read from `rc` alone.
 
-The implementation reflects the measured split
-(`crates/hlctl-core/src/fs/btrfs.rs`): `filesystem_show` and `filesystem_usage`
-are emitted with **no** `sudo` prefix, matching what
-`crates/hlctl-core/src/fs/zfs_extras.rs` does for ZFS; `list_subvolumes` and
-`subvolume_show` keep theirs.
+`filesystem usage` is the genuine unprivileged case: it reads a filesystem
+already mounted at a path rather than scanning for devices. The two subvolume
+commands go through ioctls carrying their own privilege check and fail loudly.
+
+The implementation matches (`crates/hlctl-core/src/fs/btrfs.rs`):
+`filesystem_usage` is emitted with **no** `sudo` prefix; `filesystem_show`,
+`list_subvolumes` and `subvolume_show` all keep theirs.
+
+`crates/hlctl-deploy/tests/integration/fs_privileges.rs` pins this, and its
+`Probe::succeeded` requires non-empty stdout alongside `rc=0` — an
+exit-code-only probe reports `filesystem show` as working unprivileged, which is
+how its `sudo` prefix was once dropped and the production parser left receiving
+an empty string on every real run.
 
 **Consequence:** on a btrfs node, read-only enumeration needs an elevation grant
-only for the two subvolume commands. Whole-filesystem capacity and device
-reporting — the part an inventory or a `storage` listing needs first — is
-unblocked with no permission changes. "Read-only work needs no permissions" is
-still **not** true fleet-wide, but the grant a btrfs node needs is two commands,
-not four.
+for three of the four commands. Whole-filesystem capacity and device
+reporting for an already-mounted filesystem — the part a `storage` listing needs
+first — is unblocked with no permission changes. Device-level enumeration is
+not. "Read-only work needs no permissions" is **not** true on a btrfs node.
 
 **Verification status: verified.** Measured on the VM integration guest, kernel
 `6.8.0-137-generic`, btrfs-progs `v6.6.3`, as uid 1001 `deployer` (groups
-`deployer docker`, **not** in `sudo`), on the first release-pipeline run of the
-VM suite. This corrected an earlier version of this section, which asserted from
-the btrfs CLI's privilege model that all four commands required root — a claim
-that turned out to be half wrong.
+`deployer docker`, **not** in `sudo`).
 
 **This split is a per-version property, not a fixed property of btrfs.** `btrfs
 subvolume show` gained an unprivileged path (`BTRFS_IOC_INO_LOOKUP_USER`) in

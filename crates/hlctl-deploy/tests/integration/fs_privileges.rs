@@ -51,7 +51,24 @@ struct Probe {
 }
 
 impl Probe {
+    /// Whether the command actually produced the information it was asked for.
+    ///
+    /// **An exit code alone does not answer this.** `btrfs filesystem show`
+    /// enumerates by scanning block devices; run by a user who cannot open
+    /// them it finds nothing, prints nothing, and exits **0** — a clean
+    /// success that carries no data. Reading that rc as "works unprivileged"
+    /// is what dropped `sudo` from `BtrfsExtras::filesystem_show` and left the
+    /// production parser receiving an empty string in every real run.
+    ///
+    /// So a probe counts as usable only when it exits 0 **and** returns
+    /// something. [`Self::exited_clean`] keeps the weaker exit-code-only
+    /// reading, so a report can distinguish the two.
     fn succeeded(&self) -> bool {
+        self.exited_clean() && !self.stdout.trim().is_empty()
+    }
+
+    /// Exit status only — deliberately *not* a success signal on its own.
+    fn exited_clean(&self) -> bool {
         self.status == 0
     }
 
@@ -61,11 +78,17 @@ impl Probe {
     fn report_line(&self) -> String {
         let verdict = if self.succeeded() {
             "SUCCEEDED unprivileged"
+        } else if self.exited_clean() {
+            // The trap: a clean exit carrying no data. Called out explicitly
+            // so it can never again be skimmed as a success.
+            "EXITED 0 WITH NO OUTPUT (not usable)"
         } else {
             "FAILED (needs elevation)"
         };
         let detail = if self.succeeded() {
             self.stdout.lines().next().unwrap_or("<no stdout>").trim()
+        } else if self.exited_clean() {
+            "<no stdout> — exit 0 is not evidence this command worked"
         } else {
             self.stderr.lines().next().unwrap_or("<no stderr>").trim()
         };
@@ -248,24 +271,30 @@ fn dev_zfs_is_world_accessible() {
 // 2. btrfs enumeration  (pins a MEASURED split)
 // ---------------------------------------------------------------------------
 
-/// btrfs *filesystem*-level enumeration needs no elevation; the *subvolume*
-/// ioctls do.
+/// `btrfs filesystem usage` needs no elevation.  The other three do, though
+/// only two of them say so.
 ///
 /// **Status: verified.**  Measured on the VM guest — kernel
 /// `6.8.0-137-generic`, btrfs-progs `v6.6.3` — as uid 1001 `deployer` (groups
-/// `deployer docker`, not in `sudo`), on the first release-pipeline run of
-/// this suite:
+/// `deployer docker`, not in `sudo`):
 ///
 /// ```text
-/// btrfs filesystem show  --raw           rc=0   SUCCEEDED unprivileged
+/// btrfs filesystem show  --raw           rc=0   EXITED 0 WITH NO OUTPUT
 /// btrfs filesystem usage --raw <mount>   rc=0   SUCCEEDED unprivileged
 /// btrfs subvolume list -o <mount>        rc=1   FAILED (needs elevation)
 /// btrfs subvolume show <path>            rc=1   FAILED (needs elevation)
 /// ```
 ///
-/// All four succeed with `sudo`.  That measurement replaced the earlier
-/// unmeasured expectation — that every btrfs enumeration command requires
-/// root — which this test used to encode and which was half wrong.
+/// All four produce their data with `sudo`.
+///
+/// **`filesystem show` is the reason this suite asserts on output and not on
+/// exit status.**  It enumerates by scanning block devices; a caller that
+/// cannot open them finds nothing, prints nothing, and exits 0.  Read as an
+/// exit code that is indistinguishable from success, and it was read that way
+/// once: `sudo` was dropped from `BtrfsExtras::filesystem_show`, and the
+/// production parser then received an empty string on every real run while
+/// this suite still reported the command as passing.  A probe now counts as
+/// usable only when it exits 0 *and* returns something.
 ///
 /// The split is a **per-version property** of the kernel / btrfs-progs pair,
 /// not a fixed property of btrfs: `btrfs subvolume show` gained an
@@ -323,16 +352,22 @@ fn btrfs_enumeration_privileges_match_the_measured_split() {
         control.report_line()
     );
 
-    // `needs_elevation` is the MEASURED expectation, not a guess: `false` for
-    // the two filesystem-level commands, `true` for the two subvolume ioctls.
-    // The flag is also what `crates/hlctl-core/src/fs/btrfs.rs` encodes as the
-    // presence or absence of a `sudo` prefix on the same invocation, so the
-    // two must be changed together.
+    // `needs_elevation` is the MEASURED expectation, not a guess: `true` for
+    // everything except `filesystem usage`. The flag is also what
+    // `crates/hlctl-core/src/fs/btrfs.rs` encodes as the presence or absence
+    // of a `sudo` prefix on the same invocation, so the two must be changed
+    // together.
+    //
+    // `filesystem show` is `true` on the strength of its *output*, not its
+    // exit status — unprivileged it exits 0 and prints nothing. `Probe::
+    // succeeded` requires non-empty stdout precisely so this row can be
+    // expressed; under an exit-code-only reading it was `false`, and that is
+    // how the `sudo` prefix came to be dropped from the production call.
     let commands: Vec<(&'static str, String, bool)> = vec![
         (
             "btrfs filesystem show",
             "btrfs filesystem show --raw".to_string(),
-            false,
+            true,
         ),
         (
             "btrfs filesystem usage",
