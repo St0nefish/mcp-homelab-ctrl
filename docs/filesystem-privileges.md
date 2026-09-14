@@ -77,11 +77,23 @@ The implementation matches (`crates/hlctl-core/src/fs/btrfs.rs`):
 `filesystem_usage` is emitted with **no** `sudo` prefix; `filesystem_show`,
 `list_subvolumes` and `subvolume_show` all keep theirs.
 
-`crates/hlctl-deploy/tests/integration/fs_privileges.rs` pins this, and its
-`Probe::succeeded` requires non-empty stdout alongside `rc=0` — an
-exit-code-only probe reports `filesystem show` as working unprivileged, which is
-how its `sudo` prefix was once dropped and the production parser left receiving
-an empty string on every real run.
+`crates/hlctl-deploy/tests/integration/fs_privileges.rs` pins this. Each probe
+declares what empty output means for its own command (`Empty::MeansBlind` vs
+`Empty::IsAnAnswer`), and a `MeansBlind` probe needs non-empty stdout alongside
+`rc=0` to count as usable.
+
+Both halves of that are load-bearing, and each was learned from a failure:
+
+- An **exit-code-only** probe reports `btrfs filesystem show` as working
+  unprivileged, which is how its `sudo` prefix was once dropped and the
+  production parser left receiving an empty string on every real run.
+- A **blanket** non-empty requirement is wrong in the other direction:
+  `zfs holds -H` on a snapshot with no holds prints nothing and exits 0, and
+  "there are no holds" is the correct answer. Requiring output there reported a
+  working unprivileged ZFS read as needing elevation.
+
+So the rule belongs to the command, not to the harness — set by whether the
+test's own fixtures guarantee that command has something to report.
 
 **Consequence:** on a btrfs node, read-only enumeration needs an elevation grant
 for three of the four commands. Whole-filesystem capacity and device

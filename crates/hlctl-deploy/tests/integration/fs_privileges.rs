@@ -41,6 +41,25 @@ use crate::common::vm::{VmNode, require_btrfs_disk, require_zfs_disk, vm_node};
 // Probe plumbing
 // ---------------------------------------------------------------------------
 
+/// What an empty stdout means for a given command.
+///
+/// Empty output is not one thing. For most commands here the fixture
+/// guarantees there is something to report, so silence means the command could
+/// not see it. For others silence *is* the answer.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Empty {
+    /// A legitimate result: the command ran, and the correct answer was
+    /// "nothing". `zfs holds -H` on a snapshot carrying no holds prints
+    /// nothing and exits 0, and that is a successful read.
+    IsAnAnswer,
+    /// Not a usable result. The fixture guarantees this command has something
+    /// to report, so empty output means it could not reach it — even though it
+    /// exited 0. `btrfs filesystem show` on a guest that has a btrfs
+    /// filesystem is this case: it enumerates by scanning block devices, and a
+    /// caller that cannot open them finds nothing and reports success.
+    MeansBlind,
+}
+
 /// One command run on the guest, with everything needed to explain the result.
 struct Probe {
     label: &'static str,
@@ -48,6 +67,8 @@ struct Probe {
     status: i32,
     stdout: String,
     stderr: String,
+    /// How to read empty stdout for this particular command — see [`Empty`].
+    empty: Empty,
 }
 
 impl Probe {
@@ -60,11 +81,20 @@ impl Probe {
     /// is what dropped `sudo` from `BtrfsExtras::filesystem_show` and left the
     /// production parser receiving an empty string in every real run.
     ///
-    /// So a probe counts as usable only when it exits 0 **and** returns
-    /// something. [`Self::exited_clean`] keeps the weaker exit-code-only
-    /// reading, so a report can distinguish the two.
+    /// So for a command whose fixture guarantees output, a probe counts as
+    /// usable only when it exits 0 **and** returns something.
+    ///
+    /// That requirement is **per command**, carried by [`Empty`], not global.
+    /// Applying it everywhere is equally wrong in the other direction:
+    /// `zfs holds -H` on a snapshot with no holds prints nothing and exits 0,
+    /// and "there are no holds" is the correct answer, not a blind read. A
+    /// blanket non-empty rule failed that probe and reported an unprivileged
+    /// ZFS read as needing elevation.
+    ///
+    /// [`Self::exited_clean`] keeps the weaker exit-code-only reading, so a
+    /// report can distinguish the two.
     fn succeeded(&self) -> bool {
-        self.exited_clean() && !self.stdout.trim().is_empty()
+        self.exited_clean() && (self.empty == Empty::IsAnAnswer || !self.stdout.trim().is_empty())
     }
 
     /// Exit status only — deliberately *not* a success signal on its own.
@@ -86,7 +116,11 @@ impl Probe {
             "FAILED (needs elevation)"
         };
         let detail = if self.succeeded() {
-            self.stdout.lines().next().unwrap_or("<no stdout>").trim()
+            self.stdout
+                .lines()
+                .next()
+                .unwrap_or("<no stdout — and that is a valid answer here>")
+                .trim()
         } else if self.exited_clean() {
             "<no stdout> — exit 0 is not evidence this command worked"
         } else {
@@ -99,7 +133,7 @@ impl Probe {
     }
 }
 
-fn probe(vm: &VmNode, label: &'static str, cmd: &str) -> Probe {
+fn probe(vm: &VmNode, label: &'static str, cmd: &str, empty: Empty) -> Probe {
     let out = ssh(vm, cmd);
     Probe {
         label,
@@ -107,6 +141,7 @@ fn probe(vm: &VmNode, label: &'static str, cmd: &str) -> Probe {
         status: out.status,
         stdout: out.stdout,
         stderr: out.stderr,
+        empty,
     }
 }
 
@@ -167,10 +202,14 @@ fn zfs_reads_succeed_without_sudo() {
     let _snapshot = ZfsSnapshot::new(vm, &snapshot_name);
 
     let probes = vec![
+        // The fixtures above create the pool, dataset and snapshot, so the
+        // first three commands have something concrete to report and silence
+        // from any of them would mean a blind read.
         probe(
             vm,
             "zpool list",
             "zpool list -Hp -o name,size,alloc,free,capacity,health,fragmentation",
+            Empty::MeansBlind,
         ),
         probe(
             vm,
@@ -180,6 +219,7 @@ fn zfs_reads_succeed_without_sudo() {
                  -o name,used,avail,refer,usedsnap,mountpoint,mounted {}",
                 shell_quote(&pool.name)
             ),
+            Empty::MeansBlind,
         ),
         probe(
             vm,
@@ -188,11 +228,16 @@ fn zfs_reads_succeed_without_sudo() {
                 "zfs get -Hp -o property,value mountpoint {}",
                 shell_quote(&dataset.name)
             ),
+            Empty::MeansBlind,
         ),
+        // `zfs holds` is the exception: nothing here places a hold on the
+        // snapshot, so the correct answer is an empty list. Requiring output
+        // would assert that an unprivileged read failed when it succeeded.
         probe(
             vm,
             "zfs holds",
             &format!("zfs holds -H {}", shell_quote(&snapshot_name)),
+            Empty::IsAnAnswer,
         ),
     ];
 
@@ -344,7 +389,14 @@ fn btrfs_enumeration_privileges_match_the_measured_split() {
 
     // Control 1: ordinary directory reads work unprivileged, so anything that
     // fails below fails on a btrfs ioctl and not on the mount itself.
-    let control = probe(vm, "ls (control)", &format!("ls -la {}", mount.path));
+    let control = probe(
+        vm,
+        "ls (control)",
+        &format!("ls -la {}", mount.path),
+        // `ls -la` always emits at least `.` and `..`, so silence here is a
+        // failed read rather than an empty directory.
+        Empty::MeansBlind,
+    );
     assert!(
         control.succeeded(),
         "control probe failed — the btrfs mount is not readable by {identity}, so nothing \
@@ -359,10 +411,12 @@ fn btrfs_enumeration_privileges_match_the_measured_split() {
     // together.
     //
     // `filesystem show` is `true` on the strength of its *output*, not its
-    // exit status — unprivileged it exits 0 and prints nothing. `Probe::
-    // succeeded` requires non-empty stdout precisely so this row can be
-    // expressed; under an exit-code-only reading it was `false`, and that is
-    // how the `sudo` prefix came to be dropped from the production call.
+    // exit status — unprivileged it exits 0 and prints nothing. Every command
+    // here is probed as `Empty::MeansBlind`, because the fixtures above create
+    // the filesystem and subvolume each one reports on, so silence from any of
+    // them is a failed read. That is what lets this row be expressed at all;
+    // under an exit-code-only reading it was `false`, and that is how the
+    // `sudo` prefix came to be dropped from the production call.
     let commands: Vec<(&'static str, String, bool)> = vec![
         (
             "btrfs filesystem show",
@@ -388,14 +442,14 @@ fn btrfs_enumeration_privileges_match_the_measured_split() {
 
     let unprivileged: Vec<Probe> = commands
         .iter()
-        .map(|(label, cmd, _)| probe(vm, label, cmd))
+        .map(|(label, cmd, _)| probe(vm, label, cmd, Empty::MeansBlind))
         .collect();
 
     // Control 2: with sudo, all four must work — otherwise the fixture, not
     // the privilege boundary, is what the unprivileged run measured.
     let privileged: Vec<Probe> = commands
         .iter()
-        .map(|(label, cmd, _)| probe(vm, label, &format!("sudo {cmd}")))
+        .map(|(label, cmd, _)| probe(vm, label, &format!("sudo {cmd}"), Empty::MeansBlind))
         .collect();
 
     let unprivileged_report = render(&unprivileged);
