@@ -932,7 +932,7 @@ checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
 name = "hlctl-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -951,7 +951,7 @@ dependencies = [
 
 [[package]]
 name = "hlctl-compose"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "base64",
@@ -971,7 +971,7 @@ dependencies = [
 
 [[package]]
 name = "hlctl-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -999,7 +999,7 @@ dependencies = [
 
 [[package]]
 name = "hlctl-deploy"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "assert_cmd",
@@ -1031,7 +1031,7 @@ dependencies = [
 
 [[package]]
 name = "hlctl-mcp"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -1060,7 +1060,7 @@ dependencies = [
 
 [[package]]
 name = "hlctl-test-harness"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64",
  "hlctl-compose",
@@ -1071,7 +1071,7 @@ dependencies = [
 
 [[package]]
 name = "hlctl-tui"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "crossterm",
  "futures",

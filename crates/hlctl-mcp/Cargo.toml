@@ -1,6 +1,6 @@
 [package]
 name        = "hlctl-mcp"
-version     = "0.1.0"
+version     = "0.2.0"
 edition     = "2024"
 description = "MCP server for homelab-ctl: exposes homelab operations as Model Context Protocol tools"
 license     = "MIT OR Apache-2.0"
@@ -11,7 +11,7 @@ name = "hlctl-mcp"
 path = "src/main.rs"
 
 [dependencies]
-hlctl-core = { path = "../hlctl-core", version = "0.1.0", registry = "gitea" }
+hlctl-core = { path = "../hlctl-core", version = "0.2.0", registry = "gitea" }
 rmcp = { version = "1.7", features = ["server", "macros", "transport-streamable-http-server"] }
 axum         = { workspace = true }
 schemars     = { workspace = true }
@@ -32,7 +32,7 @@ hex          = { workspace = true }
 # `TOTP::new` without `otpauth` takes 5 args: (algo, digits, skew, step, secret_bytes).
 totp-rs      = { version = "5", default-features = false, features = ["zeroize"] }
 zeroize      = "1"
-hlctl-compose = { path = "../hlctl-compose", version = "0.1.0", registry = "gitea" }
+hlctl-compose = { path = "../hlctl-compose", version = "0.2.0", registry = "gitea" }
 chrono        = { workspace = true }
 http          = "1"
 

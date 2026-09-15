@@ -1,14 +1,14 @@
 [package]
 name        = "hlctl-test-harness"
-version     = "0.1.0"
+version     = "0.2.0"
 edition     = "2024"
 description = "Shared VM integration-test harness for hlctl (dev-only library, never published)"
 license     = "MIT OR Apache-2.0"
 publish     = false
 
 [dependencies]
-hlctl-core    = { path = "../hlctl-core",    version = "0.1.0", registry = "gitea" }
-hlctl-compose = { path = "../hlctl-compose", version = "0.1.0", registry = "gitea" }
+hlctl-core    = { path = "../hlctl-core",    version = "0.2.0", registry = "gitea" }
+hlctl-compose = { path = "../hlctl-compose", version = "0.2.0", registry = "gitea" }
 base64        = "0.22"
 serial_test   = "3"
 tokio         = { workspace = true, features = ["rt-multi-thread", "macros"] }
