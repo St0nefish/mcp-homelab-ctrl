@@ -12,6 +12,15 @@ which mechanism grants what — that is a deployment decision left to the infra
 repos, per the operation-safety-architecture.md threat model ("the runtime
 privilege model is an input, not a threat surface").
 
+**The grant shape is settled: narrow and explicitly enumerated, not blanket.**
+`deployer` is provisioned by an idempotent Ansible task that lists exactly the
+commands it may run as root — never a blanket `NOPASSWD: ALL` grant. Today
+that list is scoped to Docker, because Docker is all the tooling has needed so
+far. Every verb in §2 and §2.4 below is a new line item against that same
+list, added as the tooling that needs it lands — not a standing capability
+`deployer` already has. §4 covers what a line in that list can and cannot
+constrain.
+
 ---
 
 ## 1. Operations needing no elevation
@@ -133,10 +142,15 @@ requirement.
 
 ### 2.1 Pre-operation snapshots
 
-`zfs snapshot`, `zfs hold`, `zfs release`.
+`zfs snapshot`, `zfs hold`, `zfs release`. **Not currently granted** —
+`deployer`'s sudoers list is Docker-scoped today (see the grant-shape note
+above); this is a new line item, to be added to that list rather than assumed
+from it.
 
 - `zfs snapshot` is issued today, with `sudo`, by `FsSnapshots::snapshot` in
-  `crates/hlctl-core/src/fs/zfs.rs`.
+  `crates/hlctl-core/src/fs/zfs.rs`, and is needed for the pre-operation
+  snapshots `operation-safety-architecture.md` §5 requires before a
+  `Reversible` operation.
 - `zfs hold` / `zfs release` are **not yet implemented** in this repo. They
   are named in `operation-safety-architecture.md` §5 ("`zfs hold` pins a
   snapshot against expiry") as the planned mechanism for keeping a
@@ -145,7 +159,7 @@ requirement.
 
 ### 2.2 Dataset destruction
 
-`zfs destroy`.
+`zfs destroy`, scoped to snapshot names — needed for retention cleanup.
 
 - Issued today, with `sudo`, by `cleanup` in `crates/hlctl-core/src/fs/zfs.rs`,
   currently scoped to snapshot cleanup (`zfs destroy <dataset>@<snapshot>`)
@@ -153,6 +167,11 @@ requirement.
   `operation-safety-architecture.md`) uses the same verb against a dataset
   operand rather than a snapshot operand — same privilege requirement, wider
   blast radius, which is why §6's preflight/approval gate exists around it.
+- `charlie` already carries a precedent for this exact shape of grant: a
+  sudoers rule scoped to `zfs destroy *@deploy-*`, not a bare `zfs destroy`.
+  The snapshot-name-scoped grant this section asks for follows the same
+  pattern, widened only to the snapshot names the retention and pre-operation
+  paths actually produce.
 
 ### 2.3 Already in use by the existing deploy and lock paths
 
@@ -177,6 +196,22 @@ requirement.
     (`crates/hlctl-core/src/lock.rs:641` and the watchdog command built around
     `:460-478`) — included here because it's the same lock-path privilege
     grant, not a separate ask.
+
+### 2.4 btrfs snapshot surface
+
+`btrfs subvolume snapshot`, `btrfs subvolume delete`. Elevation is required
+for the same ioctl-level reason §1.1 gives for the two btrfs enumeration
+commands that need it (`subvolume list`, `subvolume show`) — these two carry
+the identical privilege check, on top of `filesystem show`, so three of the
+four enumeration commands plus both mutating ones sit behind the same gate.
+
+- `btrfs subvolume snapshot` — `snapshot_one` in
+  `crates/hlctl-core/src/fs/btrfs.rs` (`sudo btrfs subvolume snapshot -r <src>
+  <dst>`), used for both the deploy path's rollback anchors and, once built,
+  the general pre-operation snapshot.
+- `btrfs subvolume delete` — `rollback_one` and `delete_subvolume_tree` in the
+  same file (`sudo btrfs subvolume delete <path>`), used for retention
+  cleanup and the rollback swap's staging-directory teardown.
 
 ---
 

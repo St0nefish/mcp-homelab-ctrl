@@ -18,6 +18,9 @@
 //! - `traits` — the object-safe filesystem manager trait family.
 //! - `zfs` / `btrfs` — backend implementations.
 //! - `observer` — event-sink seam so library code never prints to stdout.
+//! - `preop` — pre-operation snapshots: the `pre-` rollback point taken
+//!   before a mutating operation, and the skip-vs-fail distinction a caller
+//!   needs to tell "nothing to snapshot" from "the snapshot failed".
 //! - `zfs_extras` / `btrfs_extras` — enumeration/property-read extensions
 //!   beyond the original deploy-scoped surface.
 //! - `resolve` — turns specs/identifiers into concrete backend targets.
@@ -30,6 +33,7 @@ pub mod guard;
 pub mod model;
 pub mod observer;
 pub mod path;
+pub mod preop;
 pub mod report;
 pub mod resolve;
 pub mod spec;

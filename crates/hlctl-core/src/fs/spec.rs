@@ -32,6 +32,15 @@ fn default_snapshot_keep() -> u32 {
     5
 }
 
+/// The deploy rollback anchor's prefix.
+///
+/// Deliberately **not** unified with the pre-operation prefix
+/// ([`crate::fs::preop::PRE_OP_SNAPSHOT_PREFIX`]): the two mark snapshots with
+/// different lifetimes. A `deploy-` snapshot is a long-lived rollback point,
+/// rotated by count and keyed on by `hlctl-deploy`'s foreign-prefix rollback
+/// guard; a `pre-` snapshot is ephemeral and reaped by `fs-dredge` on a TTL.
+/// Giving them one prefix would let dredge reap deploy's rollback points and
+/// render that guard inert.
 fn default_snapshot_prefix() -> String {
     "deploy".to_string()
 }

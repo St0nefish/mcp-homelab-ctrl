@@ -152,15 +152,24 @@ Everything else is snapshot-recoverable and proceeds without per-call approval.
 `zfs rollback` is irreversible because it destroys every snapshot newer than its
 target — recovery is itself a gated operation.
 
-**Reversible requires a snapshot to exist.** Where the pre-operation snapshot
-failed, the operation is not recoverable and must not take the unattended path:
+**Reversible requires a snapshot to exist, and a failed snapshot fails the
+call.** A pre-operation snapshot is attempted before every `Reversible`
+operation on a backend that has snapshot capability. There are exactly three
+outcomes, handled uniformly across every operation — no proceed-with-warning,
+no per-operation exception:
 
-- Snapshot succeeded → proceed unattended.
-- Snapshot failed → operation is irreversible → require approval.
+- Snapshot succeeded → proceed.
+- Snapshot attempted and failed → the tool call fails immediately. A failed
+  snapshot is not "irreversible, so ask a human" — the human is not asked; the
+  call does not run.
+- Backend has no snapshot capability (a non-ZFS/non-btrfs node, `zfs: false`,
+  the directory backend) → skipped silently. There is nothing to snapshot, so
+  this is not a failure and does not block the operation.
 
 This is enforced by construction. A `RecoveryProof` is obtainable only from a
-verified successful snapshot, and the unattended execution path requires one in
-its signature.
+verified successful snapshot or from a backend that declares no snapshot
+capability; the `Reversible` execution path requires one in its signature, and
+a failed attempt cannot be turned into one by the caller or the operator.
 
 **Recovery is bounded by the snapshot TTL.** `fs-dredge` reaps `pre-`-prefixed
 snapshots on datasets carrying `dredge:ttl`. Beyond that window the operation is
@@ -478,7 +487,32 @@ that reports nothing.
 
 ### 9.3 Snapshot naming
 
-Format: `pre-<slug>-<YYYYmmdd-HHMMSS>`.
+**Two prefixes, two lifetimes, kept apart on purpose:**
+
+| Prefix | Taken by | Lifetime |
+|---|---|---|
+| `deploy-`\* | `hlctl-deploy`, before a deployment mutates a project's storage | Long-lived rollback anchor; never reaped by `fs-dredge` |
+| `pre-` | Any snapshot-gated mutating operation, before it runs | Ephemeral; reaped by `fs-dredge` per `dredge:ttl` (§5) |
+
+\* The literal prefix is per-project configurable (`deploy.json`'s
+`snapshots.prefix`, default `deploy`); "`deploy-`" names the category, not a
+hardcoded string.
+
+They stay separate because they answer different questions, and unifying them
+would break the consumer of whichever one moved. Having deploy adopt `pre-`
+would let dredge's TTL reap deploy's rollback points. A prefix-independent
+reap rule would render deploy's foreign-prefix rollback guard
+(`rollback_foreign_prefix_*` in `crates/hlctl-core/src/fs/zfs.rs`) inert,
+since that guard's job is refusing to roll back to, or destroy, a snapshot
+outside the project's own configured prefix. Kept apart, each prefix satisfies
+exactly the contract its one consumer needs.
+
+The `pre-` format is `pre-<slug>-<YYYYmmddTHHMMSS>` — e.g.
+`pre-compose-up-20260915T131500`. The timestamp is what makes the name
+collision-safe: `zfs snapshot` fails on an existing name, and two operations
+carrying the same slug on the same dataset would otherwise collide. Only the
+`pre-` prefix is load-bearing for dredge, which anchors its allow-list on it;
+the rest of the name is ours.
 
 **What hlctl emits is narrower than what it accepts.** A snapshot on a managed
 dataset may have been created by anything — `zfs-auto-snapshot`, an operator at
@@ -501,6 +535,14 @@ The `pre-` prefix is a **contract with fs-dredge**, whose allow-list is anchored
 dredge destroys nothing it does not recognise, so a snapshot named outside the
 convention is never reaped and becomes permanent debris. The dataset must carry
 or inherit `dredge:ttl` or dredge skips it.
+
+**A dataset missing `dredge:ttl` is a warning, not a reason to fail the
+snapshot.** Dredge skips a dataset lacking the property rather than reaping
+it, so a `pre-` snapshot there accumulates as debris instead of being reaped —
+recoverable, unlike a rollback point the tool refused to create in the first
+place. Setting a retention policy on the operator's behalf is not this tool's
+decision to make; taking the snapshot and warning about the missing property
+is.
 
 **No code path emits `zfs snapshot -r`.** Recursive snapshots near a pool root
 fan out across every descendant dataset. The prohibition is enforced by the
@@ -532,11 +574,6 @@ the requirements translate to Ansible or to a NixOS module.
 
 ## 11. Open decisions
 
-- **Snapshot prefix unification.** The deploy path uses
-  `{prefix}-{build_id}-{YYYYmmddTHHMMSS}`; dredge's contract wants `pre-`.
-  Unifying makes dredge's TTL reap deploy's rollback points and renders deploy's
-  foreign-prefix rollback guard inert, since that guard keys on the prefix. A
-  prefix-independent replacement must land first.
 - **Node-global filesystem locking.** The deploy lock is per-project. Snapshot
   operations are node-global, mitigated today by per-node concurrency of 1 —
   which covers a single scheduler and does not serialize `hlctl-mcp` against
@@ -558,6 +595,7 @@ Normative above; current state here.
 | Path guard | Done. `hlctl_core::fs::guard` implements §8 in full: default-deny for mutations, inheriting allow entries, block entries that override by specificity, the two hardcoded blocks, component-wise matching, and per-operation denial semantics. Pure — no I/O, no async. Entries come from `nodes.yaml`'s `fs_rules:` block and, for a deploy run, from the storage its `deploy.json` declares. |
 | Path-guard enforcement | Done in both backends. `ZfsManager` and `BtrfsManager` evaluate every mutating path before the first command is emitted, including the config-supplied dataset name and mountpoint that reach `zfs create` and `chown`; enumeration reads go through `PathGuard::enumeration`, which hides denied entries and reports the count. |
 | `SnapshotId` | Done. Opaque newtype, backend-tagged, no `Deref`/`AsRef`/`Deserialize`. `parse` is the only constructor and takes a `&PathGuard`; `token_for` is the only route to the raw string and takes the guard plus the operation about to run. |
+| Pre-operation snapshots | Partial. `hlctl-deploy`'s deployment path takes a snapshot before mutating a project's storage (`deployment.rs`, "Create filesystem snapshots" step), skips it when the backend has no snapshot capability (`supports_snapshots()` false — the directory backend, or a `zfs: false` node), and propagates a snapshot failure as a hard error via `?`, matching §5's fail-closed contract. The general case has tooling but no callers: `fs::preop` provides `PreOpSnapshotter::capture`, which takes a `pre-<slug>-<timestamp>` snapshot through the existing backend surface, distinguishes "skipped, no snapshot capability" from "attempted and failed" in its return type (`PreOpSnapshot::Skipped` vs an `Err`), and reports a missing `dredge:ttl` through `FsObserver` without failing. **Nothing calls it yet** — neither `hlctl-mcp` nor `hlctl-compose` is wired to it, and `PreOpSnapshot` has no `Serialize` impl, so an MCP surface needs a projection first. `RecoveryProof` does not exist as a type, and `fs-dredge` itself lives in a separate repo. |
 | Filesystem trait family | Done. `FsBase` / `FsSnapshots` / `ZfsExtras` / `BtrfsExtras`, object-safe, with `FsObserver` as the narration seam so library code never prints to stdout. |
 | Enumeration backends | Done for both. `zfs_extras` and `btrfs_extras` implement pools, datasets, subvolumes, snapshots, properties and path→volume resolution over the native commands in §9.1. The gaps in §9.2 — btrfs qgroup accounting, btrfs mount enumeration, ZFS-only depth and pool arguments — are the stated boundaries, not missing work. |
 | Operation catalogue | Not implemented. Tools are hand-written; `homelab_compose` already resolves `service` through discovery and takes `operation` as an enum. |
