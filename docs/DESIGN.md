@@ -173,8 +173,12 @@ is now a relationship between two sibling crates, not two separate repos:
   node's path, runs the initial deploy. The "change the file / ship a new
   version" CI path.
 - **`hlctl-mcp` / `hlctl-cli` (consumer)** — reads that in-place file and runs
-  compose / lifecycle ops against it; **never edits it**. The "operate /
-  observe / log" path.
+  compose / lifecycle ops against it. The "operate / observe / log" path. It
+  also **edits** files under the node's `docker_root` through the guarded file
+  tools (`homelab_file_*`, see TOOLS.md and `file-management-design.md`): a
+  compose file a deploy owns is still authored by `hlctl-deploy`, but an
+  operator-managed config file — Traefik's file provider, homepage — is edited
+  in place here.
 
 File changes flow through `hlctl-deploy`; image-refresh, lifecycle,
 observation, and changelog flow through the MCP/CLI. They share the

@@ -18,6 +18,7 @@ schemars     = { workspace = true }
 tokio        = { workspace = true }
 serde        = { workspace = true }
 serde_json   = { workspace = true }
+serde_yaml_ng = { workspace = true }
 anyhow       = { workspace = true }
 tracing      = { workspace = true }
 tracing-subscriber = { workspace = true }
@@ -35,6 +36,11 @@ zeroize      = "1"
 hlctl-compose = { path = "../hlctl-compose", version = "0.2.0", registry = "gitea" }
 chrono        = { workspace = true }
 http          = "1"
+# OAuth 2.1 resource-server support (src/oauth.rs): JWKS fetch over HTTP and
+# RS256 JWT verification. See the workspace Cargo.toml for why jsonwebtoken is
+# pinned to 9.x rather than 11.x.
+reqwest      = { workspace = true }
+jsonwebtoken = { workspace = true }
 
 [[test]]
 name = "integration"

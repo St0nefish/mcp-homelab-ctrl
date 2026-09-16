@@ -15,9 +15,11 @@ pub mod ssh_pool;
 pub mod changelog;
 pub mod compose_read;
 pub mod discovery;
+pub mod files;
 pub mod fs;
 pub mod lock;
 pub mod logs;
+pub mod resolver;
 
 pub use error::{HlError, Result, SshError};
 pub use remote_cmd::{RemoteCmd, validate_identifier};

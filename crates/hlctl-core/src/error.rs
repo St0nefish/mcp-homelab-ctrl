@@ -55,6 +55,44 @@ pub enum HlError {
     Schema { field: String, message: String },
     #[error("invalid_input: {message}")]
     InvalidInput { message: String },
+    /// The path guard refused the target. Carries the guard's own reason so the
+    /// caller learns *why* (hardcoded floor, a block entry, or nothing allowed
+    /// it) rather than only that it was refused.
+    #[error("denied: {message}")]
+    Denied { message: String },
+    /// A write was submitted against content the caller had not read, or had
+    /// read before someone else changed it. `expected`/`actual` are the
+    /// caller-supplied and current content hashes.
+    #[error("stale_read: {message}")]
+    StaleRead {
+        message: String,
+        expected: String,
+        actual: String,
+    },
+    /// Candidate content failed its format check (YAML/TOML/JSON parse,
+    /// `docker compose config`, `.env` syntax). The file is unchanged.
+    #[error("validation_failed: {message}")]
+    ValidationFailed { message: String },
+    /// No resolver tunnel is connected for this session, so an `op://`
+    /// reference or an OTP code cannot be fetched. Carries what the client
+    /// needs to open one.
+    #[error("resolver_not_connected: {message}")]
+    ResolverNotConnected {
+        message: String,
+        token: String,
+        host: String,
+    },
+    /// A resolver socket exists but could not be used — a stale socket, a dead
+    /// tunnel, or a protocol-level failure.
+    #[error("resolver_unreachable: {message}")]
+    ResolverUnreachable { message: String },
+    /// The secrets broker refused the reference: outside its vault/item
+    /// allowlist. No prompt was shown.
+    #[error("resolver_denied: {message}")]
+    ResolverDenied { message: String },
+    /// The operator did not approve the 1Password prompt in time.
+    #[error("resolver_timeout: {message}")]
+    ResolverTimeout { message: String },
     #[error("unknown_node: {node}")]
     UnknownNode { node: String },
     /// An SSH failure that is *not* a "we never reached the node" failure.

@@ -28,6 +28,10 @@ use hlctl_core::changelog::{
 use hlctl_core::compose_read::{ComposeTarget as CoreComposeTarget, compose_read};
 use hlctl_core::config::Config;
 use hlctl_core::discovery;
+use hlctl_core::files::list::list_dir;
+use hlctl_core::files::read::read_file;
+use hlctl_core::files::target::{FileSelector, resolve_dir, resolve_file};
+use hlctl_core::fs::guard::Operation;
 use hlctl_core::fs::report::build_storage_report;
 use hlctl_core::git::GitRepo;
 use hlctl_core::inventory::Inventory;
@@ -49,6 +53,14 @@ enum OutputFormat {
     #[default]
     Table,
     Json,
+}
+
+/// `--target` values for `file-read`: well-known files a caller can name
+/// without knowing their real path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum FileTargetArg {
+    Compose,
+    Env,
 }
 
 // ---------------------------------------------------------------------------
@@ -144,6 +156,42 @@ enum Cmd {
         /// Extract line range A-B (inclusive, 1-indexed). Format: "A-B".
         #[arg(long, group = "target")]
         lines: Option<String>,
+    },
+
+    /// List files in a service's directory under the node's docker_root.
+    /// Entries the path guard denies are hidden and only counted.
+    #[command(name = "file-list")]
+    FileList {
+        /// Service name.
+        service: String,
+        /// Limit to a single node.
+        #[arg(long)]
+        node: Option<String>,
+        /// Directory to list, relative to the service directory (defaults to
+        /// the service directory itself).
+        #[arg(long)]
+        path: Option<String>,
+        /// Enumeration depth (default 1, clamped server-side to a maximum).
+        #[arg(long)]
+        depth: Option<u32>,
+    },
+
+    /// Read a file under a service's directory: a path, or the keyword
+    /// target `compose` (whatever the compose file is called) or `env`.
+    #[command(name = "file-read")]
+    #[command(group = ArgGroup::new("file_target").required(true).multiple(false))]
+    FileRead {
+        /// Service name.
+        service: String,
+        /// Limit to a single node.
+        #[arg(long)]
+        node: Option<String>,
+        /// Path to the file, relative to the service directory.
+        #[arg(long, group = "file_target")]
+        path: Option<String>,
+        /// Well-known file to read instead of an explicit --path.
+        #[arg(long, value_enum, group = "file_target")]
+        target: Option<FileTargetArg>,
     },
 
     /// Show live pool and dataset/subvolume usage per node (read-only).
@@ -354,6 +402,55 @@ async fn main() -> Result<()> {
             let target = build_compose_target(service_block, network, volume, block, lines)?;
             let result =
                 compose_read(&runner, &inv, &cfg, &service, node.as_deref(), target).await?;
+            emit(out, &result);
+        }
+
+        Cmd::FileList {
+            service,
+            node,
+            path,
+            depth,
+        } => {
+            let resolved = resolve_dir(
+                &runner,
+                &inv,
+                &cfg,
+                &service,
+                node.as_deref(),
+                path.as_deref(),
+            )
+            .await?;
+            let result = list_dir(&runner, &resolved, depth).await?;
+            emit(out, &result);
+        }
+
+        Cmd::FileRead {
+            service,
+            node,
+            path,
+            target,
+        } => {
+            // clap's `file_target` ArgGroup (required, mutually exclusive)
+            // guarantees exactly one of `path`/`target` is `Some` here.
+            let selector = match (path, target) {
+                (Some(p), None) => FileSelector::Relative(p),
+                (None, Some(FileTargetArg::Compose)) => FileSelector::Compose,
+                (None, Some(FileTargetArg::Env)) => FileSelector::Env,
+                (p, t) => unreachable!(
+                    "clap's file_target group enforces exactly one of --path/--target: path={p:?} target={t:?}"
+                ),
+            };
+            let resolved = resolve_file(
+                &runner,
+                &inv,
+                &cfg,
+                &service,
+                node.as_deref(),
+                &selector,
+                Operation::Read,
+            )
+            .await?;
+            let result = read_file(&runner, &resolved).await?;
             emit(out, &result);
         }
 
@@ -1060,6 +1157,40 @@ fn format_table_value(v: &serde_json::Value) -> String {
         return out;
     }
 
+    // ListResult (file-list) — has `entries` + `hidden_count`, checked ahead
+    // of ChangelogListResult below (which also has an `entries` array, but
+    // no `hidden_count`) so a file listing can never render as a changelog.
+    if v.get("hidden_count").is_some()
+        && let Some(entries) = v.get("entries").and_then(|e| e.as_array())
+    {
+        let node = str_field(v, "node");
+        let path = str_field(v, "path");
+        let _ = writeln!(out, "{path} @ {node}");
+        if entries.is_empty() {
+            out.push_str("  (empty)\n");
+        }
+        for e in entries {
+            let p = str_field(e, "path");
+            let kind = str_field(e, "kind");
+            let size = e.get("size").and_then(|s| s.as_u64()).unwrap_or(0);
+            let mode = str_field(e, "mode");
+            match e.get("link_target").and_then(|l| l.as_str()) {
+                Some(link) => {
+                    let _ = writeln!(out, "  {mode} {kind:<7} {size:>10} {p} -> {link}");
+                }
+                None => {
+                    let _ = writeln!(out, "  {mode} {kind:<7} {size:>10} {p}");
+                }
+            }
+        }
+        let hidden = v.get("hidden_count").and_then(|h| h.as_u64()).unwrap_or(0);
+        if hidden > 0 {
+            let word = if hidden == 1 { "entry" } else { "entries" };
+            let _ = writeln!(out, "  ({hidden} {word} hidden by filesystem rules)");
+        }
+        return out;
+    }
+
     // ChangelogListResult
     if let Some(entries) = v.get("entries").and_then(|e| e.as_array()) {
         for e in entries {
@@ -1102,6 +1233,25 @@ fn format_table_value(v: &serde_json::Value) -> String {
         } else {
             let _ = writeln!(out, "Written: {file} (not landed)");
         }
+        return out;
+    }
+
+    // ReadResult (file-read) — has `sha256`, checked ahead of ComposeReadResult
+    // below (which shares the `content` field but has no `sha256`) so a
+    // file read can never render as a compose-read.
+    if let (Some(content), Some(sha256)) = (
+        v.get("content").and_then(|c| c.as_str()),
+        v.get("sha256").and_then(|s| s.as_str()),
+    ) {
+        let node = str_field(v, "node");
+        let path = str_field(v, "path");
+        let size = v.get("size").and_then(|s| s.as_u64()).unwrap_or(0);
+        let mode = str_field(v, "mode");
+        let _ = writeln!(
+            out,
+            "# {path} @ {node}  ({size} bytes, mode {mode}, sha256 {sha256})"
+        );
+        out.push_str(content);
         return out;
     }
 
@@ -1996,6 +2146,236 @@ mod tests {
         assert!(
             result.is_err(),
             "expected Err for trailing hyphen: {result:?}"
+        );
+    }
+
+    // ── file-list / file-read clap parsing ─────────────────────────────────
+    //
+    // These exercise only argument parsing (`Cli::try_parse_from`), not the
+    // subcommand bodies — no SSH runner, inventory, or network access is
+    // touched, so they run everywhere unit tests run.
+
+    /// `file-read` with neither --path nor --target: the `file_target`
+    /// ArgGroup is `required(true)`, so clap itself must reject this.
+    #[test]
+    fn file_read_rejects_neither_path_nor_target() {
+        let result = Cli::try_parse_from(["hlctl", "file-read", "web"]);
+        assert!(
+            result.is_err(),
+            "expected clap to require one of --path/--target: {result:?}"
+        );
+    }
+
+    /// `file-read` with both --path and --target: the `file_target` group is
+    /// `multiple(false)`, so clap itself must reject this combination.
+    #[test]
+    fn file_read_rejects_both_path_and_target() {
+        let result = Cli::try_parse_from([
+            "hlctl",
+            "file-read",
+            "web",
+            "--path",
+            "compose.yaml",
+            "--target",
+            "compose",
+        ]);
+        assert!(
+            result.is_err(),
+            "expected clap to reject --path together with --target: {result:?}"
+        );
+    }
+
+    /// `file-read --path <rel>` alone parses.
+    #[test]
+    fn file_read_accepts_path_alone() {
+        let cli = Cli::try_parse_from(["hlctl", "file-read", "web", "--path", "config/app.yaml"])
+            .expect("--path alone must parse");
+        match cli.command {
+            Cmd::FileRead {
+                service,
+                node,
+                path,
+                target,
+            } => {
+                assert_eq!(service, "web");
+                assert_eq!(node, None);
+                assert_eq!(path.as_deref(), Some("config/app.yaml"));
+                assert_eq!(target, None);
+            }
+            other => panic!("expected Cmd::FileRead, got {other:?}"),
+        }
+    }
+
+    /// `file-read --target compose` alone parses.
+    #[test]
+    fn file_read_accepts_target_compose_alone() {
+        let cli = Cli::try_parse_from(["hlctl", "file-read", "web", "--target", "compose"])
+            .expect("--target alone must parse");
+        match cli.command {
+            Cmd::FileRead { path, target, .. } => {
+                assert_eq!(path, None);
+                assert_eq!(target, Some(FileTargetArg::Compose));
+            }
+            other => panic!("expected Cmd::FileRead, got {other:?}"),
+        }
+    }
+
+    /// `file-read --target env` alone parses.
+    #[test]
+    fn file_read_accepts_target_env_alone() {
+        let cli = Cli::try_parse_from(["hlctl", "file-read", "web", "--target", "env"])
+            .expect("--target env must parse");
+        match cli.command {
+            Cmd::FileRead { path, target, .. } => {
+                assert_eq!(path, None);
+                assert_eq!(target, Some(FileTargetArg::Env));
+            }
+            other => panic!("expected Cmd::FileRead, got {other:?}"),
+        }
+    }
+
+    /// `file-read --target <bogus>` is rejected by clap's `ValueEnum`.
+    #[test]
+    fn file_read_rejects_unknown_target_value() {
+        let result = Cli::try_parse_from(["hlctl", "file-read", "web", "--target", "bogus"]);
+        assert!(
+            result.is_err(),
+            "expected clap to reject an unknown --target value: {result:?}"
+        );
+    }
+
+    /// `file-list` parses --path and --depth, and defaults both to `None`
+    /// when omitted (server-side default/clamp applies at that point, not
+    /// at the CLI layer).
+    #[test]
+    fn file_list_parses_path_and_depth() {
+        let cli = Cli::try_parse_from([
+            "hlctl",
+            "file-list",
+            "web",
+            "--node",
+            "charlie",
+            "--path",
+            "config",
+            "--depth",
+            "3",
+        ])
+        .expect("file-list with path/depth must parse");
+        match cli.command {
+            Cmd::FileList {
+                service,
+                node,
+                path,
+                depth,
+            } => {
+                assert_eq!(service, "web");
+                assert_eq!(node.as_deref(), Some("charlie"));
+                assert_eq!(path.as_deref(), Some("config"));
+                assert_eq!(depth, Some(3));
+            }
+            other => panic!("expected Cmd::FileList, got {other:?}"),
+        }
+    }
+
+    /// `file-list` with only --service: --path/--depth/--node all default to
+    /// `None`, and `--service` is required.
+    #[test]
+    fn file_list_defaults_when_optional_args_omitted() {
+        let cli = Cli::try_parse_from(["hlctl", "file-list", "web"])
+            .expect("file-list with only --service must parse");
+        match cli.command {
+            Cmd::FileList {
+                service,
+                node,
+                path,
+                depth,
+            } => {
+                assert_eq!(service, "web");
+                assert_eq!(node, None);
+                assert_eq!(path, None);
+                assert_eq!(depth, None);
+            }
+            other => panic!("expected Cmd::FileList, got {other:?}"),
+        }
+    }
+
+    /// `file-list` without --service is rejected (required arg).
+    #[test]
+    fn file_list_requires_service() {
+        let result = Cli::try_parse_from(["hlctl", "file-list"]);
+        assert!(
+            result.is_err(),
+            "expected clap to require --service: {result:?}"
+        );
+    }
+
+    // ── table rendering: ListResult / ReadResult must not collide ──────────
+    //
+    // ListResult shares the `entries` key with ChangelogListResult, and
+    // ReadResult shares `content` with ComposeReadResult. These pin that the
+    // more specific shape (`hidden_count` / `sha256`) wins the dispatch.
+
+    #[test]
+    fn file_list_result_renders_via_its_own_branch_not_changelog() {
+        let v = serde_json::json!({
+            "node": "charlie",
+            "path": "/fast/docker/data/web",
+            "entries": [
+                {
+                    "path": "/fast/docker/data/web/compose.yaml",
+                    "kind": "file",
+                    "size": 42,
+                    "mtime": 1_700_000_000,
+                    "owner": "deploy",
+                    "group": "docker",
+                    "mode": "0644"
+                }
+            ],
+            "hidden_count": 1
+        });
+        let rendered = format_table_value(&v);
+        assert!(
+            rendered.contains("compose.yaml"),
+            "expected entry path in output: {rendered:?}"
+        );
+        assert!(
+            rendered.contains("1 entry hidden"),
+            "expected hidden-count note: {rendered:?}"
+        );
+        // Must not render through the ChangelogListResult branch (no
+        // date/summary formatting, no em-dash separator).
+        assert!(
+            !rendered.contains(" — "),
+            "must not render via ChangelogListResult: {rendered:?}"
+        );
+    }
+
+    #[test]
+    fn file_read_result_renders_via_its_own_branch_not_compose_read() {
+        let v = serde_json::json!({
+            "node": "charlie",
+            "path": "/fast/docker/data/web/compose.yaml",
+            "content": "services:\n  web:\n    image: nginx\n",
+            "sha256": "abc123",
+            "size": 33,
+            "owner": "deploy",
+            "group": "docker",
+            "mode": "0644"
+        });
+        let rendered = format_table_value(&v);
+        assert!(
+            rendered.contains("nginx"),
+            "expected file content in output: {rendered:?}"
+        );
+        assert!(
+            rendered.contains("abc123"),
+            "expected sha256 in output: {rendered:?}"
+        );
+        // ComposeReadResult's header has no sha256/size and defaults an
+        // absent `target` to "whole" — that must not appear here.
+        assert!(
+            !rendered.contains("[whole]"),
+            "must not render via ComposeReadResult: {rendered:?}"
         );
     }
 }

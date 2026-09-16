@@ -33,10 +33,17 @@ use axum::{Router, extract::Request, http::StatusCode, middleware, response::Res
 use chrono::Utc;
 use serde::Deserialize;
 use serde_json::{Value, json};
+// The production constant-time comparison moved into `oauth::authenticate`,
+// which checks every credential candidate rather than only the first header
+// present. The tests below still exercise `ct_eq` directly to pin the
+// empty-token bypass this server filters out.
+#[cfg(test)]
 use subtle::ConstantTimeEq;
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
+mod oauth;
 mod otp;
+mod policy;
 mod webhook;
 
 use rmcp::{
@@ -57,13 +64,24 @@ use hlctl_core::{
     changelog::{
         ChangelogAddParams, ChangelogFilter, changelog_add, changelog_list, changelog_show,
     },
-    compose_read::{ComposeTarget, compose_read},
+    compose_read::ComposeTarget,
     config::Config,
     discovery,
-    fs::{report, resolve},
+    files::{
+        edit::{Edit, apply_edits, ensure_fresh, unified_diff},
+        list::list_dir,
+        model::MAX_FILE_BYTES,
+        read::read_file,
+        secrets::{secret_list, secret_set},
+        target::{FileSelector, resolve_dir, resolve_file},
+        validate::{kind_for, validate_compose_remote, validate_local},
+        write::{create_file, set_attrs, stat_file, write_in_place},
+    },
+    fs::{guard::Operation, report, resolve},
     git::GitRepo,
     inventory::Inventory,
     logs::logs,
+    resolver::{OpRef, registry::ResolverRegistry},
     ssh::{OpenSshRunner, SshRunner},
     ssh_pool::SessionPool,
 };
@@ -141,10 +159,22 @@ struct HomelabServer {
     otp: Option<Arc<OtpGate>>,
     /// Compose scheduler for single-target MCP write ops.
     scheduler: Arc<Scheduler>,
+    /// Per-operation approval policy. Decides, for every tool, whether a call
+    /// needs an OTP (and of which class) and whether it needs a reason.
+    policy: Arc<policy::PolicyConfig>,
+    /// Resolver registry: the single active `secrets-agent` tunnel, and the
+    /// tokens handed out to clients that need to open one.
+    resolver: Arc<ResolverRegistry>,
 }
 
 impl HomelabServer {
-    fn new(cfg: Config, otp: Option<Arc<OtpGate>>, scheduler: Arc<Scheduler>) -> Self {
+    fn new(
+        cfg: Config,
+        otp: Option<Arc<OtpGate>>,
+        scheduler: Arc<Scheduler>,
+        policy: Arc<policy::PolicyConfig>,
+        resolver: Arc<ResolverRegistry>,
+    ) -> Self {
         let pool = SessionPool::new(cfg.ssh_opts());
         let runner = OpenSshRunner::new(pool);
         Self {
@@ -153,7 +183,234 @@ impl HomelabServer {
             data_guard: Arc::new(tokio::sync::RwLock::new(())),
             otp,
             scheduler,
+            policy,
+            resolver,
         }
+    }
+
+    /// Validate, snapshot, lock, write, and log — the shared tail of every
+    /// content-writing file tool.
+    ///
+    /// The order is the contract from `file-management-design.md` §5, and each
+    /// step exists because the one before it can fail cheaply: content is
+    /// validated before anything on the node is touched, the snapshot is taken
+    /// before the write so there is a rollback point, and the lock is held
+    /// across the write so a deploy cannot interleave with it.
+    #[allow(clippy::too_many_arguments)]
+    async fn write_validated(
+        &self,
+        runner: &dyn SshRunner,
+        entry: &hlctl_core::inventory::NodeEntry,
+        resolved: &hlctl_core::files::target::ResolvedFile,
+        before: &str,
+        after: &str,
+        owner: Option<&str>,
+        group: Option<&str>,
+        mode: Option<&str>,
+        session_id: Option<String>,
+        reason: Option<String>,
+        op: &str,
+    ) -> Json<ToolOutput> {
+        // ---- validate the candidate, never the file ----
+        let kind = kind_for(&resolved.path);
+        if let Err(e) = validate_local(kind, after) {
+            return Json(ToolOutput::err(&e));
+        }
+        if matches!(kind, hlctl_core::files::validate::ContentKind::Compose)
+            && let Err(e) =
+                validate_compose_remote(runner, &resolved.host, &resolved.user, after).await
+        {
+            return Json(ToolOutput::err(&e));
+        }
+        if after.len() as u64 > MAX_FILE_BYTES {
+            return Json(ToolOutput::err(&HlError::InvalidInput {
+                message: format!(
+                    "content is {} bytes, over the {MAX_FILE_BYTES}-byte limit",
+                    after.len()
+                ),
+            }));
+        }
+
+        // ---- take the project's deploy lock ----
+        //
+        // Held across the write so a deploy cannot interleave with it: the
+        // deployer acquires the same mutex for the same project.
+        let project = resolved.service.clone();
+        let (_locks_dir, lock_path) =
+            hlctl_core::lock::deploy_lock_path(&resolved.docker_root, &project);
+        let meta = hlctl_core::lock::LockMeta::new(
+            format!("hlctl-mcp {op}"),
+            resolved.node.clone(),
+            project.clone(),
+            LOCK_TTL_SECS,
+            None,
+        );
+        let lock = match hlctl_core::lock::acquire(
+            Arc::clone(&self.runner),
+            &resolved.host,
+            &resolved.user,
+            &lock_path,
+            Some(meta),
+        )
+        .await
+        {
+            Ok(guard) => guard,
+            Err(e) => return Json(ToolOutput::err(&e)),
+        };
+
+        let outcome = self
+            .write_locked(runner, entry, resolved, after, owner, group, mode)
+            .await;
+        if let Err(e) = lock.release().await {
+            warn!("failed to release deploy lock for {project}: {e}");
+        }
+        let snapshot = match outcome {
+            Ok(snapshot) => snapshot,
+            Err(e) => return Json(ToolOutput::err(&e)),
+        };
+
+        if let Some(ref id) = session_id
+            && let Some(gate) = &self.otp
+        {
+            gate.record_write(id);
+        }
+        let changelog = self
+            .log_file_change(op, &resolved.node, &resolved.path, &reason)
+            .await;
+
+        Json(ToolOutput::ok(json!({
+            "node": resolved.node,
+            "path": resolved.path,
+            "diff": unified_diff(&resolved.path, before, after),
+            "sha256": hlctl_core::files::model::content_hash(after),
+            "size": after.len(),
+            "snapshot": snapshot,
+            "window_expires_at": self.window_expiry(session_id.as_deref()),
+            "changelog": changelog,
+        })))
+    }
+
+    /// Snapshot, then write, with the deploy lock already held.
+    ///
+    /// The snapshot comes first and its failure is fatal, per
+    /// `operation-safety-architecture.md` §5: a write that proceeds after a
+    /// failed snapshot is an irreversible operation wearing a reversible
+    /// one's clothes. A node with no snapshot-capable backend, or a path no
+    /// dataset or subvolume owns, is a different matter — there is nothing to
+    /// snapshot, the write proceeds, and the response says `"snapshot": null`
+    /// rather than implying a rollback point exists.
+    #[allow(clippy::too_many_arguments)]
+    async fn write_locked(
+        &self,
+        runner: &dyn SshRunner,
+        entry: &hlctl_core::inventory::NodeEntry,
+        resolved: &hlctl_core::files::target::ResolvedFile,
+        after: &str,
+        owner: Option<&str>,
+        group: Option<&str>,
+        mode: Option<&str>,
+    ) -> Result<Option<Vec<String>>, HlError> {
+        let snapshot = hlctl_core::files::snapshot::capture_pre_write(
+            Arc::clone(&self.runner),
+            entry,
+            resolved,
+        )
+        .await?;
+
+        if resolved.exists {
+            write_in_place(runner, resolved, after, true).await?;
+            if owner.is_some() || group.is_some() || mode.is_some() {
+                set_attrs(runner, resolved, owner, group, mode, true).await?;
+            }
+        } else {
+            create_file(runner, resolved, after, owner, group, mode, true).await?;
+        }
+        Ok(snapshot)
+    }
+
+    /// Record a file change in the changelog when a reason was given.
+    ///
+    /// A changelog failure never fails the write: the change already happened,
+    /// and reporting it as a failure would invite a retry that writes twice.
+    /// Secret content, and the reference it came from, are never recorded —
+    /// only that a secret at a path was set.
+    async fn log_file_change(
+        &self,
+        op: &str,
+        node: &str,
+        path: &str,
+        reason: &Option<String>,
+    ) -> Value {
+        let Some(reason) = reason.as_deref().filter(|r| !r.trim().is_empty()) else {
+            return json!({"logged": false, "reason": "no reason"});
+        };
+        let _guard = self.data_guard.write().await;
+        let inv = match Inventory::load(&self.cfg.inventory_path()) {
+            Ok(i) => i,
+            Err(e) => return json!({"logged": false, "error": e.to_string()}),
+        };
+        let git = GitRepo::new(&self.cfg.data_root);
+        let params = ChangelogAddParams {
+            summary: reason.to_string(),
+            nodes: vec![node.to_string()],
+            tags: vec!["files".to_string(), op.to_string()],
+            issues: vec![],
+            body: Some(format!("`{path}`")),
+            date: None,
+        };
+        match changelog_add(&self.cfg, &inv, &git, params).await {
+            Ok(r) => json!({"logged": true, "file": r.file}),
+            Err(e) => {
+                warn!("changelog: add failed: {e}");
+                json!({"logged": false, "error": e.to_string()})
+            }
+        }
+    }
+
+    /// When the current write window expires, for a session that opened one.
+    fn window_expiry(&self, session_id: Option<&str>) -> String {
+        let (Some(id), Some(gate)) = (session_id, &self.otp) else {
+            return "n/a".to_string();
+        };
+        match gate.window_remaining(id, Instant::now()) {
+            Some(remaining) => (Utc::now()
+                + chrono::Duration::from_std(remaining).unwrap_or_default())
+            .format("%Y-%m-%dT%H:%M:%SZ")
+            .to_string(),
+            None => "expired".to_string(),
+        }
+    }
+
+    /// Apply the configured approval policy for `op` before a call proceeds.
+    ///
+    /// Order matters and mirrors `homelab_compose`: the reason check runs
+    /// first, so a call that was always going to be refused never consumes an
+    /// OTP. Returns the session id when a gate was opened, so the caller can
+    /// record the write afterwards.
+    fn enforce_policy(
+        &self,
+        op: &str,
+        project: Option<&str>,
+        reason: Option<&str>,
+        otp: &str,
+        headers: &http::HeaderMap,
+    ) -> Result<Option<String>, HlError> {
+        let op_policy = self.policy.for_op(op, project);
+
+        if op_policy.require_reason {
+            let present = reason.map(|r| !r.trim().is_empty()).unwrap_or(false);
+            if !present {
+                return Err(HlError::ReasonRequired);
+            }
+        }
+
+        let Some(class) = policy::otp_class(&op_policy) else {
+            return Ok(None);
+        };
+        let gate = self.otp.clone().ok_or(HlError::WriteLocked)?;
+        let session_id = require_session_id(headers)?;
+        gate.check_or_open(&session_id, class, otp)?;
+        Ok(Some(session_id))
     }
 }
 
@@ -255,6 +512,51 @@ fn err_json(e: &HlError) -> Value {
             "error": "fs",
             "message": msg,
         }),
+        HlError::Denied { message } => json!({
+            "error": "denied",
+            "message": message,
+        }),
+        // Both hashes travel: an agent that re-reads needs to know the value it
+        // presented was stale, not malformed, and an operator diagnosing a
+        // concurrent write needs to see the two differ.
+        HlError::StaleRead {
+            message,
+            expected,
+            actual,
+        } => json!({
+            "error": "stale_read",
+            "message": message,
+            "expected": expected,
+            "actual": actual,
+        }),
+        HlError::ValidationFailed { message } => json!({
+            "error": "validation_failed",
+            "message": message,
+        }),
+        // Carries what the client needs to open a resolver tunnel and retry —
+        // this error is the handshake, not just a refusal.
+        HlError::ResolverNotConnected {
+            message,
+            token,
+            host,
+        } => json!({
+            "error": "resolver_not_connected",
+            "message": message,
+            "token": token,
+            "host": host,
+        }),
+        HlError::ResolverUnreachable { message } => json!({
+            "error": "resolver_unreachable",
+            "message": message,
+        }),
+        HlError::ResolverDenied { message } => json!({
+            "error": "resolver_denied",
+            "message": message,
+        }),
+        HlError::ResolverTimeout { message } => json!({
+            "error": "resolver_timeout",
+            "message": message,
+        }),
     }
 }
 
@@ -348,20 +650,187 @@ struct DatasetListParams {
     depth: Option<u32>,
 }
 
+/// Which file a `homelab_file_*` call means.
+///
+/// `compose` and `env` are keywords rather than paths: the compose file's real
+/// name varies (`compose.yaml`, `docker-compose.yml`, …) and the server knows
+/// it from the container's own labels, so a caller never has to list a
+/// directory first just to find it.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
-struct ComposeReadParams {
+#[serde(rename_all = "snake_case")]
+enum FileTargetParam {
+    Compose,
+    Env,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct FileListParams {
     /// Service name.
     service: String,
     /// Restrict to a single node (optional).
     #[serde(default)]
     node: Option<String>,
-    /// Extract `services.<name>` block (optional, mutually exclusive with other targets).
+    /// Directory relative to the service directory (optional; defaults to it).
+    #[serde(default)]
+    path: Option<String>,
+    /// How deep to descend (optional; defaults to 1).
+    #[serde(default)]
+    depth: Option<u32>,
+    /// OTP code, when policy gates this operation (optional).
+    #[serde(default)]
+    otp: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct FileEditParams {
+    /// Service name.
+    service: String,
+    /// Restrict to a single node (optional).
+    #[serde(default)]
+    node: Option<String>,
+    /// File relative to the service directory. Mutually exclusive with `target`.
+    #[serde(default)]
+    path: Option<String>,
+    /// `compose` or `env` instead of a path. Mutually exclusive with `path`.
+    #[serde(default)]
+    target: Option<FileTargetParam>,
+    /// Replacements, applied in order. Each `old` must occur exactly once.
+    edits: Vec<EditParam>,
+    /// The `sha256` from the read this edit is based on. An edit against
+    /// content you have not read, or that changed since, is refused.
+    read_sha256: String,
+    /// Why — recorded in the changelog when supplied.
+    #[serde(default)]
+    reason: Option<String>,
+    /// OTP code, when policy gates this operation (optional).
+    #[serde(default)]
+    otp: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct EditParam {
+    /// Text to find. Must occur exactly once; no fuzzy matching.
+    old: String,
+    /// Replacement text.
+    new: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct FileWriteParams {
+    /// Service name.
+    service: String,
+    /// Restrict to a single node (optional).
+    #[serde(default)]
+    node: Option<String>,
+    /// File relative to the service directory.
+    path: String,
+    /// The complete new contents.
+    content: String,
+    /// The `sha256` from your last read. Required when the file exists;
+    /// must be omitted when creating a new file.
+    #[serde(default)]
+    read_sha256: Option<String>,
+    /// Owner for a newly created file (defaults to the parent directory's).
+    #[serde(default)]
+    owner: Option<String>,
+    /// Group for a newly created file (defaults to the parent directory's).
+    #[serde(default)]
+    group: Option<String>,
+    /// Mode for a newly created file, octal (defaults to 0644).
+    #[serde(default)]
+    mode: Option<String>,
+    /// Why — recorded in the changelog when supplied.
+    #[serde(default)]
+    reason: Option<String>,
+    /// OTP code, when policy gates this operation (optional).
+    #[serde(default)]
+    otp: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct FileAttrsParams {
+    /// Service name.
+    service: String,
+    /// Restrict to a single node (optional).
+    #[serde(default)]
+    node: Option<String>,
+    /// File relative to the service directory.
+    path: String,
+    /// New owner (optional).
+    #[serde(default)]
+    owner: Option<String>,
+    /// New group (optional).
+    #[serde(default)]
+    group: Option<String>,
+    /// New mode, octal (optional).
+    #[serde(default)]
+    mode: Option<String>,
+    /// Why — recorded in the changelog when supplied.
+    #[serde(default)]
+    reason: Option<String>,
+    /// OTP code, when policy gates this operation (optional).
+    #[serde(default)]
+    otp: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct SecretListParams {
+    /// Service name.
+    service: String,
+    /// Restrict to a single node (optional).
+    #[serde(default)]
+    node: Option<String>,
+    /// OTP code, when policy gates this operation (optional).
+    #[serde(default)]
+    otp: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct SecretSetParams {
+    /// Service name.
+    service: String,
+    /// Restrict to a single node (optional).
+    #[serde(default)]
+    node: Option<String>,
+    /// Secret name — one file name inside the service's secret directory.
+    name: String,
+    /// A 1Password reference, `op://vault/item/field`. The value is resolved
+    /// by the server through your resolver tunnel and never returned.
+    op_ref: String,
+    /// Owner for the secret file (defaults to the secret directory's).
+    #[serde(default)]
+    owner: Option<String>,
+    /// Group for the secret file (defaults to the secret directory's).
+    #[serde(default)]
+    group: Option<String>,
+    /// Why — recorded in the changelog when supplied. The value never is.
+    #[serde(default)]
+    reason: Option<String>,
+    /// OTP code, when policy gates this operation (optional).
+    #[serde(default)]
+    otp: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct FileReadParams {
+    /// Service name.
+    service: String,
+    /// Restrict to a single node (optional).
+    #[serde(default)]
+    node: Option<String>,
+    /// File relative to the service directory. Mutually exclusive with `target`.
+    #[serde(default)]
+    path: Option<String>,
+    /// `compose` or `env` instead of a path. Mutually exclusive with `path`.
+    #[serde(default)]
+    target: Option<FileTargetParam>,
+    /// Extract `services.<name>` from a compose file (optional).
     #[serde(default)]
     service_block: Option<String>,
-    /// Extract `networks.<name>` block (optional).
+    /// Extract `networks.<name>` (optional).
     #[serde(default)]
     network: Option<String>,
-    /// Extract `volumes.<name>` block (optional).
+    /// Extract `volumes.<name>` (optional).
     #[serde(default)]
     volume: Option<String>,
     /// Extract any top-level YAML key block (optional).
@@ -370,6 +839,9 @@ struct ComposeReadParams {
     /// Extract line range "A-B" inclusive 1-indexed (optional).
     #[serde(default)]
     lines: Option<String>,
+    /// OTP code, when policy gates this operation (optional).
+    #[serde(default)]
+    otp: String,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -879,39 +1351,505 @@ impl HomelabServer {
     }
 
     #[tool(
-        name = "homelab_compose_read",
-        description = "Read a service's compose file (or a portion of it) over SSH."
+        name = "homelab_file_list",
+        description = "List files in a service's directory under the node's docker_root. \
+                       Entries the path guard denies are hidden and only counted."
     )]
-    async fn homelab_compose_read(
+    async fn homelab_file_list(
         &self,
-        Parameters(p): Parameters<ComposeReadParams>,
+        Parameters(p): Parameters<FileListParams>,
+        Extension(parts): Extension<http::request::Parts>,
     ) -> Json<ToolOutput> {
+        if let Err(e) =
+            self.enforce_policy("file.list", Some(&p.service), None, &p.otp, &parts.headers)
+        {
+            return Json(ToolOutput::err(&e));
+        }
         let _guard = self.data_guard.read().await;
         let inv = match Inventory::load(&self.cfg.inventory_path()) {
             Ok(i) => i,
             Err(e) => return Json(ToolOutput::err(&e)),
         };
-        let target =
-            match build_compose_target(p.service_block, p.network, p.volume, p.block, p.lines) {
-                Ok(t) => t,
-                Err(e) => return Json(ToolOutput::err(&e)),
-            };
         let runner: &dyn SshRunner = self.runner.as_ref();
-        match compose_read(
+        let resolved = match resolve_dir(
             runner,
             &inv,
             &self.cfg,
             &p.service,
             p.node.as_deref(),
-            target,
+            p.path.as_deref(),
         )
         .await
         {
+            Ok(r) => r,
+            Err(e) => return Json(ToolOutput::err(&e)),
+        };
+        match list_dir(runner, &resolved, p.depth).await {
             Ok(v) => Json(ToolOutput::ok(
                 serde_json::to_value(v).unwrap_or_else(|_| json!({})),
             )),
             Err(e) => Json(ToolOutput::err(&e)),
         }
+    }
+
+    #[tool(
+        name = "homelab_file_read",
+        description = "Read a file under a service's directory: a path, or the keyword target \
+                       'compose' (whatever the compose file is called) or 'env'. Returns the \
+                       content and a sha256 that a later edit must present. Compose files can \
+                       additionally be narrowed to a service/network/volume block or line range."
+    )]
+    async fn homelab_file_read(
+        &self,
+        Parameters(p): Parameters<FileReadParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Json<ToolOutput> {
+        if let Err(e) =
+            self.enforce_policy("file.read", Some(&p.service), None, &p.otp, &parts.headers)
+        {
+            return Json(ToolOutput::err(&e));
+        }
+        let selector = match file_selector(p.path, p.target) {
+            Ok(s) => s,
+            Err(e) => return Json(ToolOutput::err(&e)),
+        };
+        let extract_target =
+            match build_compose_target(p.service_block, p.network, p.volume, p.block, p.lines) {
+                Ok(t) => t,
+                Err(e) => return Json(ToolOutput::err(&e)),
+            };
+
+        let _guard = self.data_guard.read().await;
+        let inv = match Inventory::load(&self.cfg.inventory_path()) {
+            Ok(i) => i,
+            Err(e) => return Json(ToolOutput::err(&e)),
+        };
+        let runner: &dyn SshRunner = self.runner.as_ref();
+        let resolved = match resolve_file(
+            runner,
+            &inv,
+            &self.cfg,
+            &p.service,
+            p.node.as_deref(),
+            &selector,
+            Operation::Read,
+        )
+        .await
+        {
+            Ok(r) => r,
+            Err(e) => return Json(ToolOutput::err(&e)),
+        };
+        let result = match read_file(runner, &resolved).await {
+            Ok(r) => r,
+            Err(e) => return Json(ToolOutput::err(&e)),
+        };
+
+        // Extraction happens on content already read through the guard, so a
+        // narrowed read is subject to exactly the same confinement as a whole
+        // one. The hash always covers the WHOLE file: it is what a later edit
+        // is checked against, and an edit applies to the whole file.
+        let mut value = match serde_json::to_value(&result) {
+            Ok(v) => v,
+            Err(_) => json!({}),
+        };
+        if !matches!(extract_target, ComposeTarget::Whole) {
+            match hlctl_core::compose_read::extract(&result.content, &extract_target) {
+                Ok((content, label)) => {
+                    value["content"] = json!(content);
+                    value["target"] = json!(label);
+                }
+                Err(e) => return Json(ToolOutput::err(&e)),
+            }
+        }
+        Json(ToolOutput::ok(value))
+    }
+
+    #[tool(
+        name = "homelab_file_edit",
+        description = "Edit a file under a service's directory by exact search/replace. Each \
+                       'old' must occur exactly once — there is no fuzzy matching. Requires the \
+                       sha256 from your last read of the file."
+    )]
+    async fn homelab_file_edit(
+        &self,
+        Parameters(p): Parameters<FileEditParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Json<ToolOutput> {
+        let session_id = match self.enforce_policy(
+            "file.edit",
+            Some(&p.service),
+            p.reason.as_deref(),
+            &p.otp,
+            &parts.headers,
+        ) {
+            Ok(s) => s,
+            Err(e) => return Json(ToolOutput::err(&e)),
+        };
+        let selector = match file_selector(p.path, p.target) {
+            Ok(s) => s,
+            Err(e) => return Json(ToolOutput::err(&e)),
+        };
+        let edits: Vec<Edit> = p
+            .edits
+            .into_iter()
+            .map(|e| Edit {
+                old: e.old,
+                new: e.new,
+            })
+            .collect();
+
+        let inv = {
+            let _guard = self.data_guard.read().await;
+            match Inventory::load(&self.cfg.inventory_path()) {
+                Ok(i) => i,
+                Err(e) => return Json(ToolOutput::err(&e)),
+            }
+        };
+        let runner: &dyn SshRunner = self.runner.as_ref();
+        let resolved = match resolve_file(
+            runner,
+            &inv,
+            &self.cfg,
+            &p.service,
+            p.node.as_deref(),
+            &selector,
+            Operation::Mutate,
+        )
+        .await
+        {
+            Ok(r) => r,
+            Err(e) => return Json(ToolOutput::err(&e)),
+        };
+
+        // The node entry carries the guard and the backend kind the
+        // pre-write snapshot needs; it is the same node the target resolved
+        // to, so a miss here means the inventory changed under us.
+        let entry = match inv.get(&resolved.node) {
+            Some(e) => e,
+            None => {
+                return Json(ToolOutput::err(&HlError::UnknownNode {
+                    node: resolved.node.clone(),
+                }));
+            }
+        };
+
+        let before = match read_file(runner, &resolved).await {
+            Ok(r) => r,
+            Err(e) => return Json(ToolOutput::err(&e)),
+        };
+        if let Err(e) = ensure_fresh(&p.read_sha256, &before.content) {
+            return Json(ToolOutput::err(&e));
+        }
+        let after = match apply_edits(&before.content, &edits) {
+            Ok(c) => c,
+            Err(e) => return Json(ToolOutput::err(&e)),
+        };
+
+        self.write_validated(
+            runner,
+            entry,
+            &resolved,
+            &before.content,
+            &after,
+            None,
+            None,
+            None,
+            session_id,
+            p.reason,
+            "file.edit",
+        )
+        .await
+    }
+
+    #[tool(
+        name = "homelab_file_write",
+        description = "Write a file under a service's directory in full, creating it if needed. \
+                       Requires the sha256 from your last read when the file exists; omit it \
+                       when creating. Existing files are rewritten in place, preserving owner, \
+                       group and mode."
+    )]
+    async fn homelab_file_write(
+        &self,
+        Parameters(p): Parameters<FileWriteParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Json<ToolOutput> {
+        let session_id = match self.enforce_policy(
+            "file.write",
+            Some(&p.service),
+            p.reason.as_deref(),
+            &p.otp,
+            &parts.headers,
+        ) {
+            Ok(s) => s,
+            Err(e) => return Json(ToolOutput::err(&e)),
+        };
+
+        let inv = {
+            let _guard = self.data_guard.read().await;
+            match Inventory::load(&self.cfg.inventory_path()) {
+                Ok(i) => i,
+                Err(e) => return Json(ToolOutput::err(&e)),
+            }
+        };
+        let runner: &dyn SshRunner = self.runner.as_ref();
+        let resolved = match resolve_file(
+            runner,
+            &inv,
+            &self.cfg,
+            &p.service,
+            p.node.as_deref(),
+            &FileSelector::Relative(p.path.clone()),
+            Operation::Mutate,
+        )
+        .await
+        {
+            Ok(r) => r,
+            Err(e) => return Json(ToolOutput::err(&e)),
+        };
+
+        // Same node the target resolved to; see the note in file_edit.
+        let entry = match inv.get(&resolved.node) {
+            Some(e) => e,
+            None => {
+                return Json(ToolOutput::err(&HlError::UnknownNode {
+                    node: resolved.node.clone(),
+                }));
+            }
+        };
+
+        // A hash is required for an existing file and rejected for a new one:
+        // the two cases are different intentions, and silently accepting the
+        // wrong one is how an overwrite gets mistaken for a create.
+        let before = if resolved.exists {
+            let Some(expected) = p.read_sha256.as_deref() else {
+                return Json(ToolOutput::err(&HlError::InvalidInput {
+                    message: format!(
+                        "{} exists — supply read_sha256 from your last read to overwrite it",
+                        resolved.path
+                    ),
+                }));
+            };
+            let current = match read_file(runner, &resolved).await {
+                Ok(r) => r,
+                Err(e) => return Json(ToolOutput::err(&e)),
+            };
+            if let Err(e) = ensure_fresh(expected, &current.content) {
+                return Json(ToolOutput::err(&e));
+            }
+            current.content
+        } else {
+            if p.read_sha256.is_some() {
+                return Json(ToolOutput::err(&HlError::InvalidInput {
+                    message: format!(
+                        "{} does not exist — omit read_sha256 when creating a file",
+                        resolved.path
+                    ),
+                }));
+            }
+            String::new()
+        };
+
+        self.write_validated(
+            runner,
+            entry,
+            &resolved,
+            &before,
+            &p.content,
+            p.owner.as_deref(),
+            p.group.as_deref(),
+            p.mode.as_deref(),
+            session_id,
+            p.reason,
+            "file.write",
+        )
+        .await
+    }
+
+    #[tool(
+        name = "homelab_file_attrs",
+        description = "Change owner, group or mode of a file under a service's directory."
+    )]
+    async fn homelab_file_attrs(
+        &self,
+        Parameters(p): Parameters<FileAttrsParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Json<ToolOutput> {
+        let session_id = match self.enforce_policy(
+            "file.attrs",
+            Some(&p.service),
+            p.reason.as_deref(),
+            &p.otp,
+            &parts.headers,
+        ) {
+            Ok(s) => s,
+            Err(e) => return Json(ToolOutput::err(&e)),
+        };
+        if p.owner.is_none() && p.group.is_none() && p.mode.is_none() {
+            return Json(ToolOutput::err(&HlError::InvalidInput {
+                message: "supply at least one of owner, group or mode".to_string(),
+            }));
+        }
+
+        let inv = {
+            let _guard = self.data_guard.read().await;
+            match Inventory::load(&self.cfg.inventory_path()) {
+                Ok(i) => i,
+                Err(e) => return Json(ToolOutput::err(&e)),
+            }
+        };
+        let runner: &dyn SshRunner = self.runner.as_ref();
+        let resolved = match resolve_file(
+            runner,
+            &inv,
+            &self.cfg,
+            &p.service,
+            p.node.as_deref(),
+            &FileSelector::Relative(p.path.clone()),
+            Operation::Mutate,
+        )
+        .await
+        {
+            Ok(r) => r,
+            Err(e) => return Json(ToolOutput::err(&e)),
+        };
+        if !resolved.exists {
+            return Json(ToolOutput::err(&HlError::NotFound {
+                message: format!("{} does not exist", resolved.path),
+            }));
+        }
+
+        if let Err(e) = set_attrs(
+            runner,
+            &resolved,
+            p.owner.as_deref(),
+            p.group.as_deref(),
+            p.mode.as_deref(),
+            true,
+        )
+        .await
+        {
+            return Json(ToolOutput::err(&e));
+        }
+        let meta = match stat_file(runner, &resolved.host, &resolved.user, &resolved.path).await {
+            Ok(m) => m,
+            Err(e) => return Json(ToolOutput::err(&e)),
+        };
+
+        let changelog = self
+            .log_file_change("file.attrs", &resolved.node, &resolved.path, &p.reason)
+            .await;
+        Json(ToolOutput::ok(json!({
+            "node": resolved.node,
+            "path": resolved.path,
+            "owner": meta.owner,
+            "group": meta.group,
+            "mode": meta.mode,
+            "window_expires_at": self.window_expiry(session_id.as_deref()),
+            "changelog": changelog,
+        })))
+    }
+
+    #[tool(
+        name = "homelab_secret_list",
+        description = "List the names of a service's docker secrets. Names, sizes and timestamps \
+                       only — secret content is never readable through any tool."
+    )]
+    async fn homelab_secret_list(
+        &self,
+        Parameters(p): Parameters<SecretListParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Json<ToolOutput> {
+        if let Err(e) = self.enforce_policy(
+            "secret.list",
+            Some(&p.service),
+            None,
+            &p.otp,
+            &parts.headers,
+        ) {
+            return Json(ToolOutput::err(&e));
+        }
+        let _guard = self.data_guard.read().await;
+        let inv = match Inventory::load(&self.cfg.inventory_path()) {
+            Ok(i) => i,
+            Err(e) => return Json(ToolOutput::err(&e)),
+        };
+        let runner: &dyn SshRunner = self.runner.as_ref();
+        match secret_list(runner, &inv, &self.cfg, &p.service, p.node.as_deref()).await {
+            Ok(v) => Json(ToolOutput::ok(
+                serde_json::to_value(v).unwrap_or_else(|_| json!({})),
+            )),
+            Err(e) => Json(ToolOutput::err(&e)),
+        }
+    }
+
+    #[tool(
+        name = "homelab_secret_set",
+        description = "Write a docker secret from a 1Password reference (op://vault/item/field). \
+                       The server resolves it through your resolver tunnel and writes it to the \
+                       node; the value is never returned, logged, or recorded. If no resolver is \
+                       connected this returns resolver_not_connected with a token to connect with."
+    )]
+    async fn homelab_secret_set(
+        &self,
+        Parameters(p): Parameters<SecretSetParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Json<ToolOutput> {
+        let session_id = match self.enforce_policy(
+            "secret.set",
+            Some(&p.service),
+            p.reason.as_deref(),
+            &p.otp,
+            &parts.headers,
+        ) {
+            Ok(s) => s,
+            Err(e) => return Json(ToolOutput::err(&e)),
+        };
+        let op_ref = match OpRef::parse(&p.op_ref) {
+            Ok(r) => r,
+            Err(e) => return Json(ToolOutput::err(&e)),
+        };
+        // Check the tunnel before anything else touches a node: an OTP has
+        // already been spent by this point, and failing here at least costs
+        // nothing further.
+        let Some(active) = self.resolver.current().await else {
+            return Json(ToolOutput::err(&self.resolver.not_connected()));
+        };
+
+        let inv = {
+            let _guard = self.data_guard.read().await;
+            match Inventory::load(&self.cfg.inventory_path()) {
+                Ok(i) => i,
+                Err(e) => return Json(ToolOutput::err(&e)),
+            }
+        };
+        let runner: &dyn SshRunner = self.runner.as_ref();
+        let result = match secret_set(
+            runner,
+            &inv,
+            &self.cfg,
+            &p.service,
+            p.node.as_deref(),
+            &p.name,
+            &op_ref,
+            &active.socket,
+            p.owner.as_deref(),
+            p.group.as_deref(),
+        )
+        .await
+        {
+            Ok(r) => r,
+            Err(e) => return Json(ToolOutput::err(&e)),
+        };
+
+        // The changelog records that a secret was set, never which reference
+        // it came from or what it contained.
+        let changelog = self
+            .log_file_change("secret.set", &result.node, &result.path, &p.reason)
+            .await;
+        let mut value = serde_json::to_value(&result).unwrap_or_else(|_| json!({}));
+        value["window_expires_at"] = json!(self.window_expiry(session_id.as_deref()));
+        value["changelog"] = changelog;
+        Json(ToolOutput::ok(value))
     }
 
     #[tool(
@@ -1374,6 +2312,32 @@ fn parse_line_range(s: &str) -> hlctl_core::Result<(u32, u32)> {
 /// A's auth by sending an empty OTP (finding 2.24).  This is the single guard
 /// both write-path handlers depend on, so it is exercised directly by a unit
 /// test instead of only through the OTP gate.
+/// How long a file-write holds the project's deploy lock before its TTL
+/// watchdog reclaims it. A file write is a handful of SSH round trips, so this
+/// is generous; it exists so a killed server cannot wedge a project forever.
+const LOCK_TTL_SECS: u64 = 300;
+
+/// Turn a caller's `path` / `target` pair into a selector.
+///
+/// Exactly one must be given: a path and a keyword together is ambiguous about
+/// which file was meant, and neither leaves nothing to read.
+fn file_selector(
+    path: Option<String>,
+    target: Option<FileTargetParam>,
+) -> hlctl_core::Result<FileSelector> {
+    match (path, target) {
+        (Some(_), Some(_)) => Err(HlError::InvalidInput {
+            message: "supply either path or target, not both".to_string(),
+        }),
+        (None, None) => Err(HlError::InvalidInput {
+            message: "supply a path, or target 'compose' or 'env'".to_string(),
+        }),
+        (Some(p), None) => Ok(FileSelector::Relative(p)),
+        (None, Some(FileTargetParam::Compose)) => Ok(FileSelector::Compose),
+        (None, Some(FileTargetParam::Env)) => Ok(FileSelector::Env),
+    }
+}
+
 fn require_session_id(headers: &http::HeaderMap) -> hlctl_core::Result<String> {
     headers
         .get("mcp-session-id")
@@ -1396,43 +2360,86 @@ fn require_session_id(headers: &http::HeaderMap) -> hlctl_core::Result<String> {
 ///
 /// Extracted from `main()` so the auth policy can be tested in-process with a
 /// minimal dummy router, without requiring a live server binary.
-fn apply_auth_layer(inner: Router, token: Option<String>) -> Router {
-    let auth_layer = middleware::from_fn(move |req: Request, next: middleware::Next| {
+fn apply_auth_layer(
+    inner: Router,
+    token: Option<String>,
+    oauth: Option<Arc<oauth::OAuthValidator>>,
+) -> Router {
+    let auth_layer = middleware::from_fn(move |mut req: Request, next: middleware::Next| {
         let token = token.clone();
+        let oauth = oauth.clone();
         async move {
-            if let Some(expected) = &token {
-                let provided = req
-                    .headers()
+            if token.is_none() && oauth.is_none() {
+                // No mechanism configured — allow all (local dev mode).
+                return next.run(req).await;
+            }
+
+            // Both headers are collected as *independent* candidates, owned so
+            // the header borrows end before `req` is mutated below. Issue #52:
+            // reading `Authorization` first and only falling back when it is
+            // absent means a foreign JWT there masks a perfectly valid
+            // `X-Homelab-Token`, which is exactly the layered-proxy
+            // arrangement this server has to survive.
+            let candidates: Vec<String> = [
+                req.headers()
                     .get("authorization")
                     .and_then(|v| v.to_str().ok())
-                    .and_then(|v| v.strip_prefix("Bearer "))
-                    .map(str::to_owned)
-                    .or_else(|| {
-                        req.headers()
-                            .get("x-homelab-token")
-                            .and_then(|v| v.to_str().ok())
-                            .map(str::to_owned)
-                    });
+                    .and_then(|v| v.strip_prefix("Bearer ")),
+                req.headers()
+                    .get("x-homelab-token")
+                    .and_then(|v| v.to_str().ok()),
+            ]
+            .into_iter()
+            .flatten()
+            .map(str::to_owned)
+            .collect();
 
-                match provided {
-                    Some(t) if bool::from(t.as_bytes().ct_eq(expected.as_bytes())) => {
-                        next.run(req).await
-                    }
-                    _ => Response::builder()
-                        .status(StatusCode::UNAUTHORIZED)
-                        .body(axum::body::Body::from(
+            match oauth::authenticate(
+                candidates.iter().map(String::as_str),
+                token.as_deref(),
+                oauth.as_deref(),
+            )
+            .await
+            {
+                Ok(oauth::Credential::OAuth(authorized)) => {
+                    // Who the token belongs to, at debug: an OAuth deployment
+                    // has a real identity per call, which the static token
+                    // never had, and it is what makes an audit trail possible.
+                    debug!(
+                        subject = ?authorized.subject,
+                        scopes = ?authorized.scopes,
+                        "request authorized via OAuth"
+                    );
+                    req.extensions_mut().insert(authorized);
+                    next.run(req).await
+                }
+                Ok(oauth::Credential::StaticToken) => next.run(req).await,
+                Err(rejection) => {
+                    let (status, body, challenge) = match rejection {
+                        oauth::TokenRejection::InsufficientScope => (
+                            StatusCode::FORBIDDEN,
+                            r#"{"error":"insufficient_scope","message":"token lacks the required scope"}"#,
+                            oauth.as_ref().map(|v| v.insufficient_scope_challenge()),
+                        ),
+                        oauth::TokenRejection::Invalid(_) => (
+                            StatusCode::UNAUTHORIZED,
                             r#"{"error":"unauthorized","message":"missing or invalid token"}"#,
-                        ))
+                            oauth.as_ref().map(|v| v.invalid_token_challenge()),
+                        ),
+                    };
+                    let mut builder = Response::builder().status(status);
+                    if let Some(challenge) = challenge {
+                        builder = builder.header("WWW-Authenticate", challenge);
+                    }
+                    builder
+                        .body(axum::body::Body::from(body))
                         .unwrap_or_else(|_| {
                             Response::builder()
-                                .status(StatusCode::UNAUTHORIZED)
+                                .status(status)
                                 .body(axum::body::Body::empty())
                                 .unwrap()
-                        }),
+                        })
                 }
-            } else {
-                // No token configured — allow all (local dev mode).
-                next.run(req).await
             }
         }
     });
@@ -1511,12 +2518,18 @@ async fn main() -> anyhow::Result<()> {
     // an empty token.  `secret_from_env` filters empty values on both the env
     // and the `_FILE` path, so the MC-5 guarantee holds for either form.
     let token = secret_from_env("HOMELAB_MCP_TOKEN")?;
-    if token.is_none() {
+    // OAuth is the second, independent way to authenticate a caller. It is
+    // optional: with nothing configured the server behaves exactly as it did
+    // when the static token was the only mechanism.
+    let oauth_validator = oauth::OAuthConfig::from_env()
+        .context("failed to load OAuth configuration from environment")?
+        .map(|cfg| Arc::new(oauth::OAuthValidator::new(cfg)));
+    if token.is_none() && oauth_validator.is_none() {
         error!(
-            "HOMELAB_MCP_TOKEN is not set — auth is DISABLED. \
+            "neither HOMELAB_MCP_TOKEN nor OAuth is configured — auth is DISABLED. \
              Binding to loopback (127.0.0.1) only. \
-             Set HOMELAB_MCP_TOKEN (or HOMELAB_MCP_TOKEN_FILE) for any \
-             non-local deployment."
+             Set HOMELAB_MCP_TOKEN (or HOMELAB_MCP_TOKEN_FILE), or configure \
+             HOMELAB_MCP_OAUTH_*, for any non-local deployment."
         );
     }
 
@@ -1535,23 +2548,24 @@ async fn main() -> anyhow::Result<()> {
             // loopback address, and was fragile against future address
             // formats.  Parse the bind address as a `SocketAddr` and use
             // `IpAddr::is_loopback()` for an authoritative check.
-            if token.is_none() {
+            if token.is_none() && oauth_validator.is_none() {
                 let is_loopback = addr
                     .parse::<std::net::SocketAddr>()
                     .map(|sa| sa.ip().is_loopback())
                     .unwrap_or(false);
                 if !is_loopback {
                     anyhow::bail!(
-                        "MCP_BIND={addr:?} is a non-loopback address but HOMELAB_MCP_TOKEN is \
-                         not set. Refusing to start a token-less server on a non-loopback \
-                         interface. Set HOMELAB_MCP_TOKEN or change MCP_BIND to 127.0.0.1."
+                        "MCP_BIND={addr:?} is a non-loopback address but no authentication is \
+                         configured. Refusing to start an unauthenticated server on a \
+                         non-loopback interface. Set HOMELAB_MCP_TOKEN, configure \
+                         HOMELAB_MCP_OAUTH_*, or change MCP_BIND to 127.0.0.1."
                     );
                 }
             }
             addr
         }
         Err(_) => {
-            if token.is_some() {
+            if token.is_some() || oauth_validator.is_some() {
                 "0.0.0.0:8080".to_string()
             } else {
                 "127.0.0.1:8080".to_string()
@@ -1593,8 +2607,28 @@ async fn main() -> anyhow::Result<()> {
 
     let scheduler = Arc::new(Scheduler::new(SchedulerConfig::default()));
 
+    // Approval policy: which operations need an OTP, of which class, and which
+    // need a reason. Absent a config file the built-in defaults apply, which
+    // reproduce the previously hardcoded compose/changelog gating.
+    let policy_path = std::env::var("HOMELAB_MCP_POLICY_FILE").ok();
+    let policy = Arc::new(
+        policy::PolicyConfig::load(policy_path.as_deref().map(std::path::Path::new))
+            .map_err(|e| anyhow::anyhow!("failed to load HOMELAB_MCP_POLICY_FILE: {e}"))?,
+    );
+
+    // Resolver registry: where a client's reverse-forwarded `secrets-agent`
+    // socket lands, and the host a client is told to tunnel to.
+    let resolver_dir = std::env::var("HOMELAB_MCP_RESOLVER_DIR")
+        .unwrap_or_else(|_| "/run/hlctl/resolvers".to_string());
+    let resolver_host =
+        std::env::var("HOMELAB_MCP_RESOLVER_HOST").unwrap_or_else(|_| "localhost".to_string());
+    let resolver = Arc::new(ResolverRegistry::new(
+        std::path::PathBuf::from(resolver_dir),
+        resolver_host,
+    ));
+
     // Build shared server state.
-    let server = HomelabServer::new(cfg, otp_gate, scheduler);
+    let server = HomelabServer::new(cfg, otp_gate, scheduler, policy, resolver);
 
     // Webhook config: read env vars BEFORE cloning the server's data_guard.
     let webhook_secret = secret_from_env("HL_DATA_WEBHOOK_SECRET")?;
@@ -1641,12 +2675,21 @@ async fn main() -> anyhow::Result<()> {
     // payloads are well under that ceiling and this prevents an unauthenticated
     // caller from forcing the server to buffer up to axum's default 2 MiB
     // before the HMAC signature is checked.
-    let mcp_router = apply_auth_layer(Router::new().fallback_service(http_service), token);
+    let mcp_router = apply_auth_layer(
+        Router::new().fallback_service(http_service),
+        token,
+        oauth_validator.clone(),
+    );
     let webhook_router = Router::new()
         .route("/webhook/gitea", axum::routing::post(webhook::handle))
         .layer(axum::extract::DefaultBodyLimit::max(64 * 1024))
         .with_state(webhook_state);
-    let app = webhook_router.merge(mcp_router);
+    let mut app = webhook_router.merge(mcp_router);
+    // RFC 9728 protected-resource metadata is how a client discovers the
+    // authorization server, so it must be reachable *without* a token.
+    if let Some(validator) = oauth_validator {
+        app = oauth::metadata_router(validator).merge(app);
+    }
 
     // Bind and serve.
     let listener = tokio::net::TcpListener::bind(&bind_addr)
@@ -1957,7 +3000,7 @@ mod tests {
             "/probe",
             axum::routing::get(|| async { (StatusCode::OK, "ok") }),
         );
-        let app = apply_auth_layer(probe_router, Some(TOKEN.to_string()));
+        let app = apply_auth_layer(probe_router, Some(TOKEN.to_string()), None);
 
         // Bind an ephemeral port on loopback.
         let std_listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
@@ -2224,6 +3267,11 @@ mod tests {
             data_guard: Arc::new(tokio::sync::RwLock::new(())),
             otp: None,
             scheduler: Arc::new(Scheduler::new(SchedulerConfig::default())),
+            policy: Arc::new(policy::PolicyConfig::defaults()),
+            resolver: Arc::new(ResolverRegistry::new(
+                dir.join("resolvers"),
+                "test-host".to_string(),
+            )),
         }
     }
 
@@ -2767,5 +3815,534 @@ nodes:
         ] {
             assert!(message.contains(expected), "{expected} lost: {message}");
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // homelab_file_* / homelab_secret_* — unit coverage for the new file-
+    // management tool handlers.
+    // -----------------------------------------------------------------------
+
+    use hlctl_core::files::target::FileSelector;
+
+    /// An `Extension<http::request::Parts>` carrying no headers at all — the
+    /// shape a read-only file tool call arrives with when the caller sent no
+    /// `mcp-session-id` and no OTP.
+    fn empty_parts() -> http::request::Parts {
+        http::Request::builder()
+            .body(())
+            .expect("build request")
+            .into_parts()
+            .0
+    }
+
+    /// A ZFS node with a `docker_root` and an `fs_rules.allow_paths` entry
+    /// covering it. Reads fall through to allow regardless of `fs_rules` (see
+    /// `fs::guard`'s documented fallthrough), but a mutation is default-denied
+    /// without an explicit allow entry, so every write/edit/attrs test below
+    /// needs this rather than the plain `zfs_node_yaml` helper.
+    fn file_node_yaml(name: &str, host: &str, docker_root: &str) -> String {
+        format!(
+            "  {name}:\n    ssh_host: {host}\n    ssh_user: admin\n    docker_root: \
+             {docker_root}\n    zfs: true\n    filesystem: zfs\n    enabled: true\n    \
+             fs_rules:\n      allow_paths: [{docker_root}]\n"
+        )
+    }
+
+    /// A `docker ps --format` row (see `discovery::PS_FORMAT`) for a single
+    /// container backing service `myapp`, with a `config_files` label so
+    /// `resolve_file` takes the compose-label path rather than probing the
+    /// directory for a compose file.
+    fn myapp_ps_row(compose_path: &str, working_dir: &str) -> String {
+        format!(
+            "myapp\u{1f}running\u{1f}Up 2 hours\u{1f}myimage:latest\u{1f}{compose_path}\u{1f}\
+             {working_dir}\u{1f}myapp\u{1f}myapp\u{1f}\n"
+        )
+    }
+
+    /// Build a `HomelabServer` like [`test_server`] but with `op`'s
+    /// `auth_policy` overridden to `none`. `test_server` wires up no OTP gate
+    /// at all (`otp: None`), so any op that resolves to `window` or `fresh`
+    /// (every file/secret write op, by default) would fail every call with
+    /// `write_locked` before reaching the behaviour under test. This isolates
+    /// that: `require_reason` and every other op's policy stay at the
+    /// built-in defaults.
+    fn test_server_with_op_ungated(
+        dir: &std::path::Path,
+        runner: Arc<dyn SshRunner>,
+        op: &str,
+    ) -> HomelabServer {
+        let mut server = test_server(dir, runner);
+        server.policy = Arc::new(
+            policy::PolicyConfig::from_yaml(&format!(
+                r#"{{"ops":{{"{op}":{{"auth_policy":"none"}}}}}}"#
+            ))
+            .expect("valid policy json"),
+        );
+        server
+    }
+
+    // ---- file_selector (pure) ----------------------------------------------
+
+    /// A path alone selects a plain relative file.
+    #[test]
+    fn file_selector_path_only_is_relative() {
+        let sel = file_selector(Some("dynamic/routers.yaml".to_string()), None)
+            .expect("path-only must resolve");
+        assert_eq!(
+            sel,
+            FileSelector::Relative("dynamic/routers.yaml".to_string())
+        );
+    }
+
+    /// The `compose`/`env` keywords map to their dedicated selectors.
+    #[test]
+    fn file_selector_target_keywords_map_to_compose_and_env() {
+        assert_eq!(
+            file_selector(None, Some(FileTargetParam::Compose)).expect("target compose"),
+            FileSelector::Compose
+        );
+        assert_eq!(
+            file_selector(None, Some(FileTargetParam::Env)).expect("target env"),
+            FileSelector::Env
+        );
+    }
+
+    /// Supplying both a path and a target is ambiguous, not "path wins".
+    #[test]
+    fn file_selector_both_supplied_is_invalid_input() {
+        let err = file_selector(Some("x".to_string()), Some(FileTargetParam::Env))
+            .expect_err("both must be rejected");
+        assert!(matches!(err, HlError::InvalidInput { .. }), "got: {err:?}");
+    }
+
+    /// Supplying neither leaves nothing to read.
+    #[test]
+    fn file_selector_neither_supplied_is_invalid_input() {
+        let err = file_selector(None, None).expect_err("neither must be rejected");
+        assert!(matches!(err, HlError::InvalidInput { .. }), "got: {err:?}");
+    }
+
+    // ---- homelab_file_read ---------------------------------------------------
+
+    /// End-to-end happy path: the response carries the content, its sha256,
+    /// and the real resolved path — not just what the caller asked for.
+    #[tokio::test]
+    async fn file_read_happy_path_returns_content_sha256_and_resolved_path() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_inventory(
+            dir.path(),
+            &format!(
+                "nodes:\n{}",
+                file_node_yaml("charlie", "charlie-host", "/fast/docker/data")
+            ),
+        );
+
+        let mock = Arc::new(MockSshRunner::new(vec![
+            Ok(SshOutput::ok(&myapp_ps_row(
+                "/fast/docker/data/myapp/compose.yaml",
+                "/fast/docker/data/myapp",
+            ))),
+            Ok(SshOutput::ok("1 /fast/docker/data/myapp/compose.yaml")),
+            Ok(SshOutput::ok("13\tadmin\tdocker\t0644")),
+            Ok(SshOutput::ok("services: {}")),
+        ]));
+        let runner: Arc<dyn SshRunner> = mock;
+        let server = test_server(dir.path(), runner);
+
+        let Json(out) = server
+            .homelab_file_read(
+                Parameters(FileReadParams {
+                    service: "myapp".to_string(),
+                    node: Some("charlie".to_string()),
+                    path: Some("compose.yaml".to_string()),
+                    target: None,
+                    service_block: None,
+                    network: None,
+                    volume: None,
+                    block: None,
+                    lines: None,
+                    otp: String::new(),
+                }),
+                Extension(empty_parts()),
+            )
+            .await;
+
+        assert!(out.0.get("error").is_none(), "must succeed: {:?}", out.0);
+        assert_eq!(out.0["content"], "services: {}");
+        assert_eq!(
+            out.0["sha256"],
+            hlctl_core::files::model::content_hash("services: {}")
+        );
+        assert_eq!(out.0["path"], "/fast/docker/data/myapp/compose.yaml");
+    }
+
+    /// A path that the node resolves to somewhere outside `docker_root` (a
+    /// symlink escape, say) is refused by containment even though the
+    /// compose label pointed inside the tree — and the error envelope is the
+    /// `denied` shape, not a generic failure.
+    #[tokio::test]
+    async fn file_read_outside_docker_root_is_denied_envelope() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_inventory(
+            dir.path(),
+            &format!(
+                "nodes:\n{}",
+                file_node_yaml("charlie", "charlie-host", "/fast/docker/data")
+            ),
+        );
+
+        let mock = Arc::new(MockSshRunner::new(vec![
+            Ok(SshOutput::ok(&myapp_ps_row(
+                "/fast/docker/data/myapp/compose.yaml",
+                "/fast/docker/data/myapp",
+            ))),
+            Ok(SshOutput::ok("1 /outside/tree/evil.yaml")),
+        ]));
+        let runner: Arc<dyn SshRunner> = mock;
+        let server = test_server(dir.path(), runner);
+
+        let Json(out) = server
+            .homelab_file_read(
+                Parameters(FileReadParams {
+                    service: "myapp".to_string(),
+                    node: Some("charlie".to_string()),
+                    path: Some("compose.yaml".to_string()),
+                    target: None,
+                    service_block: None,
+                    network: None,
+                    volume: None,
+                    block: None,
+                    lines: None,
+                    otp: String::new(),
+                }),
+                Extension(empty_parts()),
+            )
+            .await;
+
+        assert_eq!(out.0["error"], "denied", "got: {:?}", out.0);
+    }
+
+    // ---- homelab_file_write ---------------------------------------------------
+
+    /// An existing file with no `read_sha256` is refused before any write is
+    /// attempted — omitting the hash must never be read as "overwrite blind".
+    #[tokio::test]
+    async fn file_write_existing_file_without_read_sha256_is_invalid_input_and_issues_no_write() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_inventory(
+            dir.path(),
+            &format!(
+                "nodes:\n{}",
+                file_node_yaml("charlie", "charlie-host", "/fast/docker/data")
+            ),
+        );
+
+        let mock = Arc::new(MockSshRunner::new(vec![
+            Ok(SshOutput::ok(&myapp_ps_row(
+                "/fast/docker/data/myapp/compose.yaml",
+                "/fast/docker/data/myapp",
+            ))),
+            Ok(SshOutput::ok("1 /fast/docker/data/myapp/config.txt")),
+        ]));
+        let runner: Arc<dyn SshRunner> = mock.clone();
+        let server = test_server_with_op_ungated(dir.path(), runner, "file.write");
+
+        let Json(out) = server
+            .homelab_file_write(
+                Parameters(FileWriteParams {
+                    service: "myapp".to_string(),
+                    node: Some("charlie".to_string()),
+                    path: "config.txt".to_string(),
+                    content: "new content".to_string(),
+                    read_sha256: None,
+                    owner: None,
+                    group: None,
+                    mode: None,
+                    reason: None,
+                    otp: String::new(),
+                }),
+                Extension(empty_parts()),
+            )
+            .await;
+
+        assert_eq!(out.0["error"], "invalid_input", "got: {:?}", out.0);
+        assert!(
+            mock.recorded_stdin_calls().is_empty(),
+            "an existing file with no read_sha256 must never reach a write: {:?}",
+            mock.recorded_stdin_calls()
+        );
+    }
+
+    /// A file that does not exist yet with a `read_sha256` supplied is
+    /// refused before any write is attempted — a hash presented for content
+    /// that was never read must not be silently accepted as "create".
+    #[tokio::test]
+    async fn file_write_new_file_with_read_sha256_is_invalid_input_and_issues_no_write() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_inventory(
+            dir.path(),
+            &format!(
+                "nodes:\n{}",
+                file_node_yaml("charlie", "charlie-host", "/fast/docker/data")
+            ),
+        );
+
+        let mock = Arc::new(MockSshRunner::new(vec![
+            Ok(SshOutput::ok(&myapp_ps_row(
+                "/fast/docker/data/myapp/compose.yaml",
+                "/fast/docker/data/myapp",
+            ))),
+            Ok(SshOutput::ok("0 /fast/docker/data/myapp/new.txt")),
+        ]));
+        let runner: Arc<dyn SshRunner> = mock.clone();
+        let server = test_server_with_op_ungated(dir.path(), runner, "file.write");
+
+        let Json(out) = server
+            .homelab_file_write(
+                Parameters(FileWriteParams {
+                    service: "myapp".to_string(),
+                    node: Some("charlie".to_string()),
+                    path: "new.txt".to_string(),
+                    content: "brand new".to_string(),
+                    read_sha256: Some("deadbeef".to_string()),
+                    owner: None,
+                    group: None,
+                    mode: None,
+                    reason: None,
+                    otp: String::new(),
+                }),
+                Extension(empty_parts()),
+            )
+            .await;
+
+        assert_eq!(out.0["error"], "invalid_input", "got: {:?}", out.0);
+        assert!(
+            mock.recorded_stdin_calls().is_empty(),
+            "a new file with a read_sha256 supplied must never reach a write: {:?}",
+            mock.recorded_stdin_calls()
+        );
+    }
+
+    // ---- homelab_file_edit -----------------------------------------------------
+
+    /// A stale `read_sha256` is refused with both hashes in the envelope, and
+    /// no write is ever attempted against content the caller's edit was not
+    /// actually based on.
+    #[tokio::test]
+    async fn file_edit_stale_read_sha256_is_refused_before_any_write() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_inventory(
+            dir.path(),
+            &format!(
+                "nodes:\n{}",
+                file_node_yaml("charlie", "charlie-host", "/fast/docker/data")
+            ),
+        );
+
+        let mock = Arc::new(MockSshRunner::new(vec![
+            Ok(SshOutput::ok(&myapp_ps_row(
+                "/fast/docker/data/myapp/compose.yaml",
+                "/fast/docker/data/myapp",
+            ))),
+            Ok(SshOutput::ok("1 /fast/docker/data/myapp/compose.yaml")),
+            Ok(SshOutput::ok("14\tadmin\tdocker\t0644")),
+            Ok(SshOutput::ok("services: {}\n")),
+        ]));
+        let runner: Arc<dyn SshRunner> = mock.clone();
+        let server = test_server_with_op_ungated(dir.path(), runner, "file.edit");
+
+        let stale_hash = "0".repeat(64);
+        let Json(out) = server
+            .homelab_file_edit(
+                Parameters(FileEditParams {
+                    service: "myapp".to_string(),
+                    node: Some("charlie".to_string()),
+                    path: Some("compose.yaml".to_string()),
+                    target: None,
+                    edits: vec![EditParam {
+                        old: "services".to_string(),
+                        new: "svc".to_string(),
+                    }],
+                    read_sha256: stale_hash.clone(),
+                    reason: None,
+                    otp: String::new(),
+                }),
+                Extension(empty_parts()),
+            )
+            .await;
+
+        assert_eq!(out.0["error"], "stale_read", "got: {:?}", out.0);
+        assert_eq!(out.0["expected"], stale_hash);
+        assert_eq!(
+            out.0["actual"],
+            hlctl_core::files::model::content_hash("services: {}\n")
+        );
+        assert!(
+            mock.recorded_stdin_calls().is_empty(),
+            "a stale read must never reach a write: {:?}",
+            mock.recorded_stdin_calls()
+        );
+    }
+
+    // ---- homelab_file_attrs -----------------------------------------------------
+
+    /// Supplying none of owner/group/mode is refused before the inventory is
+    /// even loaded — there is nothing to change, so nothing on the node
+    /// should be touched to find that out.
+    #[tokio::test]
+    async fn file_attrs_with_no_fields_is_invalid_input_before_any_ssh_call() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mock = Arc::new(MockSshRunner::new(vec![]));
+        let runner: Arc<dyn SshRunner> = mock.clone();
+        let server = test_server_with_op_ungated(dir.path(), runner, "file.attrs");
+
+        let Json(out) = server
+            .homelab_file_attrs(
+                Parameters(FileAttrsParams {
+                    service: "myapp".to_string(),
+                    node: None,
+                    path: "compose.yaml".to_string(),
+                    owner: None,
+                    group: None,
+                    mode: None,
+                    reason: None,
+                    otp: String::new(),
+                }),
+                Extension(empty_parts()),
+            )
+            .await;
+
+        assert_eq!(out.0["error"], "invalid_input", "got: {:?}", out.0);
+        assert!(
+            mock.recorded_calls().is_empty(),
+            "supplying none of owner/group/mode must fail before touching the \
+             inventory or SSH: {:?}",
+            mock.recorded_calls()
+        );
+    }
+
+    // ---- homelab_secret_set -----------------------------------------------------
+
+    /// With no resolver tunnel connected, the response is
+    /// `resolver_not_connected` carrying a usable token and host to reconnect
+    /// with — and nothing was touched on any node to get there.
+    #[tokio::test]
+    async fn secret_set_without_resolver_connected_carries_token_and_host_and_issues_no_ssh() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mock = Arc::new(MockSshRunner::new(vec![]));
+        let runner: Arc<dyn SshRunner> = mock.clone();
+        let server = test_server_with_op_ungated(dir.path(), runner, "secret.set");
+
+        let Json(out) = server
+            .homelab_secret_set(
+                Parameters(SecretSetParams {
+                    service: "myapp".to_string(),
+                    node: Some("charlie".to_string()),
+                    name: "db-password".to_string(),
+                    op_ref: "op://vault/item/field".to_string(),
+                    owner: None,
+                    group: None,
+                    reason: None,
+                    otp: String::new(),
+                }),
+                Extension(empty_parts()),
+            )
+            .await;
+
+        assert_eq!(out.0["error"], "resolver_not_connected", "got: {:?}", out.0);
+        assert!(
+            out.0["token"].as_str().is_some_and(|s| !s.is_empty()),
+            "must carry a non-empty token to connect with: {:?}",
+            out.0
+        );
+        assert!(
+            out.0["host"].as_str().is_some_and(|s| !s.is_empty()),
+            "must carry a non-empty host: {:?}",
+            out.0
+        );
+        assert!(
+            mock.recorded_calls().is_empty(),
+            "no SSH command must be issued when no resolver is connected: {:?}",
+            mock.recorded_calls()
+        );
+    }
+
+    /// A malformed `op_ref` is rejected outright, before the resolver or any
+    /// node is ever touched.
+    #[tokio::test]
+    async fn secret_set_malformed_op_ref_is_rejected_before_any_ssh_call() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mock = Arc::new(MockSshRunner::new(vec![]));
+        let runner: Arc<dyn SshRunner> = mock.clone();
+        let server = test_server_with_op_ungated(dir.path(), runner, "secret.set");
+
+        let Json(out) = server
+            .homelab_secret_set(
+                Parameters(SecretSetParams {
+                    service: "myapp".to_string(),
+                    node: Some("charlie".to_string()),
+                    name: "db-password".to_string(),
+                    op_ref: "not-a-ref".to_string(),
+                    owner: None,
+                    group: None,
+                    reason: None,
+                    otp: String::new(),
+                }),
+                Extension(empty_parts()),
+            )
+            .await;
+
+        assert!(
+            out.0.get("error").is_some(),
+            "a malformed op_ref must be rejected: {:?}",
+            out.0
+        );
+        assert!(
+            mock.recorded_calls().is_empty(),
+            "no SSH command must be issued for a malformed op_ref: {:?}",
+            mock.recorded_calls()
+        );
+    }
+
+    // ---- enforce_policy ordering -------------------------------------------
+
+    /// The reason check runs before the OTP gate is even consulted: a policy
+    /// that requires a reason for an op returns `reason_required` even with
+    /// an empty `otp` and no `mcp-session-id` header — either of which would
+    /// produce `write_locked` instead if the OTP check ran first (this
+    /// server has no OTP gate configured at all, and the header is absent).
+    #[test]
+    fn enforce_policy_checks_reason_before_any_otp_gate() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runner: Arc<dyn SshRunner> = Arc::new(MockSshRunner::new(vec![]));
+        let mut server = test_server(dir.path(), runner);
+        server.policy = Arc::new(
+            policy::PolicyConfig::from_yaml(r#"{"ops":{"file.write":{"require_reason":true}}}"#)
+                .expect("valid policy json"),
+        );
+
+        let err = server
+            .enforce_policy(
+                "file.write",
+                Some("myapp"),
+                None,
+                "",
+                &http::HeaderMap::new(),
+            )
+            .expect_err("a missing reason must be refused");
+        assert!(matches!(err, HlError::ReasonRequired), "got: {err:?}");
+    }
+
+    // ---- window_expiry -------------------------------------------------------
+
+    /// With no OTP gate configured at all, the write window has no meaning —
+    /// `window_expiry` reports "n/a" rather than "expired" or a timestamp.
+    #[test]
+    fn window_expiry_is_na_with_no_otp_gate_configured() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runner: Arc<dyn SshRunner> = Arc::new(MockSshRunner::new(vec![]));
+        let server = test_server(dir.path(), runner);
+        assert_eq!(server.window_expiry(Some("some-session")), "n/a");
+        assert_eq!(server.window_expiry(None), "n/a");
     }
 }

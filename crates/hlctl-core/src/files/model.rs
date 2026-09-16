@@ -1,0 +1,209 @@
+//! Plain-data result types for service file management.
+//!
+//! These are the wire shapes: every field here reaches an MCP response or the
+//! CLI renderer, so they carry `Serialize` and are snapshot-tested in
+//! `tests/wire_format.rs`. Nothing in this module performs I/O.
+
+use serde::{Deserialize, Serialize};
+
+/// Largest file this layer will read or write, in bytes.
+///
+/// A config file that exceeds this is not something an agent should be
+/// round-tripping through a tool response; the read is refused rather than
+/// truncated, because a silently truncated file handed to an editing tool
+/// would be written back short.
+pub const MAX_FILE_BYTES: u64 = 1_048_576;
+
+/// What a directory entry is. `Other` covers sockets, fifos and devices —
+/// nothing this layer will read, but worth showing in a listing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EntryKind {
+    File,
+    Dir,
+    Symlink,
+    Other,
+}
+
+/// One entry in a listing, or the metadata of a single file.
+///
+/// `mode` is the octal string as `stat` reports it (`0644`), not a number: it
+/// is displayed far more often than it is computed, and an integer here
+/// invites a decimal `644` bug at the far end.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileMeta {
+    /// Absolute path on the node.
+    pub path: String,
+    pub kind: EntryKind,
+    pub size: u64,
+    /// Modification time, epoch seconds.
+    pub mtime: i64,
+    pub owner: String,
+    pub group: String,
+    pub mode: String,
+    /// For `EntryKind::Symlink`, the link's target as stored (not resolved).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub link_target: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListResult {
+    pub node: String,
+    /// The directory listed, after real-path resolution.
+    pub path: String,
+    pub entries: Vec<FileMeta>,
+    /// How many entries the path guard hid. Naming them would leak what the
+    /// guard is there to hide, so only the count is reported.
+    pub hidden_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadResult {
+    pub node: String,
+    /// The file read, after real-path resolution — this is the file that was
+    /// opened, not the path the caller named.
+    pub path: String,
+    pub content: String,
+    /// SHA-256 of `content`, hex-encoded. A later edit or write must present
+    /// this value; see [`crate::files::edit`].
+    pub sha256: String,
+    pub size: u64,
+    pub owner: String,
+    pub group: String,
+    pub mode: String,
+}
+
+/// The outcome of a write, an edit, or an attribute change.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WriteResult {
+    pub node: String,
+    pub path: String,
+    /// Unified diff of what changed. Empty for a no-op attribute change.
+    pub diff: String,
+    /// SHA-256 of the new content, hex-encoded — the value a subsequent edit
+    /// must present, so a caller can chain edits without re-reading.
+    pub sha256: String,
+    pub size: u64,
+    pub owner: String,
+    pub group: String,
+    pub mode: String,
+    /// Identifier of the pre-operation snapshot taken before the write, when
+    /// the node's backend supports snapshots. `None` means no snapshot exists
+    /// — the write is not recoverable by rollback.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<String>,
+    /// Present only when a changelog entry was attempted; mirrors the shape
+    /// `homelab_compose` uses, so a changelog failure never fails the write.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub changelog: Option<serde_json::Value>,
+}
+
+/// One secret in a service's secret directory. Deliberately carries no
+/// content and no hash: hashing a low-entropy secret reveals it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecretEntry {
+    pub name: String,
+    pub exists: bool,
+    pub size: u64,
+    pub mtime: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecretListResult {
+    pub node: String,
+    pub service: String,
+    /// The secret directory itself, so the operator can see where these live.
+    pub path: String,
+    pub secrets: Vec<SecretEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecretSetResult {
+    pub node: String,
+    pub service: String,
+    pub name: String,
+    pub path: String,
+    pub size: u64,
+    pub mtime: i64,
+}
+
+/// Why a lint finding fired. The value is never reported — only that a value
+/// at this key looks like a secret.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LintRule {
+    /// The key name matches the secret-name pattern.
+    KeyName,
+    /// The value's entropy is above the threshold for its length.
+    HighEntropy,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LintFinding {
+    pub node: String,
+    pub service: String,
+    pub path: String,
+    /// The key whose value looks like a secret. Never the value itself.
+    pub key: String,
+    pub rule: LintRule,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LintResult {
+    pub findings: Vec<LintFinding>,
+    /// How many files were examined, so a clean result is distinguishable
+    /// from a result that scanned nothing.
+    pub scanned: usize,
+}
+
+/// Hex-encoded SHA-256 of `content` — the read-hash that edits are checked
+/// against.
+pub fn content_hash(content: &str) -> String {
+    use sha2::{Digest, Sha256};
+
+    let mut hasher = Sha256::new();
+    hasher.update(content.as_bytes());
+    format!("{:x}", hasher.finalize())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn content_hash_is_stable_hex_sha256() {
+        // Known vector: SHA-256 of the empty string.
+        assert_eq!(
+            content_hash(""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+    }
+
+    #[test]
+    fn content_hash_differs_on_trailing_newline() {
+        // A trailing newline is content, not noise: an edit that adds or drops
+        // one must invalidate a prior read-hash.
+        assert_ne!(content_hash("a: 1"), content_hash("a: 1\n"));
+    }
+
+    #[test]
+    fn mode_serializes_as_octal_string() {
+        let meta = FileMeta {
+            path: "/fast/docker/data/traefik/compose.yaml".into(),
+            kind: EntryKind::File,
+            size: 42,
+            mtime: 1_700_000_000,
+            owner: "root".into(),
+            group: "docker".into(),
+            mode: "0644".into(),
+            link_target: None,
+        };
+        let v = serde_json::to_value(&meta).expect("serialize");
+        assert_eq!(v["mode"], "0644");
+        assert_eq!(v["kind"], "file");
+        assert!(
+            v.get("link_target").is_none(),
+            "absent link target must not serialize: {v}"
+        );
+    }
+}

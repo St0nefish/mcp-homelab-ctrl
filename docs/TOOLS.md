@@ -25,11 +25,11 @@ back the `hlctl` CLI (see DESIGN.md §5.1 for the `hlctl compose` CLI surface).
   illustrative.
 - **Target resolution:** `service` is resolved across nodes via the same logic
   as `homelab_which`. `homelab_which` and `homelab_status` return *all*
-  matches. Every other tool that targets one service — `homelab_logs`,
-  `homelab_compose_read`, and the write tool `homelab_compose` — **requires an
-  unambiguous target**: if the service matches on multiple nodes and `node` is
-  not given, the call errors with `ambiguous` + `candidates` and must be
-  re-issued with `node`. `homelab_check` is a deliberate exception to this
+  matches. Every other tool that targets one service — `homelab_logs`, the
+  `homelab_file_*` and `homelab_secret_*` tools, and the write tool
+  `homelab_compose` — **requires an unambiguous target**: if the service
+  matches on multiple nodes and `node` is not given, the call errors with
+  `ambiguous` + `candidates` and must be re-issued with `node`. `homelab_check` is a deliberate exception to this
   (see its own section): it checks every node a match runs on instead of
   requiring disambiguation.
 - **Error model:** failures return `{ "error": "<code>", "message": "...", ... }`.
@@ -52,7 +52,7 @@ back the `hlctl` CLI (see DESIGN.md §5.1 for the `hlctl compose` CLI surface).
     spawn or exited non-zero.
   - `config` — malformed or incomplete node/compose configuration (e.g. a node
     missing `docker_root`, or a compose file that fails to parse) —
-    surfaced by `homelab_compose_read`.
+    surfaced by the file tools and `homelab_compose`.
   - `ssh` — a remote command ran and failed (non-zero exit or killed by a
     signal); `message` carries the exit code and stderr. See the
     `unreachable` vs `ssh` split below. **Quirk:** an invalid `service`
@@ -60,6 +60,26 @@ back the `hlctl` CLI (see DESIGN.md §5.1 for the `hlctl compose` CLI surface).
     `[A-Za-z0-9._-]`) is rejected locally, before any SSH command runs, but
     also comes back as `ssh` (wrapping `SshError::Quote`) rather than
     `invalid_input` — despite nothing having executed remotely.
+  - `denied` — the path guard refused the target: it is outside the node's
+    `docker_root`, a secret path, or something the node's `fs_rules` block.
+    `message` carries the guard's own reason. A mutation of a path no
+    `fs_rules` entry allows is refused this way too — writes are default-deny.
+  - `stale_read` (+`expected`, `actual`) — the `read_sha256` supplied with an
+    edit or overwrite does not match the file's current content. Re-read and
+    re-issue; nothing was written.
+  - `validation_failed` — candidate content failed its format check (YAML,
+    TOML or JSON parse, `.env` syntax, or `docker compose config` for a
+    compose file). The file is unchanged.
+  - `resolver_not_connected` (+`token`, `host`) — no resolver tunnel is
+    connected, so an `op://` reference cannot be resolved. `token` and `host`
+    are what a client needs to open one; retry the call afterwards.
+  - `resolver_unreachable` — a resolver socket exists but could not be used: a
+    stale socket, a dead tunnel, or a protocol failure.
+  - `resolver_denied` — the secrets broker refused the reference; it is outside
+    the vault/item allowlist configured on the operator's machine. No 1Password
+    prompt was shown.
+  - `resolver_timeout` — the operator did not approve the 1Password prompt in
+    time.
   - `io` — an underlying filesystem operation failed (e.g. reading the
     changelog directory).
   - `compose` — an internal `hlctl-compose` dependency-graph or image-check
@@ -126,7 +146,7 @@ Locate a service across nodes.
   ```
 
 - `compose_path` is derived from the node's `docker_root` + service. It's
-  informational — the same path `homelab_compose_read` and `homelab_compose`
+  informational — the same path `homelab_file_read` and `homelab_compose`
   resolve internally from `service` (+`node`); there is no argument on either
   tool to pass a path back in directly (see Deferred / candidate tools).
 
@@ -204,23 +224,122 @@ Tail a service's container logs.
   them — an **accepted gap** (that's the image's sec-ops failure, not ours).
   `tail` is hard-capped to bound transcript size.
 
-### `homelab_compose_read`
+## File tools — tier: base (reads) / write (edits) — phase: v3
 
-Read a compose file, optionally targeting part of it. **Compose YAML only** —
-**refuses sibling `.env` files** (secrets live there, by convention).
+Guarded read and edit of files under a node's `docker_root`: compose files,
+`.env`, and the config files services expect to be managed by file edits.
+Confinement, the secret floor and the approval gate are described in
+`file-management-design.md`; the guard itself in
+`operation-safety-architecture.md` §8.
 
-- **Args:** `service` (required), `node` (optional), and at most one target:
-  - `service_block` (string) — the `services.<name>` block,
-  - `network` / `volume` (string) — that block,
-  - `block` (string) — a top-level key (`services`/`networks`/`volumes`/`x-*`),
-  - `lines` (string, e.g. `40-60`) — a raw line range.
-  With no target, returns the whole compose file. If more than one target is
-  given, there is no validation error — the first match wins in this order:
-  `service_block` > `network` > `volume` > `block` > `lines`.
-- Like `homelab_logs`, this resolves to a single target: an ambiguous
-  `service` without `node` errors with `ambiguous` rather than picking one.
-- **Returns:** `{ "service": "...", "node": "...", "path": "...",
-  "target": "service:daedalus", "content": "..." }`.
+Which of these need an OTP is **configuration**, not a property of the tool —
+see §Configuration. The defaults gate the three mutating tools and leave the
+reads open.
+
+### `homelab_file_list`
+
+List a service's directory under the node's `docker_root`.
+
+- **Args:** `service` (required), `node` (optional), `path` (string, optional —
+  relative to the service directory; defaults to it), `depth` (int, optional —
+  defaults to 1, capped), `otp` (string, optional — only when policy gates
+  this op).
+- **Returns:** `{ "node": "...", "path": "...", "entries": [{ "path": "...",
+  "kind": "file", "size": 412, "mtime": 1757900000, "owner": "root",
+  "group": "docker", "mode": "0644" }], "hidden_count": 0 }`.
+- Entries the guard or the secret floor denies are **hidden and counted**, never
+  named: naming what was hidden leaks it. A symlink entry carries `link_target`.
+
+### `homelab_file_read`
+
+Read one file under a service's directory.
+
+- **Args:** `service` (required), `node` (optional), exactly one of `path`
+  (relative to the service directory) or `target` (`compose` | `env`), plus the
+  optional compose extractors `service_block` / `network` / `volume` / `block` /
+  `lines`, and `otp`.
+- `target: "compose"` resolves the compose file from the container's
+  `com.docker.compose.project.config_files` label, so its actual name
+  (`compose.yaml`, `docker-compose.yml`, …) never has to be known; with no
+  container it falls back to Compose's own file-name search order.
+  `target: "env"` is the `.env` beside it.
+- **Returns:** `{ "node": "...", "path": "...", "content": "...",
+  "sha256": "...", "size": 412, "owner": "root", "group": "docker",
+  "mode": "0644" }`. `path` is the **resolved real path**.
+- `sha256` always covers the **whole file**, including when an extractor
+  narrowed `content` — it is what an edit is checked against, and an edit
+  applies to the whole file.
+- Refuses a file over the 1 MiB cap (before transferring it) and one containing
+  NUL bytes, as `invalid_input`.
+
+### `homelab_file_edit`
+
+Exact search/replace. Replaces `homelab_compose_read`'s read-only role for
+editing purposes.
+
+- **Args:** `service`, `node?`, one of `path` / `target`, `edits`
+  (array of `{ old, new }`, applied in order), `read_sha256` (**required**),
+  `reason?`, `otp?`.
+- Each `old` must occur **exactly once** at the point it is applied: zero
+  matches and several matches are both errors, and there is no
+  whitespace-tolerant or fuzzy fallback. All edits succeed or nothing is
+  written.
+- `read_sha256` is the hash from your last read. A mismatch is `stale_read`
+  (+`expected`, `actual`) and nothing is written — an edit to a file you have
+  not read is not expressible.
+- **Returns:** `{ "node", "path", "diff", "sha256", "size", "snapshot",
+  "window_expires_at", "changelog" }`.
+
+### `homelab_file_write`
+
+Write a file in full, creating it if needed.
+
+- **Args:** `service`, `node?`, `path`, `content`, `read_sha256`
+  (**required when the file exists, rejected when it does not**), `owner?`,
+  `group?`, `mode?`, `reason?`, `otp?`.
+- An existing file is rewritten **in place**, so its inode, owner, group, mode
+  and ACLs survive and a single-file bind mount into a container keeps working.
+  A new file inherits its parent directory's owner and group, mode `0644`,
+  unless overridden.
+- **Returns:** as `homelab_file_edit`.
+
+### `homelab_file_attrs`
+
+Change owner, group or mode of an existing file. At least one must be given.
+
+- **Args:** `service`, `node?`, `path`, `owner?`, `group?`, `mode?` (octal),
+  `reason?`, `otp?`.
+- **Returns:** `{ "node", "path", "owner", "group", "mode",
+  "window_expires_at", "changelog" }`.
+
+### `homelab_secret_list`
+
+Names of a service's docker secrets.
+
+- **Args:** `service`, `node?`, `otp?`.
+- **Returns:** `{ "node", "service", "path", "secrets": [{ "name": "...",
+  "exists": true, "size": 44, "mtime": 1757900000 }] }`.
+- Never content, and deliberately **never a hash** — hashing a low-entropy
+  secret is a guessing oracle. A service with no secret directory lists empty.
+
+### `homelab_secret_set`
+
+Write a docker secret **by reference**, so the plaintext never enters agent
+context. Tier: write.
+
+- **Args:** `service`, `node?`, `name` (one file name — separators, traversal,
+  a leading `-` and control characters are refused), `op_ref`
+  (`op://vault/item/field`), `owner?`, `group?`, `reason?`, `otp?`.
+- The server resolves `op_ref` through the operator's reverse-forwarded
+  `secrets-agent` socket and streams the value straight to the node. The value
+  never appears in the response, logs, errors, or the changelog; the changelog
+  records only that a secret at a path was set.
+- With no resolver connected the call returns **`resolver_not_connected`** with
+  a `token` and `host` — open a tunnel with those and retry.
+- **Returns:** `{ "node", "service", "name", "path", "size", "mtime",
+  "window_expires_at", "changelog" }`. There is no read counterpart.
+
+## Read tools (continued) — tier: base — phase: v1
 
 ### `homelab_check`
 
@@ -542,22 +661,37 @@ Run a compose operation against a service's stack via SSH
 
 ### Per-operation policy
 
+Operations are keyed `<category>.<action>`. Defaults:
+
 | operation | `auth_policy` | `require_reason` |
 | --- | --- | --- |
-| `up` | `window` | yes (structural → changelog-worthy) |
-| `down` | **`fresh`** | yes |
-| `restart` | `window` | no |
-| `start` | `window` | no |
-| `stop` | `window` | no |
+| `compose.up` | `window` | yes (structural → changelog-worthy) |
+| `compose.down` | **`fresh`** | yes |
+| `compose.restart` / `.start` / `.stop` | `window` | no |
+| `changelog.add` | **`fresh`** | no |
+| `file.edit` | `window` | no |
+| `file.write` | `window` | no |
+| `file.attrs` | `window` | no |
+| `secret.set` | **`fresh`** | no |
+| everything else (`file.read`, `file.list`, `secret.list`, unknown keys) | `none` | no |
 
-- **`auth_policy`** — `window` (sliding-window eligible) or `fresh` (new OTP
-  every call).
+- **`auth_policy`** — `none` (no OTP), `window` (sliding-window eligible) or
+  `fresh` (new OTP every call).
 - **`require_reason`** — when true the op must carry `reason` (→ auto-changelog),
-  else `reason_required`.
-- This table is **hardcoded**, not operator/config-file driven: it mirrors
-  `op_class` and `require_reason` in `crates/hlctl-mcp/src/main.rs:415-425`.
-  Moving an op between classes means editing those match arms and rebuilding,
-  not flipping a config value.
+  else `reason_required`. Checked **before** any OTP is consumed, so a call that
+  was always going to be refused never spends a code.
+- **Every operation is gateable, reads included.** The table above is the
+  default, not the boundary: a config file at `HOMELAB_MCP_POLICY_FILE` can
+  raise any op to `window` or `fresh`, including `file.read`.
+- **Per-project overrides.** Resolution walks
+  `projects[<service>].ops[<op>]` → `projects[<service>].default` →
+  `ops[<op>]` → global `default`, each field independently. A whole project can
+  therefore be raised at once — which is how hlctl-mcp's own project is set to
+  require a fresh code for every edit, since a compose write plus `compose up`
+  can mount any host path.
+- `file.attrs` is gated like the other writes: changing a file's owner or mode
+  is a mutation, and one that can make a service's config unreadable to the
+  container that needs it.
 
 ### Window timers (govern the `window` class)
 
@@ -583,14 +717,19 @@ the sections above so the shipped tool contract stays unambiguous.
   holds secrets; would need field filtering before it's safe to surface.
 - `homelab_conventions` — **not built**; durable conventions live in the
   **kb-search** MCP (DESIGN.md §4). Agents query that, not homelab-ctl.
-- Compose **editing** — out of MCP scope. Edits happen on the filesystem where
-  path-equivalence exists (devbox/workstations); `homelab_compose_read` is
-  inspection only.
-- Targeting a compose file by an explicit `path` argument (bypassing service
-  discovery) — not implemented on any tool today. `homelab_which`,
-  `homelab_compose_read`, and `homelab_compose` all resolve strictly through
-  `service` (+`node`); there is no `path` parameter to hand them a
-  `compose_path` directly.
+- Targeting a file by an **absolute** path (bypassing service discovery) — not
+  implemented, and deliberately so. The file tools take `path` only as a
+  location *relative to the service directory*, which is itself resolved
+  through `service` (+`node`); the resolved path is then confined to the node's
+  `docker_root` by the guard. `homelab_which` and `homelab_compose` take no
+  path at all. Handing a tool an absolute path would move the confinement
+  decision from the server to the caller.
+- Rolling a file write **back** from its snapshot through a tool. The write
+  tools take a pre-operation snapshot and return its id, but restoring one is
+  still `zfs rollback` / `btrfs subvolume snapshot` by hand on the node —
+  there is no `homelab_file_rollback`. Rollback is an irreversible operation
+  in its own right (`operation-safety-architecture.md` §5) and would need the
+  approval gate that §6 describes.
 - Image provenance on `homelab_compose` (an `image_before`/`image_after` pair
   for `up`) — not implemented; the response has no such fields today (see its
   Returns section). Open question if it's ever built: registry digest vs. tag

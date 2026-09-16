@@ -215,6 +215,46 @@ four enumeration commands plus both mutating ones sit behind the same gate.
 
 ---
 
+### 2.5 File management under `docker_root`
+
+The `homelab_file_*` and `homelab_secret_*` tools read and write files that
+belong to container users and to root — a compose file owned `root:docker`, a
+config file owned by the service's own uid. The reads need nothing; the writes
+need elevation, and they need it for ordinary file operations rather than for
+any filesystem-specific verb.
+
+**No elevation** — these run as the SSH login user:
+
+- `realpath -e` — resolving a caller's path to a real one before the guard
+  evaluates it (`crates/hlctl-core/src/files/target.rs`).
+- `find -P … -printf` — directory listing (`files/list.rs`).
+- `stat -c` — file metadata for reads and after writes (`files/read.rs`,
+  `files/write.rs`).
+- `cat` — reading a file the login user can already read.
+
+**Elevation required** — every mutating file operation, because the target is
+usually not owned by the login user:
+
+- `sh -c 'cat > "$1"'` — the in-place write (`files/write.rs`). Content arrives
+  on stdin; it is never part of the command. In-place rather than a temp file
+  plus rename, so the inode, owner, group, mode and ACLs survive and a
+  single-file bind mount into a running container keeps working.
+- `chown` / `chmod` — applying ownership and mode on create, and the whole of
+  `homelab_file_attrs`.
+- `mkdir -p` + `chmod` — creating a service's `secrets/` directory on first
+  use (`files/secrets.rs`).
+- `cat` — reading a file whose mode excludes the login user. Note this is the
+  same verb as the unprivileged read above: the elevation is about the target,
+  not the command.
+
+**Consequence:** the file tools need a grant covering `cat`, `chown`, `chmod`
+and `mkdir` against paths under `docker_root`. Per §4, sudoers can scope which
+verbs are reachable but cannot constrain their arguments, so the confinement to
+`docker_root` — and the refusal to read secret paths — lives in this codebase's
+path guard, not in the permissions file. A grant for these four verbs is
+broader than what the tools use; that gap is closed by the guard, and only by
+the guard.
+
 ## 3. The mount-namespace holder scan
 
 Before destroying a dataset, the tooling must know nothing still holds it

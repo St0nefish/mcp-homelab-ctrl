@@ -218,7 +218,13 @@ fn pick_compose_path(raw: &str) -> Result<String> {
 /// Extract the requested portion from `content`.
 ///
 /// Returns `(extracted_string, label)`.
-fn extract(content: &str, target: &ComposeTarget) -> Result<(String, Option<String>)> {
+/// Extract a portion of an already-read compose file.
+///
+/// Public so a caller that has the content in hand — `files::read`, which
+/// reads any file under `docker_root` through the path guard — can offer the
+/// same extraction modes without re-reading the file or going through this
+/// module's own narrower path validation.
+pub fn extract(content: &str, target: &ComposeTarget) -> Result<(String, Option<String>)> {
     match target {
         ComposeTarget::Whole => Ok((content.to_string(), None)),
 
