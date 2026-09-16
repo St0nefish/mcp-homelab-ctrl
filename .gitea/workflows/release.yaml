@@ -79,9 +79,8 @@ jobs:
           echo "short_sha=sha-${SHORT_SHA}" >> $GITHUB_OUTPUT
           echo "Version: v${VERSION} (sha-${SHORT_SHA})"
 
-      - name: Set up buildx
-        run: |
-          docker buildx create --name ci-builder --driver docker-container --use 2>/dev/null || docker buildx use ci-builder
+      - name: Set up builder
+        uses: docker/setup-buildx-action@v3
 
       - name: Login to container registry
         run: |
@@ -91,7 +90,6 @@ jobs:
         run: |
           SHORT_SHA=$(echo "${{ github.sha }}" | cut -c1-7)
           docker buildx build \
-            --builder ci-builder \
             --push \
             --cache-from type=registry,ref=${{ env.MCP_IMAGE }}:buildcache \
             --cache-to   type=registry,ref=${{ env.MCP_IMAGE }}:buildcache,mode=max \
@@ -104,7 +102,6 @@ jobs:
         run: |
           SHORT_SHA=$(echo "${{ github.sha }}" | cut -c1-7)
           docker buildx build \
-            --builder ci-builder \
             --push \
             --cache-from type=registry,ref=${{ env.DEPLOY_IMAGE }}:buildcache \
             --cache-to   type=registry,ref=${{ env.DEPLOY_IMAGE }}:buildcache,mode=max \
@@ -142,10 +139,9 @@ jobs:
             echo "CI test image files unchanged — skipping build"
           fi
 
-      - name: Set up buildx
+      - name: Set up builder
         if: steps.check.outputs.changed == 'true'
-        run: |
-          docker buildx create --name ci-builder --driver docker-container --use 2>/dev/null || docker buildx use ci-builder
+        uses: docker/setup-buildx-action@v3
 
       - name: Login to container registry
         if: steps.check.outputs.changed == 'true'
@@ -156,7 +152,6 @@ jobs:
         if: steps.check.outputs.changed == 'true'
         run: |
           docker buildx build \
-            --builder ci-builder \
             --push \
             --cache-from type=registry,ref=${{ env.REGISTRY }}/stonefish/homelab-ctl/ci-test:buildcache \
             --cache-to   type=registry,ref=${{ env.REGISTRY }}/stonefish/homelab-ctl/ci-test:buildcache,mode=max \
@@ -530,9 +525,8 @@ jobs:
         run: |
           echo "${{ secrets.PACKAGE_REGISTRY_TOKEN }}" | docker login ${{ env.REGISTRY }} -u ${{ github.actor }} --password-stdin
 
-      - name: Set up buildx (needed for imagetools create)
-        run: |
-          docker buildx create --name ci-builder --driver docker-container --use 2>/dev/null || docker buildx use ci-builder
+      - name: Set up builder
+        uses: docker/setup-buildx-action@v3
 
       - name: Promote hlctl-mcp image tags
         run: |
