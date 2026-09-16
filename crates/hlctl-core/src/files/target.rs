@@ -95,6 +95,26 @@ pub struct ResolvedFile {
     pub docker_root: String,
 }
 
+/// Resolve `selector` for `service` and check it against `op`, permitting the
+/// secret area.
+///
+/// Identical to [`resolve_file`] except that the final path is cleared by
+/// [`check_path_in_secret_area`] rather than [`check_path`], so a path inside
+/// a service's `secrets/` directory resolves instead of being refused. Only
+/// [`crate::files::secrets`] may call it — see that function's note on why
+/// this is a second entry point rather than a flag.
+pub(crate) async fn resolve_file_in_secret_area(
+    runner: &dyn SshRunner,
+    inv: &Inventory,
+    cfg: &Config,
+    service: &str,
+    node: Option<&str>,
+    selector: &FileSelector,
+    op: Operation,
+) -> Result<ResolvedFile> {
+    resolve_file_impl(runner, inv, cfg, service, node, selector, op, true).await
+}
+
 /// Resolve `selector` for `service` and check it against `op`.
 pub async fn resolve_file(
     runner: &dyn SshRunner,
@@ -104,6 +124,26 @@ pub async fn resolve_file(
     node: Option<&str>,
     selector: &FileSelector,
     op: Operation,
+) -> Result<ResolvedFile> {
+    resolve_file_impl(runner, inv, cfg, service, node, selector, op, false).await
+}
+
+/// The shared body of [`resolve_file`] and [`resolve_file_in_secret_area`].
+///
+/// `in_secret_area` selects which of the two path checks clears the resolved
+/// path. It is private precisely so the choice cannot be made by an arbitrary
+/// caller: the public surface is two named functions, and only
+/// [`crate::files::secrets`] can reach the permissive one.
+#[allow(clippy::too_many_arguments)]
+async fn resolve_file_impl(
+    runner: &dyn SshRunner,
+    inv: &Inventory,
+    cfg: &Config,
+    service: &str,
+    node: Option<&str>,
+    selector: &FileSelector,
+    op: Operation,
+    in_secret_area: bool,
 ) -> Result<ResolvedFile> {
     let matched = resolve_target(which(runner, inv, cfg, service, node).await?.matches, node)?;
     let entry = inv.get(&matched.node).ok_or_else(|| HlError::UnknownNode {
@@ -139,7 +179,11 @@ pub async fn resolve_file(
     };
 
     let (path, exists) = real_path(runner, &host, &user, &requested).await?;
-    check_path(&guard, &docker_root, &path, op)?;
+    if in_secret_area {
+        check_path_in_secret_area(&guard, &docker_root, &path, op)?;
+    } else {
+        check_path(&guard, &docker_root, &path, op)?;
+    }
 
     Ok(ResolvedFile {
         service: matched.service,
@@ -199,15 +243,53 @@ pub fn check_path(guard: &PathGuard, docker_root: &str, path: &str, op: Operatio
         });
     }
 
-    if op == Operation::Read
-        && let Some(reason) = crate::files::secrets::read_denied(path)
-    {
+    if let Some(reason) = crate::files::secrets::read_denied(path) {
         return Err(HlError::Denied {
             message: format!("{path} is a secret path ({reason})"),
         });
     }
 
-    match guard.evaluate(Target::Path(&norm), op) {
+    check_contained(guard, &norm, op)
+}
+
+/// Like [`check_path`], but without the secret floor — containment and the
+/// guard still apply.
+///
+/// The only legitimate callers are the secret tools themselves
+/// ([`crate::files::secrets`]): `secret_list`, which enumerates names inside
+/// the secret directory without reading any, and `secret_set`, which writes a
+/// value the operator's resolver produced. Everything else goes through
+/// [`check_path`], where a secret path is refused for every operation.
+///
+/// This is a separate function rather than a `bool` parameter on purpose: a
+/// flag is something a future caller can pass wrongly, and the bypass it
+/// opens — writing plaintext straight into a service's `secrets/` directory,
+/// around the `op://` reference the write-by-reference design exists to
+/// require — is exactly the mistake worth making unrepresentable.
+pub(crate) fn check_path_in_secret_area(
+    guard: &PathGuard,
+    docker_root: &str,
+    path: &str,
+    op: Operation,
+) -> Result<()> {
+    let norm = NormPath::parse(path).map_err(|e| HlError::InvalidInput {
+        message: format!("invalid path {path}: {e}"),
+    })?;
+    let root = NormPath::parse(docker_root)
+        .map_err(|e| HlError::Config(format!("invalid docker_root {docker_root}: {e}")))?;
+
+    if !is_under(&norm, &root) {
+        return Err(HlError::Denied {
+            message: format!("{path} is outside {docker_root}"),
+        });
+    }
+
+    check_contained(guard, &norm, op)
+}
+
+/// The guard evaluation shared by both entry points above.
+fn check_contained(guard: &PathGuard, norm: &NormPath, op: Operation) -> Result<()> {
+    match guard.evaluate(Target::Path(norm), op) {
         Decision::Allow => Ok(()),
         Decision::Deny(reason) => Err(HlError::Denied {
             message: reason.to_string(),
@@ -393,6 +475,62 @@ mod tests {
         let err = check_path(&empty, "/fast/docker/data", path, Operation::Mutate)
             .expect_err("mutation must be default-denied");
         assert!(matches!(err, HlError::Denied { .. }), "got: {err:?}");
+    }
+
+    /// The bypass a review caught: the secret floor originally applied only
+    /// to `Operation::Read`, so a *write* could land plaintext straight in a
+    /// service's `secrets/` directory — around the `op://` reference that
+    /// `homelab_secret_set` exists to require — even though reading that same
+    /// path was denied.
+    #[test]
+    fn secret_path_is_refused_for_writes_too_not_only_reads() {
+        let guard = guard_allowing("/fast/docker/data");
+        for op in [Operation::Mutate, Operation::Read, Operation::Enumerate] {
+            let err = check_path(
+                &guard,
+                "/fast/docker/data",
+                "/fast/docker/data/authentik/secrets/postgres-password",
+                op,
+            )
+            .expect_err("a secret path must be refused for every operation");
+            assert!(matches!(err, HlError::Denied { .. }), "{op:?}: {err:?}");
+        }
+    }
+
+    /// Same hole, reached by filename rather than directory: planting an
+    /// `acme.json` or `.htpasswd` beside a service's config must be refused
+    /// as a write, not merely as a read.
+    #[test]
+    fn well_known_secret_filenames_are_refused_for_writes() {
+        let guard = guard_allowing("/fast/docker/data");
+        for path in [
+            "/fast/docker/data/traefik/acme.json",
+            "/fast/docker/data/app/.htpasswd",
+            "/fast/docker/data/app/tls/server.key",
+        ] {
+            let err = check_path(&guard, "/fast/docker/data", path, Operation::Mutate)
+                .expect_err("secret material must not be writable through the file tools");
+            assert!(matches!(err, HlError::Denied { .. }), "{path}: {err:?}");
+        }
+    }
+
+    /// The secret tools themselves must still reach that area — closing the
+    /// bypass must not break `secret_list`/`secret_set`.
+    #[test]
+    fn the_secret_area_check_admits_what_check_path_refuses() {
+        let guard = guard_allowing("/fast/docker/data");
+        let path = "/fast/docker/data/authentik/secrets/postgres-password";
+        check_path_in_secret_area(&guard, "/fast/docker/data", path, Operation::Mutate)
+            .expect("secret_set must still be able to write a secret");
+        // Containment is not waived by the secret-area entry point.
+        let err = check_path_in_secret_area(
+            &guard,
+            "/fast/docker/data",
+            "/etc/shadow",
+            Operation::Mutate,
+        )
+        .expect_err("containment still applies");
+        assert!(matches!(err, HlError::Denied { .. }), "{err:?}");
     }
 
     #[test]

@@ -127,9 +127,13 @@ What the container holds (the standing credentials of §6.5):
   (held to *verify* codes — the same seed 1Password generates from), and a
   **webhook HMAC secret** (`HL_DATA_WEBHOOK_SECRET`) that authenticates
   incoming Gitea push notifications;
-- **policy:** the per-op `auth_policy`/`require_reason` table is hardcoded
-  (`crates/hlctl-mcp/src/main.rs`); only the window timers are operator-tunable
-  via environment (TOOLS.md §Configuration).
+- **policy:** the per-op `auth_policy`/`require_reason` table has built-in
+  defaults (`crates/hlctl-mcp/src/policy.rs`) but is operator-configurable via
+  a policy file (`HOMELAB_MCP_POLICY_FILE`), with global and per-project
+  overrides; every write tool, including `homelab_compose` and
+  `homelab_changelog_add`, resolves its gate through this policy engine. The
+  window timers are separately operator-tunable via environment (TOOLS.md
+  §Configuration).
 
 No NFS mounts, no docker contexts, no socket bind — just SSH out as `deployer`.
 

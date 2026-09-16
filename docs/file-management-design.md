@@ -67,7 +67,8 @@ configuration only.
 ### 3.2 Deny rules
 
 Compiled into the guard's floor; they apply to every tool and every operation
-except `homelab_secret_set`:
+except the secret tools' own entry points (`homelab_secret_list`,
+`homelab_secret_set`):
 
 - the per-service secrets path
 - `/run/secrets/**`

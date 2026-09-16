@@ -250,10 +250,10 @@ usually not owned by the login user:
 **Consequence:** the file tools need a grant covering `cat`, `chown`, `chmod`
 and `mkdir` against paths under `docker_root`. Per §4, sudoers can scope which
 verbs are reachable but cannot constrain their arguments, so the confinement to
-`docker_root` — and the refusal to read secret paths — lives in this codebase's
-path guard, not in the permissions file. A grant for these four verbs is
-broader than what the tools use; that gap is closed by the guard, and only by
-the guard.
+`docker_root` — and the refusal to touch secret paths, for every operation —
+lives in this codebase's path guard, not in the permissions file. A grant for
+these four verbs is broader than what the tools use; that gap is closed by the
+guard, and only by the guard.
 
 ## 3. The mount-namespace holder scan
 

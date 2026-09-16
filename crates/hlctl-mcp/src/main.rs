@@ -93,7 +93,7 @@ use hlctl_compose::{
     scheduler::{Scheduler, SchedulerConfig},
 };
 
-use otp::{OtpClass, OtpGate};
+use otp::OtpGate;
 
 // ---------------------------------------------------------------------------
 // Output wrapper
@@ -932,17 +932,18 @@ struct ComposeParams {
     reason: Option<String>,
 }
 
-/// Authorization class for a compose operation (see design §5).
-fn op_class(op: &ComposeOperation) -> OtpClass {
+/// The policy key for a compose operation, e.g. `compose.up`.
+///
+/// `&'static str` rather than a formatted string so the set of keys is fixed
+/// at compile time and matches the table `policy.rs` documents.
+fn compose_op_key(op: &ComposeOperation) -> &'static str {
     match op {
-        ComposeOperation::Down => OtpClass::Fresh,
-        _ => OtpClass::Window,
+        ComposeOperation::Up => "compose.up",
+        ComposeOperation::Down => "compose.down",
+        ComposeOperation::Start => "compose.start",
+        ComposeOperation::Stop => "compose.stop",
+        ComposeOperation::Restart => "compose.restart",
     }
-}
-
-/// Whether the operation requires a reason (and auto-changelog on success).
-fn require_reason(op: &ComposeOperation) -> bool {
-    matches!(op, ComposeOperation::Up | ComposeOperation::Down)
 }
 
 /// Map a `ComposeOperation` to the scheduler's `ComposeCmd`.
@@ -1903,35 +1904,34 @@ impl HomelabServer {
         Parameters(p): Parameters<ComposeParams>,
         Extension(parts): Extension<http::request::Parts>,
     ) -> Json<ToolOutput> {
-        // ---- Step 1: reason check FIRST (before any OTP side effects) ----
-        if require_reason(&p.operation) {
-            let reason_present = p
-                .reason
-                .as_deref()
-                .map(|r| !r.trim().is_empty())
-                .unwrap_or(false);
-            if !reason_present {
-                return Json(ToolOutput::err(&HlError::ReasonRequired));
-            }
-        }
-
-        // ---- Step 2: OTP / window gate ----
+        // ---- Steps 1 & 2: reason, then the OTP / window gate ----
+        //
+        // Routed through the policy engine like every other tool, so a
+        // per-project override actually applies here. This is the tool that
+        // override exists for: a compose write followed by `up` can mount any
+        // host path, which is why TOOLS.md documents raising this project to
+        // `fresh`. Gating it on the hardcoded table instead would make that
+        // documented mitigation a no-op.
+        let session_id = match self.enforce_policy(
+            compose_op_key(&p.operation),
+            Some(&p.service),
+            p.reason.as_deref(),
+            &p.otp,
+            &parts.headers,
+        ) {
+            Ok(Some(id)) => id,
+            // A policy of `none` leaves no session to record a write against;
+            // compose still needs one, so it is required regardless.
+            Ok(None) => match require_session_id(&parts.headers) {
+                Ok(id) => id,
+                Err(e) => return Json(ToolOutput::err(&e)),
+            },
+            Err(e) => return Json(ToolOutput::err(&e)),
+        };
         let gate = match &self.otp {
             Some(g) => g.clone(),
             None => return Json(ToolOutput::err(&HlError::WriteLocked)),
         };
-
-        // Extract per-session key from the mcp-session-id header.  A missing or
-        // empty value is REJECTED with WriteLocked (see require_session_id /
-        // finding 2.24).
-        let session_id: String = match require_session_id(&parts.headers) {
-            Ok(id) => id,
-            Err(e) => return Json(ToolOutput::err(&e)),
-        };
-
-        if let Err(e) = gate.check_or_open(&session_id, op_class(&p.operation), &p.otp) {
-            return Json(ToolOutput::err(&e));
-        }
 
         // ---- Step 3: resolve compose target (read guard, released before SSH) ----
         let target =
@@ -2164,27 +2164,18 @@ impl HomelabServer {
         Parameters(p): Parameters<ChangelogAddParams_>,
         Extension(parts): Extension<http::request::Parts>,
     ) -> Json<ToolOutput> {
-        // ---- OTP gate (mirrors homelab_compose) ----
+        // ---- Policy gate ----
         //
         // changelog_add performs git checkout/commit/push, so it is a write
-        // operation that MUST be OTP-gated (finding 2.5).
-        let gate = match &self.otp {
-            Some(g) => g.clone(),
-            None => return Json(ToolOutput::err(&HlError::WriteLocked)),
-        };
-
-        // Reject missing/empty session id to prevent shared-window collapse
-        // (2.24; see require_session_id).
-        let session_id: String = match require_session_id(&parts.headers) {
-            Ok(id) => id,
-            Err(e) => return Json(ToolOutput::err(&e)),
-        };
-
-        // changelog_add is always a Fresh-class operation: it requires an
-        // explicit OTP every time (cannot ride a window silently).
-        if let Err(e) = gate.check_or_open(&session_id, OtpClass::Fresh, &p.otp) {
-            return Json(ToolOutput::err(&e));
-        }
+        // operation that MUST be gated (finding 2.5). It defaults to
+        // `fresh` — an explicit OTP every call, never riding a window — but
+        // goes through the policy engine so configuration can reach it, the
+        // same as every other tool.
+        let session_id =
+            match self.enforce_policy("changelog.add", None, None, &p.otp, &parts.headers) {
+                Ok(id) => id,
+                Err(e) => return Json(ToolOutput::err(&e)),
+            };
 
         // WRITE guard: the entire direct-push operation (checkout/pull/commit/push)
         // mutates the local working tree and must run under the write lock.
@@ -2206,8 +2197,13 @@ impl HomelabServer {
 
         match changelog_add(&self.cfg, &inv, &git, params).await {
             Ok(v) => {
-                // Record the write so the idle window slides correctly.
-                gate.record_write(&session_id);
+                // Record the write so the idle window slides correctly. Only
+                // meaningful when the policy actually opened a gate — a
+                // configuration that sets this op to `none` has no session
+                // and no window to slide.
+                if let (Some(id), Some(gate)) = (session_id.as_ref(), self.otp.as_ref()) {
+                    gate.record_write(id);
+                }
                 Json(ToolOutput::ok(
                     serde_json::to_value(v).unwrap_or_else(|_| json!({})),
                 ))

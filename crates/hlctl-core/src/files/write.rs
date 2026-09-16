@@ -60,6 +60,17 @@ const STAT_FORMAT: &str = "%F|%s|%Y|%U|%G|%a";
 /// [`crate::files::target::RESOLVE_SCRIPT`] uses.
 const WRITE_SCRIPT: &str = r#"cat > "$1""#;
 
+/// Same write, but the file is created with **no** group or other permissions
+/// in the first place.
+///
+/// [`create_file`] applies the caller's mode in a second round trip, which
+/// leaves a window where a brand-new file sits at the shell's umask default.
+/// For ordinary config that is harmless; for a secret it is an exposure
+/// window on the node between the two commands. `umask 077` closes it by
+/// making the restrictive mode the file's initial state rather than a
+/// correction applied afterwards.
+const WRITE_SCRIPT_PRIVATE: &str = r#"umask 077; cat > "$1""#;
+
 /// Build `program`'s command, optionally prefixed with `sudo`.
 ///
 /// The one seam every mutating command in this module goes through for
@@ -85,10 +96,11 @@ async fn write_content(
     path: &str,
     content: &str,
     elevate: bool,
+    script: &'static str,
 ) -> Result<()> {
     let cmd = maybe_sudo("sh", elevate)?
         .push_literal("-c")
-        .arg(WRITE_SCRIPT)?
+        .arg(script)?
         .arg("sh")?
         .operand(path)?;
     runner
@@ -116,6 +128,7 @@ pub async fn write_in_place(
         &resolved.path,
         content,
         elevate,
+        WRITE_SCRIPT,
     )
     .await
 }
@@ -137,6 +150,10 @@ pub async fn create_file(
     mode: Option<&str>,
     elevate: bool,
 ) -> Result<()> {
+    // Created private, then relaxed to the caller's mode below — never the
+    // other way round. A new file that starts at the shell's umask default
+    // and is tightened a round trip later is readable in between, which for
+    // a secret is an exposure window on the node.
     write_content(
         runner,
         &resolved.host,
@@ -144,6 +161,7 @@ pub async fn create_file(
         &resolved.path,
         content,
         elevate,
+        WRITE_SCRIPT_PRIVATE,
     )
     .await?;
 
@@ -317,6 +335,48 @@ mod tests {
     }
 
     // ---- write_in_place -----------------------------------------------------
+
+    /// A new file must be created with a restrictive umask, not created at
+    /// the shell default and tightened a round trip later. For a secret that
+    /// gap is an exposure window on the node between the two commands.
+    #[tokio::test]
+    async fn create_file_writes_with_a_private_umask() {
+        let mock = MockSshRunner::new(vec![
+            Ok(SshOutput::ok("")),                               // the write
+            Ok(SshOutput::ok("directory|4096|0|root|root|755")), // parent stat
+            Ok(SshOutput::ok("")),                               // chown
+            Ok(SshOutput::ok("")),                               // chmod
+        ]);
+        let mut r = resolved("/fast/docker/data/app/secrets/token");
+        r.exists = false;
+        create_file(&mock, &r, "s3cr3t\n", None, None, Some("0400"), true)
+            .await
+            .expect("create must succeed");
+
+        let (_, _, cmd, _) = &mock.recorded_stdin_calls()[0];
+        assert!(
+            cmd.contains("umask 077"),
+            "a new file must be created private, not fixed up afterwards: {cmd}"
+        );
+    }
+
+    /// The converse: an in-place rewrite must NOT set a umask. It writes to an
+    /// existing inode whose mode is already whatever the operator chose, and
+    /// imposing one here would be a silent permission change.
+    #[tokio::test]
+    async fn write_in_place_does_not_impose_a_umask() {
+        let mock = MockSshRunner::new(vec![Ok(SshOutput::ok(""))]);
+        let r = resolved("/fast/docker/data/traefik/compose.yaml");
+        write_in_place(&mock, &r, "services: {}\n", false)
+            .await
+            .expect("write must succeed");
+
+        let (_, _, cmd, _) = &mock.recorded_stdin_calls()[0];
+        assert!(
+            !cmd.contains("umask"),
+            "in-place writes must leave the existing mode alone: {cmd}"
+        );
+    }
 
     #[tokio::test]
     async fn write_in_place_streams_content_via_stdin() {

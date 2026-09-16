@@ -87,12 +87,12 @@ impl ResolverRegistry {
     /// (`socket_for(token)`) is trusted by [`current`](Self::current) purely
     /// on the strength of the token being unguessable and the socket having
     /// been bind-mounted only for a connection the operator actually opened.
-    pub fn issue_token(&self) -> String {
-        let token = random_token();
+    pub fn issue_token(&self) -> Result<String, HlError> {
+        let token = random_token()?;
         let mut state = self.state.lock().expect("resolver registry mutex poisoned");
         prune_expired(&mut state.issued);
         state.issued.insert(token.clone(), Instant::now());
-        token
+        Ok(token)
     }
 
     /// The socket path a given token corresponds to under this registry's
@@ -143,15 +143,20 @@ impl ResolverRegistry {
     /// Build a fresh [`HlError::ResolverNotConnected`], with a newly issued
     /// token and this registry's configured host.
     pub fn not_connected(&self) -> HlError {
-        let token = self.issue_token();
-        HlError::ResolverNotConnected {
-            message: format!(
-                "no resolver is connected; open one with the connect skill \
-                 (token valid for {}s)",
-                TOKEN_TTL.as_secs()
-            ),
-            token,
-            host: self.host.clone(),
+        // A token that cannot be made unguessable is worse than no token: it
+        // would be handed out as if it authorized a socket. Surface the
+        // failure instead — the caller sees why, and no weak token exists.
+        match self.issue_token() {
+            Ok(token) => HlError::ResolverNotConnected {
+                message: format!(
+                    "no resolver is connected; open one with the connect skill \
+                     (token valid for {}s)",
+                    TOKEN_TTL.as_secs()
+                ),
+                token,
+                host: self.host.clone(),
+            },
+            Err(e) => e,
         }
     }
 }
@@ -165,25 +170,24 @@ fn prune_expired(issued: &mut HashMap<String, Instant>) {
 /// Reads directly from `/dev/urandom` rather than pulling in a `rand`
 /// dependency — this crate is unix-socket-only already (see
 /// `secrets-agent`'s own platform story), so `/dev/urandom` is always
-/// present in practice. The fallback below is defensive only: it keeps
-/// token issuance from panicking on some hypothetical future
-/// non-`/dev/urandom` platform, at the documented cost of degrading from
-/// "unguessable" to merely "unique" on that path.
-fn random_token() -> String {
+/// present in practice.
+///
+/// An unreadable `/dev/urandom` is an **error**, not a fallback. The token is
+/// what stands in for authorization on a resolver socket, so a degraded
+/// source would quietly collapse it from 128 unguessable bits to a small,
+/// time-correlated space that an attacker on the MCP host could enumerate.
+/// Failing to issue a token costs one clear error; issuing a guessable one
+/// costs the property the token exists for.
+fn random_token() -> Result<String, HlError> {
     let mut buf = [0u8; 16];
-    let read_ok = std::fs::File::open("/dev/urandom")
+    std::fs::File::open("/dev/urandom")
         .and_then(|mut f| f.read_exact(&mut buf))
-        .is_ok();
-    if !read_ok {
-        let pid = std::process::id() as u128;
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let mixed = (pid << 64) ^ now;
-        buf.copy_from_slice(&mixed.to_be_bytes()[..16]);
-    }
-    hex::encode(buf)
+        .map_err(|e| {
+            HlError::Config(format!(
+                "cannot read /dev/urandom for a resolver token: {e}"
+            ))
+        })?;
+    Ok(hex::encode(buf))
 }
 
 #[cfg(test)]
@@ -193,8 +197,8 @@ mod tests {
     #[test]
     fn issue_token_is_unique() {
         let reg = ResolverRegistry::new(PathBuf::from("/run/hlctl/resolvers"), "alpha".into());
-        let a = reg.issue_token();
-        let b = reg.issue_token();
+        let a = reg.issue_token().expect("token");
+        let b = reg.issue_token().expect("token");
         assert_ne!(a, b);
         assert!(!a.is_empty());
     }
@@ -210,7 +214,7 @@ mod tests {
     async fn current_is_none_when_no_socket_exists() {
         let dir = tempfile::tempdir().expect("tempdir");
         let reg = ResolverRegistry::new(dir.path().to_path_buf(), "alpha".into());
-        let token = reg.issue_token();
+        let token = reg.issue_token().expect("token");
         reg.adopt(&token).await; // adopted, but no socket file was ever created
         assert!(reg.current().await.is_none());
     }
@@ -219,7 +223,7 @@ mod tests {
     async fn current_returns_active_resolver_when_socket_exists() {
         let dir = tempfile::tempdir().expect("tempdir");
         let reg = ResolverRegistry::new(dir.path().to_path_buf(), "alpha".into());
-        let token = reg.issue_token();
+        let token = reg.issue_token().expect("token");
         std::fs::File::create(reg.socket_for(&token)).expect("create fake socket file");
 
         reg.adopt(&token).await;
@@ -232,8 +236,8 @@ mod tests {
     async fn adopt_evicts_previous() {
         let dir = tempfile::tempdir().expect("tempdir");
         let reg = ResolverRegistry::new(dir.path().to_path_buf(), "alpha".into());
-        let t1 = reg.issue_token();
-        let t2 = reg.issue_token();
+        let t1 = reg.issue_token().expect("token");
+        let t2 = reg.issue_token().expect("token");
         std::fs::File::create(reg.socket_for(&t1)).expect("create t1 socket file");
         std::fs::File::create(reg.socket_for(&t2)).expect("create t2 socket file");
 
@@ -252,7 +256,7 @@ mod tests {
     async fn evict_clears_the_active_resolver() {
         let dir = tempfile::tempdir().expect("tempdir");
         let reg = ResolverRegistry::new(dir.path().to_path_buf(), "alpha".into());
-        let token = reg.issue_token();
+        let token = reg.issue_token().expect("token");
         std::fs::File::create(reg.socket_for(&token)).expect("create fake socket file");
         reg.adopt(&token).await;
         assert!(reg.current().await.is_some());

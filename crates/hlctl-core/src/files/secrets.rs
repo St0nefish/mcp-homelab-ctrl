@@ -16,7 +16,9 @@ use std::time::Duration;
 use crate::config::Config;
 use crate::error::{HlError, Result};
 use crate::files::model::{SecretEntry, SecretListResult, SecretSetResult};
-use crate::files::target::{FileSelector, check_path, resolve_dir, resolve_file};
+use crate::files::target::{
+    FileSelector, check_path_in_secret_area, resolve_dir, resolve_file_in_secret_area,
+};
 use crate::files::write::{create_file, set_attrs, stat_file, write_in_place};
 use crate::fs::guard::Operation;
 use crate::inventory::Inventory;
@@ -366,9 +368,11 @@ pub async fn secret_list(
     let resolved = resolve_dir(runner, inv, cfg, service, node, None).await?;
     let dir = secrets_dir(&resolved.service_dir);
 
-    // Enumerating names is not reading secrets, so this is `Enumerate`: the
-    // guard still applies, the secret-read floor deliberately does not.
-    check_path(
+    // Enumerating names is not reading secrets, so this is `Enumerate`, and
+    // it goes through the secret-area check: the guard and containment still
+    // apply, the secret floor deliberately does not — this is one of the two
+    // callers entitled to look inside that directory at all.
+    check_path_in_secret_area(
         &resolved.guard,
         &resolved.docker_root,
         &dir,
@@ -444,7 +448,7 @@ pub async fn secret_set(
 
     let dir_target = resolve_dir(runner, inv, cfg, service, node, None).await?;
     let dir = secrets_dir(&dir_target.service_dir);
-    check_path(
+    check_path_in_secret_area(
         &dir_target.guard,
         &dir_target.docker_root,
         &dir,
@@ -464,7 +468,7 @@ pub async fn secret_set(
         .await?;
 
     let selector = FileSelector::Relative(format!("{SECRETS_DIR}/{name}"));
-    let resolved = resolve_file(
+    let resolved = resolve_file_in_secret_area(
         runner,
         inv,
         cfg,

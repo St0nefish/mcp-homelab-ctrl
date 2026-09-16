@@ -6,7 +6,9 @@
 //!
 //! Two round trips: `stat` first, so the size cap is enforced *before* any
 //! content is transferred — a file over the cap is never streamed into
-//! memory — then `cat`, only when the size clears the cap.
+//! memory — then `head -c`, only when the size clears the cap, itself capped
+//! one byte past the limit so a file that grows past the cap between the two
+//! round trips is still caught rather than returned whole.
 
 use crate::error::{HlError, Result};
 use crate::files::model::{self, MAX_FILE_BYTES, ReadResult};
@@ -63,13 +65,32 @@ pub async fn read_file(runner: &dyn SshRunner, resolved: &ResolvedFile) -> Resul
         });
     }
 
-    let cat_cmd = RemoteCmd::new("cat")?
+    // Bound the transfer itself, not just the `stat` above. The size check is
+    // a separate round trip, so a file that grows past the cap in between —
+    // a live config being rewritten by its own service, say — would otherwise
+    // arrive whole and be returned, silently breaking the "refused, never
+    // truncated" guarantee. `head -c` caps what crosses the wire; asking for
+    // one byte more than the limit is what makes "exactly at the cap" and
+    // "over it" distinguishable on the way back.
+    let read_limit = MAX_FILE_BYTES + 1;
+    let cat_cmd = RemoteCmd::new("head")?
+        .push_literal("-c")
+        .arg(&read_limit.to_string())?
         .push_literal("--")
         .operand(&resolved.path)?;
     let cat_out = runner
         .run_remote(&resolved.host, &resolved.user, &cat_cmd)
         .await?;
     let content = cat_out.stdout;
+
+    if content.len() as u64 > MAX_FILE_BYTES {
+        return Err(HlError::InvalidInput {
+            message: format!(
+                "{} grew past the {MAX_FILE_BYTES}-byte read cap while being read",
+                resolved.path
+            ),
+        });
+    }
 
     // `SshOutput::stdout` is already a `String`, which means any genuinely
     // invalid UTF-8 byte in the file was already lossily replaced with
@@ -221,7 +242,7 @@ mod tests {
     /// `shell_quote`, not hand-typed, so this test does not depend on shlex's
     /// exact quoting style — only on the argument order and structure.
     #[tokio::test]
-    async fn rendered_stat_and_cat_commands_are_pinned() {
+    async fn rendered_stat_and_transfer_commands_are_pinned() {
         let path = "/fast/docker/data/web/compose.yaml";
         let mock = MockSshRunner::new(vec![
             Ok(SshOutput::ok("4\tdeploy\tdocker\t0644")),
@@ -240,6 +261,12 @@ mod tests {
             calls[0].2,
             format!("stat --printf {quoted_format} -- {quoted_path}")
         );
-        assert_eq!(calls[1].2, format!("cat -- {quoted_path}"));
+        // The transfer is bounded on the node, one byte past the cap, so that
+        // "exactly at the cap" and "over it" stay distinguishable here.
+        let quoted_limit = crate::ssh::shell_quote(&(MAX_FILE_BYTES + 1).to_string()).unwrap();
+        assert_eq!(
+            calls[1].2,
+            format!("head -c {quoted_limit} -- {quoted_path}")
+        );
     }
 }
