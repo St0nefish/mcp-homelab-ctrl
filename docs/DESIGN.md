@@ -95,7 +95,7 @@ dataset `store/docker/data/homelab-ctrl-mcp`; the deployment `compose.yaml` live
 on alpha's share (the deployed state), per the homelab model.
 
 - **Network:** internal-only HTTP/SSE, **never internet-exposed** — behind
-  alpha's Traefik at `homelab-ctl.alpha.example.org` (HAProxy-fronted,
+  alpha's Traefik at `homelab-ctrl.alpha.example.org` (HAProxy-fronted,
   internal DNS only; tailnet/LAN reachable). The name is the *service*, not the
   protocol — alpha may host other MCP servers later, so a generic `mcp.` name
   would not stay unambiguous. No DNS or HAProxy work is needed: the existing

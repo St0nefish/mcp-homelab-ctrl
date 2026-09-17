@@ -18,7 +18,7 @@
 //! `apply_auth_layer` (constant-time static-bearer check against
 //! `HOMELAB_MCP_TOKEN`), which this module does not replace.
 //!
-//! ## Dual-mode auth and homelab-ctl#52
+//! ## Dual-mode auth and homelab-ctrl#52
 //!
 //! This does NOT replace the static bearer token. Both credentials must stay
 //! independently checkable: [`authenticate`] is the fix for issue #52, where
@@ -668,7 +668,7 @@ fn lookup(keys: &HashMap<String, DecodingKey>, kid: Option<&str>) -> Option<Deco
 }
 
 // ---------------------------------------------------------------------------
-// homelab-ctl#52: independent credential acceptance
+// homelab-ctrl#52: independent credential acceptance
 // ---------------------------------------------------------------------------
 
 /// Which credential authorized a request. Deliberately not surfaced to the
@@ -682,7 +682,7 @@ pub enum Credential {
     OAuth(AuthorizedToken),
 }
 
-/// The homelab-ctl#52-safe bearer-credential check.
+/// The homelab-ctrl#52-safe bearer-credential check.
 ///
 /// `candidates` is every header value that could carry a credential —
 /// typically `Authorization: Bearer <token>` and `X-Homelab-Token: <token>`,
@@ -1337,7 +1337,7 @@ mod tests {
         ));
     }
 
-    // ── homelab-ctl#52: independent credential acceptance ────────────────────
+    // ── homelab-ctrl#52: independent credential acceptance ────────────────────
 
     #[tokio::test]
     async fn a_valid_x_homelab_token_is_accepted_even_when_authorization_carries_a_foreign_jwt() {

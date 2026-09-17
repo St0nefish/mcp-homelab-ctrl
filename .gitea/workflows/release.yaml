@@ -286,7 +286,7 @@ jobs:
       # integration test can exercise the full rollback path.
       GITEA_URL: ${{ env.REGISTRY }}
       GITEA_OWNER: ${{ github.repository_owner }}
-      GITEA_REPO: homelab-ctl
+      GITEA_REPO: homelab-ctrl
       GITEA_TOKEN: ${{ secrets.GIT_PUSH_TOKEN }}
     steps:
       - name: Checkout code

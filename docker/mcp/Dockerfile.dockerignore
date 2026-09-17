@@ -2,7 +2,7 @@
 # building with `-f docker/mcp/Dockerfile` from the workspace root context.
 # The Dockerfile only needs: Cargo.toml, Cargo.lock, crates/**
 #
-# NOTE: target/ is a symlink -> /path/to/homelab-ctl/target on this
+# NOTE: target/ is a symlink -> /path/to/homelab-ctrl/target on this
 # workstation; Docker's build context walker follows symlinks. Excluding it here
 # prevents accidentally sending the (potentially large) host target directory
 # into the daemon. The Dockerfile uses --mount=type=cache mounts instead, so

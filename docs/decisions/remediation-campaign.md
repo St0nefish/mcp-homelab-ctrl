@@ -147,7 +147,7 @@ expand tests throughout.
   branch dispatch validates without publishing.
 - **Dispatch a VM validation run** on the branch:
   `GC=/home/user/.claude/plugins/cache/agent-toolkit/git-tools/2.2.0/scripts/git-cli`
-  `$GC api repos/stonefish/homelab-ctl/actions/workflows/release.yaml/dispatches -X POST -f ref=fix/deep-review-remediation`
+  `$GC api repos/stonefish/homelab-ctrl/actions/workflows/release.yaml/dispatches -X POST -f ref=fix/deep-review-remediation`
   Then `$GC run list --limit 2`, `$GC run watch --branch fix/deep-review-remediation --timeout 3600 --idle-timeout 900` (run in background),
   `$GC run show <id>`, `$GC run logs <id> --failed-only`.
 - `integration-tests` checks out the branch, `cargo build`s hlctrl-deploy/hlctrl-mcp +
