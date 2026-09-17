@@ -15,9 +15,9 @@ runcmd:
   # NOTE: sshd is left at its STOCK MaxStartups (10:30:100) / MaxSessions (10).
   # The integration suite and the deployer self-throttle in code so they stay
   # below those limits:
-  #   * production (hlctl-core ssh_pool): a per-host channel semaphore caps
+  #   * production (hlctrl-core ssh_pool): a per-host channel semaphore caps
   #     concurrent channels at SSH_MAX_CHANNELS_PER_HOST (default 8 < 10);
-  #   * the test harness (hlctl-test-harness ssh.rs) multiplexes over one
+  #   * the test harness (hlctrl-test-harness ssh.rs) multiplexes over one
   #     ControlMaster and no longer tears it down on every retry (which used to
   #     storm reconnects into MaxStartups).
   # Keeping stock limits here verifies the in-code handling holds on an

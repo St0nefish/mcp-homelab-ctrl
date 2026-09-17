@@ -1,8 +1,8 @@
-# homelab-ctl — Design
+# homelab-ctrl — Design
 
 **Status:** Active implementation
 **Last updated:** 2026-09-09
-**Scope:** the `hlctl` CLI, the MCP server(s), and `hlctl-deploy` — the
+**Scope:** the `hlctrl` CLI, the MCP server(s), and `hlctrl-deploy` — the
 homelab control plane.
 **Supersedes:** the shell-based `homelab-admin` repo (`hl` scripts + skills),
 slated for retirement once this lands (§10).
@@ -22,10 +22,10 @@ inside one repo's `CLAUDE.md` + shell tooling, so a foreign project's agent
 can't consume it without cloning the whole repo (context bloat + drift). Its
 1Password/`op` dependency also ties it to workstations.
 
-**`homelab-ctl`** replaces that with a Rust control plane exposed two ways from
+**`homelab-ctrl`** replaces that with a Rust control plane exposed two ways from
 one codebase:
 
-- **`hlctl`** — a CLI for humans and scripts.
+- **`hlctrl`** — a CLI for humans and scripts.
 - **the MCP server** — usable by agents in any project, on any machine.
 
 The MCP becomes the primary cross-repo control surface; `homelab-admin`'s
@@ -43,11 +43,11 @@ The defining structural decision: **shared library crates with thin binary
 entrypoints that call them directly.** No binary invokes another; there is no
 `rust → shell → rust` subprocessing.
 
-- **`hlctl-core`** (library crate) — all foundational logic: inventory,
+- **`hlctrl-core`** (library crate) — all foundational logic: inventory,
   SSH execution (`SshRunner`), service discovery, compose-file reads, changelog,
   deploy-lock primitives. The single source of truth for shared behavior.
-- **`hlctl-compose`** (library crate) — parallel compose engine over
-  `hlctl-core`. SSH-first dispatch: runs
+- **`hlctrl-compose`** (library crate) — parallel compose engine over
+  `hlctrl-core`. SSH-first dispatch: runs
   `docker compose --progress json -f <remote-path> <op>` over `SshRunner` (no
   docker contexts, no bind mounts). Streams `RunEvent`s for live progress.
   Two-level concurrency: a global semaphore (across all nodes) + per-node
@@ -56,31 +56,31 @@ entrypoints that call them directly.** No binary invokes another; there is no
   no gating for `pull`/`rm`/`rmi`). Per-service deploy-lock acquired via SSH
   before each op. Image-staleness checker (`check` op). Modules: `event`,
   `model`, `dispatch`, `deps`, `discovery`, `filter`, `scheduler`, `checker`.
-- **`hlctl-tui`** (library crate) — ratatui TUI driven by the `RunEvent`
-  channel from `hlctl-compose`. Decoupled from the engine; the CLI wires them.
-- **`hlctl`** / **`hlctl-cli`** (binary crate, CLI) — thin: arg parsing →
-  `hlctl-core` / `hlctl-compose` / `hlctl-tui` calls. Compose surface covered
+- **`hlctrl-tui`** (library crate) — ratatui TUI driven by the `RunEvent`
+  channel from `hlctrl-compose`. Decoupled from the engine; the CLI wires them.
+- **`hlctrl`** / **`hlctrl-cli`** (binary crate, CLI) — thin: arg parsing →
+  `hlctrl-core` / `hlctrl-compose` / `hlctrl-tui` calls. Compose surface covered
   in §5.1.
-- **`hlctl-mcp`** (binary crate, MCP server) — thin: MCP protocol /
-  transport → the *same* `hlctl-core` calls.
-- **`hlctl-deploy`** (library + binary crate, CI deploy tool) — the CI-triggered
+- **`hlctrl-mcp`** (binary crate, MCP server) — thin: MCP protocol /
+  transport → the *same* `hlctrl-core` calls.
+- **`hlctrl-deploy`** (library + binary crate, CI deploy tool) — the CI-triggered
   deploy-on-push engine, absorbed from the legacy `homelab-deployer` project
   (see `docs/p3-deploy-migration-design.md`). Authors and rsyncs a project's
   compose file + `.env` to its node path, runs the initial deploy, and owns
   storage-backend (ZFS/btrfs/directory) and rollback logic. Built on
-  `hlctl-core` (SSH, git, the deploy-lock) and `hlctl-compose` (its scheduler
-  drives `hlctl-deploy`'s multi-project parallelism; `docker compose pull`/`up`
-  reuse `hlctl-compose::dispatch`).
+  `hlctrl-core` (SSH, git, the deploy-lock) and `hlctrl-compose` (its scheduler
+  drives `hlctrl-deploy`'s multi-project parallelism; `docker compose pull`/`up`
+  reuse `hlctrl-compose::dispatch`).
 
-All three binaries depend on `hlctl-core`; none depends on another. `hlctl-cli`
-and `hlctl-deploy` additionally depend on `hlctl-compose`; `hlctl-cli` alone
-also depends on `hlctl-tui`.
+All three binaries depend on `hlctrl-core`; none depends on another. `hlctrl-cli`
+and `hlctrl-deploy` additionally depend on `hlctrl-compose`; `hlctrl-cli` alone
+also depends on `hlctrl-tui`.
 
 **Why the MCP server and the CLI are separate binaries (not one with an
-`hlctl mcp` subcommand):** keeping the server its own entrypoint means it's
+`hlctrl mcp` subcommand):** keeping the server its own entrypoint means it's
 impossible to accidentally spin up an MCP server from the CLI tool. Separate
 entrypoints over a shared core — not one binary with a mode flag, and not one
-binary shelling out to the other. `hlctl-deploy` is a third binary for an
+binary shelling out to the other. `hlctrl-deploy` is a third binary for an
 unrelated reason: it's a one-shot CI job invoked by a deploy pipeline, not a
 long-running server or an interactive tool, so it was never a candidate for
 folding into either of the other two.
@@ -91,7 +91,7 @@ folding into either of the other two.
 
 Runs as a **Docker container on alpha** (the `control-plane`-role node) — a
 flat compose service like everything else, **not** a bare-host process. Own ZFS
-dataset `store/docker/data/homelab-ctl-mcp`; the deployment `compose.yaml` lives
+dataset `store/docker/data/homelab-ctrl-mcp`; the deployment `compose.yaml` lives
 on alpha's share (the deployed state), per the homelab model.
 
 - **Network:** internal-only HTTP/SSE, **never internet-exposed** — behind
@@ -101,8 +101,8 @@ on alpha's share (the deployed state), per the homelab model.
   would not stay unambiguous. No DNS or HAProxy work is needed: the existing
   `*.alpha.example.org` wildcard and its TLS cert already cover it, and
   HAProxy forwards unmatched hosts to alpha's Traefik.
-- **Packaging:** the `homelab-ctl` repo holds the source + `docker/mcp/Dockerfile`
-  (`docker/deploy/Dockerfile` builds the `hlctl-deploy` image); CI builds and
+- **Packaging:** the `homelab-ctrl` repo holds the source + `docker/mcp/Dockerfile`
+  (`docker/deploy/Dockerfile` builds the `hlctrl-deploy` image); CI builds and
   pushes both to the Gitea registry; alpha's compose pulls them.
 
 ### 3.1 How it reaches nodes — SSH-first, as `deployer`
@@ -110,7 +110,7 @@ on alpha's share (the deployed state), per the homelab model.
 The container uses **no docker contexts and no path-equivalent bind mounts**. It
 runs ops **on the node over SSH** — `ssh deployer@<node> 'docker compose -f <path>
 <op>'` — reading the compose file where it already lives on the node. This
-mirrors `hlctl-deploy`'s own SSH model (§3.3), needs no local copy of the file
+mirrors `hlctrl-deploy`'s own SSH model (§3.3), needs no local copy of the file
 (so no mounts), and lifecycle verbs (`restart`/`start`/`stop`) don't even need
 the file (they act by container name).
 
@@ -128,7 +128,7 @@ What the container holds (the standing credentials of §6.5):
   **webhook HMAC secret** (`HL_DATA_WEBHOOK_SECRET`) that authenticates
   incoming Gitea push notifications;
 - **policy:** the per-op `auth_policy`/`require_reason` table has built-in
-  defaults (`crates/hlctl-mcp/src/policy.rs`) but is operator-configurable via
+  defaults (`crates/hlctrl-mcp/src/policy.rs`) but is operator-configurable via
   a policy file (`HOMELAB_MCP_POLICY_FILE`), with global and per-project
   overrides; every write tool, including `homelab_compose` and
   `homelab_changelog_add`, resolves its gate through this policy engine. The
@@ -148,7 +148,7 @@ bounded by a 30s timeout so a stalled fetch can't wedge the read side.
 
 ### 3.2 Remote node identity — the `deployer` user
 
-homelab-ctl authenticates to nodes as a dedicated **`deployer` user**, in the
+homelab-ctrl authenticates to nodes as a dedicated **`deployer` user**, in the
 `docker` group on every node so `docker compose` needs no sudo. The account
 exists and is provisioned this way on all three nodes reached today (alpha,
 delta, charlie): a single shared key authenticates to each with working docker
@@ -166,31 +166,31 @@ not part of this codebase's runtime — so it is not covered further here.
   only runs `ssh deployer@<node> …` and lets ssh select the identity.
 - The key mounts as a container secret (the §6.5 standing credential).
 
-### 3.3 Relationship between `hlctl-deploy` and the operational tools
+### 3.3 Relationship between `hlctrl-deploy` and the operational tools
 
 Complementary, not overlapping — **producer and consumer** of the same compose
-file at the node path. `hlctl-deploy` is its own crate/binary in this
+file at the node path. `hlctrl-deploy` is its own crate/binary in this
 workspace (absorbed from the legacy `homelab-deployer` project — §2), so this
 is now a relationship between two sibling crates, not two separate repos:
 
-- **`hlctl-deploy` (producer)** — authors the compose file, rsyncs it to the
+- **`hlctrl-deploy` (producer)** — authors the compose file, rsyncs it to the
   node's path, runs the initial deploy. The "change the file / ship a new
   version" CI path.
-- **`hlctl-mcp` / `hlctl-cli` (consumer)** — reads that in-place file and runs
+- **`hlctrl-mcp` / `hlctrl-cli` (consumer)** — reads that in-place file and runs
   compose / lifecycle ops against it. The "operate / observe / log" path. It
   also **edits** files under the node's `docker_root` through the guarded file
   tools (`homelab_file_*`, see TOOLS.md and `file-management-design.md`): a
-  compose file a deploy owns is still authored by `hlctl-deploy`, but an
+  compose file a deploy owns is still authored by `hlctrl-deploy`, but an
   operator-managed config file — Traefik's file provider, homepage — is edited
   in place here.
 
-File changes flow through `hlctl-deploy`; image-refresh, lifecycle,
+File changes flow through `hlctrl-deploy`; image-refresh, lifecycle,
 observation, and changelog flow through the MCP/CLI. They share the
 `deployer` identity (§3.2) and coordinate via a lock mutex both sides acquire
 over the same SSH call: `<docker_root>/.deployer/locks/<project>.lock`, with
 structured `LockMeta` JSON (CI provenance, a per-acquire nonce, a TTL), a
 remote TTL watchdog that reclaims an orphaned lock without ever evicting a
-live holder, and a `hlctl-deploy clear-lock` command that validates a stranded
+live holder, and a `hlctrl-deploy clear-lock` command that validates a stranded
 lock's recorded CI run against the forge before clearing it.
 
 Building/deploying this container is itself changelog-worthy (new service +
@@ -203,23 +203,23 @@ expands agent operational reach over the homelab).
 | Layer | What | Mechanism |
 | --- | --- | --- |
 | Durable knowledge | architecture, conventions, deploy patterns | **kb-search** MCP (already global) |
-| Live operational reads | inventory, discovery, status | `homelab-ctl` MCP read tools |
-| Changelog writes | record homelab changes | `homelab-ctl` MCP changelog tool (git-backed) |
+| Live operational reads | inventory, discovery, status | `homelab-ctrl` MCP read tools |
+| Changelog writes | record homelab changes | `homelab-ctrl` MCP changelog tool (git-backed) |
 
 ---
 
 ## 5. Tool surface
 
 Full MCP verbs, args, and return shapes are in [`TOOLS.md`](TOOLS.md); this
-section covers the classification, auth tiers, and the `hlctl` CLI compose
+section covers the classification, auth tiers, and the `hlctrl` CLI compose
 surface.
 
-### 5.1 `hlctl compose` CLI
+### 5.1 `hlctrl compose` CLI
 
-The CLI binary exposes a `compose` subcommand backed by `hlctl-compose`:
+The CLI binary exposes a `compose` subcommand backed by `hlctrl-compose`:
 
 ```text
-hlctl compose <op> [<SERVICE> | --node <NODE> | --all-nodes]
+hlctrl compose <op> [<SERVICE> | --node <NODE> | --all-nodes]
               [--include <glob>]... [--exclude <glob>]...
               [--concurrency <N>] [--node-concurrency <N>]
               [--json | --no-tui]
@@ -369,7 +369,7 @@ node it meant to reach.
   `$HOME/.ssh/known_hosts`; in both release images that is `/root/.ssh`,
   which is **container-writable-layer state**. `SSH_KNOWN_HOSTS_FILE`
   overrides the path for the session pool, the standalone rsync transport,
-  and `hlctl-deploy setup-ssh` alike.
+  and `hlctrl-deploy setup-ssh` alike.
 - **What happens on container replacement.** A restart preserves the writable
   layer, so pins survive. A `compose up` that recreates the container, or any
   image pull, does **not** — without a mount, every node silently re-TOFUs on
@@ -378,7 +378,7 @@ node it meant to reach.
   `docker rm -v`, `compose down -v`, or a prune. **A durable deployment must
   bind-mount a host path (or a named volume) at `/root/.ssh`, or point
   `SSH_KNOWN_HOSTS_FILE` at a persistent path.**
-- ControlMaster sockets live under `/tmp/homelab-ctl-mux-<pid>`, not in
+- ControlMaster sockets live under `/tmp/homelab-ctrl-mux-<pid>`, not in
   `~/.ssh`, so that directory carries only `known_hosts` and the mounted key
   and is safe to mount wholesale.
 - **Recovery.** When re-establishing a store, carry existing pins over rather
@@ -395,7 +395,7 @@ node it meant to reach.
   frontmatter (`date`, `summary`, optional `nodes`/`tags`/`issues`), optional
   body. No monolithic `CHANGELOG.md`.
 - `changelog_add` validates and normalises the entry before writing (logic lives
-  in `hlctl-core`, shared by the CLI and the MCP), then **direct-pushes** it to
+  in `hlctrl-core`, shared by the CLI and the MCP), then **direct-pushes** it to
   the changelog branch (`HL_CHANGELOG_BRANCH`, default `master`) — append-only
   and git-tracked, so a bad entry is revertible rather than gate-reviewed. The
   changelog repo enforces correctness with a **server-side pre-receive hook**
@@ -445,21 +445,21 @@ node it meant to reach.
 
 ## 8. Build phasing
 
-1. **v1 (shipped)** — `hlctl-core` + the read tools + `changelog_list`/`_show`
+1. **v1 (shipped)** — `hlctrl-core` + the read tools + `changelog_list`/`_show`
    (base-auth only). Immediately useful cross-repo.
-2. **v2 (shipped)** — `hlctl-compose` parallel compose engine + `hlctl-tui`
-   ratatui TUI + `hlctl compose` CLI surface, plus the MCP write path: the
+2. **v2 (shipped)** — `hlctrl-compose` parallel compose engine + `hlctrl-tui`
+   ratatui TUI + `hlctrl compose` CLI surface, plus the MCP write path: the
    OTP-gated `homelab_compose` tool (bounded `operation` enum, per-op
    `auth_policy`, sliding window, `reason` auto-changelog) and the
    OTP-gated `homelab_changelog_add`. SSH-first dispatch, two-level
    concurrency, dep-ordered scheduling, per-service deploy-lock, image-staleness
    checker (`homelab_check`).
-3. **`hlctl-deploy` (shipped)** — the CI deploy-on-push engine, absorbed from
+3. **`hlctrl-deploy` (shipped)** — the CI deploy-on-push engine, absorbed from
    the legacy `homelab-deployer` project (§2, §3.3), built as its own image
    from `docker/deploy/Dockerfile`.
 
 The MCP server and CLI deploy as the **alpha container** (§3) — image built
-by CI to the Gitea registry, pulled by alpha's `compose.yaml`. `hlctl-deploy`
+by CI to the Gitea registry, pulled by alpha's `compose.yaml`. `hlctrl-deploy`
 ships as a separate CI-job image, invoked per deploy rather than run as a
 standing service.
 
@@ -467,12 +467,12 @@ standing service.
 
 ## 9. Decisions & rejected alternatives (log)
 
-Scoped to `homelab-ctl`. (Dev-host/transport decisions live in the `devbox` doc.)
+Scoped to `homelab-ctrl`. (Dev-host/transport decisions live in the `devbox` doc.)
 
 | Decision | Chosen | Rejected (why) |
 | --- | --- | --- |
-| Code structure | `hlctl-core` lib → `hlctl-compose` engine → `hlctl-tui` → `hlctl-cli` binary; separate `hlctl-mcp` and `hlctl-deploy` binaries | one binary w/ `hlctl mcp` subcommand (accidental server start); any binary shelling out to another (`rust→shell→rust`) |
-| Compose engine home | dedicated `hlctl-compose` crate (absorbed from the legacy `docker-compose-controller`) | in `hlctl-core` (would bloat the core shared by MCP); separate standalone binary (friction + IPC overhead) |
+| Code structure | `hlctrl-core` lib → `hlctrl-compose` engine → `hlctrl-tui` → `hlctrl-cli` binary; separate `hlctrl-mcp` and `hlctrl-deploy` binaries | one binary w/ `hlctrl mcp` subcommand (accidental server start); any binary shelling out to another (`rust→shell→rust`) |
+| Compose engine home | dedicated `hlctrl-compose` crate (absorbed from the legacy `docker-compose-controller`) | in `hlctrl-core` (would bloat the core shared by MCP); separate standalone binary (friction + IPC overhead) |
 | Compose dispatch | SSH-first: `docker compose --progress json -f <remote> <op>` over `SshRunner` | docker contexts + path-equivalence bind mounts (extra container config; reimplements what the deployer already does) |
 | Compose concurrency | two-level semaphores (global + per-node), always acquired global-then-node | single global cap (starves small-node runs); per-node only (no global bound) |
 | Compose dep ordering | forward graph for `up`/`restart`, reverse for `down`, no gating for `pull`/`rm`/`rmi` | no ordering (breaks start order); uniform direction (wrong for teardown) |
@@ -485,7 +485,7 @@ Scoped to `homelab-ctl`. (Dev-host/transport decisions live in the `devbox` doc.
 | Window shape | sliding (idle TTL) + absolute cap, both configurable | fixed window (interrupts legit chains); pure sliding (runs forever) |
 | Node connection | SSH-exec as the shared `deployer` user (no mounts, no contexts) | docker contexts + path-equivalence bind mounts |
 | Host-key policy | accept-new (TOFU) by default, `SSH_STRICT_HOST_CHECKING=true` to harden; trust store path overridable via `SSH_KNOWN_HOSTS_FILE` (§6.6) | strict-by-default (every new node needs an out-of-band pin before first contact); `StrictHostKeyChecking=no` (accepts changed keys — no MITM protection at all) |
-| Deployer integration | `hlctl-deploy` (producer) / `hlctl-mcp`+`hlctl-cli` (consumer) of the in-place file; shared `deployer` user + canonical `<docker_root>/.deployer/locks/<project>.lock` mutex (§3.3) | duplicate deploy paths; competing source-of-truth |
+| Deployer integration | `hlctrl-deploy` (producer) / `hlctrl-mcp`+`hlctrl-cli` (consumer) of the in-place file; shared `deployer` user + canonical `<docker_root>/.deployer/locks/<project>.lock` mutex (§3.3) | duplicate deploy paths; competing source-of-truth |
 
 ---
 
@@ -504,7 +504,7 @@ Scoped to `homelab-ctl`. (Dev-host/transport decisions live in the `devbox` doc.
 `homelab-admin` (shell `hl`, skills, `changes/`, `inventory/nodes.yaml`) is the
 predecessor. Migration plan (TBD, own doc):
 
-- **Inventory** (`nodes.yaml`) → consumed by `hlctl-core` (move or read in place).
+- **Inventory** (`nodes.yaml`) → consumed by `hlctrl-core` (move or read in place).
 - **Changelog** (`changes/`) → owned by the `changelog_*` tools; history
   preserved.
 - **Durable conventions** (TLS, ZFS, deploy patterns) → already belong in the

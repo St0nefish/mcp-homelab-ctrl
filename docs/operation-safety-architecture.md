@@ -2,7 +2,7 @@
 
 **Status:** Design. Extends `DESIGN.md`.
 
-Defines how `hlctl` exposes operations to an AI agent over MCP: the layering, the
+Defines how `hlctrl` exposes operations to an AI agent over MCP: the layering, the
 contract every operation declares, and the controls on command construction,
 secrets, and irreversible actions.
 
@@ -246,7 +246,7 @@ dataset has — needs no exception.
 
 - An **allow** entry admits the object it names *and every descendant of it, at
   any depth*. Allowing `fast/docker/data` admits
-  `fast/docker/data/hl-ctl/db/wal`.
+  `fast/docker/data/hl-ctrl/db/wal`.
 - A **block** entry refuses the object it names and every descendant.
 - **Any block covering the target denies it**, whatever allow entries also
   cover it and whatever shape either entry was written in. A block is not
@@ -275,7 +275,7 @@ entry matches — differs:
 | `Enumerate`, `Read` | Permitted |
 | `Snapshot`, `Mutate`, `Destroy` | Refused |
 
-The asymmetry is deliberate. Enumeration surfaces (`hlctl storage`,
+The asymmetry is deliberate. Enumeration surfaces (`hlctrl storage`,
 `homelab_dataset_list`) exist to answer *what is out there* across the whole
 fleet, including datasets nobody has written a rule about; default-deny reads
 would make them report an empty fleet until every dataset had been enumerated
@@ -374,7 +374,7 @@ deserialise as an ordinary unknown field, `fs_rules` would default to empty,
 and the subtree the operator meant to hide would be enumerated normally —
 `deny_unknown_fields` one level too shallow to catch it.
 
-A `hlctl-deploy` run does not read the inventory; its allow-list is derived
+A `hlctrl-deploy` run does not read the inventory; its allow-list is derived
 from the storage its own `deploy.json` declares — dataset names and their
 mountpoints, btrfs subvolume paths, and directory paths, each as a **literal**
 entry. That declaration is already the statement of what the project owns, so
@@ -491,7 +491,7 @@ that reports nothing.
 
 | Prefix | Taken by | Lifetime |
 |---|---|---|
-| `deploy-`\* | `hlctl-deploy`, before a deployment mutates a project's storage | Long-lived rollback anchor; never reaped by `fs-dredge` |
+| `deploy-`\* | `hlctrl-deploy`, before a deployment mutates a project's storage | Long-lived rollback anchor; never reaped by `fs-dredge` |
 | `pre-` | Any snapshot-gated mutating operation, before it runs | Ephemeral; reaped by `fs-dredge` per `dredge:ttl` (§5) |
 
 \* The literal prefix is per-project configurable (`deploy.json`'s
@@ -502,7 +502,7 @@ They stay separate because they answer different questions, and unifying them
 would break the consumer of whichever one moved. Having deploy adopt `pre-`
 would let dredge's TTL reap deploy's rollback points. A prefix-independent
 reap rule would render deploy's foreign-prefix rollback guard
-(`rollback_foreign_prefix_*` in `crates/hlctl-core/src/fs/zfs.rs`) inert,
+(`rollback_foreign_prefix_*` in `crates/hlctrl-core/src/fs/zfs.rs`) inert,
 since that guard's job is refusing to roll back to, or destroy, a snapshot
 outside the project's own configured prefix. Kept apart, each prefix satisfies
 exactly the contract its one consumer needs.
@@ -514,14 +514,14 @@ carrying the same slug on the same dataset would otherwise collide. Only the
 `pre-` prefix is load-bearing for dredge, which anchors its allow-list on it;
 the rest of the name is ours.
 
-**What hlctl emits is narrower than what it accepts.** A snapshot on a managed
+**What hlctrl emits is narrower than what it accepts.** A snapshot on a managed
 dataset may have been created by anything — `zfs-auto-snapshot`, an operator at
 a shell, a replication tool — so the accepted set is the set the backends
 themselves permit: exactly the characters a dataset component may hold
 (`[A-Za-z0-9_.:-]` plus space, no leading `-`), with `.` and `..` refused as
 whole names because a btrfs id renders as `<subvolume>/.snapshots/<name>` and
 those two would name the wrong object. Any narrower set is not a clean
-rejection at the boundary: a name hlctl refuses but the backend produced makes
+rejection at the boundary: a name hlctrl refuses but the backend produced makes
 an enumeration of its owner hard-fail, and leaves a retention pass re-selecting
 the same unparseable row as "oldest" on every run.
 
@@ -576,8 +576,8 @@ the requirements translate to Ansible or to a NixOS module.
 
 - **Node-global filesystem locking.** The deploy lock is per-project. Snapshot
   operations are node-global, mitigated today by per-node concurrency of 1 —
-  which covers a single scheduler and does not serialize `hlctl-mcp` against
-  `hlctl-deploy`.
+  which covers a single scheduler and does not serialize `hlctrl-mcp` against
+  `hlctrl-deploy`.
 - **CI gating for destructive code.** `ci-pass` compile-checks integration tests
   without executing them; the VM suite runs post-merge and auto-merge lands the
   owner's PRs on green. Destructive filesystem code would reach `master` having
@@ -592,10 +592,10 @@ Normative above; current state here.
 | Item | Status |
 |---|---|
 | `RemoteCmd` builder | Done. §3's mandatory-builder signature is enforced: all three `SshRunner` methods take a `&RemoteCmd`, so a `format!`-built string does not compile, and every call site in the workspace is converted. `operand()` rejects a leading `-`. The one unquoted path is `operator_script()`, used once, for the operator-authored `healthcheck.command`. Emitting `--` before operands on the *existing* command shapes is still outstanding: it changes emitted command strings, which the byte-for-byte golden tests deliberately pin. |
-| Path guard | Done. `hlctl_core::fs::guard` implements §8 in full: default-deny for mutations, inheriting allow entries, block entries that override by specificity, the two hardcoded blocks, component-wise matching, and per-operation denial semantics. Pure — no I/O, no async. Entries come from `nodes.yaml`'s `fs_rules:` block and, for a deploy run, from the storage its `deploy.json` declares. The `homelab_file_*` tools evaluate every path through it, after resolving the path on the node so a symlink is judged by its target, and with a containment check against `docker_root` on top — the guard's own fallthrough allows unmatched *reads*, so confinement of reads cannot be left to it alone. |
+| Path guard | Done. `hlctrl_core::fs::guard` implements §8 in full: default-deny for mutations, inheriting allow entries, block entries that override by specificity, the two hardcoded blocks, component-wise matching, and per-operation denial semantics. Pure — no I/O, no async. Entries come from `nodes.yaml`'s `fs_rules:` block and, for a deploy run, from the storage its `deploy.json` declares. The `homelab_file_*` tools evaluate every path through it, after resolving the path on the node so a symlink is judged by its target, and with a containment check against `docker_root` on top — the guard's own fallthrough allows unmatched *reads*, so confinement of reads cannot be left to it alone. |
 | Path-guard enforcement | Done in both backends. `ZfsManager` and `BtrfsManager` evaluate every mutating path before the first command is emitted, including the config-supplied dataset name and mountpoint that reach `zfs create` and `chown`; enumeration reads go through `PathGuard::enumeration`, which hides denied entries and reports the count. |
 | `SnapshotId` | Done. Opaque newtype, backend-tagged, no `Deref`/`AsRef`/`Deserialize`. `parse` is the only constructor and takes a `&PathGuard`; `token_for` is the only route to the raw string and takes the guard plus the operation about to run. |
-| Pre-operation snapshots | Partial. `hlctl-deploy`'s deployment path takes a snapshot before mutating a project's storage (`deployment.rs`, "Create filesystem snapshots" step), skips it when the backend has no snapshot capability (`supports_snapshots()` false — the directory backend, or a `zfs: false` node), and propagates a snapshot failure as a hard error via `?`, matching §5's fail-closed contract. The general case has tooling but no callers: `fs::preop` provides `PreOpSnapshotter::capture`, which takes a `pre-<slug>-<timestamp>` snapshot through the existing backend surface, distinguishes "skipped, no snapshot capability" from "attempted and failed" in its return type (`PreOpSnapshot::Skipped` vs an `Err`), and reports a missing `dredge:ttl` through `FsObserver` without failing. `hlctl-compose` is still not wired to it. The `homelab_file_*` write tools **are**: `files::snapshot::capture_pre_write` takes the `pre-` snapshot before every file write, and it needs no `deploy.json`, because the backends resolve the owning volume from the path itself — `ZfsExtras::resolve_volume_for_path` (longest mountpoint prefix, matched component-wise) and `BtrfsExtras::subvolume_show`. Two managers are built per call: an enumeration-only one to resolve the volume, then one configured with exactly that volume, both carrying the node's own `PathGuard`. A node with no snapshot-capable backend, or a ZFS path no dataset mountpoint owns, reports `"snapshot": null` — there is genuinely nothing to snapshot. An **attempted and failed** snapshot is an error and the write does not proceed, per §5. `RecoveryProof` does not exist as a type, and `fs-dredge` itself lives in a separate repo. |
+| Pre-operation snapshots | Partial. `hlctrl-deploy`'s deployment path takes a snapshot before mutating a project's storage (`deployment.rs`, "Create filesystem snapshots" step), skips it when the backend has no snapshot capability (`supports_snapshots()` false — the directory backend, or a `zfs: false` node), and propagates a snapshot failure as a hard error via `?`, matching §5's fail-closed contract. The general case has tooling but no callers: `fs::preop` provides `PreOpSnapshotter::capture`, which takes a `pre-<slug>-<timestamp>` snapshot through the existing backend surface, distinguishes "skipped, no snapshot capability" from "attempted and failed" in its return type (`PreOpSnapshot::Skipped` vs an `Err`), and reports a missing `dredge:ttl` through `FsObserver` without failing. `hlctrl-compose` is still not wired to it. The `homelab_file_*` write tools **are**: `files::snapshot::capture_pre_write` takes the `pre-` snapshot before every file write, and it needs no `deploy.json`, because the backends resolve the owning volume from the path itself — `ZfsExtras::resolve_volume_for_path` (longest mountpoint prefix, matched component-wise) and `BtrfsExtras::subvolume_show`. Two managers are built per call: an enumeration-only one to resolve the volume, then one configured with exactly that volume, both carrying the node's own `PathGuard`. A node with no snapshot-capable backend, or a ZFS path no dataset mountpoint owns, reports `"snapshot": null` — there is genuinely nothing to snapshot. An **attempted and failed** snapshot is an error and the write does not proceed, per §5. `RecoveryProof` does not exist as a type, and `fs-dredge` itself lives in a separate repo. |
 | Filesystem trait family | Done. `FsBase` / `FsSnapshots` / `ZfsExtras` / `BtrfsExtras`, object-safe, with `FsObserver` as the narration seam so library code never prints to stdout. |
 | Enumeration backends | Done for both. `zfs_extras` and `btrfs_extras` implement pools, datasets, subvolumes, snapshots, properties and path→volume resolution over the native commands in §9.1. The gaps in §9.2 — btrfs qgroup accounting, btrfs mount enumeration, ZFS-only depth and pool arguments — are the stated boundaries, not missing work. |
 | Operation catalogue | Not implemented. Tools are hand-written; `homelab_compose` already resolves `service` through discovery and takes `operation` as an enum. |

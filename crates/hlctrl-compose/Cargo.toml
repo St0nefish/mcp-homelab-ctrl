@@ -1,0 +1,30 @@
+[package]
+name        = "hlctrl-compose"
+version     = "0.2.0"
+edition     = "2024"
+description = "Dependency-aware parallel docker-compose scheduler for homelab-ctrl"
+license     = "MIT OR Apache-2.0"
+publish     = ["gitea"]
+
+[dependencies]
+hlctrl-core    = { path = "../hlctrl-core", version = "0.2.0", registry = "gitea" }
+tokio         = { workspace = true }
+serde         = { workspace = true }
+serde_json    = { workspace = true }
+serde_yaml_ng = { workspace = true }
+glob          = { workspace = true }
+futures       = { workspace = true }
+chrono        = { workspace = true }
+async-trait   = { workspace = true }
+tracing       = { workspace = true }
+
+[dev-dependencies]
+hlctrl-test-harness = { path = "../hlctrl-test-harness" }
+tempfile   = { workspace = true }
+tokio      = { workspace = true, features = ["rt-multi-thread", "macros"] }
+serial_test = "3"
+base64     = "0.22"
+
+[[test]]
+name = "integration"
+path = "tests/integration/main.rs"

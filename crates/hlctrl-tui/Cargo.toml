@@ -1,0 +1,14 @@
+[package]
+name        = "hlctrl-tui"
+version     = "0.2.0"
+edition     = "2024"
+description = "Terminal UI for homelab-ctrl: real-time deploy and service status dashboard"
+license     = "MIT OR Apache-2.0"
+publish     = ["gitea"]
+
+[dependencies]
+hlctrl-compose = { path = "../hlctrl-compose", version = "0.2.0", registry = "gitea" }
+ratatui       = { workspace = true }
+crossterm     = { workspace = true }
+tokio         = { workspace = true }
+futures       = { workspace = true }

@@ -1,11 +1,11 @@
-# hlctl-mcp container image.
+# hlctrl-mcp container image.
 #
 # Runtime environment variables:
 #   HOMELAB_MCP_TOKEN           Bearer token required on every request (unset → loopback-only, no auth)
 #   MCP_BIND                    Override bind address (default: 0.0.0.0:8080 if token set, else 127.0.0.1:8080)
 #   HL_DATA_REPO                Filesystem PATH to an existing homelab-admin working tree
 #                               (default: $HOME/homelab-admin).  NOT a URL: nothing in
-#                               hlctl clones it.  The clone must be created and mounted
+#                               hlctrl clones it.  The clone must be created and mounted
 #                               by the operator before first start; the Gitea webhook
 #                               only runs `git pull --ff-only` on an existing checkout.
 #   HL_SSH_USER                 SSH user for node operations (default: deployer)
@@ -39,7 +39,7 @@ FROM rust:1.98.0-alpine3.21 AS builder
 
 # `make` is required by tikv-jemalloc-sys, which builds jemalloc from C source
 # via an autotools makefile and panics with "failed to execute command: No such
-# file or directory" without it.  It arrives transitively: hlctl-core depends on
+# file or directory" without it.  It arrives transitively: hlctrl-core depends on
 # rumdl (changelog markdown auto-fix), and rumdl declares tikv-jemallocator as a
 # non-optional, target-gated dependency for every non-msvc, non-wasm target.
 #
@@ -65,71 +65,71 @@ WORKDIR /build
 # Copy workspace manifests and per-crate Cargo.toml files so Cargo can resolve
 # the full dependency graph. Stub out every workspace member's source so
 # `cargo build` can compile all external crates without the real source.
-# hlctl-mcp depends on hlctl-core and hlctl-compose; all other members are
+# hlctrl-mcp depends on hlctrl-core and hlctrl-compose; all other members are
 # stubbed too so the workspace resolver doesn't fail.
 COPY Cargo.toml Cargo.lock ./
 # Defines the `gitea` registry referenced by the intra-workspace deps'
 # `registry = "gitea"`. Needed only to PARSE the manifests — path deps build
 # from the local path, so no registry network access or token is required here.
 COPY .cargo/config.toml .cargo/config.toml
-COPY crates/hlctl-core/Cargo.toml    crates/hlctl-core/Cargo.toml
-COPY crates/hlctl-compose/Cargo.toml crates/hlctl-compose/Cargo.toml
-COPY crates/hlctl-deploy/Cargo.toml  crates/hlctl-deploy/Cargo.toml
-COPY crates/hlctl-cli/Cargo.toml     crates/hlctl-cli/Cargo.toml
-COPY crates/hlctl-mcp/Cargo.toml     crates/hlctl-mcp/Cargo.toml
-COPY crates/hlctl-tui/Cargo.toml     crates/hlctl-tui/Cargo.toml
+COPY crates/hlctrl-core/Cargo.toml    crates/hlctrl-core/Cargo.toml
+COPY crates/hlctrl-compose/Cargo.toml crates/hlctrl-compose/Cargo.toml
+COPY crates/hlctrl-deploy/Cargo.toml  crates/hlctrl-deploy/Cargo.toml
+COPY crates/hlctrl-cli/Cargo.toml     crates/hlctrl-cli/Cargo.toml
+COPY crates/hlctrl-mcp/Cargo.toml     crates/hlctrl-mcp/Cargo.toml
+COPY crates/hlctrl-tui/Cargo.toml     crates/hlctrl-tui/Cargo.toml
 # Dev-only harness crate: a workspace member, so its manifest must be present
 # for the workspace to resolve, even though it is never built for the release
 # binary (it is a dev-dependency only).
-COPY crates/hlctl-test-harness/Cargo.toml crates/hlctl-test-harness/Cargo.toml
+COPY crates/hlctrl-test-harness/Cargo.toml crates/hlctrl-test-harness/Cargo.toml
 
 # Stub sources: lib crates need lib.rs; binary crates need main.rs; the deploy
 # crate has both a lib and a [[bin]], so both stubs are required.
-# hlctl-mcp is a pure binary crate (only main.rs, no lib.rs, no build.rs).
+# hlctrl-mcp is a pure binary crate (only main.rs, no lib.rs, no build.rs).
 RUN mkdir -p \
-        crates/hlctl-core/src \
-        crates/hlctl-compose/src \
-        crates/hlctl-deploy/src/bin \
-        crates/hlctl-cli/src \
-        crates/hlctl-mcp/src \
-        crates/hlctl-tui/src \
-        crates/hlctl-test-harness/src && \
-    echo 'pub fn _stub() {}' > crates/hlctl-core/src/lib.rs && \
-    echo 'pub fn _stub() {}' > crates/hlctl-compose/src/lib.rs && \
-    echo 'pub fn _stub() {}' > crates/hlctl-deploy/src/lib.rs && \
-    echo 'fn main() {}' > crates/hlctl-deploy/src/bin/hlctl_deploy.rs && \
-    echo 'fn main() {}' > crates/hlctl-cli/src/main.rs && \
-    echo 'fn main() {}' > crates/hlctl-mcp/src/main.rs && \
-    echo 'pub fn _stub() {}' > crates/hlctl-tui/src/lib.rs && \
-    echo 'pub fn _stub() {}' > crates/hlctl-test-harness/src/lib.rs
+        crates/hlctrl-core/src \
+        crates/hlctrl-compose/src \
+        crates/hlctrl-deploy/src/bin \
+        crates/hlctrl-cli/src \
+        crates/hlctrl-mcp/src \
+        crates/hlctrl-tui/src \
+        crates/hlctrl-test-harness/src && \
+    echo 'pub fn _stub() {}' > crates/hlctrl-core/src/lib.rs && \
+    echo 'pub fn _stub() {}' > crates/hlctrl-compose/src/lib.rs && \
+    echo 'pub fn _stub() {}' > crates/hlctrl-deploy/src/lib.rs && \
+    echo 'fn main() {}' > crates/hlctrl-deploy/src/bin/hlctrl_deploy.rs && \
+    echo 'fn main() {}' > crates/hlctrl-cli/src/main.rs && \
+    echo 'fn main() {}' > crates/hlctrl-mcp/src/main.rs && \
+    echo 'pub fn _stub() {}' > crates/hlctrl-tui/src/lib.rs && \
+    echo 'pub fn _stub() {}' > crates/hlctrl-test-harness/src/lib.rs
 
-# Also stub build.rs for hlctl-deploy so the dep build doesn't fail trying to
+# Also stub build.rs for hlctrl-deploy so the dep build doesn't fail trying to
 # run the real build script (which calls `git rev-parse`).
-RUN echo 'fn main() {}' > crates/hlctl-deploy/build.rs
+RUN echo 'fn main() {}' > crates/hlctrl-deploy/build.rs
 
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,id=hlctl-mcp-target,target=/build/target \
-    cargo build --release -p hlctl-mcp && \
-    rm -rf crates/*/src crates/hlctl-deploy/build.rs
+    --mount=type=cache,id=hlctrl-mcp-target,target=/build/target \
+    cargo build --release -p hlctrl-mcp && \
+    rm -rf crates/*/src crates/hlctrl-deploy/build.rs
 
 # --- Real build ---
 # Inject the git SHA so it can be embedded or surfaced in version/status output.
 # This ARG must be declared before the COPY/touch steps that trigger a rebuild
 # when source changes.
-ARG HLCTL_MCP_GIT_SHA=unknown
-ENV HLCTL_MCP_GIT_SHA=${HLCTL_MCP_GIT_SHA}
+ARG HLCTRL_MCP_GIT_SHA=unknown
+ENV HLCTRL_MCP_GIT_SHA=${HLCTRL_MCP_GIT_SHA}
 
 COPY crates/ crates/
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,id=hlctl-mcp-target,target=/build/target \
-    touch crates/hlctl-core/src/lib.rs \
-          crates/hlctl-compose/src/lib.rs \
-          crates/hlctl-deploy/src/lib.rs \
-          crates/hlctl-deploy/src/bin/hlctl_deploy.rs \
-          crates/hlctl-deploy/build.rs \
-          crates/hlctl-mcp/src/main.rs && \
-    cargo build --release -p hlctl-mcp && \
-    cp target/release/hlctl-mcp /usr/local/bin/hlctl-mcp
+    --mount=type=cache,id=hlctrl-mcp-target,target=/build/target \
+    touch crates/hlctrl-core/src/lib.rs \
+          crates/hlctrl-compose/src/lib.rs \
+          crates/hlctrl-deploy/src/lib.rs \
+          crates/hlctrl-deploy/src/bin/hlctrl_deploy.rs \
+          crates/hlctrl-deploy/build.rs \
+          crates/hlctrl-mcp/src/main.rs && \
+    cargo build --release -p hlctrl-mcp && \
+    cp target/release/hlctrl-mcp /usr/local/bin/hlctrl-mcp
 
 # --- Runtime: minimal Alpine image ---
 # Floating tag: alpine:3.21 picks up patch updates on each build (intentional —
@@ -143,19 +143,19 @@ FROM alpine:3.21
 # See infra-tracker#33.
 RUN rm -f /var/run && mkdir -p /var/run && chmod 755 /var/run
 
-# Runtime package set — intentionally leaner than hlctl-deploy:
-#   openssh-client  — hlctl-mcp SSHes to nodes to run docker compose ops
+# Runtime package set — intentionally leaner than hlctrl-deploy:
+#   openssh-client  — hlctrl-mcp SSHes to nodes to run docker compose ops
 #   git             — local homelab-admin clone + webhook-triggered `git pull`
 #   git-crypt       — homelab-admin may be git-crypt'd (data repo)
 #   ca-certificates — TLS verification for Gitea API calls and webhook HTTPS
 #   curl            — healthcheck probes and debug
 #
-# Omitted vs. hlctl-deploy:
+# Omitted vs. hlctrl-deploy:
 #   rsync           — deploy-push only; mcp has no file-transfer path
 #   docker-cli      — all compose ops are executed on remote nodes over SSH via
 #                     SshRunner; no local docker socket is ever accessed.
-#                     Verified in crates/hlctl-mcp/src/main.rs and
-#                     crates/hlctl-compose/src/ — no std::process::Command
+#                     Verified in crates/hlctrl-mcp/src/main.rs and
+#                     crates/hlctrl-compose/src/ — no std::process::Command
 #                     shells out to docker locally.
 RUN apk add --no-cache \
     openssh-client \
@@ -180,15 +180,15 @@ RUN mkdir -p /root/.ssh && chmod 700 /root/.ssh
 # known_hosts (and the mounted key) only.  See DESIGN.md §6.6.
 VOLUME ["/root/.ssh"]
 
-COPY --from=builder /usr/local/bin/hlctl-mcp /usr/local/bin/hlctl-mcp
+COPY --from=builder /usr/local/bin/hlctrl-mcp /usr/local/bin/hlctrl-mcp
 
 WORKDIR /workspace
 
 # Re-expose the build-time SHA as a runtime env var so the binary can surface
 # it in version/status output without re-reading the binary.
-ARG HLCTL_MCP_GIT_SHA=unknown
-ENV HLCTL_MCP_GIT_SHA=${HLCTL_MCP_GIT_SHA}
+ARG HLCTRL_MCP_GIT_SHA=unknown
+ENV HLCTRL_MCP_GIT_SHA=${HLCTRL_MCP_GIT_SHA}
 
 EXPOSE 8080
 
-ENTRYPOINT ["hlctl-mcp"]
+ENTRYPOINT ["hlctrl-mcp"]

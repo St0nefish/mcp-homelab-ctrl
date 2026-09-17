@@ -112,10 +112,10 @@ export VM_GUEST_PORT
 export VM_GUEST_USER
 export VM_GUEST_SSH_KEY="${KEYS_DIR}/id_ed25519"
 
-info "Running hlctl-deploy integration tests..."
+info "Running hlctrl-deploy integration tests..."
 cd "${WORKSPACE_ROOT}"
 
-TEST_CMD="cargo test -p hlctl-deploy --test integration -- --ignored --test-threads=1 --nocapture"
+TEST_CMD="cargo test -p hlctrl-deploy --test integration -- --ignored --test-threads=1 --nocapture"
 if [[ -n "${TEST_PATTERN}" ]]; then
   TEST_CMD="${TEST_CMD} ${TEST_PATTERN}"
 fi

@@ -1,0 +1,247 @@
+//! Wire-format snapshot tests for `hlctrl-core` response types.
+//!
+//! These tests lock the JSON serialisation of the public model types so that
+//! accidental field renames, skip_serializing_if changes, or serde-attribute
+//! drift are caught immediately.  All construction is pure — no SSH, no IO.
+
+use hlctrl_core::types::{
+    ChangelogAddResult, ChangelogEntrySummary, ChangelogListResult, ComposeReadResult,
+    ContainerInfo, LogsResult, NodeInfo, NodeStatus, NodesResult, ServiceMatch, StatusResult,
+    WhichResult,
+};
+
+// ---------------------------------------------------------------------------
+// 1. WhichResult — two matches: one with compose path, one without
+// ---------------------------------------------------------------------------
+
+#[test]
+fn which_result() {
+    let resp = WhichResult {
+        query: "jellyfin".to_string(),
+        matches: vec![
+            ServiceMatch {
+                service: "jellyfin".to_string(),
+                node: "charlie".to_string(),
+                container: "jellyfin".to_string(),
+                state: "running".to_string(),
+                status: "Up 3 days (healthy)".to_string(),
+                image: "jellyfin/jellyfin:latest".to_string(),
+                compose_path: "/docker/jellyfin/docker-compose.yml".to_string(),
+                ports: vec!["8096/tcp".to_string()],
+            },
+            ServiceMatch {
+                service: "jellyfin-test".to_string(),
+                node: "daedalus".to_string(),
+                container: "jellyfin-test".to_string(),
+                state: "exited".to_string(),
+                status: "Exited (1) 2 hours ago".to_string(),
+                image: "jellyfin/jellyfin:10.9".to_string(),
+                compose_path: String::new(),
+                ports: vec![],
+            },
+        ],
+    };
+
+    insta::assert_json_snapshot!("which_result", resp);
+}
+
+// ---------------------------------------------------------------------------
+// 2. StatusResult — one reachable node, one unreachable
+// ---------------------------------------------------------------------------
+
+#[test]
+fn status_result() {
+    let resp = StatusResult {
+        nodes: vec![
+            NodeStatus {
+                node: "charlie".to_string(),
+                reachable: true,
+                containers: Some(vec![
+                    ContainerInfo {
+                        name: "jellyfin".to_string(),
+                        image: "jellyfin/jellyfin:latest".to_string(),
+                        state: "running".to_string(),
+                        status: "Up 3 days (healthy)".to_string(),
+                        ports: vec!["8096/tcp".to_string()],
+                    },
+                    ContainerInfo {
+                        name: "traefik".to_string(),
+                        image: "traefik:v3".to_string(),
+                        state: "running".to_string(),
+                        status: "Up 5 days".to_string(),
+                        ports: vec![],
+                    },
+                ]),
+                error: None,
+            },
+            NodeStatus {
+                node: "offline-node".to_string(),
+                reachable: false,
+                containers: None,
+                error: Some("ssh: connect timeout".to_string()),
+            },
+        ],
+    };
+
+    insta::assert_json_snapshot!("status_result", resp);
+}
+
+// ---------------------------------------------------------------------------
+// 3. NodesResult — two nodes: one full, one minimal
+// ---------------------------------------------------------------------------
+
+#[test]
+fn nodes_result() {
+    let resp = NodesResult {
+        nodes: vec![
+            NodeInfo {
+                name: "charlie".to_string(),
+                context: Some("charlie".to_string()),
+                ssh_host: "charlie.lan".to_string(),
+                ssh_user: "deploy".to_string(),
+                ssh_aliases: vec!["10.0.0.10".to_string()],
+                docker_root: Some("/fast/docker".to_string()),
+                zfs: true,
+                filesystem: None,
+                roles: vec!["media".to_string(), "storage".to_string()],
+                enabled: true,
+                fs_rules: None,
+            },
+            NodeInfo {
+                name: "gateway".to_string(),
+                context: None,
+                ssh_host: "gateway.lan".to_string(),
+                ssh_user: "admin".to_string(),
+                ssh_aliases: vec![],
+                docker_root: None,
+                zfs: false,
+                filesystem: None,
+                roles: vec!["firewall".to_string()],
+                enabled: true,
+                fs_rules: None,
+            },
+        ],
+    };
+
+    insta::assert_json_snapshot!("nodes_result", resp);
+}
+
+// ---------------------------------------------------------------------------
+// 4. LogsResult
+// ---------------------------------------------------------------------------
+
+#[test]
+fn logs_result() {
+    let resp = LogsResult {
+        service: "jellyfin".to_string(),
+        node: "charlie".to_string(),
+        lines: vec![
+            "[2026-06-02 12:00:01] INFO  Server started on port 8096".to_string(),
+            "[2026-06-02 12:00:02] INFO  Library scan complete".to_string(),
+            "[2026-06-02 12:00:03] WARN  Metadata fetch timed out for item 42".to_string(),
+        ],
+    };
+
+    insta::assert_json_snapshot!("logs_result", resp);
+}
+
+// ---------------------------------------------------------------------------
+// 5. ComposeReadResult — targeted (target: Some)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn compose_read_targeted() {
+    let resp = ComposeReadResult {
+        service: "daedalus".to_string(),
+        node: "charlie".to_string(),
+        path: "/docker/daedalus/docker-compose.yml".to_string(),
+        target: Some("service:daedalus".to_string()),
+        content: "  image: ghcr.io/example/daedalus:latest\n  restart: unless-stopped\n"
+            .to_string(),
+    };
+
+    insta::assert_json_snapshot!("compose_read_targeted", resp);
+}
+
+// ---------------------------------------------------------------------------
+// 6. ComposeReadResult — whole file (target: None)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn compose_read_whole() {
+    let resp = ComposeReadResult {
+        service: "daedalus".to_string(),
+        node: "charlie".to_string(),
+        path: "/docker/daedalus/docker-compose.yml".to_string(),
+        target: None,
+        content: "services:\n  daedalus:\n    image: ghcr.io/example/daedalus:latest\n".to_string(),
+    };
+
+    insta::assert_json_snapshot!("compose_read_whole", resp);
+}
+
+// ---------------------------------------------------------------------------
+// 7. ChangelogListResult — two entries
+// ---------------------------------------------------------------------------
+
+#[test]
+fn changelog_list() {
+    let resp = ChangelogListResult {
+        count: 2,
+        entries: vec![
+            ChangelogEntrySummary {
+                file: "changes/2026-05-30-jellyfin-upgrade.md".to_string(),
+                date: "2026-05-30".to_string(),
+                summary: "Upgraded Jellyfin to 10.9".to_string(),
+                nodes: vec!["charlie".to_string()],
+                tags: vec!["jellyfin".to_string(), "upgrade".to_string()],
+                issues: vec![42, 43],
+            },
+            ChangelogEntrySummary {
+                file: "changes/2026-06-01-traefik-config.md".to_string(),
+                date: "2026-06-01".to_string(),
+                summary: "Tweaked Traefik TLS config".to_string(),
+                nodes: vec![],
+                tags: vec![],
+                issues: vec![],
+            },
+        ],
+    };
+
+    insta::assert_json_snapshot!("changelog_list", resp);
+}
+
+// ---------------------------------------------------------------------------
+// 8. ChangelogAddResult — write-only v1
+// ---------------------------------------------------------------------------
+
+#[test]
+fn changelog_add() {
+    let resp = ChangelogAddResult {
+        file: "changes/2026-06-02-153000-traefik-tls.md".to_string(),
+        landed: false,
+        via: "write-only".to_string(),
+        pr_number: None,
+        url: None,
+        rules_applied: Vec::new(),
+    };
+
+    insta::assert_json_snapshot!("changelog_add", resp);
+}
+
+// An entry whose body was normalised on the way in. `rules_applied` is omitted
+// entirely when empty (above), so adding it is wire-compatible for existing
+// clients; this pins the shape when it is present.
+#[test]
+fn changelog_add_with_fixes() {
+    let resp = ChangelogAddResult {
+        file: "changes/2026-06-02-153000-traefik-tls.md".to_string(),
+        landed: true,
+        via: "push".to_string(),
+        pr_number: None,
+        url: None,
+        rules_applied: vec!["MD009".to_string(), "MD032".to_string()],
+    };
+
+    insta::assert_json_snapshot!("changelog_add_with_fixes", resp);
+}

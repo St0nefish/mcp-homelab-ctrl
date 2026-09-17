@@ -28,7 +28,7 @@ In scope: any file under a node's `docker_root` that the path guard admits.
 
 Out of scope:
 
-- **Services deployed by `hlctl-deploy` from git.** An on-node edit to one is
+- **Services deployed by `hlctrl-deploy` from git.** An on-node edit to one is
   overwritten by the next deploy. Nothing detects or guards this.
 - Anything outside `docker_root`.
 
@@ -206,7 +206,7 @@ truncated file, and a file watcher such as Traefik's file provider can observe a
 partial file. This is accepted — the files are small, most changes take effect
 only after a compose operation, and the pre-edit snapshot is the recovery path.
 If it proves to be a problem, the alternative is a staging workspace outside the
-service datasets (for example in hlctl-mcp's own dataset, so staged copies are
+service datasets (for example in hlctrl-mcp's own dataset, so staged copies are
 never snapshotted with the service): an `edit_start` copies the file there and
 records its owner and mode, edits happen in the copy, and an `edit_apply` moves it
 back atomically with the recorded attributes.
@@ -220,7 +220,7 @@ the required entries to `filesystem-privileges.md`.
 ## 6. Secret resolution — the resolver tunnel
 
 Resolving `op://` references and fetching OTP codes both require the operator's
-1Password session, which exists only on their workstation. hlctl-mcp reaches it
+1Password session, which exists only on their workstation. hlctrl-mcp reaches it
 through a reverse tunnel the client opens, into `secrets-agent` on that
 workstation.
 
@@ -231,10 +231,10 @@ workstation.
 2. The agent runs the connect skill from the `homelab` Claude Code plugin, which
    runs `secret expose`: it starts the local `secrets-agent` helper if needed,
    then opens
-   `ssh -N -R /run/hlctl/resolvers/<token>.sock:<secrets-agentd socket> resolver@<mcp-host>`.
-3. hlctl-mcp dials the forwarded socket with the `secrets_agent` client library
+   `ssh -N -R /run/hlctrl/resolvers/<token>.sock:<secrets-agentd socket> resolver@<mcp-host>`.
+3. hlctrl-mcp dials the forwarded socket with the `secrets_agent` client library
    and sends the request. `secrets-agent` resolves it — prompting through
-   1Password on a cache miss — and the value returns to hlctl-mcp only.
+   1Password on a cache miss — and the value returns to hlctrl-mcp only.
 4. The tunnel closes itself once idle.
 
 ### 6.2 Properties
@@ -266,7 +266,7 @@ workstation.
 The OTP keeps the operator in the loop for the operations they choose. It is not
 a defence against a hostile agent.
 
-- **Server-fetched codes.** When an operation requires an OTP, hlctl-mcp fetches
+- **Server-fetched codes.** When an operation requires an OTP, hlctrl-mcp fetches
   the current code from the operator's 1Password through the resolver
   (`op://…?attribute=otp`, reference configured server-side), the operator
   approves the 1Password prompt, and the server verifies the code against its
@@ -279,7 +279,7 @@ a defence against a hostile agent.
   per-operation table in `TOOLS.md` §Configuration from compose operations to
   every tool, with per-project overrides.
 - **Per-project overrides.** Compose files are writable, and a compose write
-  followed by `compose up` can mount any host path. hlctl-mcp's own project is
+  followed by `compose up` can mount any host path. hlctrl-mcp's own project is
   therefore configured to require `fresh` approval for every edit, which keeps its
   OTP seed out of reach of an unapproved change.
 

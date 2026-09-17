@@ -1,16 +1,16 @@
-# VM Integration Test Infrastructure for hlctl
+# VM Integration Test Infrastructure for hlctrl
 #
 # Single ci-test container sharing a named volume populated with the workspace.
 #
 # Unlike the homelab-deployer compose model, there is NO long-running deployer
-# service here.  The hlctl tests invoke hlctl-deploy and hlctl-mcp directly as
+# service here.  The hlctrl tests invoke hlctrl-deploy and hlctrl-mcp directly as
 # subprocesses inside the ci-test container — they do not docker-exec into a
 # separate deployer container.  A single ci-test service is all that is needed.
 #
 # The shared volume (ci-workspace-${VM_NAMESPACE}) contains:
 # - Full repo checkout (including fixtures) — populated by vm-test.sh compose_up
-# - Pre-built binaries at target/debug/hlctl-deploy, target/debug/hlctl-mcp,
-#   and target/debug/hlctl (app binary used by the cli suite)
+# - Pre-built binaries at target/debug/hlctrl-deploy, target/debug/hlctrl-mcp,
+#   and target/debug/hlctrl (app binary used by the cli suite)
 # - Stripped integration test binaries at integration-deploy, integration-mcp,
 #   integration-compose, integration-core, and integration-cli
 # - SSH keys at .vm_ssh_keys/id_ed25519
@@ -29,7 +29,7 @@
 
 services:
   ci-test:
-    image: ${CI_TEST_IMAGE:-git.example.org/stonefish/homelab-ctl/ci-test:latest}
+    image: ${CI_TEST_IMAGE:-github.com/St0nefish/mcp-homelab-ctrl/ci-test:latest}
     # Container name is namespaced to allow parallel CI + local runs
     container_name: ci-test-${VM_NAMESPACE:?VM_NAMESPACE is required}
     volumes:
@@ -44,13 +44,13 @@ services:
       - VM_GUEST_SSH_KEY=/workspace/.vm_ssh_keys/id_ed25519
       # Binary overrides: CARGO_BIN_EXE_* bakes build-host paths; redirect to
       # the pre-built binaries copied into the volume by compose_up.
-      - HLCTL_DEPLOY_BIN=/workspace/target/debug/hlctl-deploy
-      - HLCTL_MCP_BIN=/workspace/target/debug/hlctl-mcp
-      - HLCTL_BIN=/workspace/target/debug/hlctl
+      - HLCTRL_DEPLOY_BIN=/workspace/target/debug/hlctrl-deploy
+      - HLCTRL_MCP_BIN=/workspace/target/debug/hlctrl-mcp
+      - HLCTRL_BIN=/workspace/target/debug/hlctrl
       # Fixtures override: CARGO_MANIFEST_DIR bakes build-host paths; redirect
       # to the fixtures directory copied into the volume.
-      - HLCTL_FIXTURES_DIR=/workspace/crates/hlctl-deploy/tests/integration/fixtures
-      - HLCTL_MCP_FIXTURES_DIR=/workspace/crates/hlctl-mcp/tests/integration/fixtures
+      - HLCTRL_FIXTURES_DIR=/workspace/crates/hlctrl-deploy/tests/integration/fixtures
+      - HLCTRL_MCP_FIXTURES_DIR=/workspace/crates/hlctrl-mcp/tests/integration/fixtures
       # Namespace forwarded for any test that needs it
       - VM_NAMESPACE=${VM_NAMESPACE}
 

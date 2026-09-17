@@ -3,7 +3,7 @@
 # Why pin: CI installs via `dtolnay/rust-toolchain` and previously tracked
 # `@stable`, so a new stable release could turn the gate red with no change to
 # this repo. That happened on 2026-08-20, when 1.98.0 shipped clippy's
-# `manual_slice_fill` lint and broke `clippy -D warnings` in hlctl-tui — code
+# `manual_slice_fill` lint and broke `clippy -D warnings` in hlctrl-tui — code
 # that had not been touched. Pinning makes toolchain upgrades an explicit,
 # reviewable commit instead of an ambient event.
 #

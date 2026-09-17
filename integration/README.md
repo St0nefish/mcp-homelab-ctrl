@@ -1,8 +1,8 @@
 # Workspace VM Integration Test Harness
 
 This directory is the **canonical home** for the shared KVM-based integration
-test infrastructure used by both the `hlctl-deploy` test suite and the
-forthcoming `hlctl-mcp` test suite.
+test infrastructure used by both the `hlctrl-deploy` test suite and the
+forthcoming `hlctrl-mcp` test suite.
 
 The VM is a 2-disk Ubuntu 24.04 guest with Docker, ZFS, and btrfs:
 
@@ -175,14 +175,14 @@ export VM_GUEST_PORT="2222"          # already set via vm.conf / env
 export VM_GUEST_USER="deployer"
 export VM_GUEST_SSH_KEY="/tmp/vm-test-key"
 
-cargo test -p hlctl-deploy --test integration -- --ignored --test-threads=1 --nocapture
+cargo test -p hlctrl-deploy --test integration -- --ignored --test-threads=1 --nocapture
 ```
 
 Run a specific module or test:
 
 ```bash
-cargo test -p hlctl-deploy --test integration -- --ignored --test-threads=1 zfs
-cargo test -p hlctl-deploy --test integration -- --ignored --test-threads=1 deployment::test_lifecycle_zfs
+cargo test -p hlctrl-deploy --test integration -- --ignored --test-threads=1 zfs
+cargo test -p hlctrl-deploy --test integration -- --ignored --test-threads=1 deployment::test_lifecycle_zfs
 ```
 
 ### Step 4 (future) — Run the MCP integration tests
@@ -190,8 +190,8 @@ cargo test -p hlctl-deploy --test integration -- --ignored --test-threads=1 depl
 The same four env vars are sufficient:
 
 ```bash
-# placeholder -- hlctl-mcp test suite is not yet wired up
-cargo test -p hlctl-mcp --test integration -- --ignored --test-threads=1 --nocapture
+# placeholder -- hlctrl-mcp test suite is not yet wired up
+cargo test -p hlctrl-mcp --test integration -- --ignored --test-threads=1 --nocapture
 ```
 
 ### Step 5 — Tear down
@@ -250,7 +250,7 @@ or environment variables.
 | `VM_QEMU_MEMORY` | `4096` | VM RAM in MiB |
 | `VM_QEMU_CPUS` | `2` | VM vCPU count |
 | `VM_BRIDGE` | `br0` | Bridge for optional NIC2 (empty = user-mode-only, correct for CI) |
-| `VM_HOSTNAME` | `hlctl-testvm` | VM hostname (DHCP registration) |
+| `VM_HOSTNAME` | `hlctrl-testvm` | VM hostname (DHCP registration) |
 | `VM_EXTRA_SSH_KEY` | _(empty)_ | Additional SSH public key to inject (local debugging) |
 | `VM_BASE_IMAGE_NAME` | `base-ubuntu-zfs` | Image name prefix |
 | `VM_BASE_IMAGE` | _(empty)_ | Pin a specific image path (empty = auto-pick latest) |
@@ -307,7 +307,7 @@ In the workflow, set these additional vars per-run:
   env:
     VM_GUEST_SSH_KEY: ${{ env.VM_SSH_PRIVATE_KEY }}
   run: |
-    cargo test -p hlctl-deploy --test integration \
+    cargo test -p hlctrl-deploy --test integration \
       -- --ignored --test-threads=1 --nocapture
 
 - name: Stop VM (always)
@@ -324,12 +324,12 @@ default route = reliable port-forward.
 
 ## Note on existing per-crate harnesses
 
-- `crates/hlctl-deploy/tests/integration/cloud-init/` — left in place; the
+- `crates/hlctrl-deploy/tests/integration/cloud-init/` — left in place; the
   `cloud-init/user-data.yaml.j2` there is identical to `integration/cloud-init/`
   here. `integration/` is now the canonical copy.
 
-- `crates/hlctl-cli/tests/integration/` — this is a separate, **single-disk**
-  Docker-only harness for the hlctl-cli crate. It is NOT sufficient for deploy
+- `crates/hlctrl-cli/tests/integration/` — this is a separate, **single-disk**
+  Docker-only harness for the hlctrl-cli crate. It is NOT sufficient for deploy
   or MCP tests (which need ZFS + btrfs). It is left untouched and is slated to
   be retired/redirected to this shared harness in a future cleanup.
 

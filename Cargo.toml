@@ -1,13 +1,13 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/hlctl-core",
-    "crates/hlctl-cli",
-    "crates/hlctl-mcp",
-    "crates/hlctl-compose",
-    "crates/hlctl-tui",
-    "crates/hlctl-deploy",
-    "crates/hlctl-test-harness",
+    "crates/hlctrl-core",
+    "crates/hlctrl-cli",
+    "crates/hlctrl-mcp",
+    "crates/hlctrl-compose",
+    "crates/hlctrl-tui",
+    "crates/hlctrl-deploy",
+    "crates/hlctrl-test-harness",
 ]
 
 [workspace.dependencies]
@@ -19,7 +19,7 @@ thiserror    = "2"
 anyhow       = "1"
 clap         = { version = "4",    features = ["derive"] }
 reqwest      = { version = "0.12", features = ["json", "rustls-tls"], default-features = false }
-# JWT verification for the OAuth 2.1 resource-server path (hlctl-mcp's
+# JWT verification for the OAuth 2.1 resource-server path (hlctrl-mcp's
 # src/oauth.rs): RS256 signature checking plus issuer/audience/expiry
 # validation against a fetched JWKS.
 #
@@ -67,7 +67,7 @@ openssh      = { version = "0.11", default-features = false, features = ["native
 # Pinned to an EXACT version, not a caret range, deliberately: rumdl's fix
 # behaviour defines the bytes we write to the changelog corpus, so a patch bump
 # could silently change stored content. Upgrades must be an explicit, reviewable
-# commit — see crates/hlctl-core/src/changelog/mdfix.rs.
+# commit — see crates/hlctrl-core/src/changelog/mdfix.rs.
 #
 # `default-features = false` drops the `parallel` (rayon) and `native`
 # (tower-lsp/tokio/notify/...) feature sets, which are for the CLI and LSP

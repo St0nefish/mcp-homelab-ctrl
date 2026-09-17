@@ -1,0 +1,41 @@
+[package]
+name        = "hlctrl-core"
+version     = "0.2.0"
+edition     = "2024"
+description = "Shared homelab-ctrl library: SSH, Gitea, inventory, deploy-lock, config"
+license     = "MIT OR Apache-2.0"
+publish     = ["gitea"]
+
+[dependencies]
+serde         = { workspace = true }
+serde_json    = { workspace = true }
+thiserror     = { workspace = true }
+tokio         = { workspace = true }
+async-trait   = { workspace = true }
+serde_yaml_ng = { workspace = true }
+indexmap      = { workspace = true }
+shlex         = { workspace = true }
+chrono        = { workspace = true }
+regex         = { workspace = true }
+futures       = { workspace = true }
+tracing       = { workspace = true }
+openssh       = { workspace = true }
+sha2          = { workspace = true }
+hex           = { workspace = true }
+similar       = { workspace = true }
+toml          = { workspace = true }
+zeroize       = { workspace = true }
+rumdl         = { workspace = true }
+colored       = "2"
+
+[dev-dependencies]
+hlctrl-test-harness = { path = "../hlctrl-test-harness" }
+tempfile   = { workspace = true }
+insta      = { workspace = true }
+proptest   = "1"
+tokio      = { workspace = true, features = ["rt-multi-thread", "macros"] }
+serial_test = "3"
+
+[[test]]
+name = "integration"
+path = "tests/integration/main.rs"

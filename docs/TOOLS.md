@@ -1,10 +1,10 @@
-# homelab-ctl — MCP tool inventory
+# homelab-ctrl — MCP tool inventory
 
 **Companion to:** [`DESIGN.md`](DESIGN.md) (esp. §5 tool surface, §6 auth)
 
-The agent-facing tools exposed by the `hlctl-mcp` server. Each is a thin
-entrypoint over an `hlctl-core` / `hlctl-compose` function; the same functions
-back the `hlctl` CLI (see DESIGN.md §5.1 for the `hlctl compose` CLI surface).
+The agent-facing tools exposed by the `hlctrl-mcp` server. Each is a thin
+entrypoint over an `hlctrl-core` / `hlctrl-compose` function; the same functions
+back the `hlctrl` CLI (see DESIGN.md §5.1 for the `hlctrl compose` CLI surface).
 
 ---
 
@@ -82,11 +82,11 @@ back the `hlctl` CLI (see DESIGN.md §5.1 for the `hlctl compose` CLI surface).
     time.
   - `io` — an underlying filesystem operation failed (e.g. reading the
     changelog directory).
-  - `compose` — an internal `hlctl-compose` dependency-graph or image-check
+  - `compose` — an internal `hlctrl-compose` dependency-graph or image-check
     error. Not currently reachable through this envelope from any MCP tool:
     `homelab_check`'s own per-target failures are returned as plain strings in
     its `errors[]` array instead (see `homelab_check`).
-  - `fs` — an `hlctl_core::fs` (ZFS/btrfs backend) error that isn't one of the
+  - `fs` — an `hlctrl_core::fs` (ZFS/btrfs backend) error that isn't one of the
     more specific codes above: a parse failure on backend command output, a
     path-guard denial, or (for `homelab_dataset_list`) a live SSH/command
     failure on the one node it targeted, flattened to its display text in
@@ -375,13 +375,13 @@ List ZFS datasets or btrfs subvolumes on one node. **Read-only** — issues only
 `zpool list` / `zfs list` (ZFS) or `btrfs filesystem show` / `btrfs filesystem
 usage` / `btrfs subvolume list` (btrfs); nothing is created, destroyed,
 snapshotted, or mounted. Deliberately the first tool exercising the
-`hlctl-core` pool→node resolution path (`fs::resolve::resolve_node_for_pool`),
+`hlctrl-core` pool→node resolution path (`fs::resolve::resolve_node_for_pool`),
 ahead of any destructive dataset tooling — like `homelab_check`, it needs
 neither an OTP nor a session id.
 
 Internally this is a thin wrapper: it resolves the target node (directly from
 `node`, or by looking up `pool`), then delegates the actual enumeration to the
-same `fs::report::build_storage_report` builder `hlctl storage` uses, and — if
+same `fs::report::build_storage_report` builder `hlctrl storage` uses, and — if
 `pool` was given — narrows the result down to that one pool.
 
 - **Args:**
@@ -543,7 +543,7 @@ needed — when `homelab_compose` runs with a `reason` (see below).
   `write_locked` and an invalid one gets `invalid_otp`; a valid, unused code
   is required on every call).
 - **Behavior:** two validation axes run before anything is written, both in
-  `hlctl-core`:
+  `hlctrl-core`:
   1. **Frontmatter schema** (`date` format, `summary` present and single-line,
      every `node` known to inventory) is a **hard gate** — an invalid entry is
      rejected, never repaired. Values cannot be guessed safely.
@@ -579,8 +579,8 @@ needed — when `homelab_compose` runs with a `reason` (see below).
 ## Write tool — tier: write — phase: v2
 
 All infra mutation goes through **one** tool with a bounded `operation` enum —
-no per-container verbs, no passthrough. Backed by `hlctl-compose`'s SSH-first
-dispatch engine (the same engine powering `hlctl compose`).
+no per-container verbs, no passthrough. Backed by `hlctrl-compose`'s SSH-first
+dispatch engine (the same engine powering `hlctrl compose`).
 
 ### `homelab_compose`
 
@@ -589,7 +589,7 @@ Run a compose operation against a service's stack via SSH
 
 - **Args:**
   - `operation` (enum, required) — `up | down | start | stop | restart`. This
-    is the full set; `hlctl compose` exposes more ops (`pull`, `rebuild`,
+    is the full set; `hlctrl compose` exposes more ops (`pull`, `rebuild`,
     `rm`, `rmi`, `check`) at the CLI, but none of those are wired into this
     tool. `up` always runs `docker compose up -d` — there is no `pull` or
     `build` flag on this tool.
@@ -686,7 +686,7 @@ Operations are keyed `<category>.<action>`. Defaults:
 - **Per-project overrides.** Resolution walks
   `projects[<service>].ops[<op>]` → `projects[<service>].default` →
   `ops[<op>]` → global `default`, each field independently. A whole project can
-  therefore be raised at once — which is how hlctl-mcp's own project is set to
+  therefore be raised at once — which is how hlctrl-mcp's own project is set to
   require a fresh code for every edit, since a compose write plus `compose up`
   can mount any host path.
 - `file.attrs` is gated like the other writes: changing a file's owner or mode
@@ -696,7 +696,7 @@ Operations are keyed `<category>.<action>`. Defaults:
 ### Window timers (govern the `window` class)
 
 These *are* genuinely operator-set, via environment variables read once at
-startup (`crates/hlctl-mcp/src/main.rs`, `main()`):
+startup (`crates/hlctrl-mcp/src/main.rs`, `main()`):
 
 - **`idle_ttl`** (`HOMELAB_MCP_WRITE_IDLE_TTL_SECS`, default 300s / 5 min) —
   sliding re-lock after this much write inactivity.
@@ -716,7 +716,7 @@ the sections above so the shipped tool contract stays unambiguous.
 - `homelab_inspect` — `docker inspect` (config/mounts/env). Deferred: env often
   holds secrets; would need field filtering before it's safe to surface.
 - `homelab_conventions` — **not built**; durable conventions live in the
-  **kb-search** MCP (DESIGN.md §4). Agents query that, not homelab-ctl.
+  **kb-search** MCP (DESIGN.md §4). Agents query that, not homelab-ctrl.
 - Targeting a file by an **absolute** path (bypassing service discovery) — not
   implemented, and deliberately so. The file tools take `path` only as a
   location *relative to the service directory*, which is itself resolved

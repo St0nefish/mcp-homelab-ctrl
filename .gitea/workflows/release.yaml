@@ -21,8 +21,8 @@ concurrency:
 
 env:
   REGISTRY: git.example.org
-  MCP_IMAGE: git.example.org/stonefish/hlctl-mcp
-  DEPLOY_IMAGE: git.example.org/stonefish/hlctl-deploy
+  MCP_IMAGE: git.example.org/stonefish/hlctrl-mcp
+  DEPLOY_IMAGE: git.example.org/stonefish/hlctrl-deploy
 
 jobs:
   # ─────────────────────────────────────────────────────────────────────────────
@@ -69,9 +69,9 @@ jobs:
         id: version
         run: |
           VERSION=$(cargo metadata --no-deps --format-version 1 \
-            | jq -r '.packages[] | select(.name == "hlctl-mcp") | .version')
+            | jq -r '.packages[] | select(.name == "hlctrl-mcp") | .version')
           if [ -z "$VERSION" ] || [ "$VERSION" = "null" ]; then
-            echo "Could not resolve hlctl-mcp version from cargo metadata"
+            echo "Could not resolve hlctrl-mcp version from cargo metadata"
             exit 1
           fi
           SHORT_SHA=$(echo "${{ github.sha }}" | cut -c1-7)
@@ -86,7 +86,7 @@ jobs:
         run: |
           echo "${{ secrets.PACKAGE_REGISTRY_TOKEN }}" | docker login ${{ env.REGISTRY }} -u ${{ github.actor }} --password-stdin
 
-      - name: Build and push hlctl-mcp (:sha-<short> only)
+      - name: Build and push hlctrl-mcp (:sha-<short> only)
         run: |
           SHORT_SHA=$(echo "${{ github.sha }}" | cut -c1-7)
           docker buildx build \
@@ -94,11 +94,11 @@ jobs:
             --cache-from type=registry,ref=${{ env.MCP_IMAGE }}:buildcache \
             --cache-to   type=registry,ref=${{ env.MCP_IMAGE }}:buildcache,mode=max \
             --tag ${{ env.MCP_IMAGE }}:${{ steps.version.outputs.short_sha }} \
-            --build-arg HLCTL_MCP_GIT_SHA=${SHORT_SHA} \
+            --build-arg HLCTRL_MCP_GIT_SHA=${SHORT_SHA} \
             --file docker/mcp/Dockerfile \
             .
 
-      - name: Build and push hlctl-deploy (:sha-<short> only)
+      - name: Build and push hlctrl-deploy (:sha-<short> only)
         run: |
           SHORT_SHA=$(echo "${{ github.sha }}" | cut -c1-7)
           docker buildx build \
@@ -106,7 +106,7 @@ jobs:
             --cache-from type=registry,ref=${{ env.DEPLOY_IMAGE }}:buildcache \
             --cache-to   type=registry,ref=${{ env.DEPLOY_IMAGE }}:buildcache,mode=max \
             --tag ${{ env.DEPLOY_IMAGE }}:${{ steps.version.outputs.short_sha }} \
-            --build-arg HLCTL_DEPLOY_GIT_SHA=${SHORT_SHA} \
+            --build-arg HLCTRL_DEPLOY_GIT_SHA=${SHORT_SHA} \
             --file docker/deploy/Dockerfile \
             .
 
@@ -153,9 +153,9 @@ jobs:
         run: |
           docker buildx build \
             --push \
-            --cache-from type=registry,ref=${{ env.REGISTRY }}/stonefish/homelab-ctl/ci-test:buildcache \
-            --cache-to   type=registry,ref=${{ env.REGISTRY }}/stonefish/homelab-ctl/ci-test:buildcache,mode=max \
-            --tag ${{ env.REGISTRY }}/stonefish/homelab-ctl/ci-test:latest \
+            --cache-from type=registry,ref=${{ env.REGISTRY }}/stonefish/homelab-ctrl/ci-test:buildcache \
+            --cache-to   type=registry,ref=${{ env.REGISTRY }}/stonefish/homelab-ctrl/ci-test:buildcache,mode=max \
+            --tag ${{ env.REGISTRY }}/stonefish/homelab-ctrl/ci-test:latest \
             --file integration/ci-test-image/Dockerfile \
             .
 
@@ -270,7 +270,7 @@ jobs:
       VM_RUN_DIR: ${{ vars.VM_RUN_DIR }}
       # Boot the CI VM on the LAN bridge (br-ci0). The guest gets a DHCP lease
       # on the real LAN; pfSense Unbound auto-registers its hostname as
-      # hlctl-testvm-<namespace>.local.example.org. Bridge networking replaces
+      # hlctrl-testvm-<namespace>.local.example.org. Bridge networking replaces
       # QEMU user-mode (SLIRP) which collapsed under the suite's SSH connection
       # volume. No host networking, no firewall rules needed. See infra-tracker#39.
       VM_BRIDGE: "br-ci0"
@@ -278,9 +278,9 @@ jobs:
       VM_DEBUG: ${{ vars.VM_DEBUG || '1' }}
       VM_NAMESPACE: ci-${{ github.run_id }}
       # Reach the guest by its DHCP-registered LAN hostname on port 22 (no SLIRP
-      # forward). VM_NAMESPACE is appended to VM_HOSTNAME (hlctl-testvm) to form
+      # forward). VM_NAMESPACE is appended to VM_HOSTNAME (hlctrl-testvm) to form
       # the registered name; keep this in sync with VM_NAMESPACE above.
-      VM_GUEST_ADDR: hlctl-testvm-ci-${{ github.run_id }}.local.example.org
+      VM_GUEST_ADDR: hlctrl-testvm-ci-${{ github.run_id }}.local.example.org
       VM_GUEST_PORT: "22"
       # Gitea credentials forwarded to the test container so the git-rollback
       # integration test can exercise the full rollback path.
@@ -319,76 +319,76 @@ jobs:
           set -euo pipefail
 
           # Build app binaries (needed in the ci-test container volume)
-          cargo build -p hlctl-deploy -p hlctl-mcp -p hlctl-cli
+          cargo build -p hlctrl-deploy -p hlctrl-mcp -p hlctrl-cli
 
-          # Build integration test binary for hlctl-deploy; capture executable path
+          # Build integration test binary for hlctrl-deploy; capture executable path
           # NOTE: no `2>&1` — cargo emits structured JSON on stdout and human
           # progress on stderr; merging them feeds non-JSON lines to jq, which
           # fails the step under `pipefail`. `// empty` drops non-matching
           # artifacts so we don't need a `grep -v null` that can trip pipefail.
-          DEPLOY_BIN=$(cargo test -p hlctl-deploy --test integration --no-run \
+          DEPLOY_BIN=$(cargo test -p hlctrl-deploy --test integration --no-run \
             --message-format=json \
-            | jq -r 'select(.reason == "compiler-artifact" and (.target.kind[]? == "test") and (.target.name == "integration") and (.package_id | contains("hlctl-deploy"))) | .executable // empty' \
+            | jq -r 'select(.reason == "compiler-artifact" and (.target.kind[]? == "test") and (.target.name == "integration") and (.package_id | contains("hlctrl-deploy"))) | .executable // empty' \
             | tail -1)
           if [ -z "$DEPLOY_BIN" ]; then
-            echo "ERROR: hlctl-deploy integration test binary not found"
+            echo "ERROR: hlctrl-deploy integration test binary not found"
             exit 1
           fi
           strip "$DEPLOY_BIN" -o "${GITHUB_WORKSPACE}/integration-deploy"
           chmod +x "${GITHUB_WORKSPACE}/integration-deploy"
-          echo "hlctl-deploy integration binary: $(ls -lh ${GITHUB_WORKSPACE}/integration-deploy)"
+          echo "hlctrl-deploy integration binary: $(ls -lh ${GITHUB_WORKSPACE}/integration-deploy)"
 
-          # Build integration test binary for hlctl-mcp; capture executable path
-          MCP_BIN=$(cargo test -p hlctl-mcp --test integration --no-run \
+          # Build integration test binary for hlctrl-mcp; capture executable path
+          MCP_BIN=$(cargo test -p hlctrl-mcp --test integration --no-run \
             --message-format=json \
-            | jq -r 'select(.reason == "compiler-artifact" and (.target.kind[]? == "test") and (.target.name == "integration") and (.package_id | contains("hlctl-mcp"))) | .executable // empty' \
+            | jq -r 'select(.reason == "compiler-artifact" and (.target.kind[]? == "test") and (.target.name == "integration") and (.package_id | contains("hlctrl-mcp"))) | .executable // empty' \
             | tail -1)
           if [ -z "$MCP_BIN" ]; then
-            echo "ERROR: hlctl-mcp integration test binary not found"
+            echo "ERROR: hlctrl-mcp integration test binary not found"
             exit 1
           fi
           strip "$MCP_BIN" -o "${GITHUB_WORKSPACE}/integration-mcp"
           chmod +x "${GITHUB_WORKSPACE}/integration-mcp"
-          echo "hlctl-mcp integration binary: $(ls -lh ${GITHUB_WORKSPACE}/integration-mcp)"
+          echo "hlctrl-mcp integration binary: $(ls -lh ${GITHUB_WORKSPACE}/integration-mcp)"
 
-          # Build integration test binary for hlctl-compose; capture executable path
-          COMPOSE_BIN=$(cargo test -p hlctl-compose --test integration --no-run \
+          # Build integration test binary for hlctrl-compose; capture executable path
+          COMPOSE_BIN=$(cargo test -p hlctrl-compose --test integration --no-run \
             --message-format=json \
-            | jq -r 'select(.reason == "compiler-artifact" and (.target.kind[]? == "test") and (.target.name == "integration") and (.package_id | contains("hlctl-compose"))) | .executable // empty' \
+            | jq -r 'select(.reason == "compiler-artifact" and (.target.kind[]? == "test") and (.target.name == "integration") and (.package_id | contains("hlctrl-compose"))) | .executable // empty' \
             | tail -1)
           if [ -z "$COMPOSE_BIN" ]; then
-            echo "ERROR: hlctl-compose integration test binary not found"
+            echo "ERROR: hlctrl-compose integration test binary not found"
             exit 1
           fi
           strip "$COMPOSE_BIN" -o "${GITHUB_WORKSPACE}/integration-compose"
           chmod +x "${GITHUB_WORKSPACE}/integration-compose"
-          echo "hlctl-compose integration binary: $(ls -lh ${GITHUB_WORKSPACE}/integration-compose)"
+          echo "hlctrl-compose integration binary: $(ls -lh ${GITHUB_WORKSPACE}/integration-compose)"
 
-          # Build integration test binary for hlctl-core; capture executable path
-          CORE_BIN=$(cargo test -p hlctl-core --test integration --no-run \
+          # Build integration test binary for hlctrl-core; capture executable path
+          CORE_BIN=$(cargo test -p hlctrl-core --test integration --no-run \
             --message-format=json \
-            | jq -r 'select(.reason == "compiler-artifact" and (.target.kind[]? == "test") and (.target.name == "integration") and (.package_id | contains("hlctl-core"))) | .executable // empty' \
+            | jq -r 'select(.reason == "compiler-artifact" and (.target.kind[]? == "test") and (.target.name == "integration") and (.package_id | contains("hlctrl-core"))) | .executable // empty' \
             | tail -1)
           if [ -z "$CORE_BIN" ]; then
-            echo "ERROR: hlctl-core integration test binary not found"
+            echo "ERROR: hlctrl-core integration test binary not found"
             exit 1
           fi
           strip "$CORE_BIN" -o "${GITHUB_WORKSPACE}/integration-core"
           chmod +x "${GITHUB_WORKSPACE}/integration-core"
-          echo "hlctl-core integration binary: $(ls -lh ${GITHUB_WORKSPACE}/integration-core)"
+          echo "hlctrl-core integration binary: $(ls -lh ${GITHUB_WORKSPACE}/integration-core)"
 
-          # Build integration test binary for hlctl-cli; capture executable path
-          CLI_BIN=$(cargo test -p hlctl-cli --test integration --no-run \
+          # Build integration test binary for hlctrl-cli; capture executable path
+          CLI_BIN=$(cargo test -p hlctrl-cli --test integration --no-run \
             --message-format=json \
-            | jq -r 'select(.reason == "compiler-artifact" and (.target.kind[]? == "test") and (.target.name == "integration") and (.package_id | contains("hlctl-cli"))) | .executable // empty' \
+            | jq -r 'select(.reason == "compiler-artifact" and (.target.kind[]? == "test") and (.target.name == "integration") and (.package_id | contains("hlctrl-cli"))) | .executable // empty' \
             | tail -1)
           if [ -z "$CLI_BIN" ]; then
-            echo "ERROR: hlctl-cli integration test binary not found"
+            echo "ERROR: hlctrl-cli integration test binary not found"
             exit 1
           fi
           strip "$CLI_BIN" -o "${GITHUB_WORKSPACE}/integration-cli"
           chmod +x "${GITHUB_WORKSPACE}/integration-cli"
-          echo "hlctl-cli integration binary: $(ls -lh ${GITHUB_WORKSPACE}/integration-cli)"
+          echo "hlctrl-cli integration binary: $(ls -lh ${GITHUB_WORKSPACE}/integration-cli)"
 
       - name: Setup SSH
         run: |
@@ -429,8 +429,8 @@ jobs:
           ./integration/vm-test.sh --wait-ssh &
           SSH_PID=$!
           echo "${{ secrets.PACKAGE_REGISTRY_TOKEN }}" | docker login ${{ env.REGISTRY }} -u ${{ github.actor }} --password-stdin
-          docker pull ${{ env.REGISTRY }}/stonefish/homelab-ctl/ci-test:latest
-          echo "CI_TEST_IMAGE=${{ env.REGISTRY }}/stonefish/homelab-ctl/ci-test:latest" >> $GITHUB_ENV
+          docker pull ${{ env.REGISTRY }}/stonefish/homelab-ctrl/ci-test:latest
+          echo "CI_TEST_IMAGE=${{ env.REGISTRY }}/stonefish/homelab-ctrl/ci-test:latest" >> $GITHUB_ENV
           wait $SSH_PID
         timeout-minutes: 3
         env:
@@ -528,7 +528,7 @@ jobs:
       - name: Set up builder
         uses: docker/setup-buildx-action@v3
 
-      - name: Promote hlctl-mcp image tags
+      - name: Promote hlctrl-mcp image tags
         run: |
           echo "Promoting ${{ env.MCP_IMAGE }}:${{ needs.build.outputs.short_sha }}"
           echo "  → ${{ env.MCP_IMAGE }}:${{ needs.build.outputs.version }}"
@@ -538,7 +538,7 @@ jobs:
             --tag ${{ env.MCP_IMAGE }}:latest \
             ${{ env.MCP_IMAGE }}:${{ needs.build.outputs.short_sha }}
 
-      - name: Promote hlctl-deploy image tags
+      - name: Promote hlctrl-deploy image tags
         run: |
           echo "Promoting ${{ env.DEPLOY_IMAGE }}:${{ needs.build.outputs.short_sha }}"
           echo "  → ${{ env.DEPLOY_IMAGE }}:${{ needs.build.outputs.version }}"
@@ -604,12 +604,12 @@ jobs:
             return "${exit_code}"
           }
 
-          publish_crate hlctl-core
-          publish_crate hlctl-compose
-          publish_crate hlctl-tui
-          publish_crate hlctl-deploy
-          publish_crate hlctl-mcp
-          publish_crate hlctl-cli
+          publish_crate hlctrl-core
+          publish_crate hlctrl-compose
+          publish_crate hlctrl-tui
+          publish_crate hlctrl-deploy
+          publish_crate hlctrl-mcp
+          publish_crate hlctrl-cli
 
       # Push the git tag. Skip silently when it already exists — a re-push at
       # the same version (no version bump on this commit) is idempotent.

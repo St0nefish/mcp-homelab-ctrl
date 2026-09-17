@@ -6,7 +6,7 @@
 > day. Do not use this document to judge the current state of the code; see
 > that verification pass, and the codebase itself, instead.
 
-# homelab-ctl Deep Code Review
+# homelab-ctrl Deep Code Review
 
 **Review date:** 2026-06-09  
 **Branch:** master  
@@ -40,14 +40,14 @@ The workspace compiles cleanly and its unit tests pass, but the unification from
 
 **Files:**  
 
-- `crates/hlctl-deploy/src/deployment.rs:1193–1199` (auto-rollback)  
-- `crates/hlctl-deploy/src/cli.rs:1363–1365` (manual rollback)  
-- `crates/hlctl-deploy/src/storage/zfs.rs:322` (`zfs rollback -r`)  
-- `crates/hlctl-deploy/src/storage/btrfs.rs:479–643` (subvolume rename)
+- `crates/hlctrl-deploy/src/deployment.rs:1193–1199` (auto-rollback)  
+- `crates/hlctrl-deploy/src/cli.rs:1363–1365` (manual rollback)  
+- `crates/hlctrl-deploy/src/storage/zfs.rs:322` (`zfs rollback -r`)  
+- `crates/hlctrl-deploy/src/storage/btrfs.rs:479–643` (subvolume rename)
 
 **What breaks:** `execute_rollback` calls `sm.rollback(snapshots)` with no preceding `docker compose stop` or `down`. On ZFS the `zfs rollback -r` command fails with `EBUSY` when containers hold the dataset mounted; the rollback aborts, leaving the stack in a degraded state. On btrfs the rename sequence succeeds atomically while containers retain stale file descriptors into the old (now `.old`) subvolume tree — a silent split-view corruption. Neither path restarts containers afterward in the error case.
 
-**Blast radius:** Every post-deploy healthcheck failure triggers auto-rollback (deployment.rs:699); every manual `hlctl rollback` invocation hits the CLI path. Any project using ZFS or btrfs storage is affected.
+**Blast radius:** Every post-deploy healthcheck failure triggers auto-rollback (deployment.rs:699); every manual `hlctrl rollback` invocation hits the CLI path. Any project using ZFS or btrfs storage is affected.
 
 **Fix direction:** Issue `docker compose stop` (or `down`) against `deploy_path` before calling `sm.rollback()`. Restart with `docker compose up -d` whether rollback succeeds or fails, so the stack does not stay down on a rollback error.
 
@@ -55,7 +55,7 @@ The workspace compiles cleanly and its unit tests pass, but the unification from
 
 ### 2.2 TTL watchdog silently deletes a subsequent holder's lock
 
-**File:** `crates/hlctl-core/src/lock.rs:300–305`
+**File:** `crates/hlctrl-core/src/lock.rs:300–305`
 
 **What breaks:** The watchdog shell fragment `( sleep {ttl}; sudo rm -f meta.json; sudo rmdir lock_path ) 2>/dev/null` fires at a fixed offset from when holder A acquired the lock, not from when holder A released it. If A releases at T=60 and B acquires at T=61, A's watchdog fires at T=3600 and deletes B's `meta.json` then `rmdir`s the now-empty directory. B's lock is gone while B is actively deploying. A third process can acquire concurrently, violating mutual exclusion.
 
@@ -69,7 +69,7 @@ The workspace compiles cleanly and its unit tests pass, but the unification from
 
 **Files:**  
 
-- `crates/hlctl-deploy/src/deployment.rs:1002–1003, 1019–1020, 1391–1392, 1516–1521`
+- `crates/hlctrl-deploy/src/deployment.rs:1002–1003, 1019–1020, 1391–1392, 1516–1521`
 
 **What breaks:** `services_arg()` produces `format!(" {}", services.join(" "))` — no shell quoting. This string is concatenated directly into SSH commands like `cd {dir} && docker compose pull{services_arg}`. A service name of `; rm -rf /` in `deploy.json` executes arbitrary shell on the remote node.
 
@@ -81,7 +81,7 @@ The workspace compiles cleanly and its unit tests pass, but the unification from
 
 ### 2.4 `PROJECT_BASE_PATH` injection overridable by project env file
 
-**File:** `crates/hlctl-deploy/src/env_merger.rs:124–140`
+**File:** `crates/hlctrl-deploy/src/env_merger.rs:124–140`
 
 **What breaks:** `merge_env` appends sections in order: global → node → `PROJECT_BASE_PATH` injection → project env. Docker compose uses last-definition-wins. Any `PROJECT_BASE_PATH=…` line in `project.env` (section 4) silently replaces the canonical value injected in section 3. All bind-mounts, volume paths, and any construct that reads `PROJECT_BASE_PATH` from the compose file will use the wrong (operator-supplied) value, with no error.
 
@@ -93,7 +93,7 @@ The workspace compiles cleanly and its unit tests pass, but the unification from
 
 ### 2.5 MCP `homelab_changelog_add` has no OTP gate
 
-**File:** `crates/hlctl-mcp/src/main.rs:864–916`
+**File:** `crates/hlctrl-mcp/src/main.rs:864–916`
 
 **What breaks:** The handler performs `git checkout`, `git add`, `git commit`, `git push`, and opens a Gitea PR with zero OTP authorization. The only gate is the static bearer token. `homelab_compose` correctly requires an OTP; the changelog tool does not. Any session with a valid bearer token can inject arbitrary changelog entries and open PRs against the data repository.
 
@@ -107,9 +107,9 @@ The workspace compiles cleanly and its unit tests pass, but the unification from
 
 **Files:**  
 
-- `crates/hlctl-tui/src/event.rs:42–46` (biased select)  
-- `crates/hlctl-tui/src/event.rs:54–68` (terminal-close → Tick)  
-- `crates/hlctl-tui/src/lib.rs:154–163` (loop never breaks on Tick)
+- `crates/hlctrl-tui/src/event.rs:42–46` (biased select)  
+- `crates/hlctrl-tui/src/event.rs:54–68` (terminal-close → Tick)  
+- `crates/hlctrl-tui/src/lib.rs:154–163` (loop never breaks on Tick)
 
 **What breaks (starvation):** `tokio::select! { biased; ... }` checks the docker-event arm first every iteration. During `docker compose pull` / `up` the channel is continuously non-empty, so the keyboard arm never runs. `q`, `Ctrl-C`, and all mouse input are silently dropped for the entire deploy duration (potentially minutes). The only escape is `SIGKILL` from another terminal.
 
@@ -123,7 +123,7 @@ The workspace compiles cleanly and its unit tests pass, but the unification from
 
 ### 2.7 Git rollback uses wrong config (current instead of rollback) for file sync
 
-**File:** `crates/hlctl-deploy/src/deployment.rs:1338`
+**File:** `crates/hlctrl-deploy/src/deployment.rs:1338`
 
 **What breaks:** `execute_git_rollback_with_client` loads `rollback_project_config` from the checked-out historical commit, then calls `self.sync_files_with_config(&self.project_config, rollback_deploy_path)` — passing the current (broken) config instead of the rollback config. `sync_files_with_config` reads `config.get_default_ownership()` and `config.files` from whichever config is passed. If `self.project_config` has no storage backend, `get_default_ownership()` returns `Err` and propagates via `?`, aborting the rollback even though `rollback_project_config` has valid ownership. If the two configs have different ownership, the rolled-back files get wrong permissions.
 
@@ -135,7 +135,7 @@ The workspace compiles cleanly and its unit tests pass, but the unification from
 
 ### 2.8 SSH ControlPath hash ignores configured port — wrong connection reused
 
-**File:** `crates/hlctl-core/src/ssh.rs:161–166`
+**File:** `crates/hlctrl-core/src/ssh.rs:161–166`
 
 **What breaks:** `control_path_hash` always formats the key as `"{user}@{host}:22"` regardless of `SshOpts::port`. Two `SystemSshRunner` instances targeting the same user+host with different ports produce identical ControlPath socket filenames. If a port-22 ControlMaster socket is alive within its `ControlPersist` window (default 60 s), a runner configured for port 2222 will multiplex its commands over the existing port-22 TCP connection — routing commands to the wrong node.
 
@@ -147,7 +147,7 @@ The workspace compiles cleanly and its unit tests pass, but the unification from
 
 ### 2.9 `setup-ssh` TOFU path silently succeeds when ssh-keyscan returns empty output
 
-**File:** `crates/hlctl-deploy/src/cli.rs:1163–1232`
+**File:** `crates/hlctrl-deploy/src/cli.rs:1163–1232`
 
 **What breaks:** `ssh-keyscan` exits 0 when the host is unreachable (timeout, DNS failure), producing empty stdout. The TOFU branch (no `--expected-fingerprint`) checks only `!scan_result.status.success()` and then appends `scan_result.stdout` (empty bytes) to `known_hosts`, printing "SSH configured for: {node}" unconditionally. The resulting `known_hosts` has no new entry; every subsequent SSH deployment to that node fails with "Host key verification failed".
 
@@ -159,7 +159,7 @@ The workspace compiles cleanly and its unit tests pass, but the unification from
 
 ### 2.10 `process::exit(1)` abandons in-flight lock-release task
 
-**File:** `crates/hlctl-cli/src/main.rs:619–620, 639–641, 669–672`
+**File:** `crates/hlctrl-cli/src/main.rs:619–620, 639–641, 669–672`
 
 **What breaks:** When a scheduler task panics, `LockGuard::drop()` spawns a detached async SSH release task via `tokio::runtime::Handle::spawn()`. The scheduler's `FuturesUnordered` catches the `JoinError` and returns a failed `ComposeResult`. `run_compose_cmd` then calls `process::exit(1)` immediately, tearing down the Tokio runtime before the detached release task issues its SSH call. The remote lock directory (`<docker_root>/.deployer/locks/<project>.lock`) is never removed.
 
@@ -171,7 +171,7 @@ The workspace compiles cleanly and its unit tests pass, but the unification from
 
 ### 2.11 `FilePermissionConfig` skips owner/group charset validation — colon injection
 
-**File:** `crates/hlctl-deploy/src/config.rs:437–469`
+**File:** `crates/hlctrl-deploy/src/config.rs:437–469`
 
 **What breaks:** Every sibling struct (`DatasetConfig`, `SubvolumeConfig`, `DirectoryConfig`) calls `is_valid_unix_username()` on owner/group fields. `FilePermissionConfig::validate()` does not. A config like `{ "owner": "root:backdoor" }` passes validation; the colon is not a shell metacharacter so `shlex::try_quote` does not escape it, and the resulting `chown root:backdoor file` silently applies the wrong group.
 
@@ -181,7 +181,7 @@ The workspace compiles cleanly and its unit tests pass, but the unification from
 
 ### 2.12 `homelab_changelog_add` path traversal in `changelog_show`
 
-**File:** `crates/hlctl-core/src/changelog/mod.rs:350–352`
+**File:** `crates/hlctrl-core/src/changelog/mod.rs:350–352`
 
 **What breaks:** The direct-lookup path constructs `changes_dir.join(format!("{query}.md"))` without canonicalizing or checking for `..` components. A query of `../secrets/token` resolves to `<data_root>/secrets/token.md`, making any file under `data_root` readable by an authenticated MCP client.
 
@@ -191,7 +191,7 @@ The workspace compiles cleanly and its unit tests pass, but the unification from
 
 ### 2.13 Missing/null `status` in Actions API response causes stale lock to be treated as live
 
-**File:** `crates/hlctl-deploy/src/gitea_deploy.rs:644–648`
+**File:** `crates/hlctrl-deploy/src/gitea_deploy.rs:644–648`
 
 **What breaks (adjusted to medium by verifier):** When the Actions API returns a run whose `status` field is null or a non-string JSON value, `unwrap_or("")` produces `""`. `is_active()` returns `!"".eq_ignore_ascii_case("completed")` = `true`, so the run is declared live and the orphan lock is never cleared. The operator cannot retry without `--force`.
 
@@ -201,7 +201,7 @@ The workspace compiles cleanly and its unit tests pass, but the unification from
 
 ### 2.14 Non-idempotent POST retries in `create_pr` / `merge_pr`
 
-**File:** `crates/hlctl-core/src/gitea.rs:236–275`
+**File:** `crates/hlctrl-core/src/gitea.rs:236–275`
 
 **What breaks:** `send_with_retry` retries on transport errors and 5xx. Both `create_pr` and `merge_pr` are non-idempotent POSTs wrapped in this loop. If the server creates the PR but the response is lost, the retry gets a 409 Conflict (4xx → no further retry) and the caller receives `Err` while a real, orphaned PR exists in Gitea.
 
@@ -211,7 +211,7 @@ The workspace compiles cleanly and its unit tests pass, but the unification from
 
 ### 2.15 `delete_subvolume_tree` sorts by string length instead of path depth
 
-**File:** `crates/hlctl-deploy/src/storage/btrfs.rs:408`
+**File:** `crates/hlctrl-deploy/src/storage/btrfs.rs:408`
 
 **What breaks:** `sort_by_key(|b| Reverse(b.len()))` is used to ensure children are deleted before parents. This fails when a shallower subvolume has a longer path string than a deeper one (e.g., `data/myapp.old/a-subvol-with-a-long-name` at depth 3 vs. `data/myapp.old/x/y` at depth 4). The shallower path sorts first and `btrfs subvolume delete` fails with a non-empty directory, leaving the entire tree on disk.
 
@@ -221,7 +221,7 @@ The workspace compiles cleanly and its unit tests pass, but the unification from
 
 ### 2.16 btrfs rollback leaves stale staging subvolume, blocking all retries
 
-**File:** `crates/hlctl-deploy/src/storage/btrfs.rs:627–632`
+**File:** `crates/hlctrl-deploy/src/storage/btrfs.rs:627–632`
 
 **What breaks:** When step-3 of `rollback_one` (rename staging→live) fails but the live subvolume is successfully restored from `.old`, the error path returns without deleting the staging subvolume at `{path}.new-{nonce}`. On every subsequent retry, the stale-path guard at lines 507–513 detects the orphaned staging path and returns a hard error, requiring manual SSH intervention to delete the btrfs subvolume before rollback can be attempted again.
 
@@ -231,9 +231,9 @@ The workspace compiles cleanly and its unit tests pass, but the unification from
 
 ### 2.17 Docker compose stderr silently dropped — dead error-handling code
 
-**File:** `crates/hlctl-deploy/src/docker_ops.rs:117–123`
+**File:** `crates/hlctrl-deploy/src/docker_ops.rs:117–123`
 
-**What breaks:** `classify_exit` in `hlctl-core` maps every non-zero exit code to `Err(SshError::Command{...})`, so `run_remote` never returns `Ok` with a non-zero exit code. The three `if out.exit_code != 0` guards in `docker_ops.rs` are unreachable dead code. When `docker compose` fails, the error propagates as `DeployError::Ssh(e.to_string())`. `SshError::Command`'s `#[error]` template is `"command failed (exit {returncode}): {message}"` — the `stderr` field is not in the template and is permanently discarded. Operators see `"command failed (exit 1): ssh command exited 1"` with zero actionable information about what docker actually reported.
+**What breaks:** `classify_exit` in `hlctrl-core` maps every non-zero exit code to `Err(SshError::Command{...})`, so `run_remote` never returns `Ok` with a non-zero exit code. The three `if out.exit_code != 0` guards in `docker_ops.rs` are unreachable dead code. When `docker compose` fails, the error propagates as `DeployError::Ssh(e.to_string())`. `SshError::Command`'s `#[error]` template is `"command failed (exit {returncode}): {message}"` — the `stderr` field is not in the template and is permanently discarded. Operators see `"command failed (exit 1): ssh command exited 1"` with zero actionable information about what docker actually reported.
 
 **Fix direction:** After the `?` propagation, the `SshError::Command { stderr, .. }` variant must be explicitly matched to incorporate `stderr` into the `DeployError`. The dead `if out.exit_code != 0` blocks should be removed and replaced with error construction in the `From<SshError>` impl or at the call site.
 
@@ -241,7 +241,7 @@ The workspace compiles cleanly and its unit tests pass, but the unification from
 
 ### 2.18 `docker-compose.yml` hardcoded in rollback up command
 
-**File:** `crates/hlctl-deploy/src/docker_ops.rs:602`
+**File:** `crates/hlctrl-deploy/src/docker_ops.rs:602`
 
 **What breaks:** `build_override_up_cmd` always generates `-f docker-compose.yml -f <override> up -d`. Any stack using `compose.yml`, `compose.yaml`, or `docker-compose.yaml` (the Docker v2-recommended names) will either error with "no such file" or silently pick up a stale file during rollback.
 
@@ -253,8 +253,8 @@ The workspace compiles cleanly and its unit tests pass, but the unification from
 
 **File:**  
 
-- `crates/hlctl-deploy/src/healthcheck/command_container_hc.rs:136–139`  
-- `crates/hlctl-deploy/src/healthcheck/command_host_hc.rs:113–116`
+- `crates/hlctrl-deploy/src/healthcheck/command_container_hc.rs:136–139`  
+- `crates/hlctrl-deploy/src/healthcheck/command_host_hc.rs:113–116`
 
 **What breaks:** The deadline check fires only at the top of each loop iteration. Once inside the loop, `run_remote` is awaited with no `tokio::time::timeout` wrapper. If `docker compose exec` blocks because the container never exits (zombie, wedged), the operator-configured `timeout` setting is completely ignored. With retries=5 and SSH's `ServerAliveInterval`×`ServerAliveCountMax` = 45 s, a single hung probe can stall the deploy pipeline for 225 s.
 
@@ -264,7 +264,7 @@ The workspace compiles cleanly and its unit tests pass, but the unification from
 
 ### 2.20 Webhook `git pull` holds write lock indefinitely — MCP-wide DoS
 
-**File:** `crates/hlctl-mcp/src/webhook.rs:154–165`
+**File:** `crates/hlctrl-mcp/src/webhook.rs:154–165`
 
 **What breaks:** The webhook handler acquires `data_guard.write()` and then calls `repo.pull().await`, which shells out to `git pull --ff-only` with no `tokio::time::timeout`. All concurrent MCP read tools (`homelab_which`, `homelab_status`, etc.) block on `data_guard.read()` for the entire duration of the git subprocess. A stalled remote (slow Gitea, network partition) makes the MCP server completely unresponsive.
 
@@ -274,7 +274,7 @@ The workspace compiles cleanly and its unit tests pass, but the unification from
 
 ### 2.21 Webhook replay attacks not prevented
 
-**File:** `crates/hlctl-mcp/src/webhook.rs:67–107`
+**File:** `crates/hlctrl-mcp/src/webhook.rs:67–107`
 
 **What breaks:** The HMAC covers the body but there is no timestamp window check, nonce, or `X-Gitea-Delivery` UUID tracking. A captured valid webhook delivery can be replayed indefinitely. Each replay acquires the exclusive write lock and runs `git pull`, serializing all MCP reads. Combined with finding 2.20 (unbounded git pull), a replay attack with a slow upstream is a reliable DoS.
 
@@ -284,7 +284,7 @@ The workspace compiles cleanly and its unit tests pass, but the unification from
 
 ### 2.22 UTF-8 byte-slice panic in TUI log line truncation
 
-**File:** `crates/hlctl-tui/src/ui.rs:342–344`
+**File:** `crates/hlctrl-tui/src/ui.rs:342–344`
 
 **What breaks:** `&l.text[..27]` slices on byte index after checking `l.text.len() > 30` (also a byte count). Any multi-byte UTF-8 codepoint (emoji, accented character, CJK) straddling byte 27 causes a panic inside the ratatui `draw()` call. Container startup messages routinely include non-ASCII text. The panic kills the TUI process with no recovery.
 
@@ -294,7 +294,7 @@ The workspace compiles cleanly and its unit tests pass, but the unification from
 
 ### 2.23 False-positive healthy result when container starts then crashes before first full poll
 
-**File:** `crates/hlctl-deploy/src/healthcheck/docker_hc.rs:296–354`
+**File:** `crates/hlctrl-deploy/src/healthcheck/docker_hc.rs:296–354`
 
 **What breaks:** Once `ever_seen_any_containers` is `true`, a subsequent poll returning an empty container list falls through to `with_healthcheck.is_empty() => true` and returns `healthy: true` with "No containers with healthcheck found". A container that starts (setting `ever_seen_any_containers`), enters `starting` state, then crashes and is auto-removed before becoming healthy will cause the deploy to be falsely declared successful.
 
@@ -306,7 +306,7 @@ The workspace compiles cleanly and its unit tests pass, but the unification from
 
 ### 2.24 MCP missing-session-id collapses all sessionless clients into one shared OTP window
 
-**File:** `crates/hlctl-mcp/src/main.rs:636–644`
+**File:** `crates/hlctrl-mcp/src/main.rs:636–644`
 
 **What breaks:** When `mcp-session-id` is absent, `session_id` falls back to `""`. All sessionless clients share the same OTP window. If client A opens a write window with a valid OTP (no session header), client B (also no session header) can immediately ride that window with an empty OTP — bypassing the OTP requirement.
 
@@ -361,7 +361,7 @@ Multiple error-handling paths collapse infrastructure failures into benign-looki
 
 ### 3.6 `stat -c` format string bug duplicated across crates
 
-Both `crates/hlctl-deploy/src/ssh_push.rs:203` and `crates/hlctl-deploy/src/storage/zfs.rs:196` use `'%U\\t%G...'` with a Rust double-backslash that produces a literal `\t` in the shell command. GNU `stat -c` does not interpret `\t` as a tab; only `--printf` does. Both ownership-validation code paths are silently unreachable in production, masking configuration drift. The unit tests in both files accidentally pass because they mock the SSH response with a real tab character, not the `stat` command output.
+Both `crates/hlctrl-deploy/src/ssh_push.rs:203` and `crates/hlctrl-deploy/src/storage/zfs.rs:196` use `'%U\\t%G...'` with a Rust double-backslash that produces a literal `\t` in the shell command. GNU `stat -c` does not interpret `\t` as a tab; only `--printf` does. Both ownership-validation code paths are silently unreachable in production, masking configuration drift. The unit tests in both files accidentally pass because they mock the SSH response with a real tab character, not the `stat` command output.
 
 ### 3.7 `validate_sha` triplicated with divergent implementations
 
@@ -371,7 +371,7 @@ Both `crates/hlctl-deploy/src/ssh_push.rs:203` and `crates/hlctl-deploy/src/stor
 
 ## 4. Medium / Low Findings (Condensed by Crate)
 
-### hlctl-core
+### hlctrl-core
 
 | Severity | Finding | Location |
 |----------|---------|----------|
@@ -390,7 +390,7 @@ Both `crates/hlctl-deploy/src/ssh_push.rs:203` and `crates/hlctl-deploy/src/stor
 | Low | `zfs: bool` in `NodeEntry` has no `#[serde(default)]` — omitting the field is a hard parse error | `inventory.rs:44` |
 | Low | `Lines` extraction label uses unclamped `b` when end is clamped to file length | `compose_read.rs:136–142` |
 
-### hlctl-compose
+### hlctrl-compose
 
 | Severity | Finding | Location |
 |----------|---------|----------|
@@ -411,7 +411,7 @@ Both `crates/hlctl-deploy/src/ssh_push.rs:203` and `crates/hlctl-deploy/src/stor
 | Low | All-invalid include glob patterns silently discard every target with no warning | `filter.rs:43–51` |
 | Low | Multi-arch ARM manifest matching ignores `variant` (v6/v7/v8) — wrong digest on 32-bit ARM | `checker.rs:211–220` |
 
-### hlctl-deploy
+### hlctrl-deploy
 
 | Severity | Finding | Location |
 |----------|---------|----------|
@@ -448,7 +448,7 @@ Both `crates/hlctl-deploy/src/ssh_push.rs:203` and `crates/hlctl-deploy/src/stor
 | Low | `rollback_one` default snapshot selection uses unordered multi-dataset list; `.last()` may not be globally newest | `cli.rs:1300–1332` |
 | Low | `unsafe std::env::remove_var` called on live tokio runtime thread | `cli.rs:1020, 1098` |
 
-### hlctl-mcp
+### hlctrl-mcp
 
 | Severity | Finding | Location |
 |----------|---------|----------|
@@ -461,7 +461,7 @@ Both `crates/hlctl-deploy/src/ssh_push.rs:203` and `crates/hlctl-deploy/src/stor
 | Low | No brute-force rate limiting on OTP verification (validated medium by verifier; behind bearer-token prerequisite) | `otp.rs:318–358` |
 | Low | TOCTOU between `prune_session` and `open_or_refresh` — absolute cap slightly extensible in rare race | `otp.rs:196–219` |
 
-### hlctl-tui
+### hlctrl-tui
 
 | Severity | Finding | Location |
 |----------|---------|----------|

@@ -125,7 +125,7 @@ jobs:
       # Compile ALL test targets across the workspace — unit tests, integration
       # test harnesses, and any other test binaries — without executing them.
       # `--all-targets --no-run` catches type errors and import failures in
-      # integration suites (hlctl-deploy, hlctl-mcp, hlctl-cli) even though the
+      # integration suites (hlctrl-deploy, hlctrl-mcp, hlctrl-cli) even though the
       # actual VM-backed tests are #[ignore]'d and never run here.
       #
       # NOTE: Integration tests are NOT run in PR CI — they are all #[ignore]'d

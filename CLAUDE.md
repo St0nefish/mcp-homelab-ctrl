@@ -7,33 +7,33 @@ shell-based `homelab-admin` repo.
 
 ## Structure
 
-- `crates/hlctl-core` (lib) — shared logic: inventory, SSH dispatch, service
+- `crates/hlctrl-core` (lib) — shared logic: inventory, SSH dispatch, service
   discovery, compose-file reads, changelog, deploy-lock primitives.
-- `crates/hlctl-compose` (lib) — parallel compose engine on top of
-  `hlctl-core`: SSH-first dispatch (`docker compose --progress json -f
+- `crates/hlctrl-compose` (lib) — parallel compose engine on top of
+  `hlctrl-core`: SSH-first dispatch (`docker compose --progress json -f
   <remote> <op>`), `RunEvent` streaming, two-level concurrency (global +
   per-node semaphores), dependency-ordered scheduling, image-staleness
   checking. Modules: `event`, `model`, `dispatch`, `deps`, `discovery`,
   `filter`, `scheduler`, `checker`.
-- `crates/hlctl-tui` (lib) — ratatui TUI driven by `hlctl-compose`'s
+- `crates/hlctrl-tui` (lib) — ratatui TUI driven by `hlctrl-compose`'s
   `RunEvent` stream.
-- `crates/hlctl-cli` (bin `hlctl`) — thin CLI over the libraries above.
-  Compose surface: `hlctl compose <up|down|pull|restart|stop|rebuild|rm|rmi|check>`,
+- `crates/hlctrl-cli` (bin `hlctrl`) — thin CLI over the libraries above.
+  Compose surface: `hlctrl compose <up|down|pull|restart|stop|rebuild|rm|rmi|check>`,
   with single-service / `--node` / `--all-nodes` targeting and
   TUI (default) / `--json` (NDJSON) / `--no-tui` rendering.
-- `crates/hlctl-mcp` (bin `hlctl-mcp`) — MCP server exposing homelab ops
+- `crates/hlctrl-mcp` (bin `hlctrl-mcp`) — MCP server exposing homelab ops
   (inventory, discovery, deploys, changelog) to agents. See `docs/TOOLS.md`
   for the tool inventory (naming, auth tiers, error model).
-- `crates/hlctl-deploy` (bin `hlctl-deploy`) — deploy/lifecycle tooling; has
+- `crates/hlctrl-deploy` (bin `hlctrl-deploy`) — deploy/lifecycle tooling; has
   a `build.rs`.
-- `crates/hlctl-test-harness` — shared integration-test harness used by the
+- `crates/hlctrl-test-harness` — shared integration-test harness used by the
   other crates' test suites.
-- `docker/deploy/`, `docker/mcp/` — Dockerfiles for the `hlctl-deploy` and
-  `hlctl-mcp` release images (built `FROM rust:<pinned>-alpine3.21`, explicit
+- `docker/deploy/`, `docker/mcp/` — Dockerfiles for the `hlctrl-deploy` and
+  `hlctrl-mcp` release images (built `FROM rust:<pinned>-alpine3.21`, explicit
   `COPY` list rather than full build context).
 - `integration/` — canonical KVM/QEMU VM integration-test harness (2-disk
-  Ubuntu guest with Docker, ZFS, btrfs), shared by `hlctl-deploy` and
-  (eventually) `hlctl-mcp`. See `integration/README.md` for the full
+  Ubuntu guest with Docker, ZFS, btrfs), shared by `hlctrl-deploy` and
+  (eventually) `hlctrl-mcp`. See `integration/README.md` for the full
   boot/test/teardown sequence and config reference.
 - `docs/DESIGN.md` — architecture, auth model, build phasing (source of
   truth for how the pieces fit together). `docs/TOOLS.md` — MCP tool
@@ -55,7 +55,7 @@ VM-backed integration tests are `#[ignore]`d and require a live QEMU VM (see
 pipeline. To run them:
 
 ```bash
-cargo test -p hlctl-deploy --test integration -- --ignored --test-threads=1 --nocapture
+cargo test -p hlctrl-deploy --test integration -- --ignored --test-threads=1 --nocapture
 # or, wrapping VM boot/teardown automatically:
 ./integration/vm-local-test.sh
 ```
@@ -107,7 +107,7 @@ still classified it correctly. Two callers, one helper, two different answers.
 ## Whitespace Belongs To The Data (project-wide, non-negotiable)
 
 **Exactly one place decides what a line ending is, and nothing re-decides it
-downstream.** That place is `hlctl_core::line` — `strip_line_ending` for
+downstream.** That place is `hlctrl_core::line` — `strip_line_ending` for
 `&str`, `strip_line_ending_bytes` for the streaming read path. A line ending
 is one `\n`, optionally preceded by one `\r`. Nothing else: not a trailing
 space, not a tab, not a second `\r`, not a blank line.
@@ -138,7 +138,7 @@ correct on a value whose surrounding whitespace is known to be noise — a
 indentation in a config line. It is wrong on command output, where the
 trailing byte may be the last field's own content. Before writing `.trim()` on
 anything derived from a command, state which of the two it is; if the answer
-is "a stream", use `hlctl_core::line` and let the value keep its whitespace.
+is "a stream", use `hlctrl_core::line` and let the value keep its whitespace.
 
 **3. An over-trim below the parser is unrecoverable.** A caller that wants
 aggressive trimming can always call `.trim()` on what it received. Nothing can
@@ -197,7 +197,7 @@ file management, anything added later — not only to the areas that happen to
 have prompted them.
 
 **1. Build commands with `RemoteCmd`, never with `format!`.**
-`hlctl_core::remote_cmd::RemoteCmd` (`crates/hlctl-core/src/remote_cmd.rs`)
+`hlctrl_core::remote_cmd::RemoteCmd` (`crates/hlctrl-core/src/remote_cmd.rs`)
 shell-quotes every runtime value passed to `.arg()` / `.args()` / `.in_dir()`.
 Its `push_literal` takes `&'static str`, which is a *compile-time* guarantee
 that a runtime string cannot be injected unquoted. Prefer it over hand-quoting

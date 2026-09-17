@@ -937,7 +937,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
-name = "hlctl-cli"
+name = "hlctrl-cli"
 version = "0.2.0"
 dependencies = [
  "anyhow",
@@ -945,10 +945,10 @@ dependencies = [
  "base64",
  "clap",
  "futures",
- "hlctl-compose",
- "hlctl-core",
- "hlctl-test-harness",
- "hlctl-tui",
+ "hlctrl-compose",
+ "hlctrl-core",
+ "hlctrl-test-harness",
+ "hlctrl-tui",
  "serde",
  "serde_json",
  "serial_test",
@@ -956,7 +956,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "hlctl-compose"
+name = "hlctrl-compose"
 version = "0.2.0"
 dependencies = [
  "async-trait",
@@ -964,8 +964,8 @@ dependencies = [
  "chrono",
  "futures",
  "glob",
- "hlctl-core",
- "hlctl-test-harness",
+ "hlctrl-core",
+ "hlctrl-test-harness",
  "serde",
  "serde_json",
  "serde_yaml_ng",
@@ -976,7 +976,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "hlctl-core"
+name = "hlctrl-core"
 version = "0.2.0"
 dependencies = [
  "async-trait",
@@ -984,7 +984,7 @@ dependencies = [
  "colored",
  "futures",
  "hex",
- "hlctl-test-harness",
+ "hlctrl-test-harness",
  "indexmap",
  "insta",
  "openssh",
@@ -1007,7 +1007,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "hlctl-deploy"
+name = "hlctrl-deploy"
 version = "0.2.0"
 dependencies = [
  "anyhow",
@@ -1017,9 +1017,9 @@ dependencies = [
  "chrono",
  "clap",
  "ctrlc",
- "hlctl-compose",
- "hlctl-core",
- "hlctl-test-harness",
+ "hlctrl-compose",
+ "hlctrl-core",
+ "hlctrl-test-harness",
  "libc",
  "predicates",
  "proptest",
@@ -1039,16 +1039,16 @@ dependencies = [
 ]
 
 [[package]]
-name = "hlctl-mcp"
+name = "hlctrl-mcp"
 version = "0.2.0"
 dependencies = [
  "anyhow",
  "axum",
  "chrono",
  "hex",
- "hlctl-compose",
- "hlctl-core",
- "hlctl-test-harness",
+ "hlctrl-compose",
+ "hlctrl-core",
+ "hlctrl-test-harness",
  "hmac",
  "http",
  "jsonwebtoken",
@@ -1070,23 +1070,23 @@ dependencies = [
 ]
 
 [[package]]
-name = "hlctl-test-harness"
+name = "hlctrl-test-harness"
 version = "0.2.0"
 dependencies = [
  "base64",
- "hlctl-compose",
- "hlctl-core",
+ "hlctrl-compose",
+ "hlctrl-core",
  "serial_test",
  "tokio",
 ]
 
 [[package]]
-name = "hlctl-tui"
+name = "hlctrl-tui"
 version = "0.2.0"
 dependencies = [
  "crossterm",
  "futures",
- "hlctl-compose",
+ "hlctrl-compose",
  "ratatui",
  "tokio",
 ]

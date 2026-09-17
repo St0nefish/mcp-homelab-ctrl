@@ -13,9 +13,9 @@ Everything below is decided unless marked **Open**.
 
 ## 1. Model
 
-hlctl-mcp is an **OAuth 2.1 resource server** and Authentik is the authorization
+hlctrl-mcp is an **OAuth 2.1 resource server** and Authentik is the authorization
 server. Authentik owns login, MFA, consent, and token issuance and refresh;
-hlctl-mcp only validates the tokens it receives. The reference implementation is
+hlctrl-mcp only validates the tokens it receives. The reference implementation is
 `mcp-md-wiki` (`src/oauth.rs`), which uses the same stack (rmcp, axum,
 `jsonwebtoken`).
 
@@ -107,5 +107,5 @@ documents.
   OAuth. Whether it is kept for a transition period is open.
 - **Traefik forward-auth** (#52): whether any forward-auth layer remains in front
   of the server once it validates tokens itself.
-- **Per-tool scopes** (`mcp:read` / `mcp:write`): whether hlctl-mcp enforces
+- **Per-tool scopes** (`mcp:read` / `mcp:write`): whether hlctrl-mcp enforces
   them, or treats any valid token as full access and leaves gating to the OTP.

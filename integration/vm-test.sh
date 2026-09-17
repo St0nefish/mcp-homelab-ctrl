@@ -2,8 +2,8 @@
 # vm-test.sh - Workspace-level VM test lifecycle driver
 #
 # Boots and manages a 2-disk KVM guest (vdb=ZFS, vdc=btrfs) used by
-# both the deploy integration tests (hlctl-deploy) and the MCP
-# integration tests (hlctl-mcp).
+# both the deploy integration tests (hlctrl-deploy) and the MCP
+# integration tests (hlctrl-mcp).
 #
 # Usage:
 #   ./vm-test.sh [options]
@@ -227,7 +227,7 @@ export VM_NAMESPACE
 # Docker Compose files
 COMPOSE_FILE="${SCRIPT_DIR}/docker-compose.vm-test.yml"
 # Use namespace as compose project name for container isolation
-COMPOSE_PROJECT="hlctl-vm-test-${VM_NAMESPACE}"
+COMPOSE_PROJECT="hlctrl-vm-test-${VM_NAMESPACE}"
 
 # Run a command on VM_HOST via SSH
 run_on_host() {
@@ -574,16 +574,16 @@ compose_up() {
 
   # Create fresh volume and populate with workspace contents.
   # The volume must contain:
-  #   target/debug/hlctl-deploy    — hlctl-deploy binary
-  #   target/debug/hlctl-mcp       — hlctl-mcp binary
-  #   target/debug/hlctl           — hlctl app binary (used by the cli suite via HLCTL_BIN)
-  #   integration-deploy            — stripped integration test binary (hlctl-deploy suite)
-  #   integration-mcp               — stripped integration test binary (hlctl-mcp suite)
-  #   integration-compose           — stripped integration test binary (hlctl-compose suite)
-  #   integration-core              — stripped integration test binary (hlctl-core suite)
-  #   integration-cli               — stripped integration test binary (hlctl-cli suite)
+  #   target/debug/hlctrl-deploy    — hlctrl-deploy binary
+  #   target/debug/hlctrl-mcp       — hlctrl-mcp binary
+  #   target/debug/hlctrl           — hlctrl app binary (used by the cli suite via HLCTRL_BIN)
+  #   integration-deploy            — stripped integration test binary (hlctrl-deploy suite)
+  #   integration-mcp               — stripped integration test binary (hlctrl-mcp suite)
+  #   integration-compose           — stripped integration test binary (hlctrl-compose suite)
+  #   integration-core              — stripped integration test binary (hlctrl-core suite)
+  #   integration-cli               — stripped integration test binary (hlctrl-cli suite)
   #   .vm_ssh_keys/id_ed25519       — SSH private key for the test VM
-  #   crates/hlctl-deploy/tests/integration/fixtures/  — fixture trees
+  #   crates/hlctrl-deploy/tests/integration/fixtures/  — fixture trees
   # These are produced by CI steps before calling compose_up; this function
   # tar-copies the entire workspace tree so they all arrive together.
   echo "  Creating volume ${volume_name}..."
@@ -650,7 +650,7 @@ compose_down() {
 }
 
 run_test_local() {
-  echo "==> Running hlctl integration tests locally (cargo)..."
+  echo "==> Running hlctrl integration tests locally (cargo)..."
 
   local ssh_key="${VM_SSH_PRIVATE_KEY:-}"
   if [[ -z "${ssh_key}" ]]; then
@@ -666,21 +666,21 @@ run_test_local() {
   export VM_GUEST_USER="${VM_GUEST_USER}"
   export VM_GUEST_SSH_KEY="${ssh_key}"
 
-  echo "  Running hlctl-deploy integration tests..."
-  cargo test -p hlctl-deploy --test integration -- --ignored --test-threads=1 --nocapture
+  echo "  Running hlctrl-deploy integration tests..."
+  cargo test -p hlctrl-deploy --test integration -- --ignored --test-threads=1 --nocapture
 
-  echo "  Running hlctl-mcp integration tests..."
-  cargo test -p hlctl-mcp --test integration -- --ignored --test-threads=1 --nocapture
+  echo "  Running hlctrl-mcp integration tests..."
+  cargo test -p hlctrl-mcp --test integration -- --ignored --test-threads=1 --nocapture
 
-  echo "  Running hlctl-compose integration tests..."
-  cargo test -p hlctl-compose --test integration -- --ignored --test-threads=1 --nocapture
+  echo "  Running hlctrl-compose integration tests..."
+  cargo test -p hlctrl-compose --test integration -- --ignored --test-threads=1 --nocapture
 
-  echo "  Running hlctl-core integration tests..."
-  cargo test -p hlctl-core --test integration -- --ignored --test-threads=1 --nocapture
+  echo "  Running hlctrl-core integration tests..."
+  cargo test -p hlctrl-core --test integration -- --ignored --test-threads=1 --nocapture
 
-  echo "  Running hlctl-cli integration tests..."
-  export HLCTL_BIN="${WORKSPACE_ROOT}/target/debug/hlctl"
-  cargo test -p hlctl-cli --test integration -- --ignored --test-threads=1 --nocapture
+  echo "  Running hlctrl-cli integration tests..."
+  export HLCTRL_BIN="${WORKSPACE_ROOT}/target/debug/hlctrl"
+  cargo test -p hlctrl-cli --test integration -- --ignored --test-threads=1 --nocapture
 }
 
 # ============================================================================

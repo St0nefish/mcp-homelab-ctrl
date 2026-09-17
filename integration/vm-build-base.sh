@@ -6,7 +6,7 @@
 #
 # The base image contains: Ubuntu 24.04 + Docker + ZFS + btrfs + pre-pulled
 # test images + the 'deployer' user. It is the foundation for the 2-disk VM
-# used by hlctl-deploy and hlctl-mcp integration tests.
+# used by hlctrl-deploy and hlctrl-mcp integration tests.
 #
 # Prerequisites:
 #   - SSH access to VM_HOST_ADDR as VM_HOST_USER

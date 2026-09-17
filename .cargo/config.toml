@@ -1,4 +1,4 @@
-# Private Gitea cargo registry for the homelab-ctl workspace.
+# Private Gitea cargo registry for the homelab-ctrl workspace.
 #
 # CI publishes the workspace crates here (see .gitea/workflows/release.yaml,
 # the `publish` job). The registry INDEX is non-secret and committed so a clean

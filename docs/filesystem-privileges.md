@@ -32,9 +32,9 @@ ordinary unprivileged Linux commands: they read pool/dataset metadata and
 filesystem metadata, none of which requires a write capability or a privileged
 syscall. Two examples already run this way, unprivileged, in this codebase:
 
-- `find` for compose-file discovery — `crates/hlctl-compose/src/discovery.rs:95`
-- `stat --printf` for ownership checks — `crates/hlctl-core/src/fs/zfs.rs`,
-  `crates/hlctl-core/src/fs/btrfs.rs`, `crates/hlctl-deploy/src/ssh_push.rs:239`
+- `find` for compose-file discovery — `crates/hlctrl-compose/src/discovery.rs:95`
+- `stat --printf` for ownership checks — `crates/hlctrl-core/src/fs/zfs.rs`,
+  `crates/hlctrl-core/src/fs/btrfs.rs`, `crates/hlctrl-deploy/src/ssh_push.rs:239`
 
 **Consequence:** read-only ZFS enumeration — the `storage` CLI command, the
 `dataset_list` MCP tool, and the `zpool`/`zfs` inventory reads in
@@ -82,11 +82,11 @@ output is. Everything else in this table can be read from `rc` alone.
 already mounted at a path rather than scanning for devices. The two subvolume
 commands go through ioctls carrying their own privilege check and fail loudly.
 
-The implementation matches (`crates/hlctl-core/src/fs/btrfs.rs`):
+The implementation matches (`crates/hlctrl-core/src/fs/btrfs.rs`):
 `filesystem_usage` is emitted with **no** `sudo` prefix; `filesystem_show`,
 `list_subvolumes` and `subvolume_show` all keep theirs.
 
-`crates/hlctl-deploy/tests/integration/fs_privileges.rs` pins this. Each probe
+`crates/hlctrl-deploy/tests/integration/fs_privileges.rs` pins this. Each probe
 declares what empty output means for its own command (`Empty::MeansBlind` vs
 `Empty::IsAnAnswer`), and a `MeansBlind` probe needs non-empty stdout alongside
 `rc=0` to count as usable.
@@ -120,13 +120,13 @@ Linux 4.18, so a different kernel / btrfs-progs pair can move a command in
 either direction; re-check it when adding a btrfs node on a different distro or
 kernel series. The VM suite now pins it in both directions —
 `btrfs_enumeration_privileges_match_the_measured_split` in
-`crates/hlctl-deploy/tests/integration/fs_privileges.rs` fails CI if a command
+`crates/hlctrl-deploy/tests/integration/fs_privileges.rs` fails CI if a command
 that needed no elevation starts failing, *or* if a command that needed
 elevation starts succeeding, and names which one moved. When it does move, §1.1
-and the `sudo` prefixes in `crates/hlctl-core/src/fs/btrfs.rs` change together.
+and the `sudo` prefixes in `crates/hlctrl-core/src/fs/btrfs.rs` change together.
 
 **Existing inconsistency to resolve, not a reason to require sudo elsewhere:**
-`dataset_exists` in `crates/hlctl-core/src/fs/zfs.rs` runs `sudo zfs list -H -o
+`dataset_exists` in `crates/hlctrl-core/src/fs/zfs.rs` runs `sudo zfs list -H -o
 name <dataset> 2>/dev/null` for a pure existence check, and the same file's `zfs
 get` call in `validate_dataset` and the `zfs list -t snapshot` calls in
 `rollback_one` and `list_own_snapshots` are likewise prefixed `sudo` for what are
@@ -148,7 +148,7 @@ above); this is a new line item, to be added to that list rather than assumed
 from it.
 
 - `zfs snapshot` is issued today, with `sudo`, by `FsSnapshots::snapshot` in
-  `crates/hlctl-core/src/fs/zfs.rs`, and is needed for the pre-operation
+  `crates/hlctrl-core/src/fs/zfs.rs`, and is needed for the pre-operation
   snapshots `operation-safety-architecture.md` §5 requires before a
   `Reversible` operation.
 - `zfs hold` / `zfs release` are **not yet implemented** in this repo. They
@@ -161,7 +161,7 @@ from it.
 
 `zfs destroy`, scoped to snapshot names — needed for retention cleanup.
 
-- Issued today, with `sudo`, by `cleanup` in `crates/hlctl-core/src/fs/zfs.rs`,
+- Issued today, with `sudo`, by `cleanup` in `crates/hlctrl-core/src/fs/zfs.rs`,
   currently scoped to snapshot cleanup (`zfs destroy <dataset>@<snapshot>`)
   during retention pruning. Planned dataset-level destruction (§9,
   `operation-safety-architecture.md`) uses the same verb against a dataset
@@ -175,9 +175,9 @@ from it.
 
 ### 2.3 Already in use by the existing deploy and lock paths
 
-- `zfs create` — `prepare_single_dataset` in `crates/hlctl-core/src/fs/zfs.rs`
+- `zfs create` — `prepare_single_dataset` in `crates/hlctrl-core/src/fs/zfs.rs`
   (`sudo zfs create -o mountpoint=... [-o key=value ...] <dataset>`).
-- `zfs rollback` — `rollback_one` in `crates/hlctl-core/src/fs/zfs.rs` (`sudo zfs
+- `zfs rollback` — `rollback_one` in `crates/hlctrl-core/src/fs/zfs.rs` (`sudo zfs
   rollback -r <snapshot>`).
 - `zfs set` — **not found as a standalone invocation anywhere in this repo.**
   Dataset properties are currently applied only at creation time, via `-o
@@ -189,11 +189,11 @@ from it.
   that feature is scoped yet.
 - `mkdir` / `chown` / `rmdir` — the deploy lock's atomic acquire/release, all
   under `sudo`:
-  - acquire (`mkdir` + `chown`): `crates/hlctl-core/src/lock.rs:344-345`
-  - release (`rm` + `rmdir`): `crates/hlctl-core/src/lock.rs:471`, `:845`
+  - acquire (`mkdir` + `chown`): `crates/hlctrl-core/src/lock.rs:344-345`
+  - release (`rm` + `rmdir`): `crates/hlctrl-core/src/lock.rs:471`, `:845`
   - the TTL watchdog additionally runs `sudo stat -c %Y` and `sudo cat` /
     `sudo grep` against files inside the lock directory
-    (`crates/hlctl-core/src/lock.rs:641` and the watchdog command built around
+    (`crates/hlctrl-core/src/lock.rs:641` and the watchdog command built around
     `:460-478`) — included here because it's the same lock-path privilege
     grant, not a separate ask.
 
@@ -206,7 +206,7 @@ the identical privilege check, on top of `filesystem show`, so three of the
 four enumeration commands plus both mutating ones sit behind the same gate.
 
 - `btrfs subvolume snapshot` — `snapshot_one` in
-  `crates/hlctl-core/src/fs/btrfs.rs` (`sudo btrfs subvolume snapshot -r <src>
+  `crates/hlctrl-core/src/fs/btrfs.rs` (`sudo btrfs subvolume snapshot -r <src>
   <dst>`), used for both the deploy path's rollback anchors and, once built,
   the general pre-operation snapshot.
 - `btrfs subvolume delete` — `rollback_one` and `delete_subvolume_tree` in the
@@ -226,7 +226,7 @@ any filesystem-specific verb.
 **No elevation** — these run as the SSH login user:
 
 - `realpath -e` — resolving a caller's path to a real one before the guard
-  evaluates it (`crates/hlctl-core/src/files/target.rs`).
+  evaluates it (`crates/hlctrl-core/src/files/target.rs`).
 - `find -P … -printf` — directory listing (`files/list.rs`).
 - `stat -c` — file metadata for reads and after writes (`files/read.rs`,
   `files/write.rs`).
@@ -310,11 +310,11 @@ read before anyone drafts a sudoers rule from this document.
   constrain their flags.** It can restrict the grant to `zfs snapshot`, `zfs
   destroy`, etc. as opposed to arbitrary commands. It cannot express "no `-r`
   on this verb."
-- Flag-level guarantees therefore live in the `hlctl` codebase instead. The
+- Flag-level guarantees therefore live in the `hlctrl` codebase instead. The
   concrete example: `operation-safety-architecture.md` §9.3 states "no code
   path emits `zfs snapshot -r`" as the mechanism preventing a recursive
   snapshot fan-out near a pool root — the current `FsSnapshots::snapshot`
-  implementation in `crates/hlctl-core/src/fs/zfs.rs` does not construct the
+  implementation in `crates/hlctrl-core/src/fs/zfs.rs` does not construct the
   command with `-r`, and that absence, not a permissions-file rule, is what
   makes the prohibition hold. (`zfs rollback -r` in `rollback_one` is a
   different, deliberately-recursive operation per that same section and is
@@ -335,17 +335,17 @@ function names rather than line numbers, so the citations survive edits):
 
 - `zfs list`/`zfs get` currently run under `sudo` for reads — `dataset_exists`,
   `validate_dataset`, `rollback_one` and `list_own_snapshots` in
-  `crates/hlctl-core/src/fs/zfs.rs`.
+  `crates/hlctrl-core/src/fs/zfs.rs`.
 - `zfs snapshot`, `zfs destroy`, `zfs create`, `zfs rollback` are issued today
   under `sudo` — `snapshot`, `cleanup`, `prepare_single_dataset` and
   `rollback_one` in the same file.
 - `zfs set` has no standalone call site in this repo; property configuration
   happens only via `zfs create -o`.
 - The deploy lock's `mkdir`/`chown`/`rmdir`/`stat` all run under `sudo` —
-  `crates/hlctl-core/src/lock.rs:344-345,471,845,641`.
+  `crates/hlctrl-core/src/lock.rs:344-345,471,845,641`.
 - `find` and `stat --printf` already run unprivileged elsewhere in this repo
-  for non-ZFS reads — `crates/hlctl-compose/src/discovery.rs:95`, and
-  `validate_dataset` in `crates/hlctl-core/src/fs/zfs.rs`.
+  for non-ZFS reads — `crates/hlctrl-compose/src/discovery.rs:95`, and
+  `validate_dataset` in `crates/hlctrl-core/src/fs/zfs.rs`.
 - No code path constructs `zfs snapshot` with `-r`.
 
 **Asserted from general knowledge of Linux/ZFS/sudo, not verified in this

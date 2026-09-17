@@ -1,9 +1,9 @@
-# rumdl configuration for homelab-ctl.
+# rumdl configuration for homelab-ctrl.
 #
-# Kept deliberately in lockstep with homelab-admin/.rumdl.toml: hlctl writes
+# Kept deliberately in lockstep with homelab-admin/.rumdl.toml: hlctrl writes
 # changelog entries into that repo and normalises them on the write path using
 # the same rule set, encoded in Rust at
-# crates/hlctl-core/src/changelog/mdfix.rs (see DISABLED_RULES there). If the
+# crates/hlctrl-core/src/changelog/mdfix.rs (see DISABLED_RULES there). If the
 # policy changes, change it in all three places together.
 #
 # Note MD072 (frontmatter keys sorted alphabetically) is off by rumdl default

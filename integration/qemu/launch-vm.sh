@@ -134,7 +134,7 @@ SSH_PUBLIC_KEY="${SSH_KEY_DIR}/id_rsa.pub"
 
 if [[ ! -f "$SSH_PRIVATE_KEY" ]]; then
   echo "==> Generating SSH keys..."
-  ssh-keygen -t rsa -b 2048 -f "$SSH_PRIVATE_KEY" -N "" -C "vm-test@hlctl"
+  ssh-keygen -t rsa -b 2048 -f "$SSH_PRIVATE_KEY" -N "" -C "vm-test@hlctrl"
 fi
 
 SSH_PUBKEY_CONTENT="$(cat "$SSH_PUBLIC_KEY")"

@@ -12,7 +12,7 @@
 # Deep Code Review v2 — Post-Campaign Verification
 
 **Date:** 2026-06-09
-**Scope:** homelab-ctl — verification of 7-wave remediation campaign (24 confirmed defects + cross-cutting themes + med/low tail)
+**Scope:** homelab-ctrl — verification of 7-wave remediation campaign (24 confirmed defects + cross-cutting themes + med/low tail)
 
 ---
 
@@ -41,7 +41,7 @@ These 4 findings are adversarially verified (`isReal=true`). They are candidates
 
 #### 2-N1: Sidecar `run_probe_loop` missing per-probe `tokio::time::timeout`
 
-- **File:** `crates/hlctl-deploy/src/healthcheck/sidecar_hc.rs:249`
+- **File:** `crates/hlctrl-deploy/src/healthcheck/sidecar_hc.rs:249`
 - **Severity:** High
 - **Category:** Incomplete fix (defect 2.19 fix not ported to sidecar runner)
 - **Trigger:** Any `docker run` in a sidecar probe that blocks — image pull stall, Docker daemon hang mid-exec, or network partition after SSH connection is established. The deadline check at line 228 only fires at loop-top; if `run_remote` never returns, the overall healthcheck deadline is silently exceeded and the deploy waits indefinitely.
@@ -49,14 +49,14 @@ These 4 findings are adversarially verified (`isReal=true`). They are candidates
 
 #### 2-N2: `PROJECT_BASE_PATH` overridable by project `.env` (defect 2.4 still live)
 
-- **File:** `crates/hlctl-deploy/src/env_merger.rs:85`
+- **File:** `crates/hlctrl-deploy/src/env_merger.rs:85`
 - **Severity:** High
 - **Category:** Incomplete fix / regression
 - **Trigger:** A project `.env` file containing `PROJECT_BASE_PATH=/attacker/path`. The merged env file appends the project section last; when sourced by a shell the project value overrides the canonically-injected value, redirecting all path-dependent remote operations (chown, chmod, docker-compose working directory) to an arbitrary location. No filtering of `PROJECT_BASE_PATH` from project env content exists.
 
 #### 2-N3: `run_home_tui` terminal-close infinite spin (2.6b regression twin)
 
-- **File:** `crates/hlctl-tui/src/lib.rs:213`
+- **File:** `crates/hlctrl-tui/src/lib.rs:213`
 - **Severity:** High
 - **Category:** Incomplete fix (2.6b applied only to `run_tui`, not `run_home_tui`)
 - **Trigger:** Closing the terminal window (SIGHUP/EOF) while the home picker is displayed. `input_stream.next()` resolves to `None`; the `if let Ok(Some(Ok(Event::Key(..))))` guard does not match, `app.quit` is never set, and the loop spins at near-zero latency in raw mode. The same path fires for `Ok(Some(Err(_)))`. `run_tui` was fixed via `event::next_event()` / `is_terminal_close()`; `run_home_tui`'s hand-rolled loop was not updated.
@@ -65,7 +65,7 @@ These 4 findings are adversarially verified (`isReal=true`). They are candidates
 
 #### 2-N4: Orphan git subprocess on webhook pull timeout (no `kill_on_drop`)
 
-- **File:** `crates/hlctl-core/src/git.rs:28`
+- **File:** `crates/hlctrl-core/src/git.rs:28`
 - **Severity:** Medium
 - **Category:** Regression from campaign (2.20 fix released the write lock but not the subprocess)
 - **Trigger:** An attacker with a valid `HL_DATA_WEBHOOK_SECRET` sends push deliveries with distinct UUIDs toward a network endpoint that stalls. Each delivery acquires the write lock, spawns `git pull`, and on 30-second timeout the lock releases (correct) but the git subprocess continues as an orphan (incorrect). `Command::kill_on_drop` defaults to `false`; `tokio`'s `ChildDropGuard` will not kill the process on future cancellation. Repeated stalling deliveries accumulate orphan processes up to OS limits. Other callers in the codebase correctly use `kill_on_drop(true)`.

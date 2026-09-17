@@ -1,15 +1,15 @@
-# P4: `hlctl-mcp` Write Path — Implementation Design
+# P4: `hlctrl-mcp` Write Path — Implementation Design
 
 **Status:** Historical decision record — implemented. This was the pre-implementation
 design for the OTP write-gate (`OtpGate`) and the `homelab_compose` write tool. Both are
-now shipped as designed: `crates/hlctl-mcp/src/otp.rs` implements `OtpGate` (per-session
-sliding window + absolute cap, single-use TOTP consumed-set) and `crates/hlctl-mcp/src/
+now shipped as designed: `crates/hlctrl-mcp/src/otp.rs` implements `OtpGate` (per-session
+sliding window + absolute cap, single-use TOTP consumed-set) and `crates/hlctrl-mcp/src/
 main.rs` implements the `homelab_compose` tool and its OTP/reason gating exactly per the
 truth table in §1 Q3. The HMAC-verified webhook puller this document assumes is also
-shipped, in `crates/hlctl-mcp/src/webhook.rs`. Kept for the design rationale (OTP window
+shipped, in `crates/hlctrl-mcp/src/webhook.rs`. Kept for the design rationale (OTP window
 semantics, lock-ordering analysis, consumed-set mechanics) still worth citing, not as a
 contract for future work. The one piece explicitly out of scope here — triggering deploys
-in-process via the `hlctl-deploy` lib — was never picked up; see `docs/unification-plan.md`
+in-process via the `hlctrl-deploy` lib — was never picked up; see `docs/unification-plan.md`
 P4 for that open item.
 **Original scope:** OTP write-gate (`OtpGate` module) + `homelab_compose` write tool
 **Out of scope (separate follow-ons):** in-process deploy-lib trigger; `docker/mcp` image
@@ -361,7 +361,7 @@ separate deploy-history store. The changelog IS the log.
 
 ---
 
-## 2. New module: `crates/hlctl-mcp/src/otp.rs`
+## 2. New module: `crates/hlctrl-mcp/src/otp.rs`
 
 ### OtpGate struct
 
@@ -463,7 +463,7 @@ struct HomelabServer {
     data_guard: Arc<tokio::sync::RwLock<()>>,
     /// Write-gate. None = OTP secret not configured → fail-closed (WriteLocked).
     otp: Option<Arc<OtpGate>>,
-    /// hlctl-compose scheduler for single-target MCP writes.
+    /// hlctrl-compose scheduler for single-target MCP writes.
     scheduler: Arc<Scheduler>,
 }
 ```
@@ -529,11 +529,11 @@ fn require_reason(op: &ComposeOperation) -> bool {
 
 ---
 
-## 6. Cargo dependencies (new additions to `hlctl-mcp/Cargo.toml`)
+## 6. Cargo dependencies (new additions to `hlctrl-mcp/Cargo.toml`)
 
 ```toml
 [dependencies]
-hlctl-compose = { path = "../hlctl-compose" }
+hlctrl-compose = { path = "../hlctrl-compose" }
 totp-rs = { version = "5", features = ["gen_secret", "otpauth"] }
 ```
 
@@ -587,7 +587,7 @@ and for the optional post-op changelog write (write-guard, after compose succeed
 
 ## 8. Test plan
 
-### Unit tests — `crates/hlctl-mcp/src/otp.rs` (or `otp/tests.rs`)
+### Unit tests — `crates/hlctrl-mcp/src/otp.rs` (or `otp/tests.rs`)
 
 All tests use `check_or_open_at(session, class, otp, now_instant, unix_now)` with an
 injected timestamp (no wall-clock dependency).
@@ -622,8 +622,8 @@ as a test constant in base32.
 
 - OTP gate logic (fully unit-testable via the `_at` injection interface)
 - Session window state machine (unit-testable)
-- Target resolution (reuses existing `discovery::which` which has its own tests in `hlctl-core`)
-- Scheduler (already comprehensively tested in `hlctl-compose/src/scheduler.rs` tests)
+- Target resolution (reuses existing `discovery::which` which has its own tests in `hlctrl-core`)
+- Scheduler (already comprehensively tested in `hlctrl-compose/src/scheduler.rs` tests)
 
 ---
 
@@ -636,7 +636,7 @@ Chunks are ordered by dependency. Parallelism where noted.
 **Deps:** (none)
 **Work:**
 
-- Add `hlctl-compose` and `totp-rs` to `crates/hlctl-mcp/Cargo.toml`
+- Add `hlctrl-compose` and `totp-rs` to `crates/hlctrl-mcp/Cargo.toml`
 - Add `mod otp;` stub to `main.rs`
 - Verify workspace compiles
 
@@ -649,7 +649,7 @@ Chunks are ordered by dependency. Parallelism where noted.
 **Deps:** A
 **Work:**
 
-- `crates/hlctl-mcp/src/otp.rs`: `OtpGate`, `SessionWindow`, `OtpClass`
+- `crates/hlctrl-mcp/src/otp.rs`: `OtpGate`, `SessionWindow`, `OtpClass`
 - Implement `new`, `check_or_open`, `check_or_open_at`, `record_write`,
   `verify_and_consume`
 - Full unit test suite (all 13 cases in §8)
@@ -725,7 +725,7 @@ A and B can start immediately. C starts after B is reviewed.
    `ComposeCmd` does not have a `Start` variant — only `Restart`. Mapping `start` to
    `ComposeCmd::Restart` is the proposed approach (both restart stopped containers;
    `docker compose restart` is the standard lifecycle verb). Confirm or add a
-   `ComposeCmd::Start` in hlctl-compose.
+   `ComposeCmd::Start` in hlctrl-compose.
 
 2. **`pull`/`build` flags on `Up`:** TOOLS.md specifies `pull: bool, default true on up`
    and `build: bool, default false` as args. This design defers them for simplicity
@@ -737,9 +737,9 @@ A and B can start immediately. C starts after B is reviewed.
    CLI usage; for single-target MCP calls they are irrelevant. No env vars are proposed.
    Confirm no per-instance tuning is needed.
 
-4. **`hlctl-compose` added to `hlctl-mcp` Cargo deps:** currently absent. Confirm this is
-   the intended approach (vs. re-exporting types through hlctl-core). Given DESIGN.md §2
-   architecture (both binaries depend on shared libs), adding hlctl-compose to hlctl-mcp
+4. **`hlctrl-compose` added to `hlctrl-mcp` Cargo deps:** currently absent. Confirm this is
+   the intended approach (vs. re-exporting types through hlctrl-core). Given DESIGN.md §2
+   architecture (both binaries depend on shared libs), adding hlctrl-compose to hlctrl-mcp
    is the obvious path.
 
 5. **Changelog failure behavior:** the design fires the changelog write in a background task
@@ -759,7 +759,7 @@ A and B can start immediately. C starts after B is reviewed.
 | `up` and `down` require reason | TOOLS.md §Configuration (require_reason column) |
 | Reason → auto-changelog | TOOLS.md §homelab_compose (auto-changelog section) |
 | Changelog failure non-fatal | TOOLS.md §homelab_compose ("does not fail the op") |
-| Scheduler acquires deploy lock internally | hlctl-compose/src/scheduler.rs:97-101 |
+| Scheduler acquires deploy lock internally | hlctrl-compose/src/scheduler.rs:97-101 |
 | OTP disabled → WriteLocked (fail-closed) | DESIGN.md decision table §decisions item "Write credential" |
 | Session ID via `mcp-session-id` header | rmcp-1.7.0/src/transport/streamable_http_server/tower.rs:465-467 |
 | `window_expires_at` in response | TOOLS.md §homelab_compose (Returns section) |

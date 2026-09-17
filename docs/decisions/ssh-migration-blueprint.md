@@ -1,18 +1,18 @@
 # Wave 0b Implementation Blueprint — openssh Crate Migration
 
 **Status:** Historical decision record — implemented. This was the pre-implementation
-blueprint for migrating `hlctl-core::ssh` off hand-rolled `ssh`/`rsync` subprocess
+blueprint for migrating `hlctrl-core::ssh` off hand-rolled `ssh`/`rsync` subprocess
 management onto the `openssh` crate's native-mux transport. The migration is complete:
-`crates/hlctl-core/src/ssh.rs` implements `OpenSshRunner` and `classify_openssh_error`
-exactly as designed, and `crates/hlctl-core/src/ssh_pool.rs` implements the `SessionPool`
+`crates/hlctrl-core/src/ssh.rs` implements `OpenSshRunner` and `classify_openssh_error`
+exactly as designed, and `crates/hlctrl-core/src/ssh_pool.rs` implements the `SessionPool`
 this document specifies (two-level locking, lazy connect, `get_or_connect`). Kept for the
 API-mapping and error-classification rationale still worth citing, not as a contract for
 future work.
 
 **Target crate:** `openssh` v0.11.x (jonhoo/openssh-rs)
-**Scope:** `crates/hlctl-core/src/ssh.rs`, `crates/hlctl-core/src/error.rs`,
-`crates/hlctl-deploy/src/error.rs`, `crates/hlctl-deploy/src/ssh_push.rs`,
-`crates/hlctl-deploy/src/storage/zfs.rs`, `crates/hlctl-deploy/src/storage/btrfs.rs`,
+**Scope:** `crates/hlctrl-core/src/ssh.rs`, `crates/hlctrl-core/src/error.rs`,
+`crates/hlctrl-deploy/src/error.rs`, `crates/hlctrl-deploy/src/ssh_push.rs`,
+`crates/hlctrl-deploy/src/storage/zfs.rs`, `crates/hlctrl-deploy/src/storage/btrfs.rs`,
 plus the deploy entry point that constructs the runner.
 
 > IMPORTANT: This blueprint was written from research; **verify every `openssh` API
@@ -54,7 +54,7 @@ OpenSSH mux protocol directly: transport failures surface as `Error::SshMux`/`Er
 
 ### 1.3 Session / command shapes (verify against docs)
 
-- Establish: `SessionBuilder::default()....control_directory("/tmp/homelab-ctl-ssh-<pid>").connect_mux(host).await?`
+- Establish: `SessionBuilder::default()....control_directory("/tmp/homelab-ctrl-ssh-<pid>").connect_mux(host).await?`
 - Buffered: `session.shell(command).output().await?` → `std::process::Output`
 - Streaming: `session.arc_command("sh").arg("-c").arg(command).stdout(piped).stderr(piped).stdin(null).spawn().await?` → `Child<Arc<Session>>`; `child.stdout().take()` / `child.stderr().take()` implement tokio `AsyncRead` → reuse the existing pump loop.
 - Stdin: same but `.stdin(piped)`, `child.stdin().take()`, spawn a writer task then `wait_with_output`.
@@ -71,7 +71,7 @@ owns an `Arc<Session>` and does not borrow the pooled session.
 An `openssh::Session` is a **live** multiplexed connection (unlike today's stateless
 `SystemSshRunner`). It must survive a whole deploy and be shared by SshPush/Zfs/Btrfs.
 
-Introduce a `SessionPool` in `hlctl-core/src/ssh_pool.rs`:
+Introduce a `SessionPool` in `hlctrl-core/src/ssh_pool.rs`:
 
 ```text
 pub struct NodeKey { user: String, host: String, port: u16 } // None→22
@@ -153,9 +153,9 @@ behavior. git push: `GIT_SSH_COMMAND="ssh -o ControlMaster=no -S <socket>"`. zfs
 
 ## 6. Implementation sequence (each step compiles where possible)
 
-1. Add openssh dep (workspace + hlctl-core) + `ssh_pool.rs` stubs (`unimplemented!()`).
+1. Add openssh dep (workspace + hlctrl-core) + `ssh_pool.rs` stubs (`unimplemented!()`).
 2. New SshError model: rename Command→RemoteExit, add variants; fix all references in
-   hlctl-core + hlctl-deploy (incl. test helpers); update error display tests. **Build+test green.**
+   hlctrl-core + hlctrl-deploy (incl. test helpers); update error display tests. **Build+test green.**
 3. DeployError structural upgrade (`#[from]`); convert `DeployError::Ssh(format!())` sites to
    `?`. **Build+test green.**
 4. SessionPool impl (two-level lock, check()/reconnect, close_all); `pub mod ssh_pool`.

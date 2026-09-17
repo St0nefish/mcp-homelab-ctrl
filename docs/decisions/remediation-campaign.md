@@ -65,7 +65,7 @@ filled the genuine gaps (+21 tests) and fixed two real bugs the re-review missed
   runners; a hung remote previously blocked it indefinitely — same class as 2-N1).
 - **report.rs torn-pair race (production FIX)** — per-directory lock serializes the
   paired `latest.json`/`latest.html` writes so concurrent deploys can't interleave.
-- **Property/fuzz** (added `proptest` to hlctl-core): `shell_quote` bash round-trip
+- **Property/fuzz** (added `proptest` to hlctrl-core): `shell_quote` bash round-trip
   (ssh.rs), YAML render/parse round-trip (frontmatter.rs), `services_arg` injection
   (deployment.rs).
 - **Fault-injection**: lock-release-on-runtime-teardown (lock.rs);
@@ -103,7 +103,7 @@ expand tests throughout.
 ## Branch / working location
 
 - Branch: **`fix/deep-review-remediation`** (off `master`). Pushed to origin.
-- Working in the **main checkout** at `/path/to/homelab-ctl` (NOT a worktree).
+- Working in the **main checkout** at `/path/to/homelab-ctrl` (NOT a worktree).
 - **Never push without explicit user authorization.** Pushing a branch triggers
   NO CI automatically (release.yaml is master-only; no PR open yet).
 
@@ -122,7 +122,7 @@ expand tests throughout.
 
 ## Foundations already in place (USE THESE)
 
-- **`hlctl_core::remote_cmd::RemoteCmd`** — type-safe shell-command builder; every
+- **`hlctrl_core::remote_cmd::RemoteCmd`** — type-safe shell-command builder; every
   arg is shlex-quoted; `push_literal(&'static str)` is the ONLY non-quoting entry
   (compile-time guarded). Use it for ANY remote command construction. Also
   **`validate_identifier(kind, value)`** for node/project/service/owner/group.
@@ -150,8 +150,8 @@ expand tests throughout.
   `$GC api repos/stonefish/homelab-ctl/actions/workflows/release.yaml/dispatches -X POST -f ref=fix/deep-review-remediation`
   Then `$GC run list --limit 2`, `$GC run watch --branch fix/deep-review-remediation --timeout 3600 --idle-timeout 900` (run in background),
   `$GC run show <id>`, `$GC run logs <id> --failed-only`.
-- `integration-tests` checks out the branch, `cargo build`s hlctl-deploy/hlctl-mcp +
-  the integration test binaries, boots the VM (DHCP hostname `hlctl-testvm-ci-<runid>.local.example.org`),
+- `integration-tests` checks out the branch, `cargo build`s hlctrl-deploy/hlctrl-mcp +
+  the integration test binaries, boots the VM (DHCP hostname `hlctrl-testvm-ci-<runid>.local.example.org`),
   and runs BOTH suites (deploy 62 + mcp 4) against it. The `ci-test:latest` image is
   just the toolchain harness (unchanged on this branch).
 - **ALWAYS use `git-cli`** (the wrapper) for Gitea ops — never raw `gh`/`tea`.
@@ -198,12 +198,12 @@ expand tests throughout.
   scroll u16 saturating clamp, mouse-click scroll-offset helper, Slot-N uses
   concurrency cap (CLI wired), pane_project_index correct O(panes·projects) +
   dead event_rx removed. 1405 tests green. ✅
-- `bf1920e` Wave 7a — hlctl-core long tail: pump_stream propagates pipe read
+- `bf1920e` Wave 7a — hlctrl-core long tail: pump_stream propagates pipe read
   errors (not EOF), GiteaConfig Debug token redaction, which() infra-error
   propagation (theme 3.5), changelog YAML backslash-escape + newline-reject +
   stage-order, compose_read comma-split + Lines clamp, empty SSH_IDENTITY_FILE,
   inventory zfs serde default. ✅
-- `3dba5aa` Wave 7b — hlctl-deploy + mcp long tail: rsync --delete + BatchMode,
+- `3dba5aa` Wave 7b — hlctrl-deploy + mcp long tail: rsync --delete + BatchMode,
   single Gitea status on abort, should_skip_deploy None-SHA guard, config error
   no double-wrap + NodeConfig.user validation, btrfs list_snapshots Result +
   infra propagation (theme 3.5) + cleanup aggregated errors, atomic latest.json,
@@ -217,7 +217,7 @@ expand tests throughout.
   > tests were vacuous) — all caught by adversarial verify + my own gate run and
   > fixed in-session before commit. Reinforces: always run the full gate myself.
   >
-  > **2.18 follow-up (Wave 7 / feature):** the hlctl-deploy pipeline hardcodes
+  > **2.18 follow-up (Wave 7 / feature):** the hlctrl-deploy pipeline hardcodes
   > `docker-compose.yml` in local path construction (deployment.rs ~426,
   > cli.rs ~958, node_deployment.rs ~611). build_override_up_cmd is now
   > parameterized, but end-to-end alternate-filename support (compose.yaml etc.)
@@ -237,7 +237,7 @@ expand tests throughout.
 
 GOTCHA: always gate with `cargo clippy --workspace --all-targets` and a real
 `cargo test --workspace` (not `-p <crate>`) — Wave 2 added a field to LockMeta and
-a cross-crate TEST literal in hlctl-deploy missed it; `-p hlctl-core` was green but
+a cross-crate TEST literal in hlctrl-deploy missed it; `-p hlctrl-core` was green but
 `--workspace --all-targets` caught the compile error. A grep for "test result:
 FAILED" will NOT catch a test that fails to COMPILE.
 

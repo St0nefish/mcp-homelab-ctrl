@@ -1,0 +1,49 @@
+[package]
+name        = "hlctrl-deploy"
+version     = "0.2.0"
+edition     = "2024"
+build       = "build.rs"
+description = "SSH-based homelab deployer: git push, Docker ops, healthchecks, and deploy locking"
+license     = "MIT OR Apache-2.0"
+publish     = ["gitea"]
+
+[[bin]]
+name = "hlctrl-deploy"
+path = "src/bin/hlctrl_deploy.rs"
+
+[dependencies]
+hlctrl-core    = { path = "../hlctrl-core",    version = "0.2.0", registry = "gitea" }
+hlctrl-compose = { path = "../hlctrl-compose", version = "0.2.0", registry = "gitea" }
+tokio         = { workspace = true }
+serde         = { workspace = true }
+serde_json    = { workspace = true }
+serde_yaml_ng = { workspace = true }
+reqwest       = { workspace = true }
+thiserror     = { workspace = true }
+anyhow        = { workspace = true }
+clap          = { workspace = true, features = ["env"] }
+tempfile      = { workspace = true }
+chrono        = { workspace = true }
+shlex         = { workspace = true }
+sha2          = { workspace = true }
+async-trait   = { workspace = true }
+tracing       = { workspace = true }
+base64        = "0.22"
+libc          = "0.2"
+ctrlc         = "3"
+zeroize       = "1"
+
+[[test]]
+name = "integration"
+path = "tests/integration/main.rs"
+
+[dev-dependencies]
+hlctrl-test-harness = { path = "../hlctrl-test-harness" }
+tempfile    = { workspace = true }
+tokio       = { workspace = true, features = ["test-util"] }
+serial_test = "3"
+wiremock    = "0.6"
+assert_cmd  = "2"
+predicates  = "3"
+proptest    = "1"
+base64      = "0.22"

@@ -1,17 +1,17 @@
-# CI Test Runner Image — runs Rust integration tests for hlctl-deploy and hlctl-mcp
+# CI Test Runner Image — runs Rust integration tests for hlctrl-deploy and hlctrl-mcp
 #
 # Minimal Ubuntu image with:
 # - openssh-client for SSH connections to the test VM
-# - curl for HTTP healthcheck assertions (hlctl-mcp suite)
+# - curl for HTTP healthcheck assertions (hlctrl-mcp suite)
 # - ca-certificates for TLS (curl)
-# - docker CLI + compose plugin for hlctl-deploy's LOCAL pre-deploy validation
+# - docker CLI + compose plugin for hlctrl-deploy's LOCAL pre-deploy validation
 #
-# Why docker is needed locally (it wasn't obvious): the hlctl tests invoke the
-# hlctl-deploy binary DIRECTLY as a subprocess (unlike the homelab-deployer
+# Why docker is needed locally (it wasn't obvious): the hlctrl tests invoke the
+# hlctrl-deploy binary DIRECTLY as a subprocess (unlike the homelab-deployer
 # harness, which `docker exec`'d into a separate deployer container that already
-# had docker). hlctl-deploy's deploy path runs `docker compose -f <file> config`
+# had docker). hlctrl-deploy's deploy path runs `docker compose -f <file> config`
 # LOCALLY to validate the compose file before pushing
-# (crates/hlctl-deploy/src/validation.rs). That validation is client-side only —
+# (crates/hlctrl-deploy/src/validation.rs). That validation is client-side only —
 # it parses/renders the compose file and needs NO docker daemon or socket. The
 # real `docker compose up` still runs on the VM guest over SSH (SSH-first), but
 # without `docker compose` on PATH here the validation aborts every deploy with
@@ -22,13 +22,13 @@
 # glibc version mismatches.
 #
 # Volume contract (populated by vm-test.sh compose_up before docker compose run):
-#   /workspace/integration-deploy   — hlctl-deploy integration test binary (stripped)
-#   /workspace/integration-mcp      — hlctl-mcp integration test binary (stripped)
-#   /workspace/target/debug/hlctl-deploy — hlctl-deploy binary (HLCTL_DEPLOY_BIN)
-#   /workspace/target/debug/hlctl-mcp   — hlctl-mcp binary (HLCTL_MCP_BIN)
+#   /workspace/integration-deploy   — hlctrl-deploy integration test binary (stripped)
+#   /workspace/integration-mcp      — hlctrl-mcp integration test binary (stripped)
+#   /workspace/target/debug/hlctrl-deploy — hlctrl-deploy binary (HLCTRL_DEPLOY_BIN)
+#   /workspace/target/debug/hlctrl-mcp   — hlctrl-mcp binary (HLCTRL_MCP_BIN)
 #   /workspace/.vm_ssh_keys/id_ed25519  — SSH private key for the test VM
-#   /workspace/crates/hlctl-deploy/tests/integration/fixtures/
-#                                    — fixture trees (HLCTL_FIXTURES_DIR)
+#   /workspace/crates/hlctrl-deploy/tests/integration/fixtures/
+#                                    — fixture trees (HLCTRL_FIXTURES_DIR)
 #
 # Run with:
 #   /workspace/integration-deploy --ignored --test-threads=1 --nocapture
@@ -40,8 +40,8 @@ FROM docker:27.5.1-cli AS docker-cli
 
 FROM ubuntu:24.04
 
-# The ci-test container runs the hlctl-deploy / hlctl-mcp binaries DIRECTLY, so
-# it needs every external tool those binaries spawn. hlctl-deploy execs:
+# The ci-test container runs the hlctrl-deploy / hlctrl-mcp binaries DIRECTLY, so
+# it needs every external tool those binaries spawn. hlctrl-deploy execs:
 # docker (added below), git, git-crypt, rsync, ssh/ssh-keygen/ssh-keyscan
 # (openssh-client), and hostname. This mirrors the docker/deploy runtime image's
 # package set (openssh-client + rsync + git-crypt + docker-cli + compose).
