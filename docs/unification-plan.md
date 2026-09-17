@@ -77,8 +77,10 @@ Two write classes, opposite conflict behavior:
 - **Append-only log** — unique-named files, never edited in place → **conflict-free by
   construction**. The changelog write path (`hlctrl-core::changelog`) works this way: sync
   the local clone, derive a unique filename, commit, then push directly to the base branch
-  (default `master`), rebasing and retrying on a non-fast-forward conflict. There is no
-  branch/PR/merge step in the landing path — that is tracked as open issue #45.
+  (default `master`), rebasing and retrying on a non-fast-forward conflict. There is
+  deliberately no branch/PR/merge step in the landing path: entries are append-only and
+  uniquely named, so a review gate has nothing to catch that `git log` does not already
+  record.
 - **Mutable shared state** — `nodes.yaml` / `deploy.json`. **Sharded one file per entity**
   so edits to different nodes/projects never touch the same file → conflict-free in
   practice; a genuine collision surfaces at PR time, never as silent corruption.
