@@ -714,6 +714,43 @@ startup (`crates/hlctrl-mcp/src/main.rs`, `main()`):
 - **Scope:** per MCP connection/session (keyed by the `mcp-session-id`
   header).
 
+### OAuth (optional, additive)
+
+The base-auth static bearer token (DESIGN.md §6.1) is always available. OAuth
+2.1 resource-server support is a second, independent bearer mechanism: a
+request is admitted if **either** the static token **or** a valid OAuth
+access token validates. It is off unless configured, and configuring it never
+disables the static token.
+
+Six `HOMELAB_MCP_OAUTH_*` environment variables, read once at startup
+(`crates/hlctrl-mcp/src/oauth.rs`, `OAuthConfig::from_env`):
+
+| variable | required | meaning |
+| --- | --- | --- |
+| `HOMELAB_MCP_OAUTH_ISSUER` | yes | Authorization server's issuer identifier. Compared byte-exactly against each token's `iss` claim — copy it from the AS's discovery document including any trailing slash. |
+| `HOMELAB_MCP_OAUTH_JWKS_URI` | yes | Where to fetch the signing keys (JWKS). Fetched lazily on first token and cached in memory. |
+| `HOMELAB_MCP_OAUTH_AUDIENCE` | yes | The value each token's `aud` claim must contain. This is the OAuth **client ID**, not this server's own resource URL: Authentik does not implement RFC 8707 resource indicators and hardcodes token audience to the client_id. `aud` may be a string or an array; a match on any element is accepted. |
+| `HOMELAB_MCP_OAUTH_RESOURCE` | yes | This resource server's canonical identifier, published verbatim as `resource` in the RFC 9728 metadata and used to derive the metadata URL advertised in `WWW-Authenticate`. |
+| `HOMELAB_MCP_OAUTH_REQUIRED_SCOPE` | no | Gates the whole `/mcp` endpoint on this scope. A structurally-valid token missing it is rejected (403, `insufficient_scope`). Does **not** provide per-tool granularity — that is an open decision, see `docs/mcp-oauth-design.md`. Unset means any validated token is accepted regardless of scope. |
+| `HOMELAB_MCP_OAUTH_SCOPES_SUPPORTED` | no | Whitespace-separated. Purely declarative in the metadata document's `scopes_supported`; enforcement is `HOMELAB_MCP_OAUTH_REQUIRED_SCOPE` alone. Defaults to `[HOMELAB_MCP_OAUTH_REQUIRED_SCOPE]` when that is set, else empty. |
+
+- **All-or-nothing.** The four required variables must be set together:
+  `from_env` returns `Ok(None)` (OAuth off) when none are set, and an `Err`
+  naming the missing ones when only some are set, so a half-configured
+  deployment fails loudly at startup rather than silently running with OAuth
+  disabled.
+- **None of the six accept a `_FILE` indirection form**, unlike
+  `HOMELAB_MCP_TOKEN` / `HOMELAB_MCP_OTP_SECRET`. All six are non-secret
+  discovery material — `audience` is a client ID, not a client secret — so
+  there is nothing here Docker Compose `secrets:` needs to protect.
+- **RFC 9728 metadata** is served, unauthenticated, at
+  `/.well-known/oauth-protected-resource` and `.../mcp`, and only when OAuth
+  is configured. `resource` and `authorization_servers` echo
+  `HOMELAB_MCP_OAUTH_RESOURCE` and `HOMELAB_MCP_OAUTH_ISSUER` verbatim.
+  `OAuthValidator::new` warns (does not fail) at startup if the metadata path
+  derived from `HOMELAB_MCP_OAUTH_RESOURCE` doesn't match one of those two
+  served routes.
+
 ---
 
 ## Deferred / candidate tools

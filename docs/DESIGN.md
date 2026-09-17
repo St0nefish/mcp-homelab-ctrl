@@ -287,6 +287,18 @@ token), present on every authorized machine. Gates connect + all reads (§5.2);
 every write additionally needs the OTP gate below. Never per-call, never in
 the transcript.
 
+**OAuth 2.1 is an optional, additive second mechanism.** When the six
+`HOMELAB_MCP_OAUTH_*` variables are configured (see TOOLS.md's Configuration
+section for the full list and semantics), the server also accepts a validated
+OAuth access token as a bearer credential — it does not replace the static
+token above. A request is admitted if **either** the static token **or** a
+valid OAuth token validates; a caller presenting a credential in either header
+is checked against both mechanisms independently. When OAuth is not
+configured the server behaves exactly as described above, byte-for-byte.
+Design rationale and the Authentik-specific quirks (client-id-as-audience,
+issuer byte-exactness) live in
+[`mcp-oauth-design.md`](mcp-oauth-design.md).
+
 ### 6.2 Infra-write auth — single-use TOTP
 
 An **additional** gate for mutating verbs, on top of base auth.

@@ -16,6 +16,12 @@
 #   HOMELAB_MCP_WRITE_ABSOLUTE_CAP_SECS Write window absolute cap in seconds (default: 1800)
 #   HL_DATA_WEBHOOK_SECRET      HMAC-SHA256 secret for Gitea push webhook (unset → webhook returns 503)
 #   HL_DATA_WEBHOOK_BRANCH      Branch that triggers git pull (default: master)
+#   HOMELAB_MCP_OAUTH_ISSUER            OAuth issuer identifier (optional; see below)
+#   HOMELAB_MCP_OAUTH_JWKS_URI          OAuth JWKS URI (optional; see below)
+#   HOMELAB_MCP_OAUTH_AUDIENCE          OAuth token audience / client ID (optional; see below)
+#   HOMELAB_MCP_OAUTH_RESOURCE          OAuth protected-resource identifier (optional; see below)
+#   HOMELAB_MCP_OAUTH_REQUIRED_SCOPE    OAuth scope required on every request (optional)
+#   HOMELAB_MCP_OAUTH_SCOPES_SUPPORTED  OAuth scopes advertised in metadata, whitespace-separated (optional)
 #
 # Secret delivery: each of HOMELAB_MCP_TOKEN, HOMELAB_MCP_OTP_SECRET and
 # HL_DATA_WEBHOOK_SECRET also accepts a `_FILE` variant naming a file to read
@@ -23,6 +29,14 @@
 # rather than setting env vars, so the _FILE form is what a compose deployment
 # should use. Values are trimmed (a secret file ends with a newline). Setting
 # both forms of one secret is an error and the container refuses to start.
+#
+# OAuth 2.1 resource-server support: the first four HOMELAB_MCP_OAUTH_* vars
+# above are all-or-nothing (set none to leave OAuth off, or all four; setting
+# only some fails the container at startup). It is additive to
+# HOMELAB_MCP_TOKEN, not a replacement — either credential admits a request.
+# None of the six accept a `_FILE` form: they are non-secret discovery
+# material, not credentials. Full semantics: docs/TOOLS.md's Configuration
+# section.
 
 # --- Builder: compile workspace dependencies then source ---
 # Rust version is pinned to match rust-toolchain.toml exactly, so the compiler

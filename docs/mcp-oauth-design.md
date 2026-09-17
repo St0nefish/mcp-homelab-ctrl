@@ -1,10 +1,11 @@
 # MCP Authentication — OAuth via Authentik — Design
 
-**Status:** Implemented, not yet deployed. The server validates Authentik
-tokens and serves RFC 9728 metadata; OAuth is optional and off unless the
-`HOMELAB_MCP_OAUTH_*` variables are set, in which case it is accepted
-*alongside* the static bearer token of `DESIGN.md` §6.1 rather than replacing
-it. No Authentik provider registers Claude Code's redirect yet (§4).
+**Status:** Deployed. The server validates Authentik tokens and serves RFC
+9728 metadata; OAuth is optional and off unless the `HOMELAB_MCP_OAUTH_*`
+variables are set, in which case it is accepted *alongside* the static bearer
+token of `DESIGN.md` §6.1 rather than replacing it. The Authentik provider
+`mcp-hlctrl` (pk 14) registers Claude Code's redirect (§4), and the four
+required variables are set on the server's compose file on alpha.
 Everything below is decided unless marked **Open**.
 **Related:** KB `sysadmin/nodes/charlie/services/authentik/authentik-mcp-oauth-provider.md`,
 [`file-management-design.md`](file-management-design.md).
