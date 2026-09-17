@@ -20,9 +20,9 @@ pub enum PushFailureKind {
     /// **permanent** server-side decision (e.g. markdown schema validation) —
     /// do NOT retry.
     HookRejected,
-    /// The remote has newer commits that were not in the local branch when the
-    /// push was attempted (a concurrent push landed first).  **Retryable** via
-    /// `git pull --rebase`.
+    /// The remote moved on before this push could land (a concurrent push got
+    /// there first).  **Retryable** by rebuilding the commit against the new
+    /// tip and pushing again.
     NonFastForward,
     /// Some other push error (network failure, auth, etc.).
     Other,
@@ -47,6 +47,30 @@ pub fn classify_push_stderr(stderr: &str) -> PushFailureKind {
         return PushFailureKind::HookRejected;
     }
 
+    // A lost push race, reported by the *server*.  Checked BEFORE the generic
+    // "[remote rejected]" rule below, which it would otherwise match.
+    //
+    // git sends the old value it saw in the ref advertisement along with the
+    // update.  If another push lands in between, receive-pack refuses to move
+    // the ref and reports:
+    //
+    //   remote: error: cannot lock ref 'refs/heads/master':
+    //           is at 7247dd5 but expected fe6f223
+    //   ! [remote rejected] <sha> -> master (incorrect old value provided)
+    //
+    // The client-side "(fetch first)" form below only covers a writer that
+    // already knew it was behind.  A writer that was up to date at
+    // advertisement time and lost the race arrives here instead — which is
+    // precisely the concurrent-writer case the retry exists for.  Calling it a
+    // hook rejection would report a concurrent write as a permanent schema
+    // failure and skip the retry that resolves it.
+    if lower.contains("incorrect old value")
+        || lower.contains("cannot lock ref")
+        || lower.contains("stale info")
+    {
+        return PushFailureKind::NonFastForward;
+    }
+
     // "[remote rejected]" without NFF indicators = server policy / hook.
     // Note: "[rejected]" (without "remote") is the NFF form; "[remote rejected]"
     // is the hook/policy form.
@@ -54,7 +78,7 @@ pub fn classify_push_stderr(stderr: &str) -> PushFailureKind {
         return PushFailureKind::HookRejected;
     }
 
-    // Non-fast-forward — retryable.
+    // Non-fast-forward, reported client-side — retryable.
     if lower.contains("fetch first")
         || lower.contains("non-fast-forward")
         || lower.contains("updates were rejected")
@@ -107,6 +131,24 @@ pub fn validate_git_ref(name: &str) -> Result<()> {
     Ok(())
 }
 
+/// Validate a git object id — a hex SHA-1/SHA-256 digest.
+///
+/// Object ids reach this codebase as the *stdout of a plumbing command* and are
+/// then spliced into a later argument (a `--cacheinfo` triple, a push refspec).
+/// Checking the shape stops a surprising value — an empty string from a command
+/// that printed nothing, or anything that could read as an option — from being
+/// carried forward into a command where it would mean something else.
+///
+/// Returns `Err(HlError::InvalidInput)` on violation.
+pub fn validate_object_id(oid: &str) -> Result<()> {
+    if oid.is_empty() || !oid.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(HlError::InvalidInput {
+            message: format!("expected a hex git object id, got {oid:?}"),
+        });
+    }
+    Ok(())
+}
+
 /// A handle to a local git repository rooted at `dir`.
 #[derive(Debug, Clone)]
 pub struct GitRepo {
@@ -139,11 +181,24 @@ impl GitRepo {
     /// accumulates silently, eventually exhausting process-table slots under
     /// sustained webhook load.
     async fn run_git(&self, args: &[&str]) -> Result<String> {
-        let output = tokio::process::Command::new("git")
-            .kill_on_drop(true)
-            .arg("-C")
-            .arg(&self.dir)
-            .args(args)
+        self.run_git_env(&[], args).await
+    }
+
+    /// [`run_git`](Self::run_git) with extra environment variables set on the
+    /// child process.
+    ///
+    /// The changelog's out-of-tree commit path uses this to point
+    /// `GIT_INDEX_FILE` at a scratch index outside the repository, so staging a
+    /// blob never opens `.git/index` and therefore cannot disturb a change the
+    /// operator has staged but not yet committed.
+    async fn run_git_env(&self, env: &[(&str, &std::path::Path)], args: &[&str]) -> Result<String> {
+        let mut cmd = tokio::process::Command::new("git");
+        cmd.kill_on_drop(true).arg("-C").arg(&self.dir).args(args);
+        for (key, value) in env {
+            cmd.env(key, value);
+        }
+
+        let output = cmd
             .output()
             .await
             .map_err(|e| HlError::Git(format!("failed to spawn git: {e}")))?;
@@ -164,35 +219,159 @@ impl GitRepo {
         Ok(())
     }
 
-    /// `git pull --rebase` — rebase the current branch on top of the remote.
-    ///
-    /// Used by the changelog direct-push retry path when a concurrent push
-    /// lands first (non-fast-forward).
-    pub async fn pull_rebase(&self) -> Result<()> {
-        self.run_git(&["pull", "--rebase"]).await?;
-        Ok(())
-    }
-
-    /// `git fetch origin <branch>` — fetch the named branch from origin.
+    /// `git fetch origin <branch>` — update `origin/<branch>` and `FETCH_HEAD`
+    /// from the remote.
     ///
     /// `branch` is validated by [`validate_git_ref`] to reject flag injection.
-    /// Used before `reset_hard origin/<branch>` to ensure the local FETCH_HEAD
-    /// and remote-tracking refs are up-to-date before the hard reset.
+    /// This touches only refs and the object database — never HEAD, the index,
+    /// or the working tree.
     pub async fn fetch(&self, branch: &str) -> Result<()> {
         validate_git_ref(branch)?;
         self.run_git(&["fetch", "origin", branch]).await?;
         Ok(())
     }
 
-    /// `git reset --hard <refspec>` — hard-reset the working tree and index to
-    /// `refspec`.
+    /// `git rev-parse <rev>` — resolve a revision to its object id.
+    pub async fn rev_parse(&self, rev: &str) -> Result<String> {
+        validate_git_ref(rev)?;
+        let oid = self.run_git(&["rev-parse", rev]).await?;
+        validate_object_id(&oid)?;
+        Ok(oid)
+    }
+
+    // -----------------------------------------------------------------------
+    // Plumbing: build a commit without a working tree
+    //
+    // These five primitives exist so a commit can be composed entirely from
+    // objects and a scratch index, against a revision the caller names, and
+    // pushed — without HEAD, `.git/index`, or a single working-tree file being
+    // read or written.  That is what lets the changelog land an entry into a
+    // repository whose working tree belongs to somebody else.
+    // -----------------------------------------------------------------------
+
+    /// `git ls-tree -z --name-only <rev> -- <dir>/` — list the entries of
+    /// `dir` **as they exist in `rev`**, returning basenames.
     ///
-    /// `refspec` is validated by [`validate_git_ref`] to reject flag injection.
-    /// Used as a rollback when a changelog push fails terminally to ensure the
-    /// checkout is not left with an unpushed commit ahead of origin.
-    pub async fn reset_hard(&self, refspec: &str) -> Result<()> {
-        validate_git_ref(refspec)?;
-        self.run_git(&["reset", "--hard", refspec]).await?;
+    /// The working tree is not consulted, so this answers "what does the remote
+    /// have?" rather than "what has been checked out here?".  A `dir` absent
+    /// from `rev` is not an error: git exits 0 printing nothing and this
+    /// returns an empty vector.
+    ///
+    /// `-z` is required for correctness, not brevity.  Without it git applies
+    /// `core.quotePath` escaping to unusual bytes in a name, so the caller
+    /// would be parsing git's C-style quoting instead of the name itself.  With
+    /// `-z` the records are NUL-separated and each one is the exact path —
+    /// which is why the split happens here, once, and nothing downstream
+    /// re-trims the result.
+    pub async fn ls_tree_names(&self, rev: &str, dir: &str) -> Result<Vec<String>> {
+        validate_git_ref(rev)?;
+        validate_git_ref(dir)?;
+        // A trailing slash makes git list the directory's *contents* rather
+        // than the directory entry itself.
+        let pathspec = format!("{dir}/");
+        let out = self
+            .run_git(&["ls-tree", "-z", "--name-only", rev, "--", &pathspec])
+            .await?;
+
+        Ok(out
+            .split('\0')
+            .filter(|record| !record.is_empty())
+            .map(|path| path.strip_prefix(&pathspec).unwrap_or(path).to_string())
+            .collect())
+    }
+
+    /// `git hash-object -w --no-filters -- <path>` — write the bytes of `path`
+    /// into the object database as a blob and return its object id.
+    ///
+    /// `--no-filters` is a correctness requirement, not an optimisation: the
+    /// changelog's filename embeds a hash of the entry's bytes, so the stored
+    /// blob must be exactly those bytes and not a clean-filter's or an `eol=`
+    /// conversion's rendering of them.
+    ///
+    /// The blob is written to the object database but nothing references it.
+    /// An unreferenced object is inert and is reaped by `git gc`.
+    pub async fn hash_object(&self, path: &std::path::Path) -> Result<String> {
+        let path_str = path
+            .to_str()
+            .ok_or_else(|| HlError::Git(format!("path is not valid UTF-8: {path:?}")))?;
+        let oid = self
+            .run_git(&["hash-object", "-w", "--no-filters", "--", path_str])
+            .await?;
+        validate_object_id(&oid)?;
+        Ok(oid)
+    }
+
+    /// `GIT_INDEX_FILE=<index> git read-tree <rev>` — fill a scratch index with
+    /// the contents of `rev`, replacing whatever that index held.
+    ///
+    /// `index` must be a path outside the repository; the repository's own
+    /// `.git/index` is never opened.
+    pub async fn read_tree_into(&self, index: &std::path::Path, rev: &str) -> Result<()> {
+        validate_git_ref(rev)?;
+        self.run_git_env(&[("GIT_INDEX_FILE", index)], &["read-tree", rev])
+            .await?;
+        Ok(())
+    }
+
+    /// `GIT_INDEX_FILE=<index> git update-index --add --cacheinfo
+    /// 100644,<blob>,<path>` — add or replace one regular-file entry in a
+    /// scratch index.
+    pub async fn update_index_cacheinfo(
+        &self,
+        index: &std::path::Path,
+        blob: &str,
+        path: &str,
+    ) -> Result<()> {
+        validate_object_id(blob)?;
+        validate_git_ref(path)?;
+        let cacheinfo = format!("100644,{blob},{path}");
+        self.run_git_env(
+            &[("GIT_INDEX_FILE", index)],
+            &["update-index", "--add", "--cacheinfo", &cacheinfo],
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// `GIT_INDEX_FILE=<index> git write-tree` — write a scratch index out as a
+    /// tree object and return its object id.
+    pub async fn write_tree_from(&self, index: &std::path::Path) -> Result<String> {
+        let oid = self
+            .run_git_env(&[("GIT_INDEX_FILE", index)], &["write-tree"])
+            .await?;
+        validate_object_id(&oid)?;
+        Ok(oid)
+    }
+
+    /// `git commit-tree <tree> -p <parent> -m <message>` — create a commit
+    /// object and return its object id.
+    ///
+    /// `commit-tree` does not move HEAD, write a ref, or touch the index or
+    /// working tree.  Nothing points at the returned commit until a caller
+    /// pushes it.
+    pub async fn commit_tree(&self, tree: &str, parent: &str, message: &str) -> Result<String> {
+        validate_object_id(tree)?;
+        validate_object_id(parent)?;
+        let oid = self
+            .run_git(&["commit-tree", tree, "-p", parent, "-m", message])
+            .await?;
+        validate_object_id(&oid)?;
+        Ok(oid)
+    }
+
+    /// `git push origin <commit>:refs/heads/<branch>` — push a commit object
+    /// onto `branch` without it ever having been checked out or referenced by a
+    /// local branch.
+    ///
+    /// Deliberately not forced: the remote applies its usual fast-forward rule,
+    /// so a concurrent push that landed first is *rejected* rather than
+    /// overwritten.  That rejection is the signal to rebuild against the new
+    /// tip and try again.
+    pub async fn push_commit_to_branch(&self, commit: &str, branch: &str) -> Result<()> {
+        validate_object_id(commit)?;
+        validate_git_ref(branch)?;
+        let refspec = format!("{commit}:refs/heads/{branch}");
+        self.run_git(&["push", "origin", &refspec]).await?;
         Ok(())
     }
 
@@ -207,20 +386,6 @@ impl GitRepo {
     pub async fn checkout_new_branch(&self, name: &str) -> Result<()> {
         validate_git_ref(name)?;
         self.run_git(&["checkout", "-b", name]).await?;
-        Ok(())
-    }
-
-    /// `git checkout <name>` — switch to an existing branch or ref.
-    ///
-    /// `name` is validated by [`validate_git_ref`] to reject flag injection
-    /// (CE-4).
-    ///
-    /// Note: `--` is NOT used here because `git checkout -- <name>` treats
-    /// the name as a pathspec (file restore), not a branch name.  The
-    /// `validate_git_ref` check is the guard.
-    pub async fn checkout(&self, name: &str) -> Result<()> {
-        validate_git_ref(name)?;
-        self.run_git(&["checkout", name]).await?;
         Ok(())
     }
 
@@ -276,6 +441,17 @@ mod tests {
         assert!(status.success(), "git {args:?} exited non-zero");
     }
 
+    /// Helper: run a git command in `dir` and return its stdout verbatim.
+    fn git_stdout(dir: &std::path::Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .expect("git command failed to spawn");
+        assert!(out.status.success(), "git {args:?} exited non-zero");
+        String::from_utf8(out.stdout).expect("git output must be utf-8")
+    }
+
     /// Initialize a minimal git repo with one commit so that operations like
     /// `current_branch` have something to return.
     fn init_repo(dir: &std::path::Path) {
@@ -328,12 +504,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn checkout_new_branch_and_back() {
+    async fn checkout_new_branch_switches_branch() {
         let tmp = tempfile::tempdir().unwrap();
         init_repo(tmp.path());
 
         let repo = GitRepo::new(tmp.path());
-        let original = repo.current_branch().await.unwrap();
 
         repo.checkout_new_branch("feature/test")
             .await
@@ -341,13 +516,6 @@ mod tests {
 
         let new_branch = repo.current_branch().await.unwrap();
         assert_eq!(new_branch, "feature/test");
-
-        // Switch back.
-        repo.checkout(&original)
-            .await
-            .expect("checkout should succeed");
-        let back = repo.current_branch().await.unwrap();
-        assert_eq!(back, original);
     }
 
     /// `run_git` is a local subprocess, not the SSH transport — nothing
@@ -462,33 +630,6 @@ mod tests {
         }
     }
 
-    /// CE-4 end-to-end: `checkout` with a flag-like name must return
-    /// `HlError::InvalidInput` before spawning git, NOT silently pass the
-    /// flag to the git binary.
-    ///
-    /// Under the old code, `checkout("--force")` would run
-    /// `git -C <dir> checkout --force` which silently force-discards local
-    /// changes.  With the fix it returns Err immediately.
-    #[tokio::test]
-    async fn checkout_rejects_flag_injection() {
-        let tmp = tempfile::tempdir().unwrap();
-        init_repo(tmp.path());
-        let repo = GitRepo::new(tmp.path());
-
-        let flag_names = ["--force", "-f", "--detach", "--orphan"];
-        for name in flag_names {
-            let result = repo.checkout(name).await;
-            assert!(
-                result.is_err(),
-                "checkout({name:?}) must return Err (flag injection); got Ok"
-            );
-            match result.unwrap_err() {
-                HlError::InvalidInput { .. } => {}
-                other => panic!("expected InvalidInput for checkout({name:?}); got: {other:?}"),
-            }
-        }
-    }
-
     /// CE-4 end-to-end: `push` with a flag-like branch name must return Err.
     #[tokio::test]
     async fn push_rejects_flag_injection() {
@@ -599,57 +740,44 @@ mod tests {
         assert_eq!(classify_push_stderr(stderr), PushFailureKind::HookRejected);
     }
 
-    // -----------------------------------------------------------------------
-    // reset_hard tests
-    // -----------------------------------------------------------------------
-
-    #[tokio::test]
-    async fn reset_hard_removes_committed_file() {
-        let tmp = tempfile::tempdir().unwrap();
-        init_repo(tmp.path());
-        let repo = GitRepo::new(tmp.path());
-
-        // Record HEAD before our new commit.
-        let original_head = repo
-            .run_git(&["rev-parse", "HEAD"])
-            .await
-            .expect("rev-parse HEAD");
-
-        // Commit a new file.
-        let new_file = tmp.path().join("new.md");
-        std::fs::write(&new_file, "content").unwrap();
-        repo.add("new.md").await.expect("add");
-        repo.commit("add new.md").await.expect("commit");
-
-        assert!(new_file.exists(), "file should exist after commit");
-
-        // Reset back to the original HEAD.
-        repo.reset_hard(&original_head)
-            .await
-            .expect("reset_hard should succeed");
-
-        // The committed file must have been removed from the working tree.
-        assert!(
-            !new_file.exists(),
-            "file should be gone after reset_hard to pre-commit HEAD"
+    /// A genuinely concurrent writer loses the race *at the server*: git sends
+    /// the old value it saw in the ref advertisement, another push lands first,
+    /// and receive-pack refuses to move the ref.
+    ///
+    /// This arrives wearing a `[remote rejected]` prefix, so it has to be
+    /// matched before the hook rule — otherwise the one case the retry loop
+    /// exists for gets reported as a permanent schema failure and is never
+    /// retried.
+    #[test]
+    fn classify_push_lost_race_is_non_fast_forward_despite_remote_rejected() {
+        let stderr = "remote: error: cannot lock ref 'refs/heads/master': \
+                      is at 7247dd55 but expected fe6f223e\nTo /tmp/bare.git\n \
+                      ! [remote rejected] d56489ae -> master (incorrect old value provided)\n\
+                      error: failed to push some refs";
+        assert_eq!(
+            classify_push_stderr(stderr),
+            PushFailureKind::NonFastForward,
+            "a lost push race must stay retryable, not become a hook rejection"
         );
     }
 
-    #[tokio::test]
-    async fn reset_hard_rejects_flag_injection() {
-        let tmp = tempfile::tempdir().unwrap();
-        init_repo(tmp.path());
-        let repo = GitRepo::new(tmp.path());
+    /// A real hook rejection still wins even if the text also mentions
+    /// locking: the pre-receive check runs first.
+    #[test]
+    fn classify_push_pre_receive_wins_over_lock_wording() {
+        let stderr = " ! [remote rejected] master -> master (pre-receive hook declined)\n\
+                       remote: cannot lock ref";
+        assert_eq!(classify_push_stderr(stderr), PushFailureKind::HookRejected);
+    }
 
-        let result = repo.reset_hard("--hard").await;
-        assert!(
-            result.is_err(),
-            "reset_hard(\"--hard\") must reject flag injection"
+    /// `--force-with-lease`'s "stale info" is the same lost-race situation.
+    #[test]
+    fn classify_push_stale_info_is_retryable() {
+        let stderr = " ! [rejected]        master -> master (stale info)";
+        assert_eq!(
+            classify_push_stderr(stderr),
+            PushFailureKind::NonFastForward
         );
-        match result.unwrap_err() {
-            HlError::InvalidInput { .. } => {}
-            other => panic!("expected InvalidInput, got: {other:?}"),
-        }
     }
 
     #[tokio::test]
@@ -715,5 +843,206 @@ mod tests {
             HlError::InvalidInput { .. } => {}
             other => panic!("expected InvalidInput, got: {other:?}"),
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Out-of-tree commit plumbing
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn validate_object_id_accepts_hex_rejects_everything_else() {
+        assert!(validate_object_id("da39a3ee5e6b4b0d3255bfef95601890afd80709").is_ok());
+        assert!(
+            validate_object_id("DA39A3EE").is_ok(),
+            "hex digits are case-insensitive"
+        );
+        for bad in ["", "--force", "not-hex", "abc def", "refs/heads/master"] {
+            assert!(
+                validate_object_id(bad).is_err(),
+                "validate_object_id must reject {bad:?}"
+            );
+        }
+    }
+
+    /// `ls_tree_names` answers from the *tree*, never the working directory:
+    /// a file that exists only on disk is invisible to it, and it returns
+    /// basenames rather than the `<dir>/`-prefixed paths git prints.
+    #[tokio::test]
+    async fn ls_tree_names_reads_the_tree_not_the_working_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        init_repo(tmp.path());
+        let repo = GitRepo::new(tmp.path());
+
+        let changes = tmp.path().join("changes");
+        std::fs::create_dir_all(&changes).unwrap();
+        std::fs::write(changes.join("committed.md"), "in the tree").unwrap();
+        git_sync(tmp.path(), &["add", "changes/committed.md"]);
+        git_sync(tmp.path(), &["commit", "-m", "add entry"]);
+
+        // On disk only — never committed.
+        std::fs::write(changes.join("untracked.md"), "not in the tree").unwrap();
+
+        let names = repo
+            .ls_tree_names("HEAD", "changes")
+            .await
+            .expect("ls_tree_names should succeed");
+        assert_eq!(
+            names,
+            vec!["committed.md".to_string()],
+            "must list the tree's entries as basenames, and only those"
+        );
+    }
+
+    #[tokio::test]
+    async fn ls_tree_names_missing_directory_is_empty_not_an_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        init_repo(tmp.path());
+        let repo = GitRepo::new(tmp.path());
+
+        let names = repo
+            .ls_tree_names("HEAD", "changes")
+            .await
+            .expect("a directory absent from the tree must not be an error");
+        assert!(names.is_empty(), "expected no entries, got {names:?}");
+    }
+
+    /// `-z` output is unquoted, and nothing downstream re-trims a record, so a
+    /// name containing a space survives the round trip intact.
+    #[tokio::test]
+    async fn ls_tree_names_preserves_a_space_in_a_filename() {
+        let tmp = tempfile::tempdir().unwrap();
+        init_repo(tmp.path());
+        let repo = GitRepo::new(tmp.path());
+
+        let changes = tmp.path().join("changes");
+        std::fs::create_dir_all(&changes).unwrap();
+        std::fs::write(changes.join("two words.md"), "x").unwrap();
+        git_sync(tmp.path(), &["add", "-A"]);
+        git_sync(tmp.path(), &["commit", "-m", "spaced name"]);
+
+        let names = repo.ls_tree_names("HEAD", "changes").await.unwrap();
+        assert_eq!(names, vec!["two words.md".to_string()]);
+    }
+
+    /// The whole plumbing sequence end to end: a commit that adds a file is
+    /// built and pushed while HEAD, the index and the working tree stay exactly
+    /// as they were — with an uncommitted edit, a staged change and an
+    /// untracked file all in flight.
+    #[tokio::test]
+    async fn out_of_tree_commit_leaves_head_index_and_worktree_untouched() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bare = tmp.path().join("bare.git");
+        let work = tmp.path().join("work");
+
+        std::fs::create_dir_all(&bare).unwrap();
+        git_sync(&bare, &["init", "--bare"]);
+        git_sync(tmp.path(), &["clone", bare.to_str().unwrap(), "work"]);
+        git_sync(&work, &["config", "user.email", "test@example.com"]);
+        git_sync(&work, &["config", "user.name", "Test User"]);
+        std::fs::write(work.join("README.md"), "original\n").unwrap();
+        std::fs::write(work.join("staged.txt"), "original\n").unwrap();
+        git_sync(&work, &["add", "-A"]);
+        git_sync(&work, &["commit", "-m", "init"]);
+        git_sync(&work, &["push", "-u", "origin", "master"]);
+
+        // Uncommitted work of three kinds.
+        std::fs::write(work.join("README.md"), "UNCOMMITTED EDIT\n").unwrap();
+        std::fs::write(work.join("staged.txt"), "STAGED EDIT\n").unwrap();
+        git_sync(&work, &["add", "staged.txt"]);
+        std::fs::write(work.join("untracked.txt"), "UNTRACKED\n").unwrap();
+
+        let repo = GitRepo::new(&work);
+        let head_before = repo.rev_parse("HEAD").await.unwrap();
+        let status_before = git_stdout(&work, &["status", "--porcelain"]);
+
+        // Build and push a commit adding `new.md`, entirely out of tree.
+        let scratch = tempfile::tempdir().unwrap();
+        let body = scratch.path().join("body");
+        std::fs::write(&body, "brand new file\n").unwrap();
+        let index = scratch.path().join("index");
+
+        repo.fetch("master").await.unwrap();
+        let tip = repo.rev_parse("origin/master").await.unwrap();
+        let blob = repo.hash_object(&body).await.unwrap();
+        repo.read_tree_into(&index, &tip).await.unwrap();
+        repo.update_index_cacheinfo(&index, &blob, "new.md")
+            .await
+            .unwrap();
+        let tree = repo.write_tree_from(&index).await.unwrap();
+        let commit = repo.commit_tree(&tree, &tip, "add new.md").await.unwrap();
+        repo.push_commit_to_branch(&commit, "master").await.unwrap();
+
+        // The remote has the new file.
+        let remote_listing = git_stdout(&bare, &["ls-tree", "--name-only", "master"]);
+        assert!(
+            remote_listing.contains("new.md"),
+            "remote should carry the pushed file: {remote_listing}"
+        );
+
+        // Nothing local moved.
+        assert_eq!(
+            head_before,
+            repo.rev_parse("HEAD").await.unwrap(),
+            "HEAD must not move"
+        );
+        assert_eq!(
+            status_before,
+            git_stdout(&work, &["status", "--porcelain"]),
+            "index and working-tree status must be unchanged"
+        );
+        assert_eq!(
+            std::fs::read_to_string(work.join("README.md")).unwrap(),
+            "UNCOMMITTED EDIT\n",
+            "an uncommitted edit must survive"
+        );
+        assert_eq!(
+            std::fs::read_to_string(work.join("untracked.txt")).unwrap(),
+            "UNTRACKED\n",
+            "an untracked file must survive"
+        );
+        assert!(
+            !work.join("new.md").exists(),
+            "the pushed file must NOT appear in the local working tree"
+        );
+    }
+
+    #[tokio::test]
+    async fn plumbing_rejects_flag_and_non_hex_injection() {
+        let tmp = tempfile::tempdir().unwrap();
+        init_repo(tmp.path());
+        let repo = GitRepo::new(tmp.path());
+        let scratch = tempfile::tempdir().unwrap();
+        let index = scratch.path().join("index");
+
+        // A branch or ref that would read as an option.
+        assert!(repo.ls_tree_names("--all", "changes").await.is_err());
+        assert!(repo.ls_tree_names("HEAD", "--all").await.is_err());
+        assert!(repo.read_tree_into(&index, "--hard").await.is_err());
+        assert!(repo.rev_parse("--all").await.is_err());
+
+        // Object-id positions reject anything that is not a hex digest.
+        let good_oid = "da39a3ee5e6b4b0d3255bfef95601890afd80709";
+        assert!(
+            repo.update_index_cacheinfo(&index, "--force", "changes/x.md")
+                .await
+                .is_err()
+        );
+        assert!(
+            repo.update_index_cacheinfo(&index, good_oid, "--force")
+                .await
+                .is_err()
+        );
+        assert!(repo.commit_tree("--force", good_oid, "m").await.is_err());
+        assert!(repo.commit_tree(good_oid, "--force", "m").await.is_err());
+        assert!(
+            repo.push_commit_to_branch("--force", "master")
+                .await
+                .is_err()
+        );
+        assert!(
+            repo.push_commit_to_branch(good_oid, "--force")
+                .await
+                .is_err()
+        );
     }
 }

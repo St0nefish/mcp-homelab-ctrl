@@ -26,11 +26,11 @@ similar       = { workspace = true }
 toml          = { workspace = true }
 zeroize       = { workspace = true }
 rumdl         = { workspace = true }
+tempfile      = { workspace = true }
 colored       = "2"
 
 [dev-dependencies]
 hlctrl-test-harness = { path = "../hlctrl-test-harness" }
-tempfile   = { workspace = true }
 insta      = { workspace = true }
 proptest   = "1"
 tokio      = { workspace = true, features = ["rt-multi-thread", "macros"] }

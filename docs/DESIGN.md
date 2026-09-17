@@ -140,7 +140,9 @@ No NFS mounts, no docker contexts, no socket bind — just SSH out as `deployer`
 The container's local clone of the data repo (`data_root`: inventory +
 changelog) is kept current by a Gitea push-webhook: `POST /webhook/gitea`
 verifies the `X-Gitea-Signature` HMAC, then runs `git pull --ff-only` under
-the same lock that guards reads and changelog writes. The route is mounted
+the lock that guards reads. That pull is the **only** thing that writes to the
+local clone's working tree: changelog landing (§7) builds its commit out of
+tree and never touches HEAD, the index, or a checked-out file. The route is mounted
 unconditionally but fails closed — every request 503s until
 `HL_DATA_WEBHOOK_SECRET` is set. Delivery UUIDs are deduplicated in memory for
 5 minutes so a retried delivery doesn't double-pull, and the pull itself is
@@ -429,14 +431,31 @@ node it meant to reach.
 - `ChangelogAddResult.rules_applied` reports which markdown rules changed the
   submitted body (omitted when none did), so a caller can tell that the stored
   entry differs from what it sent.
-- **Landing is direct-push to `master`.** Entries are file-per-entry and
-  purely additive, so concurrent writers never conflict on content. The flow
-  syncs to the remote tip (`fetch` +
-  `reset --hard origin/<base>`, which also self-heals an orphan commit from a
-  crashed run), computes a filename with a high-entropy suffix (so same-second /
-  same-slug entries from different writers get distinct paths), writes, commits,
-  and pushes with a **rebase-and-retry** on non-fast-forward — so concurrent
-  additive entries always merge.
+- **Landing is an out-of-tree direct push to `master`.** Entries are
+  file-per-entry and purely additive, so concurrent writers never conflict on
+  content. The commit is assembled from git objects and a scratch index and
+  pushed straight to the branch; **the local checkout is never touched** — not
+  HEAD, not `.git/index`, not a working-tree file. `data_root` is routinely a
+  clone with the operator's own work in progress in it, so the landing path
+  treats it as read-only. The sequence is: `fetch origin <base>`; resolve the
+  tip; list `changes/` **in that tip** to choose a filename (with a
+  high-entropy suffix, so same-second / same-slug entries from different
+  writers get distinct paths); write the rendered entry to a temp file outside
+  the repository and `hash-object -w` it into the object database; `read-tree`
+  the tip into a temp index, `update-index --cacheinfo` the blob at
+  `changes/<name>.md`, `write-tree`; `commit-tree` with the tip as parent;
+  `push origin <commit>:refs/heads/<base>`. A non-fast-forward rejection means
+  a concurrent entry landed first: the commit is **rebuilt** against the new
+  tip — re-listing `changes/` so the other writer's entry is carried forward
+  rather than replaced — and re-pushed, bounded by `MAX_PUSH_RETRIES`. A
+  pre-receive hook rejection is permanent and surfaces as a schema error; there
+  is nothing local to roll back, and the unreferenced objects are reaped by
+  `git gc`.
+- **User-visible consequence: a landed entry is on the remote, not in the local
+  checkout.** It appears there when that clone next pulls — via the push-webhook
+  (§3.1) on the MCP host, or a manual `git pull` for a CLI user. `changelog_list`
+  and `changelog_show` read the working tree, so they will not report a
+  just-added entry until then.
 - Needs only **push access** to the changelog repo on the alpha MCP host — a
   git push credential (deploy key or push token), **not** a Gitea API token (the
   PR/auto-merge path was dropped).

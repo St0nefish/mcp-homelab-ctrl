@@ -3,12 +3,28 @@
 //! Entries live in `<data_root>/changes/` as Markdown files with YAML
 //! frontmatter, exactly matching the format produced by `hl-changelog.sh`.
 //!
-//! Landing is done via **direct push** to the base branch (default: `master`).
-//! The server-side pre-receive hook validates the Markdown; if it rejects the
-//! push, `changelog_add` returns `HlError::Schema` without retry and resets
-//! the local checkout to a clean state.  Non-fast-forward failures (concurrent
-//! push landed first) trigger a `git pull --rebase` + re-push, bounded to
-//! [`MAX_PUSH_RETRIES`] total attempts.
+//! Landing is an **out-of-tree direct push** to the base branch (default:
+//! `master`).  [`changelog_add`] composes the commit from git objects and a
+//! scratch index — `hash-object` → `read-tree`/`update-index`/`write-tree` →
+//! `commit-tree` → `push <commit>:refs/heads/<base>` — against a freshly
+//! fetched `origin/<base>`.
+//!
+//! **The local checkout is never touched**: not HEAD, not `.git/index`, not a
+//! working-tree file.  `data_root` is routinely the operator's own clone with
+//! work in progress in it, so this path treats it as read-only and keeps its
+//! scratch space — the rendered entry and the index it is staged through —
+//! in a temp directory outside the repository.
+//!
+//! The consequence for a caller: when this returns, the entry is on the
+//! **remote**.  It appears in the local checkout only once that clone next
+//! pulls, so [`changelog_list`] and [`changelog_show`], which read the working
+//! tree, will not report a just-added entry before then.
+//!
+//! A server-side pre-receive hook validates the Markdown; if it rejects the
+//! push, `changelog_add` returns `HlError::Schema` without retry — there is
+//! nothing local to clean up.  A non-fast-forward rejection means a concurrent
+//! entry landed first: the commit is rebuilt against the new tip and re-pushed,
+//! bounded to [`MAX_PUSH_RETRIES`] total attempts.
 
 mod frontmatter;
 pub mod mdfix;
@@ -28,8 +44,12 @@ use crate::inventory::Inventory;
 use crate::types::{ChangelogAddResult, ChangelogEntrySummary, ChangelogListResult};
 
 /// Maximum number of push attempts for the direct-push landing path.
-/// Attempt 1: initial push.  Attempts 2-N: post-rebase retries on NFF.
+/// Attempt 1: initial push.  Attempts 2-N: rebuilt-against-new-tip retries on
+/// a non-fast-forward rejection.
 const MAX_PUSH_RETRIES: u32 = 3;
+
+/// Directory, relative to the repository root, that holds changelog entries.
+const CHANGES_DIR: &str = "changes";
 
 // ---------------------------------------------------------------------------
 // Public filter / report types (defined here, not in types.rs)
@@ -76,34 +96,41 @@ pub struct ChangelogAddParams {
     pub date: Option<String>,
 }
 
-/// Write a new changelog entry and land it via direct push to the base branch.
+/// Write a new changelog entry and land it via an out-of-tree direct push to
+/// the base branch.
 ///
 /// # Flow
 ///
 /// 1. Resolve date and timestamp; build and validate the entry.
-/// 2. Sync to latest remote: `checkout <base>` → `fetch origin <base>` →
-///    `reset --hard origin/<base>`.  This (a) ensures we see ALL remote entries
-///    before choosing a filename, (b) self-heals any orphan commit left by a
-///    prior crash (discards it), (c) leaves a clean working tree.
-/// 3. Derive slug and unique filename from the just-synced tree.  A
-///    high-entropy suffix is appended so concurrent writers who cannot see
-///    each other's unpushed files still get distinct paths.
-/// 4. Write the entry file, `git add`, `git commit`.
-/// 5. Attempt `git push origin <base>` up to [`MAX_PUSH_RETRIES`] times:
-///    - **Success** → return `{ file, landed: true, via: "push" }`.
-///    - **Non-fast-forward** (concurrent push landed first) → `git pull --rebase`
-///      and retry.
-///    - **Pre-receive hook rejection** (markdown validation failure) → reset
-///      the working tree to `origin/<base>` and return `HlError::Schema`
-///      carrying the hook's message.  **No retry.**
-///    - **Other / retries exhausted** → reset the working tree and return
-///      `HlError::Git`.
+/// 2. Render it, auto-fix the Markdown body, and confirm the fix left the
+///    frontmatter alone.
+/// 3. Write the rendered entry to scratch space **outside** the repository.
+/// 4. Land it (see [`land_entry`]): fetch `origin/<base>`, derive the filename
+///    from that tip's `changes/` listing, build the commit from objects and a
+///    scratch index, and push it.
+///
+/// Returns `{ file, landed: true, via: "push" }`.  `file` is the path the entry
+/// occupies **in the remote**, which is where it now is — see the module doc:
+/// nothing was written into the local checkout, so the entry will not be on
+/// disk here until this clone pulls.
+///
+/// # Errors
+///
+/// - **Pre-receive hook rejection** (markdown validation failure) →
+///   `HlError::Schema` carrying the hook's message.  **No retry.**
+/// - **Non-fast-forward, retries exhausted / any other push failure** →
+///   `HlError::Git`.
+///
+/// In every failure case the local checkout is exactly as it was: the objects
+/// written along the way are unreferenced and `git gc` reaps them.
 ///
 /// # Locking
 ///
-/// This function mutates the working tree (checkout/pull/commit/push) and
-/// **must** run under the caller's exclusive write guard for `data_root`.
-/// Concurrent invocations on the same checkout would corrupt each other.
+/// This function does not mutate the working tree, the index, or HEAD, so it
+/// needs no exclusive guard to protect a concurrent *reader* of `data_root`.
+/// It does run `git fetch`, which takes the repository's ref locks, so callers
+/// that also run `git pull` on the same clone (the MCP's data webhook) should
+/// keep serialising the two against each other.
 pub async fn changelog_add(
     cfg: &Config,
     inv: &Inventory,
@@ -136,35 +163,7 @@ pub async fn changelog_add(
     };
     validate::validate_entry(&entry, inv)?;
 
-    // Step 3: sync to latest remote state.
-    //
-    // Sequence: checkout → fetch → reset --hard origin/<base>
-    //
-    // Why this order:
-    //  - `checkout` puts us on the branch (safe to call even if already there).
-    //  - `fetch` downloads the latest remote commits without touching the working
-    //    tree, updating origin/<base>.
-    //  - `reset --hard origin/<base>` moves HEAD and the working tree atomically
-    //    to match the remote.  This also discards any orphan commit left by a
-    //    prior crash between `commit` and `push` (self-heals problem B).
-    //
-    // Running under the MCP write-lock, discarding uncommitted local state here
-    // is safe — the changelog checkout is a dedicated tool-owned clone.
-    let base = cfg.changelog_branch.clone();
-    git.checkout(&base).await?;
-    git.fetch(&base).await?;
-    let origin_ref = format!("origin/{base}");
-    git.reset_hard(&origin_ref).await?;
-
-    // Step 4: derive slug and unique filename NOW (after sync), so we see
-    // any remote entries that were just fetched.  A high-entropy suffix makes
-    // filenames distinct even across concurrent writers who cannot see each
-    // other's in-flight, not-yet-pushed files.
-    let slug = slug::derive_slug(summary);
-    let changes_dir = cfg.changes_dir();
-    std::fs::create_dir_all(&changes_dir)?;
-
-    // Normalise the rendered entry before anything derives from it.
+    // Step 3: normalise the rendered entry before anything derives from it.
     //
     // `validate_entry` above is the hard gate on frontmatter *values*; this is
     // the other axis — markdown body formatting, which is auto-fixable and so
@@ -200,80 +199,133 @@ pub async fn changelog_add(
         });
     }
 
+    // Step 4: stage the entry in scratch space OUTSIDE the repository.
+    //
+    // The rendered entry is never written into the working tree, and the index
+    // it is staged through is never `.git/index`.  Both live under `scratch`,
+    // which is removed when it drops — on the error paths as much as on
+    // success.
+    let scratch = tempfile::Builder::new()
+        .prefix("hlctrl-changelog-")
+        .tempdir()?;
+    let entry_path = scratch.path().join("entry.md");
+    let index_path = scratch.path().join("index");
+    std::fs::write(&entry_path, &content)?;
+
+    // Step 5: build the commit against origin/<base> and push it.
+    let slug = slug::derive_slug(summary);
     let entropy = slug::entropy_suffix(&content);
-    let existing: HashSet<String> = collect_entry_filenames(&changes_dir);
-    let filename = slug::unique_filename(&date_str, &hms, &slug, &entropy, &existing);
+    let pending = PendingEntry {
+        body: &entry_path,
+        index: &index_path,
+        date: &date_str,
+        hms: &hms,
+        slug: &slug,
+        entropy: &entropy,
+        summary,
+    };
+    let filename = land_entry(git, &cfg.changelog_branch, &pending, MAX_PUSH_RETRIES).await?;
 
-    // Step 5: write the entry file, then stage and commit.
-    let file_path = changes_dir.join(&filename);
-    std::fs::write(&file_path, &content)?;
-
-    let rel_path = format!("changes/{filename}");
-    git.add(&rel_path).await?;
-    git.commit(&format!("changelog: {summary}")).await?;
-
-    // Step 6: push with retry, reset on terminal failure.
-    push_with_retry(git, &base, MAX_PUSH_RETRIES)
-        .await
-        .map(|()| ChangelogAddResult {
-            file: format!("changes/{filename}"),
-            landed: true,
-            via: "push".to_string(),
-            pr_number: None,
-            url: None,
-            rules_applied: fixed.rules_applied,
-        })
+    Ok(ChangelogAddResult {
+        file: format!("{CHANGES_DIR}/{filename}"),
+        landed: true,
+        via: "push".to_string(),
+        pr_number: None,
+        url: None,
+        rules_applied: fixed.rules_applied,
+    })
 }
 
-/// Attempt to push `branch` to origin up to `max_attempts` times.
+/// An entry that has been rendered and is waiting to be committed.
 ///
-/// - **Success** → `Ok(())`.
-/// - **Non-fast-forward** → `git pull --rebase` + retry (up to `max_attempts`).
-/// - **Hook rejection** → reset to `origin/<branch>`, return `HlError::Schema`.
-/// - **Other / exhausted** → reset to `origin/<branch>`, return `HlError::Git`.
-async fn push_with_retry(git: &GitRepo, branch: &str, max_attempts: u32) -> Result<()> {
-    let origin_ref = format!("origin/{branch}");
+/// `body` and `index` are both paths into scratch space outside the
+/// repository; the landing path opens no other files.
+struct PendingEntry<'a> {
+    /// The rendered entry's bytes, on disk outside the repository.
+    body: &'a std::path::Path,
+    /// Scratch index to stage through, so `.git/index` is never opened.
+    index: &'a std::path::Path,
+    date: &'a str,
+    hms: &'a str,
+    slug: &'a str,
+    entropy: &'a str,
+    summary: &'a str,
+}
+
+/// Build the entry's commit out of tree and push it to `branch`, rebuilding
+/// against the new tip on each non-fast-forward rejection.
+///
+/// Returns the filename the entry landed under.
+///
+/// Nothing here reads or writes HEAD, the index, or a working-tree file.  The
+/// only local state that changes is the object database (gaining unreferenced
+/// objects, which `git gc` reaps) and the remote-tracking refs that `git fetch`
+/// updates.
+async fn land_entry(
+    git: &GitRepo,
+    branch: &str,
+    entry: &PendingEntry<'_>,
+    max_attempts: u32,
+) -> Result<String> {
+    // The blob's bytes do not depend on the branch tip, so it is written once
+    // and reused across retries.
+    let blob = git.hash_object(entry.body).await?;
+
     let mut last_err: Option<HlError> = None;
 
     for attempt in 0..max_attempts {
-        match git.push(branch).await {
-            Ok(()) => return Ok(()),
+        // Re-read the remote tip on every attempt.  On a retry that is the
+        // entire point: the commit gets rebuilt against the tip that rejected
+        // it, so the entry lands *beside* the concurrent writer's entry.
+        git.fetch(branch).await?;
+        let tip = git.rev_parse(&format!("origin/{branch}")).await?;
 
-            Err(HlError::Git(ref msg)) => {
-                let kind = classify_push_stderr(msg);
-                match kind {
-                    PushFailureKind::HookRejected => {
-                        // Permanent server-side rejection — extract message,
-                        // reset local state, and surface as a schema error.
-                        let hook_msg = msg.clone();
-                        let _ = git.reset_hard(&origin_ref).await;
-                        return Err(HlError::Schema {
-                            field: "pre-receive".to_string(),
-                            message: format!(
-                                "server pre-receive hook rejected the push: {hook_msg}"
-                            ),
-                        });
-                    }
+        // Derive the filename from the tip's `changes/` listing rather than
+        // from the working tree, so it reflects what the remote actually has.
+        // Re-deriving on each attempt is a correctness requirement, not
+        // housekeeping: `update-index --add` *replaces* a path already in the
+        // tree, so reusing a name that appeared on the remote since the last
+        // attempt would silently drop the other writer's entry.
+        let existing: HashSet<String> = git
+            .ls_tree_names(&tip, CHANGES_DIR)
+            .await?
+            .into_iter()
+            .collect();
+        let filename =
+            slug::unique_filename(entry.date, entry.hms, entry.slug, entry.entropy, &existing);
 
-                    PushFailureKind::NonFastForward if attempt + 1 < max_attempts => {
-                        // A concurrent push landed first — rebase and retry.
-                        // If rebase itself fails, bail out (conflicts require
-                        // manual resolution; reset to keep checkout clean).
-                        if let Err(rebase_err) = git.pull_rebase().await {
-                            let _ = git.reset_hard(&origin_ref).await;
-                            return Err(rebase_err);
-                        }
-                        last_err = Some(HlError::Git(msg.clone()));
-                        // loop continues
-                    }
+        let path = format!("{CHANGES_DIR}/{filename}");
+        git.read_tree_into(entry.index, &tip).await?;
+        git.update_index_cacheinfo(entry.index, &blob, &path)
+            .await?;
+        let tree = git.write_tree_from(entry.index).await?;
+        let message = format!("changelog: {}", entry.summary);
+        let commit = git.commit_tree(&tree, &tip, &message).await?;
 
-                    _ => {
-                        // Either `Other` error, or NFF with retries exhausted.
-                        last_err = Some(HlError::Git(msg.clone()));
-                        break;
-                    }
+        match git.push_commit_to_branch(&commit, branch).await {
+            Ok(()) => return Ok(filename),
+
+            Err(HlError::Git(ref msg)) => match classify_push_stderr(msg) {
+                PushFailureKind::HookRejected => {
+                    // A permanent server-side decision.  Nothing local was
+                    // modified, so there is nothing to roll back.
+                    return Err(HlError::Schema {
+                        field: "pre-receive".to_string(),
+                        message: format!("server pre-receive hook rejected the push: {msg}"),
+                    });
                 }
-            }
+
+                PushFailureKind::NonFastForward if attempt + 1 < max_attempts => {
+                    // A concurrent push landed first — loop and rebuild.
+                    last_err = Some(HlError::Git(msg.clone()));
+                }
+
+                _ => {
+                    // Either an `Other` error, or NFF with retries exhausted.
+                    last_err = Some(HlError::Git(msg.clone()));
+                    break;
+                }
+            },
 
             Err(other) => {
                 last_err = Some(other);
@@ -282,8 +334,6 @@ async fn push_with_retry(git: &GitRepo, branch: &str, max_attempts: u32) -> Resu
         }
     }
 
-    // Terminal failure — reset so the checkout is not left ahead of origin.
-    let _ = git.reset_hard(&origin_ref).await;
     Err(last_err.unwrap_or_else(|| HlError::Git("push failed (unknown reason)".to_string())))
 }
 
@@ -537,28 +587,6 @@ pub fn changelog_validate(cfg: &Config, inv: &Inventory) -> Result<ValidateRepor
 }
 
 // ---------------------------------------------------------------------------
-// Private helpers
-// ---------------------------------------------------------------------------
-
-/// Collect all `*.md` filenames (basename only) from `dir`.
-fn collect_entry_filenames(dir: &std::path::Path) -> HashSet<String> {
-    if !dir.is_dir() {
-        return HashSet::new();
-    }
-    dir.read_dir()
-        .map(|rd| {
-            rd.filter_map(|e| e.ok())
-                .filter_map(|e| {
-                    let name = e.file_name();
-                    let s = name.to_string_lossy().into_owned();
-                    if s.ends_with(".md") { Some(s) } else { None }
-                })
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-// ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
@@ -638,6 +666,57 @@ nodes:
         git_sync(&work, &["push", "-u", "origin", "master"]);
 
         (bare, work)
+    }
+
+    /// Run a git command in `dir` and return its stdout verbatim.
+    fn git_stdout(dir: &std::path::Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .expect("git command failed to spawn");
+        assert!(
+            out.status.success(),
+            "git {args:?} exited non-zero in {dir:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).expect("git output must be utf-8")
+    }
+
+    /// Read a landed entry's bytes out of the remote.
+    ///
+    /// Nothing the landing path writes reaches the local working tree, so the
+    /// remote is the only place a just-added entry exists.
+    fn read_landed(remote: &std::path::Path, file: &str) -> String {
+        git_stdout(remote, &["show", &format!("master:{file}")])
+    }
+
+    /// Entry filenames (basenames, `README.md` excluded) in the remote's
+    /// `changes/`, sorted.
+    fn remote_entries(remote: &std::path::Path) -> Vec<String> {
+        let listing = git_stdout(
+            remote,
+            &["ls-tree", "--name-only", "master", "--", "changes/"],
+        );
+        let mut names: Vec<String> = listing
+            .lines()
+            .map(|p| p.strip_prefix("changes/").unwrap_or(p).to_string())
+            .filter(|n| !n.is_empty() && n != "README.md")
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// Everything about the local checkout that `changelog_add` must leave
+    /// exactly as it found it: HEAD, the branch, and the index/working-tree
+    /// status (which covers staged changes, unstaged edits and untracked
+    /// files alike).
+    fn local_state(work: &std::path::Path) -> (String, String, String) {
+        (
+            git_stdout(work, &["rev-parse", "HEAD"]),
+            git_stdout(work, &["rev-parse", "--abbrev-ref", "HEAD"]),
+            git_stdout(work, &["status", "--porcelain"]),
+        )
     }
 
     // ── changelog_list tests ──────────────────────────────────────────────────
@@ -1047,15 +1126,17 @@ nodes:
     // These tests use real git repos (temp bare + work clones) and exercise
     // the direct-push landing path end-to-end.
 
-    /// Happy path: direct push to master succeeds on first attempt.
+    /// Happy path: the entry lands on the remote and the local checkout is
+    /// untouched — including not gaining the entry file.
     #[tokio::test]
     async fn changelog_add_direct_push_succeeds() {
         let tmp = tempfile::tempdir().unwrap();
-        let (_, work) = setup_git_repo(&tmp);
+        let (bare, work) = setup_git_repo(&tmp);
 
         let cfg = Config::with_data_root(&work);
         let inv = make_inv();
         let git = GitRepo::new(&work);
+        let before = local_state(&work);
 
         let result = changelog_add(
             &cfg,
@@ -1080,27 +1161,203 @@ nodes:
         assert!(result.url.is_none(), "no url for direct push");
         assert!(result.file.starts_with("changes/"), "file: {}", result.file);
 
-        // File exists on disk.
-        let file_path = work.join(&result.file);
-        assert!(file_path.exists(), "file should exist: {file_path:?}");
-
-        // File content round-trips correctly.
-        let content = std::fs::read_to_string(&file_path).unwrap();
+        // The entry is in the REMOTE, and its content round-trips.
+        let content = read_landed(&bare, &result.file);
         let parsed = frontmatter::parse(&content).expect("should parse");
         assert_eq!(parsed.summary, "Add Jellyfin to charlie");
         assert_eq!(parsed.nodes, vec!["charlie"]);
         assert_eq!(parsed.tags, vec!["media"]);
         assert_eq!(parsed.issues, vec![42]);
 
-        // The commit is also visible in git log (not just a loose file).
-        let log = std::process::Command::new("git")
-            .args(["-C", work.to_str().unwrap(), "log", "--oneline", "-1"])
-            .output()
-            .unwrap();
-        let log_str = String::from_utf8_lossy(&log.stdout);
+        // The remote's tip commit is ours.
+        let log = git_stdout(&bare, &["log", "--oneline", "-1", "master"]);
         assert!(
-            log_str.contains("changelog:"),
-            "HEAD commit should be changelog: commit, got: {log_str}"
+            log.contains("changelog:"),
+            "remote tip should be the changelog commit, got: {log}"
+        );
+
+        // It is NOT in the local working tree, and nothing local moved.
+        assert!(
+            !work.join(&result.file).exists(),
+            "the entry must not be written into the local checkout"
+        );
+        assert_eq!(
+            before,
+            local_state(&work),
+            "HEAD, branch and working-tree status must be unchanged"
+        );
+    }
+
+    /// The regression test for the data-loss bug: uncommitted work in the
+    /// checkout that `data_root` points at must survive `changelog_add`
+    /// untouched.
+    ///
+    /// The landing path used to run `git reset --hard origin/<base>` against
+    /// this directory, which destroyed exactly these three things — and a
+    /// modification that was never committed is not recoverable from the
+    /// reflog.
+    #[tokio::test]
+    async fn changelog_add_preserves_uncommitted_work_in_the_checkout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (bare, work) = setup_git_repo(&tmp);
+
+        // A tracked file with an unstaged edit.
+        std::fs::write(work.join("README.md"), "PRECIOUS UNCOMMITTED EDIT\n").unwrap();
+        // A tracked file with a staged-but-uncommitted edit.
+        std::fs::write(work.join("tracked.txt"), "committed\n").unwrap();
+        git_sync(&work, &["add", "tracked.txt"]);
+        git_sync(&work, &["commit", "-m", "add tracked.txt"]);
+        git_sync(&work, &["push", "origin", "master"]);
+        std::fs::write(work.join("tracked.txt"), "PRECIOUS STAGED EDIT\n").unwrap();
+        git_sync(&work, &["add", "tracked.txt"]);
+        // An untracked file.
+        std::fs::write(work.join("notes.txt"), "PRECIOUS UNTRACKED FILE\n").unwrap();
+
+        let before = local_state(&work);
+
+        let result = changelog_add(
+            &Config::with_data_root(&work),
+            &make_inv(),
+            &GitRepo::new(&work),
+            ChangelogAddParams {
+                summary: "Entry written beside uncommitted work".to_string(),
+                nodes: vec!["charlie".to_string()],
+                tags: vec![],
+                issues: vec![],
+                body: None,
+                date: None,
+            },
+        )
+        .await
+        .expect("changelog_add should succeed");
+
+        // The entry landed on the remote.
+        assert!(
+            remote_entries(&bare)
+                .iter()
+                .any(|n| format!("changes/{n}") == result.file),
+            "entry must be present in the remote"
+        );
+
+        // Every piece of uncommitted work survived, byte for byte.
+        assert_eq!(
+            std::fs::read_to_string(work.join("README.md")).unwrap(),
+            "PRECIOUS UNCOMMITTED EDIT\n",
+            "an unstaged edit to a tracked file must survive"
+        );
+        assert_eq!(
+            std::fs::read_to_string(work.join("tracked.txt")).unwrap(),
+            "PRECIOUS STAGED EDIT\n",
+            "a staged edit must survive"
+        );
+        assert_eq!(
+            std::fs::read_to_string(work.join("notes.txt")).unwrap(),
+            "PRECIOUS UNTRACKED FILE\n",
+            "an untracked file must survive"
+        );
+
+        // HEAD did not move, and the index/working-tree status is identical.
+        assert_eq!(
+            before,
+            local_state(&work),
+            "HEAD, branch and working-tree status must be unchanged"
+        );
+    }
+
+    /// The landing path must work from any branch, and must not switch away
+    /// from it — the entry goes to the base branch on the remote regardless of
+    /// what is checked out locally.
+    #[tokio::test]
+    async fn changelog_add_works_from_a_non_base_branch_without_switching() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (bare, work) = setup_git_repo(&tmp);
+
+        git_sync(&work, &["checkout", "-b", "feature/wip"]);
+        std::fs::write(work.join("feature.txt"), "work in progress\n").unwrap();
+        git_sync(&work, &["add", "feature.txt"]);
+        git_sync(&work, &["commit", "-m", "feature: wip"]);
+
+        let before = local_state(&work);
+        assert_eq!(
+            before.1, "feature/wip\n",
+            "precondition: on the feature branch"
+        );
+
+        let result = changelog_add(
+            &Config::with_data_root(&work),
+            &make_inv(),
+            &GitRepo::new(&work),
+            ChangelogAddParams {
+                summary: "Landed from a feature branch".to_string(),
+                nodes: vec![],
+                tags: vec![],
+                issues: vec![],
+                body: None,
+                date: Some("2026-07-06".to_string()),
+            },
+        )
+        .await
+        .expect("changelog_add must work from a non-base branch");
+
+        // It landed on the remote's base branch.
+        assert!(
+            remote_entries(&bare)
+                .iter()
+                .any(|n| format!("changes/{n}") == result.file),
+            "entry must be on the remote's master"
+        );
+
+        // We are still on the feature branch, at the same commit, and the
+        // feature's own file is untouched.
+        assert_eq!(
+            before,
+            local_state(&work),
+            "must stay on feature/wip at the same commit"
+        );
+        assert!(
+            work.join("feature.txt").exists(),
+            "the feature branch's file must survive"
+        );
+        assert!(
+            !work.join(&result.file).exists(),
+            "the entry must not appear in the feature branch's working tree"
+        );
+    }
+
+    /// A checkout with no `changes/` directory must not grow one: the landing
+    /// path derives the directory listing from the remote tip and writes
+    /// nothing locally.
+    #[tokio::test]
+    async fn changelog_add_does_not_create_changes_dir_locally() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (_bare, work) = setup_git_repo(&tmp);
+
+        // `setup_git_repo` creates changes/ but never commits it; remove it so
+        // the local checkout genuinely has no such directory.
+        let changes = work.join("changes");
+        if changes.exists() {
+            std::fs::remove_dir_all(&changes).unwrap();
+        }
+
+        changelog_add(
+            &Config::with_data_root(&work),
+            &make_inv(),
+            &GitRepo::new(&work),
+            ChangelogAddParams {
+                summary: "No local changes dir".to_string(),
+                nodes: vec![],
+                tags: vec![],
+                issues: vec![],
+                body: None,
+                date: Some("2026-07-06".to_string()),
+            },
+        )
+        .await
+        .expect("changelog_add should succeed without a local changes/ dir");
+
+        assert!(
+            !changes.exists(),
+            "changelog_add must not create changes/ in the working tree"
         );
     }
 
@@ -1166,7 +1423,7 @@ nodes:
     #[tokio::test]
     async fn changelog_add_normalises_body_and_reports_rules() {
         let tmp = tempfile::tempdir().unwrap();
-        let (_, work) = setup_git_repo(&tmp);
+        let (bare, work) = setup_git_repo(&tmp);
 
         let cfg = Config::with_data_root(&work);
         let inv = make_inv();
@@ -1190,7 +1447,7 @@ nodes:
         .await
         .expect("changelog_add should succeed");
 
-        let content = std::fs::read_to_string(work.join(&result.file)).unwrap();
+        let content = read_landed(&bare, &result.file);
 
         assert!(
             !content.contains("   \n"),
@@ -1253,57 +1510,32 @@ nodes:
         );
     }
 
-    /// Non-fast-forward retry: a concurrent push lands while we're preparing,
-    /// the first push fails with NFF, pull-rebase succeeds, second push lands.
+    /// A work clone that starts behind the remote still lands: the tip is
+    /// fetched and the commit is built on it, so being stale is not a failure
+    /// mode and nothing needs fast-forwarding locally.
     #[tokio::test]
-    async fn changelog_add_retry_on_non_fast_forward() {
+    async fn changelog_add_lands_from_a_stale_clone_without_moving_it() {
         let tmp = tempfile::tempdir().unwrap();
         let (bare, work) = setup_git_repo(&tmp);
 
-        // Create a second clone that simulates a concurrent writer.
+        // A concurrent writer advances the remote; `work` never learns of it.
         let concurrent = tmp.path().join("concurrent");
         git_sync(tmp.path(), &["clone", bare.to_str().unwrap(), "concurrent"]);
         git_sync(&concurrent, &["config", "user.email", "other@example.com"]);
         git_sync(&concurrent, &["config", "user.name", "Other User"]);
-
-        // The concurrent writer pushes a commit to master BEFORE our
-        // changelog_add runs.  We do this by making the commit in the concurrent
-        // clone and pushing it after the work clone has already done `git pull`
-        // inside changelog_add — but since we can't interleave that, we push now.
-        // This means the work clone is behind before we even start.
         std::fs::write(concurrent.join("concurrent.txt"), "concurrent change").unwrap();
         git_sync(&concurrent, &["add", "concurrent.txt"]);
         git_sync(&concurrent, &["commit", "-m", "concurrent: add file"]);
         git_sync(&concurrent, &["push", "origin", "master"]);
 
-        // Now call changelog_add on the work clone.  The work clone's master is
-        // behind bare's master (by 1 commit).  After checkout+pull in step 4 of
-        // changelog_add, work is up-to-date.  But — since we push a NEW commit
-        // after that pull, if another push happened between our pull and our push
-        // we'd get NFF.
-        //
-        // To trigger the retry path properly: we need work to be behind at push
-        // time.  We achieve this by doing a fresh concurrent push AFTER work's
-        // pull but BEFORE work's push.  Since changelog_add is sequential, we
-        // can't interleave.  Instead, we verify that when work starts behind,
-        // `git pull --ff-only` in step 4 brings it current, and the push succeeds.
-        // The true NFF-retry scenario requires the race window to be open, which
-        // only happens in truly concurrent calls.
-        //
-        // What we CAN test here: the work clone starts 1 commit behind, pull
-        // fast-forwards it, and the subsequent push succeeds without retry.
-        // This validates the pull step and the successful push path even when
-        // the repo was initially diverged.
-        let cfg = Config::with_data_root(&work);
-        let inv = make_inv();
-        let git = GitRepo::new(&work);
+        let before = local_state(&work);
 
         let result = changelog_add(
-            &cfg,
-            &inv,
-            &git,
+            &Config::with_data_root(&work),
+            &make_inv(),
+            &GitRepo::new(&work),
             ChangelogAddParams {
-                summary: "Test retry path".to_string(),
+                summary: "Landed from a stale clone".to_string(),
                 nodes: vec![],
                 tags: vec![],
                 issues: vec![],
@@ -1312,24 +1544,137 @@ nodes:
             },
         )
         .await
-        .expect("should succeed after pulling concurrent commit");
+        .expect("a stale clone must still be able to land an entry");
 
         assert!(result.landed);
         assert_eq!(result.via, "push");
 
-        // Both the concurrent commit and our changelog commit should be in the log.
-        let log = std::process::Command::new("git")
-            .args(["-C", work.to_str().unwrap(), "log", "--oneline"])
-            .output()
-            .unwrap();
-        let log_str = String::from_utf8_lossy(&log.stdout);
+        // Our commit sits on top of the concurrent one in the remote.
+        let log = git_stdout(&bare, &["log", "--oneline", "master"]);
         assert!(
-            log_str.contains("concurrent:"),
-            "concurrent commit should be in log: {log_str}"
+            log.contains("concurrent:") && log.contains("changelog:"),
+            "remote history should hold both commits: {log}"
+        );
+
+        // The stale clone was not fast-forwarded, reset, or otherwise moved.
+        assert_eq!(
+            before,
+            local_state(&work),
+            "the local checkout must be left exactly as stale as it was"
+        );
+    }
+
+    /// Non-fast-forward: a concurrent entry lands *between* our fetch and our
+    /// push.  The commit must be REBUILT against the new tip and re-pushed —
+    /// and, critically, the concurrent writer's entry must survive, because the
+    /// rebuilt tree is derived from the tip that already carries it.
+    ///
+    /// The race is made deterministic with a `pre-push` hook that fires exactly
+    /// once: on our first push attempt it lands a competing entry from a side
+    /// clone, so our push is rejected as non-fast-forward.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn changelog_add_rebuilds_on_non_fast_forward_and_keeps_concurrent_entry() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let (bare, work) = setup_git_repo(&tmp);
+
+        // A side clone holding a committed-but-unpushed competing entry.
+        let other = tmp.path().join("other");
+        git_sync(tmp.path(), &["clone", bare.to_str().unwrap(), "other"]);
+        git_sync(&other, &["config", "user.email", "other@example.com"]);
+        git_sync(&other, &["config", "user.name", "Other"]);
+        std::fs::create_dir_all(other.join("changes")).unwrap();
+        let rival = "2026-07-06-110000-concurrent-abcdef.md";
+        std::fs::write(
+            other.join("changes").join(rival),
+            "---\ndate: \"2026-07-06\"\nsummary: \"Concurrent\"\nnodes: []\ntags: []\nissues: []\n---\n",
+        )
+        .unwrap();
+        git_sync(&other, &["add", "-A"]);
+        git_sync(&other, &["commit", "-m", "changelog: Concurrent"]);
+
+        // pre-push hook: on the FIRST invocation only, land the rival entry so
+        // our push is rejected as non-fast-forward.  git exports GIT_DIR and
+        // friends to hooks, so they are cleared before driving the side clone.
+        let marker = tmp.path().join("hook-fired");
+        // `core.hooksPath` may be set globally on a developer machine (and in
+        // CI), which makes `.git/hooks` invisible and would silently skip this
+        // hook — turning the test into a no-op that still passed.  Point the
+        // clone at a hooks directory of our own instead of depending on
+        // ambient git config.
+        let hooks_dir = tmp.path().join("hooks");
+        std::fs::create_dir_all(&hooks_dir).unwrap();
+        git_sync(
+            &work,
+            &["config", "core.hooksPath", hooks_dir.to_str().unwrap()],
+        );
+        let hook = hooks_dir.join("pre-push");
+        std::fs::write(
+            &hook,
+            format!(
+                "#!/bin/sh\n\
+                 marker='{marker}'\n\
+                 [ -e \"$marker\" ] && exit 0\n\
+                 : > \"$marker\"\n\
+                 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY \
+                 GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_PREFIX\n\
+                 git -C '{other}' push origin master >/dev/null 2>&1\n\
+                 exit 0\n",
+                marker = marker.display(),
+                other = other.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let before = local_state(&work);
+
+        let result = changelog_add(
+            &Config::with_data_root(&work),
+            &make_inv(),
+            &GitRepo::new(&work),
+            ChangelogAddParams {
+                summary: "Ours".to_string(),
+                nodes: vec![],
+                tags: vec![],
+                issues: vec![],
+                body: None,
+                date: Some("2026-07-06".to_string()),
+            },
+        )
+        .await
+        .expect("must land after rebuilding against the new tip");
+
+        assert!(
+            marker.exists(),
+            "the pre-push hook never fired, so the non-fast-forward path was not exercised"
+        );
+
+        // Both entries are in the remote: the rebuild carried the rival forward
+        // rather than replacing it.
+        let entries = remote_entries(&bare);
+        assert_eq!(
+            entries.len(),
+            2,
+            "both the concurrent entry and ours must survive: {entries:?}"
         );
         assert!(
-            log_str.contains("changelog:"),
-            "changelog commit should be in log: {log_str}"
+            entries.contains(&rival.to_string()),
+            "the concurrent writer's entry must not be dropped: {entries:?}"
+        );
+        assert!(
+            entries
+                .iter()
+                .any(|n| format!("changes/{n}") == result.file),
+            "our entry must be present: {entries:?}"
+        );
+
+        assert_eq!(
+            before,
+            local_state(&work),
+            "the local checkout must be unchanged across the retry"
         );
     }
 
@@ -1339,8 +1684,9 @@ nodes:
     /// This simulates a permanent server-side rejection (same git error form as a
     /// pre-receive hook declining a push).  `classify_push_stderr` maps
     /// `[remote rejected]` without NFF indicators to `HookRejected`, so
-    /// `changelog_add` must return `HlError::Schema` without retrying, and leave
-    /// the local checkout clean.
+    /// `changelog_add` must return `HlError::Schema` without retrying — and
+    /// leave the local checkout, including uncommitted work, exactly as it was.
+    /// There is nothing to roll back, so nothing may be rolled back *over*.
     ///
     /// Why not a real pre-receive hook: git's local-transport optimisation
     /// (used even for `file://` URLs) bypasses `git-receive-pack` on many
@@ -1348,7 +1694,7 @@ nodes:
     /// with `receive.denyCurrentBranch = refuse` is the most portable way to
     /// trigger a `[remote rejected]` response.
     #[tokio::test]
-    async fn changelog_add_remote_rejection_returns_schema_error_and_resets() {
+    async fn changelog_add_remote_rejection_returns_schema_error_and_preserves_checkout() {
         let tmp = tempfile::tempdir().unwrap();
 
         // ── Set up a NON-bare remote that refuses pushes to its current branch ─
@@ -1374,9 +1720,12 @@ nodes:
         git_sync(tmp.path(), &["clone", remote.to_str().unwrap(), "work"]);
         git_sync(&work, &["config", "user.email", "test@example.com"]);
         git_sync(&work, &["config", "user.name", "Test User"]);
-        // Ensure the tracking branch is wired; clone sets this up automatically.
-        // Create the changes/ dir so changelog_add can find it.
         std::fs::create_dir_all(work.join("changes")).unwrap();
+
+        // Uncommitted work that the failure path must not touch.
+        std::fs::write(work.join("README.md"), "PRECIOUS UNCOMMITTED EDIT\n").unwrap();
+        std::fs::write(work.join("notes.txt"), "PRECIOUS UNTRACKED FILE\n").unwrap();
+        let before = local_state(&work);
 
         // ── Call changelog_add — expect server-side rejection ─────────────────
         let cfg = Config::with_data_root(&work);
@@ -1411,39 +1760,45 @@ nodes:
             other => panic!("expected HlError::Schema, got: {other:?}"),
         }
 
-        // No orphan commit ahead of origin/master.
-        let ahead = std::process::Command::new("git")
-            .args([
-                "-C",
-                work.to_str().unwrap(),
-                "rev-list",
-                "origin/master..HEAD",
-            ])
-            .output()
-            .unwrap();
-        let ahead_str = String::from_utf8_lossy(&ahead.stdout);
+        // No commit was created locally, so nothing is ahead of origin/master.
+        let ahead = git_stdout(&work, &["rev-list", "origin/master..HEAD"]);
         assert!(
-            ahead_str.trim().is_empty(),
-            "no commit should be ahead of origin/master after rejection: {ahead_str}"
+            ahead.trim().is_empty(),
+            "nothing should be ahead of origin/master after rejection: {ahead}"
         );
 
-        // The file must not remain on disk (reset --hard removed it).
+        // The entry was never written into the working tree.
         let changes_dir = work.join("changes");
-        if changes_dir.is_dir() {
-            let stray_files: Vec<_> = std::fs::read_dir(&changes_dir)
-                .unwrap()
-                .filter_map(|e| e.ok())
-                .filter(|e| {
-                    let name = e.file_name();
-                    let s = name.to_string_lossy();
-                    s.ends_with(".md") && s != "README.md"
-                })
-                .collect();
-            assert!(
-                stray_files.is_empty(),
-                "no stray .md files should remain after rejection: {stray_files:?}"
-            );
-        }
+        let stray: Vec<_> = std::fs::read_dir(&changes_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                let name = e.file_name();
+                let s = name.to_string_lossy();
+                s.ends_with(".md") && s != "README.md"
+            })
+            .collect();
+        assert!(
+            stray.is_empty(),
+            "no entry file should have been written to the working tree: {stray:?}"
+        );
+
+        // The uncommitted work is intact — the failure path resets nothing.
+        assert_eq!(
+            std::fs::read_to_string(work.join("README.md")).unwrap(),
+            "PRECIOUS UNCOMMITTED EDIT\n",
+            "an unstaged edit must survive a rejected push"
+        );
+        assert_eq!(
+            std::fs::read_to_string(work.join("notes.txt")).unwrap(),
+            "PRECIOUS UNTRACKED FILE\n",
+            "an untracked file must survive a rejected push"
+        );
+        assert_eq!(
+            before,
+            local_state(&work),
+            "HEAD, branch and working-tree status must be unchanged"
+        );
     }
 
     // ── Concurrency / crash-recovery tests ───────────────────────────────────
@@ -1452,11 +1807,12 @@ nodes:
     /// ours (same date+hms+slug) is NOT overwritten.  Both survive.
     ///
     /// Setup: a concurrent clone pushes an entry with the same summary to the
-    /// bare remote.  Then our `changelog_add` runs.  After the sync, we see
-    /// the remote entry in the `existing` set.  Even if the entropy happens to
-    /// match (astronomically unlikely), the `-2` counter kicks in.  In the
-    /// normal case the entropy differs and we get a distinct base filename.
-    /// Either way both entries must be present in the bare remote after our push.
+    /// bare remote.  Then our `changelog_add` runs.  Listing `changes/` in the
+    /// fetched tip puts the remote entry in the `existing` set.  Even if the
+    /// entropy happened to match (astronomically unlikely), the `-2` counter
+    /// would kick in.  In the normal case the entropy differs and we get a
+    /// distinct base filename.  Either way both entries must be present in the
+    /// bare remote after our push.
     #[tokio::test]
     async fn changelog_add_remote_collision_both_entries_survive() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1530,49 +1886,35 @@ nodes:
         );
     }
 
-    /// Crash-orphan recovery: if a prior run left a commit one ahead of
-    /// origin/master (e.g. SIGKILL between `git commit` and `git push`),
-    /// the next `changelog_add` must self-heal (reset --hard discards the
-    /// orphan) and then succeed normally.
+    /// A local commit that is ahead of origin is left strictly alone: it is
+    /// neither used as the entry's parent nor discarded.  The entry is built on
+    /// `origin/<base>` and pushed, and the unpushed commit is still there
+    /// afterwards, with its file still in the working tree.
     #[tokio::test]
-    async fn changelog_add_heals_orphan_commit_from_prior_crash() {
+    async fn changelog_add_leaves_a_local_commit_ahead_of_origin_alone() {
         let tmp = tempfile::tempdir().unwrap();
-        let (_, work) = setup_git_repo(&tmp);
+        let (bare, work) = setup_git_repo(&tmp);
 
-        // Simulate the crash residue: create a dangling commit on master that
-        // was never pushed.
-        std::fs::write(work.join("changes").join("orphan.md"), "orphan content").unwrap();
-        git_sync(&work, &["add", "changes/orphan.md"]);
-        git_sync(&work, &["commit", "-m", "changelog: orphan (never pushed)"]);
+        // A commit that exists only locally — the shape a crashed run used to
+        // leave behind, and which the old code discarded with `reset --hard`.
+        std::fs::write(work.join("changes").join("local-only.md"), "local content").unwrap();
+        git_sync(&work, &["add", "changes/local-only.md"]);
+        git_sync(&work, &["commit", "-m", "local: never pushed"]);
 
-        // Confirm we're 1 ahead of origin.
-        let ahead = std::process::Command::new("git")
-            .args([
-                "-C",
-                work.to_str().unwrap(),
-                "rev-list",
-                "origin/master..HEAD",
-            ])
-            .output()
-            .unwrap();
-        let ahead_str = String::from_utf8_lossy(&ahead.stdout);
-        assert!(
-            !ahead_str.trim().is_empty(),
-            "work should be 1 ahead of origin before the test"
+        let ahead_before = git_stdout(&work, &["rev-list", "--count", "origin/master..HEAD"]);
+        assert_eq!(
+            ahead_before.trim(),
+            "1",
+            "precondition: exactly one local commit ahead of origin"
         );
-
-        // Now call changelog_add — the sync (fetch + reset --hard) should discard
-        // the orphan commit and proceed cleanly.
-        let cfg = Config::with_data_root(&work);
-        let inv = make_inv();
-        let git = GitRepo::new(&work);
+        let before = local_state(&work);
 
         let result = changelog_add(
-            &cfg,
-            &inv,
-            &git,
+            &Config::with_data_root(&work),
+            &make_inv(),
+            &GitRepo::new(&work),
             ChangelogAddParams {
-                summary: "Recovery entry".to_string(),
+                summary: "Entry beside an unpushed commit".to_string(),
                 nodes: vec![],
                 tags: vec![],
                 issues: vec![],
@@ -1581,45 +1923,43 @@ nodes:
             },
         )
         .await
-        .expect("changelog_add must succeed after healing orphan commit");
+        .expect("changelog_add must succeed alongside an unpushed local commit");
 
         assert!(result.landed, "entry must land");
 
-        // The orphan commit must be gone; only the new entry's commit is ahead.
-        let ahead_after = std::process::Command::new("git")
-            .args([
-                "-C",
-                work.to_str().unwrap(),
-                "rev-list",
-                "--count",
-                "origin/master..HEAD",
-            ])
-            .output()
-            .unwrap();
-        let count: usize = String::from_utf8_lossy(&ahead_after.stdout)
-            .trim()
-            .parse()
-            .unwrap_or(999);
+        // The local commit survives: HEAD is where it was and its file is still
+        // on disk.
         assert_eq!(
-            count, 0,
-            "after successful push nothing should be ahead of origin/master"
+            before,
+            local_state(&work),
+            "the unpushed commit must not be discarded"
+        );
+        assert!(
+            work.join("changes").join("local-only.md").exists(),
+            "the unpushed commit's file must still be in the working tree"
         );
 
-        // The orphan file must NOT exist (was reset away).
+        // The remote got our entry, and did NOT get the unpushed local commit's
+        // file — we built on origin/master, not on HEAD.
+        let entries = remote_entries(&bare);
         assert!(
-            !work.join("changes").join("orphan.md").exists(),
-            "orphan.md must have been removed by the reset"
+            entries
+                .iter()
+                .any(|n| format!("changes/{n}") == result.file),
+            "our entry must be in the remote: {entries:?}"
+        );
+        assert!(
+            !entries.contains(&"local-only.md".to_string()),
+            "the unpushed local commit must not be dragged into the remote: {entries:?}"
         );
     }
 
-    /// Sync-before-filename: after fetch+reset, the changes_dir contains the
-    /// remote entry, so collect_entry_filenames sees it and our filename avoids
-    /// any exact collision (either via entropy or via the -2 counter).
-    ///
-    /// This is a lightweight unit-level test that verifies the ordering guarantee
-    /// without a full push cycle.
+    /// The filename is derived from the remote tip's `changes/` listing, not
+    /// from the working tree — so an entry the local checkout has never seen
+    /// still cannot be collided with, and syncing the tree is not required to
+    /// discover it.
     #[tokio::test]
-    async fn changelog_add_filename_computed_after_sync() {
+    async fn changelog_add_filename_derived_from_remote_tip() {
         let tmp = tempfile::tempdir().unwrap();
         let (bare, work) = setup_git_repo(&tmp);
 
@@ -1643,23 +1983,19 @@ nodes:
         git_sync(&concurrent, &["commit", "-m", "changelog: Sentinel"]);
         git_sync(&concurrent, &["push", "origin", "master"]);
 
-        // Before calling changelog_add, work does NOT have the sentinel file.
+        // The work clone has never seen the sentinel.
         assert!(
             !work.join("changes").join(sentinel).exists(),
-            "sentinel must not be in work before sync"
+            "precondition: sentinel is not in the local working tree"
         );
-
-        // Now changelog_add: the sync (fetch + reset) should bring in the sentinel.
-        let cfg = Config::with_data_root(&work);
-        let inv = make_inv();
-        let git = GitRepo::new(&work);
+        let before = local_state(&work);
 
         let result = changelog_add(
-            &cfg,
-            &inv,
-            &git,
+            &Config::with_data_root(&work),
+            &make_inv(),
+            &GitRepo::new(&work),
             ChangelogAddParams {
-                summary: "Post-sync entry".to_string(),
+                summary: "Post-fetch entry".to_string(),
                 nodes: vec![],
                 tags: vec![],
                 issues: vec![],
@@ -1670,17 +2006,34 @@ nodes:
         .await
         .expect("should succeed");
 
-        // The sentinel file must now be present (synced in).
-        assert!(
-            work.join("changes").join(sentinel).exists(),
-            "sentinel must be present after sync"
-        );
-
-        // Our entry is distinct from the sentinel.
+        // Our entry is distinct from the sentinel, and both are in the remote.
         assert_ne!(
             result.file,
             format!("changes/{sentinel}"),
             "our entry must not overwrite the sentinel"
+        );
+        let entries = remote_entries(&bare);
+        assert!(
+            entries.contains(&sentinel.to_string()),
+            "the sentinel must survive: {entries:?}"
+        );
+        assert!(
+            entries
+                .iter()
+                .any(|n| format!("changes/{n}") == result.file),
+            "our entry must be present: {entries:?}"
+        );
+
+        // The sentinel was seen without being checked out: the working tree
+        // still does not contain it, and nothing local moved.
+        assert!(
+            !work.join("changes").join(sentinel).exists(),
+            "the sentinel must NOT have been synced into the working tree"
+        );
+        assert_eq!(
+            before,
+            local_state(&work),
+            "the local checkout must be unchanged"
         );
     }
 

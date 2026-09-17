@@ -500,10 +500,10 @@ same `fs::report::build_storage_report` builder `hlctrl storage` uses, and — i
 ## Changelog tools — tier: base (reads) / write (adds) — phase: v1
 
 Reads (`_list`, `_show`) are base tier. `homelab_changelog_add` is a **git**
-write rather than an infra mutation, but it still mutates a shared checkout and
-pushes, so it is OTP-gated at `OtpClass::Fresh` — a new code on every call, no
-window-riding. Entries are schema-enforced, append-only, git-tracked and
-revertible.
+write rather than an infra mutation — it pushes a commit to the changelog
+remote without touching the local checkout — so it is OTP-gated at
+`OtpClass::Fresh`: a new code on every call, no window-riding. Entries are
+schema-enforced, append-only, git-tracked and revertible.
 
 ### `homelab_changelog_list`
 
@@ -531,9 +531,10 @@ revertible.
 
 ### `homelab_changelog_add`
 
-Validate, write, commit, and land an entry. The same underlying `changelog_add`
-function is invoked directly — not through this tool, so no separate OTP is
-needed — when `homelab_compose` runs with a `reason` (see below).
+Validate an entry and land it on the changelog branch. The same underlying
+`changelog_add` function is invoked directly — not through this tool, so no
+separate OTP is needed — when `homelab_compose` runs with a `reason` (see
+below).
 
 - **Args:** `summary` (string, required), `nodes` (string[], optional — validated
   against inventory), `tags` (string[], optional), `issues` (int[], optional),
@@ -553,12 +554,19 @@ needed — when `homelab_compose` runs with a `reason` (see below).
      if a fix ever altered frontmatter, the write is refused rather than
      landed.
 
-  On success it syncs to the remote tip, writes the normalised entry file
-  (high-entropy filename suffix so concurrent writers never collide), commits,
-  and **direct-pushes to the changelog branch** (`cfg.changelog_branch`,
-  default `master`, overridable via `HL_CHANGELOG_BRANCH`), rebasing-and-retrying
-  on non-fast-forward (entries are additive, so concurrent adds always merge).
-  See DESIGN.md §7.
+  On success it builds the commit **out of tree** — from git objects and a
+  scratch index, against a freshly fetched `origin/<base>` — and
+  **direct-pushes it to the changelog branch** (`cfg.changelog_branch`, default
+  `master`, overridable via `HL_CHANGELOG_BRANCH`). The filename is derived
+  from the remote tip's `changes/` listing plus a high-entropy suffix, so
+  concurrent writers never collide. A non-fast-forward rejection rebuilds the
+  commit against the new tip and retries (entries are additive, so concurrent
+  adds always merge).
+
+  **The local checkout is never modified** — not HEAD, not the index, not a
+  working-tree file. A landed entry therefore lives on the remote and does not
+  appear on disk until that clone next pulls, so a `homelab_changelog_list`
+  immediately afterwards will not show it. See DESIGN.md §7.
 - **Returns:**
 
   ```json

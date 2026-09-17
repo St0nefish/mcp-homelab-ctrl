@@ -2098,9 +2098,10 @@ impl HomelabServer {
 
         // ---- Step 5c: synchronous changelog (non-fatal on failure) ----
         //
-        // The entire changelog_add (checkout/pull/commit/push) runs under the
-        // write guard because it mutates the local working tree.  Concurrent
-        // changelog operations on the same checkout would corrupt each other.
+        // changelog_add builds its commit out of tree and pushes it, so it no
+        // longer mutates the local checkout.  The write guard is kept because
+        // it still serialises this call's `git fetch` against the webhook's
+        // `git pull`, which contend on the repository's ref locks.
         let op_str = op_str(&p.operation);
         let changelog_result: Value = if let Some(ref reason) = p.reason {
             if !reason.trim().is_empty() {
@@ -2166,7 +2167,7 @@ impl HomelabServer {
     ) -> Json<ToolOutput> {
         // ---- Policy gate ----
         //
-        // changelog_add performs git checkout/commit/push, so it is a write
+        // changelog_add pushes to the changelog remote, so it is a write
         // operation that MUST be gated (finding 2.5). It defaults to
         // `fresh` — an explicit OTP every call, never riding a window — but
         // goes through the policy engine so configuration can reach it, the
@@ -2177,9 +2178,9 @@ impl HomelabServer {
                 Err(e) => return Json(ToolOutput::err(&e)),
             };
 
-        // WRITE guard: the entire direct-push operation (checkout/pull/commit/push)
-        // mutates the local working tree and must run under the write lock.
-        // Concurrent changelog_add calls on the same checkout would corrupt each other.
+        // WRITE guard: the landing path no longer mutates the local checkout
+        // (the commit is built out of tree), but the guard still serialises its
+        // `git fetch` against the webhook's `git pull` on the same repository.
         let _guard = self.data_guard.write().await;
         let inv = match Inventory::load(&self.cfg.inventory_path()) {
             Ok(i) => i,
