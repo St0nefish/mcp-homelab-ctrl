@@ -24,19 +24,27 @@ back the `hlctrl` CLI (see DESIGN.md §5.1 for the `hlctrl compose` CLI surface)
 - **Return format:** structured JSON (MCP structured output). Shapes below are
   illustrative.
 - **Target resolution:** `service` is resolved across nodes via the same logic
-  as `homelab_which`. `homelab_which` and `homelab_status` return *all*
-  matches. Every other tool that targets one service — `homelab_logs`, the
-  `homelab_file_*` and `homelab_secret_*` tools, and the write tool
-  `homelab_compose` — **requires an unambiguous target**: if the service
-  matches on multiple nodes and `node` is not given, the call errors with
-  `ambiguous` + `candidates` and must be re-issued with `node`. `homelab_check` is a deliberate exception to this
-  (see its own section): it checks every node a match runs on instead of
-  requiring disambiguation.
+  as `homelab_which`, which returns one match per **container** — every
+  container of a multi-service compose project, not just a representative one.
+  `homelab_which` and `homelab_status` return *all* matches as-is. Every other
+  tool that targets one service — the `homelab_file_*` and `homelab_secret_*`
+  tools and the write tool `homelab_compose` — resolves those matches down to
+  one **location**: a `(node, compose_path)` pair, i.e. one compose project on
+  one node. Every container belonging to the same project shares a location
+  and collapses into a single target; the call errors `ambiguous` +
+  `candidates` (each `{node, project, compose_path}`) only when the query
+  matches **two or more distinct locations** — this can happen even when
+  `node` is given, if that node alone still resolves to more than one project.
+  `homelab_logs` targets a **container**, not a project, and resolves
+  differently — see its own section. `homelab_check` is a deliberate exception
+  to location collapsing (see its own section): it checks every location a
+  match runs on instead of requiring disambiguation.
 - **Error model:** failures return `{ "error": "<code>", "message": "...", ... }`.
   Codes emitted by the error mapper (`err_json`):
   - `not_found` — no match for the given service/query.
-  - `ambiguous` (+`candidates`) — service matched on multiple nodes; re-issue
-    with `node`.
+  - `ambiguous` (+`candidates`) — service matched multiple distinct locations
+    (or, for `homelab_logs`, multiple containers with no single one named by
+    the query); re-issue with `node`, or a more specific query.
   - `unreachable` (+`node`) — the node was never reached (transport/timeout).
   - `write_locked` — no OTP and no open window.
   - `invalid_otp` — a non-empty `otp` was rejected or already consumed (never
@@ -127,25 +135,49 @@ Locate a service across nodes.
 
 - **Args:** `service` (string, required — name or substring), `node` (string,
   optional — restrict to one node).
-- **Returns:**
+- **Returns one match per container.** Querying a project name on a
+  multi-service compose project returns every container in it:
 
   ```json
   {
-    "query": "jellyfin",
+    "query": "traefik",
     "matches": [
       {
-        "service": "jellyfin", "node": "charlie",
-        "container": "jellyfin", "state": "running",
+        "project": "traefik", "service": "traefik", "node": "alpha",
+        "container": "traefik", "state": "running",
         "status": "Up 3 days (healthy)",
-        "image": "jellyfin/jellyfin:10.9.6",
-        "compose_path": "/fast/docker/data/jellyfin/compose.yaml",
-        "ports": ["8096/tcp"]
+        "image": "traefik:v3.1",
+        "compose_path": "/fast/docker/data/traefik/compose.yaml",
+        "ports": ["80/tcp", "443/tcp"]
+      },
+      {
+        "project": "traefik", "service": "whoami", "node": "alpha",
+        "container": "traefik-whoami-1", "state": "running",
+        "status": "Up 3 days",
+        "image": "traefik/whoami:latest",
+        "compose_path": "/fast/docker/data/traefik/compose.yaml",
+        "ports": []
+      },
+      {
+        "project": "traefik", "service": "socket-proxy", "node": "alpha",
+        "container": "traefik-socket-proxy-1", "state": "running",
+        "status": "Up 3 days",
+        "image": "tecnativa/docker-socket-proxy:latest",
+        "compose_path": "/fast/docker/data/traefik/compose.yaml",
+        "ports": []
       }
     ]
   }
   ```
 
-- `compose_path` is derived from the node's `docker_root` + service. It's
+- `project` is the `com.docker.compose.project` label — every container of a
+  project carries the same value. `service` (the `com.docker.compose.service`
+  label) distinguishes containers within that project. For a container not
+  started by compose, which carries no project label, `project` falls back to
+  the same value as `service`.
+- `compose_path` is the container's own `com.docker.compose.project.config_files`
+  label, so every container of a project reports the same path. Containers
+  carrying no such label fall back to the node's `docker_root` + project. It's
   informational — the same path `homelab_file_read` and `homelab_compose`
   resolve internally from `service` (+`node`); there is no argument on either
   tool to pass a path back in directly (see Deferred / candidate tools).
@@ -220,6 +252,15 @@ Tail a service's container logs.
 - **Args:** `service` (required), `node` (optional), `tail` (int, default 200,
   hard-capped), `since` (string, optional — e.g. `10m`, `2h`).
 - **Returns:** `{ "service": "...", "node": "...", "lines": ["..."] }`.
+- **Target resolution is per container, not per project** — logs belong to one
+  container, so a multi-service project cannot collapse to a single target the
+  way the location-based tools do (§Conventions). When the query matches
+  several containers, the tool prefers the one whose service name equals the
+  query: `homelab_logs` on `traefik` tails the `traefik` container in project
+  `traefik`, not `whoami` or `socket-proxy`. If no single matched container's
+  service name equals the query, the call errors `ambiguous` with
+  `candidates` as `{node, service, container}` objects — name the exact
+  service to disambiguate.
 - **Note:** logs are runtime output and *can* contain secrets if an image logs
   them — an **accepted gap** (that's the image's sec-ops failure, not ours).
   `tail` is hard-capped to bound transcript size.
@@ -364,7 +405,7 @@ prompt just to *look* at whether an update is pending.
   `docker compose pull` would fetch it. Only meaningful when
   `registry_checked` is true.
 - **Note:** unlike the write path this does **not** reject an ambiguous service
-  name — checking every node a service runs on is a sensible read, and each
+  name — checking every location a service runs on is a sensible read, and each
   result carries its own `node`/`key`. Always read `registry_checked` before
   trusting `update_available`: when it is `false` the registry was never
   consulted, which is not the same as "nothing newer".

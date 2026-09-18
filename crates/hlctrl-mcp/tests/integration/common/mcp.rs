@@ -89,6 +89,38 @@ pub fn write_inventory(data_root: &Path, vm: &VmNode, node_name: &str, docker_ro
     fs::write(&path, yaml).expect("failed to write nodes.yaml");
 }
 
+/// Write a minimal `inventory/nodes.yaml` into `data_root` for a single node
+/// that has **no `docker_root`** set at all.
+///
+/// Sibling to [`write_inventory`] rather than a parameter on it: this exists
+/// specifically for tests that need `PsRow::compose_path` to fall through to
+/// `""` for a container with no `com.docker.compose.project.config_files`
+/// label (the empty-`compose_path` collapse guard in `build_check_targets` /
+/// `discovery::resolve_target`), which requires the `docker_root` fallback to
+/// be entirely absent (`None`), not merely unused.
+///
+/// Creates `<data_root>/inventory/` if it does not exist.
+pub fn write_inventory_no_docker_root(data_root: &Path, vm: &VmNode, node_name: &str) {
+    let inventory_dir = data_root.join("inventory");
+    fs::create_dir_all(&inventory_dir).expect("failed to create inventory dir");
+
+    let yaml = format!(
+        r#"nodes:
+  {node_name}:
+    ssh_host: {ssh_host}
+    ssh_user: {ssh_user}
+    zfs: false
+    enabled: true
+"#,
+        node_name = node_name,
+        ssh_host = vm.host,
+        ssh_user = vm.user,
+    );
+
+    let path = inventory_dir.join("nodes.yaml");
+    fs::write(&path, yaml).expect("failed to write nodes.yaml");
+}
+
 // ---------------------------------------------------------------------------
 // Free-port allocation
 // ---------------------------------------------------------------------------
@@ -412,5 +444,21 @@ pub fn start_server_for_vm(
     docker_root: &str,
 ) -> McpServer {
     write_inventory(tmp.path(), vm, node_name, docker_root);
+    McpServer::start(tmp.path(), vm, 30)
+}
+
+/// Sibling to [`start_server_for_vm`] for a node with **no `docker_root`**.
+///
+/// See [`write_inventory_no_docker_root`] for why this needs its own
+/// inventory writer rather than an `Option<&str>` parameter on the existing
+/// one: every other test relies on `docker_root` being present (even if
+/// unused) for its fixture's `--host`/`--ssh-key` alignment story, so this is
+/// additive rather than a change to `start_server_for_vm`'s behaviour.
+pub fn start_server_for_vm_no_docker_root(
+    tmp: &TempDir,
+    vm: &VmNode,
+    node_name: &str,
+) -> McpServer {
+    write_inventory_no_docker_root(tmp.path(), vm, node_name);
     McpServer::start(tmp.path(), vm, 30)
 }

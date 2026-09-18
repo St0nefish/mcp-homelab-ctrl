@@ -209,10 +209,14 @@ async fn build_targets_single_service(
         .map(|e| e.ssh_host.as_str())
         .unwrap_or(&matched.node);
 
+    // The second slot is the compose *project*, which keys the target as
+    // `<node>/<project>` and is what the TUI renders.  It must come from the
+    // project label, not from `service` — that names one container within the
+    // project.
     let target = ComposeTarget::new(
         &matched.node,
-        if !matched.service.is_empty() {
-            &matched.service
+        if !matched.project.is_empty() {
+            &matched.project
         } else {
             service
         },
@@ -720,6 +724,62 @@ nodes:
 
     fn find_output_nodeb() -> &'static str {
         "/srv/docker/api/docker-compose.yml\n"
+    }
+
+    // -----------------------------------------------------------------------
+    // build_targets_single_service (Gap 5): the single-service path must
+    // label the resolved `ComposeTarget` by the compose PROJECT, not by the
+    // representative container's service name or the originally queried
+    // service.
+    // -----------------------------------------------------------------------
+
+    /// Issue #54, CLI side: querying a multi-service project by one of its
+    /// non-project-named services ("web", not "myapp") must still produce a
+    /// `ComposeTarget` keyed by the project ("myapp"), matching the labelling
+    /// contract `build_targets_single_service` documents (`project`, not
+    /// `service`, in `ComposeTarget::new`'s second slot).
+    #[tokio::test]
+    async fn build_targets_single_service_labels_target_by_project_not_service() {
+        let compose_path = "/docker/myapp/docker-compose.yml";
+        let working_dir = "/docker/myapp";
+        let row_web = format!(
+            "myapp-web\u{1f}running\u{1f}Up 1 day\u{1f}myapp:latest\u{1f}{compose_path}\u{1f}\
+             {working_dir}\u{1f}myapp\u{1f}web\u{1f}\n"
+        );
+        let row_db = format!(
+            "myapp-db\u{1f}running\u{1f}Up 1 day\u{1f}postgres:15\u{1f}{compose_path}\u{1f}\
+             {working_dir}\u{1f}myapp\u{1f}db\u{1f}\n"
+        );
+        let combined = format!("{row_web}{row_db}");
+
+        // Only the service-label exact strategy is scripted to match; the
+        // project-label strategy (queried as "web", which is not the
+        // project) falls through to the runner's default empty response.
+        let runner = ScriptedRunner::new().on(
+            Some("charlie.lan"),
+            Some("com.docker.compose.service=web"),
+            &combined,
+        );
+
+        let targets = build_targets_single_service(&runner, &test_inv(), &test_cfg(), "web", None)
+            .await
+            .expect("must resolve the multi-service project to one location");
+
+        assert_eq!(
+            targets.len(),
+            1,
+            "one shared compose_path must collapse to one target; got: {targets:?}"
+        );
+        let t = &targets[0];
+        assert_eq!(
+            t.project, "myapp",
+            "ComposeTarget.project must be the compose project, not the queried \
+             service or the representative container's service; got: {t:?}"
+        );
+        assert_eq!(
+            t.key, "charlie/myapp",
+            "ComposeTarget.key must be keyed by <node>/<project>; got: {t:?}"
+        );
     }
 
     #[tokio::test]

@@ -2,7 +2,7 @@
 
 This directory is the **canonical home** for the shared KVM-based integration
 test infrastructure used by both the `hlctrl-deploy` test suite and the
-forthcoming `hlctrl-mcp` test suite.
+`hlctrl-mcp` test suite.
 
 The VM is a 2-disk Ubuntu 24.04 guest with Docker, ZFS, and btrfs:
 
@@ -185,12 +185,11 @@ cargo test -p hlctrl-deploy --test integration -- --ignored --test-threads=1 zfs
 cargo test -p hlctrl-deploy --test integration -- --ignored --test-threads=1 deployment::test_lifecycle_zfs
 ```
 
-### Step 4 (future) — Run the MCP integration tests
+### Step 4b — Run the MCP integration tests
 
 The same four env vars are sufficient:
 
 ```bash
-# placeholder -- hlctrl-mcp test suite is not yet wired up
 cargo test -p hlctrl-mcp --test integration -- --ignored --test-threads=1 --nocapture
 ```
 

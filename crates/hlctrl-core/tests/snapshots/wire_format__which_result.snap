@@ -6,6 +6,7 @@ expression: resp
   "query": "jellyfin",
   "matches": [
     {
+      "project": "jellyfin",
       "service": "jellyfin",
       "node": "charlie",
       "container": "jellyfin",
@@ -18,6 +19,7 @@ expression: resp
       ]
     },
     {
+      "project": "jellyfin-test",
       "service": "jellyfin-test",
       "node": "daedalus",
       "container": "jellyfin-test",

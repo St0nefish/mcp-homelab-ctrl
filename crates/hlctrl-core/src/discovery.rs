@@ -37,7 +37,6 @@ struct PsRow {
     status: String,
     image: String,
     config_files: String,
-    working_dir: String,
     project: String,
     service: String,
     ports: String,
@@ -60,21 +59,28 @@ impl PsRow {
             status: parts[2].to_string(),
             image: parts[3].to_string(),
             config_files: parts[4].to_string(),
-            working_dir: parts[5].to_string(),
+            // parts[5] is the `working_dir` label.  It is still requested in
+            // PS_FORMAT — dropping the column would shift every index below —
+            // but deliberately not stored: it is identical for every container
+            // in a compose project, so the only thing it can distinguish is the
+            // project, which `project` already names.
             project: parts[6].to_string(),
             service: parts[7].to_string(),
             ports: parts[8].to_string(),
         })
     }
 
-    /// Dedup key: `<node>|<working_dir_or_name>`.
+    /// Dedup key: `<node>|<container name>`.
+    ///
+    /// Container names are unique per host, so this only suppresses a genuinely
+    /// duplicated row.  It deliberately does NOT key on
+    /// `com.docker.compose.project.working_dir`: that label is identical for
+    /// every container in a compose project, so keying on it discarded every
+    /// service but the first one `docker ps` happened to list — which, since
+    /// `docker ps` orders most-recently-started first, changed the answer
+    /// whenever a container restarted.
     fn dedup_key(&self, node: &str) -> String {
-        let location = if !self.working_dir.is_empty() {
-            &self.working_dir
-        } else {
-            &self.name
-        };
-        format!("{}|{}", node, location)
+        format!("{}|{}", node, self.name)
     }
 
     /// Build the `compose_path` string from this row + inventory docker_root.
@@ -94,6 +100,18 @@ impl PsRow {
             queried_service.to_string()
         };
         format!("{}/{}/compose.yaml", root, dir)
+    }
+
+    /// The compose project to surface: project label → resolved service.
+    ///
+    /// The fallback covers containers that were not started by compose and so
+    /// carry no project label; for those, project and service collapse to the
+    /// same name rather than reporting an empty project.
+    fn resolved_project(&self) -> String {
+        if !self.project.is_empty() {
+            return self.project.clone();
+        }
+        self.resolved_service()
     }
 
     /// The service name to surface: compose-service label → project label → container name.
@@ -243,6 +261,7 @@ pub async fn which(
                 seen_keys.push(key);
                 let compose_path = row.compose_path(entry.docker_root.as_deref(), service);
                 matches.push(ServiceMatch {
+                    project: row.resolved_project(),
                     service: row.resolved_service(),
                     node: node_name.to_string(),
                     container: row.name.clone(),
@@ -301,6 +320,7 @@ pub async fn which(
             seen_keys.push(key);
             let compose_path = row.compose_path(entry.docker_root.as_deref(), service);
             matches.push(ServiceMatch {
+                project: row.resolved_project(),
                 service: row.resolved_service(),
                 node: node_name.to_string(),
                 container: row.name.clone(),
@@ -403,40 +423,159 @@ pub async fn status(
 // resolve_target
 // ---------------------------------------------------------------------------
 
-/// Resolve a list of `which` matches to exactly one, enforcing ambiguity.
+/// Resolve a list of `which` matches to exactly one **location**.
+///
+/// A location is a `(node, compose_path)` pair — i.e. one compose project on
+/// one node.  Every container in a multi-service project shares a location, so
+/// they collapse to a single target rather than reading as ambiguous: the
+/// callers of this function (`compose_read`, the `file_*` and `secret_*`
+/// resolvers, the CLI's single-service compose path) consume only `node`,
+/// `project` and `compose_path`, which are identical across those containers.
+/// Forcing a disambiguation there would not change the answer.
+///
+/// Callers needing one specific *container* must use [`resolve_container`]
+/// instead: the match returned here is one representative of its location, so
+/// its `service`, `container`, `state`, `status`, `image` and `ports` describe
+/// that representative alone.
 ///
 /// - Optionally filter by node name first.
 /// - 0 matches → `Err(HlError::NotFound)`
-/// - 1 match → `Ok(match)`
-/// - 2+ matches → `Err(HlError::Ambiguous)`
+/// - all matches in one location → `Ok(representative)`
+/// - 2+ distinct locations → `Err(HlError::Ambiguous)`
 pub fn resolve_target(matches: Vec<ServiceMatch>, node: Option<&str>) -> Result<ServiceMatch> {
     let filtered: Vec<ServiceMatch> = match node {
         Some(n) => matches.into_iter().filter(|m| m.node == n).collect(),
         None => matches,
     };
 
-    match filtered.len() {
-        1 => Ok(filtered.into_iter().next().unwrap()),
-        0 => Err(HlError::NotFound {
+    if filtered.is_empty() {
+        return Err(HlError::NotFound {
             message: "no matching service found".to_string(),
-        }),
-        _ => {
-            let candidates: Vec<serde_json::Value> = filtered
-                .iter()
-                .map(|m| {
-                    serde_json::json!({
-                        "node": m.node,
-                        "service": m.service,
-                        "container": m.container,
-                    })
-                })
-                .collect();
-            Err(HlError::Ambiguous {
-                message: format!("service matched {} locations", filtered.len()),
-                candidates,
-            })
+        });
+    }
+
+    // Group into locations, preserving first-seen order so the error lists
+    // candidates deterministically.
+    //
+    // An empty `compose_path` means the location is UNKNOWN — the container
+    // carries no `config_files` label and the node has no `docker_root` to
+    // derive one from.  Two unknowns are not the same place, so they must never
+    // group: doing so would silently collapse unrelated containers into one
+    // target, which is the failure this whole resolver exists to prevent.  Give
+    // each such match its own location, keyed by its container name.
+    let mut locations: Vec<(String, String, Vec<ServiceMatch>)> = Vec::new();
+    for m in filtered {
+        let groupable = !m.compose_path.is_empty();
+        match locations
+            .iter_mut()
+            .find(|(n, p, _)| groupable && *n == m.node && *p == m.compose_path)
+        {
+            Some((_, _, group)) => group.push(m),
+            None => locations.push((m.node.clone(), m.compose_path.clone(), vec![m])),
         }
     }
+
+    if locations.len() > 1 {
+        let candidates: Vec<serde_json::Value> = locations
+            .iter()
+            .map(|(node, compose_path, group)| {
+                serde_json::json!({
+                    "node": node,
+                    "project": group[0].project,
+                    "compose_path": compose_path,
+                })
+            })
+            .collect();
+        return Err(HlError::Ambiguous {
+            message: format!("service matched {} locations", locations.len()),
+            candidates,
+        });
+    }
+
+    let (_, _, group) = locations.into_iter().next().expect("non-empty above");
+    Ok(pick_representative(group))
+}
+
+/// Choose one match to stand for a whole location.
+///
+/// Deterministic by construction — never positional.  `docker ps` returns
+/// most-recently-started first, so picking by position made the answer change
+/// when a container restarted.  Prefers the container whose service name equals
+/// its project (the "main" service of a project, e.g. `traefik` in project
+/// `traefik`), and otherwise takes the lexicographically smallest service name.
+fn pick_representative(group: Vec<ServiceMatch>) -> ServiceMatch {
+    group
+        .into_iter()
+        .min_by(|a, b| {
+            let a_main = a.service != a.project;
+            let b_main = b.service != b.project;
+            a_main
+                .cmp(&b_main)
+                .then_with(|| a.service.cmp(&b.service))
+                .then_with(|| a.container.cmp(&b.container))
+        })
+        .expect("group is never empty")
+}
+
+/// Resolve a list of `which` matches to exactly one **container**.
+///
+/// For operations that act on a single container rather than on a project —
+/// `docker logs` being the motivating case.  Where [`resolve_target`] collapses
+/// a project's containers into one target, this one must tell them apart.
+///
+/// - Optionally filter by node name first.
+/// - 0 matches → `Err(HlError::NotFound)`
+/// - 1 match → `Ok(match)`
+/// - 2+ matches → the single container whose service name equals `query`, if
+///   there is exactly one; otherwise `Err(HlError::Ambiguous)`
+pub fn resolve_container(
+    matches: Vec<ServiceMatch>,
+    node: Option<&str>,
+    query: &str,
+) -> Result<ServiceMatch> {
+    let filtered: Vec<ServiceMatch> = match node {
+        Some(n) => matches.into_iter().filter(|m| m.node == n).collect(),
+        None => matches,
+    };
+
+    if filtered.is_empty() {
+        return Err(HlError::NotFound {
+            message: "no matching service found".to_string(),
+        });
+    }
+    if filtered.len() == 1 {
+        return Ok(filtered.into_iter().next().unwrap());
+    }
+
+    // The query named a project holding several services; prefer the service
+    // that shares its name, which is the one the caller almost certainly meant.
+    let mut named: Vec<ServiceMatch> = filtered
+        .iter()
+        .filter(|m| m.service == query)
+        .cloned()
+        .collect();
+    if named.len() == 1 {
+        return Ok(named.remove(0));
+    }
+
+    let candidates: Vec<serde_json::Value> = filtered
+        .iter()
+        .map(|m| {
+            serde_json::json!({
+                "node": m.node,
+                "service": m.service,
+                "container": m.container,
+            })
+        })
+        .collect();
+    Err(HlError::Ambiguous {
+        message: format!(
+            "'{}' matched {} containers; specify one by its service name",
+            query,
+            filtered.len()
+        ),
+        candidates,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -702,8 +841,11 @@ nodes:
     }
 
     #[tokio::test]
-    async fn which_dedup_collapses_same_workdir() {
-        // Two containers share the same working_dir — should collapse to 1 match.
+    async fn which_returns_all_services_in_project() {
+        // Two containers share the same working_dir (same compose project) —
+        // both must be returned, not collapsed to one. Collapsing on
+        // working_dir alone previously discarded every service but the first
+        // `docker ps` happened to list.
         let row1 = ps_row(
             "myapp-web",
             "running",
@@ -743,13 +885,256 @@ nodes:
 
         assert_eq!(
             result.matches.len(),
-            1,
-            "two containers in same stack should dedup to 1; got: {:?}",
+            2,
+            "both services in the project must be returned; got: {:?}",
             result
                 .matches
                 .iter()
                 .map(|m| &m.container)
                 .collect::<Vec<_>>()
+        );
+        assert!(
+            result.matches.iter().all(|m| m.project == "myapp"),
+            "every match must carry the project label; got: {:?}",
+            result.matches
+        );
+        let services: std::collections::HashSet<&str> =
+            result.matches.iter().map(|m| m.service.as_str()).collect();
+        assert_eq!(
+            services,
+            std::collections::HashSet::from(["web", "db"]),
+            "expected both services; got: {services:?}"
+        );
+    }
+
+    /// Issue #54's exact shape: a differently-named service (`whoami`) sorts
+    /// ahead of the service sharing the project's own name (`traefik`), which
+    /// is what made the old working_dir dedup key discard the "main" service.
+    #[tokio::test]
+    async fn which_project_name_matching_a_service() {
+        let config_files = "/data/docker/traefik/docker-compose.yaml";
+        let working_dir = "/data/docker/traefik";
+
+        let row_whoami = ps_row(
+            "whoami",
+            "running",
+            "Up 1 day",
+            "traefik/whoami:latest",
+            config_files,
+            working_dir,
+            "traefik",
+            "whoami",
+            "",
+        );
+        let row_traefik = ps_row(
+            "traefik",
+            "running",
+            "Up 7 days",
+            "traefik:v3",
+            config_files,
+            working_dir,
+            "traefik",
+            "traefik",
+            "80/tcp, 443/tcp",
+        );
+        let row_socket_proxy = ps_row(
+            "socket-proxy",
+            "running",
+            "Up 7 days",
+            "tecnativa/docker-socket-proxy",
+            config_files,
+            working_dir,
+            "traefik",
+            "socket-proxy",
+            "",
+        );
+        // Emission order: a differently-named service first, THEN the service
+        // sharing the project name.
+        let combined = format!("{row_whoami}\n{row_traefik}\n{row_socket_proxy}");
+        let combined_static = Box::leak(combined.into_boxed_str()) as &'static str;
+
+        let runner = ScriptedRunner::new(vec![(
+            Some("nodea"),
+            Some("com.docker.compose.project=traefik"),
+            Ok(combined_static),
+        )]);
+
+        let inv = test_inv();
+        let cfg = test_cfg();
+        let result = which(&runner, &inv, &cfg, "traefik", None)
+            .await
+            .expect("which must succeed");
+
+        assert_eq!(result.matches.len(), 3, "all 3 containers must be returned");
+        assert!(
+            result.matches.iter().all(|m| m.project == "traefik"),
+            "every match must carry project == traefik; got: {:?}",
+            result.matches
+        );
+        let services: std::collections::HashSet<&str> =
+            result.matches.iter().map(|m| m.service.as_str()).collect();
+        assert_eq!(
+            services,
+            std::collections::HashSet::from(["whoami", "traefik", "socket-proxy"]),
+            "expected all three services; got: {services:?}"
+        );
+        let paths: std::collections::HashSet<&str> = result
+            .matches
+            .iter()
+            .map(|m| m.compose_path.as_str())
+            .collect();
+        assert_eq!(
+            paths.len(),
+            1,
+            "all three containers share one compose_path; got: {paths:?}"
+        );
+        assert_eq!(paths.into_iter().next().unwrap(), config_files);
+    }
+
+    /// Gap 1: the fuzzy fallback path has its OWN dedup and its OWN
+    /// `ServiceMatch` construction, separate from the exact-strategy path —
+    /// the only existing fuzzy test (`which_fuzzy_fallback_by_image_substring`)
+    /// uses a single container, so a regression in the fuzzy path's dedup or
+    /// its `project` population would not be caught. Three containers of one
+    /// compose project ("traefik") whose images all share a substring
+    /// ("proxy-img") that names neither the project nor any service — all
+    /// three exact-filter calls are ruled to return empty, so only the
+    /// no-filter (fuzzy) call can produce the match.
+    #[tokio::test]
+    async fn which_fuzzy_fallback_returns_all_services_in_project() {
+        let config_files = "/data/docker/traefik/docker-compose.yaml";
+        let working_dir = "/data/docker/traefik";
+
+        let row_whoami = ps_row(
+            "whoami",
+            "running",
+            "Up 1 day",
+            "registry/proxy-img-a:1",
+            config_files,
+            working_dir,
+            "traefik",
+            "whoami",
+            "",
+        );
+        let row_traefik = ps_row(
+            "traefik",
+            "running",
+            "Up 7 days",
+            "registry/proxy-img-b:1",
+            config_files,
+            working_dir,
+            "traefik",
+            "traefik",
+            "80/tcp, 443/tcp",
+        );
+        let row_socket_proxy = ps_row(
+            "socket-proxy",
+            "running",
+            "Up 7 days",
+            "registry/proxy-img-c:1",
+            config_files,
+            working_dir,
+            "traefik",
+            "socket-proxy",
+            "",
+        );
+        let combined = format!("{row_whoami}\n{row_traefik}\n{row_socket_proxy}");
+        let combined_static = Box::leak(combined.into_boxed_str()) as &'static str;
+
+        let runner = ScriptedRunner::new(vec![
+            // The three exact-filter strategies must return empty — the
+            // query "proxy-img" matches none of the project/service/name
+            // exact filters.
+            (
+                Some("nodea"),
+                Some("com.docker.compose.project=proxy-img"),
+                Ok(""),
+            ),
+            (
+                Some("nodea"),
+                Some("com.docker.compose.service=proxy-img"),
+                Ok(""),
+            ),
+            (Some("nodea"), Some("name=^proxy-img$"), Ok("")),
+            // Only the no-filter (fuzzy) call — anything else on nodeA —
+            // returns the three rows.
+            (Some("nodea"), None, Ok(combined_static)),
+        ]);
+
+        let inv = test_inv();
+        let cfg = test_cfg();
+        let result = which(&runner, &inv, &cfg, "proxy-img", None)
+            .await
+            .expect("which must succeed");
+
+        assert_eq!(
+            result.matches.len(),
+            3,
+            "the fuzzy path must return all 3 services, not dedup them away; got: {:?}",
+            result
+                .matches
+                .iter()
+                .map(|m| &m.container)
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            result.matches.iter().all(|m| m.project == "traefik"),
+            "every fuzzy match must carry the project label; got: {:?}",
+            result.matches
+        );
+        let services: std::collections::HashSet<&str> =
+            result.matches.iter().map(|m| m.service.as_str()).collect();
+        assert_eq!(
+            services,
+            std::collections::HashSet::from(["whoami", "traefik", "socket-proxy"]),
+            "expected all three services from the fuzzy path; got: {services:?}"
+        );
+    }
+
+    /// Gap 2: `PsRow::resolved_project` falls back to `resolved_service` when
+    /// the container carries no `com.docker.compose.project` label (i.e. it
+    /// was not started by compose). Confirms the fallback holds end-to-end
+    /// through `which()`, not just at the `PsRow` unit level.
+    #[tokio::test]
+    async fn which_container_without_project_label_falls_back_to_service() {
+        let row = ps_row(
+            "plain-nginx",
+            "running",
+            "Up 1 day",
+            "nginx:latest",
+            "",
+            "",
+            "",
+            "",
+            "",
+        );
+        let row_static = Box::leak(row.into_boxed_str()) as &'static str;
+
+        // Matched by the name strategy (the container carries no
+        // project/service label at all, so the label strategies would find
+        // nothing on a real daemon).
+        //
+        // Match on `name=` rather than the whole `name=^plain-nginx$` filter:
+        // `.arg()` shell-quotes the filter, so a substring containing `^`/`$`
+        // does not appear verbatim in the rendered command.  `name=` appears
+        // only in this third strategy — the other two filter on `label=`.
+        let runner = ScriptedRunner::new(vec![(Some("nodea"), Some("name="), Ok(row_static))]);
+
+        let inv = test_inv();
+        let cfg = test_cfg();
+        let result = which(&runner, &inv, &cfg, "plain-nginx", None)
+            .await
+            .expect("which must succeed");
+
+        assert_eq!(result.matches.len(), 1, "expected exactly 1 match");
+        let m = &result.matches[0];
+        assert!(
+            !m.project.is_empty(),
+            "project must not be empty even with no compose label; got: {m:?}"
+        );
+        assert_eq!(
+            m.project, m.service,
+            "with no project label, project must fall back to the resolved service; got: {m:?}"
         );
     }
 
@@ -910,15 +1295,31 @@ nodes:
     // resolve_target tests
     // -----------------------------------------------------------------------
 
+    /// Sensible default: project == service, matching the fallback in
+    /// `PsRow::resolved_project` for a singleton (non-multi-service) fixture.
     fn make_match(node: &str, service: &str, container: &str) -> ServiceMatch {
+        make_match_full(node, service, service, container, "")
+    }
+
+    /// Full constructor for tests that need to vary `project` and/or
+    /// `compose_path` independently of `service`/`container` — e.g. several
+    /// containers of one multi-service project sharing a location.
+    fn make_match_full(
+        node: &str,
+        project: &str,
+        service: &str,
+        container: &str,
+        compose_path: &str,
+    ) -> ServiceMatch {
         ServiceMatch {
+            project: project.to_string(),
             service: service.to_string(),
             node: node.to_string(),
             container: container.to_string(),
             state: "running".to_string(),
             status: "Up 1 day".to_string(),
             image: "img:latest".to_string(),
-            compose_path: String::new(),
+            compose_path: compose_path.to_string(),
             ports: vec![],
         }
     }
@@ -956,6 +1357,153 @@ nodes:
         let result = resolve_target(matches, Some("nodeA"));
         assert!(result.is_ok());
         assert_eq!(result.unwrap().node, "nodeA");
+    }
+
+    /// The three-container `traefik` project fixture, in issue #54's emission
+    /// order: a differently-named service first, then the service sharing the
+    /// project's own name, then another differently-named service. All three
+    /// share `(node, compose_path)`.
+    fn traefik_matches() -> Vec<ServiceMatch> {
+        let path = "/data/docker/traefik/docker-compose.yaml";
+        vec![
+            make_match_full("nodeA", "traefik", "whoami", "whoami", path),
+            make_match_full("nodeA", "traefik", "traefik", "traefik", path),
+            make_match_full("nodeA", "traefik", "socket-proxy", "socket-proxy", path),
+        ]
+    }
+
+    #[test]
+    fn resolve_target_collapses_one_location() {
+        let result = resolve_target(traefik_matches(), None);
+        let m = result.expect("3 matches sharing one location must resolve, not error");
+        assert_eq!(m.project, "traefik");
+    }
+
+    #[test]
+    fn resolve_target_ambiguous_across_locations() {
+        // m1 and m2 share nodeA's location; m3 is a second, distinct location
+        // on nodeB. Two locations total, even though there are 3 containers.
+        let path_a = "/data/docker/traefik/docker-compose.yaml";
+        let path_b = "/srv/docker/traefik/docker-compose.yaml";
+        let matches = vec![
+            make_match_full("nodeA", "traefik", "traefik", "traefik", path_a),
+            make_match_full("nodeA", "traefik", "whoami", "whoami", path_a),
+            make_match_full("nodeB", "traefik", "traefik", "traefik", path_b),
+        ];
+
+        let result = resolve_target(matches, None);
+        match result {
+            Err(HlError::Ambiguous { candidates, .. }) => {
+                assert_eq!(
+                    candidates.len(),
+                    2,
+                    "ambiguity must count distinct locations, not containers; got: {candidates:?}"
+                );
+            }
+            other => panic!("expected HlError::Ambiguous; got: {other:?}"),
+        }
+    }
+
+    /// Gap 3: an empty `compose_path` means "unknown location" — two matches
+    /// on the same node that both carry an empty `compose_path` must NEVER be
+    /// silently collapsed into one location, even though they share `node`.
+    /// Doing so would merge two unrelated containers into a single write
+    /// target.
+    #[test]
+    fn resolve_target_empty_compose_path_never_groups() {
+        let matches = vec![
+            make_match_full("nodeA", "unknown", "svc1", "container1", ""),
+            make_match_full("nodeA", "unknown", "svc2", "container2", ""),
+        ];
+
+        let result = resolve_target(matches, None);
+        match result {
+            Err(HlError::Ambiguous { candidates, .. }) => {
+                assert_eq!(
+                    candidates.len(),
+                    2,
+                    "two matches with empty compose_path on the same node must count as \
+                     2 distinct locations, not collapse to 1; got: {candidates:?}"
+                );
+            }
+            other => panic!(
+                "expected HlError::Ambiguous — empty compose_path must never group; got: {other:?}"
+            ),
+        }
+    }
+
+    /// Gap 3 positive counterpart: two matches on the same node that DO share
+    /// a non-empty `compose_path` collapse to one location, unlike the empty
+    /// case above. `resolve_target_collapses_one_location` already exercises
+    /// this via the 3-container `traefik_matches()` fixture; restated here in
+    /// its minimal 2-match form to sit directly beside the negative case.
+    #[test]
+    fn resolve_target_shared_nonempty_compose_path_collapses() {
+        let path = "/data/docker/myapp/docker-compose.yaml";
+        let matches = vec![
+            make_match_full("nodeA", "myapp", "web", "myapp-web", path),
+            make_match_full("nodeA", "myapp", "db", "myapp-db", path),
+        ];
+
+        let result = resolve_target(matches, None);
+        let m =
+            result.expect("2 matches sharing one non-empty compose_path must resolve, not error");
+        assert_eq!(m.project, "myapp");
+    }
+
+    #[test]
+    fn resolve_target_representative_is_deterministic() {
+        let base = traefik_matches();
+        // Several genuinely shuffled orderings of the same 3 matches.
+        let orderings: Vec<Vec<ServiceMatch>> = vec![
+            vec![base[0].clone(), base[1].clone(), base[2].clone()],
+            vec![base[2].clone(), base[0].clone(), base[1].clone()],
+            vec![base[1].clone(), base[2].clone(), base[0].clone()],
+            vec![base[2].clone(), base[1].clone(), base[0].clone()],
+        ];
+
+        let mut containers: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for ordering in orderings {
+            let m = resolve_target(ordering, None).expect("one location must resolve");
+            containers.insert(m.container);
+        }
+
+        assert_eq!(
+            containers.len(),
+            1,
+            "the representative must not depend on input order; got: {containers:?}"
+        );
+        assert_eq!(
+            containers.into_iter().next().unwrap(),
+            "traefik",
+            "the service sharing the project's name must be preferred"
+        );
+    }
+
+    #[test]
+    fn resolve_container_prefers_service_matching_query() {
+        let result = resolve_container(traefik_matches(), None, "traefik");
+        let m = result.expect("a container whose service matches the query must resolve");
+        assert_eq!(m.service, "traefik");
+        assert_eq!(m.container, "traefik");
+    }
+
+    #[test]
+    fn resolve_container_ambiguous_without_name_match() {
+        let path = "/data/docker/monitoring/docker-compose.yaml";
+        let matches = vec![
+            make_match_full("nodeA", "monitoring", "alloy", "alloy", path),
+            make_match_full("nodeA", "monitoring", "grafana", "grafana", path),
+            make_match_full("nodeA", "monitoring", "loki", "loki", path),
+        ];
+
+        let result = resolve_container(matches, None, "monitoring");
+        match result {
+            Err(HlError::Ambiguous { candidates, .. }) => {
+                assert_eq!(candidates.len(), 3, "got: {candidates:?}");
+            }
+            other => panic!("expected HlError::Ambiguous; got: {other:?}"),
+        }
     }
 
     #[test]

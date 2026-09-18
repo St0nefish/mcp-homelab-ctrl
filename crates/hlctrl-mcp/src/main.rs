@@ -1031,6 +1031,58 @@ fn redact_fs_block_lists(value: &mut Value) {
 }
 
 // ---------------------------------------------------------------------------
+// Staleness-check target helper (for homelab_check)
+// ---------------------------------------------------------------------------
+
+/// Build one scheduler target per compose project to check.
+///
+/// `which` returns one match per *container*, so a multi-service project yields
+/// several matches that all share a `(node, compose_path)` location.  Each
+/// target makes `check_project` re-enumerate that whole project over SSH, so
+/// building one per match would issue N× the round-trips and return each
+/// container N times.  Collapse to one target per location.
+///
+/// The project name comes from `ServiceMatch::project` — the
+/// `com.docker.compose.project` label — and never from `service`, which names
+/// one container within the project and would key every check `<node>/<service>`.
+fn build_check_targets(
+    matches: &[hlctrl_core::types::ServiceMatch],
+    inv: &Inventory,
+    deploy_user: &str,
+) -> hlctrl_core::Result<Vec<SchedulerTarget>> {
+    let mut targets: Vec<SchedulerTarget> = Vec::new();
+    let mut seen: Vec<(String, String)> = Vec::new();
+
+    for m in matches {
+        // An empty `compose_path` means the location is UNKNOWN — no
+        // `config_files` label and no `docker_root` to derive one from.  Two
+        // unknowns are not the same place, so they must never dedup against
+        // each other: that would drop a container from the staleness check
+        // silently, with nothing in the response to say a container was
+        // omitted.  This matches `discovery::resolve_target`, which refuses to
+        // group empty paths for the same reason.
+        let location = (m.node.clone(), m.compose_path.clone());
+        if !m.compose_path.is_empty() && seen.contains(&location) {
+            continue;
+        }
+        seen.push(location);
+
+        let node_entry = inv.get(&m.node).ok_or_else(|| HlError::UnknownNode {
+            node: m.node.clone(),
+        })?;
+        targets.push(SchedulerTarget::new(
+            &m.node,
+            &m.project,
+            &node_entry.ssh_host,
+            deploy_user,
+            &m.compose_path,
+        ));
+    }
+
+    Ok(targets)
+}
+
+// ---------------------------------------------------------------------------
 // Tool implementations
 // ---------------------------------------------------------------------------
 
@@ -1142,25 +1194,10 @@ impl HomelabServer {
                 // checking every node a service runs on is a sensible read, and
                 // each result carries its own `node`/`key` so the caller can tell
                 // them apart.
-                let mut targets = Vec::with_capacity(which_result.matches.len());
-                for m in &which_result.matches {
-                    let node_entry = match inv.get(&m.node) {
-                        Some(e) => e.clone(),
-                        None => {
-                            return Json(ToolOutput::err(&HlError::UnknownNode {
-                                node: m.node.clone(),
-                            }));
-                        }
-                    };
-                    targets.push(SchedulerTarget::new(
-                        &m.node,
-                        &m.service,
-                        &node_entry.ssh_host,
-                        &self.cfg.deploy_user,
-                        &m.compose_path,
-                    ));
+                match build_check_targets(&which_result.matches, &inv, &self.cfg.deploy_user) {
+                    Ok(t) => t,
+                    Err(e) => return Json(ToolOutput::err(&e)),
                 }
-                targets
             };
 
         let results = check_targets(Arc::clone(&self.runner), targets, p.registry).await;
@@ -1955,22 +1992,22 @@ impl HomelabServer {
                         message: format!("service '{}' not found on any node", p.service),
                     }));
                 }
-                if which_result.matches.len() > 1 && p.node.is_none() {
-                    let candidates: Vec<serde_json::Value> = which_result
-                        .matches
-                        .iter()
-                        .map(|m| json!(format!("{}/{}", m.node, m.service)))
-                        .collect();
-                    return Json(ToolOutput::err(&HlError::Ambiguous {
-                        message: format!(
-                            "service '{}' is ambiguous across nodes; specify 'node'",
-                            p.service
-                        ),
-                        candidates,
-                    }));
-                }
-
-                let m = &which_result.matches[0];
+                // Resolve to exactly one location.  This must NOT index
+                // `matches[0]`: `which` returns one match per container, and
+                // `docker ps` orders most-recently-started first, so indexing
+                // would aim a write at whichever container last restarted.
+                // `resolve_target` collapses a project's containers into one
+                // target and rejects genuinely distinct locations — including
+                // when `node` is given, which the previous cross-node-only
+                // check skipped entirely.
+                let m = match discovery::resolve_target(
+                    which_result.matches.clone(),
+                    p.node.as_deref(),
+                ) {
+                    Ok(m) => m,
+                    Err(e) => return Json(ToolOutput::err(&e)),
+                };
+                let m = &m;
                 let node_entry = match inv.get(&m.node) {
                     Some(e) => e.clone(),
                     None => {
@@ -1983,7 +2020,7 @@ impl HomelabServer {
                 // data_guard read lock is dropped here (end of block).
                 SchedulerTarget::new(
                     &m.node,
-                    &m.service,
+                    &m.project,
                     &node_entry.ssh_host,
                     &self.cfg.deploy_user,
                     &m.compose_path,
@@ -3234,6 +3271,130 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
+    // Gap 4: `homelab_compose` handler-level resolve + labelling coverage.
+    //
+    // The comment above (`compose_failure_response_does_not_contain_stderr_key`)
+    // says the handler "cannot be called directly ... (requires a live SSH
+    // runner)". That is no longer true: `HomelabServer.runner` is `Arc<dyn
+    // SshRunner>`, so `MockSshRunner` drives it exactly like the
+    // `homelab_dataset_list` / `homelab_file_*` tests below. What genuinely
+    // blocks a full happy-path run is the OTP gate: `homelab_compose`
+    // unconditionally requires `self.otp` to be `Some(..)` before it will even
+    // read `enforce_policy`'s outcome — regardless of the op's configured
+    // auth_policy. `test_server_with_op_ungated` only relaxes the *policy*
+    // (auth_policy: "none"), not that unconditional `self.otp.is_some()` check,
+    // so this test also installs a real `OtpGate` (constructed with a throwaway
+    // secret, never actually verified since the op is policy-"none") to get
+    // past it.
+    //
+    // The resolve+labelling step this gap exists to cover has no seam of its
+    // own — it is inlined in the handler between the OTP gate and
+    // `self.scheduler.run(...)`, and its result (`SchedulerTarget.project`/
+    // `.key`) is never surfaced in the JSON response (`build_compose_success`
+    // only echoes `p.service`, the ORIGINAL query, never the resolved
+    // project). So this test does not assert on the response body for the
+    // labelling claim. Instead it proves the labelling via the one place the
+    // resolved `project` is externally observable: `hlctrl_core::lock::acquire`
+    // derives the deploy-lock path from `target.project`
+    // (`<docker_root>/.deployer/locks/<project>.lock` — see
+    // `hlctrl_compose::scheduler`'s "Lock path derivation" comment), and that
+    // path is spliced verbatim into the `sudo mkdir ... <lock_path>` command
+    // sent over SSH. `MockSshRunner::recorded_calls()` lets the test read that
+    // command back.
+    //
+    // The mock queue is deliberately given only the 2 `which()` responses the
+    // multi-service resolution needs; every SSH call after that (lock
+    // acquire, the lock-probe on failure, ...) draws on the queue's
+    // documented exhaustion behaviour (a non-panicking `Spawn` error), so the
+    // op ends in `lock_acquire_failed` rather than a full success. That is
+    // fine — the assertion is about which command was SENT, not about the
+    // op's outcome.
+    // -----------------------------------------------------------------------
+
+    /// Issue #54, MCP write path: `homelab_compose` must resolve a
+    /// multi-service project via `discovery::resolve_target` and label the
+    /// `SchedulerTarget` it hands to the scheduler by the compose PROJECT
+    /// ("myapp"), never by the representative container's service ("db") nor
+    /// by the originally queried service ("web"). Proven by reading back the
+    /// deploy-lock path the scheduler actually sent over SSH, which is
+    /// derived from `target.project`.
+    #[tokio::test]
+    async fn homelab_compose_labels_target_by_project_not_service() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_inventory(
+            dir.path(),
+            &format!("nodes:\n{}", zfs_node_yaml("nodeA", "nodea-host")),
+        );
+
+        let compose_path = "/data/docker/myapp/docker-compose.yaml";
+        let working_dir = "/data/docker/myapp";
+        let row_web = format!(
+            "myapp-web\u{1f}running\u{1f}Up 1 day\u{1f}myapp:latest\u{1f}{compose_path}\u{1f}\
+             {working_dir}\u{1f}myapp\u{1f}web\u{1f}\n"
+        );
+        let row_db = format!(
+            "myapp-db\u{1f}running\u{1f}Up 1 day\u{1f}postgres:15\u{1f}{compose_path}\u{1f}\
+             {working_dir}\u{1f}myapp\u{1f}db\u{1f}\n"
+        );
+        let combined = format!("{row_web}{row_db}");
+
+        // Only the 2 `which()` responses this scenario needs: the project-
+        // label strategy (queried as "web", which is not the project) finds
+        // nothing; the service-label strategy returns both containers of the
+        // "myapp" project. Everything the handler does after that (lock
+        // acquire, lock-probe) draws on the exhausted-queue `Spawn` error.
+        let mock = Arc::new(MockSshRunner::new(vec![
+            Ok(SshOutput::ok("")),
+            Ok(SshOutput::ok(&combined)),
+        ]));
+        let runner: Arc<dyn SshRunner> = mock.clone();
+        let mut server = test_server_with_op_ungated(dir.path(), runner, "compose.start");
+        server.otp = Some(Arc::new(
+            otp::OtpGate::new("KRSXG5CTMVRXEZLUKN2XAZLSKNSWG4TFOQ", 300, 1800)
+                .expect("valid throwaway test secret"),
+        ));
+
+        let parts = http::Request::builder()
+            .header("mcp-session-id", "test-session")
+            .body(())
+            .expect("build request")
+            .into_parts()
+            .0;
+
+        let Json(_out) = server
+            .homelab_compose(
+                Parameters(ComposeParams {
+                    service: "web".to_string(),
+                    node: None,
+                    operation: ComposeOperation::Start,
+                    otp: String::new(),
+                    reason: None,
+                }),
+                Extension(parts),
+            )
+            .await;
+
+        let calls = mock.recorded_calls();
+        let lock_call = calls
+            .iter()
+            .find(|(_, _, cmd)| cmd.contains(".deployer/locks/"))
+            .unwrap_or_else(|| {
+                panic!("expected a deploy-lock command among recorded calls: {calls:?}")
+            });
+        assert!(
+            lock_call.2.contains("myapp.lock"),
+            "the deploy-lock path must be keyed by the compose project 'myapp'; got: {}",
+            lock_call.2
+        );
+        assert!(
+            !lock_call.2.contains("web.lock") && !lock_call.2.contains("db.lock"),
+            "the deploy-lock path must NOT be keyed by a service name (queried 'web' or \
+             representative 'db'); got: {}",
+            lock_call.2
+        );
+    }
+
+    // -----------------------------------------------------------------------
     // homelab_dataset_list
     //
     // These construct a `HomelabServer` directly via a struct literal — this
@@ -4341,5 +4502,128 @@ nodes:
         let server = test_server(dir.path(), runner);
         assert_eq!(server.window_expiry(Some("some-session")), "n/a");
         assert_eq!(server.window_expiry(None), "n/a");
+    }
+
+    // ---- build_check_targets --------------------------------------------------
+
+    use hlctrl_core::types::ServiceMatch;
+
+    /// Two-node inventory for `build_check_targets` tests.
+    const CHECK_TARGETS_INV_YAML: &str = r#"
+nodes:
+    nodeA:
+        ssh_host: nodea.host
+        ssh_user: alice
+        docker_root: /data/docker
+        zfs: false
+        enabled: true
+    nodeB:
+        ssh_host: nodeb.host
+        ssh_user: bob
+        docker_root: /srv/docker
+        zfs: false
+        enabled: true
+"#;
+
+    fn check_targets_inv() -> Inventory {
+        Inventory::from_str(CHECK_TARGETS_INV_YAML).expect("fixture must parse")
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn service_match(
+        project: &str,
+        service: &str,
+        node: &str,
+        container: &str,
+        compose_path: &str,
+    ) -> ServiceMatch {
+        ServiceMatch {
+            project: project.to_string(),
+            service: service.to_string(),
+            node: node.to_string(),
+            container: container.to_string(),
+            state: "running".to_string(),
+            status: "Up 7 days".to_string(),
+            image: "img:latest".to_string(),
+            compose_path: compose_path.to_string(),
+            ports: vec![],
+        }
+    }
+
+    /// Several containers of one project on one node must collapse to a
+    /// single scheduler target, keyed by `project` (not by any one
+    /// container's `service`).
+    #[test]
+    fn build_check_targets_dedups_one_project() {
+        let path = "/data/docker/traefik/docker-compose.yaml";
+        let matches = vec![
+            service_match("traefik", "traefik", "nodeA", "traefik", path),
+            service_match("traefik", "whoami", "nodeA", "whoami", path),
+            service_match("traefik", "socket-proxy", "nodeA", "socket-proxy", path),
+        ];
+
+        let inv = check_targets_inv();
+        let targets = build_check_targets(&matches, &inv, "deploy").expect("must build targets");
+
+        assert_eq!(
+            targets.len(),
+            1,
+            "3 containers of one project/node must dedup to 1 target; got: {targets:?}"
+        );
+        assert_eq!(targets[0].project, "traefik");
+        assert_eq!(targets[0].key, "nodeA/traefik");
+    }
+
+    /// An empty `compose_path` means "location unknown", not "the same
+    /// location".  Two unrelated non-compose containers on a node with no
+    /// `docker_root` must both be checked — collapsing them would drop one
+    /// from the staleness result with nothing in the response to say so.
+    /// Mirrors `discovery::resolve_target_empty_compose_path_never_groups`.
+    #[test]
+    fn build_check_targets_empty_compose_path_never_groups() {
+        let matches = vec![
+            service_match("plain-nginx", "plain-nginx", "nodeA", "plain-nginx", ""),
+            service_match("plain-redis", "plain-redis", "nodeA", "plain-redis", ""),
+        ];
+
+        let inv = check_targets_inv();
+        let targets = build_check_targets(&matches, &inv, "deploy").expect("must build targets");
+
+        assert_eq!(
+            targets.len(),
+            2,
+            "two unknown locations must not dedup into one; got: {targets:?}"
+        );
+    }
+
+    /// Matches on two distinct locations (different nodes here) must each
+    /// produce their own target.
+    #[test]
+    fn build_check_targets_keeps_distinct_locations() {
+        let matches = vec![
+            service_match(
+                "traefik",
+                "traefik",
+                "nodeA",
+                "traefik",
+                "/data/docker/traefik/docker-compose.yaml",
+            ),
+            service_match(
+                "traefik",
+                "traefik",
+                "nodeB",
+                "traefik",
+                "/srv/docker/traefik/docker-compose.yaml",
+            ),
+        ];
+
+        let inv = check_targets_inv();
+        let targets = build_check_targets(&matches, &inv, "deploy").expect("must build targets");
+
+        assert_eq!(
+            targets.len(),
+            2,
+            "two distinct locations must yield two targets; got: {targets:?}"
+        );
     }
 }

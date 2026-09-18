@@ -16,6 +16,10 @@ pub struct WhichResult {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServiceMatch {
+    /// The compose project this container belongs to, from the
+    /// `com.docker.compose.project` label.  Every container in a project
+    /// carries the same value; `service` distinguishes them within it.
+    pub project: String,
     pub service: String,
     pub node: String,
     pub container: String,
@@ -267,6 +271,7 @@ mod tests {
         let r = WhichResult {
             query: "jellyfin".into(),
             matches: vec![ServiceMatch {
+                project: "jellyfin".into(),
                 service: "jellyfin".into(),
                 node: "charlie".into(),
                 container: "jellyfin".into(),

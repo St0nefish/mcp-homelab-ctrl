@@ -41,3 +41,4 @@
 pub mod common;
 
 mod compose_ops;
+mod discovery;

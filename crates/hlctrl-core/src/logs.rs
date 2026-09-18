@@ -4,7 +4,7 @@
 //! then runs `docker logs` over SSH as the connection user (`HL_SSH_USER`).
 
 use crate::config::Config;
-use crate::discovery::{resolve_target, which};
+use crate::discovery::{resolve_container, which};
 use crate::error::{HlError, Result};
 use crate::inventory::Inventory;
 use crate::remote_cmd::RemoteCmd;
@@ -42,9 +42,12 @@ pub async fn logs(
     tail: u32,
     since: Option<&str>,
 ) -> Result<LogsResult> {
-    // Step 1: discover and resolve to a single match.
+    // Step 1: discover and resolve to a single container.  Logs are per
+    // container, not per project, so a multi-service project must not collapse
+    // to an arbitrary member — `resolve_container` prefers the service sharing
+    // the queried name and otherwise reports the choice as ambiguous.
     let w = which(runner, inv, cfg, service, node).await?;
-    let m = resolve_target(w.matches, node)?;
+    let m = resolve_container(w.matches, node, service)?;
 
     // Step 2: resolve SSH host from inventory.
     let entry = inv.get(&m.node).ok_or_else(|| HlError::NotFound {
@@ -443,7 +446,7 @@ nodes:
 
     #[tokio::test]
     async fn ambiguous_service_returns_err() {
-        // Both nodes return the same service — resolve_target should fire Ambiguous.
+        // Both nodes return the same service — resolve_container should fire Ambiguous.
         let ps_a = ps_row("myapp", "myapp", "myapp");
         let ps_b = ps_row("myapp", "myapp", "myapp");
         let ps_a_static: &'static str = Box::leak(ps_a.into_boxed_str());
@@ -471,5 +474,40 @@ nodes:
             HlError::Ambiguous { .. } => {} // expected
             other => panic!("expected HlError::Ambiguous, got: {other:?}"),
         }
+    }
+
+    /// A multi-service project (e.g. `myapp` has a `myapp` container and a
+    /// `worker` container) must pick the container whose service name matches
+    /// the query, not an arbitrary/first one — this is what `resolve_container`
+    /// buys over `resolve_target` at the `logs` level.
+    #[tokio::test]
+    async fn multi_service_project_picks_matching_service() {
+        let sep = '\u{1f}';
+        let row_myapp = ps_row("myapp", "myapp", "myapp");
+        let row_worker = format!(
+            "myapp-worker{sep}running{sep}Up 1 day{sep}img:latest{sep}{sep}/data/docker/myapp{sep}myapp{sep}worker{sep}"
+        );
+        let combined = format!("{row_myapp}\n{row_worker}");
+        let combined_static: &'static str = Box::leak(combined.into_boxed_str());
+
+        let runner = ScriptedRunner::new(vec![
+            (
+                Some("nodea"),
+                Some("com.docker.compose.project=myapp"),
+                Ok(combined_static),
+            ),
+            (Some("nodea"), Some("docker logs"), Ok("a log line")),
+        ]);
+
+        let inv = one_node_inv();
+        let cfg = test_cfg();
+        let result = logs(&runner, &inv, &cfg, "myapp", None, 100, None)
+            .await
+            .expect("logs must resolve the service sharing the project's name");
+
+        assert_eq!(
+            result.service, "myapp",
+            "must pick the container whose service matches the query, not 'worker'"
+        );
     }
 }

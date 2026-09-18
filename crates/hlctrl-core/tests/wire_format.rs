@@ -20,6 +20,7 @@ fn which_result() {
         query: "jellyfin".to_string(),
         matches: vec![
             ServiceMatch {
+                project: "jellyfin".to_string(),
                 service: "jellyfin".to_string(),
                 node: "charlie".to_string(),
                 container: "jellyfin".to_string(),
@@ -30,6 +31,7 @@ fn which_result() {
                 ports: vec!["8096/tcp".to_string()],
             },
             ServiceMatch {
+                project: "jellyfin-test".to_string(),
                 service: "jellyfin-test".to_string(),
                 node: "daedalus".to_string(),
                 container: "jellyfin-test".to_string(),
