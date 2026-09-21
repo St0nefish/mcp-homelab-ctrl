@@ -242,6 +242,16 @@ impl Drop for McpServer {
 ///   The response includes `Mcp-Session-Id` header.
 /// - POST `/` with the same session header for subsequent requests
 ///   (notifications, `tools/call`, etc.).
+/// # Tests using this client must be `#[test]`, never `#[tokio::test]`
+///
+/// [`reqwest::blocking::Client`] owns an internal tokio runtime. Dropping a
+/// runtime from inside an async context panics with "Cannot drop a runtime in
+/// a context where blocking is not allowed", so an `McpClient` created in a
+/// `#[tokio::test]` body panics at teardown — *after* the assertions pass,
+/// which is why it reads as a mysterious failure in an otherwise green test.
+///
+/// Every test here drives the server over HTTP and needs no async of its own,
+/// so a plain `#[test]` is both sufficient and required.
 pub struct McpClient {
     client: Client,
     base_url: String,

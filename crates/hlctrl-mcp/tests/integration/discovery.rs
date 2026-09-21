@@ -90,10 +90,10 @@ const PROJECT_NAME: &str = "stack";
 /// silently targeting only one service.
 ///
 /// Requires `VM_GUEST_ADDR`, `VM_GUEST_PORT`, `VM_GUEST_USER`, `VM_GUEST_SSH_KEY`.
-#[tokio::test]
+#[test]
 #[ignore]
 #[serial(vm)]
-async fn test_compose_restart_multi_service_project_by_name_e2e() {
+fn test_compose_restart_multi_service_project_by_name_e2e() {
     let vm = vm::vm_node();
 
     // Clean up any leftover containers from a previous crashed run before
@@ -287,10 +287,10 @@ impl Drop for PlainContainers {
 /// locations must produce two `checks`+`errors` entries, never one.
 ///
 /// Requires `VM_GUEST_ADDR`, `VM_GUEST_PORT`, `VM_GUEST_USER`, `VM_GUEST_SSH_KEY`.
-#[tokio::test]
+#[test]
 #[ignore]
 #[serial(vm)]
-async fn test_check_two_unknown_location_containers_never_collapse_e2e() {
+fn test_check_two_unknown_location_containers_never_collapse_e2e() {
     let vm = vm::vm_node();
 
     let _containers = PlainContainers::start(vm, PLAIN_CONTAINERS);
