@@ -183,8 +183,6 @@ pub struct ComposeResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub image_after: Option<String>,
     pub ok: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub window_expires_at: Option<String>,
 }
 
 // ---------------------------------------------------------------------------

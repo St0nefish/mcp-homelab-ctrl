@@ -38,9 +38,7 @@ use serial_test::serial;
 use tempfile::TempDir;
 
 use crate::common::compose::{COMPOSE_MULTI, ProjectDir, TEST_DOCKER_ROOT};
-use crate::common::mcp::{
-    McpClient, mint_otp, start_server_for_vm, start_server_for_vm_no_docker_root,
-};
+use crate::common::mcp::{McpClient, start_server_for_vm, start_server_for_vm_no_docker_root};
 use crate::common::ssh;
 use crate::common::vm::{self, VmNode};
 
@@ -173,14 +171,12 @@ async fn test_compose_restart_multi_service_project_by_name_e2e() {
     );
 
     // ---- Act: write path ----
-    let otp = mint_otp();
     let response = client.call_tool(
         "homelab_compose",
         json!({
             "service": PROJECT_NAME,
             "node": NODE_NAME,
             "operation": "restart",
-            "otp": otp,
             "reason": "integration test: multi-service project restart by project name",
         }),
         &session_id,

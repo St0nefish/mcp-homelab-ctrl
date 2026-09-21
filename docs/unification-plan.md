@@ -94,7 +94,7 @@ deployed server.
 | Actor | edits data (inventory/config) | writes the world (compose/deploy) | appends log |
 |---|---|---|---|
 | **CLI** (laptop, local clone) | ✅ authoritative; pushes to Gitea | ✅ human-driven | ✅ |
-| **MCP** (prod, read-only clone) | ❌ read-only | ✅ OTP + lock-gated | ✅ append-only |
+| **MCP** (prod, read-only clone) | ❌ read-only | ✅ approval + lock-gated | ✅ append-only |
 | **Deployer** (CI) | ❌ reads its checkout | ✅ on push | ✅ |
 
 **Propagation is the rendezvous, not a sync step.** Laptop edit → `hlctrl node add` writes
@@ -107,7 +107,8 @@ The CLI works on a **local clone**, so inventory/changelog edits work **offline*
 in the basement, push when back online; prod catches up on the next pull).
 
 **"MCP write path" (issue #5) ≠ editing data.** The MCP writes to the *running system*
-(compose up/down, deploy) over SSH — gated by OTP + the deploy lock — and appends a
+(compose up/down, deploy) over SSH — gated by client-enforced approval + the deploy
+lock — and appends a
 deploy-history entry. It never edits `nodes.yaml` / `deploy.json`.
 
 Webhook wiring is cheap (we already hold a Gitea **write** token for changelog landing, so
@@ -161,14 +162,15 @@ for the design record.
 
 **P4 — MCP write path + image.** Implement the compose **write** tool in `hlctrl-mcp`
 driving `hlctrl-compose`; let the server trigger deploys in-process via the `hlctrl-deploy`
-lib. The server's writes are to the **running system** (compose/deploy, **OTP + deploy-lock
-gated**) plus append-only deploy history — it never edits inventory/config (see **Data
+lib. The server's writes are to the **running system** (compose/deploy, **approval +
+deploy-lock gated**) plus append-only deploy history — it never edits inventory/config (see **Data
 plane**). It holds a **read-only `homelab-admin` clone**, refreshed via a Gitea push-webhook
 (HMAC-verified) on its existing HTTP listener. Build `docker/mcp`.
 *Risk: medium.*
-**Status: Done, with one deferred sub-piece.** The `homelab_compose` write tool, the
-`OtpGate` write-window (`crates/hlctrl-mcp/src/otp.rs`), and the HMAC-verified webhook
-puller (`crates/hlctrl-mcp/src/webhook.rs`) are all implemented; `docker/mcp` exists.
+**Status: Done, with one deferred sub-piece.** The `homelab_compose` write tool and the
+HMAC-verified webhook puller (`crates/hlctrl-mcp/src/webhook.rs`) are implemented;
+`docker/mcp` exists. The write gate is client-enforced approval, not a server-side
+credential — see `decisions/service-account-secrets-and-client-approval.md`.
 Triggering deploys **in-process via the `hlctrl-deploy` lib** was explicitly descoped as a
 separate follow-on during P4's own design (see
 `docs/decisions/p4-mcp-write-path-design.md`) and has not been picked up since — `hlctrl-mcp`
@@ -221,7 +223,7 @@ and reviews. Verify every phase with `git diff` + `cargo build --workspace` /
 | P1 streaming SSH | — | tests, mock streaming runner | design + impl + review |
 | P2 engine + TUI | file moves into crates | port runner/docker/deps, decouple TUI, wire CLI | two-level concurrency + dep-graph design + review |
 | P3 deployer | mechanical sync→async swaps | port modules, onto hlctrl-core, image context | async migration strategy, lock unify, review |
-| P4 mcp write | — | write-tool handler, in-proc deploy wiring, `homelab-admin` read-only clone + webhook puller | correctness review of write path (OTP + lock gate) |
+| P4 mcp write | — | write-tool handler, in-proc deploy wiring, `homelab-admin` read-only clone + webhook puller | correctness review of write path (approval + lock gate) |
 | P5 cleanup | deletions, doc removal | shard config/inventory into `homelab-admin`, CLI write commands (PR-land) | review the converged data model |
 
 Parallelize independent agents in a single dispatch; sequence only on real dependencies.

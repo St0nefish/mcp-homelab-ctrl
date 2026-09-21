@@ -248,7 +248,8 @@ impl Operation {
     ///   rollback point.
     /// - `Mutate` → `Error`.
     /// - `Destroy` → `Error`, and the reason belongs in the preflight's
-    ///   blocking reasons so it is visible before an OTP is requested.
+    ///   blocking reasons so it is visible before the operator approves the
+    ///   operation.
     pub fn denial_effect(self) -> DenialEffect {
         match self {
             Operation::Enumerate => DenialEffect::Skip,

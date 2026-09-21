@@ -25,10 +25,17 @@ the catalogue (§10). How that is granted — group membership, scoped sudoers, 
 delegation, a NixOS module — is a deployment concern that varies by node and
 changes over time. No part of this design may depend on which mechanism is in use.
 
-**Client-side approval prompts are not the boundary.** The server cannot observe
-whether one occurred, they display the agent's arguments rather than resolved
-consequences, and auto-approve mode disables them precisely where mutation
-happens. The server enforces independently, assuming none occurred.
+**Client-side approval prompts are not a boundary the server can rely on in
+general.** The server cannot observe whether one occurred, and a prompt
+displays the agent's arguments rather than resolved consequences.
+
+Two tools are a deliberate exception: `homelab_compose_down` and
+`homelab_secret_set` declare `requiresUserInteraction`, and for them the
+client prompt is the **only** thing keeping a human in the loop (§6). That flag
+is not disabled by an auto-approve mode and cannot be suppressed by an allow
+rule, which is what makes it usable for this — but it binds only clients that
+honour it. Every other control in this document is enforced server-side and
+assumes no prompt occurred.
 
 **Secrets logged by an application to its own stdout** will surface through the
 logs tool. Out of scope; not filtered here.
@@ -117,7 +124,8 @@ enum DataFlow {
 
 `WriteByReference` writes a secret without the agent holding its plaintext: the
 tool takes an `op://vault/item/field` reference, the server resolves it through
-the operator's 1Password socket, and the value never enters the agent's context.
+its own 1Password service account (§6), and the value never enters the agent's
+context.
 
 ### 4.3 Parameter contract
 
@@ -183,34 +191,57 @@ or certificate change, a firewall rule that removes access — are irreversible.
 
 ## 6. Approval
 
-Irreversible operations require the operator. The gate is two-step and bound to a
-resolved plan.
+Approval today is **client-enforced**, not a server-side gate. The MCP client
+keeps the operator in the loop by setting
+`_meta["anthropic/requiresUserInteraction"]: true` on the tools whose effect
+warrants it — currently `homelab_compose_down` and `homelab_secret_set`. In
+Claude Code v2.1.199+ this prompts on every call, in every permission mode
+including `bypassPermissions`, with no "don't ask again" and no allow rule that
+suppresses it. A different MCP client, a direct HTTP call carrying the bearer
+token, or an older Claude Code is not prompted at all and drives a flagged tool
+with no gate; the server cannot detect or enforce the client's behaviour.
+`require_reason` is unaffected and stays server-enforced independently of this.
+
+**The two-step preflight / `PlanHash` design below is not implemented.** It
+remains the design this system moves toward if client-enforced approval stops
+being sufficient (see the reopen condition), not a description of what runs
+today.
 
 **Step 1 — preflight.** Read-only, ungated. Resolves the target and returns facts
 the server discovered: size, snapshot count, holds, clones, `sharenfs`,
 mountpoint, container holders, and a `zfs destroy -n` dry-run. Computes a
 **`PlanHash`** over the resolved plan.
 
-**Step 2 — execute.** Requires the OTP **and** a matching `PlanHash`.
+**Step 2 — execute.** Requires an approval credential **and** a matching
+`PlanHash`.
 
 Required properties:
 
 - The operator decides from tool output, not from an agent-authored summary.
-- A code authorizes an *operation*, never a *call*. If any element of the
+- A credential authorizes an *operation*, never a *call*. If any element of the
   resolved plan differs from the preflight, the hash mismatches and the call is
   refused.
 - Single-use, short expiry. Consumption is **atomic** (compare-and-swap on the
   pending record); read-check-write carries a TOCTOU window.
 - Execution re-verifies that the world still matches the plan. An approval for a
   target that has since changed is refused.
-- Fail closed: unknown plan, expired code, consumed record, and hash mismatch all
-  deny, and a denial never mutates state.
+- Fail closed: unknown plan, expired credential, consumed record, and hash
+  mismatch all deny, and a denial never mutates state.
 
-**Invariant — the OTP seed must be unreachable.** The model holds exactly as long
-as the service's TOTP seed cannot be read through any path (file reads,
-compose-file reads, log tails) and **no exec-shaped tool exists**. The operator's
-copy lives in 1Password behind biometric/PIN unlock. Introducing an exec-shaped
-tool breaks this design and requires revisiting it.
+**Invariant — the 1Password service-account token must be unreachable.** The
+model holds exactly as long as the token hlctrl-mcp uses to resolve `op://`
+references (§7, `docs/decisions/service-account-secrets-and-client-approval.md`
+§2) cannot be read through any path (file reads, compose-file reads, log
+tails) and **no exec-shaped tool exists**. The token is delivered as a Docker
+secret, so the existing `/run/secrets/**` deny (§8) already covers it.
+
+**Reopen condition.** The model — server-side `require_reason` plus
+client-enforced approval, with no atomic single-use credential and no
+plan-hash binding — holds only while no exec-shaped tool exists and the
+server's only caller is an interactive Claude Code session. Introducing an
+exec-shaped tool, or a caller that is not an interactive Claude Code session,
+breaks this design and requires building the two-step `PlanHash` binding
+above.
 
 ---
 
@@ -226,7 +257,8 @@ occupy one identifiable location, so denial needs no heuristics.
 - **`.env` is readable and editable** by file tooling; service settings legitimately
   live there.
 - **Secret paths are never readable**, by any tool, on any path.
-- **Secrets are writable by reference** (§4.2), via an `op://` pointer.
+- **Secrets are writable by reference** (§4.2), via an `op://` pointer, resolved
+  by the server's own 1Password service account (§6).
 
 **Drift risk — unmitigated.** Nothing detects a secret that lands in `.env`, so the
 separation rests on operator discipline and will rot silently. A lint over `.env`
@@ -401,7 +433,7 @@ node's `fs_rules:` would be a change to the security model, not a bug fix.
 | `Read` | Error. The caller named a specific object; silently returning nothing is a lie. |
 | `Snapshot` | Error. A non-ZFS node is a *capability* question, not a guard denial — conflating them would silently leave a denied dataset un-snapshotted while the caller believes it has a rollback point. |
 | `Mutate` | Error. |
-| `Destroy` | Error, recorded in the preflight's blocking reasons so it is visible before an OTP is requested. |
+| `Destroy` | Error, recorded in the preflight's blocking reasons so it is visible before approval is requested. |
 
 ---
 
@@ -600,6 +632,6 @@ Normative above; current state here.
 | Enumeration backends | Done for both. `zfs_extras` and `btrfs_extras` implement pools, datasets, subvolumes, snapshots, properties and path→volume resolution over the native commands in §9.1. The gaps in §9.2 — btrfs qgroup accounting, btrfs mount enumeration, ZFS-only depth and pool arguments — are the stated boundaries, not missing work. |
 | Operation catalogue | Not implemented. Tools are hand-written; `homelab_compose` already resolves `service` through discovery and takes `operation` as an enum. |
 | `OpClass` / `DataFlow` | Not implemented. |
-| Approval | OTP exists with `Window`/`Fresh` classes. Plan-hash binding and atomic consumption are **not implemented**. |
+| Approval | Client-enforced only. `_meta["anthropic/requiresUserInteraction"]` is set on `homelab_compose_down` and `homelab_secret_set`. The server holds no approval credential of any kind and verifies nothing about approval; `require_reason` is implemented and server-enforced (`policy.rs`), independently of it. The two-step preflight, `PlanHash` binding, and atomic consumption in §6 are **not implemented**. |
 | Hold-based pinning and generic destroy | Not implemented. `zfs holds` is read back (`ZfsExtras::list_holds`) but nothing places or releases a hold; there is no generic dataset-destroy operation and no `dredge:ttl` reaper. Destroy today is scoped to snapshot retention and the btrfs rollback swap. |
-| Secrets separation | Done for the file surface. The guard blocks `/run/secrets/**` for every operation; `check_path` refuses every operation — read, write, or enumerate — on a service's `secrets/` directory or on well-known secret material (`acme.json`, `*.key`, `*.pem`, `id_*`, `.htpasswd`), per `files::secrets::read_denied`. The secret tools reach that area through the separate `check_path_in_secret_area` / `resolve_file_in_secret_area` entry points (`files/target.rs`), which keep the guard and containment checks but not the secret floor; `homelab_secret_list` returns names, sizes and times but never content and never a hash. `WriteByReference` (§4.2) is implemented: `homelab_secret_set` takes an `op://vault/item/field` pointer, the server resolves it through the operator's reverse-forwarded `secrets-agent` socket, and the plaintext lives only in a `Zeroizing` buffer between the socket and the node's stdin — never in a response, a log, an error, or the changelog. A drift lint (`files::secrets::lint_content`) reports `.env`/config keys whose values look like secrets, by key name only. |
+| Secrets separation | Done for the file surface. The guard blocks `/run/secrets/**` for every operation; `check_path` refuses every operation — read, write, or enumerate — on a service's `secrets/` directory or on well-known secret material (`acme.json`, `*.key`, `*.pem`, `id_*`, `.htpasswd`), per `files::secrets::read_denied`. The secret tools reach that area through the separate `check_path_in_secret_area` / `resolve_file_in_secret_area` entry points (`files/target.rs`), which keep the guard and containment checks but not the secret floor; `homelab_secret_list` returns names, sizes and times but never content and never a hash. `WriteByReference` (§4.2) is implemented: `homelab_secret_set` takes an `op://vault/item/field` pointer, the server resolves it itself by running the `op` CLI as a subprocess with its own 1Password service-account token, and the plaintext lives only in a `Zeroizing` buffer between the `op` child process and the node's stdin — never in a response, a log, an error, or the changelog. A drift lint (`files::secrets::lint_content`) reports `.env`/config keys whose values look like secrets, by key name only. |

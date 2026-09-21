@@ -83,7 +83,7 @@ const CLOCK_SKEW_LEEWAY_SECS: u64 = 60;
 /// discovery-document material, and `audience` is Authentik's OAuth *client
 /// id*, not a client secret — this process is a resource server, not an OAuth
 /// client, so it never holds one. That is why, unlike `HOMELAB_MCP_TOKEN` /
-/// `HOMELAB_MCP_OTP_SECRET`, none of the variables below have a `_FILE`
+/// `HL_DATA_WEBHOOK_SECRET`, none of the variables below have a `_FILE`
 /// indirection form: there is nothing here Docker Compose `secrets:` needs to
 /// protect.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -1,5 +1,5 @@
-//! MCP server lifecycle helpers: inventory writing, server spawning, HTTP client,
-//! and TOTP minting.
+//! MCP server lifecycle helpers: inventory writing, server spawning, and an
+//! HTTP client.
 //!
 //! # Node-identity alignment
 //!
@@ -31,25 +31,13 @@ use std::net::TcpListener;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use reqwest::blocking::Client;
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use totp_rs::{Algorithm, Secret, TOTP};
 
 use super::vm::VmNode;
-
-// ---------------------------------------------------------------------------
-// Test TOTP secret
-// ---------------------------------------------------------------------------
-
-/// Base32-encoded TOTP secret used by the test MCP server and the test TOTP
-/// minter.  Must be the same value passed as `HOMELAB_MCP_OTP_SECRET`.
-///
-/// This is a test-only, non-secret value — it is intentionally hard-coded so
-/// the harness is hermetic and reproducible.
-pub const TEST_OTP_SECRET: &str = "KRSXG5CTMVRXEZLUKN2XAZLSKNSWG4TFOQ";
 
 // ---------------------------------------------------------------------------
 // Inventory helpers
@@ -160,7 +148,6 @@ impl McpServer {
     /// - `HL_SSH_USER` → `vm.user`
     /// - `SSH_IDENTITY_FILE` → `vm.ssh_key_path`
     /// - `SSH_PORT` → `vm.port` (global port override — test VM uses non-22)
-    /// - `HOMELAB_MCP_OTP_SECRET` → `TEST_OTP_SECRET`
     /// - `MCP_BIND` → `127.0.0.1:<free_port>` (loopback-only; no token → auth disabled)
     /// - `RUST_LOG` → `hlctrl_mcp=debug,rmcp=warn` (useful in CI failure dumps)
     ///
@@ -185,7 +172,6 @@ impl McpServer {
             .env("HL_SSH_USER", &vm.user)
             .env("SSH_IDENTITY_FILE", &vm.ssh_key_path)
             .env("SSH_PORT", vm.port.to_string())
-            .env("HOMELAB_MCP_OTP_SECRET", TEST_OTP_SECRET)
             .env("MCP_BIND", &bind_addr)
             // No HOMELAB_MCP_TOKEN → loopback bind, auth disabled (as designed).
             .env("RUST_LOG", "hlctrl_mcp=debug,rmcp=warn")
@@ -391,39 +377,6 @@ fn sse_extract_json(body: &str) -> Value {
         }
     }
     panic!("no JSON `data:` payload found in SSE response body:\n{body}");
-}
-
-// ---------------------------------------------------------------------------
-// TOTP minter
-// ---------------------------------------------------------------------------
-
-/// Mint a valid TOTP code from `TEST_OTP_SECRET` at the current wall-clock time.
-///
-/// Uses the same parameters as `OtpGate::new` in `otp.rs`:
-/// - `Algorithm::SHA1`, 6 digits, skew=1, step=30s
-/// - Secret decoded from base32 via `Secret::Encoded`
-///
-/// The returned code is valid for ~30s (±1 step skew window = up to ~90s
-/// depending on timing relative to the step boundary).
-pub fn mint_otp() -> String {
-    let totp = build_totp();
-    let unix_now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("system clock before epoch")
-        .as_secs();
-    totp.generate(unix_now)
-}
-
-/// Mint a TOTP code at a specific Unix timestamp (for deterministic tests).
-pub fn mint_otp_at(unix_ts: u64) -> String {
-    build_totp().generate(unix_ts)
-}
-
-fn build_totp() -> TOTP {
-    let secret_bytes = Secret::Encoded(TEST_OTP_SECRET.to_string())
-        .to_bytes()
-        .expect("TEST_OTP_SECRET is not valid base32");
-    TOTP::new(Algorithm::SHA1, 6, 1, 30, secret_bytes).expect("failed to construct test TOTP")
 }
 
 // ---------------------------------------------------------------------------

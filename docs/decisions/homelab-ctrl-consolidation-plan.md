@@ -14,20 +14,9 @@ Code plugin in `agent-toolkit`. `homelab-admin` is left holding its changelog.
 
 | Repository | Responsibility |
 |---|---|
-| **homelab-ctrl** (this repo) | Control plane, MCP server, file management, secret writes by reference, OTP gate, OAuth resource server, Authentik provisioning tooling. |
-| **secrets-agent** (stays separate) | 1Password broker: daemon, helper, `secret` client. |
-| **agent-toolkit** — new `homelab` plugin | Everything a Claude Code client needs: a setup skill that registers the MCP server (OAuth), and the resolver connect skill. Claude Code only. Requires `secrets-agent` on the client; does not require the `hlctl` CLI. The repository is public: no client IDs, hostnames, or URLs are committed — the setup skill reads them from a 1Password item through `secrets-agent`. |
-| **infrastructure** | The `resolver` account, its `sshd` `Match` block, and the resolvers socket directory on the MCP host (alpha). |
-
-### `secrets-agent` enhancements
-
-- **Per-item and per-field cache configuration** — TTL, or no caching.
-- **OTP retrieval** — `op read "op://vault/item/<field>?attribute=otp"`; OTP
-  fields are never cached.
-- **`secret expose`** — starts the helper if it is not running, opens the reverse
-  tunnel to the MCP host (`file-management-design.md` §6), reports status, and
-  closes the tunnel.
-- **Protocol version handshake.**
+| **homelab-ctrl** (this repo) | Control plane, MCP server, file management, secret writes by reference resolved through its own 1Password service account, client-enforced approval, OAuth resource server, Authentik provisioning tooling. |
+| **secrets-agent** (stays separate) | 1Password broker: daemon, helper, `secret` client. No longer a dependency of homelab-ctrl — hlctrl-mcp resolves `op://` references itself, through a 1Password service account, rather than tunnelling to `secrets-agent` on the operator's workstation. `secrets-agent` is not retired as a project: the `homelab` plugin's setup skill still reads client IDs and hostnames from 1Password on the workstation, and the operator's own `secret` client is unaffected. |
+| **agent-toolkit** — new `homelab` plugin | Everything a Claude Code client needs: a setup skill that registers the MCP server (OAuth). Claude Code only; does not require the `hlctl` CLI. The repository is public: no client IDs, hostnames, or URLs are committed — the setup skill reads them from a 1Password item through `secrets-agent`. |
 
 ---
 
@@ -79,18 +68,17 @@ to the KB), and `docs/explorations/` (archival).
 
 Items at the same level are independent.
 
-1. `secrets-agent` enhancements; infrastructure `resolver` account. Both
-   independent of everything below.
-2. The filesystem-backend-abstraction rework lands (in progress), together with
+1. The filesystem-backend-abstraction rework lands (in progress), together with
    the rename.
-3. File-management read tools; secrets storage pattern, drift lint, and
+2. File-management read tools; secrets storage pattern, drift lint, and
    migration.
-4. OAuth resource server; Authentik client for Claude Code.
-5. Write tools, resolver, `homelab_secret_set`, server-fetched OTP, gating
-   configuration.
-6. `homelab` plugin: MCP registration and setup ship as soon as the server's
-   authentication is settled; the connect skill follows steps 1 and 5.
-7. `homelab-admin` tooling retires item by item as each replacement ships.
+3. OAuth resource server; Authentik client for Claude Code.
+4. Write tools, `homelab_secret_set` on the 1Password service-account backend,
+   the `homelab_compose_down` tool split, and the client-enforced approval
+   flags.
+5. `homelab` plugin: MCP registration and setup ship as soon as the server's
+   authentication is settled.
+6. `homelab-admin` tooling retires item by item as each replacement ships.
 
 ---
 
@@ -98,8 +86,6 @@ Items at the same level are independent.
 
 - **Rename scope:** which of the §2 names take the new name and which keep the
   short `hlctl` form.
-- **Infrastructure repository** for the `resolver` account (nix-config or
-  Ansible).
 - **pfSense tooling** and the **n8n / Matrix skills** — destinations above.
 - **Rename timing** relative to the rework: in the same change set, or
   immediately after it.

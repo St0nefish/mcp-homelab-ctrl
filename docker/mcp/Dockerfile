@@ -11,9 +11,11 @@
 #   HL_SSH_USER                 SSH user for node operations (default: deployer)
 #   SSH_IDENTITY_FILE           Path to the SSH private key (e.g. /run/secrets/id_ed25519)
 #   SSH_PORT                    SSH port for node connections (default: 22)
-#   HOMELAB_MCP_OTP_SECRET      TOTP base32 secret for the write-gate (unset → write tools locked)
-#   HOMELAB_MCP_WRITE_IDLE_TTL_SECS     Write window idle timeout in seconds (default: 300)
-#   HOMELAB_MCP_WRITE_ABSOLUTE_CAP_SECS Write window absolute cap in seconds (default: 1800)
+#   HOMELAB_MCP_OP_SERVICE_ACCOUNT_TOKEN
+#                               1Password service-account token used to resolve op://
+#                               references for homelab_secret_set (unset → that tool
+#                               reports secret_backend_unavailable; every other tool works)
+#   HOMELAB_MCP_OP_TIMEOUT_SECS Bound on one `op read` (default: 15)
 #   HL_DATA_WEBHOOK_SECRET      HMAC-SHA256 secret for Gitea push webhook (unset → webhook returns 503)
 #   HL_DATA_WEBHOOK_BRANCH      Branch that triggers git pull (default: master)
 #   HOMELAB_MCP_OAUTH_ISSUER            OAuth issuer identifier (optional; see below)
@@ -23,9 +25,10 @@
 #   HOMELAB_MCP_OAUTH_REQUIRED_SCOPE    OAuth scope required on every request (optional)
 #   HOMELAB_MCP_OAUTH_SCOPES_SUPPORTED  OAuth scopes advertised in metadata, whitespace-separated (optional)
 #
-# Secret delivery: each of HOMELAB_MCP_TOKEN, HOMELAB_MCP_OTP_SECRET and
-# HL_DATA_WEBHOOK_SECRET also accepts a `_FILE` variant naming a file to read
-# the value from. Docker Compose `secrets:` mount files under /run/secrets/
+# Secret delivery: each of HOMELAB_MCP_TOKEN, HL_DATA_WEBHOOK_SECRET and
+# HOMELAB_MCP_OP_SERVICE_ACCOUNT_TOKEN also
+# accepts a `_FILE` variant naming a file to read the value from. Docker
+# Compose `secrets:` mount files under /run/secrets/
 # rather than setting env vars, so the _FILE form is what a compose deployment
 # should use. Values are trimmed (a secret file ends with a newline). Setting
 # both forms of one secret is an error and the container refuses to start.
@@ -163,6 +166,13 @@ RUN rm -f /var/run && mkdir -p /var/run && chmod 755 /var/run
 #   git-crypt       — homelab-admin may be git-crypt'd (data repo)
 #   ca-certificates — TLS verification for Gitea API calls and webhook HTTPS
 #   curl            — healthcheck probes and debug
+#   1password-cli   — resolves op:// references for homelab_secret_set, authenticated
+#                     by HOMELAB_MCP_OP_SERVICE_ACCOUNT_TOKEN. This is the only local
+#                     subprocess the server runs; see
+#                     docs/decisions/service-account-secrets-and-client-approval.md §2.
+#                     It arrives from 1Password's own Alpine repository, which is
+#                     x86_64-only — this image cannot be built for arm64 as written.
+#                     At ~41 MB it is the largest single thing in the runtime stage.
 #
 # Omitted vs. hlctrl-deploy:
 #   rsync           — deploy-push only; mcp has no file-transfer path
@@ -177,6 +187,17 @@ RUN apk add --no-cache \
     git-crypt \
     ca-certificates \
     curl
+
+# 1Password CLI, from 1Password's own Alpine repository. The signing key is
+# fetched into /etc/apk/keys so the package is verified like any other; the
+# repository line is appended rather than replacing /etc/apk/repositories so
+# the Alpine mirrors above still serve everything else.
+RUN echo "https://downloads.1password.com/linux/alpinelinux/stable/" >> /etc/apk/repositories && \
+    wget -q https://downloads.1password.com/linux/keys/alpinelinux/support@1password.com-61ddfc31.rsa.pub \
+         -P /etc/apk/keys && \
+    apk update && \
+    apk add --no-cache 1password-cli && \
+    op --version
 
 # Create .ssh directory for root user (SSH key is mounted at runtime)
 RUN mkdir -p /root/.ssh && chmod 700 /root/.ssh

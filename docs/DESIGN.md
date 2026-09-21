@@ -123,17 +123,19 @@ What the container holds (the standing credentials of §6.5):
 
 - the shared **`deployer` SSH key** (§3.2) — its standing node access;
 - a **scoped git push credential** for changelog landing (§7);
-- **server-side secrets:** the base-auth token, the **TOTP shared secret**
-  (held to *verify* codes — the same seed 1Password generates from), and a
-  **webhook HMAC secret** (`HL_DATA_WEBHOOK_SECRET`) that authenticates
-  incoming Gitea push notifications;
-- **policy:** the per-op `auth_policy`/`require_reason` table has built-in
-  defaults (`crates/hlctrl-mcp/src/policy.rs`) but is operator-configurable via
-  a policy file (`HOMELAB_MCP_POLICY_FILE`), with global and per-project
+- **server-side secrets:** the base-auth token, a **1Password service-account
+  token** (`HOMELAB_MCP_OP_SERVICE_ACCOUNT_TOKEN`, `read_items` on the
+  `homelab` vault — §6.5) used to resolve `op://` references for
+  `homelab_secret_set`, and a **webhook HMAC secret**
+  (`HL_DATA_WEBHOOK_SECRET`) that authenticates incoming Gitea push
+  notifications;
+- **policy:** the per-op `require_reason` table has built-in defaults
+  (`crates/hlctrl-mcp/src/policy.rs`) but is operator-configurable via a
+  policy file (`HOMELAB_MCP_POLICY_FILE`), with global and per-project
   overrides; every write tool, including `homelab_compose` and
-  `homelab_changelog_add`, resolves its gate through this policy engine. The
-  window timers are separately operator-tunable via environment (TOOLS.md
-  §Configuration).
+  `homelab_changelog_add`, resolves its gate through this policy engine.
+  Approval (whether a write prompts the human before it runs) is a separate,
+  client-enforced mechanism and is not part of this policy file (§6.2).
 
 No NFS mounts, no docker contexts, no socket bind — just SSH out as `deployer`.
 
@@ -241,9 +243,9 @@ hlctrl compose <op> [<SERVICE> | --node <NODE> | --all-nodes]
 - **`check` op:** queries image digests (container vs local vs registry) and
   reports staleness; does not use the scheduler or TUI.
 
-### 5.2 MCP base-auth tier (connect + reads)
+### 5.2 MCP read surface
 
-Gated only by base server auth (§6.1). No OTP.
+Gated only by base server auth (§6.1). No approval prompt.
 
 - `which <service>` — locate a service across nodes (internal fixed
   `docker ps`-class read; **no generic docker passthrough**).
@@ -251,29 +253,43 @@ Gated only by base server auth (§6.1). No OTP.
 - `nodes` — static inventory (from `nodes.yaml`).
 - `check` — image-staleness check (container vs local vs registry digest) for
   one service. Read-only, and deliberately its own tool rather than a
-  `homelab_compose` operation: folding it in would force an OTP prompt just to
-  look at whether an update is pending.
+  `homelab_compose` operation: folding it in would force an approval prompt
+  just to look at whether an update is pending.
 - `logs` — recent log lines from a service's container over SSH.
-- `compose_read` — read a service's compose file (or a scoped portion of it)
-  over SSH.
+- `dataset_list` — enumerate ZFS datasets or btrfs subvolumes on one node.
+- `file_list` / `file_read` — list a service's directory, or read one file
+  under it (compose file, `.env`, or an arbitrary relative path), over SSH.
+- `secret_list` — names, sizes and timestamps of a service's docker secrets;
+  never content.
 - `changelog_list` — read/filter the changelog.
 - `changelog_show` — return one changelog entry's raw Markdown.
 
-### 5.3 MCP infra-write tier (OTP-gated)
+### 5.3 MCP write surface
 
-Two MCP tools require an OTP:
+Every mutating tool is server-gated by `require_reason` where configured
+(§6.1's policy engine) and, for two of them, by a client-enforced approval
+prompt (§6.2):
 
-- `homelab_compose` — a bounded `operation` enum (`up | down | start | stop |
+- `homelab_compose` — a bounded `operation` enum (`up | start | stop |
   restart`). No per-container verbs, no generic passthrough — the enum is the
-  allowlist, args are bounded values (never shell-interpolated). Each
-  operation has a per-op `auth_policy` (§6.2) and, for `up`/`down`, a required
-  `reason` that auto-writes a changelog entry (§7).
-- `changelog_add` — despite being a git write rather than an infra mutation,
-  it mutates a shared checkout and pushes, so it is OTP-gated at
-  `OtpClass::Fresh` (a new code on every call, never rides an open window).
-  Schema-enforced by the tool, append-only, git-tracked, revertible (§7).
+  allowlist, args are bounded values (never shell-interpolated). `up` requires
+  a `reason` that auto-writes a changelog entry (§7).
+- `homelab_compose_down` — `docker compose down` on a service, split out from
+  `homelab_compose` so it can carry the approval flag independently (§6.2).
+  Requires a `reason`.
+- `homelab_file_edit` / `homelab_file_write` / `homelab_file_attrs` — guarded
+  edit, whole-file write, and owner/group/mode change under a node's
+  `docker_root`.
+- `homelab_secret_set` — write a docker secret by `op://` reference, resolved
+  by the server's own 1Password service account. Carries the approval flag.
+- `homelab_changelog_add` — a git write (direct push to the changelog branch)
+  rather than an infra mutation. No approval flag: entries are append-only,
+  git-tracked and revertible, so a bad one is corrected rather than gated.
 
-Full spec for both tiers in [`TOOLS.md`](TOOLS.md).
+`homelab_compose_down` and `homelab_secret_set` are the only two tools that
+carry `_meta["anthropic/requiresUserInteraction"]`; see §6.2.
+
+Full spec for both surfaces in [`TOOLS.md`](TOOLS.md).
 
 ---
 
@@ -283,9 +299,10 @@ Full spec for both tiers in [`TOOLS.md`](TOOLS.md).
 
 The entire MCP server is authed. Base credential is a **launch-time connection
 header** (resolved from `op` via `op run -- claude` on workstations, or a config
-token), present on every authorized machine. Gates connect + all reads (§5.2);
-every write additionally needs the OTP gate below. Never per-call, never in
-the transcript.
+token), present on every authorized machine. Gates connect + all reads (§5.2)
+and every write (§5.3); the write surface additionally carries the
+client-enforced approval prompt described in §6.2 for two of its tools. Never
+per-call, never in the transcript.
 
 **OAuth 2.1 is an optional, additive second mechanism.** When the six
 `HOMELAB_MCP_OAUTH_*` variables are configured (see TOOLS.md's Configuration
@@ -299,75 +316,80 @@ Design rationale and the Authentik-specific quirks (client-id-as-audience,
 issuer byte-exactness) live in
 [`mcp-oauth-design.md`](mcp-oauth-design.md).
 
-### 6.2 Infra-write auth — single-use TOTP
+### 6.2 Approval — client-enforced
 
-An **additional** gate for mutating verbs, on top of base auth.
+Mutating tools carry no server-side approval gate. Instead, exactly two tools
+— `homelab_compose_down` and `homelab_secret_set` — set
+`_meta["anthropic/requiresUserInteraction"]: true` in the `tools/list`
+response (`crates/hlctrl-mcp/src/main.rs`, `requires_user_interaction()`).
+`require_reason` (`policy.rs`, TOOLS.md §Configuration) is unaffected and
+stays server-enforced: it is a separate mechanism that a call fails before
+anything runs, independent of whether the tool is approval-flagged.
 
-- **Seed lives in 1Password**; the agent **never sees the seed**, only the
-  current 6-digit code via `op item get … --otp`.
-- **Properties achieved:**
-  - *Seed-protection* — agent can't mint codes offline or exfiltrate the seed.
-  - *Replay-resistance* — code valid ~60s; the **server enforces single-use**
-    (consume on first use), so a code that lands in a transcript is inert.
-  - *Presence* — strength depends on where the code comes from (below).
-- **Workstations (soft presence):** the agent self-serves codes via `op` during
-  1Password's unlock window. The desired "one TouchID buys a few minutes, then
-  re-lock if I've wandered off" behavior comes **for free** from setting
-  **1Password auto-lock to ~10 min of inactivity** — a config knob, not code.
-- **No-`op` consumer hosts (hard presence):** a host without `op` (e.g. the
-  `devbox` dev container) **cannot produce a code**. Every infra write requires
-  the *human* to paste a code into the session → provable human presence. Write
-  tools stay available there; the OTP requirement is the single gate everywhere.
+**What the flag guarantees in Claude Code:**
 
-### 6.3 Write window (sudo-style)
+- The tool's permission prompt appears on **every** call, including in
+  `acceptEdits`, `auto` and `bypassPermissions` modes.
+- No "don't ask again" option is offered.
+- Allow rules matching the tool do not skip the prompt.
+- In `dontAsk` mode the call is denied rather than prompted.
+- Under `--permission-prompt-tool`, an `allow` result is converted to a deny.
 
-There is **no separate unlock verb**: a valid OTP **on a write call** opens a
-**sliding write window** for that session; subsequent writes pass an empty `otp`
-to ride it, and each successful write **refreshes** the window. Two configurable
-timers bound it — a sliding **idle TTL** (default ~5 min) and an **absolute cap**
-(default ~30 min from the opening code, regardless of activity). Whichever fires
-first re-locks; the next write then needs a fresh code (you). So one code
-authorizes a chain, but the chain can't run forever.
+It requires Claude Code **v2.1.199 or later**; an older client ignores the
+flag and applies its standard permission flow.
 
-- On workstations: largely redundant with the `op`-unlock window.
-- **On no-`op` hosts: the key ergonomic** — paste one code with the first write,
-  get a burst instead of pasting per `restart`.
-- Server-side state: `{session → window-expiry}`.
+**What it does not guarantee.** The flag is honoured by Claude Code's client
+logic, not enforced by the server, so it protects against nothing outside
+that one client:
 
-**Per-operation policy.** Not every write rides the window. Each operation has an
-`auth_policy`: `window`-class ops (`up`/`start`/`stop`/`restart`) behave as
-above; `fresh`-class ops (`down`) require a **new valid OTP on every call** and
-never ride an open window — so the most destructive verbs get per-call human auth
-even mid-chain (on a no-`op` host,
-that's a human paste per `down`). A valid code on a `fresh` op still refreshes
-the window for `window`-class ops. Policy table in TOOLS.md §Configuration.
+- A different MCP client that doesn't read `_meta["anthropic/…"]` at all.
+- A direct HTTP request carrying the bearer token, bypassing any MCP client.
+- A Claude Code older than v2.1.199.
 
-### 6.4 The read/write endpoint split is optional
+The server cannot detect or enforce a caller's client version, so none of
+these are distinguishable from a legitimate, approved call. MCP's own
+`readOnlyHint` / `destructiveHint` annotations buy nothing here either —
+Claude Code does not read them for this purpose.
 
-Because the OTP gates writes *everywhere*, splitting into `homelab-read` /
-`homelab-write` endpoints is no longer the security boundary — just optional
-polish (hiding write tools from machines that won't use them). Write tools stay
-available on no-`op` hosts so paste-to-write works.
+`homelab_compose`'s `down` operation is split into its own tool
+(`homelab_compose_down`) specifically because Claude Code's permission rules
+match on tool name only, with no argument-pattern form — `down` and `restart`
+sharing one tool would mean they could not carry different approval
+treatments.
 
 ### 6.5 Threat model & accepted residual
 
 - Internal-only, tailnet/LAN, **never internet-exposed**; whole server is
   authed.
-- The **MCP container** holds standing write-capable docker access to all nodes
-  (the shared `deployer` SSH key, required to *execute* writes), plus the
-  base-auth token, the TOTP verifier seed, a git push credential for the
+- The **MCP container** holds standing write-capable docker access to all
+  nodes (the shared `deployer` SSH key, required to *execute* writes), plus
+  the base-auth token, a **1Password service-account token** with
+  `read_items` on the existing `homelab` vault (used to resolve `op://`
+  references for `homelab_secret_set`), a git push credential for the
   changelog, and the webhook HMAC secret. The auth layer gates *callers*, not
   the container's own capability — so a compromise of the container **from
-  inside the tailnet** yields that access (and the seed to mint OTPs, though by
-  then the attacker already has direct daemon access, making the OTP moot).
-  **Accepted** as a homelab risk given the internal-only posture.
+  inside the tailnet** yields that access. **Accepted** as a homelab risk
+  given the internal-only posture.
+  - The `homelab` vault is the operator's general-purpose 1Password vault, so
+    the token can read **every credential in it** — not only the secrets this
+    server pushes to nodes. This widens the container's blast radius relative
+    to holding no 1Password credential at all. Mitigations that apply without
+    narrowing the grant: the token is `read_items` only, so it cannot write,
+    delete or share items; revocation is immediate and independent of the
+    operator's own credentials; and rotation through the 1Password web UI
+    preserves permissions. Whether individual reads are attributable to this
+    service account in the activity log is **unverified** — establish this
+    before relying on the log for incident response.
+  - Approval is no longer server-enforced (§6.2): a caller holding the bearer
+    token can drive every write tool with no gate at all through a client, or
+    a client version, that does not honour the approval flag.
 - A read-only docker-socket-proxy was considered for defense-in-depth and
   **rejected** — write verbs (restart/deploy) are required and a read-only
   enforcement layer fights that.
 
 ### 6.6 SSH host-key trust
 
-Caller auth (§6.1-§6.4) gates who may ask for work. This section covers the
+Caller auth (§6.1-§6.2) gates who may ask for work. This section covers the
 other direction: how the control plane decides the node it reached is the
 node it meant to reach.
 
@@ -479,12 +501,13 @@ node it meant to reach.
 1. **v1 (shipped)** — `hlctrl-core` + the read tools + `changelog_list`/`_show`
    (base-auth only). Immediately useful cross-repo.
 2. **v2 (shipped)** — `hlctrl-compose` parallel compose engine + `hlctrl-tui`
-   ratatui TUI + `hlctrl compose` CLI surface, plus the MCP write path: the
-   OTP-gated `homelab_compose` tool (bounded `operation` enum, per-op
-   `auth_policy`, sliding window, `reason` auto-changelog) and the
-   OTP-gated `homelab_changelog_add`. SSH-first dispatch, two-level
-   concurrency, dep-ordered scheduling, per-service deploy-lock, image-staleness
-   checker (`homelab_check`).
+   ratatui TUI + `hlctrl compose` CLI surface, plus the MCP write path:
+   `homelab_compose` (bounded `operation` enum, `reason` auto-changelog on
+   `up`), `homelab_compose_down`, and `homelab_changelog_add` — the write
+   surface of §5.3, gated by `require_reason` and, for the two flagged tools,
+   client-enforced approval (§6.2). SSH-first dispatch, two-level concurrency,
+   dep-ordered scheduling, per-service deploy-lock, image-staleness checker
+   (`homelab_check`).
 3. **`hlctrl-deploy` (shipped)** — the CI deploy-on-push engine, absorbed from
    the legacy `homelab-deployer` project (§2, §3.3), built as its own image
    from `docker/deploy/Dockerfile`.
@@ -507,13 +530,12 @@ Scoped to `homelab-ctrl`. (Dev-host/transport decisions live in the `devbox` doc
 | Compose dispatch | SSH-first: `docker compose --progress json -f <remote> <op>` over `SshRunner` | docker contexts + path-equivalence bind mounts (extra container config; reimplements what the deployer already does) |
 | Compose concurrency | two-level semaphores (global + per-node), always acquired global-then-node | single global cap (starves small-node runs); per-node only (no global bound) |
 | Compose dep ordering | forward graph for `up`/`restart`, reverse for `down`, no gating for `pull`/`rm`/`rmi` | no ordering (breaks start order); uniform direction (wrong for teardown) |
-| Write credential | single-use TOTP via `op` + lease | static bearer in transcript (reusable → bypass); server-resident write token (standing access); seed-on-box (full-account exposure) |
-| Presence model | soft on workstations (op + auto-lock), hard on no-`op` hosts (paste) | per-write TouchID everywhere (friction; not enforceable via op caching anyway) |
+| Approval mechanism | client-enforced, via per-tool `_meta["anthropic/requiresUserInteraction"]` on `homelab_compose_down` and `homelab_secret_set` | server-enforced single-use TOTP (closed reusable-code and offline-mint risks the client-enforced flag cannot; carrying that cost is reserved for if an exec-shaped tool is ever introduced) |
 | Read hardening | none (verbs fixed, no passthrough) | read-only socket proxy (blocks required write verbs) |
-| MCP write surface | one `homelab_compose` w/ bounded `operation` enum | per-verb tools (bloat); generic docker/compose passthrough (unsafe) |
-| Per-op auth | per-op `auth_policy` — `window` vs `fresh` (`down`=`fresh`) | one gate for all writes (under-gates `down`, over-gates `restart`) |
+| MCP write surface | `homelab_compose` w/ bounded `operation` enum (`up`/`start`/`stop`/`restart`), `down` split into its own tool | one tool covering all five ops (Claude Code's permission rules match tool names only, so `down` and `restart` could not carry different approval treatments in one tool); per-verb tools for everything (bloat); generic docker/compose passthrough (unsafe) |
+| `require_reason` policy | per-op, config-file-overridable, 4-level precedence (`policy.rs`) | a single hardcoded gate (under-gates `down`, over-gates `restart`) |
 | Changelog coupling | optional `reason` on a write auto-logs it | separate mandatory `changelog_add` step (the cross-machine seam) |
-| Window shape | sliding (idle TTL) + absolute cap, both configurable | fixed window (interrupts legit chains); pure sliding (runs forever) |
+| Secret resolution | server-resident 1Password service-account token, `op` CLI run as a subprocess | reverse-SSH tunnel to the operator's `secrets-agent` daemon (workstation dependency, protocol handshake, per-item cache) |
 | Node connection | SSH-exec as the shared `deployer` user (no mounts, no contexts) | docker contexts + path-equivalence bind mounts |
 | Host-key policy | accept-new (TOFU) by default, `SSH_STRICT_HOST_CHECKING=true` to harden; trust store path overridable via `SSH_KNOWN_HOSTS_FILE` (§6.6) | strict-by-default (every new node needs an out-of-band pin before first contact); `StrictHostKeyChecking=no` (accepts changed keys — no MITM protection at all) |
 | Deployer integration | `hlctrl-deploy` (producer) / `hlctrl-mcp`+`hlctrl-cli` (consumer) of the in-place file; shared `deployer` user + canonical `<docker_root>/.deployer/locks/<project>.lock` mutex (§3.3) | duplicate deploy paths; competing source-of-truth |
@@ -525,8 +547,6 @@ Scoped to `homelab-ctrl`. (Dev-host/transport decisions live in the `devbox` doc
 - Tool inventory drafted in [`TOOLS.md`](TOOLS.md); remaining per-tool choices
   tracked in its "Open choices" section.
 - Transport specifics: SSE vs streamable HTTP; internal hostname; TLS wiring.
-- 1Password auto-lock timeout value (~10 min) and whether to enforce as policy.
-- Whether to ship the read/write endpoint split as polish or skip it.
 
 ---
 

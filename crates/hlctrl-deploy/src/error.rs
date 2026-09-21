@@ -179,7 +179,7 @@ mod tests {
 
     #[test]
     fn test_from_hlerror() {
-        let hl = hlctrl_core::error::HlError::WriteLocked;
+        let hl = hlctrl_core::error::HlError::ReasonRequired;
         let de: DeployError = hl.into();
         assert!(
             matches!(de, DeployError::Core(_)),

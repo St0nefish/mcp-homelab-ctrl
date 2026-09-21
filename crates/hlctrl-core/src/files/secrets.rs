@@ -10,9 +10,6 @@
 //! `.env` is ordinary configuration and is readable. The drift lint exists to
 //! keep it that way.
 
-use std::path::Path;
-use std::time::Duration;
-
 use crate::config::Config;
 use crate::error::{HlError, Result};
 use crate::files::model::{SecretEntry, SecretListResult, SecretSetResult};
@@ -24,6 +21,7 @@ use crate::fs::guard::Operation;
 use crate::inventory::Inventory;
 use crate::remote_cmd::RemoteCmd;
 use crate::resolver::OpRef;
+use crate::resolver::op_cli::OpResolver;
 use crate::ssh::SshRunner;
 
 /// The directory, relative to a service's directory, holding its secrets.
@@ -308,14 +306,6 @@ fn scalar_text(value: &serde_yaml_ng::Value) -> Option<String> {
 // Listing and write-by-reference
 // ---------------------------------------------------------------------------
 
-/// How long to wait for the resolver to answer.
-///
-/// The wait is dominated by a human: an uncached reference puts a 1Password
-/// approval prompt on the operator's screen and nothing returns until they
-/// act on it. Short enough that a forgotten prompt fails rather than hanging a
-/// session forever.
-pub const SECRET_FETCH_TIMEOUT: Duration = Duration::from_secs(120);
-
 /// Mode for a secret file. Readable only by its owner; the owner is what makes
 /// it reachable by the container through the bind mount.
 const SECRET_MODE: &str = "0400";
@@ -422,9 +412,9 @@ pub async fn secret_list(
 /// Write a secret from an `op://` reference, without the plaintext passing
 /// through the caller.
 ///
-/// The caller supplies a *pointer*; the server resolves it through the
-/// operator's resolver tunnel and streams the value straight to the node's
-/// stdin. The value is never returned, logged, or placed in an error — the one
+/// The caller supplies a *pointer*; the server resolves it with its own
+/// 1Password service account ([`crate::resolver::op_cli`]) and streams the
+/// value straight to the node's stdin. The value is never returned, logged, or placed in an error — the one
 /// [`SecretValue::expose`] call below is its only appearance, and it goes
 /// directly into the write.
 ///
@@ -440,7 +430,7 @@ pub async fn secret_set(
     node: Option<&str>,
     name: &str,
     op_ref: &OpRef,
-    socket: &Path,
+    resolver: &OpResolver,
     owner: Option<&str>,
     group: Option<&str>,
 ) -> Result<SecretSetResult> {
@@ -481,7 +471,7 @@ pub async fn secret_set(
 
     // Resolve only after the destination is settled, so an approval prompt is
     // never spent on a write that was going to fail anyway.
-    let value = crate::resolver::client::fetch(socket, op_ref, SECRET_FETCH_TIMEOUT).await?;
+    let value = resolver.fetch(op_ref).await?;
 
     if resolved.exists {
         write_in_place(runner, &resolved, value.expose(), true).await?;

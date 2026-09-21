@@ -14,13 +14,16 @@ back the `hlctrl` CLI (see DESIGN.md §5.1 for the `hlctrl compose` CLI surface)
   tool set alongside other MCPs. (Open choice — see §"Open choices".)
 - **Auth tiers** (see DESIGN.md §6):
   - **base** — every call requires the base server auth header. All read tools.
-  - **write** — additionally requires a single-use **OTP**. `homelab_compose`
-    gates per-operation (§Configuration): `window`-class ops can ride an open
-    sliding window; `fresh`-class ops require a new code every call.
-    `homelab_changelog_add` is also write-tier — it is a **git** write rather
-    than an infra mutation, but it still mutates a shared checkout and pushes,
-    so it is unconditionally `fresh`-class: a new OTP on every call, no
-    window-riding.
+  - **write** — same base auth, plus `require_reason` where the policy table
+    (§Configuration) sets it for that operation. Two write tools,
+    `homelab_compose_down` and `homelab_secret_set`, additionally carry
+    `_meta["anthropic/requiresUserInteraction"]: true`, which makes Claude
+    Code prompt for approval on every call — see DESIGN.md §6.2 for exactly
+    what that does and does not guarantee. No other tool carries this flag.
+    `homelab_changelog_add` is write-tier too — it is a **git** write rather
+    than an infra mutation, mutating a shared checkout and pushing — but
+    carries no approval flag; its entries are append-only, git-tracked and
+    revertible.
 - **Return format:** structured JSON (MCP structured output). Shapes below are
   illustrative.
 - **Target resolution:** `service` is resolved across nodes via the same logic
@@ -28,9 +31,10 @@ back the `hlctrl` CLI (see DESIGN.md §5.1 for the `hlctrl compose` CLI surface)
   container of a multi-service compose project, not just a representative one.
   `homelab_which` and `homelab_status` return *all* matches as-is. Every other
   tool that targets one service — the `homelab_file_*` and `homelab_secret_*`
-  tools and the write tool `homelab_compose` — resolves those matches down to
-  one **location**: a `(node, compose_path)` pair, i.e. one compose project on
-  one node. Every container belonging to the same project shares a location
+  tools and the write tools `homelab_compose` / `homelab_compose_down` —
+  resolves those matches down to one **location**: a `(node, compose_path)`
+  pair, i.e. one compose project on one node. Every container belonging to
+  the same project shares a location
   and collapses into a single target; the call errors `ambiguous` +
   `candidates` (each `{node, project, compose_path}`) only when the query
   matches **two or more distinct locations** — this can happen even when
@@ -46,21 +50,19 @@ back the `hlctrl` CLI (see DESIGN.md §5.1 for the `hlctrl compose` CLI surface)
     (or, for `homelab_logs`, multiple containers with no single one named by
     the query); re-issue with `node`, or a more specific query.
   - `unreachable` (+`node`) — the node was never reached (transport/timeout).
-  - `write_locked` — no OTP and no open window.
-  - `invalid_otp` — a non-empty `otp` was rejected or already consumed (never
-    silently downgraded to a window-ride).
   - `reason_required` — the operation requires `reason` and none was given.
   - `schema` (+`field`) — changelog frontmatter/body validation failure (see
     `homelab_changelog_add`).
   - `unknown_node` (+`node`) — a node name isn't in the inventory (e.g. a
     changelog entry's `nodes` list).
-  - `locked` — the deploy mutex is held by another operation (`homelab_compose`
-    only); `message` names the holder and how long it has been held.
+  - `locked` — the deploy mutex is held by another operation
+    (`homelab_compose` / `homelab_compose_down` only); `message` names the
+    holder and how long it has been held.
   - `git` — a git command outside the retryable changelog push path failed to
     spawn or exited non-zero.
   - `config` — malformed or incomplete node/compose configuration (e.g. a node
     missing `docker_root`, or a compose file that fails to parse) —
-    surfaced by the file tools and `homelab_compose`.
+    surfaced by the file tools and the compose tools.
   - `ssh` — a remote command ran and failed (non-zero exit or killed by a
     signal); `message` carries the exit code and stderr. See the
     `unreachable` vs `ssh` split below. **Quirk:** an invalid `service`
@@ -78,16 +80,17 @@ back the `hlctrl` CLI (see DESIGN.md §5.1 for the `hlctrl compose` CLI surface)
   - `validation_failed` — candidate content failed its format check (YAML,
     TOML or JSON parse, `.env` syntax, or `docker compose config` for a
     compose file). The file is unchanged.
-  - `resolver_not_connected` (+`token`, `host`) — no resolver tunnel is
-    connected, so an `op://` reference cannot be resolved. `token` and `host`
-    are what a client needs to open one; retry the call afterwards.
-  - `resolver_unreachable` — a resolver socket exists but could not be used: a
-    stale socket, a dead tunnel, or a protocol failure.
-  - `resolver_denied` — the secrets broker refused the reference; it is outside
-    the vault/item allowlist configured on the operator's machine. No 1Password
-    prompt was shown.
-  - `resolver_timeout` — the operator did not approve the 1Password prompt in
-    time.
+  - `secret_backend_unavailable` — the 1Password CLI (`op`) is not installed,
+    the service-account token is unset, or `op` rejected it. Also returned
+    up front, before any node is touched, when
+    `HOMELAB_MCP_OP_SERVICE_ACCOUNT_TOKEN` is unconfigured.
+  - `secret_backend_timeout` — the `op read` subprocess did not finish within
+    `HOMELAB_MCP_OP_TIMEOUT_SECS` (default 15s).
+  - `secret_backend_failed` — `op` exited non-zero for any reason other than
+    the authentication failure classified as `secret_backend_unavailable`.
+    `op` exits `1` for every failure and its stderr echoes the reference back,
+    so stderr is never forwarded and no finer classification is attempted:
+    "vault not granted" and "no such item" both land here, indistinguishably.
   - `io` — an underlying filesystem operation failed (e.g. reading the
     changelog directory).
   - `compose` — an internal `hlctrl-compose` dependency-graph or image-check
@@ -106,7 +109,9 @@ back the `hlctrl` CLI (see DESIGN.md §5.1 for the `hlctrl compose` CLI surface)
     each naming what it concerned and why. Never a count without the detail.
   - `invalid_input` — input that was rejected before it could reach a shell
     command or git ref (e.g. a `homelab_changelog_show` `file` argument
-    containing a path-traversal segment).
+    containing a path-traversal segment, or a malformed `op://` reference on
+    `homelab_secret_set` — missing scheme, wrong segment count, `..`, a
+    control byte, a glob character, or a query string).
   - `gitea` — reserved for Gitea API failures; defined in the error type but
     not currently raised by any tool handler.
   - `unreachable` vs `ssh`: these split on whether the remote command ever ran.
@@ -273,9 +278,10 @@ Confinement, the secret floor and the approval gate are described in
 `file-management-design.md`; the guard itself in
 `operation-safety-architecture.md` §8.
 
-Which of these need an OTP is **configuration**, not a property of the tool —
-see §Configuration. The defaults gate the three mutating tools and leave the
-reads open.
+Whether an operation needs a `reason` is **configuration** (§Configuration).
+No file tool carries the client-enforced approval flag — only
+`homelab_compose_down` and `homelab_secret_set` do (see the Conventions
+section above).
 
 ### `homelab_file_list`
 
@@ -283,8 +289,7 @@ List a service's directory under the node's `docker_root`.
 
 - **Args:** `service` (required), `node` (optional), `path` (string, optional —
   relative to the service directory; defaults to it), `depth` (int, optional —
-  defaults to 1, capped), `otp` (string, optional — only when policy gates
-  this op).
+  defaults to 1, capped).
 - **Returns:** `{ "node": "...", "path": "...", "entries": [{ "path": "...",
   "kind": "file", "size": 412, "mtime": 1757900000, "owner": "root",
   "group": "docker", "mode": "0644" }], "hidden_count": 0 }`.
@@ -298,7 +303,7 @@ Read one file under a service's directory.
 - **Args:** `service` (required), `node` (optional), exactly one of `path`
   (relative to the service directory) or `target` (`compose` | `env`), plus the
   optional compose extractors `service_block` / `network` / `volume` / `block` /
-  `lines`, and `otp`.
+  `lines`.
 - `target: "compose"` resolves the compose file from the container's
   `com.docker.compose.project.config_files` label, so its actual name
   (`compose.yaml`, `docker-compose.yml`, …) never has to be known; with no
@@ -315,12 +320,11 @@ Read one file under a service's directory.
 
 ### `homelab_file_edit`
 
-Exact search/replace. Replaces `homelab_compose_read`'s read-only role for
-editing purposes.
+Exact search/replace.
 
 - **Args:** `service`, `node?`, one of `path` / `target`, `edits`
   (array of `{ old, new }`, applied in order), `read_sha256` (**required**),
-  `reason?`, `otp?`.
+  `reason?`.
 - Each `old` must occur **exactly once** at the point it is applied: zero
   matches and several matches are both errors, and there is no
   whitespace-tolerant or fuzzy fallback. All edits succeed or nothing is
@@ -329,7 +333,11 @@ editing purposes.
   (+`expected`, `actual`) and nothing is written — an edit to a file you have
   not read is not expressible.
 - **Returns:** `{ "node", "path", "diff", "sha256", "size", "snapshot",
-  "window_expires_at", "changelog" }`.
+  "changelog" }`. `snapshot` is the pre-operation snapshot id, or `null` when
+  the node's backend supports none. `changelog` is `{"logged": true, "file":
+  "..."}`, `{"logged": false, "error": "..."}`, or `{"logged": false,
+  "reason": "no reason"}` when `reason` was omitted/blank — the same shape
+  `homelab_compose` uses.
 
 ### `homelab_file_write`
 
@@ -337,7 +345,7 @@ Write a file in full, creating it if needed.
 
 - **Args:** `service`, `node?`, `path`, `content`, `read_sha256`
   (**required when the file exists, rejected when it does not**), `owner?`,
-  `group?`, `mode?`, `reason?`, `otp?`.
+  `group?`, `mode?`, `reason?`.
 - An existing file is rewritten **in place**, so its inode, owner, group, mode
   and ACLs survive and a single-file bind mount into a container keeps working.
   A new file inherits its parent directory's owner and group, mode `0644`,
@@ -349,15 +357,14 @@ Write a file in full, creating it if needed.
 Change owner, group or mode of an existing file. At least one must be given.
 
 - **Args:** `service`, `node?`, `path`, `owner?`, `group?`, `mode?` (octal),
-  `reason?`, `otp?`.
-- **Returns:** `{ "node", "path", "owner", "group", "mode",
-  "window_expires_at", "changelog" }`.
+  `reason?`.
+- **Returns:** `{ "node", "path", "owner", "group", "mode", "changelog" }`.
 
 ### `homelab_secret_list`
 
 Names of a service's docker secrets.
 
-- **Args:** `service`, `node?`, `otp?`.
+- **Args:** `service`, `node?`.
 - **Returns:** `{ "node", "service", "path", "secrets": [{ "name": "...",
   "exists": true, "size": 44, "mtime": 1757900000 }] }`.
 - Never content, and deliberately **never a hash** — hashing a low-entropy
@@ -366,19 +373,24 @@ Names of a service's docker secrets.
 ### `homelab_secret_set`
 
 Write a docker secret **by reference**, so the plaintext never enters agent
-context. Tier: write.
+context. Carries `_meta["anthropic/requiresUserInteraction"]: true` — see the
+Conventions section and DESIGN.md §6.2.
 
 - **Args:** `service`, `node?`, `name` (one file name — separators, traversal,
   a leading `-` and control characters are refused), `op_ref`
-  (`op://vault/item/field`), `owner?`, `group?`, `reason?`, `otp?`.
-- The server resolves `op_ref` through the operator's reverse-forwarded
-  `secrets-agent` socket and streams the value straight to the node. The value
-  never appears in the response, logs, errors, or the changelog; the changelog
-  records only that a secret at a path was set.
-- With no resolver connected the call returns **`resolver_not_connected`** with
-  a `token` and `host` — open a tunnel with those and retry.
+  (`op://vault/item/field`), `owner?`, `group?`, `reason?`.
+- The server resolves `op_ref` itself, running the `op` CLI as a subprocess
+  authenticated by its own 1Password **service-account** token
+  (`HOMELAB_MCP_OP_SERVICE_ACCOUNT_TOKEN`), and writes the value straight to
+  the node. The value never appears in the response, logs, errors, or the
+  changelog; the changelog records only that a secret at a path was set.
+- With no service-account token configured the call returns
+  **`secret_backend_unavailable`** before touching any node. See the
+  `secret_backend_*` error codes above for the rest of the failure modes;
+  only the authentication failure is distinguished from a generic backend
+  failure — "vault not granted" and "no such item" are not.
 - **Returns:** `{ "node", "service", "name", "path", "size", "mtime",
-  "window_expires_at", "changelog" }`. There is no read counterpart.
+  "changelog" }`. There is no read counterpart.
 
 ## Read tools (continued) — tier: base — phase: v1
 
@@ -389,8 +401,8 @@ nothing; issues only `docker compose ps`, `docker inspect`, and (when
 `registry` is set) `docker manifest inspect`.
 
 Deliberately its own tool rather than a `homelab_compose` operation: that tool
-sits behind the TOTP write-window, and a read has no business forcing an OTP
-prompt just to *look* at whether an update is pending.
+is on the write surface, and a read has no business being gated as a write
+just to *look* at whether an update is pending.
 
 - **Args:** `service` (required), `node` (optional), `registry` (bool, default
   `false` — when true, also queries each non-pinned image's registry, costing
@@ -417,8 +429,8 @@ List ZFS datasets or btrfs subvolumes on one node. **Read-only** — issues only
 usage` / `btrfs subvolume list` (btrfs); nothing is created, destroyed,
 snapshotted, or mounted. Deliberately the first tool exercising the
 `hlctrl-core` pool→node resolution path (`fs::resolve::resolve_node_for_pool`),
-ahead of any destructive dataset tooling — like `homelab_check`, it needs
-neither an OTP nor a session id.
+ahead of any destructive dataset tooling — like `homelab_check`, it carries no
+approval flag and needs no `reason`.
 
 Internally this is a thin wrapper: it resolves the target node (directly from
 `node`, or by looking up `pool`), then delegates the actual enumeration to the
@@ -542,9 +554,9 @@ same `fs::report::build_storage_report` builder `hlctrl storage` uses, and — i
 
 Reads (`_list`, `_show`) are base tier. `homelab_changelog_add` is a **git**
 write rather than an infra mutation — it pushes a commit to the changelog
-remote without touching the local checkout — so it is OTP-gated at
-`OtpClass::Fresh`: a new code on every call, no window-riding. Entries are
-schema-enforced, append-only, git-tracked and revertible.
+remote without touching the local checkout — but carries no client-enforced
+approval flag: entries are schema-enforced, append-only, git-tracked and
+revertible, so a bad one is corrected rather than gated.
 
 ### `homelab_changelog_list`
 
@@ -574,16 +586,13 @@ schema-enforced, append-only, git-tracked and revertible.
 
 Validate an entry and land it on the changelog branch. The same underlying
 `changelog_add` function is invoked directly — not through this tool, so no
-separate OTP is needed — when `homelab_compose` runs with a `reason` (see
-below).
+separate approval or reason is needed — when `homelab_compose` or
+`homelab_compose_down` runs with a `reason`, and when a file tool's `reason`
+is supplied (see their sections above).
 
 - **Args:** `summary` (string, required), `nodes` (string[], optional — validated
   against inventory), `tags` (string[], optional), `issues` (int[], optional),
-  `body` (string markdown, optional), `date` (string, optional — default today),
-  `otp` (string, schema-optional — defaults to an empty string, but this tool
-  is unconditionally `fresh`-class, so an empty/omitted `otp` gets
-  `write_locked` and an invalid one gets `invalid_otp`; a valid, unused code
-  is required on every call).
+  `body` (string markdown, optional), `date` (string, optional — default today).
 - **Behavior:** two validation axes run before anything is written, both in
   `hlctrl-core`:
   1. **Frontmatter schema** (`date` format, `summary` present and single-line,
@@ -620,43 +629,40 @@ below).
   means the stored entry differs from what you sent.
 - **Errors:** `schema` — covers an invalid frontmatter field, a body whose
   auto-fix fails to converge, and a **server-side pre-receive hook rejection**
-  (distinct from a retryable non-fast-forward) — plus `unknown_node`,
-  `write_locked` and `invalid_otp` from the write gate.
+  (distinct from a retryable non-fast-forward) — plus `unknown_node`.
 
 ---
 
-## Write tool — tier: write — phase: v2
+## Write tools — tier: write — phase: v2
 
-All infra mutation goes through **one** tool with a bounded `operation` enum —
-no per-container verbs, no passthrough. Backed by `hlctrl-compose`'s SSH-first
-dispatch engine (the same engine powering `hlctrl compose`).
+Infra mutation goes through two tools, both backed by `hlctrl-compose`'s
+SSH-first dispatch engine (the same engine powering `hlctrl compose`) and
+both fixed-shape: a bounded `operation` (or, for the down tool, a fixed verb)
+— no per-container verbs, no passthrough. `down` is split into its own tool,
+`homelab_compose_down`, so it alone can carry the client-enforced approval
+flag — Claude Code's permission rules match tool names only, so `down` and
+`restart` sharing one tool would have meant sharing one approval treatment.
 
 ### `homelab_compose`
 
-Run a compose operation against a service's stack via SSH
+Run a compose lifecycle operation against a service's stack via SSH
 (`docker compose --progress json -f <compose_path> <op>` on the target node).
 
 - **Args:**
-  - `operation` (enum, required) — `up | down | start | stop | restart`. This
-    is the full set; `hlctrl compose` exposes more ops (`pull`, `rebuild`,
-    `rm`, `rmi`, `check`) at the CLI, but none of those are wired into this
-    tool. `up` always runs `docker compose up -d` — there is no `pull` or
-    `build` flag on this tool.
+  - `operation` (enum, required) — `up | start | stop | restart`. `hlctrl
+    compose` exposes more ops (`pull`, `rebuild`, `rm`, `rmi`, `check`, and
+    `down`) at the CLI, but none of those besides `down` are wired into any
+    MCP tool; `down` has its own tool, below. `up` always runs `docker
+    compose up -d` — there is no `pull` or `build` flag on this tool.
   - `service` (required), `node` (optional — required if ambiguous).
-  - `otp` (string, optional, defaults to empty) — see auth below.
-  - `reason` (string, optional unless `require_reason` is set for the op) —
-    when present, auto-writes a changelog entry (below).
-- **Auth (per-operation `auth_policy`, §Configuration):**
-  - **`window`-class op** — a valid `otp` opens/refreshes the sliding window;
-    omit/empty `otp` rides an open window (`write_locked` if none).
-  - **`fresh`-class op** (e.g. `down`) — requires a **new valid `otp` on every
-    call**; an open window never satisfies it. A valid code here still refreshes
-    the window for `window`-class ops.
-  - non-empty invalid `otp` → `invalid_otp` (never silently downgraded).
+  - `reason` (string, optional unless `require_reason` is set for the op —
+    `up` requires one by default) — when present, auto-writes a changelog
+    entry (below).
+- **Reason gate:** resolved through the policy engine (§Configuration) before
+  the op ever runs; `reason_required` if missing and required.
 - **Auto-changelog:** if `reason` is supplied and non-blank, after a
   *successful* op the tool calls the same `changelog_add` core function
-  `homelab_changelog_add` uses (no separate OTP needed — this write is already
-  covered by the compose gate) with `summary: reason`, `nodes: [node]`,
+  `homelab_changelog_add` uses with `summary: reason`, `nodes: [node]`,
   `tags: ["docker", <operation>]`, and no body. A changelog failure does
   **not** fail the op (it already happened) — it's reported in the `changelog`
   field of the result.
@@ -666,7 +672,6 @@ Run a compose operation against a service's stack via SSH
   { "ok": true, "operation": "up", "service": "daedalus", "node": "alpha",
     "exit_code": 0, "stdout": "...",
     "containers_affected": 1, "duration_ms": 4213,
-    "window_expires_at": "2026-06-02T11:35:00Z",
     "changelog": { "logged": true, "file": "changes/2026-06-02-....md" } }
   ```
 
@@ -676,7 +681,7 @@ Run a compose operation against a service's stack via SSH
   There is no `pulled`, `built`, `image_before`, `image_after`, or changelog
   `url` field — none of these exist in the implementation.
 - **Gate errors** (standard `{ "error": "<code>", ... }` envelope, before the
-  op ever runs): `write_locked`, `invalid_otp`, `reason_required`.
+  op ever runs): `reason_required`.
 - **Target-resolution errors** (same envelope, before the op runs):
   `not_found`, `ambiguous` (+`candidates`), `unknown_node`, `unreachable`
   (querying a node to locate the service failed), and — for a malformed
@@ -704,6 +709,23 @@ Run a compose operation against a service's stack via SSH
   **not** returned to the client (they may contain internal hostnames, paths,
   or registry URLs); the real detail is logged server-side at `warn` level.
 
+### `homelab_compose_down`
+
+Run `docker compose down` against a service's stack via SSH, stopping and
+removing its containers and networks. Shares its implementation with
+`homelab_compose` (same target resolution, lock handling, auto-changelog, and
+error shapes above) except for its fixed verb and its approval flag.
+
+- **Args:** `service` (required), `node` (optional — required if ambiguous),
+  `reason` (string, schema-optional but required by the default policy —
+  `compose.down`'s `require_reason` defaults to `true`, same as `compose.up`).
+- Carries `_meta["anthropic/requiresUserInteraction"]: true` — see the
+  Conventions section and DESIGN.md §6.2. Claude Code prompts for it on every
+  call, in every permission mode, and no allow rule suppresses that.
+- **Returns, gate errors, target-resolution errors, lock-phase failures and
+  compose-command failure:** identical in shape to `homelab_compose` above,
+  with `"operation": "down"`.
+
 ---
 
 ## Configuration
@@ -712,48 +734,51 @@ Run a compose operation against a service's stack via SSH
 
 Operations are keyed `<category>.<action>`. Defaults:
 
-| operation | `auth_policy` | `require_reason` |
-| --- | --- | --- |
-| `compose.up` | `window` | yes (structural → changelog-worthy) |
-| `compose.down` | **`fresh`** | yes |
-| `compose.restart` / `.start` / `.stop` | `window` | no |
-| `changelog.add` | **`fresh`** | no |
-| `file.edit` | `window` | no |
-| `file.write` | `window` | no |
-| `file.attrs` | `window` | no |
-| `secret.set` | **`fresh`** | no |
-| everything else (`file.read`, `file.list`, `secret.list`, unknown keys) | `none` | no |
+| operation | `require_reason` |
+| --- | --- |
+| `compose.up` | yes (structural → changelog-worthy) |
+| `compose.down` | yes |
+| `compose.restart` / `.start` / `.stop` | no |
+| `changelog.add` | no |
+| `file.edit` | no |
+| `file.write` | no |
+| `file.attrs` | no |
+| `secret.set` | no |
+| everything else (`file.read`, `file.list`, `secret.list`, unknown keys) | no |
 
-- **`auth_policy`** — `none` (no OTP), `window` (sliding-window eligible) or
-  `fresh` (new OTP every call).
 - **`require_reason`** — when true the op must carry `reason` (→ auto-changelog),
-  else `reason_required`. Checked **before** any OTP is consumed, so a call that
-  was always going to be refused never spends a code.
+  else `reason_required`. This is the only thing the policy engine governs;
+  approval (whether a human is prompted before a write runs) is a separate,
+  client-enforced mechanism on two specific tools and is not configurable
+  through this file — see the Conventions section and DESIGN.md §6.2.
 - **Every operation is gateable, reads included.** The table above is the
   default, not the boundary: a config file at `HOMELAB_MCP_POLICY_FILE` can
-  raise any op to `window` or `fresh`, including `file.read`.
+  set `require_reason` on any op, including `file.read`.
 - **Per-project overrides.** Resolution walks
   `projects[<service>].ops[<op>]` → `projects[<service>].default` →
   `ops[<op>]` → global `default`, each field independently. A whole project can
   therefore be raised at once — which is how hlctrl-mcp's own project is set to
-  require a fresh code for every edit, since a compose write plus `compose up`
+  require a reason on every edit, since a compose write plus `compose up`
   can mount any host path.
 - `file.attrs` is gated like the other writes: changing a file's owner or mode
   is a mutation, and one that can make a service's config unreadable to the
   container that needs it.
+- **Unknown keys are ignored, not parse errors** — `PolicyConfig` denies no
+  unknown fields, so a policy file carrying keys this version does not read
+  loads normally.
 
-### Window timers (govern the `window` class)
+### Secret backend
 
-These *are* genuinely operator-set, via environment variables read once at
-startup (`crates/hlctrl-mcp/src/main.rs`, `main()`):
+Environment variables read once at startup
+(`crates/hlctrl-mcp/src/main.rs`, `main()`) that configure how
+`homelab_secret_set` resolves `op://` references:
 
-- **`idle_ttl`** (`HOMELAB_MCP_WRITE_IDLE_TTL_SECS`, default 300s / 5 min) —
-  sliding re-lock after this much write inactivity.
-- **`absolute_cap`** (`HOMELAB_MCP_WRITE_ABSOLUTE_CAP_SECS`, default 1800s /
-  30 min) — hard expiry this long after the opening OTP regardless of
-  activity. Whichever fires first re-locks.
-- **Scope:** per MCP connection/session (keyed by the `mcp-session-id`
-  header).
+- **`HOMELAB_MCP_OP_SERVICE_ACCOUNT_TOKEN`** (or `_FILE`) — the 1Password
+  service-account token the server passes to the `op` CLI subprocess. Unset
+  means `homelab_secret_set` reports `secret_backend_unavailable` on every
+  call; every other tool works normally.
+- **`HOMELAB_MCP_OP_TIMEOUT_SECS`** (default `15`) — wall-clock bound on one
+  `op read` subprocess; a slower response is `secret_backend_timeout`.
 
 ### OAuth (optional, additive)
 
@@ -781,9 +806,9 @@ Six `HOMELAB_MCP_OAUTH_*` environment variables, read once at startup
   deployment fails loudly at startup rather than silently running with OAuth
   disabled.
 - **None of the six accept a `_FILE` indirection form**, unlike
-  `HOMELAB_MCP_TOKEN` / `HOMELAB_MCP_OTP_SECRET`. All six are non-secret
-  discovery material — `audience` is a client ID, not a client secret — so
-  there is nothing here Docker Compose `secrets:` needs to protect.
+  `HOMELAB_MCP_TOKEN` / `HOMELAB_MCP_OP_SERVICE_ACCOUNT_TOKEN`. All six are
+  non-secret discovery material — `audience` is a client ID, not a client
+  secret — so there is nothing here Docker Compose `secrets:` needs to protect.
 - **RFC 9728 metadata** is served, unauthenticated, at
   `/.well-known/oauth-protected-resource` and `.../mcp`, and only when OAuth
   is configured. `resource` and `authorization_servers` echo

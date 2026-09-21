@@ -11,15 +11,9 @@
 //! 1. **Setup**: deploy `mcp-testapp` to the VM using `hlctrl-deploy` with the
 //!    directory-backend fixture (no ZFS needed).
 //! 2. **Act**: start `hlctrl-mcp` against a temp `HL_DATA_REPO`; call
-//!    `homelab_compose` with `operation: restart` and a fresh OTP.
+//!    `homelab_compose` with `operation: restart`.
 //! 3. **Assert**: tool response has `ok: true`; SSH confirms the container
 //!    restarted (new `StartedAt` timestamp).
-//!
-//! # Negative gates (OTP semantics — no live VM needed for logic, but run
-//!   over real HTTP to validate the server's error handling end-to-end):
-//! - Empty OTP → `write_locked`
-//! - Wrong OTP  → `invalid_otp`
-//! - Replayed OTP → `invalid_otp` on second use
 //!
 //! # Node-identity note
 //!
@@ -38,7 +32,7 @@ use serial_test::serial;
 use tempfile::TempDir;
 
 use crate::common::deploy::hlctrl_deploy_bin;
-use crate::common::mcp::{McpClient, mint_otp, start_server_for_vm};
+use crate::common::mcp::{McpClient, start_server_for_vm};
 use crate::common::ssh::ssh;
 
 /// The node name used in the MCP inventory — must match the fixture node.
@@ -185,15 +179,13 @@ fn test_compose_restart_e2e() {
     let session_id = client.initialize();
     eprintln!("[test] session_id: {session_id}");
 
-    // Step 3: mint a fresh OTP and call homelab_compose restart.
-    let otp = mint_otp();
+    // Step 3: call homelab_compose restart.
     let response = client.call_tool(
         "homelab_compose",
         json!({
             "service": SERVICE_NAME,
             "node": NODE_NAME,
             "operation": "restart",
-            "otp": otp,
             "reason": "integration test restart"
         }),
         &session_id,
@@ -257,7 +249,7 @@ fn test_compose_restart_e2e() {
 
 /// Full end-to-end test: deploy → stop container → MCP up → verify container running.
 ///
-/// `up` is a Window-class op that also requires a `reason`.
+/// `up` requires a `reason`.
 ///
 /// # Why `docker compose stop` and not `docker compose down`
 ///
@@ -336,15 +328,13 @@ fn test_compose_up_e2e() {
     let session_id = client.initialize();
     eprintln!("[test] session_id: {session_id}");
 
-    // Step 3: mint a fresh OTP and call homelab_compose up.
-    let otp = mint_otp();
+    // Step 3: call homelab_compose up.
     let response = client.call_tool(
         "homelab_compose",
         json!({
             "service": SERVICE_NAME,
             "node": NODE_NAME,
             "operation": "up",
-            "otp": otp,
             "reason": "integration test up"
         }),
         &session_id,
@@ -395,8 +385,7 @@ fn test_compose_up_e2e() {
 
 /// Full end-to-end test: deploy (container running) → MCP down → verify container stopped.
 ///
-/// `down` is a Fresh-class op: it requires a valid OTP on every call (cannot
-/// ride an existing open window).  It also requires a `reason`.
+/// `down` also requires a `reason`.
 ///
 /// Requires `VM_GUEST_ADDR`, `VM_GUEST_PORT`, `VM_GUEST_USER`, `VM_GUEST_SSH_KEY`.
 #[test]
@@ -431,16 +420,14 @@ fn test_compose_down_e2e() {
     let session_id = client.initialize();
     eprintln!("[test] session_id: {session_id}");
 
-    // Step 3: mint a fresh OTP and call homelab_compose down.
-    // `down` is OtpClass::Fresh — it requires an explicit OTP on every call.
-    let otp = mint_otp();
+    // Step 3: call homelab_compose_down. `down` has its own tool so it can
+    // carry `requiresUserInteraction` independently of the lifecycle ops;
+    // `homelab_compose`'s schema no longer accepts it.
     let response = client.call_tool(
-        "homelab_compose",
+        "homelab_compose_down",
         json!({
             "service": SERVICE_NAME,
             "node": NODE_NAME,
-            "operation": "down",
-            "otp": otp,
             "reason": "integration test down"
         }),
         &session_id,
@@ -454,7 +441,7 @@ fn test_compose_down_e2e() {
     assert_eq!(
         result.get("ok").and_then(|v| v.as_bool()),
         Some(true),
-        "homelab_compose down must return ok:true; got: {result:#}"
+        "homelab_compose_down must return ok:true; got: {result:#}"
     );
     assert_eq!(
         result.get("operation").and_then(|v| v.as_str()),
@@ -527,16 +514,13 @@ fn test_compose_stop_e2e() {
     let session_id = client.initialize();
     eprintln!("[test] session_id: {session_id}");
 
-    // Step 3: mint a fresh OTP and call homelab_compose stop.
-    // `stop` is OtpClass::Window — a single OTP opens the window for this session.
-    let otp = mint_otp();
+    // Step 3: call homelab_compose stop.
     let response = client.call_tool(
         "homelab_compose",
         json!({
             "service": SERVICE_NAME,
             "node": NODE_NAME,
             "operation": "stop",
-            "otp": otp,
             "reason": "integration test stop"
         }),
         &session_id,
@@ -591,168 +575,5 @@ fn test_compose_stop_e2e() {
     eprintln!("[test] container still present in docker ps -a after stop (correct)");
 
     // Cleanup.
-    cleanup_mcp_testapp(vm);
-}
-
-// ---------------------------------------------------------------------------
-// Negative gate: empty OTP returns write_locked
-// ---------------------------------------------------------------------------
-
-/// Calling `homelab_compose` with an empty OTP and no open window must return
-/// `write_locked`.
-///
-/// This validates the OTP gate end-to-end over real HTTP.
-#[test]
-#[ignore]
-#[serial(vm)]
-fn test_compose_empty_otp_returns_write_locked() {
-    let vm = crate::common::vm::vm_node();
-
-    cleanup_mcp_testapp(vm);
-    deploy_mcp_testapp(vm);
-
-    let tmp = TempDir::new().expect("failed to create temp dir");
-    let server = start_server_for_vm(&tmp, vm, NODE_NAME, DOCKER_ROOT);
-    let client = McpClient::new(&server.base_url);
-    let session_id = client.initialize();
-
-    // Empty OTP — no window open yet.
-    let response = client.call_tool(
-        "homelab_compose",
-        json!({
-            "service": SERVICE_NAME,
-            "node": NODE_NAME,
-            "operation": "restart",
-            "otp": "",
-        }),
-        &session_id,
-    );
-
-    let result = McpClient::extract_tool_result(&response)
-        .expect("tool response did not contain parseable JSON content");
-
-    assert_eq!(
-        result.get("error").and_then(|v| v.as_str()),
-        Some("write_locked"),
-        "empty OTP must return write_locked; got: {result:#}"
-    );
-
-    cleanup_mcp_testapp(vm);
-}
-
-// ---------------------------------------------------------------------------
-// Negative gate: wrong OTP returns invalid_otp
-// ---------------------------------------------------------------------------
-
-/// Calling `homelab_compose` with a syntactically valid but incorrect OTP
-/// code must return `invalid_otp`.
-#[test]
-#[ignore]
-#[serial(vm)]
-fn test_compose_wrong_otp_returns_invalid_otp() {
-    let vm = crate::common::vm::vm_node();
-
-    cleanup_mcp_testapp(vm);
-    deploy_mcp_testapp(vm);
-
-    let tmp = TempDir::new().expect("failed to create temp dir");
-    let server = start_server_for_vm(&tmp, vm, NODE_NAME, DOCKER_ROOT);
-    let client = McpClient::new(&server.base_url);
-    let session_id = client.initialize();
-
-    // "000000" is almost certainly wrong (1 in 1 000 000 chance of collision
-    // at an arbitrary timestamp).
-    let response = client.call_tool(
-        "homelab_compose",
-        json!({
-            "service": SERVICE_NAME,
-            "node": NODE_NAME,
-            "operation": "restart",
-            "otp": "000000",
-        }),
-        &session_id,
-    );
-
-    let result = McpClient::extract_tool_result(&response)
-        .expect("tool response did not contain parseable JSON content");
-
-    assert_eq!(
-        result.get("error").and_then(|v| v.as_str()),
-        Some("invalid_otp"),
-        "wrong OTP must return invalid_otp; got: {result:#}"
-    );
-
-    cleanup_mcp_testapp(vm);
-}
-
-// ---------------------------------------------------------------------------
-// Negative gate: replayed OTP returns invalid_otp on second use
-// ---------------------------------------------------------------------------
-
-/// Using the same OTP code twice must return `invalid_otp` on the second use.
-///
-/// The first use succeeds (opens the write window); the second use of the SAME
-/// code must be rejected by the consumed-set even though the window is open.
-///
-/// Note: `restart` is a Window-class op (not Fresh), so the second call can
-/// ride the open window without an OTP (empty string).  To test replay
-/// specifically, we use the same code string again — the consumed-set must
-/// reject it regardless of the open window.
-#[test]
-#[ignore]
-#[serial(vm)]
-fn test_compose_replayed_otp_returns_invalid_otp() {
-    let vm = crate::common::vm::vm_node();
-
-    cleanup_mcp_testapp(vm);
-    deploy_mcp_testapp(vm);
-
-    let tmp = TempDir::new().expect("failed to create temp dir");
-    let server = start_server_for_vm(&tmp, vm, NODE_NAME, DOCKER_ROOT);
-    let client = McpClient::new(&server.base_url);
-    let session_id = client.initialize();
-
-    // First use — must succeed and open the window.
-    let otp = mint_otp();
-    let first = client.call_tool(
-        "homelab_compose",
-        json!({
-            "service": SERVICE_NAME,
-            "node": NODE_NAME,
-            "operation": "restart",
-            "otp": otp,
-        }),
-        &session_id,
-    );
-    let first_result = McpClient::extract_tool_result(&first)
-        .expect("first call did not contain parseable JSON content");
-    assert_eq!(
-        first_result.get("ok").and_then(|v| v.as_bool()),
-        Some(true),
-        "first use of OTP must succeed; got: {first_result:#}"
-    );
-
-    // Second use of the SAME code — must return invalid_otp.
-    // We use a different session so the window-ride path (empty OTP) is not
-    // taken; we are explicitly testing the consumed-set rejection.
-    let second_session = client.initialize();
-    let second = client.call_tool(
-        "homelab_compose",
-        json!({
-            "service": SERVICE_NAME,
-            "node": NODE_NAME,
-            "operation": "restart",
-            "otp": otp,  // same code as before
-        }),
-        &second_session,
-    );
-    let second_result = McpClient::extract_tool_result(&second)
-        .expect("second call did not contain parseable JSON content");
-    assert_eq!(
-        second_result.get("error").and_then(|v| v.as_str()),
-        Some("invalid_otp"),
-        "replayed OTP must return invalid_otp; got: {second_result:#}"
-    );
-
     cleanup_mcp_testapp(vm);
 }

@@ -1,0 +1,407 @@
+//! Resolves `op://` references with the 1Password CLI, authenticated by a
+//! service-account token.
+//!
+//! This replaces the reverse-SSH tunnel to the operator's `secrets-agent`
+//! daemon: the server now holds a scoped 1Password credential of its own and
+//! resolves references without a workstation in the loop. See
+//! `docs/decisions/service-account-secrets-and-client-approval.md` §2.
+//!
+//! **This is the only local subprocess in the project.** Three properties are
+//! load-bearing and each has a test below:
+//!
+//! 1. **argv, never a shell string.** [`tokio::process::Command`] execs
+//!    directly — there is no `sh -c`, so shell metacharacters in a reference
+//!    have nothing to escape from and the remote-command-construction rules of
+//!    `CLAUDE.md` do not apply. A change that routes this through a shell
+//!    reintroduces that entire class of bug.
+//! 2. **`--no-newline`, and nothing is stripped.** `op read` appends a newline
+//!    unless told not to. With the flag, the child's stdout *is* the value,
+//!    byte for byte. Stripping a line ending on top of it would delete a byte
+//!    the secret owns — every PEM key and certificate ends with a newline —
+//!    so the two are mutually exclusive and only the flag is used.
+//! 3. **stderr is classified, never forwarded.** `op` echoes the reference
+//!    back in its error text (`could not read secret 'op://v/i/f': …`), and it
+//!    exits `1` for every failure, so classification keys on stderr content
+//!    and the raw text never reaches a caller.
+
+use std::ffi::OsString;
+use std::process::Stdio;
+use std::time::Duration;
+
+use tokio::io::AsyncReadExt;
+use tokio::process::Command;
+use zeroize::Zeroizing;
+
+use super::{OpRef, SecretValue};
+use crate::error::{HlError, Result};
+
+/// Default wall-clock bound on one `op read`.
+///
+/// The tunnel this replaces allowed 120s because an uncached fetch blocked on
+/// a human approving a 1Password prompt. A service account never prompts, so a
+/// long timeout would only delay the report of a failure.
+pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Largest plausible secret, as a guard against an `op` that streams forever.
+const MAX_SECRET_BYTES: usize = 1024 * 1024;
+
+/// Resolves `op://` references through the 1Password CLI.
+///
+/// Holds the service-account token for the life of the server. The token is
+/// passed to each child process explicitly and is never placed in this
+/// process's own environment, so it does not appear in `/proc/self/environ`
+/// or in any environment dump.
+pub struct OpResolver {
+    token: Zeroizing<String>,
+    program: OsString,
+    timeout: Duration,
+}
+
+impl std::fmt::Debug for OpResolver {
+    /// Never renders the token.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpResolver")
+            .field("token", &"***")
+            .field("program", &self.program)
+            .field("timeout", &self.timeout)
+            .finish()
+    }
+}
+
+impl OpResolver {
+    /// Build a resolver from a service-account token.
+    pub fn new(token: String) -> Self {
+        Self {
+            token: Zeroizing::new(token),
+            program: OsString::from("op"),
+            timeout: DEFAULT_TIMEOUT,
+        }
+    }
+
+    /// Override the wall-clock bound on one read.
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    /// Override the binary to exec. Exists so tests can point at a stub
+    /// without a real 1Password account; production always uses `op` on PATH.
+    pub fn with_program(mut self, program: impl Into<OsString>) -> Self {
+        self.program = program.into();
+        self
+    }
+
+    /// Resolve one reference to its value.
+    ///
+    /// The returned [`SecretValue`] is the child's stdout verbatim. No error
+    /// path here carries the plaintext, and none carries `op`'s stderr.
+    pub async fn fetch(&self, op_ref: &OpRef) -> Result<SecretValue> {
+        let reference = op_ref.to_uri();
+
+        let mut cmd = Command::new(&self.program);
+        cmd.arg("read")
+            // The value is stdout verbatim; see the module docs.
+            .arg("--no-newline")
+            // Ends option parsing. `to_uri` always yields a leading `op://`,
+            // so a reference cannot be read as a flag, but the separator makes
+            // that independent of `to_uri`'s behaviour.
+            .arg("--")
+            .arg(&reference)
+            .env("OP_SERVICE_ACCOUNT_TOKEN", self.token.as_str())
+            // When these are set the CLI prefers a Connect server over the
+            // service-account token, silently authenticating as something
+            // other than what this server was configured with.
+            .env_remove("OP_CONNECT_HOST")
+            .env_remove("OP_CONNECT_TOKEN")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            // On timeout the future is dropped; this reaps the child with it.
+            .kill_on_drop(true);
+
+        let mut child = cmd.spawn().map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => HlError::SecretBackendUnavailable {
+                message: format!(
+                    "the 1Password CLI ({}) is not installed or not on PATH",
+                    self.program.to_string_lossy()
+                ),
+            },
+            _ => HlError::SecretBackendUnavailable {
+                message: format!("could not start the 1Password CLI: {e}"),
+            },
+        })?;
+
+        let mut stdout = child.stdout.take().expect("stdout piped");
+        let mut stderr = child.stderr.take().expect("stderr piped");
+
+        // Read both pipes concurrently with waiting: a child that fills a pipe
+        // buffer while we wait on exit would deadlock.
+        let collect = async {
+            let mut out = Zeroizing::new(Vec::new());
+            let mut err = Vec::new();
+            let read_out = async {
+                let mut buf = Zeroizing::new(vec![0u8; 8192]);
+                loop {
+                    let n = stdout.read(&mut buf[..]).await?;
+                    if n == 0 {
+                        break;
+                    }
+                    if out.len() + n > MAX_SECRET_BYTES {
+                        return Err(std::io::Error::other("secret exceeds the size cap"));
+                    }
+                    out.extend_from_slice(&buf[..n]);
+                }
+                Ok::<_, std::io::Error>(())
+            };
+            let read_err = async {
+                stderr.read_to_end(&mut err).await?;
+                Ok::<_, std::io::Error>(())
+            };
+            let (o, e) = tokio::join!(read_out, read_err);
+            o?;
+            e?;
+            let status = child.wait().await?;
+            Ok::<_, std::io::Error>((status, out, err))
+        };
+
+        let (status, out, err) = match tokio::time::timeout(self.timeout, collect).await {
+            Ok(Ok(v)) => v,
+            Ok(Err(e)) => {
+                return Err(HlError::SecretBackendFailed {
+                    message: format!("reading from the 1Password CLI failed: {e}"),
+                });
+            }
+            Err(_) => {
+                return Err(HlError::SecretBackendTimeout {
+                    message: format!(
+                        "the 1Password CLI did not answer within {:.0}s",
+                        self.timeout.as_secs_f64()
+                    ),
+                });
+            }
+        };
+
+        if !status.success() {
+            return Err(classify_failure(&err));
+        }
+
+        // `--no-newline` means stdout is the value verbatim. Nothing is
+        // stripped here; see the module docs.
+        let text = String::from_utf8(out.to_vec()).map_err(|_| HlError::SecretBackendFailed {
+            message: "the 1Password CLI returned a value that is not valid UTF-8".to_string(),
+        })?;
+
+        Ok(SecretValue::new(text))
+    }
+}
+
+/// Map `op`'s stderr onto a typed error.
+///
+/// `op` exits `1` for every failure, so the exit status carries no
+/// information and the text is all there is. Only the authentication case is
+/// matched here, because it is the only one reproducible without a live
+/// account; everything else becomes [`HlError::SecretBackendFailed`]. Splitting
+/// out "vault not granted" and "no such item" needs a real service account to
+/// capture their wording — see the decision record's open items.
+///
+/// The returned message never includes `err` itself: `op` echoes the
+/// reference back in its error text.
+fn classify_failure(err: &[u8]) -> HlError {
+    let text = String::from_utf8_lossy(err);
+
+    if text.contains("error initializing client") || text.contains("No accounts configured") {
+        return HlError::SecretBackendUnavailable {
+            message: "the 1Password service-account token is missing, malformed or rejected"
+                .to_string(),
+        };
+    }
+
+    if text.contains("invalid secret reference") {
+        return HlError::InvalidInput {
+            message: "the 1Password CLI rejected the secret reference".to_string(),
+        };
+    }
+
+    HlError::SecretBackendFailed {
+        message: "the 1Password CLI could not read the reference".to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn op_ref(s: &str) -> OpRef {
+        OpRef::parse(s).expect("valid reference")
+    }
+
+    /// A stub standing in for `op`: `/bin/echo` ignores the flags and prints
+    /// its arguments, which is enough to prove argv reaches the child intact.
+    fn stub(program: &str) -> OpResolver {
+        OpResolver::new("token".to_string()).with_program(program)
+    }
+
+    #[tokio::test]
+    async fn missing_binary_is_backend_unavailable() {
+        let r = stub("/nonexistent/definitely-not-op");
+        let err = r
+            .fetch(&op_ref("op://v/i/f"))
+            .await
+            .expect_err("should fail");
+        assert!(
+            matches!(err, HlError::SecretBackendUnavailable { .. }),
+            "got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_nonzero_exit_never_echoes_stderr() {
+        // `false` exits 1 with no output, standing in for any op failure.
+        let r = stub("/bin/false");
+        let err = r
+            .fetch(&op_ref("op://v/i/f"))
+            .await
+            .expect_err("should fail");
+        let rendered = format!("{err}");
+        assert!(
+            !rendered.contains("op://"),
+            "error text leaked the reference: {rendered}"
+        );
+    }
+
+    /// Writes an executable stub that ignores its arguments and runs `body`.
+    ///
+    /// `/bin/sleep` cannot stand in directly: it would receive `read` as its
+    /// duration and exit immediately instead of blocking.
+    fn script_stub(dir: &std::path::Path, body: &str) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join("op-stub");
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("write stub");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod stub");
+        path
+    }
+
+    #[tokio::test]
+    async fn a_timeout_is_reported_as_such() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let stub_path = script_stub(dir.path(), "sleep 30");
+        let r = OpResolver::new("token".to_string())
+            .with_program(&stub_path)
+            .with_timeout(Duration::from_millis(50));
+        let err = r
+            .fetch(&op_ref("op://v/i/f"))
+            .await
+            .expect_err("should time out");
+        assert!(
+            matches!(err, HlError::SecretBackendTimeout { .. }),
+            "got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_secret_keeps_its_trailing_newline() {
+        // The PEM case: the value legitimately ends in a newline, and
+        // `--no-newline` means the child emits exactly the value. Anything
+        // that strips here corrupts every key and certificate.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let stub_path = script_stub(dir.path(), r#"printf 'line1\nline2\n'"#);
+        let r = OpResolver::new("token".to_string()).with_program(&stub_path);
+        let value = r.fetch(&op_ref("op://v/i/f")).await.expect("stub succeeds");
+        assert_eq!(value.expose(), "line1\nline2\n");
+    }
+
+    #[tokio::test]
+    async fn a_secret_keeps_trailing_whitespace() {
+        // `.trim()` would eat this; the value is whatever the field holds.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let stub_path = script_stub(dir.path(), r#"printf 'secret  '"#);
+        let r = OpResolver::new("token".to_string()).with_program(&stub_path);
+        let value = r.fetch(&op_ref("op://v/i/f")).await.expect("stub succeeds");
+        assert_eq!(value.expose(), "secret  ");
+    }
+
+    #[tokio::test]
+    async fn the_token_reaches_the_child_and_connect_vars_are_cleared() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let stub_path = script_stub(
+            dir.path(),
+            r#"printf '%s|%s|%s' "$OP_SERVICE_ACCOUNT_TOKEN" "${OP_CONNECT_HOST:-unset}" "${OP_CONNECT_TOKEN:-unset}""#,
+        );
+        // Set the Connect vars in *this* process; the child must not see them.
+        unsafe {
+            std::env::set_var("OP_CONNECT_HOST", "https://connect.invalid");
+            std::env::set_var("OP_CONNECT_TOKEN", "should-not-be-used");
+        }
+        let r = OpResolver::new("tok123".to_string()).with_program(&stub_path);
+        let value = r.fetch(&op_ref("op://v/i/f")).await.expect("stub succeeds");
+        unsafe {
+            std::env::remove_var("OP_CONNECT_HOST");
+            std::env::remove_var("OP_CONNECT_TOKEN");
+        }
+        assert_eq!(value.expose(), "tok123|unset|unset");
+    }
+
+    #[tokio::test]
+    async fn a_reference_with_shell_metacharacters_is_not_interpreted() {
+        // `OpRef::parse` would reject most of these, but the guarantee under
+        // test is the exec one: argv reaches the child as data, whatever it
+        // contains, because there is no shell.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let stub_path = script_stub(dir.path(), r#"printf '%s' "$4""#);
+        let r = OpResolver::new("token".to_string()).with_program(&stub_path);
+        let weird = OpRef {
+            vault: "v; touch /tmp/pwned".to_string(),
+            item: "i$(whoami)".to_string(),
+            field: "f`id`".to_string(),
+        };
+        let value = r.fetch(&weird).await.expect("stub succeeds");
+        assert_eq!(value.expose(), "op://v; touch /tmp/pwned/i$(whoami)/f`id`");
+        assert!(
+            !std::path::Path::new("/tmp/pwned").exists(),
+            "the reference was interpreted by a shell"
+        );
+    }
+
+    #[tokio::test]
+    async fn stdout_is_taken_verbatim_with_no_trimming() {
+        // `cat` echoes stdin — but stdin is null, so use a stub that emits a
+        // known trailing newline via `printf`. `/bin/echo` appends one, which
+        // is exactly the byte a strip would wrongly remove.
+        let r = stub("/bin/echo");
+        let value = r.fetch(&op_ref("op://v/i/f")).await.expect("stub succeeds");
+        // `echo read --no-newline -- op://v/i/f` prints its args plus "\n".
+        // The trailing newline must survive: this is the PEM case.
+        assert!(
+            value.expose().ends_with('\n'),
+            "a trailing newline was stripped; PEM keys would be corrupted"
+        );
+        assert!(value.expose().contains("op://v/i/f"));
+    }
+
+    #[test]
+    fn classify_matches_the_verified_auth_failure() {
+        let real = b"[ERROR] 2026/09/21 could not read secret 'op://v/i/f': \
+                     error initializing client: Validation: (failed to session.DecodeSACredentials)";
+        assert!(matches!(
+            classify_failure(real),
+            HlError::SecretBackendUnavailable { .. }
+        ));
+    }
+
+    #[test]
+    fn classify_never_includes_the_reference() {
+        let real = b"[ERROR] could not read secret 'op://vault/item/field': something new";
+        let err = classify_failure(real);
+        let rendered = format!("{err}");
+        assert!(!rendered.contains("op://"), "leaked: {rendered}");
+        assert!(!rendered.contains("vault"), "leaked: {rendered}");
+    }
+
+    #[test]
+    fn debug_never_renders_the_token() {
+        let r = OpResolver::new("ops_supersecret".to_string());
+        let rendered = format!("{r:?}");
+        assert!(!rendered.contains("ops_supersecret"), "leaked: {rendered}");
+    }
+}

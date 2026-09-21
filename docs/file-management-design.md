@@ -1,14 +1,11 @@
 # File Management — Design
 
 **Status:** Implemented. The file and secret tools, the path guard
-integration, the resolver client, the approval policy, and the §5 step 6
-pre-operation snapshot are built and tested. The client-side half — the
-`secret expose` tunnel command in `secrets-agent`
-([secrets-agent#12](https://git.example.org/stonefish/secrets-agent/issues/12)),
-the `homelab` plugin in agent-toolkit, and the `resolver` account on the MCP
-host — is separate work in other repositories, and until it exists
-`homelab_secret_set` always answers `resolver_not_connected`. Everything below
-is decided unless marked **Open**.
+integration, the secret backend, the approval policy, and the §5 step 6
+pre-operation snapshot are built and tested. `homelab_secret_set` resolves
+`op://` references itself, through a 1Password service-account token held by
+the server — no workstation or client-side component is involved. Everything
+below is decided unless marked **Open**.
 **Builds on:** `operation-safety-architecture.md` (path guard, operation
 catalogue, approval, reversibility), which lands with the
 filesystem-backend-abstraction rework.
@@ -90,8 +87,7 @@ reads on a per-node lint result would document a control the tools do not
 enforce. What the lint does is report *where* secrets still sit in `.env`, so
 they can be moved to the storage pattern above; performing that migration is
 operational work tracked outside this repository, not a precondition the
-server checks. Once `homelab_secret_set` has a resolver to reach, the
-migration can use it.
+server checks. `homelab_secret_set` is the tool that migration uses.
 
 ---
 
@@ -131,7 +127,7 @@ Read one file. Replaces `homelab_compose_read`.
 Exact search/replace.
 
 - **Args:** `service`, `node?`, `path` or `target`, `edits: [{ old, new }]`,
-  `read_sha256` (required), `reason?`, `otp?`
+  `read_sha256` (required), `reason?`
 - **Matching:** each `old` must occur exactly once in the current content. Zero
   matches or more than one is an error. There is no whitespace-tolerant or fuzzy
   fallback. Edits apply in order to an in-memory copy; all succeed or nothing is
@@ -148,7 +144,7 @@ Create a file, or replace an existing file wholesale.
 
 - **Args:** `service`, `node?`, `path`, `content`, `read_sha256` (required when
   the file exists, rejected when it does not), `owner?`, `group?`, `mode?`,
-  `reason?`, `otp?`
+  `reason?`
 - **New files:** owner and group default to those of the parent directory;
   explicit arguments override.
 - **Returns:** `{ node, path, diff, sha256, owner, group, mode }`
@@ -157,8 +153,7 @@ Create a file, or replace an existing file wholesale.
 
 Change the owner, group, or mode of an existing file.
 
-- **Args:** `service`, `node?`, `path`, `owner?`, `group?`, `mode?`, `reason?`,
-  `otp?`
+- **Args:** `service`, `node?`, `path`, `owner?`, `group?`, `mode?`, `reason?`
 
 ### `homelab_secret_list`
 
@@ -168,13 +163,20 @@ Change the owner, group, or mode of an existing file.
 
 ### `homelab_secret_set`
 
-Write a Docker secret by reference.
+Write a Docker secret by reference. Carries
+`_meta["anthropic/requiresUserInteraction"]: true` (§7).
 
 - **Args:** `service`, `node?`, `name`, `op_ref` (`op://vault/item/field`),
-  `reason?`, `otp?`
-- The server resolves `op_ref` through the resolver (§6) and writes the value to
-  the secret path. The value never appears in responses, logs, errors, or
-  changelog entries. There is no read counterpart.
+  `reason?`
+- The server resolves `op_ref` itself, through its own 1Password service
+  account (§6), and writes the value to the secret path. The value never
+  appears in responses, logs, errors, or changelog entries. There is no read
+  counterpart.
+- **Errors:** `secret_backend_unavailable` — no service-account token is
+  configured, or `op` rejected it; `secret_backend_timeout` — the CLI did not
+  answer within its timeout; `secret_backend_failed` — the CLI exited nonzero
+  for any other reason (`op` does not distinguish a missing vault grant from a
+  missing item in its exit status, so these are not split further).
 - **Returns:** `{ node, path, size, mtime }`
 
 ---
@@ -184,8 +186,11 @@ Write a Docker secret by reference.
 Every write tool runs these steps in order:
 
 1. Resolve the target (discovery, then real path) and evaluate the guard.
-2. Apply the approval gate configured for the operation (§7). A tool that needs
-   the resolver checks it is connected before consuming an OTP.
+2. Check `require_reason` for the operation and reject a missing `reason` before
+   anything else runs; this is server-enforced (policy.rs). Approval for the
+   operations that need it (§7) is enforced by the MCP client, not the server.
+   `homelab_secret_set` additionally checks its 1Password backend is configured
+   before touching a node.
 3. Take the project's deploy lock, `<docker_root>/.deployer/locks/<project>.lock`.
 4. Re-verify `read_sha256` against the file's current content.
 5. Validate the new content: YAML, TOML, or JSON parse by extension; for a compose
@@ -217,71 +222,70 @@ the required entries to `filesystem-privileges.md`.
 
 ---
 
-## 6. Secret resolution — the resolver tunnel
+## 6. Secret resolution — the 1Password service account
 
-Resolving `op://` references and fetching OTP codes both require the operator's
-1Password session, which exists only on their workstation. hlctrl-mcp reaches it
-through a reverse tunnel the client opens, into `secrets-agent` on that
-workstation.
+hlctrl-mcp resolves `op://` references itself. It holds a 1Password
+**service-account** token, scoped to `read_items` on the `homelab` vault, and
+runs the `op` CLI as a subprocess to read each reference. No workstation, no
+tunnel, no operator session is involved.
 
-### 6.1 Flow
+### 6.1 Mechanism
 
-1. A tool that needs the resolver finds none connected and returns
-   `resolver_not_connected` with `{ host, token, expires_at }`.
-2. The agent runs the connect skill from the `homelab` Claude Code plugin, which
-   runs `secret expose`: it starts the local `secrets-agent` helper if needed,
-   then opens
-   `ssh -N -R /run/hlctrl/resolvers/<token>.sock:<secrets-agentd socket> resolver@<mcp-host>`.
-3. hlctrl-mcp dials the forwarded socket with the `secrets_agent` client library
-   and sends the request. `secrets-agent` resolves it — prompting through
-   1Password on a cache miss — and the value returns to hlctrl-mcp only.
-4. The tunnel closes itself once idle.
+- **The token** arrives as `HOMELAB_MCP_OP_SERVICE_ACCOUNT_TOKEN` or its `_FILE`
+  form (a Docker secret), read through the existing `secret_from_env` helper.
+  It is passed to the `op` child process with `Command::env` and never enters
+  hlctrl-mcp's own process environment, so it cannot appear in
+  `/proc/self/environ`, a crash dump, or a future environment-dump surface.
+  `OP_CONNECT_HOST` and `OP_CONNECT_TOKEN` are cleared on the child, because
+  when set the CLI prefers a Connect server over the service-account token.
+- **argv, never a shell string.** The resolver execs `op read --no-newline --
+  <op_ref>` directly with no `sh -c`; there is no shell to escape from, and the
+  reference cannot be read as a flag because `--` ends option parsing.
+- **`--no-newline`, and nothing is stripped.** `op read` appends a newline by
+  default; with `--no-newline` the child's stdout is the value verbatim.
+  Stripping a line ending on top of that would delete a byte the secret owns —
+  every PEM key and certificate ends with a newline — so the flag and a strip
+  are never combined. This is the project's first local subprocess, and the
+  whitespace rule (`CLAUDE.md`) covers local subprocess output exactly as it
+  covers SSH output: a secret's trailing byte is data, not framing.
+- **Timeout:** 15 seconds by default (`HOMELAB_MCP_OP_TIMEOUT_SECS`). A service
+  account never prompts a human, so there is nothing to wait on.
 
-### 6.2 Properties
+### 6.2 Error model
 
-- **One active resolver.** A new tunnel evicts the previous one. The system has a
-  single operator who uses one machine at a time.
-- **Target socket: the `secrets-agent` daemon.** Whether a request is served from
-  cache or prompts is governed by `secrets-agent`'s per-field cache
-  configuration. OTP fields are never cached.
-- **What the server can request** is bounded by `secrets-agent`'s registry
-  allowlist (vault or item), configured on the client.
-- **Idle timeout by OpenSSH.** On the MCP host, a `Match User resolver` block
-  sets `UnusedConnectionTimeout` (a connection with no open channels is closed;
-  `-R` listeners are not channels, and each dial is a channel only for its
-  duration), `ChannelTimeout` for hung requests, `AllowStreamLocalForwarding
-  remote`, `AllowTcpForwarding no`, and `PermitTTY no`. The tunnel stays up while
-  requests keep arriving and closes after the idle period. The client connects
-  with `-N`; a session channel would hold the connection open.
-- **Socket access.** `StreamLocalBindMask` and a shared group let the container
-  user connect; the resolvers directory is bind-mounted into the container.
-- **Errors:** `resolver_not_connected`, `resolver_unreachable` (socket present,
-  dial failed), `resolver_denied` (allowlist refused the reference),
-  `resolver_timeout` (the 1Password prompt was not approved in time).
+`op` communicates failure by exit status and stderr; stderr is classified,
+never forwarded verbatim, because it can echo the reference back.
+
+| Condition | Error |
+|---|---|
+| `op` binary absent, token unset or rejected | `secret_backend_unavailable` |
+| Subprocess exceeded the timeout | `secret_backend_timeout` |
+| `op` exited nonzero for any other reason | `secret_backend_failed` |
+| Malformed `op://` reference | existing `OpRef::parse` error, unchanged |
+
+`op` exits `1` for every failure, so a vault the service account was not
+granted and an item or field that does not exist are not distinguished from
+each other — both fall under `secret_backend_failed`.
 
 ---
 
-## 7. Approval — OTP
+## 7. Approval — client-enforced
 
-The OTP keeps the operator in the loop for the operations they choose. It is not
-a defence against a hostile agent.
+Approval is enforced by the MCP client, not the server, through the per-tool
+`_meta["anthropic/requiresUserInteraction"]` flag, set on exactly
+`homelab_compose_down` and `homelab_secret_set`.
 
-- **Server-fetched codes.** When an operation requires an OTP, hlctrl-mcp fetches
-  the current code from the operator's 1Password through the resolver
-  (`op://…?attribute=otp`, reference configured server-side), the operator
-  approves the 1Password prompt, and the server verifies the code against its
-  seed. Nothing is copied or pasted. 1Password's CLI authorization persists for
-  10 minutes of inactivity after an approval, so approvals inside that window may
-  not prompt; the OTP's own lifetime bounds what one approval covers.
-- **The `otp` argument remains** for supplying a code directly.
-- **Everything is gateable.** Every operation, reads included, takes an
-  `auth_policy` from configuration — `none`, `window`, or `fresh` — extending the
-  per-operation table in `TOOLS.md` §Configuration from compose operations to
-  every tool, with per-project overrides.
-- **Per-project overrides.** Compose files are writable, and a compose write
-  followed by `compose up` can mount any host path. hlctrl-mcp's own project is
-  therefore configured to require `fresh` approval for every edit, which keeps its
-  OTP seed out of reach of an unapproved change.
+- **Claude Code v2.1.199+** prompts for a flagged tool on every call, in every
+  permission mode including `bypassPermissions`, offers no "don't ask again",
+  and honours no allow rule that would suppress it.
+- **The server cannot detect or enforce this.** A different MCP client, a
+  direct HTTP call carrying the bearer token, or a Claude Code older than
+  v2.1.199 is not prompted at all and drives the flagged tools with no gate.
+- **`require_reason` is unaffected and stays server-enforced.** `compose.up`
+  and `compose.down` still require a `reason`, checked before anything else
+  runs, independently of the client-side prompt.
+- **Every other write tool is unflagged** — an ordinary permission prompt, or
+  no prompt at all where the operator has allowlisted the tool.
 
 ---
 
@@ -292,7 +296,5 @@ a defence against a hostile agent.
 - **Secret storage layout** — the exact per-service path — and the **owner and
   mode of secret files**, which must be readable by the container's user through
   the bind mount.
-- **Default `auth_policy` table** for every tool.
+- **Default `require_reason` table** for every tool.
 - **Snapshot granularity** — one per edit, or one per approval window.
-- **Resolver token.** With single-resolver eviction, whether the per-request
-  token is still needed or a fixed socket name suffices.

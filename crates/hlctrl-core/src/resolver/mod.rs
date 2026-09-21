@@ -1,22 +1,19 @@
-//! Resolver: hlctrl-mcp's client to the operator's `secrets-agent` daemon.
+//! Resolver: turns an `op://vault/item/field` reference into its value.
 //!
-//! hlctrl-mcp runs in a container on the MCP host and must resolve
-//! `op://vault/item/field` references and TOTP codes without ever holding
-//! 1Password credentials at rest. It reaches the operator's `secrets-agent`
-//! daemon over a unix socket that the operator's own machine reverse-forwards
-//! onto the MCP host; the agent never sees the plaintext, only the reference.
-//! See `docs/file-management-design.md` §6 for the full flow (reverse tunnel,
-//! single-active-resolver eviction, error taxonomy) and
-//! `secrets-agent/docs/DESIGN.md` for the daemon's own cache/TTL and error
-//! semantics.
+//! hlctrl-mcp holds a 1Password **service-account** token scoped to the vaults
+//! it may read, and resolves references itself by running the 1Password CLI.
+//! The agent supplies a pointer, never a value, and there is no read
+//! counterpart — the plaintext lives only in a [`SecretValue`] between the CLI
+//! and the node's stdin, and never reaches a response, a log, an error or the
+//! changelog. See
+//! `docs/decisions/service-account-secrets-and-client-approval.md` §2.
 //!
-//! - [`proto`] — vendored wire types mirroring `secrets-agent::proto`, and framing.
-//! - [`client`] — `fetch()`: dial the forwarded socket, send one request, get one value.
-//! - [`registry`] — tracks the single active resolver connection and its tokens.
+//! - [`OpRef`] — the parsed, validated reference. Rejects traversal, control
+//!   bytes, globs and any query string.
+//! - [`SecretValue`] — a zeroizing wrapper with no `Display` or `Serialize`.
+//! - [`op_cli`] — [`op_cli::OpResolver::fetch`]: run `op read`, get one value.
 
-pub mod client;
-pub mod proto;
-pub mod registry;
+pub mod op_cli;
 
 use zeroize::Zeroizing;
 
@@ -71,77 +68,60 @@ impl std::fmt::Debug for SecretValue {
 // OpRef
 // ---------------------------------------------------------------------------
 
-/// The `?attribute=` suffix on an `op://` reference.
-///
-/// `secrets-agent`'s wire format has no attribute concept of its own, so
-/// this crate encodes it into the field string it sends over
-/// [`proto::ClientRequest::Get`] (see [`OpRef`]'s use in
-/// [`client::fetch`]): `op read op://vault/item/field?attribute=otp` is the
-/// documented 1Password CLI syntax for "the current TOTP code" rather than
-/// the seed stored in the field.
-///
-/// **OTP fetches must never be cached.** A code is only valid for its
-/// window; callers must not memoize a [`SecretValue`] produced from an
-/// `Attribute::Otp` reference, and must always issue a fresh fetch.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Attribute {
-    Otp,
-}
-
-/// A parsed `op://vault/item/field` reference, with an optional
-/// `?attribute=otp` suffix for fetching a live TOTP code instead of the
-/// field's stored value.
+/// A parsed `op://vault/item/field` reference.
 ///
 /// `field` may itself contain `/` — 1Password supports nested sections
-/// (`op://vault/item/section/field`), and `secrets-agent`'s own parser
-/// tolerates this by joining everything after `item` (see
-/// `secrets-agent/src/registry.rs:36-91`); this type does the same.
+/// (`op://vault/item/section/field`) — so everything after `item` is joined
+/// and handed to `op` as one field path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpRef {
     pub vault: String,
     pub item: String,
     pub field: String,
-    pub attribute: Option<Attribute>,
 }
 
 impl OpRef {
-    /// Parse `op://vault/item/field` or `op://vault/item/field?attribute=otp`.
+    /// Render back to `op://vault/item/field`.
+    ///
+    /// Lives on the type that validated the parts so the round trip cannot
+    /// drift from the parse. The result always begins `op://`, which is what
+    /// makes it unreadable as a command-line flag. This is a *value* destined
+    /// for an argv slot, never a shell string — see
+    /// [`crate::resolver::op_cli`].
+    pub fn to_uri(&self) -> String {
+        format!("op://{}/{}/{}", self.vault, self.item, self.field)
+    }
+
+    /// Parse `op://vault/item/field`.
     ///
     /// Rejects:
     /// - a missing/wrong `op://` scheme
     /// - fewer than 3 non-empty `/`-separated path segments, or any empty one
     ///   (empty vault, item, or field)
-    /// - a `..` substring anywhere in the path (traversal; mirrors
-    ///   `secrets-agent`'s own conservative substring check rather than only
-    ///   an exact `..` segment — `secrets-agent/src/registry.rs:47-57`)
+    /// - a `..` substring anywhere in the path — a deliberately conservative
+    ///   check rather than only an exact `..` segment
     /// - any ASCII control byte
-    /// - any glob/wildcard character (`* ? [ ]`) in the path — stricter than
-    ///   `secrets-agent`'s own parser, which does not check for these;
-    ///   belt-and-suspenders since this reference also travels through this
-    ///   crate's own handling
-    /// - any query string other than exactly `attribute=otp`
+    /// - any glob/wildcard character (`* ? [ ]`) in the path. The MCP boundary
+    ///   rules require rejecting wildcards rather than expanding them, and a
+    ///   reference is a caller-supplied value that reaches an external
+    ///   program's own argument semantics.
+    /// - any query string at all — the reference has no attribute concept
     pub fn parse(s: &str) -> Result<Self> {
         let invalid = |message: String| HlError::InvalidInput { message };
 
-        // Split off the optional `?attribute=otp` suffix before any other
-        // validation, mirroring how `op read` treats it as a modifier on the
-        // reference rather than part of the path. Since this consumes only
-        // the *first* `?`, any additional `?` ends up inside `query` and
-        // fails the exact-match check below rather than silently truncating.
+        // Split off any `?...` suffix before any other validation so a
+        // trailing query string is rejected with a clear message rather than
+        // being folded into the path segments below.
         let mut halves = s.splitn(2, '?');
         let path = halves.next().unwrap_or("");
         let query = halves.next();
 
-        let attribute = match query {
-            None => None,
-            Some("attribute=otp") => Some(Attribute::Otp),
-            Some(other) => {
-                return Err(invalid(format!(
-                    "op reference '{s}' has an unsupported query '{other}' \
-                     (only '?attribute=otp' is supported)"
-                )));
-            }
-        };
+        if let Some(query) = query {
+            return Err(invalid(format!(
+                "op reference '{s}' has an unsupported query '{query}' \
+                 (no query string is supported)"
+            )));
+        }
 
         if path.contains("..") {
             return Err(invalid(format!(
@@ -175,7 +155,6 @@ impl OpRef {
             vault: segments[0].to_string(),
             item: segments[1].to_string(),
             field: segments[2..].join("/"),
-            attribute,
         })
     }
 }
@@ -190,7 +169,6 @@ mod tests {
         assert_eq!(r.vault, "homelab");
         assert_eq!(r.item, "n8n");
         assert_eq!(r.field, "api_key");
-        assert_eq!(r.attribute, None);
     }
 
     #[test]
@@ -199,13 +177,6 @@ mod tests {
         assert_eq!(r.vault, "homelab");
         assert_eq!(r.item, "postgres");
         assert_eq!(r.field, "section/password");
-    }
-
-    #[test]
-    fn parses_the_otp_attribute() {
-        let r = OpRef::parse("op://vault/n8n/otp?attribute=otp").expect("should parse");
-        assert_eq!(r.field, "otp");
-        assert_eq!(r.attribute, Some(Attribute::Otp));
     }
 
     #[test]
@@ -257,6 +228,7 @@ mod tests {
 
     #[test]
     fn rejects_unsupported_query() {
+        assert!(OpRef::parse("op://vault/n8n/api_key?attribute=otp").is_err());
         assert!(OpRef::parse("op://vault/n8n/api_key?attribute=password").is_err());
         assert!(OpRef::parse("op://vault/n8n/api_key?foo=bar").is_err());
     }

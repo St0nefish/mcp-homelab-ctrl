@@ -1,8 +1,8 @@
 //! Error types for homelab-ctrl.
 //!
 //! The variant names in `#[error("...")]` strings are the TOOLS.md contract:
-//! `not_found`, `ambiguous`, `unreachable`, `write_locked`, `invalid_otp`,
-//! `reason_required`, `schema`, `unknown_node`.  Keep them exactly.
+//! `not_found`, `ambiguous`, `unreachable`, `reason_required`, `schema`,
+//! `unknown_node`.  Keep them exactly.
 
 #[derive(Debug, thiserror::Error)]
 pub enum SshError {
@@ -40,15 +40,10 @@ pub enum HlError {
     },
     #[error("unreachable: {node}: {message}")]
     Unreachable { node: String, message: String },
-    #[error("write_locked")]
-    WriteLocked,
     /// The centralized deploy mutex (`<docker_root>/.deployer/locks/<project>.lock`)
-    /// is held by another operation. Distinct from `write_locked` (the OTP auth
-    /// gate); this is the concurrency lock shared with homelab-deployer.
+    /// is held by another operation.
     #[error("locked: {message}")]
     Locked { message: String },
-    #[error("invalid_otp")]
-    InvalidOtp,
     #[error("reason_required")]
     ReasonRequired,
     #[error("schema: {field}: {message}")]
@@ -73,26 +68,20 @@ pub enum HlError {
     /// `docker compose config`, `.env` syntax). The file is unchanged.
     #[error("validation_failed: {message}")]
     ValidationFailed { message: String },
-    /// No resolver tunnel is connected for this session, so an `op://`
-    /// reference or an OTP code cannot be fetched. Carries what the client
-    /// needs to open one.
-    #[error("resolver_not_connected: {message}")]
-    ResolverNotConnected {
-        message: String,
-        token: String,
-        host: String,
-    },
-    /// A resolver socket exists but could not be used — a stale socket, a dead
-    /// tunnel, or a protocol-level failure.
-    #[error("resolver_unreachable: {message}")]
-    ResolverUnreachable { message: String },
-    /// The secrets broker refused the reference: outside its vault/item
-    /// allowlist. No prompt was shown.
-    #[error("resolver_denied: {message}")]
-    ResolverDenied { message: String },
-    /// The operator did not approve the 1Password prompt in time.
-    #[error("resolver_timeout: {message}")]
-    ResolverTimeout { message: String },
+    /// The 1Password CLI is absent, or its service-account token is missing,
+    /// malformed or rejected. The backend cannot serve any reference.
+    #[error("secret_backend_unavailable: {message}")]
+    SecretBackendUnavailable { message: String },
+    /// The 1Password CLI did not answer within its timeout.
+    #[error("secret_backend_timeout: {message}")]
+    SecretBackendTimeout { message: String },
+    /// The 1Password CLI failed for a reason this code does not classify
+    /// further. `op` exits `1` for everything, so the specific causes — a
+    /// vault the service account was not granted, an item or field that does
+    /// not exist, a rate limit — are not distinguished. Their stderr wording
+    /// needs a live service account to capture.
+    #[error("secret_backend_failed: {message}")]
+    SecretBackendFailed { message: String },
     #[error("unknown_node: {node}")]
     UnknownNode { node: String },
     /// An SSH failure that is *not* a "we never reached the node" failure.
@@ -324,18 +313,6 @@ mod tests {
             matches!(signaled, HlError::Ssh(SshError::Signaled { .. })),
             "got: {signaled:?}"
         );
-    }
-
-    #[test]
-    fn write_locked_display_contains_code() {
-        let e = HlError::WriteLocked;
-        assert!(e.to_string().contains("write_locked"), "got: {e}");
-    }
-
-    #[test]
-    fn invalid_otp_display_contains_code() {
-        let e = HlError::InvalidOtp;
-        assert!(e.to_string().contains("invalid_otp"), "got: {e}");
     }
 
     #[test]
