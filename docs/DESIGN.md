@@ -104,6 +104,10 @@ on alpha's share (the deployed state), per the homelab model.
 - **Packaging:** the `homelab-ctrl` repo holds the source + `docker/mcp/Dockerfile`
   (`docker/deploy/Dockerfile` builds the `hlctrl-deploy` image); CI builds and
   pushes both to the Gitea registry; alpha's compose pulls them.
+- **Health:** the image ships a Docker `HEALTHCHECK` against the unauthenticated
+  `GET /healthz` route (§6.1, TOOLS.md's Configuration section). The same
+  route is the target for a Traefik backend health check; that wiring lives
+  in alpha's compose, not in this repo.
 
 ### 3.1 How it reaches nodes — SSH-first, as `deployer`
 
@@ -297,10 +301,16 @@ Full spec for both surfaces in [`TOOLS.md`](TOOLS.md).
 
 ### 6.1 Base auth (whole server)
 
-The entire MCP server is authed. Base credential is a **launch-time connection
-header** (resolved from `op` via `op run -- claude` on workstations, or a config
-token), present on every authorized machine. Gates connect + all reads (§5.2)
-and every write (§5.3); the write surface additionally carries the
+Every route is authed **except three deliberate exceptions**: `GET /healthz`
+(an unauthenticated liveness probe — TOOLS.md's Configuration section),
+`POST /webhook/gitea` (authenticates by HMAC signature instead — §3.1), and,
+only when OAuth is configured, the RFC 9728
+`/.well-known/oauth-protected-resource[/mcp]` metadata routes (a client fetches
+these to discover how to authenticate, so they cannot themselves require a
+credential). Everything else is gated: connect, all reads (§5.2), and every
+write (§5.3). Base credential is a **launch-time connection header** (resolved
+from `op` via `op run -- claude` on workstations, or a config token), present
+on every authorized machine; the write surface additionally carries the
 client-enforced approval prompt described in §6.2 for two of its tools. Never
 per-call, never in the transcript.
 

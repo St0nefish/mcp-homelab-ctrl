@@ -42,6 +42,7 @@ use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
 use tracing::{debug, error, info, warn};
 
+mod health;
 mod oauth;
 mod policy;
 mod webhook;
@@ -2559,6 +2560,14 @@ async fn main() -> anyhow::Result<()> {
         }
     };
 
+    // State for the unauthenticated /healthz route. Built before `cfg` and
+    // `resolver` move into `HomelabServer` below.
+    let health_state = Arc::new(health::HealthState::new(
+        cfg.data_root.clone(),
+        resolver.is_some(),
+        health::normalize_sha(std::env::var("HLCTRL_MCP_GIT_SHA").ok()),
+    ));
+
     // Build shared server state.
     let server = HomelabServer::new(cfg, scheduler, policy, resolver);
 
@@ -2616,7 +2625,10 @@ async fn main() -> anyhow::Result<()> {
         .route("/webhook/gitea", axum::routing::post(webhook::handle))
         .layer(axum::extract::DefaultBodyLimit::max(64 * 1024))
         .with_state(webhook_state);
-    let mut app = webhook_router.merge(mcp_router);
+    // /healthz is the liveness probe for Docker and Traefik, which carry no
+    // credential, so it must be reachable *without* a token.
+    let health_router = health::router(health_state);
+    let mut app = health_router.merge(webhook_router).merge(mcp_router);
     // RFC 9728 protected-resource metadata is how a client discovers the
     // authorization server, so it must be reachable *without* a token.
     if let Some(validator) = oauth_validator {
@@ -2969,6 +2981,118 @@ mod tests {
         );
 
         // Shut down the test server.
+        let _ = tx.send(());
+    }
+
+    // -----------------------------------------------------------------------
+    // /healthz is unauthenticated while a sibling route stays gated.
+    //
+    // Merges health::router alongside an apply_auth_layer-wrapped probe route,
+    // as main() does. Covers: GET /healthz 200 with no token (would 401 if the
+    // route were placed under the auth layer), the gated sibling still 401s,
+    // and POST /healthz is 405.
+    // -----------------------------------------------------------------------
+    #[tokio::test]
+    async fn healthz_is_unauthenticated_while_sibling_route_is_gated() {
+        use std::net::TcpListener;
+
+        const TOKEN: &str = "test-secret-token";
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir(dir.path().join(".git")).expect("mkdir .git");
+        let health_state = Arc::new(health::HealthState::new(
+            dir.path().to_path_buf(),
+            true,
+            Some("abc1234".to_string()),
+        ));
+
+        let probe_router = apply_auth_layer(
+            Router::new().route(
+                "/probe",
+                axum::routing::get(|| async { (StatusCode::OK, "ok") }),
+            ),
+            Some(TOKEN.to_string()),
+            None,
+        );
+        let app = health::router(health_state).merge(probe_router);
+
+        let std_listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        std_listener.set_nonblocking(true).expect("set_nonblocking");
+        let addr = std_listener.local_addr().expect("local_addr");
+        let listener =
+            tokio::net::TcpListener::from_std(std_listener).expect("convert to tokio listener");
+
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    let _ = rx.await;
+                })
+                .await
+                .ok();
+        });
+
+        let base = format!("http://{addr}");
+        let client = reqwest::Client::new();
+
+        // ── GET /healthz with no token → 200, expected shape.
+        let resp = client
+            .get(format!("{base}/healthz"))
+            .send()
+            .await
+            .expect("GET /healthz failed");
+        assert_eq!(
+            resp.status(),
+            reqwest::StatusCode::OK,
+            "/healthz must be reachable without a token"
+        );
+        assert_eq!(
+            resp.headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/json"),
+        );
+        let body: serde_json::Value = resp.json().await.expect("body must be JSON");
+        assert_eq!(
+            body,
+            json!({
+                "status": "ok",
+                "version": env!("CARGO_PKG_VERSION"),
+                "sha": "abc1234",
+                "checks": {"data_repo": "ok", "secret_backend": "configured"},
+            })
+        );
+
+        // ── A wrong token on /healthz is ignored, not rejected: the route sits
+        //    outside the auth layer entirely.
+        let resp = client
+            .get(format!("{base}/healthz"))
+            .bearer_auth("wrong-token")
+            .send()
+            .await
+            .expect("GET /healthz with wrong token failed");
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+
+        // ── The sibling gated route still requires a token → 401.
+        let resp = client
+            .get(format!("{base}/probe"))
+            .send()
+            .await
+            .expect("GET /probe failed");
+        assert_eq!(
+            resp.status(),
+            reqwest::StatusCode::UNAUTHORIZED,
+            "merging in health::router() must not exempt other routes from apply_auth_layer"
+        );
+
+        // ── POST /healthz → 405 (GET-only route).
+        let resp = client
+            .post(format!("{base}/healthz"))
+            .send()
+            .await
+            .expect("POST /healthz failed");
+        assert_eq!(resp.status(), reqwest::StatusCode::METHOD_NOT_ALLOWED);
+
         let _ = tx.send(());
     }
 

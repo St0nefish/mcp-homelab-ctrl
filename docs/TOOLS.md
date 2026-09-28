@@ -817,6 +817,38 @@ Six `HOMELAB_MCP_OAUTH_*` environment variables, read once at startup
   derived from `HOMELAB_MCP_OAUTH_RESOURCE` doesn't match one of those two
   served routes.
 
+### Health
+
+`GET /healthz` is served unauthenticated (see DESIGN.md §6.1) and always
+returns HTTP 200 while the process is serving — it is a liveness probe, not a
+readiness gate, so degraded configuration is reported in the body rather than
+the status code. Any other method gets axum's 405. Body:
+
+```json
+{"status": "ok"|"degraded",
+ "version": "0.2.0",           // env!("CARGO_PKG_VERSION")
+ "sha": "abc1234"|null,        // HLCTRL_MCP_GIT_SHA
+ "checks": {"data_repo": "ok"|"missing"|"not_a_git_repo"|"unreadable",
+            "secret_backend": "configured"|"absent"}}
+```
+
+- **`sha`** is `HLCTRL_MCP_GIT_SHA`, set by `docker/mcp/Dockerfile` (release CI
+  passes the 7-char short SHA as a build-arg); unset, empty, and the
+  Dockerfile's `unknown` default all serialize as `null`.
+- **`checks.data_repo`** is evaluated per request against `HL_DATA_REPO` — a
+  filesystem stat only, no subprocess — as `missing` (not a directory),
+  `not_a_git_repo` (no `.git`), `unreadable` (a stat failed for any reason
+  other than absence, e.g. permission denied or a stale mount), or `ok`. The
+  path itself and any error detail are never returned.
+- **`checks.secret_backend`** is `configured` iff
+  `HOMELAB_MCP_OP_SERVICE_ACCOUNT_TOKEN` (or `_FILE`) is set. `absent` is
+  informational only — running without a secret backend is a legitimate
+  configuration and does not affect `status`.
+- **`status`** is `degraded` iff `data_repo != ok`.
+- The image's Docker `HEALTHCHECK` probes this route at
+  `http://127.0.0.1:8080/healthz`; a deployment that changes `MCP_BIND`'s port
+  or address must override the healthcheck in its compose file.
+
 ---
 
 ## Deferred / candidate tools

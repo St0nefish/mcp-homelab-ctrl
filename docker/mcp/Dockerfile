@@ -24,6 +24,9 @@
 #   HOMELAB_MCP_OAUTH_RESOURCE          OAuth protected-resource identifier (optional; see below)
 #   HOMELAB_MCP_OAUTH_REQUIRED_SCOPE    OAuth scope required on every request (optional)
 #   HOMELAB_MCP_OAUTH_SCOPES_SUPPORTED  OAuth scopes advertised in metadata, whitespace-separated (optional)
+#   HLCTRL_MCP_GIT_SHA          Build-time git SHA (set via build-arg below), reported as `sha`
+#                               by the unauthenticated GET /healthz route (the "unknown"
+#                               default reports as null)
 #
 # Secret delivery: each of HOMELAB_MCP_TOKEN, HL_DATA_WEBHOOK_SECRET and
 # HOMELAB_MCP_OP_SERVICE_ACCOUNT_TOKEN also
@@ -225,5 +228,13 @@ ARG HLCTRL_MCP_GIT_SHA=unknown
 ENV HLCTRL_MCP_GIT_SHA=${HLCTRL_MCP_GIT_SHA}
 
 EXPOSE 8080
+
+# Liveness probe against the unauthenticated /healthz route. Always 200 while the
+# process serves HTTP; degraded config (missing data repo, no secret backend) is
+# reported in the body, not the status. Hardcodes 127.0.0.1:8080 — a deployment
+# that overrides MCP_BIND to a different port or a non-loopback address must
+# override this HEALTHCHECK in compose to match, or every probe reports unhealthy.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+  CMD curl -fsS http://127.0.0.1:8080/healthz >/dev/null || exit 1
 
 ENTRYPOINT ["hlctrl-mcp"]
