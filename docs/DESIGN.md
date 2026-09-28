@@ -173,6 +173,18 @@ not part of this codebase's runtime — so it is not covered further here.
   per-node `IdentityFile` in the container's `ssh_config` plus N keys; the tool
   only runs `ssh deployer@<node> …` and lets ssh select the identity.
 - The key mounts as a container secret (the §6.5 standing credential).
+- **Registry pull auth is the node's, not the tool's.** Every `docker`
+  command runs as `deployer` on the node, so docker reads registry
+  credentials from `~deployer/.docker/config.json` there. That file carries
+  an auth entry for the Gitea registry (`git.example.org`): a
+  `read:package`-only token owned by `stonefish` (package namespaces are
+  per-owner), named `registry-pull (deployer on docker nodes)` in Gitea and
+  held in 1Password `vault/registry-user` as `registry-pull-token`. It is
+  separate from CI's image-push token, so rotating one never touches the
+  other. It is written, merged into any existing auths, and rotated by
+  `hl secret registry-auth <node>…|--all` in homelab-admin, as part of
+  provisioning a node's `deployer` account. hlctrl never handles the
+  credential: it neither sets `DOCKER_CONFIG` nor runs `docker login`.
 
 ### 3.3 Relationship between `hlctrl-deploy` and the operational tools
 
@@ -390,6 +402,12 @@ treatments.
     preserves permissions. Whether individual reads are attributable to this
     service account in the activity log is **unverified** — establish this
     before relying on the log for incident response.
+  - Each node's `deployer` account additionally holds the Gitea registry
+    token (§3.2) on disk. It is outside the container, but anything that can
+    run commands as `deployer` — including this container, through the
+    shared key — can read it. The token is `read:package` only, so that
+    reach is limited to reading the owner's images and packages; it cannot
+    push.
   - Approval is no longer server-enforced (§6.2): a caller holding the bearer
     token can drive every write tool with no gate at all through a client, or
     a client version, that does not honour the approval flag.
