@@ -317,26 +317,46 @@ Every route is authed **except three deliberate exceptions**: `GET /healthz`
 (an unauthenticated liveness probe — TOOLS.md's Configuration section),
 `POST /webhook/gitea` (authenticates by HMAC signature instead — §3.1), and,
 only when OAuth is configured, the RFC 9728
-`/.well-known/oauth-protected-resource[/mcp]` metadata routes (a client fetches
+`/.well-known/oauth-protected-resource` metadata routes, plus a second path
+derived from `HOMELAB_MCP_OAUTH_RESOURCE`'s path, e.g. `.../mcp` (a client fetches
 these to discover how to authenticate, so they cannot themselves require a
 credential). Everything else is gated: connect, all reads (§5.2), and every
-write (§5.3). Base credential is a **launch-time connection header** (resolved
-from `op` via `op run -- claude` on workstations, or a config token), present
-on every authorized machine; the write surface additionally carries the
-client-enforced approval prompt described in §6.2 for two of its tools. Never
-per-call, never in the transcript.
+write (§5.3). The credential is an OAuth access token issued by Authentik and
+sent as `Authorization: Bearer` (or, transitionally, the static token); the
+write surface additionally carries the client-enforced approval prompt of §6.2
+for two of its tools. Never per-call, never in the transcript.
 
-**OAuth 2.1 is an optional, additive second mechanism.** When the six
-`HOMELAB_MCP_OAUTH_*` variables are configured (see TOOLS.md's Configuration
-section for the full list and semantics), the server also accepts a validated
-OAuth access token as a bearer credential — it does not replace the static
-token above. A request is admitted if **either** the static token **or** a
-valid OAuth token validates; a caller presenting a credential in either header
-is checked against both mechanisms independently. When OAuth is not
-configured the server behaves exactly as described above, byte-for-byte.
-Design rationale and the Authentik-specific quirks (client-id-as-audience,
-issuer byte-exactness) live in
-[`mcp-oauth-design.md`](mcp-oauth-design.md).
+**OAuth 2.1 is the primary mechanism; the static token is transitional.**
+When the `HOMELAB_MCP_OAUTH_*` variables are configured (see TOOLS.md's
+Configuration section for the full list and semantics), the server validates
+Authentik-issued access tokens as bearer credentials, using the
+`oauth-resource-server` crate. The static token (`HOMELAB_MCP_TOKEN`, sent as
+`Authorization: Bearer` or `X-Homelab-Token`) remains accepted alongside it
+unless `HOMELAB_MCP_OAUTH_ACCEPT_STATIC_BEARER=false`. A request is admitted if **either** a valid OAuth
+token **or** the static token validates. The well-known metadata routes are
+served outside the auth layer. OAuth settings are read once at startup; the
+JWKS loads in the background, so the server starts when Authentik is down and
+OAuth requests are refused (401) until the keys have loaded. Design rationale
+and the Authentik-specific behaviour (client-id-as-audience, issuer
+byte-exactness) live in [`mcp-oauth-design.md`](mcp-oauth-design.md).
+
+**Break-glass.** The `hlctrl` CLI dispatches to nodes over SSH and never
+touches the MCP server, so it works when OAuth, Authentik or `hlctrl-mcp`
+itself is down. Authentik runs on alpha, the same host as `hlctrl-mcp`, so
+OAuth adds no cross-host failure mode: if alpha is down, both are down.
+
+**Accepted residual risk.** Any client holds a token that can call every
+write tool.
+
+- A leaked OAuth access token grants full control-plane write until it expires
+  or is revoked.
+- `requiresUserInteraction` (§6.2) is a vendor `_meta` flag honoured by Claude
+  Code; curl and custom clients ignore it.
+- There is no per-tool scope enforcement, by decision: every client is issued a
+  write-capable token, so the scopes would gate nothing.
+- Mitigations: a single operator, tailnet-only reachability, short-lived
+  access tokens (lifetime configured on the Authentik provider; not verified
+  here), and central revocation in Authentik.
 
 ### 6.2 Approval — client-enforced
 
@@ -408,7 +428,7 @@ treatments.
     shared key — can read it. The token is `read:package` only, so that
     reach is limited to reading the owner's images and packages; it cannot
     push.
-  - Approval is no longer server-enforced (§6.2): a caller holding the bearer
+  - Approval is not server-enforced (§6.2): a caller holding the bearer
     token can drive every write tool with no gate at all through a client, or
     a client version, that does not honour the approval flag.
 - A read-only docker-socket-proxy was considered for defense-in-depth and
@@ -558,7 +578,7 @@ Scoped to `homelab-ctrl`. (Dev-host/transport decisions live in the `devbox` doc
 | Compose dispatch | SSH-first: `docker compose --progress json -f <remote> <op>` over `SshRunner` | docker contexts + path-equivalence bind mounts (extra container config; reimplements what the deployer already does) |
 | Compose concurrency | two-level semaphores (global + per-node), always acquired global-then-node | single global cap (starves small-node runs); per-node only (no global bound) |
 | Compose dep ordering | forward graph for `up`/`restart`, reverse for `down`, no gating for `pull`/`rm`/`rmi` | no ordering (breaks start order); uniform direction (wrong for teardown) |
-| Approval mechanism | client-enforced, via per-tool `_meta["anthropic/requiresUserInteraction"]` on `homelab_compose_down` and `homelab_secret_set` | server-enforced single-use TOTP (closed reusable-code and offline-mint risks the client-enforced flag cannot; carrying that cost is reserved for if an exec-shaped tool is ever introduced) |
+| Approval mechanism | client-enforced, via per-tool `_meta["anthropic/requiresUserInteraction"]` on `homelab_compose_down` and `homelab_secret_set` | server-enforced single-use TOTP (would close the reusable-code and offline-mint risks the flag cannot, but costs a per-call operator code; reserved for if an exec-shaped tool is introduced) |
 | Read hardening | none (verbs fixed, no passthrough) | read-only socket proxy (blocks required write verbs) |
 | MCP write surface | `homelab_compose` w/ bounded `operation` enum (`up`/`start`/`stop`/`restart`), `down` split into its own tool | one tool covering all five ops (Claude Code's permission rules match tool names only, so `down` and `restart` could not carry different approval treatments in one tool); per-verb tools for everything (bloat); generic docker/compose passthrough (unsafe) |
 | `require_reason` policy | per-op, config-file-overridable, 4-level precedence (`policy.rs`) | a single hardcoded gate (under-gates `down`, over-gates `restart`) |

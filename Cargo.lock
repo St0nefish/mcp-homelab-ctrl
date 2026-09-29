@@ -1038,8 +1038,7 @@ dependencies = [
  "hlctrl-core",
  "hlctrl-test-harness",
  "hmac",
- "http",
- "jsonwebtoken",
+ "oauth-resource-server",
  "reqwest",
  "rmcp",
  "schemars",
@@ -1048,7 +1047,6 @@ dependencies = [
  "serde_yaml_ng",
  "serial_test",
  "sha2",
- "subtle",
  "tempfile",
  "tokio",
  "tracing",
@@ -1664,6 +1662,27 @@ checksum = "91df4bbde75afed763b708b7eee1e8e7651e02d97f6d5dd763e89367e957b23b"
 dependencies = [
  "hermit-abi",
  "libc",
+]
+
+[[package]]
+name = "oauth-resource-server"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "93d5d3345154b5a9b15f5cc60179d78e96050a27bc648794e64ed016fbc941d9"
+dependencies = [
+ "axum",
+ "base64",
+ "http",
+ "jsonwebtoken",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "subtle",
+ "thiserror",
+ "tokio",
+ "tower-layer",
+ "tower-service",
+ "tracing",
 ]
 
 [[package]]

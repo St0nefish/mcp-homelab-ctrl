@@ -22,18 +22,16 @@ serde_yaml_ng = { workspace = true }
 anyhow       = { workspace = true }
 tracing      = { workspace = true }
 tracing-subscriber = { workspace = true }
-subtle       = { workspace = true }
 hmac         = { workspace = true }
 sha2         = { workspace = true }
 hex          = { workspace = true }
 hlctrl-compose = { path = "../hlctrl-compose", version = "0.2.0", registry = "gitea" }
 chrono        = { workspace = true }
-http          = "1"
-# OAuth 2.1 resource-server support (src/oauth.rs): JWKS fetch over HTTP and
-# RS256 JWT verification. See the workspace Cargo.toml for why jsonwebtoken is
-# pinned to 9.x rather than 11.x.
-reqwest      = { workspace = true }
-jsonwebtoken = { workspace = true }
+# OAuth 2.1 resource-server support: JWT validation against a fetched JWKS,
+# the axum auth middleware and the RFC 9728 metadata routes. `env` loads the
+# HOMELAB_MCP_OAUTH_* variables (with `_FILE` support). The default
+# `rustls-tls` feature (webpki roots) is kept for the JWKS/discovery fetches.
+oauth-resource-server = { version = "0.1", features = ["axum", "env"] }
 
 [[test]]
 name = "integration"
@@ -41,6 +39,11 @@ path = "tests/integration/main.rs"
 
 [dev-dependencies]
 hlctrl-test-harness = { path = "../hlctrl-test-harness" }
+# `testing`: throwaway signing keys, token minting and a fake JWKS server for
+# the auth tests. The feature list repeats the normal dependency's for
+# readability; under resolver 2, dev-dependency features never reach a normal
+# (non-test) build.
+oauth-resource-server = { version = "0.1", features = ["axum", "env", "testing"] }
 reqwest    = { workspace = true, features = ["blocking"] }
 serde_json = { workspace = true }
 serial_test = "3"

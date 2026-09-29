@@ -1,8 +1,9 @@
 //! Unauthenticated liveness/version probe for `hlctrl-mcp`.
 //!
-//! Modelled on `oauth::metadata_router`: a free function returns a ready-made
-//! `axum::Router` that `main.rs` merges into `app` *outside*
-//! `apply_auth_layer`, alongside the webhook and RFC 9728 routes. A Docker
+//! Modelled on `oauth_resource_server::axum::metadata_router`: a free function
+//! returns a ready-made `axum::Router` that `main.rs` merges into `app`
+//! *outside* the auth layer (`assemble_router`), alongside the webhook and
+//! RFC 9728 routes. A Docker
 //! `HEALTHCHECK` or a Traefik probe needs something cheap to hit that does
 //! not require a bearer token or a live MCP session — this is that route.
 //!

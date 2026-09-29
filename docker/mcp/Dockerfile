@@ -1,7 +1,8 @@
 # hlctrl-mcp container image.
 #
 # Runtime environment variables:
-#   HOMELAB_MCP_TOKEN           Bearer token required on every request (unset → loopback-only, no auth)
+#   HOMELAB_MCP_TOKEN           Static bearer token (transitional; accepted alongside OAuth). With
+#                               neither this nor OAuth configured: loopback-only, no auth
 #   MCP_BIND                    Override bind address (default: 0.0.0.0:8080 if token set, else 127.0.0.1:8080)
 #   HL_DATA_REPO                Filesystem PATH to an existing homelab-admin working tree
 #                               (default: $HOME/homelab-admin).  NOT a URL: nothing in
@@ -18,31 +19,37 @@
 #   HOMELAB_MCP_OP_TIMEOUT_SECS Bound on one `op read` (default: 15)
 #   HL_DATA_WEBHOOK_SECRET      HMAC-SHA256 secret for Gitea push webhook (unset → webhook returns 503)
 #   HL_DATA_WEBHOOK_BRANCH      Branch that triggers git pull (default: master)
-#   HOMELAB_MCP_OAUTH_ISSUER            OAuth issuer identifier (optional; see below)
-#   HOMELAB_MCP_OAUTH_JWKS_URI          OAuth JWKS URI (optional; see below)
-#   HOMELAB_MCP_OAUTH_AUDIENCE          OAuth token audience / client ID (optional; see below)
-#   HOMELAB_MCP_OAUTH_RESOURCE          OAuth protected-resource identifier (optional; see below)
-#   HOMELAB_MCP_OAUTH_REQUIRED_SCOPE    OAuth scope required on every request (optional)
-#   HOMELAB_MCP_OAUTH_SCOPES_SUPPORTED  OAuth scopes advertised in metadata, whitespace-separated (optional)
+#   HOMELAB_MCP_OAUTH_ISSUER            OAuth issuer, byte-exact incl. trailing slash (see below)
+#   HOMELAB_MCP_OAUTH_JWKS_URI          OAuth JWKS URI (optional; discovered from the issuer)
+#   HOMELAB_MCP_OAUTH_AUDIENCE          OAuth token audience = Authentik client ID (see below)
+#   HOMELAB_MCP_OAUTH_RESOURCE          OAuth protected-resource identifier (see below)
+#   HOMELAB_MCP_OAUTH_REQUIRED_SCOPE    Scope required on every request (optional; default
+#                                       mcp:read)
+#   HOMELAB_MCP_OAUTH_SCOPES_SUPPORTED  Scopes advertised in metadata, whitespace-separated (optional)
 #   HLCTRL_MCP_GIT_SHA          Build-time git SHA (set via build-arg below), reported as `sha`
 #                               by the unauthenticated GET /healthz route (the "unknown"
 #                               default reports as null)
 #
-# Secret delivery: each of HOMELAB_MCP_TOKEN, HL_DATA_WEBHOOK_SECRET and
-# HOMELAB_MCP_OP_SERVICE_ACCOUNT_TOKEN also
-# accepts a `_FILE` variant naming a file to read the value from. Docker
+# File-based configuration: each of HOMELAB_MCP_TOKEN, HL_DATA_WEBHOOK_SECRET,
+# HOMELAB_MCP_OP_SERVICE_ACCOUNT_TOKEN and every HOMELAB_MCP_OAUTH_* variable
+# also accepts a `_FILE` variant naming a file to read the value from. Docker
 # Compose `secrets:` mount files under /run/secrets/
 # rather than setting env vars, so the _FILE form is what a compose deployment
 # should use. Values are trimmed (a secret file ends with a newline). Setting
-# both forms of one secret is an error and the container refuses to start.
+# both forms of one variable is an error and the container refuses to start.
 #
-# OAuth 2.1 resource-server support: the first four HOMELAB_MCP_OAUTH_* vars
-# above are all-or-nothing (set none to leave OAuth off, or all four; setting
-# only some fails the container at startup). It is additive to
-# HOMELAB_MCP_TOKEN, not a replacement — either credential admits a request.
-# None of the six accept a `_FILE` form: they are non-secret discovery
-# material, not credentials. Full semantics: docs/TOOLS.md's Configuration
-# section.
+# OAuth 2.1 resource-server support (oauth-resource-server crate): OAuth is on
+# when any of ISSUER, JWKS_URI, AUDIENCE, AUDIENCES or RESOURCE is set (or
+# HOMELAB_MCP_OAUTH_ENABLED=true), and then ISSUER, RESOURCE and AUDIENCE (or
+# AUDIENCES) are required (JWKS_URI is discovered from the issuer when unset;
+# anything missing fails the container at startup). HOMELAB_MCP_OAUTH_ENABLED=false
+# forces OAuth off. It is the primary mechanism; HOMELAB_MCP_TOKEN is a
+# transitional alternative — either credential admits a request, unless
+# HOMELAB_MCP_OAUTH_ACCEPT_STATIC_BEARER=false, which makes the static token
+# ignored. OAuth settings are read at startup (restart to
+# change). The JWKS loads in the background: the container starts when the
+# authorization server is down, and OAuth requests get 401 until the keys load.
+# Full semantics: docs/TOOLS.md's Configuration section.
 
 # --- Builder: compile workspace dependencies then source ---
 # Rust version is pinned to match rust-toolchain.toml exactly, so the compiler

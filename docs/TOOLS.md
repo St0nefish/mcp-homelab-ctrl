@@ -780,42 +780,68 @@ Environment variables read once at startup
 - **`HOMELAB_MCP_OP_TIMEOUT_SECS`** (default `15`) — wall-clock bound on one
   `op read` subprocess; a slower response is `secret_backend_timeout`.
 
-### OAuth (optional, additive)
+### OAuth
 
-The base-auth static bearer token (DESIGN.md §6.1) is always available. OAuth
-2.1 resource-server support is a second, independent bearer mechanism: a
-request is admitted if **either** the static token **or** a valid OAuth
-access token validates. It is off unless configured, and configuring it never
-disables the static token.
+OAuth 2.1 resource-server support is the primary bearer mechanism; the static
+bearer token (`HOMELAB_MCP_TOKEN`, DESIGN.md §6.1) is a transitional second
+mechanism. A request is admitted if **either** a valid OAuth access token
+**or** the static token validates. Token validation, JWKS handling, the RFC 9728
+metadata and the `WWW-Authenticate` challenges are provided by the
+[`oauth-resource-server`](https://crates.io/crates/oauth-resource-server) crate
+(0.1); this server supplies the configuration below and the static-token path.
 
-Six `HOMELAB_MCP_OAUTH_*` environment variables, read once at startup
-(`crates/hlctrl-mcp/src/oauth.rs`, `OAuthConfig::from_env`):
+`HOMELAB_MCP_OAUTH_*` environment variables, read once at startup. **Every one
+also accepts a `_FILE` form** (`HOMELAB_MCP_OAUTH_ISSUER_FILE`, and so on)
+naming a file to read the value from; setting both forms of one variable is a
+startup error. Values are trimmed.
 
 | variable | required | meaning |
 | --- | --- | --- |
 | `HOMELAB_MCP_OAUTH_ISSUER` | yes | Authorization server's issuer identifier. Compared byte-exactly against each token's `iss` claim — copy it from the AS's discovery document including any trailing slash. |
-| `HOMELAB_MCP_OAUTH_JWKS_URI` | yes | Where to fetch the signing keys (JWKS). Fetched lazily on first token and cached in memory. |
-| `HOMELAB_MCP_OAUTH_AUDIENCE` | yes | The value each token's `aud` claim must contain. This is the OAuth **client ID**, not this server's own resource URL: Authentik does not implement RFC 8707 resource indicators and hardcodes token audience to the client_id. `aud` may be a string or an array; a match on any element is accepted. |
+| `HOMELAB_MCP_OAUTH_JWKS_URI` | no | Where to fetch the signing keys (JWKS). When unset, discovered from the issuer. |
+| `HOMELAB_MCP_OAUTH_AUDIENCE` | yes (or `AUDIENCES`) | The value each token's `aud` claim must contain. This is the OAuth **client ID**, not this server's own resource URL: Authentik does not implement RFC 8707 resource indicators and sets a token's audience to the client ID (goauthentik/authentik#14545, #22070). Each server therefore gets a dedicated Authentik provider, so one server's tokens are not valid at another. `aud` may be a string or an array; a match on any element is accepted. |
 | `HOMELAB_MCP_OAUTH_RESOURCE` | yes | This resource server's canonical identifier, published verbatim as `resource` in the RFC 9728 metadata and used to derive the metadata URL advertised in `WWW-Authenticate`. |
-| `HOMELAB_MCP_OAUTH_REQUIRED_SCOPE` | no | Gates the whole `/mcp` endpoint on this scope. A structurally-valid token missing it is rejected (403, `insufficient_scope`). Does **not** provide per-tool granularity — that is an open decision, see `docs/mcp-oauth-design.md`. Unset means any validated token is accepted regardless of scope. |
-| `HOMELAB_MCP_OAUTH_SCOPES_SUPPORTED` | no | Whitespace-separated. Purely declarative in the metadata document's `scopes_supported`; enforcement is `HOMELAB_MCP_OAUTH_REQUIRED_SCOPE` alone. Defaults to `[HOMELAB_MCP_OAUTH_REQUIRED_SCOPE]` when that is set, else empty. |
+| `HOMELAB_MCP_OAUTH_REQUIRED_SCOPE` | no | The scope every token must carry; gates every authenticated route (all routes except `/healthz`, `/webhook/gitea` and the RFC 9728 metadata). A valid token missing it is rejected (403, `insufficient_scope`). A required scope is always in force: when neither this nor `REQUIRED_SCOPES` is set the server uses `mcp:read`. Does **not** provide per-tool granularity, by decision (DESIGN.md §6.1). |
+| `HOMELAB_MCP_OAUTH_SCOPES_SUPPORTED` | no | Whitespace-separated. Declarative only: advertised in the metadata document's `scopes_supported` and the 401 challenge. Defaults to the required scope. If set without the required scope the server still starts but logs a warning, and clients requesting exactly the advertised scopes get 403 `insufficient_scope`. |
+| `HOMELAB_MCP_OAUTH_ENABLED` | no | `true` forces OAuth on, `false` forces it off; unset infers it (below). |
+| `HOMELAB_MCP_OAUTH_ACCEPT_STATIC_BEARER` | no | Default `true`. `false` makes `HOMELAB_MCP_TOKEN` ignored: only OAuth access tokens are accepted. |
 
-- **All-or-nothing.** The four required variables must be set together:
-  `from_env` returns `Ok(None)` (OAuth off) when none are set, and an `Err`
-  naming the missing ones when only some are set, so a half-configured
-  deployment fails loudly at startup rather than silently running with OAuth
-  disabled.
-- **None of the six accept a `_FILE` indirection form**, unlike
-  `HOMELAB_MCP_TOKEN` / `HOMELAB_MCP_OP_SERVICE_ACCOUNT_TOKEN`. All six are
-  non-secret discovery material — `audience` is a client ID, not a client
-  secret — so there is nothing here Docker Compose `secrets:` needs to protect.
-- **RFC 9728 metadata** is served, unauthenticated, at
-  `/.well-known/oauth-protected-resource` and `.../mcp`, and only when OAuth
-  is configured. `resource` and `authorization_servers` echo
-  `HOMELAB_MCP_OAUTH_RESOURCE` and `HOMELAB_MCP_OAUTH_ISSUER` verbatim.
-  `OAuthValidator::new` warns (does not fail) at startup if the metadata path
-  derived from `HOMELAB_MCP_OAUTH_RESOURCE` doesn't match one of those two
-  served routes.
+Further settings of the `oauth-resource-server` crate are read under the same
+prefix with the crate's defaults: `REQUIRED_SCOPES`, `ALGORITHMS`,
+`LEEWAY_SECS` (default 60, capped at 300), `SCOPE_CLAIMS`, `PRINCIPAL_CLAIMS`,
+`REQUIRE_AT_JWT`, `ALLOW_UNSCOPED_TOKENS`, `ALLOW_INSECURE_HTTP`.
+
+`ISSUER`, `RESOURCE` and `JWKS_URI` must be `https` unless the host is loopback
+or `HOMELAB_MCP_OAUTH_ALLOW_INSECURE_HTTP=true`.
+
+- **Enablement is inferred.** OAuth is on when any of `ISSUER`, `JWKS_URI`,
+  `AUDIENCE`, `AUDIENCES` or `RESOURCE` is set. `ISSUER`, `RESOURCE` and
+  `AUDIENCE` or `AUDIENCES` are required. When on, anything missing or invalid stops
+  the server at startup, with every problem reported at once; it never
+  silently runs with OAuth off. With none set, OAuth is off and only the static
+  token applies. `HOMELAB_MCP_OAUTH_ENABLED=false` forces it off; `=true`
+  forces it on.
+- **Restart required.** OAuth settings are read once at startup.
+- **JWKS loads in the background.** The server starts even if the authorization
+  server is unreachable; until the signing keys have loaded, OAuth tokens are
+  refused (401). Keys are re-read hourly, and an unknown `kid` triggers at most
+  one refetch per minute. Validation is offline against the cached keys.
+- **Algorithms.** The default is the asymmetric set (RS256/384/512,
+  PS256/384/512, ES256/384, EdDSA), narrowable via `ALGORITHMS`; HMAC and
+  `none` are always refused.
+- **Static token alongside OAuth.** `HOMELAB_MCP_TOKEN` (or `_FILE`) is still
+  accepted, as `Authorization: Bearer <token>` or `X-Homelab-Token: <token>`,
+  unless `HOMELAB_MCP_OAUTH_ACCEPT_STATIC_BEARER=false`.
+- **RFC 9728 metadata** is served, outside the auth layer (no credential
+  required), at `/.well-known/oauth-protected-resource` and at a second path
+  derived from the path of `HOMELAB_MCP_OAUTH_RESOURCE`
+  (`/.well-known/oauth-protected-resource/mcp` for a resource ending in
+  `/mcp`). It is served only when OAuth is configured; otherwise both paths
+  answer 404. `resource` and `authorization_servers` echo
+  `HOMELAB_MCP_OAUTH_RESOURCE` and `HOMELAB_MCP_OAUTH_ISSUER`.
+- **`WWW-Authenticate`.** With OAuth on, every 401 and 403 carries a challenge
+  with `resource_metadata` and `scope` parameters. With OAuth off, a 401
+  carries none. Refusal bodies are empty.
 
 ### Health
 

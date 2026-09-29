@@ -1,12 +1,12 @@
 # MCP Authentication — OAuth via Authentik — Design
 
-**Status:** Deployed. The server validates Authentik tokens and serves RFC
-9728 metadata; OAuth is optional and off unless the `HOMELAB_MCP_OAUTH_*`
-variables are set, in which case it is accepted *alongside* the static bearer
-token of `DESIGN.md` §6.1 rather than replacing it. The Authentik provider
-`mcp-hlctrl` (pk 14) registers Claude Code's redirect (§4), and the four
-required variables are set on the server's compose file on alpha.
-Everything below is decided unless marked **Open**.
+**Status:** The server validates Authentik tokens and serves RFC 9728
+metadata using the `oauth-resource-server` crate. OAuth is the primary
+mechanism and is on when the `HOMELAB_MCP_OAUTH_*` variables are set; the
+static bearer token of `DESIGN.md` §6.1 is accepted alongside it as a
+transitional mechanism. The Authentik provider `mcp-hlctrl` (pk 14) registers
+Claude Code's redirect (§4). Configuration reference: `TOOLS.md`,
+Configuration section. Everything below is decided unless marked **Open**.
 **Related:** KB `sysadmin/nodes/charlie/services/authentik/authentik-mcp-oauth-provider.md`,
 [`file-management-design.md`](file-management-design.md).
 
@@ -16,25 +16,31 @@ Everything below is decided unless marked **Open**.
 
 hlctrl-mcp is an **OAuth 2.1 resource server** and Authentik is the authorization
 server. Authentik owns login, MFA, consent, and token issuance and refresh;
-hlctrl-mcp only validates the tokens it receives. The reference implementation is
-`mcp-md-wiki` (`src/oauth.rs`), which uses the same stack (rmcp, axum,
-`jsonwebtoken`).
+hlctrl-mcp only validates the tokens it receives, through the
+`oauth-resource-server` crate (also used by `mcp-md-wiki`).
 
-The OTP gate (`DESIGN.md` §6.2–6.3, `file-management-design.md` §7) is unchanged
-and sits on top of the authenticated session.
+Approval of dangerous tools is client-enforced (`DESIGN.md` §6.2,
+`file-management-design.md` §7); the server mints and checks no one-time codes.
+Break-glass and the accepted residual risk are in `DESIGN.md` §6.1.
 
 ## 2. Server
 
-- **Token validation:** RS256 only; signature checked against Authentik's JWKS,
-  fetched lazily and cached, failing closed when the fetch fails, with refetch on
-  an unknown `kid` throttled; `iss` compared byte-for-byte; `aud` equal to the
-  Authentik client ID (Authentik does not implement RFC 8707 resource
-  indicators); `exp` required; small clock-skew leeway.
+- **Token validation:** offline against Authentik's JWKS (Authentik signs
+  RS256), loaded in the background and re-read hourly, so the server starts
+  when Authentik is down and refuses OAuth tokens (401) until the keys have
+  loaded; refetch on an unknown `kid` is throttled; `iss` compared
+  byte-for-byte, trailing slash included; `aud` equal to the Authentik client ID
+  (Authentik does not implement RFC 8707 resource indicators, so each server
+  has a dedicated provider); `exp` required; small clock-skew leeway (crate
+  default 60 s). A required scope is always enforced.
 - **Discovery:** RFC 9728 protected-resource metadata at
-  `/.well-known/oauth-protected-resource` and
-  `/.well-known/oauth-protected-resource/mcp`. Every `401` carries
+  `/.well-known/oauth-protected-resource` and a second path derived from the
+  path of `HOMELAB_MCP_OAUTH_RESOURCE` (`/.well-known/oauth-protected-resource/mcp`
+  for a resource ending in `/mcp`). Every `401` and `403` carries
   `WWW-Authenticate` with a `resource_metadata` parameter.
-- **Configuration:** `issuer`, `jwks_uri`, `audience`, `resource`, and scopes.
+- **Configuration:** `issuer`, `jwks_uri`, `audience`, `resource`, and scopes,
+  from `HOMELAB_MCP_OAUTH_*` (each also accepting `_FILE`), read at startup;
+  changes need a restart.
 
 ## 3. Clients
 
@@ -104,9 +110,10 @@ documents.
 
 ## 5. Open decisions
 
-- **Static bearer token:** removal is intended once Claude Code authenticates by
-  OAuth. Whether it is kept for a transition period is open.
+- **Static bearer token:** transitional; it is removed once every client
+  authenticates by OAuth.
 - **Traefik forward-auth** (#52): whether any forward-auth layer remains in front
   of the server once it validates tokens itself.
-- **Per-tool scopes** (`mcp:read` / `mcp:write`): whether hlctrl-mcp enforces
-  them, or treats any valid token as full access and leaves gating to the OTP.
+
+Decided: hlctrl-mcp does not enforce per-tool scopes. Every client is issued a
+write-capable token, and any valid token is full access (`DESIGN.md` §6.1).

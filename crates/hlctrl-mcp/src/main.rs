@@ -1,15 +1,22 @@
 //! `hlctrl-mcp` — MCP server exposing the homelab-ctrl tool surface.
 //!
 //! # Auth (DESIGN §9)
-//! The token is read from `HOMELAB_MCP_TOKEN` at startup.
+//! Two independent credentials, either of which authenticates a request, both
+//! enforced by the `oauth-resource-server` crate's `AuthLayer`:
 //!
-//! * When **set**: the server binds `0.0.0.0` (or `MCP_BIND`) and requires the
-//!   token on every request via constant-time comparison.  Requests may carry
-//!   the token as `Authorization: Bearer <token>` **or** `X-Homelab-Token:
-//!   <token>`.
-//! * When **unset**: the server binds loopback (`127.0.0.1`) only and logs a
-//!   clear warning.  It does **not** hard-fail — local dev / read-only use is
-//!   permitted without a token.
+//! * a static token from `HOMELAB_MCP_TOKEN`, compared in constant time;
+//! * OAuth 2.1 access tokens (JWTs) validated against the authorization
+//!   server's JWKS, configured by `HOMELAB_MCP_OAUTH_*` (see
+//!   [`load_oauth_config`]).
+//!
+//! Requests may carry a credential as `Authorization: Bearer <token>` **or**
+//! `X-Homelab-Token: <token>`; every candidate is checked independently.
+//!
+//! * When **either is configured**: the server binds `0.0.0.0` (or `MCP_BIND`)
+//!   and requires a credential on every MCP request.
+//! * When **neither is**: the server binds loopback (`127.0.0.1`) only and logs
+//!   a clear error.  It does **not** hard-fail — local dev use is permitted
+//!   without a credential — but a non-loopback `MCP_BIND` is refused.
 //!
 //! # Approval
 //! Write tools are approved client-side, via the per-tool
@@ -21,29 +28,28 @@
 //! # Secret delivery
 //! Every secret this binary consumes accepts a `_FILE` variant naming a file to
 //! read the value from — `HOMELAB_MCP_TOKEN_FILE`,
-//! `HL_DATA_WEBHOOK_SECRET_FILE`.  Docker
-//! Compose `secrets:` mount files under `/run/secrets/` rather than setting
+//! `HOMELAB_MCP_OP_SERVICE_ACCOUNT_TOKEN_FILE`, `HL_DATA_WEBHOOK_SECRET_FILE`,
+//! and `<VAR>_FILE` for every `HOMELAB_MCP_OAUTH_*` variable (see
+//! [`load_oauth_config`]).  Docker Compose `secrets:` mount files under `/run/secrets/` rather than setting
 //! environment variables, so without this the secrets would have to travel as
-//! plaintext env or an `env_file` on the share.  See [`secret_from_env`].
+//! plaintext env or an `env_file` on the share.  See [`secret_from_env`] and
+//! [`oauth_config_from_lookup`].
 //! (`SSH_IDENTITY_FILE` needs no such variant — it is already a path.)
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
-use axum::{Router, extract::Request, http::StatusCode, middleware, response::Response};
+use axum::{Router, http::HeaderName};
+use oauth_resource_server::axum::{AuthLayer, CredentialSource, metadata_router, require_auth};
+use oauth_resource_server::{
+    ConfigError, OAuthValidator, ResolvedOAuthConfig, StaticTokenDecision, static_token_policy,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
-// The production constant-time comparison moved into `oauth::authenticate`,
-// which checks every credential candidate rather than only the first header
-// present. The tests below still exercise `ct_eq` directly to pin the
-// empty-token bypass this server filters out.
-#[cfg(test)]
-use subtle::ConstantTimeEq;
-use tracing::{debug, error, info, warn};
+use tracing::{error, info, warn};
 
 mod health;
-mod oauth;
 mod policy;
 mod webhook;
 
@@ -832,7 +838,7 @@ struct ChangelogAddParams_ {
 /// Code v2.1.199 or later; older clients ignore it and apply their standard
 /// permission flow, which the server cannot detect or enforce.
 ///
-/// This replaced the server-side OTP gate, so it is the only thing keeping a
+/// There is no server-side approval gate, so this is the only thing keeping a
 /// human in the loop on the operations that carry it. See
 /// `docs/decisions/service-account-secrets-and-client-approval.md` §3.
 fn requires_user_interaction() -> rmcp::model::Meta {
@@ -2299,102 +2305,166 @@ fn file_selector(
 }
 
 // ---------------------------------------------------------------------------
-// Auth middleware factory
+// Auth
 // ---------------------------------------------------------------------------
 
-/// Apply the bearer-token auth middleware to `inner`, returning a guarded `Router`.
+/// Prefix of the OAuth resource-server variables, read by the
+/// `oauth-resource-server` crate's `env` loader as `<PREFIX><FIELD>` (and
+/// `<PREFIX><FIELD>_FILE`): `HOMELAB_MCP_OAUTH_ISSUER`, `_JWKS_URI`,
+/// `_AUDIENCE`, `_RESOURCE`, `_REQUIRED_SCOPE`, `_SCOPES_SUPPORTED`, and the
+/// crate's other settings.
+const OAUTH_ENV_PREFIX: &str = "HOMELAB_MCP_OAUTH_";
+
+/// The scope every OAuth access token must carry when the operator names none
+/// (`HOMELAB_MCP_OAUTH_REQUIRED_SCOPE` and `HOMELAB_MCP_OAUTH_REQUIRED_SCOPES`
+/// both unset). `mcp:read` is a scope the documented Claude Code client
+/// requests (`openid profile offline_access mcp:read mcp:write`). It gates the
+/// whole MCP endpoint: there is no per-tool scope enforcement.
 ///
-/// When `token` is `Some`, every request must present it via
-/// `Authorization: Bearer <token>` or `X-Homelab-Token: <token>` using a
-/// constant-time comparison.  When `token` is `None`, all requests are allowed
-/// (local / dev mode).
+/// The crate refuses an OAuth config with no required scope (unless told
+/// otherwise), because a required scope is what tells an access token from an
+/// OIDC ID token minted for the same client.
+const DEFAULT_OAUTH_REQUIRED_SCOPE: &str = "mcp:read";
+
+/// The static-token header accepted alongside `Authorization: Bearer`.
+const HOMELAB_TOKEN_HEADER: &str = "x-homelab-token";
+
+/// Load the OAuth resource-server config from `HOMELAB_MCP_OAUTH_*`.
 ///
-/// Extracted from `main()` so the auth policy can be tested in-process with a
-/// minimal dummy router, without requiring a live server binary.
-fn apply_auth_layer(
-    inner: Router,
+/// `Ok(None)` when OAuth is off: `HOMELAB_MCP_OAUTH_ENABLED=false`, or that and
+/// every identifying variable (`ISSUER`, `JWKS_URI`, `AUDIENCE`, `AUDIENCES`,
+/// `RESOURCE`) unset. Any of those set turns OAuth on, so a partial set fails
+/// closed with an error naming what is missing rather than starting without it.
+fn load_oauth_config() -> Result<Option<ResolvedOAuthConfig>, ConfigError> {
+    oauth_config_from_lookup(
+        |var| std::env::var(var).ok(),
+        |path| std::fs::read_to_string(path),
+    )
+}
+
+/// [`load_oauth_config`] with the variable lookup and file reader injected, so
+/// tests need not mutate the process environment. Applies
+/// [`DEFAULT_OAUTH_REQUIRED_SCOPE`] only when neither `REQUIRED_SCOPE` nor
+/// `REQUIRED_SCOPES` is set.
+fn oauth_config_from_lookup<L, R>(
+    lookup: L,
+    read_file: R,
+) -> Result<Option<ResolvedOAuthConfig>, ConfigError>
+where
+    L: Fn(&str) -> Option<String>,
+    R: Fn(&str) -> std::io::Result<String>,
+{
+    let Some(mut loaded) = oauth_resource_server::env::unresolved_oauth_config_from_lookup(
+        OAUTH_ENV_PREFIX,
+        lookup,
+        read_file,
+    ) else {
+        return Ok(None);
+    };
+    let cfg = &mut loaded.config;
+    if cfg.required_scope.is_none() && cfg.required_scopes.is_empty() {
+        cfg.required_scope = Some(DEFAULT_OAUTH_REQUIRED_SCOPE.to_string());
+    }
+    loaded.resolve()
+}
+
+/// Decide which static token the auth layer holds, and say so at startup.
+///
+/// The decision is `oauth_resource_server::static_token_policy`'s. It is asked
+/// with `allow_unauthenticated: true` because this server has always started
+/// with nothing configured — for local development, bound to loopback only;
+/// `main` refuses a non-loopback `MCP_BIND` in that case. An empty token counts
+/// as unset (the MC-5 guarantee), so it can never match an empty credential.
+fn static_token_decision(
     token: Option<String>,
-    oauth: Option<Arc<oauth::OAuthValidator>>,
-) -> Router {
-    let auth_layer = middleware::from_fn(move |mut req: Request, next: middleware::Next| {
-        let token = token.clone();
-        let oauth = oauth.clone();
-        async move {
-            if token.is_none() && oauth.is_none() {
-                // No mechanism configured — allow all (local dev mode).
-                return next.run(req).await;
-            }
+    oauth: Option<&ResolvedOAuthConfig>,
+) -> anyhow::Result<StaticTokenDecision> {
+    let decision = static_token_policy(token, oauth, true)
+        .context("failed to decide the static-token policy")?;
+    match &decision {
+        StaticTokenDecision::StaticAndOAuth(_) => info!(
+            "auth: HOMELAB_MCP_TOKEN and OAuth access tokens (HOMELAB_MCP_OAUTH_*) are both \
+             accepted"
+        ),
+        StaticTokenDecision::StaticOnly(_) => info!(
+            "auth: only the static HOMELAB_MCP_TOKEN protects the MCP endpoint; OAuth \
+             (HOMELAB_MCP_OAUTH_*) is not configured"
+        ),
+        StaticTokenDecision::OAuthOnly => info!(
+            "auth: HOMELAB_MCP_TOKEN is not set — OAuth access tokens are the only accepted \
+             credential"
+        ),
+        StaticTokenDecision::StaticIgnored => warn!(
+            "auth: HOMELAB_MCP_TOKEN is set but HOMELAB_MCP_OAUTH_ACCEPT_STATIC_BEARER is \
+             false — the static token is IGNORED; only OAuth access tokens are accepted"
+        ),
+        StaticTokenDecision::Unauthenticated => error!(
+            "neither HOMELAB_MCP_TOKEN nor OAuth is configured — auth is DISABLED. \
+             Binding to loopback (127.0.0.1) only. \
+             Set HOMELAB_MCP_TOKEN (or HOMELAB_MCP_TOKEN_FILE), or configure \
+             HOMELAB_MCP_OAUTH_*, for any non-local deployment."
+        ),
+        // `StaticTokenDecision` is `#[non_exhaustive]`. A future variant still
+        // builds exactly the layer the policy chose; it just has no startup
+        // line of its own until one is written.
+        _ => {}
+    }
+    Ok(decision)
+}
 
-            // Both headers are collected as *independent* candidates, owned so
-            // the header borrows end before `req` is mutated below. Issue #52:
-            // reading `Authorization` first and only falling back when it is
-            // absent means a foreign JWT there masks a perfectly valid
-            // `X-Homelab-Token`, which is exactly the layered-proxy
-            // arrangement this server has to survive.
-            let candidates: Vec<String> = [
-                req.headers()
-                    .get("authorization")
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|v| v.strip_prefix("Bearer ")),
-                req.headers()
-                    .get("x-homelab-token")
-                    .and_then(|v| v.to_str().ok()),
-            ]
-            .into_iter()
-            .flatten()
-            .map(str::to_owned)
-            .collect();
+/// Build the auth layer a [`static_token_decision`] calls for.
+///
+/// Credentials are read from `Authorization: Bearer <token>` and
+/// `X-Homelab-Token: <token>`, each checked independently, so a foreign JWT in
+/// `Authorization` (a layered proxy) cannot mask a valid `X-Homelab-Token`.
+/// `static_challenge(None)`: with OAuth off, a 401 carries no
+/// `WWW-Authenticate`, as it always has; with OAuth on, every 401/403 carries
+/// the validator's challenge with its `resource_metadata` URL.
+fn build_auth_layer(
+    decision: StaticTokenDecision,
+    oauth: Option<Arc<OAuthValidator>>,
+) -> anyhow::Result<AuthLayer> {
+    AuthLayer::builder()
+        .optional_oauth(oauth)
+        .sources([
+            CredentialSource::authorization_bearer(),
+            CredentialSource::Raw(HeaderName::from_static(HOMELAB_TOKEN_HEADER)),
+        ])
+        .static_challenge(None)
+        .build_with_decision(decision)
+        .context("failed to build the MCP auth layer")
+}
 
-            match oauth::authenticate(
-                candidates.iter().map(String::as_str),
-                token.as_deref(),
-                oauth.as_deref(),
-            )
-            .await
-            {
-                Ok(oauth::Credential::OAuth(authorized)) => {
-                    // Who the token belongs to, at debug: an OAuth deployment
-                    // has a real identity per call, which the static token
-                    // never had, and it is what makes an audit trail possible.
-                    debug!(
-                        subject = ?authorized.subject,
-                        scopes = ?authorized.scopes,
-                        "request authorized via OAuth"
-                    );
-                    req.extensions_mut().insert(authorized);
-                    next.run(req).await
-                }
-                Ok(oauth::Credential::StaticToken) => next.run(req).await,
-                Err(rejection) => {
-                    let (status, body, challenge) = match rejection {
-                        oauth::TokenRejection::InsufficientScope => (
-                            StatusCode::FORBIDDEN,
-                            r#"{"error":"insufficient_scope","message":"token lacks the required scope"}"#,
-                            oauth.as_ref().map(|v| v.insufficient_scope_challenge()),
-                        ),
-                        oauth::TokenRejection::Invalid(_) => (
-                            StatusCode::UNAUTHORIZED,
-                            r#"{"error":"unauthorized","message":"missing or invalid token"}"#,
-                            oauth.as_ref().map(|v| v.invalid_token_challenge()),
-                        ),
-                    };
-                    let mut builder = Response::builder().status(status);
-                    if let Some(challenge) = challenge {
-                        builder = builder.header("WWW-Authenticate", challenge);
-                    }
-                    builder
-                        .body(axum::body::Body::from(body))
-                        .unwrap_or_else(|_| {
-                            Response::builder()
-                                .status(status)
-                                .body(axum::body::Body::empty())
-                                .unwrap()
-                        })
-                }
-            }
-        }
-    });
-    inner.layer(auth_layer)
+/// Guard every route (and the fallback) of `inner` with `auth`.
+///
+/// `Router::layer`, not `route_layer`: the MCP service is mounted as the
+/// router's fallback, which `route_layer` would leave unguarded.
+fn apply_auth_layer(inner: Router, auth: AuthLayer) -> Router {
+    inner.layer(axum::middleware::from_fn_with_state(auth, require_auth))
+}
+
+/// Assemble the served app: `protected` behind `auth`, and `unauthenticated`
+/// (the `/healthz` probe, the HMAC-authenticated `/webhook/gitea`) plus the
+/// RFC 9728 protected-resource metadata merged OUTSIDE it — a client
+/// discovers the authorization server from that metadata, so it must be
+/// reachable without a token.
+fn assemble_router(protected: Router, unauthenticated: Router, auth: AuthLayer) -> Router {
+    let oauth = auth.oauth().cloned();
+    metadata_router(oauth)
+        .merge(unauthenticated)
+        .merge(apply_auth_layer(protected, auth))
+}
+
+/// The `/webhook/gitea` route, authenticated by its own HMAC-SHA256 signature
+/// rather than the auth layer. A 64 KiB body limit is applied to this route
+/// only; Gitea push payloads are well under that ceiling and this prevents an
+/// unauthenticated caller from forcing the server to buffer up to axum's
+/// default 2 MiB before the signature is checked.
+fn webhook_router(state: webhook::WebhookState) -> Router {
+    Router::new()
+        .route("/webhook/gitea", axum::routing::post(webhook::handle))
+        .layer(axum::extract::DefaultBodyLimit::max(64 * 1024))
+        .with_state(state)
 }
 
 // ---------------------------------------------------------------------------
@@ -2453,7 +2523,10 @@ async fn main() -> anyhow::Result<()> {
         .with_env_filter(
             tracing_subscriber::EnvFilter::from_default_env()
                 .add_directive("hlctrl_mcp=info".parse().unwrap())
-                .add_directive("rmcp=warn".parse().unwrap()),
+                .add_directive("rmcp=warn".parse().unwrap())
+                // Auth outcomes (key loads, refusals) are logged by the
+                // crate, not this one; keep them visible by default.
+                .add_directive("oauth_resource_server=info".parse().unwrap()),
         )
         .init();
 
@@ -2469,20 +2542,33 @@ async fn main() -> anyhow::Result<()> {
     // an empty token.  `secret_from_env` filters empty values on both the env
     // and the `_FILE` path, so the MC-5 guarantee holds for either form.
     let token = secret_from_env("HOMELAB_MCP_TOKEN")?;
-    // OAuth is the second, independent way to authenticate a caller. It is
-    // optional: with nothing configured the server behaves exactly as it did
-    // when the static token was the only mechanism.
-    let oauth_validator = oauth::OAuthConfig::from_env()
-        .context("failed to load OAuth configuration from environment")?
-        .map(|cfg| Arc::new(oauth::OAuthValidator::new(cfg)));
-    if token.is_none() && oauth_validator.is_none() {
-        error!(
-            "neither HOMELAB_MCP_TOKEN nor OAuth is configured — auth is DISABLED. \
-             Binding to loopback (127.0.0.1) only. \
-             Set HOMELAB_MCP_TOKEN (or HOMELAB_MCP_TOKEN_FILE), or configure \
-             HOMELAB_MCP_OAUTH_*, for any non-local deployment."
-        );
-    }
+    // OAuth access tokens are the primary way to authenticate a caller; the
+    // static token is a transitional credential, accepted alongside OAuth
+    // unless HOMELAB_MCP_OAUTH_ACCEPT_STATIC_BEARER=false. With OAuth
+    // unconfigured, the static token alone protects the endpoint.
+    let oauth_config = load_oauth_config()
+        .context("failed to load OAuth configuration from environment (HOMELAB_MCP_OAUTH_*)")?;
+    let oauth_validator = match &oauth_config {
+        Some(resolved) => {
+            let validator = Arc::new(
+                OAuthValidator::new(resolved).context("failed to build the OAuth validator")?,
+            );
+            // Warm the JWKS cache now (one clear log line on failure) and keep
+            // it fresh; startup does not wait on the authorization server.
+            validator.spawn_background_refresh();
+            info!(
+                issuer = %resolved.issuer,
+                resource = %resolved.resource,
+                required_scopes = ?resolved.required_scopes,
+                "OAuth resource-server validation enabled"
+            );
+            Some(validator)
+        }
+        None => None,
+    };
+    let decision = static_token_decision(token, oauth_config.as_ref())?;
+    let auth = build_auth_layer(decision, oauth_validator)?;
+    let auth_configured = !auth.allows_unauthenticated();
 
     // Bind address: MCP_BIND overrides, otherwise §9 loopback/any logic.
     //
@@ -2499,7 +2585,7 @@ async fn main() -> anyhow::Result<()> {
             // loopback address, and was fragile against future address
             // formats.  Parse the bind address as a `SocketAddr` and use
             // `IpAddr::is_loopback()` for an authoritative check.
-            if token.is_none() && oauth_validator.is_none() {
+            if !auth_configured {
                 let is_loopback = addr
                     .parse::<std::net::SocketAddr>()
                     .map(|sa| sa.ip().is_loopback())
@@ -2516,7 +2602,7 @@ async fn main() -> anyhow::Result<()> {
             addr
         }
         Err(_) => {
-            if token.is_some() || oauth_validator.is_some() {
+            if auth_configured {
                 "0.0.0.0:8080".to_string()
             } else {
                 "127.0.0.1:8080".to_string()
@@ -2604,36 +2690,20 @@ async fn main() -> anyhow::Result<()> {
         StreamableHttpServerConfig::default().disable_allowed_hosts(),
     );
 
-    // Auth middleware: constant-time comparison; accepts Authorization: Bearer
-    // <token> or X-Homelab-Token: <token>.  When no token is configured, all
-    // requests are allowed (local dev mode, already warned above).
-    // Delegate to `apply_auth_layer` so the auth policy can be tested in-process.
-
-    // The webhook route is exempt from the bearer auth_layer — Gitea
-    // authenticates via HMAC-SHA256 signature instead.  Mount it on a
-    // separate router and merge into the app so it bypasses auth_layer.
-    // A 64 KiB body limit is applied to the webhook route only; Gitea push
-    // payloads are well under that ceiling and this prevents an unauthenticated
-    // caller from forcing the server to buffer up to axum's default 2 MiB
-    // before the HMAC signature is checked.
-    let mcp_router = apply_auth_layer(
-        Router::new().fallback_service(http_service),
-        token,
-        oauth_validator.clone(),
-    );
-    let webhook_router = Router::new()
-        .route("/webhook/gitea", axum::routing::post(webhook::handle))
-        .layer(axum::extract::DefaultBodyLimit::max(64 * 1024))
-        .with_state(webhook_state);
+    // The MCP service sits behind the auth layer (static token and/or OAuth,
+    // from `Authorization: Bearer` or `X-Homelab-Token`; a pass-through only
+    // when nothing is configured — local dev mode, already logged above).
+    //
+    // The webhook route is exempt from the auth layer — Gitea authenticates
+    // via HMAC-SHA256 signature instead.
     // /healthz is the liveness probe for Docker and Traefik, which carry no
     // credential, so it must be reachable *without* a token.
-    let health_router = health::router(health_state);
-    let mut app = health_router.merge(webhook_router).merge(mcp_router);
-    // RFC 9728 protected-resource metadata is how a client discovers the
-    // authorization server, so it must be reachable *without* a token.
-    if let Some(validator) = oauth_validator {
-        app = oauth::metadata_router(validator).merge(app);
-    }
+    let unauthenticated = health::router(health_state).merge(webhook_router(webhook_state));
+    let app = assemble_router(
+        Router::new().fallback_service(http_service),
+        unauthenticated,
+        auth,
+    );
 
     // Bind and serve.
     let listener = tokio::net::TcpListener::bind(&bind_addr)
@@ -2875,47 +2945,49 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // §5.5 bearer-token 401 matrix
+    // Auth layer — static token, OAuth, and what sits outside the layer
     //
-    // Spins up a minimal axum router (no MCP stack) wrapped with `apply_auth_layer`
-    // on an ephemeral loopback port to test the auth middleware in-process.
-    //
-    // The test router has a single GET /probe route that returns 200 "ok" when
-    // reached.  Approval is not in scope here — auth token enforcement is
-    // validated independently of it.
-    //
-    // Non-vacuous per case:
-    //  - no_token_is_401: removing the `Some(expected)` branch (treating None as
-    //    "require token") is the wrong direction; removing the reject arm would
-    //    make missing-token requests succeed — this test would then fail because
-    //    the status would be 200 instead of 401.
-    //  - wrong_token_is_401: changing `ct_eq` to always return true would pass
-    //    any token — this test would then fail because it expects 401 for the
-    //    wrong token.
-    //  - correct_token_is_200: removing the "allowed" arm would block valid
-    //    tokens — this test would then fail because it expects 200.
+    // Each test serves the real `build_auth_layer` output (through
+    // `apply_auth_layer` or `assemble_router`, as `main` does) on an
+    // ephemeral loopback port, with a GET /probe route standing in for the
+    // MCP service, and drives it over HTTP.
     // -----------------------------------------------------------------------
-    #[tokio::test]
-    async fn bearer_token_401_matrix() {
-        use std::net::TcpListener;
 
-        const TOKEN: &str = "test-secret-token";
+    use oauth_resource_server::testing as oauth_testing;
 
-        // Build a minimal probe router and wrap it with the auth layer.
-        let probe_router = Router::new().route(
+    const TOKEN: &str = "test-secret-token";
+
+    /// The fixture's protected-resource metadata URL, which every OAuth
+    /// 401/403 must advertise.
+    const FIXTURE_METADATA_URL: &str =
+        "https://kb.example.test/.well-known/oauth-protected-resource/mcp";
+
+    fn probe_router() -> Router {
+        Router::new().route(
             "/probe",
-            axum::routing::get(|| async { (StatusCode::OK, "ok") }),
-        );
-        let app = apply_auth_layer(probe_router, Some(TOKEN.to_string()), None);
+            axum::routing::get(|| async { (axum::http::StatusCode::OK, "ok") }),
+        )
+    }
 
-        // Bind an ephemeral port on loopback.
-        let std_listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
-        std_listener.set_nonblocking(true).expect("set_nonblocking");
-        let addr = std_listener.local_addr().expect("local_addr");
-        let listener =
-            tokio::net::TcpListener::from_std(std_listener).expect("convert to tokio listener");
+    /// The layer `main` builds for this static token and OAuth config.
+    fn test_auth(token: Option<&str>, oauth: Option<ResolvedOAuthConfig>) -> AuthLayer {
+        let decision = static_token_decision(token.map(str::to_string), oauth.as_ref())
+            .expect("static-token decision");
+        let validator = oauth.map(|cfg| Arc::new(OAuthValidator::new(&cfg).expect("validator")));
+        build_auth_layer(decision, validator).expect("auth layer")
+    }
 
-        // Spawn the server in the background; it shuts down when `tx` is dropped.
+    /// A server that shuts down when dropped.
+    struct TestServer {
+        base: String,
+        _shutdown: tokio::sync::oneshot::Sender<()>,
+    }
+
+    async fn serve(app: Router) -> TestServer {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind ephemeral port");
+        let addr = listener.local_addr().expect("local_addr");
         let (tx, rx) = tokio::sync::oneshot::channel::<()>();
         tokio::spawn(async move {
             axum::serve(listener, app)
@@ -2925,122 +2997,115 @@ mod tests {
                 .await
                 .ok();
         });
-
-        let base = format!("http://{addr}");
-        let client = reqwest::Client::new();
-
-        // ── Case 1: no Authorization header → 401
-        let resp = client
-            .get(format!("{base}/probe"))
-            .send()
-            .await
-            .expect("request with no auth failed");
-        assert_eq!(
-            resp.status(),
-            reqwest::StatusCode::UNAUTHORIZED,
-            "no Authorization header must return 401"
-        );
-
-        // ── Case 2: wrong token → 401
-        let resp = client
-            .get(format!("{base}/probe"))
-            .header("Authorization", "Bearer wrong-token")
-            .send()
-            .await
-            .expect("request with wrong token failed");
-        assert_eq!(
-            resp.status(),
-            reqwest::StatusCode::UNAUTHORIZED,
-            "wrong bearer token must return 401"
-        );
-
-        // ── Case 3: correct token → 200 (reaches the handler)
-        let resp = client
-            .get(format!("{base}/probe"))
-            .header("Authorization", format!("Bearer {TOKEN}"))
-            .send()
-            .await
-            .expect("request with correct token failed");
-        assert_eq!(
-            resp.status(),
-            reqwest::StatusCode::OK,
-            "correct bearer token must reach the handler (200)"
-        );
-
-        // ── Case 4: X-Homelab-Token header (alternate accepted form) → 200
-        let resp = client
-            .get(format!("{base}/probe"))
-            .header("X-Homelab-Token", TOKEN)
-            .send()
-            .await
-            .expect("request with X-Homelab-Token failed");
-        assert_eq!(
-            resp.status(),
-            reqwest::StatusCode::OK,
-            "correct X-Homelab-Token must reach the handler (200)"
-        );
-
-        // Shut down the test server.
-        let _ = tx.send(());
+        TestServer {
+            base: format!("http://{addr}"),
+            _shutdown: tx,
+        }
     }
 
-    // -----------------------------------------------------------------------
-    // /healthz is unauthenticated while a sibling route stays gated.
-    //
-    // Merges health::router alongside an apply_auth_layer-wrapped probe route,
-    // as main() does. Covers: GET /healthz 200 with no token (would 401 if the
-    // route were placed under the auth layer), the gated sibling still 401s,
-    // and POST /healthz is 405.
-    // -----------------------------------------------------------------------
-    #[tokio::test]
-    async fn healthz_is_unauthenticated_while_sibling_route_is_gated() {
-        use std::net::TcpListener;
+    async fn get(server: &TestServer, path: &str, headers: &[(&str, &str)]) -> reqwest::Response {
+        let mut req = reqwest::Client::new().get(format!("{}{path}", server.base));
+        for (name, value) in headers {
+            req = req.header(*name, *value);
+        }
+        req.send().await.expect("request failed")
+    }
 
-        const TOKEN: &str = "test-secret-token";
+    fn www_authenticate(resp: &reqwest::Response) -> Option<String> {
+        resp.headers()
+            .get(reqwest::header::WWW_AUTHENTICATE)
+            .map(|v| v.to_str().expect("ASCII challenge").to_string())
+    }
 
-        let dir = tempfile::tempdir().expect("tempdir");
-        std::fs::create_dir(dir.path().join(".git")).expect("mkdir .git");
+    fn unauthenticated_routes(data_root: &std::path::Path) -> Router {
         let health_state = Arc::new(health::HealthState::new(
-            dir.path().to_path_buf(),
+            data_root.to_path_buf(),
             true,
             Some("abc1234".to_string()),
         ));
-
-        let probe_router = apply_auth_layer(
-            Router::new().route(
-                "/probe",
-                axum::routing::get(|| async { (StatusCode::OK, "ok") }),
-            ),
-            Some(TOKEN.to_string()),
+        let webhook_state = webhook::WebhookState::new(
             None,
+            data_root.to_path_buf(),
+            "master".to_string(),
+            Arc::new(tokio::sync::RwLock::new(())),
         );
-        let app = health::router(health_state).merge(probe_router);
+        health::router(health_state).merge(webhook_router(webhook_state))
+    }
 
-        let std_listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
-        std_listener.set_nonblocking(true).expect("set_nonblocking");
-        let addr = std_listener.local_addr().expect("local_addr");
-        let listener =
-            tokio::net::TcpListener::from_std(std_listener).expect("convert to tokio listener");
+    // Static token only (OAuth off). Non-vacuous per case: a layer that let a
+    // missing or wrong credential through fails cases 1/2/6; one that dropped
+    // a source fails 3/4; one that read only the first header present (the
+    // issue #52 regression) fails 5.
+    #[tokio::test]
+    async fn bearer_token_401_matrix() {
+        let server = serve(apply_auth_layer(
+            probe_router(),
+            test_auth(Some(TOKEN), None),
+        ))
+        .await;
 
-        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-        tokio::spawn(async move {
-            axum::serve(listener, app)
-                .with_graceful_shutdown(async move {
-                    let _ = rx.await;
-                })
-                .await
-                .ok();
-        });
+        // ── Case 1: no credential → 401, and no challenge: with OAuth off the
+        //    layer is built with `static_challenge(None)`.
+        let resp = get(&server, "/probe", &[]).await;
+        assert_eq!(resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+        assert_eq!(www_authenticate(&resp), None);
 
-        let base = format!("http://{addr}");
+        // ── Case 2: wrong bearer token → 401.
+        let resp = get(
+            &server,
+            "/probe",
+            &[("Authorization", "Bearer wrong-token")],
+        )
+        .await;
+        assert_eq!(resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        // ── Case 3: correct bearer token → 200.
+        let bearer = format!("Bearer {TOKEN}");
+        let resp = get(&server, "/probe", &[("Authorization", &bearer)]).await;
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+
+        // ── Case 4: X-Homelab-Token (alternate accepted form) → 200.
+        let resp = get(&server, "/probe", &[("X-Homelab-Token", TOKEN)]).await;
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+
+        // ── Case 5: a foreign credential in Authorization must not mask a valid
+        //    X-Homelab-Token (layered-proxy arrangement, issue #52).
+        let resp = get(
+            &server,
+            "/probe",
+            &[
+                ("Authorization", "Bearer some-proxy-jwt"),
+                ("X-Homelab-Token", TOKEN),
+            ],
+        )
+        .await;
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+
+        // ── Case 6: wrong X-Homelab-Token, or the token under a non-Bearer
+        //    scheme → 401.
+        let resp = get(&server, "/probe", &[("X-Homelab-Token", "wrong-token")]).await;
+        assert_eq!(resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+        let basic = format!("Basic {TOKEN}");
+        let resp = get(&server, "/probe", &[("Authorization", &basic)]).await;
+        assert_eq!(resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+    }
+
+    // /healthz and /webhook/gitea are outside the auth layer while the
+    // protected route stays gated — assembled exactly as `main` does.
+    #[tokio::test]
+    async fn healthz_is_unauthenticated_while_sibling_route_is_gated() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir(dir.path().join(".git")).expect("mkdir .git");
+        let app = assemble_router(
+            probe_router(),
+            unauthenticated_routes(dir.path()),
+            test_auth(Some(TOKEN), None),
+        );
+        let server = serve(app).await;
         let client = reqwest::Client::new();
 
         // ── GET /healthz with no token → 200, expected shape.
-        let resp = client
-            .get(format!("{base}/healthz"))
-            .send()
-            .await
-            .expect("GET /healthz failed");
+        let resp = get(&server, "/healthz", &[]).await;
         assert_eq!(
             resp.status(),
             reqwest::StatusCode::OK,
@@ -3065,84 +3130,559 @@ mod tests {
 
         // ── A wrong token on /healthz is ignored, not rejected: the route sits
         //    outside the auth layer entirely.
-        let resp = client
-            .get(format!("{base}/healthz"))
-            .bearer_auth("wrong-token")
-            .send()
-            .await
-            .expect("GET /healthz with wrong token failed");
+        let resp = get(
+            &server,
+            "/healthz",
+            &[("Authorization", "Bearer wrong-token")],
+        )
+        .await;
         assert_eq!(resp.status(), reqwest::StatusCode::OK);
 
-        // ── The sibling gated route still requires a token → 401.
+        // ── /webhook/gitea is reached without a token: with no webhook secret
+        //    configured it answers 503 itself, never the auth layer's 401.
         let resp = client
-            .get(format!("{base}/probe"))
+            .post(format!("{}/webhook/gitea", server.base))
+            .body("{}")
             .send()
             .await
-            .expect("GET /probe failed");
+            .expect("POST /webhook/gitea failed");
+        assert_eq!(resp.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+
+        // ── The gated sibling still requires a token → 401.
+        let resp = get(&server, "/probe", &[]).await;
         assert_eq!(
             resp.status(),
             reqwest::StatusCode::UNAUTHORIZED,
-            "merging in health::router() must not exempt other routes from apply_auth_layer"
+            "the unauthenticated routes must not exempt the protected one"
         );
 
         // ── POST /healthz → 405 (GET-only route).
         let resp = client
-            .post(format!("{base}/healthz"))
+            .post(format!("{}/healthz", server.base))
             .send()
             .await
             .expect("POST /healthz failed");
         assert_eq!(resp.status(), reqwest::StatusCode::METHOD_NOT_ALLOWED);
 
-        let _ = tx.send(());
+        // ── With OAuth off there is no protected-resource metadata: 404, not a
+        //    401 and not an empty document.
+        let resp = get(&server, "/.well-known/oauth-protected-resource", &[]).await;
+        assert_eq!(resp.status(), reqwest::StatusCode::NOT_FOUND);
+    }
+
+    // MC-5 regression: an empty HOMELAB_MCP_TOKEN is treated as unset, never as
+    // a configured credential. The decision assertions prove that for both
+    // cases; the HTTP half proves only the OAuth case — alongside OAuth, empty
+    // credentials in either header are refused. (Alone, an empty token yields
+    // the loopback-only pass-through, which accepts every request, so there is
+    // no enforcing layer to drive over HTTP.)
+    #[tokio::test]
+    async fn empty_token_is_treated_as_unset() {
+        // Alone, an empty token means "no auth configured": the loopback-only
+        // pass-through, which `main` refuses to expose on a non-loopback
+        // MCP_BIND — not a layer that accepts "".
+        let decision = static_token_decision(Some(String::new()), None).unwrap();
+        assert_eq!(decision, StaticTokenDecision::Unauthenticated);
+        assert!(test_auth(Some(""), None).allows_unauthenticated());
+
+        // Alongside OAuth, it is simply absent: empty credentials in either
+        // source are refused. (The JWKS URL is unreachable on purpose — an
+        // empty credential must not get as far as a key fetch.)
+        let oauth = oauth_testing::resolved_config("http://127.0.0.1:1/jwks");
+        assert_eq!(
+            static_token_decision(Some(String::new()), Some(&oauth)).unwrap(),
+            StaticTokenDecision::OAuthOnly
+        );
+        let server = serve(apply_auth_layer(
+            probe_router(),
+            test_auth(Some(""), Some(oauth)),
+        ))
+        .await;
+        for headers in [
+            &[("Authorization", "Bearer ")][..],
+            &[("X-Homelab-Token", "")][..],
+        ] {
+            let resp = get(&server, "/probe", headers).await;
+            assert_eq!(
+                resp.status(),
+                reqwest::StatusCode::UNAUTHORIZED,
+                "headers: {headers:?}"
+            );
+        }
+    }
+
+    // Nothing configured is the one pass-through (local dev, loopback-only in
+    // `main`); any credential makes the layer enforce.
+    #[tokio::test]
+    async fn auth_layer_is_a_pass_through_only_with_nothing_configured() {
+        let open = test_auth(None, None);
+        assert!(open.allows_unauthenticated());
+        let server = serve(apply_auth_layer(probe_router(), open)).await;
+        assert_eq!(
+            get(&server, "/probe", &[]).await.status(),
+            reqwest::StatusCode::OK
+        );
+
+        assert!(!test_auth(Some(TOKEN), None).allows_unauthenticated());
+        let oauth = oauth_testing::resolved_config("http://127.0.0.1:1/jwks");
+        assert!(!test_auth(None, Some(oauth)).allows_unauthenticated());
+    }
+
+    #[tokio::test]
+    async fn oauth_access_token_is_accepted_alongside_the_static_token() {
+        let jwks = oauth_testing::spawn_jwks_server("200 OK", oauth_testing::jwks_body()).await;
+        let auth = test_auth(Some(TOKEN), Some(oauth_testing::resolved_config(&jwks.url)));
+        let server = serve(apply_auth_layer(probe_router(), auth)).await;
+
+        let bearer = format!("Bearer {}", oauth_testing::valid_token());
+        let resp = get(&server, "/probe", &[("Authorization", &bearer)]).await;
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+
+        // ...and the static token still works on the very same router.
+        let bearer = format!("Bearer {TOKEN}");
+        let resp = get(&server, "/probe", &[("Authorization", &bearer)]).await;
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    }
+
+    // The regression that would hurt most: the static token must keep working
+    // unchanged once OAuth is on, from both sources. The JWKS URL is
+    // unreachable on purpose — a static-token request must not depend on the
+    // authorization server being up.
+    #[tokio::test]
+    async fn static_token_still_works_with_oauth_enabled() {
+        let oauth = oauth_testing::resolved_config("http://127.0.0.1:1/jwks");
+        let server = serve(apply_auth_layer(
+            probe_router(),
+            test_auth(Some(TOKEN), Some(oauth)),
+        ))
+        .await;
+
+        let bearer = format!("Bearer {TOKEN}");
+        let resp = get(&server, "/probe", &[("Authorization", &bearer)]).await;
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let resp = get(&server, "/probe", &[("X-Homelab-Token", TOKEN)]).await;
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    }
+
+    // With OAuth on, every refusal carries the challenge a client needs to
+    // start the authorization flow: 401 `invalid_token` for a missing, wrong
+    // static, or wrong-audience credential; 403 `insufficient_scope` for a
+    // valid token without the required scope. Both name `resource_metadata`.
+    #[tokio::test]
+    async fn oauth_refusals_carry_a_resource_metadata_challenge() {
+        let jwks = oauth_testing::spawn_jwks_server("200 OK", oauth_testing::jwks_body()).await;
+        let auth = test_auth(Some(TOKEN), Some(oauth_testing::resolved_config(&jwks.url)));
+        let server = serve(apply_auth_layer(probe_router(), auth)).await;
+
+        let wrong_audience = oauth_testing::mint(
+            oauth_testing::KEY_A_PEM,
+            oauth_testing::KID_A,
+            &json!({
+                "iss": oauth_testing::ISSUER,
+                "aud": "some-other-client",
+                "sub": "user-1",
+                "exp": oauth_testing::now() + 3600,
+                "scope": "mcp:read mcp:write",
+            }),
+        );
+        let wrong_audience = format!("Bearer {wrong_audience}");
+        for headers in [
+            &[][..],
+            &[("Authorization", "Bearer not-the-secret")][..],
+            &[("Authorization", wrong_audience.as_str())][..],
+        ] {
+            let resp = get(&server, "/probe", headers).await;
+            assert_eq!(
+                resp.status(),
+                reqwest::StatusCode::UNAUTHORIZED,
+                "headers: {headers:?}"
+            );
+            let challenge = www_authenticate(&resp).expect("an OAuth 401 must carry a challenge");
+            assert!(
+                challenge.starts_with("Bearer error=\"invalid_token\""),
+                "{challenge}"
+            );
+            assert!(
+                challenge.contains(&format!("resource_metadata=\"{FIXTURE_METADATA_URL}\"")),
+                "{challenge}"
+            );
+        }
+
+        let missing_scope = oauth_testing::mint(
+            oauth_testing::KEY_A_PEM,
+            oauth_testing::KID_A,
+            &json!({
+                "iss": oauth_testing::ISSUER,
+                "aud": oauth_testing::AUDIENCE,
+                "sub": "user-1",
+                "exp": oauth_testing::now() + 3600,
+                "scope": "openid profile",
+            }),
+        );
+        let bearer = format!("Bearer {missing_scope}");
+        let resp = get(&server, "/probe", &[("Authorization", &bearer)]).await;
+        assert_eq!(resp.status(), reqwest::StatusCode::FORBIDDEN);
+        let challenge = www_authenticate(&resp).expect("an OAuth 403 must carry a challenge");
+        assert!(
+            challenge.starts_with("Bearer error=\"insufficient_scope\""),
+            "{challenge}"
+        );
+        assert!(challenge.contains("scope=\"mcp:read\""), "{challenge}");
+        assert!(
+            challenge.contains(&format!("resource_metadata=\"{FIXTURE_METADATA_URL}\"")),
+            "{challenge}"
+        );
+    }
+
+    // RFC 9728 metadata, /healthz and /webhook/gitea are all reachable without
+    // a credential with OAuth on, while the protected route is not.
+    #[tokio::test]
+    async fn oauth_metadata_and_exempt_routes_are_reachable_without_credentials() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir(dir.path().join(".git")).expect("mkdir .git");
+        let oauth = oauth_testing::resolved_config("http://127.0.0.1:1/jwks");
+        let app = assemble_router(
+            probe_router(),
+            unauthenticated_routes(dir.path()),
+            test_auth(Some(TOKEN), Some(oauth)),
+        );
+        let server = serve(app).await;
+
+        for path in [
+            "/.well-known/oauth-protected-resource/mcp",
+            "/.well-known/oauth-protected-resource",
+        ] {
+            let resp = get(&server, path, &[]).await;
+            assert_eq!(resp.status(), reqwest::StatusCode::OK, "{path}");
+            let doc: serde_json::Value = resp.json().await.expect("metadata is JSON");
+            assert_eq!(doc["resource"], oauth_testing::RESOURCE, "{path}");
+            assert_eq!(
+                doc["authorization_servers"],
+                json!([oauth_testing::ISSUER]),
+                "{path}"
+            );
+        }
+
+        assert_eq!(
+            get(&server, "/healthz", &[]).await.status(),
+            reqwest::StatusCode::OK
+        );
+        let resp = reqwest::Client::new()
+            .post(format!("{}/webhook/gitea", server.base))
+            .body("{}")
+            .send()
+            .await
+            .expect("POST /webhook/gitea failed");
+        assert_eq!(resp.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+
+        let resp = get(&server, "/probe", &[]).await;
+        assert_eq!(resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+        assert!(www_authenticate(&resp).is_some());
+    }
+
+    // `main` mounts the MCP service as the router's FALLBACK, not a route.
+    // `route_layer` guards routes only, so an auth layer applied that way would
+    // leave every MCP request unauthenticated; this test mounts a fallback
+    // exactly as `main` does and fails if `apply_auth_layer` regresses to it.
+    #[tokio::test]
+    async fn fallback_mcp_service_is_behind_the_auth_layer() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir(dir.path().join(".git")).expect("mkdir .git");
+        let app = assemble_router(
+            Router::new().fallback(|| async { "mcp" }),
+            unauthenticated_routes(dir.path()),
+            test_auth(Some(TOKEN), None),
+        );
+        let server = serve(app).await;
+        let client = reqwest::Client::new();
+        let bearer = format!("Bearer {TOKEN}");
+
+        for path in ["/mcp", "/some/arbitrary/path"] {
+            for method in [
+                reqwest::Method::GET,
+                reqwest::Method::POST,
+                reqwest::Method::DELETE,
+            ] {
+                let url = format!("{}{path}", server.base);
+                let resp = client
+                    .request(method.clone(), &url)
+                    .send()
+                    .await
+                    .expect("request failed");
+                assert_eq!(
+                    resp.status(),
+                    reqwest::StatusCode::UNAUTHORIZED,
+                    "{method} {path} without a credential"
+                );
+
+                let resp = client
+                    .request(method.clone(), &url)
+                    .header("Authorization", &bearer)
+                    .send()
+                    .await
+                    .expect("request failed");
+                assert_eq!(
+                    resp.status(),
+                    reqwest::StatusCode::OK,
+                    "{method} {path} with the token"
+                );
+                assert_eq!(resp.text().await.expect("body"), "mcp");
+            }
+        }
+
+        // The unauthenticated routes are still reachable alongside the
+        // guarded fallback.
+        assert_eq!(
+            get(&server, "/healthz", &[]).await.status(),
+            reqwest::StatusCode::OK
+        );
+    }
+
+    // An OAuth access token is a credential like any other: it is accepted
+    // from `X-Homelab-Token` too, not only from `Authorization: Bearer`.
+    #[tokio::test]
+    async fn oauth_access_token_is_accepted_in_x_homelab_token() {
+        let jwks = oauth_testing::spawn_jwks_server("200 OK", oauth_testing::jwks_body()).await;
+        let auth = test_auth(Some(TOKEN), Some(oauth_testing::resolved_config(&jwks.url)));
+        let server = serve(apply_auth_layer(probe_router(), auth)).await;
+
+        let jwt = oauth_testing::valid_token();
+        let resp = get(&server, "/probe", &[("X-Homelab-Token", jwt.as_str())]).await;
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    }
+
+    // A valid token lacking the required scope on one header outranks an
+    // invalid credential on the other: the caller is told 403
+    // `insufficient_scope` (re-consent for more scope), not 401 (log in again).
+    // Checked with the scoped-out token in each header.
+    #[tokio::test]
+    async fn insufficient_scope_outranks_an_invalid_credential_on_the_other_header() {
+        let jwks = oauth_testing::spawn_jwks_server("200 OK", oauth_testing::jwks_body()).await;
+        let auth = test_auth(Some(TOKEN), Some(oauth_testing::resolved_config(&jwks.url)));
+        let server = serve(apply_auth_layer(probe_router(), auth)).await;
+
+        let missing_scope = oauth_testing::mint(
+            oauth_testing::KEY_A_PEM,
+            oauth_testing::KID_A,
+            &json!({
+                "iss": oauth_testing::ISSUER,
+                "aud": oauth_testing::AUDIENCE,
+                "sub": "user-1",
+                "exp": oauth_testing::now() + 3600,
+                "scope": "openid profile",
+            }),
+        );
+        let missing_scope_bearer = format!("Bearer {missing_scope}");
+        for headers in [
+            &[
+                ("Authorization", missing_scope_bearer.as_str()),
+                ("X-Homelab-Token", "not-the-secret"),
+            ][..],
+            &[
+                ("Authorization", "Bearer not-the-secret"),
+                ("X-Homelab-Token", missing_scope.as_str()),
+            ][..],
+        ] {
+            let resp = get(&server, "/probe", headers).await;
+            assert_eq!(
+                resp.status(),
+                reqwest::StatusCode::FORBIDDEN,
+                "headers: {headers:?}"
+            );
+            let challenge = www_authenticate(&resp).expect("an OAuth 403 must carry a challenge");
+            assert!(
+                challenge.starts_with("Bearer error=\"insufficient_scope\""),
+                "{challenge}"
+            );
+        }
+    }
+
+    // HOMELAB_MCP_OAUTH_ACCEPT_STATIC_BEARER=false with OAuth configured: the
+    // static token is ignored, so presenting it is refused from either header.
+    // Loaded through the same lookup `main` uses, with no process-env mutation.
+    #[tokio::test]
+    async fn static_token_is_refused_when_accept_static_bearer_is_false() {
+        let resolved = load_from(
+            &[
+                ("HOMELAB_MCP_OAUTH_ISSUER", ENV_ISSUER),
+                ("HOMELAB_MCP_OAUTH_JWKS_URI", ENV_JWKS),
+                ("HOMELAB_MCP_OAUTH_AUDIENCE", "homelab-mcp-client"),
+                ("HOMELAB_MCP_OAUTH_RESOURCE", ENV_RESOURCE),
+                ("HOMELAB_MCP_OAUTH_ACCEPT_STATIC_BEARER", "false"),
+            ],
+            &[],
+        )
+        .expect("a complete config resolves")
+        .expect("OAuth is on");
+        assert!(!resolved.accept_static_bearer);
+        assert_eq!(
+            static_token_decision(Some(TOKEN.to_string()), Some(&resolved)).unwrap(),
+            StaticTokenDecision::StaticIgnored
+        );
+
+        let server = serve(apply_auth_layer(
+            probe_router(),
+            test_auth(Some(TOKEN), Some(resolved)),
+        ))
+        .await;
+        let bearer = format!("Bearer {TOKEN}");
+        for headers in [
+            &[("Authorization", bearer.as_str())][..],
+            &[("X-Homelab-Token", TOKEN)][..],
+        ] {
+            let resp = get(&server, "/probe", headers).await;
+            assert_eq!(
+                resp.status(),
+                reqwest::StatusCode::UNAUTHORIZED,
+                "headers: {headers:?}"
+            );
+        }
     }
 
     // -----------------------------------------------------------------------
-    // MC-5 regression: empty HOMELAB_MCP_TOKEN is treated as unset (None), not
-    // as an empty-string credential.
-    //
-    // The fix adds `.filter(|s| !s.is_empty())` to the env-var read so that
-    // `Some("")` (variable set to an empty string) collapses to `None`.
-    //
-    // Non-vacuous: removing the `.filter(|s| !s.is_empty())` would make
-    // `std::env::var(...).ok()` return `Some("")` for an empty env var.  This
-    // test would then fail because `filtered` would be `Some("")` (is_some),
-    // not `None` (is_none).  It also directly validates that the constant-time
-    // comparison used by `apply_auth_layer` matches `""` to `""` — which is the
-    // exact bypass: an empty expected token accepts an empty bearer credential.
+    // HOMELAB_MCP_OAUTH_* loading
     // -----------------------------------------------------------------------
+
+    fn load_from(
+        vars: &[(&str, &str)],
+        files: &[(&str, &str)],
+    ) -> Result<Option<ResolvedOAuthConfig>, ConfigError> {
+        let vars: std::collections::HashMap<String, String> = vars
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect();
+        let files: std::collections::HashMap<String, String> = files
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect();
+        oauth_config_from_lookup(
+            |var| vars.get(var).cloned(),
+            |path| {
+                files.get(path).cloned().ok_or_else(|| {
+                    std::io::Error::new(std::io::ErrorKind::NotFound, "no such file")
+                })
+            },
+        )
+    }
+
+    const ENV_ISSUER: &str = "https://auth.example.test/application/o/homelab-mcp/";
+    const ENV_JWKS: &str = "https://auth.example.test/application/o/homelab-mcp/jwks/";
+    const ENV_RESOURCE: &str = "https://mcp.example.test/mcp";
+
     #[test]
-    fn empty_token_env_var_collapses_to_none() {
-        // Replicate the fixed env-var processing from `main()`.
-        let raw_empty: Option<String> = Some(String::new()); // HOMELAB_MCP_TOKEN=""
-        let filtered = raw_empty.filter(|s| !s.is_empty());
-        assert!(
-            filtered.is_none(),
-            "an empty HOMELAB_MCP_TOKEN must collapse to None; got: {filtered:?}"
-        );
-
-        // A non-empty value must survive the filter unchanged.
-        let raw_nonempty: Option<String> = Some("mysecret".to_string());
-        let filtered_nonempty = raw_nonempty.filter(|s| !s.is_empty());
+    fn the_six_homelab_mcp_oauth_variables_load() {
+        let resolved = load_from(
+            &[
+                ("HOMELAB_MCP_OAUTH_ISSUER", ENV_ISSUER),
+                ("HOMELAB_MCP_OAUTH_JWKS_URI", ENV_JWKS),
+                ("HOMELAB_MCP_OAUTH_AUDIENCE", "homelab-mcp-client"),
+                ("HOMELAB_MCP_OAUTH_RESOURCE", ENV_RESOURCE),
+                ("HOMELAB_MCP_OAUTH_REQUIRED_SCOPE", "homelab:mcp"),
+                (
+                    "HOMELAB_MCP_OAUTH_SCOPES_SUPPORTED",
+                    "homelab:mcp mcp:write",
+                ),
+            ],
+            &[],
+        )
+        .expect("a complete config resolves")
+        .expect("OAuth is on");
+        assert_eq!(resolved.issuer, ENV_ISSUER);
+        assert_eq!(resolved.jwks_uri.as_deref(), Some(ENV_JWKS));
+        assert_eq!(resolved.audience, "homelab-mcp-client");
+        assert_eq!(resolved.resource, ENV_RESOURCE);
+        assert_eq!(resolved.required_scopes, ["homelab:mcp"]);
+        assert_eq!(resolved.scopes_supported, ["homelab:mcp", "mcp:write"]);
+        // The metadata is served at the resource's own path.
+        let validator = OAuthValidator::new(&resolved).expect("validator");
         assert_eq!(
-            filtered_nonempty.as_deref(),
-            Some("mysecret"),
-            "non-empty token must pass through the filter unchanged"
+            validator.metadata_path(),
+            "/.well-known/oauth-protected-resource/mcp"
+        );
+    }
+
+    #[test]
+    fn oauth_variables_accept_the_file_form() {
+        let resolved = load_from(
+            &[
+                ("HOMELAB_MCP_OAUTH_ISSUER", ENV_ISSUER),
+                (
+                    "HOMELAB_MCP_OAUTH_AUDIENCE_FILE",
+                    "/run/secrets/oauth_audience",
+                ),
+                ("HOMELAB_MCP_OAUTH_RESOURCE", ENV_RESOURCE),
+            ],
+            &[("/run/secrets/oauth_audience", "homelab-mcp-client\n")],
+        )
+        .expect("resolves")
+        .expect("OAuth is on");
+        assert_eq!(resolved.audience, "homelab-mcp-client");
+    }
+
+    #[test]
+    fn required_scope_defaults_to_mcp_read_only_when_unset() {
+        let base = [
+            ("HOMELAB_MCP_OAUTH_ISSUER", ENV_ISSUER),
+            ("HOMELAB_MCP_OAUTH_AUDIENCE", "homelab-mcp-client"),
+            ("HOMELAB_MCP_OAUTH_RESOURCE", ENV_RESOURCE),
+        ];
+        let resolved = load_from(&base, &[]).unwrap().unwrap();
+        assert_eq!(resolved.required_scopes, [DEFAULT_OAUTH_REQUIRED_SCOPE]);
+        assert_eq!(resolved.scopes_supported, [DEFAULT_OAUTH_REQUIRED_SCOPE]);
+
+        // An operator's REQUIRED_SCOPES is taken as-is, with no default added.
+        let mut vars = base.to_vec();
+        vars.push(("HOMELAB_MCP_OAUTH_REQUIRED_SCOPES", "homelab:a homelab:b"));
+        let resolved = load_from(&vars, &[]).unwrap().unwrap();
+        assert_eq!(resolved.required_scopes, ["homelab:a", "homelab:b"]);
+    }
+
+    #[test]
+    fn oauth_is_off_when_nothing_or_enabled_false_is_set() {
+        assert_eq!(load_from(&[], &[]).unwrap(), None);
+        assert_eq!(
+            load_from(
+                &[
+                    ("HOMELAB_MCP_OAUTH_ENABLED", "false"),
+                    ("HOMELAB_MCP_OAUTH_ISSUER", ENV_ISSUER),
+                ],
+                &[]
+            )
+            .unwrap(),
+            None
+        );
+    }
+
+    // A partial config must fail startup naming what is missing — never
+    // silently start with OAuth off (or on, half-configured).
+    #[test]
+    fn partial_oauth_config_fails_closed() {
+        let err = load_from(&[("HOMELAB_MCP_OAUTH_ISSUER", ENV_ISSUER)], &[])
+            .expect_err("issuer alone must be refused");
+        let text = err.to_string();
+        assert!(text.contains("HOMELAB_MCP_OAUTH_AUDIENCE"), "{text}");
+        assert!(text.contains("HOMELAB_MCP_OAUTH_RESOURCE"), "{text}");
+
+        let err = load_from(&[("HOMELAB_MCP_OAUTH_JWKS_URI", ENV_JWKS)], &[])
+            .expect_err("jwks_uri alone must be refused");
+        assert!(
+            err.to_string().contains("HOMELAB_MCP_OAUTH_ISSUER"),
+            "{err}"
         );
 
-        // Absent var stays None.
-        let raw_absent: Option<String> = None;
-        let filtered_absent = raw_absent.filter(|s| !s.is_empty());
-        assert!(filtered_absent.is_none(), "absent token must stay None");
-
-        // Confirm the bypass: constant-time comparison of two empty strings is true.
-        // This is exactly what apply_auth_layer would do if Some("") reached it —
-        // a client sending "Authorization: Bearer " would match and gain access.
-        let empty_expected = "";
-        let empty_provided = "";
-        let matches = bool::from(empty_provided.as_bytes().ct_eq(empty_expected.as_bytes()));
+        // A `_FILE` that cannot be read is a failure, not "unset".
+        let err = load_from(
+            &[
+                ("HOMELAB_MCP_OAUTH_ISSUER_FILE", "/run/secrets/missing"),
+                ("HOMELAB_MCP_OAUTH_AUDIENCE", "homelab-mcp-client"),
+                ("HOMELAB_MCP_OAUTH_RESOURCE", ENV_RESOURCE),
+            ],
+            &[],
+        )
+        .expect_err("an unreadable ISSUER_FILE must be refused");
         assert!(
-            matches,
-            "ct_eq(\"\", \"\") == true — this is the bypass the filter prevents"
+            err.to_string().contains("HOMELAB_MCP_OAUTH_ISSUER_FILE"),
+            "{err}"
         );
     }
 
@@ -4285,10 +4825,10 @@ nodes:
 
     // ---- approval flags ---------------------------------------------------------
 
-    /// Exactly the operations that used to require a fresh OTP carry
+    /// Exactly the destructive operations (`compose down`, `secret set`) carry
     /// `requiresUserInteraction`, and they really reach `tools/list`.
     ///
-    /// This is the whole human-in-the-loop control now: there is no
+    /// This is the whole human-in-the-loop control: there is no
     /// server-side gate behind it. A refactor that drops the `meta` attribute
     /// would leave `compose down` and `secret set` silently auto-approvable in
     /// a session that allowlists the server, so the flag is asserted on the

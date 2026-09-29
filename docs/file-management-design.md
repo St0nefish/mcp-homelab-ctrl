@@ -284,6 +284,9 @@ Approval is enforced by the MCP client, not the server, through the per-tool
 - **`require_reason` is unaffected and stays server-enforced.** `compose.up`
   and `compose.down` still require a `reason`, checked before anything else
   runs, independently of the client-side prompt.
+- **The server originates no one-time codes.** It does not mint, fetch or
+  verify them. Any future server-side code is resolver-only: the server
+  resolves a code the operator supplies and never originates one.
 - **Every other write tool is unflagged** — an ordinary permission prompt, or
   no prompt at all where the operator has allowlisted the tool.
 
