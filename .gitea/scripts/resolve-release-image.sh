@@ -36,7 +36,7 @@ while :; do
     exit 1
   fi
   if ((SECONDS + delay > deadline)); then
-    echo "::error::No ${IMAGE}:${sha_tag} after ${timeout}s. A release promotes the image dev.yaml built for the tagged commit and never builds one. Check that dev.yaml ran and passed for ${RELEASE_SHA}; it runs only for master commits that touch crates/, Cargo.toml, Cargo.lock, docker/ or integration/, so a release must target such a commit (the version-bump commit always is)."
+    echo "::error::No ${IMAGE}:${sha_tag} after ${timeout}s. A release promotes the image dev.yaml built for the tagged commit and never builds one. Check that dev.yaml ran and passed for ${RELEASE_SHA}; it runs only for master commits that touch crates/, Cargo.toml, Cargo.lock, docker/, integration/, .gitea/ or rust-toolchain.toml, so a release must target such a commit (the version-bump commit always is)."
     exit 1
   fi
   echo "Waiting for ${IMAGE}:${sha_tag} (dev build not pushed yet); next check in ${delay}s."

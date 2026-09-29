@@ -15,8 +15,9 @@ name: Release
 #                    resolved digests and reads them back, then publishes the crates.
 #   release-notes    fills an empty release body with the commit subjects since the
 #                    previous stable release; a body the owner wrote is left alone.
-#   deploy           pokes Watchtower to pull hlctrl-mcp:latest, then (optionally) polls
-#                    the deployed /healthz until it reports this release's commit.
+#   deploy           pokes Watchtower asynchronously to pull hlctrl-mcp:latest, then polls
+#                    the deployed /healthz until it reports this release's commit and
+#                    version; that poll is the gate (.gitea/scripts/deploy-watchtower.sh).
 #
 # Releasing: merge a PR that bumps the crate versions (all workspace crates move in
 # lockstep, hlctrl-mcp's is the release version), then
@@ -26,9 +27,12 @@ name: Release
 # Deploy configuration (repository variables / secrets, all optional):
 #   vars.WATCHTOWER_ALPHA_URL        full URL of Watchtower's /v1/update endpoint
 #   secrets.WATCHTOWER_ALPHA_TOKEN   Watchtower HTTP API token
-#   vars.DEPLOY_CONTAINER             container to update (default: whatever runs hlctrl-mcp:latest)
-#   vars.DEPLOY_HEALTHZ_URL           deployed /healthz URL to verify the rollout against
+#   vars.DEPLOY_CONTAINER             container to update, matched as an anchored regex
+#                                     (^name$; default: whatever runs hlctrl-mcp:latest)
+#   vars.DEPLOY_HEALTHZ_URL           deployed /healthz URL; the gate for the rollout
 # Without WATCHTOWER_ALPHA_URL and WATCHTOWER_ALPHA_TOKEN the deploy job warns and skips the redeploy.
+# Without DEPLOY_HEALTHZ_URL the job warns that the rollout is unverified and passes.
+# A Watchtower answer of 401/403 fails the job; any other non-202 answer only warns.
 
 on:
   release:
@@ -492,8 +496,6 @@ jobs:
   publish:
     runs-on: ubuntu-latest
     needs: [check, verify, integration-tests, resolve-images]
-    outputs:
-      digest_changed: ${{ steps.retag_mcp.outputs.digest_changed }}
     steps:
       - name: Checkout the tagged commit
         uses: actions/checkout@v4
@@ -527,7 +529,6 @@ jobs:
           echo "${TAG} is the highest stable release tag."
 
       - name: Tag hlctrl-mcp as latest and the release tag
-        id: retag_mcp
         shell: bash
         env:
           IMAGE: ${{ env.MCP_IMAGE }}
@@ -545,17 +546,7 @@ jobs:
             exit 1
           fi
 
-          # What :latest names now, so an unchanged manifest (a re-run) is not mistaken
-          # for a Watchtower failure in deploy.
-          prev=$(registry_digest "${IMAGE}:latest")
-
           .gitea/scripts/retag-image.sh "${IMAGE}" "${DIGEST}" latest "${TAG}"
-
-          if [ "${prev}" = "${DIGEST}" ]; then
-            echo "digest_changed=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "digest_changed=true" >> "$GITHUB_OUTPUT"
-          fi
 
       - name: Tag hlctrl-deploy as latest and the release tag
         shell: bash
@@ -690,100 +681,27 @@ jobs:
           echo "Release body written."
 
   # ─────────────────────────────────────────────────────────────────────────────
-  # deploy — poke Watchtower to pull hlctrl-mcp:latest, then verify the rollout
-  #         against the deployed /healthz. Skipped with a warning when Watchtower
-  #         is not configured.
+  # deploy — poke Watchtower (async) to pull hlctrl-mcp:latest, then gate on the
+  #         deployed /healthz reporting this release's sha and version. The logic
+  #         lives in .gitea/scripts/deploy-watchtower.sh.
   # ─────────────────────────────────────────────────────────────────────────────
   deploy:
     runs-on: ubuntu-latest
     needs: [check, publish]
-    timeout-minutes: 15
+    timeout-minutes: 10
     steps:
-      - name: Trigger Watchtower
-        id: watchtower
+      - name: Checkout the tagged commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.check.outputs.commit }}
+
+      - name: Redeploy and verify
         shell: bash
         env:
           WATCHTOWER_URL: ${{ vars.WATCHTOWER_ALPHA_URL }}
           WATCHTOWER_TOKEN: ${{ secrets.WATCHTOWER_ALPHA_TOKEN }}
           DEPLOY_CONTAINER: ${{ vars.DEPLOY_CONTAINER }}
-          DIGEST_CHANGED: ${{ needs.publish.outputs.digest_changed }}
-        run: |
-          set -euo pipefail
-          if [ -z "${WATCHTOWER_URL}" ] || [ -z "${WATCHTOWER_TOKEN}" ]; then
-            echo "::warning::WATCHTOWER_ALPHA_URL (variable) or WATCHTOWER_ALPHA_TOKEN (secret) is not set; redeploy skipped. :latest was moved; pull it manually."
-            echo "poked=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
-          if [ -n "${DEPLOY_CONTAINER}" ]; then
-            target="container=$(jq -rn --arg v "${DEPLOY_CONTAINER}" '$v | @uri')"
-          else
-            target="image=$(jq -rn --arg v "${MCP_IMAGE}:latest" '$v | @uri')"
-          fi
-          url="${WATCHTOWER_URL}?${target}"
-
-          # Watchtower checks the registry itself; one that has not caught up with the
-          # new :latest yet updates nothing, so the deploy gets three tries.
-          for attempt in 1 2 3; do
-            if response=$(curl -fsSL --connect-timeout 10 --max-time 150 -X POST \
-                -H "Authorization: Bearer ${WATCHTOWER_TOKEN}" "${url}"); then
-              echo "${response}"
-              updated=$(jq -r '.summary.updated // 0' <<<"${response}" 2>/dev/null || echo "")
-              if [[ ! "${updated}" =~ ^[0-9]+$ ]]; then
-                echo "::warning::Watchtower answered without a usable summary.updated (attempt ${attempt})."
-              else
-                echo "Watchtower updated ${updated} container(s) (attempt ${attempt})."
-                if [ "${updated}" -gt 0 ]; then
-                  echo "poked=true" >> "$GITHUB_OUTPUT"
-                  exit 0
-                fi
-                if [ "${DIGEST_CHANGED}" = "false" ]; then
-                  echo "::notice::updated=0, and :latest already named this digest before publish; assuming the container already runs it."
-                  echo "poked=true" >> "$GITHUB_OUTPUT"
-                  exit 0
-                fi
-              fi
-            else
-              echo "::warning::Watchtower request failed (attempt ${attempt})."
-            fi
-            if [ "${attempt}" -lt 3 ]; then
-              echo "Not deployed yet; retrying in 30s."
-              sleep 30
-            fi
-          done
-          # Typically the container lacks the opt-in label while Watchtower runs with
-          # label filtering, so the deploy silently no-ops. Fail loudly.
-          echo "::error::Watchtower did not update ${DEPLOY_CONTAINER:-any container running ${MCP_IMAGE}:latest} after three attempts, although :latest moved."
-          echo "Check that the target container carries the opt-in label:"
-          echo "  com.centurylinklabs.watchtower.enable=true"
-          echo "and that Watchtower can pull ${MCP_IMAGE}:latest."
-          exit 1
-
-      # GET /healthz answers {"status", "version", "sha", "checks"}; `sha` is the
-      # 7-character HLCTRL_MCP_GIT_SHA the dev build baked in (null when unknown).
-      - name: Verify the deployed version
-        if: steps.watchtower.outputs.poked == 'true' && vars.DEPLOY_HEALTHZ_URL != ''
-        shell: bash
-        env:
-          HEALTHZ_URL: ${{ vars.DEPLOY_HEALTHZ_URL }}
+          DEPLOY_HEALTHZ_URL: ${{ vars.DEPLOY_HEALTHZ_URL }}
           SHORT_SHA: ${{ needs.check.outputs.short_sha }}
           VERSION: ${{ needs.check.outputs.version }}
-        run: |
-          set -euo pipefail
-          deadline=$((SECONDS + 180))
-          body=""
-          while :; do
-            if body=$(curl -fsS --connect-timeout 10 --max-time 15 "${HEALTHZ_URL}" 2>&1); then
-              if jq -e --arg sha "${SHORT_SHA}" --arg v "${VERSION}" \
-                  '.sha == $sha and .version == $v' <<<"${body}" >/dev/null 2>&1; then
-                echo "Deployed: ${body}"
-                exit 0
-              fi
-            fi
-            if ((SECONDS + 10 > deadline)); then
-              echo "::error::${HEALTHZ_URL} did not report sha ${SHORT_SHA} / version ${VERSION} within 180s. Last answer: ${body}"
-              exit 1
-            fi
-            echo "Not rolled out yet (${body}); next check in 10s."
-            sleep 10
-          done
+        run: .gitea/scripts/deploy-watchtower.sh

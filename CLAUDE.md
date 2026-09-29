@@ -376,11 +376,14 @@ through Watchtower. Deploy configuration (repository variables/secrets):
 |------|------|---------|
 | `WATCHTOWER_ALPHA_URL` | variable (user-level, shared with other repos) | Full URL of Watchtower's `/v1/update` endpoint |
 | `WATCHTOWER_ALPHA_TOKEN` | secret | Watchtower HTTP API token |
-| `DEPLOY_CONTAINER` | variable | Container to update (optional; default: whatever runs `hlctrl-mcp:latest`) |
-| `DEPLOY_HEALTHZ_URL` | variable | Deployed `/healthz`; when set, the deploy must report the release's sha and version |
+| `DEPLOY_CONTAINER` | variable | Container to update (optional; matched as the anchored regex `^name$`; default: whatever runs `hlctrl-mcp:latest`) |
+| `DEPLOY_HEALTHZ_URL` | variable | Deployed `/healthz`; the deploy gate: it must report the release's sha and version |
 
 Without `WATCHTOWER_ALPHA_URL` and `WATCHTOWER_ALPHA_TOKEN` the deploy job warns and skips
-the redeploy. The target container needs the
+the redeploy. Watchtower is poked asynchronously (`async=true`, HTTP 202); a 401/403 fails
+the job, any other answer only warns, and the `/healthz` poll (5s interval, one re-poke at
+120s, 300s deadline) decides. Without `DEPLOY_HEALTHZ_URL` the job warns that the rollout
+is unverified and passes. The target container needs the
 `com.centurylinklabs.watchtower.enable=true` label when Watchtower runs with
 label filtering.
 
