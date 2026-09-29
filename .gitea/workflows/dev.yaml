@@ -1,0 +1,317 @@
+name: Dev images
+
+# Builds both release images once per master commit that touches a source path. PRs build
+# no image, and a release promotes the build of its tagged commit (release.yaml) and never
+# builds one itself, so this run's result on a master commit is what makes that commit
+# releasable. A build is pushed only under a staging tag; the tags anything reads are
+# added after its smoke test passes. A build that fails, or fails its smoke test, never
+# gets a `sha-` tag, and a release of that commit fails closed. Nothing here touches
+# :latest or pokes Watchtower.
+#
+# Tags, per image (git.example.org/stonefish/hlctrl-mcp and .../hlctrl-deploy):
+#   :build-<full commit sha>  staging; every pushed build, smoke-tested or not
+#   :sha-<full commit sha>    immutable, after the smoke test; what release.yaml resolves
+#   :<x.y.z>-dev.<n>          immutable, after the smoke test; x.y.z = latest stable
+#                             release's patch + 1 (the hlctrl-mcp crate version before the
+#                             first release), n = commits since it (.gitea/scripts/dev-version.sh)
+#   :dev                      moves to the newest master commit whose build passed
+#   :buildcache               registry layer cache, not an image
+# build-, sha- and -dev. name the same digest.
+#
+# A commit that already has its `sha-` image is not rebuilt (that image's job succeeds
+# without building), so a re-run never overwrites an immutable tag.
+#
+# The build args HLCTRL_MCP_GIT_SHA / HLCTRL_DEPLOY_GIT_SHA are the 7-character short sha:
+# hlctrl-mcp reports it as `sha` on GET /healthz, and release.yaml's deploy job compares
+# that against the release commit.
+#
+# Also rebuilds the ci-test image and the VM base image when their sources change; the
+# release pipeline's VM suite consumes both.
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - 'crates/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'docker/**'
+      - 'integration/**'
+
+# Keyed by commit: builds of different commits run side by side (the :dev guard keeps a
+# slower, older build from moving :dev backwards), while a re-run of the same commit queues
+# behind the in-flight one instead of racing it to the same tags. Never cancelled — a
+# cancelled run leaves a commit with no image to release.
+concurrency:
+  group: dev-${{ github.sha }}
+  cancel-in-progress: false
+
+env:
+  REGISTRY: git.example.org
+
+jobs:
+  # ─────────────────────────────────────────────────────────────────────────────
+  # images — per image: skip if :sha-<commit> exists, build → :build-<commit>,
+  #          smoke-test that digest, then add :sha-<commit> and :<x.y.z>-dev.<n>,
+  #          and move :dev if this commit is still master's tip.
+  # ─────────────────────────────────────────────────────────────────────────────
+  images:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - kind: mcp
+            image: git.example.org/stonefish/hlctrl-mcp
+            dockerfile: docker/mcp/Dockerfile
+            sha_arg: HLCTRL_MCP_GIT_SHA
+          - kind: deploy
+            image: git.example.org/stonefish/hlctrl-deploy
+            dockerfile: docker/deploy/Dockerfile
+            sha_arg: HLCTRL_DEPLOY_GIT_SHA
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          # dev-version.sh counts commits since the latest release tag.
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Compute version and tags
+        id: version
+        shell: bash
+        env:
+          COMMIT: ${{ github.sha }}
+        run: .gitea/scripts/dev-version.sh
+
+      - name: Set up builder
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to container registry
+        run: |
+          echo "${{ secrets.PACKAGE_REGISTRY_TOKEN }}" | docker login ${{ env.REGISTRY }} -u ${{ github.actor }} --password-stdin
+
+      # sha- and -dev. tags are immutable: a commit that has its image keeps it. A
+      # registry error is not "not found" — fail rather than rebuild over a tag that
+      # might exist.
+      - name: Skip a commit that already has its image
+        id: existing
+        shell: bash
+        env:
+          IMAGE: ${{ matrix.image }}
+          SHA_TAG: ${{ steps.version.outputs.sha_tag }}
+        run: |
+          set -euo pipefail
+          source .gitea/scripts/lib/registry.sh
+          existing=$(registry_digest "${IMAGE}:${SHA_TAG}")
+          if [ -n "${existing}" ]; then
+            echo "${IMAGE}:${SHA_TAG} already exists (${existing}); not rebuilding, so its tags stay as they are."
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      # Pushed under the staging tag only; nothing reads build- tags.
+      - name: Build and push (staging tag)
+        id: build
+        if: steps.existing.outputs.exists == 'false'
+        shell: bash
+        env:
+          IMAGE: ${{ matrix.image }}
+          DOCKERFILE: ${{ matrix.dockerfile }}
+          SHA_ARG: ${{ matrix.sha_arg }}
+          COMMIT: ${{ steps.version.outputs.commit }}
+          SHORT_SHA: ${{ steps.version.outputs.short_sha }}
+        run: |
+          set -euo pipefail
+          docker buildx build \
+            --push \
+            --cache-from "type=registry,ref=${IMAGE}:buildcache" \
+            --cache-to   "type=registry,ref=${IMAGE}:buildcache,mode=max" \
+            --tag "${IMAGE}:build-${COMMIT}" \
+            --build-arg "${SHA_ARG}=${SHORT_SHA}" \
+            --file "${DOCKERFILE}" \
+            .
+          source .gitea/scripts/lib/registry.sh
+          digest=$(registry_digest "${IMAGE}:build-${COMMIT}")
+          if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::${IMAGE}:build-${COMMIT} resolved to no usable digest: '${digest}'"
+            exit 1
+          fi
+          echo "${IMAGE}:build-${COMMIT} -> ${digest}"
+          echo "digest=${digest}" >> "$GITHUB_OUTPUT"
+
+      - name: Smoke test the build
+        if: steps.existing.outputs.exists == 'false'
+        shell: bash
+        run: |
+          .gitea/scripts/smoke-test-image.sh "${{ matrix.kind }}" \
+            "${{ matrix.image }}@${{ steps.build.outputs.digest }}" \
+            "${{ steps.version.outputs.short_sha }}"
+
+      # Only now does the build get the tags anything reads; retag-image.sh reads each
+      # back and requires the smoke-tested digest.
+      - name: Tag the tested build
+        if: steps.existing.outputs.exists == 'false'
+        shell: bash
+        run: |
+          .gitea/scripts/retag-image.sh "${{ matrix.image }}" "${{ steps.build.outputs.digest }}" \
+            "${{ steps.version.outputs.sha_tag }}" "${{ steps.version.outputs.version }}"
+
+      # Only the commit that is master's tip moves :dev, so a slower build of an older
+      # commit never moves it backwards. If this commit is no longer the tip, the newer
+      # commit's run moves it.
+      - name: Move :dev
+        if: steps.existing.outputs.exists == 'false'
+        shell: bash
+        env:
+          IMAGE: ${{ matrix.image }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+          COMMIT: ${{ steps.version.outputs.commit }}
+        run: |
+          set -euo pipefail
+          tip=$(git ls-remote origin refs/heads/master | cut -f1)
+          if [ -z "${tip}" ]; then
+            echo "::error::could not read master's tip from origin; leaving :dev alone."
+            exit 1
+          fi
+          if [ "${tip}" != "${COMMIT}" ]; then
+            echo "::notice::${COMMIT} is no longer master's tip (${tip}); leaving :dev alone."
+            exit 0
+          fi
+          .gitea/scripts/retag-image.sh "${IMAGE}" "${DIGEST}" dev
+
+  # ─────────────────────────────────────────────────────────────────────────────
+  # build-ci-test-image — rebuild only when integration/ci-test-image/ changes.
+  # ─────────────────────────────────────────────────────────────────────────────
+  build-ci-test-image:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Check if ci-test image needs rebuild
+        id: check
+        run: |
+          BASE="${{ github.event.before }}"
+          HEAD_SHA="${{ github.sha }}"
+          if [ "$BASE" = "0000000000000000000000000000000000000000" ] || [ -z "$BASE" ]; then
+            # First push or unknown base — rebuild unconditionally
+            echo "changed=true" >> $GITHUB_OUTPUT
+            echo "First push or unknown base — rebuilding ci-test image unconditionally"
+          elif git diff --name-only "$BASE" "$HEAD_SHA" -- 'integration/ci-test-image/' | grep -qE '^integration/ci-test-image/'; then
+            echo "changed=true" >> $GITHUB_OUTPUT
+            echo "CI test image files changed — will rebuild"
+          else
+            echo "changed=false" >> $GITHUB_OUTPUT
+            echo "CI test image files unchanged — skipping build"
+          fi
+
+      - name: Set up builder
+        if: steps.check.outputs.changed == 'true'
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to container registry
+        if: steps.check.outputs.changed == 'true'
+        run: |
+          echo "${{ secrets.PACKAGE_REGISTRY_TOKEN }}" | docker login ${{ env.REGISTRY }} -u ${{ github.actor }} --password-stdin
+
+      - name: Build and push ci-test image
+        if: steps.check.outputs.changed == 'true'
+        run: |
+          docker buildx build \
+            --push \
+            --cache-from type=registry,ref=${{ env.REGISTRY }}/stonefish/homelab-ctrl/ci-test:buildcache \
+            --cache-to   type=registry,ref=${{ env.REGISTRY }}/stonefish/homelab-ctrl/ci-test:buildcache,mode=max \
+            --tag ${{ env.REGISTRY }}/stonefish/homelab-ctrl/ci-test:latest \
+            --file integration/ci-test-image/Dockerfile \
+            .
+
+  # ─────────────────────────────────────────────────────────────────────────────
+  # build-vm-base-image — rebuild only when integration/packer/ changes; SSHes
+  #          to charlie and runs packer there.
+  # ─────────────────────────────────────────────────────────────────────────────
+  build-vm-base-image:
+    runs-on: ubuntu-latest
+    env:
+      VM_HOST_ADDR: ${{ vars.VM_HOST_ADDR || 'charlie.local.example.org' }}
+      VM_HOST_USER: ${{ vars.VM_HOST_USER || 'deployer' }}
+      VM_IMAGE_DIR: ${{ vars.VM_IMAGE_DIR }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Check if packer files changed
+        id: check
+        run: |
+          BASE="${{ github.event.before }}"
+          HEAD_SHA="${{ github.sha }}"
+          if [ "$BASE" = "0000000000000000000000000000000000000000" ] || [ -z "$BASE" ]; then
+            # First push or unknown base — rebuild unconditionally
+            echo "changed=true" >> $GITHUB_OUTPUT
+            echo "First push or unknown base — rebuilding VM base image unconditionally"
+          elif git diff --name-only "$BASE" "$HEAD_SHA" -- 'integration/packer/' | grep -qE '^integration/packer/'; then
+            echo "changed=true" >> $GITHUB_OUTPUT
+            echo "Packer files changed — will rebuild base image"
+          else
+            echo "changed=false" >> $GITHUB_OUTPUT
+            echo "Packer files unchanged — skipping build"
+          fi
+
+      - name: Setup SSH
+        if: steps.check.outputs.changed == 'true'
+        run: |
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          echo "$VM_HOST_SSH_KEY" > ~/.ssh/id_rsa
+          chmod 600 ~/.ssh/id_rsa
+          ssh-keyscan -H $VM_HOST_ADDR >> ~/.ssh/known_hosts
+        env:
+          VM_HOST_SSH_KEY: ${{ secrets.VM_HOST_SSH_KEY }}
+
+      - name: Calculate image version
+        if: steps.check.outputs.changed == 'true'
+        id: version
+        run: |
+          CURRENT=$(ssh ${VM_HOST_USER}@${VM_HOST_ADDR} \
+            "ls -1 ${VM_IMAGE_DIR}/base-ubuntu-zfs-*.qcow2 2>/dev/null | sed 's/.*base-ubuntu-zfs-//' | sed 's/.qcow2//' | sort -V | tail -1" || echo "0.1.0")
+          MAJOR=$(echo $CURRENT | cut -d. -f1)
+          MINOR=$(echo $CURRENT | cut -d. -f2)
+          PATCH=$(echo $CURRENT | cut -d. -f3)
+          NEW_VERSION="${MAJOR}.${MINOR}.$((PATCH + 1))"
+          echo "version=${NEW_VERSION}" >> $GITHUB_OUTPUT
+          echo "New base image version: ${NEW_VERSION}"
+
+      - name: Build base image with packer
+        if: steps.check.outputs.changed == 'true'
+        timeout-minutes: 30
+        shell: bash
+        run: |
+          set -euo pipefail
+          IMAGE_NAME="base-ubuntu-zfs-${{ steps.version.outputs.version }}"
+
+          BUILD_DIR=$(ssh ${VM_HOST_USER}@${VM_HOST_ADDR} "mktemp -d")
+          echo "BUILD_DIR=${BUILD_DIR}" >> $GITHUB_ENV
+
+          scp -r integration/packer/* ${VM_HOST_USER}@${VM_HOST_ADDR}:${BUILD_DIR}/
+
+          ssh ${VM_HOST_USER}@${VM_HOST_ADDR} bash -c "'
+            set -euo pipefail
+            cd ${BUILD_DIR}
+            packer init .
+            packer build \
+              -var output_directory=output \
+              -var image_name=${IMAGE_NAME} \
+              .
+            mv output/${IMAGE_NAME}.qcow2 ${VM_IMAGE_DIR}/
+          '"
+
+      - name: Cleanup build directory
+        if: always() && steps.check.outputs.changed == 'true'
+        run: |
+          ssh ${VM_HOST_USER}@${VM_HOST_ADDR} "rm -rf ${BUILD_DIR}" || true

@@ -1,22 +1,45 @@
 name: Release
 
-on:
-  push:
-    branches: [master]
-    paths:
-      - 'crates/**'
-      - 'Cargo.toml'
-      - 'Cargo.lock'
-      - 'docker/**'
-      - 'integration/**'
-  # Manual trigger: lets us re-run the full release pipeline (build → VM suite →
-  # publish) on demand — e.g. after a workflow-only fix that the paths filter
-  # above intentionally ignores, or to retry a transient infra failure.
-  workflow_dispatch: {}
+# Runs only when a Gitea release is published. A release is a promotion, never a build:
+# dev.yaml gave every master commit that touches a source path images tagged
+# `:sha-<full commit sha>`. No `sha-` images for the tagged commit means no release.
+#
+#   check            fail-closed gate: published by stonefish, not a draft or prerelease;
+#                    tag is v<x.y.z>, resolves to a commit on master, equals the hlctrl-mcp
+#                    crate version at that commit, and is the highest stable v* tag.
+#   verify           fmt, clippy, unit tests at the tagged commit.
+#   integration-tests  the VM-backed suite at the tagged commit.
+#   resolve-images   finds both images' :sha-<commit> digests (waits for a dev build still
+#                    running, then fails closed).
+#   publish          re-checks the highest-tag guard, adds :latest and :vX.Y.Z to both
+#                    resolved digests and reads them back, then publishes the crates.
+#   release-notes    fills an empty release body with the commit subjects since the
+#                    previous stable release; a body the owner wrote is left alone.
+#   deploy           pokes Watchtower to pull hlctrl-mcp:latest, then (optionally) polls
+#                    the deployed /healthz until it reports this release's commit.
+#
+# Releasing: merge a PR that bumps the crate versions (all workspace crates move in
+# lockstep, hlctrl-mcp's is the release version), then
+#   tea releases create --tag vX.Y.Z --target <sha of that bump commit> --title vX.Y.Z
+# Target the commit's sha, not `master`, so a PR merged in between cannot ride along.
+#
+# Deploy configuration (repository variables / secrets, all optional):
+#   vars.WATCHTOWER_URL      full URL of Watchtower's /v1/update endpoint
+#   secrets.WATCHTOWER_TOKEN Watchtower HTTP API token
+#   vars.DEPLOY_CONTAINER    container to update (default: whatever runs hlctrl-mcp:latest)
+#   vars.DEPLOY_HEALTHZ_URL  deployed /healthz URL to verify the rollout against
+# Without WATCHTOWER_URL and WATCHTOWER_TOKEN the deploy job warns and skips the redeploy.
 
-# Never cancel running builds — publish + tag must complete
+on:
+  release:
+    types: [published]
+
+# One run per tag, never cancelled: a cancelled run could leave :latest moved with the
+# crates unpublished. Runs for different tags may overlap; :latest is protected by the
+# highest-tag guard (check, and again in publish right before the retag), so an older
+# release can never move it backwards.
 concurrency:
-  group: release
+  group: release-${{ github.event.release.tag_name }}
   cancel-in-progress: false
 
 env:
@@ -26,20 +49,147 @@ env:
 
 jobs:
   # ─────────────────────────────────────────────────────────────────────────────
-  # Job 1: build — fmt + clippy + tests, compute version, build+push both
-  #         images as :sha-<short> only (no :latest until integration passes).
+  # check — decides whether this release may proceed. Fails closed.
   # ─────────────────────────────────────────────────────────────────────────────
-  build:
+  check:
     runs-on: ubuntu-latest
     outputs:
-      version: ${{ steps.version.outputs.version }}
-      short_sha: ${{ steps.version.outputs.short_sha }}
+      tag: ${{ steps.verify.outputs.tag }}
+      commit: ${{ steps.verify.outputs.commit }}
+      short_sha: ${{ steps.verify.outputs.short_sha }}
+      version: ${{ steps.verify.outputs.version }}
+      prev_tag: ${{ steps.verify.outputs.prev_tag }}
+      prev_commit: ${{ steps.verify.outputs.prev_commit }}
     steps:
-      - name: Checkout code
+      - name: Checkout the tag
         uses: actions/checkout@v4
         with:
+          ref: refs/tags/${{ github.event.release.tag_name }}
           fetch-depth: 0
           fetch-tags: true
+
+      - name: Verify the release
+        id: verify
+        shell: bash
+        env:
+          SENDER: ${{ github.event.sender.login }}
+          TAG: ${{ github.event.release.tag_name }}
+          PRERELEASE: ${{ github.event.release.prerelease }}
+          DRAFT: ${{ github.event.release.draft }}
+          EVENT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+
+          # Only the owner may cause a release.
+          if [ "${SENDER}" != "stonefish" ]; then
+            echo "::error::Release published by '${SENDER}', not stonefish."
+            exit 1
+          fi
+
+          # A prerelease or a draft must never move :latest. Missing fields fail too.
+          if [ "${PRERELEASE}" != "false" ]; then
+            echo "::error::${TAG} is a prerelease (prerelease='${PRERELEASE}'); prereleases are not released."
+            exit 1
+          fi
+          if [ "${DRAFT}" != "false" ]; then
+            echo "::error::${TAG} is a draft (draft='${DRAFT}'); drafts are not released."
+            exit 1
+          fi
+
+          if [[ ! "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Tag '${TAG}' is not v<major>.<minor>.<patch>."
+            exit 1
+          fi
+
+          # The tag's commit, resolved here rather than taken from github.sha.
+          commit=$(git rev-parse --verify "refs/tags/${TAG}^{commit}")
+          head=$(git rev-parse --verify HEAD)
+          if [ "${head}" != "${commit}" ]; then
+            echo "::error::Checked out ${head}, but ${TAG} names ${commit}."
+            exit 1
+          fi
+          if [ -n "${EVENT_SHA}" ] && [ "${EVENT_SHA}" != "${commit}" ]; then
+            echo "::error::The event's sha ${EVENT_SHA} differs from ${TAG}'s commit ${commit}."
+            exit 1
+          fi
+
+          # The release version is the hlctrl-mcp crate version at the tagged commit: the
+          # `version` key of its [package] table.
+          version=$(git show "${commit}:crates/hlctrl-mcp/Cargo.toml" | awk '
+            /^\[/ { in_package = ($0 == "[package]") }
+            in_package && /^version *=/ { sub(/^version *= *"/, ""); sub(/".*$/, ""); print; exit }
+          ')
+          if [ "${TAG}" != "v${version}" ]; then
+            echo "::error::Tag ${TAG} does not match the hlctrl-mcp version '${version}' at ${commit}."
+            exit 1
+          fi
+
+          # The crates are versioned in lockstep; a crate left behind would be skipped by
+          # cargo publish as "already exists" and silently not ship its changes.
+          for manifest in crates/*/Cargo.toml; do
+            crate_version=$(awk '
+              /^\[/ { in_package = ($0 == "[package]") }
+              in_package && /^version *=/ { sub(/^version *= *"/, ""); sub(/".*$/, ""); print; exit }
+            ' "${manifest}")
+            if [ "${crate_version}" != "${version}" ]; then
+              echo "::warning::${manifest} is at version ${crate_version}, not ${version}; its publish will be skipped if ${crate_version} is already on the registry."
+            fi
+          done
+
+          # A mistake catcher: the release must target a commit on master.
+          git fetch --no-tags origin +refs/heads/master:refs/remotes/origin/master
+          status=0
+          git merge-base --is-ancestor "${commit}" origin/master || status=$?
+          case "${status}" in
+            0) ;;
+            1)
+              echo "::error::${commit} (${TAG}) is not on master."
+              exit 1
+              ;;
+            *)
+              echo "::error::git merge-base failed (exit ${status}); cannot tell whether ${commit} is on master."
+              exit 1
+              ;;
+          esac
+
+          # Every tag, unpaginated: `git ls-remote` lists all refs in one answer. A failed
+          # listing, or none found, fails closed.
+          refs=$(git ls-remote --tags --refs origin 'refs/tags/v*')
+          highest=$(.gitea/scripts/highest-release-tag.sh <<<"${refs}" || true)
+          if [ -z "${highest}" ] || [ "${TAG}" != "${highest}" ]; then
+            echo "::error::${TAG} is not the highest stable release tag (${highest:-none found}); an older release must not move :latest."
+            exit 1
+          fi
+
+          # The previous stable release: the integration suite's DEPLOY_PREV_SHA and the
+          # release notes' range start. None is not an error (the first release).
+          prev_tag=$(.gitea/scripts/highest-release-tag.sh --below "${TAG}" <<<"${refs}" || true)
+          prev_commit=""
+          if [ -n "${prev_tag}" ]; then
+            prev_commit=$(git rev-parse --verify "refs/tags/${prev_tag}^{commit}")
+          fi
+
+          {
+            echo "tag=${TAG}"
+            echo "commit=${commit}"
+            echo "short_sha=${commit:0:7}"
+            echo "version=${version}"
+            echo "prev_tag=${prev_tag}"
+            echo "prev_commit=${prev_commit}"
+          } | tee -a "$GITHUB_OUTPUT"
+          echo "Releasing ${TAG} at ${commit} (previous stable release: ${prev_tag:-none})."
+
+  # ─────────────────────────────────────────────────────────────────────────────
+  # verify — fmt + clippy + unit tests at the tagged commit.
+  # ─────────────────────────────────────────────────────────────────────────────
+  verify:
+    runs-on: ubuntu-latest
+    needs: [check]
+    steps:
+      - name: Checkout the tagged commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.check.outputs.commit }}
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@1.98.0
@@ -65,204 +215,15 @@ jobs:
       - name: Unit tests
         run: cargo test --workspace
 
-      - name: Compute version and short SHA
-        id: version
-        run: |
-          VERSION=$(cargo metadata --no-deps --format-version 1 \
-            | jq -r '.packages[] | select(.name == "hlctrl-mcp") | .version')
-          if [ -z "$VERSION" ] || [ "$VERSION" = "null" ]; then
-            echo "Could not resolve hlctrl-mcp version from cargo metadata"
-            exit 1
-          fi
-          SHORT_SHA=$(echo "${{ github.sha }}" | cut -c1-7)
-          echo "version=v${VERSION}" >> $GITHUB_OUTPUT
-          echo "short_sha=sha-${SHORT_SHA}" >> $GITHUB_OUTPUT
-          echo "Version: v${VERSION} (sha-${SHORT_SHA})"
-
-      - name: Set up builder
-        uses: docker/setup-buildx-action@v3
-
-      - name: Login to container registry
-        run: |
-          echo "${{ secrets.PACKAGE_REGISTRY_TOKEN }}" | docker login ${{ env.REGISTRY }} -u ${{ github.actor }} --password-stdin
-
-      - name: Build and push hlctrl-mcp (:sha-<short> only)
-        run: |
-          SHORT_SHA=$(echo "${{ github.sha }}" | cut -c1-7)
-          docker buildx build \
-            --push \
-            --cache-from type=registry,ref=${{ env.MCP_IMAGE }}:buildcache \
-            --cache-to   type=registry,ref=${{ env.MCP_IMAGE }}:buildcache,mode=max \
-            --tag ${{ env.MCP_IMAGE }}:${{ steps.version.outputs.short_sha }} \
-            --build-arg HLCTRL_MCP_GIT_SHA=${SHORT_SHA} \
-            --file docker/mcp/Dockerfile \
-            .
-
-      - name: Build and push hlctrl-deploy (:sha-<short> only)
-        run: |
-          SHORT_SHA=$(echo "${{ github.sha }}" | cut -c1-7)
-          docker buildx build \
-            --push \
-            --cache-from type=registry,ref=${{ env.DEPLOY_IMAGE }}:buildcache \
-            --cache-to   type=registry,ref=${{ env.DEPLOY_IMAGE }}:buildcache,mode=max \
-            --tag ${{ env.DEPLOY_IMAGE }}:${{ steps.version.outputs.short_sha }} \
-            --build-arg HLCTRL_DEPLOY_GIT_SHA=${SHORT_SHA} \
-            --file docker/deploy/Dockerfile \
-            .
-
   # ─────────────────────────────────────────────────────────────────────────────
-  # Job 2: build-ci-test-image — rebuild only when integration/ci-test-image/
-  #         changes (mirrors deployer's git-diff check, path adjusted).
-  # ─────────────────────────────────────────────────────────────────────────────
-  build-ci-test-image:
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 2
-
-      - name: Check if ci-test image needs rebuild
-        id: check
-        run: |
-          BASE="${{ github.event.before }}"
-          HEAD_SHA="${{ github.sha }}"
-          if [ "$BASE" = "0000000000000000000000000000000000000000" ] || [ -z "$BASE" ]; then
-            # First push or unknown base — rebuild unconditionally
-            echo "changed=true" >> $GITHUB_OUTPUT
-            echo "First push or unknown base — rebuilding ci-test image unconditionally"
-          elif git diff --name-only "$BASE" "$HEAD_SHA" -- 'integration/ci-test-image/' | grep -qE '^integration/ci-test-image/'; then
-            echo "changed=true" >> $GITHUB_OUTPUT
-            echo "CI test image files changed — will rebuild"
-          else
-            echo "changed=false" >> $GITHUB_OUTPUT
-            echo "CI test image files unchanged — skipping build"
-          fi
-
-      - name: Set up builder
-        if: steps.check.outputs.changed == 'true'
-        uses: docker/setup-buildx-action@v3
-
-      - name: Login to container registry
-        if: steps.check.outputs.changed == 'true'
-        run: |
-          echo "${{ secrets.PACKAGE_REGISTRY_TOKEN }}" | docker login ${{ env.REGISTRY }} -u ${{ github.actor }} --password-stdin
-
-      - name: Build and push ci-test image
-        if: steps.check.outputs.changed == 'true'
-        run: |
-          docker buildx build \
-            --push \
-            --cache-from type=registry,ref=${{ env.REGISTRY }}/stonefish/homelab-ctrl/ci-test:buildcache \
-            --cache-to   type=registry,ref=${{ env.REGISTRY }}/stonefish/homelab-ctrl/ci-test:buildcache,mode=max \
-            --tag ${{ env.REGISTRY }}/stonefish/homelab-ctrl/ci-test:latest \
-            --file integration/ci-test-image/Dockerfile \
-            .
-
-  # ─────────────────────────────────────────────────────────────────────────────
-  # Job 3: build-vm-base-image — rebuild only when integration/packer/ changes;
-  #         SSHes to charlie and runs packer there (mirrors deployer exactly;
-  #         path adjusted from tests/integration/packer → integration/packer).
-  # ─────────────────────────────────────────────────────────────────────────────
-  build-vm-base-image:
-    runs-on: ubuntu-latest
-    env:
-      VM_HOST_ADDR: ${{ vars.VM_HOST_ADDR || 'charlie.local.example.org' }}
-      VM_HOST_USER: ${{ vars.VM_HOST_USER || 'deployer' }}
-      VM_IMAGE_DIR: ${{ vars.VM_IMAGE_DIR }}
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 2
-
-      - name: Check if packer files changed
-        id: check
-        run: |
-          BASE="${{ github.event.before }}"
-          HEAD_SHA="${{ github.sha }}"
-          if [ "$BASE" = "0000000000000000000000000000000000000000" ] || [ -z "$BASE" ]; then
-            # First push or unknown base — rebuild unconditionally
-            echo "changed=true" >> $GITHUB_OUTPUT
-            echo "First push or unknown base — rebuilding VM base image unconditionally"
-          elif git diff --name-only "$BASE" "$HEAD_SHA" -- 'integration/packer/' | grep -qE '^integration/packer/'; then
-            echo "changed=true" >> $GITHUB_OUTPUT
-            echo "Packer files changed — will rebuild base image"
-          else
-            echo "changed=false" >> $GITHUB_OUTPUT
-            echo "Packer files unchanged — skipping build"
-          fi
-
-      - name: Setup SSH
-        if: steps.check.outputs.changed == 'true'
-        run: |
-          mkdir -p ~/.ssh
-          chmod 700 ~/.ssh
-          echo "$VM_HOST_SSH_KEY" > ~/.ssh/id_rsa
-          chmod 600 ~/.ssh/id_rsa
-          ssh-keyscan -H $VM_HOST_ADDR >> ~/.ssh/known_hosts
-        env:
-          VM_HOST_SSH_KEY: ${{ secrets.VM_HOST_SSH_KEY }}
-
-      - name: Calculate image version
-        if: steps.check.outputs.changed == 'true'
-        id: version
-        run: |
-          CURRENT=$(ssh ${VM_HOST_USER}@${VM_HOST_ADDR} \
-            "ls -1 ${VM_IMAGE_DIR}/base-ubuntu-zfs-*.qcow2 2>/dev/null | sed 's/.*base-ubuntu-zfs-//' | sed 's/.qcow2//' | sort -V | tail -1" || echo "0.1.0")
-          MAJOR=$(echo $CURRENT | cut -d. -f1)
-          MINOR=$(echo $CURRENT | cut -d. -f2)
-          PATCH=$(echo $CURRENT | cut -d. -f3)
-          NEW_VERSION="${MAJOR}.${MINOR}.$((PATCH + 1))"
-          echo "version=${NEW_VERSION}" >> $GITHUB_OUTPUT
-          echo "New base image version: ${NEW_VERSION}"
-
-      - name: Build base image with packer
-        if: steps.check.outputs.changed == 'true'
-        timeout-minutes: 30
-        shell: bash
-        run: |
-          set -euo pipefail
-          IMAGE_NAME="base-ubuntu-zfs-${{ steps.version.outputs.version }}"
-
-          BUILD_DIR=$(ssh ${VM_HOST_USER}@${VM_HOST_ADDR} "mktemp -d")
-          echo "BUILD_DIR=${BUILD_DIR}" >> $GITHUB_ENV
-
-          scp -r integration/packer/* ${VM_HOST_USER}@${VM_HOST_ADDR}:${BUILD_DIR}/
-
-          ssh ${VM_HOST_USER}@${VM_HOST_ADDR} bash -c "'
-            set -euo pipefail
-            cd ${BUILD_DIR}
-            packer init .
-            packer build \
-              -var output_directory=output \
-              -var image_name=${IMAGE_NAME} \
-              .
-            mv output/${IMAGE_NAME}.qcow2 ${VM_IMAGE_DIR}/
-          '"
-
-      - name: Cleanup build directory
-        if: always() && steps.check.outputs.changed == 'true'
-        run: |
-          ssh ${VM_HOST_USER}@${VM_HOST_ADDR} "rm -rf ${BUILD_DIR}" || true
-
-  # ─────────────────────────────────────────────────────────────────────────────
-  # Job 4: integration-tests — SSH to charlie, boot VM on br-ci0, run both
-  #         suites (deploy + MCP) via vm-test.sh + docker-compose, teardown.
-  #
-  # Allows build-vm-base-image to be SKIPPED (packer unchanged) but not FAILED.
+  # integration-tests — SSH to charlie, boot VM on br-ci0, run the suites
+  #         (deploy, mcp, compose, core, cli) via vm-test.sh + docker-compose,
+  #         teardown. Runs at the tagged commit; uses the ci-test:latest and VM
+  #         base images dev.yaml maintains.
   # ─────────────────────────────────────────────────────────────────────────────
   integration-tests:
     runs-on: ubuntu-latest
-    needs: [build, build-ci-test-image, build-vm-base-image]
-    # Allow build-vm-base-image to be skipped (packer files unchanged) but not failed.
-    if: >-
-      ${{
-        needs.build.result == 'success' &&
-        needs.build-ci-test-image.result != 'failure' &&
-        needs.build-vm-base-image.result != 'failure' &&
-        !cancelled()
-      }}
+    needs: [check]
     env:
       VM_HOST_ADDR: ${{ vars.VM_HOST_ADDR || 'charlie.local.example.org' }}
       VM_HOST_USER: ${{ vars.VM_HOST_USER || 'deployer' }}
@@ -289,8 +250,10 @@ jobs:
       GITEA_REPO: homelab-ctrl
       GITEA_TOKEN: ${{ secrets.GIT_PUSH_TOKEN }}
     steps:
-      - name: Checkout code
+      - name: Checkout the tagged commit
         uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.check.outputs.commit }}
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@1.98.0
@@ -436,46 +399,25 @@ jobs:
         env:
           VM_SSH_PRIVATE_KEY: ${{ github.workspace }}/.vm_ssh_keys/id_ed25519
 
-      - name: Debug Gitea workflow-runs API (one-time validation)
-        run: |
-          # Echoes raw API response for shape validation; harmless to keep.
-          # If the shape changes in a future Gitea version the jq step below
-          # will produce empty and fall back gracefully — this log line is the
-          # signal to iterate. See deployer issue #140.
-          curl -sf \
-            -H "Authorization: token ${{ secrets.GIT_PUSH_TOKEN }}" \
-            "${{ github.server_url }}/api/v1/repos/${{ github.repository }}/actions/runs?limit=5" \
-            | jq '.' || echo "(API call failed or returned non-JSON)"
-
+      # The commit of the previous stable release (check's prev_tag), i.e. the
+      # last known-good released SHA. Left unset for the first release, where
+      # hlctrl-deploy's for_ci falls back to HEAD~1.
       - name: Resolve DEPLOY_PREV_SHA
+        env:
+          PREV_TAG: ${{ needs.check.outputs.prev_tag }}
+          PREV_COMMIT: ${{ needs.check.outputs.prev_commit }}
         run: |
           set -euo pipefail
-          # Query Gitea for the most recent successful 'release' workflow run on
-          # master, excluding the current commit. The head_sha of that run is the
-          # last known-good deployed SHA (used by the git-rollback test).
-          #
-          # Response shape (Gitea >= 1.21):
-          #   { "workflow_runs": [ { "name": "Release", "head_sha": "...",
-          #                          "status": "completed", "conclusion": "success",
-          #                          "run_number": N }, ... ] }
-          CURRENT_SHA="${{ github.sha }}"
-          API_URL="${{ github.server_url }}/api/v1/repos/${{ github.repository }}/actions/runs"
-          PREV_SHA=$(curl -sf \
-            -H "Authorization: token ${{ secrets.GIT_PUSH_TOKEN }}" \
-            "${API_URL}?workflow_name=release.yaml&status=success&branch=master&limit=50" \
-            | jq -r --arg cur "$CURRENT_SHA" '
-                .workflow_runs
-                | map(select(.conclusion == "success" and .head_sha != $cur))
-                | sort_by(.run_number)
-                | reverse
-                | .[0].head_sha // empty
-              ')
-          if [ -n "${PREV_SHA}" ]; then
-            echo "DEPLOY_PREV_SHA=${PREV_SHA}" >> "$GITHUB_ENV"
-            echo "Resolved DEPLOY_PREV_SHA=${PREV_SHA}"
+          if [ -z "${PREV_COMMIT}" ]; then
+            echo "No previous stable release tag — DEPLOY_PREV_SHA left unset (first release)"
+          elif echo "${PREV_COMMIT}" | grep -qE '^[0-9a-f]{40}$'; then
+            echo "DEPLOY_PREV_SHA=${PREV_COMMIT}" >> "$GITHUB_ENV"
+            echo "Resolved DEPLOY_PREV_SHA=${PREV_COMMIT} (${PREV_TAG})"
           else
-            echo "No prior successful release found — DEPLOY_PREV_SHA left unset (first run or no history)"
+            echo "::error::previous release commit '${PREV_COMMIT}' is not a 40-char lowercase hex SHA-1"
+            exit 1
           fi
+
 
       - name: Start test infrastructure
         run: ./integration/vm-test.sh --compose-up
@@ -502,57 +444,141 @@ jobs:
         run: ./integration/vm-test.sh --stop
 
   # ─────────────────────────────────────────────────────────────────────────────
-  # Job 5: release — promote both images to :v<version>+:latest, cargo publish
-  #         all crates in dep order, push git tag.
+  # resolve-images — the digests dev.yaml pushed as :sha-<commit> for both
+  #         images. Waits (bounded) for a dev build still running; fails closed.
   # ─────────────────────────────────────────────────────────────────────────────
-  release:
+  resolve-images:
     runs-on: ubuntu-latest
-    needs: [build, integration-tests]
-    # Promote/publish/tag ONLY on master. A workflow_dispatch on a feature branch
-    # runs build + VM integration for validation but must never cut a release.
-    if: github.ref == 'refs/heads/master'
+    needs: [check]
+    outputs:
+      mcp_digest: ${{ steps.mcp.outputs.mcp_digest }}
+      deploy_digest: ${{ steps.deploy.outputs.deploy_digest }}
+      sha_tag: ${{ steps.mcp.outputs.mcp_sha_tag }}
     steps:
-      - name: Checkout code
+      - name: Checkout the tagged commit
         uses: actions/checkout@v4
         with:
-          fetch-depth: 0
-          fetch-tags: true
+          ref: ${{ needs.check.outputs.commit }}
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@1.98.0
+      - name: Set up builder
+        uses: docker/setup-buildx-action@v3
 
       - name: Login to container registry
         run: |
           echo "${{ secrets.PACKAGE_REGISTRY_TOKEN }}" | docker login ${{ env.REGISTRY }} -u ${{ github.actor }} --password-stdin
 
+      - name: Resolve hlctrl-mcp
+        id: mcp
+        shell: bash
+        env:
+          IMAGE: ${{ env.MCP_IMAGE }}
+          RELEASE_SHA: ${{ needs.check.outputs.commit }}
+          OUTPUT_PREFIX: mcp_
+        run: .gitea/scripts/resolve-release-image.sh
+
+      - name: Resolve hlctrl-deploy
+        id: deploy
+        shell: bash
+        env:
+          IMAGE: ${{ env.DEPLOY_IMAGE }}
+          RELEASE_SHA: ${{ needs.check.outputs.commit }}
+          OUTPUT_PREFIX: deploy_
+        run: .gitea/scripts/resolve-release-image.sh
+
+  # ─────────────────────────────────────────────────────────────────────────────
+  # publish — move :latest + :vX.Y.Z on both images to the resolved digests,
+  #         then cargo publish all crates in dependency order.
+  # ─────────────────────────────────────────────────────────────────────────────
+  publish:
+    runs-on: ubuntu-latest
+    needs: [check, verify, integration-tests, resolve-images]
+    outputs:
+      digest_changed: ${{ steps.retag_mcp.outputs.digest_changed }}
+    steps:
+      - name: Checkout the tagged commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.check.outputs.commit }}
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@1.98.0
+
       - name: Set up builder
         uses: docker/setup-buildx-action@v3
 
-      - name: Promote hlctrl-mcp image tags
+      - name: Login to container registry
         run: |
-          echo "Promoting ${{ env.MCP_IMAGE }}:${{ needs.build.outputs.short_sha }}"
-          echo "  → ${{ env.MCP_IMAGE }}:${{ needs.build.outputs.version }}"
-          echo "  → ${{ env.MCP_IMAGE }}:latest"
-          docker buildx imagetools create \
-            --tag ${{ env.MCP_IMAGE }}:${{ needs.build.outputs.version }} \
-            --tag ${{ env.MCP_IMAGE }}:latest \
-            ${{ env.MCP_IMAGE }}:${{ needs.build.outputs.short_sha }}
+          echo "${{ secrets.PACKAGE_REGISTRY_TOKEN }}" | docker login ${{ env.REGISTRY }} -u ${{ github.actor }} --password-stdin
 
-      - name: Promote hlctrl-deploy image tags
+      # Again, immediately before the retag: a higher release published while this run
+      # sat in the VM suite must win.
+      - name: Refuse to move :latest backwards
+        shell: bash
+        env:
+          TAG: ${{ needs.check.outputs.tag }}
         run: |
-          echo "Promoting ${{ env.DEPLOY_IMAGE }}:${{ needs.build.outputs.short_sha }}"
-          echo "  → ${{ env.DEPLOY_IMAGE }}:${{ needs.build.outputs.version }}"
-          echo "  → ${{ env.DEPLOY_IMAGE }}:latest"
-          docker buildx imagetools create \
-            --tag ${{ env.DEPLOY_IMAGE }}:${{ needs.build.outputs.version }} \
-            --tag ${{ env.DEPLOY_IMAGE }}:latest \
-            ${{ env.DEPLOY_IMAGE }}:${{ needs.build.outputs.short_sha }}
+          set -euo pipefail
+          refs=$(git ls-remote --tags --refs origin 'refs/tags/v*')
+          highest=$(.gitea/scripts/highest-release-tag.sh <<<"${refs}" || true)
+          if [ -z "${highest}" ] || [ "${TAG}" != "${highest}" ]; then
+            echo "::error::${TAG} is not the highest stable release tag (${highest:-none found}); not moving :latest or any other tag."
+            exit 1
+          fi
+          echo "${TAG} is the highest stable release tag."
+
+      - name: Tag hlctrl-mcp as latest and the release tag
+        id: retag_mcp
+        shell: bash
+        env:
+          IMAGE: ${{ env.MCP_IMAGE }}
+          DIGEST: ${{ needs.resolve-images.outputs.mcp_digest }}
+          SHA_TAG: ${{ needs.resolve-images.outputs.sha_tag }}
+          TAG: ${{ needs.check.outputs.tag }}
+        run: |
+          set -euo pipefail
+          source .gitea/scripts/lib/registry.sh
+
+          # The resolved digest must still be what the commit's sha- tag names.
+          current=$(registry_digest "${IMAGE}:${SHA_TAG}")
+          if [ -z "${DIGEST}" ] || [ "${current}" != "${DIGEST}" ]; then
+            echo "::error::${IMAGE}:${SHA_TAG} is '${current}', not the resolved ${DIGEST}."
+            exit 1
+          fi
+
+          # What :latest names now, so an unchanged manifest (a re-run) is not mistaken
+          # for a Watchtower failure in deploy.
+          prev=$(registry_digest "${IMAGE}:latest")
+
+          .gitea/scripts/retag-image.sh "${IMAGE}" "${DIGEST}" latest "${TAG}"
+
+          if [ "${prev}" = "${DIGEST}" ]; then
+            echo "digest_changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "digest_changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Tag hlctrl-deploy as latest and the release tag
+        shell: bash
+        env:
+          IMAGE: ${{ env.DEPLOY_IMAGE }}
+          DIGEST: ${{ needs.resolve-images.outputs.deploy_digest }}
+          SHA_TAG: ${{ needs.resolve-images.outputs.sha_tag }}
+          TAG: ${{ needs.check.outputs.tag }}
+        run: |
+          set -euo pipefail
+          source .gitea/scripts/lib/registry.sh
+          current=$(registry_digest "${IMAGE}:${SHA_TAG}")
+          if [ -z "${DIGEST}" ] || [ "${current}" != "${DIGEST}" ]; then
+            echo "::error::${IMAGE}:${SHA_TAG} is '${current}', not the resolved ${DIGEST}."
+            exit 1
+          fi
+          .gitea/scripts/retag-image.sh "${IMAGE}" "${DIGEST}" latest "${TAG}"
 
       # Publish all workspace crates in dependency order.
-      # A version that was already published (e.g. a master push without a
-      # version bump) is treated as an acceptable skip — the images were still
-      # promoted above. Any OTHER failure (auth error, network error, malformed
-      # manifest) is a genuine problem and must fail the job.
+      # A version that was already published (a re-run of this release, or a crate
+      # whose version was not bumped) is treated as an acceptable skip. Any OTHER
+      # failure (auth error, network error, malformed manifest) is a genuine
+      # problem and must fail the job.
       #
       # publish_crate() captures stderr, checks for the "already uploaded"
       # message that Gitea's cargo registry emits for duplicate versions, and
@@ -611,17 +637,153 @@ jobs:
           publish_crate hlctrl-mcp
           publish_crate hlctrl-cli
 
-      # Push the git tag. Skip silently when it already exists — a re-push at
-      # the same version (no version bump on this commit) is idempotent.
-      - name: Push git tag
+  # ─────────────────────────────────────────────────────────────────────────────
+  # release-notes — Gitea generates no release notes. When the published body
+  #         is empty, fill it with the commit subjects since the previous stable
+  #         release. A body the owner wrote is never overwritten.
+  # ─────────────────────────────────────────────────────────────────────────────
+  release-notes:
+    runs-on: ubuntu-latest
+    needs: [check]
+    steps:
+      - name: Checkout the tagged commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.check.outputs.commit }}
+          fetch-depth: 0
+
+      - name: Fill an empty release body
+        shell: bash
+        env:
+          TOKEN: ${{ secrets.GIT_PUSH_TOKEN }}
+          API: ${{ github.server_url }}/api/v1/repos/${{ github.repository }}/releases/${{ github.event.release.id }}
+          COMMIT: ${{ needs.check.outputs.commit }}
+          PREV_TAG: ${{ needs.check.outputs.prev_tag }}
+          PREV_COMMIT: ${{ needs.check.outputs.prev_commit }}
         run: |
-          VERSION="${{ needs.build.outputs.version }}"
-          if git ls-remote --exit-code --tags origin "refs/tags/${VERSION}" >/dev/null 2>&1; then
-            echo "Tag ${VERSION} already exists on remote — skipping (version unchanged since last release)"
-          else
-            git config user.name "Gitea CI"
-            git config user.email "ci@example.org"
-            git tag "${VERSION}"
-            git push "https://oauth2:${{ secrets.GIT_PUSH_TOKEN }}@${{ env.REGISTRY }}/${{ github.repository }}.git" "${VERSION}"
-            echo "Pushed git tag ${VERSION}"
+          set -euo pipefail
+          # Read the body now rather than from the event, so an edit made since
+          # publishing is seen.
+          current=$(curl -fsS --max-time 30 -H "Authorization: token ${TOKEN}" "${API}")
+          # Whitespace-only counts as empty: the body is a value the owner typed.
+          if jq -e '(.body // "") | test("\\S")' <<<"${current}" >/dev/null; then
+            echo "Release body already set; leaving it alone."
+            exit 0
           fi
+
+          if [ -n "${PREV_COMMIT}" ]; then
+            range="${PREV_COMMIT}..${COMMIT}"
+            header="Changes since ${PREV_TAG}:"
+          else
+            range="${COMMIT}"
+            header="Changes:"
+          fi
+          notes=$(git log --format='- %s' "${range}")
+          body=$(printf '%s\n\n%s\n' "${header}" "${notes:-"- (no commits)"}")
+          printf '%s\n' "${body}"
+
+          jq -n --arg body "${body}" '{body: $body}' |
+            curl -fsS --max-time 30 -X PATCH \
+              -H "Authorization: token ${TOKEN}" \
+              -H 'Content-Type: application/json' \
+              --data @- "${API}" >/dev/null
+          echo "Release body written."
+
+  # ─────────────────────────────────────────────────────────────────────────────
+  # deploy — poke Watchtower to pull hlctrl-mcp:latest, then verify the rollout
+  #         against the deployed /healthz. Skipped with a warning when Watchtower
+  #         is not configured.
+  # ─────────────────────────────────────────────────────────────────────────────
+  deploy:
+    runs-on: ubuntu-latest
+    needs: [check, publish]
+    timeout-minutes: 15
+    steps:
+      - name: Trigger Watchtower
+        id: watchtower
+        shell: bash
+        env:
+          WATCHTOWER_URL: ${{ vars.WATCHTOWER_URL }}
+          WATCHTOWER_TOKEN: ${{ secrets.WATCHTOWER_TOKEN }}
+          DEPLOY_CONTAINER: ${{ vars.DEPLOY_CONTAINER }}
+          DIGEST_CHANGED: ${{ needs.publish.outputs.digest_changed }}
+        run: |
+          set -euo pipefail
+          if [ -z "${WATCHTOWER_URL}" ] || [ -z "${WATCHTOWER_TOKEN}" ]; then
+            echo "::warning::WATCHTOWER_URL (variable) or WATCHTOWER_TOKEN (secret) is not set; redeploy skipped. :latest was moved; pull it manually."
+            echo "poked=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [ -n "${DEPLOY_CONTAINER}" ]; then
+            target="container=$(jq -rn --arg v "${DEPLOY_CONTAINER}" '$v | @uri')"
+          else
+            target="image=$(jq -rn --arg v "${MCP_IMAGE}:latest" '$v | @uri')"
+          fi
+          url="${WATCHTOWER_URL}?${target}"
+
+          # Watchtower checks the registry itself; one that has not caught up with the
+          # new :latest yet updates nothing, so the deploy gets three tries.
+          for attempt in 1 2 3; do
+            if response=$(curl -fsSL --connect-timeout 10 --max-time 150 -X POST \
+                -H "Authorization: Bearer ${WATCHTOWER_TOKEN}" "${url}"); then
+              echo "${response}"
+              updated=$(jq -r '.summary.updated // 0' <<<"${response}" 2>/dev/null || echo "")
+              if [[ ! "${updated}" =~ ^[0-9]+$ ]]; then
+                echo "::warning::Watchtower answered without a usable summary.updated (attempt ${attempt})."
+              else
+                echo "Watchtower updated ${updated} container(s) (attempt ${attempt})."
+                if [ "${updated}" -gt 0 ]; then
+                  echo "poked=true" >> "$GITHUB_OUTPUT"
+                  exit 0
+                fi
+                if [ "${DIGEST_CHANGED}" = "false" ]; then
+                  echo "::notice::updated=0, and :latest already named this digest before publish; assuming the container already runs it."
+                  echo "poked=true" >> "$GITHUB_OUTPUT"
+                  exit 0
+                fi
+              fi
+            else
+              echo "::warning::Watchtower request failed (attempt ${attempt})."
+            fi
+            if [ "${attempt}" -lt 3 ]; then
+              echo "Not deployed yet; retrying in 30s."
+              sleep 30
+            fi
+          done
+          # Typically the container lacks the opt-in label while Watchtower runs with
+          # label filtering, so the deploy silently no-ops. Fail loudly.
+          echo "::error::Watchtower did not update ${DEPLOY_CONTAINER:-any container running ${MCP_IMAGE}:latest} after three attempts, although :latest moved."
+          echo "Check that the target container carries the opt-in label:"
+          echo "  com.centurylinklabs.watchtower.enable=true"
+          echo "and that Watchtower can pull ${MCP_IMAGE}:latest."
+          exit 1
+
+      # GET /healthz answers {"status", "version", "sha", "checks"}; `sha` is the
+      # 7-character HLCTRL_MCP_GIT_SHA the dev build baked in (null when unknown).
+      - name: Verify the deployed version
+        if: steps.watchtower.outputs.poked == 'true' && vars.DEPLOY_HEALTHZ_URL != ''
+        shell: bash
+        env:
+          HEALTHZ_URL: ${{ vars.DEPLOY_HEALTHZ_URL }}
+          SHORT_SHA: ${{ needs.check.outputs.short_sha }}
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          set -euo pipefail
+          deadline=$((SECONDS + 180))
+          body=""
+          while :; do
+            if body=$(curl -fsS --connect-timeout 10 --max-time 15 "${HEALTHZ_URL}" 2>&1); then
+              if jq -e --arg sha "${SHORT_SHA}" --arg v "${VERSION}" \
+                  '.sha == $sha and .version == $v' <<<"${body}" >/dev/null 2>&1; then
+                echo "Deployed: ${body}"
+                exit 0
+              fi
+            fi
+            if ((SECONDS + 10 > deadline)); then
+              echo "::error::${HEALTHZ_URL} did not report sha ${SHORT_SHA} / version ${VERSION} within 180s. Last answer: ${body}"
+              exit 1
+            fi
+            echo "Not rolled out yet (${body}); next check in 10s."
+            sleep 10
+          done

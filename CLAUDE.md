@@ -64,9 +64,10 @@ cargo test -p hlctrl-deploy --test integration -- --ignored --test-threads=1 --n
 
 - Rust edition 2024; toolchain pinned in `rust-toolchain.toml` (currently
   1.98.0). Bumping it requires editing three places in lockstep: that file,
-  the `dtolnay/rust-toolchain@<version>` refs in `.gitea/workflows/ci.yaml`
-  and `release.yaml`, and the `FROM rust:<version>-alpine3.21` lines in both
-  Dockerfiles — see the comment block at the top of `rust-toolchain.toml`.
+  the `dtolnay/rust-toolchain@<version>` refs in `.gitea/workflows/ci.yaml`,
+  `post-merge.yml` and `release.yaml`, and the `FROM rust:<version>-alpine3.21`
+  lines in both Dockerfiles — see the comment block at the top of
+  `rust-toolchain.toml`.
 - `rustfmt.toml` only pins `edition = "2024"`; otherwise default rustfmt
   style.
 - Commit messages follow Conventional Commits style: `type(scope): summary`
@@ -294,13 +295,15 @@ This is a **Gitea** repository — use the `tea` CLI for remote operations
 (issues, PRs, CI). `gh` talks only to GitHub and will not work against this
 host.
 
-**Workflow: Pattern A (CI-gated).** `master` is protected and takes no direct
-pushes for code changes. All work goes on a branch and lands through a PR.
+**Workflow: Pattern C (CI-gated, release on demand).** `master` is protected
+and takes no direct pushes for code changes. All work goes on a branch and
+lands through a PR. Merging publishes only dev images; a release is published
+deliberately by the owner.
 
 Gitea Actions CI (`.gitea/workflows/ci.yaml`) gates each PR with a single
-`ci-pass` job (workflow YAML lint always; `cargo fmt --check`, clippy,
-`cargo test --workspace`, and an integration-test compile-check gated on
-changed paths — the YAML lint step runs unconditionally so docs/workflow-only
+`ci-pass` job (workflow YAML lint and shellcheck of `.gitea/scripts/` always;
+`cargo fmt --check`, clippy, `cargo test --workspace`, and an integration-test
+compile-check gated on changed paths — the always-on steps mean docs/workflow-only
 PRs still produce a status). `ci-pass` is the single required status check,
 `CI / ci-pass (pull_request)`; on green, the `auto-merge` job squash-merges
 the PR via the Gitea API. `auto-merge` also carries an author gate
@@ -313,17 +316,58 @@ branch is deleted automatically.
 PR branches do **not** need to be up to date with `master`
 (`block_on_outdated_branch: false`). Concurrent PRs opened from the same base
 commit land in any order without being rebased — **do not rebase a PR branch
-just because `master` moved, and do not re-add a bot that force-pushes open
-PRs.** The `auto-rebase.yaml` bot that used to do this was deliberately
-removed as part of the Pattern A migration; it existed only to satisfy
-`block_on_outdated_branch: true`, which is now off. Refresh a branch only when
-the workflow file itself changed on `master` (Gitea reads the workflow from
-the PR branch HEAD) or to resolve a real conflict.
+just because `master` moved, and do not add a bot that force-pushes open
+PRs.** Refresh a branch only when the workflow file itself changed on `master`
+(Gitea reads the workflow from the PR branch HEAD) or to resolve a real
+conflict.
 
-`post-merge.yml` re-runs fmt/clippy/test on `master` after each merge,
-catching the semantic conflicts that non-strict merging permits. `release.yaml`
-runs on push to `master` (path-filtered to source changes), executes the full
-VM-backed integration suite, and publishes crates + Docker images on success —
-it is a publish pipeline, not the post-merge verification.
+After a merge:
+
+- `post-merge.yml` re-runs fmt/clippy/test on `master`, catching the semantic
+  conflicts that non-strict merging permits.
+- `dev.yaml` (path-filtered to `crates/`, `Cargo.toml`, `Cargo.lock`,
+  `docker/`, `integration/`) builds the `hlctrl-mcp` and `hlctrl-deploy`
+  images, smoke-tests each (`.gitea/scripts/smoke-test-image.sh`), and only
+  then tags them `:sha-<full commit sha>` and `:<x.y.z>-dev.<n>`; `:dev`
+  follows master's tip. It never touches `:latest` and publishes no crates. It
+  also rebuilds the `ci-test` image and the VM base image when their sources
+  change.
+
+**Releasing.** Every workspace crate carries its own `version` (no
+`version.workspace`), and the crates are versioned in **lockstep**: all of them,
+and every internal `hlctrl-* = { version = "…" }` dependency pin, move together.
+The release version is `hlctrl-mcp`'s. `cargo publish` skips a crate whose
+version is already on the registry, so a crate left un-bumped silently does not
+ship its changes (release.yaml warns about any crate out of step). To release:
+
+1. Merge a PR that bumps every crate version and internal dependency pin to
+   `X.Y.Z` (plus the resulting `Cargo.lock`).
+2. Once `dev.yaml` has built that commit, publish the release, targeting the
+   bump commit's sha — not `master`, so a PR merged in between cannot ride
+   along:
+   `tea releases create --tag vX.Y.Z --target <sha of bump commit> --title vX.Y.Z`
+
+`release.yaml` runs on the published release (`release: types: [published]`)
+and nothing else. It fails closed unless the release was published by
+`stonefish`, is neither a draft nor a prerelease, the tag is `vX.Y.Z` equal to
+`hlctrl-mcp`'s version at the tagged commit, that commit is on `master`, and the
+tag is the highest stable `v*` tag. It then runs fmt/clippy/tests and the full
+VM-backed integration suite at the tagged commit, resolves both images'
+`:sha-<commit>` digests (a release promotes dev.yaml's build, never builds), adds
+`:latest` and `:vX.Y.Z` to those digests, publishes the crates, fills an empty
+release body with the commit subjects since the previous release, and redeploys
+through Watchtower. Deploy configuration (repository variables/secrets):
+
+| Name | Kind | Purpose |
+|------|------|---------|
+| `WATCHTOWER_URL` | variable | Full URL of Watchtower's `/v1/update` endpoint |
+| `WATCHTOWER_TOKEN` | secret | Watchtower HTTP API token |
+| `DEPLOY_CONTAINER` | variable | Container to update (optional; default: whatever runs `hlctrl-mcp:latest`) |
+| `DEPLOY_HEALTHZ_URL` | variable | Deployed `/healthz`; when set, the deploy must report the release's sha and version |
+
+Without `WATCHTOWER_URL` and `WATCHTOWER_TOKEN` the deploy job warns and skips
+the redeploy. The target container needs the
+`com.centurylinklabs.watchtower.enable=true` label when Watchtower runs with
+label filtering.
 
 See the knowledge base: `dev/tools/repo-workflow-patterns.md`.

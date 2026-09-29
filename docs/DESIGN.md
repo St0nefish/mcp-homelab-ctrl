@@ -103,7 +103,9 @@ on alpha's share (the deployed state), per the homelab model.
   HAProxy forwards unmatched hosts to alpha's Traefik.
 - **Packaging:** the `homelab-ctrl` repo holds the source + `docker/mcp/Dockerfile`
   (`docker/deploy/Dockerfile` builds the `hlctrl-deploy` image); CI builds and
-  pushes both to the Gitea registry; alpha's compose pulls them.
+  pushes both to the Gitea registry on every source change to `master`
+  (`:dev`, `:sha-<commit>`) and moves `:latest` only when a release is
+  published; alpha's compose pulls them.
 - **Health:** the image ships a Docker `HEALTHCHECK` against the unauthenticated
   `GET /healthz` route (§6.1, TOOLS.md's Configuration section). The same
   route is the target for a Traefik backend health check; that wiring lives

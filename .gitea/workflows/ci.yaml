@@ -1,11 +1,12 @@
 name: CI
 
-# Gating strategy (Pattern A — see KB dev/tools/repo-workflow-patterns.md):
-#   ci-pass = yaml-lint + fmt + clippy + cargo test --workspace + integration
+# Gating strategy (Pattern C — see KB dev/tools/repo-workflow-patterns.md):
+#   ci-pass = yaml-lint + shellcheck + fmt + clippy + cargo test --workspace + integration
 #   compile-check (no VM). Cheap for this workspace — unit tests are plain
 #   `cargo test`, no VM/QEMU harness needed for PRs. The integration compile-
 #   check catches a broken harness early without booting a VM. The full VM
-#   suite runs on master (release.yaml) on the existing charlie-backed runners.
+#   suite runs when a release is published (release.yaml) on the existing
+#   charlie-backed runners.
 #   `ci-pass` is the single required status check (single-job shape — it IS
 #   the aggregate); branch protection references only
 #   `CI / ci-pass (pull_request)`.
@@ -39,6 +40,7 @@ jobs:
         # PyYAML isn't preinstalled; install on demand, tolerating PEP 668.
         shell: bash
         run: |
+          shopt -s nullglob
           python3 -c 'import yaml' 2>/dev/null || \
             pip3 install --quiet --break-system-packages pyyaml 2>/dev/null || \
             pip3 install --quiet --user pyyaml
@@ -53,7 +55,21 @@ jobs:
                   print('  FAIL:', path, '-', e)
                   failed = True
           sys.exit(1 if failed else 0)
-          " .gitea/workflows/*.yaml
+          " .gitea/workflows/*.yaml .gitea/workflows/*.yml
+
+      - name: Shellcheck CI scripts
+        # Runs unconditionally, like the YAML lint: the scripts drive the dev
+        # and release pipelines, which no PR exercises.
+        shell: bash
+        run: |
+          if ! command -v shellcheck >/dev/null; then
+            SUDO=""
+            if [ "$(id -u)" -ne 0 ]; then SUDO=sudo; fi
+            $SUDO apt-get update -qq
+            $SUDO apt-get install -y -qq shellcheck
+          fi
+          shellcheck --version
+          shellcheck -x .gitea/scripts/*.sh .gitea/scripts/lib/*.sh
 
       - name: Detect changed paths
         id: changes

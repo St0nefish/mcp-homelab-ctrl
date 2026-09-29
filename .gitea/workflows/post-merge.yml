@@ -6,9 +6,10 @@ name: Post-Merge
 # merges; this workflow is what catches the rare semantic conflict it allows.
 #
 # Deliberately NOT a required status check — it runs after the merge, not
-# before. Cheap correctness checks only, no publish — release.yaml (path-
-# filtered, publishes docker images + crates) is a separate concern and does
-# not substitute for this.
+# before. Cheap correctness checks only, no publish — dev.yaml (path-filtered,
+# builds dev images) and release.yaml (on a published release: VM suite,
+# promotes images, publishes crates) are separate concerns and do not
+# substitute for this.
 
 on:
   push:
