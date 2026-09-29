@@ -54,4 +54,11 @@ visible	identity_providers.oidc.clients[4].access_token_signed_response_alg
 visible	identity_providers.oidc.clients[4].id_token_signed_response_alg
 visible	identity_providers.oidc.clients[4].userinfo_signed_response_alg
 visible	access_control.default_policy
+visible	access_control.rules[0].domain[0]
+visible	access_control.rules[0].domain[1]
+visible	access_control.rules[0].domain[2]
+visible	access_control.rules[0].policy
+visible	access_control.rules[1].domain
+visible	access_control.rules[1].resources[0]
+visible	access_control.rules[1].policy
 masked	last_key

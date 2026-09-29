@@ -330,6 +330,10 @@ Read one file under a service's directory.
 - `sha256` always covers the **whole file**, including when an extractor
   narrowed `content` — it is what an edit is checked against, and an edit
   applies to the whole file.
+- For a redacted YAML file, `block` returns the top-level key's text verbatim
+  (its line through the line before the next top-level key), masked as a whole
+  read is, rather than re-serialized, so bare `{{ secret … }}` templates
+  survive.
 - Refuses a file over the 1 MiB cap (before transferring it) and one containing
   NUL bytes, as `invalid_input`.
 - **Redacted files.** A file matching a node's `fs_rules.redact` rule is

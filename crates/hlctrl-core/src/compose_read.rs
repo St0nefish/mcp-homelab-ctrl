@@ -302,6 +302,39 @@ pub fn extract(content: &str, target: &ComposeTarget) -> Result<(String, Option<
     }
 }
 
+/// As [`extract`], but for a file that is not valid input for YAML
+/// re-serialization — a redacted file, whose masked text may hold bare
+/// `{{ secret … }}` templates. A top-level `Block` of a YAML file is sliced
+/// out of the text verbatim (the key's line through the line before the next
+/// top-level key, or the end of the file); every other target is [`extract`].
+pub fn extract_text(
+    content: &str,
+    target: &ComposeTarget,
+    path: &str,
+) -> Result<(String, Option<String>)> {
+    let ComposeTarget::Block(key) = target else {
+        return extract(content, target);
+    };
+    if !matches!(
+        crate::files::redact::scan::Format::from_path(path),
+        Ok(crate::files::redact::scan::Format::Yaml)
+    ) {
+        return extract(content, target);
+    }
+    let keys = crate::files::redact::scan::top_level_keys(content)?;
+    let i = keys
+        .iter()
+        .position(|(k, _)| k == key)
+        .ok_or_else(|| HlError::NotFound {
+            message: format!("top-level key '{key}' not found in file"),
+        })?;
+    let end = keys.get(i + 1).map_or(content.len(), |(_, at)| *at);
+    Ok((
+        content[keys[i].1..end].to_string(),
+        Some(format!("block:{key}")),
+    ))
+}
+
 /// Parse `content` as YAML, navigate `<top_key>.<sub_key>`, re-serialize.
 fn extract_yaml_nested(
     content: &str,

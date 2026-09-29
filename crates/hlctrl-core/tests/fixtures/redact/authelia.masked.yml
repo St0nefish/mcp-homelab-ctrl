@@ -94,4 +94,14 @@ identity_providers:
         userinfo_signed_response_alg: none
 access_control:
   default_policy: deny
+  rules:
+    - domain:
+        - '*.example.test'
+        - app.example.test
+        - very-long-service-name-for-chat.node.example.test
+      policy: one_factor
+    - domain: sso.example.test
+      resources:
+        - '^/oauth/oidc/callback([?].*)?$'
+      policy: bypass
 last_key: <redacted>

@@ -109,7 +109,33 @@ pub(crate) fn value_is_secret(value: &str) -> bool {
         || value.contains("-----BEGIN")
         || url_has_password(value)
         || is_auth_header(value)
-        || value_looks_random(value)
+        || (value_looks_random(value) && !is_hostname_or_anchored_regex(value))
+}
+
+/// Values whose shape is structure, not entropy: a DNS hostname or wildcard
+/// (at least one dot, alphabetic TLD) or a fully anchored regex (`^…$`).
+/// Exempt only from the entropy test; hash, PEM, URL-credential and header
+/// tests and every key test still apply.
+fn is_hostname_or_anchored_regex(value: &str) -> bool {
+    (value.len() > 1 && value.starts_with('^') && value.ends_with('$')) || is_dns_name(value)
+}
+
+fn is_dns_name(value: &str) -> bool {
+    let host = value.strip_prefix("*.").unwrap_or(value);
+    let labels: Vec<&str> = host.split('.').collect();
+    let Some((tld, rest)) = labels.split_last() else {
+        return false;
+    };
+    !rest.is_empty()
+        && (2..=63).contains(&tld.len())
+        && tld.bytes().all(|c| c.is_ascii_alphabetic())
+        && rest.iter().all(|l| {
+            let b = l.as_bytes();
+            (1..=63).contains(&b.len())
+                && b.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'-')
+                && b[0] != b'-'
+                && b[b.len() - 1] != b'-'
+        })
 }
 
 /// Whether `value` holds a URL with a password in its userinfo

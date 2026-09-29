@@ -1718,7 +1718,18 @@ impl HomelabServer {
             Err(_) => json!({}),
         };
         if !matches!(extract_target, ComposeTarget::Whole) {
-            match hlctrl_core::compose_read::extract(&result.content, &extract_target) {
+            // A redacted file is sliced as text: its masked content may hold
+            // bare templates that YAML re-serialization cannot represent.
+            let extracted = if resolved.redaction.is_some() {
+                hlctrl_core::compose_read::extract_text(
+                    &result.content,
+                    &extract_target,
+                    &resolved.path,
+                )
+            } else {
+                hlctrl_core::compose_read::extract(&result.content, &extract_target)
+            };
+            match extracted {
                 Ok((content, label)) => {
                     value["content"] = json!(content);
                     value["target"] = json!(label);

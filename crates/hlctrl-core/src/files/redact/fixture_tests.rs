@@ -757,3 +757,67 @@ fn byte_order_mark_and_tabs() {
         }
     }
 }
+
+#[test]
+fn hostnames_and_anchored_regexes_are_not_random_looking() {
+    let (content, a) = authelia();
+    for path in [
+        "access_control.rules.0.domain.0",
+        "access_control.rules.0.domain.1",
+        "access_control.rules.0.domain.2",
+        "access_control.rules.1.domain",
+        "access_control.rules.1.resources.0",
+    ] {
+        let parts: Vec<PathPart> = path
+            .split('.')
+            .map(|s| {
+                s.parse()
+                    .map_or_else(|_| PathPart::Key(s.into()), PathPart::Index)
+            })
+            .collect();
+        assert_eq!(find(&a, &parts).unwrap().class, Class::Visible, "{path}");
+    }
+    assert!(
+        mask(&content, &a)
+            .unwrap()
+            .contains("very-long-service-name-for-chat.node.example.test")
+    );
+
+    for (src, masked) in [
+        // A long base64 token under an innocuous key is still random-looking.
+        (
+            "note: aGVsbG8gd29ybGQgdGhpcyBpcyBhIHNlY3JldCB0b2tlbg9Zq3Xk\n",
+            true,
+        ),
+        // Key tests still win over the hostname exemption.
+        ("password: app.example.test\n", true),
+        ("api_key: '*.example.test'\n", true),
+        ("x: token.aGVsbG8gd29ybGQgdGhpcyBpcyBhIHNlY3JldA\n", true),
+    ] {
+        let a = analyze("f.yml", src, &spec()).unwrap();
+        let key = src.split(':').next().unwrap();
+        assert_eq!(
+            find(&a, &p(key)).unwrap().class == Class::Masked,
+            masked,
+            "{src}"
+        );
+    }
+}
+
+#[test]
+fn block_narrowing_slices_masked_text_verbatim() {
+    use crate::compose_read::{ComposeTarget, extract_text};
+    let (content, a) = authelia();
+    let m = mask(&content, &a).unwrap();
+    let block = |k: &str| extract_text(&m, &ComposeTarget::Block(k.into()), "/x/authelia.yml");
+    let (got, label) = block("identity_providers").unwrap();
+    let start = m.find("identity_providers:").unwrap();
+    let end = m.find("access_control:").unwrap();
+    assert_eq!(got, &m[start..end]);
+    assert_eq!(label.as_deref(), Some("block:identity_providers"));
+    assert!(got.contains("{{ secret"));
+    assert!(!got.contains("CANARY"));
+    let (last, _) = block("last_key").unwrap();
+    assert!(m.ends_with(&last));
+    assert!(block("nope").is_err());
+}

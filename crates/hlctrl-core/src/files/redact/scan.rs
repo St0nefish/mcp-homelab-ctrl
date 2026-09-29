@@ -428,6 +428,42 @@ impl SpanScanner for YamlScanner {
     }
 }
 
+/// The top-level keys of a YAML mapping document with the byte offset of the
+/// start of the line each sits on, in document order. Tolerates the bare
+/// templates [`YamlScanner`] accepts (they parse as flow collections and are
+/// skipped as one value).
+pub fn top_level_keys(src: &str) -> Result<Vec<(String, usize)>, HlError> {
+    let idx = ByteIndex::new(src);
+    let parser = Parser::new_from_str(src);
+    let mut out = Vec::new();
+    let (mut depth, mut expect_key) = (0usize, true);
+    for item in parser {
+        let (event, span) = item.map_err(|e| parse_error(&e))?;
+        match event {
+            Event::MappingStart(..) | Event::SequenceStart(..) => {
+                depth += 1;
+            }
+            Event::MappingEnd | Event::SequenceEnd => {
+                depth = depth.saturating_sub(1);
+                if depth == 1 {
+                    expect_key = true;
+                }
+            }
+            Event::Scalar(value, ..) if depth == 1 => {
+                if expect_key {
+                    let at = idx.byte(span.start.index())?;
+                    let line = src[..at].rfind('\n').map_or(0, |n| n + 1);
+                    out.push((value.to_string(), line));
+                }
+                expect_key = !expect_key;
+            }
+            Event::Alias(_) if depth == 1 => expect_key = !expect_key,
+            _ => {}
+        }
+    }
+    Ok(out)
+}
+
 /// Given the offset of an alias's `*`, the offset just past its name: the
 /// name runs to whitespace, a flow indicator or the end of the text.
 fn alias_end(src: &str, start: usize) -> Option<usize> {
