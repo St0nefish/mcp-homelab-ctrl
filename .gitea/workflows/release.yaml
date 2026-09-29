@@ -4,9 +4,11 @@ name: Release
 # dev.yaml gave every master commit that touches a source path images tagged
 # `:sha-<full commit sha>`. No `sha-` images for the tagged commit means no release.
 #
-#   check            fail-closed gate: published by stonefish, not a draft or prerelease;
-#                    tag is v<x.y.z>, resolves to a commit on master, equals the hlctrl-mcp
-#                    crate version at that commit, and is the highest stable v* tag.
+#   check            fail-closed gate: published by an account in RELEASE_SENDERS, not a
+#                    draft or prerelease; tag is v<x.y.z>, resolves to a commit on master,
+#                    equals the [workspace.package] version at that commit (every crate
+#                    inheriting it, internal pins equal to it), and is the highest stable
+#                    v* tag.
 #   verify           fmt, clippy, unit tests at the tagged commit.
 #   integration-tests  the VM-backed suite at the tagged commit.
 #   resolve-images   finds both images' :sha-<commit> digests (waits for a dev build still
@@ -19,10 +21,11 @@ name: Release
 #                    the deployed /healthz until it reports this release's commit and
 #                    version; that poll is the gate (.gitea/scripts/deploy-watchtower.sh).
 #
-# Releasing: merge a PR that bumps the crate versions (all workspace crates move in
-# lockstep, hlctrl-mcp's is the release version), then
+# Releasing: merge a PR that changes the root Cargo.toml's [workspace.package] version
+# (and the internal pins with it). dev.yaml builds that commit and its release-on-bump job
+# publishes vX.Y.Z at it as ci-bot (secrets.GIT_PUSH_TOKEN), which starts this workflow. The
+# owner can also publish one by hand (e.g. to retry), subject to the same checks:
 #   tea releases create --tag vX.Y.Z --target <sha of that bump commit> --title vX.Y.Z
-# Target the commit's sha, not `master`, so a PR merged in between cannot ride along.
 #
 # Deploy configuration (repository variables / secrets, all optional):
 #   vars.WATCHTOWER_ALPHA_URL        full URL of Watchtower's /v1/update endpoint
@@ -47,6 +50,10 @@ concurrency:
   cancel-in-progress: false
 
 env:
+  # The only accounts whose published release may run this workflow (space-separated
+  # Gitea logins): the owner, who can publish one by hand, and the account that owns
+  # dev.yaml's ci-bot token (GIT_PUSH_TOKEN), which publishes the release of a version-bump commit.
+  RELEASE_SENDERS: "stonefish ci-bot"
   REGISTRY: git.example.org
   MCP_IMAGE: git.example.org/stonefish/hlctrl-mcp
   DEPLOY_IMAGE: git.example.org/stonefish/hlctrl-deploy
@@ -84,9 +91,13 @@ jobs:
         run: |
           set -euo pipefail
 
-          # Only the owner may cause a release.
-          if [ "${SENDER}" != "stonefish" ]; then
-            echo "::error::Release published by '${SENDER}', not stonefish."
+          # Only an account in RELEASE_SENDERS may cause a release. An empty sender fails.
+          allowed=false
+          for s in ${RELEASE_SENDERS}; do
+            if [ -n "${SENDER}" ] && [ "${SENDER}" = "${s}" ]; then allowed=true; fi
+          done
+          if [ "${allowed}" != "true" ]; then
+            echo "::error::Release published by '${SENDER}', not one of: ${RELEASE_SENDERS}."
             exit 1
           fi
 

@@ -27,6 +27,13 @@ name: Dev images
 #
 # Also rebuilds the ci-test image and the VM base image when their sources change; the
 # release pipeline's VM suite consumes both.
+#
+# A commit that changed the root Cargo.toml's [workspace.package] version is the release.
+# After every job above succeeds, release-on-bump publishes the Gitea release v<version>
+# at that commit (.gitea/scripts/release-on-bump.sh), which runs release.yaml. It does so
+# only when the version differs from the parent commit's, no v<version> tag exists yet,
+# and v<version> would be the highest stable tag; otherwise it logs why and passes. It
+# authenticates with secrets.GIT_PUSH_TOKEN (ci-bot); without it the job warns and publishes nothing.
 
 on:
   push:
@@ -312,3 +319,32 @@ jobs:
         if: always() && steps.check.outputs.changed == 'true'
         run: |
           ssh ${VM_HOST_USER}@${VM_HOST_ADDR} "rm -rf ${BUILD_DIR}" || true
+
+  # ─────────────────────────────────────────────────────────────────────────────
+  # release-on-bump — a master commit that changed [workspace.package] version is
+  #          the release: once every build job above succeeded, publishes
+  #          v<version> at this commit, which runs release.yaml
+  #          (.gitea/scripts/release-on-bump.sh).
+  # ─────────────────────────────────────────────────────────────────────────────
+  release-on-bump:
+    runs-on: ubuntu-latest
+    # Also the ci-test and VM base image jobs: release.yaml's integration suite consumes
+    # those images, so a release waits for a rebuild that the same commit triggered.
+    needs: [images, build-ci-test-image, build-vm-base-image]
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          # The commit and its first parent, to compare their versions.
+          fetch-depth: 2
+
+      # The token must be a user's token (GIT_PUSH_TOKEN, ci-bot): Gitea starts no workflow for an event whose
+      # doer is the Actions user, so a release made with the job's own token would never
+      # run release.yaml. Its account must be in release.yaml's RELEASE_SENDERS and allowed
+      # to create v* tags by the repository's tag protection rule.
+      - name: Publish the release if this commit bumped the version
+        shell: bash
+        env:
+          COMMIT: ${{ github.sha }}
+          RELEASE_TOKEN: ${{ secrets.GIT_PUSH_TOKEN }}  # ci-bot user token
+        run: .gitea/scripts/release-on-bump.sh

@@ -345,24 +345,51 @@ After a merge:
   then tags them `:sha-<full commit sha>` and `:<x.y.z>-dev.<n>`; `:dev`
   follows master's tip. It never touches `:latest` and publishes no crates. It
   also rebuilds the `ci-test` image and the VM base image when their sources
-  change.
+  change, and publishes the release of a commit that bumped the version (see
+  Releasing).
 
 **Releasing.** The version lives once, in the root `Cargo.toml`
 `[workspace.package] version`; every crate inherits it with
 `version.workspace = true`. The internal `hlctrl-*` entries in
 `[workspace.dependencies]` also carry `version = "X.Y.Z"` (cargo requires it to
-publish to a registry) and must equal the workspace version. To release:
+publish to a registry) and must equal the workspace version.
 
-1. Merge a PR that sets `[workspace.package] version` and the internal pins in
-   `[workspace.dependencies]` to `X.Y.Z` (plus the resulting `Cargo.lock`).
-2. Once `dev.yaml` has built that commit, publish the release, targeting the
-   bump commit's sha — not `master`, so a PR merged in between cannot ride
-   along:
-   `tea releases create --tag vX.Y.Z --target <sha of bump commit> --title vX.Y.Z`
+A merge to `master` that changes `[workspace.package] version` **is** the
+release; the tag is derived from the manifest, never typed:
+
+1. On a branch, bump with cargo-release (`cargo install cargo-release`), never
+   by hand:
+
+   ```bash
+   cargo release version patch --execute --no-confirm   # or minor / major / X.Y.Z
+   ```
+
+   It sets the four version strings together — `[workspace.package] version`
+   and the `version` of each published internal crate in
+   `[workspace.dependencies]` (`hlctrl-core`, `hlctrl-compose`, `hlctrl-tui`) —
+   and updates `Cargo.lock`. It does not commit, tag or publish. The pins exist
+   because a published crate carries no `path`: `cargo package` refuses an
+   internal dependency without a registry version requirement, and a
+   dependency cannot inherit `[workspace.package] version`. Open a PR with the
+   result.
+2. Merge it. `dev.yaml` builds and tags that commit's images; when every build
+   job has succeeded, its `release-on-bump` job
+   (`.gitea/scripts/release-on-bump.sh`) publishes the Gitea release `vX.Y.Z`
+   at that commit through the API, authenticated as `ci-bot` with `GIT_PUSH_TOKEN`. It
+   publishes only when the version differs from the parent commit's, no
+   `vX.Y.Z` tag exists, and `vX.Y.Z` would be the highest stable tag;
+   otherwise it logs why and passes. Without that secret it warns and
+   publishes nothing. The token must belong to a user account (Gitea starts no
+   workflow for an event done by the Actions user), listed in `release.yaml`'s
+   `RELEASE_SENDERS` and allowed to create `v*` tags by the tag protection rule.
+
+The owner can still publish a release by hand (e.g. to retry), subject to the
+same checks: `tea releases create --tag vX.Y.Z --target <sha of bump commit> --title vX.Y.Z`.
 
 `release.yaml` runs on the published release (`release: types: [published]`)
-and nothing else. It fails closed unless the release was published by
-`stonefish`, is neither a draft nor a prerelease, the tag is `vX.Y.Z` equal to
+and nothing else. It fails closed unless the release was published by an
+account in `RELEASE_SENDERS` (`stonefish`, `ci-bot`), is neither a draft
+nor a prerelease, the tag is `vX.Y.Z` equal to
 the `[workspace.package]` version at the tagged commit (a missing or non-semver
 version, or a crate not inheriting it, also fails), that commit is on `master`, and the
 tag is the highest stable `v*` tag. It then runs fmt/clippy/tests and the full
@@ -370,10 +397,12 @@ VM-backed integration suite at the tagged commit, resolves both images'
 `:sha-<commit>` digests (a release promotes dev.yaml's build, never builds), adds
 `:latest` and `:vX.Y.Z` to those digests, publishes the crates, fills an empty
 release body with the commit subjects since the previous release, and redeploys
-through Watchtower. Deploy configuration (repository variables/secrets):
+through Watchtower. Release and deploy configuration (repository
+variables/secrets):
 
 | Name | Kind | Purpose |
 |------|------|---------|
+| `GIT_PUSH_TOKEN` | secret | `ci-bot` API token (`write:repository`); also used by `auto-merge`, and the token `dev.yaml` publishes the release of a version-bump commit with; unset, no release is published automatically |
 | `WATCHTOWER_ALPHA_URL` | variable (user-level, shared with other repos) | Full URL of Watchtower's `/v1/update` endpoint |
 | `WATCHTOWER_ALPHA_TOKEN` | secret | Watchtower HTTP API token |
 | `DEPLOY_CONTAINER` | variable | Container to update (optional; matched as the anchored regex `^name$`; default: whatever runs `hlctrl-mcp:latest`) |
