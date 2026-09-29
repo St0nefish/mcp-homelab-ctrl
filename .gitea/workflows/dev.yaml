@@ -37,6 +37,10 @@ on:
       - 'Cargo.lock'
       - 'docker/**'
       - 'integration/**'
+      # Pipeline changes too: a release runs release.yaml from its tagged commit, so a
+      # workflow fix is only releasable once that commit has images of its own.
+      - '.gitea/**'
+      - 'rust-toolchain.toml'
 
 # Keyed by commit: builds of different commits run side by side (the :dev guard keeps a
 # slower, older build from moving :dev backwards), while a re-run of the same commit queues

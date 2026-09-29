@@ -339,8 +339,9 @@ After a merge:
 - `post-merge.yml` re-runs fmt/clippy/test on `master`, catching the semantic
   conflicts that non-strict merging permits.
 - `dev.yaml` (path-filtered to `crates/`, `Cargo.toml`, `Cargo.lock`,
-  `docker/`, `integration/`) builds the `hlctrl-mcp` and `hlctrl-deploy`
-  images, smoke-tests each (`.gitea/scripts/smoke-test-image.sh`), and only
+  `docker/`, `integration/`, `.gitea/`, `rust-toolchain.toml`) builds the
+  `hlctrl-mcp` and `hlctrl-deploy` images, smoke-tests each
+  (`.gitea/scripts/smoke-test-image.sh`), and only
   then tags them `:sha-<full commit sha>` and `:<x.y.z>-dev.<n>`; `:dev`
   follows master's tip. It never touches `:latest` and publishes no crates. It
   also rebuilds the `ci-test` image and the VM base image when their sources
