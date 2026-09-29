@@ -1,9 +1,9 @@
 [package]
 name        = "hlctrl-mcp"
-version     = "0.2.1"
-edition     = "2024"
+version.workspace = true
+edition.workspace = true
 description = "MCP server for homelab-ctrl: exposes homelab operations as Model Context Protocol tools"
-license     = "MIT OR Apache-2.0"
+license.workspace = true
 publish     = ["gitea"]
 
 [[bin]]
@@ -11,7 +11,7 @@ name = "hlctrl-mcp"
 path = "src/main.rs"
 
 [dependencies]
-hlctrl-core = { path = "../hlctrl-core", version = "0.2.1", registry = "gitea" }
+hlctrl-core = { workspace = true }
 rmcp = { version = "1.8", features = ["server", "macros", "transport-streamable-http-server"] }
 axum         = { workspace = true }
 schemars     = { workspace = true }
@@ -25,7 +25,7 @@ tracing-subscriber = { workspace = true }
 hmac         = { workspace = true }
 sha2         = { workspace = true }
 hex          = { workspace = true }
-hlctrl-compose = { path = "../hlctrl-compose", version = "0.2.1", registry = "gitea" }
+hlctrl-compose = { workspace = true }
 chrono        = { workspace = true }
 # OAuth 2.1 resource-server support: JWT validation against a fetched JWKS,
 # the axum auth middleware and the RFC 9728 metadata routes. `env` loads the
@@ -38,7 +38,7 @@ name = "integration"
 path = "tests/integration/main.rs"
 
 [dev-dependencies]
-hlctrl-test-harness = { path = "../hlctrl-test-harness" }
+hlctrl-test-harness = { workspace = true }
 async-trait = { workspace = true }
 # `testing`: throwaway signing keys, token minting and a fake JWKS server for
 # the auth tests. The feature list repeats the normal dependency's for

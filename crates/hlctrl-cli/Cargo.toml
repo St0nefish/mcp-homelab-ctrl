@@ -1,9 +1,9 @@
 [package]
 name        = "hlctrl-cli"
-version     = "0.2.1"
-edition     = "2024"
+version.workspace = true
+edition.workspace = true
 description = "homelab-ctrl CLI: unified command-line interface for homelab service management"
-license     = "MIT OR Apache-2.0"
+license.workspace = true
 publish     = ["gitea"]
 
 [[bin]]
@@ -11,9 +11,9 @@ name = "hlctrl"
 path = "src/main.rs"
 
 [dependencies]
-hlctrl-core    = { path = "../hlctrl-core",    version = "0.2.1", registry = "gitea" }
-hlctrl-compose = { path = "../hlctrl-compose", version = "0.2.1", registry = "gitea" }
-hlctrl-tui     = { path = "../hlctrl-tui",     version = "0.2.1", registry = "gitea" }
+hlctrl-core = { workspace = true }
+hlctrl-compose = { workspace = true }
+hlctrl-tui = { workspace = true }
 clap          = { workspace = true, features = ["derive"] }
 anyhow        = { workspace = true }
 tokio         = { workspace = true, features = ["full"] }
@@ -22,7 +22,7 @@ serde_json    = { workspace = true }
 futures       = { workspace = true }
 
 [dev-dependencies]
-hlctrl-test-harness = { path = "../hlctrl-test-harness" }
+hlctrl-test-harness = { workspace = true }
 tokio        = { workspace = true, features = ["rt-multi-thread", "macros"] }
 async-trait  = { workspace = true }
 serial_test  = "3"

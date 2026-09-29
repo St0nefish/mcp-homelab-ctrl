@@ -1,14 +1,14 @@
 [package]
 name        = "hlctrl-test-harness"
-version     = "0.2.1"
-edition     = "2024"
+version.workspace = true
+edition.workspace = true
 description = "Shared VM integration-test harness for hlctrl (dev-only library, never published)"
-license     = "MIT OR Apache-2.0"
+license.workspace = true
 publish     = false
 
 [dependencies]
-hlctrl-core    = { path = "../hlctrl-core",    version = "0.2.1", registry = "gitea" }
-hlctrl-compose = { path = "../hlctrl-compose", version = "0.2.1", registry = "gitea" }
+hlctrl-core = { workspace = true }
+hlctrl-compose = { workspace = true }
 base64        = "0.22"
 serial_test   = "3"
 tokio         = { workspace = true, features = ["rt-multi-thread", "macros"] }

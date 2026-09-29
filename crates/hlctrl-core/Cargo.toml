@@ -1,9 +1,9 @@
 [package]
 name        = "hlctrl-core"
-version     = "0.2.1"
-edition     = "2024"
+version.workspace = true
+edition.workspace = true
 description = "Shared homelab-ctrl library: SSH, Gitea, inventory, deploy-lock, config"
-license     = "MIT OR Apache-2.0"
+license.workspace = true
 publish     = ["gitea"]
 
 [dependencies]
@@ -34,7 +34,7 @@ colored       = "2"
 argon2        = { version = "0.6", features = ["zeroize"] }
 
 [dev-dependencies]
-hlctrl-test-harness = { path = "../hlctrl-test-harness" }
+hlctrl-test-harness = { workspace = true }
 insta      = { workspace = true }
 proptest   = "1"
 tokio      = { workspace = true, features = ["rt-multi-thread", "macros"] }

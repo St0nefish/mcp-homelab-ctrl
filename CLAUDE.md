@@ -347,15 +347,14 @@ After a merge:
   also rebuilds the `ci-test` image and the VM base image when their sources
   change.
 
-**Releasing.** Every workspace crate carries its own `version` (no
-`version.workspace`), and the crates are versioned in **lockstep**: all of them,
-and every internal `hlctrl-* = { version = "…" }` dependency pin, move together.
-The release version is `hlctrl-mcp`'s. `cargo publish` skips a crate whose
-version is already on the registry, so a crate left un-bumped silently does not
-ship its changes (release.yaml warns about any crate out of step). To release:
+**Releasing.** The version lives once, in the root `Cargo.toml`
+`[workspace.package] version`; every crate inherits it with
+`version.workspace = true`. The internal `hlctrl-*` entries in
+`[workspace.dependencies]` also carry `version = "X.Y.Z"` (cargo requires it to
+publish to a registry) and must equal the workspace version. To release:
 
-1. Merge a PR that bumps every crate version and internal dependency pin to
-   `X.Y.Z` (plus the resulting `Cargo.lock`).
+1. Merge a PR that sets `[workspace.package] version` and the internal pins in
+   `[workspace.dependencies]` to `X.Y.Z` (plus the resulting `Cargo.lock`).
 2. Once `dev.yaml` has built that commit, publish the release, targeting the
    bump commit's sha — not `master`, so a PR merged in between cannot ride
    along:
@@ -364,7 +363,8 @@ ship its changes (release.yaml warns about any crate out of step). To release:
 `release.yaml` runs on the published release (`release: types: [published]`)
 and nothing else. It fails closed unless the release was published by
 `stonefish`, is neither a draft nor a prerelease, the tag is `vX.Y.Z` equal to
-`hlctrl-mcp`'s version at the tagged commit, that commit is on `master`, and the
+the `[workspace.package]` version at the tagged commit (a missing or non-semver
+version, or a crate not inheriting it, also fails), that commit is on `master`, and the
 tag is the highest stable `v*` tag. It then runs fmt/clippy/tests and the full
 VM-backed integration suite at the tagged commit, resolves both images'
 `:sha-<commit>` digests (a release promotes dev.yaml's build, never builds), adds

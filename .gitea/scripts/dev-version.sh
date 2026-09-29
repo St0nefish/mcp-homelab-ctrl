@@ -25,14 +25,14 @@ if tag=$(git describe --tags --abbrev=0 --match 'v[0-9]*' --exclude '*-*' "$comm
   base="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}.$((BASH_REMATCH[3] + 1))"
   count=$(git rev-list --count "${tag}..${commit}")
 else
-  # The `version` key of the `[package]` table, not the first `version =` line in the
-  # file (a dependency table written inline could otherwise match first).
-  base=$(git show "${commit}:crates/hlctrl-mcp/Cargo.toml" | awk '
-    /^\[/ { in_package = ($0 == "[package]") }
-    in_package && /^version *=/ { sub(/^version *= *"/, ""); sub(/".*$/, ""); print; exit }
+  # The `version` key of the root `[workspace.package]` table: the single source of
+  # truth every crate inherits via `version.workspace = true`.
+  base=$(git show "${commit}:Cargo.toml" | awk '
+    /^\[/ { in_table = ($0 == "[workspace.package]") }
+    in_table && /^version *=/ { sub(/^version *= *"/, ""); sub(/".*$/, ""); print; exit }
   ')
   if [[ ! "$base" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-    echo "::error::no release tag, and the hlctrl-mcp [package] version '${base}' is not <major>.<minor>.<patch>"
+    echo "::error::no release tag, and the [workspace.package] version '${base}' is not <major>.<minor>.<patch>"
     exit 1
   fi
   count=$(git rev-list --count "$commit")

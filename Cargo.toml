@@ -10,7 +10,20 @@ members = [
     "crates/hlctrl-test-harness",
 ]
 
+[workspace.package]
+# The single source of truth for the release version and shared package metadata.
+version = "0.2.2"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
 [workspace.dependencies]
+# Internal crates. `version` + `registry` are required for `cargo publish`; keep the
+# version equal to [workspace.package] version.
+hlctrl-core         = { path = "crates/hlctrl-core",    version = "0.2.2", registry = "gitea" }
+hlctrl-compose      = { path = "crates/hlctrl-compose", version = "0.2.2", registry = "gitea" }
+hlctrl-tui          = { path = "crates/hlctrl-tui",     version = "0.2.2", registry = "gitea" }
+hlctrl-test-harness = { path = "crates/hlctrl-test-harness" }
+
 tokio        = { version = "1",    features = ["full"] }
 serde        = { version = "1",    features = ["derive"] }
 serde_json   = "1"

@@ -1,10 +1,10 @@
 [package]
 name        = "hlctrl-deploy"
-version     = "0.2.1"
-edition     = "2024"
+version.workspace = true
+edition.workspace = true
 build       = "build.rs"
 description = "SSH-based homelab deployer: git push, Docker ops, healthchecks, and deploy locking"
-license     = "MIT OR Apache-2.0"
+license.workspace = true
 publish     = ["gitea"]
 
 [[bin]]
@@ -12,8 +12,8 @@ name = "hlctrl-deploy"
 path = "src/bin/hlctrl_deploy.rs"
 
 [dependencies]
-hlctrl-core    = { path = "../hlctrl-core",    version = "0.2.1", registry = "gitea" }
-hlctrl-compose = { path = "../hlctrl-compose", version = "0.2.1", registry = "gitea" }
+hlctrl-core = { workspace = true }
+hlctrl-compose = { workspace = true }
 tokio         = { workspace = true }
 serde         = { workspace = true }
 serde_json    = { workspace = true }
@@ -38,7 +38,7 @@ name = "integration"
 path = "tests/integration/main.rs"
 
 [dev-dependencies]
-hlctrl-test-harness = { path = "../hlctrl-test-harness" }
+hlctrl-test-harness = { workspace = true }
 tempfile    = { workspace = true }
 tokio       = { workspace = true, features = ["test-util"] }
 serial_test = "3"

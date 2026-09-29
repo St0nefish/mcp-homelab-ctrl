@@ -117,28 +117,48 @@ jobs:
             exit 1
           fi
 
-          # The release version is the hlctrl-mcp crate version at the tagged commit: the
-          # `version` key of its [package] table.
-          version=$(git show "${commit}:crates/hlctrl-mcp/Cargo.toml" | awk '
-            /^\[/ { in_package = ($0 == "[package]") }
-            in_package && /^version *=/ { sub(/^version *= *"/, ""); sub(/".*$/, ""); print; exit }
+          # The release version is the root Cargo.toml's [workspace.package] version at the
+          # tagged commit, which every crate inherits. Empty or non-semver fails closed.
+          version=$(git show "${commit}:Cargo.toml" | awk '
+            /^\[/ { in_table = ($0 == "[workspace.package]") }
+            in_table && /^version *=/ { sub(/^version *= *"/, ""); sub(/".*$/, ""); print; exit }
           ')
+          if [[ ! "${version}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::The [workspace.package] version '${version}' at ${commit} is not <major>.<minor>.<patch>."
+            exit 1
+          fi
           if [ "${TAG}" != "v${version}" ]; then
-            echo "::error::Tag ${TAG} does not match the hlctrl-mcp version '${version}' at ${commit}."
+            echo "::error::Tag ${TAG} does not match the workspace version '${version}' at ${commit}."
             exit 1
           fi
 
-          # The crates are versioned in lockstep; a crate left behind would be skipped by
-          # cargo publish as "already exists" and silently not ship its changes.
+          # Every crate must inherit that version: one left on its own version would be
+          # skipped by cargo publish as "already exists" and silently not ship its changes.
           for manifest in crates/*/Cargo.toml; do
-            crate_version=$(awk '
+            if ! awk '
               /^\[/ { in_package = ($0 == "[package]") }
-              in_package && /^version *=/ { sub(/^version *= *"/, ""); sub(/".*$/, ""); print; exit }
-            ' "${manifest}")
-            if [ "${crate_version}" != "${version}" ]; then
-              echo "::warning::${manifest} is at version ${crate_version}, not ${version}; its publish will be skipped if ${crate_version} is already on the registry."
+              in_package && /^version\.workspace *= *true *$/ { found = 1 }
+              END { exit !found }
+            ' "${manifest}"; then
+              echo "::error::${manifest} does not inherit the workspace version (version.workspace = true)."
+              exit 1
             fi
           done
+
+          # The internal pins in [workspace.dependencies] must equal it too. Cargo reads
+          # "0.2.1" as ^0.2.1, so a pin left behind on a patch bump still builds, and the
+          # published crates would declare a stale minimum version.
+          stale=$(git show "${commit}:Cargo.toml" | awk -v want="${version}" '
+            /^\[/ { in_deps = ($0 == "[workspace.dependencies]") }
+            in_deps && /^hlctrl-[a-z-]+ *=/ && /version *= *"/ {
+              v = $0; sub(/.*version *= *"/, "", v); sub(/".*$/, "", v)
+              if (v != want) { split($0, name, " "); print name[1] "=" v }
+            }
+          ')
+          if [ -n "${stale}" ]; then
+            echo "::error::Internal pins in [workspace.dependencies] differ from ${version}: ${stale//$'\n'/, }"
+            exit 1
+          fi
 
           # A mistake catcher: the release must target a commit on master.
           git fetch --no-tags origin +refs/heads/master:refs/remotes/origin/master
