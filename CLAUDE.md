@@ -373,12 +373,12 @@ through Watchtower. Deploy configuration (repository variables/secrets):
 
 | Name | Kind | Purpose |
 |------|------|---------|
-| `WATCHTOWER_URL` | variable | Full URL of Watchtower's `/v1/update` endpoint |
-| `WATCHTOWER_TOKEN` | secret | Watchtower HTTP API token |
+| `WATCHTOWER_ALPHA_URL` | variable (user-level, shared with other repos) | Full URL of Watchtower's `/v1/update` endpoint |
+| `WATCHTOWER_ALPHA_TOKEN` | secret | Watchtower HTTP API token |
 | `DEPLOY_CONTAINER` | variable | Container to update (optional; default: whatever runs `hlctrl-mcp:latest`) |
 | `DEPLOY_HEALTHZ_URL` | variable | Deployed `/healthz`; when set, the deploy must report the release's sha and version |
 
-Without `WATCHTOWER_URL` and `WATCHTOWER_TOKEN` the deploy job warns and skips
+Without `WATCHTOWER_ALPHA_URL` and `WATCHTOWER_ALPHA_TOKEN` the deploy job warns and skips
 the redeploy. The target container needs the
 `com.centurylinklabs.watchtower.enable=true` label when Watchtower runs with
 label filtering.

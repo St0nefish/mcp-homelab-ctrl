@@ -24,11 +24,11 @@ name: Release
 # Target the commit's sha, not `master`, so a PR merged in between cannot ride along.
 #
 # Deploy configuration (repository variables / secrets, all optional):
-#   vars.WATCHTOWER_URL      full URL of Watchtower's /v1/update endpoint
-#   secrets.WATCHTOWER_TOKEN Watchtower HTTP API token
-#   vars.DEPLOY_CONTAINER    container to update (default: whatever runs hlctrl-mcp:latest)
-#   vars.DEPLOY_HEALTHZ_URL  deployed /healthz URL to verify the rollout against
-# Without WATCHTOWER_URL and WATCHTOWER_TOKEN the deploy job warns and skips the redeploy.
+#   vars.WATCHTOWER_ALPHA_URL        full URL of Watchtower's /v1/update endpoint
+#   secrets.WATCHTOWER_ALPHA_TOKEN   Watchtower HTTP API token
+#   vars.DEPLOY_CONTAINER             container to update (default: whatever runs hlctrl-mcp:latest)
+#   vars.DEPLOY_HEALTHZ_URL           deployed /healthz URL to verify the rollout against
+# Without WATCHTOWER_ALPHA_URL and WATCHTOWER_ALPHA_TOKEN the deploy job warns and skips the redeploy.
 
 on:
   release:
@@ -703,14 +703,14 @@ jobs:
         id: watchtower
         shell: bash
         env:
-          WATCHTOWER_URL: ${{ vars.WATCHTOWER_URL }}
-          WATCHTOWER_TOKEN: ${{ secrets.WATCHTOWER_TOKEN }}
+          WATCHTOWER_URL: ${{ vars.WATCHTOWER_ALPHA_URL }}
+          WATCHTOWER_TOKEN: ${{ secrets.WATCHTOWER_ALPHA_TOKEN }}
           DEPLOY_CONTAINER: ${{ vars.DEPLOY_CONTAINER }}
           DIGEST_CHANGED: ${{ needs.publish.outputs.digest_changed }}
         run: |
           set -euo pipefail
           if [ -z "${WATCHTOWER_URL}" ] || [ -z "${WATCHTOWER_TOKEN}" ]; then
-            echo "::warning::WATCHTOWER_URL (variable) or WATCHTOWER_TOKEN (secret) is not set; redeploy skipped. :latest was moved; pull it manually."
+            echo "::warning::WATCHTOWER_ALPHA_URL (variable) or WATCHTOWER_ALPHA_TOKEN (secret) is not set; redeploy skipped. :latest was moved; pull it manually."
             echo "poked=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
