@@ -1,8 +1,8 @@
 # Workspace VM Integration Test Harness
 
 This directory is the **canonical home** for the shared KVM-based integration
-test infrastructure used by both the `hlctrl-deploy` test suite and the
-`hlctrl-mcp` test suite.
+test infrastructure used by the `hlctrl-deploy`, `hlctrl-mcp`, `hlctrl-compose`,
+`hlctrl-core` and `hlctrl-cli` integration suites.
 
 The VM is a 2-disk Ubuntu 24.04 guest with Docker, ZFS, and btrfs:
 
@@ -16,8 +16,8 @@ All test suites use the same four env vars to reach the VM:
 
 | Variable | Description |
 |----------|-------------|
-| `VM_GUEST_ADDR` | Hostname or IP of the guest (usually the QEMU host addr) |
-| `VM_GUEST_PORT` | SSH port (QEMU user-mode port-forward) |
+| `VM_GUEST_ADDR` | Hostname or IP of the guest (the guest's LAN hostname in CI; the QEMU host addr with a port-forward locally) |
+| `VM_GUEST_PORT` | SSH port (`22` in CI; the `VM_QEMU_FWD_PORT` port-forward locally) |
 | `VM_GUEST_USER` | SSH login user inside the VM (`deployer`) |
 | `VM_GUEST_SSH_KEY` | Path to the private SSH key authorised in the VM |
 
@@ -87,7 +87,8 @@ Override paths via `VM_IMAGE_DIR` / `VM_RUN_DIR`.
 
 ### Passwordless sudo (tap devices — bridge mode only)
 
-Only needed when `VM_BRIDGE` is set (local interactive debugging, not CI):
+Only needed when `VM_BRIDGE` is set (CI sets `br-ci0`; locally, leave it
+empty to skip this):
 
 ```text
 # /etc/sudoers.d/deployer
@@ -97,8 +98,8 @@ deployer ALL=(root) NOPASSWD: /usr/bin/ip link set tap-vm-* master *
 deployer ALL=(root) NOPASSWD: /usr/bin/ip link set tap-vm-* up
 ```
 
-CI always runs with `VM_BRIDGE` empty (user-mode-only networking) — tap sudo
-rules are NOT exercised by CI.
+The release pipeline's `integration-tests` job runs with `VM_BRIDGE=br-ci0`,
+so it exercises these rules.
 
 ### Disk space
 
@@ -111,7 +112,8 @@ rules are NOT exercised by CI.
 ## One-time: build the base image
 
 The base image (`base-ubuntu-zfs-<version>.qcow2`) must exist on `VM_IMAGE_DIR`
-before any tests can run. Build it once (and rebuild whenever `packer/` changes):
+before any tests can run. Build it once by hand; after that `dev.yaml` rebuilds it (with the next patch
+version) on every push to `master` that changes `packer/`:
 
 ```bash
 # From your dev machine (needs SSH access to the KVM host):
@@ -154,7 +156,8 @@ The script:
 - Renders `cloud-init/user-data.yaml.j2` with the generated SSH public key
 - Generates a cloud-init ISO with `cloud-localds`
 - Launches QEMU (KVM, q35, `VM_QEMU_MEMORY` / `VM_QEMU_CPUS`, 3 virtio drives,
-  user-mode NIC with port-forward on `VM_QEMU_FWD_PORT`)
+  user-mode NIC, with a port-forward on `VM_QEMU_FWD_PORT` if set, plus a
+  tap NIC on `VM_BRIDGE` if set)
 - Writes a `.run_id_<namespace>` file so `--stop` can clean up the exact disks
 
 ### Step 3 — Wait for SSH and cloud-init
@@ -248,7 +251,7 @@ or environment variables.
 | `VM_RUN_DIR` | `/var/lib/qemu/transient` | Ephemeral disk storage on hypervisor |
 | `VM_QEMU_MEMORY` | `4096` | VM RAM in MiB |
 | `VM_QEMU_CPUS` | `2` | VM vCPU count |
-| `VM_BRIDGE` | `br0` | Bridge for optional NIC2 (empty = user-mode-only, correct for CI) |
+| `VM_BRIDGE` | `br0` | Bridge for optional NIC2 (empty = user-mode-only; CI sets `br-ci0`) |
 | `VM_HOSTNAME` | `hlctrl-testvm` | VM hostname (DHCP registration) |
 | `VM_EXTRA_SSH_KEY` | _(empty)_ | Additional SSH public key to inject (local debugging) |
 | `VM_BASE_IMAGE_NAME` | `base-ubuntu-zfs` | Image name prefix |
@@ -258,98 +261,130 @@ or environment variables.
 
 ## CI model
 
-The proven CI pattern (from homelab-deployer, adapted here):
+CI boots the VM on the KVM host and runs the suites against it; the runner
+never runs QEMU itself.
+
+| Workflow | What it does with the VM suite |
+|----------|--------------------------------|
+| `ci.yaml` (pull requests) | Compile-checks the integration targets only (`cargo test --workspace --all-targets --no-run`). Never boots a VM; the `#[ignore]`d tests do not run. |
+| `dev.yaml` (push to `master`) | Rebuilds the `ci-test` image when `integration/ci-test-image/` changes, and the VM base image when `integration/packer/` changes. Runs no tests. |
+| `release.yaml` (`integration-tests` job) | Boots the VM and runs all five suites. Runs only when a release is published, at the tagged commit; never on a push to `master` or on a PR. `publish` needs it to pass. |
 
 ```text
 ubuntu-latest runner  --SSH-->  charlie (KVM host, user: deployer)
                                    runs: vm-test.sh --boot
-                                         vm-test.sh --wait-ssh
-                                   then test binary connects back:
-                                         VM_GUEST_ADDR=charlie-deployer
-                                         VM_GUEST_PORT=<unique high port>
+                                         (QEMU: NIC1 user-mode + NIC2 tap on br-ci0)
+guest gets a DHCP lease on the LAN; pfSense Unbound registers
+  hlctrl-testvm-ci-<run_id>.local.example.org
+runner runs: vm-test.sh --wait-ssh, --compose-up, --compose-test
+  ci-test container --SSH:22--> hlctrl-testvm-ci-<run_id>.local.example.org
 ```
 
-### Gitea CI secrets
+### `integration-tests` job
 
-| Secret | Description |
-|--------|-------------|
-| `VM_HOST_SSH_KEY` | Private key for `deployer@charlie` (added by CI runner to `ssh-agent`) |
+Job-level environment:
 
-### Gitea CI variables
+| Variable | Value |
+|----------|-------|
+| `VM_HOST_ADDR` | `vars.VM_HOST_ADDR`, default `charlie.local.example.org` |
+| `VM_HOST_USER` | `vars.VM_HOST_USER`, default `deployer` |
+| `VM_IMAGE_DIR` / `VM_RUN_DIR` | `vars.VM_IMAGE_DIR` / `vars.VM_RUN_DIR` (no default in the workflow; `vm.conf` supplies one if unset) |
+| `VM_BRIDGE` | `br-ci0` |
+| `VM_EXTRA_SSH_KEY` | `vars.VM_EXTRA_SSH_KEY` |
+| `VM_DEBUG` | `vars.VM_DEBUG`, default `1` |
+| `VM_NAMESPACE` | `ci-<run_id>` |
+| `VM_GUEST_ADDR` | `hlctrl-testvm-ci-<run_id>.local.example.org` (`VM_HOSTNAME` + `-` + `VM_NAMESPACE`) |
+| `VM_GUEST_PORT` | `22` (no port-forward, `VM_QEMU_FWD_PORT` unset) |
+| `GITEA_URL` / `GITEA_OWNER` / `GITEA_REPO` | `git.example.org` / repository owner / `homelab-ctrl` |
+| `GITEA_TOKEN` | `secrets.GIT_PUSH_TOKEN` |
 
-| Variable | Description |
-|----------|-------------|
-| `VM_HOST_ADDR` | Hostname of the KVM host (e.g. `charlie-deployer`) |
-| `VM_HOST_USER` | SSH user on KVM host (e.g. `deployer`) |
-| `VM_IMAGE_DIR` | Base image directory on host (e.g. `/scratch/vms/images`) |
-| `VM_RUN_DIR` | Ephemeral disk directory on host (e.g. `/fast/vms/transient`) |
+Secrets and variables the job reads:
 
-In the workflow, set these additional vars per-run:
+| Name | Kind | Purpose |
+|------|------|---------|
+| `VM_HOST_SSH_KEY` | secret | Private key for `deployer@charlie`; the job fails if unset |
+| `PACKAGE_REGISTRY_TOKEN` | secret | Registry login to pull the `ci-test` image |
+| `GIT_PUSH_TOKEN` | secret | Becomes `GITEA_TOKEN` |
+| `VM_HOST_ADDR`, `VM_HOST_USER`, `VM_IMAGE_DIR`, `VM_RUN_DIR`, `VM_EXTRA_SSH_KEY`, `VM_DEBUG` | variables | See above |
 
-```yaml
-- name: Compute unique port
-  run: |
-    PORT=$(( 20000 + (RANDOM % 19999) ))
-    echo "VM_QEMU_FWD_PORT=$PORT" >> "$GITHUB_ENV"
-    echo "VM_GUEST_PORT=$PORT"    >> "$GITHUB_ENV"
+Steps, in order:
 
-- name: Boot VM
-  env:
-    VM_GUEST_ADDR: ${{ vars.VM_HOST_ADDR }}   # reach guest via host port-forward
-    VM_BRIDGE: ""                              # user-mode-only in CI (critical!)
-  run: ./integration/vm-test.sh --boot
+1. Check out the tagged commit; build the app binaries and the five stripped
+   integration test binaries (`integration-deploy`, `-mcp`, `-compose`,
+   `-core`, `-cli`).
+2. Set up SSH to the KVM host; clean up any leftover compose project and VM
+   for the namespace (`--compose-down`, `--stop`).
+3. Generate an ephemeral ed25519 key; `vm-test.sh --boot` (3 min timeout).
+4. `vm-test.sh --wait-ssh` while pulling
+   `github.com/St0nefish/mcp-homelab-ctrl/ci-test:latest` (3 min timeout).
+5. Resolve `DEPLOY_PREV_SHA` (below).
+6. `vm-test.sh --compose-up` (copies the workspace into the namespaced
+   `ci-workspace-<namespace>` volume), then `--compose-test` (70 min timeout):
+   deploy, mcp, compose, core, cli run in that order inside the `ci-test`
+   container; all five run even if an earlier one fails, and the step fails if
+   any did.
+7. Always: `--compose-down`, then `--stop`.
 
-- name: Wait for SSH
-  run: ./integration/vm-test.sh --wait-ssh
+### `DEPLOY_PREV_SHA`
 
-- name: Run deploy tests
-  env:
-    VM_GUEST_SSH_KEY: ${{ env.VM_SSH_PRIVATE_KEY }}
-  run: |
-    cargo test -p hlctrl-deploy --test integration \
-      -- --ignored --test-threads=1 --nocapture
+The `check` job takes the highest stable `v*` tag below the release tag as the
+previous release and resolves it to a commit. The `Resolve DEPLOY_PREV_SHA`
+step exports that commit (validated as 40-char lowercase hex) to the job
+environment; for the first release there is no previous tag and it is left
+unset. `hlctrl-deploy`'s `for_ci` reads it (falling back to `HEAD~1` when
+unset, and rejecting a malformed value).
 
-- name: Stop VM (always)
-  if: always()
-  run: ./integration/vm-test.sh --stop
-```
+`docker-compose.vm-test.yml` does not forward `DEPLOY_PREV_SHA` (nor
+`GITEA_*` or `VM_DEBUG`) into the `ci-test` container: the container's
+environment is exactly the list in that file. So inside the suites the
+exported value is not seen; the lifecycle tests that need it set
+`DEPLOY_PREV_SHA` themselves on the `hlctrl-deploy` subprocess they spawn.
 
-**Critical**: `VM_BRIDGE` must be empty in CI. A bridge NIC gives the guest a
-second default route, causing SSH port-forward TCP connections to egress the
-wrong interface (handshake completes, no data flows). One user-mode NIC = one
-default route = reliable port-forward.
+### Requirements
+
+- `VM_BRIDGE=br-ci0` requires the tap sudoers rules on the KVM host (see
+  Host prerequisites), and DHCP plus DNS registration of the guest hostname on
+  that VLAN.
+- The `ci-test:latest` image and a base image in `VM_IMAGE_DIR` must exist;
+  `dev.yaml` maintains both.
 
 ---
 
-## Note on existing per-crate harnesses
+## Per-crate test directories
 
-- `crates/hlctrl-deploy/tests/integration/cloud-init/` — left in place; the
-  `cloud-init/user-data.yaml.j2` there is identical to `integration/cloud-init/`
-  here. `integration/` is now the canonical copy.
-
-- `crates/hlctrl-cli/tests/integration/` — this is a separate, **single-disk**
-  Docker-only harness for the hlctrl-cli crate. It is NOT sufficient for deploy
-  or MCP tests (which need ZFS + btrfs). It is left untouched and is slated to
-  be retired/redirected to this shared harness in a future cleanup.
+- `crates/hlctrl-test-harness` — the shared Rust harness (`vm`, `ssh`,
+  `compose` modules) that every integration suite depends on to reach the VM.
+- `crates/hlctrl-cli/tests/integration/` — the CLI binary smoke suite; it uses
+  the shared harness and runs as the fifth suite against this VM.
+- `crates/hlctrl-deploy/tests/integration/cloud-init/` — a copy of the
+  per-run cloud-init files, which differs from `integration/cloud-init/`;
+  the VM boot uses `integration/cloud-init/`.
 
 ---
 
 ## Networking notes
 
-### Why `VM_BRIDGE=""` in CI
+### Bridge networking in CI
+
+The release pipeline sets `VM_BRIDGE=br-ci0`:
+
+- NIC1 (user-mode, `eth-internal`, MAC `52:54:00:00:00:01`) is always created.
+- NIC2 (`eth-lan`, MAC `52:54:00:00:00:02`) is added via tap+bridge; the guest
+  gets a real LAN IP from external DHCP and pfSense Unbound registers its
+  hostname (`<VM_HOSTNAME>-<VM_NAMESPACE>.local.example.org`).
+- The netplan route metrics make `eth-lan` (200) the preferred default route
+  over `eth-internal` (300), so traffic to the guest uses the LAN NIC.
+- No `VM_QEMU_FWD_PORT`, so no port-forward is bound; the suites reach the
+  guest by hostname on port 22.
+
+### User-mode only (`VM_BRIDGE=""`)
 
 With `VM_BRIDGE` empty:
 
-- Only NIC1 (user-mode, `eth-internal`, MAC `52:54:00:00:00:01`) is created.
-- QEMU's internal DHCP serves NIC1; the VM gets a single default route.
-- QEMU's user-mode port-forward (`hostfwd=tcp:0.0.0.0:<port>-:22`) is bound on
-  all interfaces of the QEMU host so CI containers can reach it.
-
-With `VM_BRIDGE` set (local debugging only):
-
-- NIC2 (`eth-lan`, MAC `52:54:00:00:00:02`) is added via tap+bridge.
-- The VM gets a real LAN IP from external DHCP.
-- **Do not set this in CI** — the second default route breaks the port-forward.
+- Only NIC1 is created, served by QEMU's internal DHCP.
+- If `VM_QEMU_FWD_PORT` is set, the port-forward (`hostfwd=tcp:0.0.0.0:<port>-:22`)
+  is bound on all interfaces of the QEMU host, and `VM_GUEST_ADDR` /
+  `VM_GUEST_PORT` point at that host and port.
 
 ### MAC addresses
 
