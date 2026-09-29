@@ -13,8 +13,8 @@
 # Bumping the toolchain means editing all three of these together:
 #   1. this file
 #   2. the `dtolnay/rust-toolchain@<version>` refs in .gitea/workflows/ci.yaml,
-#      .gitea/workflows/post-merge.yml and .gitea/workflows/release.yaml
-#      (five steps)
+#      .gitea/workflows/dev.yaml and .gitea/workflows/release.yaml
+#      (four steps)
 #   3. the `FROM rust:<version>-alpine3.21` builder stages in
 #      docker/deploy/Dockerfile and docker/mcp/Dockerfile
 #

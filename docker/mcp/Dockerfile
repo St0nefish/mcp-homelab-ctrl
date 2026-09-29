@@ -146,11 +146,9 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     rm -rf crates/*/src crates/hlctrl-deploy/build.rs
 
 # --- Real build ---
-# Inject the git SHA so it can be embedded or surfaced in version/status output.
-# This ARG must be declared before the COPY/touch steps that trigger a rebuild
-# when source changes.
-ARG HLCTRL_MCP_GIT_SHA=unknown
-ENV HLCTRL_MCP_GIT_SHA=${HLCTRL_MCP_GIT_SHA}
+# hlctrl-mcp reads HLCTRL_MCP_GIT_SHA at run time only (std::env::var in main.rs; no
+# build.rs, no env!), so the runtime stage sets it and this stage must not: an ARG here
+# would put a per-commit value ahead of the compile and rebuild it on every commit.
 
 COPY crates/ crates/
 RUN --mount=type=cache,target=/usr/local/cargo/registry \

@@ -1,5 +1,8 @@
 name: Dev images
 
+# Also runs fmt/clippy/tests on the merged commit (the verify job); a release waits for
+# it, the image builds do not.
+#
 # Builds both release images once per master commit that touches a source path. PRs build
 # no image, and a release promotes the build of its tagged commit (release.yaml) and never
 # builds one itself, so this run's result on a master commit is what makes that commit
@@ -44,10 +47,15 @@ on:
       - 'Cargo.lock'
       - 'docker/**'
       - 'integration/**'
+      - 'rustfmt.toml'
       # Pipeline changes too: a release runs release.yaml from its tagged commit, so a
       # workflow fix is only releasable once that commit has images of its own.
       - '.gitea/**'
       - 'rust-toolchain.toml'
+      # Documentation under any of the above builds nothing; the last matching pattern
+      # wins per file (go-gitea/gitea modules/actions/workflows.go matchPushEvent, via
+      # nektos/act pkg/workflowpattern Skip); the run starts if any changed file survives.
+      - '!**/*.md'
 
 # Keyed by commit: builds of different commits run side by side (the :dev guard keeps a
 # slower, older build from moving :dev backwards), while a re-run of the same commit queues
@@ -61,6 +69,50 @@ env:
   REGISTRY: git.example.org
 
 jobs:
+  # ─────────────────────────────────────────────────────────────────────────────
+  # verify — fmt, clippy and tests on the merged master commit. Branch protection does
+  #          not require PR branches to be up to date (block_on_outdated_branch: false),
+  #          so two PRs can each be green against an older master and still break once
+  #          combined; this catches that semantic conflict. Only release-on-bump waits
+  #          for it: the image jobs run in parallel, so :dev and :sha- tags are not
+  #          delayed by it. Not a required status check (it runs after the merge).
+  # ─────────────────────────────────────────────────────────────────────────────
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@1.98.0
+        with:
+          components: clippy, rustfmt
+
+      - name: Cache cargo registry and build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-
+
+      - name: Format check
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Tests
+        run: cargo test --workspace
+
+      # Same compile-only rationale as ci.yaml: catches type errors / import
+      # failures in the integration suites without booting a VM. The real
+      # VM-backed integration suite runs only in release.yaml.
+      - name: Compile all test targets (no VM — compile only)
+        run: cargo test --workspace --all-targets --no-run
+
   # ─────────────────────────────────────────────────────────────────────────────
   # images — per image: skip if :sha-<commit> exists, build → :build-<commit>,
   #          smoke-test that digest, then add :sha-<commit> and :<x.y.z>-dev.<n>,
@@ -322,7 +374,7 @@ jobs:
 
   # ─────────────────────────────────────────────────────────────────────────────
   # release-on-bump — a master commit that changed [workspace.package] version is
-  #          the release: once every build job above succeeded, publishes
+  #          the release: once verify and every build job above succeeded, publishes
   #          v<version> at this commit, which runs release.yaml
   #          (.gitea/scripts/release-on-bump.sh).
   # ─────────────────────────────────────────────────────────────────────────────
@@ -330,7 +382,7 @@ jobs:
     runs-on: ubuntu-latest
     # Also the ci-test and VM base image jobs: release.yaml's integration suite consumes
     # those images, so a release waits for a rebuild that the same commit triggered.
-    needs: [images, build-ci-test-image, build-vm-base-image]
+    needs: [verify, images, build-ci-test-image, build-vm-base-image]
     steps:
       - name: Checkout code
         uses: actions/checkout@v4

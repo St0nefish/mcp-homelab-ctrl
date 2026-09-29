@@ -86,12 +86,14 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     rm -rf crates/*/src crates/hlctrl-deploy/build.rs
 
 # --- Real build ---
-# Inject the git SHA so build.rs can embed it in the binary. This ARG must be
-# declared before the COPY/touch steps that trigger a rebuild when source changes.
+COPY crates/ crates/
+
+# Inject the git SHA so build.rs can embed it in the binary. build.rs embeds it at
+# compile time, so it must precede the final cargo build; it sits after COPY so a
+# change that leaves crates/ untouched still reuses the COPY layer.
 ARG HLCTRL_DEPLOY_GIT_SHA=unknown
 ENV HLCTRL_DEPLOY_GIT_SHA=${HLCTRL_DEPLOY_GIT_SHA}
 
-COPY crates/ crates/
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,id=hlctrl-deploy-target,target=/build/target \
     touch crates/hlctrl-core/src/lib.rs \

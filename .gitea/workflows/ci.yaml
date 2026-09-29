@@ -129,14 +129,17 @@ jobs:
             echo "images=true" >> "$GITHUB_OUTPUT"
             echo "Could not determine changed files — running checks to be safe"
           else
-            if echo "${CHANGED}" | grep -qE '^(crates/|Cargo\.(toml|lock)|docker/|integration/|rustfmt\.toml|rust-toolchain\.toml|\.gitea/)'; then
+            # Documentation (*.md anywhere) never counts as source or image input, the
+            # same rule as the `!**/*.md` in dev.yaml's paths.
+            NON_DOCS=$(echo "${CHANGED}" | grep -vE '\.md$' || true)
+            if echo "${NON_DOCS}" | grep -qE '^(crates/|Cargo\.(toml|lock)|docker/|integration/|rustfmt\.toml|rust-toolchain\.toml|\.gitea/)'; then
               echo "source=true" >> "$GITHUB_OUTPUT"
               echo "Source changes detected — will run fmt/clippy/tests"
             else
               echo "source=false" >> "$GITHUB_OUTPUT"
               echo "No source changes — skipping Rust checks"
             fi
-            if echo "${CHANGED}" | grep -qE '^(docker/|\.gitea/)'; then
+            if echo "${NON_DOCS}" | grep -qE '^(docker/|\.gitea/)'; then
               echo "images=true" >> "$GITHUB_OUTPUT"
               echo "Image or CI changes detected — will build and smoke-test both images"
             else

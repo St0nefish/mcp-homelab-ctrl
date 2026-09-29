@@ -627,8 +627,8 @@ the requirements translate to Ansible or to a NixOS module.
   which covers a single scheduler and does not serialize `hlctrl-mcp` against
   `hlctrl-deploy`.
 - **CI gating for destructive code.** `ci-pass` compile-checks integration tests
-  without executing them; the VM suite runs post-merge and auto-merge lands the
-  owner's PRs on green. Destructive filesystem code would reach `master` having
+  without executing them; the VM suite runs only when a release is published
+  (`release.yaml`), and auto-merge lands the owner's PRs on green. Destructive filesystem code would reach `master` having
   never run against real ZFS.
 
 ---

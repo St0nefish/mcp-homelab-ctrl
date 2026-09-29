@@ -63,9 +63,9 @@ cargo test -p hlctrl-deploy --test integration -- --ignored --test-threads=1 --n
 ## Conventions
 
 - Rust edition 2024; toolchain pinned in `rust-toolchain.toml` (currently
-  1.98.0). Bumping it requires editing three places in lockstep: that file,
+  1.98.0). Bumping it requires editing these in lockstep: that file,
   the `dtolnay/rust-toolchain@<version>` refs in `.gitea/workflows/ci.yaml`,
-  `post-merge.yml` and `release.yaml`, and the `FROM rust:<version>-alpine3.21`
+  `dev.yaml` and `release.yaml`, and the `FROM rust:<version>-alpine3.21`
   lines in both Dockerfiles — see the comment block at the top of
   `rust-toolchain.toml`.
 - `rustfmt.toml` only pins `edition = "2024"`; otherwise default rustfmt
@@ -295,10 +295,11 @@ This is a **Gitea** repository — use the `tea` CLI for remote operations
 (issues, PRs, CI). `gh` talks only to GitHub and will not work against this
 host.
 
-**Workflow: Pattern C (CI-gated, release on demand).** `master` is protected
-and takes no direct pushes for code changes. All work goes on a branch and
-lands through a PR. Merging publishes only dev images; a release is published
-deliberately by the owner.
+**Workflow: `pr-manual-release` (CI-gated; a merged version bump is the
+release).** `master` is protected and takes no direct pushes for code changes.
+All work goes on a branch and lands through a PR. A merge publishes only dev
+images unless it changes `[workspace.package] version`; that merge is the
+release (see Releasing).
 
 Gitea Actions CI (`.gitea/workflows/ci.yaml`) gates each PR with a single
 `ci-pass` job:
@@ -309,7 +310,8 @@ Gitea Actions CI (`.gitea/workflows/ci.yaml`) gates each PR with a single
 - **Rust checks** — `cargo fmt --check`, clippy, `cargo test --workspace`, and an
   integration-test compile-check — run when the diff touches `crates/`,
   `Cargo.toml`/`Cargo.lock`, `docker/`, `integration/`, `rustfmt.toml`,
-  `rust-toolchain.toml` or `.gitea/`.
+  `rust-toolchain.toml` or `.gitea/`, ignoring `*.md` files: a diff of
+  documentation alone runs none of them.
 - **Image dry-run** — when the diff touches `.gitea/` or `docker/`, both images
   are built locally (`.gitea/scripts/build-image.sh load`, the same script
   dev.yaml pushes with) and each is smoke-tested with
@@ -336,10 +338,14 @@ conflict.
 
 After a merge:
 
-- `post-merge.yml` re-runs fmt/clippy/test on `master`, catching the semantic
-  conflicts that non-strict merging permits.
-- `dev.yaml` (path-filtered to `crates/`, `Cargo.toml`, `Cargo.lock`,
-  `docker/`, `integration/`, `.gitea/`, `rust-toolchain.toml`) builds the
+- `dev.yaml` is path-filtered to the PR gate's Rust-check paths (`crates/`,
+  `Cargo.toml`, `Cargo.lock`, `docker/`, `integration/`, `rustfmt.toml`,
+  `rust-toolchain.toml`, `.gitea/`) minus `*.md`, so a docs-only merge runs
+  nothing. The exclusion is a trailing `!**/*.md` in `on.push.paths` (the last
+  matching pattern wins per file; the run starts if any changed file survives).
+  Its `verify` job re-runs fmt/clippy/test on `master`, catching the semantic
+  conflicts that non-strict merging permits; only `release-on-bump` waits for
+  it, so the image jobs run in parallel. It also builds the
   `hlctrl-mcp` and `hlctrl-deploy` images, smoke-tests each
   (`.gitea/scripts/smoke-test-image.sh`), and only
   then tags them `:sha-<full commit sha>` and `:<x.y.z>-dev.<n>`; `:dev`
@@ -372,7 +378,7 @@ release; the tag is derived from the manifest, never typed:
    internal dependency without a registry version requirement, and a
    dependency cannot inherit `[workspace.package] version`. Open a PR with the
    result.
-2. Merge it. `dev.yaml` builds and tags that commit's images; when every build
+2. Merge it. `dev.yaml` builds and tags that commit's images; when `verify` and every build
    job has succeeded, its `release-on-bump` job
    (`.gitea/scripts/release-on-bump.sh`) publishes the Gitea release `vX.Y.Z`
    at that commit through the API, authenticated as `ci-bot` with `GIT_PUSH_TOKEN`. It
@@ -392,8 +398,9 @@ account in `RELEASE_SENDERS` (`stonefish`, `ci-bot`), is neither a draft
 nor a prerelease, the tag is `vX.Y.Z` equal to
 the `[workspace.package]` version at the tagged commit (a missing or non-semver
 version, or a crate not inheriting it, also fails), that commit is on `master`, and the
-tag is the highest stable `v*` tag. It then runs fmt/clippy/tests and the full
-VM-backed integration suite at the tagged commit, resolves both images'
+tag is the highest stable `v*` tag. It then runs the full
+VM-backed integration suite at the tagged commit (fmt/clippy/tests are not re-run:
+the PR gate and dev.yaml's `verify` already ran them on that commit), resolves both images'
 `:sha-<commit>` digests (a release promotes dev.yaml's build, never builds), adds
 `:latest` and `:vX.Y.Z` to those digests, publishes the crates, fills an empty
 release body with the commit subjects since the previous release, and redeploys
