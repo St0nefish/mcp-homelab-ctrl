@@ -1,8 +1,10 @@
 name: CI
 
 # Gating strategy (Pattern C — see KB dev/tools/repo-workflow-patterns.md):
-#   ci-pass = yaml-lint + shellcheck + fmt + clippy + cargo test --workspace + integration
-#   compile-check (no VM). Cheap for this workspace — unit tests are plain
+#   ci-pass = yaml-lint + actionlint + shellcheck + fmt + clippy + cargo test --workspace + integration
+#   compile-check (no VM), the Rust checks gated on source, .gitea/ and toolchain
+#   changes; plus an image build + smoke-test dry-run (nothing pushed) gated on
+#   .gitea/ or docker/ changes. Cheap for this workspace — unit tests are plain
 #   `cargo test`, no VM/QEMU harness needed for PRs. The integration compile-
 #   check catches a broken harness early without booting a VM. The full VM
 #   suite runs when a release is published (release.yaml) on the existing
@@ -71,6 +73,26 @@ jobs:
           shellcheck --version
           shellcheck -x .gitea/scripts/*.sh .gitea/scripts/lib/*.sh
 
+      - name: Actionlint workflows
+        # Runs unconditionally, like the YAML lint. A pinned release binary,
+        # checksum-verified, not a piped installer. Config and its two narrow
+        # suppressions: .gitea/actionlint.yaml. Placed after the shellcheck
+        # install because actionlint runs shellcheck over `run:` scripts.
+        shell: bash
+        env:
+          ACTIONLINT_VERSION: 1.7.12
+          ACTIONLINT_SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+        run: |
+          set -euo pipefail
+          tmp=$(mktemp -d)
+          archive="actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          curl -fsSL -o "${tmp}/${archive}" \
+            "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/${archive}"
+          echo "${ACTIONLINT_SHA256}  ${tmp}/${archive}" | sha256sum -c -
+          tar -xzf "${tmp}/${archive}" -C "${tmp}" actionlint
+          "${tmp}/actionlint" -version
+          "${tmp}/actionlint" -config-file .gitea/actionlint.yaml .gitea/workflows/*.y*ml
+
       - name: Detect changed paths
         id: changes
         shell: bash
@@ -98,15 +120,29 @@ jobs:
           # Fail safe: a PR always changes >=1 file, so an empty result means we
           # could not compute the diff — run the full checks rather than skip
           # them. Only skip when we positively determine no source files changed.
+          # source: Rust fmt/clippy/tests/compile-check. Workflow and CI-script
+          # changes (.gitea/) and toolchain bumps (rust-toolchain.toml) count.
+          # images: the image build + smoke-test dry-run, for changes to the
+          # workflows/scripts that build images or to the Dockerfiles.
           if [ -z "${CHANGED}" ]; then
             echo "source=true" >> "$GITHUB_OUTPUT"
+            echo "images=true" >> "$GITHUB_OUTPUT"
             echo "Could not determine changed files — running checks to be safe"
-          elif echo "${CHANGED}" | grep -qE '^(crates/|Cargo\.(toml|lock)|docker/|integration/|rustfmt\.toml)'; then
-            echo "source=true" >> "$GITHUB_OUTPUT"
-            echo "Source changes detected — will run fmt/clippy/tests"
           else
-            echo "source=false" >> "$GITHUB_OUTPUT"
-            echo "No source changes — skipping Rust checks"
+            if echo "${CHANGED}" | grep -qE '^(crates/|Cargo\.(toml|lock)|docker/|integration/|rustfmt\.toml|rust-toolchain\.toml|\.gitea/)'; then
+              echo "source=true" >> "$GITHUB_OUTPUT"
+              echo "Source changes detected — will run fmt/clippy/tests"
+            else
+              echo "source=false" >> "$GITHUB_OUTPUT"
+              echo "No source changes — skipping Rust checks"
+            fi
+            if echo "${CHANGED}" | grep -qE '^(docker/|\.gitea/)'; then
+              echo "images=true" >> "$GITHUB_OUTPUT"
+              echo "Image or CI changes detected — will build and smoke-test both images"
+            else
+              echo "images=false" >> "$GITHUB_OUTPUT"
+              echo "No image or CI changes — skipping the image dry-run"
+            fi
           fi
 
       - name: Install Rust toolchain
@@ -153,6 +189,52 @@ jobs:
         if: steps.changes.outputs.source == 'true'
         run: |
           cargo test --workspace --all-targets --no-run
+
+      # Image dry-run: the same build (build-image.sh) and smoke test
+      # (smoke-test-image.sh) dev.yaml runs on master, against both images, with
+      # nothing pushed. The registry :buildcache is read-only here, and only when
+      # PACKAGE_REGISTRY_TOKEN is available; without it the build runs uncached.
+      - name: Set up builder
+        if: steps.changes.outputs.images == 'true'
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to container registry (read cache)
+        if: steps.changes.outputs.images == 'true'
+        shell: bash
+        env:
+          REGISTRY_TOKEN: ${{ secrets.PACKAGE_REGISTRY_TOKEN }}
+          ACTOR: ${{ github.actor }}
+        run: |
+          if [ -n "${REGISTRY_TOKEN}" ]; then
+            echo "${REGISTRY_TOKEN}" | docker login git.example.org -u "${ACTOR}" --password-stdin
+          else
+            echo "PACKAGE_REGISTRY_TOKEN is not available; building without the registry cache"
+          fi
+
+      - name: Build and smoke-test images (no push)
+        if: steps.changes.outputs.images == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          short_sha=$(git rev-parse --short=7 HEAD)
+          for spec in \
+            "mcp git.example.org/stonefish/hlctrl-mcp docker/mcp/Dockerfile HLCTRL_MCP_GIT_SHA" \
+            "deploy git.example.org/stonefish/hlctrl-deploy docker/deploy/Dockerfile HLCTRL_DEPLOY_GIT_SHA"; do
+            read -r kind image dockerfile sha_arg <<<"${spec}"
+            .gitea/scripts/build-image.sh load "${image}" "${dockerfile}" "${sha_arg}" "${short_sha}" "pr-${short_sha}"
+            .gitea/scripts/smoke-test-image.sh "${kind}" "${image}:pr-${short_sha}" "${short_sha}"
+          done
+
+      - name: Clean up images
+        if: always() && steps.changes.outputs.images == 'true'
+        shell: bash
+        run: |
+          # Only this run's containers: the daemon is shared with concurrent runs.
+          mapfile -t stale < <(docker ps -aq --filter "name=hlctrl-smoke-.*-${GITHUB_RUN_ID}-")
+          if [ "${#stale[@]}" -gt 0 ]; then docker rm -f "${stale[@]}" || true; fi
+          docker image rm -f \
+            "git.example.org/stonefish/hlctrl-mcp:pr-$(git rev-parse --short=7 HEAD)" \
+            "git.example.org/stonefish/hlctrl-deploy:pr-$(git rev-parse --short=7 HEAD)" 2>/dev/null || true
 
   auto-merge:
     # Named auto-merge (not merge) to dodge a Gitea per-PR "skipped" state cache

@@ -125,14 +125,7 @@ jobs:
           SHORT_SHA: ${{ steps.version.outputs.short_sha }}
         run: |
           set -euo pipefail
-          docker buildx build \
-            --push \
-            --cache-from "type=registry,ref=${IMAGE}:buildcache" \
-            --cache-to   "type=registry,ref=${IMAGE}:buildcache,mode=max" \
-            --tag "${IMAGE}:build-${COMMIT}" \
-            --build-arg "${SHA_ARG}=${SHORT_SHA}" \
-            --file "${DOCKERFILE}" \
-            .
+          .gitea/scripts/build-image.sh push "${IMAGE}" "${DOCKERFILE}" "${SHA_ARG}" "${SHORT_SHA}" "build-${COMMIT}"
           source .gitea/scripts/lib/registry.sh
           digest=$(registry_digest "${IMAGE}:build-${COMMIT}")
           if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then

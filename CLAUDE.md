@@ -301,10 +301,23 @@ lands through a PR. Merging publishes only dev images; a release is published
 deliberately by the owner.
 
 Gitea Actions CI (`.gitea/workflows/ci.yaml`) gates each PR with a single
-`ci-pass` job (workflow YAML lint and shellcheck of `.gitea/scripts/` always;
-`cargo fmt --check`, clippy, `cargo test --workspace`, and an integration-test
-compile-check gated on changed paths — the always-on steps mean docs/workflow-only
-PRs still produce a status). `ci-pass` is the single required status check,
+`ci-pass` job:
+
+- **Always:** workflow YAML lint, actionlint (pinned, checksum-verified release
+  binary; config and its narrow suppressions in `.gitea/actionlint.yaml`), and
+  shellcheck of `.gitea/scripts/`. These make docs-only PRs still produce a status.
+- **Rust checks** — `cargo fmt --check`, clippy, `cargo test --workspace`, and an
+  integration-test compile-check — run when the diff touches `crates/`,
+  `Cargo.toml`/`Cargo.lock`, `docker/`, `integration/`, `rustfmt.toml`,
+  `rust-toolchain.toml` or `.gitea/`.
+- **Image dry-run** — when the diff touches `.gitea/` or `docker/`, both images
+  are built locally (`.gitea/scripts/build-image.sh load`, the same script
+  dev.yaml pushes with) and each is smoke-tested with
+  `.gitea/scripts/smoke-test-image.sh`. Nothing is pushed; the registry
+  `:buildcache` is read only when `PACKAGE_REGISTRY_TOKEN` is available.
+- If the changed files cannot be determined, every gated step runs.
+
+`ci-pass` is the single required status check,
 `CI / ci-pass (pull_request)`; on green, the `auto-merge` job squash-merges
 the PR via the Gitea API. `auto-merge` also carries an author gate
 (`github.event.pull_request.user.login == 'stonefish'`): only the repo

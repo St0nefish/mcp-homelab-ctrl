@@ -245,7 +245,7 @@ jobs:
       VM_GUEST_PORT: "22"
       # Gitea credentials forwarded to the test container so the git-rollback
       # integration test can exercise the full rollback path.
-      GITEA_URL: ${{ env.REGISTRY }}
+      GITEA_URL: git.example.org
       GITEA_OWNER: ${{ github.repository_owner }}
       GITEA_REPO: homelab-ctrl
       GITEA_TOKEN: ${{ secrets.GIT_PUSH_TOKEN }}
