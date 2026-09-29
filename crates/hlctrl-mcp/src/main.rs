@@ -550,6 +550,18 @@ fn err_json(e: &HlError) -> Value {
             "error": "compose",
             "message": msg,
         }),
+        HlError::Unreadable {
+            node,
+            user,
+            path,
+            source,
+        } => json!({
+            "error": "unreadable",
+            "node": node,
+            "user": user,
+            "path": path,
+            "message": format!("SSH user '{user}' cannot read {path}: {source}"),
+        }),
         HlError::InvalidInput { message } => json!({
             "error": "invalid_input",
             "message": message,
@@ -4951,6 +4963,31 @@ nodes:
         );
         assert!(
             message.contains("no space left on device"),
+            "cause lost: {message}"
+        );
+    }
+
+    #[test]
+    fn err_json_unreadable_carries_node_user_path_and_cause() {
+        let hl = HlError::Unreadable {
+            node: "charlie".into(),
+            user: "deployer".into(),
+            path: "/srv/app/.env".into(),
+            source: Box::new(hlctrl_core::error::SshError::RemoteExit {
+                node: "charlie".into(),
+                code: 1,
+                stderr: "open /srv/app/.env: permission denied".into(),
+            }),
+        };
+        let body = err_json(&hl);
+
+        assert_eq!(body["error"], "unreadable", "{body}");
+        assert_eq!(body["node"], "charlie", "{body}");
+        assert_eq!(body["user"], "deployer", "{body}");
+        assert_eq!(body["path"], "/srv/app/.env", "{body}");
+        let message = body["message"].as_str().expect("message must be a string");
+        assert!(
+            message.contains("open /srv/app/.env: permission denied"),
             "cause lost: {message}"
         );
     }

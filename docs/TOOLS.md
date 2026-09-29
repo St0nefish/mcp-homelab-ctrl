@@ -98,6 +98,14 @@ back the `hlctrl` CLI (see DESIGN.md §5.1 for the `hlctrl compose` CLI surface)
     error. Not currently reachable through this envelope from any MCP tool:
     `homelab_check`'s own per-target failures are returned as plain strings in
     its `errors[]` array instead (see `homelab_check`).
+  - `unreadable` (+`node`, `user`, `path`) — a remote command ran and failed
+    because the SSH user could not open `path` for reading (`open <path>:
+    permission denied`). `message` names the user and file and carries the
+    underlying command failure (exit code and stderr). Raised for
+    `docker compose` project reads; fix the file's permissions on the node,
+    retrying without that change fails the same way. Not currently reachable
+    through this envelope from any MCP tool: `homelab_check` returns it as a
+    plain string in `errors[]` (see `homelab_check`).
   - `fs` — an `hlctrl_core::fs` (ZFS/btrfs backend) error that isn't one of the
     more specific codes above: a parse failure on backend command output, a
     path-guard denial, or (for `homelab_dataset_list`) a live SSH/command
@@ -511,6 +519,20 @@ just to *look* at whether an update is pending.
   result carries its own `node`/`key`. Always read `registry_checked` before
   trusting `update_available`: when it is `false` the registry was never
   consulted, which is not the same as "nothing newer".
+- **File access:** every command runs as the SSH (deploy) user with no
+  elevation, and `docker compose ps` opens the project's compose file, its
+  `.env` (when present) and every `env_file` entry. The SSH user must be able
+  to read all of them. An existing file it cannot read is never skipped —
+  compose would interpolate empty values and report on a different project
+  than the one deployed — so that project fails.
+- **Errors:** each `errors[]` entry is one failed project, as a string. A
+  project whose files the SSH user cannot read reports `unreadable: SSH user
+  '<user>' cannot read <path> on <node>: <cause>`, naming the file and keeping
+  compose's own failure (exit code and stderr) as `<cause>`. Any other
+  `docker compose ps` failure, including a transport failure, reports as
+  `ssh: <cause>` (e.g. `ssh: remote command failed on <node> (exit <n>):
+  <stderr>`). A project that fails is absent from `checks`; the other projects
+  are still checked.
 
 ### `homelab_dataset_list`
 

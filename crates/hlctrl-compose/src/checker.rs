@@ -27,8 +27,11 @@
 //! * Empty `ps` output → empty `Vec<ContainerCheck>`, no error.
 //! * `docker inspect` failure for a container → that container is **skipped**
 //!   (partial result rather than aborting the whole project).
-//! * A failing `docker compose ps` → propagated as `HlError::Compose`.
-//! * An SSH transport error → propagated as `HlError::Ssh`.
+//! * A `docker compose ps` that cannot open a project file (compose file,
+//!   `.env`, `env_file`) for lack of read permission → `HlError::Unreadable`
+//!   naming the file, with the command failure as its source.
+//! * Any other failing `docker compose ps`, or an SSH transport error →
+//!   propagated as `HlError::Ssh`.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -37,7 +40,7 @@ use futures::future::join_all;
 use serde::Serialize;
 
 use crate::model::ComposeTarget;
-use hlctrl_core::error::{HlError, Result};
+use hlctrl_core::error::{HlError, Result, SshError};
 use hlctrl_core::remote_cmd::RemoteCmd;
 use hlctrl_core::ssh::{SshOutput, SshRunner};
 
@@ -224,6 +227,54 @@ async fn ssh_exec(
 }
 
 // ---------------------------------------------------------------------------
+// `docker compose ps` failure classification
+// ---------------------------------------------------------------------------
+
+/// Classify a failed `docker compose ps` run as `user`.
+///
+/// `docker compose` opens the compose file, the project's `.env` and every
+/// `env_file` entry as the SSH user. When one of those exists but is not
+/// readable, compose exits non-zero with Go's `open <path>: permission
+/// denied`. That failure becomes [`HlError::Unreadable`] naming the file, with
+/// the original [`SshError`] kept as its source. Every other failure is
+/// returned as `HlError::Ssh`, unchanged.
+///
+/// The check fails either way: an unreadable `.env` is never skipped, because
+/// compose would then interpolate empty values and report on a different
+/// project than the one deployed.
+fn classify_ps_failure(err: SshError, user: &str) -> HlError {
+    if let SshError::RemoteExit { node, stderr, .. } = &err
+        && let Some(path) = permission_denied_open_path(stderr)
+    {
+        return HlError::Unreadable {
+            node: node.clone(),
+            user: user.to_string(),
+            path: path.to_string(),
+            source: Box::new(err),
+        };
+    }
+    HlError::Ssh(err)
+}
+
+/// The path in the first stderr row of the form `open <path>: permission
+/// denied`, optionally behind a wrapping `<context>: ` prefix.
+///
+/// Rows come from `str::lines()` and are not trimmed: bytes surrounding the
+/// path belong to it, and a row with anything after `permission denied` is
+/// not this shape. Only absolute paths match — compose resolves every file it
+/// opens to one.
+fn permission_denied_open_path(stderr: &str) -> Option<&str> {
+    stderr.lines().find_map(|row| {
+        let head = row.strip_suffix(": permission denied")?;
+        let path = match head.strip_prefix("open ") {
+            Some(path) => path,
+            None => head.rsplit_once(": open ")?.1,
+        };
+        path.starts_with('/').then_some(path)
+    })
+}
+
+// ---------------------------------------------------------------------------
 // Registry phase
 // ---------------------------------------------------------------------------
 
@@ -377,7 +428,9 @@ async fn fetch_registry_digests_for(
 /// 4. If `check_registry`: `docker manifest inspect --verbose` per unique image.
 ///
 /// **Failures:**
-/// - `docker compose ps` failing → `Err(HlError::Compose)`.
+/// - `docker compose ps` unable to open a project file (compose file, `.env`,
+///   `env_file`) for lack of read permission → `Err(HlError::Unreadable)`
+///   naming the file; any other `ps` failure → `Err(HlError::Ssh)`.
 /// - A per-container inspect failing → that container is **skipped** with a
 ///   `tracing::warn!` log; the rest are still returned.
 /// - SSH transport failure → `Err(HlError::Ssh)`.
@@ -391,7 +444,10 @@ pub async fn check_project(
 
     // --- Step 1: list containers ---
     let ps_cmd = cmd_ps(&target.compose_path)?;
-    let ps_out = ssh_exec(runner, host, user, &ps_cmd).await?;
+    let ps_out = runner
+        .run_remote(host, user, &ps_cmd)
+        .await
+        .map_err(|e| classify_ps_failure(e, user))?;
 
     let containers = parse_ps_output(&ps_out.stdout);
     if containers.is_empty() {
@@ -1100,6 +1156,167 @@ mod tests {
             HlError::Ssh(_) => {}
             other => panic!("expected HlError::Ssh, got: {other:?}"),
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // `docker compose ps` failure classification
+    // -----------------------------------------------------------------------
+
+    fn remote_exit(stderr: &str) -> SshError {
+        SshError::RemoteExit {
+            node: "charlie.lan".into(),
+            code: 1,
+            stderr: stderr.into(),
+        }
+    }
+
+    /// Assert `stderr` classifies as `Unreadable` naming `want_path`, with the
+    /// original `RemoteExit` (same stderr) kept as the source.
+    fn assert_unreadable(stderr: &str, want_path: &str) {
+        match classify_ps_failure(remote_exit(stderr), "deploy") {
+            HlError::Unreadable {
+                node,
+                user,
+                path,
+                source,
+            } => {
+                assert_eq!(node, "charlie.lan");
+                assert_eq!(user, "deploy");
+                assert_eq!(path, want_path);
+                match *source {
+                    SshError::RemoteExit {
+                        stderr: kept, code, ..
+                    } => {
+                        assert_eq!(kept, stderr, "source stderr must be kept whole");
+                        assert_eq!(code, 1);
+                    }
+                    other => panic!("source must stay RemoteExit; got {other:?}"),
+                }
+            }
+            other => panic!("expected HlError::Unreadable; got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn unreadable_dotenv_names_the_file() {
+        assert_unreadable(
+            "open /fast/docker/data/jellyfin/.env: permission denied",
+            "/fast/docker/data/jellyfin/.env",
+        );
+    }
+
+    #[test]
+    fn unreadable_env_file_entry_names_the_file() {
+        assert_unreadable(
+            "failed to read /srv/app/secrets/app.env: open /srv/app/secrets/app.env: permission denied",
+            "/srv/app/secrets/app.env",
+        );
+    }
+
+    #[test]
+    fn unreadable_compose_file_names_the_file() {
+        assert_unreadable(
+            "open /opt/myapp/docker-compose.yml: permission denied",
+            "/opt/myapp/docker-compose.yml",
+        );
+    }
+
+    #[test]
+    fn unreadable_row_found_among_other_stderr_rows() {
+        assert_unreadable(
+            "time=\"2026-01-01\" level=warning msg=\"version is obsolete\"\n\
+             open /srv/app/.env: permission denied",
+            "/srv/app/.env",
+        );
+    }
+
+    #[test]
+    fn crlf_rows_split_by_str_lines() {
+        assert_unreadable(
+            "warning: something\r\nopen /srv/app/.env: permission denied\r\ntrailing row",
+            "/srv/app/.env",
+        );
+    }
+
+    #[test]
+    fn whitespace_before_the_separator_belongs_to_the_path() {
+        // Not trimmed: the space is part of the path compose reported.
+        assert_unreadable("open /srv/app/.env : permission denied", "/srv/app/.env ");
+    }
+
+    #[test]
+    fn trailing_whitespace_after_the_row_is_not_this_shape() {
+        // Rows are not trimmed, so bytes after `permission denied` mean the row
+        // is not the recognised shape; the failure stays a plain `ssh` error.
+        let err = classify_ps_failure(
+            remote_exit("open /srv/app/.env: permission denied \t"),
+            "deploy",
+        );
+        assert!(matches!(err, HlError::Ssh(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn socket_permission_denied_is_not_unreadable() {
+        let stderr = "permission denied while trying to connect to the Docker daemon socket at \
+                      unix:///var/run/docker.sock: Get \"http://%2Fvar%2Frun%2Fdocker.sock/v1.47/containers/json\": \
+                      dial unix /var/run/docker.sock: connect: permission denied";
+        let err = classify_ps_failure(remote_exit(stderr), "deploy");
+        match err {
+            HlError::Ssh(SshError::RemoteExit { stderr: kept, .. }) => assert_eq!(kept, stderr),
+            other => panic!("expected unchanged HlError::Ssh; got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn unrelated_compose_error_is_unchanged() {
+        let stderr = "no configuration file provided: not found";
+        let err = classify_ps_failure(remote_exit(stderr), "deploy");
+        match err {
+            HlError::Ssh(SshError::RemoteExit {
+                stderr: kept, code, ..
+            }) => {
+                assert_eq!(kept, stderr);
+                assert_eq!(code, 1);
+            }
+            other => panic!("expected unchanged HlError::Ssh; got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn non_exit_failures_are_unchanged() {
+        let err = classify_ps_failure(
+            SshError::Signaled {
+                node: "charlie.lan".into(),
+            },
+            "deploy",
+        );
+        assert!(
+            matches!(err, HlError::Ssh(SshError::Signaled { .. })),
+            "got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn ps_unreadable_env_surfaces_as_unreadable() {
+        let mock = MockSshRunner::new(vec![Err(remote_exit(
+            "open /opt/myapp/.env: permission denied",
+        ))]);
+
+        let err = check_project(&mock, &target(), false)
+            .await
+            .expect_err("an unreadable .env must fail the check");
+        let text = err.to_string();
+        assert!(text.starts_with("unreadable: "), "{text}");
+        assert!(text.contains("'deploy'"), "user missing: {text}");
+        assert!(text.contains("/opt/myapp/.env"), "path missing: {text}");
+        assert!(
+            text.contains("exit 1"),
+            "cause must be kept in the text: {text}"
+        );
+        assert!(
+            std::error::Error::source(&err).is_some(),
+            "the SshError must be kept as #[source]"
+        );
     }
 
     #[tokio::test]

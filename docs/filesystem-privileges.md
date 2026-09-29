@@ -136,6 +136,28 @@ rather than a demonstrated requirement — nothing about `zfs list`/`zfs get`
 needs root. Flagged here so the infra-repo issue doesn't inherit it as a
 requirement.
 
+### 1.2 Compose project reads: plain read permission on the project's files
+
+The image-staleness check (`homelab_check`, `hlctrl compose check`) runs
+`docker compose -f <compose_path> ps --format json` as the SSH login user, with
+no `sudo` (`cmd_ps` in `crates/hlctrl-compose/src/checker.rs`). No elevation is
+used and none is needed beyond `docker` group membership — but compose opens
+the project's files itself, as that user, so the user needs **ordinary read
+permission** on:
+
+- the compose file (`compose_path`);
+- the project's `.env` beside it, when one exists;
+- every file named by an `env_file:` entry in the compose file.
+
+This is a file-mode requirement on the node, not a grant: provisioning (or
+whatever writes these files) must leave them readable by the SSH login user —
+e.g. owned by, or group-readable to, a group it belongs to. A `.env` that
+exists but is unreadable is not skipped: compose fails with `open <path>:
+permission denied`, and the check reports that project as `unreadable`, naming
+the file and the user (see `homelab_check` in `TOOLS.md`). Skipping it would
+let compose interpolate empty values and report on a different project than
+the one deployed.
+
 ---
 
 ## 2. Operations needing elevation, by feature

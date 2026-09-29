@@ -2,7 +2,7 @@
 //!
 //! The variant names in `#[error("...")]` strings are the TOOLS.md contract:
 //! `not_found`, `ambiguous`, `unreachable`, `reason_required`, `schema`,
-//! `unknown_node`.  Keep them exactly.
+//! `unknown_node`, `unreadable`.  Keep them exactly.
 
 #[derive(Debug, thiserror::Error)]
 pub enum SshError {
@@ -102,6 +102,21 @@ pub enum HlError {
     Config(String),
     #[error("compose: {0}")]
     Compose(String),
+    /// A remote command could not open a file it needed because the SSH user
+    /// lacks read permission on it. `path` is the file the command named;
+    /// `source` is the command failure it was recognised in, kept whole.
+    ///
+    /// Raised for `docker compose` reads, which open the project's compose
+    /// file, `.env` and every `env_file` entry as the SSH user.
+    #[error("unreadable: SSH user '{user}' cannot read {path} on {node}: {source}")]
+    Unreadable {
+        node: String,
+        user: String,
+        path: String,
+        /// Boxed only to keep `HlError` small (`clippy::result_large_err`).
+        #[source]
+        source: Box<SshError>,
+    },
     /// Filesystem-layer error (`hlctrl_core::fs`), flattened to its display
     /// text — this is the edge where an `FsError` becomes prose.
     ///
