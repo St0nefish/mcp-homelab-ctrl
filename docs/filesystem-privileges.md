@@ -263,8 +263,9 @@ usually not owned by the login user:
   single-file bind mount into a running container keeps working.
 - `chown` / `chmod` — applying ownership and mode on create, and the whole of
   `homelab_file_attrs`.
-- `mkdir -p` + `chmod` — creating a service's `secrets/` directory on first
-  use (`files/secrets.rs`).
+- `mkdir -p -m 0700` — creating a service's `secrets/` directory on first
+  use (`files/secrets.rs`). An existing directory is left untouched: a chmod
+  there would reset a POSIX ACL mask and revoke `deployer`'s own access.
 - `cat` — reading a file whose mode excludes the login user. Note this is the
   same verb as the unprivileged read above: the elevation is about the target,
   not the command.

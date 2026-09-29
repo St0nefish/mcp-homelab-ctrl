@@ -338,8 +338,11 @@ const SECRET_DIR_MODE: &str = "0700";
 const LIST_SECRETS_SCRIPT: &str = r#"[ -d "$1" ] || exit 0
 find -P "$1" -mindepth 1 -maxdepth 1 -type f -printf '%f\037%s\037%T@\n'"#;
 
-/// Create the secret directory if absent, and pin its mode.
-const ENSURE_DIR_SCRIPT: &str = r#"mkdir -p -- "$1" && chmod "$2" -- "$1""#;
+/// Create the secret directory with its mode if absent; leave an existing one
+/// alone. `deployer` is usually not its owner, so a chmod would fail, and on a
+/// directory shared through a POSIX ACL it would reset the mask and revoke
+/// `deployer`'s own access.
+const ENSURE_DIR_SCRIPT: &str = r#"[ -d "$1" ] || mkdir -p -m "$2" -- "$1""#;
 
 /// Validate a secret's name.
 ///
