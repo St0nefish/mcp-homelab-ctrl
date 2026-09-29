@@ -12,6 +12,7 @@
 
 use crate::error::{HlError, Result};
 use crate::files::model::{self, MAX_FILE_BYTES, ReadResult};
+use crate::files::redact;
 use crate::files::target::ResolvedFile;
 use crate::line::strip_line_ending;
 use crate::remote_cmd::RemoteCmd;
@@ -119,6 +120,74 @@ pub async fn read_file(runner: &dyn SshRunner, resolved: &ResolvedFile) -> Resul
     })
 }
 
+/// `result` as it may be shown to a caller of `resolved`.
+///
+/// For a file with no redaction, `result` unchanged. For a redacted file, the
+/// masked content ([`redact::masked`]), the opaque freshness token
+/// ([`redact::token`]) in place of the SHA-256, and the masked content's size
+/// in place of the real one — both real values would let a caller test a
+/// guessed secret. Every surface that shows a file (the MCP server, the CLI)
+/// goes through this, so none can serve a redacted file raw.
+///
+/// # Errors
+///
+/// As [`redact::masked`]: a redacted file that cannot be masked is refused,
+/// never served.
+pub fn serve(mut result: ReadResult, resolved: &ResolvedFile) -> Result<ReadResult> {
+    if let Some(spec) = &resolved.redaction {
+        let masked = redact::masked(&resolved.path, &result.content, spec)?;
+        result.sha256 = redact::token::freshness_token(&resolved.path, &result.content)?;
+        result.size = masked.len() as u64;
+        result.content = masked;
+    }
+    Ok(result)
+}
+
+/// [`read_file`] then [`serve`].
+///
+/// # Errors
+///
+/// As either.
+pub async fn read_served(runner: &dyn SshRunner, resolved: &ResolvedFile) -> Result<ReadResult> {
+    serve(read_file(runner, resolved).await?, resolved)
+}
+
+/// The `sha256` and `size` to report for `content` of `resolved` after a
+/// write: its hash and length, or for a redacted file its freshness token
+/// and masked length (`None` when it cannot be masked).
+///
+/// # Errors
+///
+/// As [`redact::token::freshness_token`].
+pub fn served_digest(resolved: &ResolvedFile, content: &str) -> Result<(String, Option<u64>)> {
+    match &resolved.redaction {
+        None => Ok((model::content_hash(content), Some(content.len() as u64))),
+        Some(spec) => Ok((
+            redact::token::freshness_token(&resolved.path, content)?,
+            redact::masked(&resolved.path, content, spec)
+                .ok()
+                .map(|m| m.len() as u64),
+        )),
+    }
+}
+
+/// Check the caller's read token against `current_content` of `resolved`:
+/// the SHA-256 for an ordinary file, the freshness token for a redacted one.
+///
+/// # Errors
+///
+/// [`HlError::StaleRead`]; for a redacted file it carries tokens only.
+pub fn ensure_fresh_served(
+    resolved: &ResolvedFile,
+    expected: &str,
+    current_content: &str,
+) -> Result<()> {
+    match resolved.redaction {
+        None => crate::files::edit::ensure_fresh(expected, current_content),
+        Some(_) => redact::token::ensure_fresh_token(expected, &resolved.path, current_content),
+    }
+}
+
 /// Parse `<size>\t<owner>\t<group>\t<mode>` from [`STAT_FORMAT`], zero-padding
 /// `mode` to 4 digits.
 fn parse_stat(stdout: &str) -> Option<(u64, String, String, String)> {
@@ -155,7 +224,75 @@ mod tests {
             exists,
             guard: guard_allowing("/fast/docker/data"),
             docker_root: "/fast/docker/data".to_string(),
+            redaction: None,
         }
+    }
+
+    fn redacted(path: &str) -> ResolvedFile {
+        ResolvedFile {
+            redaction: Some(
+                redact::RedactSpec::from_rule(&crate::inventory::RedactRule {
+                    path: path.into(),
+                    ..Default::default()
+                })
+                .unwrap(),
+            ),
+            ..resolved(path, true)
+        }
+    }
+
+    fn raw(path: &str, content: &str) -> ReadResult {
+        ReadResult {
+            node: "nodeA".into(),
+            path: path.into(),
+            content: content.into(),
+            sha256: model::content_hash(content),
+            size: content.len() as u64,
+            owner: "o".into(),
+            group: "g".into(),
+            mode: "0644".into(),
+        }
+    }
+
+    /// A redacted file is served masked, with neither its real hash nor its
+    /// real size — both would test a guessed secret.
+    #[test]
+    fn serve_masks_a_redacted_file_and_hides_its_hash_and_size() {
+        let path = "/fast/docker/data/web/config.yml";
+        let content = "password: CANARY-guess-me\nlevel: info\n";
+        let served = serve(raw(path, content), &redacted(path)).unwrap();
+        assert_eq!(served.content, "password: <redacted>\nlevel: info\n");
+        assert!(!served.content.contains("CANARY"));
+        assert_ne!(served.sha256, model::content_hash(content));
+        assert_eq!(
+            served.sha256,
+            redact::token::freshness_token(path, content).unwrap()
+        );
+        assert_eq!(served.size, served.content.len() as u64);
+        let r = redacted(path);
+        ensure_fresh_served(&r, &served.sha256, content).expect("fresh");
+        let err = ensure_fresh_served(&r, &model::content_hash(content), content).unwrap_err();
+        let HlError::StaleRead { actual, .. } = err else {
+            panic!("expected StaleRead");
+        };
+        assert_ne!(actual, model::content_hash(content), "never the real hash");
+        let (sha, size) = served_digest(&r, content).unwrap();
+        assert_eq!((sha, size), (served.sha256.clone(), Some(served.size)));
+
+        // The token is bound to the file: the same bytes at another path
+        // have another token, and one file's token does not pass for the other.
+        let other = redacted("/fast/docker/data/web/other.yml");
+        let (other_sha, _) = served_digest(&other, content).unwrap();
+        assert_ne!(other_sha, served.sha256);
+        assert!(ensure_fresh_served(&other, &served.sha256, content).is_err());
+
+        // A file that cannot be masked is refused, not served.
+        let err = serve(raw(path, "password: [CANARY\n"), &r).unwrap_err();
+        assert!(!err.to_string().contains("CANARY"));
+
+        // An ordinary file is untouched.
+        let plain = serve(raw(path, content), &resolved(path, true)).unwrap();
+        assert_eq!(plain, raw(path, content));
     }
 
     #[tokio::test]

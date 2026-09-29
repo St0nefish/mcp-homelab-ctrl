@@ -36,6 +36,7 @@ pub mod edit;
 pub mod list;
 pub mod model;
 pub mod read;
+pub mod redact;
 pub mod secrets;
 pub mod snapshot;
 pub mod target;

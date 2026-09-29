@@ -343,6 +343,7 @@ mod tests {
             exists: true,
             guard: PathGuard::new(),
             docker_root: "/mnt".to_string(),
+            redaction: None,
         }
     }
 

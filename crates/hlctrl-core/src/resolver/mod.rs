@@ -12,8 +12,11 @@
 //!   bytes, globs and any query string.
 //! - [`SecretValue`] — a zeroizing wrapper with no `Display` or `Serialize`.
 //! - [`op_cli`] — [`op_cli::OpResolver::fetch`]: run `op read`, get one value.
+//! - [`transform`] — derive what is stored from a fetched value (a password
+//!   hash) without the plaintext leaving a [`SecretValue`].
 
 pub mod op_cli;
+pub mod transform;
 
 use zeroize::Zeroizing;
 

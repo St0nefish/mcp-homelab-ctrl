@@ -1,0 +1,23 @@
+# Security-review repros: secrets the key or value tests once missed.
+secrets:
+  jwt: CANARY-80-ancestor
+password:
+  value: CANARY-81-ancestor
+  enabled: true
+api_keys:
+  - CANARY-82-seq
+storage:
+  postgres_url: postgres://authelia:CANARY-83-pw@db:5432/authelia
+  host: db.example.test
+redis:
+  url: redis://:CANARY-84-pw@redis:6379
+  plain_url: redis://redis:6379/0
+headers:
+  Authorization: "Bearer CANARY-85-abcdefghijklmnopqrstuvwx"
+  x_note: "Token CANARY-86-hdr"
+  accept: application/json
+jwt_secret: '{{ "CANARY-87-literal" }}'
+smtp_password: {{ env "X" | default "CANARY-88-def" }}
+theme: {{ env "THEME" | default "dark" }}
+smtp_user: {{ env "SMTP_USER" }}
+session_key: '{{- secret "/run/secrets/session" | trim -}}'

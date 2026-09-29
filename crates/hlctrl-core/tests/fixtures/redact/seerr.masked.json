@@ -1,0 +1,20 @@
+{
+  "clientId": <redacted>,
+  "vapidPrivate": <redacted>,
+  "main": {
+    "apiKey": <redacted>,
+    "applicationTitle": "Jellyseerr",
+    "applicationUrl": "https://requests.example.test",
+    "trustProxy": true,
+    "localLogin": false,
+    "defaultQuotas": {"movie": {"quotaLimit": 5, "quotaDays": 7}}
+  },
+  "radarr": [
+    {"name": "Radarr", "hostname": "radarr", "port": 7878, "apiKey": <redacted>, "useSsl": false, "activeProfileId": 4}
+  ],
+  "notifications": {
+    "agents": {
+      "pushover": {"enabled": false, "options": {"accessToken": <redacted>, "userToken": <redacted>}}
+    }
+  }
+}

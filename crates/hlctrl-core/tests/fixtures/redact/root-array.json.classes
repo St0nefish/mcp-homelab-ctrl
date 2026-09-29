@@ -1,0 +1,5 @@
+visible	[0].name
+masked	[0].token
+visible	[1].name
+visible	[1].enabled
+visible	[1].count

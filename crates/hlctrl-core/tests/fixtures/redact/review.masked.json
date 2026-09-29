@@ -1,0 +1,5 @@
+{
+  "headers": {"Authorization": <redacted>, "Content-Type": "application/json"},
+  "database": {"dsn": <redacted>, "pool": 5},
+  "secrets": {"jwt": <redacted>}
+}

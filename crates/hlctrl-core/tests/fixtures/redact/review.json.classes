@@ -1,0 +1,5 @@
+masked	headers.Authorization
+visible	headers.Content-Type
+masked	database.dsn
+visible	database.pool
+masked	secrets.jwt

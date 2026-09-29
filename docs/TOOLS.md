@@ -15,8 +15,9 @@ back the `hlctrl` CLI (see DESIGN.md §5.1 for the `hlctrl compose` CLI surface)
 - **Auth tiers** (see DESIGN.md §6):
   - **base** — every call requires the base server auth header. All read tools.
   - **write** — same base auth, plus `require_reason` where the policy table
-    (§Configuration) sets it for that operation. Two write tools,
-    `homelab_compose_down` and `homelab_secret_set`, additionally carry
+    (§Configuration) sets it for that operation. Four write tools,
+    `homelab_compose_down`, `homelab_secret_set`,
+    `homelab_file_externalize_secret` and `homelab_file_set_secret`, additionally carry
     `_meta["anthropic/requiresUserInteraction"]: true`, which makes Claude
     Code prompt for approval on every call — see DESIGN.md §6.2 for exactly
     what that does and does not guarantee. No other tool carries this flag.
@@ -279,8 +280,9 @@ Confinement, the secret floor and the approval gate are described in
 `operation-safety-architecture.md` §8.
 
 Whether an operation needs a `reason` is **configuration** (§Configuration).
-No file tool carries the client-enforced approval flag — only
-`homelab_compose_down` and `homelab_secret_set` do (see the Conventions
+Of the file tools only `homelab_file_externalize_secret` and
+`homelab_file_set_secret` carry the client-enforced approval flag, as do
+`homelab_compose_down` and `homelab_secret_set` (see the Conventions
 section above).
 
 ### `homelab_file_list`
@@ -293,8 +295,13 @@ List a service's directory under the node's `docker_root`.
 - **Returns:** `{ "node": "...", "path": "...", "entries": [{ "path": "...",
   "kind": "file", "size": 412, "mtime": 1757900000, "owner": "root",
   "group": "docker", "mode": "0644" }], "hidden_count": 0 }`.
+- An entry matching an `fs_rules.redact` rule reports `"size": null` and
+  `"redacted": true` (the real length would be a secret-length oracle); the file
+  is served masked by `homelab_file_read`. `redacted` is omitted otherwise.
 - Entries the guard or the secret floor denies are **hidden and counted**, never
-  named: naming what was hidden leaks it. A symlink entry carries `link_target`.
+  named: naming what was hidden leaks it. The floor includes every path with a
+  `.zfs` or `.snapshots` component (snapshot directories), which every other
+  file tool refuses too. A symlink entry carries `link_target`.
 
 ### `homelab_file_read`
 
@@ -317,6 +324,18 @@ Read one file under a service's directory.
   applies to the whole file.
 - Refuses a file over the 1 MiB cap (before transferring it) and one containing
   NUL bytes, as `invalid_input`.
+- **Redacted files.** A file matching a node's `fs_rules.redact` rule is
+  served with every secret value replaced by `<redacted>` (a block scalar
+  collapses to `key: <redacted>`); extractors run on the masked text.
+  `sha256` is **not** the file's hash but an opaque freshness token (HMAC of
+  the resolved real path and the real content under a per-process random
+  key, so it is valid for that file only) and `size` is the masked
+  size — the real hash or size would let a caller test guessed secrets. Present
+  the token as `read_sha256` as usual; it is invalidated by a server restart
+  (`stale_read`; read again). A redacted file that does not parse, or cannot
+  be masked verifiably, is refused (`denied`) — never served raw. The
+  `hlctrl file-read` / `compose-read` CLI commands serve redacted files the
+  same way; there is no raw mode.
 
 ### `homelab_file_edit`
 
@@ -338,6 +357,32 @@ Exact search/replace.
   "..."}`, `{"logged": false, "error": "..."}`, or `{"logged": false,
   "reason": "no reason"}` when `reason` was omitted/blank — the same shape
   `homelab_compose` uses.
+- **Redacted files.** `old` is matched against the **masked** text a read
+  returned, never the real one, and the match is mapped back onto the file.
+  Every masked value and every alias to one (`*a`, `<<: *a`) is protected:
+  an `old` whose match overlaps or touches one is refused (`denied`, naming
+  its document path) — so an entry holding an inline secret cannot be deleted
+  by an edit; externalize it first. After each edit every protected node must
+  still sit, verbatim, at its shifted offset under the same keys (sequence
+  indices may shift), still masked, with the same anchor, tag and alias
+  target; otherwise `denied` (paths only). The check is structural and never
+  depends on a secret's value. Also refused: a `new` containing `<redacted>`
+  (`invalid_input`); edits after which the file no longer parses; under
+  `inline_secrets: deny`, any new masked value (add a `{{ secret "…" }}`
+  reference instead); any new alias to a masked value or reference; a value
+  holding a template that pulls external data (`{{` plus `secret`,
+  `fileContent`, `env`, `mustEnv`, `expandenv`, `readFile`, `glob`, `walk`)
+  at a path whose keys do not name a secret slot, unless that exact text was
+  already at that path; such a template outside any value (a comment, a key)
+  that was not already there; and any result containing the text
+  `<redacted>` (all `denied`). Only `{{ secret|fileContent "<path>" }}` and
+  `{{ env|mustEnv "NAME" }}`, optionally piped through formatters (`mindent`,
+  `msquote`, `mquote`, `squote`, `quote`, `trim`, `nindent`, `indent`), are
+  shown as references; other templates are ordinary values for masking.
+  `read_sha256` and the returned `sha256` are freshness tokens and `size` is
+  masked, as for a read. `diff` is computed between the masked
+  renderings (`null` if either cannot be masked), and a validation failure's
+  details are withheld. Error messages carry document paths, never values.
 
 ### `homelab_file_write`
 
@@ -350,7 +395,47 @@ Write a file in full, creating it if needed.
   and ACLs survive and a single-file bind mount into a container keeps working.
   A new file inherits its parent directory's owner and group, mode `0644`,
   unless overridden.
+- A redacted file (existing or not) is refused as `denied`: use
+  `homelab_file_edit`, `homelab_file_set_secret` or
+  `homelab_file_externalize_secret`.
 - **Returns:** as `homelab_file_edit`.
+
+### `homelab_file_externalize_secret`
+
+Move a masked value out of a redacted file into a new docker secret. Carries
+`_meta["anthropic/requiresUserInteraction"]: true`.
+
+- **Args:** `service`, `node?`, one of `path` / `target`, `key_path` (document
+  path, e.g. `identity_providers.oidc.clients[3].client_secret` or
+  `auths["ghcr.io"].auth`), `secret_name` (letters, digits, `.`, `_`, `-`),
+  `read_sha256` (**required**), `reason?`.
+- Requires a redacted file whose rule sets `reference` (else `invalid_input`),
+  and a masked value at `key_path` (`not_found` / `invalid_input`).
+- Writes the value to `secrets/<secret_name>` — created mode `0400`, owner and
+  group of the secret directory; an existing secret of that name is refused
+  (`invalid_input`) — **then** replaces the value in the file with the rule's
+  `reference`, `{name}` substituted, through the same validate/snapshot/lock/
+  write path as `homelab_file_edit`. If the config write fails, the error
+  carries `secret_written` (the orphaned, unreferenced secret's path).
+- **Returns:** as `homelab_file_edit` (masked `diff`), plus `secret: { name,
+  path, changelog }` and `reference` (the text written). The value is never
+  returned, nor is its length.
+
+### `homelab_file_set_secret`
+
+Replace a masked value inside a redacted file with a value resolved from
+1Password. Carries `_meta["anthropic/requiresUserInteraction"]: true`.
+
+- **Args:** `service`, `node?`, one of `path` / `target`, `key_path`,
+  `op_ref` (`op://vault/item/field`), `transform?` (`none` | `argon2id`),
+  `read_sha256` (**required**), `reason?`.
+- Only for rules with `inline_secrets: allow`; under `deny` it is `denied`
+  (store the value with `homelab_secret_set` and reference it). The target
+  must be a masked value. The value is written as a double-quoted string
+  (valid YAML and JSON) and must still be masked afterwards, else `denied`.
+- `secret_backend_unavailable` with no service-account token, as
+  `homelab_secret_set`.
+- **Returns:** as `homelab_file_edit`, with a masked `diff`.
 
 ### `homelab_file_attrs`
 
@@ -378,7 +463,12 @@ Conventions section and DESIGN.md §6.2.
 
 - **Args:** `service`, `node?`, `name` (one file name — separators, traversal,
   a leading `-` and control characters are refused), `op_ref`
-  (`op://vault/item/field`), `owner?`, `group?`, `reason?`.
+  (`op://vault/item/field`), `transform?` (`none` | `argon2id`), `owner?`,
+  `group?`, `reason?`.
+- `transform: argon2id` stores an Argon2id PHC string
+  (`$argon2id$v=19$m=65536,t=3,p=4$<salt>$<hash>`, 16-byte random salt,
+  32-byte output) instead of the value — for consumers that verify a digest,
+  such as an Authelia OIDC client secret.
 - The server resolves `op_ref` itself, running the `op` CLI as a subprocess
   authenticated by its own 1Password **service-account** token
   (`HOMELAB_MCP_OP_SERVICE_ACCOUNT_TOKEN`), and writes the value straight to
@@ -743,13 +833,15 @@ Operations are keyed `<category>.<action>`. Defaults:
 | `file.edit` | no |
 | `file.write` | no |
 | `file.attrs` | no |
+| `file.externalize_secret` | no |
+| `file.set_secret` | no |
 | `secret.set` | no |
 | everything else (`file.read`, `file.list`, `secret.list`, unknown keys) | no |
 
 - **`require_reason`** — when true the op must carry `reason` (→ auto-changelog),
   else `reason_required`. This is the only thing the policy engine governs;
   approval (whether a human is prompted before a write runs) is a separate,
-  client-enforced mechanism on two specific tools and is not configurable
+  client-enforced mechanism on four specific tools and is not configurable
   through this file — see the Conventions section and DESIGN.md §6.2.
 - **Every operation is gateable, reads included.** The table above is the
   default, not the boundary: a config file at `HOMELAB_MCP_POLICY_FILE` can

@@ -1,0 +1,109 @@
+# Authelia-shaped configuration. Synthetic test fixture: every secret carries a
+# marker value. Multibyte before the secrets: café ü 🔐
+---
+theme: auto
+server:
+  address: 'tcp://:9091/'   # trailing comment after a quoted value
+log:
+  level: info
+
+identity_validation:
+  reset_password:
+    jwt_secret: 'CANARY-01-sq-Jw7q'   # comment after a single-quoted secret
+password_reset:
+  disable: false
+
+totp:
+  issuer: auth.example.test
+  secret_size: 32
+  period: 30
+
+authentication_backend:
+  ldap:
+    address: 'ldaps://ldap.example.test'
+    user: 'uid=authelia,ou=svc,dc=example,dc=test'
+    password: "CANARY-02-dq \"q\" é Zx9"   # comment after a double-quoted secret
+  file:
+    path: /config/users_database.yml
+    # Hashing parameters, not secrets: masked by the ancestor rule (under
+    # `password`) unless the rule opts the subtree out with unmask_paths.
+    password:
+      algorithm: argon2
+      argon2:
+        variant: argon2id
+        iterations: 3
+      seed_hash: '$2b$12$CANARY-16-under-unmasked-path-Zq9w'
+
+session:
+  secret: CANARY-03-pl-Ss4k
+  cookies:
+    - domain: example.test
+      authelia_url: https://auth.example.test
+
+storage:
+  encryption_key: >-
+    CANARY-04-fs-Ek2m
+    CANARY-04-fs-Ek2m-2nd
+  postgres:
+    address: tcp://db:5432
+    password: |+
+      CANARY-05-lk-Pg8w
+
+
+notifier:
+  smtp:
+    username: mailer@example.test
+    password: >
+      CANARY-06-fc-Sm3t
+    sender: "Authelia <auth@example.test>"
+
+identity_providers:
+  oidc:
+    hmac_secret: 'CANARY-07-hm''Ac5'
+    # Known over-mask: the suffix rule masks lifespans.access_token (a
+    # duration, not a secret); the Authelia rule opts out via unmask_keys.
+    lifespans:
+      access_token: 1h
+    jwks:
+      - key_id: main
+        algorithm: RS256
+        key: {{ secret "/config/secrets/oidc.pem" | mindent 10 "|" | msquote }}
+      - key_id: quoted
+        key: '{{ secret "/config/secrets/oidc2.pem" }}'
+      - key_id: in-block
+        key: |
+          {{ secret "/config/secrets/oidc3.pem" | mindent 10 "|" | msquote }}
+      - key_id: inline
+        key: |
+          -----BEGIN PRIVATE KEY-----
+          CANARY-08-MIIEvQIBADANBgkqhkiG9w0BAQEFAASC
+          -----END PRIVATE KEY-----
+        public_key: ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIexample
+        certificate_chain: |
+          -----BEGIN CERTIFICATE-----
+          CANARY-09-Ce7tBd
+          -----END CERTIFICATE-----
+    clients:
+      - client_id: grafana
+        client_name: Grafana
+        client_secret: '$pbkdf2-sha512$310000$CANARY-10-c2Fsd$aGFzaGhhc2g'
+        redirect_uris:
+          - https://grafana.example.test/login/generic_oauth
+      - client_id: gitea
+        client_secret: "$argon2id$v=19$m=65536,t=3,p=4$CANARY-11$aGFzaA"
+      - client_id: jellyfin
+        client_secret: $2b$12$CANARY-12-Bc9dGx4vQ2pL7nR8tW3yZk5mJ
+      - client_id: kb
+        client_secret: |
+          CANARY-13-lc-Kb6r
+        public: false
+      - client_id: open-webui
+        client_secret: |-
+          CANARY-14-ls-Ow1u
+        token_endpoint_auth_method: client_secret_basic
+        access_token_signed_response_alg: RS256
+        id_token_signed_response_alg: RS256
+        userinfo_signed_response_alg: none
+access_control:
+  default_policy: deny
+last_key: CANARY-15-eof-Ll0n

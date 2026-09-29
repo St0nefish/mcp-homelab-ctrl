@@ -29,8 +29,9 @@ changes over time. No part of this design may depend on which mechanism is in us
 general.** The server cannot observe whether one occurred, and a prompt
 displays the agent's arguments rather than resolved consequences.
 
-Two tools are a deliberate exception: `homelab_compose_down` and
-`homelab_secret_set` declare `requiresUserInteraction`, and for them the
+Four tools are a deliberate exception: `homelab_compose_down`,
+`homelab_secret_set`, `homelab_file_externalize_secret` and
+`homelab_file_set_secret` declare `requiresUserInteraction`, and for them the
 client prompt is the **only** thing keeping a human in the loop (§6). That flag
 is not disabled by an auto-approve mode and cannot be suppressed by an allow
 rule, which is what makes it usable for this — but it binds only clients that
@@ -194,7 +195,8 @@ or certificate change, a firewall rule that removes access — are irreversible.
 Approval today is **client-enforced**, not a server-side gate. The MCP client
 keeps the operator in the loop by setting
 `_meta["anthropic/requiresUserInteraction"]: true` on the tools whose effect
-warrants it — currently `homelab_compose_down` and `homelab_secret_set`. In
+warrants it — currently `homelab_compose_down`, `homelab_secret_set`,
+`homelab_file_externalize_secret` and `homelab_file_set_secret`. In
 Claude Code v2.1.199+ this prompts on every call, in every permission mode
 including `bypassPermissions`, with no "don't ask again" and no allow rule that
 suppresses it. A different MCP client, a direct HTTP call carrying the bearer
@@ -257,6 +259,12 @@ occupy one identifiable location, so denial needs no heuristics.
 - **`.env` is readable and editable** by file tooling; service settings legitimately
   live there.
 - **Secret paths are never readable**, by any tool, on any path.
+- **Mixed config files can be served masked.** A node's `fs_rules.redact` entry
+  serves a config file with its inline secret values replaced by `<redacted>`
+  (`file-management-design.md` §3.5). This is a heuristic (key name and value
+  shape), not the path-based separation above, and it never overrides it: the
+  `read_denied` floor and the guard are evaluated first, so a redact rule on a
+  secret path is inert.
 - **Secrets are writable by reference** (§4.2), via an `op://` pointer, resolved
   by the server's own 1Password service account (§6).
 
@@ -392,10 +400,18 @@ would otherwise sweep in something that is not theirs to manage:
 
 **Configuration source.** Entries come from a node's `fs_rules:` block in
 `nodes.yaml` (`allow_datasets`, `block_datasets`, `allow_paths`,
-`block_paths`), mirrored to `NodeInfo`. The block is optional; a node without
-one gets the unconfigured guard. It carries `deny_unknown_fields`, and it is
-the only struct in the inventory that does — a typo inside it is a hard parse
-error rather than a silently dropped rule.
+`block_paths`, `redact`), mirrored to `NodeInfo`. The block is optional; a node
+without one gets the unconfigured guard. It carries `deny_unknown_fields`, and
+it is the only struct in the inventory that does (each `redact` entry too) — a
+typo inside it is a hard parse error rather than a silently dropped rule.
+
+`redact` entries do not take part in `evaluate`: they are held beside the
+compiled rules and looked up by `PathGuard::redaction_for` (first match wins,
+exact-file match, ASCII case-insensitive) only after a read or mutation has
+been permitted. Redaction changes what a permitted read returns, never whether
+it is permitted, and the `read_denied` floor (`secrets/`, `acme.json`, `*.key`,
+…) is checked first, so it still wins over any redact rule. Mutations of a
+redacted file are further restricted by the file tools, not the guard.
 
 `NodeEntry` itself stays tolerant of unknown keys, because the real
 `nodes.yaml` lives in another repository and carries fields this tool has no
@@ -632,6 +648,6 @@ Normative above; current state here.
 | Enumeration backends | Done for both. `zfs_extras` and `btrfs_extras` implement pools, datasets, subvolumes, snapshots, properties and path→volume resolution over the native commands in §9.1. The gaps in §9.2 — btrfs qgroup accounting, btrfs mount enumeration, ZFS-only depth and pool arguments — are the stated boundaries, not missing work. |
 | Operation catalogue | Not implemented. Tools are hand-written; `homelab_compose` already resolves `service` through discovery and takes `operation` as an enum. |
 | `OpClass` / `DataFlow` | Not implemented. |
-| Approval | Client-enforced only. `_meta["anthropic/requiresUserInteraction"]` is set on `homelab_compose_down` and `homelab_secret_set`. The server holds no approval credential of any kind and verifies nothing about approval; `require_reason` is implemented and server-enforced (`policy.rs`), independently of it. The two-step preflight, `PlanHash` binding, and atomic consumption in §6 are **not implemented**. |
+| Approval | Client-enforced only. `_meta["anthropic/requiresUserInteraction"]` is set on `homelab_compose_down`, `homelab_secret_set`, `homelab_file_externalize_secret` and `homelab_file_set_secret`. The server holds no approval credential of any kind and verifies nothing about approval; `require_reason` is implemented and server-enforced (`policy.rs`), independently of it. The two-step preflight, `PlanHash` binding, and atomic consumption in §6 are **not implemented**. |
 | Hold-based pinning and generic destroy | Not implemented. `zfs holds` is read back (`ZfsExtras::list_holds`) but nothing places or releases a hold; there is no generic dataset-destroy operation and no `dredge:ttl` reaper. Destroy today is scoped to snapshot retention and the btrfs rollback swap. |
 | Secrets separation | Done for the file surface. The guard blocks `/run/secrets/**` for every operation; `check_path` refuses every operation — read, write, or enumerate — on a service's `secrets/` directory or on well-known secret material (`acme.json`, `*.key`, `*.pem`, `id_*`, `.htpasswd`), per `files::secrets::read_denied`. The secret tools reach that area through the separate `check_path_in_secret_area` / `resolve_file_in_secret_area` entry points (`files/target.rs`), which keep the guard and containment checks but not the secret floor; `homelab_secret_list` returns names, sizes and times but never content and never a hash. `WriteByReference` (§4.2) is implemented: `homelab_secret_set` takes an `op://vault/item/field` pointer, the server resolves it itself by running the `op` CLI as a subprocess with its own 1Password service-account token, and the plaintext lives only in a `Zeroizing` buffer between the `op` child process and the node's stdin — never in a response, a log, an error, or the changelog. A drift lint (`files::secrets::lint_content`) reports `.env`/config keys whose values look like secrets, by key name only. |

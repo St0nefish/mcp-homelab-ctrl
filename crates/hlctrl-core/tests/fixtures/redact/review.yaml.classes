@@ -1,0 +1,16 @@
+masked	secrets.jwt
+masked	password.value
+visible	password.enabled
+masked	api_keys[0]
+masked	storage.postgres_url
+visible	storage.host
+masked	redis.url
+visible	redis.plain_url
+masked	headers.Authorization
+masked	headers.x_note
+visible	headers.accept
+masked	jwt_secret
+masked	smtp_password
+visible	theme
+reference	smtp_user
+reference	session_key

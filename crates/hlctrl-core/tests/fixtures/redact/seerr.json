@@ -1,0 +1,20 @@
+{
+  "clientId": "0f6a9c1e-4b1d-4d6e-9d3e-2a7b8c9d0e1f",
+  "vapidPrivate": "CANARY-50-vapid-Xk9mQ2pL7vB4nR8tW3yZ",
+  "main": {
+    "apiKey": "CANARY-51-main-api-key",
+    "applicationTitle": "Jellyseerr",
+    "applicationUrl": "https://requests.example.test",
+    "trustProxy": true,
+    "localLogin": false,
+    "defaultQuotas": {"movie": {"quotaLimit": 5, "quotaDays": 7}}
+  },
+  "radarr": [
+    {"name": "Radarr", "hostname": "radarr", "port": 7878, "apiKey": "CANARY-52-radarr", "useSsl": false, "activeProfileId": 4}
+  ],
+  "notifications": {
+    "agents": {
+      "pushover": {"enabled": false, "options": {"accessToken": "CANARY-53-esc \"q\" \\ é \n", "userToken": ""}}
+    }
+  }
+}

@@ -1,0 +1,23 @@
+# Security-review repros: secrets the key or value tests once missed.
+secrets:
+  jwt: <redacted>
+password:
+  value: <redacted>
+  enabled: true
+api_keys:
+  - <redacted>
+storage:
+  postgres_url: <redacted>
+  host: db.example.test
+redis:
+  url: <redacted>
+  plain_url: redis://redis:6379/0
+headers:
+  Authorization: <redacted>
+  x_note: <redacted>
+  accept: application/json
+jwt_secret: <redacted>
+smtp_password: <redacted>
+theme: {{ env "THEME" | default "dark" }}
+smtp_user: {{ env "SMTP_USER" }}
+session_key: '{{- secret "/run/secrets/session" | trim -}}'

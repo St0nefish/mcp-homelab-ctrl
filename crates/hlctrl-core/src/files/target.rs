@@ -27,6 +27,7 @@
 use crate::config::Config;
 use crate::discovery::{resolve_target, which};
 use crate::error::{HlError, Result};
+use crate::files::redact::RedactSpec;
 use crate::fs::guard::{Decision, Operation, PathGuard, Target};
 use crate::fs::path::NormPath;
 use crate::inventory::Inventory;
@@ -93,6 +94,9 @@ pub struct ResolvedFile {
     pub guard: PathGuard,
     /// The node's `docker_root`, for containment checks on further paths.
     pub docker_root: String,
+    /// The redaction the node's `fs_rules.redact` applies to this file, if
+    /// any. Always `None` for the secret area, whose files are not served.
+    pub redaction: Option<RedactSpec>,
 }
 
 /// Resolve `selector` for `service` and check it against `op`, permitting the
@@ -185,6 +189,16 @@ async fn resolve_file_impl(
         check_path(&guard, &docker_root, &path, op)?;
     }
 
+    // The secret area is never served, masked or otherwise; only a path that
+    // cleared `check_path` (and so `read_denied`) can carry a redaction.
+    let redaction = if in_secret_area {
+        None
+    } else {
+        NormPath::parse(&path)
+            .ok()
+            .and_then(|norm| guard.redaction_for(&norm).cloned())
+    };
+
     Ok(ResolvedFile {
         service: matched.service,
         node: matched.node,
@@ -195,6 +209,7 @@ async fn resolve_file_impl(
         exists,
         guard,
         docker_root,
+        redaction,
     })
 }
 
@@ -284,6 +299,14 @@ pub(crate) fn check_path_in_secret_area(
         });
     }
 
+    // The secret area skips the secret-directory floor, never the snapshot
+    // one: a snapshot is a copy of a path no rule was written for.
+    if let Some(reason) = crate::files::secrets::snapshot_path_denied(path) {
+        return Err(HlError::Denied {
+            message: format!("{path} is refused ({reason})"),
+        });
+    }
+
     check_contained(guard, &norm, op)
 }
 
@@ -352,7 +375,7 @@ fn parent_of(path: &str) -> Option<&str> {
 }
 
 /// Resolve `path` on the node: real parent, plus whether the leaf exists.
-async fn real_path(
+pub(crate) async fn real_path(
     runner: &dyn SshRunner,
     host: &str,
     user: &str,
@@ -426,6 +449,69 @@ mod tests {
             .allow_literal(Namespace::Path, path)
             .expect("allow")
             .build()
+    }
+
+    /// A redact rule never lifts the secret floor: `check_path` (the gate
+    /// `resolve_file` runs before it computes any redaction) still refuses.
+    #[test]
+    fn redact_rule_under_secrets_is_still_denied() {
+        let path = "/fast/docker/data/svc/secrets/token";
+        let guard = PathGuardBuilder::new()
+            .redact(
+                path,
+                RedactSpec::from_rule(&crate::inventory::RedactRule {
+                    path: path.into(),
+                    mask_keys: vec![],
+                    mask_paths: vec![],
+                    unmask_keys: vec![],
+                    unmask_paths: vec![],
+                    inline_secrets: Default::default(),
+                    reference: None,
+                })
+                .unwrap(),
+            )
+            .unwrap()
+            .build();
+        let err = check_path(&guard, "/fast/docker/data", path, Operation::Read)
+            .expect_err("secret floor must win");
+        assert!(matches!(err, HlError::Denied { .. }), "got: {err:?}");
+    }
+
+    /// A redacted file reached through a snapshot directory is a different
+    /// path, so neither its redaction nor a block on it applies: the floor
+    /// refuses it for every operation, and in the secret area too.
+    #[test]
+    fn snapshot_paths_are_refused_for_every_operation() {
+        let live = "/fast/docker/data/authelia/config/configuration.yml";
+        let guard = PathGuardBuilder::new()
+            .allow_literal(Namespace::Path, "/fast/docker/data")
+            .expect("allow")
+            .redact(
+                live,
+                RedactSpec::from_rule(&crate::inventory::RedactRule {
+                    path: live.into(),
+                    ..crate::inventory::RedactRule::default()
+                })
+                .unwrap(),
+            )
+            .unwrap()
+            .build();
+        for path in [
+            "/fast/docker/data/authelia/.zfs/snapshot/pre-x/config/configuration.yml",
+            "/fast/docker/data/authelia/.zfs",
+            "/fast/docker/data/authelia/config/.snapshots/3/snapshot/configuration.yml",
+        ] {
+            for op in [Operation::Read, Operation::Enumerate, Operation::Mutate] {
+                let err = check_path(&guard, "/fast/docker/data", path, op)
+                    .expect_err("snapshot path must be refused");
+                assert!(matches!(err, HlError::Denied { .. }), "{path}: {err:?}");
+            }
+            let err =
+                check_path_in_secret_area(&guard, "/fast/docker/data", path, Operation::Mutate)
+                    .expect_err("snapshot path must be refused in the secret area too");
+            assert!(matches!(err, HlError::Denied { .. }), "{path}: {err:?}");
+        }
+        check_path(&guard, "/fast/docker/data", live, Operation::Read).expect("live file");
     }
 
     // ---- containment -------------------------------------------------------

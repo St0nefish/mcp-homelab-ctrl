@@ -6,6 +6,7 @@
 use crate::config::Config;
 use crate::discovery::{resolve_target, which};
 use crate::error::{HlError, Result};
+use crate::fs::path::NormPath;
 use crate::inventory::Inventory;
 use crate::remote_cmd::RemoteCmd;
 use crate::ssh::SshRunner;
@@ -89,9 +90,41 @@ pub async fn compose_read(
         .unwrap_or(&m.node);
     let user = cfg.deploy_user.as_str();
 
+    // The label is only a hint: resolve the real path (as every other file
+    // read does) so a symlinked compose file cannot slip past the floor or a
+    // redact rule keyed on its target, then read the resolved path.
+    let (path, exists) = crate::files::target::real_path(runner, host, user, &path).await?;
+    if !exists {
+        return Err(HlError::NotFound {
+            message: format!("compose file {path} does not exist"),
+        });
+    }
+    validate_compose_path(&path, docker_root)?;
+
+    // The secret-read floor and redaction apply here as to every file read:
+    // a compose file under an `fs_rules.redact` rule is extracted from its
+    // masked text, and a snapshot path is refused.
+    if let Some(reason) = crate::files::secrets::read_denied(&path) {
+        return Err(HlError::Denied {
+            message: format!("{path} is a secret path ({reason})"),
+        });
+    }
+    let redaction = match inv.get(&m.node) {
+        Some(entry) => {
+            let norm = NormPath::parse(&path).map_err(|e| HlError::InvalidInput {
+                message: format!("invalid path {path}: {e}"),
+            })?;
+            entry.path_guard()?.redaction_for(&norm).cloned()
+        }
+        None => None,
+    };
+
     let cmd = RemoteCmd::new("cat")?.operand(&path)?;
     let output = runner.run_remote(host, user, &cmd).await?;
-    let full_content = output.stdout;
+    let full_content = match &redaction {
+        Some(spec) => crate::files::redact::masked(&path, &output.stdout, spec)?,
+        None => output.stdout,
+    };
 
     // ── 4. Extract ───────────────────────────────────────────────────────────
     let (content, label) = extract(&full_content, &target)?;
@@ -429,9 +462,12 @@ volumes:
     fn make_runner(compose_path: &'static str) -> ScriptedRunner {
         let row = ps_row(compose_path);
         let row: &'static str = Box::leak(row.into_boxed_str());
+        let realpath_out: &'static str = Box::leak(format!("1 {compose_path}").into_boxed_str());
         ScriptedRunner::new(vec![
             // docker ps calls (which probe)
             (Some("nodea"), Some("docker ps"), Ok(row)),
+            // realpath call
+            (Some("nodea"), Some("realpath"), Ok(realpath_out)),
             // cat call
             (Some("nodea"), Some("cat"), Ok(COMPOSE_YAML)),
         ])
@@ -453,6 +489,87 @@ volumes:
         assert_eq!(result.content, COMPOSE_YAML);
         assert_eq!(result.node, "nodeA");
         assert_eq!(result.path, "/data/docker/web/compose.yaml");
+    }
+
+    const SECRET_COMPOSE: &str = "services:\n  db:\n    image: postgres:15\n    environment:\n      POSTGRES_PASSWORD: CANARY-pg-Zq9\n";
+
+    /// A compose file under an `fs_rules.redact` rule is served masked here
+    /// too — this is the CLI's `compose-read`, and it has no raw path.
+    #[tokio::test]
+    async fn a_redacted_compose_file_is_served_masked() {
+        let row: &'static str = Box::leak(ps_row("/data/docker/web/compose.yaml").into_boxed_str());
+        let runner = ScriptedRunner::new(vec![
+            (Some("nodea"), Some("docker ps"), Ok(row)),
+            (
+                Some("nodea"),
+                Some("realpath"),
+                Ok("1 /data/docker/web/compose.yaml"),
+            ),
+            (Some("nodea"), Some("cat"), Ok(SECRET_COMPOSE)),
+        ]);
+        let inv = Inventory::from_str(&format!(
+            "{INV_YAML}        fs_rules:\n            redact:\n                - path: /data/docker/web/compose.yaml\n"
+        ))
+        .unwrap();
+        for target in [
+            ComposeTarget::Whole,
+            ComposeTarget::ServiceBlock("db".to_string()),
+        ] {
+            let result = compose_read(&runner, &inv, &test_cfg(), "web", None, target)
+                .await
+                .expect("compose_read must succeed");
+            assert!(!result.content.contains("CANARY"), "{}", result.content);
+            assert!(result.content.contains("POSTGRES_PASSWORD: <redacted>"));
+        }
+    }
+
+    /// A label path that realpaths to a redacted target is masked: the
+    /// redact rule is checked against the resolved path, not the label.
+    #[tokio::test]
+    async fn a_label_symlinked_to_a_redacted_target_is_masked() {
+        let row: &'static str = Box::leak(ps_row("/data/docker/web/compose.yaml").into_boxed_str());
+        let runner = ScriptedRunner::new(vec![
+            (Some("nodea"), Some("docker ps"), Ok(row)),
+            (
+                Some("nodea"),
+                Some("realpath"),
+                Ok("1 /data/docker/web/real.yaml"),
+            ),
+            (Some("nodea"), Some("cat"), Ok(SECRET_COMPOSE)),
+        ]);
+        let inv = Inventory::from_str(&format!(
+            "{INV_YAML}        fs_rules:\n            redact:\n                - path: /data/docker/web/real.yaml\n"
+        ))
+        .unwrap();
+        let result = compose_read(
+            &runner,
+            &inv,
+            &test_cfg(),
+            "web",
+            None,
+            ComposeTarget::Whole,
+        )
+        .await
+        .expect("compose_read must succeed");
+        assert!(!result.content.contains("CANARY"), "{}", result.content);
+        assert!(result.content.contains("POSTGRES_PASSWORD: <redacted>"));
+        assert_eq!(result.path, "/data/docker/web/real.yaml");
+    }
+
+    #[tokio::test]
+    async fn a_compose_path_in_a_snapshot_is_refused() {
+        let runner = make_runner("/data/docker/web/.zfs/snapshot/s/compose.yaml");
+        let err = compose_read(
+            &runner,
+            &test_inv(),
+            &test_cfg(),
+            "web",
+            None,
+            ComposeTarget::Whole,
+        )
+        .await
+        .expect_err("snapshot path must be refused");
+        assert!(matches!(err, HlError::Denied { .. }), "{err:?}");
     }
 
     #[tokio::test]
@@ -712,6 +829,11 @@ volumes:
         let row: &'static str = Box::leak(row.into_boxed_str());
         let runner = ScriptedRunner::new(vec![
             (Some("nodea"), Some("docker ps"), Ok(row)),
+            (
+                Some("nodea"),
+                Some("realpath"),
+                Ok("1 /data/docker/web/compose.yaml"),
+            ),
             (Some("nodea"), Some("cat"), Ok(COMPOSE_YAML)),
         ]);
         let inv = test_inv();

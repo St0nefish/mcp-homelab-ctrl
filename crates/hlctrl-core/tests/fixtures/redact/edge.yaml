@@ -1,0 +1,30 @@
+flow: {user: admin, password: CANARY-21-fl-Fx2}
+tokens: [CANARY-22-a, CANARY-23-b]
+api_tokens:
+  - CANARY-24-bs-Aq1
+  - "CANARY-25-bs-Bq2"
+empty_quoted: ""
+password: ""
+db_password:
+null_secret: ~
+note: CANARY-26-Zq8Lx2Vb9Pw4Kd7Mf3Hr6Ty
+pin_password: 12345678
+secret_count: 3
+port: 8080
+url: https://example.test/path?x=1
+cert_key: |
+  CANARY-28-bc-Tc8
+# a comment after the block, less indented than its content
+explicit_secret: |2
+    CANARY-29-ei-Xi4
+tagged_token: !!str &tt CANARY-30-ta-Ya6
+multi_line_secret: plain CANARY-31-first
+  CANARY-31-second
+lookup_token: *tt
+folded_keep_token: >+
+  CANARY-32-fk-Gk7
+  CANARY-32-fk-Gk7-2nd
+
+after_keep: visible
+eof_secret: |
+  CANARY-27-eb-Eo3

@@ -1,0 +1,5 @@
+masked	defaults.db_password
+visible	defaults.host
+masked-alias	service_a.<<
+masked-alias	service_a.db_password
+masked-alias	service_a.note

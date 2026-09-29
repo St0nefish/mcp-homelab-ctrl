@@ -1,0 +1,5 @@
+{
+  "headers": {"Authorization": "Bearer CANARY-90-abcdefghijklmnopqrstuvwx", "Content-Type": "application/json"},
+  "database": {"dsn": "mysql://app:CANARY-91-pw@db/app", "pool": 5},
+  "secrets": {"jwt": "CANARY-92-nested"}
+}

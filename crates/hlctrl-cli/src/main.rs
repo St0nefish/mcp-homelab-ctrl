@@ -29,7 +29,7 @@ use hlctrl_core::compose_read::{ComposeTarget as CoreComposeTarget, compose_read
 use hlctrl_core::config::Config;
 use hlctrl_core::discovery;
 use hlctrl_core::files::list::list_dir;
-use hlctrl_core::files::read::read_file;
+use hlctrl_core::files::read::read_served;
 use hlctrl_core::files::target::{FileSelector, resolve_dir, resolve_file};
 use hlctrl_core::fs::guard::Operation;
 use hlctrl_core::fs::report::build_storage_report;
@@ -450,7 +450,9 @@ async fn main() -> Result<()> {
                 Operation::Read,
             )
             .await?;
-            let result = read_file(&runner, &resolved).await?;
+            // The same serving path as the MCP server: a redacted file is
+            // masked, with an opaque token and masked size, or refused.
+            let result = read_served(&runner, &resolved).await?;
             emit(out, &result);
         }
 

@@ -1,0 +1,7 @@
+defaults: &defaults
+  db_password: &dbpw <redacted>
+  host: db.example.test
+service_a:
+  <<: *defaults
+  db_password: *dbpw
+  note: *dbpw

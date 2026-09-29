@@ -14,14 +14,15 @@ use crate::config::Config;
 use crate::error::{HlError, Result};
 use crate::files::model::{SecretEntry, SecretListResult, SecretSetResult};
 use crate::files::target::{
-    FileSelector, check_path_in_secret_area, resolve_dir, resolve_file_in_secret_area,
+    FileSelector, ResolvedFile, check_path_in_secret_area, resolve_dir, resolve_file_in_secret_area,
 };
 use crate::files::write::{create_file, set_attrs, stat_file, write_in_place};
 use crate::fs::guard::Operation;
 use crate::inventory::Inventory;
 use crate::remote_cmd::RemoteCmd;
-use crate::resolver::OpRef;
 use crate::resolver::op_cli::OpResolver;
+use crate::resolver::transform::SecretTransform;
+use crate::resolver::{OpRef, SecretValue};
 use crate::ssh::SshRunner;
 
 /// The directory, relative to a service's directory, holding its secrets.
@@ -38,13 +39,32 @@ const SECRET_EXTENSIONS: &[&str] = &["key", "pem", "p12", "pfx"];
 /// Name prefixes that mark private key material.
 const SECRET_NAME_PREFIXES: &[&str] = &["id_rsa", "id_ecdsa", "id_ed25519"];
 
+/// Path components that open a filesystem's snapshot namespace: ZFS's
+/// `.zfs/snapshot/<snap>/…` and btrfs/snapper's `.snapshots/<n>/…`. A file
+/// reached through one is a past copy of a live file at a different path, so
+/// every per-path rule for the live file — a block, a redaction — misses it.
+/// Matched case-insensitively.
+const SNAPSHOT_DIRS: &[&str] = &[".zfs", ".snapshots"];
+
+/// Why `path` is refused because it reaches into a snapshot namespace, or
+/// `None`.
+pub(crate) fn snapshot_path_denied(path: &str) -> Option<&'static str> {
+    path.split('/')
+        .any(|c| SNAPSHOT_DIRS.iter().any(|d| d.eq_ignore_ascii_case(c)))
+        .then_some("inside a filesystem snapshot directory")
+}
+
 /// Why a path is refused for reading, or `None` if it is not secret material.
 ///
-/// This is the floor that applies to every read by every tool. The path guard
-/// separately blocks `/run/secrets/**` and whatever the node's `fs_rules`
-/// block; this covers the per-service secret directory and well-known secret
-/// file names, which the guard cannot express generically.
+/// This is the floor that applies to every read by every tool, and to every
+/// entry a listing shows. The path guard separately blocks `/run/secrets/**`
+/// and whatever the node's `fs_rules` block; this covers the per-service
+/// secret directory, well-known secret file names, and snapshot directories
+/// (`.zfs`, `.snapshots`), which the guard cannot express generically.
 pub fn read_denied(path: &str) -> Option<&'static str> {
+    if let Some(reason) = snapshot_path_denied(path) {
+        return Some(reason);
+    }
     if path.split('/').any(|c| c == SECRETS_DIR) {
         return Some("in a service secret directory");
     }
@@ -409,31 +429,16 @@ pub async fn secret_list(
     })
 }
 
-/// Write a secret from an `op://` reference, without the plaintext passing
-/// through the caller.
-///
-/// The caller supplies a *pointer*; the server resolves it with its own
-/// 1Password service account ([`crate::resolver::op_cli`]) and streams the
-/// value straight to the node's stdin. The value is never returned, logged, or placed in an error — the one
-/// [`SecretValue::expose`] call below is its only appearance, and it goes
-/// directly into the write.
-///
-/// `owner`/`group` default to the secret directory's, and the mode to `0400`.
-/// The owner is what decides whether the container can read the file through
-/// its bind mount.
-#[allow(clippy::too_many_arguments)]
-pub async fn secret_set(
+/// Settle where secret `name` of `service` is written: validate the name,
+/// create the secret directory if absent, and resolve the file inside it.
+async fn secret_target(
     runner: &dyn SshRunner,
     inv: &Inventory,
     cfg: &Config,
     service: &str,
     node: Option<&str>,
     name: &str,
-    op_ref: &OpRef,
-    resolver: &OpResolver,
-    owner: Option<&str>,
-    group: Option<&str>,
-) -> Result<SecretSetResult> {
+) -> Result<ResolvedFile> {
     validate_secret_name(name)?;
 
     let dir_target = resolve_dir(runner, inv, cfg, service, node, None).await?;
@@ -458,7 +463,7 @@ pub async fn secret_set(
         .await?;
 
     let selector = FileSelector::Relative(format!("{SECRETS_DIR}/{name}"));
-    let resolved = resolve_file_in_secret_area(
+    resolve_file_in_secret_area(
         runner,
         inv,
         cfg,
@@ -467,12 +472,22 @@ pub async fn secret_set(
         &selector,
         Operation::Mutate,
     )
-    .await?;
+    .await
+}
 
-    // Resolve only after the destination is settled, so an approval prompt is
-    // never spent on a write that was going to fail anyway.
-    let value = resolver.fetch(op_ref).await?;
-
+/// Write `value` to the resolved secret file: in place when it exists,
+/// created `0400` (private from the first byte) when it does not.
+///
+/// `owner`/`group` default to the secret directory's, and the mode to `0400`.
+/// The one [`SecretValue::expose`] call is the write itself.
+async fn store_secret(
+    runner: &dyn SshRunner,
+    resolved: ResolvedFile,
+    name: &str,
+    value: &SecretValue,
+    owner: Option<&str>,
+    group: Option<&str>,
+) -> Result<SecretSetResult> {
     if resolved.exists {
         write_in_place(runner, &resolved, value.expose(), true).await?;
         set_attrs(runner, &resolved, owner, group, Some(SECRET_MODE), true).await?;
@@ -488,7 +503,6 @@ pub async fn secret_set(
         )
         .await?;
     }
-    drop(value);
 
     let meta = stat_file(runner, &resolved.host, &resolved.user, &resolved.path).await?;
     Ok(SecretSetResult {
@@ -496,9 +510,72 @@ pub async fn secret_set(
         service: resolved.service,
         name: name.to_string(),
         path: resolved.path,
-        size: meta.size,
+        size: meta.size.unwrap_or_default(),
         mtime: meta.mtime,
     })
+}
+
+/// Write a secret from an `op://` reference, without the plaintext passing
+/// through the caller.
+///
+/// The caller supplies a *pointer*; the server resolves it with its own
+/// 1Password service account ([`crate::resolver::op_cli`]), applies
+/// `transform`, and streams the result straight to the node's stdin. The
+/// value is never returned, logged, or placed in an error.
+///
+/// `owner`/`group` default to the secret directory's, and the mode to `0400`.
+/// The owner is what decides whether the container can read the file through
+/// its bind mount.
+#[allow(clippy::too_many_arguments)]
+pub async fn secret_set(
+    runner: &dyn SshRunner,
+    inv: &Inventory,
+    cfg: &Config,
+    service: &str,
+    node: Option<&str>,
+    name: &str,
+    op_ref: &OpRef,
+    resolver: &OpResolver,
+    transform: SecretTransform,
+    owner: Option<&str>,
+    group: Option<&str>,
+) -> Result<SecretSetResult> {
+    let resolved = secret_target(runner, inv, cfg, service, node, name).await?;
+
+    // Resolve only after the destination is settled, so an approval prompt is
+    // never spent on a write that was going to fail anyway.
+    let value = transform.apply(resolver.fetch(op_ref).await?)?;
+    store_secret(runner, resolved, name, &value, owner, group).await
+}
+
+/// Write `value` as a **new** secret `name` of `service`, with the same
+/// placement, ownership and mode as [`secret_set`]. The value comes from the
+/// caller rather than the resolver — a secret moved out of a config file.
+///
+/// # Errors
+///
+/// [`HlError::InvalidInput`] when a secret of that name already exists: it
+/// is never overwritten, since whatever reads it would silently change.
+#[allow(clippy::too_many_arguments)]
+pub async fn secret_create(
+    runner: &dyn SshRunner,
+    inv: &Inventory,
+    cfg: &Config,
+    service: &str,
+    node: Option<&str>,
+    name: &str,
+    value: &SecretValue,
+) -> Result<SecretSetResult> {
+    let resolved = secret_target(runner, inv, cfg, service, node, name).await?;
+    if resolved.exists {
+        return Err(HlError::InvalidInput {
+            message: format!(
+                "secret {name:?} already exists at {}; choose another name",
+                resolved.path
+            ),
+        });
+    }
+    store_secret(runner, resolved, name, value, None, None).await
 }
 
 #[cfg(test)]
@@ -553,6 +630,22 @@ mod tests {
     fn secret_directory_is_denied_at_any_depth() {
         assert!(read_denied("/fast/docker/data/authentik/secrets/pg-pass").is_some());
         assert!(read_denied("/fast/docker/data/app/secrets/nested/token").is_some());
+    }
+
+    #[test]
+    fn snapshot_directories_are_denied_at_any_depth() {
+        for p in [
+            "/fast/docker/data/authelia/.zfs/snapshot/pre-x/config/configuration.yml",
+            "/fast/docker/data/authelia/.zfs",
+            "/fast/docker/data/app/.ZFS/snapshot/s/compose.yaml",
+            "/data/app/.snapshots/12/snapshot/config.yml",
+            "/data/app/.snapshots",
+        ] {
+            assert!(read_denied(p).is_some(), "{p}");
+        }
+        // Only whole components: a file merely named like one is ordinary.
+        assert!(read_denied("/fast/docker/data/app/my.zfs").is_none());
+        assert!(read_denied("/fast/docker/data/app/.snapshots.yml").is_none());
     }
 
     #[test]

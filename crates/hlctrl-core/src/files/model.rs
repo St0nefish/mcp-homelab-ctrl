@@ -35,7 +35,9 @@ pub struct FileMeta {
     /// Absolute path on the node.
     pub path: String,
     pub kind: EntryKind,
-    pub size: u64,
+    /// Size in bytes. `None` (wire `null`) for a file served redacted: the
+    /// real length is a secret-length oracle.
+    pub size: Option<u64>,
     /// Modification time, epoch seconds.
     pub mtime: i64,
     pub owner: String,
@@ -44,6 +46,9 @@ pub struct FileMeta {
     /// For `EntryKind::Symlink`, the link's target as stored (not resolved).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub link_target: Option<String>,
+    /// True when the file matches an `fs_rules.redact` rule and is served masked.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub redacted: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -191,12 +196,13 @@ mod tests {
         let meta = FileMeta {
             path: "/fast/docker/data/traefik/compose.yaml".into(),
             kind: EntryKind::File,
-            size: 42,
+            size: Some(42),
             mtime: 1_700_000_000,
             owner: "root".into(),
             group: "docker".into(),
             mode: "0644".into(),
             link_target: None,
+            redacted: false,
         };
         let v = serde_json::to_value(&meta).expect("serialize");
         assert_eq!(v["mode"], "0644");

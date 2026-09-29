@@ -39,6 +39,7 @@ path = "tests/integration/main.rs"
 
 [dev-dependencies]
 hlctrl-test-harness = { path = "../hlctrl-test-harness" }
+async-trait = { workspace = true }
 # `testing`: throwaway signing keys, token minting and a fake JWKS server for
 # the auth tests. The feature list repeats the normal dependency's for
 # readability; under resolver 2, dev-dependency features never reach a normal

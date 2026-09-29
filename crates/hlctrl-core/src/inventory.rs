@@ -10,6 +10,7 @@ use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{HlError, Result};
+use crate::files::redact::RedactSpec;
 use crate::fs::guard::{Namespace, PathGuard};
 use crate::types::{NodeInfo, NodesResult};
 
@@ -76,6 +77,54 @@ pub struct FsRules {
     /// Absolute-path subtrees refused regardless of an allowing ancestor.
     #[serde(default)]
     pub block_paths: Vec<String>,
+    /// Files served with secret values masked rather than refused. See
+    /// [`RedactRule`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub redact: Vec<RedactRule>,
+}
+
+/// Whether a redacted file may carry inline secret values.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum InlineSecrets {
+    /// Inline secrets are masked on read and accepted on write.
+    #[default]
+    Allow,
+    /// A write that would leave an inline secret in the file is refused.
+    Deny,
+}
+
+/// One `fs_rules.redact` entry: a file (or glob of files) to serve masked.
+///
+/// `deny_unknown_fields` for the same reason as [`FsRules`]: a typo in
+/// `unmask_keys` must not silently widen or narrow what is masked.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RedactRule {
+    /// Path pattern, same syntax as `block_paths`.
+    pub path: String,
+    /// Key globs to mask, additive to the built-in set; matched against the
+    /// leaf key and every ancestor key.
+    #[serde(default)]
+    pub mask_keys: Vec<String>,
+    /// Dotted-path globs to mask, e.g. `radarr[*].apiKey`.
+    #[serde(default)]
+    pub mask_paths: Vec<String>,
+    /// Key globs whose built-in secret-name match is ignored, as a leaf or
+    /// as an ancestor. Never lifts the value test.
+    #[serde(default)]
+    pub unmask_keys: Vec<String>,
+    /// Dotted-path globs (same syntax as `mask_paths`) naming subtrees whose
+    /// built-in secret-name matches are ignored: a node at or under a match
+    /// is not masked for its keys. Never lifts the value test, `mask_keys`
+    /// or `mask_paths`.
+    #[serde(default)]
+    pub unmask_paths: Vec<String>,
+    #[serde(default)]
+    pub inline_secrets: InlineSecrets,
+    /// Reference template; must contain `{name}` exactly once.
+    #[serde(default)]
+    pub reference: Option<String>,
 }
 
 impl FsRules {
@@ -85,6 +134,7 @@ impl FsRules {
             && self.block_datasets.is_empty()
             && self.allow_paths.is_empty()
             && self.block_paths.is_empty()
+            && self.redact.is_empty()
     }
 
     /// Compile these entries into a [`PathGuard`].
@@ -96,7 +146,7 @@ impl FsRules {
     /// see the struct docs for why silence is not an option here.
     pub fn build_guard(&self) -> Result<PathGuard> {
         let bad = |e: crate::fs::guard::PatternError| HlError::Config(format!("fs_rules: {e}"));
-        Ok(PathGuard::builder()
+        let mut builder = PathGuard::builder()
             .allow_all(Namespace::Dataset, &self.allow_datasets)
             .map_err(bad)?
             .block_all(Namespace::Dataset, &self.block_datasets)
@@ -104,8 +154,14 @@ impl FsRules {
             .allow_all(Namespace::Path, &self.allow_paths)
             .map_err(bad)?
             .block_all(Namespace::Path, &self.block_paths)
-            .map_err(bad)?
-            .build())
+            .map_err(bad)?;
+        for rule in &self.redact {
+            let spec = RedactSpec::from_rule(rule).map_err(|e| {
+                HlError::Config(format!("fs_rules: redact rule {:?}: {e}", rule.path))
+            })?;
+            builder = builder.redact(&rule.path, spec).map_err(bad)?;
+        }
+        Ok(builder.build())
     }
 }
 
@@ -726,6 +782,117 @@ nodes:
             panic!("a typo inside fs_rules must not be silently dropped");
         };
         assert!(err.to_string().contains("blocK_datasets"), "{err}");
+    }
+
+    const REDACT_YAML: &str = r#"
+nodes:
+    alpha:
+        ssh_host: alpha.lan
+        ssh_user: logan
+        fs_rules:
+            redact:
+                - path: /store/docker/data/authelia/config/configuration.yml
+                  mask_keys: ["key"]
+                  mask_paths: ["radarr[*].apiKey", "auths.*.auth"]
+                  unmask_keys: ["client_id"]
+                  unmask_paths: ["authentication_backend.file.password"]
+                  inline_secrets: deny
+                  reference: '{{ secret "/run/secrets/{name}" }}'
+"#;
+
+    #[test]
+    fn redact_only_fs_rules_is_not_empty_and_is_mirrored() {
+        let inv = Inventory::from_str(REDACT_YAML).expect("must parse");
+        let rules = &inv.get("alpha").unwrap().fs_rules;
+        assert!(!rules.is_empty());
+        let rule = &rules.redact[0];
+        assert_eq!(rule.mask_keys, ["key"]);
+        assert_eq!(rule.mask_paths.len(), 2);
+        assert_eq!(rule.unmask_keys, ["client_id"]);
+        assert_eq!(rule.unmask_paths, ["authentication_backend.file.password"]);
+        assert_eq!(rule.inline_secrets, InlineSecrets::Deny);
+        assert!(rule.reference.as_deref().unwrap().contains("{name}"));
+        let result = inv.as_nodes_result(false);
+        assert!(result.nodes[0].fs_rules.is_some());
+        inv.get("alpha").unwrap().path_guard().expect("compiles");
+    }
+
+    #[test]
+    fn redact_defaults_to_allow_inline_secrets() {
+        let yaml = "nodes:\n  a:\n    ssh_host: h\n    ssh_user: u\n    fs_rules:\n      redact:\n        - path: /x/y\n";
+        let inv = Inventory::from_str(yaml).expect("must parse");
+        let rule = &inv.get("a").unwrap().fs_rules.redact[0];
+        assert_eq!(rule.inline_secrets, InlineSecrets::Allow);
+        assert!(rule.reference.is_none());
+    }
+
+    #[test]
+    fn unknown_field_in_a_redact_rule_is_rejected() {
+        let yaml = REDACT_YAML.replace("unmask_keys", "unmask_key");
+        let Err(err) = Inventory::from_str(&yaml) else {
+            panic!("typo in a redact rule must not be dropped");
+        };
+        assert!(err.to_string().contains("unmask_key"), "{err}");
+    }
+
+    #[test]
+    fn invalid_redact_rules_fail_the_guard_build() {
+        let base = || RedactRule {
+            path: "/x/y".into(),
+            mask_keys: vec![],
+            mask_paths: vec![],
+            unmask_keys: vec![],
+            unmask_paths: vec![],
+            inline_secrets: InlineSecrets::Allow,
+            reference: None,
+        };
+        let build = |r: RedactRule| {
+            FsRules {
+                redact: vec![r],
+                ..Default::default()
+            }
+            .build_guard()
+        };
+        assert!(build(base()).is_ok());
+        for bad in [
+            RedactRule {
+                reference: Some("no placeholder".into()),
+                ..base()
+            },
+            RedactRule {
+                reference: Some("{name}{name}".into()),
+                ..base()
+            },
+            RedactRule {
+                mask_keys: vec!["".into()],
+                ..base()
+            },
+            RedactRule {
+                unmask_keys: vec!["".into()],
+                ..base()
+            },
+            RedactRule {
+                mask_paths: vec!["a..b".into()],
+                ..base()
+            },
+            RedactRule {
+                unmask_paths: vec!["a..b".into()],
+                ..base()
+            },
+            RedactRule {
+                // A reference the classifier would not read back as one.
+                reference: Some("{{ secret \"/run/{name}\" | default \"x\" }}".into()),
+                ..base()
+            },
+            RedactRule {
+                path: "relative/path".into(),
+                ..base()
+            },
+        ] {
+            let err = build(bad.clone()).expect_err(&format!("{bad:?} must fail"));
+            assert!(matches!(err, HlError::Config(_)), "{err:?}");
+            assert!(err.to_string().contains("fs_rules"), "{err}");
+        }
     }
 
     /// …and only inside the block. An unknown key on the node itself, or at

@@ -1,0 +1,4 @@
+[
+  {"name": "one", "token": "CANARY-60-root-array"},
+  {"name": "two", "enabled": true, "count": 2}
+]

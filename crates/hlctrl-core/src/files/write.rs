@@ -292,12 +292,13 @@ fn parse_stat_line(path: &str, stdout: &str) -> Option<FileMeta> {
     Some(FileMeta {
         path: path.to_string(),
         kind,
-        size,
+        size: Some(size),
         mtime,
         owner,
         group,
         mode,
         link_target: None,
+        redacted: false,
     })
 }
 
@@ -331,6 +332,7 @@ mod tests {
             exists: true,
             guard: PathGuard::new(),
             docker_root: "/fast/docker/data".to_string(),
+            redaction: None,
         }
     }
 
@@ -587,7 +589,7 @@ mod tests {
         .expect("stat must parse");
 
         assert_eq!(meta.kind, EntryKind::File);
-        assert_eq!(meta.size, 1234);
+        assert_eq!(meta.size, Some(1234));
         assert_eq!(meta.mtime, 1_700_000_000);
         assert_eq!(meta.owner, "deploy");
         assert_eq!(meta.group, "deploy");

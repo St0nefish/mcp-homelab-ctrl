@@ -1,0 +1,24 @@
+flow: {user: admin, password: <redacted>}
+tokens: [<redacted>, <redacted>]
+api_tokens:
+  - <redacted>
+  - <redacted>
+empty_quoted: ""
+password: <redacted>
+db_password:
+null_secret: ~
+note: <redacted>
+pin_password: <redacted>
+secret_count: 3
+port: 8080
+url: https://example.test/path?x=1
+cert_key: <redacted>
+# a comment after the block, less indented than its content
+explicit_secret: <redacted>
+tagged_token: !!str &tt <redacted>
+multi_line_secret: <redacted>
+lookup_token: *tt
+folded_keep_token: <redacted>
+
+after_keep: visible
+eof_secret: <redacted>

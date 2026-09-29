@@ -15,7 +15,8 @@ filesystem-backend-abstraction rework.
 MCP tools — the primary surface; CLI parity is optional — to list, read, and edit
 files under each node's `docker_root`: compose files, `.env`, and config that
 services expect to be managed by file edits (Traefik file provider, homepage).
-Docker secrets are writable by reference and never readable.
+Docker secrets are writable by reference and never readable. Config files that
+mix settings with inline secrets are served **masked** instead of denied (§3.5).
 
 ---
 
@@ -49,6 +50,9 @@ Out of scope:
 - **Denial semantics** follow §8 of the safety architecture: a listing hides denied
   entries and reports how many were hidden; a read or write of a denied path is an
   error.
+- **Redaction is not a guard verdict.** A node's `fs_rules.redact` entries change
+  what a *permitted* read returns; they never permit anything the guard or the
+  §3.2 floor denies (§3.5).
 
 ---
 
@@ -71,6 +75,12 @@ except the secret tools' own entry points (`homelab_secret_list`,
 - `/run/secrets/**`
 - a filename floor for well-known secret material, initially `acme.json`,
   `*.key`, `*.pem`, `id_rsa*`, `id_ed25519*`, `.htpasswd`
+- any path with a `.zfs` or `.snapshots` component (ZFS snapshot directory,
+  btrfs/snapper snapshots), matched case-insensitively. A file reached through
+  a snapshot is a past copy of a live file under a different path, so every
+  per-path rule written for the live file — a block, a redaction — would miss
+  it. This one also applies in the secret tools' own entry points, and a
+  listing hides such entries.
 
 Deriving additional deny paths from each compose file's top-level
 `secrets: { <name>: { file: … } }` entries is a later addition.
@@ -88,6 +98,234 @@ enforce. What the lint does is report *where* secrets still sit in `.env`, so
 they can be moved to the storage pattern above; performing that migration is
 operational work tracked outside this repository, not a precondition the
 server checks. `homelab_secret_set` is the tool that migration uses.
+
+### 3.5 Redacted files
+
+Some services keep settings and credentials in one file that cannot be split
+(Authelia's `configuration.yml`, Seerr's `settings.json`, a Docker
+`config.json`). Denying the file hides the settings the agent needs; serving it
+raw puts the secrets in the transcript. A file matched by a node's
+`fs_rules.redact` rule is instead **served masked**: every secret value is
+replaced by `<redacted>`, and everything else is byte-identical.
+Design record: [`decisions/redacted-files-masked-read-edit.md`](decisions/redacted-files-masked-read-edit.md).
+
+**Precedence.** Redaction sits behind the path guard and the §3.2 floor
+(`read_denied`): a redact rule on a path under `secrets/` or matching the
+filename floor is inert, because `check_path` refuses the path before any
+redaction is computed. A rule can only narrow what a permitted read shows.
+
+**Config.** `redact` is a list under a node's `fs_rules:` in `nodes.yaml`. Each
+entry (`deny_unknown_fields`, like the rest of `fs_rules`):
+
+| Field | Meaning |
+|---|---|
+| `path` | Path pattern, same syntax as `block_paths`, matched against the file **exactly** — no implicit subtree; a directory of files needs `**`. ASCII case-insensitive. First matching entry wins. |
+| `mask_keys` | Key globs to mask, additive to the built-in key test; matched against the leaf key and every ancestor key. |
+| `mask_paths` | Dotted-path globs to mask, e.g. `radarr[*].apiKey`. |
+| `unmask_keys` | Key globs whose built-in key-test match is ignored, as leaf or ancestor. Never lifts the value test, `mask_keys` or `mask_paths`. |
+| `unmask_paths` | Dotted-path globs (syntax as `mask_paths`) naming **subtrees** the built-in key test skips: a node at or under a match is not masked for its keys, e.g. `authentication_backend.file.password` for Authelia's hashing parameters. Never lifts the value test, `mask_keys` or `mask_paths`. |
+| `inline_secrets` | `allow` (default) or `deny` — whether the file may hold inline secret values (below). |
+| `reference` | Template for the text that replaces an externalized secret; must contain `{name}` exactly once, e.g. `{{ secret "/run/secrets/{name}" }}`. Required by `homelab_file_externalize_secret`. |
+
+A malformed glob, a `reference` without exactly one `{name}`, or a `reference`
+that is not itself of the reference form below fails the inventory load. Key and path matching is ASCII case-insensitive, so a case
+variant cannot evade a configured key.
+
+**Formats.** `.yml`, `.yaml` and `.json`, chosen by extension. Anything else
+(`.toml`, no extension) is refused as `denied`, as is a file that does not
+parse, holds more than one YAML document, has duplicate keys, a complex or
+alias mapping key, or uses a construct the scanner cannot place exactly. A
+redacted file is masked or refused, never served raw. Masking works on value
+nodes with exact source spans (saphyr's YAML parser, for JSON too), so comments,
+quoting style and layout of unmasked text survive untouched.
+
+**Classification.** Each scalar value is judged by the keys on its path — its
+leaf key **and every ancestor key** — and by its own shape. A value is masked
+when either test hits, subject to the exemptions below.
+
+- **Template reference.** A bare `{{ … }}` value, or a quoted or block scalar,
+  whose whole value is exactly one template action of this form is a reference
+  to a secret held elsewhere, shown as written:
+  `{{ secret "<path>" }}`, `{{ fileContent "<path>" }}`, `{{ env "NAME" }}` or
+  `{{ mustEnv "NAME" }}`, optionally piped through formatters from a fixed
+  list — `mindent <int> "<|or>>[+-]"`, `msquote`, `mquote`, `squote`, `quote`,
+  `trim`, `nindent <int>`, `indent <int>` — with `{{-`/`-}}` trim markers
+  allowed. Strings carry no escapes, and the path argument must not itself
+  look like a secret. Anything else holding `{{` — a string literal
+  (`{{ "x" }}`), `default "…"`, any other function, a template mixed with other
+  text — is **not** a reference and is judged by the tests below, so under a
+  secret-named key it is masked. A value containing `-----BEGIN` or a
+  password-hash prefix is never a reference.
+- **Key test.** A *suffix* test on a key's last word, applied to the leaf key
+  and to every ancestor key, so `token_endpoint_auth_method` is visible and
+  `access_token`, `password: {value: x}`, `secrets: {jwt: x}` and
+  `api_keys: [x]` are not. The key is
+  split into words at `_`, `-`, `.`, spaces and camelCase boundaries (`apiKey`,
+  `APIKey`), and a plural is reduced to its singular (`tokens`, `ssh_keys`). The
+  last word masks if it is exactly `key`, `pw` or `private`, or ends in
+  `secret`, `password`, `passwd`, `passphrase`, `token`, `credential(s)` or
+  `apikey` (so `clientsecret` and `accesstoken` match; `monkey` and `rsvp` do
+  not). `mask_keys` (on any key of the path) and `mask_paths` add to this;
+  `unmask_keys` and `unmask_paths` lift built-in suffix hits (above).
+- **Value-shape test**, independent of the key: a password-hash prefix
+  (`$argon2`, `$pbkdf2`, `$scrypt`, `$2a$`/`$2b$`/`$2y$`, `$5$`, `$6$`), a PEM
+  header (`-----BEGIN`), a URL with a password in its userinfo
+  (`scheme://user:pass@host`, `scheme://:pass@host`), an Authorization-style
+  value (`Bearer …`, `Basic …`, `Token …`, `Bot …`, any case), or the drift
+  lint's "looks random" test
+  (`value_looks_random`: at least 20 characters, no whitespace, not a URL or
+  path, and at least 3.5 bits of Shannon entropy per character).
+- **Key-hit exemption.** A key-test or `mask_paths` hit does *not* mask a plain
+  (unquoted) `null`, `~`, empty value, boolean, or a decimal number of at most
+  six characters — `secret: false` and `token_ttl: 3600` stay visible, while a
+  quoted value, or a longer number such as a numeric password, is masked. The
+  value-shape test has no such exemption.
+- An empty block scalar has nothing to hide and is visible.
+
+- **Aliases.** An alias (`*name`) whose anchor is on a masked value or a
+  reference, or on a collection holding one, stands for that secret: it is
+  analysed as a masked reference (never a place a value can be surfaced). Its
+  own text — the anchor name — is shown.
+
+Both tests lean toward masking. Public material is masked with private
+(`public_key`, certificates), and so is Authelia's `lifespans.access_token: 1h`
+and, through the ancestor rule, the hashing parameters under its
+`authentication_backend.file.password` block (`algorithm: argon2`).
+`unmask_keys` and `unmask_paths` are the opt-outs for over-masking; neither
+lifts the value test.
+
+**Masked read.** `homelab_file_read` returns the masked text. A quoted scalar
+loses its quotes; a block scalar (header, header-line comment and body)
+collapses to `key: <redacted>`. Extraction modes run on the masked text.
+
+Neither the real SHA-256 nor the real size is returned: with the masked text
+in hand, either lets a caller test guessed secrets offline. `sha256` is
+instead an **opaque freshness token** — hex HMAC-SHA256 of the real content
+under a 32-byte key drawn at random once per server process, bound to the file
+by MACing the resolved real path (length-prefixed) before the content, so a
+token is valid for that file only — and `size` is
+the masked text's size. The token still changes with any change to the file,
+secrets included, so the read-then-edit check works as before: an edit, an
+externalize or a set-secret must present it, and is checked against the
+token of the current real content (a `stale_read` carries tokens, never a
+hash). The same holds for the `sha256`/`size` every write of a redacted file
+returns. A server restart draws a new key, so tokens from before it fail as
+`stale_read` and the file must be read again.
+
+**Every surface.** The masking, token and size rules live in one core
+function (`files::read::serve`) that the MCP server and the `hlctrl` CLI both
+use: `hlctrl file-read` of a redacted file prints the masked text, and
+`hlctrl compose-read` masks a redacted compose file (and applies the §3.2
+floor) before extracting. The CLI has no raw-read flag, and no file
+edit/write commands.
+
+**Masked edit.** `homelab_file_edit` matches each `old` against the masked view
+a read returned — never the real text, so an agent cannot confirm a guessed
+secret by whether its `old` was found — and maps the single match back onto
+the real file. Uniqueness, in-order application and all-or-nothing are as in §4.
+
+**Structural invariant.** The accept/refuse decision never depends on a
+secret's value: any decision that did would be an oracle for it. Every masked
+value of the original, and every alias token that stands for one (`*a`, the
+`*a` of `<<: *a`), is **protected**. An edit may not overlap or touch a
+protected node, so each survives verbatim, at an offset computed through the
+edits. After **each** edit (not only the last — the next edit is matched
+against that state's masked view), every protected node must still be there:
+a node whose region is exactly the shifted range, still masked (an alias still
+to a masked value), under the same keys — sequence indices ignored, since
+inserting or removing a sibling item shifts them — with the same secret-slot
+verdict of the key test, the same anchor presence and tag, an alias with the
+same anchor target path, and, for a block scalar with an explicit indentation
+indicator (`|2`), the same text before its header on the header line.
+Otherwise the edit is refused, naming the protected node's original path.
+Renaming a secret's key, moving a secret or an alias to one, swapping two
+secrets between keys, and tagging or anchoring one are all refused this way,
+whatever the value is.
+
+Refused:
+
+- an `old` that overlaps or touches a protected node: `denied`, naming the
+  document path (`session.secret`), never the value;
+- a `new` containing `<redacted>`: `invalid_input`;
+- an edit after which the document no longer parses as a redacted document,
+  or after which a protected node moved or was reclassified (above): `denied`;
+- under `inline_secrets: deny`, a result holding any masked value that is not
+  a protected one — new, whatever its value, so nothing is compared with an
+  existing secret: `denied`, pointing to `homelab_secret_set` plus a
+  `{{ … }}` reference. Under `allow`, new masked values are accepted;
+- a result holding a new alias to a masked value or a reference
+  (`theme: *a` after `jwt_secret: &a …`): `denied`, under both settings;
+- a **template-bearing** value — one whose text holds `{{` and any of
+  `secret`, `fileContent`, `env`, `mustEnv`, `expandenv`, `readFile`, `glob`,
+  `walk` (substrings, case-sensitive), i.e. anything that can pull in outside
+  data — at a path whose keys do not name a secret slot (key test on leaf or
+  ancestor, `mask_keys`, `mask_paths`; never the value test), unless the
+  original held that exact text at that path (indices aside): `denied`, under
+  both settings. This is separate from classification: the strict reference
+  grammar still decides *Reference* versus *Masked*, but any template that
+  reads a secret, file or variable renders it wherever it is placed, and at
+  `theme:` that is wherever the application echoes its theme;
+- a template-bearing action (`{{` to the next `}}`) outside any single value
+  — in a comment, a key, or straddling values — that the original did not
+  hold: `denied`. The template filter renders the raw file, comments
+  included;
+- a result whose real text contains `<redacted>` anywhere: `denied`. An edit
+  can assemble the token around a gap (`motd: <redac` + `ted>`), which would
+  make the masked view ambiguous.
+
+**Deleting an inline secret.** Because a protected node cannot be overlapped,
+an edit cannot delete a line holding an inline masked secret (or an alias to
+one), nor the entry around it — removing an OIDC client with an inline
+`client_secret` is refused. Externalize the secret first
+(`homelab_file_externalize_secret`); the entry then holds a reference, which is
+not protected, and can be deleted by an edit. Otherwise the deletion is an
+out-of-band edit by the operator.
+
+`inline_secrets: deny` therefore makes the file reference-only: existing inline
+secrets stay (masked, untouched) until externalized, and none can be added.
+
+The diff is computed between the two *masked* renderings (`null` when either
+cannot be masked). When validation of the candidate fails, its details are
+withheld, since an edit can make a secret's own text decide where a parse
+fails. Error messages carry document paths and edit indices, never values.
+
+**Whole-file write.** `homelab_file_write` to a redacted path, existing or new,
+is refused (`denied`): a full rewrite would have to carry every secret the
+agent cannot see.
+
+**Changing a secret.** Two tools, each flagged for client approval (§7), take a
+`key_path` (`clients[3].client_secret`, `auths["ghcr.io"].auth`) and a
+`read_sha256`:
+
+- `homelab_file_externalize_secret` moves the masked value into a new docker
+  secret and replaces it in the file with the rule's `reference`. The rewritten
+  config is computed before anything is written, so a reference that cannot be
+  placed leaves no orphan. The secret is then written first and the config
+  second, so a failed config write leaves an unreferenced secret (reported as
+  `secret_written`) rather than a reference to nothing. An existing secret of
+  that name is refused.
+- `homelab_file_set_secret` resolves an `op://` reference with the server's own
+  service account (§6), optionally hashes it (`transform: argon2id`, §6.3) and
+  splices it into the file as a double-quoted string (valid YAML and JSON). Only
+  for `inline_secrets: allow`. The new value must classify as masked under its
+  key afterwards; otherwise it would appear in the next read and the write is
+  refused (`denied`, pointing to `mask_keys`/`mask_paths`).
+
+Neither returns the value; both return a masked diff.
+
+**Known limits.**
+
+- Detection is by key name and value shape. A secret in a **comment**, in a
+  mapping **key**, or in a short, plain value under an innocuously named key is
+  not detected. The operator covers the last case with `mask_keys` / `mask_paths`.
+- Over-masking (a duration under `access_token`, a public key, hashing
+  parameters under a `password:` block) is resolved by `unmask_keys` /
+  `unmask_paths`, not by loosening the classifier.
+- A template that is not of the reference form is an ordinary value: under an
+  innocuous key (`theme: {{ env "T" | default "dark" }}`) it is shown in full,
+  and it stays only where it already was — a new one at a visible key is
+  refused (above).
+- Only `.yml` / `.yaml` / `.json`; multi-document YAML is refused.
 
 ---
 
@@ -121,6 +359,10 @@ Read one file. Replaces `homelab_compose_read`.
   - `env` — the `.env` beside the compose file.
 - **Returns:** `{ node, path, content, sha256, size, owner, group, mode }` —
   `path` is the resolved real path.
+- **Redacted files** (§3.5): `content` is the masked text; `sha256` is an
+  opaque per-process freshness token (not the file's hash; invalid after a
+  server restart) and `size` is the masked size. A redacted file that cannot
+  be masked is refused.
 
 ### `homelab_file_edit`
 
@@ -137,6 +379,12 @@ Exact search/replace.
   must re-read. An edit to a file the caller has not read is therefore not
   expressible.
 - **Returns:** `{ node, path, diff, sha256 }` — a unified diff and the new hash.
+- **Redacted files** (§3.5): `old` is matched against the masked text, must not
+  touch a `<redacted>` value or an alias to one, and `new` must not contain
+  `<redacted>`; every protected node must survive in place (the structural
+  invariant), and new masked values, new aliases to them, template placement
+  and the token are checked on the result; `read_sha256` and the returned `sha256` are freshness
+  tokens, `size` is masked; `diff` is between masked renderings.
 
 ### `homelab_file_write`
 
@@ -148,6 +396,34 @@ Create a file, or replace an existing file wholesale.
 - **New files:** owner and group default to those of the parent directory;
   explicit arguments override.
 - **Returns:** `{ node, path, diff, sha256, owner, group, mode }`
+- A redacted file (§3.5) is refused as `denied`; use `homelab_file_edit` or the
+  two tools below.
+
+### `homelab_file_externalize_secret`
+
+Move a masked value out of a redacted file into a new docker secret. Carries
+`_meta["anthropic/requiresUserInteraction"]: true` (§7).
+
+- **Args:** `service`, `node?`, `path` or `target`, `key_path` (document path),
+  `secret_name`, `read_sha256` (required), `reason?`
+- Requires a redacted file whose rule sets `reference`. Writes the value to
+  `secrets/<secret_name>` (mode `0400`, never overwrites), then replaces the
+  value in the file with the reference, through the `homelab_file_edit` write
+  path (§5).
+- **Returns:** as `homelab_file_edit` (masked `diff`), plus `secret`
+  (`name`, `path`, `changelog` — not its size, which is the value's length)
+  and `reference`. The value is never returned.
+
+### `homelab_file_set_secret`
+
+Replace a masked value inside a redacted file with a value resolved from
+1Password. Carries `_meta["anthropic/requiresUserInteraction"]: true` (§7).
+
+- **Args:** `service`, `node?`, `path` or `target`, `key_path`, `op_ref`,
+  `transform?` (`none` | `argon2id`), `read_sha256` (required), `reason?`
+- Only for rules with `inline_secrets: allow`. Errors as `homelab_secret_set`
+  for the backend.
+- **Returns:** as `homelab_file_edit` (masked `diff`).
 
 ### `homelab_file_attrs`
 
@@ -167,7 +443,7 @@ Write a Docker secret by reference. Carries
 `_meta["anthropic/requiresUserInteraction"]: true` (§7).
 
 - **Args:** `service`, `node?`, `name`, `op_ref` (`op://vault/item/field`),
-  `reason?`
+  `transform?` (`none` | `argon2id`, §6.3), `reason?`
 - The server resolves `op_ref` itself, through its own 1Password service
   account (§6), and writes the value to the secret path. The value never
   appears in responses, logs, errors, or changelog entries. There is no read
@@ -267,13 +543,26 @@ never forwarded verbatim, because it can echo the reference back.
 granted and an item or field that does not exist are not distinguished from
 each other — both fall under `secret_backend_failed`.
 
+### 6.3 Transforms
+
+`transform: argon2id` (on `homelab_secret_set` and `homelab_file_set_secret`)
+stores an Argon2id PHC string instead of the fetched value, for consumers that
+verify a digest — an Authelia OIDC client secret is stored hashed while the
+relying party holds the plaintext. Parameters: `m=65536,t=3,p=4`, 16-byte
+random salt, 32-byte output
+(`$argon2id$v=19$m=65536,t=3,p=4$<salt>$<hash>`). Hashing runs in-process on the
+`SecretValue` the resolver returned, so the plaintext never leaves the
+zeroizing buffer; the operator keeps one 1Password item. A hashing failure is
+`secret_backend_failed`, naming the transform and never the value.
+
 ---
 
 ## 7. Approval — client-enforced
 
 Approval is enforced by the MCP client, not the server, through the per-tool
 `_meta["anthropic/requiresUserInteraction"]` flag, set on exactly
-`homelab_compose_down` and `homelab_secret_set`.
+`homelab_compose_down`, `homelab_secret_set`,
+`homelab_file_externalize_secret` and `homelab_file_set_secret`.
 
 - **Claude Code v2.1.199+** prompts for a flagged tool on every call, in every
   permission mode including `bypassPermissions`, offers no "don't ask again",

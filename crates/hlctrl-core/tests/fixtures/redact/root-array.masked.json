@@ -1,0 +1,4 @@
+[
+  {"name": "one", "token": <redacted>},
+  {"name": "two", "enabled": true, "count": 2}
+]

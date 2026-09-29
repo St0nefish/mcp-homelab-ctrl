@@ -50,7 +50,8 @@
 //!
 //! - `compose.{up,down,start,stop,restart}` — `homelab_compose` with that
 //!   `operation`.
-//! - `file.{list,read,edit,write,attrs}` — the `homelab_file_*` tools.
+//! - `file.{list,read,edit,write,attrs,externalize_secret,set_secret}` — the
+//!   `homelab_file_*` tools.
 //! - `secret.{list,set}` — the `homelab_secret_*` tools.
 //! - `changelog.add` — `homelab_changelog_add`. (`changelog.list`/`.show` are
 //!   read-only and untracked here; they fall back to the global default,
@@ -92,6 +93,8 @@
 //! | `file.edit`      | `false`           |
 //! | `file.write`     | `false`           |
 //! | `file.attrs`     | `false`           |
+//! | `file.externalize_secret` | `false`  |
+//! | `file.set_secret` | `false`          |
 //! | `secret.set`     | `false`           |
 //! | *(everything else)* | `false`        |
 //!
@@ -208,6 +211,8 @@ const BUILTIN_OPS: &[(&str, bool)] = &[
     ("file.edit", false),
     ("file.write", false),
     ("file.attrs", false),
+    ("file.externalize_secret", false),
+    ("file.set_secret", false),
     ("secret.set", false),
 ];
 

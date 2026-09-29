@@ -74,20 +74,22 @@ use hlctrl_core::{
     config::Config,
     discovery,
     files::{
-        edit::{Edit, apply_edits, ensure_fresh, unified_diff},
+        edit::{Edit, apply_edits, apply_edits_redacted, ensure_fresh, unified_diff},
         list::list_dir,
         model::MAX_FILE_BYTES,
         read::read_file,
-        secrets::{secret_list, secret_set},
+        redact::{self, Class, PathPart},
+        secrets::{secret_create, secret_list, secret_set, validate_secret_name},
         target::{FileSelector, resolve_dir, resolve_file},
         validate::{kind_for, validate_compose_remote, validate_local},
         write::{create_file, set_attrs, stat_file, write_in_place},
     },
     fs::{guard::Operation, report, resolve},
     git::GitRepo,
+    inventory::InlineSecrets,
     inventory::Inventory,
     logs::logs,
-    resolver::{OpRef, op_cli::OpResolver},
+    resolver::{OpRef, SecretValue, op_cli::OpResolver, transform::SecretTransform},
     ssh::{OpenSshRunner, SshRunner},
     ssh_pool::SessionPool,
 };
@@ -215,15 +217,29 @@ impl HomelabServer {
         op: &str,
     ) -> Json<ToolOutput> {
         // ---- validate the candidate, never the file ----
+        //
+        // A parser's or `docker compose config`'s message can quote the
+        // content it choked on, so for a redacted file only the fact of the
+        // failure is reported.
+        let redacted = resolved.redaction.as_ref();
+        let withhold = |e: HlError| match (redacted, e) {
+            (Some(_), HlError::ValidationFailed { .. }) => HlError::ValidationFailed {
+                message: format!(
+                    "{} failed validation; details withheld because the file is redacted",
+                    resolved.path
+                ),
+            },
+            (_, e) => e,
+        };
         let kind = kind_for(&resolved.path);
         if let Err(e) = validate_local(kind, after) {
-            return Json(ToolOutput::err(&e));
+            return Json(ToolOutput::err(&withhold(e)));
         }
         if matches!(kind, hlctrl_core::files::validate::ContentKind::Compose)
             && let Err(e) =
                 validate_compose_remote(runner, &resolved.host, &resolved.user, after).await
         {
-            return Json(ToolOutput::err(&e));
+            return Json(ToolOutput::err(&withhold(e)));
         }
         if after.len() as u64 > MAX_FILE_BYTES {
             return Json(ToolOutput::err(&HlError::InvalidInput {
@@ -276,15 +292,78 @@ impl HomelabServer {
             .log_file_change(op, &resolved.node, &resolved.path, &reason)
             .await;
 
+        // A redacted file's diff is between the two masked renderings; when
+        // either cannot be masked there is no diff at all, never a raw one.
+        let diff = match redacted {
+            None => json!(unified_diff(&resolved.path, before, after)),
+            Some(spec) => match (
+                redact::masked(&resolved.path, before, spec),
+                redact::masked(&resolved.path, after, spec),
+            ) {
+                (Ok(b), Ok(a)) => json!(unified_diff(&resolved.path, &b, &a)),
+                _ => Value::Null,
+            },
+        };
+
+        // For a redacted file, the token and masked size a read would give:
+        // the real hash and size would test a guessed secret.
+        let (sha256, size) = match hlctrl_core::files::read::served_digest(resolved, after) {
+            Ok(d) => d,
+            Err(e) => return Json(ToolOutput::err(&e)),
+        };
         Json(ToolOutput::ok(json!({
             "node": resolved.node,
             "path": resolved.path,
-            "diff": unified_diff(&resolved.path, before, after),
-            "sha256": hlctrl_core::files::model::content_hash(after),
-            "size": after.len(),
+            "diff": diff,
+            "sha256": sha256,
+            "size": size,
             "snapshot": snapshot,
             "changelog": changelog,
         })))
+    }
+
+    /// Resolve a file for a secret rewrite, require it to be redacted, read
+    /// it, check the caller's read hash, and analyze it.
+    async fn read_redacted(
+        &self,
+        runner: &dyn SshRunner,
+        service: &str,
+        node: Option<&str>,
+        selector: &FileSelector,
+        read_sha256: &str,
+    ) -> Result<RedactedTarget, HlError> {
+        let inv = {
+            let _guard = self.data_guard.read().await;
+            Inventory::load(&self.cfg.inventory_path())?
+        };
+        let resolved = resolve_file(
+            runner,
+            &inv,
+            &self.cfg,
+            service,
+            node,
+            selector,
+            Operation::Mutate,
+        )
+        .await?;
+        let Some(spec) = resolved.redaction.clone() else {
+            return Err(HlError::Denied {
+                message: format!(
+                    "{} is not a redacted file (no fs_rules.redact rule matches it)",
+                    resolved.path
+                ),
+            });
+        };
+        let content = read_file(runner, &resolved).await?.content;
+        redact::token::ensure_fresh_token(read_sha256, &resolved.path, &content)?;
+        let analysis = redact::analyze(&resolved.path, &content, &spec)?;
+        Ok(RedactedTarget {
+            inv,
+            resolved,
+            content,
+            analysis,
+            spec,
+        })
     }
 
     /// Snapshot, then write, with the deploy lock already held.
@@ -739,6 +818,10 @@ struct SecretSetParams {
     /// A 1Password reference, `op://vault/item/field`. The server resolves it
     /// with its own service account; the value is never returned.
     op_ref: String,
+    /// What to store: `none` (default) the value itself, `argon2id` an
+    /// Argon2id PHC hash of it (m=65536, t=3, p=4, random salt).
+    #[serde(default)]
+    transform: Option<SecretTransformParam>,
     /// Owner for the secret file (defaults to the secret directory's).
     #[serde(default)]
     owner: Option<String>,
@@ -748,6 +831,100 @@ struct SecretSetParams {
     /// Why — recorded in the changelog when supplied. The value never is.
     #[serde(default)]
     reason: Option<String>,
+}
+
+/// What is stored in place of a fetched secret value.
+#[derive(Debug, Clone, Copy, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "lowercase")]
+enum SecretTransformParam {
+    /// The value itself.
+    None,
+    /// An Argon2id PHC hash of the value.
+    Argon2id,
+}
+
+/// The core transform a `transform` parameter selects; absent means `none`.
+fn secret_transform(p: Option<SecretTransformParam>) -> SecretTransform {
+    match p {
+        None | Some(SecretTransformParam::None) => SecretTransform::None,
+        Some(SecretTransformParam::Argon2id) => SecretTransform::Argon2id,
+    }
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct FileExternalizeSecretParams {
+    /// Service name.
+    service: String,
+    /// Restrict to a single node (optional).
+    #[serde(default)]
+    node: Option<String>,
+    /// File relative to the service directory. Mutually exclusive with `target`.
+    #[serde(default)]
+    path: Option<String>,
+    /// `compose` or `env` instead of a path. Mutually exclusive with `path`.
+    #[serde(default)]
+    target: Option<FileTargetParam>,
+    /// Document path of the masked value, e.g.
+    /// `identity_providers.oidc.clients[3].client_secret` or
+    /// `auths["ghcr.io"].auth`.
+    key_path: String,
+    /// Name of the new docker secret (a file under the service's `secrets/`
+    /// directory): letters, digits, `.`, `_`, `-`. Must not exist yet.
+    secret_name: String,
+    /// The `sha256` from your last read of the file.
+    read_sha256: String,
+    /// Why — recorded in the changelog when supplied. The value never is.
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct FileSetSecretParams {
+    /// Service name.
+    service: String,
+    /// Restrict to a single node (optional).
+    #[serde(default)]
+    node: Option<String>,
+    /// File relative to the service directory. Mutually exclusive with `target`.
+    #[serde(default)]
+    path: Option<String>,
+    /// `compose` or `env` instead of a path. Mutually exclusive with `path`.
+    #[serde(default)]
+    target: Option<FileTargetParam>,
+    /// Document path of the masked value to replace, e.g.
+    /// `identity_providers.oidc.clients[3].client_secret`.
+    key_path: String,
+    /// A 1Password reference, `op://vault/item/field`. The server resolves it
+    /// with its own service account; the value is never returned.
+    op_ref: String,
+    /// What to write: `none` (default) the value itself, `argon2id` an
+    /// Argon2id PHC hash of it.
+    #[serde(default)]
+    transform: Option<SecretTransformParam>,
+    /// The `sha256` from your last read of the file.
+    read_sha256: String,
+    /// Why — recorded in the changelog when supplied. The value never is.
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+/// Secret names `homelab_file_externalize_secret` accepts. Stricter than
+/// [`validate_secret_name`]: the name is also spliced into a template
+/// reference inside the config file, where a quote or brace would change
+/// what the reference means.
+fn validate_externalized_secret_name(name: &str) -> Result<(), HlError> {
+    validate_secret_name(name)?;
+    let ok = name
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+    if !ok {
+        return Err(HlError::InvalidInput {
+            message: format!(
+                "invalid secret name {name:?}: use only letters, digits, '.', '_' and '-'"
+            ),
+        });
+    }
+    Ok(())
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -827,6 +1004,39 @@ struct ChangelogAddParams_ {
     /// Override entry date YYYY-MM-DD (optional, defaults to today).
     #[serde(default)]
     date: Option<String>,
+}
+
+/// A redacted file read for a secret rewrite: see
+/// [`HomelabServer::read_redacted`].
+struct RedactedTarget {
+    inv: Inventory,
+    resolved: hlctrl_core::files::target::ResolvedFile,
+    content: String,
+    analysis: redact::Analysis,
+    spec: redact::RedactSpec,
+}
+
+/// The masked node at `key_path`: [`HlError::NotFound`] when there is no
+/// value there, [`HlError::InvalidInput`] when the value is not masked.
+fn masked_node<'a>(
+    analysis: &'a redact::Analysis,
+    key_path: &[PathPart],
+) -> Result<&'a redact::AnalyzedNode, HlError> {
+    let node = redact::find(analysis, key_path).ok_or_else(|| HlError::NotFound {
+        message: format!(
+            "no value at document path {}",
+            redact::format_path(key_path)
+        ),
+    })?;
+    if node.class != Class::Masked {
+        return Err(HlError::InvalidInput {
+            message: format!(
+                "value at {} is not a masked secret",
+                redact::format_path(key_path)
+            ),
+        });
+    }
+    Ok(node)
 }
 
 /// The `_meta` that marks a tool as always requiring a human.
@@ -1431,7 +1641,10 @@ impl HomelabServer {
         description = "Read a file under a service's directory: a path, or the keyword target \
                        'compose' (whatever the compose file is called) or 'env'. Returns the \
                        content and a sha256 that a later edit must present. Compose files can \
-                       additionally be narrowed to a service/network/volume block or line range."
+                       additionally be narrowed to a service/network/volume block or line range. \
+                       Files under a node's fs_rules.redact are served with secret values \
+                       replaced by <redacted>; for those, sha256 is an opaque token (valid until \
+                       the server restarts) and size is the masked size."
     )]
     async fn homelab_file_read(
         &self,
@@ -1470,7 +1683,16 @@ impl HomelabServer {
             Ok(r) => r,
             Err(e) => return Json(ToolOutput::err(&e)),
         };
-        let result = match read_file(runner, &resolved).await {
+        let mut result = match read_file(runner, &resolved).await {
+            Ok(r) => r,
+            Err(e) => return Json(ToolOutput::err(&e)),
+        };
+
+        // A redacted file is served masked, or not at all. The content is
+        // replaced before anything is built from `result`, so extraction below
+        // only ever sees the masked text; `sha256` becomes the opaque
+        // freshness token and `size` the masked size (see `files::read::serve`).
+        result = match hlctrl_core::files::read::serve(result, &resolved) {
             Ok(r) => r,
             Err(e) => return Json(ToolOutput::err(&e)),
         };
@@ -1499,7 +1721,10 @@ impl HomelabServer {
         name = "homelab_file_edit",
         description = "Edit a file under a service's directory by exact search/replace. Each \
                        'old' must occur exactly once — there is no fuzzy matching. Requires the \
-                       sha256 from your last read of the file."
+                       sha256 from your last read of the file. In a redacted file, 'old' is matched \
+                       against the masked text, and an edit may not touch a <redacted> value or \
+                       write <redacted>; change secrets with homelab_file_set_secret or \
+                       homelab_file_externalize_secret. The returned diff is masked."
     )]
     async fn homelab_file_edit(
         &self,
@@ -1560,10 +1785,20 @@ impl HomelabServer {
             Ok(r) => r,
             Err(e) => return Json(ToolOutput::err(&e)),
         };
-        if let Err(e) = ensure_fresh(&p.read_sha256, &before.content) {
+        if let Err(e) = hlctrl_core::files::read::ensure_fresh_served(
+            &resolved,
+            &p.read_sha256,
+            &before.content,
+        ) {
             return Json(ToolOutput::err(&e));
         }
-        let after = match apply_edits(&before.content, &edits) {
+        // A redacted file is edited as it was read — masked — and secrets
+        // cannot be touched by an edit; see `apply_edits_redacted`.
+        let edited = match &resolved.redaction {
+            Some(spec) => apply_edits_redacted(&resolved.path, &before.content, &edits, spec),
+            None => apply_edits(&before.content, &edits),
+        };
+        let after = match edited {
             Ok(c) => c,
             Err(e) => return Json(ToolOutput::err(&e)),
         };
@@ -1588,7 +1823,7 @@ impl HomelabServer {
         description = "Write a file under a service's directory in full, creating it if needed. \
                        Requires the sha256 from your last read when the file exists; omit it \
                        when creating. Existing files are rewritten in place, preserving owner, \
-                       group and mode."
+                       group and mode. Refused for redacted files (use homelab_file_edit)."
     )]
     async fn homelab_file_write(
         &self,
@@ -1620,6 +1855,19 @@ impl HomelabServer {
             Ok(r) => r,
             Err(e) => return Json(ToolOutput::err(&e)),
         };
+
+        // A whole-file write of a redacted file would have to carry every
+        // secret the agent was never shown; refuse it outright.
+        if resolved.redaction.is_some() {
+            return Json(ToolOutput::err(&HlError::Denied {
+                message: format!(
+                    "{} is a redacted file and cannot be written whole; change its \
+                     configuration with homelab_file_edit and its secrets with \
+                     homelab_file_set_secret or homelab_file_externalize_secret",
+                    resolved.path
+                ),
+            }));
+        }
 
         // Same node the target resolved to; see the note in file_edit.
         let entry = match inv.get(&resolved.node) {
@@ -1784,6 +2032,7 @@ impl HomelabServer {
         description = "Write a docker secret from a 1Password reference (op://vault/item/field). \
                        The server resolves it with its own 1Password service account and writes \
                        the value to the node; the value is never returned, logged, or recorded. \
+                       transform=argon2id stores an Argon2id PHC hash of the value instead. \
                        Returns secret_backend_unavailable if no service-account token is \
                        configured.",
         meta = requires_user_interaction()
@@ -1825,6 +2074,7 @@ impl HomelabServer {
             &p.name,
             &op_ref,
             resolver.as_ref(),
+            secret_transform(p.transform),
             p.owner.as_deref(),
             p.group.as_deref(),
         )
@@ -1842,6 +2092,272 @@ impl HomelabServer {
         let mut value = serde_json::to_value(&result).unwrap_or_else(|_| json!({}));
         value["changelog"] = changelog;
         Json(ToolOutput::ok(value))
+    }
+
+    #[tool(
+        name = "homelab_file_externalize_secret",
+        description = "Move a masked secret out of a redacted config file into a new docker \
+                       secret: the value at key_path is written to secrets/<secret_name> (which \
+                       must not exist yet) and replaced in the file by the node's configured \
+                       reference template, e.g. '{{ secret \"/run/secrets/<secret_name>\" }}'. \
+                       The value is never returned. Requires the sha256 from your last read.",
+        meta = requires_user_interaction()
+    )]
+    async fn homelab_file_externalize_secret(
+        &self,
+        Parameters(p): Parameters<FileExternalizeSecretParams>,
+    ) -> Json<ToolOutput> {
+        if let Err(e) = self.enforce_policy(
+            "file.externalize_secret",
+            Some(&p.service),
+            p.reason.as_deref(),
+        ) {
+            return Json(ToolOutput::err(&e));
+        }
+        let selector = match file_selector(p.path, p.target) {
+            Ok(s) => s,
+            Err(e) => return Json(ToolOutput::err(&e)),
+        };
+        let key_path = match redact::parse_path(&p.key_path) {
+            Ok(k) => k,
+            Err(e) => return Json(ToolOutput::err(&e)),
+        };
+        if let Err(e) = validate_externalized_secret_name(&p.secret_name) {
+            return Json(ToolOutput::err(&e));
+        }
+
+        let runner: &dyn SshRunner = self.runner.as_ref();
+        let target = match self
+            .read_redacted(
+                runner,
+                &p.service,
+                p.node.as_deref(),
+                &selector,
+                &p.read_sha256,
+            )
+            .await
+        {
+            Ok(t) => t,
+            Err(e) => return Json(ToolOutput::err(&e)),
+        };
+        let RedactedTarget {
+            inv,
+            resolved,
+            content,
+            analysis,
+            spec,
+        } = target;
+        let Some(template) = spec.reference.as_deref() else {
+            return Json(ToolOutput::err(&HlError::InvalidInput {
+                message: format!(
+                    "{} has no reference template configured (fs_rules.redact[].reference); \
+                     a secret cannot be externalized from it",
+                    resolved.path
+                ),
+            }));
+        };
+        let value = match masked_node(&analysis, &key_path) {
+            Ok(n) => SecretValue::new(n.node.value.clone()),
+            Err(e) => return Json(ToolOutput::err(&e)),
+        };
+
+        // The rewritten config is computed before anything is written, so a
+        // reference that cannot be placed never leaves an orphan secret.
+        let reference = template.replace(redact::REFERENCE_PLACEHOLDER, &p.secret_name);
+        let after = match redact::replace_with_reference(&content, &analysis, &key_path, &reference)
+        {
+            Ok(a) => a,
+            Err(e) => return Json(ToolOutput::err(&e)),
+        };
+        let Some(entry) = inv.get(&resolved.node) else {
+            return Json(ToolOutput::err(&HlError::UnknownNode {
+                node: resolved.node.clone(),
+            }));
+        };
+
+        // Secret first, then the config that points at it: a failed config
+        // write leaves an unreferenced secret file, which is harmless; the
+        // other order would leave a reference to nothing.
+        let secret = match secret_create(
+            runner,
+            &inv,
+            &self.cfg,
+            &p.service,
+            p.node.as_deref(),
+            &p.secret_name,
+            &value,
+        )
+        .await
+        {
+            Ok(s) => s,
+            Err(e) => return Json(ToolOutput::err(&e)),
+        };
+        drop(value);
+        let secret_changelog = self
+            .log_file_change(
+                "file.externalize_secret",
+                &secret.node,
+                &secret.path,
+                &p.reason,
+            )
+            .await;
+
+        let Json(ToolOutput(mut out)) = self
+            .write_validated(
+                runner,
+                entry,
+                &resolved,
+                &content,
+                &after,
+                None,
+                None,
+                None,
+                p.reason,
+                "file.externalize_secret",
+            )
+            .await;
+        if out.get("error").is_some() {
+            out["secret_written"] = json!(secret.path);
+            out["message"] = json!(format!(
+                "{} (the secret was already written to {}, which nothing references yet)",
+                out["message"].as_str().unwrap_or("config write failed"),
+                secret.path
+            ));
+        } else {
+            out["secret"] = json!({
+                "name": secret.name,
+                "path": secret.path,
+                "changelog": secret_changelog,
+            });
+            out["reference"] = json!(reference);
+        }
+        Json(ToolOutput(out))
+    }
+
+    #[tool(
+        name = "homelab_file_set_secret",
+        description = "Replace a masked secret value inside a redacted config file with a value \
+                       from a 1Password reference (op://vault/item/field), optionally hashed \
+                       (transform=argon2id). The value is never returned; the diff is masked. \
+                       Only for files whose redact rule allows inline secrets. Requires the \
+                       sha256 from your last read.",
+        meta = requires_user_interaction()
+    )]
+    async fn homelab_file_set_secret(
+        &self,
+        Parameters(p): Parameters<FileSetSecretParams>,
+    ) -> Json<ToolOutput> {
+        if let Err(e) =
+            self.enforce_policy("file.set_secret", Some(&p.service), p.reason.as_deref())
+        {
+            return Json(ToolOutput::err(&e));
+        }
+        let selector = match file_selector(p.path, p.target) {
+            Ok(s) => s,
+            Err(e) => return Json(ToolOutput::err(&e)),
+        };
+        let key_path = match redact::parse_path(&p.key_path) {
+            Ok(k) => k,
+            Err(e) => return Json(ToolOutput::err(&e)),
+        };
+        let op_ref = match OpRef::parse(&p.op_ref) {
+            Ok(r) => r,
+            Err(e) => return Json(ToolOutput::err(&e)),
+        };
+        let transform = secret_transform(p.transform);
+        let Some(resolver) = self.resolver.as_ref() else {
+            return Json(ToolOutput::err(&HlError::SecretBackendUnavailable {
+                message: "no 1Password service-account token is configured on this server"
+                    .to_string(),
+            }));
+        };
+
+        let runner: &dyn SshRunner = self.runner.as_ref();
+        let RedactedTarget {
+            inv,
+            resolved,
+            content,
+            analysis,
+            spec,
+        } = match self
+            .read_redacted(
+                runner,
+                &p.service,
+                p.node.as_deref(),
+                &selector,
+                &p.read_sha256,
+            )
+            .await
+        {
+            Ok(t) => t,
+            Err(e) => return Json(ToolOutput::err(&e)),
+        };
+        if spec.inline_secrets == InlineSecrets::Deny {
+            return Json(ToolOutput::err(&HlError::Denied {
+                message: format!(
+                    "{} does not accept inline secrets; store the value with \
+                     homelab_secret_set and reference it from the file (or move the current \
+                     value out with homelab_file_externalize_secret)",
+                    resolved.path
+                ),
+            }));
+        }
+        // Checked before the fetch, so an approval is never spent on a
+        // write that was going to fail anyway.
+        if let Err(e) = masked_node(&analysis, &key_path) {
+            return Json(ToolOutput::err(&e));
+        }
+        let Some(entry) = inv.get(&resolved.node) else {
+            return Json(ToolOutput::err(&HlError::UnknownNode {
+                node: resolved.node.clone(),
+            }));
+        };
+
+        let value = match resolver
+            .fetch(&op_ref)
+            .await
+            .and_then(|v| transform.apply(v))
+        {
+            Ok(v) => v,
+            Err(e) => return Json(ToolOutput::err(&e)),
+        };
+        // The new content carries the value, so it is held as one too.
+        let after = match redact::splice(&content, &analysis, &key_path, value.expose()) {
+            Ok(a) => SecretValue::new(a),
+            Err(e) => return Json(ToolOutput::err(&e)),
+        };
+        drop(value);
+        // The new value must still be served masked: a value that no longer
+        // looks like a secret under its key would appear in the diff and in
+        // every later read.
+        let still_masked = redact::analyze(&resolved.path, after.expose(), &spec)
+            .ok()
+            .and_then(|a| redact::find(&a, &key_path).map(|n| n.class == Class::Masked))
+            .unwrap_or(false);
+        if !still_masked {
+            return Json(ToolOutput::err(&HlError::Denied {
+                message: format!(
+                    "the new value at {} would not be masked, so it would be shown in the clear; \
+                     refusing to write it (add the key to the redact rule's mask_keys or \
+                     mask_paths)",
+                    redact::format_path(&key_path)
+                ),
+            }));
+        }
+
+        self.write_validated(
+            runner,
+            entry,
+            &resolved,
+            &content,
+            after.expose(),
+            None,
+            None,
+            None,
+            p.reason,
+            "file.set_secret",
+        )
+        .await
     }
 
     #[tool(
@@ -2532,6 +3048,10 @@ async fn main() -> anyhow::Result<()> {
 
     // Load config.
     let cfg = Config::from_env().context("failed to load configuration from environment")?;
+    // Draw the redacted-file token key now: a server that cannot must not
+    // start, rather than fail its first redacted read.
+    hlctrl_core::files::redact::token::init_token_key()
+        .context("failed to initialise the redacted-file token key")?;
 
     // §9 bind behavior: token set → bind 0.0.0.0 + enforce auth;
     //                   token unset → bind loopback only + warn.
@@ -4825,8 +5345,10 @@ nodes:
 
     // ---- approval flags ---------------------------------------------------------
 
-    /// Exactly the destructive operations (`compose down`, `secret set`) carry
-    /// `requiresUserInteraction`, and they really reach `tools/list`.
+    /// Exactly the destructive and secret-writing operations (`compose down`,
+    /// `secret set`, and the two tools that write a secret into or out of a
+    /// redacted file) carry `requiresUserInteraction`, and they really reach
+    /// `tools/list`.
     ///
     /// This is the whole human-in-the-loop control: there is no
     /// server-side gate behind it. A refactor that drops the `meta` attribute
@@ -4847,11 +5369,15 @@ nodes:
             .map(|t| t.name.to_string())
             .collect();
 
-        let expected: std::collections::BTreeSet<String> =
-            ["homelab_compose_down", "homelab_secret_set"]
-                .iter()
-                .map(|s| s.to_string())
-                .collect();
+        let expected: std::collections::BTreeSet<String> = [
+            "homelab_compose_down",
+            "homelab_secret_set",
+            "homelab_file_externalize_secret",
+            "homelab_file_set_secret",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
 
         assert_eq!(flagged, expected, "approval flags drifted");
     }
@@ -4895,6 +5421,7 @@ nodes:
                 node: Some("charlie".to_string()),
                 name: "db-password".to_string(),
                 op_ref: "op://vault/item/field".to_string(),
+                transform: None,
                 owner: None,
                 group: None,
                 reason: None,
@@ -4928,6 +5455,7 @@ nodes:
                 node: Some("charlie".to_string()),
                 name: "db-password".to_string(),
                 op_ref: "not-a-ref".to_string(),
+                transform: None,
                 owner: None,
                 group: None,
                 reason: None,
@@ -5089,5 +5617,680 @@ nodes:
             2,
             "two distinct locations must yield two targets; got: {targets:?}"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // Redacted files: every tool result is serialized whole and searched for
+    // the fixtures' `CANARY` marker, which every secret value carries.
+    // -----------------------------------------------------------------------
+
+    mod redacted_files {
+        use super::*;
+        use hlctrl_core::error::SshError;
+        use hlctrl_core::remote_cmd::RemoteCmd;
+        use std::sync::Mutex;
+
+        const AUTHELIA: &str = include_str!("../../hlctrl-core/tests/fixtures/redact/authelia.yml");
+        const AUTHELIA_MASKED: &str =
+            include_str!("../../hlctrl-core/tests/fixtures/redact/authelia.masked.yml");
+        const SEERR: &str = include_str!("../../hlctrl-core/tests/fixtures/redact/seerr.json");
+
+        const DIR: &str = "/fast/docker/data/myapp";
+        const YML: &str = "/fast/docker/data/myapp/config/configuration.yml";
+        const JSON_PATH: &str = "/fast/docker/data/myapp/settings.json";
+
+        /// Answers each command by its shape rather than by call order, so a
+        /// full write (resolve, read, lock, write, release) can be driven
+        /// without scripting every round trip. Records every command and
+        /// every stdin payload.
+        struct ScriptedRunner {
+            path: String,
+            content: String,
+            secret_exists: bool,
+            calls: Mutex<Vec<String>>,
+            stdin_calls: Mutex<Vec<(String, Vec<u8>)>>,
+        }
+
+        impl ScriptedRunner {
+            fn new(path: &str, content: &str) -> Self {
+                Self {
+                    path: path.to_string(),
+                    content: content.to_string(),
+                    secret_exists: false,
+                    calls: Mutex::new(Vec::new()),
+                    stdin_calls: Mutex::new(Vec::new()),
+                }
+            }
+
+            /// Content written with `cat > <path>`, by path suffix.
+            fn written(&self, suffix: &str) -> Vec<Vec<u8>> {
+                self.stdin_calls
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|(cmd, _)| cmd.contains("cat >") && cmd.contains(suffix))
+                    .map(|(_, bytes)| bytes.clone())
+                    .collect()
+            }
+
+            fn any_file_write(&self) -> bool {
+                self.stdin_calls
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(cmd, _)| cmd.contains("cat >"))
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl SshRunner for ScriptedRunner {
+            async fn run_remote(
+                &self,
+                _host: &str,
+                _user: &str,
+                command: &RemoteCmd,
+            ) -> Result<SshOutput, SshError> {
+                let s = command.to_command_string();
+                self.calls.lock().unwrap().push(s.clone());
+                let name = self.path.rsplit('/').next().unwrap();
+                let out = if s.starts_with("docker ps") {
+                    myapp_ps_row(&format!("{DIR}/compose.yaml"), DIR)
+                } else if s.contains("realpath -e") {
+                    if let Some(i) = s.find("/secrets/") {
+                        let secret: String =
+                            s[i + 9..].chars().take_while(|c| *c != '\'').collect();
+                        let flag = if self.secret_exists { 1 } else { 0 };
+                        format!("{flag} {DIR}/secrets/{secret}")
+                    } else if s.contains(name) {
+                        format!("1 {}", self.path)
+                    } else {
+                        format!("1 {DIR}")
+                    }
+                } else if s.starts_with("stat --printf") {
+                    format!("{}\tadmin\tdocker\t0644", self.content.len())
+                } else if s.starts_with("head -c") {
+                    self.content.clone()
+                } else if s.starts_with("stat -c") {
+                    "directory|4096|1700000000|app|app|700".to_string()
+                } else {
+                    String::new()
+                };
+                Ok(SshOutput::ok(&out))
+            }
+
+            async fn run_remote_with_stdin(
+                &self,
+                _host: &str,
+                _user: &str,
+                command: &RemoteCmd,
+                stdin: &[u8],
+            ) -> Result<SshOutput, SshError> {
+                self.stdin_calls
+                    .lock()
+                    .unwrap()
+                    .push((command.to_command_string(), stdin.to_vec()));
+                Ok(SshOutput::ok(""))
+            }
+        }
+
+        /// A node with no snapshot backend (so a write needs no ZFS round
+        /// trips) whose two config files are redacted.
+        fn inventory(dir: &std::path::Path, inline: &str, reference: bool) {
+            let reference = if reference {
+                "\n          reference: '{{ secret \"/run/secrets/{name}\" }}'"
+            } else {
+                ""
+            };
+            write_inventory(
+                dir,
+                &format!(
+                    "nodes:\n  charlie:\n    ssh_host: charlie-host\n    ssh_user: admin\n    \
+                     docker_root: /fast/docker/data\n    zfs: false\n    enabled: true\n    \
+                     fs_rules:\n      allow_paths: [/fast/docker/data]\n      redact:\n        \
+                     - path: {YML}\n          inline_secrets: {inline}{reference}\n        \
+                     - path: {JSON_PATH}\n          inline_secrets: {inline}{reference}\n"
+                ),
+            );
+        }
+
+        fn server(
+            dir: &std::path::Path,
+            runner: Arc<ScriptedRunner>,
+            op_value: Option<&str>,
+        ) -> HomelabServer {
+            let mut s = test_server(dir, runner);
+            if let Some(v) = op_value {
+                use std::os::unix::fs::PermissionsExt;
+                let op = dir.join("fake-op");
+                std::fs::write(&op, format!("#!/bin/sh\nprintf '%s' '{v}'\n")).unwrap();
+                std::fs::set_permissions(&op, std::fs::Permissions::from_mode(0o755)).unwrap();
+                s.resolver = Some(Arc::new(
+                    OpResolver::new("test-token".to_string()).with_program(op),
+                ));
+            }
+            s
+        }
+
+        fn assert_no_canary(out: &ToolOutput) {
+            let s = serde_json::to_string(&out.0).unwrap();
+            assert!(!s.contains("CANARY"), "tool output leaks a value: {s}");
+        }
+
+        /// The read token of a redacted file: the opaque per-process
+        /// freshness token, never the content hash.
+        fn sha(path: &str, s: &str) -> String {
+            hlctrl_core::files::redact::token::freshness_token(path, s).unwrap()
+        }
+
+        fn read_params(block: Option<&str>) -> FileReadParams {
+            FileReadParams {
+                service: "myapp".into(),
+                node: Some("charlie".into()),
+                path: Some("config/configuration.yml".into()),
+                target: None,
+                service_block: None,
+                network: None,
+                volume: None,
+                block: block.map(str::to_string),
+                lines: None,
+            }
+        }
+
+        fn edit_params(edits: &[(&str, &str)]) -> FileEditParams {
+            FileEditParams {
+                service: "myapp".into(),
+                node: Some("charlie".into()),
+                path: Some("config/configuration.yml".into()),
+                target: None,
+                edits: edits
+                    .iter()
+                    .map(|(o, n)| EditParam {
+                        old: o.to_string(),
+                        new: n.to_string(),
+                    })
+                    .collect(),
+                read_sha256: sha(YML, AUTHELIA),
+                reason: None,
+            }
+        }
+
+        fn externalize_params(key_path: &str, name: &str) -> FileExternalizeSecretParams {
+            FileExternalizeSecretParams {
+                service: "myapp".into(),
+                node: Some("charlie".into()),
+                path: Some("config/configuration.yml".into()),
+                target: None,
+                key_path: key_path.into(),
+                secret_name: name.into(),
+                read_sha256: sha(YML, AUTHELIA),
+                reason: None,
+            }
+        }
+
+        // ---- homelab_file_read ------------------------------------------
+
+        #[tokio::test]
+        async fn read_serves_the_masked_text_with_an_opaque_token_and_masked_size() {
+            let dir = tempfile::tempdir().unwrap();
+            inventory(dir.path(), "deny", true);
+            let runner = Arc::new(ScriptedRunner::new(YML, AUTHELIA));
+            let s = server(dir.path(), runner, None);
+
+            let Json(out) = s.homelab_file_read(Parameters(read_params(None))).await;
+            assert!(out.0.get("error").is_none(), "{:?}", out.0);
+            assert_no_canary(&out);
+            assert_eq!(out.0["content"], AUTHELIA_MASKED);
+            // Neither the real hash nor the real size: both test a guess.
+            assert_eq!(out.0["sha256"], sha(YML, AUTHELIA));
+            assert_ne!(
+                out.0["sha256"],
+                hlctrl_core::files::model::content_hash(AUTHELIA)
+            );
+            assert_eq!(out.0["size"], AUTHELIA_MASKED.len());
+        }
+
+        /// The plain SHA-256 of the real file — what a guesser would compute —
+        /// is not accepted, and the refusal carries only tokens.
+        #[tokio::test]
+        async fn an_edit_presenting_the_real_hash_is_stale() {
+            let dir = tempfile::tempdir().unwrap();
+            inventory(dir.path(), "allow", true);
+            let runner = Arc::new(ScriptedRunner::new(YML, AUTHELIA));
+            let s = server(dir.path(), runner.clone(), None);
+            let real = hlctrl_core::files::model::content_hash(AUTHELIA);
+            let mut p = edit_params(&[("level: info", "level: debug")]);
+            p.read_sha256 = real.clone();
+            let Json(out) = s.homelab_file_edit(Parameters(p)).await;
+            assert_eq!(out.0["error"], "stale_read", "{:?}", out.0);
+            assert_eq!(out.0["actual"], sha(YML, AUTHELIA));
+            assert_ne!(out.0["actual"], real);
+            assert!(!runner.any_file_write());
+        }
+
+        #[tokio::test]
+        async fn a_narrowed_read_is_cut_from_the_masked_text() {
+            let dir = tempfile::tempdir().unwrap();
+            inventory(dir.path(), "deny", true);
+            let runner = Arc::new(ScriptedRunner::new(YML, AUTHELIA));
+            let s = server(dir.path(), runner, None);
+
+            let Json(out) = s
+                .homelab_file_read(Parameters(read_params(Some("session"))))
+                .await;
+            assert!(out.0.get("error").is_none(), "{:?}", out.0);
+            assert_no_canary(&out);
+            assert!(
+                out.0["content"].as_str().unwrap().contains("<redacted>"),
+                "{:?}",
+                out.0
+            );
+        }
+
+        #[tokio::test]
+        async fn a_file_that_cannot_be_masked_is_refused_not_served() {
+            let dir = tempfile::tempdir().unwrap();
+            inventory(dir.path(), "deny", true);
+            let broken = "a: 1\na: CANARY-dup-key-value-xx\n";
+            let runner = Arc::new(ScriptedRunner::new(YML, broken));
+            let s = server(dir.path(), runner, None);
+
+            let Json(out) = s.homelab_file_read(Parameters(read_params(None))).await;
+            assert_eq!(out.0["error"], "denied", "{:?}", out.0);
+            assert_no_canary(&out);
+        }
+
+        // ---- homelab_file_edit ------------------------------------------
+
+        #[tokio::test]
+        async fn an_edit_elsewhere_is_written_and_its_diff_is_masked() {
+            let dir = tempfile::tempdir().unwrap();
+            inventory(dir.path(), "deny", true);
+            let runner = Arc::new(ScriptedRunner::new(YML, AUTHELIA));
+            let s = server(dir.path(), runner.clone(), None);
+
+            let Json(out) = s
+                .homelab_file_edit(Parameters(edit_params(&[(
+                    "  secret: <redacted>\n  cookies:\n    - domain: example.test",
+                    "  secret: <redacted>\n  cookies:\n    - domain: example.org",
+                )])))
+                .await;
+            // `new` carries the token, so that is refused; the same edit
+            // without the token in either side goes through.
+            assert_eq!(out.0["error"], "invalid_input", "{:?}", out.0);
+
+            let Json(out) = s
+                .homelab_file_edit(Parameters(edit_params(&[(
+                    "    - domain: example.test",
+                    "    - domain: example.org",
+                )])))
+                .await;
+            assert!(out.0.get("error").is_none(), "{:?}", out.0);
+            assert_no_canary(&out);
+            let diff = out.0["diff"].as_str().expect("diff is a string");
+            assert!(diff.contains("+    - domain: example.org"), "{diff}");
+
+            let written = runner.written("configuration.yml");
+            assert_eq!(written.len(), 1);
+            let written = String::from_utf8(written[0].clone()).unwrap();
+            assert_eq!(
+                written,
+                AUTHELIA.replacen("domain: example.test", "domain: example.org", 1)
+            );
+            // The write reports the token and masked size a read would.
+            assert_eq!(out.0["sha256"], sha(YML, &written));
+            assert_ne!(
+                out.0["sha256"],
+                hlctrl_core::files::model::content_hash(&written)
+            );
+            let masked = AUTHELIA_MASKED.replacen("domain: example.test", "domain: example.org", 1);
+            assert_eq!(out.0["size"], masked.len());
+        }
+
+        #[tokio::test]
+        async fn an_edit_touching_a_secret_is_refused_without_a_write() {
+            let dir = tempfile::tempdir().unwrap();
+            inventory(dir.path(), "allow", true);
+            let runner = Arc::new(ScriptedRunner::new(YML, AUTHELIA));
+            let s = server(dir.path(), runner.clone(), None);
+
+            let Json(out) = s
+                .homelab_file_edit(Parameters(edit_params(&[(
+                    "\n  secret: <redacted>",
+                    "\n  secret: guess",
+                )])))
+                .await;
+            assert_eq!(out.0["error"], "denied", "{:?}", out.0);
+            assert!(
+                out.0["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("session.secret"),
+                "{:?}",
+                out.0
+            );
+            assert_no_canary(&out);
+            assert!(!runner.any_file_write());
+        }
+
+        #[tokio::test]
+        async fn an_edit_writing_the_redaction_token_is_refused() {
+            let dir = tempfile::tempdir().unwrap();
+            inventory(dir.path(), "allow", true);
+            let runner = Arc::new(ScriptedRunner::new(YML, AUTHELIA));
+            let s = server(dir.path(), runner.clone(), None);
+
+            let Json(out) = s
+                .homelab_file_edit(Parameters(edit_params(&[(
+                    "level: info",
+                    "level: <redacted>",
+                )])))
+                .await;
+            assert_eq!(out.0["error"], "invalid_input", "{:?}", out.0);
+            assert_no_canary(&out);
+            assert!(!runner.any_file_write());
+        }
+
+        #[tokio::test]
+        async fn deny_refuses_a_new_inline_secret_and_accepts_a_reference() {
+            let dir = tempfile::tempdir().unwrap();
+            inventory(dir.path(), "deny", true);
+            let runner = Arc::new(ScriptedRunner::new(YML, AUTHELIA));
+            let s = server(dir.path(), runner.clone(), None);
+
+            let Json(out) = s
+                .homelab_file_edit(Parameters(edit_params(&[(
+                    "log:\n  level: info",
+                    "log:\n  level: info\n  api_token: CANARY-inline-new-Qw7",
+                )])))
+                .await;
+            assert_eq!(out.0["error"], "denied", "{:?}", out.0);
+            assert!(
+                out.0["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("homelab_secret_set"),
+                "{:?}",
+                out.0
+            );
+            assert_no_canary(&out);
+            assert!(!runner.any_file_write());
+
+            let Json(out) = s
+                .homelab_file_edit(Parameters(edit_params(&[(
+                    "log:\n  level: info",
+                    "log:\n  level: info\n  api_token: '{{ secret \"/run/secrets/tok\" }}'",
+                )])))
+                .await;
+            assert!(out.0.get("error").is_none(), "{:?}", out.0);
+            assert_no_canary(&out);
+            assert_eq!(runner.written("configuration.yml").len(), 1);
+        }
+
+        // ---- homelab_file_write -----------------------------------------
+
+        #[tokio::test]
+        async fn a_whole_file_write_is_refused() {
+            let dir = tempfile::tempdir().unwrap();
+            inventory(dir.path(), "allow", true);
+            let runner = Arc::new(ScriptedRunner::new(YML, AUTHELIA));
+            let s = server(dir.path(), runner.clone(), None);
+
+            let Json(out) = s
+                .homelab_file_write(Parameters(FileWriteParams {
+                    service: "myapp".into(),
+                    node: Some("charlie".into()),
+                    path: "config/configuration.yml".into(),
+                    content: "theme: dark\n".into(),
+                    read_sha256: Some(sha(YML, AUTHELIA)),
+                    owner: None,
+                    group: None,
+                    mode: None,
+                    reason: None,
+                }))
+                .await;
+            assert_eq!(out.0["error"], "denied", "{:?}", out.0);
+            assert!(
+                out.0["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("homelab_file_set_secret")
+            );
+            assert!(!runner.any_file_write());
+        }
+
+        // ---- homelab_file_externalize_secret ----------------------------
+
+        #[tokio::test]
+        async fn externalize_writes_the_value_to_a_secret_and_a_reference_to_the_file() {
+            let dir = tempfile::tempdir().unwrap();
+            inventory(dir.path(), "deny", true);
+            let runner = Arc::new(ScriptedRunner::new(YML, AUTHELIA));
+            let s = server(dir.path(), runner.clone(), None);
+
+            let Json(out) = s
+                .homelab_file_externalize_secret(Parameters(externalize_params(
+                    "session.secret",
+                    "session-secret",
+                )))
+                .await;
+            assert!(out.0.get("error").is_none(), "{:?}", out.0);
+            assert_no_canary(&out);
+            assert_eq!(
+                out.0["secret"]["path"],
+                format!("{DIR}/secrets/session-secret")
+            );
+            // The secret's size is its length: not reported.
+            assert!(out.0["secret"].get("size").is_none(), "{:?}", out.0);
+
+            let secret = runner.written("secrets/session-secret");
+            assert_eq!(secret, vec![b"CANARY-03-pl-Ss4k".to_vec()]);
+            // Created private from the first byte.
+            assert!(
+                runner
+                    .stdin_calls
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(cmd, _)| cmd.contains("umask 077") && cmd.contains("session-secret"))
+            );
+
+            let config = runner.written("configuration.yml");
+            assert_eq!(config.len(), 1);
+            let config = String::from_utf8(config[0].clone()).unwrap();
+            assert!(!config.contains("CANARY-03"), "{config}");
+            assert!(
+                config.contains("  secret: '{{ secret \"/run/secrets/session-secret\" }}'\n"),
+                "{config}"
+            );
+
+            // The secret was written before the file that references it.
+            let calls = runner.stdin_calls.lock().unwrap();
+            let secret_at = calls
+                .iter()
+                .position(|(c, _)| c.contains("cat >") && c.contains("session-secret"))
+                .unwrap();
+            let config_at = calls
+                .iter()
+                .position(|(c, _)| c.contains("cat >") && c.contains("configuration.yml"))
+                .unwrap();
+            assert!(secret_at < config_at);
+        }
+
+        #[tokio::test]
+        async fn externalize_refuses_a_value_that_is_not_masked() {
+            let dir = tempfile::tempdir().unwrap();
+            inventory(dir.path(), "deny", true);
+            let runner = Arc::new(ScriptedRunner::new(YML, AUTHELIA));
+            let s = server(dir.path(), runner.clone(), None);
+
+            let Json(out) = s
+                .homelab_file_externalize_secret(Parameters(externalize_params(
+                    "log.level",
+                    "log-level",
+                )))
+                .await;
+            assert_eq!(out.0["error"], "invalid_input", "{:?}", out.0);
+            assert_no_canary(&out);
+            assert!(!runner.any_file_write());
+        }
+
+        #[tokio::test]
+        async fn externalize_refuses_without_a_reference_template() {
+            let dir = tempfile::tempdir().unwrap();
+            inventory(dir.path(), "deny", false);
+            let runner = Arc::new(ScriptedRunner::new(YML, AUTHELIA));
+            let s = server(dir.path(), runner.clone(), None);
+
+            let Json(out) = s
+                .homelab_file_externalize_secret(Parameters(externalize_params(
+                    "session.secret",
+                    "session-secret",
+                )))
+                .await;
+            assert_eq!(out.0["error"], "invalid_input", "{:?}", out.0);
+            assert!(
+                out.0["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("reference template")
+            );
+            assert_no_canary(&out);
+            assert!(!runner.any_file_write());
+        }
+
+        #[tokio::test]
+        async fn externalize_never_overwrites_an_existing_secret() {
+            let dir = tempfile::tempdir().unwrap();
+            inventory(dir.path(), "deny", true);
+            let mut runner = ScriptedRunner::new(YML, AUTHELIA);
+            runner.secret_exists = true;
+            let runner = Arc::new(runner);
+            let s = server(dir.path(), runner.clone(), None);
+
+            let Json(out) = s
+                .homelab_file_externalize_secret(Parameters(externalize_params(
+                    "session.secret",
+                    "session-secret",
+                )))
+                .await;
+            assert_eq!(out.0["error"], "invalid_input", "{:?}", out.0);
+            assert!(
+                out.0["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("already exists")
+            );
+            assert_no_canary(&out);
+            assert!(!runner.any_file_write());
+        }
+
+        #[tokio::test]
+        async fn externalize_refuses_a_name_that_would_bend_the_reference() {
+            let dir = tempfile::tempdir().unwrap();
+            let runner = Arc::new(ScriptedRunner::new(YML, AUTHELIA));
+            let s = server(dir.path(), runner.clone(), None);
+            for bad in ["a\"b", "a}}b", "a b", "../x"] {
+                let Json(out) = s
+                    .homelab_file_externalize_secret(Parameters(externalize_params(
+                        "session.secret",
+                        bad,
+                    )))
+                    .await;
+                assert_eq!(out.0["error"], "invalid_input", "{bad}: {:?}", out.0);
+            }
+            assert!(runner.calls.lock().unwrap().is_empty());
+        }
+
+        // ---- homelab_file_set_secret ------------------------------------
+
+        fn set_secret_params(path: &str, key_path: &str, sha256: String) -> FileSetSecretParams {
+            FileSetSecretParams {
+                service: "myapp".into(),
+                node: Some("charlie".into()),
+                path: Some(path.into()),
+                target: None,
+                key_path: key_path.into(),
+                op_ref: "op://vault/item/field".into(),
+                transform: None,
+                read_sha256: sha256,
+                reason: None,
+            }
+        }
+
+        #[tokio::test]
+        async fn set_secret_is_refused_where_inline_secrets_are_denied() {
+            let dir = tempfile::tempdir().unwrap();
+            inventory(dir.path(), "deny", true);
+            let runner = Arc::new(ScriptedRunner::new(YML, AUTHELIA));
+            let s = server(dir.path(), runner.clone(), Some("CANARY-op-Zq8"));
+
+            let Json(out) = s
+                .homelab_file_set_secret(Parameters(set_secret_params(
+                    "config/configuration.yml",
+                    "session.secret",
+                    sha(YML, AUTHELIA),
+                )))
+                .await;
+            assert_eq!(out.0["error"], "denied", "{:?}", out.0);
+            assert!(
+                out.0["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("homelab_secret_set")
+            );
+            assert_no_canary(&out);
+            assert!(!runner.any_file_write());
+        }
+
+        #[tokio::test]
+        async fn set_secret_splices_the_fetched_value_into_a_json_file() {
+            let dir = tempfile::tempdir().unwrap();
+            inventory(dir.path(), "allow", true);
+            let runner = Arc::new(ScriptedRunner::new(JSON_PATH, SEERR));
+            let s = server(dir.path(), runner.clone(), Some("CANARY-op-Zq8"));
+
+            let Json(out) = s
+                .homelab_file_set_secret(Parameters(set_secret_params(
+                    "settings.json",
+                    "main.apiKey",
+                    sha(JSON_PATH, SEERR),
+                )))
+                .await;
+            assert!(out.0.get("error").is_none(), "{:?}", out.0);
+            assert_no_canary(&out);
+
+            let written = runner.written("settings.json");
+            assert_eq!(written.len(), 1);
+            let written = String::from_utf8(written[0].clone()).unwrap();
+            assert_eq!(
+                written,
+                SEERR.replacen(
+                    "\"apiKey\": \"CANARY-51-main-api-key\"",
+                    "\"apiKey\": \"CANARY-op-Zq8\"",
+                    1
+                )
+            );
+            let parsed: Value = serde_json::from_str(&written).unwrap();
+            assert_eq!(parsed["main"]["apiKey"], "CANARY-op-Zq8");
+        }
+
+        #[tokio::test]
+        async fn set_secret_refuses_a_value_that_is_not_masked() {
+            let dir = tempfile::tempdir().unwrap();
+            inventory(dir.path(), "allow", true);
+            let runner = Arc::new(ScriptedRunner::new(JSON_PATH, SEERR));
+            let s = server(dir.path(), runner.clone(), Some("CANARY-op-Zq8"));
+
+            let Json(out) = s
+                .homelab_file_set_secret(Parameters(set_secret_params(
+                    "settings.json",
+                    "main.applicationTitle",
+                    sha(JSON_PATH, SEERR),
+                )))
+                .await;
+            assert_eq!(out.0["error"], "invalid_input", "{:?}", out.0);
+            assert_no_canary(&out);
+            assert!(!runner.any_file_write());
+        }
     }
 }

@@ -93,10 +93,17 @@ pub async fn list_dir(
             continue;
         }
 
+        // A redacted file's real length would let a caller test a guessed
+        // secret, so the size is withheld and the entry flagged.
+        let redacted = crate::fs::path::NormPath::parse(&raw.path)
+            .ok()
+            .is_some_and(|norm| resolved.guard.redaction_for(&norm).is_some());
+
         entries.push(FileMeta {
             path: raw.path,
             kind: raw.kind,
-            size: raw.size,
+            size: (!redacted).then_some(raw.size),
+            redacted,
             mtime: raw.mtime,
             owner: raw.owner,
             group: raw.group,
@@ -193,6 +200,7 @@ mod tests {
             exists: true,
             guard: guard(),
             docker_root: "/fast/docker/data".to_string(),
+            redaction: None,
         }
     }
 
@@ -258,7 +266,7 @@ mod tests {
         let compose = &result.entries[0];
         assert_eq!(compose.path, "/fast/docker/data/web/compose.yaml");
         assert_eq!(compose.kind, EntryKind::File);
-        assert_eq!(compose.size, 100);
+        assert_eq!(compose.size, Some(100));
         assert_eq!(compose.mtime, 1_700_000_000);
         assert_eq!(compose.owner, "deploy");
         assert_eq!(compose.group, "docker");
@@ -332,6 +340,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn snapshot_directories_and_their_contents_are_hidden() {
+        let entry =
+            |kind: &str, path: &str| row(kind, 1, "1700000000.0", "d", "d", "644", path, "");
+        let stdout = [
+            entry("d", "/fast/docker/data/web/.zfs"),
+            entry("f", "/fast/docker/data/web/.zfs/snapshot/s1/config.yml"),
+            entry("d", "/fast/docker/data/web/.snapshots"),
+            entry(
+                "f",
+                "/fast/docker/data/web/.snapshots/1/snapshot/config.yml",
+            ),
+            entry("f", "/fast/docker/data/web/config.yml"),
+        ]
+        .join("\n");
+        let mock = MockSshRunner::new(vec![Ok(SshOutput::ok(&stdout))]);
+        let r = resolved("/fast/docker/data/web");
+
+        let result = list_dir(&mock, &r, None).await.expect("list must succeed");
+
+        assert_eq!(result.hidden_count, 4);
+        assert_eq!(result.entries.len(), 1);
+        assert_eq!(result.entries[0].path, "/fast/docker/data/web/config.yml");
+    }
+
+    #[tokio::test]
     async fn secret_directory_entry_is_hidden() {
         let stdout = [
             row(
@@ -366,6 +399,56 @@ mod tests {
         assert_eq!(
             result.entries[0].path,
             "/fast/docker/data/web/compose.yaml"
+        );
+    }
+
+    #[tokio::test]
+    async fn redacted_entry_hides_size_and_is_flagged() {
+        let stdout = [
+            row(
+                "f",
+                1234,
+                "1700000000.0",
+                "deploy",
+                "docker",
+                "644",
+                "/fast/docker/data/web/app.env",
+                "",
+            ),
+            row(
+                "f",
+                56,
+                "1700000000.0",
+                "deploy",
+                "docker",
+                "644",
+                "/fast/docker/data/web/ok.yaml",
+                "",
+            ),
+        ]
+        .join("\n");
+        let mock = MockSshRunner::new(vec![Ok(SshOutput::ok(&stdout))]);
+        let mut r = resolved("/fast/docker/data/web");
+        let inv = crate::inventory::Inventory::from_str(
+            "nodes:\n    n:\n        ssh_host: h\n        ssh_user: u\n        docker_root: /fast/docker/data\n        zfs: false\n        enabled: true\n        fs_rules:\n            redact:\n                - path: /fast/docker/data/web/app.env\n",
+        )
+        .unwrap();
+        r.guard = inv.get("n").unwrap().path_guard().unwrap();
+
+        let result = list_dir(&mock, &r, None).await.expect("list must succeed");
+
+        assert_eq!(result.entries[0].size, None);
+        assert!(result.entries[0].redacted);
+        assert_eq!(result.entries[1].size, Some(56));
+        assert!(!result.entries[1].redacted);
+        let json = serde_json::to_value(&result.entries[0]).unwrap();
+        assert!(json["size"].is_null());
+        assert_eq!(json["redacted"], true);
+        assert!(
+            serde_json::to_value(&result.entries[1])
+                .unwrap()
+                .get("redacted")
+                .is_none()
         );
     }
 

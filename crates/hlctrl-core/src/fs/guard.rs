@@ -135,6 +135,7 @@ use std::borrow::Cow;
 use std::fmt;
 use std::sync::OnceLock;
 
+use crate::files::redact::RedactSpec;
 use crate::fs::error::FsError;
 use crate::fs::path::{DatasetName, NormPath, PathError};
 
@@ -1026,12 +1027,24 @@ impl CompiledRule {
 #[derive(Debug, Clone, Default)]
 pub struct PathGuard {
     rules: Vec<CompiledRule>,
+    /// `fs_rules.redact` entries in configuration order. Not part of
+    /// [`evaluate`](Self::evaluate): redaction changes what a permitted read
+    /// returns, never whether it is permitted.
+    redactions: Vec<(Pattern, RedactSpec)>,
 }
 
 impl PathGuard {
     /// A guard with no configuration: [`ALWAYS_BLOCKED`] and default-deny.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The redaction that applies to `path`, first configured match wins.
+    pub fn redaction_for(&self, path: &NormPath) -> Option<&RedactSpec> {
+        self.redactions
+            .iter()
+            .find(|(pattern, _)| pattern.matches(Target::Path(path), CaseFold::Insensitive))
+            .map(|(_, spec)| spec)
     }
 
     /// Start building a configured guard.
@@ -1195,6 +1208,7 @@ impl EnumerationFilter<'_> {
 #[derive(Debug, Clone, Default)]
 pub struct PathGuardBuilder {
     rules: Vec<CompiledRule>,
+    redactions: Vec<(Pattern, RedactSpec)>,
 }
 
 impl PathGuardBuilder {
@@ -1326,6 +1340,19 @@ impl PathGuardBuilder {
         Ok(self)
     }
 
+    /// Serve the files `pattern` names with secrets masked per `spec`.
+    ///
+    /// `pattern` is a path component-glob matched against the file **exactly**
+    /// — unlike a block it does not extend to a subtree, so redacting
+    /// `/a/config.yml` does not touch `/a/config.yml/x`; a directory of files
+    /// is written with `**`. Matching folds ASCII case: over-matching only
+    /// masks more.
+    pub fn redact(mut self, pattern: &str, spec: RedactSpec) -> Result<Self, PatternError> {
+        self.redactions
+            .push((Pattern::parse(Namespace::Path, pattern)?, spec));
+        Ok(self)
+    }
+
     /// Record one compiled rule. `source` is the entry **as the caller wrote
     /// it**, which is what the denial message quotes back.
     fn push(
@@ -1350,7 +1377,10 @@ impl PathGuardBuilder {
     /// [`PathGuard::evaluate`] reads it from the `const` table directly, so
     /// there is no copy for a later mutation to reach.
     pub fn build(self) -> PathGuard {
-        PathGuard { rules: self.rules }
+        PathGuard {
+            rules: self.rules,
+            redactions: self.redactions,
+        }
     }
 }
 
@@ -1388,6 +1418,62 @@ mod tests {
         !guard
             .evaluate(Target::Dataset(&dataset(s)), op)
             .is_allowed()
+    }
+
+    // -----------------------------------------------------------------------
+    // Redaction
+    // -----------------------------------------------------------------------
+
+    fn spec(reference: Option<&str>) -> RedactSpec {
+        RedactSpec {
+            mask_keys: vec![],
+            mask_paths: vec![],
+            unmask_keys: vec![],
+            unmask_paths: vec![],
+            inline_secrets: crate::inventory::InlineSecrets::Allow,
+            reference: reference.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn redaction_for_matches_exact_file_and_globs() {
+        let guard = PathGuard::builder()
+            .redact("/store/a/config.yml", spec(Some("exact {name}")))
+            .unwrap()
+            .redact("/store/b/**", spec(Some("glob {name}")))
+            .unwrap()
+            .build();
+        let hit = |p: &str| {
+            guard
+                .redaction_for(&path(p))
+                .map(|s| s.reference.clone().unwrap())
+        };
+        assert_eq!(hit("/store/a/config.yml").as_deref(), Some("exact {name}"));
+        assert_eq!(hit("/store/b/x/y.env").as_deref(), Some("glob {name}"));
+        assert_eq!(hit("/store/a/other.yml"), None);
+        // Exact-file semantics: no implicit subtree.
+        assert_eq!(hit("/store/a/config.yml/child"), None);
+        assert_eq!(hit("/store/c/config.yml"), None);
+    }
+
+    #[test]
+    fn redaction_for_first_match_wins_and_clone_keeps_it() {
+        let guard = PathGuard::builder()
+            .redact("/s/**", spec(Some("first {name}")))
+            .unwrap()
+            .redact("/s/a", spec(Some("second {name}")))
+            .unwrap()
+            .build()
+            .clone();
+        assert_eq!(
+            guard
+                .redaction_for(&path("/s/a"))
+                .unwrap()
+                .reference
+                .as_deref(),
+            Some("first {name}")
+        );
+        assert!(PathGuard::new().redaction_for(&path("/s/a")).is_none());
     }
 
     // -----------------------------------------------------------------------

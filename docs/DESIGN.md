@@ -302,7 +302,8 @@ prompt (§6.2):
   rather than an infra mutation. No approval flag: entries are append-only,
   git-tracked and revertible, so a bad one is corrected rather than gated.
 
-`homelab_compose_down` and `homelab_secret_set` are the only two tools that
+`homelab_compose_down`, `homelab_secret_set`, `homelab_file_externalize_secret`
+and `homelab_file_set_secret` are the only tools that
 carry `_meta["anthropic/requiresUserInteraction"]`; see §6.2.
 
 Full spec for both surfaces in [`TOOLS.md`](TOOLS.md).
@@ -359,8 +360,9 @@ write tool.
 
 ### 6.2 Approval — client-enforced
 
-Mutating tools carry no server-side approval gate. Instead, exactly two tools
-— `homelab_compose_down` and `homelab_secret_set` — set
+Mutating tools carry no server-side approval gate. Instead, exactly four tools
+— `homelab_compose_down`, `homelab_secret_set`, `homelab_file_externalize_secret`
+and `homelab_file_set_secret` — set
 `_meta["anthropic/requiresUserInteraction"]: true` in the `tools/list`
 response (`crates/hlctrl-mcp/src/main.rs`, `requires_user_interaction()`).
 `require_reason` (`policy.rs`, TOOLS.md §Configuration) is unaffected and
@@ -577,7 +579,7 @@ Scoped to `homelab-ctrl`. (Dev-host/transport decisions live in the `devbox` doc
 | Compose dispatch | SSH-first: `docker compose --progress json -f <remote> <op>` over `SshRunner` | docker contexts + path-equivalence bind mounts (extra container config; reimplements what the deployer already does) |
 | Compose concurrency | two-level semaphores (global + per-node), always acquired global-then-node | single global cap (starves small-node runs); per-node only (no global bound) |
 | Compose dep ordering | forward graph for `up`/`restart`, reverse for `down`, no gating for `pull`/`rm`/`rmi` | no ordering (breaks start order); uniform direction (wrong for teardown) |
-| Approval mechanism | client-enforced, via per-tool `_meta["anthropic/requiresUserInteraction"]` on `homelab_compose_down` and `homelab_secret_set` | server-enforced single-use TOTP (would close the reusable-code and offline-mint risks the flag cannot, but costs a per-call operator code; reserved for if an exec-shaped tool is introduced) |
+| Approval mechanism | client-enforced, via per-tool `_meta["anthropic/requiresUserInteraction"]` on `homelab_compose_down`, `homelab_secret_set`, `homelab_file_externalize_secret` and `homelab_file_set_secret` | server-enforced single-use TOTP (would close the reusable-code and offline-mint risks the flag cannot, but costs a per-call operator code; reserved for if an exec-shaped tool is introduced) |
 | Read hardening | none (verbs fixed, no passthrough) | read-only socket proxy (blocks required write verbs) |
 | MCP write surface | `homelab_compose` w/ bounded `operation` enum (`up`/`start`/`stop`/`restart`), `down` split into its own tool | one tool covering all five ops (Claude Code's permission rules match tool names only, so `down` and `restart` could not carry different approval treatments in one tool); per-verb tools for everything (bloat); generic docker/compose passthrough (unsafe) |
 | `require_reason` policy | per-op, config-file-overridable, 4-level precedence (`policy.rs`) | a single hardcoded gate (under-gates `down`, over-gates `restart`) |
