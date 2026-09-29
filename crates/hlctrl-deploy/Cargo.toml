@@ -1,6 +1,6 @@
 [package]
 name        = "hlctrl-deploy"
-version     = "0.2.0"
+version     = "0.2.1"
 edition     = "2024"
 build       = "build.rs"
 description = "SSH-based homelab deployer: git push, Docker ops, healthchecks, and deploy locking"
@@ -12,8 +12,8 @@ name = "hlctrl-deploy"
 path = "src/bin/hlctrl_deploy.rs"
 
 [dependencies]
-hlctrl-core    = { path = "../hlctrl-core",    version = "0.2.0", registry = "gitea" }
-hlctrl-compose = { path = "../hlctrl-compose", version = "0.2.0", registry = "gitea" }
+hlctrl-core    = { path = "../hlctrl-core",    version = "0.2.1", registry = "gitea" }
+hlctrl-compose = { path = "../hlctrl-compose", version = "0.2.1", registry = "gitea" }
 tokio         = { workspace = true }
 serde         = { workspace = true }
 serde_json    = { workspace = true }

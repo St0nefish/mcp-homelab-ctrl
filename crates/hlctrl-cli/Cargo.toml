@@ -1,6 +1,6 @@
 [package]
 name        = "hlctrl-cli"
-version     = "0.2.0"
+version     = "0.2.1"
 edition     = "2024"
 description = "homelab-ctrl CLI: unified command-line interface for homelab service management"
 license     = "MIT OR Apache-2.0"
@@ -11,9 +11,9 @@ name = "hlctrl"
 path = "src/main.rs"
 
 [dependencies]
-hlctrl-core    = { path = "../hlctrl-core",    version = "0.2.0", registry = "gitea" }
-hlctrl-compose = { path = "../hlctrl-compose", version = "0.2.0", registry = "gitea" }
-hlctrl-tui     = { path = "../hlctrl-tui",     version = "0.2.0", registry = "gitea" }
+hlctrl-core    = { path = "../hlctrl-core",    version = "0.2.1", registry = "gitea" }
+hlctrl-compose = { path = "../hlctrl-compose", version = "0.2.1", registry = "gitea" }
+hlctrl-tui     = { path = "../hlctrl-tui",     version = "0.2.1", registry = "gitea" }
 clap          = { workspace = true, features = ["derive"] }
 anyhow        = { workspace = true }
 tokio         = { workspace = true, features = ["full"] }
