@@ -19,9 +19,9 @@
 #   HOMELAB_MCP_OP_TIMEOUT_SECS Bound on one `op read` (default: 15)
 #   HL_DATA_WEBHOOK_SECRET      HMAC-SHA256 secret for Gitea push webhook (unset → webhook returns 503)
 #   HL_DATA_WEBHOOK_BRANCH      Branch that triggers git pull (default: master)
-#   HOMELAB_MCP_OAUTH_ISSUER            OAuth issuer, byte-exact incl. trailing slash (see below)
+#   HOMELAB_MCP_OAUTH_ISSUER            OAuth issuer, byte-exact as in the provider's discovery document
 #   HOMELAB_MCP_OAUTH_JWKS_URI          OAuth JWKS URI (optional; discovered from the issuer)
-#   HOMELAB_MCP_OAUTH_AUDIENCE          OAuth token audience = Authentik client ID (see below)
+#   HOMELAB_MCP_OAUTH_AUDIENCE          OAuth token audience = the provider's `aud` value (see below)
 #   HOMELAB_MCP_OAUTH_RESOURCE          OAuth protected-resource identifier (see below)
 #   HOMELAB_MCP_OAUTH_REQUIRED_SCOPE    Scope required on every request (optional; default
 #                                       mcp:read)
@@ -49,6 +49,12 @@
 # ignored. OAuth settings are read at startup (restart to
 # change). The JWKS loads in the background: the container starts when the
 # authorization server is down, and OAuth requests get 401 until the keys load.
+# AUDIENCE is the value the identity provider puts in a token's `aud`. For the
+# deployed Authelia client that is the resource URL (same as RESOURCE), via the
+# client's `audience` + `requested_audience_mode: implicit`; providers that stamp
+# the client_id into `aud` (e.g. Authentik, Keycloak) need AUDIENCE=client_id and a
+# dedicated client per server. With Authelia set HOMELAB_MCP_OAUTH_REQUIRE_AT_JWT=true
+# and give the client access_token_signed_response_alg: RS256.
 # Full semantics: docs/TOOLS.md's Configuration section.
 
 # --- Builder: compile workspace dependencies then source ---

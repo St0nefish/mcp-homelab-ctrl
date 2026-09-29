@@ -321,7 +321,7 @@ only when OAuth is configured, the RFC 9728
 derived from `HOMELAB_MCP_OAUTH_RESOURCE`'s path, e.g. `.../mcp` (a client fetches
 these to discover how to authenticate, so they cannot themselves require a
 credential). Everything else is gated: connect, all reads (§5.2), and every
-write (§5.3). The credential is an OAuth access token issued by Authentik and
+write (§5.3). The credential is an OAuth access token issued by the identity provider (Authelia) and
 sent as `Authorization: Bearer` (or, transitionally, the static token); the
 write surface additionally carries the client-enforced approval prompt of §6.2
 for two of its tools. Never per-call, never in the transcript.
@@ -329,21 +329,20 @@ for two of its tools. Never per-call, never in the transcript.
 **OAuth 2.1 is the primary mechanism; the static token is transitional.**
 When the `HOMELAB_MCP_OAUTH_*` variables are configured (see TOOLS.md's
 Configuration section for the full list and semantics), the server validates
-Authentik-issued access tokens as bearer credentials, using the
+provider-issued access tokens as bearer credentials, using the
 `oauth-resource-server` crate. The static token (`HOMELAB_MCP_TOKEN`, sent as
 `Authorization: Bearer` or `X-Homelab-Token`) remains accepted alongside it
 unless `HOMELAB_MCP_OAUTH_ACCEPT_STATIC_BEARER=false`. A request is admitted if **either** a valid OAuth
 token **or** the static token validates. The well-known metadata routes are
 served outside the auth layer. OAuth settings are read once at startup; the
-JWKS loads in the background, so the server starts when Authentik is down and
+JWKS loads in the background, so the server starts when the identity provider is down and
 OAuth requests are refused (401) until the keys have loaded. Design rationale
-and the Authentik-specific behaviour (client-id-as-audience, issuer
-byte-exactness) live in [`mcp-oauth-design.md`](mcp-oauth-design.md).
+and the provider-specific behaviour (which value the provider puts in `aud`,
+issuer byte-exactness, Authelia's client requirements) live in [`mcp-oauth-design.md`](mcp-oauth-design.md).
 
 **Break-glass.** The `hlctrl` CLI dispatches to nodes over SSH and never
-touches the MCP server, so it works when OAuth, Authentik or `hlctrl-mcp`
-itself is down. Authentik runs on alpha, the same host as `hlctrl-mcp`, so
-OAuth adds no cross-host failure mode: if alpha is down, both are down.
+touches the MCP server, so it works when OAuth, the identity provider or
+`hlctrl-mcp` itself is down.
 
 **Accepted residual risk.** Any client holds a token that can call every
 write tool.
@@ -355,8 +354,8 @@ write tool.
 - There is no per-tool scope enforcement, by decision: every client is issued a
   write-capable token, so the scopes would gate nothing.
 - Mitigations: a single operator, tailnet-only reachability, short-lived
-  access tokens (lifetime configured on the Authentik provider; not verified
-  here), and central revocation in Authentik.
+  access tokens (lifetime configured on the identity provider's client; not verified
+  here), and central revocation at the identity provider.
 
 ### 6.2 Approval — client-enforced
 

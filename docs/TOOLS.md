@@ -797,9 +797,9 @@ startup error. Values are trimmed.
 
 | variable | required | meaning |
 | --- | --- | --- |
-| `HOMELAB_MCP_OAUTH_ISSUER` | yes | Authorization server's issuer identifier. Compared byte-exactly against each token's `iss` claim — copy it from the AS's discovery document including any trailing slash. |
+| `HOMELAB_MCP_OAUTH_ISSUER` | yes | Authorization server's issuer identifier. Compared byte-exactly against each token's `iss` claim — copy it from the AS's discovery document including any trailing slash (Authelia's issuer has none). |
 | `HOMELAB_MCP_OAUTH_JWKS_URI` | no | Where to fetch the signing keys (JWKS). When unset, discovered from the issuer. |
-| `HOMELAB_MCP_OAUTH_AUDIENCE` | yes (or `AUDIENCES`) | The value each token's `aud` claim must contain. This is the OAuth **client ID**, not this server's own resource URL: Authentik does not implement RFC 8707 resource indicators and sets a token's audience to the client ID (goauthentik/authentik#14545, #22070). Each server therefore gets a dedicated Authentik provider, so one server's tokens are not valid at another. `aud` may be a string or an array; a match on any element is accepted. |
+| `HOMELAB_MCP_OAUTH_AUDIENCE` | yes (or `AUDIENCES`) | The value each token's `aud` claim must contain: whatever the identity provider actually stamps into `aud`. For the deployed Authelia client `mcp-hl-ctrl` that is the resource URL (`https://hl-ctrl.alpha.example.org/mcp`, the same value as `RESOURCE`), set through the client's `audience` list with `requested_audience_mode: implicit`. Providers that put the OAuth client ID in `aud` and ignore RFC 8707 resource indicators (e.g. Authentik, Keycloak) need `AUDIENCE` set to the client ID and a dedicated client per server, so one server's tokens are not valid at another. `aud` may be a string or an array; a match on any element is accepted. |
 | `HOMELAB_MCP_OAUTH_RESOURCE` | yes | This resource server's canonical identifier, published verbatim as `resource` in the RFC 9728 metadata and used to derive the metadata URL advertised in `WWW-Authenticate`. |
 | `HOMELAB_MCP_OAUTH_REQUIRED_SCOPE` | no | The scope every token must carry; gates every authenticated route (all routes except `/healthz`, `/webhook/gitea` and the RFC 9728 metadata). A valid token missing it is rejected (403, `insufficient_scope`). A required scope is always in force: when neither this nor `REQUIRED_SCOPES` is set the server uses `mcp:read`. Does **not** provide per-tool granularity, by decision (DESIGN.md §6.1). |
 | `HOMELAB_MCP_OAUTH_SCOPES_SUPPORTED` | no | Whitespace-separated. Declarative only: advertised in the metadata document's `scopes_supported` and the 401 challenge. Defaults to the required scope. If set without the required scope the server still starts but logs a warning, and clients requesting exactly the advertised scopes get 403 `insufficient_scope`. |
@@ -810,6 +810,14 @@ Further settings of the `oauth-resource-server` crate are read under the same
 prefix with the crate's defaults: `REQUIRED_SCOPES`, `ALGORITHMS`,
 `LEEWAY_SECS` (default 60, capped at 300), `SCOPE_CLAIMS`, `PRINCIPAL_CLAIMS`,
 `REQUIRE_AT_JWT`, `ALLOW_UNSCOPED_TOKENS`, `ALLOW_INSECURE_HTTP`.
+
+With Authelia, set `HOMELAB_MCP_OAUTH_REQUIRE_AT_JWT=true` (accept only
+`at+jwt` access tokens). The Authelia client must set
+`access_token_signed_response_alg: RS256` (otherwise its access tokens are
+opaque and refused), grant the required scope (`mcp:read` by default) and
+`offline_access` (refresh tokens). Authelia delivers scopes in the `scp` claim,
+which the crate's default `SCOPE_CLAIMS` reads. Provider detail:
+[`mcp-oauth-design.md`](mcp-oauth-design.md) §2.
 
 `ISSUER`, `RESOURCE` and `JWKS_URI` must be `https` unless the host is loopback
 or `HOMELAB_MCP_OAUTH_ALLOW_INSECURE_HTTP=true`.

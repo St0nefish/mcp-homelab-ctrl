@@ -1,23 +1,25 @@
-# MCP Authentication — OAuth via Authentik — Design
+# MCP Authentication — OAuth Resource Server — Design
 
-**Status:** The server validates Authentik tokens and serves RFC 9728
+**Status:** The server validates OAuth access tokens and serves RFC 9728
 metadata using the `oauth-resource-server` crate. OAuth is the primary
 mechanism and is on when the `HOMELAB_MCP_OAUTH_*` variables are set; the
 static bearer token of `DESIGN.md` §6.1 is accepted alongside it as a
-transitional mechanism. The Authentik provider `mcp-hlctrl` (pk 14) registers
-Claude Code's redirect (§4). Configuration reference: `TOOLS.md`,
-Configuration section. Everything below is decided unless marked **Open**.
-**Related:** KB `sysadmin/nodes/charlie/services/authentik/authentik-mcp-oauth-provider.md`,
-[`file-management-design.md`](file-management-design.md).
+transitional mechanism. The deployment's authorization server is Authelia, with
+the pre-registered public client `mcp-hl-ctrl` (§3). Configuration reference:
+`TOOLS.md`, Configuration section. Everything below is decided unless marked
+**Open**.
+**Related:** [`file-management-design.md`](file-management-design.md).
 
 ---
 
 ## 1. Model
 
-hlctrl-mcp is an **OAuth 2.1 resource server** and Authentik is the authorization
-server. Authentik owns login, MFA, consent, and token issuance and refresh;
-hlctrl-mcp only validates the tokens it receives, through the
-`oauth-resource-server` crate (also used by `mcp-md-wiki`).
+hlctrl-mcp is an **OAuth 2.1 resource server**; the identity provider is the
+authorization server. The provider owns login, MFA, consent, and token issuance
+and refresh; hlctrl-mcp only validates the tokens it receives, through the
+`oauth-resource-server` crate (also used by `mcp-md-wiki`). Any provider that
+issues JWT access tokens and publishes discovery metadata fits; provider
+differences are confined to configuration (§2, Audience).
 
 Approval of dangerous tools is client-enforced (`DESIGN.md` §6.2,
 `file-management-design.md` §7); the server mints and checks no one-time codes.
@@ -25,14 +27,31 @@ Break-glass and the accepted residual risk are in `DESIGN.md` §6.1.
 
 ## 2. Server
 
-- **Token validation:** offline against Authentik's JWKS (Authentik signs
-  RS256), loaded in the background and re-read hourly, so the server starts
-  when Authentik is down and refuses OAuth tokens (401) until the keys have
-  loaded; refetch on an unknown `kid` is throttled; `iss` compared
-  byte-for-byte, trailing slash included; `aud` equal to the Authentik client ID
-  (Authentik does not implement RFC 8707 resource indicators, so each server
-  has a dedicated provider); `exp` required; small clock-skew leeway (crate
-  default 60 s). A required scope is always enforced.
+- **Token validation:** offline against the provider's JWKS, loaded in the
+  background and re-read hourly, so the server starts when the provider is down
+  and refuses OAuth tokens (401) until the keys have loaded; refetch on an
+  unknown `kid` is throttled; `iss` compared byte-for-byte (copy it from the
+  provider's discovery document; Authelia's has no trailing slash); `aud` must
+  contain `HOMELAB_MCP_OAUTH_AUDIENCE`; `exp` required; small clock-skew leeway
+  (crate default 60 s). A required scope is always enforced.
+- **Audience.** `AUDIENCE` is whatever the provider actually puts in `aud`,
+  which differs by provider:
+  - *Resource-URL audience (deployed).* Authelia never puts the `client_id` in
+    `aud`; it holds only the client's configured `audience` values and ignores
+    the RFC 8707 `resource` parameter. The `mcp-hl-ctrl` client sets
+    `audience: [https://hl-ctrl.alpha.example.org/mcp]` with
+    `requested_audience_mode: implicit`, and the server sets `AUDIENCE` to that
+    same URL (equal to `RESOURCE`).
+  - *Client-ID audience.* Providers that stamp the `client_id` into `aud` and
+    ignore `resource` (e.g. Authentik, Keycloak) need `AUDIENCE=<client_id>`,
+    and therefore a dedicated client per server so one server's tokens are not
+    valid at another.
+- **Authelia requirements.** The client must set
+  `access_token_signed_response_alg: RS256`; without it access tokens are opaque
+  and refused. Scopes arrive in the `scp` claim, which the crate's default
+  `SCOPE_CLAIMS` reads. Set `HOMELAB_MCP_OAUTH_REQUIRE_AT_JWT=true` so only
+  `at+jwt` access tokens are accepted. The client must grant the required scope
+  (`mcp:read` by default) and `offline_access` for refresh tokens.
 - **Discovery:** RFC 9728 protected-resource metadata at
   `/.well-known/oauth-protected-resource` and a second path derived from the
   path of `HOMELAB_MCP_OAUTH_RESOURCE` (`/.well-known/oauth-protected-resource/mcp`
@@ -44,53 +63,52 @@ Break-glass and the accepted residual risk are in `DESIGN.md` §6.1.
 
 ## 3. Clients
 
-- **Claude Code** uses a client pre-registered in Authentik — a public client
-  with PKCE, no secret — and a fixed callback port. Registering a new client means
-  copying its client ID; clients are added rarely. Claude Code stores tokens in
-  the system keychain and refreshes them before expiry and on `401`. Client
-  configuration:
+- **Claude Code** uses a client pre-registered at the provider — a public client
+  with PKCE (S256), no secret — and a fixed callback port. Registering a new
+  client means copying its client ID; clients are added rarely. Claude Code
+  stores tokens in the system keychain and refreshes them before expiry and on
+  `401`. Client configuration:
 
   ```json
   "oauth": {
-    "clientId": "<authentik client id>",
+    "clientId": "<client id>",
     "callbackPort": <fixed port>,
-    "authServerMetadataUrl": "https://<authentik>/application/o/<slug>/.well-known/openid-configuration",
-    "scopes": "openid profile offline_access mcp:read mcp:write"
+    "authServerMetadataUrl": "https://<provider>/.well-known/openid-configuration",
+    "scopes": "openid offline_access mcp:read mcp:write"
   }
   ```
 
-  - `authServerMetadataUrl` is set explicitly: automatic discovery is not
-    confirmed to handle Authentik's per-provider issuer path.
-  - `offline_access` is requested explicitly; Authentik issues refresh tokens only
-    when the client asks for it and the provider maps the scope.
-  - The Authentik provider registers **both** `http://localhost:<port>/callback`
-    and `http://127.0.0.1:<port>/callback`, strict matching. The path is fixed at
+  - `authServerMetadataUrl` may be set explicitly to skip automatic discovery;
+    it is needed for providers whose issuer carries a per-application path.
+  - `offline_access` is requested explicitly; the provider issues refresh
+    tokens only when the client asks for it and is allowed the scope.
+  - The deployed client `mcp-hl-ctrl` (`public: true`,
+    `token_endpoint_auth_method: none`, `require_pkce: true`, grant types
+    `authorization_code` and `refresh_token`) registers
+    `http://127.0.0.1/callback` (Authelia matches any port on `127.0.0.1`) and
+    `http://localhost:41234/callback` (exact port). The path is fixed at
     `/callback`; the host has changed between Claude Code versions.
-  - Claude Code sends an RFC 8707 `resource` parameter; Authentik ignores it,
-    which is why `aud` is the client ID.
+  - Claude Code sends an RFC 8707 `resource` parameter. Authelia ignores it, so
+    the audience comes from the client's configured `audience`.
   - **Nothing deployment-specific is hardcoded in the `homelab` plugin** — the
-    agent-toolkit repository is public. The client ID, MCP URL, Authentik metadata
-    URL, and callback port live in a 1Password item. The plugin's setup skill reads
+    agent-toolkit repository is public. The client ID, MCP URL, metadata URL,
+    and callback port live in a 1Password item. The plugin's setup skill reads
     them through `secrets-agent` and registers the server at user scope with
     `claude mcp add --transport http --client-id … --callback-port …`.
-    Provisioning writes the client ID to that item when it creates the provider.
 - **claude.ai / Desktop / mobile** use a custom connector with the
-  `https://claude.ai/api/mcp/auth_callback` redirect.
-- **Provisioning** uses the Authentik tooling currently in
-  `homelab-admin/bin/` (`ak-mcp-provider.sh`, `ak-mcp-auth-flow.sh`,
-  `ak-mcp-verify.sh`), which moves into this repository.
+  `https://claude.ai/api/mcp/auth_callback` redirect. The `mcp-hl-ctrl` client
+  registers no such callback: the server is LAN-only and Anthropic's cloud
+  cannot reach it.
 
-## 4. Claude Code against Authentik — known behaviour and remaining checks
+## 4. Client registration and remaining checks
 
-**Dynamic client registration.** Authentik supports RFC 7591 from 2026.8.0
-(registration endpoint `/application/o/<slug>/register/`); a fix for Claude
-Code's registration requests specifically landed in goauthentik/authentik#24969.
-Each registration creates a new Authentik application and provider, there is no
-RFC 7592 update or delete, and Claude Code has been reported to re-register on
-every authentication (anthropics/claude-code#59460), orphaning the previous
-client. A pre-registered client avoids all of this — setting `clientId` skips
-registration entirely. Authentik does not advertise client ID metadata
-documents.
+**Dynamic client registration.** Authelia has no dynamic client registration,
+so clients are pre-registered in its configuration. Setting `clientId` in the
+Claude Code `oauth` block skips registration entirely. Providers that do
+support registration create a new client per registration, and Claude Code has
+been reported to re-register on every authentication
+(anthropics/claude-code#59460), orphaning the previous client; a
+pre-registered client avoids this.
 
 **To verify on the deployed versions before relying on it:**
 
@@ -105,8 +123,6 @@ documents.
   skill registers the server at user scope with
   `claude mcp add --transport http --client-id … --callback-port …` instead of
   bundling it.
-- The Authentik version running on alpha (DCR needs 2026.8.0 or later; only
-  relevant if registration is ever used).
 
 ## 5. Open decisions
 
