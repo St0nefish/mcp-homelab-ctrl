@@ -24,8 +24,7 @@ shell-based `homelab-admin` repo.
 - `crates/hlctrl-mcp` (bin `hlctrl-mcp`) — MCP server exposing homelab ops
   (inventory, discovery, deploys, changelog) to agents. See `docs/TOOLS.md`
   for the tool inventory (naming, auth tiers, error model).
-- `crates/hlctrl-deploy` (bin `hlctrl-deploy`) — deploy/lifecycle tooling; has
-  a `build.rs`.
+- `crates/hlctrl-deploy` (bin `hlctrl-deploy`) — deploy/lifecycle tooling.
 - `crates/hlctrl-test-harness` — shared integration-test harness used by the
   other crates' test suites.
 - `docker/deploy/`, `docker/mcp/` — Dockerfiles for the `hlctrl-deploy` and

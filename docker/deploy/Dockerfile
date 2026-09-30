@@ -76,31 +76,24 @@ RUN mkdir -p \
     echo 'pub fn _stub() {}' > crates/hlctrl-tui/src/lib.rs && \
     echo 'pub fn _stub() {}' > crates/hlctrl-test-harness/src/lib.rs
 
-# Also stub build.rs for hlctrl-deploy so the dep build doesn't fail trying to
-# run the real build script (which calls `git rev-parse`).
-RUN echo 'fn main() {}' > crates/hlctrl-deploy/build.rs
-
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,id=hlctrl-deploy-target,target=/build/target \
     cargo build --release -p hlctrl-deploy && \
-    rm -rf crates/*/src crates/hlctrl-deploy/build.rs
+    rm -rf crates/*/src
 
 # --- Real build ---
 COPY crates/ crates/
 
-# Inject the git SHA so build.rs can embed it in the binary. build.rs embeds it at
-# compile time, so it must precede the final cargo build; it sits after COPY so a
-# change that leaves crates/ untouched still reuses the COPY layer.
-ARG HLCTRL_DEPLOY_GIT_SHA=unknown
-ENV HLCTRL_DEPLOY_GIT_SHA=${HLCTRL_DEPLOY_GIT_SHA}
+# The commit SHA is a run-time env var only (set in the runtime stage; no build.rs, no
+# env!), so this stage must not declare it: an ARG here would put a per-commit value
+# ahead of the compile and rebuild hlctrl-deploy on every commit.
 
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,id=hlctrl-deploy-target,target=/build/target \
     touch crates/hlctrl-core/src/lib.rs \
           crates/hlctrl-compose/src/lib.rs \
           crates/hlctrl-deploy/src/lib.rs \
-          crates/hlctrl-deploy/src/bin/hlctrl_deploy.rs \
-          crates/hlctrl-deploy/build.rs && \
+          crates/hlctrl-deploy/src/bin/hlctrl_deploy.rs && \
     cargo build --release -p hlctrl-deploy && \
     cp target/release/hlctrl-deploy /usr/local/bin/hlctrl-deploy
 
@@ -146,8 +139,8 @@ COPY --from=builder /usr/local/bin/hlctrl-deploy /usr/local/bin/hlctrl-deploy
 
 WORKDIR /workspace
 
-# Re-expose the build-time SHA as a runtime env var so the binary can surface
-# it in version/status output without re-reading the binary.
+# The commit SHA is a run-time env var (from the build-arg), not compiled in, so a new
+# commit changes only this layer and the cargo build layer stays cached.
 ARG HLCTRL_DEPLOY_GIT_SHA=unknown
 ENV HLCTRL_DEPLOY_GIT_SHA=${HLCTRL_DEPLOY_GIT_SHA}
 

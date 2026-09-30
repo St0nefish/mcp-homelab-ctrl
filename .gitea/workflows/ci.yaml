@@ -1,6 +1,6 @@
 name: CI
 
-# Gating strategy (Pattern C — see KB dev/tools/repo-workflow-patterns.md):
+# Gating strategy (pr-manual-release — see KB dev/tools/repo-workflow-patterns.md):
 #   ci-pass = yaml-lint + actionlint + shellcheck + fmt + clippy + cargo test --workspace + integration
 #   compile-check (no VM), the Rust checks gated on source, .gitea/ and toolchain
 #   changes; plus an image build + smoke-test dry-run (nothing pushed) gated on

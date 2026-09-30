@@ -136,14 +136,10 @@ RUN mkdir -p \
     echo 'pub fn _stub() {}' > crates/hlctrl-tui/src/lib.rs && \
     echo 'pub fn _stub() {}' > crates/hlctrl-test-harness/src/lib.rs
 
-# Also stub build.rs for hlctrl-deploy so the dep build doesn't fail trying to
-# run the real build script (which calls `git rev-parse`).
-RUN echo 'fn main() {}' > crates/hlctrl-deploy/build.rs
-
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,id=hlctrl-mcp-target,target=/build/target \
     cargo build --release -p hlctrl-mcp && \
-    rm -rf crates/*/src crates/hlctrl-deploy/build.rs
+    rm -rf crates/*/src
 
 # --- Real build ---
 # hlctrl-mcp reads HLCTRL_MCP_GIT_SHA at run time only (std::env::var in main.rs; no
@@ -157,7 +153,6 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
           crates/hlctrl-compose/src/lib.rs \
           crates/hlctrl-deploy/src/lib.rs \
           crates/hlctrl-deploy/src/bin/hlctrl_deploy.rs \
-          crates/hlctrl-deploy/build.rs \
           crates/hlctrl-mcp/src/main.rs && \
     cargo build --release -p hlctrl-mcp && \
     cp target/release/hlctrl-mcp /usr/local/bin/hlctrl-mcp
