@@ -185,7 +185,7 @@ jobs:
       #
       # NOTE: Integration tests are NOT run in PR CI — they are all #[ignore]'d
       # and require a live VM (QEMU + SSH + Docker). The full VM-backed
-      # integration suite (all three crates) runs only in the release pipeline
+      # integration suite (five suites: deploy, mcp, compose, core, cli) runs only when a release is published
       # (release.yaml) on the charlie-backed runner.  This step only guarantees
       # the test binaries compile cleanly.
       - name: Compile all test targets (no VM — compile only)
