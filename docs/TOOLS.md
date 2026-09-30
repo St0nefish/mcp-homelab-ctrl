@@ -978,15 +978,16 @@ the status code. Any other method gets axum's 405. Body:
 
 ```json
 {"status": "ok"|"degraded",
- "version": "0.2.0",           // env!("CARGO_PKG_VERSION")
+ "version": "X.Y.Z",           // env!("CARGO_PKG_VERSION")
  "sha": "abc1234"|null,        // HLCTRL_MCP_GIT_SHA
  "checks": {"data_repo": "ok"|"missing"|"not_a_git_repo"|"unreadable",
             "secret_backend": "configured"|"absent"}}
 ```
 
-- **`sha`** is `HLCTRL_MCP_GIT_SHA`, set by `docker/mcp/Dockerfile` (release CI
-  passes the 7-char short SHA as a build-arg); unset, empty, and the
-  Dockerfile's `unknown` default all serialize as `null`.
+- **`sha`** is `HLCTRL_MCP_GIT_SHA`, read from the environment at startup. The
+  image's runtime stage sets it from a build-arg (`dev.yaml` passes the 7-char
+  short commit SHA); unset, empty, and the Dockerfile's `unknown` default all
+  serialize as `null`.
 - **`checks.data_repo`** is evaluated per request against `HL_DATA_REPO` — a
   filesystem stat only, no subprocess — as `missing` (not a directory),
   `not_a_git_repo` (no `.git`), `unreadable` (a stat failed for any reason
