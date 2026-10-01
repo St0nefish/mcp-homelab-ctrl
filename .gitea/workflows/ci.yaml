@@ -59,6 +59,10 @@ jobs:
           sys.exit(1 if failed else 0)
           " .gitea/workflows/*.yaml .gitea/workflows/*.yml
 
+      - name: Rust version only in rust-toolchain.toml
+        # Unconditional, like the other lint steps: it reads tracked files only.
+        run: .gitea/scripts/check-rust-pins.sh
+
       - name: Shellcheck CI scripts
         # Runs unconditionally, like the YAML lint: the scripts drive the dev
         # and release pipelines, which no PR exercises.
@@ -148,10 +152,17 @@ jobs:
             fi
           fi
 
+      - name: Read the Rust toolchain
+        id: rust
+        if: steps.changes.outputs.source == 'true'
+        shell: bash
+        run: echo "version=$(.gitea/scripts/rust-version.sh)" >> "$GITHUB_OUTPUT"
+
       - name: Install Rust toolchain
         if: steps.changes.outputs.source == 'true'
-        uses: dtolnay/rust-toolchain@1.98.0
+        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master, 2026-09-29
         with:
+          toolchain: ${{ steps.rust.outputs.version }}
           components: clippy, rustfmt
 
       - name: Cache cargo registry and build

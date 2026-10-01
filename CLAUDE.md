@@ -61,12 +61,17 @@ cargo test -p hlctrl-deploy --test integration -- --ignored --test-threads=1 --n
 
 ## Conventions
 
-- Rust edition 2024; toolchain pinned in `rust-toolchain.toml` (currently
-  1.98.0). Bumping it requires editing these in lockstep: that file,
-  the `dtolnay/rust-toolchain@<version>` refs in `.gitea/workflows/ci.yaml`,
-  `dev.yaml` and `release.yaml`, and the `FROM rust:<version>-alpine3.21`
-  lines in both Dockerfiles — see the comment block at the top of
-  `rust-toolchain.toml`.
+- Rust edition 2024; the toolchain version is written in exactly one place,
+  `channel` in `rust-toolchain.toml` (currently 1.98.0). Bumping it means
+  editing that line and nothing else: the workflows read it with
+  `.gitea/scripts/rust-version.sh` and pass it to `dtolnay/rust-toolchain`
+  (`toolchain:`), and `.gitea/scripts/build-image.sh` passes it to both
+  Dockerfiles as `--build-arg RUST_VERSION=` (the arg has no default, so a
+  build without it fails at `FROM`; the images' COPY lists exclude the file).
+  `.gitea/scripts/check-rust-pins.sh` runs in CI and fails on any other file
+  that hard-codes a Rust version, so never write one in a workflow,
+  Dockerfile or doc. To build an image by hand:
+  `docker build --build-arg RUST_VERSION="$(.gitea/scripts/rust-version.sh)" -f docker/mcp/Dockerfile .`
 - `rustfmt.toml` only pins `edition = "2024"`; otherwise default rustfmt
   style.
 - Commit messages follow Conventional Commits style: `type(scope): summary`

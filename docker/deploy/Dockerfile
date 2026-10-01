@@ -1,15 +1,18 @@
 # --- Builder: compile workspace dependencies then source ---
-# Rust version is pinned to match rust-toolchain.toml exactly, so the compiler
-# that ships these binaries is the same one CI validates against. It previously
-# read 1.88 while CI tested on 1.98 — ten minor versions apart, meaning nothing
-# verified what actually shipped. Update this together with rust-toolchain.toml
-# and the dtolnay/rust-toolchain refs in .gitea/workflows/.
-#
+# RUST_VERSION has no default on purpose: rust-toolchain.toml is the only place the
+# Rust version is written, so the compiler that ships these binaries is the one CI
+# validates against, and a build that does not pass it fails at FROM. The image
+# builds from an explicit COPY list that excludes rust-toolchain.toml, so the value
+# arrives as a build arg. CI passes it (.gitea/scripts/build-image.sh); locally:
+#   docker build --build-arg RUST_VERSION="$(.gitea/scripts/rust-version.sh)" \
+#     -f docker/deploy/Dockerfile .
+ARG RUST_VERSION
+
 # The alpine series is pinned to 3.21 to match the runtime stage below. The
 # builder must not use a newer Alpine than the runtime: the binary links musl
 # dynamically, so building against a newer musl than the runtime provides is an
 # ABI mismatch waiting to happen.
-FROM rust:1.98.0-alpine3.21 AS builder
+FROM rust:${RUST_VERSION}-alpine3.21 AS builder
 
 # `make` is required by tikv-jemalloc-sys, which builds jemalloc from C source
 # via an autotools makefile and panics with "failed to execute command: No such

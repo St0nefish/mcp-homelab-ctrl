@@ -31,7 +31,7 @@ chrono        = { workspace = true }
 # the axum auth middleware and the RFC 9728 metadata routes. `env` loads the
 # HOMELAB_MCP_OAUTH_* variables (with `_FILE` support). The default
 # `rustls-tls` feature (webpki roots) is kept for the JWKS/discovery fetches.
-oauth-resource-server = { version = "0.1", features = ["axum", "env"] }
+oauth-resource-server = { version = "0.2", features = ["axum", "env"] }
 
 [[test]]
 name = "integration"
@@ -44,7 +44,7 @@ async-trait = { workspace = true }
 # the auth tests. The feature list repeats the normal dependency's for
 # readability; under resolver 2, dev-dependency features never reach a normal
 # (non-test) build.
-oauth-resource-server = { version = "0.1", features = ["axum", "env", "testing"] }
+oauth-resource-server = { version = "0.2", features = ["axum", "env", "testing"] }
 reqwest    = { workspace = true, features = ["blocking"] }
 serde_json = { workspace = true }
 serial_test = "3"

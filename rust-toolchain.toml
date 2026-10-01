@@ -10,19 +10,15 @@
 # 1.98.0 is the version the last green run used (rustc 1.98.0, 88d9e12ae,
 # 2026-08-18).
 #
-# Bumping the toolchain means editing all three of these together:
-#   1. this file
-#   2. the `dtolnay/rust-toolchain@<version>` refs in .gitea/workflows/ci.yaml,
-#      .gitea/workflows/dev.yaml and .gitea/workflows/release.yaml
-#      (four steps)
-#   3. the `FROM rust:<version>-alpine3.21` builder stages in
-#      docker/deploy/Dockerfile and docker/mcp/Dockerfile
-#
-# (3) is a separate edit rather than automatic because those images build from
-# an explicit COPY list — Cargo.toml, Cargo.lock, crates/ — so this file never
-# enters their build context and cannot govern them implicitly. They are pinned
-# to the same version deliberately, so the compiler that ships the release
-# binaries is the one CI validated.
+# This file is the only place the Rust version is written. To bump the toolchain,
+# edit `channel` below and nothing else:
+#   - the workflows read it with .gitea/scripts/rust-version.sh and pass it to
+#     `dtolnay/rust-toolchain` as `toolchain:`
+#   - .gitea/scripts/build-image.sh passes it to the Dockerfiles as
+#     `--build-arg RUST_VERSION=`; the images build from an explicit COPY list that
+#     excludes this file, so it arrives as a build arg rather than by file
+#   - CI runs .gitea/scripts/check-rust-pins.sh, which fails on any other file that
+#     hard-codes a Rust version
 
 [toolchain]
 channel = "1.98.0"

@@ -23,11 +23,15 @@ sha_arg=${4:?$usage}
 short_sha=${5:?$usage}
 tag=${6:?$usage}
 
+rust_version=$("$(dirname "${BASH_SOURCE[0]}")/rust-version.sh")
+
 args=(
   --tag "${image}:${tag}"
+  --build-arg "RUST_VERSION=${rust_version}"
   --build-arg "${sha_arg}=${short_sha}"
   --file "${dockerfile}"
 )
+echo "building ${image}:${tag} with RUST_VERSION=${rust_version}"
 
 case "$mode" in
   push)
