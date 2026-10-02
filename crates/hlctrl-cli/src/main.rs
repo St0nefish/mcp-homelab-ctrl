@@ -3,8 +3,9 @@
 //! Usage:
 //!   hlctrl [--output <json|table>] <subcommand> [args…]
 //!
-//! All operations load `Config::from_env()`, the inventory, and an SSH runner
-//! once at startup then dispatch to the appropriate `hlctrl-core` function.
+//! Every operation except `privileges` rendering loads `Config::from_env()`,
+//! the inventory, and an SSH runner once at startup then dispatches to the
+//! appropriate `hlctrl-core` function.
 
 mod compose_ops;
 
@@ -36,6 +37,10 @@ use hlctrl_core::fs::report::build_storage_report;
 use hlctrl_core::git::GitRepo;
 use hlctrl_core::inventory::Inventory;
 use hlctrl_core::logs::logs;
+use hlctrl_core::privileges::{
+    GrantCounts, GrantFormat, GrantStatus, GrantUser, NodeGrantReport, Platform, privileges_json,
+    verify_nodes,
+};
 use hlctrl_core::ssh::OpenSshRunner;
 use hlctrl_core::ssh_pool::SessionPool;
 use hlctrl_tui::{TuiConfig, run_tui};
@@ -61,6 +66,38 @@ enum OutputFormat {
 enum FileTargetArg {
     Compose,
     Env,
+}
+
+/// `privileges --format`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum GrantFormatArg {
+    Sudoers,
+    Nix,
+}
+
+impl From<GrantFormatArg> for GrantFormat {
+    fn from(f: GrantFormatArg) -> Self {
+        match f {
+            GrantFormatArg::Sudoers => GrantFormat::Sudoers,
+            GrantFormatArg::Nix => GrantFormat::Nix,
+        }
+    }
+}
+
+/// `privileges --platform`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum PlatformArg {
+    Debian,
+    Nixos,
+}
+
+impl From<PlatformArg> for Platform {
+    fn from(p: PlatformArg) -> Self {
+        match p {
+            PlatformArg::Debian => Platform::Debian,
+            PlatformArg::Nixos => Platform::Nixos,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -205,6 +242,35 @@ enum Cmd {
         depth: u32,
     },
 
+    /// Print the sudo grant every elevated command needs, or (`--check`) ask
+    /// each node's sudo whether it is granted.
+    ///
+    /// Rendering reads no inventory and no configuration beyond `HL_SSH_USER`.
+    /// `--check` runs, on each enabled node (or `--node`) as the SSH user, one
+    /// command holding a `sudo -n -l` probe per pattern in scope for the
+    /// node's filesystem backend; it runs nothing else and exits 1 unless
+    /// every in-scope pattern is granted on every node checked.
+    Privileges {
+        /// Grant syntax: a sudoers fragment, or the value of NixOS's
+        /// `security.sudo.extraRules`.
+        #[arg(long, value_enum, default_value = "sudoers", conflicts_with = "check")]
+        format: GrantFormatArg,
+        /// Where the node's binaries live (paths are asserted per platform,
+        /// not read from a node).
+        #[arg(long, value_enum, default_value = "debian", conflicts_with = "check")]
+        platform: PlatformArg,
+        /// Account the rendered grant is for [default: `HL_SSH_USER`, else
+        /// `deployer` — the SSH user the tooling connects as].
+        #[arg(long, conflicts_with = "check")]
+        user: Option<String>,
+        /// Probe the nodes instead of rendering.
+        #[arg(long)]
+        check: bool,
+        /// With --check: probe only this enabled node.
+        #[arg(long, requires = "check")]
+        node: Option<String>,
+    },
+
     /// Changelog operations.
     Changelog {
         #[command(subcommand)]
@@ -332,6 +398,29 @@ enum ChangelogCmd {
 async fn main() -> Result<()> {
     let cli = Cli::parse();
     let out = cli.output;
+
+    // Rendering the grant reads only the registry compiled into this binary
+    // and, for the default user, `HL_SSH_USER`, so it runs before (and
+    // without) the rest of the configuration or any inventory.
+    if let Cmd::Privileges {
+        format,
+        platform,
+        ref user,
+        check: false,
+        ..
+    } = cli.command
+    {
+        let user = match user {
+            Some(u) => u.clone(),
+            None => Config::deploy_user_from_env(),
+        };
+        let user = GrantUser::parse(&user)?;
+        print!(
+            "{}",
+            hlctrl_core::privileges::render(format.into(), platform.into(), &user)
+        );
+        return Ok(());
+    }
 
     let cfg = Config::from_env().context("failed to load configuration from environment")?;
     let inv = Inventory::load(&cfg.inventory_path()).context("failed to load node inventory")?;
@@ -470,6 +559,29 @@ async fn main() -> Result<()> {
             )
             .await?;
             emit(out, &result);
+        }
+
+        Cmd::Privileges { node, .. } => {
+            let reports = verify_nodes(&runner, &inv, &cfg.deploy_user, node.as_deref()).await?;
+            // `all` over no reports is vacuously true: an inventory with no
+            // enabled node must not read as a passing check.
+            if reports.is_empty() {
+                eprintln!("privileges --check: no enabled node to check");
+            }
+            let all_granted = !reports.is_empty() && reports.iter().all(node_fully_granted);
+            match out {
+                OutputFormat::Json => {
+                    // The CLI's edge rendering of an error is its display text.
+                    let value = privileges_json(&cfg.deploy_user, reports, |e| {
+                        serde_json::Value::String(e.to_string())
+                    });
+                    println!("{}", serde_json::to_string_pretty(&value)?);
+                }
+                OutputFormat::Table => print_privileges_table(&cfg.deploy_user, &reports),
+            }
+            if !all_granted {
+                process::exit(1);
+            }
         }
 
         Cmd::Changelog { subcommand } => match subcommand {
@@ -885,6 +997,57 @@ fn parse_line_range(s: &str) -> Result<(u32, u32)> {
         ));
     }
     Ok((a, b))
+}
+
+// ---------------------------------------------------------------------------
+// privileges --check output
+// ---------------------------------------------------------------------------
+
+/// Did every pattern in scope for this node report granted? Skipped (out of
+/// scope) patterns need no grant; a node that was not reached fails.
+fn node_fully_granted(r: &NodeGrantReport) -> bool {
+    r.counts().is_some_and(|c| c.granted == c.in_scope())
+}
+
+/// `privileges --check`: one summary line per node, then one line per
+/// in-scope pattern that is not granted. Skipped patterns are counted in the
+/// summary, not listed.
+fn print_privileges_table(user: &str, reports: &[NodeGrantReport]) {
+    for r in reports {
+        let backend = r
+            .backend
+            .map_or_else(|| "no zfs/btrfs".to_string(), |b| b.to_string());
+        match &r.result {
+            Ok(checks) => {
+                let counts = GrantCounts::of(checks);
+                println!(
+                    "{} ({}, as {user}, {backend}): {}/{} granted, {} skipped (out of scope)",
+                    r.node,
+                    r.host,
+                    counts.granted,
+                    counts.in_scope(),
+                    counts.skipped,
+                );
+                for c in checks {
+                    let detail = match &c.status {
+                        GrantStatus::Granted { .. } | GrantStatus::Skipped { .. } => continue,
+                        GrantStatus::NotGranted { stderr } => stderr.clone(),
+                        GrantStatus::Failed(e) => e.to_string(),
+                        GrantStatus::NoResult => {
+                            "the batched probe output holds no result for this pattern".to_string()
+                        }
+                    };
+                    println!(
+                        "  {:<12} {:<26} {:<26} {detail}",
+                        c.status.code(),
+                        c.pattern.id,
+                        c.pattern.prefix()
+                    );
+                }
+            }
+            Err(e) => println!("{} ({}): {e}", r.node, r.host),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2379,5 +2542,102 @@ mod tests {
             !rendered.contains("[whole]"),
             "must not render via ComposeReadResult: {rendered:?}"
         );
+    }
+
+    // ── privileges ──────────────────────────────────────────────────────────
+
+    #[test]
+    fn privileges_defaults_to_sudoers_debian_deployer_render() {
+        let cli = Cli::try_parse_from(["hlctrl", "privileges"]).expect("parses");
+        match cli.command {
+            Cmd::Privileges {
+                format,
+                platform,
+                user,
+                check,
+                node,
+            } => {
+                assert_eq!(format, GrantFormatArg::Sudoers);
+                assert_eq!(platform, PlatformArg::Debian);
+                assert_eq!(
+                    user, None,
+                    "defaults to HL_SSH_USER, else deployer, at run time"
+                );
+                assert!(!check);
+                assert!(node.is_none());
+            }
+            other => panic!("expected Privileges, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn privileges_node_requires_check_and_check_excludes_render_flags() {
+        assert!(Cli::try_parse_from(["hlctrl", "privileges", "--node", "charlie"]).is_err());
+        assert!(
+            Cli::try_parse_from(["hlctrl", "privileges", "--check", "--format", "nix"]).is_err()
+        );
+        assert!(
+            Cli::try_parse_from(["hlctrl", "privileges", "--check", "--node", "charlie"]).is_ok()
+        );
+        assert!(Cli::try_parse_from(["hlctrl", "privileges", "--format", "bogus"]).is_err());
+        let cli = Cli::try_parse_from([
+            "hlctrl",
+            "privileges",
+            "--format",
+            "nix",
+            "--platform",
+            "nixos",
+        ])
+        .expect("parses");
+        assert!(matches!(
+            cli.command,
+            Cmd::Privileges {
+                format: GrantFormatArg::Nix,
+                platform: PlatformArg::Nixos,
+                ..
+            }
+        ));
+    }
+
+    /// A skipped (out-of-scope) pattern needs no grant; anything else short
+    /// of granted, or an unreached node, fails the check.
+    #[test]
+    fn node_fully_granted_ignores_skipped_patterns() {
+        use hlctrl_core::fs::model::Backend;
+        use hlctrl_core::privileges::{ELEVATED_PATTERNS, GrantCheck, Scope};
+        let p = ELEVATED_PATTERNS.iter().next().expect("a pattern");
+        let report = |statuses: Vec<GrantStatus>| NodeGrantReport {
+            node: "charlie".into(),
+            host: "charlie.lan".into(),
+            backend: Some(Backend::Zfs),
+            result: Ok(statuses
+                .into_iter()
+                .map(|status| GrantCheck { pattern: p, status })
+                .collect()),
+        };
+        let granted = || GrantStatus::Granted {
+            resolved: "/usr/bin/x".into(),
+        };
+        let skipped = || GrantStatus::Skipped {
+            scope: Scope::Btrfs,
+            backend: Some(Backend::Zfs),
+        };
+        assert!(node_fully_granted(&report(vec![granted(), skipped()])));
+        assert!(!node_fully_granted(&report(vec![
+            granted(),
+            GrantStatus::NotGranted {
+                stderr: "denied".into()
+            }
+        ])));
+        assert!(!node_fully_granted(&report(vec![GrantStatus::NoResult])));
+        assert!(!node_fully_granted(&NodeGrantReport {
+            node: "delta".into(),
+            host: "delta.lan".into(),
+            backend: None,
+            result: Err(hlctrl_core::HlError::Unreachable {
+                node: "delta.lan".into(),
+                message: "refused".into(),
+            }),
+        }));
     }
 }

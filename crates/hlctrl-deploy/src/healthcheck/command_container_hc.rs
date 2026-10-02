@@ -8,6 +8,7 @@
 //! (`SshError::Connection`, exit 255) indicate the remote host is unreachable
 //! and are surfaced immediately without consuming the retry budget.
 
+use hlctrl_core::frag;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -93,10 +94,10 @@ impl Healthcheck for CommandContainerHealthcheckRunner {
         // shell_quote returns Err on null bytes; propagate as DeployError.
         let remote_cmd = RemoteCmd::new("docker")
             .map_err(DeployError::from)?
-            .push_literal("compose exec -T")
+            .push_literal(frag!("compose exec -T"))
             .arg(service)
             .map_err(DeployError::from)?
-            .push_literal("sh -c")
+            .push_literal(frag!("sh -c"))
             .arg(&self.config.command)
             .map_err(DeployError::from)?
             .in_dir(&self.compose_dir)

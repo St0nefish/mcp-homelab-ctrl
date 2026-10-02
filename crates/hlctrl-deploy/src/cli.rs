@@ -2,6 +2,8 @@
 //!
 //! Wave 8: full clap tree + per-subcommand dispatch into the ported async modules.
 
+use hlctrl_core::frag;
+use hlctrl_core::remote_cmd::Frag;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
@@ -11,6 +13,7 @@ use hlctrl_core::fs::error::FsError;
 use hlctrl_core::fs::guard::PathGuard;
 use hlctrl_core::fs::model::{Backend, SnapshotId};
 use hlctrl_core::lock::{LockMeta, deploy_lock_path};
+use hlctrl_core::privileges::{CAT, RM, RMDIR, TEST};
 use hlctrl_core::remote_cmd::RemoteCmd;
 use hlctrl_core::ssh::{OpenSshRunner, SshOpts};
 use hlctrl_core::ssh_pool::SessionPool;
@@ -685,11 +688,14 @@ async fn remove_lock_dir(
     lock_path: &str,
 ) -> Result<(), DeployError> {
     let meta_path = format!("{lock_path}/meta.json");
-    let cmd = RemoteCmd::new("sudo")
+    let cmd = RM
+        .cmd()
+        .push_literal(frag!("-f --"))
+        .arg(&meta_path)
         .and_then(|c| {
-            c.push_literal("rm -f --")
-                .arg(&meta_path)?
-                .push_literal("2>/dev/null; sudo rmdir --")
+            c.push_literal(frag!("2>/dev/null;"))
+                .append(RMDIR.cmd())
+                .push_literal(frag!("--"))
                 .arg(lock_path)
         })
         .map_err(|_| {
@@ -764,28 +770,33 @@ async fn clear_remote_lock(
     }
     const NO_META: &str = no_meta!();
     const NO_LOCK: &str = no_lock!();
-    const PRINTF_NO_META: &str = concat!("printf '", no_meta!(), "';");
-    const PRINTF_NO_LOCK: &str = concat!("printf '", no_lock!(), "';");
-    let probe = RemoteCmd::literal("if sudo test -f")
-        .arg_glued("", &meta_path, ";")
+    const PRINTF_NO_META: Frag = frag!(concat!("printf '", no_meta!(), "';"));
+    const PRINTF_NO_LOCK: Frag = frag!(concat!("printf '", no_lock!(), "';"));
+    let probe = RemoteCmd::literal(frag!("if"))
+        .append(TEST.cmd())
+        .push_literal(frag!("-f"))
+        .arg_glued(frag!(""), &meta_path, frag!(";"))
         .and_then(|c| {
-            c.push_literal("then sudo cat")
+            c.push_literal(frag!("then"))
+                .append(CAT.cmd())
                 .arg(&meta_path)?
-                .push_literal("2>/dev/null ||")
+                .push_literal(frag!("2>/dev/null ||"))
                 .push_literal(PRINTF_NO_META)
-                .push_literal("elif sudo test -d")
-                .arg_glued("", lock_path, ";")
+                .push_literal(frag!("elif"))
+                .append(TEST.cmd())
+                .push_literal(frag!("-d"))
+                .arg_glued(frag!(""), lock_path, frag!(";"))
         })
         .map_err(|_| {
             DeployError::Deployment(format!(
                 "lock path cannot be safely shell-quoted: {lock_path}"
             ))
         })?
-        .push_literal("then")
+        .push_literal(frag!("then"))
         .push_literal(PRINTF_NO_META)
-        .push_literal("else")
+        .push_literal(frag!("else"))
         .push_literal(PRINTF_NO_LOCK)
-        .push_literal("fi");
+        .push_literal(frag!("fi"));
     let probe_out = runner.run_remote(host, user, &probe).await?;
     // The sentinels are `printf`ed without a newline and the metadata branch
     // is a `cat` of the lock's JSON, whose one trailing line ending the
@@ -1568,7 +1579,7 @@ pub async fn run() -> Result<(), DeployError> {
             // Restart containers after rollback — always, even if rollback
             // failed, so the node is never left with the stack down.
             let up_cmd = RemoteCmd::new("docker")?
-                .push_literal("compose up -d")
+                .push_literal(frag!("compose up -d"))
                 .in_dir(&project_config.path)?;
             let up_result = docker
                 .runner
@@ -2840,7 +2851,7 @@ mod tests {
         let malicious_path = "/srv/app; touch /tmp/pwned";
         let cmd = RemoteCmd::new("docker")
             .unwrap()
-            .push_literal("compose up -d")
+            .push_literal(frag!("compose up -d"))
             .in_dir(malicious_path)
             .unwrap()
             .build();

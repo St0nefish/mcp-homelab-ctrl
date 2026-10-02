@@ -12,11 +12,13 @@
 
 use crate::config::Config;
 use crate::error::{HlError, Result};
+use crate::files::apply::{Precondition, commit};
+use crate::files::attrs::{AttrRequest, AttrWarning, Group, Mode, Owner};
 use crate::files::model::{SecretEntry, SecretListResult, SecretSetResult};
 use crate::files::target::{
     FileSelector, ResolvedFile, check_path_in_secret_area, resolve_dir, resolve_file_in_secret_area,
 };
-use crate::files::write::{create_file, set_attrs, stat_file, write_in_place};
+use crate::frag;
 use crate::fs::guard::Operation;
 use crate::inventory::Inventory;
 use crate::remote_cmd::RemoteCmd;
@@ -328,7 +330,7 @@ fn scalar_text(value: &serde_yaml_ng::Value) -> Option<String> {
 
 /// Mode for a secret file. Readable only by its owner; the owner is what makes
 /// it reachable by the container through the bind mount.
-const SECRET_MODE: &str = "0400";
+const SECRET_MODE: Mode = Mode::from_bits(0o400);
 
 /// Mode for the secret directory itself.
 const SECRET_DIR_MODE: &str = "0700";
@@ -393,7 +395,7 @@ pub async fn secret_list(
     )?;
 
     let cmd = RemoteCmd::new("sh")?
-        .push_literal("-c")
+        .push_literal(frag!("-c"))
         .arg(LIST_SECRETS_SCRIPT)?
         .arg("sh")?
         .operand(&dir)?;
@@ -456,7 +458,7 @@ async fn secret_target(
     // The directory has to exist before the file's path can be resolved: the
     // resolver requires a real parent.
     let ensure = RemoteCmd::new("sh")?
-        .push_literal("-c")
+        .push_literal(frag!("-c"))
         .arg(ENSURE_DIR_SCRIPT)?
         .arg("sh")?
         .operand(&dir)?
@@ -478,44 +480,59 @@ async fn secret_target(
     .await
 }
 
-/// Write `value` to the resolved secret file: in place when it exists,
-/// created `0400` (private from the first byte) when it does not.
+/// Write `value` to the resolved secret file through
+/// [`crate::files::apply::commit`]: in place when it exists (without reading
+/// it), created `0400` (private from the first byte) when it does not.
 ///
-/// `owner`/`group` default to the secret directory's, and the mode to `0400`.
+/// The mode is always `0400`. `owner`/`group` default to the secret
+/// directory's for a new secret, and are kept as they are for an existing one.
 /// The one [`SecretValue::expose`] call is the write itself.
 async fn store_secret(
     runner: &dyn SshRunner,
     resolved: ResolvedFile,
     name: &str,
     value: &SecretValue,
-    owner: Option<&str>,
-    group: Option<&str>,
-) -> Result<SecretSetResult> {
-    if resolved.exists {
-        write_in_place(runner, &resolved, value.expose(), true).await?;
-        set_attrs(runner, &resolved, owner, group, Some(SECRET_MODE), true).await?;
+    owner: Option<&Owner>,
+    group: Option<&Group>,
+) -> Result<SecretWritten> {
+    let expect = if resolved.exists {
+        Precondition::Exists
     } else {
-        create_file(
-            runner,
-            &resolved,
-            value.expose(),
-            owner,
-            group,
-            Some(SECRET_MODE),
-            true,
-        )
-        .await?;
-    }
+        Precondition::Absent
+    };
+    let request = AttrRequest {
+        owner: owner.cloned(),
+        group: group.cloned(),
+        mode: Some(SECRET_MODE),
+    };
+    let outcome = commit(runner, &resolved, expect, value.expose(), &request, true).await?;
 
-    let meta = stat_file(runner, &resolved.host, &resolved.user, &resolved.path).await?;
-    Ok(SecretSetResult {
-        node: resolved.node,
-        service: resolved.service,
-        name: name.to_string(),
-        path: resolved.path,
-        size: meta.size.unwrap_or_default(),
-        mtime: meta.mtime,
+    Ok(SecretWritten {
+        result: SecretSetResult {
+            node: resolved.node,
+            service: resolved.service,
+            name: name.to_string(),
+            path: resolved.path,
+            size: outcome
+                .meta
+                .as_ref()
+                .and_then(|m| m.size)
+                .unwrap_or(outcome.bytes),
+            mtime: outcome.meta.as_ref().map(|m| m.mtime),
+        },
+        warnings: outcome.warnings,
     })
+}
+
+/// A secret written by [`secret_set`] or [`secret_create`].
+#[derive(Debug)]
+pub struct SecretWritten {
+    /// What was written, as it is reported.
+    pub result: SecretSetResult,
+    /// Attribute steps after the write that failed: the secret is on the
+    /// node, but these attributes are not what they should be, or could not
+    /// be confirmed ([`crate::files::apply::CommitOutcome::warnings`]).
+    pub warnings: Vec<AttrWarning>,
 }
 
 /// Write a secret from an `op://` reference, without the plaintext passing
@@ -540,9 +557,9 @@ pub async fn secret_set(
     op_ref: &OpRef,
     resolver: &OpResolver,
     transform: SecretTransform,
-    owner: Option<&str>,
-    group: Option<&str>,
-) -> Result<SecretSetResult> {
+    owner: Option<&Owner>,
+    group: Option<&Group>,
+) -> Result<SecretWritten> {
     let resolved = secret_target(runner, inv, cfg, service, node, name).await?;
 
     // Resolve only after the destination is settled, so an approval prompt is
@@ -568,7 +585,7 @@ pub async fn secret_create(
     node: Option<&str>,
     name: &str,
     value: &SecretValue,
-) -> Result<SecretSetResult> {
+) -> Result<SecretWritten> {
     let resolved = secret_target(runner, inv, cfg, service, node, name).await?;
     if resolved.exists {
         return Err(HlError::InvalidInput {

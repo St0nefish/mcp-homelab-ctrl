@@ -186,7 +186,6 @@ when either test hits, subject to the exemptions below.
   quoted value, or a longer number such as a numeric password, is masked. The
   value-shape test has no such exemption.
 - An empty block scalar has nothing to hide and is visible.
-
 - **Aliases.** An alias (`*name`) whose anchor is on a masked value or a
   reference, or on a collection holding one, stands for that secret: it is
   analysed as a masked reference (never a place a value can be surfaced). Its
@@ -371,25 +370,33 @@ Read one file. Replaces `homelab_compose_read`.
 
 ### `homelab_file_edit`
 
-Exact search/replace.
+Edit an existing file: exact search/replace, or its whole content.
 
-- **Args:** `service`, `node?`, `path` or `target`, `edits: [{ old, new }]`,
-  `read_sha256` (required), `reason?`
-- **Matching:** each `old` must occur exactly once in the current content. Zero
-  matches or more than one is an error. There is no whitespace-tolerant or fuzzy
-  fallback. Edits apply in order to an in-memory copy; all succeed or nothing is
-  written.
+- **Args:** `service`, `node?`, `path` or `target`, exactly one of
+  `edits: [{ old, new, replace_all? }]` or `content`, `read_sha256` (required),
+  `owner?`, `group?`, `mode?`, `reason?`
+- **Matching:** each `old` must occur exactly once in the current content, or at
+  least once with `replace_all` (every occurrence is replaced). Zero matches, or
+  more than one without `replace_all`, is an error. There is no
+  whitespace-tolerant or fuzzy fallback. Edits apply in order to an in-memory
+  copy; all succeed or nothing is written.
 - **Read check:** `read_sha256` is the hash returned by the caller's last read of
   the file. If the file's current hash differs, the edit is refused and the caller
   must re-read. An edit to a file the caller has not read is therefore not
-  expressible.
-- **Returns:** `{ node, path, diff, sha256 }` — a unified diff and the new hash.
+  expressible. The file is checked again under the deploy lock (§5).
+- **Attributes:** the file keeps its owner, group and mode. `owner`, `group` and
+  `mode` change them explicitly; each is validated before anything runs (§5).
+- **Returns:** `{ node, path, diff, sha256, size, created, attrs, replacements,
+  snapshot, changelog }` — a unified diff, the new hash, the attributes before
+  and after the write, and how many replacements were made (`null` for
+  `content`).
 - **Redacted files** (§3.5): `old` is matched against the masked text, must not
   touch a `<redacted>` value or an alias to one, and `new` must not contain
   `<redacted>`; every protected node must survive in place (the structural
   invariant), and new masked values, new aliases to them, template placement
   and the token are checked on the result; `read_sha256` and the returned `sha256` are freshness
-  tokens, `size` is masked; `diff` is between masked renderings.
+  tokens, `size` is masked; `diff` is between masked renderings. `content` and
+  `replace_all` are refused.
 
 ### `homelab_file_write`
 
@@ -398,9 +405,10 @@ Create a file, or replace an existing file wholesale.
 - **Args:** `service`, `node?`, `path`, `content`, `read_sha256` (required when
   the file exists, rejected when it does not), `owner?`, `group?`, `mode?`,
   `reason?`
-- **New files:** owner and group default to those of the parent directory;
-  explicit arguments override.
-- **Returns:** `{ node, path, diff, sha256, owner, group, mode }`
+- **New files:** owner and group default to those of the parent directory and
+  mode to `0644`; explicit arguments override. **Existing files** keep their
+  owner, group and mode unless the arguments change them.
+- **Returns:** as `homelab_file_edit`, without `replacements`.
 - A redacted file (§3.5) is refused as `denied`; use `homelab_file_edit` or the
   two tools below.
 
@@ -434,7 +442,8 @@ Replace a masked value inside a redacted file with a value resolved from
 
 Change the owner, group, or mode of an existing file.
 
-- **Args:** `service`, `node?`, `path`, `owner?`, `group?`, `mode?`, `reason?`
+- **Args:** `service`, `node?`, `path`, `owner?`, `group?`, `mode?`, `reason?` —
+  validated as in §5 step 1 (no setuid, setgid or sticky mode).
 
 ### `homelab_secret_list`
 
@@ -464,28 +473,61 @@ Write a Docker secret by reference. Carries
 
 ## 5. Write mechanics
 
-Every write tool runs these steps in order:
+Every content-writing tool runs these steps in order
+(`hlctrl_core::files::apply` holds steps 3 and 7–9, so every tool writes through
+the same code):
 
-1. Resolve the target (discovery, then real path) and evaluate the guard.
-2. Check `require_reason` for the operation and reject a missing `reason` before
+1. Check `require_reason` for the operation and reject a missing `reason` before
    anything else runs; this is server-enforced (policy.rs). Approval for the
    operations that need it (§7) is enforced by the MCP client, not the server.
-   `homelab_secret_set` additionally checks its 1Password backend is configured
-   before touching a node.
-3. Take the project's deploy lock, `<docker_root>/.deployer/locks/<project>.lock`.
-4. Re-verify `read_sha256` against the file's current content.
-5. Validate the new content: YAML, TOML, or JSON parse by extension; for a compose
+   Arguments become typed values here: `owner` and `group` must be 1–32
+   characters of `[A-Za-z0-9._-]` not starting with `-` or `.` (a name, never a
+   numeric id; no colon, whitespace or wildcard), and `mode` three or four octal
+   digits no higher than `0777` — no setuid, setgid or sticky bit, no symbolic
+   mode. A bad value is `invalid_input` before any node is touched; no other
+   string reaches `chown` or `chmod`. `homelab_secret_set` additionally checks
+   its 1Password backend is configured before touching a node.
+2. Resolve the target (discovery, then real path) and evaluate the guard.
+3. Read the file, check `read_sha256` against it, and apply the edit in memory.
+   The read is byte-exact: the transfer prints an end marker after the file's
+   bytes, so the transport's strip of one trailing line ending never reaches
+   the file's own final newline.
+4. Validate the new content: YAML, TOML, or JSON parse by extension; for a compose
    file, additionally `docker compose config -q` against the candidate; `.env`
    syntax.
+5. Take the project's deploy lock, `<docker_root>/.deployer/locks/<project>.lock`.
 6. Take a pre-edit snapshot of the service's dataset (`pre-` naming, §9.3 of the
    safety architecture), using the machinery shared with pre-operation compose
    snapshots (#70).
-7. Write in place: truncate the existing file and rewrite it from SSH stdin
+7. Re-check under the lock: the path still resolves to the same real path, an
+   existing file still exists and holds exactly the content step 3 read, a new
+   file still does not exist. Otherwise `stale_read`, and nothing is written.
+8. Write in place: truncate the existing file and rewrite it from SSH stdin
    through a fixed-shape `RemoteCmd`, elevated where file ownership requires.
    Writing in place keeps the inode, owner, group, mode, ACLs, and single-file
-   bind mounts intact.
-8. Record a changelog entry — path and diffstat, never secret content — when
-   `reason` is supplied or policy requires one.
+   bind mounts intact. A new file is created mode `0600` first and written
+   through the same path.
+9. `stat` the file. An attribute the write changed that nobody asked to change is
+   put back to its value from before the write; an attribute the caller asked
+   for is set where it differs. A new file takes the requested attributes,
+   defaulting to the parent directory's owner and group and mode `0644`.
+   Restored and defaulted ownership is the numeric uid/gid `stat` reports
+   (`%u`/`%g`), never the name, so an id with no passwd or group entry
+   (reported as `UNKNOWN`) is handled like any other; a requested owner or
+   group is a name, compared with the reported name, and always applied over
+   `UNKNOWN`. The response's `attrs` reports before, after, and which
+   attributes were applied or restored. The content is written by then, so a
+   failure in this step — the `stat`, a mode `stat` reported that does not
+   parse, a `chown` or `chmod` — does not fail the write: it is reported in
+   `attr_warnings` with its typed error, and step 10 still runs.
+10. Release the lock, and record a changelog entry — path and diffstat, never
+    secret content — when `reason` is supplied or policy requires one.
+
+A secret file — written by `homelab_secret_set`, or created by
+`homelab_file_externalize_secret` — goes through the same step 7–9 code without
+the lock, snapshot or content check: an existing secret is replaced without
+being read (only its path and existence are re-checked), and its mode is set to
+`0400`.
 
 **Atomicity.** An in-place write is not atomic: an interrupted write can leave a
 truncated file, and a file watcher such as Traefik's file provider can observe a

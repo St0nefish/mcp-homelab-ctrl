@@ -74,13 +74,15 @@ has to be prevented from escaping its position.
 
 ```rust
 RemoteCmd::new("systemctl")?
-    .push_literal("status")   // &'static str — a caller CANNOT supply this
-    .push_literal("--")       // ends option parsing
-    .arg(unit.as_str())?      // shell-quoted, operand position only
+    .push_literal(frag!("status"))   // static text — a caller CANNOT supply this
+    .push_literal(frag!("--"))       // ends option parsing
+    .arg(unit.as_str())?             // shell-quoted, operand position only
 ```
 
-`push_literal`'s `&'static str` bound enforces this at compile time. Structure
-goes through `push_literal`; values go through `.arg()`. Never the reverse.
+`push_literal` takes a `Frag`, which wraps only a `&'static str` and is made by
+`frag!`, so this is enforced at compile time; `frag!` also fails the build
+when the text names `sudo` (§10). Structure goes through `push_literal`;
+values go through `.arg()`. Never the reverse.
 
 **`SshRunner::run_remote` takes a `&RemoteCmd`**, not a string, so quoting is
 structural rather than conventional.
@@ -615,8 +617,25 @@ required only for snapshot/hold/release, destroy, and the mount-namespace holder
 scan — which reads `/proc/<pid>/mountinfo` and `/proc/<pid>/ns/mnt` across all
 processes and does not reduce to a command allow-list.
 
-The durable artifact is the requirements record, not a provisioning mechanism;
-the requirements translate to Ansible or to a NixOS module.
+**Every elevated command is a declared pattern.** `hlctrl_core::privileges`
+holds one `ElevatedPattern` per `sudo` grant (program plus fixed subcommand
+words, scoped to the filesystem backend that needs it), and
+`ElevatedPattern::cmd` is the only way to build a `sudo` command. Static text
+is checked at compile time: every unquoted `RemoteCmd` fragment is a `Frag`
+made by `frag!`, which fails the build on a `sudo` word. Runtime values are
+checked at construction: `RemoteCmd::new` and `arg` return `SshError::Quote`
+for a value that would run `sudo` in command position, and accept the same
+name as an ordinary argument. Rust cannot see inside shell text, so a runtime
+string handed to a program that executes it (an `sh -c` argument, an rsync
+`--rsync-path`) is outside these checks; §3's construction rules close those
+positions, and the registry's tests (undeclared `sudo` in any mock-recorded
+command, a source scan) are the backstop. From the registry,
+`hlctrl privileges` renders the grant (sudoers, or NixOS
+`security.sudo.extraRules`), and `hlctrl privileges --check` /
+`homelab_privileges` ask each node's sudo whether it is in place.
+
+The requirements record is the durable artifact; applying the rendered grant
+to a node is Ansible's or a NixOS module's job.
 
 ---
 
@@ -646,7 +665,8 @@ Normative above; current state here.
 | Pre-operation snapshots | Partial. `hlctrl-deploy`'s deployment path takes a snapshot before mutating a project's storage (`deployment.rs`, "Create filesystem snapshots" step), skips it when the backend has no snapshot capability (`supports_snapshots()` false — the directory backend, or a `zfs: false` node), and propagates a snapshot failure as a hard error via `?`, matching §5's fail-closed contract. The general case has tooling but no callers: `fs::preop` provides `PreOpSnapshotter::capture`, which takes a `pre-<slug>-<timestamp>` snapshot through the existing backend surface, distinguishes "skipped, no snapshot capability" from "attempted and failed" in its return type (`PreOpSnapshot::Skipped` vs an `Err`), and reports a missing `dredge:ttl` through `FsObserver` without failing. `hlctrl-compose` is still not wired to it. The `homelab_file_*` write tools **are**: `files::snapshot::capture_pre_write` takes the `pre-` snapshot before every file write, and it needs no `deploy.json`, because the backends resolve the owning volume from the path itself — `ZfsExtras::resolve_volume_for_path` (longest mountpoint prefix, matched component-wise) and `BtrfsExtras::subvolume_show`. Two managers are built per call: an enumeration-only one to resolve the volume, then one configured with exactly that volume, both carrying the node's own `PathGuard`. A node with no snapshot-capable backend, or a ZFS path no dataset mountpoint owns, reports `"snapshot": null` — there is genuinely nothing to snapshot. An **attempted and failed** snapshot is an error and the write does not proceed, per §5. `RecoveryProof` does not exist as a type, and `fs-dredge` itself lives in a separate repo. |
 | Filesystem trait family | Done. `FsBase` / `FsSnapshots` / `ZfsExtras` / `BtrfsExtras`, object-safe, with `FsObserver` as the narration seam so library code never prints to stdout. |
 | Enumeration backends | Done for both. `zfs_extras` and `btrfs_extras` implement pools, datasets, subvolumes, snapshots, properties and path→volume resolution over the native commands in §9.1. The gaps in §9.2 — btrfs qgroup accounting, btrfs mount enumeration, ZFS-only depth and pool arguments — are the stated boundaries, not missing work. |
-| Operation catalogue | Not implemented. Tools are hand-written; `homelab_compose` already resolves `service` through discovery and takes `operation` as an enum. |
+| Privilege registry | Done. Every `sudo` command is an `ElevatedPattern` declared with `hlctrl_core::elevated!` in `hlctrl-core` and collected at link time; a `sudo` word in any static `RemoteCmd` fragment (`frag!`, a pattern's fixed words) is a compile error, `RemoteCmd::new`/`arg` return `SshError::Quote` for a runtime value that would run `sudo` in command position, `MockSshRunner` panics on an undeclared `sudo` invocation, and a source scan of production code (every `#[cfg(test)]` item excluded) rejects, outside `crates/hlctrl-core/src/privileges*`, a string literal that would put `sudo` into a command — in command position, in an rsync `--rsync-path`, or as a command constructor's argument. The pattern id list is pinned by a test. `hlctrl privileges` renders the grant for `debian` or `nixos` (binary paths asserted per platform, not read from a node; `*@*` for snapshot operands, `*` otherwise); `hlctrl privileges --check` and `homelab_privileges` probe each node in one remote command with `sudo -n -l` and shaped placeholders, limited to the patterns in scope for its filesystem backend. The generated table in `filesystem-privileges.md` §2.6 is checked against the registry by a test. |
+| Operation catalogue | Not implemented. Tools are hand-written; `homelab_compose` already resolves `service` through discovery and takes `operation` as an enum. The file tools' `owner`, `group` and `mode` become validated newtypes (`files::attrs::{Owner, Group, Mode}`) at the handler boundary — account names from `[A-Za-z0-9._-]` with no leading `-`, modes of plain octal permission bits at most `0777` — and `files::write::set_attrs` takes only those types, so no request string reaches `chown` or `chmod`. Every content write goes through `files::apply::commit`, which re-checks the target's real path, existence and content under the deploy lock and keeps its owner, group and mode unless explicitly changed. |
 | `OpClass` / `DataFlow` | Not implemented. |
 | Approval | Client-enforced only. `_meta["anthropic/requiresUserInteraction"]` is set on `homelab_compose_down`, `homelab_secret_set`, `homelab_file_externalize_secret` and `homelab_file_set_secret`. The server holds no approval credential of any kind and verifies nothing about approval; `require_reason` is implemented and server-enforced (`policy.rs`), independently of it. The two-step preflight, `PlanHash` binding, and atomic consumption in §6 are **not implemented**. |
 | Hold-based pinning and generic destroy | Not implemented. `zfs holds` is read back (`ZfsExtras::list_holds`) but nothing places or releases a hold; there is no generic dataset-destroy operation and no `dredge:ttl` reaper. Destroy today is scoped to snapshot retention and the btrfs rollback swap. |

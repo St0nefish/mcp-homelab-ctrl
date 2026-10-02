@@ -6,6 +6,7 @@
 use crate::config::Config;
 use crate::discovery::{resolve_container, which};
 use crate::error::{HlError, Result};
+use crate::frag;
 use crate::inventory::Inventory;
 use crate::remote_cmd::RemoteCmd;
 use crate::ssh::SshRunner;
@@ -60,13 +61,13 @@ pub async fn logs(
 
     // Step 4: build the remote docker logs command.
     let mut cmd = RemoteCmd::new("docker")?
-        .push_literal("logs")
-        .push_literal("--tail")
+        .push_literal(frag!("logs"))
+        .push_literal(frag!("--tail"))
         .arg(&n.to_string())?;
     if let Some(s) = since {
-        cmd = cmd.push_literal("--since").arg(s)?;
+        cmd = cmd.push_literal(frag!("--since")).arg(s)?;
     }
-    let cmd = cmd.operand(&m.container)?.push_literal("2>&1");
+    let cmd = cmd.operand(&m.container)?.push_literal(frag!("2>&1"));
 
     // Step 5: execute and collect lines.
     let output = runner.run_remote(host, &cfg.deploy_user, &cmd).await?;

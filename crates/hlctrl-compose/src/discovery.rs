@@ -5,6 +5,7 @@
 //! runs `find` on the remote node.
 
 use hlctrl_core::error::Result;
+use hlctrl_core::frag;
 use hlctrl_core::remote_cmd::RemoteCmd;
 use hlctrl_core::ssh::SshRunner;
 
@@ -49,7 +50,7 @@ pub struct DiscoveredProject {
 /// The path is shell-quoted for safety.
 pub fn build_test_dir_command(docker_root: &str) -> Result<RemoteCmd> {
     Ok(RemoteCmd::new("test")?
-        .push_literal("-d")
+        .push_literal(frag!("-d"))
         .operand(docker_root)?)
 }
 
@@ -73,17 +74,17 @@ pub fn build_test_dir_command(docker_root: &str) -> Result<RemoteCmd> {
 pub fn build_find_command(docker_root: &str) -> Result<RemoteCmd> {
     let mut cmd = RemoteCmd::new("find")?
         .operand(docker_root)?
-        .push_literal("-mindepth 2 -maxdepth 2")
-        .push_literal("\\(");
+        .push_literal(frag!("-mindepth 2 -maxdepth 2"))
+        .push_literal(frag!("\\("));
 
     // Build the -name alternation: -name "docker-compose.yml" -o -name ... etc.
-    // COMPOSE_FILENAMES are `&'static str`, so they are structure rather than
-    // caller data and go through push_literal.
+    // COMPOSE_FILENAMES are fixed names; `arg` quotes them like any value
+    // (none needs quoting, so the command text is unchanged).
     for (i, f) in COMPOSE_FILENAMES.iter().enumerate() {
         if i > 0 {
-            cmd = cmd.push_literal("-o");
+            cmd = cmd.push_literal(frag!("-o"));
         }
-        cmd = cmd.push_literal("-name").push_literal(f);
+        cmd = cmd.push_literal(frag!("-name")).arg(f)?;
     }
 
     // `find <root> -mindepth 2 -maxdepth 2 \( <name-expr> \) -print 2>/dev/null || true`
@@ -93,8 +94,8 @@ pub fn build_find_command(docker_root: &str) -> Result<RemoteCmd> {
     // unreadable subdirs and forces exit 0 so the SSH runner always gets
     // stdout back (the paths that were accessible) rather than an error.
     Ok(cmd
-        .push_literal("\\)")
-        .push_literal("-print 2>/dev/null || true"))
+        .push_literal(frag!("\\)"))
+        .push_literal(frag!("-print 2>/dev/null || true")))
 }
 
 // ---------------------------------------------------------------------------

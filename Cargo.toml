@@ -54,6 +54,9 @@ indexmap     = { version = "2",    features = ["serde"] }
 # Event-level YAML/JSON parsing with source spans, for masking redacted files.
 saphyr-parser = "0.1"
 async-trait  = "0.1"
+# Link-time collection of the declared `sudo` command patterns
+# (hlctrl_core::privileges::ELEVATED_PATTERNS).
+linkme       = "0.3"
 
 axum         = "0.8"
 schemars     = "1"

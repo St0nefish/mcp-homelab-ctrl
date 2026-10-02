@@ -5,6 +5,7 @@
 //! the node, which catches what a YAML parse cannot.
 
 use crate::error::{HlError, Result, SshError};
+use crate::frag;
 use crate::remote_cmd::RemoteCmd;
 use crate::ssh::SshRunner;
 
@@ -160,7 +161,7 @@ pub async fn validate_compose_remote(
     user: &str,
     candidate: &str,
 ) -> Result<()> {
-    let cmd = RemoteCmd::new("docker")?.push_literal("compose -f - config -q");
+    let cmd = RemoteCmd::new("docker")?.push_literal(frag!("compose -f - config -q"));
     match runner
         .run_remote_with_stdin(host, user, &cmd, candidate.as_bytes())
         .await

@@ -129,7 +129,8 @@ pub struct SecretSetResult {
     pub name: String,
     pub path: String,
     pub size: u64,
-    pub mtime: i64,
+    /// `None` when the `stat` after the write failed.
+    pub mtime: Option<i64>,
 }
 
 /// Why a lint finding fired. The value is never reported — only that a value

@@ -204,8 +204,9 @@ have prompted them.
 **1. Build commands with `RemoteCmd`, never with `format!`.**
 `hlctrl_core::remote_cmd::RemoteCmd` (`crates/hlctrl-core/src/remote_cmd.rs`)
 shell-quotes every runtime value passed to `.arg()` / `.args()` / `.in_dir()`.
-Its `push_literal` takes `&'static str`, which is a *compile-time* guarantee
-that a runtime string cannot be injected unquoted. Prefer it over hand-quoting
+Its `push_literal` takes a `Frag` (built with `frag!("...")` from a string
+literal), which is a *compile-time* guarantee that a runtime string cannot be
+injected unquoted. Prefer it over hand-quoting
 with `shell_quote` + `format!`: manual quoting is correct only while everyone
 remembers, and one missing `_quoted` suffix is a silent hole.
 
@@ -213,16 +214,16 @@ This is **structurally enforced**, not conventional: `SshRunner::run_remote`,
 `run_remote_streaming` and `run_remote_with_stdin` take a `&RemoteCmd`, so a
 `format!`-built `String` does not compile. The builder's surface:
 
-- `new(program)` / `literal(&'static str)` — open a command with a program
+- `new(program)` / `literal(frag!(..))` — open a command with a program
   name, or with shell syntax such as a subshell `(`.
-- `push_literal(&'static str)` — structure: operators, redirections, fixed
-  sub-commands.
+- `push_literal(frag!(..))` — structure: operators, redirections, fixed
+  sub-commands. `frag!` rejects a `sudo` token at compile time.
 - `arg` / `args` / `in_dir` — values, shell-quoted.
 - `operand(value)` — a value that must never be read as a flag: like `arg`,
-  but rejects a leading `-`. Pair it with `push_literal("--")` wherever the
-  target program honours the separator.
+  but rejects a leading `-`. Pair it with `push_literal(frag!("--"))` wherever
+  the target program honours the separator.
 - `arg_glued(prefix, value, suffix)` — for punctuation that must abut a value
-  (`sleep 60;`, `mountpoint=/srv/x`); prefix and suffix stay `&'static str`.
+  (`sleep 60;`, `mountpoint=/srv/x`); prefix and suffix stay `Frag`s.
 - `append(other)` — splice a separately-built fragment.
 - `operator_script(&str)` — **the one escape hatch**: an entire shell command
   the operator wrote in this project's own config (`healthcheck.command`).
@@ -238,14 +239,23 @@ shape** with typed holes:
 
 ```rust
 RemoteCmd::new("systemctl")?
-    .push_literal("status")   // &'static str — a caller CANNOT supply this
-    .push_literal("--")       // ends option parsing
-    .arg(unit.as_str())?      // shell-quoted, operand position only
+    .push_literal(frag!("status")) // Frag — a caller CANNOT supply this
+    .push_literal(frag!("--"))     // ends option parsing
+    .arg(unit.as_str())?           // shell-quoted, operand position only
 ```
 
-`push_literal`'s `&'static str` bound is what enforces this at compile time.
+`push_literal`'s `Frag` type is what enforces this at compile time.
 Structure goes through `push_literal`; values go through `.arg()`. Never the
 reverse.
+
+**Elevation is declared, never improvised.** A `sudo` command exists only as
+an `ElevatedPattern` (`hlctrl_core::privileges`, declared with `elevated!`
+next to its use site and collected at link time): `PATTERN.cmd()` is the one
+way to build it, and `frag!` rejects `sudo` in a static fragment at compile
+time. The registry is what `hlctrl privileges` renders into sudoers/Nix grants
+and probes on each node, and the pinned id list in its tests makes a new
+privilege a reviewed diff. Prefer reusing a pattern, or not elevating at all,
+over adding one.
 
 There are **three** distinct escapes to close, and they are commonly
 conflated — closing one does nothing for the others:

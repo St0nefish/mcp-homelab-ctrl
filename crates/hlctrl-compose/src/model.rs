@@ -1,5 +1,8 @@
 //! Compose command vocabulary and the target an operation runs against.
 
+use hlctrl_core::frag;
+use hlctrl_core::remote_cmd::Frag;
+
 /// A `docker compose` subcommand the engine knows how to run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ComposeCmd {
@@ -15,18 +18,20 @@ pub enum ComposeCmd {
 }
 
 impl ComposeCmd {
-    /// argv appended after `docker compose [--progress json] -f <file>`.
-    pub fn args(&self) -> Vec<&'static str> {
+    /// The words appended after `docker compose [--progress json] -f <file>`,
+    /// as one compile-time-checked shell fragment for
+    /// [`RemoteCmd::push_literal`](hlctrl_core::remote_cmd::RemoteCmd::push_literal).
+    pub fn op_literal(&self) -> Frag {
         match self {
-            ComposeCmd::Pull => vec!["pull"],
-            ComposeCmd::Up => vec!["up", "-d"],
-            ComposeCmd::Rebuild => vec!["up", "-d", "--build"],
-            ComposeCmd::Start => vec!["start"],
-            ComposeCmd::Stop => vec!["stop"],
-            ComposeCmd::Down => vec!["down"],
-            ComposeCmd::Restart => vec!["restart"],
-            ComposeCmd::Rm => vec!["rm", "-f"],
-            ComposeCmd::Rmi => vec!["down", "--rmi", "all"],
+            ComposeCmd::Pull => frag!("pull"),
+            ComposeCmd::Up => frag!("up -d"),
+            ComposeCmd::Rebuild => frag!("up -d --build"),
+            ComposeCmd::Start => frag!("start"),
+            ComposeCmd::Stop => frag!("stop"),
+            ComposeCmd::Down => frag!("down"),
+            ComposeCmd::Restart => frag!("restart"),
+            ComposeCmd::Rm => frag!("rm -f"),
+            ComposeCmd::Rmi => frag!("down --rmi all"),
         }
     }
     /// Ops that must run AFTER their dependencies (start order).
@@ -94,51 +99,23 @@ impl ComposeTarget {
 mod tests {
     use super::*;
 
-    // --- ComposeCmd::args() ---
+    // --- ComposeCmd::op_literal() ---
 
     #[test]
-    fn cmd_pull_args() {
-        assert_eq!(ComposeCmd::Pull.args(), vec!["pull"]);
-    }
-
-    #[test]
-    fn cmd_up_args() {
-        assert_eq!(ComposeCmd::Up.args(), vec!["up", "-d"]);
-    }
-
-    #[test]
-    fn cmd_rebuild_args() {
-        assert_eq!(ComposeCmd::Rebuild.args(), vec!["up", "-d", "--build"]);
-    }
-
-    #[test]
-    fn cmd_start_args() {
-        assert_eq!(ComposeCmd::Start.args(), vec!["start"]);
-    }
-
-    #[test]
-    fn cmd_stop_args() {
-        assert_eq!(ComposeCmd::Stop.args(), vec!["stop"]);
-    }
-
-    #[test]
-    fn cmd_down_args() {
-        assert_eq!(ComposeCmd::Down.args(), vec!["down"]);
-    }
-
-    #[test]
-    fn cmd_restart_args() {
-        assert_eq!(ComposeCmd::Restart.args(), vec!["restart"]);
-    }
-
-    #[test]
-    fn cmd_rm_args() {
-        assert_eq!(ComposeCmd::Rm.args(), vec!["rm", "-f"]);
-    }
-
-    #[test]
-    fn cmd_rmi_args() {
-        assert_eq!(ComposeCmd::Rmi.args(), vec!["down", "--rmi", "all"]);
+    fn op_literal_words() {
+        for (cmd, words) in [
+            (ComposeCmd::Pull, "pull"),
+            (ComposeCmd::Up, "up -d"),
+            (ComposeCmd::Rebuild, "up -d --build"),
+            (ComposeCmd::Start, "start"),
+            (ComposeCmd::Stop, "stop"),
+            (ComposeCmd::Down, "down"),
+            (ComposeCmd::Restart, "restart"),
+            (ComposeCmd::Rm, "rm -f"),
+            (ComposeCmd::Rmi, "down --rmi all"),
+        ] {
+            assert_eq!(cmd.op_literal().as_str(), words, "{cmd:?}");
+        }
     }
 
     // --- needs_forward_deps ---

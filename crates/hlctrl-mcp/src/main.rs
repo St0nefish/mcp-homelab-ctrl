@@ -74,7 +74,9 @@ use hlctrl_core::{
     config::Config,
     discovery,
     files::{
-        edit::{Edit, apply_edits, apply_edits_redacted, ensure_fresh, unified_diff},
+        apply::{CommitOutcome, FileEdit, Precondition, commit, prepare_edit, read_fresh},
+        attrs::{AttrRequest, AttrWarning},
+        edit::{Edit, unified_diff},
         list::list_dir,
         model::MAX_FILE_BYTES,
         read::read_file,
@@ -82,13 +84,14 @@ use hlctrl_core::{
         secrets::{secret_create, secret_list, secret_set, validate_secret_name},
         target::{FileSelector, resolve_dir, resolve_file},
         validate::{kind_for, validate_compose_remote, validate_local},
-        write::{create_file, set_attrs, stat_file, write_in_place},
+        write::{set_attrs, stat_file},
     },
     fs::{guard::Operation, report, resolve},
     git::GitRepo,
     inventory::InlineSecrets,
     inventory::Inventory,
     logs::logs,
+    privileges,
     resolver::{OpRef, SecretValue, op_cli::OpResolver, transform::SecretTransform},
     ssh::{OpenSshRunner, SshRunner},
     ssh_pool::SessionPool,
@@ -201,7 +204,10 @@ impl HomelabServer {
     /// step exists because the one before it can fail cheaply: content is
     /// validated before anything on the node is touched, the snapshot is taken
     /// before the write so there is a rollback point, and the lock is held
-    /// across the write so a deploy cannot interleave with it.
+    /// across the write so a deploy cannot interleave with it. The write itself
+    /// is [`commit`]: under the lock it re-checks that the file still holds
+    /// `before` (or still does not exist), writes in place, and keeps the
+    /// file's owner, group and mode except where `attrs` changes them.
     #[allow(clippy::too_many_arguments)]
     async fn write_validated(
         &self,
@@ -210,9 +216,7 @@ impl HomelabServer {
         resolved: &hlctrl_core::files::target::ResolvedFile,
         before: &str,
         after: &str,
-        owner: Option<&str>,
-        group: Option<&str>,
-        mode: Option<&str>,
+        attrs: &AttrRequest,
         reason: Option<String>,
         op: &str,
     ) -> Json<ToolOutput> {
@@ -278,13 +282,13 @@ impl HomelabServer {
         };
 
         let outcome = self
-            .write_locked(runner, entry, resolved, after, owner, group, mode)
+            .write_locked(runner, entry, resolved, before, after, attrs)
             .await;
         if let Err(e) = lock.release().await {
             warn!("failed to release deploy lock for {project}: {e}");
         }
-        let snapshot = match outcome {
-            Ok(snapshot) => snapshot,
+        let (snapshot, committed) = match outcome {
+            Ok(done) => done,
             Err(e) => return Json(ToolOutput::err(&e)),
         };
 
@@ -317,6 +321,9 @@ impl HomelabServer {
             "diff": diff,
             "sha256": sha256,
             "size": size,
+            "created": committed.created,
+            "attrs": committed.attrs,
+            "attr_warnings": attr_warnings_json(&committed.warnings),
             "snapshot": snapshot,
             "changelog": changelog,
         })))
@@ -375,17 +382,15 @@ impl HomelabServer {
     /// dataset or subvolume owns, is a different matter — there is nothing to
     /// snapshot, the write proceeds, and the response says `"snapshot": null`
     /// rather than implying a rollback point exists.
-    #[allow(clippy::too_many_arguments)]
     async fn write_locked(
         &self,
         runner: &dyn SshRunner,
         entry: &hlctrl_core::inventory::NodeEntry,
         resolved: &hlctrl_core::files::target::ResolvedFile,
+        before: &str,
         after: &str,
-        owner: Option<&str>,
-        group: Option<&str>,
-        mode: Option<&str>,
-    ) -> Result<Option<Vec<String>>, HlError> {
+        attrs: &AttrRequest,
+    ) -> Result<(Option<Vec<String>>, CommitOutcome), HlError> {
         let snapshot = hlctrl_core::files::snapshot::capture_pre_write(
             Arc::clone(&self.runner),
             entry,
@@ -393,15 +398,13 @@ impl HomelabServer {
         )
         .await?;
 
-        if resolved.exists {
-            write_in_place(runner, resolved, after, true).await?;
-            if owner.is_some() || group.is_some() || mode.is_some() {
-                set_attrs(runner, resolved, owner, group, mode, true).await?;
-            }
+        let expect = if resolved.exists {
+            Precondition::Content(before)
         } else {
-            create_file(runner, resolved, after, owner, group, mode, true).await?;
-        }
-        Ok(snapshot)
+            Precondition::Absent
+        };
+        let committed = commit(runner, resolved, expect, after, attrs, true).await?;
+        Ok((snapshot, committed))
     }
 
     /// Record a file change in the changelog when a reason was given.
@@ -471,6 +474,18 @@ impl HomelabServer {
 // ---------------------------------------------------------------------------
 // Error helper
 // ---------------------------------------------------------------------------
+
+/// The `attr_warnings` of a write response: each attribute step that failed
+/// after the content was written — the attributes it concerned, and its error
+/// in the [`err_json`] envelope.
+fn attr_warnings_json(warnings: &[AttrWarning]) -> Value {
+    Value::Array(
+        warnings
+            .iter()
+            .map(|w| json!({ "attrs": w.attrs, "error": err_json(&w.error) }))
+            .collect(),
+    )
+}
 
 /// Map an [`HlError`] to a structured JSON error body matching TOOLS.md.
 ///
@@ -678,6 +693,13 @@ struct CheckParams {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct PrivilegesParams {
+    /// Check only this enabled node (optional; default every enabled node).
+    #[serde(default)]
+    node: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct DatasetListParams {
     /// Restrict to a single node by name (optional if `pool` is given —
     /// then the node is resolved from the pool instead).
@@ -739,11 +761,27 @@ struct FileEditParams {
     /// `compose` or `env` instead of a path. Mutually exclusive with `path`.
     #[serde(default)]
     target: Option<FileTargetParam>,
-    /// Replacements, applied in order. Each `old` must occur exactly once.
-    edits: Vec<EditParam>,
+    /// Replacements, applied in order. Each `old` must occur exactly once
+    /// unless its `replace_all` is set. Exactly one of `edits` or `content`.
+    #[serde(default)]
+    edits: Option<Vec<EditParam>>,
+    /// The complete new contents, replacing the file's. Exactly one of
+    /// `edits` or `content`. Refused for a redacted file.
+    #[serde(default)]
+    content: Option<String>,
     /// The `sha256` from the read this edit is based on. An edit against
     /// content you have not read, or that changed since, is refused.
     read_sha256: String,
+    /// New owner (optional; by default the file keeps its owner).
+    #[serde(default)]
+    owner: Option<String>,
+    /// New group (optional; by default the file keeps its group).
+    #[serde(default)]
+    group: Option<String>,
+    /// New mode, three or four octal digits, at most 0777 (optional; by
+    /// default the file keeps its mode).
+    #[serde(default)]
+    mode: Option<String>,
     /// Why — recorded in the changelog when supplied.
     #[serde(default)]
     reason: Option<String>,
@@ -751,10 +789,15 @@ struct FileEditParams {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct EditParam {
-    /// Text to find. Must occur exactly once; no fuzzy matching.
+    /// Text to find. Must occur exactly once (unless `replace_all`); no fuzzy
+    /// matching.
     old: String,
     /// Replacement text.
     new: String,
+    /// Replace every occurrence of `old` rather than requiring exactly one
+    /// (default false). Not available for a redacted file.
+    #[serde(default)]
+    replace_all: bool,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -772,13 +815,16 @@ struct FileWriteParams {
     /// must be omitted when creating a new file.
     #[serde(default)]
     read_sha256: Option<String>,
-    /// Owner for a newly created file (defaults to the parent directory's).
+    /// Owner (optional). A new file defaults to its parent directory's; an
+    /// existing one keeps its own.
     #[serde(default)]
     owner: Option<String>,
-    /// Group for a newly created file (defaults to the parent directory's).
+    /// Group (optional). A new file defaults to its parent directory's; an
+    /// existing one keeps its own.
     #[serde(default)]
     group: Option<String>,
-    /// Mode for a newly created file, octal (defaults to 0644).
+    /// Mode, three or four octal digits, at most 0777 (optional). A new file
+    /// defaults to 0644; an existing one keeps its own.
     #[serde(default)]
     mode: Option<String>,
     /// Why — recorded in the changelog when supplied.
@@ -801,7 +847,7 @@ struct FileAttrsParams {
     /// New group (optional).
     #[serde(default)]
     group: Option<String>,
-    /// New mode, octal (optional).
+    /// New mode, three or four octal digits, at most 0777 (optional).
     #[serde(default)]
     mode: Option<String>,
     /// Why — recorded in the changelog when supplied.
@@ -1580,6 +1626,53 @@ impl HomelabServer {
         ))
     }
 
+    /// Ask each node's sudo whether every registered elevated command is
+    /// granted to the SSH user.
+    ///
+    /// Read-only: each probe is `sudo -n -l <program> <fixed words>
+    /// <placeholders>`, which lists and runs nothing; a node's probes run in
+    /// one remote command, limited to the patterns in scope for its
+    /// filesystem backend. `node` is a lookup key into the inventory; the
+    /// probe goes to that entry's `ssh_host`.
+    #[tool(
+        name = "homelab_privileges",
+        description = "Check whether each node's sudoers policy grants the SSH user every command \
+                       hlctrl runs elevated. Read-only: per registered pattern in scope for the \
+                       node's filesystem backend it runs only a non-interactive list probe \
+                       (`-n -l <command>`), which executes nothing. Reports granted / \
+                       not_granted / skipped (other backend) / failed per pattern, and \
+                       unreachable per node."
+    )]
+    async fn homelab_privileges(
+        &self,
+        Parameters(p): Parameters<PrivilegesParams>,
+    ) -> Json<ToolOutput> {
+        if let Some(node) = p.node.as_deref()
+            && let Err(e) = resolve::reject_wildcard("node", node)
+        {
+            return Json(ToolOutput::err(&e));
+        }
+        // The guard covers only the inventory read: the probes touch nothing
+        // under the data root, so a webhook pull need not wait for them.
+        let inv = {
+            let _guard = self.data_guard.read().await;
+            match Inventory::load(&self.cfg.inventory_path()) {
+                Ok(i) => i,
+                Err(e) => return Json(ToolOutput::err(&e)),
+            }
+        };
+        let runner: &dyn SshRunner = self.runner.as_ref();
+        match privileges::verify_nodes(runner, &inv, &self.cfg.deploy_user, p.node.as_deref()).await
+        {
+            Ok(reports) => Json(ToolOutput::ok(privileges::privileges_json(
+                &self.cfg.deploy_user,
+                reports,
+                err_json,
+            ))),
+            Err(e) => Json(ToolOutput::err(&e)),
+        }
+    }
+
     #[tool(
         name = "homelab_logs",
         description = "Fetch recent log lines from a service's container over SSH."
@@ -1742,11 +1835,14 @@ impl HomelabServer {
 
     #[tool(
         name = "homelab_file_edit",
-        description = "Edit a file under a service's directory by exact search/replace. Each \
-                       'old' must occur exactly once — there is no fuzzy matching. Requires the \
-                       sha256 from your last read of the file. In a redacted file, 'old' is matched \
-                       against the masked text, and an edit may not touch a <redacted> value or \
-                       write <redacted>; change secrets with homelab_file_set_secret or \
+        description = "Edit an existing file under a service's directory, keeping its owner, \
+                       group and mode unless owner/group/mode are given. Either 'edits' — exact \
+                       search/replace pairs, each 'old' occurring exactly once (or every \
+                       occurrence with replace_all); no fuzzy matching — or 'content', the whole \
+                       new file. Requires the sha256 from your last read of the file. In a \
+                       redacted file, 'old' is matched against the masked text, an edit may not \
+                       touch a <redacted> value or write <redacted>, and 'content' and \
+                       replace_all are refused; change secrets with homelab_file_set_secret or \
                        homelab_file_externalize_secret. The returned diff is masked."
     )]
     async fn homelab_file_edit(
@@ -1760,14 +1856,15 @@ impl HomelabServer {
             Ok(s) => s,
             Err(e) => return Json(ToolOutput::err(&e)),
         };
-        let edits: Vec<Edit> = p
-            .edits
-            .into_iter()
-            .map(|e| Edit {
-                old: e.old,
-                new: e.new,
-            })
-            .collect();
+        let edit = match file_edit(p.edits, p.content) {
+            Ok(e) => e,
+            Err(e) => return Json(ToolOutput::err(&e)),
+        };
+        let attrs =
+            match AttrRequest::parse(p.owner.as_deref(), p.group.as_deref(), p.mode.as_deref()) {
+                Ok(a) => a,
+                Err(e) => return Json(ToolOutput::err(&e)),
+            };
 
         let inv = {
             let _guard = self.data_guard.read().await;
@@ -1804,49 +1901,38 @@ impl HomelabServer {
             }
         };
 
-        let before = match read_file(runner, &resolved).await {
+        // A redacted file is edited as it was read — masked — and secrets
+        // cannot be touched by an edit; see `apply_edits_redacted`.
+        let prepared = match prepare_edit(runner, &resolved, &p.read_sha256, &edit).await {
             Ok(r) => r,
             Err(e) => return Json(ToolOutput::err(&e)),
         };
-        if let Err(e) = hlctrl_core::files::read::ensure_fresh_served(
-            &resolved,
-            &p.read_sha256,
-            &before.content,
-        ) {
-            return Json(ToolOutput::err(&e));
-        }
-        // A redacted file is edited as it was read — masked — and secrets
-        // cannot be touched by an edit; see `apply_edits_redacted`.
-        let edited = match &resolved.redaction {
-            Some(spec) => apply_edits_redacted(&resolved.path, &before.content, &edits, spec),
-            None => apply_edits(&before.content, &edits),
-        };
-        let after = match edited {
-            Ok(c) => c,
-            Err(e) => return Json(ToolOutput::err(&e)),
-        };
 
-        self.write_validated(
-            runner,
-            entry,
-            &resolved,
-            &before.content,
-            &after,
-            None,
-            None,
-            None,
-            p.reason,
-            "file.edit",
-        )
-        .await
+        let Json(ToolOutput(mut out)) = self
+            .write_validated(
+                runner,
+                entry,
+                &resolved,
+                &prepared.before,
+                &prepared.after,
+                &attrs,
+                p.reason,
+                "file.edit",
+            )
+            .await;
+        if out.get("error").is_none() {
+            out["replacements"] = json!(prepared.replacements);
+        }
+        Json(ToolOutput(out))
     }
 
     #[tool(
         name = "homelab_file_write",
         description = "Write a file under a service's directory in full, creating it if needed. \
                        Requires the sha256 from your last read when the file exists; omit it \
-                       when creating. Existing files are rewritten in place, preserving owner, \
-                       group and mode. Refused for redacted files (use homelab_file_edit)."
+                       when creating. Existing files are rewritten in place, keeping owner, \
+                       group and mode unless owner/group/mode are given. Refused for redacted \
+                       files (use homelab_file_edit)."
     )]
     async fn homelab_file_write(
         &self,
@@ -1855,6 +1941,11 @@ impl HomelabServer {
         if let Err(e) = self.enforce_policy("file.write", Some(&p.service), p.reason.as_deref()) {
             return Json(ToolOutput::err(&e));
         }
+        let attrs =
+            match AttrRequest::parse(p.owner.as_deref(), p.group.as_deref(), p.mode.as_deref()) {
+                Ok(a) => a,
+                Err(e) => return Json(ToolOutput::err(&e)),
+            };
 
         let inv = {
             let _guard = self.data_guard.read().await;
@@ -1914,14 +2005,10 @@ impl HomelabServer {
                     ),
                 }));
             };
-            let current = match read_file(runner, &resolved).await {
-                Ok(r) => r,
+            match read_fresh(runner, &resolved, expected).await {
+                Ok(before) => before,
                 Err(e) => return Json(ToolOutput::err(&e)),
-            };
-            if let Err(e) = ensure_fresh(expected, &current.content) {
-                return Json(ToolOutput::err(&e));
             }
-            current.content
         } else {
             if p.read_sha256.is_some() {
                 return Json(ToolOutput::err(&HlError::InvalidInput {
@@ -1940,9 +2027,7 @@ impl HomelabServer {
             &resolved,
             &before,
             &p.content,
-            p.owner.as_deref(),
-            p.group.as_deref(),
-            p.mode.as_deref(),
+            &attrs,
             p.reason,
             "file.write",
         )
@@ -1960,7 +2045,12 @@ impl HomelabServer {
         if let Err(e) = self.enforce_policy("file.attrs", Some(&p.service), p.reason.as_deref()) {
             return Json(ToolOutput::err(&e));
         }
-        if p.owner.is_none() && p.group.is_none() && p.mode.is_none() {
+        let attrs =
+            match AttrRequest::parse(p.owner.as_deref(), p.group.as_deref(), p.mode.as_deref()) {
+                Ok(a) => a,
+                Err(e) => return Json(ToolOutput::err(&e)),
+            };
+        if attrs.is_empty() {
             return Json(ToolOutput::err(&HlError::InvalidInput {
                 message: "supply at least one of owner, group or mode".to_string(),
             }));
@@ -1994,16 +2084,7 @@ impl HomelabServer {
             }));
         }
 
-        if let Err(e) = set_attrs(
-            runner,
-            &resolved,
-            p.owner.as_deref(),
-            p.group.as_deref(),
-            p.mode.as_deref(),
-            true,
-        )
-        .await
-        {
+        if let Err(e) = set_attrs(runner, &resolved, &attrs, true).await {
             return Json(ToolOutput::err(&e));
         }
         let meta = match stat_file(runner, &resolved.host, &resolved.user, &resolved.path).await {
@@ -2071,6 +2152,10 @@ impl HomelabServer {
             Ok(r) => r,
             Err(e) => return Json(ToolOutput::err(&e)),
         };
+        let attrs = match AttrRequest::parse(p.owner.as_deref(), p.group.as_deref(), None) {
+            Ok(a) => a,
+            Err(e) => return Json(ToolOutput::err(&e)),
+        };
         // Check the backend is configured before anything else touches a
         // node: failing here costs nothing further.
         let Some(resolver) = self.resolver.as_ref() else {
@@ -2088,7 +2173,7 @@ impl HomelabServer {
             }
         };
         let runner: &dyn SshRunner = self.runner.as_ref();
-        let result = match secret_set(
+        let written = match secret_set(
             runner,
             &inv,
             &self.cfg,
@@ -2098,8 +2183,8 @@ impl HomelabServer {
             &op_ref,
             resolver.as_ref(),
             secret_transform(p.transform),
-            p.owner.as_deref(),
-            p.group.as_deref(),
+            attrs.owner.as_ref(),
+            attrs.group.as_ref(),
         )
         .await
         {
@@ -2109,10 +2194,12 @@ impl HomelabServer {
 
         // The changelog records that a secret was set, never which reference
         // it came from or what it contained.
+        let result = &written.result;
         let changelog = self
             .log_file_change("secret.set", &result.node, &result.path, &p.reason)
             .await;
-        let mut value = serde_json::to_value(&result).unwrap_or_else(|_| json!({}));
+        let mut value = serde_json::to_value(result).unwrap_or_else(|_| json!({}));
+        value["attr_warnings"] = attr_warnings_json(&written.warnings);
         value["changelog"] = changelog;
         Json(ToolOutput::ok(value))
     }
@@ -2201,7 +2288,7 @@ impl HomelabServer {
         // Secret first, then the config that points at it: a failed config
         // write leaves an unreferenced secret file, which is harmless; the
         // other order would leave a reference to nothing.
-        let secret = match secret_create(
+        let written = match secret_create(
             runner,
             &inv,
             &self.cfg,
@@ -2216,6 +2303,7 @@ impl HomelabServer {
             Err(e) => return Json(ToolOutput::err(&e)),
         };
         drop(value);
+        let secret = &written.result;
         let secret_changelog = self
             .log_file_change(
                 "file.externalize_secret",
@@ -2232,9 +2320,7 @@ impl HomelabServer {
                 &resolved,
                 &content,
                 &after,
-                None,
-                None,
-                None,
+                &AttrRequest::default(),
                 p.reason,
                 "file.externalize_secret",
             )
@@ -2250,6 +2336,7 @@ impl HomelabServer {
             out["secret"] = json!({
                 "name": secret.name,
                 "path": secret.path,
+                "attr_warnings": attr_warnings_json(&written.warnings),
                 "changelog": secret_changelog,
             });
             out["reference"] = json!(reference);
@@ -2374,9 +2461,7 @@ impl HomelabServer {
             &resolved,
             &content,
             after.expose(),
-            None,
-            None,
-            None,
+            &AttrRequest::default(),
             p.reason,
             "file.set_secret",
         )
@@ -2840,6 +2925,33 @@ fn file_selector(
         (Some(p), None) => Ok(FileSelector::Relative(p)),
         (None, Some(FileTargetParam::Compose)) => Ok(FileSelector::Compose),
         (None, Some(FileTargetParam::Env)) => Ok(FileSelector::Env),
+    }
+}
+
+/// The [`FileEdit`] a `homelab_file_edit` call asks for: its `edits` or its
+/// `content`, exactly one.
+fn file_edit(
+    edits: Option<Vec<EditParam>>,
+    content: Option<String>,
+) -> hlctrl_core::Result<FileEdit> {
+    match (edits, content) {
+        (Some(_), Some(_)) => Err(HlError::InvalidInput {
+            message: "supply either edits or content, not both".to_string(),
+        }),
+        (None, None) => Err(HlError::InvalidInput {
+            message: "supply edits (search/replace pairs) or content (the whole file)".to_string(),
+        }),
+        (Some(edits), None) => Ok(FileEdit::Replace(
+            edits
+                .into_iter()
+                .map(|e| Edit {
+                    old: e.old,
+                    new: e.new,
+                    replace_all: e.replace_all,
+                })
+                .collect(),
+        )),
+        (None, Some(content)) => Ok(FileEdit::Overwrite(content)),
     }
 }
 
@@ -4490,6 +4602,154 @@ mod tests {
         )
     }
 
+    // -----------------------------------------------------------------------
+    // homelab_privileges
+    // -----------------------------------------------------------------------
+
+    fn privileges_server(
+        responses: Vec<Result<SshOutput, hlctrl_core::SshError>>,
+    ) -> (tempfile::TempDir, Arc<MockSshRunner>, HomelabServer) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_inventory(
+            dir.path(),
+            &format!(
+                "nodes:\n{}  off:\n    ssh_host: off-host\n    ssh_user: admin\n    enabled: false\n",
+                zfs_node_yaml("charlie", "charlie-host")
+            ),
+        );
+        let mock = Arc::new(MockSshRunner::new(responses));
+        let server = test_server(dir.path(), Arc::clone(&mock) as Arc<dyn SshRunner>);
+        (dir, mock, server)
+    }
+
+    /// The patterns probed on a ZFS node, in id order, and the batched probe
+    /// output a node prints for them (`code` per pattern).
+    fn zfs_probe_output(code: impl Fn(&str) -> (i32, &'static str)) -> (Vec<&'static str>, String) {
+        use hlctrl_core::fs::model::Backend;
+        let mut ids: Vec<&'static str> = hlctrl_core::privileges::ELEVATED_PATTERNS
+            .iter()
+            .filter(|p| p.scope.applies_to(Some(Backend::Zfs)))
+            .map(|p| p.id)
+            .collect();
+        ids.sort_unstable();
+        let out = ids
+            .iter()
+            .map(|id| {
+                let (c, text) = code(id);
+                format!("@@hlctrl-probe {id} {c}\n{text}\n@@hlctrl-probe-end")
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        (ids, out)
+    }
+
+    #[tokio::test]
+    async fn privileges_reports_granted_not_granted_and_skipped_per_pattern() {
+        let (ids, output) = zfs_probe_output(|id| {
+            if id == "CAT" {
+                (1, "sudo: a password is required")
+            } else {
+                (0, "/usr/sbin/zfs list x")
+            }
+        });
+        let (_dir, mock, server) = privileges_server(vec![Ok(SshOutput::ok(&output))]);
+
+        let Json(out) = server
+            .homelab_privileges(Parameters(PrivilegesParams { node: None }))
+            .await;
+
+        assert!(out.0.get("error").is_none(), "must succeed: {:?}", out.0);
+        assert_eq!(out.0["user"], "deployer");
+        let nodes = out.0["nodes"].as_array().expect("nodes");
+        assert_eq!(nodes.len(), 1, "the disabled node is not probed");
+        let charlie = &nodes[0];
+        assert_eq!(charlie["node"], "charlie");
+        assert_eq!(charlie["host"], "charlie-host");
+        assert_eq!(charlie["backend"], "zfs");
+        assert_eq!(charlie["status"], "checked");
+        assert_eq!(charlie["granted"], ids.len() - 1);
+        assert_eq!(charlie["not_granted"], 1);
+        assert_eq!(charlie["failed"], 0);
+        let n = hlctrl_core::privileges::ELEVATED_PATTERNS.len();
+        assert_eq!(charlie["skipped"], n - ids.len());
+        let patterns = charlie["patterns"].as_array().expect("patterns");
+        assert_eq!(patterns.len(), n, "every pattern is reported");
+        let by_id = |id: &str| patterns.iter().find(|p| p["id"] == id).expect(id);
+        let first = by_id("BTRFS_FILESYSTEM_SHOW");
+        assert_eq!(first["command"], "btrfs filesystem show --raw");
+        assert_eq!(first["scope"], "btrfs");
+        assert_eq!(
+            first["status"], "skipped",
+            "btrfs is out of scope on a ZFS node"
+        );
+        let cat = by_id("CAT");
+        assert_eq!(cat["status"], "not_granted");
+        assert_eq!(cat["stderr"], "sudo: a password is required");
+        let zfs = by_id("ZFS_LIST");
+        assert_eq!(zfs["status"], "granted");
+        assert_eq!(zfs["resolved"], "/usr/sbin/zfs list x");
+
+        let calls = mock.recorded_calls();
+        assert_eq!(calls.len(), 1, "one remote command per node");
+        let (h, u, c) = &calls[0];
+        assert_eq!((h.as_str(), u.as_str()), ("charlie-host", "deployer"));
+        assert!(c.contains("sudo -n -l zfs destroy") && !c.contains("btrfs"));
+    }
+
+    #[tokio::test]
+    async fn privileges_reports_an_unreachable_node_and_a_failed_probe() {
+        let (_dir, _mock, server) =
+            privileges_server(vec![Err(hlctrl_core::SshError::Connection {
+                node: "charlie-host".into(),
+                message: "connection refused".into(),
+            })]);
+        let Json(out) = server
+            .homelab_privileges(Parameters(PrivilegesParams {
+                node: Some("charlie".into()),
+            }))
+            .await;
+        let charlie = &out.0["nodes"][0];
+        assert_eq!(charlie["status"], "unreachable");
+        assert_eq!(charlie["error"]["error"], "unreachable");
+        assert_eq!(charlie["error"]["node"], "charlie-host");
+        assert!(charlie.get("patterns").is_none());
+
+        let (_, output) = zfs_probe_output(|id| {
+            if id == "CAT" {
+                (127, "sh: sudo: not found")
+            } else {
+                (0, "x")
+            }
+        });
+        let (_dir, _mock, server) = privileges_server(vec![Ok(SshOutput::ok(&output))]);
+        let Json(out) = server
+            .homelab_privileges(Parameters(PrivilegesParams { node: None }))
+            .await;
+        let patterns = out.0["nodes"][0]["patterns"].as_array().expect("patterns");
+        let cat = patterns.iter().find(|p| p["id"] == "CAT").expect("CAT");
+        assert_eq!(cat["status"], "failed");
+        assert_eq!(cat["error"]["error"], "ssh");
+        assert_eq!(out.0["nodes"][0]["failed"], 1);
+    }
+
+    #[tokio::test]
+    async fn privileges_rejects_unknown_disabled_and_wildcard_nodes_before_ssh() {
+        let (_dir, mock, server) = privileges_server(vec![]);
+        for (node, code) in [
+            ("nope", "unknown_node"),
+            ("off", "unknown_node"),
+            ("at*", "invalid_input"),
+        ] {
+            let Json(out) = server
+                .homelab_privileges(Parameters(PrivilegesParams {
+                    node: Some(node.into()),
+                }))
+                .await;
+            assert_eq!(out.0["error"], code, "{node}: {:?}", out.0);
+        }
+        assert!(mock.recorded_calls().is_empty());
+    }
+
     /// The tool's `Parameters<T>`-only signature already proves at the type
     /// level that it takes no `Extension(parts)` and no header/session
     /// context at all; this exercises that in practice by invoking it with
@@ -5137,8 +5397,8 @@ nodes:
                 "/fast/docker/data/myapp",
             ))),
             Ok(SshOutput::ok("1 /fast/docker/data/myapp/compose.yaml")),
-            Ok(SshOutput::ok("13\tadmin\tdocker\t0644")),
-            Ok(SshOutput::ok("services: {}")),
+            Ok(SshOutput::ok("13\tadmin\tdocker\t0644\t1000\t998")),
+            Ok(SshOutput::ok("services: {}.")),
         ]));
         let runner: Arc<dyn SshRunner> = mock;
         let server = test_server(dir.path(), runner);
@@ -5323,8 +5583,8 @@ nodes:
                 "/fast/docker/data/myapp",
             ))),
             Ok(SshOutput::ok("1 /fast/docker/data/myapp/compose.yaml")),
-            Ok(SshOutput::ok("14\tadmin\tdocker\t0644")),
-            Ok(SshOutput::ok("services: {}\n")),
+            Ok(SshOutput::ok("14\tadmin\tdocker\t0644\t1000\t998")),
+            Ok(SshOutput::ok("services: {}\n.")),
         ]));
         let runner: Arc<dyn SshRunner> = mock.clone();
         let server = test_server(dir.path(), runner);
@@ -5336,11 +5596,16 @@ nodes:
                 node: Some("charlie".to_string()),
                 path: Some("compose.yaml".to_string()),
                 target: None,
-                edits: vec![EditParam {
+                edits: Some(vec![EditParam {
                     old: "services".to_string(),
                     new: "svc".to_string(),
-                }],
+                    replace_all: false,
+                }]),
+                content: None,
                 read_sha256: stale_hash.clone(),
+                owner: None,
+                group: None,
+                mode: None,
                 reason: None,
             }))
             .await;
@@ -5389,6 +5654,136 @@ nodes:
              inventory or SSH: {:?}",
             mock.recorded_calls()
         );
+    }
+
+    /// Owner, group and mode are parsed at the handler boundary: a bad value
+    /// is `invalid_input` before the inventory is read or any command runs,
+    /// on every tool that takes them.
+    #[tokio::test]
+    async fn bad_owner_group_or_mode_is_refused_before_any_ssh_call() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mock = Arc::new(MockSshRunner::new(vec![]));
+        let runner: Arc<dyn SshRunner> = mock.clone();
+        let server = test_server(dir.path(), runner);
+
+        let bad: [(Option<&str>, Option<&str>, Option<&str>); 7] = [
+            (None, None, Some("4755")),
+            (None, None, Some("u+s")),
+            (None, None, Some("-R")),
+            (Some("root:root"), None, None),
+            (Some("-R"), None, None),
+            (None, Some("wheel*"), None),
+            (None, Some("docker staff"), None),
+        ];
+        for (owner, group, mode) in bad {
+            let s = |v: Option<&str>| v.map(str::to_string);
+            let Json(out) = server
+                .homelab_file_attrs(Parameters(FileAttrsParams {
+                    service: "myapp".to_string(),
+                    node: None,
+                    path: "compose.yaml".to_string(),
+                    owner: s(owner),
+                    group: s(group),
+                    mode: s(mode),
+                    reason: None,
+                }))
+                .await;
+            assert_eq!(
+                out.0["error"], "invalid_input",
+                "attrs {owner:?} {group:?} {mode:?}"
+            );
+
+            let Json(out) = server
+                .homelab_file_write(Parameters(FileWriteParams {
+                    service: "myapp".to_string(),
+                    node: None,
+                    path: "x.yaml".to_string(),
+                    content: "x".to_string(),
+                    read_sha256: None,
+                    owner: s(owner),
+                    group: s(group),
+                    mode: s(mode),
+                    reason: None,
+                }))
+                .await;
+            assert_eq!(
+                out.0["error"], "invalid_input",
+                "write {owner:?} {group:?} {mode:?}"
+            );
+
+            let Json(out) = server
+                .homelab_file_edit(Parameters(FileEditParams {
+                    service: "myapp".to_string(),
+                    node: None,
+                    path: Some("x.yaml".to_string()),
+                    target: None,
+                    edits: None,
+                    content: Some("x".to_string()),
+                    read_sha256: "0".repeat(64),
+                    owner: s(owner),
+                    group: s(group),
+                    mode: s(mode),
+                    reason: None,
+                }))
+                .await;
+            assert_eq!(
+                out.0["error"], "invalid_input",
+                "edit {owner:?} {group:?} {mode:?}"
+            );
+
+            if mode.is_none() {
+                let Json(out) = server
+                    .homelab_secret_set(Parameters(SecretSetParams {
+                        service: "myapp".to_string(),
+                        node: None,
+                        name: "tok".to_string(),
+                        op_ref: "op://vault/item/field".to_string(),
+                        transform: None,
+                        owner: s(owner),
+                        group: s(group),
+                        reason: None,
+                    }))
+                    .await;
+                assert_eq!(
+                    out.0["error"], "invalid_input",
+                    "secret {owner:?} {group:?}"
+                );
+            }
+        }
+        assert!(
+            mock.recorded_calls().is_empty(),
+            "{:?}",
+            mock.recorded_calls()
+        );
+        assert!(mock.recorded_stdin_calls().is_empty());
+    }
+
+    /// `homelab_file_edit` takes exactly one of `edits` and `content`.
+    #[tokio::test]
+    async fn file_edit_needs_exactly_one_of_edits_and_content() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mock = Arc::new(MockSshRunner::new(vec![]));
+        let runner: Arc<dyn SshRunner> = mock.clone();
+        let server = test_server(dir.path(), runner);
+        for (edits, content) in [(None, None), (Some(vec![]), Some("x".to_string()))] {
+            let Json(out) = server
+                .homelab_file_edit(Parameters(FileEditParams {
+                    service: "myapp".to_string(),
+                    node: None,
+                    path: Some("x.yaml".to_string()),
+                    target: None,
+                    edits,
+                    content,
+                    read_sha256: "0".repeat(64),
+                    owner: None,
+                    group: None,
+                    mode: None,
+                    reason: None,
+                }))
+                .await;
+            assert_eq!(out.0["error"], "invalid_input", "{:?}", out.0);
+        }
+        assert!(mock.recorded_calls().is_empty());
     }
 
     // ---- approval flags ---------------------------------------------------------
@@ -5694,7 +6089,14 @@ nodes:
         struct ScriptedRunner {
             path: String,
             content: String,
+            /// When set, every read after the first returns this instead:
+            /// another writer changed the file in between.
+            changed_to: Option<String>,
+            reads: Mutex<usize>,
             secret_exists: bool,
+            /// When set, every `sudo chmod` fails: an attribute step after
+            /// the content write.
+            fail_chmod: bool,
             calls: Mutex<Vec<String>>,
             stdin_calls: Mutex<Vec<(String, Vec<u8>)>>,
         }
@@ -5704,19 +6106,32 @@ nodes:
                 Self {
                     path: path.to_string(),
                     content: content.to_string(),
+                    changed_to: None,
+                    reads: Mutex::new(0),
                     secret_exists: false,
+                    fail_chmod: false,
                     calls: Mutex::new(Vec::new()),
                     stdin_calls: Mutex::new(Vec::new()),
                 }
             }
 
-            /// Content written with `cat > <path>`, by path suffix.
+            /// The content the next `head -c` returns.
+            fn current(&self) -> String {
+                let mut reads = self.reads.lock().unwrap();
+                *reads += 1;
+                match &self.changed_to {
+                    Some(c) if *reads > 1 => c.clone(),
+                    _ => self.content.clone(),
+                }
+            }
+
+            /// Content written with `tee -- <path>`, by path suffix.
             fn written(&self, suffix: &str) -> Vec<Vec<u8>> {
                 self.stdin_calls
                     .lock()
                     .unwrap()
                     .iter()
-                    .filter(|(cmd, _)| cmd.contains("cat >") && cmd.contains(suffix))
+                    .filter(|(cmd, _)| cmd.contains("tee --") && cmd.contains(suffix))
                     .map(|(_, bytes)| bytes.clone())
                     .collect()
             }
@@ -5726,7 +6141,7 @@ nodes:
                     .lock()
                     .unwrap()
                     .iter()
-                    .any(|(cmd, _)| cmd.contains("cat >"))
+                    .any(|(cmd, _)| cmd.contains("tee --"))
             }
         }
 
@@ -5740,6 +6155,13 @@ nodes:
             ) -> Result<SshOutput, SshError> {
                 let s = command.to_command_string();
                 self.calls.lock().unwrap().push(s.clone());
+                if self.fail_chmod && s.starts_with("sudo chmod") {
+                    return Err(SshError::RemoteExit {
+                        node: "charlie-host".into(),
+                        code: 1,
+                        stderr: "chmod: Operation not permitted".into(),
+                    });
+                }
                 let name = self.path.rsplit('/').next().unwrap();
                 let out = if s.starts_with("docker ps") {
                     myapp_ps_row(&format!("{DIR}/compose.yaml"), DIR)
@@ -5755,11 +6177,22 @@ nodes:
                         format!("1 {DIR}")
                     }
                 } else if s.starts_with("stat --printf") {
-                    format!("{}\tadmin\tdocker\t0644", self.content.len())
+                    format!("{}\tadmin\tdocker\t0644\t1000\t998", self.content.len())
                 } else if s.starts_with("head -c") {
-                    self.content.clone()
+                    // The transfer ends with the read's end marker.
+                    format!(
+                        "{}{}",
+                        self.current(),
+                        hlctrl_core::files::read::READ_END_MARKER
+                    )
+                } else if s.starts_with("stat -c") && s.contains(name) {
+                    // The target file, with the attributes a read reports.
+                    format!(
+                        "regular file|{}|1700000000|admin|docker|644|1000|998",
+                        self.content.len()
+                    )
                 } else if s.starts_with("stat -c") {
-                    "directory|4096|1700000000|app|app|700".to_string()
+                    "directory|4096|1700000000|app|app|700|1001|1001".to_string()
                 } else {
                     String::new()
                 };
@@ -5850,14 +6283,21 @@ nodes:
                 node: Some("charlie".into()),
                 path: Some("config/configuration.yml".into()),
                 target: None,
-                edits: edits
-                    .iter()
-                    .map(|(o, n)| EditParam {
-                        old: o.to_string(),
-                        new: n.to_string(),
-                    })
-                    .collect(),
+                edits: Some(
+                    edits
+                        .iter()
+                        .map(|(o, n)| EditParam {
+                            old: o.to_string(),
+                            new: n.to_string(),
+                            replace_all: false,
+                        })
+                        .collect(),
+                ),
+                content: None,
                 read_sha256: sha(YML, AUTHELIA),
+                owner: None,
+                group: None,
+                mode: None,
                 reason: None,
             }
         }
@@ -5992,6 +6432,128 @@ nodes:
             );
             let masked = AUTHELIA_MASKED.replacen("domain: example.test", "domain: example.org", 1);
             assert_eq!(out.0["size"], masked.len());
+
+            // Written in place with the file's attributes kept: nothing
+            // re-owned or re-moded, and the report says so.
+            assert_eq!(out.0["replacements"], 1);
+            assert_eq!(out.0["created"], false);
+            let attrs = &out.0["attrs"];
+            assert_eq!(attrs["before"], attrs["after"], "{attrs}");
+            assert_eq!(attrs["after"]["mode"], "0644");
+            assert_eq!(attrs["applied"], json!([]));
+            assert_eq!(attrs["restored"], json!([]));
+            let calls = runner.calls.lock().unwrap();
+            assert!(
+                !calls
+                    .iter()
+                    .any(|c| (c.contains("chown") || c.contains("chmod"))
+                        && c.contains("configuration.yml")),
+                "{calls:?}"
+            );
+        }
+
+        /// The file changes between the edit's read and the write under the
+        /// lock: refused as `stale_read` with tokens only, nothing written.
+        #[tokio::test]
+        async fn a_file_changed_under_the_edit_is_not_written() {
+            let dir = tempfile::tempdir().unwrap();
+            inventory(dir.path(), "deny", true);
+            let mut runner = ScriptedRunner::new(YML, AUTHELIA);
+            let changed = AUTHELIA.replacen("level: info", "level: warn", 1);
+            runner.changed_to = Some(changed.clone());
+            let runner = Arc::new(runner);
+            let s = server(dir.path(), runner.clone(), None);
+
+            let Json(out) = s
+                .homelab_file_edit(Parameters(edit_params(&[(
+                    "    - domain: example.test",
+                    "    - domain: example.org",
+                )])))
+                .await;
+            assert_eq!(out.0["error"], "stale_read", "{:?}", out.0);
+            assert_eq!(out.0["expected"], sha(YML, AUTHELIA));
+            assert_eq!(out.0["actual"], sha(YML, &changed));
+            assert_no_canary(&out);
+            assert!(!runner.any_file_write());
+        }
+
+        /// Explicit attributes on an edit are applied where the file differs.
+        #[tokio::test]
+        async fn an_edit_with_an_explicit_mode_applies_only_that() {
+            let dir = tempfile::tempdir().unwrap();
+            inventory(dir.path(), "deny", true);
+            let runner = Arc::new(ScriptedRunner::new(YML, AUTHELIA));
+            let s = server(dir.path(), runner.clone(), None);
+
+            let mut p = edit_params(&[("level: info", "level: debug")]);
+            p.mode = Some("0600".into());
+            p.owner = Some("admin".into());
+            let Json(out) = s.homelab_file_edit(Parameters(p)).await;
+            assert!(out.0.get("error").is_none(), "{:?}", out.0);
+            assert_eq!(out.0["attrs"]["applied"], json!(["mode"]));
+            let calls = runner.calls.lock().unwrap();
+            assert!(
+                calls.iter().any(|c| c.starts_with("sudo chmod 0600 -- ")),
+                "{calls:?}"
+            );
+            assert!(
+                !calls
+                    .iter()
+                    .any(|c| c.contains("chown") && c.contains("configuration.yml")),
+                "{calls:?}"
+            );
+            assert_eq!(out.0["attr_warnings"], json!([]));
+        }
+
+        /// An attribute step that fails after the content landed does not
+        /// turn the write into an error: the content is reported written,
+        /// with its diff and changelog, and the failed attribute carries its
+        /// typed error in `attr_warnings`.
+        #[tokio::test]
+        async fn a_failed_chmod_after_the_write_is_a_warning_not_an_error() {
+            let dir = tempfile::tempdir().unwrap();
+            inventory(dir.path(), "deny", true);
+            let mut runner = ScriptedRunner::new(YML, AUTHELIA);
+            runner.fail_chmod = true;
+            let runner = Arc::new(runner);
+            let s = server(dir.path(), runner.clone(), None);
+
+            let mut p = edit_params(&[("level: info", "level: debug")]);
+            p.mode = Some("0600".into());
+            let Json(out) = s.homelab_file_edit(Parameters(p)).await;
+            assert!(out.0.get("error").is_none(), "{:?}", out.0);
+            assert_eq!(runner.written("configuration.yml").len(), 1);
+            assert!(out.0["diff"].as_str().is_some_and(|d| !d.is_empty()));
+            assert!(out.0.get("changelog").is_some(), "{:?}", out.0);
+            assert_eq!(out.0["attrs"]["applied"], json!([]));
+            let warnings = out.0["attr_warnings"].as_array().expect("warnings");
+            assert_eq!(warnings.len(), 1, "{warnings:?}");
+            assert_eq!(warnings[0]["attrs"], json!(["mode"]));
+            assert_eq!(warnings[0]["error"]["error"], "ssh");
+            assert_no_canary(&out);
+        }
+
+        /// `content` (a whole-file overwrite) and `replace_all` cannot be
+        /// used on a redacted file.
+        #[tokio::test]
+        async fn a_redacted_file_takes_neither_content_nor_replace_all() {
+            let dir = tempfile::tempdir().unwrap();
+            inventory(dir.path(), "allow", true);
+            let runner = Arc::new(ScriptedRunner::new(YML, AUTHELIA));
+            let s = server(dir.path(), runner.clone(), None);
+
+            let mut p = edit_params(&[]);
+            p.edits = None;
+            p.content = Some("theme: dark\n".into());
+            let Json(out) = s.homelab_file_edit(Parameters(p)).await;
+            assert_eq!(out.0["error"], "denied", "{:?}", out.0);
+
+            let mut p = edit_params(&[("level: info", "level: debug")]);
+            p.edits.as_mut().unwrap()[0].replace_all = true;
+            let Json(out) = s.homelab_file_edit(Parameters(p)).await;
+            assert_eq!(out.0["error"], "invalid_input", "{:?}", out.0);
+            assert_no_canary(&out);
+            assert!(!runner.any_file_write());
         }
 
         #[tokio::test]
@@ -6133,14 +6695,9 @@ nodes:
             let secret = runner.written("secrets/session-secret");
             assert_eq!(secret, vec![b"CANARY-03-pl-Ss4k".to_vec()]);
             // Created private from the first byte.
-            assert!(
-                runner
-                    .stdin_calls
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .any(|(cmd, _)| cmd.contains("umask 077") && cmd.contains("session-secret"))
-            );
+            assert!(runner.stdin_calls.lock().unwrap().iter().any(|(cmd, _)| {
+                cmd.contains("install -T -m 600") && cmd.contains("session-secret")
+            }));
 
             let config = runner.written("configuration.yml");
             assert_eq!(config.len(), 1);
@@ -6155,11 +6712,11 @@ nodes:
             let calls = runner.stdin_calls.lock().unwrap();
             let secret_at = calls
                 .iter()
-                .position(|(c, _)| c.contains("cat >") && c.contains("session-secret"))
+                .position(|(c, _)| c.contains("tee --") && c.contains("session-secret"))
                 .unwrap();
             let config_at = calls
                 .iter()
-                .position(|(c, _)| c.contains("cat >") && c.contains("configuration.yml"))
+                .position(|(c, _)| c.contains("tee --") && c.contains("configuration.yml"))
                 .unwrap();
             assert!(secret_at < config_at);
         }

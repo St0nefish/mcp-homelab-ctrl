@@ -4,6 +4,7 @@
 //! containers with a `HEALTHCHECK` directive report `healthy`, or the
 //! configured timeout expires.
 
+use hlctrl_core::frag;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -71,8 +72,8 @@ impl DockerHealthcheckRunner {
             // This is a diagnostic helper (returns String, not Result) so we cannot
             // propagate errors; skipping an unquotable name is the correct behavior here.
             let Ok(cmd) = RemoteCmd::new("docker").and_then(|c| {
-                c.push_literal("inspect")
-                    .push_literal("--format='{{json .State.Health}}'")
+                c.push_literal(frag!("inspect"))
+                    .push_literal(frag!("--format='{{json .State.Health}}'"))
                     .arg(name)
             }) else {
                 continue;
@@ -129,11 +130,11 @@ impl DockerHealthcheckRunner {
             // for null bytes, which cannot appear in Docker container names. Unreachable in
             // practice; skipping is correct for this best-effort diagnostic helper.
             let Ok(cmd) = RemoteCmd::new("docker").and_then(|c| {
-                Ok(c.push_literal("logs --tail")
+                Ok(c.push_literal(frag!("logs --tail"))
                     .arg(&LOG_TAIL_LINES.to_string())?
-                    .push_literal("--timestamps")
+                    .push_literal(frag!("--timestamps"))
                     .arg(name)?
-                    .push_literal("2>&1"))
+                    .push_literal(frag!("2>&1")))
             }) else {
                 continue;
             };
@@ -168,7 +169,7 @@ impl DockerHealthcheckRunner {
     ) -> Result<std::collections::HashMap<String, (String, bool, String)>, DeployError> {
         let names_cmd = RemoteCmd::new("docker")
             .map_err(DeployError::from)?
-            .push_literal("compose ps -q")
+            .push_literal(frag!("compose ps -q"))
             .in_dir(&self.compose_dir)
             .map_err(DeployError::from)?;
         // Propagate SSH errors instead of silently returning an empty map.
@@ -194,7 +195,7 @@ impl DockerHealthcheckRunner {
         for chunk in ids.chunks(INSPECT_CHUNK_SIZE) {
             let inspect_cmd = RemoteCmd::new("docker")
                 .map_err(DeployError::from)?
-                .push_literal("inspect")
+                .push_literal(frag!("inspect"))
                 .args(chunk.iter().copied())
                 .map_err(DeployError::from)?;
             let inspect_output = self

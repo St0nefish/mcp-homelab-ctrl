@@ -105,6 +105,13 @@ impl Config {
         Self::from_getter(|k| std::env::var(k).ok())
     }
 
+    /// The [`deploy_user`](Self::deploy_user) [`from_env`](Self::from_env)
+    /// would resolve — `HL_SSH_USER`, else `deployer` — without reading or
+    /// validating anything else, for a command that needs only the user.
+    pub fn deploy_user_from_env() -> String {
+        deploy_user_from(&|k: &str| std::env::var(k).ok())
+    }
+
     /// Internal constructor parameterised over an env-getter closure so that
     /// tests can inject a [`HashMap`]-backed lookup without mutating the real
     /// process environment.
@@ -123,8 +130,7 @@ impl Config {
         };
 
         // ── deploy_user ───────────────────────────────────────────────────────
-        // DESIGN §3.1: the container sets HL_SSH_USER.
-        let deploy_user = get("HL_SSH_USER").unwrap_or_else(|| "deployer".to_string());
+        let deploy_user = deploy_user_from(&get);
 
         // ── identity_file ─────────────────────────────────────────────────────
         // An empty string is treated the same as an absent variable: both
@@ -226,6 +232,12 @@ impl Config {
 // Private helpers
 // ---------------------------------------------------------------------------
 
+/// The SSH login user: `HL_SSH_USER` (DESIGN §3.1: the container sets it),
+/// else `deployer`. The one place that default is decided.
+fn deploy_user_from(get: &impl Fn(&str) -> Option<String>) -> String {
+    get("HL_SSH_USER").unwrap_or_else(|| "deployer".to_string())
+}
+
 /// Parse an optional `u32` from an `Option<String>`, returning `default` when
 /// `None` and an [`HlError::Config`] on a parse failure.
 fn parse_u32_opt(value: Option<String>, name: &str, default: u32) -> Result<u32> {
@@ -280,6 +292,15 @@ mod tests {
     fn with_data_root_deploy_user_default() {
         let cfg = Config::with_data_root("/srv/homelab-admin");
         assert_eq!(cfg.deploy_user, "deployer");
+    }
+
+    #[test]
+    fn deploy_user_from_reads_hl_ssh_user_else_deployer() {
+        assert_eq!(deploy_user_from(&|_: &str| None), "deployer");
+        assert_eq!(
+            deploy_user_from(&|k: &str| (k == "HL_SSH_USER").then(|| "admin".to_string())),
+            "admin"
+        );
     }
 
     #[test]

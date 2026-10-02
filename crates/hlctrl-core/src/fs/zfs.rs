@@ -26,6 +26,7 @@
 //!
 //! [`FsObserver`]: crate::fs::observer::FsObserver
 
+use crate::frag;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -39,8 +40,61 @@ use crate::fs::observer::{self, FsObserver};
 use crate::fs::path::{DatasetName, NormPath};
 use crate::fs::spec::{DatasetConfig, SnapshotRetentionConfig};
 use crate::fs::traits::{FsBase, StorageManager, ZfsExtras};
+use crate::privileges::CHOWN;
 use crate::remote_cmd::RemoteCmd;
 use crate::ssh::SshRunner;
+
+// ---------------------------------------------------------------------------
+// Elevated commands
+// ---------------------------------------------------------------------------
+
+crate::elevated!(
+    /// `zfs list`: dataset existence checks and snapshot enumeration.
+    pub ZFS_LIST,
+    "dataset existence checks and snapshot enumeration for rollback and retention",
+    Zfs ["list"] [Flags, Dataset],
+    scope Zfs
+);
+
+crate::elevated!(
+    /// `zfs create`: create a configured dataset.
+    pub ZFS_CREATE,
+    "create a configured dataset with its mountpoint and properties",
+    Zfs ["create"] [Flags, Property, Dataset],
+    scope Zfs
+);
+
+crate::elevated!(
+    /// `zfs get`: read back a dataset's properties after create.
+    pub ZFS_GET,
+    "verify a dataset's mountpoint and properties",
+    Zfs ["get"] [Flags, Property, Dataset],
+    scope Zfs
+);
+
+crate::elevated!(
+    /// `zfs snapshot`: take a deploy / pre-operation snapshot.
+    pub ZFS_SNAPSHOT,
+    "deploy and pre-operation snapshots",
+    Zfs ["snapshot"] [Snapshot],
+    scope Zfs
+);
+
+crate::elevated!(
+    /// `zfs rollback`: restore a deploy snapshot.
+    pub ZFS_ROLLBACK,
+    "roll a dataset back to a deploy snapshot",
+    Zfs ["rollback"] [Flags, Snapshot],
+    scope Zfs
+);
+
+crate::elevated!(
+    /// `zfs destroy`: reap snapshots past retention.
+    pub ZFS_DESTROY,
+    "destroy deploy snapshots past retention",
+    Zfs ["destroy"] [Snapshot],
+    scope Zfs
+);
 
 pub struct ZfsManager {
     runner: Arc<dyn SshRunner>,
@@ -139,10 +193,11 @@ impl ZfsManager {
     }
 
     async fn dataset_exists(&self, name: &str) -> Result<bool, FsError> {
-        let list_cmd = RemoteCmd::new("sudo")?
-            .push_literal("zfs list -H -o name")
+        let list_cmd = ZFS_LIST
+            .cmd()
+            .push_literal(frag!("-H -o name"))
             .arg(name)?
-            .push_literal("2>/dev/null");
+            .push_literal(frag!("2>/dev/null"));
         match self
             .runner
             .run_remote(&self.host, &self.user, &list_cmd)
@@ -207,16 +262,17 @@ impl ZfsManager {
         if self.dataset_exists(&dataset.name).await? {
             self.emit_info("    Dataset already exists, validating...");
         } else {
-            let mut create_cmd = RemoteCmd::new("sudo")?
-                .push_literal("zfs create")
-                .push_literal("-o")
-                .arg_glued("mountpoint=", &dataset.mountpoint, "")?;
+            let mut create_cmd = ZFS_CREATE.cmd().push_literal(frag!("-o")).arg_glued(
+                frag!("mountpoint="),
+                &dataset.mountpoint,
+                frag!(""),
+            )?;
 
             for (key, value) in &dataset.properties {
                 // `zfs create -o` takes one `key=value` token; quoting it whole
                 // keeps `=` inside the quoted word rather than splitting it.
                 create_cmd = create_cmd
-                    .push_literal("-o")
+                    .push_literal(frag!("-o"))
                     .arg(&format!("{key}={value}"))?;
             }
 
@@ -239,8 +295,8 @@ impl ZfsManager {
             self.emit_info("    Dataset created");
 
             // Set ownership
-            let chown_cmd = RemoteCmd::new("sudo")?
-                .push_literal("chown")
+            let chown_cmd = CHOWN
+                .cmd()
                 .arg(&format!("{}:{}", dataset.owner, dataset.group))?
                 .arg(&dataset.mountpoint)?;
             let out = self
@@ -278,8 +334,9 @@ impl ZfsManager {
             .chain(dataset.properties.keys().map(|k| k.as_str()))
             .collect();
         let prop_csv = prop_names.join(",");
-        let get_cmd = RemoteCmd::new("sudo")?
-            .push_literal("zfs get -H -o property,value")
+        let get_cmd = ZFS_GET
+            .cmd()
+            .push_literal(frag!("-H -o property,value"))
             .arg(&prop_csv)?
             .arg(&dataset.name)?;
 
@@ -353,9 +410,9 @@ impl ZfsManager {
         // split.  `--printf` interprets `\t` → real tab regardless of quoting,
         // and emits no trailing newline (the existing .trim() handles that).
         let stat_cmd = RemoteCmd::new("stat")?
-            .push_literal("--printf '%U\\t%G'")
+            .push_literal(frag!("--printf '%U\\t%G'"))
             .arg(&dataset.mountpoint)?
-            .push_literal("2>/dev/null");
+            .push_literal(frag!("2>/dev/null"));
         if let Ok(stat_out) = self
             .runner
             .run_remote(&self.host, &self.user, &stat_cmd)
@@ -429,8 +486,9 @@ impl ZfsManager {
         // today, but the two sites disagreeing is how the next one gets it
         // wrong — and `operand` is the half that refuses a flag-shaped
         // operand rather than letting `zfs` read it as `-r`.
-        let list_cmd = RemoteCmd::new("sudo")?
-            .push_literal("zfs list -t snapshot -H -o name -s creation")
+        let list_cmd = ZFS_LIST
+            .cmd()
+            .push_literal(frag!("-t snapshot -H -o name -s creation"))
             .operand(dataset)?;
         let list_output = match self
             .runner
@@ -526,8 +584,9 @@ impl ZfsManager {
             ));
         }
 
-        let rollback_cmd = RemoteCmd::new("sudo")?
-            .push_literal("zfs rollback -r")
+        let rollback_cmd = ZFS_ROLLBACK
+            .cmd()
+            .push_literal(frag!("-r"))
             .arg(snapshot_id)?;
 
         let out = self
@@ -578,10 +637,11 @@ impl ZfsManager {
     ) -> Result<Vec<String>, FsError> {
         DatasetName::parse(dataset)?;
 
-        let list_cmd = RemoteCmd::new("sudo")?
-            .push_literal("zfs list -t snapshot -H -o name -s creation")
+        let list_cmd = ZFS_LIST
+            .cmd()
+            .push_literal(frag!("-t snapshot -H -o name -s creation"))
             .operand(dataset)?
-            .push_literal("2>/dev/null");
+            .push_literal(frag!("2>/dev/null"));
 
         let output = match self
             .runner
@@ -743,9 +803,7 @@ impl StorageManager for ZfsManager {
         // NOTE: no `-r`.  A recursive snapshot near a pool root fans out over
         // every descendant dataset; the prohibition is enforced by there being
         // no code path that can emit the flag.
-        let snapshot_cmd = RemoteCmd::new("sudo")?
-            .push_literal("zfs snapshot")
-            .args(snapshot_args.iter().copied())?;
+        let snapshot_cmd = ZFS_SNAPSHOT.cmd().args(snapshot_args.iter().copied())?;
 
         let out = self
             .runner
@@ -859,9 +917,7 @@ impl StorageManager for ZfsManager {
                     }
                 };
                 let snapshot = snapshot.as_str();
-                let destroy_cmd = RemoteCmd::new("sudo")?
-                    .push_literal("zfs destroy")
-                    .arg(snapshot)?;
+                let destroy_cmd = ZFS_DESTROY.cmd().arg(snapshot)?;
                 // Capture stderr/exit-code from failed destroy and surface it as a
                 // structured WARN naming both the snapshot and the ZFS error message.
                 match self

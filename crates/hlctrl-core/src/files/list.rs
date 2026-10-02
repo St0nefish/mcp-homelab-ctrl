@@ -14,6 +14,7 @@
 use crate::error::{HlError, Result};
 use crate::files::model::{EntryKind, FileMeta, ListResult};
 use crate::files::target::{self, ResolvedFile};
+use crate::frag;
 use crate::fs::guard::Operation;
 use crate::remote_cmd::RemoteCmd;
 use crate::ssh::SshRunner;
@@ -60,11 +61,11 @@ pub async fn list_dir(
     let depth = depth.unwrap_or(DEFAULT_DEPTH).clamp(1, MAX_DEPTH);
 
     let cmd = RemoteCmd::new("find")?
-        .push_literal("-P")
+        .push_literal(frag!("-P"))
         .operand(&resolved.path)?
-        .push_literal("-mindepth 1 -maxdepth")
+        .push_literal(frag!("-mindepth 1 -maxdepth"))
         .arg(&depth.to_string())?
-        .push_literal("-printf")
+        .push_literal(frag!("-printf"))
         .arg(FIND_FORMAT)?;
     let out = runner
         .run_remote(&resolved.host, &resolved.user, &cmd)

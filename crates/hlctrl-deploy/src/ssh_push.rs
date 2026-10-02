@@ -7,9 +7,11 @@
 //! approximately lines 469–798).  The sync deployer's `CommandRunner` is
 //! replaced by the async `SshRunner` trait from `hlctrl-core`.
 
+use hlctrl_core::frag;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use hlctrl_core::privileges::{CHMOD, CHOWN, MKDIR, RSYNC};
 use hlctrl_core::remote_cmd::RemoteCmd;
 use hlctrl_core::ssh::{SshRunner, shell_quote};
 
@@ -179,9 +181,9 @@ impl SshPush {
         // no sudo — sudo would root-own .env/override and break reads.
         // The root-owned lock meta.json is written separately in hlctrl-core::lock.
         let remote_cmd = RemoteCmd::new("install")?
-            .push_literal("-m")
+            .push_literal(frag!("-m"))
             .arg(&mode_str)?
-            .push_literal("/dev/stdin")
+            .push_literal(frag!("/dev/stdin"))
             .arg(remote_path)?;
 
         tracing::debug!(
@@ -240,9 +242,9 @@ impl SshPush {
         // split verbatim, and the mismatch checks compare the account names
         // the node reported rather than a normalized copy of them.
         let check_cmd = RemoteCmd::new("stat")?
-            .push_literal("--printf '%U\\t%G\\t%a'")
+            .push_literal(frag!("--printf '%U\\t%G\\t%a'"))
             .arg(path)?
-            .push_literal("2>/dev/null");
+            .push_literal(frag!("2>/dev/null"));
 
         match self
             .runner
@@ -319,15 +321,21 @@ impl SshPush {
         // Create directory
         tracing::info!(path, host = %self.host, "prepare_directory: creating directory");
 
-        let mut mkdir_cmd = RemoteCmd::new("sudo")?
-            .push_literal("mkdir -p")
+        let mut mkdir_cmd = MKDIR
+            .cmd()
+            .push_literal(frag!("-p"))
             .arg(path)?
-            .push_literal("&& sudo chown")
+            .push_literal(frag!("&&"))
+            .append(CHOWN.cmd())
             .arg(&format!("{owner}:{group}"))?
             .arg(path)?;
 
         if let Some(m) = mode {
-            mkdir_cmd = mkdir_cmd.push_literal("&& sudo chmod").arg(m)?.arg(path)?;
+            mkdir_cmd = mkdir_cmd
+                .push_literal(frag!("&&"))
+                .append(CHMOD.cmd())
+                .arg(m)?
+                .arg(path)?;
         }
 
         let out = self
@@ -367,9 +375,9 @@ impl SshPush {
         group: &str,
         recursive: bool,
     ) -> Result<(), DeployError> {
-        let mut cmd = RemoteCmd::new("sudo")?.push_literal("chown");
+        let mut cmd = CHOWN.cmd();
         if recursive {
-            cmd = cmd.push_literal("-R");
+            cmd = cmd.push_literal(frag!("-R"));
         }
         let cmd = cmd.arg(&format!("{owner}:{group}"))?.arg(path)?;
 
@@ -415,10 +423,7 @@ impl SshPush {
                 } else {
                     format!("{owner_str}:{group_str}")
                 };
-                let cmd = RemoteCmd::new("sudo")?
-                    .push_literal("chown")
-                    .arg(&ownership)?
-                    .arg(&full_path)?;
+                let cmd = CHOWN.cmd().arg(&ownership)?.arg(&full_path)?;
                 let out = self.runner.run_remote(&self.host, &self.user, &cmd).await?;
                 if out.exit_code != 0 {
                     return Err(hlctrl_core::error::SshError::RemoteExit {
@@ -435,10 +440,7 @@ impl SshPush {
 
             // chmod if mode specified
             if let Some(ref m) = fc.mode {
-                let cmd = RemoteCmd::new("sudo")?
-                    .push_literal("chmod")
-                    .arg(m)?
-                    .arg(&full_path)?;
+                let cmd = CHMOD.cmd().arg(m)?.arg(&full_path)?;
                 let out = self.runner.run_remote(&self.host, &self.user, &cmd).await?;
                 if out.exit_code != 0 {
                     return Err(hlctrl_core::error::SshError::RemoteExit {
@@ -585,7 +587,7 @@ pub(crate) fn build_rsync_args(
     args.push(e_arg);
 
     if owner.is_some() || group.is_some() {
-        args.push("--rsync-path=sudo rsync".to_string());
+        args.push(format!("--rsync-path={}", RSYNC.cmd()));
         let ownership = format!("{}:{}", owner.unwrap_or(""), group.unwrap_or(""));
         args.push(format!("--chown={ownership}"));
     }

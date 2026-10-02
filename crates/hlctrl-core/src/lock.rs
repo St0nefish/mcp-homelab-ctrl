@@ -8,6 +8,7 @@
 //! Both homelab-ctrl and homelab-deployer agree on this exact path contract;
 //! it is implemented by [`deploy_lock_path`].
 
+use crate::frag;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -15,6 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{HlError, Result, SshError};
 use crate::line::strip_line_ending;
+use crate::privileges::{CAT, CHOWN, GREP, INSTALL, MKDIR, MV, RM, RMDIR, STAT, TEE, TEST};
 use crate::remote_cmd::RemoteCmd;
 use crate::ssh::SshRunner;
 
@@ -351,12 +353,16 @@ pub async fn acquire(
     // sudo mkdir -p <locks_dir>  — idempotent, creates parent chain
     // sudo mkdir <lock_path>     — the mutex (fails with EEXIST if held)
     // sudo chown "$user:$group"  — so release/meta-write work without sudo
-    let acquire_cmd = RemoteCmd::new("sudo")?
-        .push_literal("mkdir -p")
+    let acquire_cmd = MKDIR
+        .cmd()
+        .push_literal(frag!("-p"))
         .arg(&locks_dir)?
-        .push_literal("&& sudo mkdir")
+        .push_literal(frag!("&&"))
+        .append(MKDIR.cmd())
         .arg(lock_path)?
-        .push_literal("&& sudo chown \"$(id -un):$(id -gn)\"")
+        .push_literal(frag!("&&"))
+        .append(CHOWN.cmd())
+        .push_literal(frag!("\"$(id -un):$(id -gn)\""))
         .arg(lock_path)?;
 
     match runner.run_remote(host, user, &acquire_cmd).await {
@@ -380,9 +386,11 @@ pub async fn acquire(
                         let meta_path = format!("{lock_path}/meta.json");
                         // Quoting is infallible for well-formed filesystem paths; if it
                         // somehow fails the path contains a null byte — skip write, warn.
-                        match RemoteCmd::new("sudo").and_then(|c| {
-                            c.push_literal("install -m 644 /dev/stdin").arg(&meta_path)
-                        }) {
+                        match INSTALL
+                            .cmd()
+                            .push_literal(frag!("-m 644 /dev/stdin"))
+                            .arg(&meta_path)
+                        {
                             Ok(install_cmd) => {
                                 if let Err(e) = runner
                                     .run_remote_with_stdin(host, user, &install_cmd, &json_bytes)
@@ -436,11 +444,14 @@ pub async fn acquire(
             // file is fully eliminated.
             let expires_tmp_path = format!("{lock_path}/expires.tmp");
             let expires_cmd = RemoteCmd::new("printf")?
-                .push_literal("'%s\\n'")
+                .push_literal(frag!("'%s\\n'"))
                 .arg(&initial_expiry.to_string())?
-                .push_literal("| sudo tee")
+                .push_literal(frag!("|"))
+                .append(TEE.cmd())
                 .arg(&expires_tmp_path)?
-                .push_literal(">/dev/null && sudo mv -f")
+                .push_literal(frag!(">/dev/null &&"))
+                .append(MV.cmd())
+                .push_literal(frag!("-f"))
                 .arg(&expires_tmp_path)?
                 .arg(&expires_path)?;
             if let Err(e) = runner.run_remote(host, user, &expires_cmd).await {
@@ -473,24 +484,31 @@ pub async fn acquire(
             // Assembled with `push_literal` for every fixed fragment and
             // `arg`/`arg_glued` for every runtime value, so the shell text is
             // structurally fixed and only the paths/nonce/intervals vary.
-            let watchdog = RemoteCmd::literal("( DEADLINE=$(sudo cat")
+            let watchdog = RemoteCmd::literal(frag!("( DEADLINE=$("))
+                .append(CAT.cmd())
                 .arg(&expires_path)?
-                .push_literal("2>/dev/null || echo 0); [ \"$DEADLINE\" -le 0 ] && DEADLINE=$(( $(date +%s) +")
+                .push_literal(frag!("2>/dev/null || echo 0); [ \"$DEADLINE\" -le 0 ] && DEADLINE=$(( $(date +%s) +"))
                 .arg(&ttl.to_string())?
-                .push_literal(")); while true; do sleep")
-                .arg_glued("", &check_interval.to_string(), ";")?
-                .push_literal("E=$(sudo cat")
+                .push_literal(frag!(")); while true; do sleep"))
+                .arg_glued(frag!(""), &check_interval.to_string(), frag!(";"))?
+                .push_literal(frag!("E=$("))
+                .append(CAT.cmd())
                 .arg(&expires_path)?
-                .push_literal("2>/dev/null); [ -n \"$E\" ] && DEADLINE=$E; if [ \"$(date +%s)\" -ge \"$DEADLINE\" ] && sudo grep -qF")
+                .push_literal(frag!("2>/dev/null); [ -n \"$E\" ] && DEADLINE=$E; if [ \"$(date +%s)\" -ge \"$DEADLINE\" ] &&"))
+                .append(GREP.cmd())
+                .push_literal(frag!("-qF"))
                 .arg(&nonce)?
                 .arg(&meta_path)?
-                .push_literal("2>/dev/null; then sudo rm -f --")
+                .push_literal(frag!("2>/dev/null; then"))
+                .append(RM.cmd())
+                .push_literal(frag!("-f --"))
                 .arg(&meta_path)?
                 .arg(&expires_path)?
                 .arg(&expires_tmp_path)?
-                .push_literal("2>/dev/null; sudo rmdir")
+                .push_literal(frag!("2>/dev/null;"))
+                .append(RMDIR.cmd())
                 .arg(lock_path)?
-                .push_literal("2>/dev/null; break; fi; done ) </dev/null >/dev/null 2>&1 &");
+                .push_literal(frag!("2>/dev/null; break; fi; done ) </dev/null >/dev/null 2>&1 &"));
             if let Err(e) = runner.run_remote(host, user, &watchdog).await {
                 // The lock IS held (mkdir succeeded) but there is no TTL
                 // backstop.  This is a degraded-but-safe state: the operator
@@ -534,11 +552,14 @@ pub async fn acquire(
                         + ttl;
                     // Atomic write: same temp→rename pattern as the initial write.
                     let cmd = RemoteCmd::new("printf").and_then(|c| {
-                        c.push_literal("'%s\\n'")
+                        c.push_literal(frag!("'%s\\n'"))
                             .arg(&new_expiry.to_string())?
-                            .push_literal("| sudo tee")
+                            .push_literal(frag!("|"))
+                            .append(TEE.cmd())
                             .arg(&hb_expires_tmp_path)?
-                            .push_literal(">/dev/null && sudo mv -f")
+                            .push_literal(frag!(">/dev/null &&"))
+                            .append(MV.cmd())
+                            .push_literal(frag!("-f"))
                             .arg(&hb_expires_tmp_path)?
                             .arg(&hb_expires_path)
                     });
@@ -581,9 +602,7 @@ pub async fn acquire(
             // reach the host to ask" — and when SSH is down the probe fails for
             // exactly the same reason the acquire did.  That is how a bad SSH
             // user once got reported as a filesystem-permissions problem.
-            let probe_cmd = RemoteCmd::new("sudo")?
-                .push_literal("test -d")
-                .arg(lock_path)?;
+            let probe_cmd = TEST.cmd().push_literal(frag!("-d")).arg(lock_path)?;
             let probe = match runner.run_remote(host, user, &probe_cmd).await {
                 // `test -d` succeeded: the lock directory exists, so it is held.
                 Ok(_) => LockProbe::Held,
@@ -630,7 +649,7 @@ async fn describe_held_lock(
 ) -> String {
     // Try meta.json first.
     let meta_path = format!("{lock_path}/meta.json");
-    if let Ok(cat_cmd) = RemoteCmd::new("sudo").and_then(|c| c.push_literal("cat").arg(&meta_path))
+    if let Ok(cat_cmd) = CAT.cmd().arg(&meta_path)
         && let Ok(out) = runner.run_remote(host, user, &cat_cmd).await
         && let Ok(meta) = serde_json::from_str::<LockMeta>(&out.stdout)
     {
@@ -657,14 +676,13 @@ async fn describe_held_lock(
 
 /// Return `", created <age>"` if stat succeeds, else `""`.
 async fn fetch_lock_age(runner: &dyn SshRunner, host: &str, user: &str, lock_path: &str) -> String {
-    let stat_cmd =
-        match RemoteCmd::new("sudo").and_then(|c| c.push_literal("stat -c %Y").arg(lock_path)) {
-            Ok(c) => c,
-            Err(e) => {
-                tracing::debug!("lock age lookup skipped: cannot quote {lock_path}: {e}");
-                return String::new();
-            }
-        };
+    let stat_cmd = match STAT.cmd().push_literal(frag!("-c %Y")).arg(lock_path) {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::debug!("lock age lookup skipped: cannot quote {lock_path}: {e}");
+            return String::new();
+        }
+    };
     match runner.run_remote(host, user, &stat_cmd).await {
         Ok(out) => {
             // `out.stdout` has already had its one trailing line ending
@@ -872,12 +890,14 @@ async fn release_remote(
     // the subsequent rmdir would fail (non-empty dir) and release() would return
     // Err on every call, stranding the lock until the watchdog reclaims it.
     let expires_tmp_path = format!("{lock_path}/expires.tmp");
-    let cmd = RemoteCmd::new("sudo")?
-        .push_literal("rm -f --")
+    let cmd = RM
+        .cmd()
+        .push_literal(frag!("-f --"))
         .arg(&meta_path)?
         .arg(&expires_path)?
         .arg(&expires_tmp_path)?
-        .push_literal("2>/dev/null; sudo rmdir")
+        .push_literal(frag!("2>/dev/null;"))
+        .append(RMDIR.cmd())
         .arg(lock_path)?;
     runner.run_remote(host, user, &cmd).await.map(|_| ())
 }

@@ -5,21 +5,57 @@
 
 This is the input to issues filed against the infrastructure repositories that
 provision node accounts (Ansible today, moving to NixOS). It states what
-privileges the planned filesystem tooling needs and why, grounded in the
-commands the code already issues or is designed to issue. It is **not** a
-provisioning guide: it does not specify sudoers syntax, a NixOS module, or
-which mechanism grants what — that is a deployment decision left to the infra
-repos, per the operation-safety-architecture.md threat model ("the runtime
-privilege model is an input, not a threat surface").
+privileges hl-ctrl's tooling needs on a node and why, grounded in the commands
+the code issues.
 
-**The grant shape is settled: narrow and explicitly enumerated, not blanket.**
-`deployer` is provisioned by an idempotent Ansible task that lists exactly the
-commands it may run as root — never a blanket `NOPASSWD: ALL` grant. Today
-that list is scoped to Docker, because Docker is all the tooling has needed so
-far. Every verb in §2 and §2.4 below is a new line item against that same
-list, added as the tooling that needs it lands — not a standing capability
-`deployer` already has. §4 covers what a line in that list can and cannot
-constrain.
+**The code is the source of truth for what runs under `sudo`.** Every elevated
+command is a declared pattern in `hlctrl_core::privileges` (§2.6 lists them,
+generated from the registry). Static command text naming `sudo` fails the
+build and a runtime value that would run it is refused, so a `sudo` command is
+built from a pattern; a runtime string handed to a program that executes it is
+the one gap, closed by the command-construction rules
+(`operation-safety-architecture.md` §10). From that registry:
+
+- `hlctrl privileges --format sudoers|nix [--platform debian|nixos] [--user
+  <name>]` renders the grant as a sudoers fragment or as the value of NixOS's
+  `security.sudo.extraRules` (`--user` defaults to `HL_SSH_USER`, else
+  `deployer`);
+- `hlctrl privileges --check [--node <name>]` and the `homelab_privileges` MCP
+  tool ask each node's sudo whether every pattern in scope for its
+  filesystem backend is granted (§2.7).
+
+Which mechanism applies the grant to a node — an Ansible task, a NixOS module
+— is a deployment decision left to the infra repos, per the
+operation-safety-architecture.md threat model ("the runtime privilege model is
+an input, not a threat surface").
+
+**The grant is an enumerated list of programs and subcommands, not a
+confinement of the account.** It covers what hl-ctrl needs to function — every
+pattern in the registry, and nothing else — and is never a blanket
+`NOPASSWD: ALL`. Its content is generated from the registry
+(`hlctrl privileges`), not maintained by hand here or in the infra repos: a
+change to what the code runs under `sudo` changes the rendered grant, and
+`hlctrl privileges --check` reports a node whose grant has fallen behind. The
+sections below explain why each feature needs its elevation; §2.6 is the
+generated list.
+
+Two facts about such a list hold together:
+
+- **The `deployer` account can do more than hl-ctrl does.** sudoers can
+  constrain the program and its subcommand words, but not the flags or
+  operands after them (§4). A pattern granted with a trailing `*` — `rsync`,
+  `tee`, `mv`, `chown`, `chmod`, `install`, `rm` among them — admits any
+  arguments, so whoever uses the account directly over SSH can run those
+  programs as root with any flags, on any path. That is far more than
+  hl-ctrl itself ever runs.
+- **hl-ctrl and its MCP callers are confined by the binary, not by the
+  grant.** Every elevated command is a fixed command shape constructed in
+  code (§2.6), its runtime values fill validated typed holes, every path is
+  checked by the path guard, and no tool passes a command through.
+
+Narrowing what the account itself can do takes controls on the provisioning
+side — who holds the account's credentials and where it may log in from —
+not a change to this grant.
 
 ---
 
@@ -164,10 +200,9 @@ the one deployed.
 
 ### 2.1 Pre-operation snapshots
 
-`zfs snapshot`, `zfs hold`, `zfs release`. **Not currently granted** —
-`deployer`'s sudoers list is Docker-scoped today (see the grant-shape note
-above); this is a new line item, to be added to that list rather than assumed
-from it.
+`zfs snapshot`, `zfs hold`, `zfs release`. `zfs snapshot` is a registry
+pattern (`ZFS_SNAPSHOT`), so it is in the generated grant; `zfs hold` and
+`zfs release` are not, because nothing issues them yet.
 
 - `zfs snapshot` is issued today, with `sudo`, by `FsSnapshots::snapshot` in
   `crates/hlctrl-core/src/fs/zfs.rs`, and is needed for the pre-operation
@@ -209,15 +244,19 @@ from it.
   planned tooling is meant to correct drift in place, `zfs set` is a new
   privilege requirement, not an existing one; this document does not assume
   that feature is scoped yet.
-- `mkdir` / `chown` / `rmdir` — the deploy lock's atomic acquire/release, all
-  under `sudo`:
-  - acquire (`mkdir` + `chown`): `crates/hlctrl-core/src/lock.rs:344-345`
-  - release (`rm` + `rmdir`): `crates/hlctrl-core/src/lock.rs:471`, `:845`
-  - the TTL watchdog additionally runs `sudo stat -c %Y` and `sudo cat` /
-    `sudo grep` against files inside the lock directory
-    (`crates/hlctrl-core/src/lock.rs:641` and the watchdog command built around
-    `:460-478`) — included here because it's the same lock-path privilege
-    grant, not a separate ask.
+- The deploy lock (`<docker_root>/.deployer/locks/<project>.lock`, in
+  `crates/hlctrl-core/src/lock.rs`, plus `hlctrl-deploy`'s lock inspection
+  and clearing in `crates/hlctrl-deploy/src/cli.rs`). Every command that
+  touches the locks directory runs under `sudo`:
+  - acquire: `mkdir` (the atomic mutex) and `chown`;
+  - metadata: `install` writes `meta.json`; `tee` then `mv` rewrite the
+    `expires` file atomically;
+  - probes: `test` (does the lock / `meta.json` exist), `cat` (read
+    `meta.json` and `expires`), `stat` (the lock directory's mtime for the
+    lock-held message);
+  - the TTL watchdog: `cat` and `grep` (does the lock still carry its
+    holder's nonce) before reclaiming;
+  - release, reclaim and clear: `rm` and `rmdir`.
 
 ### 2.4 btrfs snapshot surface
 
@@ -249,34 +288,161 @@ any filesystem-specific verb.
 
 - `realpath -e` — resolving a caller's path to a real one before the guard
   evaluates it (`crates/hlctrl-core/src/files/target.rs`).
-- `find -P … -printf` — directory listing (`files/list.rs`).
-- `stat -c` — file metadata for reads and after writes (`files/read.rs`,
+- `find -P … -printf` — directory listing (`files/list.rs`) and the secret
+  listing (`files/secrets.rs`).
+- `stat` — file metadata for reads and after writes (`files/read.rs`,
   `files/write.rs`).
-- `cat` — reading a file the login user can already read.
-
-**Elevation required** — every mutating file operation, because the target is
-usually not owned by the login user:
-
-- `sh -c 'cat > "$1"'` — the in-place write (`files/write.rs`). Content arrives
-  on stdin; it is never part of the command. In-place rather than a temp file
-  plus rename, so the inode, owner, group, mode and ACLs survive and a
-  single-file bind mount into a running container keeps working.
-- `chown` / `chmod` — applying ownership and mode on create, and the whole of
-  `homelab_file_attrs`.
+- `head -c` — every file read (`files/read.rs`). Reads are never elevated: a
+  file whose mode excludes the login user cannot be read through these tools.
 - `mkdir -p -m 0700` — creating a service's `secrets/` directory on first
-  use (`files/secrets.rs`). An existing directory is left untouched: a chmod
-  there would reset a POSIX ACL mask and revoke `deployer`'s own access.
-- `cat` — reading a file whose mode excludes the login user. Note this is the
-  same verb as the unprivileged read above: the elevation is about the target,
-  not the command.
+  use (`files/secrets.rs`). The login user therefore needs write permission on
+  the service directory for the first secret written there. An existing
+  directory is left untouched: a chmod there would reset a POSIX ACL mask and
+  revoke `deployer`'s own access.
 
-**Consequence:** the file tools need a grant covering `cat`, `chown`, `chmod`
-and `mkdir` against paths under `docker_root`. Per §4, sudoers can scope which
-verbs are reachable but cannot constrain their arguments, so the confinement to
-`docker_root` — and the refusal to touch secret paths, for every operation —
-lives in this codebase's path guard, not in the permissions file. A grant for
-these four verbs is broader than what the tools use; that gap is closed by the
-guard, and only by the guard.
+**Elevation required** — every mutating file operation the MCP write tools and
+`homelab_secret_set` perform, because the target is usually not owned by the
+login user (`files/write.rs`):
+
+- `tee -- <path>` — the in-place write. Content arrives on stdin; it is never
+  part of the command. `tee` opens the path `O_WRONLY|O_CREAT|O_TRUNC`, the
+  same open a shell `>` performs, so the inode, owner, group, mode and ACLs
+  survive and a single-file bind mount into a running container keeps working.
+- `install -T -m 600 -- /dev/null <path>` — creating a new file with no group
+  or other permissions before its content is written, so a new secret is never
+  readable at the umask default.
+- `chown` / `chmod` — applying ownership and mode on create, applying an
+  explicitly requested owner, group or mode on a write, restoring one a write
+  changed unasked (`files/apply.rs`), and the whole of `homelab_file_attrs`.
+  The values are validated types (`files/attrs.rs`): a requested mode never
+  carries the setuid, setgid or sticky bit.
+
+**Consequence:** the file tools need a grant covering `tee`, `install`,
+`chown` and `chmod`. Per §4, sudoers can scope which verbs are reachable but
+cannot constrain their arguments, so the confinement to `docker_root` — and the
+refusal to touch secret paths, for every operation — lives in this codebase's
+path guard, not in the permissions file. A grant for these four verbs is
+broader than what the tools use; that gap is closed by the guard, and only by
+the guard. No write runs a shell under `sudo`: a `sh` grant would be arbitrary
+root execution.
+
+### 2.6 Every elevated command
+
+Generated from `hlctrl_core::privileges::ELEVATED_PATTERNS`; a test in
+`crates/hlctrl-core/src/privileges/grant.rs` fails when this table and the
+registry disagree. One row is one grant: a program plus its fixed subcommand
+words. *Arguments* are what the call site appends — fixed flags chosen in code
+and values validated before they reach the command. *Nodes* is the pattern's
+scope: `zfs` and `btrfs` patterns are needed only on nodes with that
+filesystem backend, `any` on every node.
+
+`hlctrl privileges` renders each row as a rule ending in a glob chosen by the
+kind of the last argument: `*@*` where it is a ZFS snapshot (`zfs snapshot`,
+`zfs rollback`, `zfs destroy`), so the rule cannot match a bare dataset name;
+`*` everywhere else. Neither glob constrains flags (§4): `zfs destroy *@*`
+still admits `zfs destroy -r pool/app@x`, which is why the flags are fixed in
+code. A glob does not match an empty argument list, so a pattern with
+arguments always has a value the call site passes; a command the tooling runs
+only one exact way is a pattern with no arguments (`btrfs filesystem show
+--raw`), rendered without a glob, and its rule matches exactly that command
+line. `--user` defaults to `HL_SSH_USER`, else `deployer` — the account the
+tooling connects as — and rendering reads nothing else: no inventory, no other
+configuration.
+
+<!-- BEGIN GENERATED privileges -->
+
+| Pattern | Command | Arguments | Nodes | Declared in | Purpose |
+|---|---|---|---|---|---|
+| `BTRFS_FILESYSTEM_SHOW` | `btrfs filesystem show --raw` | none | btrfs | `hlctrl_core::fs::btrfs` | enumerate btrfs filesystems on a node |
+| `BTRFS_SUBVOLUME_CREATE` | `btrfs subvolume create` | path | btrfs | `hlctrl_core::fs::btrfs` | create a configured subvolume |
+| `BTRFS_SUBVOLUME_DELETE` | `btrfs subvolume delete` | path | btrfs | `hlctrl_core::fs::btrfs` | delete snapshots past retention and the subvolume a restore swapped out |
+| `BTRFS_SUBVOLUME_LIST` | `btrfs subvolume list` | flags, path | btrfs | `hlctrl_core::fs::btrfs` | enumerate snapshots for rollback/retention and nested subvolumes before a delete |
+| `BTRFS_SUBVOLUME_SHOW` | `btrfs subvolume show` | path | btrfs | `hlctrl_core::fs::btrfs` | subvolume existence checks before create, snapshot and restore |
+| `BTRFS_SUBVOLUME_SNAPSHOT` | `btrfs subvolume snapshot` | flags, path, path | btrfs | `hlctrl_core::fs::btrfs` | read-only deploy / pre-operation snapshots and writable restore staging copies |
+| `CAT` | `cat` | path | any | `hlctrl_core::privileges` | read the deploy lock's meta.json and expires file |
+| `CHMOD` | `chmod` | flags, mode, path | any | `hlctrl_core::privileges` | set the mode of created directories and edited files |
+| `CHOWN` | `chown` | flags, owner, path | any | `hlctrl_core::privileges` | set owner/group on created datasets, subvolumes, directories, files and the deploy lock |
+| `GREP` | `grep` | flags, needle, path | any | `hlctrl_core::privileges` | lock watchdog: confirm the lock still carries its holder's nonce before reclaiming |
+| `INSTALL` | `install` | flags, mode, path, path | any | `hlctrl_core::privileges` | create a new file private (mode 600) before writing it; write the lock's meta.json |
+| `MKDIR` | `mkdir` | flags, path | any | `hlctrl_core::privileges` | create btrfs/directory storage parents, the locks dir and the deploy lock |
+| `MV` | `mv` | flags, path, path | any | `hlctrl_core::privileges` | btrfs subvolume swap during restore; atomic rename of the lock's expires file |
+| `RM` | `rm` | flags, path | any | `hlctrl_core::privileges` | remove deploy-lock metadata files on release, reclaim and clear |
+| `RMDIR` | `rmdir` | flags, path | any | `hlctrl_core::privileges` | remove the deploy lock directory on release, reclaim and clear |
+| `RSYNC` | `rsync` | rsync-server-args | any | `hlctrl_core::privileges` | receive a pushed tree whose files are chowned to a configured owner/group |
+| `STAT` | `stat` | flags, path | any | `hlctrl_core::privileges` | read the deploy lock directory's mtime for the lock-held message |
+| `TEE` | `tee` | flags, path | any | `hlctrl_core::privileges` | in-place file writes (inode, owner, mode and ACLs kept); the lock's expires file |
+| `TEST` | `test` | flags, path | any | `hlctrl_core::privileges` | probe whether the deploy lock directory / meta.json exists |
+| `ZFS_CREATE` | `zfs create` | flags, property, dataset | zfs | `hlctrl_core::fs::zfs` | create a configured dataset with its mountpoint and properties |
+| `ZFS_DESTROY` | `zfs destroy` | snapshot | zfs | `hlctrl_core::fs::zfs` | destroy deploy snapshots past retention |
+| `ZFS_GET` | `zfs get` | flags, property, dataset | zfs | `hlctrl_core::fs::zfs` | verify a dataset's mountpoint and properties |
+| `ZFS_LIST` | `zfs list` | flags, dataset | zfs | `hlctrl_core::fs::zfs` | dataset existence checks and snapshot enumeration for rollback and retention |
+| `ZFS_ROLLBACK` | `zfs rollback` | flags, snapshot | zfs | `hlctrl_core::fs::zfs` | roll a dataset back to a deploy snapshot |
+| `ZFS_SNAPSHOT` | `zfs snapshot` | snapshot | zfs | `hlctrl_core::fs::zfs` | deploy and pre-operation snapshots |
+
+<!-- END GENERATED privileges -->
+
+The rendered rules name each program by absolute path:
+
+| Platform | Paths |
+|---|---|
+| `debian` (Debian and Ubuntu, merged `/usr`) | `zfs` in `/usr/sbin`; every other program in `/usr/bin` |
+| `nixos` | every program in `/run/current-system/sw/bin` |
+
+**These paths are asserted, not read from a node.** They are each
+distribution's standard install locations; confirm them on a node with §2.7's
+check before relying on a rendered grant.
+
+### 2.7 Checking a node's grant
+
+`hlctrl privileges --check [--node <name>]` and the `homelab_privileges` MCP
+tool run, as the SSH user, one probe per pattern in scope for the node's
+filesystem backend (the inventory's `filesystem`, or `zfs: true`):
+
+```text
+sudo -n -l <program> <fixed words> <one placeholder per value argument>
+```
+
+`sudo -l` with a command only reports whether the policy permits that command
+line; it runs nothing. `-n` makes it fail instead of prompting for a password.
+The program is named bare, as the tooling's own `sudo` invocations name it, so
+sudo resolves it exactly as it will at run time and prints the absolute path
+it matched. A node's probes run in one remote command, which prints each
+probe's exit code and output between markers, so a node costs one SSH round
+trip. Results per pattern:
+
+- `granted` — exit 0; sudo's resolved command line is reported.
+- `not_granted` — exit 1: no rule permits the command, listing it would need a
+  password, or the program is not installed on the node (sudo cannot resolve
+  it: `<program>: command not found`).
+- `skipped` — not probed: the pattern's scope is the other filesystem backend
+  (a ZFS node is not asked about `btrfs`, a btrfs node about `zfs`), or the
+  node has neither backend and the pattern is not `any`. The node runs no such
+  command, so it needs no grant; `--check` passes with skipped patterns.
+- `failed` — any other outcome (sudo absent, an unexpected exit code, or no
+  result for the pattern in the batched output).
+
+A node that cannot be reached is reported `unreachable` and probed no further.
+
+Each placeholder is shaped like the values the tooling passes in that
+position, flags excepted (sudo cannot constrain them, so the probe sends
+none):
+
+| Argument | Placeholder |
+|---|---|
+| path | `/hlctrl-privilege-probe` |
+| dataset | `pool/hlctrl-probe` |
+| snapshot | `pool/hlctrl-probe@deploy-probe` |
+| property | `name` |
+| owner | `root:root` |
+| mode | `0600` |
+| needle | `hlctrl-privilege-probe` |
+| rsync-server-args | `--server` |
+
+The placeholders match the rules `hlctrl privileges` renders, and also a rule
+that scopes only the operand's shape: charlie's `zfs destroy *@deploy-*` (§2.2)
+reports `granted`. A rule narrower than the placeholder — a specific dataset or
+directory, specific flags — reports `not_granted` even where the operands the
+tooling actually passes are permitted.
 
 ## 3. The mount-namespace holder scan
 
@@ -322,6 +488,9 @@ read before anyone drafts a sudoers rule from this document.
   `zfs snapshot tank/foo@bar` — it permits running `zfs snapshot` with zero
   arguments. Anything that takes an operand (a dataset name, a snapshot name)
   needs a wildcard.
+- **A wildcard does not match an empty argument list.** `btrfs filesystem
+  show *` does not permit `btrfs filesystem show` with nothing after it; a
+  command run with no further arguments needs a rule that names it exactly.
 - **A wildcard added to permit an operand also matches across argument
   boundaries**, because sudo joins the command's arguments into a single
   string before matching the pattern against it. A rule intended to mean
@@ -364,8 +533,19 @@ function names rather than line numbers, so the citations survive edits):
   `rollback_one` in the same file.
 - `zfs set` has no standalone call site in this repo; property configuration
   happens only via `zfs create -o`.
-- The deploy lock's `mkdir`/`chown`/`rmdir`/`stat` all run under `sudo` —
-  `crates/hlctrl-core/src/lock.rs:344-345,471,845,641`.
+- Every command run under `sudo` is a registered pattern (§2.6): a `sudo`
+  command can only be built through `ElevatedPattern::cmd`; a `sudo` word in
+  static command text fails the build, a runtime value that would run `sudo`
+  is refused when the command is built, and the registry's tests fail on any
+  other. A runtime string handed to a program that executes it is beyond
+  those checks and is closed by the command-construction rules.
+- The deploy lock runs `mkdir`, `chown`, `install`, `tee`, `mv`, `test`,
+  `cat`, `stat`, `grep`, `rm` and `rmdir` under `sudo` —
+  `crates/hlctrl-core/src/lock.rs`, and `crates/hlctrl-deploy/src/cli.rs` for
+  lock inspection and clearing.
+- File reads (`head -c`) and the secret directory's `mkdir` run as the login
+  user; file writes use `tee` and `install` under `sudo`, never a shell —
+  `crates/hlctrl-core/src/files/`.
 - `find` and `stat --printf` already run unprivileged elsewhere in this repo
   for non-ZFS reads — `crates/hlctrl-compose/src/discovery.rs:95`, and
   `validate_dataset` in `crates/hlctrl-core/src/fs/zfs.rs`.
@@ -383,6 +563,12 @@ writing a permissions file:**
   a deploy.
 - sudo's cross-argument wildcard matching (§4) — this is standard documented
   sudoers behavior but has not been exercised against a real sudoers file
+  here.
+- The per-platform binary paths a rendered grant names (§2.6) — the
+  distributions' standard install locations, not read from a node.
+- That `sudo -n -l <bare program> …` resolves the program the same way the
+  tooling's own `sudo <program> …` does, and exits 1 when the command is not
+  permitted (§2.7) — documented sudo behavior, not exercised against a node
   here.
 - That `/proc/<pid>/{mountinfo,ns/mnt,cgroup}` are unreadable for a PID owned
   by a different UID without root or an equivalent capability — standard

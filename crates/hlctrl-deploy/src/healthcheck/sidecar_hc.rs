@@ -36,6 +36,7 @@
 //! unexpectedly.  This is the same pattern used by `hlctrl_core::lock::LockGuard`.
 //! The PRIMARY cleanup is always the explicit `.await` call above.
 
+use hlctrl_core::frag;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
@@ -131,7 +132,8 @@ impl Drop for SpawnOnDrop {
         let user = self.user.clone();
         let name = self.container_name.clone();
         handle.spawn(async move {
-            let Ok(cmd) = RemoteCmd::new("docker").and_then(|c| c.push_literal("rm -f").arg(&name))
+            let Ok(cmd) =
+                RemoteCmd::new("docker").and_then(|c| c.push_literal(frag!("rm -f")).arg(&name))
             else {
                 return;
             };
@@ -171,8 +173,8 @@ impl SidecarHealthcheckRunner {
     /// Logs a warning on failure but NEVER returns an error so that cleanup
     /// failures never mask the probe result.
     async fn cleanup_sidecar(&self, container_name: &str) {
-        let Ok(cmd) =
-            RemoteCmd::new("docker").and_then(|c| c.push_literal("rm -f").arg(container_name))
+        let Ok(cmd) = RemoteCmd::new("docker")
+            .and_then(|c| c.push_literal(frag!("rm -f")).arg(container_name))
         else {
             output::log_warn(&format!(
                 "SidecarHealthcheck: cannot clean up sidecar {container_name} \
@@ -204,18 +206,18 @@ impl SidecarHealthcheckRunner {
         // all retries — #100 gives each retry a FRESH name in check(), so this
         // helper is called once per attempt with one name).
         let mut cmd_builder = RemoteCmd::new("docker")?
-            .push_literal("run --rm --name")
+            .push_literal(frag!("run --rm --name"))
             .arg(container_name)?
-            .push_literal("--stop-timeout")
-            .push_literal("10");
+            .push_literal(frag!("--stop-timeout"))
+            .push_literal(frag!("10"));
 
         if let Some(ref network) = self.config.network {
-            cmd_builder = cmd_builder.push_literal("--network").arg(network)?;
+            cmd_builder = cmd_builder.push_literal(frag!("--network")).arg(network)?;
         }
 
         cmd_builder = cmd_builder
             .arg(&self.config.image)?
-            .push_literal("sh -c")
+            .push_literal(frag!("sh -c"))
             .arg(&self.config.command)?;
 
         let remote_cmd = cmd_builder;
@@ -1085,20 +1087,23 @@ mod tests {
         // Replicate the RemoteCmd builder logic from run_probe_loop.
         let mut cmd_builder = RemoteCmd::new("docker")
             .unwrap()
-            .push_literal("run --rm --name")
+            .push_literal(frag!("run --rm --name"))
             .arg(container_name)
             .unwrap()
-            .push_literal("--stop-timeout")
-            .push_literal("10");
+            .push_literal(frag!("--stop-timeout"))
+            .push_literal(frag!("10"));
 
         if let Some(net) = network {
-            cmd_builder = cmd_builder.push_literal("--network").arg(net).unwrap();
+            cmd_builder = cmd_builder
+                .push_literal(frag!("--network"))
+                .arg(net)
+                .unwrap();
         }
 
         let built = cmd_builder
             .arg(image)
             .unwrap()
-            .push_literal("sh -c")
+            .push_literal(frag!("sh -c"))
             .arg(command)
             .unwrap()
             .build();
@@ -1127,14 +1132,14 @@ mod tests {
 
         let built = RemoteCmd::new("docker")
             .unwrap()
-            .push_literal("run --rm --name")
+            .push_literal(frag!("run --rm --name"))
             .arg(container_name)
             .unwrap()
-            .push_literal("--stop-timeout")
-            .push_literal("10")
+            .push_literal(frag!("--stop-timeout"))
+            .push_literal(frag!("10"))
             .arg(image)
             .unwrap()
-            .push_literal("sh -c")
+            .push_literal(frag!("sh -c"))
             .arg(command)
             .unwrap()
             .build();

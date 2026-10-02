@@ -76,8 +76,12 @@ back the `hlctrl` CLI (see DESIGN.md §5.1 for the `hlctrl compose` CLI surface)
     `message` carries the guard's own reason. A mutation of a path no
     `fs_rules` entry allows is refused this way too — writes are default-deny.
   - `stale_read` (+`expected`, `actual`) — the `read_sha256` supplied with an
-    edit or overwrite does not match the file's current content. Re-read and
-    re-issue; nothing was written.
+    edit or overwrite does not match the file's current content, or the file
+    changed between that check and the write (re-checked under the deploy
+    lock). `expected`/`actual` are the two content hashes (freshness tokens
+    for a redacted file); for a file that appeared or disappeared in between
+    they are `absent`/`present`, and for a path that now resolves elsewhere
+    the two real paths. Re-read and re-issue; nothing was written.
   - `validation_failed` — candidate content failed its format check (YAML,
     TOML or JSON parse, `.env` syntax, or `docker compose config` for a
     compose file). The file is unchanged.
@@ -120,7 +124,8 @@ back the `hlctrl` CLI (see DESIGN.md §5.1 for the `hlctrl compose` CLI surface)
     command or git ref (e.g. a `homelab_changelog_show` `file` argument
     containing a path-traversal segment, or a malformed `op://` reference on
     `homelab_secret_set` — missing scheme, wrong segment count, `..`, a
-    control byte, a glob character, or a query string).
+    control byte, a glob character, or a query string, or an `owner`, `group`
+    or `mode` outside the forms in the File tools section).
   - `gitea` — reserved for Gitea API failures; defined in the error type but
     not currently raised by any tool handler.
   - `unreachable` vs `ssh`: these split on whether the remote command ever ran.
@@ -293,6 +298,51 @@ Of the file tools only `homelab_file_externalize_secret` and
 `homelab_compose_down` and `homelab_secret_set` (see the Conventions
 section above).
 
+**Owner, group and mode.** Wherever a tool takes them, they are checked before
+anything touches a node, and anything else is `invalid_input`:
+
+- `owner` / `group`: a name of 1–32 characters from `[A-Za-z0-9._-]`, not
+  starting with `-` or `.` — no colon (give `owner` and `group` separately),
+  whitespace or wildcard, and not a numeric id (digits alone): a write
+  compares the requested value with the name the file reports.
+- `mode`: three or four octal digits, at most `0777` (`644`, `0640`). Symbolic
+  modes (`u+s`), flags (`-R`) and the setuid, setgid and sticky bits (`4755`)
+  are refused.
+
+**Writes keep attributes.** Every content write (`homelab_file_edit`,
+`homelab_file_write`, `homelab_file_externalize_secret`,
+`homelab_file_set_secret`) rewrites an existing file in place, so its inode,
+owner, group, mode and ACLs survive and a single-file bind mount into a
+container keeps working. Under the project's deploy lock, before writing, the
+file is checked again: same real path, still present (or still absent for a
+create), same content as the edit was computed from — otherwise `stale_read`
+and nothing is written. The content is read and compared byte for byte: a
+final newline (`\n` or `\r\n`), several of them, or none are part of the
+content, and an edit keeps them. After writing, an attribute that changed
+although nobody asked is restored, and a requested one is set where it
+differs. Ownership is restored by numeric uid/gid, so an owner or group the
+node has no name for (`stat` reports it as `UNKNOWN`, e.g. a container's
+`PUID` on a bind mount) is restored too; a requested owner or group is
+compared by name and always applied over an `UNKNOWN` one. Those tools
+return `created` (bool), `attrs` and `attr_warnings`:
+
+- `attrs`: `{ "before": { "owner", "group", "mode" } | null, "after": { … } |
+  null, "applied": ["owner" | "group" | "mode", …], "restored": [ … ] }` —
+  `before` is `null` and `applied` lists every attribute set for a created
+  file; `after` is `null` when the file could not be `stat`ed after the
+  write.
+- `attr_warnings`: `[{ "attrs": ["owner" | "group" | "mode", …], "error": {
+  "error": "<code>", … } }]`, empty when the attributes are what they should
+  be. Once the content is written the call has succeeded — the response
+  carries the `diff`, `sha256` and `changelog` of the write — and an
+  attribute step after it that fails is reported here, never as the call's
+  error: the `stat` after the write (every attribute unverified), a mode
+  `stat` reported that does not parse, a `chown` or `chmod` that
+  failed, or the `stat` confirming them. `error` is the standard error object
+  (`ssh`, `unreachable`, `fs`, …). An attribute listed here is not in
+  `applied` or `restored`. Fix it with `homelab_file_attrs`; do not repeat the
+  write, whose `read_sha256` no longer matches.
+
 ### `homelab_file_list`
 
 List a service's directory under the node's `docker_root`.
@@ -351,24 +401,34 @@ Read one file under a service's directory.
 
 ### `homelab_file_edit`
 
-Exact search/replace.
+Edit an existing file — exact search/replace, or its whole content — keeping
+its owner, group and mode.
 
-- **Args:** `service`, `node?`, one of `path` / `target`, `edits`
-  (array of `{ old, new }`, applied in order), `read_sha256` (**required**),
-  `reason?`.
+- **Args:** `service`, `node?`, one of `path` / `target`, exactly one of
+  `edits` (array of `{ old, new, replace_all? }`, applied in order) or
+  `content` (the complete new file), `read_sha256` (**required**), `owner?`,
+  `group?`, `mode?`, `reason?`. Neither or both of `edits`/`content` is
+  `invalid_input`.
 - Each `old` must occur **exactly once** at the point it is applied: zero
-  matches and several matches are both errors, and there is no
-  whitespace-tolerant or fuzzy fallback. All edits succeed or nothing is
-  written.
+  matches and several matches are both errors (`invalid_input`), and there is
+  no whitespace-tolerant or fuzzy fallback. With `replace_all: true` every
+  occurrence is replaced, and only zero matches is an error. All edits succeed
+  or nothing is written.
 - `read_sha256` is the hash from your last read. A mismatch is `stale_read`
   (+`expected`, `actual`) and nothing is written — an edit to a file you have
-  not read is not expressible.
-- **Returns:** `{ "node", "path", "diff", "sha256", "size", "snapshot",
-  "changelog" }`. `snapshot` is the pre-operation snapshot id, or `null` when
-  the node's backend supports none. `changelog` is `{"logged": true, "file":
-  "..."}`, `{"logged": false, "error": "..."}`, or `{"logged": false,
-  "reason": "no reason"}` when `reason` was omitted/blank — the same shape
-  `homelab_compose` uses.
+  not read is not expressible. The file is checked again under the deploy
+  lock just before the write (see **Writes keep attributes** above).
+- The file keeps its owner, group and mode; `owner`, `group` and `mode` change
+  them, applied only where the file differs.
+- **Returns:** `{ "node", "path", "diff", "sha256", "size", "created",
+  "attrs", "attr_warnings", "replacements", "snapshot", "changelog" }`.
+  `replacements` is how many replacements `edits` made, `null` for `content`.
+  `created` is always `false` here, and `attrs` and `attr_warnings` are
+  described above. `snapshot` is the
+  pre-operation snapshot id, or `null` when the node's backend supports none.
+  `changelog` is `{"logged": true, "file": "..."}`, `{"logged": false,
+  "error": "..."}`, or `{"logged": false, "reason": "no reason"}` when
+  `reason` was omitted/blank — the same shape `homelab_compose` uses.
 - **Redacted files.** `old` is matched against the **masked** text a read
   returned, never the real one, and the match is mapped back onto the file.
   Every masked value and every alias to one (`*a`, `<<: *a`) is protected:
@@ -387,7 +447,8 @@ Exact search/replace.
   at a path whose keys do not name a secret slot, unless that exact text was
   already at that path; such a template outside any value (a comment, a key)
   that was not already there; and any result containing the text
-  `<redacted>` (all `denied`). Only `{{ secret|fileContent "<path>" }}` and
+  `<redacted>` (all `denied`); `content` (`denied`) and `replace_all`
+  (`invalid_input`). Only `{{ secret|fileContent "<path>" }}` and
   `{{ env|mustEnv "NAME" }}`, optionally piped through formatters (`mindent`,
   `msquote`, `mquote`, `squote`, `quote`, `trim`, `nindent`, `indent`), are
   shown as references; other templates are ordinary values for masking.
@@ -403,14 +464,15 @@ Write a file in full, creating it if needed.
 - **Args:** `service`, `node?`, `path`, `content`, `read_sha256`
   (**required when the file exists, rejected when it does not**), `owner?`,
   `group?`, `mode?`, `reason?`.
-- An existing file is rewritten **in place**, so its inode, owner, group, mode
-  and ACLs survive and a single-file bind mount into a container keeps working.
-  A new file inherits its parent directory's owner and group, mode `0644`,
-  unless overridden.
+- An existing file is rewritten **in place** and keeps its owner, group and
+  mode unless `owner`/`group`/`mode` change them (see **Writes keep
+  attributes** above). A new file is created mode `0600`, written, then given
+  its parent directory's owner and group and mode `0644`, unless overridden.
 - A redacted file (existing or not) is refused as `denied`: use
   `homelab_file_edit`, `homelab_file_set_secret` or
   `homelab_file_externalize_secret`.
-- **Returns:** as `homelab_file_edit`.
+- **Returns:** as `homelab_file_edit`, without `replacements`; `created` is
+  `true` for a new file.
 
 ### `homelab_file_externalize_secret`
 
@@ -429,9 +491,10 @@ Move a masked value out of a redacted file into a new docker secret. Carries
   `reference`, `{name}` substituted, through the same validate/snapshot/lock/
   write path as `homelab_file_edit`. If the config write fails, the error
   carries `secret_written` (the orphaned, unreferenced secret's path).
-- **Returns:** as `homelab_file_edit` (masked `diff`), plus `secret: { name,
-  path, changelog }` and `reference` (the text written). The value is never
-  returned, nor is its length.
+- **Returns:** as `homelab_file_edit` without `replacements` (masked `diff`),
+  plus `secret: { name, path, attr_warnings, changelog }` and `reference` (the
+  text written). `secret.attr_warnings` is the secret file's own, as above.
+  The value is never returned, nor is its length.
 
 ### `homelab_file_set_secret`
 
@@ -447,14 +510,16 @@ Replace a masked value inside a redacted file with a value resolved from
   (valid YAML and JSON) and must still be masked afterwards, else `denied`.
 - `secret_backend_unavailable` with no service-account token, as
   `homelab_secret_set`.
-- **Returns:** as `homelab_file_edit`, with a masked `diff`.
+- **Returns:** as `homelab_file_edit` without `replacements`, with a masked
+  `diff`.
 
 ### `homelab_file_attrs`
 
 Change owner, group or mode of an existing file. At least one must be given.
 
-- **Args:** `service`, `node?`, `path`, `owner?`, `group?`, `mode?` (octal),
-  `reason?`.
+- **Args:** `service`, `node?`, `path`, `owner?`, `group?`, `mode?`,
+  `reason?` — in the forms given at the top of this section (no setuid,
+  setgid or sticky bit).
 - **Returns:** `{ "node", "path", "owner", "group", "mode", "changelog" }`.
 
 ### `homelab_secret_list`
@@ -476,7 +541,10 @@ Conventions section and DESIGN.md §6.2.
 - **Args:** `service`, `node?`, `name` (one file name — separators, traversal,
   a leading `-` and control characters are refused), `op_ref`
   (`op://vault/item/field`), `transform?` (`none` | `argon2id`), `owner?`,
-  `group?`, `reason?`.
+  `group?` (in the forms given in the File tools section), `reason?`.
+- The secret file is mode `0400`. A new one takes the secret directory's owner
+  and group unless `owner`/`group` are given; an existing one keeps its own
+  unless they are. An existing secret is replaced in place without being read.
 - `transform: argon2id` stores an Argon2id PHC string
   (`$argon2id$v=19$m=65536,t=3,p=4$<salt>$<hash>`, 16-byte random salt,
   32-byte output) instead of the value — for consumers that verify a digest,
@@ -492,7 +560,11 @@ Conventions section and DESIGN.md §6.2.
   only the authentication failure is distinguished from a generic backend
   failure — "vault not granted" and "no such item" are not.
 - **Returns:** `{ "node", "service", "name", "path", "size", "mtime",
-  "changelog" }`. There is no read counterpart.
+  "attr_warnings", "changelog" }`. `mtime` is `null` when the secret could not
+  be `stat`ed after the write; `attr_warnings` is as for the file tools'
+  writes (**Writes keep attributes**): the secret is written, and a failed
+  `chown`/`chmod` or `stat` after it is reported there rather than as an
+  error. There is no read counterpart.
 
 ## Read tools (continued) — tier: base — phase: v1
 
@@ -663,6 +735,88 @@ same `fs::report::build_storage_report` builder `hlctrl storage` uses, and — i
   (+`candidates`, each `{"node": ..., "pool": ...}` — a `pool`-only lookup
   matches two or more nodes), plus `unreachable`/`fs` for a live SSH/command
   failure on the resolved node.
+
+### `homelab_privileges`
+
+Check whether each node grants the SSH user every command the tooling runs
+under `sudo`. **Read-only** — for each registered elevated pattern (the table
+in `filesystem-privileges.md` §2.6) in scope for the node's filesystem backend
+it runs, as the SSH user,
+`sudo -n -l <program> <fixed words> <one placeholder per value argument>`.
+`sudo -l` with a command only reports whether the policy permits it and
+executes nothing; `-n` makes it fail instead of prompting. A node's probes run
+in one remote command. No approval flag, no `reason`.
+
+The program is named bare, as the tooling's own `sudo` invocations name it, so
+`resolved` shows the absolute path sudo will match at run time. Each
+placeholder is shaped like the real values in its position (a snapshot is
+`pool/hlctrl-probe@deploy-probe`, a path is absolute; table in
+`filesystem-privileges.md` §2.7), so a rule that scopes only the operand's
+shape, such as `zfs destroy *@deploy-*`, reports `granted`; a rule narrower
+than the placeholder (a specific dataset, directory or flags) reports
+`not_granted` even where the operands the tooling passes are permitted.
+
+- **Args:** `node` (string, optional) — check only this node. A lookup key:
+  it must name an **enabled** inventory node, and the probe goes to that
+  entry's `ssh_host`. A wildcard (`*`, `?`, `[`) is rejected. Omitted, every
+  enabled node is checked, concurrently.
+- **Returns:**
+
+  ```json
+  {
+    "user": "deployer",
+    "nodes": [
+      { "node": "charlie", "host": "charlie.lan", "backend": "zfs",
+        "status": "checked",
+        "granted": 18, "not_granted": 1, "skipped": 6, "failed": 0,
+        "patterns": [
+          { "id": "BTRFS_FILESYSTEM_SHOW", "command": "btrfs filesystem show --raw",
+            "scope": "btrfs", "status": "skipped" },
+          { "id": "CAT", "command": "cat", "scope": "any",
+            "status": "not_granted", "stderr": "sudo: a password is required" },
+          { "id": "ZFS_DESTROY", "command": "zfs destroy", "scope": "zfs",
+            "status": "granted",
+            "resolved": "/usr/sbin/zfs destroy pool/hlctrl-probe@deploy-probe" }
+        ] },
+      { "node": "delta", "host": "delta.lan", "backend": "btrfs",
+        "status": "unreachable",
+        "error": { "error": "unreachable", "node": "delta.lan",
+                   "message": "connection refused" } }
+    ]
+  }
+  ```
+
+  `user` is the SSH user probed (`HL_SSH_USER`). Per node, `backend` is the
+  inventory's filesystem backend (`zfs`, `btrfs`, or `null` for neither), and
+  `status` is `checked`; `unreachable` when the node could not be reached
+  (transport failure or timeout); or `error` when the probe command failed
+  some other way. For `unreachable` and `error`, `error` carries the standard
+  error envelope instead of `patterns`. Every registered pattern is listed, in
+  id order, with its `scope` (`any`, `zfs`, `btrfs`) and a `status`:
+  - `granted` — sudo exited 0; `resolved` is its output: the absolute path it
+    matched and the probe's arguments.
+  - `not_granted` — sudo exited 1: no rule permits the command, listing it
+    would need a password, or the program is not installed on the node (sudo
+    reports `<program>: command not found`). `stderr` is sudo's own message,
+    possibly empty.
+  - `skipped` — not probed: the pattern's scope is the other filesystem
+    backend, or the node has neither and the scope is not `any`. The node
+    runs no such command and needs no grant for it.
+  - `failed` — the probe ran and failed otherwise (sudo not installed, exit
+    127; another unexpected exit code): `error` is the standard envelope, code
+    `ssh`. When the batched output holds no result for the pattern, `detail`
+    says so instead.
+
+  `granted` / `not_granted` / `skipped` / `failed` count the patterns in each
+  state.
+- **Errors:** `invalid_input` (empty or wildcard `node`), `unknown_node`
+  (`node` absent from the inventory or disabled), `config`/`io` (the
+  inventory cannot be loaded). A node-level or pattern-level failure is
+  reported inside `nodes`, never as a top-level error.
+- **CLI:** `hlctrl privileges --check [--node <name>]` runs the same probe
+  (`-o json` emits this shape with each `error` as its message string) and
+  exits 1 unless at least one node was checked and every pattern in scope is
+  granted on every node checked; `skipped` patterns do not fail the check.
 
 ---
 

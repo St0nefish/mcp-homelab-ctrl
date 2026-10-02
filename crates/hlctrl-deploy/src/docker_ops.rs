@@ -9,6 +9,8 @@
 //! Ported from the legacy homelab-deployer `docker.rs`, approximately
 //! lines 25–582.
 
+use hlctrl_core::frag;
+use hlctrl_core::remote_cmd::Frag;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -130,12 +132,12 @@ impl DockerOps {
     // Helper: run a remote docker compose subcommand
     // -------------------------------------------------------------------------
 
-    async fn run_compose(&self, subcmd: &'static str) -> Result<String, DeployError> {
-        // `subcmd` is `&'static str` so the sub-command is structure, never a
-        // runtime value: it goes through `push_literal` like every other fixed
-        // fragment.
+    async fn run_compose(&self, subcmd: Frag) -> Result<String, DeployError> {
+        // `subcmd` is a compile-time-checked `Frag`, so the sub-command is
+        // structure, never a runtime value: it goes through `push_literal` like
+        // every other fixed fragment.
         let full_cmd = RemoteCmd::new("docker")?
-            .push_literal("compose")
+            .push_literal(frag!("compose"))
             .push_literal(subcmd)
             .in_dir(&self.compose_dir)?;
         // `run_remote` returns Err(SshError::RemoteExit { stderr, .. }) on any
@@ -165,7 +167,7 @@ impl DockerOps {
     /// the rollback entirely).
     pub(crate) async fn stop(&self) -> Result<(), DeployError> {
         tracing::info!(host = %self.host, "docker_ops: stopping compose stack before rollback");
-        self.run_compose("stop").await?;
+        self.run_compose(frag!("stop")).await?;
         tracing::info!(host = %self.host, "docker_ops: compose stack stopped");
         Ok(())
     }
@@ -179,7 +181,7 @@ impl DockerOps {
     /// Ported from deployer's docker.rs:86.
     pub async fn validate(&self) -> Result<(), DeployError> {
         tracing::info!(host = %self.host, "docker_ops: validating compose config");
-        self.run_compose("config").await?;
+        self.run_compose(frag!("config")).await?;
         tracing::info!(host = %self.host, "docker_ops: validation passed");
         Ok(())
     }
@@ -195,7 +197,7 @@ impl DockerOps {
     ///
     /// Ported from deployer's docker.rs:93.
     pub async fn get_container_states(&self) -> HashMap<String, ContainerState> {
-        let output = match self.run_compose("ps --format json -a").await {
+        let output = match self.run_compose(frag!("ps --format json -a")).await {
             Ok(o) => o,
             Err(_) => return HashMap::new(),
         };
@@ -258,7 +260,7 @@ impl DockerOps {
     /// Ported from deployer's docker.rs:150.
     pub async fn get_container_health_infos(&self) -> Vec<ContainerHealthInfo> {
         let ps_cmd = match RemoteCmd::new("docker")
-            .map(|c| c.push_literal("compose ps -q"))
+            .map(|c| c.push_literal(frag!("compose ps -q")))
             .and_then(|c| c.in_dir(&self.compose_dir))
         {
             Ok(c) => c,
@@ -293,7 +295,7 @@ impl DockerOps {
             // On a quoting failure (null byte in an ID) skip the entire list
             // rather than issuing a partial inspect.
             let inspect_cmd = match RemoteCmd::new("docker")
-                .map(|c| c.push_literal("inspect"))
+                .map(|c| c.push_literal(frag!("inspect")))
                 .and_then(|c| c.args(chunk.iter().copied()))
             {
                 Ok(c) => c,
@@ -386,7 +388,7 @@ impl DockerOps {
     ///
     /// Ported from deployer's docker.rs:252.
     pub async fn get_image_states(&self) -> HashMap<String, ImageState> {
-        let output = match self.run_compose("images --format json").await {
+        let output = match self.run_compose(frag!("images --format json")).await {
             Ok(o) => o,
             Err(_) => return HashMap::new(),
         };
@@ -449,7 +451,7 @@ impl DockerOps {
         services: &[String],
     ) -> Result<Vec<ImageDigest>, DeployError> {
         let ps_cmd = RemoteCmd::new("docker")?
-            .push_literal("compose ps -q")
+            .push_literal(frag!("compose ps -q"))
             .in_dir(&self.compose_dir)?;
         // `?` propagates RemoteExit (with stderr) on non-zero exit — no
         // redundant exit-code check required.
@@ -476,7 +478,7 @@ impl DockerOps {
 
         for chunk in ids.chunks(INSPECT_CHUNK_SIZE) {
             let inspect_cmd = RemoteCmd::new("docker")?
-                .push_literal("inspect")
+                .push_literal(frag!("inspect"))
                 .args(chunk.iter().copied())?;
             let inspect_out = match self
                 .runner
@@ -539,9 +541,9 @@ impl DockerOps {
             let mut digest = String::new();
             if !image_id.is_empty() {
                 let img_cmd = RemoteCmd::new("docker")?
-                    .push_literal("image inspect")
+                    .push_literal(frag!("image inspect"))
                     .arg(image_id)?
-                    .push_literal("--format")
+                    .push_literal(frag!("--format"))
                     .arg("{{index .RepoDigests 0}}")?;
                 if let Ok(img_out) = self
                     .runner
@@ -649,7 +651,7 @@ impl DockerOps {
         // Pass the actual base compose filename so stacks using compose.yaml /
         // compose.yml / docker-compose.yaml are handled correctly (#2.18).
         let up_cmd = RemoteCmd::new("docker")?
-            .push_literal("compose")
+            .push_literal(frag!("compose"))
             .append(build_override_up_cmd(
                 base_compose_file,
                 &override_filename,
@@ -663,7 +665,7 @@ impl DockerOps {
 
         // Clean up override file regardless of success/failure.
         let rm_cmd = RemoteCmd::new("rm")?
-            .push_literal("-f")
+            .push_literal(frag!("-f"))
             .arg(&override_path)?;
         let _ = self
             .runner
@@ -693,11 +695,11 @@ pub(crate) fn build_override_up_cmd(
     base_compose_file: &str,
     override_filename: &str,
 ) -> Result<RemoteCmd, DeployError> {
-    Ok(RemoteCmd::literal("-f")
+    Ok(RemoteCmd::literal(frag!("-f"))
         .arg(base_compose_file)?
-        .push_literal("-f")
+        .push_literal(frag!("-f"))
         .arg(override_filename)?
-        .push_literal("up -d"))
+        .push_literal(frag!("up -d")))
 }
 
 // ---------------------------------------------------------------------------

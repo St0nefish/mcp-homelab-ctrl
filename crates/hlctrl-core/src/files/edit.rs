@@ -21,20 +21,35 @@ use crate::inventory::InlineSecrets;
 pub struct Edit {
     /// The text to find. Must occur exactly once in the content at the point
     /// this edit is applied (edits are applied in order, each against the
-    /// result of the previous one). Must not be empty.
+    /// result of the previous one), or at least once with `replace_all`.
+    /// Must not be empty.
     pub old: String,
     /// The replacement text.
     pub new: String,
+    /// Replace every occurrence of `old` instead of requiring exactly one.
+    pub replace_all: bool,
+}
+
+impl Edit {
+    /// An edit that must match exactly once.
+    pub fn unique(old: impl Into<String>, new: impl Into<String>) -> Self {
+        Self {
+            old: old.into(),
+            new: new.into(),
+            replace_all: false,
+        }
+    }
 }
 
 /// Apply `edits` to `content` in order, each against the result of the one
 /// before it.
 ///
 /// Every `old` must match exactly once in the content as it stands when that
-/// edit is reached — zero matches and multiple matches are both errors. This
-/// is deliberately not fuzzy: no whitespace normalization, no "first match
-/// wins". A caller that cannot express a unique match must supply more
-/// surrounding context in `old`.
+/// edit is reached — zero matches and multiple matches are both errors —
+/// unless the edit sets `replace_all`, which replaces every match and fails
+/// only on zero. This is deliberately not fuzzy: no whitespace normalization,
+/// no "first match wins". A caller that cannot express a unique match must
+/// supply more surrounding context in `old`.
 ///
 /// An edit whose `old == new` is accepted as a no-op rather than rejected: it
 /// still proves the caller's supplied context uniquely identifies a location
@@ -47,7 +62,13 @@ pub struct Edit {
 /// is discarded on failure, so a caller never observes a partially-edited
 /// result.
 pub fn apply_edits(content: &str, edits: &[Edit]) -> Result<String> {
+    apply_edits_counted(content, edits).map(|(c, _)| c)
+}
+
+/// [`apply_edits`], also returning how many replacements were made in all.
+pub fn apply_edits_counted(content: &str, edits: &[Edit]) -> Result<(String, usize)> {
     let mut current = content.to_string();
+    let mut replacements = 0;
 
     for (i, edit) in edits.iter().enumerate() {
         if edit.old.is_empty() {
@@ -67,13 +88,19 @@ pub fn apply_edits(content: &str, edits: &[Edit]) -> Result<String> {
                     message: format!("edit {i}: text not found in the file: {:?}", edit.old),
                 });
             }
+            n if edit.replace_all => {
+                current = current.replace(edit.old.as_str(), &edit.new);
+                replacements += n;
+            }
             1 => {
                 current = current.replacen(edit.old.as_str(), &edit.new, 1);
+                replacements += 1;
             }
             n => {
                 return Err(HlError::InvalidInput {
                     message: format!(
-                        "edit {i}: text matched {n} times; needs more surrounding context to be unique: {:?}",
+                        "edit {i}: text matched {n} times; needs more surrounding context to be \
+                         unique, or set replace_all: {:?}",
                         edit.old
                     ),
                 });
@@ -81,7 +108,7 @@ pub fn apply_edits(content: &str, edits: &[Edit]) -> Result<String> {
         }
     }
 
-    Ok(current)
+    Ok((current, replacements))
 }
 
 /// The text an agent sees of a redacted file ([`redact::mask`]'s output), with
@@ -479,6 +506,16 @@ pub fn apply_edits_redacted(
                 message: format!("edit {i}: `old` must not be empty"),
             });
         }
+        // Each edit is checked against the protected nodes at one location;
+        // a replace-everywhere has no single location to check.
+        if edit.replace_all {
+            return Err(HlError::InvalidInput {
+                message: format!(
+                    "edit {i}: replace_all is not available for a redacted file; give each \
+                     occurrence its own edit"
+                ),
+            });
+        }
         if edit.new.contains(REDACTION_TOKEN) {
             return Err(HlError::InvalidInput {
                 message: format!(
@@ -680,10 +717,62 @@ mod tests {
     use super::*;
 
     fn edit(old: &str, new: &str) -> Edit {
+        Edit::unique(old, new)
+    }
+
+    fn edit_all(old: &str, new: &str) -> Edit {
         Edit {
-            old: old.to_string(),
-            new: new.to_string(),
+            replace_all: true,
+            ..Edit::unique(old, new)
         }
+    }
+
+    // ---- replace_all ----------------------------------------------------------
+
+    #[test]
+    fn replace_all_replaces_every_match_and_counts_them() {
+        let (out, n) = apply_edits_counted("a=1\nb=1\nc=1\n", &[edit_all("=1", "=2")]).unwrap();
+        assert_eq!(out, "a=2\nb=2\nc=2\n");
+        assert_eq!(n, 3);
+        // A single match is fine too.
+        let (out, n) = apply_edits_counted("x y\n", &[edit_all("y", "z")]).unwrap();
+        assert_eq!((out.as_str(), n), ("x z\n", 1));
+    }
+
+    #[test]
+    fn replace_all_still_requires_a_match() {
+        let err = apply_edits("abc\n", &[edit_all("zz", "y")]).unwrap_err();
+        assert!(
+            matches!(&err, HlError::InvalidInput { message } if message.contains("not found")),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn ambiguous_match_names_replace_all() {
+        let err = apply_edits("a a", &[edit("a", "b")]).unwrap_err();
+        assert!(err.to_string().contains("replace_all"), "{err}");
+    }
+
+    #[test]
+    fn counted_unique_edits_sum_across_the_sequence() {
+        let (_, n) = apply_edits_counted("one two", &[edit("one", "1"), edit("two", "2")]).unwrap();
+        assert_eq!(n, 2);
+        let (_, n) = apply_edits_counted("same", &[edit("same", "same")]).unwrap();
+        assert_eq!(n, 0, "a no-op replaces nothing");
+    }
+
+    #[test]
+    fn replace_all_is_refused_for_a_redacted_file() {
+        let err = redacted(
+            &[edit_all("level: info", "level: debug")],
+            InlineSecrets::Allow,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&err, HlError::InvalidInput { message } if message.contains("replace_all")),
+            "{err:?}"
+        );
     }
 
     // ---- apply_edits: exact-once behaviour ---------------------------------

@@ -33,6 +33,7 @@
 //! * Any other failing `docker compose ps`, or an SSH transport error →
 //!   propagated as `HlError::Ssh`.
 
+use hlctrl_core::frag;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -125,16 +126,16 @@ fn config_digest_from_manifest(v: &serde_json::Value) -> Option<String> {
 /// Build: `docker compose -f <compose_path> ps --format json`
 pub fn cmd_ps(compose_path: &str) -> Result<RemoteCmd> {
     Ok(RemoteCmd::new("docker")
-        .and_then(|c| c.push_literal("compose -f").arg(compose_path))
+        .and_then(|c| c.push_literal(frag!("compose -f")).arg(compose_path))
         .map_err(HlError::Ssh)?
-        .push_literal("ps --format json"))
+        .push_literal(frag!("ps --format json")))
 }
 
 /// Build: `docker inspect --format '{{.Image}}' <container_name>`
 pub fn cmd_inspect_image_ref(container_name: &str) -> Result<RemoteCmd> {
     RemoteCmd::new("docker")
         .and_then(|c| {
-            c.push_literal("inspect --format")
+            c.push_literal(frag!("inspect --format"))
                 .arg("{{.Image}}")?
                 .arg(container_name)
         })
@@ -145,7 +146,7 @@ pub fn cmd_inspect_image_ref(container_name: &str) -> Result<RemoteCmd> {
 pub fn cmd_inspect_id(image_ref: &str) -> Result<RemoteCmd> {
     RemoteCmd::new("docker")
         .and_then(|c| {
-            c.push_literal("inspect --format")
+            c.push_literal(frag!("inspect --format"))
                 .arg("{{.Id}}")?
                 .arg(image_ref)
         })
@@ -155,7 +156,10 @@ pub fn cmd_inspect_id(image_ref: &str) -> Result<RemoteCmd> {
 /// Build: `docker manifest inspect --verbose <image_ref>`
 pub fn cmd_manifest_inspect(image_ref: &str) -> Result<RemoteCmd> {
     RemoteCmd::new("docker")
-        .and_then(|c| c.push_literal("manifest inspect --verbose").arg(image_ref))
+        .and_then(|c| {
+            c.push_literal(frag!("manifest inspect --verbose"))
+                .arg(image_ref)
+        })
         .map_err(HlError::Ssh)
 }
 
@@ -168,7 +172,7 @@ pub fn cmd_manifest_inspect(image_ref: &str) -> Result<RemoteCmd> {
 pub fn cmd_inspect_platform(image_ref: &str) -> Result<RemoteCmd> {
     RemoteCmd::new("docker")
         .and_then(|c| {
-            c.push_literal("inspect --format")
+            c.push_literal(frag!("inspect --format"))
                 .arg("{{.Os}}/{{.Architecture}}/{{.Variant}}")?
                 .arg(image_ref)
         })

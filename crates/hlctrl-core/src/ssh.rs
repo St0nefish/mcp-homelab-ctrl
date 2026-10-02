@@ -835,6 +835,11 @@ pub fn shell_quote(s: &str) -> std::result::Result<String, SshError> {
 /// Both `run_remote` and `run_remote_with_stdin` pop from the same queue so
 /// tests can set up a single ordered sequence of responses.  Use
 /// `recorded_stdin_calls()` to assert on commands that used stdin piping.
+///
+/// Every recorded command is checked with
+/// [`privileges::assert_registered`](crate::privileges::assert_registered):
+/// a test that drives a code path emitting an undeclared `sudo` invocation
+/// panics, so the registry cannot drift from what the code runs.
 pub struct MockSshRunner {
     responses: Mutex<VecDeque<std::result::Result<SshOutput, SshError>>>,
     /// All `run_remote` calls: `(host, user, command)`.
@@ -887,6 +892,7 @@ impl SshRunner for MockSshRunner {
         user: &str,
         command: &RemoteCmd,
     ) -> std::result::Result<SshOutput, SshError> {
+        crate::privileges::assert_registered(&command.to_command_string());
         self.calls.lock().unwrap().push((
             host.to_string(),
             user.to_string(),
@@ -903,6 +909,7 @@ impl SshRunner for MockSshRunner {
         command: &RemoteCmd,
         stdin: &[u8],
     ) -> std::result::Result<SshOutput, SshError> {
+        crate::privileges::assert_registered(&command.to_command_string());
         self.stdin_calls.lock().unwrap().push((
             host.to_string(),
             user.to_string(),
@@ -911,6 +918,75 @@ impl SshRunner for MockSshRunner {
         ));
 
         self.pop_response()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// LocalShRunner (tests)
+// ---------------------------------------------------------------------------
+
+/// Runs each command under the local `sh -c` and captures it through
+/// [`classify_output`], the transport's own capture path — so a test sees
+/// exactly the bytes the real transport would hand a parser, line-ending
+/// strip included. Unit tests only, against files in a temp directory; it
+/// refuses (panics on) any command that runs the elevation program, so a test
+/// can never elevate on the machine running it.
+#[cfg(test)]
+pub(crate) struct LocalShRunner;
+
+#[cfg(test)]
+impl LocalShRunner {
+    fn run(
+        host: &str,
+        command: &RemoteCmd,
+        stdin: &[u8],
+    ) -> std::result::Result<SshOutput, SshError> {
+        use std::io::Write as _;
+        use std::process::{Command, Stdio};
+        let rendered = command.to_command_string();
+        assert!(
+            crate::privileges::elevation_invocation(&rendered, 0).is_none(),
+            "LocalShRunner would run an elevated command on this machine: {rendered:?}"
+        );
+        let spawn_err = |e: std::io::Error| SshError::Spawn {
+            node: host.to_string(),
+            reason: e.to_string(),
+        };
+        let mut child = Command::new("sh")
+            .arg("-c")
+            .arg(command.to_command_string())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(spawn_err)?;
+        let mut pipe = child.stdin.take().expect("piped stdin");
+        pipe.write_all(stdin).map_err(spawn_err)?;
+        drop(pipe);
+        classify_output(host, child.wait_with_output().map_err(spawn_err)?)
+    }
+}
+
+#[cfg(test)]
+#[async_trait::async_trait]
+impl SshRunner for LocalShRunner {
+    async fn run_remote(
+        &self,
+        host: &str,
+        _user: &str,
+        command: &RemoteCmd,
+    ) -> std::result::Result<SshOutput, SshError> {
+        Self::run(host, command, &[])
+    }
+
+    async fn run_remote_with_stdin(
+        &self,
+        host: &str,
+        _user: &str,
+        command: &RemoteCmd,
+        stdin: &[u8],
+    ) -> std::result::Result<SshOutput, SshError> {
+        Self::run(host, command, stdin)
     }
 }
 
@@ -1069,9 +1145,8 @@ mod tests {
     async fn mock_records_the_rendered_command_string() {
         let mock = MockSshRunner::new(vec![Ok(SshOutput::ok(""))]);
 
-        let command = RemoteCmd::new("sudo")
-            .unwrap()
-            .push_literal("btrfs subvolume delete")
+        let command = crate::fs::btrfs::BTRFS_SUBVOLUME_DELETE
+            .cmd()
             .arg("/data/my app.old")
             .unwrap();
         mock.run_remote("host", "deploy", &command).await.unwrap();

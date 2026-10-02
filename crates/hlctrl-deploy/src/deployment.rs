@@ -11,6 +11,7 @@
 //!   - `ContainerActions` is `HashMap<String, String>` (service → action).
 //!   - `DeployerError` → `DeployError`.
 
+use hlctrl_core::frag;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -1123,7 +1124,7 @@ impl Deployer {
         // Validate compose config remotely.
         if !self.config.dry_run {
             let validate_cmd = RemoteCmd::new("docker")?
-                .push_literal("compose config")
+                .push_literal(frag!("compose config"))
                 .in_dir(&self.project_config.path)?;
             let out = self
                 .runner
@@ -1150,7 +1151,7 @@ impl Deployer {
         if pull {
             let _heartbeat = HeartbeatGuard::start("pulling images", Duration::from_secs(30));
             let pull_cmd = RemoteCmd::new("docker")?
-                .push_literal("compose pull")
+                .push_literal(frag!("compose pull"))
                 .args(self.project_config.services.iter().map(String::as_str))?
                 .in_dir(&self.project_config.path)?;
             let out = self
@@ -1169,7 +1170,7 @@ impl Deployer {
         {
             let _heartbeat = HeartbeatGuard::start("starting containers", Duration::from_secs(30));
             let up_cmd = RemoteCmd::new("docker")?
-                .push_literal("compose up -d")
+                .push_literal(frag!("compose up -d"))
                 .args(self.project_config.services.iter().map(String::as_str))?
                 .in_dir(&self.project_config.path)?;
             let out = self
@@ -1408,7 +1409,7 @@ impl Deployer {
             } else {
                 // Plain snapshot rollback — bring the restored stack back up.
                 match RemoteCmd::new("docker")
-                    .map(|c| c.push_literal("compose up -d"))
+                    .map(|c| c.push_literal(frag!("compose up -d")))
                     .and_then(|c| c.args(self.project_config.services.iter().map(String::as_str)))
                     .and_then(|c| c.in_dir(deploy_path))
                 {
@@ -1657,7 +1658,7 @@ impl Deployer {
                 })?;
         } else {
             let up_cmd = match RemoteCmd::new("docker")
-                .map(|c| c.push_literal("compose up -d"))
+                .map(|c| c.push_literal(frag!("compose up -d")))
                 .and_then(|c| c.args(rollback_project_config.services.iter().map(String::as_str)))
                 .and_then(|c| c.in_dir(rollback_deploy_path))
             {
@@ -2150,7 +2151,7 @@ mod tests {
         let services = ["web; touch /tmp/pwned".to_string()];
         let cmd = RemoteCmd::new("docker")
             .unwrap()
-            .push_literal("compose pull")
+            .push_literal(frag!("compose pull"))
             .args(services.iter().map(String::as_str))
             .unwrap()
             .in_dir("/srv/app")
@@ -2176,7 +2177,7 @@ mod tests {
         let services = ["web; touch /tmp/pwned".to_string()];
         let cmd = RemoteCmd::new("docker")
             .unwrap()
-            .push_literal("compose up -d")
+            .push_literal(frag!("compose up -d"))
             .args(services.iter().map(String::as_str))
             .unwrap()
             .in_dir("/srv/app")
@@ -2230,7 +2231,7 @@ mod tests {
             // If shlex can't quote it, skip (should never happen for these chars).
             let result = RemoteCmd::new("docker")
                 .unwrap()
-                .push_literal("compose pull")
+                .push_literal(frag!("compose pull"))
                 .args(std::iter::once(service_name.as_str()));
 
             let cmd = match result {

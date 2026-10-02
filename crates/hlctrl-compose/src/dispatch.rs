@@ -5,6 +5,7 @@
 //! The JSON-progress parsing logic is ported directly; the execution mechanism
 //! is replaced with `SshRunner::run_remote_streaming`.
 
+use hlctrl_core::frag;
 use std::collections::HashSet;
 use std::time::Instant;
 
@@ -64,16 +65,13 @@ struct DockerWarning {
 /// Returns `Err(HlError::Ssh(SshError::Quote(..)))` if `compose_path` contains
 /// a character that cannot be safely shell-quoted (e.g. a NUL byte).
 pub fn build_command(target: &ComposeTarget, cmd: ComposeCmd) -> Result<RemoteCmd> {
-    let mut out = RemoteCmd::new("docker")?
-        .push_literal("compose --progress json -f")
+    let out = RemoteCmd::new("docker")?
+        .push_literal(frag!("compose --progress json -f"))
         .arg(&target.compose_path)?;
-    // `ComposeCmd::args` yields `&'static str` operation tokens, so they go
+    // `ComposeCmd::op_literal` is a compile-time-checked fragment, so it goes
     // through `push_literal`: the caller picks the enum variant, never the
     // command text.
-    for op_arg in cmd.args() {
-        out = out.push_literal(op_arg);
-    }
-    Ok(out)
+    Ok(out.push_literal(cmd.op_literal()))
 }
 
 // ---------------------------------------------------------------------------

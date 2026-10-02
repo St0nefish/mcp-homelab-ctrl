@@ -31,6 +31,7 @@
 //!
 //! [`FsObserver`]: crate::fs::observer::FsObserver
 
+use crate::frag;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -47,8 +48,65 @@ use crate::fs::observer::{self, FsObserver};
 use crate::fs::path::NormPath;
 use crate::fs::spec::{SnapshotRetentionConfig, SubvolumeConfig};
 use crate::fs::traits::{BtrfsExtras, FsBase, StorageManager};
+use crate::privileges::{CHOWN, MKDIR, MV};
 use crate::remote_cmd::RemoteCmd;
 use crate::ssh::SshRunner;
+
+// ---------------------------------------------------------------------------
+// Elevated commands
+// ---------------------------------------------------------------------------
+
+crate::elevated!(
+    /// `btrfs subvolume snapshot`: deploy snapshots (`-r`) and restore staging.
+    pub BTRFS_SUBVOLUME_SNAPSHOT,
+    "read-only deploy / pre-operation snapshots and writable restore staging copies",
+    Btrfs ["subvolume", "snapshot"] [Flags, Path, Path],
+    scope Btrfs
+);
+
+crate::elevated!(
+    /// `btrfs subvolume show`: is a path a subvolume?
+    pub BTRFS_SUBVOLUME_SHOW,
+    "subvolume existence checks before create, snapshot and restore",
+    Btrfs ["subvolume", "show"] [Path],
+    scope Btrfs
+);
+
+crate::elevated!(
+    /// `btrfs subvolume create`: create a configured subvolume.
+    pub BTRFS_SUBVOLUME_CREATE,
+    "create a configured subvolume",
+    Btrfs ["subvolume", "create"] [Path],
+    scope Btrfs
+);
+
+crate::elevated!(
+    /// `btrfs subvolume list`: enumerate snapshots and nested subvolumes.
+    pub BTRFS_SUBVOLUME_LIST,
+    "enumerate snapshots for rollback/retention and nested subvolumes before a delete",
+    Btrfs ["subvolume", "list"] [Flags, Path],
+    scope Btrfs
+);
+
+crate::elevated!(
+    /// `btrfs subvolume delete`: reap snapshots and swapped-out subvolumes.
+    pub BTRFS_SUBVOLUME_DELETE,
+    "delete snapshots past retention and the subvolume a restore swapped out",
+    Btrfs ["subvolume", "delete"] [Path],
+    scope Btrfs
+);
+
+crate::elevated!(
+    /// `btrfs filesystem show --raw`: enumerate btrfs filesystems.
+    ///
+    /// The whole command is fixed words and no holes: it is only ever run
+    /// exactly so, which makes the grant an exact command line rather than a
+    /// glob, and the probe lists that same line.
+    pub BTRFS_FILESYSTEM_SHOW,
+    "enumerate btrfs filesystems on a node",
+    Btrfs ["filesystem", "show", "--raw"] [],
+    scope Btrfs
+);
 
 /// Start a [`RemoteCmd`] for `program`, reporting a quoting failure as
 /// [`FsError::Btrfs`].
@@ -322,8 +380,9 @@ impl BtrfsManager {
         snapshot_suffix: &str,
     ) -> Result<String, FsError> {
         let snapshot_path = format!("{}/.snapshots/{}", subvolume.path, snapshot_suffix);
-        let snap_cmd = cmd("sudo")?
-            .push_literal("btrfs subvolume snapshot -r")
+        let snap_cmd = BTRFS_SUBVOLUME_SNAPSHOT
+            .cmd()
+            .push_literal(frag!("-r"))
             .arg(&subvolume.path)
             .map_err(quote_err)?
             .arg(&snapshot_path)
@@ -389,11 +448,11 @@ impl BtrfsManager {
     }
 
     async fn subvolume_exists(&self, path: &str) -> Result<bool, FsError> {
-        let show_cmd = cmd("sudo")?
-            .push_literal("btrfs subvolume show")
+        let show_cmd = BTRFS_SUBVOLUME_SHOW
+            .cmd()
             .arg(path)
             .map_err(quote_err)?
-            .push_literal("2>/dev/null");
+            .push_literal(frag!("2>/dev/null"));
         match self
             .runner
             .run_remote(&self.host, &self.user, &show_cmd)
@@ -427,10 +486,10 @@ impl BtrfsManager {
         let find_cmd = cmd("find")?
             .arg(dir)
             .map_err(quote_err)?
-            .push_literal("-maxdepth 1 -name")
+            .push_literal(frag!("-maxdepth 1 -name"))
             .arg(pattern)
             .map_err(quote_err)?
-            .push_literal("2>/dev/null | head -1");
+            .push_literal(frag!("2>/dev/null | head -1"));
         match self
             .runner
             .run_remote(&self.host, &self.user, &find_cmd)
@@ -514,8 +573,9 @@ impl BtrfsManager {
             if let Some(parent) = subvolume_norm.parent() {
                 self.permit_derived(&parent, Operation::Mutate)?;
                 let parent = parent.to_string();
-                let mkdir_cmd = cmd("sudo")?
-                    .push_literal("mkdir -p")
+                let mkdir_cmd = MKDIR
+                    .cmd()
+                    .push_literal(frag!("-p"))
                     .arg(&parent)
                     .map_err(quote_err)?;
                 let out = self
@@ -543,8 +603,8 @@ impl BtrfsManager {
                 .run_remote(
                     &self.host,
                     &self.user,
-                    &cmd("sudo")?
-                        .push_literal("btrfs subvolume create")
+                    &BTRFS_SUBVOLUME_CREATE
+                        .cmd()
                         .arg(&subvolume.path)
                         .map_err(quote_err)?,
                 )
@@ -566,8 +626,8 @@ impl BtrfsManager {
                 .run_remote(
                     &self.host,
                     &self.user,
-                    &cmd("sudo")?
-                        .push_literal("chown")
+                    &CHOWN
+                        .cmd()
                         .arg(&owner_group)
                         .map_err(quote_err)?
                         .arg(&subvolume.path)
@@ -598,8 +658,9 @@ impl BtrfsManager {
             .run_remote(
                 &self.host,
                 &self.user,
-                &cmd("sudo")?
-                    .push_literal("mkdir -p")
+                &MKDIR
+                    .cmd()
+                    .push_literal(frag!("-p"))
                     .arg(&snapshots_dir)
                     .map_err(quote_err)?,
             )
@@ -621,8 +682,8 @@ impl BtrfsManager {
             .run_remote(
                 &self.host,
                 &self.user,
-                &cmd("sudo")?
-                    .push_literal("chown")
+                &CHOWN
+                    .cmd()
                     .arg(&owner_group)
                     .map_err(quote_err)?
                     .arg(&snapshots_dir)
@@ -657,10 +718,10 @@ impl BtrfsManager {
         // format string is passed through the shell.  No trailing newline is
         // added by `--printf`, so `.trim()` is still required.
         let stat_cmd = cmd("stat")?
-            .push_literal("--printf '%U\\t%G'")
+            .push_literal(frag!("--printf '%U\\t%G'"))
             .arg(&subvolume.path)
             .map_err(quote_err)?
-            .push_literal("2>/dev/null");
+            .push_literal(frag!("2>/dev/null"));
         if let Ok(stat_out) = self
             .runner
             .run_remote(&self.host, &self.user, &stat_cmd)
@@ -733,11 +794,12 @@ impl BtrfsManager {
         // `btrfs subvolume list -o <parent>` lists only direct children of <parent>.
         // `--sort=gen` orders by btree generation (creation order), but we rely on our
         // embedded timestamp for a stable sort that survives any generation re-numbering.
-        let list_cmd = cmd("sudo")?
-            .push_literal("btrfs subvolume list -o")
+        let list_cmd = BTRFS_SUBVOLUME_LIST
+            .cmd()
+            .push_literal(frag!("-o"))
             .arg(&snapshots_dir)
             .map_err(quote_err)?
-            .push_literal("2>/dev/null");
+            .push_literal(frag!("2>/dev/null"));
 
         let output = match self
             .runner
@@ -871,10 +933,10 @@ impl BtrfsManager {
         // because that would cause reconstruct_abs_path to operate on the wrong path,
         // potentially deleting the wrong subvolume.
         let findmnt_cmd = cmd("findmnt")?
-            .push_literal("-n -o TARGET --target")
+            .push_literal(frag!("-n -o TARGET --target"))
             .arg(root_path)
             .map_err(quote_err)?
-            .push_literal("2>/dev/null");
+            .push_literal(frag!("2>/dev/null"));
         let mount_point = match self
             .runner
             .run_remote(&self.host, &self.user, &findmnt_cmd)
@@ -909,11 +971,12 @@ impl BtrfsManager {
         // empty string — that would silently skip nested-subvolume deletes and cause
         // the root `btrfs subvolume delete` to fail with ENOTEMPTY, or worse skip
         // all nested deletes on a broken/unreachable host.
-        let list_cmd = cmd("sudo")?
-            .push_literal("btrfs subvolume list -o")
+        let list_cmd = BTRFS_SUBVOLUME_LIST
+            .cmd()
+            .push_literal(frag!("-o"))
             .arg(root_path)
             .map_err(quote_err)?
-            .push_literal("2>/dev/null");
+            .push_literal(frag!("2>/dev/null"));
         let list_output = match self
             .runner
             .run_remote(&self.host, &self.user, &list_cmd)
@@ -987,8 +1050,8 @@ impl BtrfsManager {
                 failures.push(FsFailure::new(abs_path.clone(), e));
                 continue;
             }
-            let del_cmd = cmd("sudo")?
-                .push_literal("btrfs subvolume delete")
+            let del_cmd = BTRFS_SUBVOLUME_DELETE
+                .cmd()
                 .arg(&abs_path)
                 .map_err(quote_err)?;
             match self
@@ -1020,8 +1083,8 @@ impl BtrfsManager {
         }
 
         // Delete the root subvolume itself.
-        let del_root_cmd = cmd("sudo")?
-            .push_literal("btrfs subvolume delete")
+        let del_root_cmd = BTRFS_SUBVOLUME_DELETE
+            .cmd()
             .arg(root_path)
             .map_err(quote_err)?;
         match self
@@ -1173,8 +1236,8 @@ impl BtrfsManager {
             .run_remote(
                 &self.host,
                 &self.user,
-                &cmd("sudo")?
-                    .push_literal("btrfs subvolume snapshot")
+                &BTRFS_SUBVOLUME_SNAPSHOT
+                    .cmd()
                     .arg(&snapshot_full_path)
                     .map_err(quote_err)?
                     .arg(&staging_path)
@@ -1202,8 +1265,7 @@ impl BtrfsManager {
             .run_remote(
                 &self.host,
                 &self.user,
-                &cmd("sudo")?
-                    .push_literal("mv")
+                &MV.cmd()
                     .arg(subvolume_path)
                     .map_err(quote_err)?
                     .arg(&old_path)
@@ -1255,8 +1317,7 @@ impl BtrfsManager {
             .run_remote(
                 &self.host,
                 &self.user,
-                &cmd("sudo")?
-                    .push_literal("mv")
+                &MV.cmd()
                     .arg(&staging_path)
                     .map_err(quote_err)?
                     .arg(subvolume_path)
@@ -1274,8 +1335,7 @@ impl BtrfsManager {
                 .run_remote(
                     &self.host,
                     &self.user,
-                    &cmd("sudo")?
-                        .push_literal("mv")
+                    &MV.cmd()
                         .arg(&old_path)
                         .map_err(quote_err)?
                         .arg(subvolume_path)
@@ -1388,7 +1448,7 @@ impl BtrfsExtras for BtrfsManager {
     /// its plain invocation — it reads a mounted filesystem through a path,
     /// not by scanning devices.
     async fn filesystem_show(&self) -> Result<FilesystemShow, FsError> {
-        let show_cmd = cmd("sudo")?.push_literal("btrfs filesystem show --raw");
+        let show_cmd = BTRFS_FILESYSTEM_SHOW.cmd();
         let out = self
             .runner
             .run_remote(&self.host, &self.user, &show_cmd)
@@ -1421,7 +1481,7 @@ impl BtrfsExtras for BtrfsManager {
         }
 
         let usage_cmd = cmd("btrfs")?
-            .push_literal("filesystem usage --raw")
+            .push_literal(frag!("filesystem usage --raw"))
             .arg(mount)
             .map_err(quote_err)?;
         let out = self
@@ -1457,8 +1517,9 @@ impl BtrfsExtras for BtrfsManager {
             });
         }
 
-        let list_cmd = cmd("sudo")?
-            .push_literal("btrfs subvolume list -o")
+        let list_cmd = BTRFS_SUBVOLUME_LIST
+            .cmd()
+            .push_literal(frag!("-o"))
             .arg(mount)
             .map_err(quote_err)?;
         let out = self
@@ -1508,10 +1569,7 @@ impl BtrfsExtras for BtrfsManager {
             return Ok(None);
         }
 
-        let show_cmd = cmd("sudo")?
-            .push_literal("btrfs subvolume show")
-            .arg(path)
-            .map_err(quote_err)?;
+        let show_cmd = BTRFS_SUBVOLUME_SHOW.cmd().arg(path).map_err(quote_err)?;
         let out = self
             .runner
             .run_remote(&self.host, &self.user, &show_cmd)

@@ -7,6 +7,7 @@ pub mod git;
 pub mod inventory;
 pub mod line;
 pub mod output;
+pub mod privileges;
 pub mod remote_cmd;
 pub mod ssh;
 pub mod ssh_pool;

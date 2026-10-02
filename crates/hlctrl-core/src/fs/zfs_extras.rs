@@ -52,6 +52,7 @@
 //! [`Operation::Enumerate`]: crate::fs::guard::Operation::Enumerate
 //! [`Operation::Read`]: crate::fs::guard::Operation::Read
 
+use crate::frag;
 use std::collections::HashMap;
 
 use async_trait::async_trait;
@@ -382,8 +383,9 @@ impl ZfsExtras for ZfsManager {
     /// their `unreachable` classification; every other failure becomes
     /// `FsError::Zfs`.
     async fn list_pools(&self) -> Result<PoolList, FsError> {
-        let cmd = RemoteCmd::new("zpool")?
-            .push_literal("list -Hp -o name,size,alloc,free,capacity,health,fragmentation");
+        let cmd = RemoteCmd::new("zpool")?.push_literal(frag!(
+            "list -Hp -o name,size,alloc,free,capacity,health,fragmentation"
+        ));
 
         let out = match self
             .runner()
@@ -465,9 +467,11 @@ impl ZfsExtras for ZfsManager {
         validate_zfs_name("dataset", root)?;
 
         let cmd = RemoteCmd::new("zfs")?
-            .push_literal("list -Hp -t filesystem -d")
+            .push_literal(frag!("list -Hp -t filesystem -d"))
             .arg(&depth.to_string())?
-            .push_literal("-o name,used,avail,refer,usedsnap,mountpoint,mounted")
+            .push_literal(frag!(
+                "-o name,used,avail,refer,usedsnap,mountpoint,mounted"
+            ))
             .operand(root)?;
 
         let stdout = match self
@@ -550,7 +554,9 @@ impl ZfsExtras for ZfsManager {
         validate_zfs_name("dataset", dataset)?;
 
         let cmd = RemoteCmd::new("zfs")?
-            .push_literal("list -Hp -t snapshot -o name,used,refer,creation -s creation")
+            .push_literal(frag!(
+                "list -Hp -t snapshot -o name,used,refer,creation -s creation"
+            ))
             .operand(dataset)?;
 
         let stdout = match self
@@ -659,7 +665,7 @@ impl ZfsExtras for ZfsManager {
             .permits(Target::Dataset(&owner), Operation::Read)?;
 
         let cmd = RemoteCmd::new("zfs")?
-            .push_literal("get -Hp -o property,value")
+            .push_literal(frag!("get -Hp -o property,value"))
             .operand(&csv)?
             .operand(target)?;
 
@@ -728,7 +734,7 @@ impl ZfsExtras for ZfsManager {
             .permits(Target::Dataset(&owner), Operation::Read)?;
 
         let cmd = RemoteCmd::new("zfs")?
-            .push_literal("holds -H")
+            .push_literal(frag!("holds -H"))
             .operand(snapshot)?;
 
         let stdout = match self
@@ -812,7 +818,8 @@ impl ZfsExtras for ZfsManager {
 
         // `-t filesystem`: only a filesystem has a mountpoint, and without the
         // restriction zvols and snapshots are candidates too.
-        let cmd = RemoteCmd::new("zfs")?.push_literal("list -Hp -t filesystem -o name,mountpoint");
+        let cmd =
+            RemoteCmd::new("zfs")?.push_literal(frag!("list -Hp -t filesystem -o name,mountpoint"));
 
         let stdout = match self
             .runner()

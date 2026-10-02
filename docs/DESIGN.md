@@ -275,6 +275,8 @@ Gated only by base server auth (§6.1). No approval prompt.
   just to look at whether an update is pending.
 - `logs` — recent log lines from a service's container over SSH.
 - `dataset_list` — enumerate ZFS datasets or btrfs subvolumes on one node.
+- `privileges` — ask each node's sudo (`sudo -n -l`, which runs nothing)
+  whether every command the tooling runs elevated is granted to the SSH user.
 - `file_list` / `file_read` — list a service's directory, or read one file
   under it (compose file, `.env`, or an arbitrary relative path), over SSH.
 - `secret_list` — names, sizes and timestamps of a service's docker secrets;
@@ -296,8 +298,10 @@ prompt (§6.2):
   `homelab_compose` so it can carry the approval flag independently (§6.2).
   Requires a `reason`.
 - `homelab_file_edit` / `homelab_file_write` / `homelab_file_attrs` — guarded
-  edit, whole-file write, and owner/group/mode change under a node's
-  `docker_root`.
+  edit of an existing file, whole-file write or create, and owner/group/mode
+  change under a node's `docker_root`. Writes are in place and keep the file's
+  owner, group and mode unless explicitly changed; requested attributes are
+  validated types, never raw strings.
 - `homelab_secret_set` — write a docker secret by `op://` reference, resolved
   by the server's own 1Password service account. Carries the approval flag.
 - `homelab_changelog_add` — a git write (direct push to the changelog branch)

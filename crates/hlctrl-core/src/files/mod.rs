@@ -23,6 +23,11 @@
 //! - `read` — whole-file read with the size cap and the binary check.
 //! - `edit` — the exact search/replace engine and the read-hash staleness
 //!   check.
+//! - `apply` — the write path every content change takes: read and edit,
+//!   then re-check the file under the caller's lock, write it in place, and
+//!   keep its ownership and mode unless explicitly changed.
+//! - `attrs` — validated owner, group and mode: the only values `chown` and
+//!   `chmod` accept.
 //! - `write` — in-place writes, file creation, and ownership/mode changes.
 //! - `validate` — format checks run against candidate content before it is
 //!   written.
@@ -32,6 +37,8 @@
 //!   subvolume that owns a file's path (no `deploy.json` needed) and takes a
 //!   `pre-` snapshot through `crate::fs::preop` before a write proceeds.
 
+pub mod apply;
+pub mod attrs;
 pub mod edit;
 pub mod list;
 pub mod model;

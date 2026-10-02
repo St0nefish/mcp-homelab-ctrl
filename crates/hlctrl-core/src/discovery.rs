@@ -4,6 +4,7 @@
 //! the [`SshRunner`] trait.  This intentionally differs from `docker --context`
 //! (DESIGN §3.3).
 
+use crate::frag;
 use futures::future::join_all;
 
 use crate::config::Config;
@@ -145,14 +146,14 @@ fn build_docker_ps_cmd(
     filter: Option<&str>,
     include_all: bool,
 ) -> std::result::Result<RemoteCmd, SshError> {
-    let mut cmd = RemoteCmd::new("docker")?.push_literal("ps");
+    let mut cmd = RemoteCmd::new("docker")?.push_literal(frag!("ps"));
     if include_all || filter.is_some() {
-        cmd = cmd.push_literal("-a");
+        cmd = cmd.push_literal(frag!("-a"));
     }
     if let Some(f) = filter {
-        cmd = cmd.push_literal("--filter").arg(f)?;
+        cmd = cmd.push_literal(frag!("--filter")).arg(f)?;
     }
-    cmd.push_literal("--format").arg(PS_FORMAT)
+    cmd.push_literal(frag!("--format")).arg(PS_FORMAT)
 }
 
 /// Run a docker ps command on one node and parse rows.

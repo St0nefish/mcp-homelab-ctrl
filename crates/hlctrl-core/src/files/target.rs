@@ -28,6 +28,7 @@ use crate::config::Config;
 use crate::discovery::{resolve_target, which};
 use crate::error::{HlError, Result};
 use crate::files::redact::RedactSpec;
+use crate::frag;
 use crate::fs::guard::{Decision, Operation, PathGuard, Target};
 use crate::fs::path::NormPath;
 use crate::inventory::Inventory;
@@ -382,7 +383,7 @@ pub(crate) async fn real_path(
     path: &str,
 ) -> Result<(String, bool)> {
     let cmd = RemoteCmd::new("sh")?
-        .push_literal("-c")
+        .push_literal(frag!("-c"))
         .arg(RESOLVE_SCRIPT)?
         .arg("sh")?
         .operand(path)?;
@@ -422,7 +423,7 @@ async fn probe_compose(
     dir: &str,
 ) -> Result<String> {
     let cmd = RemoteCmd::new("sh")?
-        .push_literal("-c")
+        .push_literal(frag!("-c"))
         .arg(PROBE_COMPOSE_SCRIPT)?
         .arg("sh")?
         .operand(dir)?;

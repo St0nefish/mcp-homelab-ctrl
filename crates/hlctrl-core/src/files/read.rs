@@ -9,24 +9,46 @@
 //! memory — then `head -c`, only when the size clears the cap, itself capped
 //! one byte past the limit so a file that grows past the cap between the two
 //! round trips is still caught rather than returned whole.
+//!
+//! # Content is byte-exact
+//!
+//! The transport strips one trailing line ending from every captured stream
+//! ([`crate::line`]): right for command output, wrong for a file, whose final
+//! newline is data. So the transfer command prints [`READ_END_MARKER`] after
+//! the file's bytes (`head -c … && printf .`), the stream no longer ends in a
+//! line ending, nothing is stripped, and [`read_file`] removes the marker.
+//! A file ending in `\n`, `\r\n`, several newlines or none reads back exactly
+//! as it is on disk, so its hash, the `Precondition::Content` comparison and
+//! a later in-place write all see the same bytes.
 
 use crate::error::{HlError, Result};
+use crate::files::attrs::OwnerIds;
 use crate::files::model::{self, MAX_FILE_BYTES, ReadResult};
 use crate::files::redact;
 use crate::files::target::ResolvedFile;
+use crate::frag;
 use crate::line::strip_line_ending;
 use crate::remote_cmd::RemoteCmd;
 use crate::ssh::SshRunner;
 
-/// `stat --printf` field separator between the four metadata fields. None of
-/// them — a byte count, an owner name, a group name, permission bits — can
-/// contain a tab, so unlike a directory listing there is no path in this row
-/// to worry about colliding with the delimiter.
+/// `stat --printf` format: size, owner name, group name, permission bits,
+/// numeric uid, numeric gid, tab-separated. None of the six — a byte count,
+/// an account name, permission bits, an id — can contain a tab, so unlike a
+/// directory listing there is no path in this row to collide with the
+/// delimiter.
+///
+/// The ids are what a write restores ownership to
+/// ([`crate::files::attrs::OwnerIds`]); the names are what a read reports.
 ///
 /// Permission bits come back unpadded (`stat`'s own width flags are not
 /// relied on here); [`parse_stat`] zero-pads to the 4-digit form
 /// [`crate::files::model::FileMeta::mode`] documents.
-const STAT_FORMAT: &str = "%s\\t%U\\t%G\\t%a";
+const STAT_FORMAT: &str = "%s\\t%U\\t%G\\t%a\\t%u\\t%g";
+
+/// What the transfer command prints after the file's bytes, so the captured
+/// stream never ends in a line ending the transport would strip. Exactly the
+/// text the `printf` in [`read_file`]'s command emits.
+pub const READ_END_MARKER: &str = ".";
 
 /// Read `resolved`'s file: its metadata and, once the size clears the cap,
 /// its content.
@@ -36,6 +58,16 @@ const STAT_FORMAT: &str = "%s\\t%U\\t%G\\t%a";
 /// already been applied by [`crate::files::target::resolve_file`] — this
 /// function only reads what was already cleared to read.
 pub async fn read_file(runner: &dyn SshRunner, resolved: &ResolvedFile) -> Result<ReadResult> {
+    read_file_with_ids(runner, resolved)
+        .await
+        .map(|(result, _)| result)
+}
+
+/// [`read_file`], with the file's numeric owner and group ids alongside.
+pub(crate) async fn read_file_with_ids(
+    runner: &dyn SshRunner,
+    resolved: &ResolvedFile,
+) -> Result<(ReadResult, OwnerIds)> {
     if !resolved.exists {
         return Err(HlError::NotFound {
             message: format!("no such file: {}", resolved.path),
@@ -43,14 +75,14 @@ pub async fn read_file(runner: &dyn SshRunner, resolved: &ResolvedFile) -> Resul
     }
 
     let stat_cmd = RemoteCmd::new("stat")?
-        .push_literal("--printf")
+        .push_literal(frag!("--printf"))
         .arg(STAT_FORMAT)?
-        .push_literal("--")
+        .push_literal(frag!("--"))
         .operand(&resolved.path)?;
     let stat_out = runner
         .run_remote(&resolved.host, &resolved.user, &stat_cmd)
         .await?;
-    let (size, owner, group, mode) = parse_stat(&stat_out.stdout).ok_or_else(|| {
+    let (size, owner, group, mode, ids) = parse_stat(&stat_out.stdout).ok_or_else(|| {
         HlError::Fs(format!(
             "could not parse stat output for {}: {:?}",
             resolved.path, stat_out.stdout
@@ -73,15 +105,28 @@ pub async fn read_file(runner: &dyn SshRunner, resolved: &ResolvedFile) -> Resul
     // truncated" guarantee. `head -c` caps what crosses the wire; asking for
     // one byte more than the limit is what makes "exactly at the cap" and
     // "over it" distinguishable on the way back.
+    //
+    // `&& printf .` appends READ_END_MARKER (see the module doc): only when
+    // `head` succeeded, so a missing marker means the output is not the file.
     let read_limit = MAX_FILE_BYTES + 1;
     let cat_cmd = RemoteCmd::new("head")?
-        .push_literal("-c")
+        .push_literal(frag!("-c"))
         .arg(&read_limit.to_string())?
-        .push_literal("--")
-        .operand(&resolved.path)?;
-    let cat_out = runner
+        .push_literal(frag!("--"))
+        .operand(&resolved.path)?
+        .push_literal(frag!("&& printf ."));
+    let mut cat_out = runner
         .run_remote(&resolved.host, &resolved.user, &cat_cmd)
         .await?;
+    if !cat_out.stdout.ends_with(READ_END_MARKER) {
+        return Err(HlError::Fs(format!(
+            "reading {} returned output without its end marker",
+            resolved.path
+        )));
+    }
+    cat_out
+        .stdout
+        .truncate(cat_out.stdout.len() - READ_END_MARKER.len());
     let content = cat_out.stdout;
 
     if content.len() as u64 > MAX_FILE_BYTES {
@@ -108,16 +153,19 @@ pub async fn read_file(runner: &dyn SshRunner, resolved: &ResolvedFile) -> Resul
 
     let sha256 = model::content_hash(&content);
 
-    Ok(ReadResult {
-        node: resolved.node.clone(),
-        path: resolved.path.clone(),
-        content,
-        sha256,
-        size,
-        owner,
-        group,
-        mode,
-    })
+    Ok((
+        ReadResult {
+            node: resolved.node.clone(),
+            path: resolved.path.clone(),
+            content,
+            sha256,
+            size,
+            owner,
+            group,
+            mode,
+        },
+        ids,
+    ))
 }
 
 /// `result` as it may be shown to a caller of `resolved`.
@@ -188,16 +236,18 @@ pub fn ensure_fresh_served(
     }
 }
 
-/// Parse `<size>\t<owner>\t<group>\t<mode>` from [`STAT_FORMAT`], zero-padding
-/// `mode` to 4 digits.
-fn parse_stat(stdout: &str) -> Option<(u64, String, String, String)> {
+/// Parse `<size>\t<owner>\t<group>\t<mode>\t<uid>\t<gid>` from
+/// [`STAT_FORMAT`], zero-padding `mode` to 4 digits.
+fn parse_stat(stdout: &str) -> Option<(u64, String, String, String, OwnerIds)> {
     let line = strip_line_ending(stdout);
-    let mut parts = line.splitn(4, '\t');
+    let mut parts = line.splitn(6, '\t');
     let size = parts.next()?.parse::<u64>().ok()?;
     let owner = parts.next()?.to_string();
     let group = parts.next()?.to_string();
     let mode = format!("{:0>4}", parts.next()?);
-    Some((size, owner, group, mode))
+    let uid = parts.next()?.parse().ok()?;
+    let gid = parts.next()?.parse().ok()?;
+    Some((size, owner, group, mode, OwnerIds { uid, gid }))
 }
 
 #[cfg(test)]
@@ -299,8 +349,8 @@ mod tests {
     async fn successful_read_returns_content_hash_and_metadata() {
         let path = "/fast/docker/data/web/compose.yaml";
         let mock = MockSshRunner::new(vec![
-            Ok(SshOutput::ok("42\tdeploy\tdocker\t0644")),
-            Ok(SshOutput::ok("services:\n  web:\n    image: nginx")),
+            Ok(SshOutput::ok("42\tdeploy\tdocker\t0644\t1000\t998")),
+            Ok(SshOutput::ok("services:\n  web:\n    image: nginx.")),
         ]);
         let r = resolved(path, true);
 
@@ -316,12 +366,38 @@ mod tests {
         assert_eq!(result.sha256, model::content_hash(&result.content));
     }
 
+    /// The numeric ids come alongside the names, and an owner with no name
+    /// reads as `stat` printed it.
+    #[tokio::test]
+    async fn a_read_carries_the_numeric_ids() {
+        let mock = MockSshRunner::new(vec![
+            Ok(SshOutput::ok("1\tUNKNOWN\tUNKNOWN\t640\t2000\t2001")),
+            Ok(SshOutput::ok("x.")),
+        ]);
+        let (result, ids) = read_file_with_ids(&mock, &resolved("/fast/docker/data/web/x", true))
+            .await
+            .expect("read");
+        assert_eq!(
+            (result.owner.as_str(), result.group.as_str()),
+            ("UNKNOWN", "UNKNOWN")
+        );
+        assert_eq!(
+            ids,
+            OwnerIds {
+                uid: 2000,
+                gid: 2001
+            }
+        );
+        // The four-field form without ids does not parse.
+        assert!(parse_stat("1\ta\tb\t640").is_none());
+    }
+
     #[tokio::test]
     async fn oversize_file_is_refused_without_transferring_content() {
         let path = "/fast/docker/data/web/huge.bin";
         let over = MAX_FILE_BYTES + 1;
         let mock = MockSshRunner::new(vec![Ok(SshOutput::ok(&format!(
-            "{over}\tdeploy\tdocker\t0644"
+            "{over}\tdeploy\tdocker\t0644\t1000\t998"
         )))]);
         let r = resolved(path, true);
 
@@ -344,8 +420,8 @@ mod tests {
     async fn binary_content_with_nul_is_refused() {
         let path = "/fast/docker/data/web/bin.dat";
         let mock = MockSshRunner::new(vec![
-            Ok(SshOutput::ok("5\tdeploy\tdocker\t0644")),
-            Ok(SshOutput::ok("a\0bcd")),
+            Ok(SshOutput::ok("5\tdeploy\tdocker\t0644\t1000\t998")),
+            Ok(SshOutput::ok("a\0bcd.")),
         ]);
         let r = resolved(path, true);
 
@@ -382,8 +458,8 @@ mod tests {
     async fn rendered_stat_and_transfer_commands_are_pinned() {
         let path = "/fast/docker/data/web/compose.yaml";
         let mock = MockSshRunner::new(vec![
-            Ok(SshOutput::ok("4\tdeploy\tdocker\t0644")),
-            Ok(SshOutput::ok("abcd")),
+            Ok(SshOutput::ok("4\tdeploy\tdocker\t0644\t1000\t998")),
+            Ok(SshOutput::ok("abcd.")),
         ]);
         let r = resolved(path, true);
 
@@ -403,7 +479,74 @@ mod tests {
         let quoted_limit = crate::ssh::shell_quote(&(MAX_FILE_BYTES + 1).to_string()).unwrap();
         assert_eq!(
             calls[1].2,
-            format!("head -c {quoted_limit} -- {quoted_path}")
+            format!("head -c {quoted_limit} -- {quoted_path} && printf .")
         );
+    }
+
+    /// Output without the end marker is not the file (the transfer did not
+    /// finish as built); it is refused rather than returned short.
+    #[tokio::test]
+    async fn output_without_the_end_marker_is_refused() {
+        let mock = MockSshRunner::new(vec![
+            Ok(SshOutput::ok("4\tdeploy\tdocker\t0644\t1000\t998")),
+            Ok(SshOutput::ok("abcd")),
+        ]);
+        let err = read_file(&mock, &resolved("/fast/docker/data/web/x", true))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, HlError::Fs(_)), "{err:?}");
+    }
+
+    /// Run through the real command and the transport's own capture path
+    /// ([`crate::ssh::LocalShRunner`]), a file reads back byte for byte: a
+    /// final newline, a final `\r\n`, several newlines or none are data, not
+    /// a line ending for the transport to strip.
+    #[tokio::test]
+    async fn content_is_byte_exact_through_the_transport() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for (i, content) in [
+            "a: 1\n",
+            "a: 1\r\n",
+            "a: 1",
+            "a: 1\n\n\n",
+            "a: 1\r\n\r\n",
+            "\n",
+            "",
+            "a: 1 \t",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let path = dir.path().join(format!("f{i}"));
+            std::fs::write(&path, content).expect("write");
+            let r = resolved(path.to_str().expect("utf8"), true);
+            let got = read_file(&crate::ssh::LocalShRunner, &r)
+                .await
+                .expect("read");
+            assert_eq!(got.content, content, "{content:?}");
+            assert_eq!(got.sha256, model::content_hash(content), "{content:?}");
+            assert_eq!(got.size, content.len() as u64, "{content:?}");
+        }
+    }
+
+    /// A change that only adds a final newline is a change: the read token
+    /// of one does not pass for the other.
+    #[tokio::test]
+    async fn a_newline_only_change_fails_the_read_token() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("f");
+        std::fs::write(&path, "a: 1\n").expect("write");
+        let r = resolved(path.to_str().expect("utf8"), true);
+        let token = read_file(&crate::ssh::LocalShRunner, &r)
+            .await
+            .expect("read")
+            .sha256;
+        std::fs::write(&path, "a: 1\n\n").expect("write");
+        let now = read_file(&crate::ssh::LocalShRunner, &r)
+            .await
+            .expect("read")
+            .content;
+        let err = ensure_fresh_served(&r, &token, &now).unwrap_err();
+        assert!(matches!(err, HlError::StaleRead { .. }), "{err:?}");
     }
 }
