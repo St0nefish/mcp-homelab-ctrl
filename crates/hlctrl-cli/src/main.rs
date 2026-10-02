@@ -1586,10 +1586,7 @@ mod tests {
 
         let fs_err = FsError::zfs_op(
             "Failed to create dataset tank/app",
-            hlctrl_core::error::SshError::Connection {
-                node: "charlie".into(),
-                message: "connection refused".into(),
-            },
+            hlctrl_core::error::SshError::connection("charlie", "connection refused"),
         );
         // The same two hops a CLI command takes: FsError -> HlError -> anyhow.
         let hl: hlctrl_core::error::HlError = fs_err.into();

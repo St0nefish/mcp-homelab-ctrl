@@ -26,4 +26,5 @@ pub mod common {
     pub use hlctrl_test_harness::{compose, ssh, vm};
 }
 
+mod connect_errors;
 mod lock;

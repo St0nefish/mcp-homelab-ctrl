@@ -1276,10 +1276,7 @@ mod tests {
     #[tokio::test]
     async fn prepare_directory_connection_error_propagates() {
         let mock = Arc::new(MockSshRunner::new(vec![Err(
-            hlctrl_core::error::SshError::Connection {
-                node: "test-host".into(),
-                message: "refused".into(),
-            },
+            hlctrl_core::error::SshError::connection("test-host", "refused"),
         )]));
         let push = make_push(Arc::clone(&mock));
 

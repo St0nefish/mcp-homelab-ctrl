@@ -427,10 +427,7 @@ mod tests {
     }
 
     fn fail_connection(node: &str) -> std::result::Result<SshOutput, SshError> {
-        Err(SshError::Connection {
-            node: node.to_string(),
-            message: "connection refused".to_string(),
-        })
+        Err(SshError::connection(node, "connection refused"))
     }
 
     fn test_cfg() -> Config {

@@ -37,7 +37,7 @@
 //!   failures with no typed cause to keep: a consistency check this layer ran
 //!   itself, or a non-zero exit delivered as `Ok(SshOutput)`.
 
-use crate::error::SshError;
+use crate::error::{SshError, error_chain};
 
 #[derive(Debug, thiserror::Error)]
 pub enum FsError {
@@ -197,7 +197,10 @@ impl std::fmt::Display for FsFailure {
             | FsCause::Exit { code, stderr } => {
                 write!(f, "{} (exit {code}): {stderr}", self.context)
             }
-            other => write!(f, "{}: {other}", self.context),
+            // The cause's own `source()` chain is rendered too: a connection
+            // failure's `Display` is only the transport's outer text, and the
+            // ssh reason behind it would otherwise be lost in the joined list.
+            other => write!(f, "{}: {}", self.context, error_chain(other)),
         }
     }
 }
@@ -301,10 +304,7 @@ mod tests {
     /// operator-facing message changed — but the cause is still typed.
     #[test]
     fn zfs_op_display_matches_the_flattened_form_it_replaced() {
-        let cause = SshError::Connection {
-            node: "charlie".into(),
-            message: "connection refused".into(),
-        };
+        let cause = SshError::connection("charlie", "connection refused");
         let flattened = FsError::Zfs(format!("Failed to create dataset tank/app: {cause}"));
         let structured = FsError::zfs_op("Failed to create dataset tank/app", cause);
         assert_eq!(structured.to_string(), flattened.to_string());
@@ -390,6 +390,31 @@ mod tests {
         );
     }
 
+    /// A connection failure's own cause (ssh's reason) reaches the rendered
+    /// per-item line, not only the transport's outer text.
+    #[test]
+    fn multi_renders_the_cause_behind_a_connection_failure() {
+        let e = FsError::ZfsMulti {
+            summary: "snapshot cleanup: 1 destroy(s) failed (deleted 0 successfully)".into(),
+            failures: vec![FsFailure::new(
+                "destroy snapshot pool/a@deploy-x",
+                SshError::Connection {
+                    node: "charlie".into(),
+                    message: "failed to connect to the remote host".into(),
+                    source: Some(Box::<dyn std::error::Error + Send + Sync>::from(
+                        "Connection refused",
+                    )),
+                },
+            )],
+        };
+        assert_eq!(
+            e.to_string(),
+            "ZFS: snapshot cleanup: 1 destroy(s) failed (deleted 0 successfully):\n  \
+             destroy snapshot pool/a@deploy-x: connection failed (node charlie): \
+             failed to connect to the remote host: Connection refused"
+        );
+    }
+
     /// Per-item causes stay typed: a caller can ask which snapshot failed and
     /// why without parsing the rendered list.
     #[test]
@@ -399,10 +424,7 @@ mod tests {
             failures: vec![
                 FsFailure::new(
                     "/data/app/.snapshots/deploy-x",
-                    SshError::Connection {
-                        node: "charlie".into(),
-                        message: "refused".into(),
-                    },
+                    SshError::connection("charlie", "refused"),
                 ),
                 FsFailure::new(
                     "/data/app/.snapshots/deploy-y",

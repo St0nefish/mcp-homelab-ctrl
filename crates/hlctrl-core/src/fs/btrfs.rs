@@ -2047,10 +2047,7 @@ mod tests {
 
     fn fail(code: i32) -> Result<SshOutput, SshError> {
         if code == 255 {
-            Err(SshError::Connection {
-                node: "host".into(),
-                message: "connection refused".into(),
-            })
+            Err(SshError::connection("host", "connection refused"))
         } else {
             Err(SshError::RemoteExit {
                 node: "host".into(),
@@ -2988,10 +2985,7 @@ ID 261 gen 46 top level 256 path data/myapp.old/.snapshots\n";
     async fn test_delete_subvolume_tree_findmnt_connection_error_propagates() {
         let runner = Arc::new(MockSshRunner::new(vec![
             // findmnt → SSH connection failure (not just a non-zero exit)
-            Err(SshError::Connection {
-                node: "host".into(),
-                message: "connection refused".into(),
-            }),
+            Err(SshError::connection("host", "connection refused")),
             // btrfs subvolume list and all deletes must NOT be reached
         ]));
         let m = mgr(Arc::clone(&runner), vec![subvol()]);
@@ -3017,10 +3011,7 @@ ID 261 gen 46 top level 256 path data/myapp.old/.snapshots\n";
         let runner = Arc::new(MockSshRunner::new(vec![
             ok("/"), // findmnt → ok (mount point is /)
             // btrfs subvolume list -o → SSH connection failure
-            Err(SshError::Connection {
-                node: "host".into(),
-                message: "connection refused".into(),
-            }),
+            Err(SshError::connection("host", "connection refused")),
             // delete root must NOT be reached
         ]));
         let m = mgr(Arc::clone(&runner), vec![subvol()]);

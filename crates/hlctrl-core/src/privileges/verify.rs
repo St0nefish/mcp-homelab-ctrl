@@ -651,10 +651,7 @@ mod tests {
 
     #[tokio::test]
     async fn transport_failure_is_unreachable_and_other_batch_failures_keep_their_error() {
-        let mock = MockSshRunner::new(vec![Err(SshError::Connection {
-            node: "h".into(),
-            message: "connection refused".into(),
-        })]);
+        let mock = MockSshRunner::new(vec![Err(SshError::connection("h", "connection refused"))]);
         let err = verify(&mock, "h", "deployer", None)
             .await
             .expect_err("unreachable");

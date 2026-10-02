@@ -17,7 +17,7 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::sync::mpsc::Sender;
 
-use crate::error::SshError;
+use crate::error::{SshError, error_chain};
 use crate::line::{strip_line_ending, strip_line_ending_bytes};
 use crate::remote_cmd::RemoteCmd;
 use crate::ssh_pool::SessionPool;
@@ -440,6 +440,36 @@ where
 // OpenSshRunner — openssh native-mux backend (Pass 2)
 // ---------------------------------------------------------------------------
 
+/// Build a `Connection` failure from a transport error, keeping its cause.
+///
+/// `Display` on an `openssh::Error` is only the outer text ("failed to connect
+/// to the remote host"); the ssh stderr that says *why* sits in `source()`. It
+/// is carried as the `Connection`'s `#[source]` so the edges can show it. The
+/// classifier only borrows the `openssh::Error`, so the cause is rebuilt
+/// rather than moved: its text is the cause's whole chain, and an `io::Error`
+/// keeps its [`ErrorKind`](std::io::ErrorKind) (openssh sets it from ssh's
+/// stderr — refused, timed out, permission denied), so a caller can downcast
+/// the source to learn *how* the connection failed without grepping text.
+fn connection_error(host: &str, e: &(dyn std::error::Error + 'static)) -> SshError {
+    SshError::Connection {
+        node: host.to_string(),
+        message: e.to_string(),
+        source: e.source().map(owned_cause),
+    }
+}
+
+/// An owned, `Send + Sync` stand-in for a borrowed transport cause. See
+/// [`connection_error`].
+fn owned_cause(
+    cause: &(dyn std::error::Error + 'static),
+) -> Box<dyn std::error::Error + Send + Sync> {
+    let text = error_chain(cause);
+    match cause.downcast_ref::<std::io::Error>() {
+        Some(io) => Box::new(std::io::Error::new(io.kind(), text)),
+        None => text.into(),
+    }
+}
+
 /// Classifies an `openssh::Error` into an [`SshError`].
 ///
 /// Variant mapping (native-mux feature):
@@ -462,16 +492,10 @@ pub fn classify_openssh_error(host: &str, e: &openssh::Error) -> SshError {
     match e {
         // Transport / mux-level failures — the connection itself is broken.
         openssh::Error::Connect(_) | openssh::Error::Master(_) | openssh::Error::Disconnected => {
-            SshError::Connection {
-                node: host.to_string(),
-                message: e.to_string(),
-            }
+            connection_error(host, e)
         }
         // native-mux: failed to speak the mux protocol.
-        openssh::Error::SshMux(_) => SshError::Connection {
-            node: host.to_string(),
-            message: e.to_string(),
-        },
+        openssh::Error::SshMux(_) => connection_error(host, e),
         // The remote process was killed by a signal (no exit code).
         openssh::Error::RemoteProcessTerminated => SshError::Signaled {
             node: host.to_string(),
@@ -479,12 +503,12 @@ pub fn classify_openssh_error(host: &str, e: &openssh::Error) -> SshError {
         // Pipe I/O error.
         openssh::Error::ChildIo(_) => SshError::Spawn {
             node: host.to_string(),
-            reason: format!("child I/O error: {e}"),
+            reason: format!("child I/O error: {}", error_chain(e)),
         },
         // Everything else (Remote, InvalidCommand, Cleanup, Ssh [process-mux]).
         _ => SshError::Spawn {
             node: host.to_string(),
-            reason: format!("ssh error: {e}"),
+            reason: format!("ssh error: {}", error_chain(e)),
         },
     }
 }
@@ -1011,6 +1035,53 @@ mod tests {
     /// `echo <word>`, for tests that assert on the rendered command string.
     fn echo(word: &str) -> RemoteCmd {
         cmd("echo").arg(word).expect("test arg must be quotable")
+    }
+
+    // --- connection failures keep their cause ---
+
+    /// Stands in for `openssh::Error::Connect`: short outer text, real cause in
+    /// `source()` (openssh errors cannot be built offline).
+    #[derive(Debug)]
+    struct Outer(std::io::Error);
+
+    impl std::fmt::Display for Outer {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("failed to connect to the remote host")
+        }
+    }
+
+    impl std::error::Error for Outer {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            Some(&self.0)
+        }
+    }
+
+    #[test]
+    fn connection_error_keeps_the_underlying_cause() {
+        let outer = Outer(std::io::Error::new(
+            std::io::ErrorKind::ConnectionAborted,
+            "ssh: Could not resolve hostname charlie: Name or service not known",
+        ));
+        let e = connection_error("charlie", &outer);
+        match &e {
+            SshError::Connection { node, message, .. } => {
+                assert_eq!(node, "charlie");
+                assert_eq!(message, "failed to connect to the remote host");
+            }
+            other => panic!("expected Connection; got: {other:?}"),
+        }
+        let shown = error_chain(&e);
+        assert!(
+            shown.contains("Could not resolve hostname charlie"),
+            "{shown}"
+        );
+        // The io::Error's kind survives, so a caller need not grep the text.
+        use std::error::Error as _;
+        let kind = e
+            .source()
+            .and_then(|s| s.downcast_ref::<std::io::Error>())
+            .map(std::io::Error::kind);
+        assert_eq!(kind, Some(std::io::ErrorKind::ConnectionAborted));
     }
 
     // --- SshOpts defaults ---

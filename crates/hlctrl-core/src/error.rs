@@ -7,8 +7,19 @@
 #[derive(Debug, thiserror::Error)]
 pub enum SshError {
     /// SSH transport-level connection failure (refused, timeout, exit 255, etc.).
+    ///
+    /// `message` is the transport's own short text; `source` is the underlying
+    /// cause (for `openssh`, the text of the `io::Error` carrying ssh's stderr,
+    /// e.g. "Could not resolve hostname"). `Display` prints only the outer
+    /// text — [`error_chain`] renders the cause at the edge where the error is
+    /// shown.
     #[error("connection failed (node {node}): {message}")]
-    Connection { node: String, message: String },
+    Connection {
+        node: String,
+        message: String,
+        #[source]
+        source: Option<Box<dyn std::error::Error + Send + Sync>>,
+    },
     /// Remote command exited with a non-zero status code.
     #[error("remote command failed on {node} (exit {code}): {stderr}")]
     RemoteExit {
@@ -27,6 +38,54 @@ pub enum SshError {
     Timeout { node: String },
     #[error("quote error: {0}")]
     Quote(String),
+}
+
+impl SshError {
+    /// A `Connection` failure with no underlying cause to keep.
+    pub fn connection(node: impl Into<String>, message: impl Into<String>) -> Self {
+        SshError::Connection {
+            node: node.into(),
+            message: message.into(),
+            source: None,
+        }
+    }
+}
+
+/// Render an error and its whole `source()` chain as one line, joined with
+/// `": "`. A cause whose text the previous link already contains is skipped,
+/// so wrappers that interpolate their source do not print it twice.
+///
+/// This is an edge helper: call it where an error becomes text for a human or
+/// an agent, never to build a replacement for a typed error.
+pub fn error_chain(e: &(dyn std::error::Error + 'static)) -> String {
+    join_chain(e.to_string(), e.source())
+}
+
+fn join_chain(head: String, mut next: Option<&(dyn std::error::Error + 'static)>) -> String {
+    let mut out = head;
+    let mut last = out.clone();
+    while let Some(err) = next {
+        let text = err.to_string();
+        if !last.contains(&text) {
+            out.push_str(": ");
+            out.push_str(&text);
+        }
+        last = text;
+        next = err.source();
+    }
+    out
+}
+
+/// The `message` a `Connection` failure carries once classified as
+/// [`HlError::Unreachable`]: the transport text plus the underlying cause.
+fn connection_text(
+    message: &str,
+    source: &Option<Box<dyn std::error::Error + Send + Sync>>,
+) -> String {
+    let cause = source
+        .as_deref()
+        .map(|c| c as &(dyn std::error::Error + 'static));
+    join_chain(message.to_string(), cause)
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -154,7 +213,14 @@ pub enum HlError {
 impl From<SshError> for HlError {
     fn from(e: SshError) -> Self {
         match e {
-            SshError::Connection { node, message } => HlError::Unreachable { node, message },
+            SshError::Connection {
+                node,
+                message,
+                source,
+            } => HlError::Unreachable {
+                message: connection_text(&message, &source),
+                node,
+            },
             SshError::Timeout { node } => HlError::Unreachable {
                 node,
                 message: "remote command timed out".to_string(),
@@ -194,9 +260,13 @@ impl From<crate::fs::error::FsError> for HlError {
         let reached_nobody = match &e {
             FsError::ZfsOp { context, source } | FsError::BtrfsOp { context, source } => {
                 match source {
-                    SshError::Connection { node, message } => Some(HlError::Unreachable {
+                    SshError::Connection {
+                        node,
+                        message,
+                        source,
+                    } => Some(HlError::Unreachable {
                         node: node.clone(),
-                        message: format!("{context}: {message}"),
+                        message: format!("{context}: {}", connection_text(message, source)),
                     }),
                     SshError::Timeout { node } => Some(HlError::Unreachable {
                         node: node.clone(),
@@ -254,11 +324,8 @@ mod tests {
 
     #[test]
     fn connection_error_classifies_as_unreachable() {
-        let e: HlError = SshError::Connection {
-            node: "charlie".into(),
-            message: "failed to connect to the remote host".into(),
-        }
-        .into();
+        let e: HlError =
+            SshError::connection("charlie", "failed to connect to the remote host").into();
         match &e {
             HlError::Unreachable { node, message } => {
                 assert_eq!(node, "charlie");
@@ -353,12 +420,63 @@ mod tests {
         assert!(e.to_string().contains("unknown_node"), "got: {e}");
     }
 
+    fn connection_with_cause(cause: &str) -> SshError {
+        SshError::Connection {
+            node: "charlie".into(),
+            message: "failed to connect to the remote host".into(),
+            source: Some(Box::<dyn std::error::Error + Send + Sync>::from(cause)),
+        }
+    }
+
+    #[test]
+    fn error_chain_joins_sources_and_skips_repeats() {
+        let e = connection_with_cause("ssh: Could not resolve hostname charlie");
+        // `Display` alone is the outer text; the chain adds the cause.
+        assert_eq!(
+            error_chain(&e),
+            "connection failed (node charlie): failed to connect to the remote host: \
+             ssh: Could not resolve hostname charlie"
+        );
+        let bare = SshError::connection("charlie", "refused");
+        assert_eq!(error_chain(&bare), bare.to_string());
+    }
+
+    #[test]
+    fn connection_cause_reaches_the_unreachable_message() {
+        let e: HlError = connection_with_cause("ssh: Could not resolve hostname charlie").into();
+        match &e {
+            HlError::Unreachable { node, message } => {
+                assert_eq!(node, "charlie");
+                assert_eq!(
+                    message,
+                    "failed to connect to the remote host: ssh: Could not resolve hostname charlie"
+                );
+            }
+            other => panic!("expected HlError::Unreachable; got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn connection_cause_survives_a_contextual_fs_error() {
+        let fs_err = crate::fs::error::FsError::zfs_op(
+            "Failed to create dataset tank/app",
+            connection_with_cause("ssh: connect to host charlie port 22: Connection refused"),
+        );
+        match HlError::from(fs_err) {
+            HlError::Unreachable { message, .. } => {
+                assert!(
+                    message.contains("Failed to create dataset tank/app"),
+                    "{message}"
+                );
+                assert!(message.contains("Connection refused"), "{message}");
+            }
+            other => panic!("expected HlError::Unreachable; got: {other:?}"),
+        }
+    }
+
     #[test]
     fn ssh_connection_display() {
-        let e = SshError::Connection {
-            node: "charlie".into(),
-            message: "refused".into(),
-        };
+        let e = SshError::connection("charlie", "refused");
         assert!(e.to_string().contains("connection failed"), "got: {e}");
     }
 
@@ -426,10 +544,7 @@ mod tests {
         // A filesystem-layer SSH connection failure must classify exactly
         // like a bare SshError::Connection — HlError::Unreachable, not
         // HlError::Fs — so downstream `unreachable` handling still applies.
-        let fs_err = crate::fs::error::FsError::Ssh(SshError::Connection {
-            node: "charlie".into(),
-            message: "refused".into(),
-        });
+        let fs_err = crate::fs::error::FsError::Ssh(SshError::connection("charlie", "refused"));
         let hl: HlError = fs_err.into();
         match &hl {
             HlError::Unreachable { node, message } => {
@@ -466,10 +581,7 @@ mod tests {
     fn fs_error_zfs_op_connection_still_classifies_as_unreachable() {
         let fs_err = crate::fs::error::FsError::zfs_op(
             "Failed to create dataset tank/app",
-            SshError::Connection {
-                node: "charlie".into(),
-                message: "connection refused".into(),
-            },
+            SshError::connection("charlie", "connection refused"),
         );
         let hl: HlError = fs_err.into();
         match &hl {
@@ -565,10 +677,7 @@ mod tests {
                 ),
                 FsFailure::new(
                     "destroy snapshot pool/b@deploy-y",
-                    SshError::Connection {
-                        node: "charlie".into(),
-                        message: "connection refused".into(),
-                    },
+                    SshError::connection("charlie", "connection refused"),
                 ),
             ],
         };

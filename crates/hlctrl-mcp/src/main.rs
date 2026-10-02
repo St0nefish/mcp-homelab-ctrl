@@ -555,7 +555,7 @@ fn err_json(e: &HlError) -> Value {
         }),
         HlError::Ssh(ssh_err) => json!({
             "error": "ssh",
-            "message": ssh_err.to_string(),
+            "message": hlctrl_core::error::error_chain(ssh_err),
         }),
         HlError::Io(io_err) => json!({
             "error": "io",
@@ -575,7 +575,10 @@ fn err_json(e: &HlError) -> Value {
             "node": node,
             "user": user,
             "path": path,
-            "message": format!("SSH user '{user}' cannot read {path}: {source}"),
+            "message": format!(
+                "SSH user '{user}' cannot read {path}: {}",
+                hlctrl_core::error::error_chain(&**source)
+            ),
         }),
         HlError::InvalidInput { message } => json!({
             "error": "invalid_input",
@@ -4698,11 +4701,9 @@ mod tests {
 
     #[tokio::test]
     async fn privileges_reports_an_unreachable_node_and_a_failed_probe() {
-        let (_dir, _mock, server) =
-            privileges_server(vec![Err(hlctrl_core::SshError::Connection {
-                node: "charlie-host".into(),
-                message: "connection refused".into(),
-            })]);
+        let (_dir, _mock, server) = privileges_server(vec![Err(
+            hlctrl_core::SshError::connection("charlie-host", "connection refused"),
+        )]);
         let Json(out) = server
             .homelab_privileges(Parameters(PrivilegesParams {
                 node: Some("charlie".into()),
@@ -5189,13 +5190,39 @@ nodes:
     // -----------------------------------------------------------------------
 
     #[test]
+    fn err_json_shows_the_cause_of_a_connection_failure() {
+        let connection = || hlctrl_core::error::SshError::Connection {
+            node: "charlie".into(),
+            message: "failed to connect to the remote host".into(),
+            source: Some(Box::<dyn std::error::Error + Send + Sync>::from(
+                "Could not resolve hostname charlie",
+            )),
+        };
+        // Via `?`/`.into()` the failure is `unreachable`; the compose path wraps
+        // it as `HlError::Ssh` explicitly. Both must carry the cause.
+        let unreachable = err_json(&HlError::from(connection()));
+        assert_eq!(unreachable["error"], "unreachable", "{unreachable}");
+        assert!(
+            unreachable["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("Could not resolve hostname")),
+            "{unreachable}"
+        );
+        let wrapped = err_json(&HlError::Ssh(connection()));
+        assert_eq!(wrapped["error"], "ssh", "{wrapped}");
+        assert!(
+            wrapped["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("Could not resolve hostname")),
+            "{wrapped}"
+        );
+    }
+
+    #[test]
     fn err_json_keeps_unreachable_for_a_contextual_fs_error() {
         let fs_err = hlctrl_core::fs::error::FsError::zfs_op(
             "Failed to create dataset tank/app",
-            hlctrl_core::error::SshError::Connection {
-                node: "charlie".into(),
-                message: "connection refused".into(),
-            },
+            hlctrl_core::error::SshError::connection("charlie", "connection refused"),
         );
         let hl: HlError = fs_err.into();
         let body = err_json(&hl);
@@ -5282,10 +5309,7 @@ nodes:
                 ),
                 FsFailure::new(
                     "destroy snapshot pool/b@deploy-y",
-                    hlctrl_core::error::SshError::Connection {
-                        node: "charlie".into(),
-                        message: "connection refused".into(),
-                    },
+                    hlctrl_core::error::SshError::connection("charlie", "connection refused"),
                 ),
             ],
         };

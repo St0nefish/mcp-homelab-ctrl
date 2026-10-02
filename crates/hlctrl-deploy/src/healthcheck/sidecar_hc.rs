@@ -538,10 +538,10 @@ mod tests {
     }
 
     fn connection_err_response() -> std::result::Result<SshOutput, SshError> {
-        Err(SshError::Connection {
-            node: "testhost".to_string(),
-            message: "Connection refused (exit 255)".to_string(),
-        })
+        Err(SshError::connection(
+            "testhost",
+            "Connection refused (exit 255)",
+        ))
     }
 
     fn make_config(

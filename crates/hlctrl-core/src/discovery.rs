@@ -8,7 +8,7 @@ use crate::frag;
 use futures::future::join_all;
 
 use crate::config::Config;
-use crate::error::{HlError, Result, SshError};
+use crate::error::{HlError, Result, SshError, error_chain};
 use crate::inventory::Inventory;
 use crate::remote_cmd::{RemoteCmd, validate_identifier};
 use crate::ssh::SshRunner;
@@ -409,7 +409,9 @@ pub async fn status(
                         node: node_name.to_string(),
                         reachable: false,
                         containers: None,
-                        error: Some(e.to_string()),
+                        // The edge for a per-node failure: a down node's `Display`
+                        // alone omits why (resolution, refusal, key rejection).
+                        error: Some(error_chain(&e)),
                     },
                 }
             }
@@ -642,6 +644,9 @@ mod tests {
                         Err(RuleErr::Connection) => Err(SshError::Connection {
                             node: host.to_string(),
                             message: "simulated connection failure".to_string(),
+                            source: Some(Box::<dyn std::error::Error + Send + Sync>::from(
+                                "simulated ssh cause",
+                            )),
                         }),
                         Err(RuleErr::RemoteExit { code, stderr }) => Err(SshError::RemoteExit {
                             node: host.to_string(),
@@ -1289,7 +1294,15 @@ nodes:
         let node_b = result.nodes.iter().find(|n| n.node == "nodeB").unwrap();
         assert!(!node_b.reachable);
         assert!(node_b.containers.is_none());
-        assert!(node_b.error.is_some());
+        let shown = node_b
+            .error
+            .as_deref()
+            .expect("an unreachable node has an error");
+        assert!(shown.contains("simulated connection failure"), "{shown}");
+        assert!(
+            shown.contains("simulated ssh cause"),
+            "the cause behind the transport text must reach the status row: {shown}"
+        );
     }
 
     // -----------------------------------------------------------------------

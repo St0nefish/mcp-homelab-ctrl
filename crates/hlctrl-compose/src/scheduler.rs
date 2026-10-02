@@ -53,7 +53,7 @@ use futures::StreamExt as _;
 use futures::stream::FuturesUnordered;
 use tokio::sync::{Semaphore, mpsc, watch};
 
-use hlctrl_core::error::HlError;
+use hlctrl_core::error::{HlError, error_chain};
 use hlctrl_core::lock::{LockMeta, acquire, deploy_lock_path};
 use hlctrl_core::ssh::SshRunner;
 
@@ -524,9 +524,16 @@ impl Scheduler {
                     Err(e) => {
                         // Lock not acquired — no permit was ever held; emit the
                         // terminal Completed event and return.
+                        // `acquire` reports a transport failure as `HlError::Ssh`
+                        // (unclassified), whose `Display` omits the ssh cause;
+                        // this is the edge where it becomes text, so render the
+                        // whole chain.
                         let (lock_busy, msg) = match e {
                             HlError::Locked { message } => (true, message),
-                            other => (false, format!("lock acquire failed: {other}")),
+                            other => (
+                                false,
+                                format!("lock acquire failed: {}", error_chain(&other)),
+                            ),
                         };
                         let result = ComposeResult {
                             key: target.key.clone(),
@@ -597,7 +604,7 @@ impl Scheduler {
                             success: false,
                             exit_code: -1,
                             stdout: String::new(),
-                            stderr: e.to_string(),
+                            stderr: error_chain(&e),
                             duration_ms: 0,
                             containers_affected: 0,
                             lock_busy: false,
@@ -1017,9 +1024,14 @@ mod tests {
                     .unwrap()
                     .contains(&key)
                 {
+                    // The openssh shape: short outer text, ssh's own reason as
+                    // the cause.
                     return Err(SshError::Connection {
                         node: host.to_string(),
                         message: "failed to connect to the remote host".to_string(),
+                        source: Some(Box::<dyn std::error::Error + Send + Sync>::from(
+                            "Could not resolve hostname offline",
+                        )),
                     });
                 }
                 return Ok(SshOutput::ok(""));
@@ -1041,10 +1053,10 @@ mod tests {
                 {
                     // Same transport failure that broke the acquire: the probe
                     // learns nothing.
-                    return Err(SshError::Connection {
-                        node: host.to_string(),
-                        message: "failed to connect to the remote host".to_string(),
-                    });
+                    return Err(SshError::connection(
+                        host,
+                        "failed to connect to the remote host",
+                    ));
                 }
                 if self.state.lock_fail_keys.lock().unwrap().contains(&key) {
                     return Ok(SshOutput::ok(""));
@@ -1889,6 +1901,11 @@ mod tests {
         assert!(
             r.stderr.contains("failed to connect to the remote host"),
             "the real transport error must survive to the caller; got: {}",
+            r.stderr
+        );
+        assert!(
+            r.stderr.contains("Could not resolve hostname offline"),
+            "the ssh cause behind the transport text must survive too; got: {}",
             r.stderr
         );
         assert!(

@@ -261,13 +261,12 @@ mod tests {
         // and failed" must survive FsError -> DeployError just as it does
         // for a bare SshError -> DeployError, since both land in the same
         // `DeployError::Ssh(SshError)` variant carrying the same source.
-        let fs_err = FsError::Ssh(hlctrl_core::error::SshError::Connection {
-            node: "charlie".into(),
-            message: "refused".into(),
-        });
+        let fs_err = FsError::Ssh(hlctrl_core::error::SshError::connection("charlie", "refused"));
         let de: DeployError = fs_err.into();
         match &de {
-            DeployError::Ssh(hlctrl_core::error::SshError::Connection { node, message }) => {
+            DeployError::Ssh(hlctrl_core::error::SshError::Connection {
+                node, message, ..
+            }) => {
                 assert_eq!(node, "charlie");
                 assert_eq!(message, "refused");
             }
@@ -298,10 +297,7 @@ mod tests {
     fn fs_zfs_op_keeps_text_and_leaves_the_cause_reachable() {
         use std::error::Error as _;
 
-        let cause = hlctrl_core::error::SshError::Connection {
-            node: "charlie".into(),
-            message: "connection refused".into(),
-        };
+        let cause = hlctrl_core::error::SshError::connection("charlie", "connection refused");
         let flattened = DeployError::Zfs(format!("Failed to create dataset tank/app: {cause}"));
         let de: DeployError = FsError::zfs_op("Failed to create dataset tank/app", cause).into();
 
@@ -369,10 +365,7 @@ mod tests {
                 ),
                 FsFailure::new(
                     "destroy snapshot pool/b@deploy-y",
-                    hlctrl_core::error::SshError::Connection {
-                        node: "charlie".into(),
-                        message: "connection refused".into(),
-                    },
+                    hlctrl_core::error::SshError::connection("charlie", "connection refused"),
                 ),
             ],
         };

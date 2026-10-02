@@ -335,10 +335,7 @@ mod tests {
     async fn validate_compose_remote_transport_failure_stays_unreachable() {
         // A connection failure is not a validation failure — the node was
         // never reached, so the candidate was never actually checked.
-        let mock = MockSshRunner::new(vec![Err(SshError::Connection {
-            node: "charlie.lan".into(),
-            message: "refused".into(),
-        })]);
+        let mock = MockSshRunner::new(vec![Err(SshError::connection("charlie.lan", "refused"))]);
         let err = validate_compose_remote(&mock, "charlie.lan", "deploy", "services: {}\n")
             .await
             .unwrap_err();

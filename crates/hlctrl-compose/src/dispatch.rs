@@ -594,10 +594,10 @@ mod tests {
     // 6. Connection error → run_compose_streaming returns Err
     #[tokio::test]
     async fn test_connection_error_returns_err() {
-        let mock = MockSshRunner::new(vec![Err(SshError::Connection {
-            node: "charlie.lan".to_string(),
-            message: "Connection refused".to_string(),
-        })]);
+        let mock = MockSshRunner::new(vec![Err(SshError::connection(
+            "charlie.lan",
+            "Connection refused",
+        ))]);
         let target = make_target();
         let (tx, _rx) = mpsc::channel(64);
         let result = run_compose_streaming(&mock, &target, ComposeCmd::Up, tx).await;

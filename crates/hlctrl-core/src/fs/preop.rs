@@ -847,10 +847,10 @@ mod tests {
     /// command failure.
     #[tokio::test]
     async fn a_transport_failure_fails_the_capture_and_keeps_its_structure() {
-        let runner = Arc::new(MockSshRunner::new(vec![Err(SshError::Connection {
-            node: "host".into(),
-            message: "connection refused".into(),
-        })]));
+        let runner = Arc::new(MockSshRunner::new(vec![Err(SshError::connection(
+            "host",
+            "connection refused",
+        ))]));
         let mgr = zfs(Arc::clone(&runner), vec![dataset("pool/app", "/mnt/app")]);
 
         let err = PreOpSnapshotter::new(&mgr)

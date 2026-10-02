@@ -1280,15 +1280,15 @@ mod tests {
         // The node was never reached, so the probe fails for the same reason.
         let (_mock, runner) = make_mock(vec![
             // acquire mkdir → transport failure (bad user / DNS / refused)
-            Err(SshError::Connection {
-                node: "myhost".into(),
-                message: "failed to connect to the remote host".into(),
-            }),
+            Err(SshError::connection(
+                "myhost",
+                "failed to connect to the remote host",
+            )),
             // sudo test -d probe → fails identically; we learn nothing
-            Err(SshError::Connection {
-                node: "myhost".into(),
-                message: "failed to connect to the remote host".into(),
-            }),
+            Err(SshError::connection(
+                "myhost",
+                "failed to connect to the remote host",
+            )),
         ]);
 
         let (_, lock_path) = deploy_lock_path("/store/docker/data", "mysvc");
@@ -1379,10 +1379,10 @@ mod tests {
                 stderr: "mkdir: cannot create directory: File exists".into(),
             }),
             // sudo test -d probe → transport died mid-flight; no answer
-            Err(SshError::Connection {
-                node: "myhost".into(),
-                message: "failed to connect to the remote host".into(),
-            }),
+            Err(SshError::connection(
+                "myhost",
+                "failed to connect to the remote host",
+            )),
         ]);
 
         let (_, lock_path) = deploy_lock_path("/store/docker/data", "mysvc");
@@ -1838,10 +1838,7 @@ mod tests {
             Ok(SshOutput::ok("")), // acquire mkdir
             Ok(SshOutput::ok("")), // expires write
             // watchdog spawn fails
-            Err(SshError::Connection {
-                node: "host".into(),
-                message: "connection reset".into(),
-            }),
+            Err(SshError::connection("host", "connection reset")),
             Ok(SshOutput::ok("")), // release
         ]);
 

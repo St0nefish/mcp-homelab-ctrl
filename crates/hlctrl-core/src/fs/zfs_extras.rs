@@ -916,10 +916,7 @@ mod tests {
 
     fn fail(code: i32) -> Result<SshOutput, SshError> {
         if code == 255 {
-            Err(SshError::Connection {
-                node: "host".into(),
-                message: "connection refused".into(),
-            })
+            Err(SshError::connection("host", "connection refused"))
         } else {
             Err(SshError::RemoteExit {
                 node: "host".into(),

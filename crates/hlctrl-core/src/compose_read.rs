@@ -422,10 +422,7 @@ mod tests {
                 if host_match && cmd_match {
                     return match response {
                         Ok(s) => Ok(SshOutput::ok(s)),
-                        Err(()) => Err(SshError::Connection {
-                            node: host.to_string(),
-                            message: "simulated failure".to_string(),
-                        }),
+                        Err(()) => Err(SshError::connection(host, "simulated failure")),
                     };
                 }
             }

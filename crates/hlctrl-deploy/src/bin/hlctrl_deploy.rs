@@ -13,7 +13,12 @@ async fn main() {
     match hlctrl_deploy::cli::run().await {
         Ok(()) => {}
         Err(e) => {
-            eprintln!("hlctrl-deploy: error: {e}");
+            // The process edge: `Display` alone omits the ssh cause behind a
+            // transport failure, so render the whole `source()` chain.
+            eprintln!(
+                "hlctrl-deploy: error: {}",
+                hlctrl_core::error::error_chain(&e)
+            );
             std::process::exit(1);
         }
     }

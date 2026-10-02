@@ -362,10 +362,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_ssh_connection_error_propagates_immediately() {
-        let conn_err = Err(SshError::Connection {
-            node: "testhost".to_string(),
-            message: "Connection refused".to_string(),
-        });
+        let conn_err = Err(SshError::connection("testhost", "Connection refused"));
         let mock = Arc::new(MockSshRunner::new(vec![conn_err, ok_response()]));
         let config = CommandContainerHealthcheck {
             command: "true".to_string(),

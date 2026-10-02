@@ -1029,10 +1029,7 @@ mod tests {
 
     fn fail(code: i32) -> Result<SshOutput, SshError> {
         if code == 255 {
-            Err(SshError::Connection {
-                node: "host".into(),
-                message: "connection refused".into(),
-            })
+            Err(SshError::connection("host", "connection refused"))
         } else {
             Err(SshError::RemoteExit {
                 node: "host".into(),
@@ -1535,10 +1532,7 @@ mod tests {
         let runner = Arc::new(MockSshRunner::new(vec![fail(255)]));
         let m = mgr(Arc::clone(&runner));
         let via_zfs = m.dataset_exists("pool/test").await.unwrap_err();
-        let via_btrfs: FsError = FsError::from(SshError::Connection {
-            node: "host".into(),
-            message: "connection refused".into(),
-        });
+        let via_btrfs: FsError = FsError::from(SshError::connection("host", "connection refused"));
         assert_eq!(
             std::mem::discriminant(&via_zfs),
             std::mem::discriminant(&via_btrfs),

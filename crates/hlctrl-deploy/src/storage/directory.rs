@@ -560,12 +560,9 @@ mod tests {
     /// `SshError`, so the connection-vs-remote-exit distinction survives.
     #[test]
     fn test_to_fs_error_preserves_ssh_variant() {
-        let e = DeployError::Ssh(SshError::Connection {
-            node: "test-host".into(),
-            message: "refused".into(),
-        });
+        let e = DeployError::Ssh(SshError::connection("test-host", "refused"));
         match to_fs_error(e) {
-            FsError::Ssh(SshError::Connection { node, message }) => {
+            FsError::Ssh(SshError::Connection { node, message, .. }) => {
                 assert_eq!(node, "test-host");
                 assert_eq!(message, "refused");
             }
@@ -599,10 +596,10 @@ mod tests {
     /// A failed `prepare()` must surface the SSH failure, not swallow it.
     #[tokio::test]
     async fn test_prepare_propagates_connection_failure_as_fs_ssh() {
-        let runner = Arc::new(MockSshRunner::new(vec![Err(SshError::Connection {
-            node: "test-host".into(),
-            message: "refused".into(),
-        })]));
+        let runner = Arc::new(MockSshRunner::new(vec![Err(SshError::connection(
+            "test-host",
+            "refused",
+        ))]));
         let push = make_push(Arc::clone(&runner));
         let mgr = mgr(push, vec![dir_config("/opt/test")]);
         let err = mgr.prepare().await.unwrap_err();

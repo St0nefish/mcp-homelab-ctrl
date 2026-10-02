@@ -440,10 +440,7 @@ mod tests {
         ]);
         let tank_line = "tank\t100\t50\t50\t50\tONLINE\t3\n";
         let runner: Arc<dyn SshRunner> = Arc::new(MockSshRunner::new(vec![
-            Err(SshError::Connection {
-                node: "bad-host".to_string(),
-                message: "refused".to_string(),
-            }),
+            Err(SshError::connection("bad-host", "refused")),
             ok(tank_line),
         ]));
 

@@ -51,6 +51,12 @@ back the `hlctrl` CLI (see DESIGN.md §5.1 for the `hlctrl compose` CLI surface)
     (or, for `homelab_logs`, multiple containers with no single one named by
     the query); re-issue with `node`, or a more specific query.
   - `unreachable` (+`node`) — the node was never reached (transport/timeout).
+    For a connection failure `message` carries the underlying ssh cause after
+    the transport text (e.g. `failed to connect to the remote host: Could not
+    resolve hostname charlie: Name or service not known`), so resolution,
+    refusal, key rejection and connect timeout are distinguishable. The cause
+    is ssh's own stderr, so it can name the resolved address, port and key
+    path.
   - `reason_required` — the operation requires `reason` and none was given.
   - `schema` (+`field`) — changelog frontmatter/body validation failure (see
     `homelab_changelog_add`).
@@ -133,7 +139,9 @@ back the `hlctrl` CLI (see DESIGN.md §5.1 for the `hlctrl compose` CLI surface)
     executed — is `unreachable` and always names the `node`. A command that ran
     and failed (non-zero exit, killed by a signal) is `ssh`, and its `message`
     carries the remote exit code and stderr. Treat `unreachable` as "check the
-    host/network"; treat `ssh` as "the operation itself failed".
+    host/network"; treat `ssh` as "the operation itself failed". Whichever code
+    a connection failure surfaces under, its `message` includes the underlying
+    cause chain, not only the transport's outer text.
   - **The code follows the cause, not the wrapper.** A filesystem-layer failure
     that names the object it concerned still classifies on the transport error
     underneath it: a `zfs create` that never reached the node comes back as
@@ -217,7 +225,8 @@ Multi-node container listing (`docker ps` on each node over SSH as `deploy`).
           { "name": "jellyfin", "image": "...", "state": "running",
             "status": "Up 3 days", "ports": ["8096/tcp"] }
         ] },
-      { "node": "delta", "reachable": false, "error": "ssh: timeout" }
+      { "node": "delta", "reachable": false,
+        "error": "connection failed (node delta.lan): failed to connect to the remote host: connect to host delta.lan port 22: Connection timed out" }
     ]
   }
   ```
@@ -967,8 +976,9 @@ Run a compose lifecycle operation against a service's stack via SSH
     **not** use the standard error envelope: it is a normal (`ok: false`)
     tool result carrying `operation`, `service`, `node`, `exit_code`,
     `duration_ms`, `error: "lock_acquire_failed"`, and `message` (the
-    underlying error verbatim — transport error, or the remote command's exit
-    code and stderr — rather than a guessed cause). Compose-command output
+    underlying error verbatim — transport error with the ssh cause behind it,
+    or the remote command's exit code and stderr — rather than a guessed
+    cause). Compose-command output
     remains redacted to the server log; this does not.
 - **Compose-command failure** (the op ran but `docker compose` exited
   non-zero or was killed): also an `ok: false` tool result, not the standard

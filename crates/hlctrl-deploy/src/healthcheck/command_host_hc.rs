@@ -278,10 +278,7 @@ mod tests {
 
     fn ssh_conn_error_response() -> std::result::Result<SshOutput, SshError> {
         // exit code 255 → SshError::Connection
-        Err(SshError::Connection {
-            node: "testhost".to_string(),
-            message: "Connection refused".to_string(),
-        })
+        Err(SshError::connection("testhost", "Connection refused"))
     }
 
     fn make_config(
