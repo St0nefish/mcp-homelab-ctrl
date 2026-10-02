@@ -370,10 +370,14 @@ impl fmt::Display for DatasetName {
 /// name into a command string: every value reaches a command through
 /// [`crate::remote_cmd::RemoteCmd`], which quotes it.
 pub(crate) fn is_valid_dataset_component(s: &str) -> bool {
-    !s.is_empty()
-        && !s.starts_with('-')
-        && s.chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-' | ':' | ' '))
+    !s.is_empty() && !s.starts_with('-') && s.chars().all(is_dataset_component_char)
+}
+
+/// Whether `c` may appear anywhere in a dataset component — the character set
+/// of [`is_valid_dataset_component`], without its non-empty and leading-`-`
+/// conditions.
+pub(crate) fn is_dataset_component_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-' | ':' | ' ')
 }
 
 // ---------------------------------------------------------------------------

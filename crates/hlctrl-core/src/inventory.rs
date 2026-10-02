@@ -68,13 +68,20 @@ pub struct FsRules {
     /// Dataset subtrees this node may mutate.
     #[serde(default)]
     pub allow_datasets: Vec<String>,
-    /// Dataset subtrees refused regardless of an allowing ancestor.
+    /// Dataset subtrees refused regardless of an allowing ancestor. Like
+    /// `block_paths`, accepts in-component `*` / `?` (`**/*-old`).
     #[serde(default)]
     pub block_datasets: Vec<String>,
-    /// Absolute-path subtrees this node may mutate.
+    /// Absolute-path subtrees this node may mutate. Wildcards match whole
+    /// components only; an in-component `*` (`/srv/*.env`) fails the guard
+    /// build.
     #[serde(default)]
     pub allow_paths: Vec<String>,
     /// Absolute-path subtrees refused regardless of an allowing ancestor.
+    /// Accepts in-component wildcards — `*` for any run of characters, `?`
+    /// for one — still matched one component at a time, so
+    /// `/**/*.env` blocks every `.env`-suffixed file (and `.env` itself) at
+    /// any depth. See [`crate::fs::guard::Pattern::parse_block`].
     #[serde(default)]
     pub block_paths: Vec<String>,
     /// Files served with secret values masked rather than refused. See
@@ -101,7 +108,8 @@ pub enum InlineSecrets {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RedactRule {
-    /// Path pattern, same syntax as `block_paths`.
+    /// Path pattern, same syntax as `allow_paths`: wildcards match whole
+    /// components only.
     pub path: String,
     /// Key globs to mask, additive to the built-in set; matched against the
     /// leaf key and every ancestor key.
@@ -1035,6 +1043,36 @@ nodes:
             ..Default::default()
         };
         let err = rules.build_guard().expect_err("must not compile");
+        assert!(err.to_string().contains("fs_rules"), "{err}");
+    }
+
+    /// An in-component glob is a block-only feature: it builds and blocks in
+    /// `block_paths`, and fails the build in `allow_paths`.
+    #[test]
+    fn an_in_component_glob_builds_as_a_block_and_fails_as_an_allow() {
+        use crate::fs::guard::{Operation, Target};
+        use crate::fs::path::NormPath;
+
+        let guard = FsRules {
+            allow_paths: vec!["/srv".to_string()],
+            block_paths: vec!["/**/*.env".to_string()],
+            ..Default::default()
+        }
+        .build_guard()
+        .expect("a block glob must compile");
+        let target = NormPath::parse("/srv/app/db.env").unwrap();
+        assert!(
+            !guard
+                .evaluate(Target::Path(&target), Operation::Mutate)
+                .is_allowed()
+        );
+
+        let err = FsRules {
+            allow_paths: vec!["/**/*.env".to_string()],
+            ..Default::default()
+        }
+        .build_guard()
+        .expect_err("an allow glob must not compile");
         assert!(err.to_string().contains("fs_rules"), "{err}");
     }
 

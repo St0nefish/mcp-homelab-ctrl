@@ -331,7 +331,23 @@ nothing decides that implicitly.
 | Constructor | Input is | `*` and `**` |
 |---|---|---|
 | `allow_literal` / `block_literal` | a **value** — a mountpoint, a dataset name, a subvolume path out of a config file | ordinary characters, matching only themselves |
-| `allow_pattern` / `block_pattern` | a **component-glob expression** — an operator's `fs_rules:` entry, the compiled-in table | wildcards: one whole component, and zero or more |
+| `allow_pattern` / `block_pattern` | a **component-glob expression** — an operator's `fs_rules:` entry, the compiled-in table | wildcards: one whole component, and zero or more; a block entry also globs inside a component (below) |
+
+**Block patterns also match inside a component.** In a `block_pattern` entry
+(`block_paths`, `block_datasets`) a segment other than a bare `*` that
+contains `*` or `?` is an in-component glob: `*` matches any run of
+characters, including none and including a leading `.`; `?` matches exactly
+one character. `block_paths: ["/**/*.env"]` therefore refuses `db.env`,
+`.env` and `._.env` at any depth, including a file nobody listed, and
+`/**/.env.*` refuses `.env.web`. There is no escape for a literal `*` or `?`
+in a block pattern. `**` is valid only as a whole segment; `**x` or `a**b` is
+a parse error in every entry kind.
+
+Allow and redact patterns do not get this. An in-component `*` in
+`allow_paths`, `allow_datasets` or a `redact` path is a parse error, and `?`
+there is an ordinary path character (a dataset pattern refuses it as
+unmatchable). An allow that matches more widens what may be mutated — the fail-open direction — while a block that matches more only
+refuses more, so the entry is refused rather than reinterpreted.
 
 The split exists because the glob grammar has no escape for a literal `*`, so
 a caller holding a value cannot say "exactly this" through it. Routed through
@@ -358,7 +374,10 @@ dead rule it is.
 - **Component-glob patterns matched component-wise**, never string-prefix
   matching. `/tank` must not match `/tankX`. Inheritance is one implicit
   trailing `**`, which matches zero or more *whole* components, so it does not
-  reintroduce prefix matching.
+  reintroduce prefix matching. No wildcard crosses a `/`: a pattern is split
+  into segments before any is read, and a block's in-component glob is matched
+  against one component, so `/srv/*.env` covers `/srv/a.env` (and its subtree)
+  but never `/srv/x/a.env`.
 - **Two namespaces**, `Path` and `Dataset`, evaluated independently. An entry
   written in one never matches a target in the other, because resolving a path
   to the dataset mounted there requires reading the node. Rules that must cover
@@ -375,7 +394,9 @@ dead rule it is.
   never match counts as dropped and is refused for the same reason: a literal
   segment in a dataset pattern must be a legal dataset component, so
   `block_datasets: ["tank/data@nightly"]` is a parse error rather than a rule
-  that refuses nothing.
+  that refuses nothing. A block glob in a dataset pattern is held to the same
+  character set for its non-wildcard characters and may not start with a
+  literal `-`: `tank/*-old` parses, `tank/*@x` and `tank/-*` do not.
 - **The root is not a rule target.** Every entry covers its whole subtree, so a
   path entry of `/` would mean every path on the node. It is refused by both
   constructors, and the refusal names *narrowing* as the remedy — it does not
@@ -402,7 +423,9 @@ would otherwise sweep in something that is not theirs to manage:
 
 **Configuration source.** Entries come from a node's `fs_rules:` block in
 `nodes.yaml` (`allow_datasets`, `block_datasets`, `allow_paths`,
-`block_paths`, `redact`), mirrored to `NodeInfo`. The block is optional; a node
+`block_paths`, `redact`), mirrored to `NodeInfo`. Every entry is a pattern;
+the two `block_*` lists additionally accept in-component globs (`*.env`), the
+allow lists and `redact` paths do not. The block is optional; a node
 without one gets the unconfigured guard. It carries `deny_unknown_fields`, and
 it is the only struct in the inventory that does (each `redact` entry too) — a
 typo inside it is a hard parse error rather than a silently dropped rule.

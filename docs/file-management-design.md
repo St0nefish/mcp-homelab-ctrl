@@ -39,7 +39,9 @@ Out of scope:
   deny → config deny → allow-list → default deny, config narrows only.
 - **Allow-list:** `<docker_root>/**` for each node, from inventory.
 - **Config deny list:** operator-configured paths and globs under `docker_root`
-  that tools must not touch. Narrows only.
+  that tools must not touch. Narrows only. Deny entries may glob inside a
+  component (`/**/*.env`, `/**/.env.*`, `/**/*.sqlite*`), still matched one
+  component at a time; allow entries match whole components only.
 - **Real-path check.** Before any read or write, the tool resolves the path on
   the node (`realpath -e`) and evaluates the guard against the resolved path. A
   target outside the allowed set is refused; a target inside it is operated on
@@ -119,7 +121,7 @@ entry (`deny_unknown_fields`, like the rest of `fs_rules`):
 
 | Field | Meaning |
 |---|---|
-| `path` | Path pattern, same syntax as `block_paths`, matched against the file **exactly** — no implicit subtree; a directory of files needs `**`. ASCII case-insensitive. First matching entry wins. |
+| `path` | Path pattern, same syntax as `allow_paths` (wildcards match whole components only; an in-component `*` is a parse error), matched against the file **exactly** — no implicit subtree; a directory of files needs `**`. ASCII case-insensitive. First matching entry wins. |
 | `mask_keys` | Key globs to mask, additive to the built-in key test; matched against the leaf key and every ancestor key. |
 | `mask_paths` | Dotted-path globs to mask, e.g. `radarr[*].apiKey`. |
 | `unmask_keys` | Key globs whose built-in key-test match is ignored, as leaf or ancestor. Never lifts the value test, `mask_keys` or `mask_paths`. |

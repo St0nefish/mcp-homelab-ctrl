@@ -92,6 +92,18 @@
 //!   and `**` matches zero or more. This is what an operator's `fs_rules:`
 //!   block is written in, and what [`ALWAYS_BLOCKED`] uses for itself.
 //!
+//! A **block** pattern additionally accepts wildcards *inside* a component:
+//! `*` for any run of characters and `?` for exactly one, so
+//! `block_paths: ["/**/*.env"]` refuses every `.env`-suffixed file at any
+//! depth, including a new one nobody listed. `*` matches the empty string and
+//! a leading `.`, so `*.env` covers `.env` itself and `.env.*` covers
+//! `.env.web`: a block over-matches dotfiles rather than missing them. Allow
+//! and redact patterns refuse an in-component `*`
+//! ([`PatternError::InComponentWildcard`]) and read `?` as an ordinary
+//! character (a path component named `a?` — a dataset pattern has no such
+//! component and refuses it as unmatchable) — an allow that matches more widens write access, which is the
+//! direction a deny-list exists to prevent. See [`Pattern::parse_block`].
+//!
 //! Neither is the implicit default: there is no name a caller reaches for
 //! without having chosen. The grammar has no escape for a literal `*`, so a
 //! value-holding caller routed through the pattern constructor cannot say
@@ -114,7 +126,10 @@
 //! vectors produced by [`crate::fs::path`], so a prefix comparison is not even
 //! expressible. Inheritance is realised the same way: an entry's pattern is
 //! matched with an implicit trailing `**`, which matches zero or more whole
-//! components — never a partial one.
+//! components — never a partial one. A block's in-component glob is matched
+//! against a single component after the split, so no wildcard ever crosses a
+//! `/`: `/srv/*.env` covers `/srv/a.env` and its subtree, never
+//! `/srv/x/a.env`.
 //!
 //! ## Per-operation denial semantics
 //!
@@ -175,12 +190,30 @@ impl Namespace {
         match self {
             Namespace::Path => None,
             Namespace::Dataset => (!crate::fs::path::is_valid_dataset_component(segment))
-                .then_some(
-                    "dataset components match [A-Za-z0-9_.:-]+, space permitted, no leading '-'",
-                ),
+                .then_some(DATASET_COMPONENT_RULE),
+        }
+    }
+
+    /// [`literal_rejection`](Self::literal_rejection) for a block glob
+    /// segment: its non-wildcard characters are held to the same set, and a
+    /// leading literal `-` is refused, since no dataset component starts with
+    /// one. A glob made only of wildcards is always matchable.
+    fn glob_rejection(self, segment: &str) -> Option<&'static str> {
+        match self {
+            Namespace::Path => None,
+            Namespace::Dataset => {
+                let charset_ok = segment.chars().all(|c| {
+                    matches!(c, '*' | '?') || crate::fs::path::is_dataset_component_char(c)
+                });
+                (!charset_ok || segment.starts_with('-')).then_some(DATASET_COMPONENT_RULE)
+            }
         }
     }
 }
+
+/// What a dataset component may hold, for [`PatternError::UnmatchableSegment`].
+const DATASET_COMPONENT_RULE: &str =
+    "dataset components match [A-Za-z0-9_.:-]+, space permitted, no leading '-'";
 
 impl fmt::Display for Namespace {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -319,10 +352,13 @@ impl fmt::Display for Target<'_> {
 
 /// One segment of a component-glob pattern.
 ///
-/// There is no partial-wildcard segment (`tank*`) on purpose: it would
-/// reintroduce prefix matching one level down, which is the failure mode this
-/// whole module exists to prevent. A `*` mixed with literal text is a parse
-/// error, not a substring match.
+/// Every segment matches whole components; none can match across a `/`,
+/// because the pattern is split on `/` before any segment is read. The one
+/// segment that looks inside a component, [`Segment::Glob`], is produced only
+/// by [`Pattern::parse_block`]: an in-component wildcard in an allow entry
+/// would reintroduce prefix matching one level down — `/tank*` admitting
+/// `/tankX` — which is the fail-open direction this module exists to close.
+/// In a block entry the same over-match only refuses more.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Segment {
     /// Matches exactly one component, compared in full.
@@ -331,12 +367,17 @@ pub enum Segment {
     Star,
     /// Matches zero or more components.
     DoubleStar,
+    /// Matches exactly one component against an in-component glob: `*` is
+    /// any run of characters (including none, and including a leading `.`),
+    /// `?` is exactly one character, everything else is literal. Never
+    /// contains `**`. Block entries only.
+    Glob(String),
 }
 
 impl fmt::Display for Segment {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Segment::Literal(s) => f.write_str(s),
+            Segment::Literal(s) | Segment::Glob(s) => f.write_str(s),
             Segment::Star => f.write_str("*"),
             Segment::DoubleStar => f.write_str("**"),
         }
@@ -388,7 +429,8 @@ pub enum PatternError {
     },
 
     /// A literal segment no target in this namespace could ever contain, such
-    /// as a dataset segment holding `@`.
+    /// as a dataset segment holding `@` — or a block glob whose literal
+    /// characters no target could contain, such as `*@x`.
     ///
     /// Such an entry matches nothing, and a rule that matches nothing is a
     /// *dropped* rule: a dead allow fails closed and is noticed the first time
@@ -396,7 +438,7 @@ pub enum PatternError {
     /// nobody. Both are refused at parse time for the same reason a malformed
     /// pattern is.
     #[error(
-        "invalid {namespace} pattern {pattern:?}: literal segment {segment:?} can never match a \
+        "invalid {namespace} pattern {pattern:?}: segment {segment:?} can never match a \
          {namespace} component ({expected})"
     )]
     UnmatchableSegment {
@@ -422,12 +464,33 @@ pub enum PatternError {
         pattern: String,
     },
 
-    /// A `*` mixed with literal text (`tank*`, `*-old`).
+    /// A `**` inside a segment that is not exactly `**` (`**x`, `a**b`).
+    ///
+    /// `**` matches zero or more *whole* components, so it has no meaning
+    /// inside one. Refused in every entry kind.
     #[error(
-        "invalid {namespace} pattern {pattern:?}: segment {segment:?} mixes '*' with literal \
-         text; only whole-component '*' and '**' segments are supported"
+        "invalid {namespace} pattern {pattern:?}: segment {segment:?} uses '**' inside a \
+         component; '**' is valid only as a whole segment"
     )]
     MixedWildcard {
+        namespace: Namespace,
+        pattern: String,
+        segment: String,
+    },
+
+    /// A `*` mixed with literal text (`*.env`, `tank*`) in an entry that is
+    /// not a block.
+    ///
+    /// Only a block may match inside a component: an allow that matches more
+    /// widens what may be mutated, which is the fail-open direction, and a
+    /// redaction is held to the allow grammar. The entry is refused rather
+    /// than reinterpreted.
+    #[error(
+        "invalid {namespace} pattern {pattern:?}: segment {segment:?} mixes '*' with literal \
+         text; in-component wildcards are accepted only in block entries (block_paths, \
+         block_datasets), while allow and redact entries match whole components only"
+    )]
+    InComponentWildcard {
         namespace: Namespace,
         pattern: String,
         segment: String,
@@ -455,7 +518,8 @@ pub enum PatternError {
 /// whether `*`, `**`, `?` and `[` in the input are *syntax* or *data*:
 ///
 /// - [`Pattern::parse`] reads the input as the component-glob grammar, so
-///   `/srv/*` covers every child of `/srv`.
+///   `/srv/*` covers every child of `/srv`. [`Pattern::parse_block`] reads
+///   the same grammar plus in-component `*` and `?`, for block entries only.
 /// - [`Pattern::literal`] splits the input with [`NormPath`] / [`DatasetName`]
 ///   and makes every component a [`Segment::Literal`], so `/srv/*` covers the
 ///   single directory actually named `*` and nothing else.
@@ -468,6 +532,14 @@ pub enum PatternError {
 pub struct Pattern {
     namespace: Namespace,
     segments: Vec<Segment>,
+}
+
+/// Which grammar [`Pattern::parse_with`] reads: the whole-component one every
+/// entry may use, or that plus in-component `*`/`?` for block entries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Grammar {
+    Strict,
+    Block,
 }
 
 impl Pattern {
@@ -483,7 +555,44 @@ impl Pattern {
     /// (`tank/**`). Empty and `.` segments are collapsed exactly as
     /// [`crate::fs::path::normalize`] collapses them, so a pattern and a
     /// target are segmented by the same rules. `..` is rejected.
+    ///
+    /// This is the grammar for allow and redact entries: wildcards match
+    /// whole components only. A `*` mixed with literal text is refused as
+    /// [`PatternError::InComponentWildcard`], and `?` is an ordinary
+    /// character.
     pub fn parse(namespace: Namespace, pattern: &str) -> Result<Self, PatternError> {
+        Self::parse_with(namespace, pattern, Grammar::Strict)
+    }
+
+    /// Parse a **block** pattern: the [`Pattern::parse`] grammar plus
+    /// in-component wildcards, so `/**/*.env` blocks every `.env`-suffixed
+    /// file at any depth.
+    ///
+    /// A segment containing `*` or `?` other than a bare `*` becomes a
+    /// [`Segment::Glob`]: `*` matches any run of characters within the
+    /// component — including none and including a leading `.`, so `*.env`
+    /// covers `.env` itself — and `?` matches exactly one character. There is
+    /// no escape for a literal `*` or `?`. A glob still matches one whole
+    /// component and can never cross a `/`; `**` remains valid only as a
+    /// whole segment ([`PatternError::MixedWildcard`] otherwise).
+    ///
+    /// Blocks alone get this because over-matching is their safe direction:
+    /// a block that catches a file nobody meant only refuses more, where an
+    /// allow that did would widen write access.
+    ///
+    /// A dataset glob's literal characters are held to the dataset charset,
+    /// and it may not open with a literal `-`, for the reason
+    /// [`PatternError::UnmatchableSegment`] gives: a glob no dataset could
+    /// match is a dead block.
+    pub fn parse_block(namespace: Namespace, pattern: &str) -> Result<Self, PatternError> {
+        Self::parse_with(namespace, pattern, Grammar::Block)
+    }
+
+    fn parse_with(
+        namespace: Namespace,
+        pattern: &str,
+        grammar: Grammar,
+    ) -> Result<Self, PatternError> {
         if pattern.chars().any(|c| c == '\0' || c.is_control()) {
             return Err(PatternError::ControlChar {
                 namespace,
@@ -519,8 +628,26 @@ impl Pattern {
                 }
                 "**" => segments.push(Segment::DoubleStar),
                 "*" => segments.push(Segment::Star),
-                other if other.contains('*') => {
+                other if other.contains("**") => {
                     return Err(PatternError::MixedWildcard {
+                        namespace,
+                        pattern: pattern.to_string(),
+                        segment: other.to_string(),
+                    });
+                }
+                other if grammar == Grammar::Block && other.contains(['*', '?']) => {
+                    if let Some(expected) = namespace.glob_rejection(other) {
+                        return Err(PatternError::UnmatchableSegment {
+                            namespace,
+                            pattern: pattern.to_string(),
+                            segment: other.to_string(),
+                            expected,
+                        });
+                    }
+                    segments.push(Segment::Glob(other.to_string()));
+                }
+                other if other.contains('*') => {
+                    return Err(PatternError::InComponentWildcard {
                         namespace,
                         pattern: pattern.to_string(),
                         segment: other.to_string(),
@@ -649,7 +776,8 @@ impl Pattern {
     /// Counted as the number of segments that must match a component of their
     /// own: `**` matches zero or more and therefore pins nothing, so it
     /// contributes nothing. `fast/docker/data` scores 3, `fast/docker/**`
-    /// scores 2, `**` scores 0.
+    /// scores 2, `**` scores 0. A [`Segment::Glob`] pins one component and
+    /// counts 1, like `*`.
     ///
     /// This does **not** decide allow-vs-block: any block covering a target
     /// denies it. [`PathGuard::evaluate`] uses it only to pick which of
@@ -713,6 +841,15 @@ impl CaseFold {
             CaseFold::Insensitive => component.eq_ignore_ascii_case(literal),
         }
     }
+
+    /// The character comparison [`Segment::Glob`] literals use; it agrees with
+    /// [`eq`](Self::eq) on every character.
+    fn char_eq(self, a: char, b: char) -> bool {
+        match self {
+            CaseFold::Sensitive => a == b,
+            CaseFold::Insensitive => a.eq_ignore_ascii_case(&b),
+        }
+    }
 }
 
 /// Component-wise glob match.
@@ -735,11 +872,54 @@ fn matches_components(segments: &[Segment], components: &[String], fold: CaseFol
                 }
                 Segment::Star => j < nc && dp[i + 1][j + 1],
                 Segment::Literal(lit) => j < nc && fold.eq(&components[j], lit) && dp[i + 1][j + 1],
+                Segment::Glob(glob) => {
+                    j < nc && dp[i + 1][j + 1] && glob_match(glob, &components[j], fold)
+                }
             };
         }
     }
 
     dp[0][0]
+}
+
+/// Whether one component matches an in-component glob ([`Segment::Glob`]):
+/// `*` is any run of characters, including none; `?` is exactly one
+/// character; anything else compares under `fold`.
+///
+/// Operates on `char`s, so `?` consumes one character of a multibyte name
+/// rather than one byte of it. The single-backtrack-point scan is the classic
+/// one: on a mismatch it resumes just after the most recent `*`, which is
+/// sufficient because a later `*` can absorb anything an earlier one could.
+/// Worst case O(glob × component), never exponential.
+fn glob_match(glob: &str, component: &str, fold: CaseFold) -> bool {
+    let g: Vec<char> = glob.chars().collect();
+    let c: Vec<char> = component.chars().collect();
+    let (mut gi, mut ci) = (0, 0);
+    // (glob index just past the last `*`, component index that `*` stopped at)
+    let mut resume: Option<(usize, usize)> = None;
+
+    while ci < c.len() {
+        match g.get(gi) {
+            Some('*') => {
+                resume = Some((gi + 1, ci));
+                gi += 1;
+            }
+            Some(&p) if p == '?' || fold.char_eq(c[ci], p) => {
+                gi += 1;
+                ci += 1;
+            }
+            _ => match resume {
+                // Let the last `*` absorb one more character and retry.
+                Some((after_star, absorbed)) => {
+                    resume = Some((after_star, absorbed + 1));
+                    gi = after_star;
+                    ci = absorbed + 1;
+                }
+                None => return false,
+            },
+        }
+    }
+    g[gi..].iter().all(|&p| p == '*')
 }
 
 // ---------------------------------------------------------------------------
@@ -1261,6 +1441,9 @@ impl PathGuardBuilder {
     /// [`allow_literal`](Self::allow_literal): this grammar has no escape for
     /// a literal `*`, so a value containing one becomes a wildcard, and for an
     /// allow entry that is the fail-open direction.
+    ///
+    /// Wildcards match whole components only; an in-component `*`
+    /// (`/srv/*.env`) is refused as [`PatternError::InComponentWildcard`].
     pub fn allow_pattern(self, namespace: Namespace, pattern: &str) -> Result<Self, PatternError> {
         Ok(self.push(
             RuleKind::Allow,
@@ -1276,14 +1459,15 @@ impl PathGuardBuilder {
     /// including a deeper one.
     ///
     /// See [`allow_pattern`](Self::allow_pattern) for when this is the right
-    /// constructor.
+    /// constructor. Unlike an allow, a block also accepts in-component `*`
+    /// and `?` (`/**/*.env`); see [`Pattern::parse_block`].
     ///
     /// Block entries fold case, so a case variant of a blocked name cannot
     /// evade them.
     pub fn block_pattern(self, namespace: Namespace, pattern: &str) -> Result<Self, PatternError> {
         Ok(self.push(
             RuleKind::Block,
-            Pattern::parse(namespace, pattern)?,
+            Pattern::parse_block(namespace, pattern)?,
             CaseFold::Insensitive,
             pattern,
             "covered by a block entry",
@@ -1346,7 +1530,8 @@ impl PathGuardBuilder {
     /// — unlike a block it does not extend to a subtree, so redacting
     /// `/a/config.yml` does not touch `/a/config.yml/x`; a directory of files
     /// is written with `**`. Matching folds ASCII case: over-matching only
-    /// masks more.
+    /// masks more. The grammar is the allow grammar ([`Pattern::parse`]):
+    /// wildcards match whole components only.
     pub fn redact(mut self, pattern: &str, spec: RedactSpec) -> Result<Self, PatternError> {
         self.redactions
             .push((Pattern::parse(Namespace::Path, pattern)?, spec));
@@ -1651,16 +1836,196 @@ mod tests {
 
     #[test]
     fn pattern_rejects_partial_wildcards() {
-        // A partial wildcard would reintroduce prefix matching one level down.
-        for bad in ["/tank*", "/tank/*-old", "/tank/a*b", "/**x"] {
+        // In an allow or redact entry, a partial wildcard would reintroduce
+        // prefix matching one level down.
+        for bad in ["/tank*", "/tank/*-old", "/tank/a*b", "/srv/db?*.env"] {
             assert!(
                 matches!(
                     Pattern::parse(Namespace::Path, bad),
-                    Err(PatternError::MixedWildcard { .. })
+                    Err(PatternError::InComponentWildcard { .. })
                 ),
                 "{bad:?} should be rejected"
             );
         }
+        // `**` inside a component means nothing in either grammar.
+        for bad in ["/**x", "/a**b", "/tank/***"] {
+            for (grammar, parsed) in [
+                ("strict", Pattern::parse(Namespace::Path, bad)),
+                ("block", Pattern::parse_block(Namespace::Path, bad)),
+            ] {
+                assert!(
+                    matches!(parsed, Err(PatternError::MixedWildcard { .. })),
+                    "{bad:?} should be rejected by the {grammar} grammar"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn strict_pattern_reads_question_mark_literally() {
+        let p = Pattern::parse(Namespace::Path, "/srv/na?ve").unwrap();
+        assert_eq!(p.segments()[1], Segment::Literal("na?ve".into()));
+    }
+
+    #[test]
+    fn block_pattern_accepts_in_component_wildcards() {
+        for (raw, glob) in [
+            ("/**/*.env", "*.env"),
+            ("/**/.env.*", ".env.*"),
+            ("/**/*.sqlite*", "*.sqlite*"),
+            ("/srv/db?.env", "db?.env"),
+        ] {
+            let p = Pattern::parse_block(Namespace::Path, raw).unwrap();
+            assert_eq!(p.segments().last(), Some(&Segment::Glob(glob.into())));
+            assert_eq!(p.to_string(), raw);
+        }
+        // Whole-component wildcards parse exactly as in the strict grammar.
+        assert_eq!(
+            Pattern::parse_block(Namespace::Path, "/tank/*/x/**").unwrap(),
+            Pattern::parse(Namespace::Path, "/tank/*/x/**").unwrap()
+        );
+    }
+
+    #[test]
+    fn block_dataset_glob_is_held_to_the_dataset_charset() {
+        let p = Pattern::parse_block(Namespace::Dataset, "tank/*-old").unwrap();
+        assert_eq!(p.segments()[1], Segment::Glob("*-old".into()));
+        for bad in ["tank/*@x", "tank/-*", "tank/?/x*%"] {
+            assert!(
+                matches!(
+                    Pattern::parse_block(Namespace::Dataset, bad),
+                    Err(PatternError::UnmatchableSegment { .. })
+                ),
+                "{bad:?} should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn block_glob_pattern_still_caps_segments() {
+        let long = "/".to_string() + &vec!["*.env"; MAX_PATTERN_SEGMENTS + 1].join("/");
+        assert!(matches!(
+            Pattern::parse_block(Namespace::Path, &long).unwrap_err(),
+            PatternError::TooManySegments { .. }
+        ));
+    }
+
+    #[test]
+    fn glob_match_table() {
+        use CaseFold::{Insensitive as I, Sensitive as S};
+        let cases: &[(&str, &str, CaseFold, bool)] = &[
+            ("*.env", "db.env", S, true),
+            ("*.env", ".env", S, true),
+            ("*.env", "._.env", S, true),
+            ("*.env", "env", S, false),
+            ("*.env", "db.envx", S, false),
+            ("*.env", "db.env.bak", S, false),
+            (".env.*", ".env.web", S, true),
+            (".env.*", ".env.", S, true),
+            (".env.*", ".env", S, false),
+            ("*.sqlite*", "app.sqlite-wal", S, true),
+            ("db?.env", "db1.env", S, true),
+            ("db?.env", "db.env", S, false),
+            ("db?.env", "db12.env", S, false),
+            // `?` is one character, not one byte.
+            ("caf?", "café", S, true),
+            ("caf??", "café", S, false),
+            ("*", "x", S, true),
+            ("*.ENV", "db.env", I, true),
+            ("*.ENV", "db.env", S, false),
+        ];
+        for &(glob, component, fold, want) in cases {
+            assert_eq!(
+                glob_match(glob, component, fold),
+                want,
+                "{glob:?} vs {component:?} ({fold:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn glob_match_does_not_backtrack_exponentially() {
+        let long = "a".repeat(10_000);
+        let start = std::time::Instant::now();
+        assert!(!glob_match("a*a*a*a*a*a*a*a*b", &long, CaseFold::Sensitive));
+        assert!(start.elapsed() < std::time::Duration::from_secs(2));
+    }
+
+    #[test]
+    fn a_block_glob_denies_matching_files_in_both_cases() {
+        let guard = PathGuard::builder()
+            .allow(Namespace::Path, "/srv/app")
+            .unwrap()
+            .block(Namespace::Path, "/**/*.env")
+            .unwrap()
+            .build();
+        for p in ["/srv/app/foo.env", "/srv/app/FOO.ENV", "/srv/app/.env"] {
+            for op in ALL_OPS {
+                assert!(denied_path(&guard, p, op), "{p} / {op}");
+            }
+        }
+        for p in ["/srv/app/foo.envrc", "/srv/app/env"] {
+            for op in ALL_OPS {
+                assert!(!denied_path(&guard, p, op), "{p} / {op}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_block_glob_beats_a_deeper_literal_allow() {
+        let guard = PathGuard::builder()
+            .allow(Namespace::Path, "/srv/app/config/db.env")
+            .unwrap()
+            .block(Namespace::Path, "/**/*.env")
+            .unwrap()
+            .build();
+        for op in ALL_OPS {
+            assert!(
+                denied_path(&guard, "/srv/app/config/db.env", op),
+                "db.env / {op}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_block_glob_covers_its_subtree_without_crossing_a_separator() {
+        let guard = PathGuard::builder()
+            .allow(Namespace::Path, "/etc")
+            .unwrap()
+            .block(Namespace::Path, "/**/*.d")
+            .unwrap()
+            .block(Namespace::Path, "/srv/*.env")
+            .unwrap()
+            .build();
+        assert!(denied_path(&guard, "/etc/conf.d/x", Operation::Mutate));
+        assert!(denied_path(&guard, "/etc/conf.d", Operation::Mutate));
+        assert!(!denied_path(&guard, "/etc/confd/x", Operation::Mutate));
+        // `/srv/*.env` matches one component under `/srv`, never deeper.
+        assert!(denied_path(&guard, "/srv/a.env", Operation::Read));
+        assert!(!denied_path(&guard, "/srv/x/a.env", Operation::Read));
+    }
+
+    #[test]
+    fn allow_and_redact_refuse_in_component_wildcards() {
+        assert!(matches!(
+            PathGuard::builder().allow_pattern(Namespace::Path, "/srv/*.env"),
+            Err(PatternError::InComponentWildcard { .. })
+        ));
+        assert!(matches!(
+            PathGuard::builder().allow_pattern(Namespace::Dataset, "tank/*-old"),
+            Err(PatternError::InComponentWildcard { .. })
+        ));
+        assert!(matches!(
+            PathGuard::builder().redact("/srv/*.env", spec(None)),
+            Err(PatternError::InComponentWildcard { .. })
+        ));
+        // `?` stays literal in an allow: it admits only the name with a `?`.
+        let guard = PathGuard::builder()
+            .allow_pattern(Namespace::Path, "/srv/na?ve")
+            .unwrap()
+            .build();
+        assert!(!denied_path(&guard, "/srv/na?ve", Operation::Mutate));
+        assert!(denied_path(&guard, "/srv/naive", Operation::Mutate));
     }
 
     #[test]
@@ -1689,6 +2054,13 @@ mod tests {
         assert_eq!(p("fast/docker/data"), 3);
         assert_eq!(p("fast/*/data"), 3);
         assert_eq!(p("fast/docker/data/hl-ctrl"), 4);
+        let b = |s: &str| {
+            Pattern::parse_block(Namespace::Dataset, s)
+                .unwrap()
+                .specificity()
+        };
+        assert_eq!(b("**/*-old"), 1);
+        assert_eq!(b("fast/*-old/data"), 3);
     }
 
     #[test]
