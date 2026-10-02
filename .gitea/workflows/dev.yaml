@@ -78,7 +78,7 @@ jobs:
   #          delayed by it. Not a required status check (it runs after the merge).
   # ─────────────────────────────────────────────────────────────────────────────
   verify:
-    runs-on: ubuntu-latest
+    runs-on: heavy
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -125,7 +125,7 @@ jobs:
   #          and move :dev if this commit is still master's tip.
   # ─────────────────────────────────────────────────────────────────────────────
   images:
-    runs-on: ubuntu-latest
+    runs-on: heavy
     timeout-minutes: 90
     strategy:
       fail-fast: false

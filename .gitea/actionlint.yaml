@@ -9,6 +9,9 @@
 # Every other shellcheck finding, at any severity, and every other actionlint rule
 # still fails the job. Standalone scripts under .gitea/scripts/ are checked by the
 # separate `shellcheck -x` step with no suppressions.
+self-hosted-runner:
+  labels:
+    - heavy
 paths:
   .gitea/workflows/**/*.y*ml:
     ignore:

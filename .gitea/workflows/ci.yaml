@@ -28,7 +28,7 @@ concurrency:
 
 jobs:
   ci-pass:
-    runs-on: ubuntu-latest
+    runs-on: heavy
 
     steps:
       - name: Checkout code

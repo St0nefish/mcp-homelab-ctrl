@@ -64,7 +64,7 @@ jobs:
   # check — decides whether this release may proceed. Fails closed.
   # ─────────────────────────────────────────────────────────────────────────────
   check:
-    runs-on: ubuntu-latest
+    runs-on: heavy
     outputs:
       tag: ${{ steps.verify.outputs.tag }}
       commit: ${{ steps.verify.outputs.commit }}
@@ -222,7 +222,7 @@ jobs:
   #         base images dev.yaml maintains.
   # ─────────────────────────────────────────────────────────────────────────────
   integration-tests:
-    runs-on: ubuntu-latest
+    runs-on: heavy
     needs: [check]
     env:
       VM_HOST_ADDR: ${{ vars.VM_HOST_ADDR || 'charlie.local.example.org' }}
@@ -497,7 +497,7 @@ jobs:
   #         then cargo publish all crates in dependency order.
   # ─────────────────────────────────────────────────────────────────────────────
   publish:
-    runs-on: ubuntu-latest
+    runs-on: heavy
     needs: [check, integration-tests, resolve-images]
     steps:
       - name: Checkout the tagged commit
