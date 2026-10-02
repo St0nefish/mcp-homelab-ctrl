@@ -176,6 +176,55 @@ struct HomelabServer {
     /// rather than the server refusing to start, so every other tool keeps
     /// working on a deployment that does not write secrets.
     resolver: Option<Arc<OpResolver>>,
+    /// The compose project this server itself runs in, from
+    /// `HLCTRL_MCP_SELF_PROJECT` / `HLCTRL_MCP_SELF_NODE`. Compose operations
+    /// resolving to it are refused (`self_target`): recreating or stopping the
+    /// container would kill the process carrying out the operation.
+    ///
+    /// `None` when unconfigured, which disables the guard.
+    self_identity: Option<SelfIdentity>,
+}
+
+/// The compose project (and the inventory node it runs on) that hosts this
+/// server. Configured, never taken from a request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SelfIdentity {
+    project: String,
+    node: String,
+}
+
+impl SelfIdentity {
+    const PROJECT_VAR: &'static str = "HLCTRL_MCP_SELF_PROJECT";
+    const NODE_VAR: &'static str = "HLCTRL_MCP_SELF_NODE";
+
+    /// Read the identity through `get`. Both variables or neither: one alone is
+    /// an error rather than a silently disabled guard. These are configured
+    /// values, so surrounding whitespace is noise and a blank value is unset.
+    fn from_getter(get: impl Fn(&str) -> Option<String>) -> anyhow::Result<Option<Self>> {
+        let read = |var: &str| {
+            get(var)
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        };
+        match (read(Self::PROJECT_VAR), read(Self::NODE_VAR)) {
+            (Some(project), Some(node)) => Ok(Some(Self { project, node })),
+            (None, None) => Ok(None),
+            (Some(_), None) => anyhow::bail!(
+                "{} is set but {} is not — set both or neither",
+                Self::PROJECT_VAR,
+                Self::NODE_VAR
+            ),
+            (None, Some(_)) => anyhow::bail!(
+                "{} is set but {} is not — set both or neither",
+                Self::NODE_VAR,
+                Self::PROJECT_VAR
+            ),
+        }
+    }
+
+    fn matches(&self, m: &hlctrl_core::types::ServiceMatch) -> bool {
+        m.project == self.project && m.node == self.node
+    }
 }
 
 impl HomelabServer {
@@ -184,6 +233,7 @@ impl HomelabServer {
         scheduler: Arc<Scheduler>,
         policy: Arc<policy::PolicyConfig>,
         resolver: Option<Arc<OpResolver>>,
+        self_identity: Option<SelfIdentity>,
     ) -> Self {
         let pool = SessionPool::new(cfg.ssh_opts());
         let runner = OpenSshRunner::new(pool);
@@ -194,6 +244,7 @@ impl HomelabServer {
             scheduler,
             policy,
             resolver,
+            self_identity,
         }
     }
 
@@ -590,6 +641,10 @@ fn err_json(e: &HlError) -> Value {
         }),
         HlError::Denied { message } => json!({
             "error": "denied",
+            "message": message,
+        }),
+        HlError::SelfTarget { message } => json!({
+            "error": "self_target",
             "message": message,
         }),
         // Both hashes travel: an agent that re-reads needs to know the value it
@@ -2593,6 +2648,24 @@ impl HomelabServer {
                         message: format!("service '{}' not found on any node", p.service),
                     }));
                 }
+                // Refuse before resolving: every match is checked, so an
+                // ambiguous result that includes this server's own project
+                // cannot be disambiguated into it. Compares the discovered
+                // compose project label, so a service-name alias is covered.
+                if let Some(id) = &self.self_identity
+                    && which_result.matches.iter().any(|m| id.matches(m))
+                {
+                    return Json(ToolOutput::err(&HlError::SelfTarget {
+                        message: format!(
+                            "'{}' resolves to this server's own compose project \
+                                 '{}' on {}: recreating or stopping it would kill the \
+                                 process running the operation. Redeploy through a \
+                                 published release (release.yaml, Watchtower), or run \
+                                 `hlctrl compose` from a workstation",
+                            p.service, id.project, id.node
+                        ),
+                    }));
+                }
                 // Resolve to exactly one location.  This must NOT index
                 // `matches[0]`: `which` returns one match per container, and
                 // `docker ps` orders most-recently-started first, so indexing
@@ -3312,8 +3385,25 @@ async fn main() -> anyhow::Result<()> {
         health::normalize_sha(std::env::var("HLCTRL_MCP_GIT_SHA").ok()),
     ));
 
+    // Identity of the compose project hosting this server, so compose tools can
+    // refuse to act on it. A half-set pair aborts startup rather than silently
+    // leaving the guard off.
+    let self_identity = SelfIdentity::from_getter(|v| std::env::var(v).ok())
+        .context("invalid self-identity configuration")?;
+    match &self_identity {
+        Some(id) => info!(
+            project = %id.project,
+            node = %id.node,
+            "compose operations on this server's own project will be refused"
+        ),
+        None => warn!(
+            "HLCTRL_MCP_SELF_PROJECT and HLCTRL_MCP_SELF_NODE are not set — the server \
+             will not refuse compose operations on its own project"
+        ),
+    }
+
     // Build shared server state.
-    let server = HomelabServer::new(cfg, scheduler, policy, resolver);
+    let server = HomelabServer::new(cfg, scheduler, policy, resolver, self_identity);
 
     // Webhook config: read env vars BEFORE cloning the server's data_guard.
     let webhook_secret = secret_from_env("HL_DATA_WEBHOOK_SECRET")?;
@@ -4554,6 +4644,204 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
+    // Self-target refusal (#113)
+    // -----------------------------------------------------------------------
+
+    fn ps_row(project: &str, service: &str) -> String {
+        format!(
+            "{project}-{service}\u{1f}running\u{1f}Up 1 day\u{1f}img:latest\u{1f}\
+             /data/docker/{project}/docker-compose.yaml\u{1f}/data/docker/{project}\u{1f}\
+             {project}\u{1f}{service}\u{1f}\n"
+        )
+    }
+
+    /// A server whose own project is `mcp-hl-ctrl` on `nodeA`, with `rows`
+    /// answering the service-label discovery strategy.
+    fn self_target_server(
+        dir: &std::path::Path,
+        nodes: &[&str],
+        rows: &str,
+    ) -> (Arc<MockSshRunner>, HomelabServer) {
+        let inv: String = nodes
+            .iter()
+            .map(|n| zfs_node_yaml(n, &format!("{n}-host")))
+            .collect();
+        write_inventory(dir, &format!("nodes:\n{inv}"));
+        // `which()` strategy 1 (project label) finds nothing; strategy 2
+        // (service label) returns `rows`. Anything later hits the exhausted
+        // queue's `Spawn` error.
+        let mock = Arc::new(MockSshRunner::new(vec![
+            Ok(SshOutput::ok("")),
+            Ok(SshOutput::ok(rows)),
+        ]));
+        let runner: Arc<dyn SshRunner> = mock.clone();
+        let mut server = test_server(dir, runner);
+        server.self_identity = Some(SelfIdentity {
+            project: "mcp-hl-ctrl".into(),
+            node: "nodeA".into(),
+        });
+        (mock, server)
+    }
+
+    fn assert_refused_without_mutation(out: &ToolOutput, mock: &MockSshRunner) {
+        assert_eq!(out.0["error"], "self_target", "got: {}", out.0);
+        let calls = mock.recorded_calls();
+        assert!(
+            calls
+                .iter()
+                .all(|(_, _, cmd)| !cmd.contains(".deployer/locks/")),
+            "no lock may be taken for a refused target: {calls:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn compose_refuses_every_lifecycle_verb_on_own_project() {
+        for op in [
+            ComposeLifecycleOperation::Up,
+            ComposeLifecycleOperation::Start,
+            ComposeLifecycleOperation::Stop,
+            ComposeLifecycleOperation::Restart,
+        ] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let (mock, server) =
+                self_target_server(dir.path(), &["nodeA"], &ps_row("mcp-hl-ctrl", "mcp"));
+            let Json(out) = server
+                .homelab_compose(Parameters(ComposeLifecycleParams {
+                    service: "mcp".to_string(),
+                    node: None,
+                    operation: op,
+                    reason: Some("test".into()),
+                }))
+                .await;
+            assert_refused_without_mutation(&out, &mock);
+        }
+    }
+
+    #[tokio::test]
+    async fn compose_down_refuses_own_project() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mock, server) =
+            self_target_server(dir.path(), &["nodeA"], &ps_row("mcp-hl-ctrl", "mcp"));
+        let Json(out) = server
+            .homelab_compose_down(Parameters(ComposeDownParams {
+                service: "mcp".to_string(),
+                node: None,
+                reason: Some("test".into()),
+            }))
+            .await;
+        assert_refused_without_mutation(&out, &mock);
+    }
+
+    #[tokio::test]
+    async fn compose_proceeds_for_self_project_name_on_another_node() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let rows = ps_row("mcp-hl-ctrl", "mcp");
+        // Same project label, but discovery is filtered to nodeB only.
+        let (mock, mut server) = self_target_server(dir.path(), &["nodeB"], &rows);
+        server.self_identity = Some(SelfIdentity {
+            project: "mcp-hl-ctrl".into(),
+            node: "nodeA".into(),
+        });
+        let Json(out) = server
+            .homelab_compose(Parameters(ComposeLifecycleParams {
+                service: "mcp".to_string(),
+                node: None,
+                operation: ComposeLifecycleOperation::Start,
+                reason: Some("test".into()),
+            }))
+            .await;
+        assert_ne!(out.0["error"], "self_target", "got: {}", out.0);
+        assert!(
+            mock.recorded_calls()
+                .iter()
+                .any(|(_, _, cmd)| cmd.contains(".deployer/locks/")),
+            "a different node must reach the lock phase"
+        );
+    }
+
+    #[tokio::test]
+    async fn compose_proceeds_for_other_project_on_self_node() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (_mock, server) = self_target_server(dir.path(), &["nodeA"], &ps_row("myapp", "web"));
+        let Json(out) = server
+            .homelab_compose(Parameters(ComposeLifecycleParams {
+                service: "web".to_string(),
+                node: None,
+                operation: ComposeLifecycleOperation::Start,
+                reason: Some("test".into()),
+            }))
+            .await;
+        assert_ne!(out.0["error"], "self_target", "got: {}", out.0);
+    }
+
+    #[tokio::test]
+    async fn compose_refuses_when_self_is_among_ambiguous_matches() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // Two distinct projects share the service name "app"; one is us.
+        let rows = format!("{}{}", ps_row("mcp-hl-ctrl", "app"), ps_row("other", "app"));
+        let (mock, server) = self_target_server(dir.path(), &["nodeA"], &rows);
+        let Json(out) = server
+            .homelab_compose(Parameters(ComposeLifecycleParams {
+                service: "app".to_string(),
+                node: None,
+                operation: ComposeLifecycleOperation::Restart,
+                reason: Some("test".into()),
+            }))
+            .await;
+        assert_refused_without_mutation(&out, &mock);
+    }
+
+    #[test]
+    fn self_identity_requires_both_or_neither() {
+        let env = |pairs: &[(&str, &str)]| {
+            let m: std::collections::HashMap<String, String> = pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            move |k: &str| m.get(k).cloned()
+        };
+        assert_eq!(SelfIdentity::from_getter(env(&[])).unwrap(), None);
+        assert_eq!(
+            SelfIdentity::from_getter(env(&[
+                ("HLCTRL_MCP_SELF_PROJECT", " mcp-hl-ctrl "),
+                ("HLCTRL_MCP_SELF_NODE", "alpha"),
+            ]))
+            .unwrap(),
+            Some(SelfIdentity {
+                project: "mcp-hl-ctrl".into(),
+                node: "alpha".into()
+            })
+        );
+        assert!(SelfIdentity::from_getter(env(&[("HLCTRL_MCP_SELF_PROJECT", "p")])).is_err());
+        assert!(SelfIdentity::from_getter(env(&[("HLCTRL_MCP_SELF_NODE", "n")])).is_err());
+        // Blank counts as unset, so blank + set is still half-configured.
+        assert!(
+            SelfIdentity::from_getter(env(&[
+                ("HLCTRL_MCP_SELF_PROJECT", "  "),
+                ("HLCTRL_MCP_SELF_NODE", "n"),
+            ]))
+            .is_err()
+        );
+        assert_eq!(
+            SelfIdentity::from_getter(env(&[
+                ("HLCTRL_MCP_SELF_PROJECT", ""),
+                ("HLCTRL_MCP_SELF_NODE", ""),
+            ]))
+            .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn err_json_self_target_carries_code_and_message() {
+        let v = err_json(&HlError::SelfTarget {
+            message: "nope".into(),
+        });
+        assert_eq!(v["error"], "self_target");
+        assert_eq!(v["message"], "nope");
+    }
+
+    // -----------------------------------------------------------------------
     // homelab_dataset_list
     //
     // These construct a `HomelabServer` directly via a struct literal — this
@@ -4588,6 +4876,7 @@ mod tests {
             // only consumer and it fails closed, which is what the tests
             // covering it assert.
             resolver: None,
+            self_identity: None,
         }
     }
 

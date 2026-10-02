@@ -65,6 +65,10 @@ back the `hlctrl` CLI (see DESIGN.md §5.1 for the `hlctrl compose` CLI surface)
   - `locked` — the deploy mutex is held by another operation
     (`homelab_compose` / `homelab_compose_down` only); `message` names the
     holder and how long it has been held.
+  - `self_target` — the service resolves to the MCP server's own compose project
+    (`homelab_compose` / `homelab_compose_down` only). Refused before any lock or
+    SSH mutation; `message` names the supported path (a published release, or the
+    `hlctrl` CLI from a workstation).
   - `git` — a git command outside the retryable changelog push path failed to
     spawn or exited non-zero.
   - `config` — malformed or incomplete node/compose configuration (e.g. a node
@@ -966,6 +970,10 @@ Run a compose lifecycle operation against a service's stack via SSH
   (querying a node to locate the service failed), and — for a malformed
   `service` string — `ssh` (see the quirk noted in the Conventions error list
   above).
+- **Self-target refusal** — `self_target`, same envelope, raised after discovery
+  and before any lock is taken, when any discovered match is the project named
+  by `HLCTRL_MCP_SELF_PROJECT` on `HLCTRL_MCP_SELF_NODE` (see *Self identity*).
+  Applies to every `operation`, including `down` via `homelab_compose_down`.
 - **Lock-phase failures** mean the operation never ran at all, and split by
   shape:
   - `locked` — the deploy mutex is held by another operation; goes through the
@@ -1048,6 +1056,21 @@ Operations are keyed `<category>.<action>`. Defaults:
 - **Unknown keys are ignored, not parse errors** — `PolicyConfig` denies no
   unknown fields, so a policy file carrying keys this version does not read
   loads normally.
+
+### Self identity
+
+Environment variables read once at startup (`crates/hlctrl-mcp/src/main.rs`,
+`main()`) that tell the server which compose project hosts it, so
+`homelab_compose` / `homelab_compose_down` can refuse to act on it:
+
+- **`HLCTRL_MCP_SELF_PROJECT`** — the compose project name (the
+  `com.docker.compose.project` label) this server runs in, e.g. `mcp-hl-ctrl`.
+- **`HLCTRL_MCP_SELF_NODE`** — the inventory name of the node it runs on.
+
+Set both or neither; setting one alone aborts startup. Surrounding whitespace
+is trimmed and a blank value counts as unset. With neither set the guard is off
+and startup logs a warning. The match is on both project and node: the same
+project name on another node is not refused.
 
 ### Secret backend
 

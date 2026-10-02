@@ -114,6 +114,11 @@ pub enum HlError {
     /// it) rather than only that it was refused.
     #[error("denied: {message}")]
     Denied { message: String },
+    /// The operation would act on the MCP server's own compose project.
+    /// Recreating or stopping that container kills the process running the
+    /// operation, so the server refuses instead of attempting it.
+    #[error("self_target: {message}")]
+    SelfTarget { message: String },
     /// A write was submitted against content the caller had not read, or had
     /// read before someone else changed it. `expected`/`actual` are the
     /// caller-supplied and current content hashes.
@@ -300,6 +305,14 @@ mod tests {
             message: "no such service".into(),
         };
         assert!(e.to_string().contains("not_found"), "got: {e}");
+    }
+
+    #[test]
+    fn self_target_display_contains_code() {
+        let e = HlError::SelfTarget {
+            message: "mcp-hl-ctrl is this server".into(),
+        };
+        assert!(e.to_string().contains("self_target"), "got: {e}");
     }
 
     #[test]

@@ -147,6 +147,19 @@ context.
 - **Fail closed; never sanitize.** Reject a bad parameter rather than stripping
   characters and continuing.
 
+### 4.4 Self-targeting
+
+The MCP server must never run a compose operation against the compose project it
+runs in: recreating or stopping its container kills the process carrying out the
+operation, orphans the deploy lock until its TTL, and drops the changelog entry.
+The refusal is structural. Identity comes from server configuration
+(`HLCTRL_MCP_SELF_PROJECT` and `HLCTRL_MCP_SELF_NODE`), never from a request.
+`run_compose` compares every discovered match's project and node to it before
+resolving a single target, so an ambiguous result containing the server's own
+project is refused rather than disambiguated into it. It covers every
+`ComposeOperation` and fails with `self_target`. Redeploys go through a published
+release; the `hlctrl` CLI is the break-glass path and is not guarded.
+
 ---
 
 ## 5. Reversibility
@@ -689,6 +702,7 @@ Normative above; current state here.
 | Filesystem trait family | Done. `FsBase` / `FsSnapshots` / `ZfsExtras` / `BtrfsExtras`, object-safe, with `FsObserver` as the narration seam so library code never prints to stdout. |
 | Enumeration backends | Done for both. `zfs_extras` and `btrfs_extras` implement pools, datasets, subvolumes, snapshots, properties and path→volume resolution over the native commands in §9.1. The gaps in §9.2 — btrfs qgroup accounting, btrfs mount enumeration, ZFS-only depth and pool arguments — are the stated boundaries, not missing work. |
 | Privilege registry | Done. Every `sudo` command is an `ElevatedPattern` declared with `hlctrl_core::elevated!` in `hlctrl-core` and collected at link time; a `sudo` word in any static `RemoteCmd` fragment (`frag!`, a pattern's fixed words) is a compile error, `RemoteCmd::new`/`arg` return `SshError::Quote` for a runtime value that would run `sudo` in command position, `MockSshRunner` panics on an undeclared `sudo` invocation, and a source scan of production code (every `#[cfg(test)]` item excluded) rejects, outside `crates/hlctrl-core/src/privileges*`, a string literal that would put `sudo` into a command — in command position, in an rsync `--rsync-path`, or as a command constructor's argument. The pattern id list is pinned by a test. `hlctrl privileges` renders the grant for `debian` or `nixos` (binary paths asserted per platform, not read from a node; `*@*` for snapshot operands, `*` otherwise); `hlctrl privileges --check` and `homelab_privileges` probe each node in one remote command with `sudo -n -l` and shaped placeholders, limited to the patterns in scope for its filesystem backend. The generated table in `filesystem-privileges.md` §2.6 is checked against the registry by a test. |
+| Self-target refusal | Done. `run_compose` returns `HlError::SelfTarget` (`self_target`) when any discovered match is the configured self project on the self node, after discovery and before the lock or any mutating SSH. Covers all five MCP compose verbs. Inert until `HLCTRL_MCP_SELF_PROJECT` and `HLCTRL_MCP_SELF_NODE` are set; the guard does not cover the `hlctrl` CLI. |
 | Operation catalogue | Not implemented. Tools are hand-written; `homelab_compose` already resolves `service` through discovery and takes `operation` as an enum. The file tools' `owner`, `group` and `mode` become validated newtypes (`files::attrs::{Owner, Group, Mode}`) at the handler boundary — account names from `[A-Za-z0-9._-]` with no leading `-`, modes of plain octal permission bits at most `0777` — and `files::write::set_attrs` takes only those types, so no request string reaches `chown` or `chmod`. Every content write goes through `files::apply::commit`, which re-checks the target's real path, existence and content under the deploy lock and keeps its owner, group and mode unless explicitly changed. |
 | `OpClass` / `DataFlow` | Not implemented. |
 | Approval | Client-enforced only. `_meta["anthropic/requiresUserInteraction"]` is set on `homelab_compose_down`, `homelab_secret_set`, `homelab_file_externalize_secret` and `homelab_file_set_secret`. The server holds no approval credential of any kind and verifies nothing about approval; `require_reason` is implemented and server-enforced (`policy.rs`), independently of it. The two-step preflight, `PlanHash` binding, and atomic consumption in §6 are **not implemented**. |
