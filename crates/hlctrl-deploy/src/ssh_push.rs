@@ -592,6 +592,10 @@ pub(crate) fn build_rsync_args(
         args.push(format!("--chown={ownership}"));
     }
 
+    // No `--delete`, deliberately: a remote project directory holds runtime
+    // state that git never tracked (databases, uploads, generated files), so
+    // pruning to match the source tree would destroy service data. Deploy only
+    // adds and updates; removing stale files is a manual operation.
     for pattern in exclude {
         args.push("--exclude".to_string());
         args.push(pattern.to_string());
@@ -683,6 +687,34 @@ mod tests {
         assert!(
             args.iter().any(|a| a.starts_with("--chmod=D755,F644")),
             "missing --chmod: {args:?}"
+        );
+    }
+
+    /// The remote project directory holds untracked runtime state, so the sync
+    /// must never prune. Adding `--delete` (or a variant) here needs a
+    /// conscious decision, not a drive-by.
+    #[test]
+    fn rsync_args_never_delete() {
+        let args = build_rsync_args(
+            Path::new("/src"),
+            Path::new("/dst"),
+            &["project.env", "deploy.json"],
+            "755",
+            "644",
+            Some("owner"),
+            Some("group"),
+            "host",
+            "user",
+            None,
+            None,
+            true,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(
+            !args.iter().any(|a| a.starts_with("--delete")),
+            "rsync must not prune the remote: {args:?}"
         );
     }
 

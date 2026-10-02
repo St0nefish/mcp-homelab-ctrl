@@ -206,6 +206,11 @@ is now a relationship between two sibling crates, not two separate repos:
   operator-managed config file — Traefik's file provider, homepage — is edited
   in place here.
 
+The rsync is **additive**: it adds and updates files and never passes
+`--delete`. A node's project directory holds runtime state git does not track
+(databases, uploads, generated files), so removing a file from the source tree
+does not remove it from the node; stale files are pruned by hand.
+
 File changes flow through `hlctrl-deploy`; image-refresh, lifecycle,
 observation, and changelog flow through the MCP/CLI. They share the
 `deployer` identity (§3.2) and coordinate via a lock mutex both sides acquire
