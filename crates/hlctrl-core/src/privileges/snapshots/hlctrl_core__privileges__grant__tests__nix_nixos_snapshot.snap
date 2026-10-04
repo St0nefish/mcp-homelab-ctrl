@@ -32,7 +32,7 @@ expression: "render(GrantFormat::Nix, Platform::Nixos, &deployer())"
       { command = "/run/current-system/sw/bin/chmod *"; options = [ "NOPASSWD" ]; }
       # CHOWN: set owner/group on created datasets, subvolumes, directories, files and the deploy lock
       { command = "/run/current-system/sw/bin/chown *"; options = [ "NOPASSWD" ]; }
-      # GREP: lock watchdog: confirm the lock still carries its holder's nonce before reclaiming
+      # GREP: lock watchdog nonce check; read every NFSv4 client's info and states under /proc/fs/nfsd/clients for the dataset-destroy preflight
       { command = "/run/current-system/sw/bin/grep *"; options = [ "NOPASSWD" ]; }
       # INSTALL: create a new file private (mode 600) before writing it; write the lock's meta.json
       { command = "/run/current-system/sw/bin/install *"; options = [ "NOPASSWD" ]; }
@@ -46,9 +46,9 @@ expression: "render(GrantFormat::Nix, Platform::Nixos, &deployer())"
       { command = "/run/current-system/sw/bin/rmdir *"; options = [ "NOPASSWD" ]; }
       # RSYNC: receive a pushed tree whose files are chowned to a configured owner/group
       { command = "/run/current-system/sw/bin/rsync *"; options = [ "NOPASSWD" ]; }
-      # STAT: read the deploy lock directory's mtime for the lock-held message
+      # STAT: read the deploy lock directory's mtime; read mount-namespace ids and cwd/root/exe devices for the dataset-destroy holder scan
       { command = "/run/current-system/sw/bin/stat *"; options = [ "NOPASSWD" ]; }
-      # TEE: in-place file writes (inode, owner, mode and ACLs kept); the lock's expires file
+      # TEE: in-place file writes (inode, owner, mode and ACLs kept); the lock's expires file; expire a named NFSv4 client via its ctl file; release nfsd state on a filesystem via unlock_filesystem
       { command = "/run/current-system/sw/bin/tee *"; options = [ "NOPASSWD" ]; }
       # TEST: probe whether the deploy lock directory / meta.json exists
       { command = "/run/current-system/sw/bin/test *"; options = [ "NOPASSWD" ]; }
@@ -56,14 +56,22 @@ expression: "render(GrantFormat::Nix, Platform::Nixos, &deployer())"
       { command = "/run/current-system/sw/bin/zfs create *"; options = [ "NOPASSWD" ]; }
       # ZFS_DESTROY: destroy deploy snapshots past retention
       { command = "/run/current-system/sw/bin/zfs destroy *@*"; options = [ "NOPASSWD" ]; }
+      # ZFS_DESTROY_RECURSIVE: dataset destroy: zfs destroy -r of a dataset and its descendants, and its -nv dry run
+      { command = "/run/current-system/sw/bin/zfs destroy -r *"; options = [ "NOPASSWD" ]; }
       # ZFS_GET: verify a dataset's mountpoint and properties
       { command = "/run/current-system/sw/bin/zfs get *"; options = [ "NOPASSWD" ]; }
       # ZFS_LIST: dataset existence checks and snapshot enumeration for rollback and retention
       { command = "/run/current-system/sw/bin/zfs list *"; options = [ "NOPASSWD" ]; }
+      # ZFS_RELEASE: dataset destroy: release a snapshot hold the operator explicitly named
+      { command = "/run/current-system/sw/bin/zfs release *@*"; options = [ "NOPASSWD" ]; }
       # ZFS_ROLLBACK: roll a dataset back to a deploy snapshot
       { command = "/run/current-system/sw/bin/zfs rollback *@*"; options = [ "NOPASSWD" ]; }
       # ZFS_SNAPSHOT: deploy and pre-operation snapshots
       { command = "/run/current-system/sw/bin/zfs snapshot *@*"; options = [ "NOPASSWD" ]; }
+      # ZFS_UNMOUNT: dataset destroy: unmount the dataset and its mounted descendants before zfs destroy -r
+      { command = "/run/current-system/sw/bin/zfs unmount *"; options = [ "NOPASSWD" ]; }
+      # ZFS_UNSHARE: dataset destroy: unshare a dataset's NFS export before expiring its clients
+      { command = "/run/current-system/sw/bin/zfs unshare *"; options = [ "NOPASSWD" ]; }
     ];
   }
 ]

@@ -8,6 +8,7 @@
 //! appropriate `hlctrl-core` function.
 
 mod compose_ops;
+mod dataset_destroy;
 
 use std::io::IsTerminal;
 use std::process;
@@ -41,7 +42,7 @@ use hlctrl_core::privileges::{
     GrantCounts, GrantFormat, GrantStatus, GrantUser, NodeGrantReport, Platform, privileges_json,
     verify_nodes,
 };
-use hlctrl_core::ssh::OpenSshRunner;
+use hlctrl_core::ssh::{OpenSshRunner, SshRunner};
 use hlctrl_core::ssh_pool::SessionPool;
 use hlctrl_tui::{TuiConfig, run_tui};
 
@@ -240,6 +241,49 @@ enum Cmd {
         /// `list_subvolumes` is always direct-children-only).
         #[arg(long, default_value = "1")]
         depth: u32,
+    },
+
+    /// Destroy a ZFS dataset with its snapshots and descendants
+    /// (`zfs destroy -r`). IRREVERSIBLE.
+    ///
+    /// Always runs the preflight first (hierarchy, holds, mounts, NFSv4 state,
+    /// the `zfs destroy -r -nv` dry run) and prints it. `--dry-run` stops
+    /// there, exiting 1 if anything would block the destroy. Otherwise the
+    /// dataset name must be retyped to confirm, unless `--yes`.
+    ///
+    /// A remediation flag applies to everything the preflight lists of that
+    /// kind; the destroy re-checks each against a fresh preflight and refuses
+    /// anything the node no longer reports.
+    DatasetDestroy {
+        /// Dataset to destroy, e.g. `tank/app`. Wildcards are rejected.
+        dataset: String,
+        /// Node hosting the dataset [default: the one node hosting its pool].
+        #[arg(long)]
+        node: Option<String>,
+        /// Print the preflight and stop; destroy nothing.
+        #[arg(long)]
+        dry_run: bool,
+        /// Skip the typed-name confirmation.
+        #[arg(long, short = 'y')]
+        yes: bool,
+        /// Expire every NFSv4 client the preflight lists as holding state on
+        /// the dataset. Drops ALL of each client's state on the server, not
+        /// only the part on this dataset. Also unshares the hierarchy's NFS
+        /// exports first (as `--unshare-nfs`); nfsd's per-filesystem
+        /// `unlock_filesystem` is then tried; only a client still holding
+        /// state after it is expired.
+        #[arg(long)]
+        expire_nfs: bool,
+        /// Release every user hold the preflight lists.
+        #[arg(long)]
+        release_holds: bool,
+        /// `zfs unshare` every NFS-shared dataset in the hierarchy first
+        /// (`sharenfs` is not changed), then release NFS state with nfsd's
+        /// per-filesystem `unlock_filesystem`. Without `--expire-nfs`, a
+        /// client still holding state after that stops the destroy before
+        /// anything is unmounted.
+        #[arg(long)]
+        unshare_nfs: bool,
     },
 
     /// Print the sudo grant every elevated command needs, or (`--check`) ask
@@ -559,6 +603,40 @@ async fn main() -> Result<()> {
             )
             .await?;
             emit(out, &result);
+        }
+
+        Cmd::DatasetDestroy {
+            dataset,
+            node,
+            dry_run,
+            yes,
+            expire_nfs,
+            release_holds,
+            unshare_nfs,
+        } => {
+            let runner: Arc<dyn SshRunner> =
+                Arc::new(OpenSshRunner::new(SessionPool::new(cfg.ssh_opts())));
+            let clear = dataset_destroy::run(
+                &inv,
+                &cfg,
+                runner,
+                dataset_destroy::Request {
+                    dataset: &dataset,
+                    node: node.as_deref(),
+                    dry_run,
+                    yes,
+                    remediations: dataset_destroy::Remediations {
+                        release_holds,
+                        unshare_nfs,
+                        expire_nfs,
+                    },
+                    json: matches!(out, OutputFormat::Json),
+                },
+            )
+            .await?;
+            if !clear {
+                process::exit(1);
+            }
         }
 
         Cmd::Privileges { node, .. } => {
@@ -1470,6 +1548,52 @@ fn human_bytes(n: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dataset_destroy_parses_its_flags() {
+        let cli = Cli::try_parse_from([
+            "hlctrl",
+            "dataset-destroy",
+            "tank/app",
+            "--node",
+            "charlie",
+            "--dry-run",
+            "--expire-nfs",
+            "--release-holds",
+            "--unshare-nfs",
+            "--yes",
+        ])
+        .expect("parses");
+        match cli.command {
+            Cmd::DatasetDestroy {
+                dataset,
+                node,
+                dry_run,
+                yes,
+                expire_nfs,
+                release_holds,
+                unshare_nfs,
+            } => {
+                assert_eq!(dataset, "tank/app");
+                assert_eq!(node.as_deref(), Some("charlie"));
+                assert!(dry_run && yes && expire_nfs && release_holds && unshare_nfs);
+            }
+            other => panic!("wrong command: {other:?}"),
+        }
+        // Nothing destructive is on unless asked for.
+        let cli = Cli::try_parse_from(["hlctrl", "dataset-destroy", "tank/app"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Cmd::DatasetDestroy {
+                dry_run: false,
+                yes: false,
+                expire_nfs: false,
+                release_holds: false,
+                unshare_nfs: false,
+                ..
+            }
+        ));
+    }
 
     // parse_line_range — zero start is rejected
     // Regression guard: removing the `a == 0` check would make this pass (Ok)

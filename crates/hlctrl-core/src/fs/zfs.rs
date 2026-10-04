@@ -90,9 +90,70 @@ crate::elevated!(
 
 crate::elevated!(
     /// `zfs destroy`: reap snapshots past retention.
-    pub ZFS_DESTROY,
+    ///
+    /// Private to this module, whose one use is the retention reaper: its
+    /// prefix is a word-prefix of [`ZFS_DESTROY_RECURSIVE`]'s, so
+    /// `ZFS_DESTROY.cmd()` with a pushed `-r` would render exactly as the
+    /// recursive pattern and no check on the rendered text could tell. No
+    /// other module can name it to try. A pushed `-R` or any other flag is
+    /// refused by [`check_registered`](crate::privileges::check_registered):
+    /// the pattern has no `Flags` hole. Those two are the guard; the grant is
+    /// not. `zfs destroy *@*` scopes the verb and the operand shape, not
+    /// flags, so it also admits `zfs destroy -R pool/a@x`, which destroys the
+    /// snapshot's dependent clones.
+    ZFS_DESTROY,
     "destroy deploy snapshots past retention",
     Zfs ["destroy"] [Snapshot],
+    scope Zfs
+);
+
+crate::elevated!(
+    /// `zfs destroy -r`: destroy a dataset with its descendants and their
+    /// snapshots, and the same command's `-nv` dry run.
+    ///
+    /// `-r` is a fixed word of the pattern rather than a flag a call site
+    /// chooses, so the grant (`zfs destroy -r *`) is distinct from
+    /// [`ZFS_DESTROY`]'s `zfs destroy *@*`, and the recursive form exists
+    /// only where this pattern is used: `crate::fs::destroy`. Neither grant
+    /// constrains flags (sudo globs the joined argument string, so `*` admits
+    /// `-R pool/a` too). The `Flags` hole admits only `-nv`, the dry run:
+    /// [`check_registered`](crate::privileges::check_registered) refuses any
+    /// other flag word, so `-R` (dependent clones outside the hierarchy) or
+    /// `-f` cannot be added at a call site without a reviewed change here.
+    pub ZFS_DESTROY_RECURSIVE,
+    "dataset destroy: zfs destroy -r of a dataset and its descendants, and its -nv dry run",
+    Zfs ["destroy", "-r"] [Flags, Dataset],
+    flags ["-nv"],
+    scope Zfs
+);
+
+crate::elevated!(
+    /// `zfs unmount`: unmount a dataset as its own step before it is
+    /// destroyed, so a busy dataset aborts the destroy before any snapshot is
+    /// lost.
+    pub ZFS_UNMOUNT,
+    "dataset destroy: unmount the dataset and its mounted descendants before zfs destroy -r",
+    Zfs ["unmount"] [Dataset],
+    scope Zfs
+);
+
+crate::elevated!(
+    /// `zfs release`: release a snapshot hold the operator named for a
+    /// dataset destroy.
+    pub ZFS_RELEASE,
+    "dataset destroy: release a snapshot hold the operator explicitly named",
+    Zfs ["release"] [Tag, Snapshot],
+    scope Zfs
+);
+
+crate::elevated!(
+    /// `zfs unshare`: withdraw a dataset's NFS export before its NFS clients
+    /// are expired, so they cannot re-acquire state before the unmount. The
+    /// `sharenfs` property is left as it is: the destroy removes it, and a
+    /// failed run is restored with `zfs share`.
+    pub ZFS_UNSHARE,
+    "dataset destroy: unshare a dataset's NFS export before expiring its clients",
+    Zfs ["unshare"] [Dataset],
     scope Zfs
 );
 
@@ -180,11 +241,11 @@ impl ZfsManager {
         &self.guard
     }
 
-    fn emit_info(&self, message: &str) {
+    pub(crate) fn emit_info(&self, message: &str) {
         observer::emit_info(self.observer.as_ref(), message);
     }
 
-    fn emit_step(&self, message: &str) {
+    pub(crate) fn emit_step(&self, message: &str) {
         observer::emit_step(self.observer.as_ref(), message);
     }
 

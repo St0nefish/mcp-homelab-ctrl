@@ -25,12 +25,22 @@
 //!   beyond the original deploy-scoped surface.
 //! - `resolve` — turns specs/identifiers into concrete backend targets.
 //! - `report` — read-only reporting shapes (CLI/MCP-facing).
+//! - `destroy` — dataset destroy: the read-only preflight (blockers, holds,
+//!   clones, dry run, NFS and mount-namespace holders) and the destroy flow
+//!   that re-verifies it, unmounts as its own step, then `zfs destroy -r`.
+//! - `mountinfo` — `/proc/<pid>/mountinfo` parsing and dataset device ids.
+//! - `nfsd` — NFSv4 client state from `/proc/fs/nfsd/clients`.
+//! - `holders` — mount-namespace / container holder scan.
 
 pub mod btrfs;
 pub mod btrfs_extras;
+pub mod destroy;
 pub mod error;
 pub mod guard;
+pub mod holders;
 pub mod model;
+pub mod mountinfo;
+pub mod nfsd;
 pub mod observer;
 pub mod path;
 pub mod preop;

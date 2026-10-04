@@ -36,7 +36,7 @@ deployer ALL=(root) NOPASSWD: /run/current-system/sw/bin/chmod *
 # CHOWN: set owner/group on created datasets, subvolumes, directories, files and the deploy lock
 deployer ALL=(root) NOPASSWD: /run/current-system/sw/bin/chown *
 
-# GREP: lock watchdog: confirm the lock still carries its holder's nonce before reclaiming
+# GREP: lock watchdog nonce check; read every NFSv4 client's info and states under /proc/fs/nfsd/clients for the dataset-destroy preflight
 deployer ALL=(root) NOPASSWD: /run/current-system/sw/bin/grep *
 
 # INSTALL: create a new file private (mode 600) before writing it; write the lock's meta.json
@@ -57,10 +57,10 @@ deployer ALL=(root) NOPASSWD: /run/current-system/sw/bin/rmdir *
 # RSYNC: receive a pushed tree whose files are chowned to a configured owner/group
 deployer ALL=(root) NOPASSWD: /run/current-system/sw/bin/rsync *
 
-# STAT: read the deploy lock directory's mtime for the lock-held message
+# STAT: read the deploy lock directory's mtime; read mount-namespace ids and cwd/root/exe devices for the dataset-destroy holder scan
 deployer ALL=(root) NOPASSWD: /run/current-system/sw/bin/stat *
 
-# TEE: in-place file writes (inode, owner, mode and ACLs kept); the lock's expires file
+# TEE: in-place file writes (inode, owner, mode and ACLs kept); the lock's expires file; expire a named NFSv4 client via its ctl file; release nfsd state on a filesystem via unlock_filesystem
 deployer ALL=(root) NOPASSWD: /run/current-system/sw/bin/tee *
 
 # TEST: probe whether the deploy lock directory / meta.json exists
@@ -72,14 +72,26 @@ deployer ALL=(root) NOPASSWD: /run/current-system/sw/bin/zfs create *
 # ZFS_DESTROY: destroy deploy snapshots past retention
 deployer ALL=(root) NOPASSWD: /run/current-system/sw/bin/zfs destroy *@*
 
+# ZFS_DESTROY_RECURSIVE: dataset destroy: zfs destroy -r of a dataset and its descendants, and its -nv dry run
+deployer ALL=(root) NOPASSWD: /run/current-system/sw/bin/zfs destroy -r *
+
 # ZFS_GET: verify a dataset's mountpoint and properties
 deployer ALL=(root) NOPASSWD: /run/current-system/sw/bin/zfs get *
 
 # ZFS_LIST: dataset existence checks and snapshot enumeration for rollback and retention
 deployer ALL=(root) NOPASSWD: /run/current-system/sw/bin/zfs list *
 
+# ZFS_RELEASE: dataset destroy: release a snapshot hold the operator explicitly named
+deployer ALL=(root) NOPASSWD: /run/current-system/sw/bin/zfs release *@*
+
 # ZFS_ROLLBACK: roll a dataset back to a deploy snapshot
 deployer ALL=(root) NOPASSWD: /run/current-system/sw/bin/zfs rollback *@*
 
 # ZFS_SNAPSHOT: deploy and pre-operation snapshots
 deployer ALL=(root) NOPASSWD: /run/current-system/sw/bin/zfs snapshot *@*
+
+# ZFS_UNMOUNT: dataset destroy: unmount the dataset and its mounted descendants before zfs destroy -r
+deployer ALL=(root) NOPASSWD: /run/current-system/sw/bin/zfs unmount *
+
+# ZFS_UNSHARE: dataset destroy: unshare a dataset's NFS export before expiring its clients
+deployer ALL=(root) NOPASSWD: /run/current-system/sw/bin/zfs unshare *

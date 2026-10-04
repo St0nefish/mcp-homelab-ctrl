@@ -49,7 +49,7 @@ Done as part of this rework. Everything that carries the current name:
 |---|---|---|
 | `hl which`, `hl status`, `bin/hl-discovery.sh` | homelab-ctrl — done | `homelab_which`, `homelab_status`, `homelab_nodes` |
 | `hl changelog`, `bin/hl-changelog.sh`, `.tools/mdlint.sh`, `.hooks/pre-commit` | homelab-ctrl — done | `homelab_changelog_*`; the `changes/` directory stays |
-| `hl dataset-destroy`, `bin/hl-dataset.sh` | homelab-ctrl | Irreversible operation under the approval gate; holder scan per `filesystem-privileges.md` §3 |
+| `hl dataset-destroy`, `bin/hl-dataset.sh` | homelab-ctrl — done | `homelab_dataset_destroy_preflight` / `homelab_dataset_destroy` and `hlctrl dataset-destroy`; irreversible operation under the approval gate; holder scan per `filesystem-privileges.md` §3 |
 | `bin/hl-secret.sh`, `~/.config/homelab-admin/<svc>.env` caches | secrets-agent | Service bundles in `registry.toml`; the daemon's cache replaces the on-disk files |
 | `bin/hlctl-mcp-headers.sh` | replaced by OAuth | `mcp-oauth-design.md` |
 | `bin/ak-mcp-provider.sh`, `ak-mcp-verify.sh`, `ak-mcp-auth-flow.sh` | homelab-ctrl | Authentik provisioning |

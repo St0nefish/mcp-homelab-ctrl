@@ -53,6 +53,9 @@
 //! - `file.{list,read,edit,write,attrs,externalize_secret,set_secret}` — the
 //!   `homelab_file_*` tools.
 //! - `secret.{list,set}` — the `homelab_secret_*` tools.
+//! - `dataset.destroy` — `homelab_dataset_destroy`; `nfs.expire` — the same
+//!   call when `expire_nfs_clients` is non-empty. Neither has a project, so
+//!   only the global `ops` overrides apply.
 //! - `changelog.add` — `homelab_changelog_add`. (`changelog.list`/`.show` are
 //!   read-only and untracked here; they fall back to the global default,
 //!   which matches their current unauthenticated behaviour.)
@@ -96,6 +99,8 @@
 //! | `file.externalize_secret` | `false`  |
 //! | `file.set_secret` | `false`          |
 //! | `secret.set`     | `false`           |
+//! | `dataset.destroy` | `false`          |
+//! | `nfs.expire`     | `false`           |
 //! | *(everything else)* | `false`        |
 //!
 //! `changelog.add`'s `require_reason` is `false` here because its `reason`
@@ -214,6 +219,8 @@ const BUILTIN_OPS: &[(&str, bool)] = &[
     ("file.externalize_secret", false),
     ("file.set_secret", false),
     ("secret.set", false),
+    ("dataset.destroy", false),
+    ("nfs.expire", false),
 ];
 
 fn builtin_ops() -> HashMap<String, OpOverride> {
@@ -392,6 +399,8 @@ mod tests {
         assert!(!cfg.for_op("file.edit", None).require_reason);
         assert!(!cfg.for_op("file.write", None).require_reason);
         assert!(!cfg.for_op("secret.set", None).require_reason);
+        assert!(!cfg.for_op("dataset.destroy", None).require_reason);
+        assert!(!cfg.for_op("nfs.expire", None).require_reason);
     }
 
     /// A global per-op override in the config file applies — including to a

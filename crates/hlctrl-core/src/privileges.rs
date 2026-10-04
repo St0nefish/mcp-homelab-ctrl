@@ -39,11 +39,26 @@
 //!
 //! A pattern is one sudoers grant: a [`Program`] plus the fixed subcommand
 //! words that follow it (`zfs snapshot`, `btrfs subvolume delete`, `chown`).
-//! `sudo` cannot constrain flags, so a pattern does not try to: flags and
-//! values are [`HoleKind`]s the caller fills with [`RemoteCmd::push_literal`]
-//! (fixed flags) and [`RemoteCmd::arg`] / [`RemoteCmd::operand`] (values). The
-//! holes describe the remainder of the command for the reader and for the
-//! grant generator; they are not emitted by [`ElevatedPattern::cmd`].
+//! Flags and values are [`HoleKind`]s the caller fills with
+//! [`RemoteCmd::push_literal`] (fixed flags) and [`RemoteCmd::arg`] /
+//! [`RemoteCmd::operand`] (values). The holes describe the remainder of the
+//! command for the reader and for the grant generator; they are not emitted by
+//! [`ElevatedPattern::cmd`].
+//!
+//! The sudoers grant scopes the program, the fixed words and (for a snapshot
+//! hole) the operand shape, never the flags: sudo matches its glob against
+//! the arguments joined into one string, so `zfs destroy *@*` also admits
+//! `zfs destroy -R pool/a@x`. Flags are constrained on this side instead. A
+//! pattern declares which flag words it admits ([`FlagWords`]): none without
+//! a `Flags` hole, only the listed ones for `flags [...]`, any otherwise
+//! ([`ElevatedPattern::allowed_flags`]). [`check_registered`] attributes each
+//! `sudo` invocation to the **longest** registered prefix it starts with and
+//! refuses a flag word that pattern does not admit, and
+//! [`MockSshRunner`](crate::ssh::MockSshRunner) runs that check on every
+//! command it records, so a test driving a call site that adds an undeclared
+//! flag fails. Where a shorter pattern plus a pushed word renders as a longer
+//! one, the shorter pattern is kept private to its module (see
+//! `PREFIX_OVERLAP_EXEMPTIONS` in the tests).
 //!
 //! A pattern with holes has at least one value hole: its rule ends in a glob,
 //! and sudo's glob does not match an empty argument list. A command the
@@ -162,6 +177,37 @@ pub enum HoleKind {
     Needle,
     /// The `rsync --server …` argument vector the local rsync sends.
     RsyncServer,
+    /// A ZFS user-hold tag (`zfs release <tag> <snapshot>`).
+    Tag,
+}
+
+/// Which flag words may fill a pattern's [`HoleKind::Flags`] hole, as
+/// [`check_registered`] enforces on every command a
+/// [`MockSshRunner`](crate::ssh::MockSshRunner) records. The grant cannot
+/// constrain flags; this is what keeps a call site from adding one the
+/// pattern was not declared for.
+#[derive(Debug, Clone, Copy)]
+pub enum FlagWords {
+    /// Any flags (the default). A pattern without a `Flags` hole admits none
+    /// regardless.
+    Any,
+    /// Only these exact words, each optional. Declared with
+    /// `flags [...]` in [`elevated!`](crate::elevated).
+    Only(&'static [Frag]),
+}
+
+impl FlagWords {
+    /// What [`elevated!`](crate::elevated) declares: [`FlagWords::Any`] for no
+    /// `flags [...]` list (the macro admits no empty one), otherwise
+    /// [`FlagWords::Only`] those words.
+    #[doc(hidden)]
+    pub const fn declared(words: &'static [Frag]) -> Self {
+        if words.is_empty() {
+            FlagWords::Any
+        } else {
+            FlagWords::Only(words)
+        }
+    }
 }
 
 impl HoleKind {
@@ -177,6 +223,7 @@ impl HoleKind {
             HoleKind::Mode => "mode",
             HoleKind::Needle => "needle",
             HoleKind::RsyncServer => "rsync-server-args",
+            HoleKind::Tag => "tag",
         }
     }
 
@@ -198,6 +245,7 @@ impl HoleKind {
             HoleKind::Mode => Some("0600"),
             HoleKind::Needle => Some("hlctrl-privilege-probe"),
             HoleKind::RsyncServer => Some("--server"),
+            HoleKind::Tag => Some("hlctrl-probe"),
         }
     }
 
@@ -269,6 +317,8 @@ pub struct ElevatedPattern {
     pub fixed: &'static [Frag],
     /// What the caller appends after the fixed words, in order.
     pub holes: &'static [HoleKind],
+    /// The flag words the `Flags` hole admits.
+    pub flags: FlagWords,
     /// Which nodes need this pattern.
     pub scope: Scope,
     /// `module_path!()` of the declaration.
@@ -298,6 +348,28 @@ impl ElevatedPattern {
             .join(" ")
     }
 
+    /// The flag words a command of this pattern may carry before its `--`,
+    /// or `None` when any are admitted.
+    ///
+    /// - A `Flags` hole declared [`FlagWords::Any`], or an
+    ///   [`HoleKind::RsyncServer`] hole (whose value is itself `--server …`):
+    ///   unconstrained.
+    /// - A `Flags` hole declared [`FlagWords::Only`]: exactly those words.
+    /// - No `Flags` hole: none. The snapshot `zfs destroy` pattern cannot
+    ///   carry a `-R`, whichever way a call site tries to add one.
+    pub fn allowed_flags(&self) -> Option<&'static [Frag]> {
+        if self.holes.contains(&HoleKind::RsyncServer) {
+            return None;
+        }
+        if !self.holes.contains(&HoleKind::Flags) {
+            return Some(&[]);
+        }
+        match self.flags {
+            FlagWords::Any => None,
+            FlagWords::Only(words) => Some(words),
+        }
+    }
+
     /// The crate that declared this pattern (first `module_path!` segment).
     pub fn crate_name(&self) -> &'static str {
         self.declared_in
@@ -322,8 +394,10 @@ impl ElevatedPattern {
 ///
 /// The first list is the fixed words emitted after the program, each checked
 /// at compile time by [`frag!`](crate::frag); the second is the
-/// [`HoleKind`]s the caller fills, in order. `scope` is the [`Scope`] of
-/// nodes that need the pattern.
+/// [`HoleKind`]s the caller fills, in order. An optional `flags [...]` list
+/// ([`FlagWords::Only`]) restricts the `Flags` hole to those words; without
+/// it the hole admits any. `scope` is the [`Scope`] of nodes that need the
+/// pattern.
 #[macro_export]
 macro_rules! elevated {
     (
@@ -331,6 +405,7 @@ macro_rules! elevated {
         $vis:vis $name:ident,
         $purpose:literal,
         $program:ident [$($fixed:literal),* $(,)?] [$($hole:ident),* $(,)?],
+        $(flags [$($flag:literal),+ $(,)?],)?
         scope $scope:ident
     ) => {
         $(#[$meta])*
@@ -343,6 +418,9 @@ macro_rules! elevated {
                 program: $crate::privileges::Program::$program,
                 fixed: &[$($crate::frag!($fixed)),*],
                 holes: &[$($crate::privileges::HoleKind::$hole),*],
+                flags: $crate::privileges::FlagWords::declared(
+                    &[$($($crate::frag!($flag)),+)?],
+                ),
                 scope: $crate::privileges::Scope::$scope,
                 declared_in: module_path!(),
             };
@@ -415,7 +493,7 @@ crate::elevated!(
 crate::elevated!(
     /// Write stdin to a file, truncating it in place.
     pub TEE,
-    "in-place file writes (inode, owner, mode and ACLs kept); the lock's expires file",
+    "in-place file writes (inode, owner, mode and ACLs kept); the lock's expires file; expire a named NFSv4 client via its ctl file; release nfsd state on a filesystem via unlock_filesystem",
     Tee [] [Flags, Path],
     scope Any
 );
@@ -447,7 +525,7 @@ crate::elevated!(
 crate::elevated!(
     /// Stat a path.
     pub STAT,
-    "read the deploy lock directory's mtime for the lock-held message",
+    "read the deploy lock directory's mtime; read mount-namespace ids and cwd/root/exe devices for the dataset-destroy holder scan",
     Stat [] [Flags, Path],
     scope Any
 );
@@ -455,7 +533,7 @@ crate::elevated!(
 crate::elevated!(
     /// Search a file for a fixed string.
     pub GREP,
-    "lock watchdog: confirm the lock still carries its holder's nonce before reclaiming",
+    "lock watchdog nonce check; read every NFSv4 client's info and states under /proc/fs/nfsd/clients for the dataset-destroy preflight",
     Grep [] [Flags, Needle, Path],
     scope Any
 );
@@ -602,6 +680,28 @@ pub(crate) fn elevation_invocation(text: &str, from: usize) -> Option<std::ops::
 /// A grant probe ([`verify::probe_cmd`], `sudo -n -l <pattern> …`) is
 /// accepted when the command it lists is a registered pattern.
 ///
+/// The invocation is attributed to the **longest** registered prefix it
+/// starts with, so `zfs destroy -r …` is `ZFS_DESTROY_RECURSIVE`'s and
+/// `zfs destroy …` is `ZFS_DESTROY`'s. Its flag words — every argument
+/// before a `--` that starts with `-` — must then be ones that pattern admits
+/// ([`ElevatedPattern::allowed_flags`]): none for a pattern without a `Flags`
+/// hole, only the declared ones for a [`FlagWords::Only`] hole.
+///
+/// The arguments are read by [`simple_command_words`], which models quoting
+/// and redirections (`2>&1`, `>|file`, `&>file`, `<&-`: neither the operator
+/// nor its target is an argument) and a double-quoted `$name` / `$(…)`,
+/// which is one word; such a word in flag position counts as a flag word,
+/// since it may expand to one. An invocation whose arguments contain an
+/// expansion it does not model — an unquoted `$`, `{`, `` ` ``, glob
+/// character or line continuation, or a quoted `"$@"`-like one — is refused,
+/// whatever its pattern: the shell could turn it into a flag word the text
+/// does not show.
+///
+/// Text cannot tell a pattern from a shorter one with the longer one's extra
+/// fixed word pushed on (`ZFS_DESTROY` + `-r` renders as
+/// `ZFS_DESTROY_RECURSIVE`); that pairing is closed by visibility instead —
+/// see the `registered_prefixes_do_not_overlap` test.
+///
 /// Returns the offending remainder (what follows `sudo `) on failure.
 pub fn check_registered(command: &str) -> std::result::Result<(), String> {
     let mut from = 0;
@@ -609,17 +709,181 @@ pub fn check_registered(command: &str) -> std::result::Result<(), String> {
         from = word.end;
         let rest = command[word.end..].trim_start_matches(' ');
         let invoked = rest.strip_prefix(verify::PROBE_FLAGS).unwrap_or(rest);
-        let matched = ELEVATED_PATTERNS.iter().any(|p| {
-            let prefix = p.prefix();
-            invoked.strip_prefix(prefix.as_str()).is_some_and(|tail| {
-                tail.is_empty() || tail.starts_with(' ') || tail.starts_with(')')
+        let matched = ELEVATED_PATTERNS
+            .iter()
+            .filter_map(|p| {
+                let prefix = p.prefix();
+                let tail = invoked.strip_prefix(prefix.as_str())?;
+                (tail.is_empty() || tail.starts_with(' ') || tail.starts_with(')')).then_some((
+                    p,
+                    prefix.len(),
+                    tail,
+                ))
             })
-        });
-        if !matched {
+            .max_by_key(|(_, len, _)| *len);
+        let Some((pattern, _, tail)) = matched else {
             return Err(rest.to_string());
+        };
+        let Some(words) = simple_command_words(tail) else {
+            return Err(rest.to_string());
+        };
+        if let Some(allowed) = pattern.allowed_flags() {
+            let stray = words
+                .into_iter()
+                .take_while(|w| w != "--")
+                // A word starting with a quoted expansion may expand to a flag.
+                .any(|w| w.starts_with(['-', '$']) && !allowed.iter().any(|f| f.as_str() == w));
+            if stray {
+                return Err(rest.to_string());
+            }
         }
     }
     Ok(())
+}
+
+/// The arguments of the simple command at the start of `text`, quotes
+/// removed: words split on unquoted blanks, ending at an unquoted `;`, `|`,
+/// `&`, `&&`, `||`, `)` or newline. Understands `'…'`, `"…"` (with `\`
+/// escapes) and a bare `\`, which is what [`RemoteCmd`]'s quoting emits.
+///
+/// Redirections are not arguments: an unquoted `<` or `>` (with an optional
+/// all-digit fd word glued before it) opens one — `>`, `>>`, `>|`, `>&`,
+/// `<`, `<<`, `<<-`, `<<<`, `<&`, `<>`, and bash's `&>` / `&>>` — and the
+/// next word is its target (`2>&1`, `> /dev/null`, `<&-`); both are dropped.
+///
+/// A double-quoted `$name`, `${name}` or `$(…)` expands to exactly one word,
+/// so it is kept as written (`"$(id -un)"` is the word `$(id -un)`); the
+/// caller treats a word starting with `$` as one that may expand to a flag.
+///
+/// `None` when the command uses an expansion this does not model, so a
+/// caller fails closed rather than trusting words the shell would change:
+/// an unquoted `$`, `` ` ``, `{` (bash brace expansion), `*`, `?` or `[`
+/// (globs); inside double quotes a `` ` ``, `$@` or another special
+/// parameter, a `${…}` that is more than a name, or a `$(…)` that nests
+/// quotes or expansions; or a `\`-newline line continuation.
+fn simple_command_words(text: &str) -> Option<Vec<String>> {
+    /// End the word being read: keep it, or drop it as a redirection target.
+    fn end_word(word: &mut Option<String>, words: &mut Vec<String>, target: &mut bool) {
+        if let Some(w) = word.take() {
+            if std::mem::take(target) {
+                return;
+            }
+            words.push(w);
+        }
+    }
+
+    let mut words = Vec::new();
+    let mut word: Option<String> = None;
+    // A redirection operator was read; the next word is its target.
+    let mut target = false;
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            ' ' | '\t' => end_word(&mut word, &mut words, &mut target),
+            ';' | '|' | ')' | '\n' => break,
+            // bash `&>file` / `&>>file`; anything else is `&` or `&&`.
+            '&' if chars.peek() == Some(&'>') => {
+                chars.next();
+                end_word(&mut word, &mut words, &mut target);
+                chars.next_if_eq(&'>');
+                target = true;
+            }
+            '&' => break,
+            '<' | '>' => {
+                // An all-digit word glued to the operator is its fd number.
+                if word
+                    .as_deref()
+                    .is_some_and(|w| !w.is_empty() && w.bytes().all(|b| b.is_ascii_digit()))
+                {
+                    word = None;
+                }
+                end_word(&mut word, &mut words, &mut target);
+                let second = match c {
+                    '>' => chars.next_if(|n| matches!(n, '>' | '&' | '|')),
+                    _ => chars.next_if(|n| matches!(n, '<' | '&' | '>')),
+                };
+                if second == Some('<') {
+                    chars.next_if(|n| matches!(n, '-' | '<'));
+                }
+                target = true;
+            }
+            '$' | '`' | '{' | '*' | '?' | '[' => return None,
+            '\'' => {
+                let w = word.get_or_insert_with(String::new);
+                w.extend(chars.by_ref().take_while(|c| *c != '\''));
+            }
+            '"' => {
+                let w = word.get_or_insert_with(String::new);
+                while let Some(c) = chars.next() {
+                    match c {
+                        '"' => break,
+                        // A quoted expansion is one word, kept as written.
+                        '$' => {
+                            w.push('$');
+                            match chars.next_if(|n| matches!(n, '(' | '{')) {
+                                // `${name}` only: `${@}` is several words,
+                                // `${x:-…}` a nested word.
+                                Some('{') => {
+                                    w.push('{');
+                                    loop {
+                                        match chars.next()? {
+                                            '}' => break,
+                                            n if n.is_ascii_alphanumeric() || n == '_' => w.push(n),
+                                            _ => return None,
+                                        }
+                                    }
+                                    w.push('}');
+                                }
+                                // `$(…)` / `$((…))`, refused if it nests
+                                // quoting or another expansion.
+                                Some(open) => {
+                                    w.push(open);
+                                    let mut depth = 1;
+                                    while depth > 0 {
+                                        let n = chars.next()?;
+                                        if matches!(n, '"' | '\'' | '`' | '\\' | '$') {
+                                            return None;
+                                        }
+                                        depth += usize::from(n == '(');
+                                        depth -= usize::from(n == ')');
+                                        w.push(n);
+                                    }
+                                }
+                                // `$name`; `"$@"` and `"$*"` are several
+                                // words, the other specials are not needed.
+                                None => {
+                                    if !chars
+                                        .peek()
+                                        .is_some_and(|n| n.is_ascii_alphabetic() || *n == '_')
+                                    {
+                                        return None;
+                                    }
+                                    while let Some(n) =
+                                        chars.next_if(|n| n.is_ascii_alphanumeric() || *n == '_')
+                                    {
+                                        w.push(n);
+                                    }
+                                }
+                            }
+                        }
+                        '`' => return None,
+                        '\\' => match chars.next() {
+                            Some('\n') => return None,
+                            next => w.extend(next),
+                        },
+                        c => w.push(c),
+                    }
+                }
+            }
+            '\\' => match chars.next() {
+                Some('\n') => return None,
+                next => word.get_or_insert_with(String::new).extend(next),
+            },
+            c => word.get_or_insert_with(String::new).push(c),
+        }
+    }
+    end_word(&mut word, &mut words, &mut target);
+    Some(words)
 }
 
 /// Panic unless every `sudo` invocation in `command` matches a registered
@@ -683,6 +947,350 @@ mod tests {
                 p.prefix()
             );
         }
+    }
+
+    /// Pairs `(shorter, longer, why)` where `shorter`'s prefix is a
+    /// word-prefix of `longer`'s. [`check_registered`] attributes a command to
+    /// the longest prefix, so it can refuse a flag `shorter` was not declared
+    /// with — but `shorter` plus `longer`'s extra fixed word renders exactly
+    /// as `longer`, and no text check can tell them apart. Each pair needs a
+    /// structural reason that mis-build cannot be written.
+    const PREFIX_OVERLAP_EXEMPTIONS: &[(&str, &str, &str)] = &[(
+        "ZFS_DESTROY",
+        "ZFS_DESTROY_RECURSIVE",
+        "ZFS_DESTROY is private to crate::fs::zfs (its one use is the retention reaper), so no \
+         other module can push `-r` onto it; and it has no Flags hole, so check_registered \
+         refuses `-R`, `-r` after another word, or any other flag pushed onto it. Its grant \
+         `zfs destroy *@*` does not help: it scopes the verb and the operand shape, not flags, \
+         and admits `zfs destroy -R pool/a@x` (which destroys dependent clones)",
+    )];
+
+    fn registered(id: &str) -> &'static ElevatedPattern {
+        ELEVATED_PATTERNS
+            .iter()
+            .find(|p| p.id == id)
+            .unwrap_or_else(|| panic!("no pattern {id}"))
+    }
+
+    #[test]
+    fn registered_prefixes_do_not_overlap() {
+        let mut overlaps = Vec::new();
+        for short in ELEVATED_PATTERNS.iter() {
+            for long in ELEVATED_PATTERNS.iter() {
+                let (ps, pl) = (short.prefix(), long.prefix());
+                if pl
+                    .strip_prefix(ps.as_str())
+                    .is_some_and(|t| t.starts_with(' '))
+                {
+                    overlaps.push((short.id, long.id));
+                    // The shorter pattern must refuse every flag word, so the
+                    // only mis-build left is the exact longer prefix.
+                    assert_eq!(
+                        short.allowed_flags().map(<[Frag]>::len),
+                        Some(0),
+                        "{} overlaps {} and admits flags",
+                        short.id,
+                        long.id
+                    );
+                }
+            }
+        }
+        overlaps.sort_unstable();
+        let mut exempt: Vec<(&str, &str)> = PREFIX_OVERLAP_EXEMPTIONS
+            .iter()
+            .map(|(s, l, why)| {
+                assert!(!why.is_empty());
+                (*s, *l)
+            })
+            .collect();
+        exempt.sort_unstable();
+        assert_eq!(
+            overlaps, exempt,
+            "a pattern's grant is a word-prefix of another's: make the shorter one unable to \
+             emit the longer one's words, then justify it in PREFIX_OVERLAP_EXEMPTIONS"
+        );
+    }
+
+    #[test]
+    fn declared_flag_lists_belong_to_a_flags_hole() {
+        for p in ELEVATED_PATTERNS.iter() {
+            if let FlagWords::Only(words) = p.flags {
+                assert!(p.holes.contains(&HoleKind::Flags), "{}", p.id);
+                for w in words {
+                    let w = w.as_str();
+                    assert!(
+                        w.starts_with('-') && w != "--" && !w.contains(' '),
+                        "{}: {w:?}",
+                        p.id
+                    );
+                }
+            }
+        }
+        assert!(matches!(
+            registered("ZFS_DESTROY_RECURSIVE").allowed_flags(),
+            Some([nv]) if nv.as_str() == "-nv"
+        ));
+        assert_eq!(
+            registered("ZFS_DESTROY").allowed_flags().map(<[Frag]>::len),
+            Some(0)
+        );
+        assert!(registered("CHOWN").allowed_flags().is_none());
+        assert!(registered("RSYNC").allowed_flags().is_none());
+    }
+
+    /// The mis-builds a flag hole used to admit: a recursive flag on the
+    /// snapshot-only pattern, a wider one on the recursive pattern.
+    #[test]
+    fn check_registered_refuses_undeclared_flags() {
+        use crate::frag;
+        let snap = registered("ZFS_DESTROY");
+        let rec = registered("ZFS_DESTROY_RECURSIVE");
+        let refused = [
+            snap.cmd().push_literal(frag!("-R")).arg("pool/a").unwrap(),
+            snap.cmd()
+                .push_literal(frag!("-f"))
+                .arg("pool/a@x")
+                .unwrap(),
+            snap.cmd().push_literal(frag!("-rR")).arg("pool/a").unwrap(),
+            // A runtime value in flag position, quoted or not.
+            snap.cmd().arg("-R").unwrap().arg("pool/a").unwrap(),
+            snap.cmd().arg("-f").unwrap().arg("pool/a@x").unwrap(),
+            rec.cmd().push_literal(frag!("-R")).arg("pool/a").unwrap(),
+            rec.cmd()
+                .push_literal(frag!("-R --"))
+                .operand("pool/a")
+                .unwrap(),
+            rec.cmd().push_literal(frag!("-nvR")).arg("pool/a").unwrap(),
+            rec.cmd()
+                .push_literal(frag!("-nv -f --"))
+                .operand("pool/a")
+                .unwrap(),
+        ];
+        for cmd in refused {
+            let rendered = cmd.build();
+            assert!(check_registered(&rendered).is_err(), "{rendered}");
+        }
+        for raw in [
+            "sudo zfs destroy '-R' pool/a",
+            "sudo zfs destroy \"-r\" pool/a@x",
+            "sudo zfs destroy pool/a@x -R",
+            "true && sudo zfs destroy -r -R pool/a; true",
+        ] {
+            assert!(check_registered(raw).is_err(), "{raw}");
+        }
+
+        let accepted = [
+            snap.cmd().arg("pool/a@x").unwrap(),
+            rec.cmd()
+                .push_literal(frag!("--"))
+                .operand("pool/a")
+                .unwrap(),
+            rec.cmd()
+                .push_literal(frag!("-nv --"))
+                .operand("pool/a")
+                .unwrap(),
+        ];
+        for cmd in accepted {
+            let rendered = cmd.build();
+            assert_eq!(check_registered(&rendered), Ok(()), "{rendered}");
+        }
+        for raw in [
+            // Flag words of a later command are that command's.
+            "sudo zfs destroy pool/a@x && rm -f /x",
+            "sudo zfs destroy pool/a@x 2>/dev/null || echo -n x",
+            // After `--`, a leading `-` is an operand.
+            "sudo zfs unmount -- pool/a",
+            "sudo -n -l zfs destroy -r pool/hlctrl-probe",
+            "sudo -n -l zfs destroy pool/hlctrl-probe@deploy-probe",
+        ] {
+            assert_eq!(check_registered(raw), Ok(()), "{raw}");
+        }
+
+        // A redirection's `&` or `|` does not hide a flag after it, and an
+        // expansion that could produce one is refused.
+        let refused = [
+            snap.cmd()
+                .push_literal(frag!("2>&1 -R"))
+                .arg("pool/a@x")
+                .unwrap(),
+            snap.cmd()
+                .push_literal(frag!(">|/dev/null -f"))
+                .arg("pool/a@x")
+                .unwrap(),
+            snap.cmd()
+                .push_literal(frag!("&>/dev/null -R"))
+                .arg("pool/a@x")
+                .unwrap(),
+            snap.cmd()
+                .push_literal(frag!("<&- -R"))
+                .arg("pool/a@x")
+                .unwrap(),
+            rec.cmd()
+                .push_literal(frag!("-nv 2>&1 -f --"))
+                .operand("pool/a")
+                .unwrap(),
+            snap.cmd()
+                .push_literal(frag!("$(printf -- -R)"))
+                .arg("pool/a@x")
+                .unwrap(),
+            // A quoted expansion in flag position may be a flag.
+            snap.cmd()
+                .push_literal(frag!("\"$F\""))
+                .arg("pool/a@x")
+                .unwrap(),
+            rec.cmd()
+                .push_literal(frag!("\"$(printf -- -R)\" --"))
+                .operand("pool/a")
+                .unwrap(),
+            snap.cmd()
+                .push_literal(frag!("-{R,}"))
+                .arg("pool/a@x")
+                .unwrap(),
+            snap.cmd()
+                .push_literal(frag!("\\\n-R"))
+                .arg("pool/a@x")
+                .unwrap(),
+            // Not a flag-hole pattern: the expansion is refused regardless.
+            registered("CHOWN")
+                .cmd()
+                .push_literal(frag!("$X"))
+                .arg("root:root")
+                .unwrap(),
+        ];
+        for cmd in refused {
+            let rendered = cmd.build();
+            assert!(check_registered(&rendered).is_err(), "{rendered}");
+        }
+        for raw in [
+            "sudo zfs destroy pool/a@x `echo -R`",
+            "x=`sudo zfs destroy pool/a@x`",
+            "sudo zfs destroy pool/a@*",
+        ] {
+            assert!(check_registered(raw).is_err(), "{raw}");
+        }
+        for raw in [
+            "sudo zfs destroy pool/a@x 2>&1",
+            "sudo zfs destroy pool/a@x 2>&-",
+            "sudo zfs destroy pool/a@x >&2",
+            "sudo zfs destroy pool/a@x > /dev/null 2>&1 </dev/null",
+            "sudo zfs destroy pool/a@x &>/dev/null",
+            "sudo zfs destroy -r -nv -- pool/a 2>&1 | head -1",
+            "printf '%s\\n' 1 | sudo tee '/x/expires.tmp' >/dev/null && sudo mv -f '/a' '/b'",
+            "sudo grep -qF '$nonce' '/x/meta.json' 2>/dev/null; then true; fi",
+            "( D=$(sudo cat '/x' 2>/dev/null || echo 0); [ \"$D\" -le 0 ] )",
+            // A quoted expansion where any flag is admitted, or after `--`.
+            "sudo chown \"$(id -un):$(id -gn)\" '/x'",
+            "sudo zfs destroy -r -- \"$D\"",
+        ] {
+            assert_eq!(check_registered(raw), Ok(()), "{raw}");
+        }
+        // Every grant probe, batched the way a node runs them.
+        let all: Vec<&'static ElevatedPattern> = ELEVATED_PATTERNS.iter().collect();
+        let batch = verify::batch_probe_cmd(&all).unwrap().build();
+        assert_eq!(check_registered(&batch), Ok(()), "{batch}");
+
+        // The one mis-build text cannot catch, which is why ZFS_DESTROY is
+        // private (PREFIX_OVERLAP_EXEMPTIONS).
+        assert_eq!(
+            snap.cmd()
+                .push_literal(frag!("-r"))
+                .arg("pool/a")
+                .unwrap()
+                .build(),
+            rec.cmd().arg("pool/a").unwrap().build()
+        );
+    }
+
+    #[test]
+    fn simple_command_words_unquote_and_stop_at_operators() {
+        let words = |text: &str| simple_command_words(text).expect(text);
+        assert_eq!(
+            words(" -nv 'a b' \"c\\\"d\" e\\ f -- g; -R"),
+            ["-nv", "a b", "c\"d", "e f", "--", "g"]
+        );
+        for text in ["x) -R", "x | -R", "x || -R", "x & -R", "x && -R", "x\n-R"] {
+            assert_eq!(words(text), ["x"], "{text:?}");
+        }
+        assert_eq!(words("'' x"), ["", "x"]);
+        assert!(words("").is_empty());
+        // Quoted expansion characters are data.
+        assert_eq!(
+            words("'$x' '{a,b}' '*' \"{?}\""),
+            ["$x", "{a,b}", "*", "{?}"]
+        );
+    }
+
+    /// A redirection's operator and target are not arguments, and its `&` or
+    /// `|` does not end the command: the words after it are still checked.
+    #[test]
+    fn simple_command_words_skip_redirections() {
+        let words = |text: &str| simple_command_words(text).expect(text);
+        for text in [
+            "x 2>&1 -R",
+            "x >&2 -R",
+            "x 2>&- -R",
+            "x <&0 -R",
+            "x <&- -R",
+            "x &>/dev/null -R",
+            "x &>> /tmp/log -R",
+            "x >|/dev/null -R",
+            "x 2>|/dev/null -R",
+            "x > /dev/null -R",
+            "x >>/tmp/log -R",
+            "x </dev/null -R",
+            "x <>/dev/null -R",
+            "x <<<word -R",
+            "x 2>/dev/null -R",
+            "x 10>/dev/null -R",
+            "x '2'>/dev/null -R",
+        ] {
+            assert_eq!(words(text), ["x", "-R"], "{text:?}");
+        }
+        // Only an all-digit word is an fd number; anything else is an
+        // argument cut short by the operator.
+        assert_eq!(words("x2>/dev/null y"), ["x2", "y"]);
+        assert_eq!(words("x <<-EOF"), ["x"]);
+        assert_eq!(words("x 2>&1)"), ["x"]);
+        assert_eq!(words("x 2>&1; -R"), ["x"]);
+    }
+
+    /// An expansion the splitter does not model is refused outright.
+    #[test]
+    fn simple_command_words_refuse_unmodelled_expansions() {
+        for text in [
+            "x $(printf -- -R)",
+            "x $FLAG",
+            "x ${FLAG}",
+            "x \"`echo -R`\"",
+            "x `echo -R`",
+            "x \"$@\"",
+            "x \"$*\"",
+            "x \"${@}\"",
+            "x \"${F:--R}\"",
+            "x \"$(echo \"-R\")\"",
+            "x \"$(echo $F)\"",
+            "x \"$(echo -R\"",
+            "x -{R,}",
+            "x pool/a@*",
+            "x pool/a@?",
+            "x pool/a@[x]",
+            "x \\\n-R",
+            "x -\\\nR",
+            "x \"a\\\n\"",
+        ] {
+            assert_eq!(simple_command_words(text), None, "{text:?}");
+        }
+        // After the command ends, the shell text is not this command's.
+        assert_eq!(simple_command_words("x; $y"), Some(vec!["x".to_string()]));
+        // A double-quoted expansion is one word, kept as written.
+        assert_eq!(
+            simple_command_words("x \"$(id -un):$(id -gn)\" \"${F}\" \"$F\" \"a$((1 + 2))\""),
+            Some(
+                ["x", "$(id -un):$(id -gn)", "${F}", "$F", "a$((1 + 2))"]
+                    .map(String::from)
+                    .to_vec()
+            )
+        );
     }
 
     #[test]
@@ -791,10 +1399,14 @@ mod tests {
                 "TEST",
                 "ZFS_CREATE",
                 "ZFS_DESTROY",
+                "ZFS_DESTROY_RECURSIVE",
                 "ZFS_GET",
                 "ZFS_LIST",
+                "ZFS_RELEASE",
                 "ZFS_ROLLBACK",
                 "ZFS_SNAPSHOT",
+                "ZFS_UNMOUNT",
+                "ZFS_UNSHARE",
             ],
             "the set of sudo command shapes changed: update this list, the generated block in \
              docs/filesystem-privileges.md, and the nodes' sudoers grants together"

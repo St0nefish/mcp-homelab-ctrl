@@ -1321,6 +1321,21 @@ impl PathGuard {
         self.permits(Target::Dataset(dataset), op)
     }
 
+    /// Does this guard let the caller see `name`, a dataset or a
+    /// `dataset@snapshot` of one? A name that is not a valid dataset name is
+    /// not shown.
+    ///
+    /// For keeping names the guard hides out of a report that would otherwise
+    /// echo them (a mount table, a dry-run listing, a clone's name): a hidden
+    /// entry is counted, never named.
+    pub fn shows_dataset_name(&self, name: &str) -> bool {
+        let dataset = name.split_once('@').map_or(name, |(dataset, _)| dataset);
+        DatasetName::parse(dataset).is_ok_and(|d| {
+            self.apply(Target::Dataset(&d), Operation::Read)
+                .is_allowed()
+        })
+    }
+
     /// A filter for one enumeration pass, which hides denied entries and
     /// counts them.
     pub fn enumeration(&self) -> EnumerationFilter<'_> {
@@ -3071,6 +3086,23 @@ mod tests {
             guard.permits_dataset(&d, Operation::Read).unwrap(),
             guard.permits(Target::Dataset(&d), Operation::Read).unwrap()
         );
+    }
+
+    #[test]
+    fn shows_dataset_name_hides_a_blocked_dataset_and_its_snapshots() {
+        let guard = PathGuard::builder()
+            .allow(Namespace::Dataset, "tank/*")
+            .unwrap()
+            .block(Namespace::Dataset, "tank/vault")
+            .unwrap()
+            .build();
+        assert!(guard.shows_dataset_name("tank/app"));
+        assert!(guard.shows_dataset_name("tank/app@daily"));
+        assert!(!guard.shows_dataset_name("tank/vault"));
+        assert!(!guard.shows_dataset_name("tank/vault@daily"));
+        // Not a dataset name at all: never shown.
+        assert!(!guard.shows_dataset_name(""));
+        assert!(!guard.shows_dataset_name("/tank/app"));
     }
 
     // -----------------------------------------------------------------------

@@ -63,10 +63,12 @@ not a change to this grant.
 
 **This section applies to ZFS only. btrfs enumeration is different — see §1.1.**
 
-`zpool list`, `zfs list`, `zfs get`, `zfs holds`, `du`, `find`, and `stat` are
-ordinary unprivileged Linux commands: they read pool/dataset metadata and
-filesystem metadata, none of which requires a write capability or a privileged
-syscall. Two examples already run this way, unprivileged, in this codebase:
+`zpool list`, `zfs list`, `zfs get`, `zfs holds`, `du`, `find`, and `stat` of
+ordinary filesystem paths are unprivileged Linux commands: they read
+pool/dataset metadata and filesystem metadata, none of which requires a write
+capability or a privileged syscall (`stat -L` of another user's `/proc/<pid>`
+links is the exception, §3). Two examples already run this way, unprivileged,
+in this codebase:
 
 - `find` for compose-file discovery — `crates/hlctrl-compose/src/discovery.rs:95`
 - `stat --printf` for ownership checks — `crates/hlctrl-core/src/fs/zfs.rs`,
@@ -198,37 +200,136 @@ the one deployed.
 
 ## 2. Operations needing elevation, by feature
 
-### 2.1 Pre-operation snapshots
+### 2.1 Pre-operation snapshots, holds
 
-`zfs snapshot`, `zfs hold`, `zfs release`. `zfs snapshot` is a registry
-pattern (`ZFS_SNAPSHOT`), so it is in the generated grant; `zfs hold` and
-`zfs release` are not, because nothing issues them yet.
+`zfs snapshot` and `zfs release` are registry patterns (`ZFS_SNAPSHOT`,
+`ZFS_RELEASE`), so both are in the generated grant. `zfs release` is issued
+only by the dataset destroy (§2.2), for a hold the caller named. `zfs hold` is
+not a pattern: nothing issues it.
 
-- `zfs snapshot` is issued today, with `sudo`, by `FsSnapshots::snapshot` in
+- `zfs snapshot` is issued, with `sudo`, by `FsSnapshots::snapshot` in
   `crates/hlctrl-core/src/fs/zfs.rs`, and is needed for the pre-operation
   snapshots `operation-safety-architecture.md` §5 requires before a
   `Reversible` operation.
-- `zfs hold` / `zfs release` are **not yet implemented** in this repo. They
-  are named in `operation-safety-architecture.md` §5 ("`zfs hold` pins a
-  snapshot against expiry") as the planned mechanism for keeping a
-  pre-operation snapshot alive past the `dredge:ttl` reap window. No code
-  path issues either verb yet; the requirement is forward-looking.
+- `zfs release -- <tag> <snapshot>` (`ZFS_RELEASE`, declared in
+  `crates/hlctrl-core/src/fs/zfs.rs`) is issued by `destroy_dataset` in
+  `crates/hlctrl-core/src/fs/destroy.rs`, once for each hold the caller names
+  in `release_holds`. A named hold must match a row of the destroy's own fresh
+  `zfs holds` listing, and the snapshot goes through the path guard for
+  `Destroy`. The release is the last step before `zfs destroy -r` (§2.2), so a
+  run that stops earlier leaves every hold in place.
+- `zfs hold` is **not implemented**: no code path issues it and the registry
+  has no pattern for it, so a node needs no grant for it.
+  `operation-safety-architecture.md` §5 notes that `zfs hold` pins a snapshot
+  against expiry (the `dredge:ttl` reap window); issuing it under `sudo` would
+  first need a registry pattern.
 
 ### 2.2 Dataset destruction
 
-`zfs destroy`, scoped to snapshot names — needed for retention cleanup.
+Two scopes of `zfs destroy`, plus the commands around a dataset destroy. Every
+elevated command of the destroy is a registry pattern (§2.6).
 
-- Issued today, with `sudo`, by `cleanup` in `crates/hlctrl-core/src/fs/zfs.rs`,
-  currently scoped to snapshot cleanup (`zfs destroy <dataset>@<snapshot>`)
-  during retention pruning. Planned dataset-level destruction (§9,
-  `operation-safety-architecture.md`) uses the same verb against a dataset
-  operand rather than a snapshot operand — same privilege requirement, wider
-  blast radius, which is why §6's preflight/approval gate exists around it.
-- `charlie` already carries a precedent for this exact shape of grant: a
-  sudoers rule scoped to `zfs destroy *@deploy-*`, not a bare `zfs destroy`.
-  The snapshot-name-scoped grant this section asks for follows the same
-  pattern, widened only to the snapshot names the retention and pre-operation
-  paths actually produce.
+- **Snapshots** (`ZFS_DESTROY`): `sudo zfs destroy <dataset>@<snapshot>`, the
+  retention cleanup, issued by `cleanup` in
+  `crates/hlctrl-core/src/fs/zfs.rs`.
+- **Datasets** (`ZFS_DESTROY_RECURSIVE`): `sudo zfs destroy -r -- <dataset>`,
+  issued by `crates/hlctrl-core/src/fs/destroy.rs` for the
+  `homelab_dataset_destroy` MCP tool and `hlctrl dataset-destroy`. `-r` is a
+  fixed word of the pattern, so the recursive form is a row of its own in §2.6,
+  and `destroy.rs` holds the pattern's only call sites. `-R` (which also
+  destroys clones outside the hierarchy) is never emitted. The same pattern
+  runs the preflight's dry run, `sudo zfs destroy -r -nv -- <dataset>` (for a
+  dataset the path guard allows to be destroyed), which changes nothing but is
+  the same command and needs the same grant. The read-only preflight
+  (`homelab_dataset_destroy_preflight`, `hlctrl dataset-destroy --dry-run`) is
+  therefore not elevation-free; its NFSv4 and holder reads need `GREP` and
+  `STAT` as well (§3).
+- **`ZFS_UNMOUNT`**: `sudo zfs unmount -- <dataset>`, once for every mounted
+  filesystem of the hierarchy (`mountpoint=legacy` aside, which is a blocker),
+  deepest mount point first and ties by dataset name, each as a step of its
+  own before the destroy. Each is named because a parent's unmount is not
+  relied on to take a descendant down (one with a locally set `mountpoint` can
+  stay mounted); one an earlier command did take down answers "not currently
+  mounted", which is accepted. The mount tables are read again afterwards to
+  confirm. A busy dataset fails here, before `zfs destroy -r` has destroyed
+  anything.
+- **`ZFS_UNSHARE`**: `sudo zfs unshare -- <dataset>`, only when the caller asks
+  for `unshare_nfs` or names clients in `expire_nfs_clients`, for each mounted
+  filesystem of the hierarchy whose `sharenfs` is set. A dataset an earlier
+  unshare withdrew is accepted only on `zfs` exiting 1 with exactly the line
+  `cannot unshare '<dataset>': not currently shared`. It withdraws that dataset's NFS export before the clients
+  are expired, so that they cannot re-acquire state through it before the
+  unmount. The `sharenfs` property is not changed.
+- **`ZFS_RELEASE`**: see §2.1.
+- **NFSv4 client state** uses two shared patterns: `GREP` reads every client's
+  `info` and `states` under `/proc/fs/nfsd/clients` (§3), and `TEE` writes
+  `expire` to the `ctl` file of each client the caller names for expiry
+  (`sudo tee /proc/fs/nfsd/clients/<id>/ctl >/dev/null`, `expire` on stdin).
+  `TEE` also writes a mount point to nfsd's `unlock_filesystem`
+  (`sudo tee /proc/fs/nfsd/unlock_filesystem >/dev/null`, the mount point on
+  stdin with space, tab, newline and backslash octal-escaped, as nfsd's word
+  syntax requires), which releases nfsd's state on that one filesystem. The
+  mount point is the preflight's own mountinfo row, never the request's. An
+  unprivileged `test -e /proc/fs/nfsd/unlock_filesystem` runs first: a node's
+  nfsd need not have the file (charlie's does, verified, §5), its exit 1 means
+  "skip the unlock", and the write could not say so itself — `tee` opens with
+  `O_CREAT`, and on nfsd's filesystem a missing file then fails "Permission
+  denied" (kernel source; not observed), the same as a real refusal. While a
+  dataset is still exported, the write alone does not release a delegation
+  (verified on charlie, §5); the destroy therefore unshares before the unlock
+  whenever either NFS remediation is requested.
+
+The reads around these run without `sudo`: `zfs list` and `zfs holds` (§1), the
+final `zfs list -H -o name -- <dataset>` that checks the dataset is gone, and
+the mount-table reads of §3.
+
+The destroy runs, in order:
+
+1. The path guard is asked for `Destroy` on the dataset before any command
+   runs; a refusal costs no command.
+2. A fresh preflight, elevated reads included. Every remediation the caller
+   names (a hold, an NFS client id) must match something it found, and every
+   blocker must be covered by a named remediation, or the destroy is refused.
+3. `zfs unshare` for each shared filesystem, when `unshare_nfs` is set or
+   `expire_nfs_clients` names any client.
+4. When `unshare_nfs` or `expire_nfs_clients` was given and the
+   preflight found NFS state: the `test -e` probe, then the `unlock_filesystem`
+   write for one uncovered mount point of each filesystem carrying state (the
+   write is skipped when the probe finds no file), and always an nfsd read. A
+   named client whose id now belongs to a different client refuses the run as
+   stale. A client still holding state that `expire_nfs_clients` does not name
+   stops the run before anything is expired or unmounted. Otherwise the
+   `expire` write for each named client that still holds state, and another
+   nfsd read; a client still holding state on the dataset stops the run. So
+   `unshare_nfs` alone can clear NFS holders, provisionally.
+5. `zfs unmount` for every mounted filesystem, deepest mount point first;
+   "not currently mounted" is accepted only as `zfs` exiting 1 with exactly the
+   line `cannot unmount '<dataset or mount point>': not currently mounted`; any
+   other failure stops the run.
+6. A second read of the host's mount table and a second namespace scan (§3).
+   A mount of the hierarchy still there, in the host's namespace or another,
+   stops the run, whether or not the preflight counted it as a blocker; ZFS's
+   own `.zfs/snapshot` automounts in the host's table are ignored.
+7. `zfs release` for each named hold: the last step that can still be undone.
+8. `zfs destroy -r`.
+9. `zfs list -H -o name -- <dataset>` must report that the dataset is gone.
+
+No pre-operation snapshot is taken (it would be destroyed with the dataset).
+The preflight facts this rests on are `operation-safety-architecture.md` §6 and
+§9.4.
+
+The snapshot and dataset forms are separate rows in §2.6 with separate globs.
+The snapshot grant (`zfs destroy *@*`) cannot match a bare dataset name. The
+dataset grant (`zfs destroy -r *`) admits any operand and sudoers cannot narrow
+it (§4), so the path guard, evaluated for `Destroy` on every dataset an
+elevated command names, is what confines it. The other destroy rows are the
+fixed words plus a glob (`zfs unmount *`, `zfs unshare *`, `zfs release *@*`);
+the glob also matches the `--` and the flags the command line carries, since
+sudo matches it against the joined arguments (§4).
+
+`charlie` carries a sudoers rule of the snapshot-scoped shape, `zfs destroy
+*@deploy-*`, not a bare `zfs destroy` (a node configuration this document
+records but does not verify; see §5).
 
 ### 2.3 Already in use by the existing deploy and lock paths
 
@@ -338,16 +439,16 @@ filesystem backend, `any` on every node.
 
 `hlctrl privileges` renders each row as a rule ending in a glob chosen by the
 kind of the last argument: `*@*` where it is a ZFS snapshot (`zfs snapshot`,
-`zfs rollback`, `zfs destroy`), so the rule cannot match a bare dataset name;
-`*` everywhere else. Neither glob constrains flags (§4): `zfs destroy *@*`
-still admits `zfs destroy -r pool/app@x`, which is why the flags are fixed in
-code. A glob does not match an empty argument list, so a pattern with
-arguments always has a value the call site passes; a command the tooling runs
-only one exact way is a pattern with no arguments (`btrfs filesystem show
---raw`), rendered without a glob, and its rule matches exactly that command
-line. `--user` defaults to `HL_SSH_USER`, else `deployer` — the account the
-tooling connects as — and rendering reads nothing else: no inventory, no other
-configuration.
+`zfs rollback`, `zfs release` and the snapshot form of `zfs destroy`), so the
+rule cannot match a bare dataset name; `*` everywhere else, `zfs destroy -r *`
+included. Neither glob constrains flags (§4): `zfs destroy *@*` still admits
+`zfs destroy -r pool/app@x`, which is why the flags are fixed in code. A glob
+does not match an empty argument list, so a pattern with arguments always has a
+value the call site passes; a command the tooling runs only one exact way is a
+pattern with no arguments (`btrfs filesystem show --raw`), rendered without a
+glob, and its rule matches exactly that command line. `--user` defaults to
+`HL_SSH_USER`, else `deployer` — the account the tooling connects as — and
+rendering reads nothing else: no inventory, no other configuration.
 
 <!-- BEGIN GENERATED privileges -->
 
@@ -362,22 +463,26 @@ configuration.
 | `CAT` | `cat` | path | any | `hlctrl_core::privileges` | read the deploy lock's meta.json and expires file |
 | `CHMOD` | `chmod` | flags, mode, path | any | `hlctrl_core::privileges` | set the mode of created directories and edited files |
 | `CHOWN` | `chown` | flags, owner, path | any | `hlctrl_core::privileges` | set owner/group on created datasets, subvolumes, directories, files and the deploy lock |
-| `GREP` | `grep` | flags, needle, path | any | `hlctrl_core::privileges` | lock watchdog: confirm the lock still carries its holder's nonce before reclaiming |
+| `GREP` | `grep` | flags, needle, path | any | `hlctrl_core::privileges` | lock watchdog nonce check; read every NFSv4 client's info and states under /proc/fs/nfsd/clients for the dataset-destroy preflight |
 | `INSTALL` | `install` | flags, mode, path, path | any | `hlctrl_core::privileges` | create a new file private (mode 600) before writing it; write the lock's meta.json |
 | `MKDIR` | `mkdir` | flags, path | any | `hlctrl_core::privileges` | create btrfs/directory storage parents, the locks dir and the deploy lock |
 | `MV` | `mv` | flags, path, path | any | `hlctrl_core::privileges` | btrfs subvolume swap during restore; atomic rename of the lock's expires file |
 | `RM` | `rm` | flags, path | any | `hlctrl_core::privileges` | remove deploy-lock metadata files on release, reclaim and clear |
 | `RMDIR` | `rmdir` | flags, path | any | `hlctrl_core::privileges` | remove the deploy lock directory on release, reclaim and clear |
 | `RSYNC` | `rsync` | rsync-server-args | any | `hlctrl_core::privileges` | receive a pushed tree whose files are chowned to a configured owner/group |
-| `STAT` | `stat` | flags, path | any | `hlctrl_core::privileges` | read the deploy lock directory's mtime for the lock-held message |
-| `TEE` | `tee` | flags, path | any | `hlctrl_core::privileges` | in-place file writes (inode, owner, mode and ACLs kept); the lock's expires file |
+| `STAT` | `stat` | flags, path | any | `hlctrl_core::privileges` | read the deploy lock directory's mtime; read mount-namespace ids and cwd/root/exe devices for the dataset-destroy holder scan |
+| `TEE` | `tee` | flags, path | any | `hlctrl_core::privileges` | in-place file writes (inode, owner, mode and ACLs kept); the lock's expires file; expire a named NFSv4 client via its ctl file; release nfsd state on a filesystem via unlock_filesystem |
 | `TEST` | `test` | flags, path | any | `hlctrl_core::privileges` | probe whether the deploy lock directory / meta.json exists |
 | `ZFS_CREATE` | `zfs create` | flags, property, dataset | zfs | `hlctrl_core::fs::zfs` | create a configured dataset with its mountpoint and properties |
 | `ZFS_DESTROY` | `zfs destroy` | snapshot | zfs | `hlctrl_core::fs::zfs` | destroy deploy snapshots past retention |
+| `ZFS_DESTROY_RECURSIVE` | `zfs destroy -r` | flags, dataset | zfs | `hlctrl_core::fs::zfs` | dataset destroy: zfs destroy -r of a dataset and its descendants, and its -nv dry run |
 | `ZFS_GET` | `zfs get` | flags, property, dataset | zfs | `hlctrl_core::fs::zfs` | verify a dataset's mountpoint and properties |
 | `ZFS_LIST` | `zfs list` | flags, dataset | zfs | `hlctrl_core::fs::zfs` | dataset existence checks and snapshot enumeration for rollback and retention |
+| `ZFS_RELEASE` | `zfs release` | tag, snapshot | zfs | `hlctrl_core::fs::zfs` | dataset destroy: release a snapshot hold the operator explicitly named |
 | `ZFS_ROLLBACK` | `zfs rollback` | flags, snapshot | zfs | `hlctrl_core::fs::zfs` | roll a dataset back to a deploy snapshot |
 | `ZFS_SNAPSHOT` | `zfs snapshot` | snapshot | zfs | `hlctrl_core::fs::zfs` | deploy and pre-operation snapshots |
+| `ZFS_UNMOUNT` | `zfs unmount` | dataset | zfs | `hlctrl_core::fs::zfs` | dataset destroy: unmount the dataset and its mounted descendants before zfs destroy -r |
+| `ZFS_UNSHARE` | `zfs unshare` | dataset | zfs | `hlctrl_core::fs::zfs` | dataset destroy: unshare a dataset's NFS export before expiring its clients |
 
 <!-- END GENERATED privileges -->
 
@@ -433,6 +538,7 @@ none):
 | dataset | `pool/hlctrl-probe` |
 | snapshot | `pool/hlctrl-probe@deploy-probe` |
 | property | `name` |
+| tag | `hlctrl-probe` |
 | owner | `root:root` |
 | mode | `0600` |
 | needle | `hlctrl-privilege-probe` |
@@ -444,36 +550,111 @@ reports `granted`. A rule narrower than the placeholder — a specific dataset o
 directory, specific flags — reports `not_granted` even where the operands the
 tooling actually passes are permitted.
 
-## 3. The mount-namespace holder scan
+## 3. The holder scan
 
-Before destroying a dataset, the tooling must know nothing still holds it
-open. A host-level `fuser`/`lsof` against the mountpoint **misses container
-holders**: a container has its own mount namespace, so the dataset appears at
-a different path inside it, and a host-rooted holder check never looks there.
-The motivating case is a containerized backup process holding files open
-mid-backup — the host-level check reports the mountpoint clear while the
-backup container still has file descriptors open on it.
+Before destroying a dataset, the tooling must know nothing still holds it. A
+dataset can be held from outside the host's view: a container has its own mount
+namespace, so a dataset bind-mounted into it appears at a different path there,
+and a check keyed on the host's mountpoint (`fuser`, `lsof`) never looks there.
+A bind mount with Docker's default `rprivate` propagation also survives the
+host's `zfs unmount`, so `zfs destroy -r` would then fail busy after having
+destroyed snapshots (unverified, see §5). The preflight therefore reads three
+things: host mounts, NFSv4 server state, and per-namespace mounts
+(`crates/hlctrl-core/src/fs/{mountinfo,nfsd,holders}.rs`).
 
-Detecting this requires, for every process on the host:
+**Host mounts.** `cat /proc/self/mountinfo`, unprivileged. A mount counts when
+its type is `zfs` and its source is the dataset, a descendant, or a snapshot of
+either. The mounts' device numbers (`major:minor`) are what the NFSv4 scan
+matches against; the namespace scan adds the devices of the mounts it finds in
+other namespaces.
 
-1. Reading `/proc/<pid>/mountinfo` — each process's own view of what's
-   mounted where in its namespace.
-2. Deduplicating by mount namespace via the inode of the `/proc/<pid>/ns/mnt`
-   symlink, so the same namespace isn't scanned once per process sharing it.
-3. Mapping a holding PID back to a container via `/proc/<pid>/cgroup`.
+**NFSv4 server state.** A client holding NFSv4 state on a file in the dataset (a
+read delegation is the common case; opens and locks are state too) keeps the
+dataset's superblock busy: `zfs unmount` fails and `zfs destroy -r` fails
+part-way (unverified, see §5). `/proc/fs/nfsd/clients` is **readable only by
+root** (`drw-------`, verified on charlie, §5), and the remote shell expands a glob as the
+unprivileged SSH user, so the client directories cannot be named by a glob. One
+command reads them all:
 
-Reading another user's `/proc/<pid>/{mountinfo,ns/mnt,cgroup}` requires root —
-Linux restricts these to the owning UID (or a process holding
-`CAP_SYS_PTRACE`/`CAP_DAC_READ_SEARCH`) by default, and container processes
-run as PIDs the MCP server's own user does not own.
+```text
+sudo grep -r -a -H --include=info --include=states -e '' -- /proc/fs/nfsd/clients
+```
 
-**This does not reduce to a command allow-list the way `zfs` subcommands do.**
-The `zfs`/lock requirements above are each a specific verb with specific
-operands — nameable, one at a time. The holder scan instead needs standing
-read access to `/proc` entries belonging to arbitrary other users, which is a
-breadth-of-access requirement, not a small set of invocations. Whatever
-mechanism the infra repos choose has to grant that breadth; it isn't
-expressible as "permit these three commands."
+(`GREP`; `grep` walks the directory as root, and each row is prefixed with the
+file it came from, which attributes it to a client.) A client's `states` rows
+carry a `superblock:` device; the scan reports every client with state on one
+of the dataset's devices, together with everything else that client holds,
+because expiring it (`TEE`: `expire` written to
+`/proc/fs/nfsd/clients/<id>/ctl`) drops **all** of its state on the server
+(unverified, see §5). A client id reaches that path only if the same run's walk
+found the client holding state on the dataset: the caller selects among the ids
+the scan reported. A refusal by sudo is an error, never "no clients".
+
+**Mount namespaces.** For the dataset name:
+
+1. `grep -l -s -F -e <dataset> -- /proc/[0-9]*/mountinfo`, unprivileged
+   (mountinfo is world-readable; unverified, see §5): candidate pids whose
+   mountinfo mentions the dataset, as a substring in mountinfo's own spelling
+   (a space is `\040`). The same command ends with `test -r /proc/1/mountinfo`:
+   on a node whose `/proc` hides other users' processes from the SSH user
+   (`hidepid`; unverified, see §5) the glob would cover only that user's own
+   and "no candidates" would mean "could not look", so the scan fails instead.
+2. `docker ps -q --no-trunc` and `docker inspect`, as the SSH user: running
+   containers' init pids, to name a namespace by its container. Where that user
+   cannot use Docker, namespaces go unattributed; what blocks the destroy does
+   not depend on attribution.
+3. `sudo stat -L --printf '%n\t%i\n' -- /proc/self/ns/mnt /proc/<pid>/ns/mnt …`
+   (`STAT`): each pid's mount-namespace id. Reading another user's `ns/mnt`
+   link needs ptrace access, hence `sudo` (unverified, see §5). This step runs
+   only when step 1 found candidates; without the `STAT` grant the scan fails
+   (the host's own namespace cannot be read) and never reports no holders.
+4. `tail -v -n +1 -- /proc/<pid>/mountinfo …`, unprivileged, one representative
+   per namespace: which namespaces carry a real mount of the dataset, and
+   whether that mount is independent or follows the host's by propagation
+   (`master:N`). A representative that has exited is replaced by the
+   namespace's next process; a namespace that cannot be read at all is an
+   error, never "no mount".
+5. `sudo stat -L --printf '%n\t%d\n' -- /proc/<pid>/cwd /proc/<pid>/root
+   /proc/<pid>/exe …` (`STAT`): a process whose cwd, root or executable is on
+   one of the dataset's devices holds a reference.
+
+Steps 3 to 5 name every path explicitly, in batches of 128 pids (the remote
+shell expands a glob as the unprivileged SSH user); only step 1 globs, over
+files any user can read. A namespace blocks the destroy when its mount of the
+dataset is independent (it has no `master:N` tag) or a process in it holds a
+reference; whether the namespace is a container's only labels it in the
+report. A namespace whose mount follows the host's by propagation (`master:N`)
+is reported but does not block the preflight. The host's own namespace is
+reported only when a process in it holds a reference. After the unmount step
+the destroy reads the host's mount table and runs the namespace scan again; a
+mount of the hierarchy still there, in any namespace, stops the run before
+`zfs destroy -r`, because the tag is a hint, not a guarantee.
+
+**Limits.** Open file descriptors and memory maps are not inspected: listing
+`/proc/<pid>/fd` needs a root-side directory walk that no declared elevated
+pattern provides, and the scan stops at cwd/root/exe. A host process holding an
+open file is therefore not reported up front; it makes `zfs unmount` fail
+(unverified, see §5). That is why the destroy unmounts as its own step and
+aborts before `zfs destroy -r` on a failed unmount, so that a missed holder of
+a mounted filesystem costs an aborted run, not a lost snapshot (unverified, see
+§5). A volume held open (a VM disk, an iSCSI LUN, swap) is not
+detected: no mount and no process reference names it, and the unmount step
+never involves it. A mount namespace with no process in it is not scanned:
+namespaces are found through `/proc/<pid>`, and one kept alive only by an nsfs
+bind mount (`unshare --mount=<file>`, snapd's `/run/snapd/ns/*.mnt`) has no pid
+to find it by. If such a namespace holds its own copy of a dataset's mount, the
+host's unmount succeeds, the re-scan after it finds nothing, and `zfs destroy
+-r` fails busy after it has destroyed snapshots.
+
+**What runs as root.** The scan and the NFS expiry use three declared patterns
+(§2.6): `GREP` (the nfsd walk), `STAT` (`stat -L` over the `ns/mnt` links in
+step 3 and over the `cwd`, `root` and `exe` links in step 5: two command
+shapes, one pattern) and `TEE` (the `expire` write to a client's `ctl`, and the
+write of a mount point to nfsd's `unlock_filesystem`).
+Everything else the scan reads runs as the SSH user: the mount tables (`cat`,
+`grep`, `tail`) and `docker`. The SSH user therefore needs a `/proc` that shows
+it every process, and Docker access (§1.2) only to attribute namespaces to
+containers.
 
 ---
 
@@ -550,17 +731,31 @@ function names rather than line numbers, so the citations survive edits):
   for non-ZFS reads — `crates/hlctrl-compose/src/discovery.rs:95`, and
   `validate_dataset` in `crates/hlctrl-core/src/fs/zfs.rs`.
 - No code path constructs `zfs snapshot` with `-r`.
+- `zpool list`, `zfs list`, `zfs get` and `zfs holds` succeed for an
+  unprivileged user, with `/dev/zfs` at mode `0666` as the mechanism: asserted
+  for the VM test guest by `zfs_reads_succeed_without_sudo` and
+  `dev_zfs_is_world_accessible` in
+  `crates/hlctrl-deploy/tests/integration/fs_privileges.rs`, and measured on
+  charlie (§1). The mode is a per-node property; a packaging change that
+  tightens it fails CI, not a deploy.
+- The dataset destroy issues `zfs destroy -r` (and its `-nv` dry run),
+  `zfs unmount`, `zfs release` and `zfs unshare` under `sudo`, each through its
+  registry pattern, and the nfsd read, unlock and expiry (`grep`, `tee`) and the holder
+  scan's `stat -L` through the shared `GREP`, `TEE` and `STAT` patterns —
+  `crates/hlctrl-core/src/fs/{destroy,nfsd,holders}.rs`. Its other reads
+  (`zfs list`, `zfs holds`, the mount tables, `docker`, the `test -e` probe
+  for `unlock_filesystem`) run as the SSH user.
+  `-R` is never emitted; the unmount is its own step and a failure aborts before
+  `zfs destroy -r`. Unit tests pin the command sequence of a destroy, step
+  order included, against scripted output, and the VM integration suite asserts
+  the output shape of `zfs destroy -nv` and `-nvr` against a real ZFS guest
+  (`zfs_destroy_dry_run_output_shape` in
+  `crates/hlctrl-deploy/tests/integration/fs_real_output.rs`).
 
 **Asserted from general knowledge of Linux/ZFS/sudo, not verified in this
 environment — confirm against a live node before filing infra issues or
 writing a permissions file:**
 
-- ~~That `zpool list`, `zfs list`, `zfs get` and `zfs holds` succeed for an
-  unprivileged user.~~ **Now verified** — see §1. Confirmed on charlie as the
-  `deployer` identity, with `/dev/zfs` at mode `0666` as the mechanism. The
-  mode remains a per-node property; the VM integration suite asserts it for
-  the test guest so a packaging change that tightens it fails CI rather than
-  a deploy.
 - sudo's cross-argument wildcard matching (§4) — this is standard documented
   sudoers behavior but has not been exercised against a real sudoers file
   here.
@@ -570,10 +765,162 @@ writing a permissions file:**
   tooling's own `sudo <program> …` does, and exits 1 when the command is not
   permitted (§2.7) — documented sudo behavior, not exercised against a node
   here.
-- That `/proc/<pid>/{mountinfo,ns/mnt,cgroup}` are unreadable for a PID owned
-  by a different UID without root or an equivalent capability — standard
-  Linux `/proc` access-control behavior, not exercised in this environment.
-- `du`, `find`, and `stat` needing no elevation for the planned holder-scan
-  and space-accounting use cases assumes normal directory read/traverse
-  permissions on the target mountpoints; this has not been checked against
-  actual mountpoint permission bits on any administered node.
+- That `/proc/<pid>/ns/mnt` and `/proc/<pid>/{cwd,root,exe}` are unreadable
+  for a PID owned by a different UID without root or an equivalent capability
+  (the reason the holder scan reads them under `sudo stat -L`), that
+  `/proc/<pid>/mountinfo` is world-readable (the reason it does not), and that
+  a `/proc` mounted with `hidepid` hides other users' `/proc/<pid>` entries
+  from an unprivileged user (the case the scan's `test -r /proc/1/mountinfo`
+  check fails on) — standard Linux `/proc` access-control behavior, not
+  exercised in this environment.
+- `find` and `stat` needing no elevation on ordinary filesystem paths assumes
+  normal directory read/traverse permissions on the target mountpoints; this
+  has not been checked against actual mountpoint permission bits on any
+  administered node. (`du` is not issued anywhere in this repository. The
+  holder scan uses neither `du` nor `find`; its `stat -L` of other users'
+  `/proc/<pid>` links runs under `sudo`, §3.)
+- That charlie's sudoers carries a rule scoped to `zfs destroy *@deploy-*`
+  (§2.2, §2.7) — a node's configuration, not read from the node by anything in
+  this repository.
+
+**Verified on charlie — the dataset destroy's NFSv4 and holder logic.** Run for
+real against charlie (Ubuntu 24.04, kernel 7.0.0-34-generic, `nfs-server` active,
+bravo as an NFSv4.2 client). No automated test in this repository exercises the
+kernel behavior behind these; the unit tests run against scripted command
+output (the `states` rows below are pinned verbatim in `nfsd.rs`'s tests), and
+no VM integration test drives the destroy.
+
+- **The nfsd `states` row format**, captured with
+  `sudo grep -r -a -H --include=info --include=states -e '' -- /proc/fs/nfsd/clients`.
+  Rows seen: `- 0x…: { type: deleg, access: r, superblock: "00:2c:34", filename: "/" }`;
+  a relative `filename` (`"shadercache/8870"`); a three-hex-digit superblock
+  minor (`"00:14b:1028"`); `access: ra`; `type: open, access: r-, deny: --`
+  rows with an `owner: "open id:\x00…"` whose `\x00` escapes are literal
+  backslash text; and rows with **no superblock** — `{ type: deleg, access: r,
+  admin-revoked }` and a bare `{ type: deleg, access: ra }`. The parser keeps
+  the superblock-less rows without a device, so they are attributed to no
+  dataset. `layout` and `lock` rows were not seen; their shape is from kernel
+  source.
+- **`/proc/fs/nfsd/clients` is readable only by root**: it is `drw-------`
+  root and unreadable to the unprivileged SSH user, which is why the nfsd read
+  is a `sudo grep` and the expiry a `sudo tee`.
+- **`/proc/fs/nfsd/unlock_filesystem` exists on charlie**, and an unprivileged
+  `test -e` on it works (nfsd's root directory is searchable by the SSH user).
+- **Writing a mount point to `unlock_filesystem` alone did not release a
+  read delegation while the dataset was still exported.** After `zfs unshare`
+  of the dataset, the same write released it: the client then held 0 states
+  on the dataset. The destroy's order is therefore unshare, unlock, re-scan,
+  and expire only a named client that still holds state on the dataset; on
+  charlie this destroyed a dataset whose client held thousands of states
+  elsewhere without expiring it.
+- **Deployment prerequisite.** The nfsd read, the unlock and the expiry are
+  `sudo grep`/`sudo tee`, and the holder scan `sudo stat`, so the node's sudo
+  grant for the SSH user must include `grep`, `stat` and `tee` as well as
+  `zfs`. The host mount table is read with an unprivileged `cat` and needs no
+  grant. Observed failure mode, on charlie: with `grep`, `stat` and `tee` not
+  granted, the preflight fails closed with `sudo: a password is required`.
+- **A container bind-mounting the dataset** was found by the holder scan (the
+  blocker names the container and pid) and was cleared by removing the
+  container; a child dataset with a locally set `mountpoint` was unmounted
+  correctly, its "already unmounted" tolerated when the parent's unmount had
+  taken it down; a snapshot with a user hold blocked the destroy until
+  `release_holds`; and a pool other than `docker_root`'s (`scratch`) worked with
+  `--node` and an `fs_rules` `allow_datasets` entry (denied by default).
+- **`zfs destroy -nv` on filesystems alone prints no reclaim figure**, so
+  `dry_run.would_reclaim` is absent and the CLI omits the figure.
+
+**Unverified — the dataset destroy's NFSv4 and holder logic.** This is the one
+list; `TOOLS.md` and `operation-safety-architecture.md` §12 repeat it. These come from
+kernel source and manual observation, not from output captured on a live node,
+and no automated test in this repository exercises the kernel behavior behind
+them. Confirm them on a node with an NFSv4 client holding a delegation before
+relying on the preflight:
+
+- **That NFSv4 state a client holds on a file keeps the file's superblock
+  busy**, so `zfs unmount` fails and `zfs destroy -r` fails part-way (§3).
+  Observed by hand in manual destroys on a node, without
+  captured output; not covered by an automated test.
+- **Row formats beyond those captured.** The parser is strict where it
+  matters: a row that mentions `superblock` and does not parse is an error,
+  never skipped, so a format difference fails the preflight loudly and cannot
+  hide a delegation. `layout` and `lock` rows, and rows from other kernels,
+  have not been captured.
+- **That nfsd's hex superblock device matches mountinfo's decimal device** for
+  a ZFS dataset (the scan compares mountinfo's `0:217` with nfsd's `00:d9`).
+  The charlie preflight attributed a held delegation to the right dataset, so the
+  match worked there, but no capture of the two spellings side by side was
+  kept.
+- **`grep`'s exit status and messages as the nfsd signal.** The classification
+  is pinned against scripted output only. Exit 1 with empty stderr is read as
+  "nfsd running, no clients with a row"; exit 2 whose only complaint is that
+  `/proc/fs/nfsd/clients` itself does not exist, as "nfsd not running"
+  (`nfs.available: false`); exit 2 complaining of paths under that directory (a
+  client expired mid-walk) discards the partial output and reads the table
+  again, three attempts in all; anything else, sudo's own refusal included, is
+  an error.
+- **The independent-versus-propagated classification beyond the verified
+  case.** A mount tagged `master:N` is treated as following the host's unmount
+  and not blocking the preflight; one without it as independent and blocking,
+  on the premise that a Docker `rprivate` bind survives the host's unmount.
+  Verified on charlie for one case: a container bind-mounting the dataset was
+  found by the holder scan (the blocker names the container and pid) and the
+  destroy went through after the container was removed. Other propagation
+  setups (`master:N` mounts, `shared`/`slave` binds) are documented
+  mount-propagation behavior, not exercised here.
+  The destroy does not rely on the tag: it reads the mount tables again after
+  the unmount and stops if any mount of the hierarchy is left.
+- **That a holder the scan misses makes `zfs unmount` fail** (an open file
+  descriptor, or a propagated mount with an open file), and that `zfs destroy
+  -r` on a busy dataset fails only after it has destroyed snapshots. Together
+  they are why the unmount is a step of its own and the destroy aborts before
+  `zfs destroy -r` when it fails.
+- **That writing `expire` to a client's `ctl` drops all of that client's state
+  on the server**, promptly enough for the immediate re-scan to see it gone.
+  The destroy re-scans and refuses to go on if a client still holds state.
+- **What `unlock_filesystem` releases on other kernels.** On charlie's kernel
+  the write released a read delegation once the dataset was unshared; older
+  kernels may release only NLM (NFSv3) locks through it (not checked against
+  a kernel's source or changelog here). The code does not assume either: the
+  destroy re-scans after the write, and a named client still holding state is
+  expired (an unnamed one stops the run). Whether the write releases `open` or `lock` state, as opposed to
+  delegations, was not tested. The `qword` octal escaping of a mount point
+  with whitespace in it comes from the kernel's `qword_get`, not from a live
+  node.
+- **That an unlock releases state on a dataset that is not exported** (a
+  client holding state through another export of the same filesystem is not
+  covered either). Only the exported-dataset case was observed, and there the
+  unshare was needed, which is why the destroy always unshares first.
+- **How `mount_covered` behaves on a real host mount table** (false positives
+  and negatives of the covering test over stacked, bind and overmounted
+  entries). Pinned against scripted tables only.
+- **That the `tee` of `expire` to a `ctl` file fails for a client whose lease
+  has lapsed.** The destroy treats a client whose write failed and who is gone
+  on a re-scan as already expired; the failure itself was not observed.
+- **That OpenZFS's "not currently mounted" and "not currently shared" messages
+  are the single stderr lines the tolerances match** (`cannot unmount '<name>':
+  not currently mounted`, `cannot unshare '<name>': not currently shared`, exit
+  1). The "already unmounted" case on charlie was tolerated, but the wording is
+  not pinned against OpenZFS's source here.
+
+**Operator notes — what the destroy cannot see.** These come from manual
+cleanups on the nodes:
+
+- A dataset can stay busy with no visible holder — no process, mount, hold,
+  clone, nfsd client state or export-cache entry. A kernel reference held by
+  nfsd is suspected (unverified). The destroy then fails at `zfs destroy -r`,
+  after the unmount, with snapshots possibly already gone. Restart
+  `nfs-server` or reboot, and run the destroy again: a fresh preflight
+  proceeds from the current state.
+- A client mount of the share on a workstation (e.g. bravo) must be unmounted
+  on that client first. A plain client mount with no open state leaves no
+  entry under `/proc/fs/nfsd/clients`, so the server-side scan cannot see it.
+- Do not put both the IP address and the hostname of one client in
+  `sharenfs`: the duplicate-export warnings make unsharing unreliable.
+- A syncoid replica is not pruned when its source is destroyed. Destroy it
+  separately, on the node's other pool, with the same tool; it needs an
+  `fs_rules` `allow_datasets` entry there.
+- After destroying a dataset that had a `zfs-mount-generator` systemd mount
+  unit, run `systemctl daemon-reload` on the node; the destroy does not.
+- A dataset reported orphaned may still be bind-mounted by another compose
+  project by absolute path. Compose files are not scanned; check before
+  destroying.

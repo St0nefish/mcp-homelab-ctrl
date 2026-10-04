@@ -86,7 +86,15 @@ use hlctrl_core::{
         validate::{kind_for, validate_compose_remote, validate_local},
         write::{set_attrs, stat_file},
     },
-    fs::{guard::Operation, report, resolve},
+    fs::{
+        destroy::{DestroyError, DestroyOptions, HoldRef},
+        guard::Operation,
+        nfsd::NfsClientId,
+        observer::FsObserver,
+        path::DatasetName,
+        report, resolve,
+        zfs::ZfsManager,
+    },
     git::GitRepo,
     inventory::InlineSecrets,
     inventory::Inventory,
@@ -471,6 +479,20 @@ impl HomelabServer {
         path: &str,
         reason: &Option<String>,
     ) -> Value {
+        self.log_change("files", op, node, path, reason).await
+    }
+
+    /// Record a change to `subject` (a file path, a dataset) in the changelog
+    /// under the `area` and `op` tags when a reason was given. Never fails the
+    /// change it records; see [`log_file_change`](Self::log_file_change).
+    async fn log_change(
+        &self,
+        area: &str,
+        op: &str,
+        node: &str,
+        subject: &str,
+        reason: &Option<String>,
+    ) -> Value {
         let Some(reason) = reason.as_deref().filter(|r| !r.trim().is_empty()) else {
             return json!({"logged": false, "reason": "no reason"});
         };
@@ -483,9 +505,9 @@ impl HomelabServer {
         let params = ChangelogAddParams {
             summary: reason.to_string(),
             nodes: vec![node.to_string()],
-            tags: vec!["files".to_string(), op.to_string()],
+            tags: vec![area.to_string(), op.to_string()],
             issues: vec![],
-            body: Some(format!("`{path}`")),
+            body: Some(format!("`{subject}`")),
             date: None,
         };
         match changelog_add(&self.cfg, &inv, &git, params).await {
@@ -536,6 +558,46 @@ fn attr_warnings_json(warnings: &[AttrWarning]) -> Value {
             .map(|w| json!({ "attrs": w.attrs, "error": err_json(&w.error) }))
             .collect(),
     )
+}
+
+/// Routes a destroy's step narration to the server log under this crate's
+/// target, which the default filter lets through; the core's own
+/// `hlctrl::fs` target is filtered out. Without it an approved destroy leaves
+/// no record of the steps it took.
+struct LogObserver;
+
+impl FsObserver for LogObserver {
+    fn info(&self, message: &str) {
+        info!("{message}");
+    }
+
+    fn step(&self, message: &str) {
+        info!("{message}");
+    }
+
+    fn warn(&self, message: &str) {
+        warn!("{message}");
+    }
+}
+
+/// The [`err_json`] envelope for a failed destroy, plus what an agent needs to
+/// decide what to do next: `completed_steps` (the changes made before the
+/// failure, as structured objects; omitted when nothing changed) and, for a
+/// refusal over blockers — unresolved ones, or what is still mounted after the
+/// unmount step — the `blockers` themselves.
+fn destroy_err_json(e: DestroyError) -> Value {
+    let completed = (!e.completed().is_empty()).then(|| json!(e.completed()));
+    let blockers = (!e.blockers().is_empty()).then(|| json!(e.blockers()));
+    let mut body = err_json(&HlError::from(e));
+    if let Value::Object(m) = &mut body {
+        if let Some(completed) = completed {
+            m.insert("completed_steps".to_string(), completed);
+        }
+        if let Some(blockers) = blockers {
+            m.insert("blockers".to_string(), blockers);
+        }
+    }
+    body
 }
 
 /// Map an [`HlError`] to a structured JSON error body matching TOOLS.md.
@@ -776,6 +838,65 @@ struct DatasetListParams {
     /// depth-limited subvolume listing.
     #[serde(default)]
     depth: Option<u32>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct DatasetDestroyPreflightParams {
+    /// ZFS dataset to inspect, e.g. `tank/app`. The pool is its first path
+    /// component. Wildcards are rejected.
+    dataset: String,
+    /// Node hosting the dataset. When omitted, the node is resolved from the
+    /// dataset's pool (`ambiguous`/`not_found` unless exactly one enabled
+    /// node hosts it).
+    #[serde(default)]
+    node: Option<String>,
+}
+
+/// A user hold to release, exactly as the preflight listed it.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct HoldRefParams {
+    /// Full snapshot name (`pool/ds@snap`) as in the preflight's `holds`.
+    snapshot: String,
+    /// Hold tag as in the preflight's `holds`.
+    tag: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct DatasetDestroyParams {
+    /// ZFS dataset to destroy, together with its snapshots and descendants
+    /// (`zfs destroy -r`). The pool is its first path component. Wildcards are
+    /// rejected.
+    dataset: String,
+    /// Node hosting the dataset. When omitted, resolved from the pool.
+    #[serde(default)]
+    node: Option<String>,
+    /// User holds to release, exactly as `homelab_dataset_destroy_preflight`
+    /// listed them. They are released after the unmount, just before the
+    /// destroy. A hold the fresh preflight does not find refuses the call.
+    #[serde(default)]
+    release_holds: Vec<HoldRefParams>,
+    /// `zfs unshare` every NFS-shared dataset in the hierarchy first. The
+    /// `sharenfs` property is not changed. With NFS state present, this or
+    /// `expire_nfs_clients` also makes the destroy try nfsd's
+    /// `unlock_filesystem` (per-filesystem release) after the unshare.
+    /// Naming clients in `expire_nfs_clients` unshares too. On its own it
+    /// covers the preflight's NFS holders provisionally: if a client not named
+    /// in `expire_nfs_clients` still holds state after the unlock, the call
+    /// fails before anything is unmounted, naming that client.
+    #[serde(default)]
+    unshare_nfs: bool,
+    /// NFSv4 client ids (from the preflight) to expire. Expiring drops ALL of
+    /// a client's state on the server, not only the part on this dataset.
+    /// Naming a client also unshares the hierarchy's exports first. A named
+    /// client is expired only if it still holds state on the dataset after
+    /// nfsd's `unlock_filesystem` has been tried. A named id that by then
+    /// belongs to a different client (another nfsd `clientid`, name or
+    /// address than the preflight showed) refuses the call as stale.
+    #[serde(default)]
+    expire_nfs_clients: Vec<u64>,
+    /// Why; required when the `dataset.destroy` / `nfs.expire` policy says so.
+    #[serde(default)]
+    reason: Option<String>,
 }
 
 /// Which file a `homelab_file_*` call means.
@@ -1682,6 +1803,146 @@ impl HomelabServer {
         Json(ToolOutput::ok(
             serde_json::to_value(&volume).unwrap_or_else(|_| json!({})),
         ))
+    }
+
+    /// Validate a destroy target and build its manager, through the one
+    /// resolution the CLI shares ([`resolve::resolve_destroy_target`]): the
+    /// inventory is loaded under the data guard, which is released before the
+    /// pool resolution so no SSH round trip runs while it is held.
+    async fn destroy_target(
+        &self,
+        dataset: &str,
+        node: Option<&str>,
+    ) -> Result<(DatasetName, ZfsManager, String), HlError> {
+        let inv = {
+            let _guard = self.data_guard.read().await;
+            Inventory::load(&self.cfg.inventory_path())?
+        };
+        resolve::resolve_destroy_target(&inv, &self.runner, &self.cfg.deploy_user, dataset, node)
+            .await
+    }
+
+    /// Report everything that stands between a dataset and `zfs destroy -r`:
+    /// the hierarchy, snapshots, holds, the dry run, mounts, NFSv4 state and
+    /// the processes holding mounts, plus the resulting `blockers`.
+    ///
+    /// Read-only: lists, reads `/proc`, and runs `zfs destroy -r -nv`, which
+    /// changes nothing.
+    #[tool(
+        name = "homelab_dataset_destroy_preflight",
+        description = "Preflight a ZFS dataset destroy. Read-only: reports the hierarchy, \
+                       snapshots, user holds, the `zfs destroy -r -nv` dry run, mounts, NFSv4 \
+                       delegation/open state per client, mount-holding processes, and the \
+                       `blockers` that would refuse the destroy. Nothing is changed."
+    )]
+    async fn homelab_dataset_destroy_preflight(
+        &self,
+        Parameters(p): Parameters<DatasetDestroyPreflightParams>,
+    ) -> Json<ToolOutput> {
+        let (name, mgr, node) = match self.destroy_target(&p.dataset, p.node.as_deref()).await {
+            Ok(t) => t,
+            Err(e) => return Json(ToolOutput::err(&e)),
+        };
+        match mgr.dataset_destroy_preflight(&name).await {
+            Ok(pre) => {
+                // The report carries no node; this tool adds the inventory
+                // name, as `homelab_dataset_destroy` does.
+                let mut body = serde_json::to_value(&pre).unwrap_or_else(|_| json!({}));
+                if let Value::Object(m) = &mut body {
+                    m.insert("node".to_string(), json!(node));
+                }
+                Json(ToolOutput::ok(body))
+            }
+            Err(e) => Json(ToolOutput::err(&HlError::from(e))),
+        }
+    }
+
+    /// Destroy a dataset, its snapshots and descendants (`zfs destroy -r`),
+    /// after performing the requested remediations. IRREVERSIBLE.
+    #[tool(
+        name = "homelab_dataset_destroy",
+        description = "Destroy a ZFS dataset with its snapshots and descendants (`zfs destroy \
+                       -r`). IRREVERSIBLE. Re-runs the preflight and refuses while any blocker \
+                       is not covered by a requested remediation: `release_holds` (holds exactly \
+                       as the preflight listed them), `unshare_nfs` (unshares, then releases \
+                       NFS state with nfsd's per-filesystem `unlock_filesystem`; alone it \
+                       covers NFS holders provisionally and fails before unmounting if an \
+                       unnamed client still holds state), `expire_nfs_clients` \
+                       (drops ALL of each client's NFSv4 state on the server; also unshares the \
+                       hierarchy's exports first; tried only after nfsd's per-filesystem \
+                       `unlock_filesystem`, and only for a named client still holding state). \
+                       Errors carry \
+                       `completed_steps` when something was changed before the failure. A \
+                       successful destroy with a `reason` is recorded in the changelog.",
+        meta = requires_user_interaction()
+    )]
+    async fn homelab_dataset_destroy(
+        &self,
+        Parameters(p): Parameters<DatasetDestroyParams>,
+    ) -> Json<ToolOutput> {
+        if let Err(e) = self.enforce_policy("dataset.destroy", None, p.reason.as_deref()) {
+            return Json(ToolOutput::err(&e));
+        }
+        if !p.expire_nfs_clients.is_empty()
+            && let Err(e) = self.enforce_policy("nfs.expire", None, p.reason.as_deref())
+        {
+            return Json(ToolOutput::err(&e));
+        }
+        let (name, mgr, node) = match self.destroy_target(&p.dataset, p.node.as_deref()).await {
+            Ok(t) => t,
+            Err(e) => return Json(ToolOutput::err(&e)),
+        };
+        let mgr = mgr.with_observer(Arc::new(LogObserver));
+        let opts = DestroyOptions {
+            release_holds: p
+                .release_holds
+                .into_iter()
+                .map(|h| HoldRef {
+                    snapshot: h.snapshot,
+                    tag: h.tag,
+                })
+                .collect(),
+            unshare_nfs: p.unshare_nfs,
+            expire_nfs_clients: p
+                .expire_nfs_clients
+                .into_iter()
+                .map(NfsClientId::from)
+                .collect(),
+        };
+        info!(
+            dataset = %name,
+            node = %node,
+            reason = ?p.reason,
+            release_holds = opts.release_holds.len(),
+            unshare_nfs = opts.unshare_nfs,
+            expire_nfs_clients = opts.expire_nfs_clients.len(),
+            "homelab_dataset_destroy: destroying"
+        );
+        match mgr.destroy_dataset(&name, &opts).await {
+            Ok(out) => {
+                info!(dataset = %out.dataset, node = %node, "homelab_dataset_destroy: destroyed");
+                // The destroy already happened: a changelog failure is
+                // reported in the response, never as a failed destroy.
+                let changelog = self
+                    .log_change("zfs", "dataset.destroy", &node, &out.dataset, &p.reason)
+                    .await;
+                let mut body = serde_json::to_value(&out).unwrap_or_else(|_| json!({}));
+                if let Value::Object(m) = &mut body {
+                    m.insert("node".to_string(), json!(node));
+                    m.insert("changelog".to_string(), changelog);
+                }
+                Json(ToolOutput::ok(body))
+            }
+            Err(e) => {
+                warn!(
+                    dataset = %name,
+                    node = %node,
+                    completed_steps = e.completed().len(),
+                    "homelab_dataset_destroy: failed: {e}"
+                );
+                Json(ToolOutput(destroy_err_json(e)))
+            }
+        }
     }
 
     /// Ask each node's sudo whether every registered elevated command is
@@ -5360,6 +5621,371 @@ tank/vault-secrets\t10\t5\t5\t0\t/tank/vault-secrets\tyes
     }
 
     // -----------------------------------------------------------------------
+    // homelab_dataset_destroy_preflight / homelab_dataset_destroy
+    // -----------------------------------------------------------------------
+
+    fn destroy_server(
+        responses: Vec<Result<SshOutput, hlctrl_core::SshError>>,
+        policy_yaml: Option<&str>,
+    ) -> (tempfile::TempDir, Arc<MockSshRunner>, HomelabServer) {
+        destroy_server_allowing(None, responses, policy_yaml)
+    }
+
+    /// As [`destroy_server`], with the node's `fs_rules` allowing `Destroy` on
+    /// `allow_datasets` (none: the node has no rules, so every mutation is
+    /// refused by default).
+    fn destroy_server_allowing(
+        allow_datasets: Option<&str>,
+        responses: Vec<Result<SshOutput, hlctrl_core::SshError>>,
+        policy_yaml: Option<&str>,
+    ) -> (tempfile::TempDir, Arc<MockSshRunner>, HomelabServer) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let rules = allow_datasets
+            .map(|a| format!("    fs_rules:\n      allow_datasets: [\"{a}\"]\n"))
+            .unwrap_or_default();
+        write_inventory(
+            dir.path(),
+            &format!("nodes:\n{}{rules}", zfs_node_yaml("charlie", "charlie-host")),
+        );
+        let mock = Arc::new(MockSshRunner::new(responses));
+        let mut server = test_server(dir.path(), Arc::clone(&mock) as Arc<dyn SshRunner>);
+        if let Some(y) = policy_yaml {
+            server.policy = Arc::new(policy::PolicyConfig::from_yaml(y).expect("policy"));
+        }
+        (dir, mock, server)
+    }
+
+    fn destroy_params(dataset: &str) -> DatasetDestroyParams {
+        DatasetDestroyParams {
+            dataset: dataset.to_string(),
+            node: Some("charlie".to_string()),
+            release_holds: vec![],
+            unshare_nfs: false,
+            expire_nfs_clients: vec![],
+            reason: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn destroy_preflight_rejects_wildcards_and_bad_names_before_any_ssh_call() {
+        for bad in ["tank/*", "tank/a?", "tank/[ab]", "", "/tank/a", "tank/../x"] {
+            let (_dir, mock, server) = destroy_server(vec![], None);
+            let Json(out) = server
+                .homelab_dataset_destroy_preflight(Parameters(DatasetDestroyPreflightParams {
+                    dataset: bad.to_string(),
+                    node: Some("charlie".to_string()),
+                }))
+                .await;
+            assert_eq!(
+                out.0["error"], "invalid_input",
+                "{bad:?} accepted: {:?}",
+                out.0
+            );
+            assert!(mock.recorded_calls().is_empty(), "{bad:?} reached SSH");
+        }
+        let (_dir, mock, server) = destroy_server(vec![], None);
+        let Json(out) = server
+            .homelab_dataset_destroy_preflight(Parameters(DatasetDestroyPreflightParams {
+                dataset: "tank/a".to_string(),
+                node: Some("at*".to_string()),
+            }))
+            .await;
+        assert_eq!(out.0["error"], "invalid_input", "{:?}", out.0);
+        assert!(mock.recorded_calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn destroy_rejects_wildcards_before_any_ssh_call() {
+        let (_dir, mock, server) = destroy_server(vec![], None);
+        let Json(out) = server
+            .homelab_dataset_destroy(Parameters(destroy_params("tank/*")))
+            .await;
+        assert_eq!(out.0["error"], "invalid_input", "{:?}", out.0);
+        assert!(mock.recorded_calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn destroy_unknown_node_is_unknown_node() {
+        let (_dir, mock, server) = destroy_server(vec![], None);
+        let mut p = destroy_params("tank/a");
+        p.node = Some("nope".to_string());
+        let Json(out) = server.homelab_dataset_destroy(Parameters(p)).await;
+        assert_eq!(out.0["error"], "unknown_node", "{:?}", out.0);
+        assert!(mock.recorded_calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn destroy_policy_can_require_a_reason_before_any_ssh_call() {
+        let (_dir, mock, server) = destroy_server(
+            vec![],
+            Some("ops:\n  dataset.destroy:\n    require_reason: true\n"),
+        );
+        let Json(out) = server
+            .homelab_dataset_destroy(Parameters(destroy_params("tank/a")))
+            .await;
+        assert_eq!(out.0["error"], "reason_required", "{:?}", out.0);
+        assert!(mock.recorded_calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn expiring_nfs_clients_is_gated_by_its_own_policy_key() {
+        let yaml = "ops:\n  nfs.expire:\n    require_reason: true\n";
+        // Without clients to expire, nfs.expire is not consulted: the call
+        // gets past policy and fails later, on the (empty) mock.
+        let (_dir, _mock, server) = destroy_server(vec![], Some(yaml));
+        let Json(out) = server
+            .homelab_dataset_destroy(Parameters(destroy_params("tank/a")))
+            .await;
+        assert_ne!(out.0["error"], "reason_required", "{:?}", out.0);
+
+        let (_dir, mock, server) = destroy_server(vec![], Some(yaml));
+        let mut p = destroy_params("tank/a");
+        p.expire_nfs_clients = vec![5];
+        let Json(out) = server.homelab_dataset_destroy(Parameters(p)).await;
+        assert_eq!(out.0["error"], "reason_required", "{:?}", out.0);
+        assert!(mock.recorded_calls().is_empty());
+    }
+
+    const ZPOOL_LINE: &str = "pool\t100\t50\t50\t50\tONLINE\t3\n";
+
+    /// nfsd reporting no client: `grep` found nothing.
+    fn no_nfs_clients() -> Result<SshOutput, hlctrl_core::SshError> {
+        Err(hlctrl_core::SshError::RemoteExit {
+            node: "charlie".into(),
+            code: 1,
+            stderr: String::new(),
+        })
+    }
+
+    fn preflight_params(dataset: &str) -> DatasetDestroyPreflightParams {
+        DatasetDestroyPreflightParams {
+            dataset: dataset.to_string(),
+            node: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn destroy_preflight_reports_the_hierarchy_for_a_resolved_node() {
+        // The mock answers in call order. The pool is resolved first; then the
+        // preflight reads the subtree, the snapshots, the host's mounts, nfsd
+        // and the holders. The node has no `fs_rules`, so no dry run is made.
+        let (_dir, mock, server) = destroy_server(
+            vec![
+                Ok(SshOutput::ok(ZPOOL_LINE)),
+                Ok(SshOutput::ok(
+                    "pool/app\tfilesystem\t/pool/app\tno\toff\t-\n",
+                )),
+                Ok(SshOutput::ok("")),
+                Ok(SshOutput::ok("")),
+                no_nfs_clients(),
+                Ok(SshOutput::ok("")),
+            ],
+            None,
+        );
+        let Json(out) = server
+            .homelab_dataset_destroy_preflight(Parameters(preflight_params("pool/app")))
+            .await;
+        assert!(
+            out.0.get("error").is_none(),
+            "must succeed: {:?} calls: {:?}",
+            out.0,
+            mock.recorded_calls()
+        );
+        assert_eq!(out.0["node"], "charlie");
+        assert_eq!(out.0["dataset"], "pool/app");
+        assert_eq!(
+            mock.recorded_calls().len(),
+            6,
+            "{:?}",
+            mock.recorded_calls()
+        );
+        // No `fs_rules` allow entry covers the dataset: reading it is
+        // permitted, destroying it is a blocker, and the dry run is not made.
+        assert_eq!(out.0["blockers"][0]["kind"], "guard_denied", "{:?}", out.0);
+        assert_eq!(out.0["dry_run"]["ok"], false);
+        assert!(
+            mock.recorded_calls()
+                .iter()
+                .all(|c| !c.2.contains("zfs destroy")),
+            "{:?}",
+            mock.recorded_calls()
+        );
+    }
+
+    #[tokio::test]
+    async fn destroy_preflight_dry_runs_but_never_destroys_when_the_guard_allows_it() {
+        let (_dir, mock, server) = destroy_server_allowing(
+            Some("pool/app"),
+            vec![
+                Ok(SshOutput::ok(ZPOOL_LINE)),
+                Ok(SshOutput::ok(
+                    "pool/app\tfilesystem\t/pool/app\tno\toff\t-\n",
+                )),
+                Ok(SshOutput::ok("")),
+                Ok(SshOutput::ok("would destroy pool/app\nwould reclaim 4M\n")),
+                Ok(SshOutput::ok("")),
+                no_nfs_clients(),
+                Ok(SshOutput::ok("")),
+            ],
+            None,
+        );
+        let Json(out) = server
+            .homelab_dataset_destroy_preflight(Parameters(preflight_params("pool/app")))
+            .await;
+        assert!(out.0.get("error").is_none(), "{:?}", out.0);
+        assert_eq!(out.0["blockers"], json!([]), "{:?}", out.0);
+        assert_eq!(out.0["dry_run"]["would_destroy"], json!(["pool/app"]));
+        let calls: Vec<String> = mock.recorded_calls().iter().map(|c| c.2.clone()).collect();
+        assert_eq!(calls.len(), 7, "{calls:?}");
+        assert!(
+            calls
+                .iter()
+                .any(|c| c == "sudo zfs destroy -r -nv -- pool/app"),
+            "{calls:?}"
+        );
+        assert!(
+            calls.iter().all(|c| c != "sudo zfs destroy -r -- pool/app"),
+            "the preflight must never run the real destroy: {calls:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_down_node_is_unreachable_for_the_preflight_too() {
+        let (_dir, _mock, server) = destroy_server(
+            vec![Err(hlctrl_core::SshError::connection(
+                "charlie-host",
+                "refused",
+            ))],
+            None,
+        );
+        let Json(out) = server
+            .homelab_dataset_destroy_preflight(Parameters(preflight_params("pool/app")))
+            .await;
+        assert_eq!(out.0["error"], "unreachable", "{:?}", out.0);
+    }
+
+    /// The responses of a destroy of `pool/app` on a node that allows it:
+    /// resolution, the preflight, then unmount, the two re-checks, destroy,
+    /// and the verification that it is gone.
+    fn destroy_responses() -> Vec<Result<SshOutput, hlctrl_core::SshError>> {
+        vec![
+            Ok(SshOutput::ok(ZPOOL_LINE)),
+            Ok(SshOutput::ok(
+                "pool/app\tfilesystem\t/pool/app\tyes\toff\t-\n",
+            )),
+            Ok(SshOutput::ok("")),
+            Ok(SshOutput::ok("would destroy pool/app\nwould reclaim 4M\n")),
+            Ok(SshOutput::ok(
+                "40 1 0:217 / /pool/app rw - zfs pool/app rw\n",
+            )),
+            no_nfs_clients(),
+            Ok(SshOutput::ok("")),
+            Ok(SshOutput::ok("")), // zfs unmount
+            Ok(SshOutput::ok("")), // mounts again: none
+            Ok(SshOutput::ok("")), // holders again: none
+            Ok(SshOutput::ok("")), // zfs destroy -r
+            Err(hlctrl_core::SshError::RemoteExit {
+                node: "charlie".into(),
+                code: 1,
+                stderr: "cannot open 'pool/app': dataset does not exist".into(),
+            }),
+        ]
+    }
+
+    #[tokio::test]
+    async fn destroy_runs_end_to_end_and_names_the_inventory_node() {
+        let (_dir, mock, server) =
+            destroy_server_allowing(Some("pool/app"), destroy_responses(), None);
+        let mut p = destroy_params("pool/app");
+        p.node = None;
+        let Json(out) = server.homelab_dataset_destroy(Parameters(p)).await;
+        assert!(out.0.get("error").is_none(), "{:?}", out.0);
+        assert_eq!(out.0["node"], "charlie");
+        assert_eq!(out.0["dataset"], "pool/app");
+        let steps: Vec<&str> = out.0["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["step"].as_str().unwrap())
+            .collect();
+        assert_eq!(steps, ["unmounted", "destroyed", "verified_gone"]);
+        assert_eq!(out.0["destroyed"], json!(["pool/app"]));
+        // No reason, so nothing is recorded; the response says so.
+        assert_eq!(
+            out.0["changelog"],
+            json!({"logged": false, "reason": "no reason"})
+        );
+        let calls = mock.recorded_calls();
+        let unmount = calls
+            .iter()
+            .position(|c| c.2 == "sudo zfs unmount -- pool/app")
+            .expect("unmounted");
+        let destroy = calls
+            .iter()
+            .position(|c| c.2 == "sudo zfs destroy -r -- pool/app")
+            .expect("destroyed");
+        assert!(unmount < destroy, "{calls:?}");
+    }
+
+    #[tokio::test]
+    async fn a_destroy_with_a_reason_attempts_a_changelog_entry() {
+        let (_dir, _mock, server) =
+            destroy_server_allowing(Some("pool/app"), destroy_responses(), None);
+        let mut p = destroy_params("pool/app");
+        p.node = None;
+        p.reason = Some("decommission the old app".to_string());
+        let Json(out) = server.homelab_dataset_destroy(Parameters(p)).await;
+        assert!(out.0.get("error").is_none(), "{:?}", out.0);
+        // The test data root is not a git checkout, so the entry cannot land;
+        // what matters is that it was attempted and that the destroy stands.
+        assert!(out.0["changelog"].get("logged").is_some(), "{:?}", out.0);
+        assert_eq!(out.0["steps"][2]["step"], "verified_gone");
+    }
+
+    #[test]
+    fn destroy_error_envelope_keeps_code_and_completed_steps() {
+        use hlctrl_core::fs::destroy::{Blocker, CompletedStep};
+        let body = destroy_err_json(DestroyError::StillPresent {
+            dataset: "pool/app".into(),
+            completed: vec![CompletedStep::Destroyed {
+                dataset: "pool/app".into(),
+            }],
+        });
+        assert_eq!(body["completed_steps"][0]["step"], "destroyed");
+        assert_eq!(body["completed_steps"][0]["dataset"], "pool/app");
+        assert!(body.get("error").is_some());
+        assert!(body.get("blockers").is_none());
+
+        let none = destroy_err_json(DestroyError::StaleRequest {
+            dataset: "pool/app".into(),
+            message: "x".into(),
+            completed: vec![],
+        });
+        assert!(none.get("completed_steps").is_none());
+
+        // Blockers ride along on both kinds of refusal over them: the ones no
+        // remediation covers, and what is still mounted after the unmount.
+        let host_mount = Blocker::HostMount {
+            source: "pool/app".into(),
+            mount_point: "/srv/app".into(),
+        };
+        let blocked = destroy_err_json(DestroyError::Blocked {
+            dataset: "pool/app".into(),
+            unresolved: vec![host_mount.clone()],
+        });
+        assert_eq!(blocked["blockers"][0]["kind"], "host_mount");
+        let still = destroy_err_json(DestroyError::StillMounted {
+            dataset: "pool/app".into(),
+            survivors: vec![host_mount],
+            completed: vec![CompletedStep::Unmounted {
+                dataset: "pool/app".into(),
+            }],
+        });
+        assert_eq!(still["blockers"][0]["mount_point"], "/srv/app");
+        assert_eq!(still["completed_steps"][0]["step"], "unmounted");
+    }
+
+    // -----------------------------------------------------------------------
     // homelab_nodes must not disclose block-list contents
     // -----------------------------------------------------------------------
 
@@ -6130,6 +6756,7 @@ nodes:
             "homelab_secret_set",
             "homelab_file_externalize_secret",
             "homelab_file_set_secret",
+            "homelab_dataset_destroy",
         ]
         .iter()
         .map(|s| s.to_string())

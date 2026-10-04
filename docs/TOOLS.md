@@ -15,9 +15,10 @@ back the `hlctrl` CLI (see DESIGN.md §5.1 for the `hlctrl compose` CLI surface)
 - **Auth tiers** (see DESIGN.md §6):
   - **base** — every call requires the base server auth header. All read tools.
   - **write** — same base auth, plus `require_reason` where the policy table
-    (§Configuration) sets it for that operation. Four write tools,
+    (§Configuration) sets it for that operation. Five write tools,
     `homelab_compose_down`, `homelab_secret_set`,
-    `homelab_file_externalize_secret` and `homelab_file_set_secret`, additionally carry
+    `homelab_file_externalize_secret`, `homelab_file_set_secret` and
+    `homelab_dataset_destroy`, additionally carry
     `_meta["anthropic/requiresUserInteraction"]: true`, which makes Claude
     Code prompt for approval on every call — see DESIGN.md §6.2 for exactly
     what that does and does not guarantee. No other tool carries this flag.
@@ -628,10 +629,11 @@ just to *look* at whether an update is pending.
 List ZFS datasets or btrfs subvolumes on one node. **Read-only** — issues only
 `zpool list` / `zfs list` (ZFS) or `btrfs filesystem show` / `btrfs filesystem
 usage` / `btrfs subvolume list` (btrfs); nothing is created, destroyed,
-snapshotted, or mounted. Deliberately the first tool exercising the
-`hlctrl-core` pool→node resolution path (`fs::resolve::resolve_node_for_pool`),
-ahead of any destructive dataset tooling — like `homelab_check`, it carries no
-approval flag and needs no `reason`.
+snapshotted, or mounted. It exercises the `hlctrl-core` pool→node resolution
+path (`fs::resolve::resolve_node_for_pool`) — like `homelab_check`, it carries
+no approval flag and needs no `reason`. The destructive dataset tool,
+`homelab_dataset_destroy`, resolves its node with the related
+`fs::resolve::resolve_pool_on_node`.
 
 Internally this is a thin wrapper: it resolves the target node (directly from
 `node`, or by looking up `pool`), then delegates the actual enumeration to the
@@ -749,6 +751,210 @@ same `fs::report::build_storage_report` builder `hlctrl storage` uses, and — i
   matches two or more nodes), plus `unreachable`/`fs` for a live SSH/command
   failure on the resolved node.
 
+### `homelab_dataset_destroy_preflight`
+
+Report everything that stands between a ZFS dataset and `zfs destroy -r`.
+**Read-only** — it lists, reads `/proc`, and runs `zfs destroy -r -nv`, which
+changes nothing. Carries no approval flag and needs no `reason`. Run it before
+`homelab_dataset_destroy`; the destroy re-runs it.
+
+- **Args:**
+  - `dataset` (string, required) — e.g. `tank/app`; the pool is its first path
+    component. A name that is empty, holds a wildcard (`*`, `?`, `[`) or is not
+    a plain dataset name (a leading `/`, a `..` component, a component starting
+    with `-`, a snapshot `@name`) is `invalid_input`, before any SSH call.
+  - `node` (string, optional) — the inventory node hosting the dataset. When
+    omitted, it is found from the pool: every enabled ZFS node is asked
+    (`zpool list`) and each must answer — a node that cannot be asked fails the
+    call with its own error (`unreachable`, the message naming the node, for one
+    that could not be reached) rather than being skipped — and exactly one must
+    host the pool (`not_found` for none, `ambiguous` for several). When given,
+    it must be an enabled, ZFS-backed inventory node whose own `zpool list`
+    shows the pool among those its `fs_rules` let the caller see (a pool they
+    hide counts as absent); any such pool qualifies, not only the node's
+    `docker_root` pool. Naming the node skips the search.
+- **Returns:**
+
+  ```json
+  {
+    "node": "charlie", "dataset": "bulk/backup/syncoid/app",
+    "datasets": [
+      { "name": "bulk/backup/syncoid/app", "kind": "filesystem",
+        "mountpoint": "/bulk/backup/syncoid/app", "mounted": true,
+        "sharenfs": "on", "origin": null }
+    ],
+    "snapshots": [
+      { "name": "bulk/backup/syncoid/app@s1", "userrefs": 1, "clones": [] }
+    ],
+    "holds": [
+      { "snapshot": "bulk/backup/syncoid/app@s1", "tag": "keep",
+        "timestamp": "Tue Jun  2 10:00 2026" }
+    ],
+    "dry_run": { "ok": true,
+                 "would_destroy": ["bulk/backup/syncoid/app@s1", "bulk/backup/syncoid/app"],
+                 "would_reclaim": "4M", "error": null },
+    "mounts": [
+      { "source": "bulk/backup/syncoid/app",
+        "mount_point": "/bulk/backup/syncoid/app", "dev": "0:217",
+        "covered": false }
+    ],
+    "nfs": {
+      "available": true,
+      "holders": [
+        { "client_id": 5, "clientid": "0xe013b96a71f21bdd",
+          "name": "Linux NFSv4.2 bravo", "address": "10.0.0.5:812",
+          "held":  [ { "stateid": "0x…", "kind": "deleg", "access": "r",
+                       "superblock": "00:d9:80", "dev": "0:217",
+                       "filename": "/.env" } ],
+          "other": [ ] }
+      ]
+    },
+    "holders": {
+      "holders": [
+        { "class": "container", "pid": 4242, "mnt_ns": 4026532600,
+          "host_namespace": false,
+          "container": { "name": "backup", "id": "…" },
+          "independent_mount": true, "open_reference": false,
+          "mount_points": ["/data"] }
+      ],
+      "containers_known": true
+    },
+    "blockers": [
+      { "kind": "hold", "snapshot": "bulk/backup/syncoid/app@s1", "tag": "keep" },
+      { "kind": "nfs_delegation_holder", "client_id": 5,
+        "name": "Linux NFSv4.2 bravo", "address": "10.0.0.5:812",
+        "held": 1, "other": 0 },
+      { "kind": "container_holder", "container": "backup", "container_id": "…",
+        "pid": 4242, "mnt_ns": 4026532600,
+        "independent_mount": true, "open_reference": false }
+    ]
+  }
+  ```
+
+  `node` is the inventory node the call resolved to; every other key is the
+  report.
+
+  - `datasets` — the dataset first, then each descendant the guard lets this
+    caller see. `kind` is `filesystem` or `volume`; `mountpoint` and `sharenfs`
+    are as `zfs list` prints them (`-` for a volume); `origin` is the snapshot a
+    clone was made from, else `null`.
+  - `snapshots` — every snapshot in the hierarchy (those of descendants the
+    guard hides are omitted), with `userrefs` (its number of user holds) and
+    `clones` (the datasets cloned from it).
+  - `holds` — one entry per user hold; `timestamp` is as `zfs holds` prints it.
+  - `dry_run` — `ok` is whether `zfs destroy -r -nv` ran and exited 0;
+    `would_destroy` is its `would destroy` rows in order; `would_reclaim` its
+    `would reclaim` value, else `null`; `error` its stderr, or why it was not
+    run. `ok` is `false` (with `error`) when the dry run failed or was not run
+    because the guard would not allow the destroy.
+  - `mounts` — ZFS mounts, in the host's mount namespace, of the dataset, its
+    descendants, or snapshots of either; `dev` is decimal `major:minor`;
+    `covered` is `true` when another mount, on the same mount point or on a
+    directory above it, is stacked over this one, so that the path resolves to
+    that other mount.
+  - `nfs.available` is `false` when nfsd is not running on the node.
+    `nfs.holders` lists each NFSv4 client with state on the mounts' devices:
+    `client_id` is the id the tool takes (the nfsd `clients/<id>` directory);
+    `clientid` is nfsd's own boot-unique `0x…` value from the client's `info`
+    (`null` when `info` lacks it); `held` is its state there, `other`
+    everything else it holds on the server
+    (expiring the client drops both). A state is `stateid`, `kind`, `access`,
+    `superblock` (as nfsd prints it: the device in hex `major:minor`, then the
+    inode), `dev` (the same device, decimal `major:minor`) and `filename`; each
+    but `stateid` is `null` when its row lacks it.
+  - `holders.holders` lists each mount namespace other than the host's that
+    mounts the hierarchy, and each host process holding a reference to it.
+    `class` is `container`, `open_proc` or `ns_only`; `container` is
+    `{ name, id }` for a container's namespace, else `null`; `host_namespace`
+    marks the namespace `zfs unmount` acts on; `mount_points` are the dataset's
+    mount points as that namespace sees them. `independent_mount` means the
+    namespace has a mount of the dataset that does not look like a copy the
+    host's unmount will remove (it has no `master:N` tag); `open_reference`
+    means a process in it has its working directory, root or executable on the
+    dataset. `containers_known` is `false` when Docker could not be queried, so
+    no namespace could be attributed to a container. Open file descriptors and
+    memory maps are not inspected.
+  - A dataset name the guard hides appears nowhere in the report. A hidden
+    member of the hierarchy is left out of `datasets` and `snapshots` and only
+    counted, in a single `guard_denied` blocker; a mount, dry-run row or holder
+    that would name one is left out; a snapshot's `clones` entry or a dataset's
+    `origin` that names one reads `(hidden by the guard)`.
+- **`blockers`** — everything the destroy would refuse over unless a
+  remediation covers it. Each has a `kind`:
+
+  | `kind` | Fields | Meaning |
+  |---|---|---|
+  | `guard_denied` | `dataset`, `count`, `reason` | The guard refuses to destroy `dataset` (`count` is 1). With no `dataset` key — omitted, not `null` — `count` descendants are hidden from this caller and only counted; `zfs destroy -r` would destroy them too. |
+  | `pool_root` | `dataset` | The target is a pool's root dataset: `zfs destroy -r` would destroy everything under it and leave the root. A pool is destroyed with `zpool destroy`. |
+  | `hold` | `snapshot`, `tag` | A user hold on a snapshot in the hierarchy. Cleared by `release_holds`. |
+  | `clone` | `snapshot`, `clone` | A snapshot in the hierarchy has a clone outside it (`-R` is never emitted). `clone` reads `(hidden by the guard)` when the guard hides that dataset. |
+  | `legacy_mount` | `dataset` | A mounted filesystem has `mountpoint=legacy`, which `zfs unmount` refuses. Unmount it with `umount(8)`. |
+  | `host_mount` | `source`, `mount_point` | A ZFS mount of the hierarchy in the host's mount namespace that `zfs unmount` of the dataset would not remove: a second (bind) mount of a dataset, or a snapshot mounted by hand. ZFS's own `.zfs/snapshot` automounts are not counted. Unmount it with `umount(8)`. |
+  | `container_holder` | `container`, `container_id`, `pid`, `mnt_ns`, `independent_mount`, `open_reference` | A running container holds the dataset. Stop it. |
+  | `namespace_holder` | `class` (`open_proc` or `ns_only`), `pid`, `mnt_ns`, `host_namespace`, `independent_mount`, `open_reference` | A process, or a mount namespace that is not a container's, holds the dataset. |
+  | `nfs_delegation_holder` | `client_id`, `name`, `address`, `held`, `other` | An NFSv4 client holds state on the dataset; `held` and `other` count its states on and off the dataset's devices. Cleared by `expire_nfs_clients`, or provisionally by `unshare_nfs` (see `homelab_dataset_destroy`). |
+  | `mount_covered` | `dataset`, `mount_point` | A filesystem NFS clients hold state on is mounted, every one of its mounts has another mount stacked over it, so nfsd's `unlock_filesystem` (which takes a path) would act on the covering filesystem. Never cleared by a remediation: unmount what is stacked over it. |
+  | `dry_run_failed` | `error` | `zfs destroy -r -nv` failed; `error` is its stderr. |
+
+  `container_holder` and `namespace_holder` are reported only for a holder whose
+  `independent_mount` or `open_reference` is true; the other entries of
+  `holders.holders` are informational.
+
+  The destroy call clears exactly two kinds: `hold` with `release_holds` and
+  `nfs_delegation_holder` with `expire_nfs_clients` or, provisionally,
+  `unshare_nfs` (the run unshares, releases nfsd's state on the filesystem and
+  re-scans; a client still holding state that was not named in
+  `expire_nfs_clients` then fails the call before anything is unmounted).
+  Every other kind, `mount_covered` included, is cleared on the node, and the
+  preflight run again.
+
+  In the preflight, a destroy the path guard would refuse is a `guard_denied`
+  blocker, not an error: the mutation of a dataset that no `fs_rules`
+  `allow_datasets` entry covers is denied by default.
+- **Errors:** `invalid_input` (a bad `dataset` or `node`, as above; a node that
+  is disabled or not ZFS-backed), `unknown_node` (`node` is not in the
+  inventory), `not_found` (the dataset does not exist, or no node — the named
+  one, or any enabled ZFS node when none is named — has a visible pool of that
+  name), `ambiguous` (+`candidates`, each `{"node": ..., "pool": ...}`: no
+  `node` was given and several nodes host the pool), `denied` (the guard will
+  not let the dataset be named: the node's `fs_rules` block it, or it is one of
+  dockerd's own `docker/system` datasets), `unreachable` (+`node`: the named
+  node, or one that had to be asked about the pool, could not be reached),
+  `config`/`io` (the inventory cannot be loaded, or the `fs_rules` of a node
+  that had to be consulted are malformed), and `fs` for a failed command or
+  output that does not parse. A fault is classified exactly as
+  `homelab_dataset_destroy` classifies it.
+- **Verified on charlie** (Ubuntu 24.04, kernel 7.0.0-34-generic, NFSv4.2
+  client; `filesystem-privileges.md` §5): the nfsd `states` row shapes
+  (delegation and open rows, including rows with no superblock),
+  `/proc/fs/nfsd/clients` being root-only, `unlock_filesystem` being present
+  with an unprivileged `test -e`, and that the unlock releases a delegation
+  only once the dataset is unshared. The node's sudo must grant `grep`,
+  `stat` and `tee` besides `zfs` (the host mount table is read with an
+  unprivileged `cat`), or the preflight fails closed with `fs`
+  (`sudo: a password is required`).
+- **Unverified against a live node** (the one list, shared with
+  `filesystem-privileges.md` §5 and `operation-safety-architecture.md` §12):
+  the `layout`/`lock` row shapes; the reading of a mount tagged `master:N` as
+  following the host's unmount (only a container bind mount was verified);
+  `grep`'s exit codes as the "nfsd not running" signal; that NFS state keeps a
+  superblock busy for `zfs unmount`; the hex `superblock` versus decimal
+  mountinfo device equivalence (the charlie preflight attributed a delegation to
+  the right dataset, but no capture of the two spellings was kept);
+  that an expiry drops all of a client's state; what `unlock_filesystem`
+  releases on other kernels; expiry timing; that a holder the scan misses makes
+  `zfs unmount` fail; how `mount_covered` behaves (false positives and
+  negatives) on a real host mount table; whether the `tee` to `ctl` fails for a
+  client whose lease has lapsed; and that OpenZFS's "not currently mounted"
+  stderr is the single line the tolerance matches. A `states` row that
+  mentions a superblock and does not parse fails the preflight (`fs`) rather
+  than being skipped.
+- **CLI:** `hlctrl dataset-destroy <dataset> --dry-run [--node <name>]` prints
+  the same preflight (`-o json` emits this shape, `node` included, plus an
+  `unresolved` array) and exits 1 only when blockers remain that the requested
+  remediation flags do not cover; the remediation flags and the rest of the
+  command are under `homelab_dataset_destroy`.
+
 ### `homelab_privileges`
 
 Check whether each node grants the SSH user every command the tooling runs
@@ -781,7 +987,7 @@ than the placeholder (a specific dataset, directory or flags) reports
     "nodes": [
       { "node": "charlie", "host": "charlie.lan", "backend": "zfs",
         "status": "checked",
-        "granted": 18, "not_granted": 1, "skipped": 6, "failed": 0,
+        "granted": 22, "not_granted": 1, "skipped": 6, "failed": 0,
         "patterns": [
           { "id": "BTRFS_FILESYSTEM_SHOW", "command": "btrfs filesystem show --raw",
             "scope": "btrfs", "status": "skipped" },
@@ -918,7 +1124,7 @@ is supplied (see their sections above).
 
 ## Write tools — tier: write — phase: v2
 
-Infra mutation goes through two tools, both backed by `hlctrl-compose`'s
+Compose mutation goes through two tools, both backed by `hlctrl-compose`'s
 SSH-first dispatch engine (the same engine powering `hlctrl compose`) and
 both fixed-shape: a bounded `operation` (or, for the down tool, a fixed verb)
 — no per-container verbs, no passthrough. `down` is split into its own tool,
@@ -1014,6 +1220,254 @@ error shapes above) except for its fixed verb and its approval flag.
   compose-command failure:** identical in shape to `homelab_compose` above,
   with `"operation": "down"`.
 
+### `homelab_dataset_destroy`
+
+Destroy a ZFS dataset with its snapshots and descendants (`zfs destroy -r`).
+**IRREVERSIBLE**, and no pre-operation snapshot is taken (it would be destroyed
+with the dataset). Re-runs `homelab_dataset_destroy_preflight` and refuses
+while any blocker is not covered by a remediation the call names. `-R` is never
+emitted.
+
+- **Args:**
+  - `dataset` (string, required) and `node` (string, optional) — as for the
+    preflight tool.
+  - `release_holds` (array of `{ "snapshot": "pool/ds@snap", "tag": "…" }`,
+    default empty) — user holds to release, exactly as the preflight's `holds`
+    listed them; they are released just before the destroy, after the unmount.
+    A hold the fresh preflight does not find refuses the call.
+  - `unshare_nfs` (bool, default `false`) — `zfs unshare` every mounted
+    filesystem of the hierarchy whose `sharenfs` is neither `off` nor `-`, as
+    the first change, so an expired client cannot re-acquire state. The
+    `sharenfs` property is not changed. On its own it clears NFS holder
+    blockers provisionally: after the unshare the run releases nfsd's state on
+    the filesystem (sequence step 5) and re-scans, and if a client not named in
+    `expire_nfs_clients` still holds state the call fails with `fs` before
+    anything is expired or unmounted, naming the client(s) to expire. Naming
+    clients in `expire_nfs_clients` also unshares.
+  - `expire_nfs_clients` (array of integers, default empty) — NFSv4 client ids
+    from the preflight's `nfs.holders` to expire (by writing `expire` to the
+    client's nfsd `ctl` file). Expiring drops **all** of a client's state on the
+    server, not only the part on this dataset. Naming a client also unshares
+    the hierarchy's exports first, exactly as `unshare_nfs` does. A named
+    client is expired only if it still holds state on the dataset after the
+    unlock (sequence step 5).
+    An id the fresh preflight does not report as holding state on the dataset
+    refuses the call; ids are re-read on every run. An id that the run's
+    re-scan maps to a different `clientid`, name or address than the call's
+    preflight showed refuses the call as stale, with nothing expired.
+
+  Either NFS argument also turns on the unlock: when the preflight found NFS
+  state, the mount point of each filesystem carrying it is written to nfsd's
+  `/proc/fs/nfsd/unlock_filesystem`, which releases nfsd's state on that
+  filesystem only — narrower than an expiry. There is no separate argument for
+  it. Either argument starts the unshare and then the unlock, because while the
+  dataset is still exported the write does not release a read delegation
+  (verified on charlie). The unlock writes one mount point of each filesystem
+  that no other mount covers; a filesystem all of whose mounts are covered is
+  the `mount_covered` blocker.
+  - `reason` (string, optional unless the `dataset.destroy` / `nfs.expire`
+    policy requires it) — the changelog summary of a successful destroy (see
+    **Auto-changelog**).
+- Carries `_meta["anthropic/requiresUserInteraction"]: true` — see the
+  Conventions section and DESIGN.md §6.2.
+- **Policy:** `dataset.destroy` always; `nfs.expire` additionally when
+  `expire_nfs_clients` is non-empty (§Configuration). `reason_required`
+  before any SSH call.
+- **Auto-changelog:** if `reason` is supplied and non-blank, after a
+  *successful* destroy the tool calls the same `changelog_add` core function
+  `homelab_changelog_add` uses with `summary: reason`, `nodes: [node]`,
+  `tags: ["zfs", "dataset.destroy"]` and the dataset, in backticks, as the
+  body. A failed destroy writes no entry. A changelog failure does **not** fail
+  the destroy (it already happened) — it is reported in the `changelog` field of
+  the result.
+- **Guard:** the node's `fs_rules` must let the caller name the dataset and
+  allow `Destroy` on it and on every descendant. Mutations are default-deny, so
+  a node needs an `allow_datasets` entry covering the target; an entry admits the
+  dataset it names and everything under it (e.g. `bulk/backup/syncoid` for a
+  replica hierarchy). A dataset the guard will not let be named, or will not let
+  be destroyed, fails the call `denied`: after the pool has been resolved (a
+  read-only `zpool list`), before the preflight reads anything, and before
+  anything is changed. A *descendant* the guard refuses or hides is a
+  `guard_denied` blocker no remediation covers, so the call is refused with `fs`
+  and that blocker.
+- **Sequence** (the order of `steps`; the server logs the request, each step as
+  it runs and the outcome at `info` level, a failure at `warn`):
+  1. The guard is asked for `Destroy` on the dataset (`denied` if it refuses);
+     no command is issued by this step. A pool's root dataset the guard allows is
+     refused here (`invalid_input`): `zfs destroy -r <pool>` would destroy
+     everything under the root and leave the root in place, and a pool is
+     destroyed with `zpool destroy`.
+  2. A fresh preflight. A requested hold or NFS client it did not find is
+     refused as stale, and any blocker not covered by `release_holds` /
+     `expire_nfs_clients` / `unshare_nfs` refuses the call, returning those
+     blockers.
+  3. Every command that changes anything is built, and every guard evaluation
+     made, before the first of them runs. Each value in them is one the
+     preflight enumerated, never the request's own: the request only selects
+     among them.
+  4. `unshare_nfs` or a non-empty `expire_nfs_clients`: `zfs unshare` each
+     mounted NFS-shared filesystem
+     (`unshared_nfs`). One an earlier unshare already withdrew is not an error
+     and is not listed in `steps`; it is recognised only by `zfs` exiting 1
+     with exactly the one line `cannot unshare '<dataset>': not currently
+     shared`, and any other failure is an error carrying the real stderr.
+  5. NFS state, when `unshare_nfs` or `expire_nfs_clients` was given and the
+     preflight found any: write the mount point of each filesystem carrying
+     state to `/proc/fs/nfsd/unlock_filesystem` (`unlocked_nfs`, one per
+     filesystem) and always re-scan nfsd. A node whose nfsd has no such file
+     skips the write (`nfs_unlock_unavailable`); any other failure of it aborts
+     the run with nothing destroyed. A named client whose id now belongs to a
+     different client refuses the run as stale. If any client still holding
+     state was not named in `expire_nfs_clients`, the run stops with `fs`
+     before anything is expired or unmounted; the message lists the clients,
+     says whether the unlock was written or skipped, and names the client(s) to
+     expire. Otherwise expire each named client that still holds state
+     (`expired_nfs_client`; a client whose record is gone on a re-scan after a
+     failed write counts as expired) and re-scan again. Refuse to go on if any
+     client still holds state on the dataset.
+  6. `zfs unmount` every mounted filesystem of the hierarchy, each by name,
+     deepest mount point first, ties by dataset name (`unmounted`, one per
+     command). One an earlier unmount already took down is not an error and is
+     not listed in `steps`; it is recognised only by `zfs` exiting 1 with
+     exactly the one line `cannot unmount '<dataset or mount point>': not
+     currently mounted`. Any other failure aborts the run here with nothing
+     destroyed.
+  7. Re-read the host's mount table and the mount-namespace and container scan.
+     Anything of the hierarchy still mounted, in the host namespace or another
+     (ZFS's own `.zfs/snapshot` automounts aside), aborts the run here with
+     nothing destroyed, and the survivors are returned as `blockers`.
+  8. Release the named holds (`released_hold`).
+  9. `zfs destroy -r` (`destroyed`).
+  10. Verify the dataset is gone (`verified_gone`).
+- **Not transactional.** The steps before the destroy are not undone when a
+  later one fails: an unmounted hierarchy stays unmounted, a withdrawn share
+  stays withdrawn (`zfs share <dataset>` restores it), a released hold stays
+  released, and nfsd state released by the unlock or an expiry stays dropped. `completed_steps` on the
+  error lists what was done.
+- **Limits:**
+  - A ZFS volume held open — a VM disk, an iSCSI LUN, swap, a filesystem mounted
+    from `/dev/zdN` — is not detected: no ZFS mount and no process reference
+    names it. `zfs destroy -r` destroys each dataset's snapshots before it tries
+    the dataset, and carries on past a busy one, so an open volume costs the
+    hierarchy's snapshots (and the datasets visited after it) before `zfs`
+    reports it busy. Volumes are listed in the preflight's `datasets`
+    (`kind: "volume"`); stop whatever uses them first.
+  - Open file descriptors and memory maps are not inspected. A host process
+    holding one is found by the unmount, after the requested remediations have
+    run; the unmount then fails and nothing is destroyed (unverified against a
+    live node, `filesystem-privileges.md` §5).
+  - The hierarchy is not listed again between the fresh preflight and
+    `zfs destroy -r`: anything created in that window (a dataset, a hold) is not
+    seen by the run.
+  - A dataset can stay busy with no visible holder (no process, mount, hold,
+    clone, nfsd client state or export-cache entry; a kernel reference held by
+    nfsd is suspected, unverified). The run then fails at `zfs destroy -r`,
+    after the unmount, with snapshots possibly gone. Restart `nfs-server` or
+    reboot the node and call again: a retry is safe, the fresh preflight
+    proceeds from the current state.
+  - An NFS client's mount of the share (e.g. on bravo) must be unmounted on the
+    client first: a plain mount with no open state is invisible to the
+    server-side scan.
+  - Listing one client in `sharenfs` by both IP address and hostname produces
+    duplicate-export warnings that make unsharing unreliable; use one.
+  - A syncoid replica is not pruned with its source. Destroy it with a second
+    call against the replica's node and pool (an `fs_rules` `allow_datasets`
+    entry is needed there).
+  - After destroying a dataset that had a `zfs-mount-generator` systemd mount
+    unit, run `systemctl daemon-reload` on the node; the tool does not.
+  - A dataset reported orphaned may still be bind-mounted by another compose
+    project by absolute path. Compose files are not scanned; check before
+    destroying.
+- **Returns:**
+
+  After the container in the preflight example's `holders` has been stopped, a
+  call with `release_holds` for the `keep` hold, `unshare_nfs: true`,
+  `expire_nfs_clients: [5]` and a `reason`, on a node where the unlock left
+  client 5 holding state, returns:
+
+  ```json
+  { "node": "charlie", "dataset": "bulk/backup/syncoid/app",
+    "steps": [
+      { "step": "unshared_nfs", "dataset": "bulk/backup/syncoid/app", "sharenfs": "on" },
+      { "step": "unlocked_nfs", "source": "bulk/backup/syncoid/app", "mount_point": "/bulk/backup/syncoid/app" },
+      { "step": "expired_nfs_client", "client_id": 5 },
+      { "step": "unmounted", "dataset": "bulk/backup/syncoid/app" },
+      { "step": "released_hold", "snapshot": "bulk/backup/syncoid/app@s1", "tag": "keep" },
+      { "step": "destroyed", "dataset": "bulk/backup/syncoid/app" },
+      { "step": "verified_gone", "dataset": "bulk/backup/syncoid/app" }
+    ],
+    "destroyed": ["bulk/backup/syncoid/app@s1", "bulk/backup/syncoid/app"],
+    "changelog": { "logged": true, "file": "changes/2026-06-02-....md" } }
+  ```
+
+  `node` is the inventory node. `steps` lists the steps that ran, in the order
+  they ran: `unshared_nfs` (`dataset`; `sharenfs`, the property's value, which
+  the unshare leaves unchanged), `unlocked_nfs` (`source`, the dataset or
+  snapshot mounted there; `mount_point`, the path written to
+  `unlock_filesystem`), `nfs_unlock_unavailable` (no fields: the node's nfsd has
+  no `unlock_filesystem`, so the unlock was skipped), `expired_nfs_client`
+  (`client_id`), `unmounted`
+  (`dataset`: the `zfs unmount` of it), `released_hold` (`snapshot`, `tag`), `destroyed` (`dataset`) and
+  `verified_gone` (`dataset`). `destroyed` is what the preflight's dry run said
+  would be destroyed, not a post-hoc listing; a name the guard hides is not in
+  it. `changelog` is the shape `homelab_compose` uses:
+  `{"logged": true, "file": "..."}` on success,
+  `{"logged": false, "error": "..."}` if the entry failed, or
+  `{"logged": false, "reason": "no reason"}` when `reason` was omitted/blank.
+- **Errors:** the standard envelope. Two extra keys can accompany it:
+  - `completed_steps` — the `steps` objects above for the changes made before
+    the failure; omitted when nothing changed.
+  - `blockers` — in the preflight's shape; present on two failures only. A
+    refusal over blockers carries the unresolved ones. An unmount step that
+    succeeded but left part of the hierarchy mounted carries what is still
+    mounted: `host_mount`, `container_holder` and `namespace_holder` entries for
+    every namespace that still mounts the hierarchy, whether or not the
+    preflight judged it blocking. A surviving mount of a dataset the guard hides
+    reads `(hidden by the guard)` in both `source` and `mount_point`.
+
+  | Code | When | Anything changed? |
+  |---|---|---|
+  | `reason_required` | the `dataset.destroy` policy, or `nfs.expire` when `expire_nfs_clients` is non-empty, requires a `reason` and none was given | no |
+  | `invalid_input`, `unknown_node`, `not_found`, `ambiguous`, `unreachable`, `config`/`io` | the target cannot be resolved or read, as for the preflight tool (a missing dataset is `not_found`); `invalid_input` also for a pool's root dataset the guard would allow destroying | no |
+  | `denied` | the guard will not let the dataset be named, or refuses `Destroy` on it | no |
+  | `fs` | refused for unresolved blockers (`message` lists them, `blockers` carries them; a descendant the guard refuses or hides is one), or a requested hold or NFS client the fresh preflight did not find | no |
+  | `fs` | a step before the destroy failed — an unshare, the check for `unlock_filesystem` or a write to it, an NFS client expiry, an nfsd re-scan after either, `zfs unmount`, the re-read of the host's mount table or of the mount namespaces that follows it, or a hold release — or an NFS client still holds state after the unlock (and, for named clients, the expiry): the message names who, whether the unlock was written or skipped, which clients were expired, and the clients to name in `expire_nfs_clients` | the steps already done are in `completed_steps`; **nothing was destroyed** |
+  | `fs` | the unmount step succeeded but part of the hierarchy is still mounted | `completed_steps` lists the unmount; **nothing was destroyed**; `blockers` carries what is still mounted |
+  | `fs` | `zfs destroy -r` failed after the pre-destroy checks passed | snapshots or descendants **may already be gone**; `message` says to check `zfs list -t all -r <dataset>` before retrying |
+  | `fs` | the dataset is still listed after `zfs destroy -r` succeeded, or the check that it is gone could not be made | the destroy ran; check by hand |
+
+  A connection or timeout cause underneath any of these still surfaces as
+  `unreachable` (+`node`), with the full message and `completed_steps` kept.
+- **CLI:**
+
+  ```text
+  hlctrl dataset-destroy <dataset> [--node <name>] [--dry-run] [--yes]
+                         [--release-holds] [--unshare-nfs] [--expire-nfs]
+  ```
+
+  The command runs the same target resolution, preflight and destroy, and
+  always prints the preflight first. `--dry-run` stops there and exits 1 when
+  blockers remain that the requested remediation flags do not cover, so its
+  exit status says whether the same flags without `--dry-run` would proceed.
+  A dry run that reports blockers the flags do cover exits 0.
+  Otherwise the dataset name must be retyped to confirm, unless `--yes` (`-y`);
+  a stdin that is not a terminal is refused without `--yes`. Each remediation
+  flag applies to everything the preflight lists of that kind
+  (`--release-holds` every hold, `--expire-nfs` every client, `--unshare-nfs`
+  every NFS-shared filesystem), and the destroy re-checks each against its
+  fresh preflight.
+
+  Step narration always goes to stderr. With the global `-o json` flag the
+  preflight printed ahead of the confirmation does too, so stdout stays a single
+  document: the preflight (with `node`, and `unresolved`: the blockers, in the shape of
+  `blockers`, that the requested remediation flags leave) under `--dry-run`, otherwise the outcome
+  (with `node`, and no `changelog`: the CLI writes no entry). A destroy that
+  fails prints `{ "error": "<message>", "completed_steps": [...] }` — plus
+  `blockers` for the two refusals that carry them — and exits 1; `error` is the
+  message text, not a code. Failures before the destroy starts (target
+  resolution, the preflight, a declined confirmation) are ordinary CLI errors in
+  either format.
+
 ---
 
 ## Configuration
@@ -1034,22 +1488,32 @@ Operations are keyed `<category>.<action>`. Defaults:
 | `file.externalize_secret` | no |
 | `file.set_secret` | no |
 | `secret.set` | no |
+| `dataset.destroy` | no |
+| `nfs.expire` | no |
 | everything else (`file.read`, `file.list`, `secret.list`, unknown keys) | no |
 
 - **`require_reason`** — when true the op must carry `reason` (→ auto-changelog),
   else `reason_required`. This is the only thing the policy engine governs;
   approval (whether a human is prompted before a write runs) is a separate,
-  client-enforced mechanism on four specific tools and is not configurable
+  client-enforced mechanism on five specific tools and is not configurable
   through this file — see the Conventions section and DESIGN.md §6.2.
-- **Every operation is gateable, reads included.** The table above is the
-  default, not the boundary: a config file at `HOMELAB_MCP_POLICY_FILE` can
-  set `require_reason` on any op, including `file.read`.
+- **Every operation is gateable, reads included**, except
+  `homelab_dataset_destroy_preflight`, which is read-only and ungated. The
+  table above is the default, not the boundary: a config file at
+  `HOMELAB_MCP_POLICY_FILE` can set `require_reason` on any op, including
+  `file.read`.
 - **Per-project overrides.** Resolution walks
   `projects[<service>].ops[<op>]` → `projects[<service>].default` →
   `ops[<op>]` → global `default`, each field independently. A whole project can
   therefore be raised at once — which is how hlctrl-mcp's own project is set to
   require a reason on every edit, since a compose write plus `compose up`
   can mount any host path.
+- `dataset.destroy` gates `homelab_dataset_destroy`; `nfs.expire` gates the
+  same call when `expire_nfs_clients` is non-empty, so an operator can require
+  a reason only for the more disruptive remediation. Both are evaluated before
+  any SSH call. Neither has a project, so only the global `ops` overrides
+  apply. A successful destroy with a non-blank `reason` writes a changelog
+  entry, whether or not either key requires one. The preflight tool is ungated.
 - `file.attrs` is gated like the other writes: changing a file's owner or mode
   is a mutation, and one that can make a service's config unreadable to the
   container that needs it.

@@ -1,0 +1,510 @@
+//! `hlctrl dataset-destroy`: preflight a ZFS dataset destroy, then (unless
+//! `--dry-run`) perform it after the operator retypes the dataset name.
+//!
+//! This file is the CLI edge for the operation: it is where a typed
+//! [`DestroyError`] / [`DestroyPreflight`] becomes text. Everything it calls
+//! keeps its structure.
+
+use std::fmt::Write as _;
+use std::io::{IsTerminal, Write};
+use std::sync::Arc;
+
+use anyhow::{Result, anyhow, bail};
+use serde_json::{Value, json};
+
+use hlctrl_core::HlError;
+use hlctrl_core::config::Config;
+use hlctrl_core::fs::destroy::{Blocker, DestroyError, DestroyOptions, DestroyPreflight, HoldRef};
+use hlctrl_core::fs::observer::FsObserver;
+use hlctrl_core::fs::path::DatasetName;
+use hlctrl_core::fs::resolve;
+use hlctrl_core::inventory::Inventory;
+use hlctrl_core::line::strip_line_ending;
+use hlctrl_core::ssh::SshRunner;
+
+/// The remediations the operator asked for on the command line. Each applies
+/// to everything the preflight reported of that kind.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Remediations {
+    /// Release every user hold the preflight lists.
+    pub release_holds: bool,
+    /// `zfs unshare` every NFS-shared dataset in the hierarchy first.
+    pub unshare_nfs: bool,
+    /// Expire every NFSv4 client the preflight lists as holding state.
+    pub expire_nfs: bool,
+}
+
+/// What `hlctrl dataset-destroy` was asked to do.
+pub struct Request<'a> {
+    pub dataset: &'a str,
+    pub node: Option<&'a str>,
+    pub dry_run: bool,
+    pub yes: bool,
+    pub remediations: Remediations,
+    pub json: bool,
+}
+
+/// Turn the requested remediations into the options the destroy takes, naming
+/// exactly what `pre` reported. The destroy re-verifies each against a fresh
+/// preflight.
+pub fn options_from_preflight(pre: &DestroyPreflight, r: Remediations) -> DestroyOptions {
+    DestroyOptions {
+        release_holds: if r.release_holds {
+            pre.holds
+                .iter()
+                .map(|h| HoldRef {
+                    snapshot: h.snapshot.clone(),
+                    tag: h.tag.clone(),
+                })
+                .collect()
+        } else {
+            Vec::new()
+        },
+        unshare_nfs: r.unshare_nfs,
+        expire_nfs_clients: if r.expire_nfs {
+            pre.nfs.holders.iter().map(|h| h.client_id).collect()
+        } else {
+            Vec::new()
+        },
+    }
+}
+
+/// Whether `typed` (one line of terminal input) is exactly the dataset name.
+/// Only the line ending is removed: the answer is compared, not cleaned up.
+pub fn confirmation_matches(typed: &str, dataset: &DatasetName) -> bool {
+    strip_line_ending(typed) == dataset.to_string()
+}
+
+/// A human-readable preflight of `pre.dataset` on the inventory node `node`.
+pub fn render_preflight(pre: &DestroyPreflight, node: &str) -> String {
+    let mut s = String::new();
+    let _ = writeln!(s, "Destroy preflight for {} on {node}", pre.dataset);
+    let _ = writeln!(s, "\nDatasets ({}):", pre.datasets.len());
+    for d in &pre.datasets {
+        let _ = writeln!(
+            s,
+            "  {} [{}] mountpoint={} mounted={} sharenfs={}{}",
+            d.name,
+            d.kind,
+            d.mountpoint,
+            if d.mounted { "yes" } else { "no" },
+            d.sharenfs,
+            d.origin
+                .as_deref()
+                .map(|o| format!(" origin={o}"))
+                .unwrap_or_default(),
+        );
+    }
+    let _ = writeln!(s, "\nSnapshots ({}):", pre.snapshots.len());
+    for sn in &pre.snapshots {
+        let _ = writeln!(
+            s,
+            "  {} holds={} clones={}",
+            sn.name,
+            sn.userrefs,
+            sn.clones.len()
+        );
+    }
+    if !pre.holds.is_empty() {
+        let _ = writeln!(s, "\nUser holds ({}):", pre.holds.len());
+        for h in &pre.holds {
+            let _ = writeln!(s, "  {} tag={:?} ({})", h.snapshot, h.tag, h.timestamp);
+        }
+    }
+    if pre.dry_run.ok {
+        // `zfs destroy -nv` prints no reclaim figure for filesystems alone.
+        let reclaim = pre
+            .dry_run
+            .would_reclaim
+            .as_deref()
+            .map(|r| format!(", reclaim {r}"))
+            .unwrap_or_default();
+        let _ = writeln!(
+            s,
+            "\nDry run: would destroy {} object(s){reclaim}",
+            pre.dry_run.would_destroy.len(),
+        );
+    } else {
+        let _ = writeln!(
+            s,
+            "\nDry run failed: {}",
+            pre.dry_run.error.as_deref().unwrap_or("unknown")
+        );
+    }
+    if !pre.mounts.is_empty() {
+        let _ = writeln!(s, "\nMounts ({}):", pre.mounts.len());
+        for m in &pre.mounts {
+            let _ = writeln!(s, "  {} on {}", m.source, m.mount_point);
+        }
+    }
+    if pre.nfs.available {
+        let _ = writeln!(
+            s,
+            "\nNFSv4 clients holding state ({}):",
+            pre.nfs.holders.len()
+        );
+        for c in &pre.nfs.holders {
+            let _ = writeln!(
+                s,
+                "  client {} name={} address={}: {} state(s) here, {} elsewhere (expiring drops all)",
+                c.client_id,
+                c.name.as_deref().unwrap_or("?"),
+                c.address.as_deref().unwrap_or("?"),
+                c.held.len(),
+                c.other.len(),
+            );
+        }
+    } else {
+        let _ = writeln!(s, "\nNFSv4: nfsd not running on the node");
+    }
+    let _ = writeln!(
+        s,
+        "\nMount-holding processes: {}",
+        pre.holders.holders.len()
+    );
+    if pre.blockers.is_empty() {
+        let _ = writeln!(s, "\nBlockers: none");
+    } else {
+        let _ = writeln!(s, "\nBlockers ({}):", pre.blockers.len());
+        for b in &pre.blockers {
+            let _ = writeln!(s, "  - {b}");
+        }
+    }
+    s
+}
+
+/// The preflight as JSON, with the inventory `node` it ran on.
+fn preflight_json(pre: &DestroyPreflight, node: &str, unresolved: &[Blocker]) -> Value {
+    let mut v = serde_json::to_value(pre).unwrap_or(Value::Null);
+    if let Value::Object(m) = &mut v {
+        m.insert("node".to_string(), json!(node));
+        m.insert("unresolved".to_string(), json!(unresolved));
+    }
+    v
+}
+
+/// The `--json` rendering of a failed destroy: the text of the error, the
+/// steps completed before it, and — for a refusal over blockers — the blockers.
+pub fn error_json(e: &DestroyError) -> Value {
+    let mut v = json!({
+        "error": e.to_string(),
+        "completed_steps": e.completed(),
+    });
+    if !e.blockers().is_empty() {
+        v["blockers"] = json!(e.blockers());
+    }
+    v
+}
+
+/// The destroy's step narration, on stderr: `--json` keeps stdout a single
+/// document, and an interrupted run leaves a record of the steps it had
+/// already taken.
+struct StderrObserver;
+
+impl FsObserver for StderrObserver {
+    fn info(&self, message: &str) {
+        eprintln!("{message}");
+    }
+
+    fn step(&self, message: &str) {
+        eprintln!("==> {message}");
+    }
+
+    fn warn(&self, message: &str) {
+        eprintln!("warning: {message}");
+    }
+}
+
+/// Run the command. Returns `Ok(false)` for a `--dry-run` that found blockers
+/// the requested remediations do not cover (the caller exits non-zero), so the
+/// exit status says whether the same flags without `--dry-run` would proceed.
+pub async fn run(
+    inv: &Inventory,
+    cfg: &Config,
+    runner: Arc<dyn SshRunner>,
+    req: Request<'_>,
+) -> Result<bool> {
+    let (name, mgr, node) =
+        resolve::resolve_destroy_target(inv, &runner, &cfg.deploy_user, req.dataset, req.node)
+            .await?;
+    let mgr = mgr.with_observer(Arc::new(StderrObserver));
+    let pre = mgr
+        .dataset_destroy_preflight(&name)
+        .await
+        .map_err(HlError::from)?;
+    let opts = options_from_preflight(&pre, req.remediations);
+
+    if req.dry_run {
+        let unresolved = pre.unresolved(&opts);
+        if req.json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&preflight_json(&pre, &node, &unresolved))?
+            );
+        } else {
+            print!("{}", render_preflight(&pre, &node));
+            if unresolved.len() != pre.blockers.len() {
+                println!(
+                    "\nWith the requested remediations, {} of {} blocker(s) would remain.",
+                    unresolved.len(),
+                    pre.blockers.len()
+                );
+            }
+        }
+        return Ok(unresolved.is_empty());
+    }
+
+    // The report is context for the confirmation, so it goes to stderr in
+    // `--json` mode and keeps stdout a single JSON document.
+    if req.json {
+        eprint!("{}", render_preflight(&pre, &node));
+    } else {
+        print!("{}", render_preflight(&pre, &node));
+    }
+
+    if !req.yes {
+        if !std::io::stdin().is_terminal() {
+            bail!("refusing to destroy {name} without --yes: stdin is not a terminal");
+        }
+        eprint!(
+            "\nThis destroys {name} on {node} and everything under it. Type the dataset name to \
+             confirm: "
+        );
+        std::io::stderr().flush()?;
+        let mut typed = String::new();
+        std::io::stdin().read_line(&mut typed)?;
+        if !confirmation_matches(&typed, &name) {
+            bail!("confirmation did not match {name}; nothing was destroyed");
+        }
+    }
+
+    match mgr.destroy_dataset(&name, &opts).await {
+        Ok(out) => {
+            if req.json {
+                let mut v = serde_json::to_value(&out)?;
+                if let Value::Object(m) = &mut v {
+                    m.insert("node".to_string(), json!(node));
+                }
+                println!("{}", serde_json::to_string_pretty(&v)?);
+            } else {
+                for step in &out.steps {
+                    println!("{step}");
+                }
+                println!("Destroyed {} on {node}.", out.dataset);
+            }
+            Ok(true)
+        }
+        Err(e) if req.json => {
+            println!("{}", serde_json::to_string_pretty(&error_json(&e))?);
+            std::process::exit(1);
+        }
+        // The `Display` carries the cause and the completed steps.
+        Err(e) => Err(anyhow!(e)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hlctrl_core::fs::destroy::{CompletedStep, DryRun, NfsReport, SnapshotHold};
+    use hlctrl_core::fs::holders::HolderScan;
+    use hlctrl_core::fs::nfsd::{NfsClientHold, NfsClientId};
+
+    fn ds(s: &str) -> DatasetName {
+        DatasetName::parse(s).unwrap()
+    }
+
+    fn preflight() -> DestroyPreflight {
+        DestroyPreflight {
+            dataset: "tank/app".into(),
+            datasets: vec![],
+            snapshots: vec![],
+            holds: vec![
+                SnapshotHold {
+                    snapshot: "tank/app@s1".into(),
+                    tag: "keep".into(),
+                    timestamp: "Mon".into(),
+                },
+                SnapshotHold {
+                    snapshot: "tank/app@s2".into(),
+                    tag: "a b".into(),
+                    timestamp: "Tue".into(),
+                },
+            ],
+            dry_run: DryRun::default(),
+            mounts: vec![],
+            nfs: NfsReport {
+                available: true,
+                holders: vec![NfsClientHold {
+                    client_id: NfsClientId::from(5),
+                    clientid: None,
+                    name: None,
+                    address: None,
+                    held: vec![],
+                    other: vec![],
+                }],
+            },
+            holders: HolderScan::default(),
+            blockers: vec![],
+        }
+    }
+
+    #[test]
+    fn no_flags_requests_no_remediation() {
+        let o = options_from_preflight(&preflight(), Remediations::default());
+        assert!(o.release_holds.is_empty());
+        assert!(!o.unshare_nfs);
+        assert!(o.expire_nfs_clients.is_empty());
+    }
+
+    #[test]
+    fn flags_name_exactly_what_the_preflight_reported() {
+        let o = options_from_preflight(
+            &preflight(),
+            Remediations {
+                release_holds: true,
+                unshare_nfs: true,
+                expire_nfs: true,
+            },
+        );
+        assert_eq!(o.release_holds.len(), 2);
+        assert_eq!(o.release_holds[1].tag, "a b", "a tag keeps its whitespace");
+        assert!(o.unshare_nfs);
+        assert_eq!(o.expire_nfs_clients, vec![NfsClientId::from(5)]);
+    }
+
+    #[test]
+    fn confirmation_requires_the_exact_name() {
+        let d = ds("tank/app");
+        assert!(confirmation_matches("tank/app\n", &d));
+        assert!(confirmation_matches("tank/app\r\n", &d));
+        assert!(confirmation_matches("tank/app", &d));
+        for bad in [
+            "tank/app \n",
+            " tank/app\n",
+            "tank\n",
+            "",
+            "y\n",
+            "tank/app/x\n",
+        ] {
+            assert!(!confirmation_matches(bad, &d), "{bad:?} accepted");
+        }
+    }
+
+    #[test]
+    fn render_lists_holds_nfs_and_blockers() {
+        let text = render_preflight(&preflight(), "charlie");
+        assert!(text.starts_with("Destroy preflight for tank/app on charlie\n"));
+        assert!(text.contains("tank/app@s1"));
+        assert!(text.contains("client 5"));
+        assert!(text.contains("Blockers: none"));
+    }
+
+    #[test]
+    fn the_dry_run_line_omits_reclaim_when_zfs_reports_no_figure() {
+        let mut pre = preflight();
+        pre.dry_run.ok = true;
+        pre.dry_run.would_destroy = vec!["tank/app".into()];
+        pre.dry_run.would_reclaim = None;
+        let text = render_preflight(&pre, "charlie");
+        assert!(
+            text.contains("Dry run: would destroy 1 object(s)\n"),
+            "{text}"
+        );
+        assert!(!text.contains("reclaim"), "{text}");
+
+        pre.dry_run.would_reclaim = Some("1.2G".into());
+        let text = render_preflight(&pre, "charlie");
+        assert!(
+            text.contains("Dry run: would destroy 1 object(s), reclaim 1.2G\n"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_dry_run_is_judged_with_the_requested_remediations() {
+        // The holds block a bare destroy, but not one that releases them: the
+        // dry run's exit status must say what the same flags would do.
+        let mut pre = preflight();
+        pre.blockers = pre
+            .holds
+            .iter()
+            .map(|h| Blocker::Hold {
+                snapshot: h.snapshot.clone(),
+                tag: h.tag.clone(),
+            })
+            .chain([Blocker::LegacyMount {
+                dataset: "tank/app".into(),
+            }])
+            .collect();
+        let bare = options_from_preflight(&pre, Remediations::default());
+        assert_eq!(pre.unresolved(&bare).len(), 3);
+        let releasing = options_from_preflight(
+            &pre,
+            Remediations {
+                release_holds: true,
+                ..Remediations::default()
+            },
+        );
+        assert_eq!(
+            pre.unresolved(&releasing),
+            [Blocker::LegacyMount {
+                dataset: "tank/app".into()
+            }],
+            "a blocker no flag covers stays"
+        );
+    }
+
+    #[test]
+    fn dry_run_json_carries_the_unresolved_blockers() {
+        let mut pre = preflight();
+        pre.blockers = vec![
+            Blocker::Hold {
+                snapshot: "tank/app@s1".into(),
+                tag: "keep".into(),
+            },
+            Blocker::LegacyMount {
+                dataset: "tank/app".into(),
+            },
+        ];
+        let opts = options_from_preflight(
+            &pre,
+            Remediations {
+                release_holds: true,
+                ..Remediations::default()
+            },
+        );
+        let v = preflight_json(&pre, "charlie", &pre.unresolved(&opts));
+        assert_eq!(v["node"], "charlie");
+        assert_eq!(v["blockers"].as_array().unwrap().len(), 2);
+        let unresolved = v["unresolved"].as_array().unwrap();
+        assert_eq!(unresolved.len(), 1);
+        assert_eq!(unresolved[0]["kind"], "legacy_mount");
+    }
+
+    #[test]
+    fn error_json_carries_the_completed_steps() {
+        let e = DestroyError::StillPresent {
+            dataset: "tank/app".into(),
+            completed: vec![CompletedStep::Destroyed {
+                dataset: "tank/app".into(),
+            }],
+        };
+        let v = error_json(&e);
+        assert_eq!(v["completed_steps"][0]["step"], "destroyed");
+        assert!(v["error"].as_str().unwrap().contains("tank/app"));
+        assert!(v.get("blockers").is_none());
+    }
+
+    #[test]
+    fn error_json_carries_the_blockers_of_a_refusal() {
+        let e = DestroyError::Blocked {
+            dataset: "tank/app".into(),
+            unresolved: vec![Blocker::PoolRoot {
+                dataset: "tank".into(),
+            }],
+        };
+        let v = error_json(&e);
+        assert_eq!(v["blockers"][0]["kind"], "pool_root");
+    }
+}
