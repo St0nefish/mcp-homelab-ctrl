@@ -607,11 +607,14 @@ just to *look* at whether an update is pending.
 - **Errors:** each `errors[]` entry is one failed project, as a string. A
   project whose files the SSH user cannot read reports `unreadable: SSH user
   '<user>' cannot read <path> on <node>: <cause>`, naming the file and keeping
-  compose's own failure (exit code and stderr) as `<cause>`. Any other
-  `docker compose ps` failure, including a transport failure, reports as
-  `ssh: <cause>` (e.g. `ssh: remote command failed on <node> (exit <n>):
-  <stderr>`). A project that fails is absent from `checks`; the other projects
-  are still checked.
+  compose's own failure (exit code and stderr) as `<cause>`. A project whose
+  node was never reached (SSH connection failure or timeout on `docker compose
+  ps`) reports as `unreachable: <node>: <cause>`. Any other `docker compose
+  ps` failure reports as `ssh: <cause>` (e.g. `ssh: remote command failed on
+  <node> (exit <n>): <stderr>`). A project that fails is absent from
+  `checks`; the other projects are still checked. A connection failure or
+  timeout on a later per-container `docker inspect` does not fail the
+  project: that container is skipped and the rest are still returned.
 
 ### `homelab_dataset_list`
 

@@ -30,7 +30,8 @@
 //! * A `docker compose ps` that cannot open a project file (compose file,
 //!   `.env`, `env_file`) for lack of read permission → `HlError::Unreadable`
 //!   naming the file, with the command failure as its source.
-//! * Any other failing `docker compose ps`, or an SSH transport error →
+//! * An SSH connection failure or timeout → `HlError::Unreachable`.
+//! * Any other failing `docker compose ps`, or SSH error →
 //!   propagated as `HlError::Ssh`.
 
 use hlctrl_core::frag;
@@ -127,7 +128,7 @@ fn config_digest_from_manifest(v: &serde_json::Value) -> Option<String> {
 pub fn cmd_ps(compose_path: &str) -> Result<RemoteCmd> {
     Ok(RemoteCmd::new("docker")
         .and_then(|c| c.push_literal(frag!("compose -f")).arg(compose_path))
-        .map_err(HlError::Ssh)?
+        .map_err(HlError::from)?
         .push_literal(frag!("ps --format json")))
 }
 
@@ -139,7 +140,7 @@ pub fn cmd_inspect_image_ref(container_name: &str) -> Result<RemoteCmd> {
                 .arg("{{.Image}}")?
                 .arg(container_name)
         })
-        .map_err(HlError::Ssh)
+        .map_err(HlError::from)
 }
 
 /// Build: `docker inspect --format '{{.Id}}' <image_ref>`
@@ -150,7 +151,7 @@ pub fn cmd_inspect_id(image_ref: &str) -> Result<RemoteCmd> {
                 .arg("{{.Id}}")?
                 .arg(image_ref)
         })
-        .map_err(HlError::Ssh)
+        .map_err(HlError::from)
 }
 
 /// Build: `docker manifest inspect --verbose <image_ref>`
@@ -160,7 +161,7 @@ pub fn cmd_manifest_inspect(image_ref: &str) -> Result<RemoteCmd> {
             c.push_literal(frag!("manifest inspect --verbose"))
                 .arg(image_ref)
         })
-        .map_err(HlError::Ssh)
+        .map_err(HlError::from)
 }
 
 /// Build: `docker inspect --format '{{.Os}}/{{.Architecture}}/{{.Variant}}' <image_ref>`
@@ -176,7 +177,7 @@ pub fn cmd_inspect_platform(image_ref: &str) -> Result<RemoteCmd> {
                 .arg("{{.Os}}/{{.Architecture}}/{{.Variant}}")?
                 .arg(image_ref)
         })
-        .map_err(HlError::Ssh)
+        .map_err(HlError::from)
 }
 
 // ---------------------------------------------------------------------------
@@ -227,7 +228,7 @@ async fn ssh_exec(
     runner
         .run_remote(host, user, cmd)
         .await
-        .map_err(HlError::Ssh)
+        .map_err(HlError::from)
 }
 
 // ---------------------------------------------------------------------------
@@ -241,7 +242,8 @@ async fn ssh_exec(
 /// readable, compose exits non-zero with Go's `open <path>: permission
 /// denied`. That failure becomes [`HlError::Unreadable`] naming the file, with
 /// the original [`SshError`] kept as its source. Every other failure is
-/// returned as `HlError::Ssh`, unchanged.
+/// classified by `From<SshError> for HlError`: a connection failure or timeout
+/// is `HlError::Unreachable`, anything else `HlError::Ssh`, unchanged.
 ///
 /// The check fails either way: an unreadable `.env` is never skipped, because
 /// compose would then interpolate empty values and report on a different
@@ -257,7 +259,7 @@ fn classify_ps_failure(err: SshError, user: &str) -> HlError {
             source: Box::new(err),
         };
     }
-    HlError::Ssh(err)
+    HlError::from(err)
 }
 
 /// The path in the first stderr row of the form `open <path>: permission
@@ -434,10 +436,11 @@ async fn fetch_registry_digests_for(
 /// **Failures:**
 /// - `docker compose ps` unable to open a project file (compose file, `.env`,
 ///   `env_file`) for lack of read permission → `Err(HlError::Unreadable)`
-///   naming the file; any other `ps` failure → `Err(HlError::Ssh)`.
-/// - A per-container inspect failing → that container is **skipped** with a
-///   `tracing::warn!` log; the rest are still returned.
-/// - SSH transport failure → `Err(HlError::Ssh)`.
+///   naming the file; a connection failure or timeout on `ps` →
+///   `Err(HlError::Unreachable)`; any other `ps` failure → `Err(HlError::Ssh)`.
+/// - A per-container inspect failing (including a connection failure) → that
+///   container is **skipped** with a `tracing::warn!` log; the rest are still
+///   returned.
 pub async fn check_project(
     runner: &dyn SshRunner,
     target: &ComposeTarget,
@@ -1298,6 +1301,71 @@ mod tests {
             matches!(err, HlError::Ssh(SshError::Signaled { .. })),
             "got {err:?}"
         );
+    }
+
+    #[test]
+    fn connection_failure_classifies_as_unreachable() {
+        let err = classify_ps_failure(SshError::connection("charlie.lan", "refused"), "deploy");
+        match err {
+            HlError::Unreachable { node, message } => {
+                assert_eq!(node, "charlie.lan");
+                assert!(message.contains("refused"), "got {message:?}");
+            }
+            other => panic!("expected HlError::Unreachable; got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn timeout_classifies_as_unreachable() {
+        let err = classify_ps_failure(
+            SshError::Timeout {
+                node: "charlie.lan".into(),
+            },
+            "deploy",
+        );
+        assert!(
+            matches!(&err, HlError::Unreachable { node, .. } if node == "charlie.lan"),
+            "got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn ps_connection_failure_is_unreachable() {
+        let mock = MockSshRunner::new(vec![Err(SshError::connection("charlie.lan", "refused"))]);
+        let err = check_project(&mock, &target(), false).await.unwrap_err();
+        assert!(
+            matches!(&err, HlError::Unreachable { node, .. } if node == "charlie.lan"),
+            "got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn ps_timeout_is_unreachable() {
+        let mock = MockSshRunner::new(vec![Err(SshError::Timeout {
+            node: "charlie.lan".into(),
+        })]);
+        let err = check_project(&mock, &target(), false).await.unwrap_err();
+        assert!(
+            matches!(&err, HlError::Unreachable { node, .. } if node == "charlie.lan"),
+            "got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn ssh_exec_classifies_connection_and_timeout_as_unreachable() {
+        let mock = MockSshRunner::new(vec![
+            Err(SshError::connection("charlie.lan", "refused")),
+            Err(SshError::Timeout {
+                node: "charlie.lan".into(),
+            }),
+        ]);
+        let cmd = cmd_inspect_id("nginx:latest").unwrap();
+        for _ in 0..2 {
+            let err = ssh_exec(&mock, "charlie.lan", "deploy", &cmd)
+                .await
+                .unwrap_err();
+            assert!(matches!(err, HlError::Unreachable { .. }), "got {err:?}");
+        }
     }
 
     #[tokio::test]
