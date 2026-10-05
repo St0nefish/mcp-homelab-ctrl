@@ -130,9 +130,6 @@ pub struct RedactRule {
     pub unmask_paths: Vec<String>,
     #[serde(default)]
     pub inline_secrets: InlineSecrets,
-    /// Reference template; must contain `{name}` exactly once.
-    #[serde(default)]
-    pub reference: Option<String>,
 }
 
 impl FsRules {
@@ -805,7 +802,6 @@ nodes:
                   unmask_keys: ["client_id"]
                   unmask_paths: ["authentication_backend.file.password"]
                   inline_secrets: deny
-                  reference: '{{ secret "/run/secrets/{name}" }}'
 "#;
 
     #[test]
@@ -819,7 +815,6 @@ nodes:
         assert_eq!(rule.unmask_keys, ["client_id"]);
         assert_eq!(rule.unmask_paths, ["authentication_backend.file.password"]);
         assert_eq!(rule.inline_secrets, InlineSecrets::Deny);
-        assert!(rule.reference.as_deref().unwrap().contains("{name}"));
         let result = inv.as_nodes_result(false);
         assert!(result.nodes[0].fs_rules.is_some());
         inv.get("alpha").unwrap().path_guard().expect("compiles");
@@ -831,7 +826,6 @@ nodes:
         let inv = Inventory::from_str(yaml).expect("must parse");
         let rule = &inv.get("a").unwrap().fs_rules.redact[0];
         assert_eq!(rule.inline_secrets, InlineSecrets::Allow);
-        assert!(rule.reference.is_none());
     }
 
     #[test]
@@ -852,7 +846,6 @@ nodes:
             unmask_keys: vec![],
             unmask_paths: vec![],
             inline_secrets: InlineSecrets::Allow,
-            reference: None,
         };
         let build = |r: RedactRule| {
             FsRules {
@@ -863,14 +856,6 @@ nodes:
         };
         assert!(build(base()).is_ok());
         for bad in [
-            RedactRule {
-                reference: Some("no placeholder".into()),
-                ..base()
-            },
-            RedactRule {
-                reference: Some("{name}{name}".into()),
-                ..base()
-            },
             RedactRule {
                 mask_keys: vec!["".into()],
                 ..base()
@@ -885,11 +870,6 @@ nodes:
             },
             RedactRule {
                 unmask_paths: vec!["a..b".into()],
-                ..base()
-            },
-            RedactRule {
-                // A reference the classifier would not read back as one.
-                reference: Some("{{ secret \"/run/{name}\" | default \"x\" }}".into()),
                 ..base()
             },
             RedactRule {

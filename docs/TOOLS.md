@@ -15,9 +15,8 @@ back the `hlctrl` CLI (see DESIGN.md §5.1 for the `hlctrl compose` CLI surface)
 - **Auth tiers** (see DESIGN.md §6):
   - **base** — every call requires the base server auth header. All read tools.
   - **write** — same base auth, plus `require_reason` where the policy table
-    (§Configuration) sets it for that operation. Five write tools,
-    `homelab_compose_down`, `homelab_secret_set`,
-    `homelab_file_externalize_secret`, `homelab_file_set_secret` and
+    (§Configuration) sets it for that operation. Three write tools,
+    `homelab_compose_down`, `homelab_secret_set` and
     `homelab_dataset_destroy`, additionally carry
     `_meta["anthropic/requiresUserInteraction"]: true`, which makes Claude
     Code prompt for approval on every call — see DESIGN.md §6.2 for exactly
@@ -307,10 +306,9 @@ Confinement, the secret floor and the approval gate are described in
 `operation-safety-architecture.md` §8.
 
 Whether an operation needs a `reason` is **configuration** (§Configuration).
-Of the file tools only `homelab_file_externalize_secret` and
-`homelab_file_set_secret` carry the client-enforced approval flag, as do
-`homelab_compose_down` and `homelab_secret_set` (see the Conventions
-section above).
+None of the file tools carries the client-enforced approval flag; the write
+tools that do are `homelab_compose_down`, `homelab_secret_set` and
+`homelab_dataset_destroy` (see the Conventions section above).
 
 **Owner, group and mode.** Wherever a tool takes them, they are checked before
 anything touches a node, and anything else is `invalid_input`:
@@ -324,8 +322,7 @@ anything touches a node, and anything else is `invalid_input`:
   are refused.
 
 **Writes keep attributes.** Every content write (`homelab_file_edit`,
-`homelab_file_write`, `homelab_file_externalize_secret`,
-`homelab_file_set_secret`) rewrites an existing file in place, so its inode,
+`homelab_file_write`) rewrites an existing file in place, so its inode,
 owner, group, mode and ACLs survive and a single-file bind mount into a
 container keeps working. Under the project's deploy lock, before writing, the
 file is checked again: same real path, still present (or still absent for a
@@ -448,7 +445,7 @@ its owner, group and mode.
   Every masked value and every alias to one (`*a`, `<<: *a`) is protected:
   an `old` whose match overlaps or touches one is refused (`denied`, naming
   its document path) — so an entry holding an inline secret cannot be deleted
-  by an edit; externalize it first. After each edit every protected node must
+  by an edit. After each edit every protected node must
   still sit, verbatim, at its shifted offset under the same keys (sequence
   indices may shift), still masked, with the same anchor, tag and alias
   target; otherwise `denied` (paths only). The check is structural and never
@@ -483,49 +480,9 @@ Write a file in full, creating it if needed.
   attributes** above). A new file is created mode `0600`, written, then given
   its parent directory's owner and group and mode `0644`, unless overridden.
 - A redacted file (existing or not) is refused as `denied`: use
-  `homelab_file_edit`, `homelab_file_set_secret` or
-  `homelab_file_externalize_secret`.
+  `homelab_file_edit`.
 - **Returns:** as `homelab_file_edit`, without `replacements`; `created` is
   `true` for a new file.
-
-### `homelab_file_externalize_secret`
-
-Move a masked value out of a redacted file into a new docker secret. Carries
-`_meta["anthropic/requiresUserInteraction"]: true`.
-
-- **Args:** `service`, `node?`, one of `path` / `target`, `key_path` (document
-  path, e.g. `identity_providers.oidc.clients[3].client_secret` or
-  `auths["ghcr.io"].auth`), `secret_name` (letters, digits, `.`, `_`, `-`),
-  `read_sha256` (**required**), `reason?`.
-- Requires a redacted file whose rule sets `reference` (else `invalid_input`),
-  and a masked value at `key_path` (`not_found` / `invalid_input`).
-- Writes the value to `secrets/<secret_name>` — created mode `0400`, owner and
-  group of the secret directory; an existing secret of that name is refused
-  (`invalid_input`) — **then** replaces the value in the file with the rule's
-  `reference`, `{name}` substituted, through the same validate/snapshot/lock/
-  write path as `homelab_file_edit`. If the config write fails, the error
-  carries `secret_written` (the orphaned, unreferenced secret's path).
-- **Returns:** as `homelab_file_edit` without `replacements` (masked `diff`),
-  plus `secret: { name, path, attr_warnings, changelog }` and `reference` (the
-  text written). `secret.attr_warnings` is the secret file's own, as above.
-  The value is never returned, nor is its length.
-
-### `homelab_file_set_secret`
-
-Replace a masked value inside a redacted file with a value resolved from
-1Password. Carries `_meta["anthropic/requiresUserInteraction"]: true`.
-
-- **Args:** `service`, `node?`, one of `path` / `target`, `key_path`,
-  `op_ref` (`op://vault/item/field`), `transform?` (`none` | `argon2id`),
-  `read_sha256` (**required**), `reason?`.
-- Only for rules with `inline_secrets: allow`; under `deny` it is `denied`
-  (store the value with `homelab_secret_set` and reference it). The target
-  must be a masked value. The value is written as a double-quoted string
-  (valid YAML and JSON) and must still be masked afterwards, else `denied`.
-- `secret_backend_unavailable` with no service-account token, as
-  `homelab_secret_set`.
-- **Returns:** as `homelab_file_edit` without `replacements`, with a masked
-  `diff`.
 
 ### `homelab_file_attrs`
 
@@ -543,8 +500,15 @@ Names of a service's docker secrets.
 - **Args:** `service`, `node?`.
 - **Returns:** `{ "node", "service", "path", "secrets": [{ "name": "...",
   "exists": true, "size": 44, "mtime": 1757900000 }] }`.
-- Never content, and deliberately **never a hash** — hashing a low-entropy
-  secret is a guessing oracle. A service with no secret directory lists empty.
+- An env file (a name ending `.env`) also carries `keys`: the variable names
+  it assigns, in file order, a repeated key once per assignment. Names only,
+  never a value. When the keys cannot be listed (a read failure, a quoted
+  value that never closes, a path outside the secret directory) the entry
+  carries `keys_error` with the reason instead, and no `keys`; the reason
+  never contains file content. Other secrets carry neither field.
+- Never secret content, and deliberately **never a hash** — hashing a
+  low-entropy secret is a guessing oracle. A service with no secret directory
+  lists empty.
 
 ### `homelab_secret_set`
 
@@ -553,9 +517,10 @@ context. Carries `_meta["anthropic/requiresUserInteraction"]: true` — see the
 Conventions section and DESIGN.md §6.2.
 
 - **Args:** `service`, `node?`, `name` (one file name — separators, traversal,
-  a leading `-` and control characters are refused), `op_ref`
-  (`op://vault/item/field`), `transform?` (`none` | `argon2id`), `owner?`,
-  `group?` (in the forms given in the File tools section), `reason?`.
+  a leading `-` and control characters are refused), `key?` (see below),
+  `op_ref` (`op://vault/item/field`), `transform?` (`none` | `argon2id`),
+  `owner?`, `group?` (in the forms given in the File tools section),
+  `reason?`.
 - The secret file is mode `0400`. A new one takes the secret directory's owner
   and group unless `owner`/`group` are given; an existing one keeps its own
   unless they are. An existing secret is replaced in place without being read.
@@ -563,6 +528,29 @@ Conventions section and DESIGN.md §6.2.
   (`$argon2id$v=19$m=65536,t=3,p=4$<salt>$<hash>`, 16-byte random salt,
   32-byte output) instead of the value — for consumers that verify a digest,
   such as an Authelia OIDC client secret.
+- **`key`** (an environment variable name, `[A-Za-z_][A-Za-z0-9_]*`) sets one
+  key of an env file instead of replacing a whole secret file; `name` must
+  then end `.env` (else `invalid_input`). Conversely, a `name` ending `.env`
+  **requires** `key`: a call without it is refused as `invalid_input` (a
+  `.env` secret file is changed one key at a time, never replaced whole),
+  before any node is contacted and before the 1Password reference is
+  resolved. A `name` not ending `.env` is a file-per-secret and takes no
+  `key`. The key's line is replaced with
+  `KEY='value'`, or the line is appended when the key is absent. Text after
+  the old value on that line, such as a trailing `# comment`, is dropped;
+  every other line, comment and blank line is left as it is. A missing file is
+  created, mode `0600`, owned by the deploy user; an existing file keeps its
+  owner, group and mode unless `owner`/`group` are given. The value is
+  refused as `invalid_input` when it is empty or contains `'`, `\`, NUL, CR
+  or LF (a single-quoted value holds every other byte literally, `$`
+  included). The file is refused as `invalid_input`, to be edited on the node,
+  when it has a quoted value that never closes, assigns any key more than once
+  (the target included), sets the target with `KEY: value` syntax, the
+  target's current value spans several lines, or it holds bytes that are not
+  valid UTF-8 (a rewrite would corrupt them). If the file changes between the
+  read and the write the call fails `stale_read`, and the content digests it
+  carries read `withheld`: a digest of a secret file is a guessing oracle.
+  The changelog subject is `<path> (key K)`.
 - The server resolves `op_ref` itself, running the `op` CLI as a subprocess
   authenticated by its own 1Password **service-account** token
   (`HOMELAB_MCP_OP_SERVICE_ACCOUNT_TOKEN`), and writes the value straight to
@@ -573,8 +561,9 @@ Conventions section and DESIGN.md §6.2.
   `secret_backend_*` error codes above for the rest of the failure modes;
   only the authentication failure is distinguished from a generic backend
   failure — "vault not granted" and "no such item" are not.
-- **Returns:** `{ "node", "service", "name", "path", "size", "mtime",
-  "attr_warnings", "changelog" }`. `mtime` is `null` when the secret could not
+- **Returns:** `{ "node", "service", "name", "key"?, "path", "size", "mtime",
+  "attr_warnings", "changelog" }`. `key` is present only when a key was set;
+  `size` is then that of the whole file. `mtime` is `null` when the secret could not
   be `stat`ed after the write; `attr_warnings` is as for the file tools'
   writes (**Writes keep attributes**): the secret is written, and a failed
   `chown`/`chmod` or `stat` after it is reported there rather than as an
@@ -1485,8 +1474,6 @@ Operations are keyed `<category>.<action>`. Defaults:
 | `file.edit` | no |
 | `file.write` | no |
 | `file.attrs` | no |
-| `file.externalize_secret` | no |
-| `file.set_secret` | no |
 | `secret.set` | no |
 | `dataset.destroy` | no |
 | `nfs.expire` | no |
@@ -1495,7 +1482,7 @@ Operations are keyed `<category>.<action>`. Defaults:
 - **`require_reason`** — when true the op must carry `reason` (→ auto-changelog),
   else `reason_required`. This is the only thing the policy engine governs;
   approval (whether a human is prompted before a write runs) is a separate,
-  client-enforced mechanism on five specific tools and is not configurable
+  client-enforced mechanism on three specific tools and is not configurable
   through this file — see the Conventions section and DESIGN.md §6.2.
 - **Every operation is gateable, reads included**, except
   `homelab_dataset_destroy_preflight`, which is read-only and ungated. The

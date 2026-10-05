@@ -273,9 +273,12 @@ pub fn check_path(guard: &PathGuard, docker_root: &str, path: &str, op: Operatio
 ///
 /// The only legitimate callers are the secret tools themselves
 /// ([`crate::files::secrets`]): `secret_list`, which enumerates names inside
-/// the secret directory without reading any, and `secret_set`, which writes a
-/// value the operator's resolver produced. Everything else goes through
-/// [`check_path`], where a secret path is refused for every operation.
+/// the secret directory and reads env files (`*.env`) only to report their
+/// key names, and `secret_set`, which writes a value the operator's resolver
+/// produced — for one key of an env file, after reading the file to splice
+/// that key in. No content read here leaves those functions. Everything else
+/// goes through [`check_path`], where a secret path is refused for every
+/// operation.
 ///
 /// This is a separate function rather than a `bool` parameter on purpose: a
 /// flag is something a future caller can pass wrongly, and the bypass it
@@ -467,7 +470,6 @@ mod tests {
                     unmask_keys: vec![],
                     unmask_paths: vec![],
                     inline_secrets: Default::default(),
-                    reference: None,
                 })
                 .unwrap(),
             )

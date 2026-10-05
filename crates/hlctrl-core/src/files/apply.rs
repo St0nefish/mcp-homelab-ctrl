@@ -101,8 +101,7 @@ fn overwrite_redacted(resolved: &ResolvedFile) -> HlError {
     HlError::Denied {
         message: format!(
             "{} is a redacted file and cannot be written whole; change its configuration with \
-             homelab_file_edit replacements and its secrets with homelab_file_set_secret or \
-             homelab_file_externalize_secret",
+             homelab_file_edit replacements and its secrets with homelab_secret_set",
             resolved.path
         ),
     }

@@ -4,6 +4,12 @@
 living specs (`../file-management-design.md` §3.5, `../TOOLS.md`,
 `../operation-safety-architecture.md` §7–§8) are the contract.
 
+**Superseded in part:** the `homelab_file_externalize_secret` and
+`homelab_file_set_secret` tools, the `reference` field of a redact rule and the
+splice machinery behind them were later removed. A masked value now changes only
+by an out-of-band edit, and a docker secret is written with
+`homelab_secret_set`. Sections below that describe those tools are historical.
+
 ---
 
 ## 1. Context

@@ -50,7 +50,7 @@
 //!
 //! - `compose.{up,down,start,stop,restart}` — `homelab_compose` with that
 //!   `operation`.
-//! - `file.{list,read,edit,write,attrs,externalize_secret,set_secret}` — the
+//! - `file.{list,read,edit,write,attrs}` — the
 //!   `homelab_file_*` tools.
 //! - `secret.{list,set}` — the `homelab_secret_*` tools.
 //! - `dataset.destroy` — `homelab_dataset_destroy`; `nfs.expire` — the same
@@ -96,8 +96,6 @@
 //! | `file.edit`      | `false`           |
 //! | `file.write`     | `false`           |
 //! | `file.attrs`     | `false`           |
-//! | `file.externalize_secret` | `false`  |
-//! | `file.set_secret` | `false`          |
 //! | `secret.set`     | `false`           |
 //! | `dataset.destroy` | `false`          |
 //! | `nfs.expire`     | `false`           |
@@ -216,8 +214,6 @@ const BUILTIN_OPS: &[(&str, bool)] = &[
     ("file.edit", false),
     ("file.write", false),
     ("file.attrs", false),
-    ("file.externalize_secret", false),
-    ("file.set_secret", false),
     ("secret.set", false),
     ("dataset.destroy", false),
     ("nfs.expire", false),

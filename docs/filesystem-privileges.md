@@ -395,6 +395,12 @@ any filesystem-specific verb.
   `files/write.rs`).
 - `head -c` — every file read (`files/read.rs`). Reads are never elevated: a
   file whose mode excludes the login user cannot be read through these tools.
+  This includes the read of an env file under `secrets/` that `homelab_secret_list`
+  does to list its key names and that `homelab_secret_set` does with `key` to
+  find the line to replace: both run as the login user, so an env file the login
+  user cannot read reports `keys_error` on list and fails the set, and neither
+  adds an elevated pattern. The write of a key goes through the same `tee`,
+  `install` and `chown`/`chmod` below.
 - `mkdir -p -m 0700` — creating a service's `secrets/` directory on first
   use (`files/secrets.rs`). The login user therefore needs write permission on
   the service directory for the first secret written there. An existing

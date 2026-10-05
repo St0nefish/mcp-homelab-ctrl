@@ -8,11 +8,10 @@
 //! - [`analyze`] scans a YAML/JSON document for its value nodes with exact
 //!   source spans ([`scan`]) and classifies each ([`classify`]);
 //! - [`mask`] renders the document with every secret replaced by
-//!   [`REDACTION_TOKEN`];
-//! - [`splice`] and [`replace_with_reference`] rewrite one secret in place.
+//!   [`REDACTION_TOKEN`].
 //!
 //! Every stage fails closed: a document that does not parse, uses a construct
-//! the scanner cannot place exactly, or whose rewrite does not verify, is an
+//! the scanner cannot place exactly, or whose masking does not verify, is an
 //! error — never served raw. Error messages name document paths, never values.
 //!
 //! The serde-facing types ([`RedactRule`], [`InlineSecrets`]) live in
@@ -40,13 +39,10 @@ pub use path::{format_path, parse_path};
 pub use scan::{
     AliasNode, AnchorDef, Format, NodeKind, Region, ScalarNode, ScalarStyle, Scanned, SpanScanner,
 };
-pub use splice::{mask, replace_with_reference, splice};
+pub use splice::mask;
 
 /// What a masked value is replaced with.
 pub const REDACTION_TOKEN: &str = "<redacted>";
-
-/// The placeholder a `reference` template must contain exactly once.
-pub const REFERENCE_PLACEHOLDER: &str = "{name}";
 
 /// A redact rule that cannot be compiled.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -61,17 +57,6 @@ pub enum RedactSpecError {
         pattern: String,
         reason: &'static str,
     },
-    /// The reference template lacks `{name}` or has more than one.
-    #[error("reference {reference:?} must contain {{name}} exactly once (found {count})")]
-    BadReference { reference: String, count: usize },
-    /// The reference template, filled in, is not one the classifier reads
-    /// back as a reference (see [`classify`]'s reference grammar).
-    #[error(
-        "reference {reference:?} is not a recognized reference form \
-         ({{{{ secret \"<path>\" }}}}, {{{{ fileContent \"<path>\" }}}}, optionally piped \
-         through formatters)"
-    )]
-    UnrecognizedReference { reference: String },
 }
 
 /// A compiled rule: which keys/paths to mask and how to treat inline secrets.
@@ -86,8 +71,6 @@ pub struct RedactSpec {
     /// Dotted-path globs whose subtrees the built-in key test skips.
     pub unmask_paths: Vec<PathGlob>,
     pub inline_secrets: InlineSecrets,
-    /// Template with exactly one `{name}`, validated.
-    pub reference: Option<String>,
 }
 
 impl RedactSpecError {
@@ -111,8 +94,7 @@ impl RedactSpec {
     ///
     /// # Errors
     ///
-    /// [`RedactSpecError`] for an empty key glob, a malformed path glob, or a
-    /// `reference` without exactly one `{name}`.
+    /// [`RedactSpecError`] for an empty key glob or a malformed path glob.
     pub fn from_rule(rule: &RedactRule) -> Result<Self, RedactSpecError> {
         let keys = |field: &'static str, globs: &[String]| {
             globs
@@ -120,20 +102,6 @@ impl RedactSpec {
                 .map(|g| KeyGlob::new(g).ok_or(RedactSpecError::EmptyKeyGlob { field }))
                 .collect::<Result<Vec<_>, _>>()
         };
-        if let Some(reference) = &rule.reference {
-            let count = reference.matches(REFERENCE_PLACEHOLDER).count();
-            if count != 1 {
-                return Err(RedactSpecError::BadReference {
-                    reference: reference.clone(),
-                    count,
-                });
-            }
-            if !classify::is_reference_text(&reference.replace(REFERENCE_PLACEHOLDER, "name")) {
-                return Err(RedactSpecError::UnrecognizedReference {
-                    reference: reference.clone(),
-                });
-            }
-        }
         let paths = |field: &'static str, globs: &[String]| {
             globs
                 .iter()
@@ -146,7 +114,6 @@ impl RedactSpec {
             unmask_keys: keys("unmask_keys", &rule.unmask_keys)?,
             unmask_paths: paths("unmask_paths", &rule.unmask_paths)?,
             inline_secrets: rule.inline_secrets,
-            reference: rule.reference.clone(),
         })
     }
 }
@@ -177,7 +144,6 @@ pub struct AnalyzedAlias {
 #[derive(Clone)]
 pub struct Analysis {
     format: Format,
-    spec: RedactSpec,
     source: String,
     nodes: Vec<AnalyzedNode>,
     aliases: Vec<AnalyzedAlias>,
@@ -239,14 +205,7 @@ impl Analysis {
 /// parse (a `.json` file must also be strict JSON), more than one YAML document, a duplicated key path, or a construct
 /// whose text cannot be placed exactly. Callers must refuse the file.
 pub fn analyze(path_for_ext: &str, content: &str, spec: &RedactSpec) -> Result<Analysis, HlError> {
-    analyze_format(Format::from_path(path_for_ext)?, content, spec)
-}
-
-pub(crate) fn analyze_format(
-    format: Format,
-    content: &str,
-    spec: &RedactSpec,
-) -> Result<Analysis, HlError> {
+    let format = Format::from_path(path_for_ext)?;
     if format == Format::Json
         && let Err(e) = serde_json::from_str::<serde_json::Value>(content)
     {
@@ -309,7 +268,6 @@ pub(crate) fn analyze_format(
         .collect();
     Ok(Analysis {
         format,
-        spec: spec.clone(),
         source: content.to_string(),
         nodes,
         aliases,
@@ -584,50 +542,20 @@ mod tests {
     }
 
     #[test]
-    fn spec_validates_reference_and_globs() {
-        let rule = |reference: Option<&str>, mask_keys: &[&str]| RedactRule {
+    fn spec_validates_globs() {
+        let rule = |mask_keys: &[&str]| RedactRule {
             path: "/x".into(),
             mask_keys: mask_keys.iter().map(|s| s.to_string()).collect(),
             mask_paths: vec![],
             unmask_keys: vec![],
             unmask_paths: vec![],
             inline_secrets: InlineSecrets::Allow,
-            reference: reference.map(str::to_string),
         };
-        assert!(
-            RedactSpec::from_rule(&rule(Some("{{ secret \"/run/{name}\" }}"), &["key"])).is_ok()
-        );
-        assert!(RedactSpec::from_rule(&rule(None, &[])).is_ok());
+        assert!(RedactSpec::from_rule(&rule(&["key"])).is_ok());
+        assert!(RedactSpec::from_rule(&rule(&[])).is_ok());
         assert!(matches!(
-            RedactSpec::from_rule(&rule(Some("nope"), &[])),
-            Err(RedactSpecError::BadReference { count: 0, .. })
-        ));
-        assert!(matches!(
-            RedactSpec::from_rule(&rule(Some("{name}{name}"), &[])),
-            Err(RedactSpecError::BadReference { count: 2, .. })
-        ));
-        assert!(matches!(
-            RedactSpec::from_rule(&rule(None, &[""])),
+            RedactSpec::from_rule(&rule(&[""])),
             Err(RedactSpecError::EmptyKeyGlob { .. })
         ));
-        for ok in [
-            "{{ fileContent \"/run/secrets/{name}\" }}",
-            "{{- secret \"/run/secrets/{name}\" | mindent 10 \"|\" | msquote -}}",
-        ] {
-            assert!(RedactSpec::from_rule(&rule(Some(ok), &[])).is_ok(), "{ok}");
-        }
-        for bad in [
-            "{{ secret \"/run/{name}\" | default \"x\" }}",
-            "{{ \"{name}\" }}",
-            "prefix {{ secret \"/run/{name}\" }}",
-        ] {
-            assert!(
-                matches!(
-                    RedactSpec::from_rule(&rule(Some(bad), &[])),
-                    Err(RedactSpecError::UnrecognizedReference { .. })
-                ),
-                "{bad}"
-            );
-        }
     }
 }

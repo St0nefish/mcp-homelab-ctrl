@@ -20,12 +20,6 @@ use crate::inventory::InlineSecrets;
 
 const CANARY: &str = "CANARY";
 
-/// A replacement secret: random-looking (so a node masked only by the value
-/// test stays masked) and full of characters that need escaping.
-const NEW_SECRET: &str = "CANARY-NEW-9fQ2xLr7Vb3kZp8Wq\"é\\x\u{1}#:'";
-
-const REFERENCE: &str = "{{ secret \"/run/secrets/rotated\" }}";
-
 fn dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/redact")
 }
@@ -37,7 +31,6 @@ fn spec() -> RedactSpec {
         unmask_keys: vec![],
         unmask_paths: vec![],
         inline_secrets: InlineSecrets::Allow,
-        reference: None,
     }
 }
 
@@ -204,76 +197,6 @@ fn fixtures_exercise_both_classes() {
     }
 }
 
-fn check_only_target_changed(name: &str, before: &Analysis, after: &Analysis, target: usize) {
-    assert_eq!(before.nodes().len(), after.nodes().len(), "{name}");
-    for (i, (b, a)) in before.nodes().iter().zip(after.nodes()).enumerate() {
-        assert_eq!(b.node.path, a.node.path, "{name}");
-        if i != target {
-            let at = format_path(&b.node.path);
-            assert_eq!(b.node.value, a.node.value, "{name}: {at}");
-            assert_eq!(b.class, a.class, "{name}: {at}");
-        }
-    }
-}
-
-#[test]
-fn fixture_splice_every_masked_node() {
-    for f in fixtures() {
-        let mut variants = vec![(f.input.clone(), read_golden(&f.golden_path))];
-        if is_yaml(&f.name) {
-            variants.push((crlf(&f.input), crlf(&read_golden(&f.golden_path))));
-        }
-        for (input, golden) in variants {
-            let a = analyze(&f.name, &input, &spec()).unwrap();
-            for (i, n) in a.nodes().iter().enumerate() {
-                if n.class != Class::Masked {
-                    continue;
-                }
-                let at = format_path(&n.node.path);
-                let out = splice(&input, &a, &n.node.path, NEW_SECRET)
-                    .unwrap_or_else(|e| panic!("{} {at}: {e}", f.name));
-                let b = analyze(&f.name, &out, &spec()).unwrap();
-                check_only_target_changed(&f.name, &a, &b, i);
-                assert_eq!(b.nodes()[i].node.value, NEW_SECRET, "{} {at}", f.name);
-                assert_eq!(b.nodes()[i].class, Class::Masked, "{} {at}", f.name);
-                // Rotating a secret does not change the masked view.
-                assert_eq!(mask(&out, &b).unwrap(), golden, "{} {at}", f.name);
-                if f.name.ends_with(".json") {
-                    serde_json::from_str::<serde_json::Value>(&out).expect("still JSON");
-                }
-            }
-        }
-    }
-}
-
-#[test]
-fn fixture_reference_every_masked_node() {
-    for f in fixtures() {
-        let a = analyze(&f.name, &f.input, &spec()).unwrap();
-        for (i, n) in a.nodes().iter().enumerate() {
-            if n.class != Class::Masked {
-                continue;
-            }
-            let at = format_path(&n.node.path);
-            let out = replace_with_reference(&f.input, &a, &n.node.path, REFERENCE)
-                .unwrap_or_else(|e| panic!("{} {at}: {e}", f.name));
-            let b = analyze(&f.name, &out, &spec()).unwrap();
-            check_only_target_changed(&f.name, &a, &b, i);
-            assert_eq!(b.nodes()[i].class, Class::Reference, "{} {at}", f.name);
-            assert_eq!(b.nodes()[i].node.value, REFERENCE);
-            // The reference is shown as written; the rest stays masked.
-            let masked = mask(&out, &b).unwrap();
-            let written = if f.name.ends_with(".json") {
-                serde_json::to_string(REFERENCE).unwrap()
-            } else {
-                format!("'{REFERENCE}'")
-            };
-            assert!(masked.contains(&written), "{} {at}", f.name);
-            assert!(!masked.contains(CANARY), "{} {at}", f.name);
-        }
-    }
-}
-
 #[test]
 fn refusals_do_not_leak() {
     let mut count = 0;
@@ -305,130 +228,18 @@ fn p(s: &str) -> Vec<PathPart> {
 }
 
 #[test]
-fn rewrite_refusals_do_not_leak() {
-    let (content, a) = authelia();
-    let secret = "identity_providers.oidc.clients[0].client_secret";
-    let cases: Vec<(&str, HlError)> = vec![
-        (
-            "visible target",
-            splice(
-                &content,
-                &a,
-                &p("identity_providers.oidc.clients[0].client_id"),
-                "x",
-            )
-            .unwrap_err(),
-        ),
-        (
-            "reference target",
-            splice(&content, &a, &p("identity_providers.oidc.jwks[0].key"), "x").unwrap_err(),
-        ),
-        (
-            "missing target",
-            splice(&content, &a, &p("nope.client_secret"), "x").unwrap_err(),
-        ),
-        (
-            "mapping target",
-            splice(&content, &a, &p("identity_providers.oidc"), "x").unwrap_err(),
-        ),
-        (
-            "stale analysis",
-            splice(&format!("{content}\n"), &a, &p(secret), "x").unwrap_err(),
-        ),
-        (
-            "reference with quote",
-            replace_with_reference(&content, &a, &p(secret), "{{ secret '/x' }}").unwrap_err(),
-        ),
-        (
-            "reference not a template",
-            replace_with_reference(&content, &a, &p(secret), "CANARY-plain").unwrap_err(),
-        ),
-        (
-            "reference with extra braces",
-            replace_with_reference(&content, &a, &p(secret), "{{ a }}CANARY{{ b }}").unwrap_err(),
-        ),
-        (
-            "reference to visible",
-            replace_with_reference(&content, &a, &p("totp.secret_size"), REFERENCE).unwrap_err(),
-        ),
-        (
-            "mask with stale analysis",
-            mask("other: 1\n", &a).unwrap_err(),
-        ),
-    ];
-    for (what, err) in cases {
-        let text = format!("{err} {err:?}");
-        assert!(!text.contains(CANARY), "{what}: {text}");
-        match what {
-            "missing target" | "mapping target" => {
-                assert!(matches!(err, HlError::NotFound { .. }), "{what}: {err:?}")
-            }
-            _ => assert!(
-                matches!(err, HlError::InvalidInput { .. }),
-                "{what}: {err:?}"
-            ),
-        }
-    }
+fn mask_refuses_a_stale_analysis_without_leaking() {
+    let (_, a) = authelia();
+    let err = mask("other: 1\n", &a).unwrap_err();
+    assert!(matches!(err, HlError::InvalidInput { .. }), "{err:?}");
+    let text = format!("{err} {err:?}");
+    assert!(!text.contains(CANARY), "{text}");
 }
 
 #[test]
-fn splice_each_style_changes_only_that_value() {
-    let (content, a) = authelia();
-    let cases = [
-        (
-            "identity_validation.reset_password.jwt_secret",
-            ScalarStyle::SingleQuoted,
-        ),
-        (
-            "authentication_backend.ldap.password",
-            ScalarStyle::DoubleQuoted,
-        ),
-        ("session.secret", ScalarStyle::Plain),
-        ("storage.encryption_key", ScalarStyle::Folded),
-        ("storage.postgres.password", ScalarStyle::Literal),
-        (
-            "identity_providers.oidc.clients[3].client_secret",
-            ScalarStyle::Literal,
-        ),
-        ("last_key", ScalarStyle::Plain),
-    ];
-    for (path, style) in cases {
-        let n = find(&a, &p(path)).expect(path);
-        assert_eq!(n.node.kind, NodeKind::Scalar(style), "{path}");
-        let value = "rotated value\nwith a newline";
-        let out = splice(&content, &a, &p(path), value).unwrap();
-        let b = analyze("c.yml", &out, &spec()).unwrap();
-        assert_eq!(find(&b, &p(path)).unwrap().node.value, value);
-        let changed: Vec<_> = a
-            .nodes()
-            .iter()
-            .zip(b.nodes())
-            .filter(|(x, y)| x.node.value != y.node.value)
-            .map(|(x, _)| format_path(&x.node.path))
-            .collect();
-        assert_eq!(changed, vec![path.to_string()]);
-        // Comments and layout around the value survive.
-        assert!(out.contains("# comment after a single-quoted secret"));
-        assert!(out.contains("# comment after a double-quoted secret"));
-    }
-}
-
-#[test]
-fn rewrites_are_byte_exact() {
+fn masked_ranges_and_mask_are_byte_exact() {
     let src = "a_key: |  # hdr\n  CANARY-x\n  more\n\nb_key: 'CANARY-y'   # c\nc: 1\n";
     let a = analyze("f.yaml", src, &spec()).unwrap();
-    assert_eq!(
-        splice(src, &a, &p("a_key"), "new").unwrap(),
-        "a_key: \"new\"  # hdr\n\nb_key: 'CANARY-y'   # c\nc: 1\n"
-    );
-    assert_eq!(
-        splice(src, &a, &p("b_key"), "new").unwrap(),
-        "a_key: |  # hdr\n  CANARY-x\n  more\n\nb_key: \"new\"   # c\nc: 1\n"
-    );
-    assert_eq!(
-        replace_with_reference(src, &a, &p("b_key"), REFERENCE).unwrap(),
-        format!("a_key: |  # hdr\n  CANARY-x\n  more\n\nb_key: '{REFERENCE}'   # c\nc: 1\n")
-    );
     assert_eq!(
         mask(src, &a).unwrap(),
         "a_key: <redacted>  # hdr\n\nb_key: <redacted>   # c\nc: 1\n"
@@ -714,9 +525,6 @@ f_key: |
         assert_eq!(find(&a, &p(path)).unwrap().class, class, "{path}");
     }
     assert_eq!(find(&a, &p("d")).unwrap().node.kind, NodeKind::BareTemplate);
-    // A reference can itself be replaced with another reference.
-    let out = replace_with_reference(src, &a, &p("d"), REFERENCE).unwrap();
-    assert!(out.contains(&format!("d: '{REFERENCE}'\n")));
 }
 
 /// Every prefix of every fixture either is refused or masks cleanly: no

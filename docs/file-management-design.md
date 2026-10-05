@@ -99,7 +99,9 @@ reads on a per-node lint result would document a control the tools do not
 enforce. What the lint does is report *where* secrets still sit in `.env`, so
 they can be moved to the storage pattern above; performing that migration is
 operational work tracked outside this repository, not a precondition the
-server checks. `homelab_secret_set` is the tool that migration uses.
+server checks. `homelab_secret_set` is the tool that migration uses: with `key` it sets one
+variable of an env file, and `homelab_secret_list` shows which keys an env file
+under `secrets/` assigns.
 
 ### 3.5 Redacted files
 
@@ -127,11 +129,9 @@ entry (`deny_unknown_fields`, like the rest of `fs_rules`):
 | `unmask_keys` | Key globs whose built-in key-test match is ignored, as leaf or ancestor. Never lifts the value test, `mask_keys` or `mask_paths`. |
 | `unmask_paths` | Dotted-path globs (syntax as `mask_paths`) naming **subtrees** the built-in key test skips: a node at or under a match is not masked for its keys, e.g. `authentication_backend.file.password` for Authelia's hashing parameters. Never lifts the value test, `mask_keys` or `mask_paths`. |
 | `inline_secrets` | `allow` (default) or `deny` — whether the file may hold inline secret values (below). |
-| `reference` | Template for the text that replaces an externalized secret; must contain `{name}` exactly once, e.g. `{{ secret "/run/secrets/{name}" }}`. Required by `homelab_file_externalize_secret`. |
 
-A malformed glob, a `reference` without exactly one `{name}`, or a `reference`
-that is not itself of the reference form below fails the inventory load. Key and path matching is ASCII case-insensitive, so a case
-variant cannot evade a configured key.
+A malformed glob fails the inventory load. Key and path matching is ASCII
+case-insensitive, so a case variant cannot evade a configured key.
 
 **Formats.** `.yml`, `.yaml` and `.json`, chosen by extension. Anything else
 (`.toml`, no extension) is refused as `denied`, as is a file that does not
@@ -211,8 +211,8 @@ under a 32-byte key drawn at random once per server process, bound to the file
 by MACing the resolved real path (length-prefixed) before the content, so a
 token is valid for that file only — and `size` is
 the masked text's size. The token still changes with any change to the file,
-secrets included, so the read-then-edit check works as before: an edit, an
-externalize or a set-secret must present it, and is checked against the
+secrets included, so the read-then-edit check works as before: an edit must
+present it, and is checked against the
 token of the current real content (a `stale_read` carries tokens, never a
 hash). The same holds for the `sha256`/`size` every write of a redacted file
 returns. A server restart draws a new key, so tokens from before it fail as
@@ -282,13 +282,12 @@ Refused:
 **Deleting an inline secret.** Because a protected node cannot be overlapped,
 an edit cannot delete a line holding an inline masked secret (or an alias to
 one), nor the entry around it — removing an OIDC client with an inline
-`client_secret` is refused. Externalize the secret first
-(`homelab_file_externalize_secret`); the entry then holds a reference, which is
-not protected, and can be deleted by an edit. Otherwise the deletion is an
-out-of-band edit by the operator.
+`client_secret` is refused. An entry that holds a reference instead is not
+protected and can be deleted by an edit; deleting one that holds an inline
+secret is an out-of-band edit by the operator.
 
-`inline_secrets: deny` therefore makes the file reference-only: existing inline
-secrets stay (masked, untouched) until externalized, and none can be added.
+`inline_secrets: deny` therefore makes the file reference-only for new values:
+existing inline secrets stay (masked, untouched), and none can be added.
 
 The diff is computed between the two *masked* renderings (`null` when either
 cannot be masked). When validation of the candidate fails, its details are
@@ -299,25 +298,11 @@ fails. Error messages carry document paths and edit indices, never values.
 is refused (`denied`): a full rewrite would have to carry every secret the
 agent cannot see.
 
-**Changing a secret.** Two tools, each flagged for client approval (§7), take a
-`key_path` (`clients[3].client_secret`, `auths["ghcr.io"].auth`) and a
-`read_sha256`:
-
-- `homelab_file_externalize_secret` moves the masked value into a new docker
-  secret and replaces it in the file with the rule's `reference`. The rewritten
-  config is computed before anything is written, so a reference that cannot be
-  placed leaves no orphan. The secret is then written first and the config
-  second, so a failed config write leaves an unreferenced secret (reported as
-  `secret_written`) rather than a reference to nothing. An existing secret of
-  that name is refused.
-- `homelab_file_set_secret` resolves an `op://` reference with the server's own
-  service account (§6), optionally hashes it (`transform: argon2id`, §6.3) and
-  splices it into the file as a double-quoted string (valid YAML and JSON). Only
-  for `inline_secrets: allow`. The new value must classify as masked under its
-  key afterwards; otherwise it would appear in the next read and the write is
-  refused (`denied`, pointing to `mask_keys`/`mask_paths`).
-
-Neither returns the value; both return a masked diff.
+**Changing a secret.** No tool writes a secret value into a redacted file: a
+masked value changes only by an out-of-band edit by the operator. A value the
+service reads from a docker secret is written with `homelab_secret_set` (§6)
+and referenced from the file with a `{{ … }}` reference through
+`homelab_file_edit`.
 
 **Known limits.**
 
@@ -411,34 +396,7 @@ Create a file, or replace an existing file wholesale.
   mode to `0644`; explicit arguments override. **Existing files** keep their
   owner, group and mode unless the arguments change them.
 - **Returns:** as `homelab_file_edit`, without `replacements`.
-- A redacted file (§3.5) is refused as `denied`; use `homelab_file_edit` or the
-  two tools below.
-
-### `homelab_file_externalize_secret`
-
-Move a masked value out of a redacted file into a new docker secret. Carries
-`_meta["anthropic/requiresUserInteraction"]: true` (§7).
-
-- **Args:** `service`, `node?`, `path` or `target`, `key_path` (document path),
-  `secret_name`, `read_sha256` (required), `reason?`
-- Requires a redacted file whose rule sets `reference`. Writes the value to
-  `secrets/<secret_name>` (mode `0400`, never overwrites), then replaces the
-  value in the file with the reference, through the `homelab_file_edit` write
-  path (§5).
-- **Returns:** as `homelab_file_edit` (masked `diff`), plus `secret`
-  (`name`, `path`, `changelog` — not its size, which is the value's length)
-  and `reference`. The value is never returned.
-
-### `homelab_file_set_secret`
-
-Replace a masked value inside a redacted file with a value resolved from
-1Password. Carries `_meta["anthropic/requiresUserInteraction"]: true` (§7).
-
-- **Args:** `service`, `node?`, `path` or `target`, `key_path`, `op_ref`,
-  `transform?` (`none` | `argon2id`), `read_sha256` (required), `reason?`
-- Only for rules with `inline_secrets: allow`. Errors as `homelab_secret_set`
-  for the backend.
-- **Returns:** as `homelab_file_edit` (masked `diff`).
+- A redacted file (§3.5) is refused as `denied`; use `homelab_file_edit`.
 
 ### `homelab_file_attrs`
 
@@ -450,16 +408,20 @@ Change the owner, group, or mode of an existing file.
 ### `homelab_secret_list`
 
 - **Args:** `service`, `node?`
-- **Returns:** `{ node, secrets: [{ name, exists, size, mtime }] }` — no content
-  and no hash; a hash of a low-entropy secret reveals it.
+- **Returns:** `{ node, secrets: [{ name, exists, size, mtime, keys?, keys_error? }] }`
+  — no content and no hash; a hash of a low-entropy secret reveals it. An env
+  file (a name ending `.env`) carries `keys`, the variable names it assigns in
+  file order (a repeated key once per assignment), or `keys_error` with the
+  reason they could not be listed; never a value.
 
 ### `homelab_secret_set`
 
 Write a Docker secret by reference. Carries
 `_meta["anthropic/requiresUserInteraction"]: true` (§7).
 
-- **Args:** `service`, `node?`, `name`, `op_ref` (`op://vault/item/field`),
-  `transform?` (`none` | `argon2id`, §6.3), `reason?`
+- **Args:** `service`, `node?`, `name`, `key?`, `op_ref`
+  (`op://vault/item/field`), `transform?` (`none` | `argon2id`, §6.3), `owner?`,
+  `group?`, `reason?`
 - The server resolves `op_ref` itself, through its own 1Password service
   account (§6), and writes the value to the secret path. The value never
   appears in responses, logs, errors, or changelog entries. There is no read
@@ -469,7 +431,22 @@ Write a Docker secret by reference. Carries
   answer within its timeout; `secret_backend_failed` — the CLI exited nonzero
   for any other reason (`op` does not distinguish a missing vault grant from a
   missing item in its exit status, so these are not split further).
-- **Returns:** `{ node, path, size, mtime }`
+- **`key`** (`[A-Za-z_][A-Za-z0-9_]*`) sets one variable of the env file `name`
+  (which must end `.env`, else `invalid_input`) instead of replacing a whole
+  secret. A `name` ending `.env` requires `key`: without it the call is refused
+  as `invalid_input`, before any SSH call and before the 1Password fetch,
+  because a `.env` secret file is changed one key at a time, never replaced
+  whole. Core `secret_set` enforces the same pairing, not only the MCP handler.
+  The key's line becomes `KEY='value'`, or is appended when the key is
+  absent. Text after the old value on that line, such as a trailing `# comment`,
+  is dropped; every other line is left as it is. A missing file is created mode
+  `0600`, owned by the deploy user; an existing one keeps its owner, group and
+  mode. Refused as `invalid_input`: an empty value, or one containing `'`, `\`,
+  NUL, CR or LF; a file with a quoted value that never closes, a key assigned
+  more than once, the target set with `KEY: value` syntax, the target's
+  value spanning several lines, or bytes that are not valid UTF-8.
+- **Returns:** `{ node, service, name, key?, path, size, mtime, attr_warnings,
+  changelog }` (`size` is the whole file's when `key` is set)
 
 ---
 
@@ -525,11 +502,13 @@ the same code):
 10. Release the lock, and record a changelog entry — path and diffstat, never
     secret content — when `reason` is supplied or policy requires one.
 
-A secret file — written by `homelab_secret_set`, or created by
-`homelab_file_externalize_secret` — goes through the same step 7–9 code without
+A secret file written by `homelab_secret_set` goes through the same step 7–9 code without
 the lock, snapshot or content check: an existing secret is replaced without
 being read (only its path and existence are re-checked), and its mode is set to
-`0400`.
+`0400`. Setting one key of an env file (`key`) reads the file first and writes
+it back under a content check against what was read, so a concurrent change is
+`stale_read` (its digests withheld); the file keeps its mode, or is created
+`0600`.
 
 **Atomicity.** An in-place write is not atomic: an interrupted write can leave a
 truncated file, and a file watcher such as Traefik's file provider can observe a
@@ -594,7 +573,7 @@ each other — both fall under `secret_backend_failed`.
 
 ### 6.3 Transforms
 
-`transform: argon2id` (on `homelab_secret_set` and `homelab_file_set_secret`)
+`transform: argon2id` (on `homelab_secret_set`)
 stores an Argon2id PHC string instead of the fetched value, for consumers that
 verify a digest — an Authelia OIDC client secret is stored hashed while the
 relying party holds the plaintext. Parameters: `m=65536,t=3,p=4`, 16-byte
@@ -610,8 +589,7 @@ zeroizing buffer; the operator keeps one 1Password item. A hashing failure is
 
 Approval is enforced by the MCP client, not the server, through the per-tool
 `_meta["anthropic/requiresUserInteraction"]` flag, set on exactly
-`homelab_compose_down`, `homelab_secret_set`,
-`homelab_file_externalize_secret` and `homelab_file_set_secret`.
+`homelab_compose_down`, `homelab_secret_set` and `homelab_dataset_destroy`.
 
 - **Claude Code v2.1.199+** prompts for a flagged tool on every call, in every
   permission mode including `bypassPermissions`, offers no "don't ask again",

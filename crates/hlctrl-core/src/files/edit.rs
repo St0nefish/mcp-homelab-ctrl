@@ -470,7 +470,7 @@ fn loose_templates(content: &str, analysis: &redact::Analysis) -> Vec<String> {
 ///
 /// - an edit whose match overlaps, or touches, a protected node —
 ///   [`HlError::Denied`] naming its document path. So an entry holding an
-///   inline masked secret cannot be deleted by an edit; externalize it first;
+///   inline masked secret cannot be deleted by an edit;
 /// - a `new` containing [`REDACTION_TOKEN`] — [`HlError::InvalidInput`];
 /// - an edit after which the document does not analyze, or after which a
 ///   protected node moved (renamed key, other parent), was reclassified, or
@@ -520,8 +520,7 @@ pub fn apply_edits_redacted(
             return Err(HlError::InvalidInput {
                 message: format!(
                     "edit {i}: `new` contains {REDACTION_TOKEN}; masked values cannot be written \
-                     back — change a secret with homelab_file_set_secret or \
-                     homelab_file_externalize_secret"
+                     back — change a secret with homelab_secret_set"
                 ),
             });
         }
@@ -557,9 +556,8 @@ pub fn apply_edits_redacted(
             return Err(HlError::Denied {
                 message: format!(
                     "edit {i}: the text overlaps or touches the protected value at {protected}; \
-                     leave it out of `old`, and change the secret itself with \
-                     homelab_file_set_secret or homelab_file_externalize_secret (to delete an \
-                     entry holding an inline secret, externalize the secret first)"
+                     leave it out of `old`; a secret held in the file \
+                     changes only by an out-of-band edit on the node"
                 ),
             });
         }
@@ -585,9 +583,8 @@ pub fn apply_edits_redacted(
             return Err(HlError::Denied {
                 message: format!(
                     "edit {i}: the edit would move or reclassify the protected value at {}; \
-                     leave masked values, their keys, anchors, tags and aliases as they are, and \
-                     change a secret with homelab_file_set_secret or \
-                     homelab_file_externalize_secret",
+                     leave masked values, their keys, anchors, tags and aliases as they are; a \
+                     secret held in the file changes only by an out-of-band edit on the node",
                     p.at
                 ),
             });
@@ -943,7 +940,6 @@ mod tests {
             unmask_keys: vec![],
             unmask_paths: vec![],
             inline_secrets: inline,
-            reference: Some("{{ secret \"/run/secrets/{name}\" }}".into()),
         }
     }
 
@@ -1004,7 +1000,7 @@ mod tests {
             let HlError::Denied { message } = &err else {
                 panic!("{old:?}: expected Denied, got {err:?}");
             };
-            assert!(message.contains("homelab_file_set_secret"), "{message}");
+            assert!(message.contains("out-of-band edit"), "{message}");
         }
         let err = redacted(&[edit("  secret: ", "  secret: x")], InlineSecrets::Allow).unwrap_err();
         assert!(err.to_string().contains("session.secret"), "{err}");
@@ -1581,7 +1577,7 @@ log:
         let HlError::Denied { message } = &err else {
             panic!("expected Denied, got {err:?}");
         };
-        assert!(message.contains("externalize"), "{message}");
+        assert!(message.contains("out-of-band edit"), "{message}");
         assert!(
             message.contains("identity_providers.oidc.clients[2].client_secret"),
             "{message}"

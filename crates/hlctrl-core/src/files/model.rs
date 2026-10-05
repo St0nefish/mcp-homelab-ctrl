@@ -111,6 +111,16 @@ pub struct SecretEntry {
     pub exists: bool,
     pub size: u64,
     pub mtime: i64,
+    /// For an env file (a name ending `.env`): the key names it assigns, in
+    /// file order, a repeated key once per assignment. Names only, never a
+    /// value. Absent for any other secret, and for an env file whose keys
+    /// could not be listed (see `keys_error`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keys: Option<Vec<String>>,
+    /// For an env file whose keys could not be listed: why. Never carries
+    /// file content.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keys_error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -127,7 +137,12 @@ pub struct SecretSetResult {
     pub node: String,
     pub service: String,
     pub name: String,
+    /// The env-file key that was set, when the write was to one key of an
+    /// env file rather than to a whole secret file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
     pub path: String,
+    /// Size of the whole file after the write.
     pub size: u64,
     /// `None` when the `stat` after the write failed.
     pub mtime: Option<i64>,

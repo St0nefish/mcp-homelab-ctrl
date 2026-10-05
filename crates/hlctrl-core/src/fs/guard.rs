@@ -1624,32 +1624,28 @@ mod tests {
     // Redaction
     // -----------------------------------------------------------------------
 
-    fn spec(reference: Option<&str>) -> RedactSpec {
+    /// A spec distinguishable from any other by its one `mask_keys` glob.
+    fn spec(tag: &str) -> RedactSpec {
         RedactSpec {
-            mask_keys: vec![],
+            mask_keys: vec![crate::files::redact::KeyGlob::new(tag).unwrap()],
             mask_paths: vec![],
             unmask_keys: vec![],
             unmask_paths: vec![],
             inline_secrets: crate::inventory::InlineSecrets::Allow,
-            reference: reference.map(str::to_string),
         }
     }
 
     #[test]
     fn redaction_for_matches_exact_file_and_globs() {
         let guard = PathGuard::builder()
-            .redact("/store/a/config.yml", spec(Some("exact {name}")))
+            .redact("/store/a/config.yml", spec("exact"))
             .unwrap()
-            .redact("/store/b/**", spec(Some("glob {name}")))
+            .redact("/store/b/**", spec("glob"))
             .unwrap()
             .build();
-        let hit = |p: &str| {
-            guard
-                .redaction_for(&path(p))
-                .map(|s| s.reference.clone().unwrap())
-        };
-        assert_eq!(hit("/store/a/config.yml").as_deref(), Some("exact {name}"));
-        assert_eq!(hit("/store/b/x/y.env").as_deref(), Some("glob {name}"));
+        let hit = |p: &str| guard.redaction_for(&path(p)).cloned();
+        assert_eq!(hit("/store/a/config.yml"), Some(spec("exact")));
+        assert_eq!(hit("/store/b/x/y.env"), Some(spec("glob")));
         assert_eq!(hit("/store/a/other.yml"), None);
         // Exact-file semantics: no implicit subtree.
         assert_eq!(hit("/store/a/config.yml/child"), None);
@@ -1659,20 +1655,13 @@ mod tests {
     #[test]
     fn redaction_for_first_match_wins_and_clone_keeps_it() {
         let guard = PathGuard::builder()
-            .redact("/s/**", spec(Some("first {name}")))
+            .redact("/s/**", spec("first"))
             .unwrap()
-            .redact("/s/a", spec(Some("second {name}")))
+            .redact("/s/a", spec("second"))
             .unwrap()
             .build()
             .clone();
-        assert_eq!(
-            guard
-                .redaction_for(&path("/s/a"))
-                .unwrap()
-                .reference
-                .as_deref(),
-            Some("first {name}")
-        );
+        assert_eq!(guard.redaction_for(&path("/s/a")), Some(&spec("first")));
         assert!(PathGuard::new().redaction_for(&path("/s/a")).is_none());
     }
 
@@ -2031,7 +2020,7 @@ mod tests {
             Err(PatternError::InComponentWildcard { .. })
         ));
         assert!(matches!(
-            PathGuard::builder().redact("/srv/*.env", spec(None)),
+            PathGuard::builder().redact("/srv/*.env", spec("x")),
             Err(PatternError::InComponentWildcard { .. })
         ));
         // `?` stays literal in an allow: it admits only the name with a `?`.

@@ -285,7 +285,7 @@ Gated only by base server auth (§6.1). No approval prompt.
 - `file_list` / `file_read` — list a service's directory, or read one file
   under it (compose file, `.env`, or an arbitrary relative path), over SSH.
 - `secret_list` — names, sizes and timestamps of a service's docker secrets;
-  never content.
+  never content. For an env file it also lists the key names, never values.
 - `changelog_list` — read/filter the changelog.
 - `changelog_show` — return one changelog entry's raw Markdown.
 
@@ -308,7 +308,9 @@ prompt (§6.2):
   owner, group and mode unless explicitly changed; requested attributes are
   validated types, never raw strings.
 - `homelab_secret_set` — write a docker secret by `op://` reference, resolved
-  by the server's own 1Password service account. Carries the approval flag.
+  by the server's own 1Password service account. With `key`, sets a single
+  variable of an env file; a `.env` name requires `key`, so an env file is
+  never replaced whole. Carries the approval flag.
 - `homelab_dataset_destroy` — `zfs destroy -r` of a dataset, its snapshots and
   descendants, after a fresh preflight and the caller's named remediations
   (held snapshots, NFSv4 clients, NFS shares). Paired with the read-only
@@ -318,8 +320,7 @@ prompt (§6.2):
   rather than an infra mutation. No approval flag: entries are append-only,
   git-tracked and revertible, so a bad one is corrected rather than gated.
 
-`homelab_compose_down`, `homelab_secret_set`, `homelab_file_externalize_secret`,
-`homelab_file_set_secret` and `homelab_dataset_destroy` are the only tools that
+`homelab_compose_down`, `homelab_secret_set` and `homelab_dataset_destroy` are the only tools that
 carry `_meta["anthropic/requiresUserInteraction"]`; see §6.2.
 
 Full spec for both surfaces in [`TOOLS.md`](TOOLS.md).
@@ -376,9 +377,8 @@ write tool.
 
 ### 6.2 Approval — client-enforced
 
-Mutating tools carry no server-side approval gate. Instead, exactly five tools
-— `homelab_compose_down`, `homelab_secret_set`, `homelab_file_externalize_secret`,
-`homelab_file_set_secret` and `homelab_dataset_destroy` — set
+Mutating tools carry no server-side approval gate. Instead, exactly three tools
+— `homelab_compose_down`, `homelab_secret_set` and `homelab_dataset_destroy` — set
 `_meta["anthropic/requiresUserInteraction"]: true` in the `tools/list`
 response (`crates/hlctrl-mcp/src/main.rs`, `requires_user_interaction()`).
 `require_reason` (`policy.rs`, TOOLS.md §Configuration) is unaffected and
@@ -595,7 +595,7 @@ Scoped to `homelab-ctrl`. (Dev-host/transport decisions live in the `devbox` doc
 | Compose dispatch | SSH-first: `docker compose --progress json -f <remote> <op>` over `SshRunner` | docker contexts + path-equivalence bind mounts (extra container config; reimplements what the deployer already does) |
 | Compose concurrency | two-level semaphores (global + per-node), always acquired global-then-node | single global cap (starves small-node runs); per-node only (no global bound) |
 | Compose dep ordering | forward graph for `up`/`restart`, reverse for `down`, no gating for `pull`/`rm`/`rmi` | no ordering (breaks start order); uniform direction (wrong for teardown) |
-| Approval mechanism | client-enforced, via per-tool `_meta["anthropic/requiresUserInteraction"]` on `homelab_compose_down`, `homelab_secret_set`, `homelab_file_externalize_secret`, `homelab_file_set_secret` and `homelab_dataset_destroy` | server-enforced single-use TOTP (would close the reusable-code and offline-mint risks the flag cannot, but costs a per-call operator code; reserved for if an exec-shaped tool is introduced) |
+| Approval mechanism | client-enforced, via per-tool `_meta["anthropic/requiresUserInteraction"]` on `homelab_compose_down`, `homelab_secret_set` and `homelab_dataset_destroy` | server-enforced single-use TOTP (would close the reusable-code and offline-mint risks the flag cannot, but costs a per-call operator code; reserved for if an exec-shaped tool is introduced) |
 | Read hardening | none (verbs fixed, no passthrough) | read-only socket proxy (blocks required write verbs) |
 | MCP write surface | `homelab_compose` w/ bounded `operation` enum (`up`/`start`/`stop`/`restart`), `down` split into its own tool | one tool covering all five ops (Claude Code's permission rules match tool names only, so `down` and `restart` could not carry different approval treatments in one tool); per-verb tools for everything (bloat); generic docker/compose passthrough (unsafe) |
 | `require_reason` policy | per-op, config-file-overridable, 4-level precedence (`policy.rs`) | a single hardcoded gate (under-gates `down`, over-gates `restart`) |
