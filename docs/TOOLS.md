@@ -1544,12 +1544,15 @@ mechanism. A request is admitted if **either** a valid OAuth access token
 **or** the static token validates. Token validation, JWKS handling, the RFC 9728
 metadata and the `WWW-Authenticate` challenges are provided by the
 [`oauth-resource-server`](https://crates.io/crates/oauth-resource-server) crate
-(0.1); this server supplies the configuration below and the static-token path.
+(0.4); this server supplies the configuration below and the static-token path.
 
 `HOMELAB_MCP_OAUTH_*` environment variables, read once at startup. **Every one
 also accepts a `_FILE` form** (`HOMELAB_MCP_OAUTH_ISSUER_FILE`, and so on)
 naming a file to read the value from; setting both forms of one variable is a
-startup error. Values are trimmed.
+startup error. Values are trimmed. The file must be a regular file of at most
+64 KiB (a directory, FIFO, device or larger file is a startup error); the same
+rule applies to the `_FILE` form of `HOMELAB_MCP_TOKEN`,
+`HOMELAB_MCP_OP_SERVICE_ACCOUNT_TOKEN` and `HL_DATA_WEBHOOK_SECRET`.
 
 | variable | required | meaning |
 | --- | --- | --- |

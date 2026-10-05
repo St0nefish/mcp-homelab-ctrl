@@ -33,7 +33,8 @@
 //! [`load_oauth_config`]).  Docker Compose `secrets:` mount files under `/run/secrets/` rather than setting
 //! environment variables, so without this the secrets would have to travel as
 //! plaintext env or an `env_file` on the share.  See [`secret_from_env`] and
-//! [`oauth_config_from_lookup`].
+//! [`oauth_config_from_lookup`].  Each `_FILE` must name a regular file of at
+//! most 64 KiB.
 //! (`SSH_IDENTITY_FILE` needs no such variant — it is already a path.)
 
 use std::sync::Arc;
@@ -2932,7 +2933,7 @@ const HOMELAB_TOKEN_HEADER: &str = "x-homelab-token";
 fn load_oauth_config() -> Result<Option<ResolvedOAuthConfig>, ConfigError> {
     oauth_config_from_lookup(
         |var| std::env::var(var).ok(),
-        |path| std::fs::read_to_string(path),
+        oauth_resource_server::env::read_secret_file,
     )
 }
 
@@ -3078,31 +3079,14 @@ fn webhook_router(state: webhook::WebhookState) -> Router {
 /// and it is applied to the env form too so the two paths cannot disagree.
 /// A value that is empty — or becomes empty after trimming — is treated as
 /// unset, preserving the existing fail-closed behavior at each call site.
+///
+/// The file must be a regular file of at most
+/// [`oauth_resource_server::env::MAX_SECRET_FILE_BYTES`]; a directory, FIFO,
+/// device or oversized file is refused before it can block or exhaust memory.
+/// The rules are the `oauth-resource-server` crate's, shared with the
+/// `HOMELAB_MCP_OAUTH_*` loader; the typed `EnvError` is kept as the error.
 fn secret_from_env(var: &str) -> anyhow::Result<Option<String>> {
-    let file_var = format!("{var}_FILE");
-
-    let direct = std::env::var(var).ok().filter(|s| !s.trim().is_empty());
-    let path = std::env::var(&file_var)
-        .ok()
-        .filter(|s| !s.trim().is_empty());
-
-    match (direct, path) {
-        (Some(_), Some(p)) => anyhow::bail!(
-            "{var} and {file_var} are both set (file: {p}) — set exactly one, \
-             not both"
-        ),
-        (Some(v), None) => Ok(Some(v.trim().to_string())),
-        (None, Some(p)) => {
-            let raw = std::fs::read_to_string(&p)
-                .with_context(|| format!("{file_var}={p}: failed to read secret file"))?;
-            let v = raw.trim().to_string();
-            if v.is_empty() {
-                anyhow::bail!("{file_var}={p}: secret file is empty");
-            }
-            Ok(Some(v))
-        }
-        (None, None) => Ok(None),
-    }
+    Ok(oauth_resource_server::env::secret_from_env(var)?)
 }
 
 // ---------------------------------------------------------------------------
@@ -3488,6 +3472,91 @@ mod tests {
         assert!(
             err.to_string().contains("HL_TEST_SECRET_FILE"),
             "error must name the variable: {err}"
+        );
+    }
+
+    // A `_FILE` naming a directory (or FIFO/device) is refused up front rather
+    // than read: a FIFO would block startup forever.
+    #[test]
+    #[serial_test::serial]
+    fn secret_from_env_rejects_non_regular_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let _g = SecretEnvGuard::set(&[
+            ("HL_TEST_SECRET", None),
+            ("HL_TEST_SECRET_FILE", Some(dir.path().to_str().unwrap())),
+        ]);
+        let err = secret_from_env("HL_TEST_SECRET").expect_err("a directory must be refused");
+        assert!(err.to_string().contains("not a regular file"), "got: {err}");
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn secret_from_env_rejects_oversized_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("token");
+        let too_big = oauth_resource_server::env::MAX_SECRET_FILE_BYTES + 1;
+        std::fs::write(&path, "x".repeat(too_big)).expect("write secret file");
+
+        let _g = SecretEnvGuard::set(&[
+            ("HL_TEST_SECRET", None),
+            ("HL_TEST_SECRET_FILE", Some(path.to_str().unwrap())),
+        ]);
+        let err = secret_from_env("HL_TEST_SECRET").expect_err("oversized file must be refused");
+        assert!(err.to_string().contains("limit"), "got: {err}");
+    }
+
+    // A FIFO is refused before it is opened (opening one blocks until a writer
+    // appears).  The read runs on a thread so a regression fails the test
+    // instead of hanging it.
+    #[test]
+    #[serial_test::serial]
+    fn secret_from_env_rejects_fifo_without_blocking() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("fifo");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .expect("run mkfifo");
+        assert!(made.success(), "mkfifo failed");
+
+        let _g = SecretEnvGuard::set(&[
+            ("HL_TEST_SECRET", None),
+            ("HL_TEST_SECRET_FILE", Some(path.to_str().unwrap())),
+        ]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(secret_from_env("HL_TEST_SECRET"));
+        });
+        let err = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("reading a FIFO must not block")
+            .expect_err("a FIFO must be refused");
+        assert!(err.to_string().contains("not a regular file"), "got: {err}");
+    }
+
+    // The OAuth loader reads its `_FILE` values through the same bounded
+    // reader, so an oversized file is a config error, not a slurp.
+    #[test]
+    fn oauth_file_form_rejects_oversized_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("audience");
+        let too_big = oauth_resource_server::env::MAX_SECRET_FILE_BYTES + 1;
+        std::fs::write(&path, "x".repeat(too_big)).expect("write secret file");
+        let path = path.to_str().unwrap().to_string();
+
+        let err = oauth_config_from_lookup(
+            |var| match var {
+                "HOMELAB_MCP_OAUTH_ISSUER" => Some("https://auth.example.test/".to_string()),
+                "HOMELAB_MCP_OAUTH_AUDIENCE_FILE" => Some(path.clone()),
+                "HOMELAB_MCP_OAUTH_RESOURCE" => Some("https://mcp.example.test/mcp".to_string()),
+                _ => None,
+            },
+            oauth_resource_server::env::read_secret_file,
+        )
+        .expect_err("an oversized AUDIENCE_FILE must be refused");
+        assert!(
+            err.to_string().contains("HOMELAB_MCP_OAUTH_AUDIENCE_FILE"),
+            "{err}"
         );
     }
 

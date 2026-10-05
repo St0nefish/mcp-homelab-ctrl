@@ -1785,9 +1785,9 @@ dependencies = [
 
 [[package]]
 name = "oauth-resource-server"
-version = "0.2.0"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ff90f05453c66d4fd3f41194827401e58cb183df1ed2fbe2e3136a07e16cea91"
+checksum = "34c1b460bd0156759e95f4122f031b54f09724a488678ee7abafc21dcaa19302"
 dependencies = [
  "axum",
  "base64 0.23.1",
