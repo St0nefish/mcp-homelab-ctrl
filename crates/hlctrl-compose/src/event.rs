@@ -20,16 +20,23 @@ pub struct ComposeResult {
     /// Distinct from any other SSH/infrastructure error during lock acquisition.
     #[serde(default)]
     pub lock_busy: bool,
-    /// True when lock acquisition itself failed for infrastructure reasons —
-    /// the node was unreachable, or the acquire command ran and failed.
-    /// Mutually exclusive with `lock_busy`: that one means "someone else holds
-    /// it", this one means "we could not find out / could not take it".
-    ///
-    /// Consumers use this to tell a lock-phase failure (where `stderr` is an
-    /// hlctrl-generated diagnostic) from a compose-command failure (where
-    /// `stderr` is raw remote output).
+    /// True when the helper could not take the project lock for a reason
+    /// other than another holder (`lock_violation`). Mutually exclusive with
+    /// `lock_busy`: that one means "someone else holds it", this one means
+    /// "the lock could not be taken". Nothing else sets it: a node that was
+    /// not reached, a helper that is not there, a refused or unknown project
+    /// is a call failure with its own code in `error`.
     #[serde(default)]
     pub lock_failed: bool,
+    /// Set when the `compose.run` call failed before compose produced an
+    /// exit status: the call's error in the standard error envelope
+    /// (`hlctrl_core::error::envelope`) — `{"error": "<code>", "message",
+    /// ...}` with the code (`unreachable`, `locked`, `denied`, `not_found`,
+    /// `helper` with its `kind`, ...) and the error's own fields. `stderr`
+    /// then holds the same failure as text, and is hlctrl's own diagnostic,
+    /// never compose output.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<Box<serde_json::Value>>,
 }
 
 /// Live events emitted as the engine runs. Consumers match work by `key`.
@@ -85,6 +92,7 @@ mod tests {
             containers_affected: 2,
             lock_busy: false,
             lock_failed: false,
+            error: None,
         }
     }
 

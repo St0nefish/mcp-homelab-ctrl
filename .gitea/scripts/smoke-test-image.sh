@@ -4,7 +4,6 @@
 #
 # Usage:
 #   smoke-test-image.sh mcp    <image ref> [expected short sha]
-#   smoke-test-image.sh deploy <image ref>
 # (the image is pulled by `docker run` if not present)
 #
 # mcp — starts `hlctrl-mcp` with nothing but a throwaway static bearer token
@@ -17,8 +16,6 @@
 #     arg made it into the image).
 #   - POST /mcp with no token, and with a wrong one, is 401.
 #   - POST /mcp `initialize` with the token is 200.
-# deploy — `hlctrl-deploy --help` exits 0 and names the binary, and the runtime tools the
-#   deploy engine shells out to (ssh, rsync, git, git-crypt, docker compose) are present.
 #
 # Networking: the runner may itself be a container driving the host's Docker daemon, where
 # a published port lands on the host's loopback, not the runner's. So nothing is published:
@@ -29,8 +26,8 @@
 set -euo pipefail
 shopt -s inherit_errexit
 
-kind=${1:?usage: smoke-test-image.sh <mcp|deploy> <image ref> [expected short sha]}
-image=${2:?usage: smoke-test-image.sh <mcp|deploy> <image ref> [expected short sha]}
+kind=${1:?usage: smoke-test-image.sh <mcp> <image ref> [expected short sha]}
+image=${2:?usage: smoke-test-image.sh <mcp> <image ref> [expected short sha]}
 expected_sha=${3:-}
 name="hlctrl-smoke-${kind}-${GITHUB_RUN_ID:-local}-$$"
 body=$(mktemp)
@@ -47,19 +44,6 @@ fail() {
   echo "--- container logs (last 100 lines) ---"
   docker logs "$name" 2>&1 | tail -n 100 || true
   exit 1
-}
-
-smoke_deploy() {
-  local out
-  out=$(docker run --rm --name "$name" "$image" --help 2>&1) ||
-    fail "hlctrl-deploy --help exited non-zero: ${out}"
-  grep -q 'hlctrl-deploy' <<<"$out" || fail "hlctrl-deploy --help does not name the binary: ${out}"
-  echo "ok: hlctrl-deploy --help"
-
-  out=$(docker run --rm --name "$name" --entrypoint sh "$image" -c \
-    'for t in ssh rsync git git-crypt docker; do command -v "$t" >/dev/null || { echo "missing: $t"; exit 1; }; done; docker compose version' 2>&1) ||
-    fail "runtime tools check failed: ${out}"
-  echo "ok: runtime tools present (${out})"
 }
 
 # Runs curl inside the app container. Leaves the body in $body (file) and the status in
@@ -127,9 +111,8 @@ smoke_mcp() {
 
 case "$kind" in
   mcp) smoke_mcp ;;
-  deploy) smoke_deploy ;;
   *)
-    echo "::error::smoke-test-image.sh: unknown image kind '${kind}' (mcp|deploy)"
+    echo "::error::smoke-test-image.sh: unknown image kind '${kind}' (mcp)"
     exit 2
     ;;
 esac

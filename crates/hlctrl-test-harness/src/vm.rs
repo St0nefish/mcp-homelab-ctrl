@@ -265,7 +265,8 @@ pub fn runner(vm: &VmNode) -> Arc<dyn SshRunner> {
         // Use defaults for timeouts / keepalive / control-persist; the
         // individual test run is short-lived so the defaults are fine.
         ..Default::default()
-    });
+    })
+    .expect("SSH control directory");
     Arc::new(OpenSshRunner::new(pool))
 }
 
@@ -276,11 +277,17 @@ pub fn runner(vm: &VmNode) -> Arc<dyn SshRunner> {
 /// Build a `ComposeTarget` pointing at a project on the test VM.
 ///
 /// `node`         — logical node name (e.g. `"hlctrl-vm"`, used in the key)
-/// `project`      — compose project name (directory under `docker_root`)
+/// `project`      — compose project name (directory under `TEST_DOCKER_ROOT`)
 /// `compose_path` — absolute path to `docker-compose.yml` ON the guest
 ///
-/// `ssh_host` and `ssh_user` are taken from `vm` so the engine uses the same
-/// address the test harness uses for raw `ssh()` calls.
+/// The engine connects to `vm.host` as the helper account (`helper_user()`),
+/// not as the login user the raw `ssh()` helpers use for setup.
 pub fn compose_target(vm: &VmNode, node: &str, project: &str, compose_path: &str) -> ComposeTarget {
-    ComposeTarget::new(node, project, &vm.host, &vm.user, compose_path)
+    ComposeTarget::new(
+        node,
+        project,
+        &vm.host,
+        crate::helper::helper_user(),
+        compose_path,
+    )
 }

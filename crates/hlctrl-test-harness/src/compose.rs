@@ -1,8 +1,8 @@
 //! RAII compose-project fixtures for VM integration tests.
 //!
 //! `ProjectDir` creates a compose project directory on the VM over SSH and
-//! tears it down (containers + directory) on `Drop`.  It mirrors the deployer's
-//! `DirBase` discipline: stop containers before removing the directory.
+//! tears it down (containers + directory) on `Drop`.  Containers are stopped
+//! before the directory is removed.
 //!
 //! # Writing compose files — base64 approach
 //!
@@ -15,12 +15,13 @@
 //! Ubuntu / Debian.  The `base64` crate (0.22, already in Cargo.lock via a
 //! transitive dependency) is used to encode; no extra network download needed.
 //!
-//! # Docker root
+//! # Projects root
 //!
-//! Tests write to `TEST_DOCKER_ROOT = /home/deployer/hlctrl-itest`.
-//! The `deployer` user owns its home directory and can create subdirectories there
-//! without `sudo`.  `/opt` would require privilege escalation to create
-//! directories; `$HOME` does not.
+//! Tests write to `TEST_DOCKER_ROOT = /srv/hlctrl-compose-itest`, the `itest`
+//! root of the node helper's policy (`integration/helper/policy.toml`,
+//! `projects = true`).  Projects are directories directly inside it, which is
+//! where the helper discovers them; the login user owns the root, so setup and
+//! teardown here are plain SSH without `sudo`.
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 
@@ -31,12 +32,11 @@ use crate::vm::VmNode;
 // Constants
 // ---------------------------------------------------------------------------
 
-/// Root directory under which test compose projects are created on the VM.
-///
-/// The `deployer` user owns its home directory, so no `sudo` is required to
-/// create or remove subdirectories here.  Keeping tests out of `/opt` also
-/// avoids polluting the system-managed compose root.
-pub const TEST_DOCKER_ROOT: &str = "/home/deployer/hlctrl-itest";
+/// Projects root under which test compose projects are created on the VM: the
+/// helper policy's `itest` root.  The login user owns it, so no `sudo` is
+/// needed to create or remove projects here.  Project directory names must be
+/// valid compose project names (lowercase `[a-z0-9_-]`).
+pub const TEST_DOCKER_ROOT: &str = "/srv/hlctrl-compose-itest";
 
 // ---------------------------------------------------------------------------
 // Canned compose YAML fragments
@@ -91,7 +91,7 @@ pub fn compose_yaml(service: &str, image: &str) -> String {
 ///
 /// Tests run with `--test-threads=1` (serial), so a stable name is fine and
 /// avoids container-name collisions between runs.  The prefix is sanitised
-/// (lowercase, hyphens only) to match Docker's project-name rules.
+/// (lowercase `[a-z0-9-]`) to match Docker's project-name rules.
 ///
 /// If you relax `#[serial]` later, append a UUID here.
 pub fn unique_project(prefix: &str) -> String {
@@ -130,7 +130,7 @@ pub struct ProjectDir {
 impl ProjectDir {
     /// Create a new compose project on the VM.
     ///
-    /// - `docker_root` — parent directory (e.g. `TEST_DOCKER_ROOT`)
+    /// - `docker_root` — projects root (e.g. `TEST_DOCKER_ROOT`)
     /// - `project_name` — subdirectory name; also used as Docker project name
     /// - `compose_yaml` — raw YAML content to write as `docker-compose.yml`
     ///
@@ -191,7 +191,7 @@ impl Drop for ProjectDir {
         let project_name = std::path::Path::new(&self.root)
             .file_name()
             .and_then(|n| n.to_str())
-            .unwrap_or("hlctrl-itest");
+            .unwrap_or("hlctrl-compose-itest");
         ssh::ssh(
             self.vm,
             &format!(

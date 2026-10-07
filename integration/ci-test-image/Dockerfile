@@ -1,4 +1,7 @@
 # CI Test Runner Image — runs Rust integration tests for hlctrl-deploy and hlctrl-mcp
+# ARCHIVED NOTE: the hlctrl-deploy references below describe the archived crate
+# (archive/hlctrl-deploy, not built). The deploy suite is disabled until the helper
+# VM suite (S10 of #129) lands; the image itself is kept for that harness.
 #
 # Minimal Ubuntu image with:
 # - openssh-client for SSH connections to the test VM
@@ -22,17 +25,13 @@
 # glibc version mismatches.
 #
 # Volume contract (populated by vm-test.sh compose_up before docker compose run):
-#   /workspace/integration-deploy   — hlctrl-deploy integration test binary (stripped)
-#   /workspace/integration-mcp      — hlctrl-mcp integration test binary (stripped)
-#   /workspace/target/debug/hlctrl-deploy — hlctrl-deploy binary (HLCTRL_DEPLOY_BIN)
+#   /workspace/integration-{core,mcp,compose,cli} — stripped integration test binaries
 #   /workspace/target/debug/hlctrl-mcp   — hlctrl-mcp binary (HLCTRL_MCP_BIN)
+#   /workspace/target/debug/hlctrl      — hlctrl binary (HLCTRL_BIN)
 #   /workspace/.vm_ssh_keys/id_ed25519  — SSH private key for the test VM
-#   /workspace/crates/hlctrl-deploy/tests/integration/fixtures/
-#                                    — fixture trees (HLCTRL_FIXTURES_DIR)
 #
-# Run with:
-#   /workspace/integration-deploy --ignored --test-threads=1 --nocapture
-#   /workspace/integration-mcp    --ignored --test-threads=1 --nocapture
+# Run with (vm-test.sh --compose-test runs all four):
+#   /workspace/integration-core --ignored --test-threads=1 --nocapture
 
 # Pull the docker CLI + compose plugin from the official multi-arch image so
 # TARGETARCH is respected automatically (no x86_64 hard-coding).
@@ -43,7 +42,7 @@ FROM ubuntu:24.04
 # The ci-test container runs the hlctrl-deploy / hlctrl-mcp binaries DIRECTLY, so
 # it needs every external tool those binaries spawn. hlctrl-deploy execs:
 # docker (added below), git, git-crypt, rsync, ssh/ssh-keygen/ssh-keyscan
-# (openssh-client), and hostname. This mirrors the docker/deploy runtime image's
+# (openssh-client), and hostname. This mirrors the (removed) deploy runtime image's
 # package set (openssh-client + rsync + git-crypt + docker-cli + compose).
 RUN apt-get update && apt-get install -y --no-install-recommends \
     openssh-client \

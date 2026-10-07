@@ -31,7 +31,7 @@ use crate::ssh_pool::SessionPool;
 /// 5 minutes is generous enough for slow `docker compose pull` operations but
 /// still short enough to prevent a single hung node from blocking the pool
 /// slot for the entire process lifetime (CE-5).
-const DEFAULT_COMMAND_TIMEOUT: Duration = Duration::from_secs(300);
+pub(crate) const DEFAULT_COMMAND_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Default per-host concurrent-channel cap.
 ///
@@ -89,7 +89,14 @@ pub struct SshOpts {
     /// channel-open failures without per-node sshd tuning.  A value of `0` is
     /// treated as 1 (at least one channel must be allowed).
     pub max_channels_per_host: usize,
+    /// How long a node-helper call waits for a free channel before failing
+    /// with `HlError::Busy` (`channels_exhausted`). Defaults to
+    /// [`DEFAULT_CHANNEL_WAIT`] (60 s).
+    pub channel_wait: Duration,
 }
+
+/// Default wait for a free channel permit on a helper call.
+pub const DEFAULT_CHANNEL_WAIT: Duration = Duration::from_secs(60);
 
 impl Default for SshOpts {
     fn default() -> Self {
@@ -104,6 +111,7 @@ impl Default for SshOpts {
             known_hosts_file: None,
             command_timeout: None,
             max_channels_per_host: DEFAULT_MAX_CHANNELS_PER_HOST,
+            channel_wait: DEFAULT_CHANNEL_WAIT,
         }
     }
 }
@@ -230,6 +238,23 @@ pub trait SshRunner: Send + Sync {
     /// [`SessionPool::control_socket_for`]: crate::ssh_pool::SessionPool::control_socket_for
     fn control_socket_for(&self, _user: &str, _host: &str) -> Option<PathBuf> {
         None
+    }
+
+    /// The client for `host`'s node helper (`hlctrl-priv`), reached as
+    /// `user`. This is the ctrl surface's one route to a node: every node
+    /// operation is a typed helper op (§12.2 of
+    /// `docs/decisions/node-privileged-helper.md`).
+    ///
+    /// The default is a client whose every call fails with
+    /// `helper_unavailable`. [`OpenSshRunner`] returns the client over
+    /// relay channels on its pooled session; tests return one over an
+    /// in-process helper ([`crate::priv_client::testing`]).
+    fn priv_client(&self, host: &str, user: &str) -> crate::priv_client::PrivClient {
+        let _ = user;
+        crate::priv_client::PrivClient::new(
+            host,
+            std::sync::Arc::new(crate::priv_client::NoHelper::new(host)),
+        )
     }
 }
 
@@ -814,15 +839,17 @@ impl SshRunner for OpenSshRunner {
     fn control_socket_for(&self, user: &str, host: &str) -> Option<PathBuf> {
         self.pool.control_socket_for(user, host)
     }
+
+    fn priv_client(&self, host: &str, user: &str) -> crate::priv_client::PrivClient {
+        crate::priv_client::PrivClient::for_node(&self.pool, user, host)
+    }
 }
 
 // NOTE: OpenSshRunner intentionally has NO Drop impl.
 //
-// The previous `Drop` impl spawned a detached `pool.close_all()` task.  That
-// raced with any in-flight SSH commands still using pooled sessions — most
-// critically the deploy-lock release (`LockGuard::release`), which must complete
-// before the session is torn down.  On the pooled-openssh layer the detached
-// close_all could cancel the release SSH command, leaving the lock stranded.
+// A `Drop` impl that spawned a detached `pool.close_all()` task would race
+// with any in-flight SSH commands still using pooled sessions, and could cancel
+// them mid-run.
 //
 // openssh's own `Session::drop` sends an exit to the mux master and cleans up
 // the control socket, so explicit close_all is redundant.  Dropping the
@@ -859,11 +886,6 @@ pub fn shell_quote(s: &str) -> std::result::Result<String, SshError> {
 /// Both `run_remote` and `run_remote_with_stdin` pop from the same queue so
 /// tests can set up a single ordered sequence of responses.  Use
 /// `recorded_stdin_calls()` to assert on commands that used stdin piping.
-///
-/// Every recorded command is checked with
-/// [`privileges::assert_registered`](crate::privileges::assert_registered):
-/// a test that drives a code path emitting an undeclared `sudo` invocation
-/// panics, so the registry cannot drift from what the code runs.
 pub struct MockSshRunner {
     responses: Mutex<VecDeque<std::result::Result<SshOutput, SshError>>>,
     /// All `run_remote` calls: `(host, user, command)`.
@@ -916,7 +938,6 @@ impl SshRunner for MockSshRunner {
         user: &str,
         command: &RemoteCmd,
     ) -> std::result::Result<SshOutput, SshError> {
-        crate::privileges::assert_registered(&command.to_command_string());
         self.calls.lock().unwrap().push((
             host.to_string(),
             user.to_string(),
@@ -933,7 +954,6 @@ impl SshRunner for MockSshRunner {
         command: &RemoteCmd,
         stdin: &[u8],
     ) -> std::result::Result<SshOutput, SshError> {
-        crate::privileges::assert_registered(&command.to_command_string());
         self.stdin_calls.lock().unwrap().push((
             host.to_string(),
             user.to_string(),
@@ -942,75 +962,6 @@ impl SshRunner for MockSshRunner {
         ));
 
         self.pop_response()
-    }
-}
-
-// ---------------------------------------------------------------------------
-// LocalShRunner (tests)
-// ---------------------------------------------------------------------------
-
-/// Runs each command under the local `sh -c` and captures it through
-/// [`classify_output`], the transport's own capture path — so a test sees
-/// exactly the bytes the real transport would hand a parser, line-ending
-/// strip included. Unit tests only, against files in a temp directory; it
-/// refuses (panics on) any command that runs the elevation program, so a test
-/// can never elevate on the machine running it.
-#[cfg(test)]
-pub(crate) struct LocalShRunner;
-
-#[cfg(test)]
-impl LocalShRunner {
-    fn run(
-        host: &str,
-        command: &RemoteCmd,
-        stdin: &[u8],
-    ) -> std::result::Result<SshOutput, SshError> {
-        use std::io::Write as _;
-        use std::process::{Command, Stdio};
-        let rendered = command.to_command_string();
-        assert!(
-            crate::privileges::elevation_invocation(&rendered, 0).is_none(),
-            "LocalShRunner would run an elevated command on this machine: {rendered:?}"
-        );
-        let spawn_err = |e: std::io::Error| SshError::Spawn {
-            node: host.to_string(),
-            reason: e.to_string(),
-        };
-        let mut child = Command::new("sh")
-            .arg("-c")
-            .arg(command.to_command_string())
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(spawn_err)?;
-        let mut pipe = child.stdin.take().expect("piped stdin");
-        pipe.write_all(stdin).map_err(spawn_err)?;
-        drop(pipe);
-        classify_output(host, child.wait_with_output().map_err(spawn_err)?)
-    }
-}
-
-#[cfg(test)]
-#[async_trait::async_trait]
-impl SshRunner for LocalShRunner {
-    async fn run_remote(
-        &self,
-        host: &str,
-        _user: &str,
-        command: &RemoteCmd,
-    ) -> std::result::Result<SshOutput, SshError> {
-        Self::run(host, command, &[])
-    }
-
-    async fn run_remote_with_stdin(
-        &self,
-        host: &str,
-        _user: &str,
-        command: &RemoteCmd,
-        stdin: &[u8],
-    ) -> std::result::Result<SshOutput, SshError> {
-        Self::run(host, command, stdin)
     }
 }
 
@@ -1216,15 +1167,15 @@ mod tests {
     async fn mock_records_the_rendered_command_string() {
         let mock = MockSshRunner::new(vec![Ok(SshOutput::ok(""))]);
 
-        let command = crate::fs::btrfs::BTRFS_SUBVOLUME_DELETE
-            .cmd()
+        let command = RemoteCmd::new("ls")
+            .unwrap()
             .arg("/data/my app.old")
             .unwrap();
         mock.run_remote("host", "deploy", &command).await.unwrap();
 
         let calls = mock.recorded_calls();
         assert_eq!(
-            calls[0].2, "sudo btrfs subvolume delete '/data/my app.old'",
+            calls[0].2, "ls '/data/my app.old'",
             "recorded command must be the rendered RemoteCmd"
         );
     }

@@ -2,11 +2,15 @@
 //!
 //! Validation happens on the candidate, not on the file: a failure leaves the
 //! file untouched. Compose files additionally face `docker compose config` on
-//! the node, which catches what a YAML parse cannot.
+//! the node (the helper's `compose.config`), which catches what a YAML parse
+//! cannot.
 
-use crate::error::{HlError, Result, SshError};
-use crate::frag;
-use crate::remote_cmd::RemoteCmd;
+use hlctrl_priv::proto::docker_ops::{Candidate, ComposeConfig, ConfigParams, ConfigReport};
+use hlctrl_priv::proto::stream::StreamIn;
+
+use crate::error::{HlError, Result};
+use crate::files::target::ResolvedFile;
+use crate::priv_client::{PrivSession, StreamBuffers};
 use crate::ssh::SshRunner;
 
 /// What kind of content a path holds, decided from its name alone.
@@ -17,7 +21,7 @@ pub enum ContentKind {
     Toml,
     Env,
     /// A Docker Compose file specifically — a [`Yaml`][Self::Yaml] superset
-    /// that additionally faces [`validate_compose_remote`].
+    /// that additionally faces [`validate_compose`].
     Compose,
     /// Anything else. [`validate_local`] always accepts it: this layer has no
     /// opinion on a format it does not recognise.
@@ -68,7 +72,7 @@ pub fn kind_for(path: &str) -> ContentKind {
 /// opinion once the name doesn't match anything it recognises.
 /// [`ContentKind::Compose`] is checked as YAML here; the compose-specific
 /// check that a YAML parse cannot do (`docker compose config`) is
-/// [`validate_compose_remote`], run separately because it needs a node.
+/// [`validate_compose`], run separately because it needs a node.
 pub fn validate_local(kind: ContentKind, content: &str) -> Result<()> {
     match kind {
         ContentKind::Yaml | ContentKind::Compose => {
@@ -133,51 +137,96 @@ fn validate_env(content: &str) -> Result<()> {
     Ok(())
 }
 
-/// The compose-specific check a plain YAML parse cannot do: hand `candidate`
-/// to `docker compose -f - config -q` on the node and treat a non-zero exit as
-/// [`HlError::ValidationFailed`] carrying the remote stderr.
+/// The `compose.config` params that render `resolved`'s project with
+/// `candidate` in place of the file, or `None` when the file is not one of
+/// the project's compose files (it then faces [`validate_local`] alone).
 ///
-/// # Caveat: `-f -` reads from stdin
+/// The helper renders the whole project from its own directory, so a
+/// sibling `.env`, relative `env_file` and `build.context` paths and the
+/// other `-f` files are all resolved as a deploy would resolve them, and the
+/// bind policy's pre-check runs on the result.
+pub fn compose_candidate(resolved: &ResolvedFile, candidate: &str) -> Option<ConfigParams> {
+    Some(ConfigParams {
+        project: resolved.project.clone(),
+        candidate: Some(Candidate {
+            file: resolved.compose_file()?,
+            content: StreamIn::for_bytes(candidate.as_bytes()),
+        }),
+    })
+}
+
+/// A `compose.config` report as a verdict: anything but `ok` is
+/// [`HlError::ValidationFailed`] carrying compose's (bounded) stderr or the
+/// bind pre-check's refusal.
 ///
-/// Feeding the candidate on stdin means Compose has no file path to resolve
-/// relative paths or a sibling `.env` against — both are normally resolved
-/// relative to the compose file's own directory. That is a real gap in both
-/// directions:
+/// # Errors
 ///
-/// - **False positive**: a compose file that legitimately depends on
-///   variables from a sibling `.env` (`${FOO}` interpolation) can fail this
-///   check even though it is valid once actually deployed from its directory.
-/// - **False negative**: a compose file with a relative `build.context` or
-///   `env_file` path that is wrong relative to its real directory can still
-///   pass here, because Compose never tried to resolve it against that
-///   directory.
+/// As above.
+pub fn check_config_report(report: &ConfigReport) -> Result<()> {
+    if report.ok {
+        return Ok(());
+    }
+    Err(HlError::ValidationFailed {
+        message: report
+            .error
+            .clone()
+            .unwrap_or_else(|| "docker compose could not render the project".to_string()),
+    })
+}
+
+/// The compose-specific check a plain YAML parse cannot do, outside any
+/// session: the helper renders `resolved`'s project with `candidate` in place
+/// of the file (`compose.config{candidate}`). A file that is not one of the
+/// project's compose files is not checked here.
 ///
-/// This check is therefore a *syntax and schema* validator, not a full
-/// deploy-equivalent validation — it catches malformed compose structure that
-/// a bare YAML parse would miss, not every way a compose file can be broken.
-pub async fn validate_compose_remote(
+/// # Errors
+///
+/// [`HlError::ValidationFailed`] when compose cannot render the candidate;
+/// the helper's error (or a transport failure) as it came.
+pub async fn validate_compose(
     runner: &dyn SshRunner,
-    host: &str,
-    user: &str,
+    resolved: &ResolvedFile,
     candidate: &str,
 ) -> Result<()> {
-    let cmd = RemoteCmd::new("docker")?.push_literal(frag!("compose -f - config -q"));
-    match runner
-        .run_remote_with_stdin(host, user, &cmd, candidate.as_bytes())
-        .await
-    {
-        Ok(_) => Ok(()),
-        Err(SshError::RemoteExit { stderr, .. }) => {
-            Err(HlError::ValidationFailed { message: stderr })
-        }
-        Err(other) => Err(other.into()),
-    }
+    let Some(params) = compose_candidate(resolved, candidate) else {
+        return Ok(());
+    };
+    let mut input = candidate.as_bytes();
+    let report = runner
+        .priv_client(&resolved.host, &resolved.user)
+        .call_streaming::<ComposeConfig>(&params, Some(&mut input), &mut StreamBuffers::default())
+        .await?;
+    check_config_report(&report)
+}
+
+/// [`validate_compose`] inside `session`, under the project lock: the check
+/// a write repeats just before it writes.
+///
+/// # Errors
+///
+/// As [`validate_compose`].
+pub async fn validate_compose_in(
+    session: &mut PrivSession,
+    resolved: &ResolvedFile,
+    candidate: &str,
+) -> Result<()> {
+    let Some(params) = compose_candidate(resolved, candidate) else {
+        return Ok(());
+    };
+    let mut input = candidate.as_bytes();
+    let report = session
+        .call_streaming::<ComposeConfig>(&params, Some(&mut input), &mut StreamBuffers::default())
+        .await?;
+    check_config_report(&report)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ssh::{MockSshRunner, SshOutput};
+    use crate::files::target::FileSelector;
+    use crate::files::testing;
+    use crate::fs::guard::Operation;
+    use hlctrl_priv::proto::Method;
 
     // ---- kind_for -------------------------------------------------------------
 
@@ -299,46 +348,70 @@ mod tests {
         validate_local(ContentKind::Unknown, "whatever garbage $$$ {{{ this is").unwrap();
     }
 
-    // ---- validate_compose_remote --------------------------------------------
+    // ---- validate_compose ----------------------------------------------------
 
+    fn report(ok: bool, error: Option<&str>) -> ConfigReport {
+        ConfigReport {
+            ok,
+            error: error.map(str::to_string),
+            services: vec![],
+            host_paths: vec![],
+        }
+    }
+
+    /// The candidate goes to `compose.config` for the project, naming the
+    /// file relative to the project directory, with the content on its
+    /// stream.
     #[tokio::test]
-    async fn validate_compose_remote_success() {
-        let mock = MockSshRunner::new(vec![Ok(SshOutput::ok(""))]);
-        validate_compose_remote(&mock, "charlie.lan", "deploy", "services: {}\n")
+    async fn validate_compose_sends_the_candidate_for_the_project() {
+        let h = testing::canned_helper();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let s = seen.clone();
+        h.on_ctx::<ComposeConfig, _>(move |ctx, p| {
+            let c = p.candidate.as_ref().unwrap();
+            s.lock().unwrap().push(ctx.read_input(&c.content)?);
+            Ok(report(true, None))
+        });
+        let r = testing::resolve_canned(&h, &FileSelector::Compose, Operation::Mutate)
+            .await
+            .unwrap();
+        validate_compose(&h, &r, "services: {}\n")
             .await
             .expect("valid compose must pass");
-
-        let calls = mock.recorded_stdin_calls();
-        assert_eq!(calls[0].2, "docker compose -f - config -q");
-        assert_eq!(calls[0].3, b"services: {}\n");
+        let calls = h.calls_of(Method::ComposeConfig);
+        assert_eq!(calls[0].params["project"], "myapp");
+        assert_eq!(calls[0].params["candidate"]["file"], "compose.yaml");
+        assert_eq!(seen.lock().unwrap()[0], b"services: {}\n");
     }
 
     #[tokio::test]
-    async fn validate_compose_remote_failure_carries_stderr() {
-        let mock = MockSshRunner::new(vec![Err(SshError::RemoteExit {
-            node: "charlie.lan".into(),
-            code: 1,
-            stderr: "services.web.image: field required".into(),
-        })]);
-        let err = validate_compose_remote(&mock, "charlie.lan", "deploy", "services:\n  web: {}\n")
+    async fn a_failed_render_is_validation_failed_carrying_the_reason() {
+        let h = testing::canned_helper();
+        h.on::<ComposeConfig, _>(|_| Ok(report(false, Some("services.web.image: field required"))));
+        let r = testing::resolve_canned(&h, &FileSelector::Compose, Operation::Mutate)
             .await
-            .unwrap_err();
-        match err {
-            HlError::ValidationFailed { message } => {
+            .unwrap();
+        match validate_compose(&h, &r, "services:\n  web: {}\n").await {
+            Err(HlError::ValidationFailed { message }) => {
                 assert!(message.contains("field required"), "got: {message}");
             }
             other => panic!("expected ValidationFailed; got: {other:?}"),
         }
     }
 
+    /// A compose-named file that is not one of the project's `-f` files is
+    /// not sent: compose would never read it.
     #[tokio::test]
-    async fn validate_compose_remote_transport_failure_stays_unreachable() {
-        // A connection failure is not a validation failure — the node was
-        // never reached, so the candidate was never actually checked.
-        let mock = MockSshRunner::new(vec![Err(SshError::connection("charlie.lan", "refused"))]);
-        let err = validate_compose_remote(&mock, "charlie.lan", "deploy", "services: {}\n")
-            .await
-            .unwrap_err();
-        assert!(matches!(err, HlError::Unreachable { .. }), "got: {err:?}");
+    async fn a_file_outside_the_project_is_not_rendered() {
+        let h = testing::canned_helper();
+        let r = testing::resolve_canned(
+            &h,
+            &FileSelector::Relative("old/docker-compose.yml".into()),
+            Operation::Mutate,
+        )
+        .await
+        .unwrap();
+        validate_compose(&h, &r, "services: {}\n").await.unwrap();
+        assert!(h.calls_of(Method::ComposeConfig).is_empty());
     }
 }

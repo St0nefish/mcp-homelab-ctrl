@@ -3,13 +3,13 @@
 //! [`RemoteCmd`] constructs a shell command string destined for a remote
 //! `sh -c` invocation over SSH.  Every argument pushed through the normal
 //! entry points ([`RemoteCmd::new`], [`arg`][RemoteCmd::arg],
-//! [`args`][RemoteCmd::args], [`in_dir`][RemoteCmd::in_dir]) is
+//! [`args`][RemoteCmd::args]) is
 //! shell-quoted via the existing [`shell_quote`] helper in `ssh.rs`, so it
 //! is impossible to accidentally pass an unquoted runtime string.
 //!
 //! The ONLY way to inject literal, unquoted shell text is a [`Frag`] — passed
-//! to [`literal`][RemoteCmd::literal], [`push_literal`][RemoteCmd::push_literal]
-//! or as [`arg_glued`][RemoteCmd::arg_glued]'s prefix/suffix — and a `Frag`
+//! to [`literal`][RemoteCmd::literal] or
+//! [`push_literal`][RemoteCmd::push_literal] — and a `Frag`
 //! wraps only a `&'static str`.  A runtime-owned `String` cannot be passed, so
 //! the classic "forgot to quote the last field" class of bugs is
 //! unrepresentable.  A `Frag` is made with [`frag!`](crate::frag), which checks
@@ -17,15 +17,17 @@
 //!
 //! The builder is not optional: every [`SshRunner`] method takes a
 //! `&RemoteCmd`, never a `&str`, so a `format!`-built command string cannot
-//! reach a remote shell at all — the mismatch is a compile error.  The one
-//! sanctioned unquoted path is [`operator_script`][RemoteCmd::operator_script],
-//! which is named so it can be grepped.
+//! reach a remote shell at all — the mismatch is a compile error.
+//!
+//! Node operations do not go through this builder: each is a typed call to
+//! the node-side helper (`hlctrl-priv`, via
+//! [`PrivClient`](crate::priv_client::PrivClient)). This builder is the only
+//! way to hand text to the SSH transport directly.
 //!
 //! # Elevation
 //!
-//! A command that runs as root is built only through
-//! [`ElevatedPattern::cmd`](crate::privileges::ElevatedPattern::cmd). The
-//! builder enforces that in two layers:
+//! No command built here may run `sudo`: privileged work is done by the
+//! helper, which runs as root itself. The builder refuses it in two layers:
 //!
 //! - **Compile time, for static text.** [`frag!`](crate::frag) fails the build
 //!   when its fragment names the elevation program as a shell word (bare or as
@@ -44,25 +46,109 @@
 //! `sh -c`, so Rust's type system cannot see every way a runtime string
 //! reaches command position: a value handed to another program that runs it
 //! (an rsync `--rsync-path=`, an `sh -c` argument) is ordinary data to this
-//! builder. Those positions are closed by the remote-command construction
-//! rules (fixed command shapes, quoted values) rather than by this check, and
-//! two backstops cover what slips past: [`MockSshRunner`] rejects any
-//! recorded command whose `sudo` invocation matches no declared pattern, and
-//! a source scan in [`crate::privileges`] fails on a production string
-//! literal outside the registry that would put `sudo` into a command.
+//! builder.
 //!
 //! [`validate_identifier`] provides a strict allowlist check for
 //! node/project/service/owner/group names, intended for use at config-parse
 //! time.
 //!
 //! [`SshRunner`]: crate::ssh::SshRunner
-//! [`MockSshRunner`]: crate::ssh::MockSshRunner
 
 use crate::error::SshError;
-use crate::privileges::{
-    at_command_position, contains_elevation_token, elevation_invocation, is_elevation_program,
-};
 use crate::ssh::shell_quote;
+
+// ---------------------------------------------------------------------------
+// The `sudo` guard
+// ---------------------------------------------------------------------------
+
+/// The one program no remote command may run: privileged work goes through the
+/// node-side helper (`hlctrl-priv`), never through an elevated shell command.
+const SUDO: &str = "sudo";
+
+/// A byte that continues a shell word, for the elevation-token scan.
+const fn is_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'/')
+}
+
+/// Is `bytes[start..end]` the elevation program, after its last `/`?
+const fn basename_is_elevation(bytes: &[u8], start: usize, end: usize) -> bool {
+    let mut base = start;
+    let mut i = start;
+    while i < end {
+        if bytes[i] == b'/' {
+            base = i + 1;
+        }
+        i += 1;
+    }
+    let want = SUDO.as_bytes();
+    if end - base != want.len() {
+        return false;
+    }
+    let mut j = 0;
+    while j < want.len() {
+        if bytes[base + j] != want[j] {
+            return false;
+        }
+        j += 1;
+    }
+    true
+}
+
+/// Does `fragment` contain `sudo` as a shell word (or as the basename of a
+/// path word, `/usr/bin/sudo`)?
+///
+/// A `const fn` so [`frag!`](crate::frag) can evaluate it at compile time:
+/// this is the check that makes a static [`RemoteCmd`] fragment naming the
+/// elevation program a build failure.
+const fn contains_elevation_token(fragment: &str) -> bool {
+    let bytes = fragment.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if is_word_byte(bytes[i]) {
+            let start = i;
+            while i < bytes.len() && is_word_byte(bytes[i]) {
+                i += 1;
+            }
+            if basename_is_elevation(bytes, start, i) {
+                return true;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
+/// Is `value`, taken as one shell word, the elevation program — `sudo` or a
+/// path whose last component is `sudo`? A value merely containing the word
+/// (`"my sudo notes"`, `/etc/sudoers.d`) is not.
+const fn is_elevation_program(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    basename_is_elevation(bytes, 0, bytes.len())
+}
+
+/// Shell words after which the next word is run as a command.
+const COMMAND_PREFIX_WORDS: &[&str] = &[
+    "&&", "||", ";", "|", "(", "$(", "{", "!", "then", "do", "else", "elif", "if", "while",
+    "until", "exec", "command", "env", "nice", "nohup", "xargs", "time",
+];
+
+/// Would a word that follows the shell text `preceding` be run as a command?
+///
+/// True for the first word (nothing but blanks before it) and for a word
+/// after a shell operator or a command-running keyword
+/// ([`COMMAND_PREFIX_WORDS`]), including an operator glued to the end of the
+/// previous token (`sleep 60;`). A word after anything else — `chown :`,
+/// `--name=`, an ordinary argument — is an argument.
+fn at_command_position(preceding: &str) -> bool {
+    let last = preceding.trim_end_matches([' ', '\t', '\n']);
+    if last.is_empty() || last.ends_with([';', '|', '&', '(', '`', '{']) {
+        return true;
+    }
+    last.rsplit([' ', '\t', '\n'])
+        .next()
+        .is_some_and(|w| COMMAND_PREFIX_WORDS.contains(&w))
+}
 
 // ---------------------------------------------------------------------------
 // Frag
@@ -113,9 +199,8 @@ impl Frag {
 /// # Ok::<(), hlctrl_core::SshError>(())
 /// ```
 ///
-/// A fragment naming the elevation program fails the build; declare the
-/// command with [`elevated!`](crate::elevated) and start it with
-/// [`ElevatedPattern::cmd`](crate::privileges::ElevatedPattern::cmd) instead.
+/// A fragment naming the elevation program fails the build: privileged work
+/// goes through the node-side helper, never a `sudo` command.
 #[macro_export]
 macro_rules! frag {
     ($fragment:expr) => {
@@ -123,8 +208,8 @@ macro_rules! frag {
             match $crate::remote_cmd::Frag::new($fragment) {
                 ::core::option::Option::Some(f) => f,
                 ::core::option::Option::None => ::core::panic!(
-                    "this RemoteCmd fragment would run sudo: declare the command with \
-                     hlctrl_core::elevated! and build it with ElevatedPattern::cmd()"
+                    "this RemoteCmd fragment would run sudo: privileged work goes through \
+                     the hlctrl-priv helper"
                 ),
             }
         }
@@ -144,18 +229,15 @@ fn preceding(parts: &[String]) -> &str {
 
 fn elevation_rejected(what: &str, value: &str) -> SshError {
     SshError::Quote(format!(
-        "{what} {value:?} rejected: it would run sudo, and an elevated command is built only \
-         through hlctrl_core::privileges::ElevatedPattern::cmd()"
+        "{what} {value:?} rejected: it would run sudo, and privileged work goes through \
+         the hlctrl-priv helper"
     ))
 }
 
 /// Reject a runtime value that would run the elevation program: its basename
 /// is the program and it lands in command position
-/// ([`at_command_position`], the rule [`check_registered`] applies to a
-/// rendered command). The same value as an ordinary argument (a path that
-/// happens to have that name) is accepted.
-///
-/// [`check_registered`]: crate::privileges::check_registered
+/// ([`at_command_position`]). The same value as an ordinary argument (a path
+/// that happens to have that name) is accepted.
 fn reject_elevation_value(parts: &[String], what: &str, value: &str) -> Result<(), SshError> {
     if is_elevation_program(value) && at_command_position(preceding(parts)) {
         return Err(elevation_rejected(what, value));
@@ -171,8 +253,8 @@ fn reject_elevation_value(parts: &[String], what: &str, value: &str) -> Result<(
 ///
 /// # Safety model
 ///
-/// - [`new`][Self::new], [`arg`][Self::arg], [`args`][Self::args], and
-///   [`in_dir`][Self::in_dir] all shell-quote their input via [`shell_quote`].
+/// - [`new`][Self::new], [`arg`][Self::arg] and [`args`][Self::args] all
+///   shell-quote their input via [`shell_quote`].
 /// - [`push_literal`][Self::push_literal] takes a [`Frag`] **only** — a
 ///   `&'static str` checked at compile time by [`frag!`](crate::frag), so a
 ///   runtime-owned `String` cannot be injected as bare shell syntax.  Use it
@@ -207,9 +289,8 @@ impl RemoteCmd {
     /// byte in input).
     ///
     /// Returns [`SshError::Quote`] for a `program` whose basename is the
-    /// elevation program (bare or as a path): elevated commands are built only
-    /// through
-    /// [`ElevatedPattern::cmd`](crate::privileges::ElevatedPattern::cmd).
+    /// elevation program (bare or as a path): privileged work goes through the
+    /// node-side helper, never a `sudo` command.
     pub fn new(program: &str) -> Result<Self, SshError> {
         reject_elevation_value(&[], "program", program)?;
         Ok(Self {
@@ -226,28 +307,6 @@ impl RemoteCmd {
     pub fn literal(fragment: Frag) -> Self {
         Self {
             parts: vec![fragment.as_str().to_string()],
-        }
-    }
-
-    /// Wrap a whole operator-authored shell command **verbatim**, unquoted.
-    ///
-    /// This is the one deliberate escape hatch in this type, and it exists for
-    /// exactly one shape of input: a command the operator wrote in this
-    /// project's own configuration and intends the remote `sh -c` to
-    /// interpret as shell — `healthcheck.command` in a project's
-    /// `deploy.json`, for instance, which is a shell pipeline by design.
-    ///
-    /// It is **never** valid for a value that arrived from an MCP request, a
-    /// discovered object name, a compose label, or any other runtime input:
-    /// nothing here is quoted, so the caller owns the entire shell text and
-    /// every consequence of it.  Everything else builds through
-    /// [`new`][Self::new] + [`push_literal`][Self::push_literal] + [`arg`][Self::arg].
-    ///
-    /// Named rather than implicit so `grep operator_script` enumerates every
-    /// place in the workspace where unquoted text reaches a remote shell.
-    pub fn operator_script(script: &str) -> Self {
-        Self {
-            parts: vec![script.to_string()],
         }
     }
 
@@ -277,96 +336,13 @@ impl RemoteCmd {
     /// only a `&'static str`, so a runtime `String` **cannot** be passed and
     /// this method cannot be misused to inject dynamic, unsanitised input; and
     /// [`frag!`](crate::frag) checks at compile time that the text does not
-    /// name the elevation program. Elevated commands are declared patterns,
-    /// built only through
-    /// [`ElevatedPattern::cmd`](crate::privileges::ElevatedPattern::cmd) and
-    /// joined to the rest of a compound command with [`append`][Self::append].
+    /// name the elevation program.
     ///
     /// Use exclusively for shell operators and known-safe sub-commands:
     /// `"&&"`, `"||"`, `";"`, `"2>/dev/null"`, `"compose pull"`, etc.
     pub fn push_literal(mut self, fragment: Frag) -> Self {
         self.parts.push(fragment.as_str().to_string());
         self
-    }
-
-    /// The constructor behind
-    /// [`ElevatedPattern::cmd`](crate::privileges::ElevatedPattern::cmd), and
-    /// nothing else: it skips the `sudo` guards the public constructors apply.
-    pub(crate) fn from_elevated_parts(parts: Vec<String>) -> Self {
-        Self { parts }
-    }
-
-    /// Append every token of `other` to this command.
-    ///
-    /// For composing a command out of a shared, separately-built fragment
-    /// without either half having to fall back to string formatting.  `other`
-    /// was itself built through this API, so its tokens are already quoted.
-    #[must_use]
-    pub fn append(mut self, other: RemoteCmd) -> Self {
-        self.parts.extend(other.parts);
-        self
-    }
-
-    /// Prepend `cd <quoted_dir> &&` before the command parts built so far.
-    ///
-    /// `dir` is shell-quoted; returns `Err` if quoting fails.
-    pub fn in_dir(mut self, dir: &str) -> Result<Self, SshError> {
-        let cd = format!("cd {} &&", shell_quote(dir)?);
-        self.parts.insert(0, cd);
-        Ok(self)
-    }
-
-    /// Append one token assembled from a literal prefix, a shell-quoted
-    /// value, and a literal suffix, with **no separating spaces**.
-    ///
-    /// For the cases where shell punctuation has to abut a value —
-    /// `sleep 60;`, `--filter=name=web` — and a plain
-    /// [`push_literal`][Self::push_literal] / [`arg`][Self::arg] pair would
-    /// emit a space between them.  Both `prefix` and `suffix` are [`Frag`]s,
-    /// as for `push_literal`, so only the middle is runtime data and it is
-    /// still shell-quoted.
-    ///
-    /// The elevation guard reads the **rendered** token in place: each `Frag`
-    /// is checked on its own, but the value can complete a word one of them
-    /// starts (`"su"` + `"do"`) or follow an operator one of them ends with
-    /// (`"&& "` + `"sudo"`). A token with a word that would run the
-    /// elevation program in command position is rejected; the same word in an
-    /// argument position (`--name=sudo`) is accepted. The read is not
-    /// quote-aware, so a value that itself holds an operator followed by the
-    /// program's name is refused too.
-    pub fn arg_glued(mut self, prefix: Frag, value: &str, suffix: Frag) -> Result<Self, SshError> {
-        let quoted = shell_quote(value)?;
-        let token = format!("{}{quoted}{}", prefix.as_str(), suffix.as_str());
-        let before = preceding(&self.parts);
-        let rendered = if before.is_empty() {
-            token.clone()
-        } else {
-            format!("{before} {token}")
-        };
-        let from = rendered.len() - token.len();
-        if elevation_invocation(&rendered, from).is_some() {
-            return Err(elevation_rejected("glued argument", value));
-        }
-        self.parts.push(token);
-        Ok(self)
-    }
-
-    /// Append a caller-supplied **operand** (a value, never a flag).
-    ///
-    /// Identical to [`arg`][Self::arg] except that a value beginning with
-    /// `-` is rejected outright.  Quoting closes shell-metacharacter
-    /// injection but does nothing about *flag* injection: `rm 'x'` is safe,
-    /// `rm '-rf'` is not, because the target program parses the option after
-    /// the shell has finished.  Emit [`push_literal(frag!("--"))`][Self::push_literal]
-    /// before the first operand wherever the target program honours it, and
-    /// use this method for every value that came from outside this codebase.
-    pub fn operand(self, value: &str) -> Result<Self, SshError> {
-        if value.starts_with('-') {
-            return Err(SshError::Quote(format!(
-                "invalid operand {value:?}: must not start with '-' (flag injection guard)"
-            )));
-        }
-        self.arg(value)
     }
 
     /// Render the command without consuming the builder.
@@ -602,38 +578,6 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // in_dir
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn in_dir_prepends_cd() {
-        let cmd = RemoteCmd::new("ls")
-            .unwrap()
-            .in_dir("/srv/app with spaces")
-            .unwrap()
-            .build();
-        assert!(
-            cmd.starts_with("cd "),
-            "in_dir must prepend cd; got: {cmd:?}"
-        );
-        assert!(cmd.contains("&&"), "in_dir must include &&; got: {cmd:?}");
-        assert!(cmd.ends_with("ls"), "program must follow &&; got: {cmd:?}");
-    }
-
-    #[test]
-    fn in_dir_quotes_the_directory() {
-        let cmd = RemoteCmd::new("ls")
-            .unwrap()
-            .in_dir("/path/with spaces")
-            .unwrap()
-            .build();
-        assert!(
-            cmd.contains("'/path/with spaces'"),
-            "directory must be quoted; got: {cmd:?}"
-        );
-    }
-
-    // -----------------------------------------------------------------------
     // push_literal — compile-time &'static str enforcement
     // -----------------------------------------------------------------------
 
@@ -664,69 +608,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // operand — flag-injection guard
-    // -----------------------------------------------------------------------
-
-    /// Quoting closes shell-metacharacter injection but does nothing about a
-    /// value the *target program* reads as an option, so an operand starting
-    /// with `-` is refused at construction.
-    #[test]
-    fn operand_rejects_leading_dash() {
-        for hostile in ["-rf", "--force", "--rmi=all", "-"] {
-            let result = RemoteCmd::new("rm").unwrap().operand(hostile);
-            assert!(
-                result.is_err(),
-                "operand {hostile:?} must be rejected as a flag"
-            );
-            match result.err().unwrap() {
-                SshError::Quote(msg) => assert!(
-                    msg.contains("flag injection"),
-                    "error should name the guard; got: {msg:?}"
-                ),
-                other => panic!("expected SshError::Quote; got: {other:?}"),
-            }
-        }
-    }
-
-    #[test]
-    fn operand_accepts_ordinary_values_and_quotes_them() {
-        let cmd = RemoteCmd::new("cat")
-            .unwrap()
-            .operand("/srv/my app/compose.yml")
-            .unwrap()
-            .build();
-        assert_eq!(cmd, "cat '/srv/my app/compose.yml'");
-    }
-
-    /// A dash anywhere but the front is a legitimate part of a name.
-    #[test]
-    fn operand_accepts_internal_dash() {
-        let cmd = RemoteCmd::new("docker")
-            .unwrap()
-            .push_literal(frag!("inspect"))
-            .operand("myapp-web-1")
-            .unwrap()
-            .build();
-        assert_eq!(cmd, "docker inspect myapp-web-1");
-    }
-
-    /// A `--` separator plus `operand` is the documented pair: the separator
-    /// ends the program's option parsing, the guard stops the value ever
-    /// looking like an option in the first place.
-    #[test]
-    fn operand_after_double_dash_separator() {
-        let cmd = RemoteCmd::new("rm")
-            .unwrap()
-            .push_literal(frag!("-f"))
-            .push_literal(frag!("--"))
-            .operand("/tmp/some file")
-            .unwrap()
-            .build();
-        assert_eq!(cmd, "rm -f -- '/tmp/some file'");
-    }
-
-    // -----------------------------------------------------------------------
-    // literal / append / arg_glued / to_command_string
+    // literal / to_command_string
     // -----------------------------------------------------------------------
 
     #[test]
@@ -736,39 +618,6 @@ mod tests {
             .unwrap()
             .build();
         assert_eq!(cmd, "( echo hi");
-    }
-
-    #[test]
-    fn arg_glued_abuts_prefix_and_suffix_without_spaces() {
-        let cmd = RemoteCmd::literal(frag!("while true; do sleep"))
-            .arg_glued(frag!(""), "60", frag!(";"))
-            .unwrap()
-            .push_literal(frag!("done"))
-            .build();
-        assert_eq!(cmd, "while true; do sleep 60; done");
-    }
-
-    #[test]
-    fn arg_glued_still_quotes_the_value() {
-        let cmd = RemoteCmd::new("zfs")
-            .unwrap()
-            .push_literal(frag!("create -o"))
-            .arg_glued(frag!("mountpoint="), "/srv/my app", frag!(""))
-            .unwrap()
-            .build();
-        assert_eq!(cmd, "zfs create -o mountpoint='/srv/my app'");
-    }
-
-    #[test]
-    fn append_concatenates_two_builders() {
-        let tail = RemoteCmd::literal(frag!("-f")).arg("compose.yml").unwrap();
-        let cmd = RemoteCmd::new("docker")
-            .unwrap()
-            .push_literal(frag!("compose"))
-            .append(tail)
-            .push_literal(frag!("up -d"))
-            .build();
-        assert_eq!(cmd, "docker compose -f compose.yml up -d");
     }
 
     /// `to_command_string` must render exactly what `build` would, without
@@ -824,18 +673,6 @@ mod tests {
                 .build(),
             "ls sudo /usr/bin/sudo"
         );
-        assert!(
-            RemoteCmd::new("mkdir")
-                .unwrap()
-                .push_literal(frag!("-p --"))
-                .operand("/srv/sudo")
-                .is_ok()
-        );
-        assert!(
-            RemoteCmd::literal(frag!("-f"))
-                .arg_glued(frag!("--name="), "sudo", frag!(""))
-                .is_ok()
-        );
 
         // After an operator or a command-running word: rejected.
         let after = |lit: Frag| RemoteCmd::new("true").unwrap().push_literal(lit);
@@ -852,67 +689,6 @@ mod tests {
         }
         quote_err(RemoteCmd::new("env").unwrap().arg("/usr/bin/sudo"));
         quote_err(RemoteCmd::literal(frag!("(")).args(["sudo", "zfs"]));
-        // Glued to the previous token: `sleep 60; sudo`.
-        quote_err(
-            RemoteCmd::literal(frag!("sleep"))
-                .arg_glued(frag!(""), "60", frag!(";"))
-                .unwrap()
-                .arg("sudo"),
-        );
-        quote_err(RemoteCmd::literal(frag!("&&")).arg_glued(frag!(""), "sudo", frag!("")));
-    }
-
-    /// The glue cannot assemble an invocation the parts would not be allowed
-    /// to make on their own: an operator in the prefix puts the value in
-    /// command position, and a prefix can complete the program's name.
-    #[test]
-    fn arg_glued_checks_the_rendered_token() {
-        // `&& ` + "sudo": the value follows an operator inside the token.
-        let msg = quote_err(RemoteCmd::new("true").unwrap().arg_glued(
-            frag!("&& "),
-            "sudo",
-            frag!(" zfs"),
-        ));
-        assert!(msg.contains("would run sudo"), "{msg}");
-        quote_err(RemoteCmd::new("true").unwrap().arg_glued(
-            frag!("; "),
-            "/usr/bin/sudo",
-            frag!(""),
-        ));
-        // "su" + "do": the prefix completes the word, at the start of the
-        // command or after an operator.
-        quote_err(RemoteCmd::literal(frag!("&&")).arg_glued(frag!("su"), "do", frag!("")));
-        quote_err(RemoteCmd::literal(frag!("x;")).arg_glued(frag!("/usr/bin/su"), "do", frag!("")));
-        quote_err(RemoteCmd::literal(frag!("true;")).arg_glued(frag!(""), "su", frag!("do")));
-
-        // Legitimate glued values, including the word in argument position.
-        let cmd = RemoteCmd::new("docker")
-            .unwrap()
-            .push_literal(frag!("run"))
-            .arg_glued(frag!("--name="), "sudo", frag!(""))
-            .unwrap()
-            .arg_glued(frag!("--label=su"), "do", frag!(""))
-            .unwrap()
-            .push_literal(frag!("img"))
-            .build();
-        assert_eq!(cmd, "docker run --name=sudo --label=sudo img");
-        assert_eq!(
-            RemoteCmd::new("sleep")
-                .unwrap()
-                .arg_glued(frag!(""), "60", frag!(";"))
-                .unwrap()
-                .push_literal(frag!("echo done"))
-                .build(),
-            "sleep 60; echo done"
-        );
-    }
-
-    /// The escape hatch is verbatim by design; the test pins that so a future
-    /// change to it is a deliberate one.
-    #[test]
-    fn operator_script_is_verbatim() {
-        let script = "curl -fsS localhost:8080/health | grep -q ok";
-        assert_eq!(RemoteCmd::operator_script(script).build(), script);
     }
 
     // -----------------------------------------------------------------------

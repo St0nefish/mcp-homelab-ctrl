@@ -1,0 +1,857 @@
+//! Node policy (§5): the file's shape, its validation, and (with the `server`
+//! feature) its loading with the §5.4 startup refusals.
+//!
+//! - [`schema`] — the serde types of `/etc/hlctrl/policy.toml`, also the wire
+//!   shape of `meta.policy_get`.
+//! - [`Policy`] — a validated policy: every §5.2 rule that needs no I/O
+//!   (names, normalized paths, forbidden and overlapping roots, patterns in
+//!   the guard grammar, every `allow_paths` entry beneath a root, profiles
+//!   defined before use). Pure, so the controller can validate what a node
+//!   hands back.
+//! - `load` (server only) — reads the file, checks ownership and modes, the
+//!   runtime directories, `protected_hardlinks`, that `peer_uid` exists and
+//!   that every root is a real directory reached without a symlink.
+
+pub mod schema;
+
+#[cfg(feature = "server")]
+pub mod load;
+
+use std::collections::BTreeMap;
+
+use crate::guard::{Namespace, Pattern, PatternError, Rule, RuleSet, Segment};
+use crate::path::NormPath;
+use crate::proto::types::{NameError, ProfileName, RootName};
+use schema::{BindSection, FsSection, GrantKey, PolicyFile, RedactRule};
+
+pub use schema::POLICY_VERSION;
+
+/// The paths no root may equal, contain or lie under (§5.4 item 4). `/` is
+/// equality-only, since every path descends from it.
+pub const FORBIDDEN_ROOTS: &[&str] = &[
+    "/etc", "/usr", "/boot", "/root", "/run", "/proc", "/sys", "/dev",
+];
+
+/// Why a policy was refused (§5.2, §5.4 item 7). Pure: the I/O refusals are
+/// `load::LoadError`.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum PolicyError {
+    #[error("policy version {found} is not supported; this helper reads version {POLICY_VERSION}")]
+    Version { found: u32 },
+    #[error("peer_uid must not be 0")]
+    PeerUidZero,
+    #[error("root {name}: path {path:?} {rule}")]
+    RootPath {
+        name: RootName,
+        path: String,
+        rule: &'static str,
+    },
+    #[error("root {name}: {path} is forbidden: it equals, contains or lies under {forbidden}")]
+    RootForbidden {
+        name: RootName,
+        path: String,
+        forbidden: &'static str,
+    },
+    #[error("roots {a} ({a_path}) and {b} ({b_path}) overlap")]
+    RootsOverlap {
+        a: RootName,
+        a_path: String,
+        b: RootName,
+        b_path: String,
+    },
+    #[error("fs.{field}: {source}")]
+    Pattern {
+        field: &'static str,
+        #[source]
+        source: PatternError,
+    },
+    #[error("fs.allow_paths entry {pattern:?} lies under no root")]
+    AllowPathOutsideRoots { pattern: String },
+    #[error("fs.redact[{index}].path: {source}")]
+    Redact {
+        index: usize,
+        #[source]
+        source: PatternError,
+    },
+    #[error("bind.allow entry {entry:?} {rule}")]
+    BindAllow { entry: String, rule: &'static str },
+    #[error("bind.allow entry {entry} is forbidden: it equals, contains or lies under {forbidden}")]
+    BindAllowForbidden {
+        entry: String,
+        forbidden: &'static str,
+    },
+    #[error("bind.profiles.{profile}.{field} entry {entry:?} {rule}")]
+    HostPath {
+        profile: ProfileName,
+        field: &'static str,
+        entry: String,
+        rule: &'static str,
+    },
+    #[error("bind.{location}: profile {name} is not defined")]
+    UndefinedProfile { location: String, name: ProfileName },
+    /// A `contains_secrets` profile without `read_only`, in
+    /// `global_profiles`, or granted to a bare project.
+    #[error("bind: contains_secrets profile {name} {rule}")]
+    ContainsSecrets {
+        name: ProfileName,
+        rule: &'static str,
+    },
+    #[error("{what}: {source}")]
+    Name {
+        what: &'static str,
+        #[source]
+        source: NameError,
+    },
+}
+
+/// One root, validated.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Root {
+    pub path: NormPath,
+    pub projects: bool,
+}
+
+/// A bind profile's host-path entry (§5.2): an exact path, or a whole
+/// subtree when written `<path>/**`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostPathEntry {
+    Exact(NormPath),
+    Subtree(NormPath),
+}
+
+impl HostPathEntry {
+    /// Parse an entry: absolute and normalized, optionally ending `/**`.
+    ///
+    /// # Errors
+    ///
+    /// The rule the value broke.
+    pub fn parse(s: &str) -> Result<Self, &'static str> {
+        if s == "/**" {
+            return Ok(HostPathEntry::Subtree(
+                NormPath::parse("/").map_err(|_| "unreachable")?,
+            ));
+        }
+        let entry = match s.strip_suffix("/**") {
+            Some("/") => return Err("must be normalized (no `.`, `//`, or trailing `/`)"),
+            Some(base) => HostPathEntry::Subtree(normalized_abs(base)?),
+            None => HostPathEntry::Exact(normalized_abs(s)?),
+        };
+        // The grammar has exactly one wildcard, the trailing `/**`; a `*`
+        // anywhere else would be a literal directory name, which nobody
+        // means, so it is refused rather than matched literally.
+        if entry.path().components().iter().any(|c| c.contains('*')) {
+            return Err("may use `*` only as a trailing `/**`");
+        }
+        Ok(entry)
+    }
+
+    /// Whether `path` is covered: equal for an exact entry; equal or beneath
+    /// for a subtree.
+    pub fn matches(&self, path: &NormPath) -> bool {
+        match self {
+            HostPathEntry::Exact(p) => p == path,
+            HostPathEntry::Subtree(base) => is_at_or_beneath(path, base),
+        }
+    }
+
+    /// The path the entry names.
+    pub fn path(&self) -> &NormPath {
+        match self {
+            HostPathEntry::Exact(p) | HostPathEntry::Subtree(p) => p,
+        }
+    }
+}
+
+/// A bind profile, validated.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Profile {
+    pub devices: Vec<HostPathEntry>,
+    pub sources: Vec<HostPathEntry>,
+    pub read_only: bool,
+    /// What it admits may contain `secrets/` directories. Always
+    /// `read_only`, never global, granted only to `project/service`.
+    pub contains_secrets: bool,
+}
+
+/// The `[bind]` section, validated (§10.3). Enforcement is the compose
+/// segment's; this is the parsed, checked form it reads.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Bind {
+    pub allow: Vec<NormPath>,
+    pub global_profiles: Vec<ProfileName>,
+    pub profiles: BTreeMap<ProfileName, Profile>,
+    pub grants: BTreeMap<GrantKey, Vec<ProfileName>>,
+}
+
+/// A validated policy.
+#[derive(Debug, Clone)]
+pub struct Policy {
+    file: PolicyFile,
+    roots: BTreeMap<RootName, Root>,
+    path_rules: RuleSet,
+    dataset_rules: RuleSet,
+    redact: Vec<(Pattern, RedactRule)>,
+    bind: Bind,
+}
+
+impl Policy {
+    /// Validate a parsed file (§5.2, and §5.4 item 7 as far as it needs no
+    /// I/O).
+    ///
+    /// # Errors
+    ///
+    /// The first [`PolicyError`] found. A policy with any error is refused
+    /// whole: a dropped entry would fail open.
+    pub fn from_file(file: PolicyFile) -> Result<Self, PolicyError> {
+        if file.version != POLICY_VERSION {
+            return Err(PolicyError::Version {
+                found: file.version,
+            });
+        }
+        if file.peer_uid == 0 {
+            return Err(PolicyError::PeerUidZero);
+        }
+
+        // Roots: normalized, not forbidden, not overlapping.
+        let mut roots = BTreeMap::new();
+        for (name, entry) in &file.roots {
+            let path = normalized_abs(&entry.path).map_err(|rule| PolicyError::RootPath {
+                name: name.clone(),
+                path: entry.path.clone(),
+                rule,
+            })?;
+            if let Some(forbidden) = forbidden_root(&path) {
+                return Err(PolicyError::RootForbidden {
+                    name: name.clone(),
+                    path: entry.path.clone(),
+                    forbidden,
+                });
+            }
+            roots.insert(
+                name.clone(),
+                Root {
+                    path,
+                    projects: entry.projects,
+                },
+            );
+        }
+        let names: Vec<&RootName> = roots.keys().collect();
+        for (i, a) in names.iter().enumerate() {
+            for b in &names[i + 1..] {
+                let (pa, pb) = (&roots[*a].path, &roots[*b].path);
+                if is_at_or_beneath(pa, pb) || is_at_or_beneath(pb, pa) {
+                    return Err(PolicyError::RootsOverlap {
+                        a: (*a).clone(),
+                        a_path: pa.to_string(),
+                        b: (*b).clone(),
+                        b_path: pb.to_string(),
+                    });
+                }
+            }
+        }
+
+        // fs: the guard grammar, allow entries beneath a root.
+        let (path_rules, dataset_rules, redact) = compile_fs(&file.fs, &roots)?;
+
+        let bind = validate_bind(&file.bind)?;
+
+        Ok(Self {
+            file,
+            roots,
+            path_rules,
+            dataset_rules,
+            redact,
+            bind,
+        })
+    }
+
+    pub fn peer_uid(&self) -> u32 {
+        self.file.peer_uid
+    }
+
+    pub fn exec_into_privileged(&self) -> bool {
+        self.file.exec_into_privileged
+    }
+
+    pub fn roots(&self) -> &BTreeMap<RootName, Root> {
+        &self.roots
+    }
+
+    pub fn root(&self, name: &RootName) -> Option<&Root> {
+        self.roots.get(name)
+    }
+
+    /// The compiled `allow_paths` / `block_paths`. Evaluate with
+    /// [`RuleSet::evaluate_closed`]: reads and writes both need an allow (§5.3).
+    pub fn path_rules(&self) -> &RuleSet {
+        &self.path_rules
+    }
+
+    /// The compiled `allow_datasets` / `block_datasets`.
+    pub fn dataset_rules(&self) -> &RuleSet {
+        &self.dataset_rules
+    }
+
+    /// The redact rules with their compiled path patterns, in file order.
+    pub fn redact(&self) -> &[(Pattern, RedactRule)] {
+        &self.redact
+    }
+
+    pub fn bind(&self) -> &Bind {
+        &self.bind
+    }
+
+    /// The validated file, as `meta.policy_get` returns it.
+    pub fn file(&self) -> &PolicyFile {
+        &self.file
+    }
+}
+
+/// Parse `s` as an absolute path that is already normalized: no `.`, `..`,
+/// empty or trailing component, at most 4096 bytes.
+fn normalized_abs(s: &str) -> Result<NormPath, &'static str> {
+    if !s.starts_with('/') {
+        return Err("must be absolute");
+    }
+    if s.len() > 4096 {
+        return Err("must be at most 4096 bytes");
+    }
+    let path = NormPath::parse(s).map_err(|_| "must be a valid path without `..`")?;
+    if path.to_string() != s {
+        return Err("must be normalized (no `.`, `//`, or trailing `/`)");
+    }
+    Ok(path)
+}
+
+/// Whether `path` equals `base` or lies beneath it, component-wise.
+pub fn is_at_or_beneath(path: &NormPath, base: &NormPath) -> bool {
+    path.components().starts_with(base.components())
+}
+
+/// The forbidden path `path` equals, contains or lies under (§5.4 item 4),
+/// with `/` equality-only.
+pub fn forbidden_root(path: &NormPath) -> Option<&'static str> {
+    if path.depth() == 0 {
+        return Some("/");
+    }
+    FORBIDDEN_ROOTS.iter().copied().find(|f| {
+        let f_path = NormPath::parse(f).expect("FORBIDDEN_ROOTS are valid paths");
+        is_at_or_beneath(path, &f_path) || is_at_or_beneath(&f_path, path)
+    })
+}
+
+type CompiledFs = (RuleSet, RuleSet, Vec<(Pattern, RedactRule)>);
+
+fn compile_fs(fs: &FsSection, roots: &BTreeMap<RootName, Root>) -> Result<CompiledFs, PolicyError> {
+    let bad =
+        |field: &'static str| move |source: PatternError| PolicyError::Pattern { field, source };
+
+    let mut paths = RuleSet::new();
+    for entry in &fs.allow_paths {
+        let rule = Rule::allow_pattern(Namespace::Path, entry).map_err(bad("allow_paths"))?;
+        let pattern = Pattern::parse(Namespace::Path, entry).map_err(bad("allow_paths"))?;
+        if !roots.values().any(|r| pattern_under(&pattern, &r.path)) {
+            return Err(PolicyError::AllowPathOutsideRoots {
+                pattern: entry.clone(),
+            });
+        }
+        paths.push(rule);
+    }
+    for entry in &fs.block_paths {
+        paths.push(Rule::block_pattern(Namespace::Path, entry).map_err(bad("block_paths"))?);
+    }
+    let mut datasets = RuleSet::new();
+    for entry in &fs.allow_datasets {
+        datasets
+            .push(Rule::allow_pattern(Namespace::Dataset, entry).map_err(bad("allow_datasets"))?);
+    }
+    for entry in &fs.block_datasets {
+        datasets
+            .push(Rule::block_pattern(Namespace::Dataset, entry).map_err(bad("block_datasets"))?);
+    }
+    let mut redact = Vec::new();
+    for (index, rule) in fs.redact.iter().enumerate() {
+        let pattern = Pattern::parse(Namespace::Path, &rule.path)
+            .map_err(|source| PolicyError::Redact { index, source })?;
+        redact.push((pattern, rule.clone()));
+    }
+    Ok((paths, datasets, redact))
+}
+
+/// Whether every target `pattern` can match lies at or beneath `root`: its
+/// leading segments are literals equal to the root's components. A pattern
+/// that opens with a wildcard could match outside the root and fails.
+fn pattern_under(pattern: &Pattern, root: &NormPath) -> bool {
+    let segments = pattern.segments();
+    let components = root.components();
+    if segments.len() < components.len() {
+        return false;
+    }
+    segments
+        .iter()
+        .zip(components)
+        .all(|(s, c)| matches!(s, Segment::Literal(l) if l == c))
+}
+
+fn validate_bind(bind: &BindSection) -> Result<Bind, PolicyError> {
+    let mut allow = Vec::new();
+    for entry in &bind.allow {
+        let path = normalized_abs(entry).map_err(|rule| PolicyError::BindAllow {
+            entry: entry.clone(),
+            rule,
+        })?;
+        if let Some(forbidden) = forbidden_root(&path) {
+            return Err(PolicyError::BindAllowForbidden {
+                entry: entry.clone(),
+                forbidden,
+            });
+        }
+        allow.push(path);
+    }
+
+    let mut profiles = BTreeMap::new();
+    for (name, profile) in &bind.profiles {
+        let parse = |field: &'static str, entries: &[String]| {
+            entries
+                .iter()
+                .map(|e| {
+                    HostPathEntry::parse(e).map_err(|rule| PolicyError::HostPath {
+                        profile: name.clone(),
+                        field,
+                        entry: e.clone(),
+                        rule,
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()
+        };
+        let devices = parse("devices", &profile.devices)?;
+        let dev = NormPath::parse("/dev").expect("valid");
+        for (entry, raw) in devices.iter().zip(&profile.devices) {
+            if !is_at_or_beneath(entry.path(), &dev)
+                || entry.path().depth() == 1 && matches!(entry, HostPathEntry::Exact(_))
+            {
+                return Err(PolicyError::HostPath {
+                    profile: name.clone(),
+                    field: "devices",
+                    entry: raw.clone(),
+                    rule: "must be under /dev",
+                });
+            }
+        }
+        let sources = parse("sources", &profile.sources)?;
+        if profile.contains_secrets && !profile.read_only {
+            return Err(PolicyError::ContainsSecrets {
+                name: name.clone(),
+                rule: "must also set read_only = true",
+            });
+        }
+        profiles.insert(
+            name.clone(),
+            Profile {
+                devices,
+                sources,
+                read_only: profile.read_only,
+                contains_secrets: profile.contains_secrets,
+            },
+        );
+    }
+
+    for name in &bind.global_profiles {
+        let Some(p) = profiles.get(name) else {
+            return Err(PolicyError::UndefinedProfile {
+                location: "global_profiles".to_string(),
+                name: name.clone(),
+            });
+        };
+        if p.contains_secrets {
+            return Err(PolicyError::ContainsSecrets {
+                name: name.clone(),
+                rule: "may not be in global_profiles",
+            });
+        }
+    }
+    for (key, names) in &bind.grants {
+        for name in names {
+            let Some(p) = profiles.get(name) else {
+                return Err(PolicyError::UndefinedProfile {
+                    location: format!("grants[{key:?}]"),
+                    name: name.clone(),
+                });
+            };
+            if p.contains_secrets && matches!(key, GrantKey::Project(_)) {
+                return Err(PolicyError::ContainsSecrets {
+                    name: name.clone(),
+                    rule: "may be granted only to a project/service key",
+                });
+            }
+        }
+    }
+
+    Ok(Bind {
+        allow,
+        global_profiles: bind.global_profiles.clone(),
+        profiles,
+        grants: bind.grants.clone(),
+    })
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::guard::{Operation, Target};
+
+    /// A policy from JSON (the same serde shape as the TOML; `toml` is a
+    /// server-only dependency).
+    pub(crate) fn policy(v: serde_json::Value) -> Result<Policy, PolicyError> {
+        let file: PolicyFile = serde_json::from_value(v).expect("shape");
+        Policy::from_file(file)
+    }
+
+    pub(crate) fn base() -> serde_json::Value {
+        serde_json::json!({
+            "version": 1,
+            "peer_uid": 991,
+            "roots": {"docker": {"path": "/fast/docker", "projects": true}},
+            "fs": {
+                "allow_paths": ["/fast/docker"],
+                "block_paths": ["/fast/docker/hl-ctrl"],
+                "allow_datasets": ["fast/docker/data"],
+                "block_datasets": ["fast/docker/data/hl-ctrl"]
+            }
+        })
+    }
+
+    #[test]
+    fn a_minimal_policy_validates() {
+        let p = policy(base()).unwrap();
+        assert_eq!(p.peer_uid(), 991);
+        assert!(p.exec_into_privileged());
+        let docker = p.root(&RootName::parse("docker").unwrap()).unwrap();
+        assert_eq!(docker.path.to_string(), "/fast/docker");
+        assert!(docker.projects);
+        let ok = NormPath::parse("/fast/docker/app/x").unwrap();
+        assert!(
+            p.path_rules()
+                .evaluate_closed(Target::Path(&ok), Operation::Read)
+                .is_allowed()
+        );
+        let blocked = NormPath::parse("/fast/docker/hl-ctrl/x").unwrap();
+        assert!(
+            !p.path_rules()
+                .evaluate_closed(Target::Path(&blocked), Operation::Read)
+                .is_allowed()
+        );
+    }
+
+    #[test]
+    fn version_and_peer_uid() {
+        let mut v = base();
+        v["version"] = 2.into();
+        assert_eq!(policy(v).unwrap_err(), PolicyError::Version { found: 2 });
+        let mut v = base();
+        v["peer_uid"] = 0.into();
+        assert_eq!(policy(v).unwrap_err(), PolicyError::PeerUidZero);
+    }
+
+    #[test]
+    fn unknown_keys_and_bad_names_fail_the_parse() {
+        let mut v = base();
+        v["fs"]["allow_path"] = serde_json::json!(["/x"]);
+        assert!(serde_json::from_value::<PolicyFile>(v).is_err());
+        let mut v = base();
+        v["roots"]["Docker"] = serde_json::json!({"path": "/x"});
+        assert!(serde_json::from_value::<PolicyFile>(v).is_err());
+        let mut v = base();
+        v["exec_into_privilege"] = false.into();
+        assert!(serde_json::from_value::<PolicyFile>(v).is_err());
+    }
+
+    #[test]
+    fn root_paths_must_be_normalized_absolute() {
+        for bad in [
+            "fast/docker",
+            "/fast//docker",
+            "/fast/docker/",
+            "/fast/./docker",
+            "/fast/../docker",
+        ] {
+            let mut v = base();
+            v["roots"]["docker"]["path"] = bad.into();
+            assert!(
+                matches!(policy(v).unwrap_err(), PolicyError::RootPath { .. }),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn forbidden_roots() {
+        for bad in [
+            "/",
+            "/etc",
+            "/etc/hlctrl",
+            "/usr/local",
+            "/boot",
+            "/root",
+            "/run",
+            "/run/x",
+            "/proc",
+            "/sys/fs",
+            "/dev",
+            "/dev/shm",
+        ] {
+            let mut v = base();
+            v["roots"]["docker"]["path"] = bad.into();
+            v["fs"]["allow_paths"] = serde_json::json!([]);
+            let e = policy(v).unwrap_err();
+            assert!(
+                matches!(e, PolicyError::RootForbidden { .. }),
+                "{bad:?} gave {e:?}"
+            );
+        }
+        for ok in ["/etcetera", "/fast", "/srv/run", "/var/lib/docker"] {
+            let mut v = base();
+            v["roots"]["docker"]["path"] = ok.into();
+            v["fs"]["allow_paths"] = serde_json::json!([]);
+            assert!(policy(v).is_ok(), "{ok:?}");
+        }
+        assert_eq!(forbidden_root(&NormPath::parse("/").unwrap()), Some("/"));
+        assert_eq!(
+            forbidden_root(&NormPath::parse("/etc/x").unwrap()),
+            Some("/etc")
+        );
+        assert_eq!(forbidden_root(&NormPath::parse("/fast").unwrap()), None);
+    }
+
+    #[test]
+    fn overlapping_roots() {
+        let mut v = base();
+        v["roots"]["data"] = serde_json::json!({"path": "/fast/docker/data"});
+        assert!(matches!(
+            policy(v).unwrap_err(),
+            PolicyError::RootsOverlap { .. }
+        ));
+        let mut v = base();
+        v["roots"]["pool"] = serde_json::json!({"path": "/fast"});
+        assert!(matches!(
+            policy(v).unwrap_err(),
+            PolicyError::RootsOverlap { .. }
+        ));
+        let mut v = base();
+        v["roots"]["other"] = serde_json::json!({"path": "/fast/docker"});
+        assert!(matches!(
+            policy(v).unwrap_err(),
+            PolicyError::RootsOverlap { .. }
+        ));
+        let mut v = base();
+        v["roots"]["sibling"] = serde_json::json!({"path": "/fast/dockerx"});
+        assert!(policy(v).is_ok());
+    }
+
+    #[test]
+    fn allow_paths_must_lie_under_a_root() {
+        for bad in ["/scratch", "/fast", "/*/docker", "/**", "/fast/*"] {
+            let mut v = base();
+            v["fs"]["allow_paths"] = serde_json::json!([bad]);
+            let e = policy(v).unwrap_err();
+            assert!(
+                matches!(e, PolicyError::AllowPathOutsideRoots { .. }),
+                "{bad:?} gave {e:?}"
+            );
+        }
+        for ok in ["/fast/docker", "/fast/docker/*", "/fast/docker/**/x"] {
+            let mut v = base();
+            v["fs"]["allow_paths"] = serde_json::json!([ok]);
+            assert!(policy(v).is_ok(), "{ok:?}");
+        }
+    }
+
+    #[test]
+    fn patterns_use_the_guard_grammar() {
+        let mut v = base();
+        v["fs"]["allow_paths"] = serde_json::json!(["/fast/docker/*.env"]);
+        assert!(matches!(
+            policy(v).unwrap_err(),
+            PolicyError::Pattern {
+                field: "allow_paths",
+                ..
+            }
+        ));
+        let mut v = base();
+        v["fs"]["block_paths"] = serde_json::json!(["/fast/docker/**/*.env"]);
+        assert!(policy(v).is_ok());
+        let mut v = base();
+        v["fs"]["block_datasets"] = serde_json::json!(["fast/a@b"]);
+        assert!(matches!(
+            policy(v).unwrap_err(),
+            PolicyError::Pattern {
+                field: "block_datasets",
+                ..
+            }
+        ));
+        let mut v = base();
+        v["fs"]["redact"] = serde_json::json!([{"path": "/fast/docker/*/config.xml"}]);
+        assert_eq!(policy(v).unwrap().redact().len(), 1);
+        let mut v = base();
+        v["fs"]["redact"] = serde_json::json!([{"path": "relative"}]);
+        assert!(matches!(
+            policy(v).unwrap_err(),
+            PolicyError::Redact { index: 0, .. }
+        ));
+    }
+
+    #[test]
+    fn no_fs_section_allows_nothing() {
+        let mut v = base();
+        v.as_object_mut().unwrap().remove("fs");
+        let p = policy(v).unwrap();
+        let path = NormPath::parse("/fast/docker/app").unwrap();
+        assert!(
+            !p.path_rules()
+                .evaluate_closed(Target::Path(&path), Operation::Read)
+                .is_allowed()
+        );
+    }
+
+    fn with_bind(bind: serde_json::Value) -> Result<Policy, PolicyError> {
+        let mut v = base();
+        v["bind"] = bind;
+        policy(v)
+    }
+
+    #[test]
+    fn bind_section_validates() {
+        let p = with_bind(serde_json::json!({
+            "allow": ["/fast", "/scratch"],
+            "global_profiles": ["hw-transcode"],
+            "profiles": {
+                "hw-transcode": {"devices": ["/dev/dri", "/dev/kfd/**"]},
+                "host-metrics": {"sources": ["/", "/proc", "/sys/**", "/var/lib/docker"], "read_only": true}
+            },
+            "grants": {"monitoring": ["host-metrics"], "scrutiny/scrutiny": ["hw-transcode"]}
+        }))
+        .unwrap();
+        let b = p.bind();
+        assert_eq!(b.allow.len(), 2);
+        let metrics = &b.profiles[&ProfileName::parse("host-metrics").unwrap()];
+        assert!(metrics.read_only);
+        assert!(metrics.sources[0].matches(&NormPath::parse("/").unwrap()));
+        assert!(!metrics.sources[0].matches(&NormPath::parse("/x").unwrap()));
+        assert!(metrics.sources[2].matches(&NormPath::parse("/sys/class").unwrap()));
+        assert!(metrics.sources[2].matches(&NormPath::parse("/sys").unwrap()));
+        assert!(!metrics.sources[1].matches(&NormPath::parse("/proc/1").unwrap()));
+        assert_eq!(b.grants.len(), 2);
+    }
+
+    #[test]
+    fn contains_secrets_profiles() {
+        let backup = |read_only: bool| {
+            serde_json::json!({
+                "sources": ["/fast", "/bulk", "/scratch"],
+                "read_only": read_only,
+                "contains_secrets": true
+            })
+        };
+        let p = with_bind(serde_json::json!({
+            "profiles": {"backup": backup(true)},
+            "grants": {"kopia/kopia": ["backup"]}
+        }))
+        .unwrap();
+        assert!(p.bind().profiles[&ProfileName::parse("backup").unwrap()].contains_secrets);
+        let refused = [
+            // Without read_only.
+            serde_json::json!({
+                "profiles": {"backup": backup(false)},
+                "grants": {"kopia/kopia": ["backup"]}
+            }),
+            // Global.
+            serde_json::json!({
+                "global_profiles": ["backup"],
+                "profiles": {"backup": backup(true)}
+            }),
+            // Granted to a bare project.
+            serde_json::json!({
+                "profiles": {"backup": backup(true)},
+                "grants": {"kopia": ["backup"]}
+            }),
+        ];
+        for b in refused {
+            let e = with_bind(b.clone()).unwrap_err();
+            assert!(
+                matches!(e, PolicyError::ContainsSecrets { .. }),
+                "{b}: {e:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn bind_refusals() {
+        let e = with_bind(serde_json::json!({"global_profiles": ["nope"]})).unwrap_err();
+        assert!(matches!(e, PolicyError::UndefinedProfile { .. }), "{e:?}");
+        let e = with_bind(serde_json::json!({"grants": {"app": ["nope"]}})).unwrap_err();
+        assert!(matches!(e, PolicyError::UndefinedProfile { .. }), "{e:?}");
+        let e = with_bind(serde_json::json!({"allow": ["/etc"]})).unwrap_err();
+        assert!(matches!(e, PolicyError::BindAllowForbidden { .. }), "{e:?}");
+        let e = with_bind(serde_json::json!({"allow": ["/"]})).unwrap_err();
+        assert!(matches!(e, PolicyError::BindAllowForbidden { .. }), "{e:?}");
+        let e = with_bind(serde_json::json!({"allow": ["fast"]})).unwrap_err();
+        assert!(matches!(e, PolicyError::BindAllow { .. }), "{e:?}");
+        let e =
+            with_bind(serde_json::json!({"profiles": {"p": {"devices": ["/sys/x"]}}})).unwrap_err();
+        assert!(
+            matches!(
+                e,
+                PolicyError::HostPath {
+                    field: "devices",
+                    ..
+                }
+            ),
+            "{e:?}"
+        );
+        let e =
+            with_bind(serde_json::json!({"profiles": {"p": {"devices": ["/dev"]}}})).unwrap_err();
+        assert!(
+            matches!(
+                e,
+                PolicyError::HostPath {
+                    field: "devices",
+                    ..
+                }
+            ),
+            "{e:?}"
+        );
+        let e = with_bind(serde_json::json!({"profiles": {"p": {"sources": ["x"]}}})).unwrap_err();
+        assert!(
+            matches!(
+                e,
+                PolicyError::HostPath {
+                    field: "sources",
+                    ..
+                }
+            ),
+            "{e:?}"
+        );
+        let bad_key: Result<PolicyFile, _> = serde_json::from_value({
+            let mut v = base();
+            v["bind"] = serde_json::json!({"grants": {"A/b": []}});
+            v
+        });
+        assert!(bad_key.is_err());
+    }
+
+    #[test]
+    fn host_path_entries() {
+        assert_eq!(
+            HostPathEntry::parse("/**").unwrap(),
+            HostPathEntry::Subtree(NormPath::parse("/").unwrap())
+        );
+        assert!(
+            HostPathEntry::parse("/dev/dri/**")
+                .unwrap()
+                .matches(&NormPath::parse("/dev/dri/renderD128").unwrap())
+        );
+        for bad in ["dev", "/dev/", "/dev//x", "/dev/../x", "/dev/**/x", "//**"] {
+            assert!(HostPathEntry::parse(bad).is_err(), "{bad:?}");
+        }
+    }
+}

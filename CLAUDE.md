@@ -7,8 +7,14 @@ shell-based `homelab-admin` repo.
 
 ## Structure
 
+- `crates/hlctrl-priv` (lib + bin `hlctrl-priv`) — the node-side privileged
+  helper: runs as root, socket-activated, and serves a closed set of typed
+  JSON-RPC ops. Spec: `docs/decisions/node-privileged-helper.md`. `hlctrl-core`
+  depends on its lib, which owns `line` and the path newtypes.
 - `crates/hlctrl-core` (lib) — shared logic: inventory, SSH dispatch, service
-  discovery, compose-file reads, changelog, deploy-lock primitives.
+  discovery, compose-file reads, changelog, the helper client (`priv_client`),
+  and the filesystem layer (`fs`: path guard, ZFS/btrfs handles, dataset
+  destroy).
 - `crates/hlctrl-compose` (lib) — parallel compose engine on top of
   `hlctrl-core`: SSH-first dispatch (`docker compose --progress json -f
   <remote> <op>`), `RunEvent` streaming, two-level concurrency (global +
@@ -20,20 +26,27 @@ shell-based `homelab-admin` repo.
 - `crates/hlctrl-cli` (bin `hlctrl`) — thin CLI over the libraries above.
   Compose surface: `hlctrl compose <up|down|pull|restart|stop|rebuild|rm|rmi|check>`,
   with single-service / `--node` / `--all-nodes` targeting and
-  TUI (default) / `--json` (NDJSON) / `--no-tui` rendering.
+  TUI (default) / `--json` (NDJSON) / `--no-tui` rendering. `hlctrl privileges
+  --check [--node X | --all-nodes]` calls `meta.hello` on each node's helper.
 - `crates/hlctrl-mcp` (bin `hlctrl-mcp`) — MCP server exposing homelab ops
   (inventory, discovery, deploys, changelog) to agents. See `docs/TOOLS.md`
   for the tool inventory (naming, auth tiers, error model).
-- `crates/hlctrl-deploy` (bin `hlctrl-deploy`) — deploy/lifecycle tooling.
+- `archive/hlctrl-deploy` — archived: the former deploy/lifecycle tooling. Not a
+  workspace member; not built, tested or released. See
+  `archive/hlctrl-deploy/ARCHIVED.md`.
 - `crates/hlctrl-test-harness` — shared integration-test harness used by the
   other crates' test suites.
-- `docker/deploy/`, `docker/mcp/` — Dockerfiles for the `hlctrl-deploy` and
-  `hlctrl-mcp` release images (built `FROM rust:<pinned>-alpine3.21`, explicit
+- `docker/mcp/` — Dockerfile for the
+  `hlctrl-mcp` release image (built `FROM rust:<pinned>-alpine3.21`, explicit
   `COPY` list rather than full build context).
 - `integration/` — canonical KVM/QEMU VM integration-test harness (2-disk
-  Ubuntu guest with Docker, ZFS, btrfs), shared by `hlctrl-deploy` and
-  (eventually) `hlctrl-mcp`. See `integration/README.md` for the full
-  boot/test/teardown sequence and config reference.
+  Ubuntu guest with Docker, ZFS, btrfs), for the VM suites of the node helper and
+  the other crates. `integration/scripts/provision-helper.sh` installs the static
+  helper, the `packaging/` units and sshd block, the suite policy
+  (`integration/helper/policy.toml`) and fixtures in the guest; the helper suite
+  itself is `crates/hlctrl-core/tests/integration/helper_*.rs`. See
+  `integration/README.md` for the full boot/test/teardown sequence and config
+  reference.
 - `docs/DESIGN.md` — architecture, auth model, build phasing (source of
   truth for how the pieces fit together). `docs/TOOLS.md` — MCP tool
   inventory/spec. Other `docs/*.md` files are point-in-time design/review
@@ -50,13 +63,14 @@ cargo test --workspace --all-targets --no-run # compile-check integration suites
 ```
 
 VM-backed integration tests are `#[ignore]`d and require a live QEMU VM (see
-`integration/README.md`); they don't run in PR CI, only in the release
-pipeline. To run them:
+`integration/README.md`); they do not run in PR CI. The release pipeline runs
+them (`release.yaml`'s `integration-tests` job). Locally (needs
+`integration/vm.conf.local` and the `x86_64-unknown-linux-musl` target):
 
 ```bash
-cargo test -p hlctrl-deploy --test integration -- --ignored --test-threads=1 --nocapture
-# or, wrapping VM boot/teardown automatically:
-./integration/vm-local-test.sh
+./integration/vm-local-test.sh            # boot, provision the helper, run every VM suite, tear down
+./integration/vm-local-test.sh helper_    # only tests whose name matches the filter
+./integration/vm-local-test.sh --shell    # boot and provision, then keep the VM up
 ```
 
 ## Conventions
@@ -65,9 +79,9 @@ cargo test -p hlctrl-deploy --test integration -- --ignored --test-threads=1 --n
   `channel` in `rust-toolchain.toml` (currently 1.98.0). Bumping it means
   editing that line and nothing else: the workflows read it with
   `.gitea/scripts/rust-version.sh` and pass it to `dtolnay/rust-toolchain`
-  (`toolchain:`), and `.gitea/scripts/build-image.sh` passes it to both
-  Dockerfiles as `--build-arg RUST_VERSION=` (the arg has no default, so a
-  build without it fails at `FROM`; the images' COPY lists exclude the file).
+  (`toolchain:`), and `.gitea/scripts/build-image.sh` passes it to the
+  Dockerfile as `--build-arg RUST_VERSION=` (the arg has no default, so a
+  build without it fails at `FROM`; the image's COPY list excludes the file).
   `.gitea/scripts/check-rust-pins.sh` runs in CI and fails on any other file
   that hard-codes a Rust version, so never write one in a workflow,
   Dockerfile or doc. To build an image by hand:
@@ -159,7 +173,7 @@ a rollback pre-check reporting a snapshot the node never listed, retention
 handing a trimmed name to `zfs destroy` and reaping the wrong snapshot
 irreversibly, a recursive subvolume delete mis-trimming a child into a
 sibling's name. The consequences land on destructive operations, which is why
-this sits alongside the command-construction rules rather than under style.
+this sits alongside the node-operation rules rather than under style.
 
 ## Docs Stay In Sync With The Code
 
@@ -175,7 +189,7 @@ behaviour and leaves the docs describing the old behaviour is incomplete.
   the operation catalogue, reversibility, approval, the path guard. Update when
   any of those change. Its *Implementation status* table must reflect reality.
 - **`docs/filesystem-privileges.md`** — what privileges the tooling needs on a
-  node, and why. Update when a new command needs elevation, or stops needing it.
+  node, and why. Update when a helper op's privilege needs change.
 
 Two rules for how, not just whether:
 
@@ -189,98 +203,59 @@ Two rules for how, not just whether:
    plans, review write-ups, campaign trackers — belong in `docs/decisions/`,
    not alongside the living specs.
 
-## Remote Command Construction (project-wide, non-negotiable)
+## Node Operations (project-wide, non-negotiable)
 
-Every command this project runs on a managed node is executed via a remote
-shell (`SshRunner::run_remote` → `openssh`'s `session.shell()` → `sh -c`).
-That shell interprets metacharacters, so **any unescaped value spliced into a
-command string is a remote code execution bug**. `ls <path>` with `<path>` set
-to `.; rm -rf /` must never be expressible.
+Every operation on a managed node is a typed JSON-RPC op served by the
+`hlctrl-priv` helper, which runs as root on the node. The controller reaches it
+through `hlctrl_core::priv_client::PrivClient`: each connection is an SSH session
+channel on the pooled session (`SshRunner::priv_client`), whose forced command on
+the node is the relay `hlctrl-priv relay`; the `hlctrl` login has no forwarding. The controller builds no
+shell command for a node and holds no `sudo` grant: there is no sudoers file,
+no elevated-command registry, and `RemoteCmd` refuses any command that would
+run `sudo`. A new node-side capability is a new op in `hlctrl-priv`, with its
+validation attached, never a new command string in a controller crate.
 
-These rules apply to **all** remote operations — ZFS, Docker, NFS, systemd,
-file management, anything added later — not only to the areas that happen to
-have prompted them.
+These rules apply to **all** node operations — ZFS, btrfs, Docker, compose,
+NFS, file management, anything added later — not only to the areas that
+happen to have prompted them.
 
-**1. Build commands with `RemoteCmd`, never with `format!`.**
-`hlctrl_core::remote_cmd::RemoteCmd` (`crates/hlctrl-core/src/remote_cmd.rs`)
-shell-quotes every runtime value passed to `.arg()` / `.args()` / `.in_dir()`.
-Its `push_literal` takes a `Frag` (built with `frag!("...")` from a string
-literal), which is a *compile-time* guarantee that a runtime string cannot be
-injected unquoted. Prefer it over hand-quoting
-with `shell_quote` + `format!`: manual quoting is correct only while everyone
-remembers, and one missing `_quoted` suffix is a silent hole.
+**1. The caller never chooses the verb — only fills typed holes.**
+Destructiveness is a property of the *verb*, not the argument. The helper
+serves a closed set of ops (the `Method` enum); a request names one of them and
+supplies typed params. There is no "run this command" op, and none may be
+added. An op's destructive variants are separate ops, not a flag on a read op.
 
-This is **structurally enforced**, not conventional: `SshRunner::run_remote`,
-`run_remote_streaming` and `run_remote_with_stdin` take a `&RemoteCmd`, so a
-`format!`-built `String` does not compile. The builder's surface:
+**2. Children are built with `exec::Cmd`, never from a string.**
+Inside the helper, the one module that runs a program is
+`hlctrl_priv::exec`. A `Cmd` is the resolved absolute path of a program (from
+compiled-in candidates, verified root-owned; never `PATH`, the policy or a
+request), static fragments (`lit`), and typed `ArgValue`s — no shell, a cleared
+environment, `--` discipline. There are **three** distinct escapes to close,
+and they are commonly conflated — closing one does nothing for the others:
 
-- `new(program)` / `literal(frag!(..))` — open a command with a program
-  name, or with shell syntax such as a subshell `(`.
-- `push_literal(frag!(..))` — structure: operators, redirections, fixed
-  sub-commands. `frag!` rejects a `sudo` token at compile time.
-- `arg` / `args` / `in_dir` — values, shell-quoted.
-- `operand(value)` — a value that must never be read as a flag: like `arg`,
-  but rejects a leading `-`. Pair it with `push_literal(frag!("--"))` wherever
-  the target program honours the separator.
-- `arg_glued(prefix, value, suffix)` — for punctuation that must abut a value
-  (`sleep 60;`, `mountpoint=/srv/x`); prefix and suffix stay `Frag`s.
-- `append(other)` — splice a separately-built fragment.
-- `operator_script(&str)` — **the one escape hatch**: an entire shell command
-  the operator wrote in this project's own config (`healthcheck.command`).
-  Nothing is quoted. Never valid for MCP input, a discovered name, or a
-  compose label. `grep operator_script` enumerates every such site.
-
-**2. The caller never chooses the verb — only fills typed holes.**
-Destructiveness is a property of the *verb*, not the argument. `systemctl
-status` cannot destroy anything regardless of what is handed to it, so the
-operation is safe by construction and the argument only has to be stopped from
-escaping its position. Every remote operation is therefore a **fixed command
-shape** with typed holes:
-
-```rust
-RemoteCmd::new("systemctl")?
-    .push_literal(frag!("status")) // Frag — a caller CANNOT supply this
-    .push_literal(frag!("--"))     // ends option parsing
-    .arg(unit.as_str())?           // shell-quoted, operand position only
-```
-
-`push_literal`'s `Frag` type is what enforces this at compile time.
-Structure goes through `push_literal`; values go through `.arg()`. Never the
-reverse.
-
-**Elevation is declared, never improvised.** A `sudo` command exists only as
-an `ElevatedPattern` (`hlctrl_core::privileges`, declared with `elevated!`
-next to its use site and collected at link time): `PATTERN.cmd()` is the one
-way to build it, and `frag!` rejects `sudo` in a static fragment at compile
-time. The registry is what `hlctrl privileges` renders into sudoers/Nix grants
-and probes on each node, and the pinned id list in its tests makes a new
-privilege a reviewed diff. Prefer reusing a pattern, or not elevating at all,
-over adding one.
-
-There are **three** distinct escapes to close, and they are commonly
-conflated — closing one does nothing for the others:
-
-- **Shell metacharacters** (`.; rm -rf /`) — closed by quoting, i.e. `.arg()`.
-- **Flag injection** (a value like `--now` read as an option) — quoting does
-  nothing here. Emit `--` before caller-supplied operands, and reject values
-  with a leading `-`.
-- **The target program's own argument semantics** — `systemctl status 'foo*'`
-  glob-matches *inside systemctl*, long after the shell is finished; `docker`,
-  `zfs` and `find` each have their own such behaviours. Only per-operation
-  knowledge closes this, which is why operations belong in a catalogue with
-  their validation attached, never behind a generic "run any command" helper.
+- **Shell metacharacters** (`.; rm -rf /`) — closed by never involving a
+  shell: argv is passed as an array.
+- **Flag injection** (a value like `--now` read as an option) — an argument
+  after `end_of_options()` cannot be a flag, and a value with a leading `-` is
+  rejected where the program has no `--`.
+- **The target program's own argument semantics** — `zfs destroy 'pool/a*'`
+  or `systemctl status 'foo*'` glob-match *inside the program*, long after
+  argv is built; `docker`, `zfs` and `find` each have their own such
+  behaviours. Only per-operation knowledge closes this, which is why
+  operations belong in a catalogue with their validation attached, never
+  behind a generic "run any command" helper.
 
 **3. Where an enumeration exists, resolve as well as escape.**
 For mutating operations on objects the system can discover — datasets, pools,
 nodes, services, containers, snapshots — treat a caller-supplied name as a
 **lookup key** against a set this codebase enumerated itself, and send *our*
-value to the command, never theirs. A hostile string then fails to match and
+value to the helper, never theirs. A hostile string then fails to match and
 yields a clean not-found. `homelab_compose` already works this way:
 `operation` is a Rust enum and `service` is resolved via `discovery::which`
 against running containers. This is a strengthening on top of rule 2, not a
 replacement for it, and it does not generalize — plenty of legitimate
-operations (systemd unit status, arbitrary path stat) have no enumeration to
-resolve against, and rule 2 alone must carry them.
+operations (arbitrary path stat) have no enumeration to resolve against, and
+rule 2 alone must carry them.
 
 Also, at the MCP boundary specifically:
 
@@ -292,7 +267,8 @@ Also, at the MCP boundary specifically:
   is a parsed type or an error.
 - **Values used in path positions get canonicalize-and-contain checks**, not
   just character validation — the check applied to a filename must also be
-  applied to any value spliced into a path.
+  applied to any value spliced into a path. The helper resolves a path
+  beneath a policy root and operates on the resolved fd.
 - **Fail closed; never sanitize.** Reject a bad parameter. Do not strip
   characters and continue — that turns "was it rejected?" into "what did it
   become?"
@@ -302,6 +278,18 @@ Prefer making a dangerous thing *unrepresentable* over checking for it at
 runtime: no code path that can emit a recursive flag, a constructor that
 cannot be called without a guard, an API that offers no way to widen a
 deny-list. A check someone can forget to call is not a guard.
+
+**The raw SSH transport.** `SshRunner::run_remote`, `run_remote_streaming` and
+`run_remote_with_stdin` still exist, taking a `&RemoteCmd`
+(`hlctrl_core::remote_cmd`). Production code does not call them; node work goes
+through the helper. Their only callers are the VM integration tests
+(`hlctrl-core/tests/integration/connect_errors.rs`,
+`hlctrl-compose/tests/integration/smoke.rs`) and a unit test of the
+`FakeHelper` fake; every other mention is an `SshRunner` impl or test double.
+`RemoteCmd` shell-quotes every runtime value passed to `.arg()` / `.args()`,
+takes structure only as a `Frag` (`frag!("...")`, a `&'static str`, which fails
+the build if it names `sudo`), and rejects a runtime `sudo` in command
+position.
 
 ## Workflow
 
@@ -326,9 +314,9 @@ Gitea Actions CI (`.gitea/workflows/ci.yaml`) gates each PR with a single
   `Cargo.toml`/`Cargo.lock`, `docker/`, `integration/`, `rustfmt.toml`,
   `rust-toolchain.toml` or `.gitea/`, ignoring `*.md` files: a diff of
   documentation alone runs none of them.
-- **Image dry-run** — when the diff touches `.gitea/` or `docker/`, both images
-  are built locally (`.gitea/scripts/build-image.sh load`, the same script
-  dev.yaml pushes with) and each is smoke-tested with
+- **Image dry-run** — when the diff touches `.gitea/` or `docker/`, the image
+  is built locally (`.gitea/scripts/build-image.sh load`, the same script
+  dev.yaml pushes with) and it is smoke-tested with
   `.gitea/scripts/smoke-test-image.sh`. Nothing is pushed; the registry
   `:buildcache` is read only when `PACKAGE_REGISTRY_TOKEN` is available.
 - If the changed files cannot be determined, every gated step runs.
@@ -360,12 +348,15 @@ After a merge:
   Its `verify` job re-runs fmt/clippy/test on `master`, catching the semantic
   conflicts that non-strict merging permits; only `release-on-bump` waits for
   it, so the image jobs run in parallel. It also builds the
-  `hlctrl-mcp` and `hlctrl-deploy` images, smoke-tests each
+  `hlctrl-mcp` image, smoke-tests it
   (`.gitea/scripts/smoke-test-image.sh`), and only
-  then tags them `:sha-<full commit sha>` and `:<x.y.z>-dev.<n>`; `:dev`
+  then tags it `:sha-<full commit sha>` and `:<x.y.z>-dev.<n>`; `:dev`
   follows master's tip. It never touches `:latest` and publishes no crates. It
   also rebuilds the `ci-test` image and the VM base image when their sources
-  change, and publishes the release of a commit that bumped the version (see
+  change. Its `priv-binary` job builds the node helper `hlctrl-priv` for
+  `x86_64-unknown-linux-musl` (`.gitea/scripts/build-priv-binary.sh`), checks that it is
+  static, smoke-tests `--version` and `check-policy packaging/policy.example.toml`, and
+  uploads it as a build artifact; `release-on-bump` waits for it. It publishes the release of a commit that bumped the version (see
   Releasing).
 
 **Releasing.** The version lives once, in the root `Cargo.toml`
@@ -384,9 +375,9 @@ release; the tag is derived from the manifest, never typed:
    cargo release version patch --execute --no-confirm   # or minor / major / X.Y.Z
    ```
 
-   It sets the four version strings together — `[workspace.package] version`
+   It sets the five version strings together — `[workspace.package] version`
    and the `version` of each published internal crate in
-   `[workspace.dependencies]` (`hlctrl-core`, `hlctrl-compose`, `hlctrl-tui`) —
+   `[workspace.dependencies]` (`hlctrl-priv`, `hlctrl-core`, `hlctrl-compose`, `hlctrl-tui`) —
    and updates `Cargo.lock`. It does not commit, tag or publish. The pins exist
    because a published crate carries no `path`: `cargo package` refuses an
    internal dependency without a registry version requirement, and a
@@ -412,11 +403,17 @@ account in `RELEASE_SENDERS` (`stonefish`, `ci-bot`), is neither a draft
 nor a prerelease, the tag is `vX.Y.Z` equal to
 the `[workspace.package]` version at the tagged commit (a missing or non-semver
 version, or a crate not inheriting it, also fails), that commit is on `master`, and the
-tag is the highest stable `v*` tag. It then runs the full
-VM-backed integration suite at the tagged commit (fmt/clippy/tests are not re-run:
-the PR gate and dev.yaml's `verify` already ran them on that commit), resolves both images'
-`:sha-<commit>` digests (a release promotes dev.yaml's build, never builds), adds
-`:latest` and `:vX.Y.Z` to those digests, publishes the crates, fills an empty
+tag is the highest stable `v*` tag. Its VM-backed `integration-tests` job runs the
+VM suites at that commit, and `publish` (with `deploy` after it) waits for
+it to pass (fmt/clippy/tests are not re-run:
+the PR gate and dev.yaml's `verify` already ran them on that commit). It resolves the image's
+`:sha-<commit>` digest (a release promotes dev.yaml's build, never builds), adds
+`:latest` and `:vX.Y.Z` to that digest, publishes the crates, and (job
+`publish-priv-binary`, which also waits for `integration-tests`) rebuilds `hlctrl-priv` at the tagged
+commit and uploads `hlctrl-priv-x86_64-unknown-linux-musl` and its `.sha256` to the Gitea
+generic package registry (`.../api/packages/stonefish/generic/hlctrl-priv/<X.Y.Z>/`) with
+`PACKAGE_REGISTRY_TOKEN`; a version already published is kept, and its `.sha256` comes from
+the published binary (`.gitea/scripts/publish-priv-binary.sh`). It fills an empty
 release body with the commit subjects since the previous release, and redeploys
 through Watchtower. Release and deploy configuration (repository
 variables/secrets):

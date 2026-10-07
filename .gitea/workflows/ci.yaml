@@ -191,12 +191,12 @@ jobs:
       # Compile ALL test targets across the workspace — unit tests, integration
       # test harnesses, and any other test binaries — without executing them.
       # `--all-targets --no-run` catches type errors and import failures in
-      # integration suites (hlctrl-deploy, hlctrl-mcp, hlctrl-cli) even though the
+      # integration suites (hlctrl-mcp, hlctrl-cli) even though the
       # actual VM-backed tests are #[ignore]'d and never run here.
       #
       # NOTE: Integration tests are NOT run in PR CI — they are all #[ignore]'d
       # and require a live VM (QEMU + SSH + Docker). The full VM-backed
-      # integration suite (five suites: deploy, mcp, compose, core, cli) runs only when a release is published
+      # integration suite (the VM suites other than the archived deploy one) runs only when a release is published
       # (release.yaml) on the charlie-backed runner.  This step only guarantees
       # the test binaries compile cleanly.
       - name: Compile all test targets (no VM — compile only)
@@ -205,7 +205,7 @@ jobs:
           cargo test --workspace --all-targets --no-run
 
       # Image dry-run: the same build (build-image.sh) and smoke test
-      # (smoke-test-image.sh) dev.yaml runs on master, against both images, with
+      # (smoke-test-image.sh) dev.yaml runs on master, against the image, with
       # nothing pushed. The registry :buildcache is read-only here, and only when
       # PACKAGE_REGISTRY_TOKEN is available; without it the build runs uncached.
       - name: Set up builder
@@ -232,8 +232,7 @@ jobs:
           set -euo pipefail
           short_sha=$(git rev-parse --short=7 HEAD)
           for spec in \
-            "mcp git.example.org/stonefish/hlctrl-mcp docker/mcp/Dockerfile HLCTRL_MCP_GIT_SHA" \
-            "deploy git.example.org/stonefish/hlctrl-deploy docker/deploy/Dockerfile HLCTRL_DEPLOY_GIT_SHA"; do
+            "mcp git.example.org/stonefish/hlctrl-mcp docker/mcp/Dockerfile HLCTRL_MCP_GIT_SHA"; do
             read -r kind image dockerfile sha_arg <<<"${spec}"
             .gitea/scripts/build-image.sh load "${image}" "${dockerfile}" "${sha_arg}" "${short_sha}" "pr-${short_sha}"
             .gitea/scripts/smoke-test-image.sh "${kind}" "${image}:pr-${short_sha}" "${short_sha}"
@@ -247,8 +246,7 @@ jobs:
           mapfile -t stale < <(docker ps -aq --filter "name=hlctrl-smoke-.*-${GITHUB_RUN_ID}-")
           if [ "${#stale[@]}" -gt 0 ]; then docker rm -f "${stale[@]}" || true; fi
           docker image rm -f \
-            "git.example.org/stonefish/hlctrl-mcp:pr-$(git rev-parse --short=7 HEAD)" \
-            "git.example.org/stonefish/hlctrl-deploy:pr-$(git rev-parse --short=7 HEAD)" 2>/dev/null || true
+            "git.example.org/stonefish/hlctrl-mcp:pr-$(git rev-parse --short=7 HEAD)" 2>/dev/null || true
 
   auto-merge:
     # Named auto-merge (not merge) to dodge a Gitea per-PR "skipped" state cache

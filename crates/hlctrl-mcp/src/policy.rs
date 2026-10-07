@@ -50,12 +50,17 @@
 //!
 //! - `compose.{up,down,start,stop,restart}` — `homelab_compose` with that
 //!   `operation`.
-//! - `file.{list,read,edit,write,attrs}` — the
-//!   `homelab_file_*` tools.
+//! - `file.{list,read,edit,write,attrs,remove,rename}` and `dir.remove` — the
+//!   `homelab_file_*` and `homelab_dir_remove` tools.
 //! - `secret.{list,set}` — the `homelab_secret_*` tools.
 //! - `dataset.destroy` — `homelab_dataset_destroy`; `nfs.expire` — the same
 //!   call when `expire_nfs_clients` is non-empty. Neither has a project, so
 //!   only the global `ops` overrides apply.
+//! - `dataset.{create,set,inherit,share,rollback}` — the `homelab_dataset_*`
+//!   tools of those names; `snapshot.destroy` — `homelab_snapshot_destroy`;
+//!   `docker.image_prune` — `homelab_docker_image_prune`. None has a project.
+//!   (The read tools `docker.image_ls`, `docker.df` and `lock.status` are
+//!   untracked and fall back to the global default.)
 //! - `changelog.add` — `homelab_changelog_add`. (`changelog.list`/`.show` are
 //!   read-only and untracked here; they fall back to the global default,
 //!   which matches their current unauthenticated behaviour.)
@@ -99,6 +104,9 @@
 //! | `secret.set`     | `false`           |
 //! | `dataset.destroy` | `false`          |
 //! | `nfs.expire`     | `false`           |
+//! | `file.remove`, `dir.remove`, `file.rename` | `false` |
+//! | `dataset.create`, `.set`, `.inherit`, `.share`, `.rollback` | `false` |
+//! | `snapshot.destroy`, `docker.image_prune` | `false` |
 //! | *(everything else)* | `false`        |
 //!
 //! `changelog.add`'s `require_reason` is `false` here because its `reason`
@@ -217,6 +225,16 @@ const BUILTIN_OPS: &[(&str, bool)] = &[
     ("secret.set", false),
     ("dataset.destroy", false),
     ("nfs.expire", false),
+    ("file.remove", false),
+    ("dir.remove", false),
+    ("file.rename", false),
+    ("dataset.create", false),
+    ("dataset.set", false),
+    ("dataset.inherit", false),
+    ("dataset.share", false),
+    ("dataset.rollback", false),
+    ("snapshot.destroy", false),
+    ("docker.image_prune", false),
 ];
 
 fn builtin_ops() -> HashMap<String, OpOverride> {

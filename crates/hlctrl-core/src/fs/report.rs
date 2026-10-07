@@ -155,8 +155,8 @@ pub struct BtrfsFilesystemReport {
     pub device_size_total: Option<u64>,
 }
 
-/// Whole-filesystem usage plus direct-child subvolumes for the one mount
-/// this module knows about (`NodeEntry::docker_root`).
+/// Whole-filesystem usage plus every subvolume below the one mount this
+/// module knows about (`NodeEntry::docker_root`), at any depth.
 #[derive(Debug, Clone, Serialize)]
 pub struct BtrfsMountReport {
     pub mount: String,
@@ -164,11 +164,11 @@ pub struct BtrfsMountReport {
     pub used: Option<u64>,
     pub free_estimated: Option<u64>,
     pub subvolumes: Vec<BtrfsSubvolumeReport>,
-    /// How many direct-child subvolumes the path guard hid from this list.
+    /// How many subvolumes the node policy hid from this list.
     pub hidden_subvolumes: usize,
 }
 
-/// One `btrfs subvolume list -o <mount>` direct child.
+/// One subvolume below the mount, its `path` relative to the mount.
 ///
 /// `used`/`avail` are always `None` — btrfs cannot report per-subvolume
 /// space without qgroups, which this project never auto-enables (see
@@ -317,11 +317,13 @@ async fn btrfs_report(
 ///
 /// - `node`: limit to a single node by name; an unknown or disabled name is
 ///   [`HlError::UnknownNode`], matching `discovery::status`/`which`.
-/// - `depth`: passed straight through to `zfs list -d <depth>`; btrfs has no
-///   depth-limited enumeration (`list_subvolumes` is direct-children-only),
-///   so it is unused on that path.
+/// - `depth`: the `zfs.list` depth (`-d <depth>`; past the helper's 16 the
+///   whole tree is listed); btrfs has no depth-limited enumeration
+///   (`list_subvolumes` lists every subvolume below the mount), so it is
+///   unused on that path.
 ///
-/// Per-node SSH/command failures are captured as [`NodeVolumesResult::Error`]
+/// Per-node failures — a node that cannot be reached, a policy that cannot be
+/// read, a helper op that fails — are captured as [`NodeVolumesResult::Error`]
 /// entries and do not fail the overall call; only an empty *candidate* set
 /// (no enabled node — or the single `--node` target — has a supported
 /// filesystem) is an `Err`.
@@ -351,6 +353,7 @@ pub async fn build_storage_report(
 
     if targets.is_empty() {
         return Err(HlError::NotFound {
+            data: Default::default(),
             message: "no enabled nodes with a supported filesystem backend (zfs/btrfs) found \
                       in inventory"
                 .to_string(),
@@ -367,24 +370,27 @@ pub async fn build_storage_report(
             let user = user.clone();
             let docker_root = entry.docker_root.clone();
             let name = name.to_string();
-            // The node's own `fs_rules:` entries. Reads are broad by default,
-            // so what this carries into the report is the node's block list —
-            // a blocked subtree is hidden from the listing and counted, not
-            // errored. A malformed entry is surfaced as the node's error
-            // rather than dropped, which would fail open for exactly the
-            // entries whose whole purpose is to hide something.
-            let guard = entry.path_guard();
+            // The guard of the node's own policy, as its helper reports it.
+            // Reads are broad by default, so what this carries into the
+            // report is the node's block list — a blocked subtree is hidden
+            // from the listing and counted, not errored. A policy that cannot
+            // be read or does not validate is surfaced as the node's error
+            // rather than read as "nothing blocked", which would fail open for
+            // exactly the entries whose whole purpose is to hide something.
             async move {
+                let guard = runner
+                    .priv_client(&host, &user)
+                    .policy()
+                    .await
+                    .map(|p| p.guard().clone());
                 let result = match (guard, backend) {
                     (Err(e), _) => Err(e),
                     (Ok(guard), Backend::Zfs) => {
-                        let mgr =
-                            ZfsManager::new(runner, host, user, Vec::new(), None).with_guard(guard);
+                        let mgr = ZfsManager::new(runner, host, user).with_guard(guard);
                         zfs_report(&mgr, depth).await
                     }
                     (Ok(guard), Backend::Btrfs) => {
-                        let mgr = BtrfsManager::new(runner, host, user, Vec::new(), None)
-                            .with_guard(guard);
+                        let mgr = BtrfsManager::new(runner, host, user).with_guard(guard);
                         btrfs_report(&mgr, docker_root.as_deref()).await
                     }
                 };
@@ -418,16 +424,125 @@ pub async fn build_storage_report(
 mod tests {
     use std::sync::Arc;
 
-    use super::*;
-    use crate::error::SshError;
-    use crate::ssh::{MockSshRunner, SshOutput};
+    use hlctrl_priv::policy::schema::FsSection;
+    use hlctrl_priv::proto::btrfs_ops::{
+        BtrfsDevice, BtrfsFilesystem, BtrfsFilesystems, BtrfsSubvolume, BtrfsSubvolumes,
+        BtrfsSubvolumesResult, BtrfsUsage, BtrfsUsageResult,
+    };
+    use hlctrl_priv::proto::method::Method;
+    use hlctrl_priv::proto::zfs_ops::{
+        DatasetRow, Pool, PoolsResult, ZfsList, ZfsListResult, ZfsPools,
+    };
 
-    fn ok(stdout: &str) -> std::result::Result<SshOutput, SshError> {
-        Ok(SshOutput::ok(stdout))
+    use super::*;
+    use crate::fs::testing::Hosts;
+    use crate::priv_client::testing::{FakeHelper, policy};
+
+    /// A helper whose node policy blocks `blocked` datasets, serving `pools`
+    /// (all named) and `datasets` (each `(name, mountpoint)`) for every pool.
+    fn helper(blocked: &[&str], pools: &[&str], datasets: &[(&str, &str)]) -> FakeHelper {
+        let h = FakeHelper::new();
+        h.with_policy(policy(
+            &[("docker", "/tank/docker", true)],
+            FsSection {
+                block_datasets: blocked.iter().map(ToString::to_string).collect(),
+                ..Default::default()
+            },
+        ));
+        let pools: Vec<Pool> = pools
+            .iter()
+            .map(|name| Pool {
+                name: name.to_string(),
+                size: 4000787030016,
+                alloc: 1000196757504,
+                free: 3000590272512,
+                capacity: 25,
+                health: "ONLINE".into(),
+                fragmentation: Some(3),
+            })
+            .collect();
+        h.on::<ZfsPools, _>(move |_| {
+            Ok(PoolsResult {
+                pools: pools.clone(),
+                hidden: 0,
+            })
+        });
+        let rows: Vec<DatasetRow> = datasets
+            .iter()
+            .map(|(name, mp)| DatasetRow {
+                name: name.to_string(),
+                used: Some(1073741824),
+                avail: Some(500000000),
+                refer: Some(900000000),
+                usedsnap: Some(50000),
+                mountpoint: Some(mp.to_string()),
+                mounted: Some(true),
+                ..DatasetRow::default()
+            })
+            .collect();
+        h.on::<ZfsList, _>(move |_| {
+            Ok(ZfsListResult {
+                rows: rows.clone(),
+                hidden: 0,
+            })
+        });
+        h
     }
 
-    fn fail_connection(node: &str) -> std::result::Result<SshOutput, SshError> {
-        Err(SshError::connection(node, "connection refused"))
+    /// A filesystem `mypool` with `FS bytes used 5368709120`, declaring
+    /// `total_devices` and listing a 10 GiB device per entry of `devids`.
+    fn filesystem(total_devices: Option<u64>, devids: &[u64]) -> BtrfsFilesystem {
+        BtrfsFilesystem {
+            label: Some("mypool".into()),
+            uuid: "1a2b3c4d-5678-90ab-cdef-1234567890ab".into(),
+            total_devices,
+            bytes_used: Some(5368709120),
+            devices: devids
+                .iter()
+                .map(|&devid| BtrfsDevice {
+                    devid,
+                    size: 10737418240,
+                    used: 6442450944,
+                    path: format!("/dev/sd{devid}"),
+                    missing: false,
+                })
+                .collect(),
+        }
+    }
+
+    /// A btrfs node's helper: its node policy roots `/mnt` (so a
+    /// `docker_root` of `/mnt/data` lies beneath a root), `btrfs.filesystems`
+    /// answers `filesystems`, and the mount holds `subvolumes` (paths
+    /// relative to it).
+    fn btrfs_helper(filesystems: Vec<BtrfsFilesystem>, subvolumes: &[&str]) -> FakeHelper {
+        let h = FakeHelper::new();
+        h.with_policy(policy(&[("mnt", "/mnt", false)], FsSection::default()));
+        h.on::<BtrfsFilesystems, _>(move |_| Ok(filesystems.clone()));
+        h.on::<BtrfsUsage, _>(|_| {
+            Ok(BtrfsUsageResult {
+                device_size: Some(10737418240),
+                used: Some(5368709120),
+                free_estimated: Some(4294967296),
+            })
+        });
+        let subvolumes: Vec<BtrfsSubvolume> = subvolumes
+            .iter()
+            .zip(258..)
+            .map(|(path, id)| BtrfsSubvolume {
+                id,
+                generation: 42,
+                top_level: 5,
+                rel_path: path.to_string(),
+            })
+            .collect();
+        h.on::<BtrfsSubvolumes, _>(move |_| {
+            Ok(BtrfsSubvolumesResult {
+                subvolumes: subvolumes.clone(),
+                hidden: 0,
+                unreadable: 0,
+            })
+        });
+        h
     }
 
     fn test_cfg() -> Config {
@@ -445,7 +560,6 @@ mod tests {
             filesystem: Some("zfs".to_string()),
             roles: vec![],
             enabled: true,
-            fs_rules: Default::default(),
         }
     }
 
@@ -460,7 +574,6 @@ mod tests {
             filesystem: Some("btrfs".to_string()),
             roles: vec![],
             enabled: true,
-            fs_rules: Default::default(),
         }
     }
 
@@ -475,7 +588,6 @@ mod tests {
             filesystem: None,
             roles: vec![],
             enabled: true,
-            fs_rules: Default::default(),
         }
     }
 
@@ -495,13 +607,6 @@ mod tests {
                 yaml.push_str(&format!("    filesystem: {fs}\n"));
             }
             yaml.push_str(&format!("    enabled: {}\n", entry.enabled));
-            if !entry.fs_rules.is_empty() {
-                yaml.push_str("    fs_rules:\n");
-                yaml.push_str(&format!(
-                    "      block_datasets: [{}]\n",
-                    entry.fs_rules.block_datasets.join(", ")
-                ));
-            }
         }
         Inventory::from_str(&yaml).expect("test inventory must parse")
     }
@@ -539,11 +644,11 @@ mod tests {
     async fn non_capable_node_makes_zero_ssh_calls() {
         let inv = inv_with(vec![("nodeA", unsupported_node("hosta"))]);
         let cfg = test_cfg();
-        let runner = Arc::new(MockSshRunner::new(vec![]));
+        let h = helper(&[], &[], &[]);
 
-        let result = build_storage_report(runner.clone(), &inv, &cfg, None, 1).await;
+        let result = build_storage_report(Arc::new(h.clone()), &inv, &cfg, None, 1).await;
         assert!(result.is_err(), "all-non-capable inventory must error");
-        assert!(runner.recorded_calls().is_empty());
+        assert!(h.logged().is_empty(), "the helper was never asked");
     }
 
     #[tokio::test]
@@ -553,7 +658,7 @@ mod tests {
             ("nodeB", unsupported_node("hostb")),
         ]);
         let cfg = test_cfg();
-        let runner = Arc::new(MockSshRunner::new(vec![]));
+        let runner = Arc::new(FakeHelper::new());
 
         let err = build_storage_report(runner, &inv, &cfg, None, 1)
             .await
@@ -569,35 +674,36 @@ mod tests {
             ("nodeB", unsupported_node("hostb")),
         ]);
         let cfg = test_cfg();
-        let runner = Arc::new(MockSshRunner::new(vec![ok("")]));
+        let h = helper(&[], &[], &[]);
 
-        let report = build_storage_report(runner.clone(), &inv, &cfg, None, 1)
+        let report = build_storage_report(Arc::new(h.clone()), &inv, &cfg, None, 1)
             .await
             .expect("must succeed: one capable node");
         assert_eq!(report.volumes.len(), 1);
         assert_eq!(report.volumes[0].node, "nodeA");
-        // Exactly one SSH call: `zpool list` for nodeA. nodeB never touched.
-        assert_eq!(runner.recorded_calls().len(), 1);
-        assert_eq!(runner.recorded_calls()[0].0, "hosta");
+        // Exactly one op: `zfs.pools` on nodeA. nodeB never touched.
+        assert_eq!(h.methods(), vec![Method::ZfsPools]);
+        assert!(h.logged().iter().all(|c| c.host == "hosta"));
     }
 
-    /// A node's `fs_rules:` block list reaches the report: reads are broad by
+    /// A node policy's block list reaches the report: reads are broad by
     /// default, so a block entry is the only thing that narrows an
-    /// enumeration, and the report must honour it rather than listing a
-    /// dataset the operator has put out of reach.
+    /// enumeration, and the report must honour it — and count it — rather
+    /// than listing a dataset the operator has put out of reach.
     #[tokio::test]
     async fn a_node_block_entry_hides_a_dataset_from_the_report() {
-        let mut node = zfs_node("hosta");
-        node.fs_rules.block_datasets = vec!["tank/secret".to_string()];
-        let inv = inv_with(vec![("nodeA", node)]);
+        let inv = inv_with(vec![("nodeA", zfs_node("hosta"))]);
         let cfg = test_cfg();
+        let h = helper(
+            &["tank/secret"],
+            &["tank"],
+            &[
+                ("tank/docker", "/tank/docker"),
+                ("tank/secret", "/tank/secret"),
+            ],
+        );
 
-        let zpool_line = "tank\t4000787030016\t1000196757504\t3000590272512\t25\tONLINE\t3\n";
-        let datasets = "tank/docker\t1\t1\t1\t1\t/tank/docker\tyes\n\
-                        tank/secret\t1\t1\t1\t1\t/tank/secret\tyes\n";
-        let runner = Arc::new(MockSshRunner::new(vec![ok(zpool_line), ok(datasets)]));
-
-        let report = build_storage_report(runner, &inv, &cfg, None, 1)
+        let report = build_storage_report(Arc::new(h), &inv, &cfg, None, 1)
             .await
             .expect("must succeed");
         let rendered = serde_json::to_string(&report).expect("must serialise");
@@ -606,6 +712,10 @@ mod tests {
             !rendered.contains("tank/secret"),
             "a blocked dataset must not appear: {rendered}"
         );
+        match &report.volumes[0].result {
+            NodeVolumesResult::Zfs { pools, .. } => assert_eq!(pools[0].hidden_datasets, 1),
+            other => panic!("expected Zfs result, got {other:?}"),
+        }
     }
 
     // ---- mixed ZFS/btrfs rendering ----
@@ -618,39 +728,13 @@ mod tests {
         ]);
         let cfg = test_cfg();
 
-        // charlie (zfs): 1 pool, then list_datasets for that pool.
-        let zpool_line = "tank\t4000787030016\t1000196757504\t3000590272512\t25\tONLINE\t3\n";
-        let dataset_line = "tank/docker\t1073741824\t500000000\t900000000\t50000\t\
-                             /tank/docker\tyes\n";
+        // charlie (zfs): 1 pool, then zfs.list for that pool.
+        let h = helper(&[], &["tank"], &[("tank/docker", "/tank/docker")]);
 
-        // desk (btrfs): filesystem_show, then filesystem_usage +
-        // list_subvolumes for the configured docker_root.
-        let fs_show = "\
-Label: 'mypool'  uuid: 1a2b3c4d-5678-90ab-cdef-1234567890ab
-\tTotal devices 1 FS bytes used 5368709120
-\tdevid    1 size 10737418240 used 6442450944 path /dev/sda1
-";
-        let fs_usage = "\
-Overall:
-    Device size:\t\t\t  10737418240
-    Device allocated:\t\t\t   6442450944
-    Device unallocated:\t\t\t  4294967296
-    Device missing:\t\t\t\t\t   0
-    Used:\t\t\t\t\t5368709120
-    Free (estimated):\t\t\t 4294967296      (min: 4294967296)
-    Data ratio:\t\t\t\t\t  1.00
-    Metadata ratio:\t\t\t\t  2.00
-    Global reserve:\t\t\t  16777216      (used: 0)
-";
-        let subvol_list = "ID 258 gen 42 top level 5 path docker\n";
-
-        let runner = Arc::new(MockSshRunner::new(vec![
-            ok(zpool_line),
-            ok(dataset_line),
-            ok(fs_show),
-            ok(fs_usage),
-            ok(subvol_list),
-        ]));
+        // desk (btrfs): btrfs.filesystems, then btrfs.usage and
+        // btrfs.subvolumes for the configured docker_root.
+        let desk = btrfs_helper(vec![filesystem(Some(1), &[1])], &["docker"]);
+        let runner = Hosts::per_host(&h, &[("desk-host", &desk)], &[]);
 
         let report = build_storage_report(runner, &inv, &cfg, None, 1)
             .await
@@ -705,12 +789,9 @@ Overall:
     async fn btrfs_node_without_docker_root_skips_mount_report() {
         let inv = inv_with(vec![("desk", btrfs_node("desk-host", None))]);
         let cfg = test_cfg();
-        let fs_show = "Label: none  uuid: deadbeef-0000-1111-2222-333344445555\n\
-                       \tTotal devices 1 FS bytes used 1024\n\
-                       \tdevid    1 size 2048 used 1024 path /dev/sdc1\n";
-        let runner = Arc::new(MockSshRunner::new(vec![ok(fs_show)]));
+        let h = btrfs_helper(vec![filesystem(Some(1), &[1])], &[]);
 
-        let report = build_storage_report(runner.clone(), &inv, &cfg, None, 1)
+        let report = build_storage_report(Arc::new(h.clone()), &inv, &cfg, None, 1)
             .await
             .expect("must succeed");
         match &report.volumes[0].result {
@@ -720,29 +801,22 @@ Overall:
             }
             other => panic!("expected Btrfs result, got {other:?}"),
         }
-        // Only filesystem_show was called — no mount, no usage/subvolume calls.
-        assert_eq!(runner.recorded_calls().len(), 1);
+        // Only the filesystems were read — no usage or subvolume reads.
+        assert_eq!(h.methods(), vec![Method::BtrfsFilesystems]);
     }
 
-    /// F1: `device_size_total` used to be a bare sum over a device list the
-    /// parser silently shortens, so a filesystem whose `devid` rows are all
-    /// unreadable reported 5 GiB used on 0 bytes of devices — a fabricated
-    /// fact, on the MCP wire. It must serialise `null`, not `0`.
+    /// `device_size_total` must not be a bare sum over a device list shorter
+    /// than the filesystem declares: that reports 5 GiB used on 0 bytes of
+    /// devices — a fabricated fact, on the MCP wire. It must serialise
+    /// `null`, not `0`.
     #[tokio::test]
-    async fn btrfs_unreadable_devid_rows_make_device_size_total_null_not_zero() {
+    async fn btrfs_an_incomplete_device_list_makes_device_size_total_null_not_zero() {
         let inv = inv_with(vec![("desk", btrfs_node("desk-host", None))]);
         let cfg = test_cfg();
-        // `Total devices 2` and a real `FS bytes used`, with both device rows
-        // in a shape this parser does not model.
-        let fs_show = "\
-Label: 'mypool'  uuid: 1a2b3c4d-5678-90ab-cdef-1234567890ab
-\tTotal devices 2 FS bytes used 5368709120
-\tdevid    1 sz 10737418240 used 6442450944 dev /dev/sda1
-\tdevid    2 sz 10737418240 used 6442450944 dev /dev/sdb1
-";
-        let runner = Arc::new(MockSshRunner::new(vec![ok(fs_show)]));
+        // `Total devices 2` and a real `FS bytes used`, with no device rows.
+        let h = btrfs_helper(vec![filesystem(Some(2), &[])], &[]);
 
-        let report = build_storage_report(runner, &inv, &cfg, None, 1)
+        let report = build_storage_report(Arc::new(h), &inv, &cfg, None, 1)
             .await
             .expect("must succeed");
         match &report.volumes[0].result {
@@ -768,18 +842,12 @@ Label: 'mypool'  uuid: 1a2b3c4d-5678-90ab-cdef-1234567890ab
     /// The complementary case, so `null` above means something: a readable
     /// device list still reports its real total.
     #[tokio::test]
-    async fn btrfs_readable_devid_rows_report_the_real_device_size_total() {
+    async fn btrfs_a_complete_device_list_reports_the_real_device_size_total() {
         let inv = inv_with(vec![("desk", btrfs_node("desk-host", None))]);
         let cfg = test_cfg();
-        let fs_show = "\
-Label: 'mypool'  uuid: 1a2b3c4d-5678-90ab-cdef-1234567890ab
-\tTotal devices 2 FS bytes used 5368709120
-\tdevid    1 size 10737418240 used 6442450944 path /dev/sda1
-\tdevid    2 size 10737418240 used 6442450944 path /dev/sdb1
-";
-        let runner = Arc::new(MockSshRunner::new(vec![ok(fs_show)]));
+        let h = btrfs_helper(vec![filesystem(Some(2), &[1, 2])], &[]);
 
-        let report = build_storage_report(runner, &inv, &cfg, None, 1)
+        let report = build_storage_report(Arc::new(h), &inv, &cfg, None, 1)
             .await
             .expect("must succeed");
         match &report.volumes[0].result {
@@ -799,15 +867,11 @@ Label: 'mypool'  uuid: 1a2b3c4d-5678-90ab-cdef-1234567890ab
             ("bad", zfs_node("bad-host")),
         ]);
         let cfg = test_cfg();
-        let zpool_line = "tank\t100\t50\t50\t50\tONLINE\t3\n";
 
-        // "good" succeeds (list_pools then list_datasets, both empty pools
-        // in this case to keep it to two calls); "bad" fails at list_pools.
-        let runner = Arc::new(MockSshRunner::new(vec![
-            ok(zpool_line),
-            ok(""),
-            fail_connection("bad-host"),
-        ]));
+        // "good" answers (a pool with no datasets); "bad" is down, so even
+        // its policy cannot be read.
+        let h = helper(&[], &["tank"], &[]);
+        let runner = Hosts::with_down(&h, &["bad-host"]);
 
         let report = build_storage_report(runner, &inv, &cfg, None, 1)
             .await
@@ -836,7 +900,7 @@ Label: 'mypool'  uuid: 1a2b3c4d-5678-90ab-cdef-1234567890ab
     async fn unknown_node_flag_is_unknown_node_error() {
         let inv = inv_with(vec![("nodeA", zfs_node("hosta"))]);
         let cfg = test_cfg();
-        let runner = Arc::new(MockSshRunner::new(vec![]));
+        let runner = Arc::new(FakeHelper::new());
 
         let err = build_storage_report(runner, &inv, &cfg, Some("nope"), 1)
             .await
@@ -848,7 +912,7 @@ Label: 'mypool'  uuid: 1a2b3c4d-5678-90ab-cdef-1234567890ab
     async fn single_non_capable_node_flag_is_not_found() {
         let inv = inv_with(vec![("nodeA", unsupported_node("hosta"))]);
         let cfg = test_cfg();
-        let runner = Arc::new(MockSshRunner::new(vec![]));
+        let runner = Arc::new(FakeHelper::new());
 
         let err = build_storage_report(runner, &inv, &cfg, Some("nodeA"), 1)
             .await

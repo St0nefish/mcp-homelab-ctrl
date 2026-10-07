@@ -1,5 +1,6 @@
-//! Dataset destroy: a read-only preflight, and a destroy that re-runs it and
-//! acts only when nothing it found is left unresolved.
+//! Dataset destroy: a read-only preflight, and a destroy that re-runs it
+//! under one lock session and acts only when nothing it found is left
+//! unresolved.
 //!
 //! `zfs destroy -r` on a busy dataset does not fail cleanly. It works through
 //! the hierarchy, destroying snapshots as it goes, and fails "dataset is busy"
@@ -8,88 +9,101 @@
 //! happen after anything is irreversibly gone is one this code cannot see
 //! coming (see *Limits*), and that one says so.
 //!
+//! Every read and every step is a node-helper op (§11.6, §11.8 and §11.11 of
+//! `docs/decisions/node-privileged-helper.md`); nothing here builds a command
+//! or parses a tool's output.
+//!
 //! # Preflight ([`ZfsManager::dataset_destroy_preflight`])
 //!
-//! Read-only. It reports, for the dataset and every descendant `-r` would
-//! destroy:
+//! Read-only, and taken without a lock. It reports, for the dataset and every
+//! descendant `-r` would destroy:
 //!
-//! - the datasets themselves, each evaluated by the path guard for
-//!   [`Operation::Destroy`] — a denied descendant, or one the guard hides
-//!   entirely, is a [`Blocker::GuardDenied`]: the set `-r` destroys is the
-//!   node's, not the guard-filtered one, so a hidden child must refuse the
-//!   destroy rather than silently shrink it. A name the guard hides appears
-//!   nowhere else in the report either: a mount, a dry-run row, a clone or an
-//!   origin that would name one is left out or shown as hidden;
+//! - the datasets themselves (`zfs.list`, `hierarchy` view), each evaluated by
+//!   the path guard for [`Operation::Destroy`] — a denied descendant, or one
+//!   the node's policy hides entirely, is a [`Blocker::GuardDenied`]: the set
+//!   `-r` destroys is the node's, not the policy-filtered one, so a hidden
+//!   child must refuse the destroy rather than silently shrink it. A hidden
+//!   name appears nowhere else in the report either: a mount, a dry-run row, a
+//!   clone or an origin that would name one is left out or shown as hidden;
 //! - a pool's root dataset ([`Blocker::PoolRoot`]): `zfs destroy -r <pool>`
 //!   destroys everything under the root and leaves the root itself;
 //! - a mounted filesystem with `mountpoint=legacy` ([`Blocker::LegacyMount`]):
 //!   `zfs unmount` refuses it;
-//! - every snapshot, its user holds ([`Blocker::Hold`]) and its clones — a
-//!   clone outside the hierarchy is a [`Blocker::Clone`] (`-R` is never
-//!   emitted);
-//! - the `zfs destroy -r -nv` dry run ([`Blocker::DryRunFailed`] if it fails);
-//! - the host's mounts of the hierarchy, and those that are not a dataset's
-//!   own ([`Blocker::HostMount`]: a bind mount, a mounted snapshot — `zfs
-//!   unmount` removes one mount of a dataset and leaves the rest);
-//! - NFSv4 clients holding state on those devices
-//!   ([`Blocker::NfsDelegationHolder`]), each with everything else it holds
+//! - every snapshot (`zfs.snapshots`), its user holds (`zfs.holds`,
+//!   [`Blocker::Hold`]) and its clones — a clone outside the hierarchy, or one
+//!   the policy hides, is a [`Blocker::Clone`] (`-R` is never emitted);
+//! - the dry run (`zfs.destroy` with `dry_run`; [`Blocker::DryRunFailed`] if
+//!   the helper refuses it);
+//! - the host's mounts of the hierarchy (`proc.mounts`), and those that are
+//!   not a dataset's own ([`Blocker::HostMount`]: a bind mount, a mounted
+//!   snapshot — `zfs unmount` removes one mount of a dataset and leaves the
+//!   rest);
+//! - NFSv4 clients holding state on those devices (`nfsd.clients`,
+//!   [`Blocker::NfsDelegationHolder`]), each with everything else it holds
 //!   and nfsd's boot-unique `clientid` for it ([`crate::fs::nfsd`]);
 //! - a device with NFS state whose every mount has another mount stacked over
-//!   it ([`Blocker::MountCovered`]): nfsd's `unlock_filesystem` takes a path,
-//!   and the kernel resolves it to whatever is mounted on top;
+//!   it ([`Blocker::MountCovered`]): nfsd's unlock takes a path, and the
+//!   kernel resolves it to whatever is mounted on top;
 //! - mount namespaces and containers holding the dataset
-//!   ([`Blocker::ContainerHolder`], [`Blocker::NamespaceHolder`];
-//!   [`crate::fs::holders`]).
+//!   (`proc.mount_holders`; [`Blocker::ContainerHolder`],
+//!   [`Blocker::NamespaceHolder`]; [`crate::fs::holders`]).
 //!
 //! # Destroy ([`ZfsManager::destroy_dataset`])
 //!
 //! 1. The guard is asked for [`Operation::Destroy`] on the dataset before
-//!    anything runs: a denial costs zero commands, and so does a pool root
+//!    anything runs: a denial costs zero calls, and so does a pool root
 //!    ([`DestroyError::PoolRoot`]).
-//! 2. A **fresh** preflight. Every remediation the caller asks for must name
-//!    something that preflight found — a hold (`snapshot`, `tag`) or an NFS
-//!    client id — or the request is refused as stale. Every blocker must be
-//!    covered by a requested remediation ([`DestroyPreflight::unresolved`]),
-//!    or the destroy is refused and the unresolved blockers are returned. NFS
-//!    holders count as covered **provisionally** by `unshare_nfs` alone: the
-//!    run finds out in step 4 whether the unshare and the unlock were enough.
-//! 3. Every command the run will issue is built — and every guard evaluation
-//!    made — before the first one runs. The values in them are the preflight's
-//!    own (an enumerated hold, a listed dataset), never the request's.
-//! 4. `zfs unshare` the NFS-shared datasets if asked. A dataset an earlier
-//!    unshare already withdrew is not an error — recognised only by `zfs`
-//!    exiting 1 with exactly the one line `cannot unshare '<dataset>': not
-//!    currently shared`. Then, when the caller asked for any NFS remediation
-//!    and the preflight found NFS state: write one mount point of each
-//!    filesystem carrying state — one that no other mount covers — to nfsd's
-//!    `unlock_filesystem`, which releases the state on that filesystem only (a
-//!    node whose nfsd has no such file skips this, recorded as
-//!    [`CompletedStep::NfsUnlockUnavailable`]), and re-scan nfsd. A named
-//!    client whose id now belongs to a different client (another `clientid`,
-//!    name or address than the preflight saw) refuses the run as stale. Any
-//!    client still holding state that the caller did not name in
-//!    [`DestroyOptions::expire_nfs_clients`] stops the run with
-//!    [`DestroyError::NfsStillHeld`], before anything is expired or unmounted.
-//!    Otherwise expire the named clients that still hold state (`expire` to
-//!    their `ctl`, which drops all of a client's state; a client whose record
-//!    vanished before the write counts as expired) and re-scan again. Refuse
-//!    to go on if any client still holds state on the dataset.
-//! 5. `zfs unmount` every mounted filesystem of the hierarchy, each named on
+//! 2. The lock set (§9.3) is the helper's own: `zfs.destroy_keys` returns,
+//!    without a lock, exactly the keys a real `zfs.destroy` of the dataset
+//!    will require its session to hold — EX on the dataset and every
+//!    descendant, SH on every ancestor, EX on every project on the tree
+//!    ([`lock_keys`]). A projects root on the tree that the helper cannot
+//!    list is its `conflict` (`projects_unknown`), and nothing is locked.
+//!    One `lock.session` takes the keys; every later read and step runs
+//!    inside it, so no other helper operation on the tree or its projects
+//!    interleaves with the run.
+//! 3. A **fresh** preflight, inside the session. A dataset it lists that the
+//!    session does not hold — one created since step 2 — refuses the run as
+//!    stale. Every remediation the caller asks for must name something that
+//!    preflight found — a hold (`snapshot`, `tag`) or an NFS client id — or
+//!    the request is refused as stale. Every blocker must be covered by a
+//!    requested remediation ([`DestroyPreflight::unresolved`]), or the destroy
+//!    is refused and the unresolved blockers are returned. NFS holders count as
+//!    covered **provisionally** by `unshare_nfs` alone: the run finds out in
+//!    step 4 whether the unshare and the unlock were enough.
+//! 4. `zfs.unshare` the NFS-shared datasets if asked (the helper takes a
+//!    dataset an earlier unshare already withdrew as done). Then, when the
+//!    caller asked for any NFS remediation and the preflight found NFS state:
+//!    `nfsd.unlock_filesystem` on the dataset, which releases the state on
+//!    every mounted filesystem of the hierarchy (a node whose nfsd cannot is
+//!    recorded as [`CompletedStep::NfsUnlockUnavailable`]), and re-read
+//!    nfsd's clients. A named client whose id now belongs to a different
+//!    client (another `clientid`, name or address than the preflight saw)
+//!    refuses the run as stale. Any client still holding state that the
+//!    caller did not name in [`DestroyOptions::expire_nfs_clients`] stops the
+//!    run with [`DestroyError::NfsStillHeld`], before anything is expired or
+//!    unmounted. Otherwise expire the named clients that still hold state
+//!    (`nfsd.expire_client`; a client gone before the expiry counts as
+//!    expired) and re-read again. Refuse to go on if any client still holds
+//!    state on the dataset.
+//! 5. `zfs.unmount` every mounted filesystem of the hierarchy, each named on
 //!    its own and **as its own step**, deepest mount point first (ties by
-//!    dataset name). One that an earlier command already took down is not an
-//!    error — recognised only by `zfs` exiting 1 with exactly the one line
-//!    `cannot unmount '<dataset or mount point>': not currently mounted`; any
-//!    other failure stops here with [`DestroyError::Unmount`]: nothing has
-//!    been destroyed.
-//! 6. Read what is mounted **again**: the host's mount table and the holder
-//!    scan. Anything of the hierarchy still mounted, in the host namespace or
+//!    dataset name). The helper takes one an earlier unmount already took
+//!    down as done; any other failure stops here with
+//!    [`DestroyError::Unmount`]: nothing has been destroyed.
+//! 6. Read what is mounted **again**: the host's mounts and the holders.
+//!    Anything of the hierarchy still mounted, in the host namespace or
 //!    another, stops the run with [`DestroyError::StillMounted`]: nothing has
 //!    been destroyed. This is what decides that the unmount worked — not the
 //!    preflight's guess about which mounts propagation would remove.
-//! 7. Release the named holds. They go last of the reversible steps, so every
-//!    abort before this leaves them in place.
-//! 8. `zfs destroy -r`. A failure here is [`DestroyError::Destroy`], whose
-//!    message says that snapshots may already be gone.
+//! 7. Release the named holds (`zfs.release`). They go last of the reversible
+//!    steps, so every abort before this leaves them in place.
+//! 8. `zfs.destroy`. The helper re-checks, before destroying anything, that
+//!    the session holds the tree's keys as computed now, that nothing of the
+//!    tree is held or mounted, and that the dry run names exactly the checked
+//!    tree; a refusal there is [`DestroyError::Refused`] and nothing was
+//!    destroyed. Any other failure is [`DestroyError::Destroy`], whose message
+//!    says that snapshots may already be gone.
 //! 9. Verify the dataset no longer exists.
 //!
 //! No pre-operation snapshot is taken: it would be destroyed with the dataset.
@@ -112,40 +126,51 @@
 //! - Open file descriptors and memory maps are not inspected. A host process
 //!   holding one is found by the unmount, after the requested remediations
 //!   have run.
-//! - The hierarchy is not listed again between the fresh preflight and `zfs
-//!   destroy -r`: a dataset or a hold created in that window is destroyed
-//!   without having been seen.
 //! - A mount namespace kept alive without any process in it — by an nsfs bind
 //!   mount, as `unshare --mount=<file>` and snapd's `/run/snapd/ns/*.mnt`
-//!   make — is not scanned ([`crate::fs::holders`] finds namespaces through
-//!   `/proc/<pid>`). If such a namespace holds its own copy of a dataset's
-//!   mount, the host's unmount succeeds, the re-check finds nothing, and `zfs
-//!   destroy -r` fails busy after it has destroyed snapshots.
+//!   make — is not seen ([`crate::fs::holders`]). If such a namespace holds
+//!   its own copy of a dataset's mount, the host's unmount succeeds, the
+//!   re-check finds nothing, and `zfs destroy -r` fails busy after it has
+//!   destroyed snapshots.
+//! - The lock set is read before the session is opened. A dataset or project
+//!   that appears on the tree in between is not locked: a dataset is caught
+//!   by step 3 (stale), and either is caught by the helper at step 8, which
+//!   recomputes the set and refuses a session that does not hold it
+//!   (`lock_violation`, `not_held`) — after the remediations, before
+//!   anything is destroyed.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 
 use serde::Serialize;
 
+use hlctrl_priv::proto::ErrorKind;
+use hlctrl_priv::proto::ops::{LockKey, LockKind, LockMode, NoParams, Op};
+use hlctrl_priv::proto::zfs_ops::{
+    Dataset, DatasetParams, DatasetType, ExpireClientParams, FsTypeFilter, HOLDS_MAX, ListDepth,
+    ListView, NfsdClients, NfsdExpireClient, NfsdUnlockFilesystem, ProcMountHolders, ProcMounts,
+    ProcMountsParams, SnapshotName, ZfsDepthN, ZfsDestroy, ZfsDestroyKeys, ZfsDestroyParams,
+    ZfsHolds, ZfsHoldsParams, ZfsList, ZfsListParams, ZfsRelease, ZfsReleaseParams, ZfsSnapshots,
+    ZfsSnapshotsParams, ZfsUnmount, ZfsUnshare,
+};
+
 use crate::error::{HlError, SshError, error_chain};
-use crate::frag;
 use crate::fs::error::FsError;
 use crate::fs::guard::{Operation, Outcome, Target};
-use crate::fs::holders::{self, HolderClass, HolderScan, MountHolder};
-use crate::fs::model::{Backend, DatasetId, SnapshotId};
-use crate::fs::mountinfo::{DevId, MountEntry, parse_mountinfo, source_within};
-use crate::fs::nfsd::{self, NfsClientHold, NfsClientId};
+use crate::fs::holders::{HolderClass, HolderScan, MountHolder};
+use crate::fs::model::DatasetId;
+use crate::fs::mountinfo::{DevId, source_within};
+use crate::fs::nfsd::{NfsClientHold, NfsClientId, NfsScan, holds_on};
 use crate::fs::path::DatasetName;
-use crate::fs::zfs::{ZFS_DESTROY_RECURSIVE, ZFS_RELEASE, ZFS_UNMOUNT, ZFS_UNSHARE, ZfsManager};
-use crate::remote_cmd::RemoteCmd;
-use crate::ssh::SshOutput;
-
-/// How many snapshots one `zfs holds` names.
-const HOLDS_BATCH: usize = 128;
+use crate::fs::zfs::ZfsManager;
+use crate::priv_client::{PrivClient, PrivSession};
 
 /// What a name the guard hides is shown as where a report would otherwise echo
 /// it (a clone's or an origin's name).
 const HIDDEN: &str = "(hidden by the guard)";
+
+/// How long `lock.session` waits for the destroy's keys.
+const LOCK_WAIT_MS: u32 = 10_000;
 
 // ---------------------------------------------------------------------------
 // Report types
@@ -163,7 +188,7 @@ pub struct SubtreeDataset {
     /// The `sharenfs` property as printed (`off`, `-`, or the share options).
     pub sharenfs: String,
     /// The snapshot this dataset was cloned from, if it is a clone. Shown as
-    /// hidden when the guard hides the dataset it lives in.
+    /// hidden when the policy hides the dataset it lives in.
     pub origin: Option<String>,
 }
 
@@ -173,8 +198,8 @@ pub struct SubtreeSnapshot {
     pub name: String,
     /// Number of user holds.
     pub userrefs: u64,
-    /// Datasets cloned from this snapshot. A clone the guard hides is shown as
-    /// hidden.
+    /// Datasets cloned from this snapshot. A clone the policy hides is shown
+    /// as hidden.
     pub clones: Vec<String>,
 }
 
@@ -185,7 +210,7 @@ pub struct HoldRef {
     pub tag: String,
 }
 
-/// One `zfs holds -H` row.
+/// One user hold on a snapshot of the hierarchy.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SnapshotHold {
     pub snapshot: String,
@@ -197,14 +222,14 @@ pub struct SnapshotHold {
 /// The `zfs destroy -r -nv` dry run.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct DryRun {
-    /// The dry run ran and exited 0.
+    /// The dry run ran and succeeded.
     pub ok: bool,
-    /// Every `would destroy <name>` row the guard lets the caller see, in
+    /// Every `would destroy <name>` row the policy lets the caller see, in
     /// order.
     pub would_destroy: Vec<String>,
     /// The `would reclaim <size>` row's value.
     pub would_reclaim: Option<String>,
-    /// Why it did not succeed: `zfs`'s own stderr, or why it was not run.
+    /// Why it did not succeed: the helper's refusal, or why it was not run.
     pub error: Option<String>,
 }
 
@@ -216,8 +241,8 @@ pub struct DatasetMount {
     pub dev: DevId,
     /// Another mount is stacked over this one — on the same mount point, or
     /// on a directory above it — so the path resolves to that mount, not to
-    /// this one. A path given to the kernel (nfsd's `unlock_filesystem`)
-    /// would act on what covers it.
+    /// this one. A path given to the kernel (nfsd's unlock) would act on what
+    /// covers it.
     pub covered: bool,
 }
 
@@ -235,7 +260,7 @@ pub struct NfsReport {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Blocker {
     /// The guard refuses to destroy a dataset in the hierarchy. `dataset` is
-    /// absent for datasets the guard hides from this caller entirely —
+    /// absent for datasets the policy hides from this caller entirely —
     /// `count` says how many, nothing says which.
     GuardDenied {
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -250,7 +275,8 @@ pub enum Blocker {
     /// A user hold on a snapshot in the hierarchy. Remediable with
     /// [`DestroyOptions::release_holds`].
     Hold { snapshot: String, tag: String },
-    /// A snapshot in the hierarchy has a clone outside it.
+    /// A snapshot in the hierarchy has a clone outside it, or one the policy
+    /// hides.
     Clone { snapshot: String, clone: String },
     /// A mounted filesystem has `mountpoint=legacy`. `zfs unmount` refuses it
     /// ("use umount(8)"), so the unmount step cannot take it down: unmount it
@@ -261,13 +287,15 @@ pub enum Blocker {
     /// mount), a snapshot mounted by hand. Reported after the unmount step too,
     /// for any host mount still there. Unmount it with `umount(8)`.
     HostMount { source: String, mount_point: String },
-    /// A container holds the dataset (an independent bind mount, or a
-    /// process inside it with a reference). Stop the container first.
+    /// A container holds the dataset (its namespace mounts it, or a process
+    /// inside it has a reference). Stop the container first.
     ContainerHolder {
         container: String,
         container_id: String,
         pid: u32,
+        comm: String,
         mnt_ns: u64,
+        namespace_mount: bool,
         independent_mount: bool,
         open_reference: bool,
     },
@@ -275,11 +303,16 @@ pub enum Blocker {
     NamespaceHolder {
         class: HolderClass,
         pid: u32,
+        comm: String,
         mnt_ns: u64,
-        host_namespace: bool,
+        namespace_mount: bool,
         independent_mount: bool,
         open_reference: bool,
     },
+    /// The node's scan of mount namespaces stopped at its bound, so a
+    /// holder may be missing from it: whether the dataset is free cannot be
+    /// decided, and the destroy is refused. No remediation covers it.
+    HolderScanTruncated,
     /// An NFSv4 client holds state on the dataset. Remediable with
     /// [`DestroyOptions::expire_nfs_clients`], and provisionally with
     /// [`DestroyOptions::unshare_nfs`] (see [`DestroyPreflight::unresolved`]).
@@ -292,13 +325,13 @@ pub enum Blocker {
     },
     /// A filesystem NFS clients hold state on is mounted here, and so is
     /// something on top of it, and it has no other mount that is not covered.
-    /// nfsd's `unlock_filesystem` takes a path and would release the state of
-    /// whatever covers it instead. Unmount what is stacked over it.
+    /// nfsd's unlock takes a path and would release the state of whatever
+    /// covers it instead. Unmount what is stacked over it.
     MountCovered {
         dataset: String,
         mount_point: String,
     },
-    /// `zfs destroy -r -nv` failed.
+    /// The dry run failed.
     DryRunFailed { error: String },
 }
 
@@ -343,8 +376,15 @@ impl fmt::Display for Blocker {
                 write!(f, "container {container} (pid {pid}) holds the dataset")
             }
             Blocker::NamespaceHolder {
-                class, pid, mnt_ns, ..
-            } => write!(f, "{class} holder pid {pid} in mount namespace {mnt_ns}"),
+                class,
+                pid,
+                comm,
+                mnt_ns,
+                ..
+            } => write!(
+                f,
+                "{class} holder pid {pid} ({comm}) in mount namespace {mnt_ns}"
+            ),
             Blocker::NfsDelegationHolder {
                 client_id,
                 name,
@@ -361,10 +401,15 @@ impl fmt::Display for Blocker {
             } => write!(
                 f,
                 "{dataset} at {mount_point} has another mount stacked over it, and NFS clients \
-                 hold state on it; nfsd's unlock_filesystem would act on the covering mount: \
-                 unmount what covers it"
+                 hold state on it; nfsd's unlock would act on the covering mount: unmount what \
+                 covers it"
             ),
             Blocker::DryRunFailed { error } => write!(f, "dry run failed: {error}"),
+            Blocker::HolderScanTruncated => write!(
+                f,
+                "the node's scan of mount namespaces was truncated, so a holder of the \
+                 dataset may be missing from it"
+            ),
         }
     }
 }
@@ -373,7 +418,7 @@ impl fmt::Display for Blocker {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DestroyPreflight {
     pub dataset: String,
-    /// The dataset first, then every descendant the guard lets this caller
+    /// The dataset first, then every descendant the policy lets this caller
     /// see.
     pub datasets: Vec<SubtreeDataset>,
     pub snapshots: Vec<SubtreeSnapshot>,
@@ -393,7 +438,7 @@ impl DestroyPreflight {
     /// that reports the same).
     ///
     /// `unshare_nfs` covers NFS holders **provisionally**: the run unshares,
-    /// releases the state with nfsd's `unlock_filesystem` and re-scans, and
+    /// releases the state with nfsd's unlock and re-reads the clients, and
     /// refuses with [`DestroyError::NfsStillHeld`] — before anything is
     /// unmounted — if a client it was not asked to expire still holds state.
     /// The holders stay in [`DestroyPreflight::blockers`] either way.
@@ -419,7 +464,6 @@ impl DestroyPreflight {
             .collect()
     }
 }
-
 // ---------------------------------------------------------------------------
 // Destroy request / outcome / error
 // ---------------------------------------------------------------------------
@@ -430,10 +474,10 @@ impl DestroyPreflight {
 pub struct DestroyOptions {
     /// Holds to release, exactly as the preflight listed them.
     pub release_holds: Vec<HoldRef>,
-    /// `zfs unshare` every NFS-shared dataset in the hierarchy first, so a
-    /// client cannot re-acquire state before the unmount, then release the
-    /// NFS state on the hierarchy with nfsd's `unlock_filesystem`. The
-    /// `sharenfs` property is not changed.
+    /// Unshare every NFS-shared dataset in the hierarchy first, so a client
+    /// cannot re-acquire state before the unmount, then release the NFS state
+    /// on the hierarchy with nfsd's unlock. The `sharenfs` property is not
+    /// changed.
     ///
     /// On its own this covers the preflight's NFS holders provisionally (see
     /// [`DestroyPreflight::unresolved`]): a client that still holds state after
@@ -443,12 +487,11 @@ pub struct DestroyOptions {
     /// NFS clients to expire. Expiring drops **all** of a client's state on
     /// the server, not only the part on this dataset — the preflight lists the
     /// rest. A named client is expired only if it still holds state on the
-    /// dataset after nfsd's `unlock_filesystem` has been tried.
+    /// dataset after nfsd's unlock has been tried.
     ///
     /// Naming any client implies [`Self::unshare_nfs`]: the exports are
-    /// withdrawn first. Either NFS remediation then makes the destroy try
-    /// `unlock_filesystem` on every filesystem of the hierarchy the preflight
-    /// found NFS state on.
+    /// withdrawn first. Either NFS remediation then makes the destroy try the
+    /// unlock when the preflight found NFS state.
     pub expire_nfs_clients: Vec<NfsClientId>,
 }
 
@@ -464,9 +507,8 @@ pub enum CompletedStep {
         dataset: String,
         sharenfs: String,
     },
-    /// The mount point was written to nfsd's `unlock_filesystem`, releasing
-    /// the state nfsd held on that filesystem. `source` is what is mounted
-    /// there.
+    /// nfsd released the state it held on the filesystem mounted at
+    /// `mount_point`. `source` is what is mounted there.
     UnlockedNfs {
         source: String,
         mount_point: String,
@@ -476,8 +518,7 @@ pub enum CompletedStep {
     ExpiredNfsClient {
         client_id: NfsClientId,
     },
-    /// `zfs unmount` of the dataset. Not recorded for a dataset an earlier
-    /// unmount of the run had already taken down.
+    /// `zfs unmount` of the dataset.
     Unmounted {
         dataset: String,
     },
@@ -505,8 +546,7 @@ impl fmt::Display for CompletedStep {
             } => write!(f, "released nfsd state on {source} (at {mount_point})"),
             CompletedStep::NfsUnlockUnavailable => write!(
                 f,
-                "skipped the NFS unlock: this node's nfsd has no {}",
-                nfsd::NFSD_UNLOCK_FILESYSTEM
+                "skipped the NFS unlock: this node's nfsd has no {NFSD_UNLOCK_FILESYSTEM}"
             ),
             CompletedStep::ExpiredNfsClient { client_id } => {
                 write!(f, "expired NFS client {client_id}")
@@ -517,6 +557,9 @@ impl fmt::Display for CompletedStep {
         }
     }
 }
+
+/// The nfsd file the unlock writes to, named in messages.
+const NFSD_UNLOCK_FILESYSTEM: &str = "/proc/fs/nfsd/unlock_filesystem";
 
 /// Render completed steps for an error message.
 fn steps(steps: &[CompletedStep]) -> String {
@@ -545,12 +588,13 @@ fn client_ids(ids: &[NfsClientId]) -> String {
         .join(", ")
 }
 
-/// What became of nfsd's `unlock_filesystem` in a run.
+/// What became of nfsd's unlock in a run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NfsUnlock {
-    /// Every filesystem with NFS state was written to it.
+    /// The helper released the state on every mounted filesystem of the
+    /// hierarchy.
     Ran,
-    /// The node's nfsd has no `unlock_filesystem`; nothing was written.
+    /// The node's nfsd has no `unlock_filesystem`; nothing was released.
     Unavailable,
 }
 
@@ -585,10 +629,9 @@ fn still_held_message(
         .join(", ");
     let unlock = match unlock {
         NfsUnlock::Ran => "nfsd's unlock_filesystem was written".to_string(),
-        NfsUnlock::Unavailable => format!(
-            "the unlock was skipped (this node's nfsd has no {})",
-            nfsd::NFSD_UNLOCK_FILESYSTEM
-        ),
+        NfsUnlock::Unavailable => {
+            format!("the unlock was skipped (this node's nfsd has no {NFSD_UNLOCK_FILESYSTEM})")
+        }
     };
     let expiry = if expired.is_empty() {
         "no client was expired".to_string()
@@ -623,8 +666,9 @@ pub struct DestroyOutcome {
 /// Why a destroy did not complete.
 #[derive(Debug, thiserror::Error)]
 pub enum DestroyError {
-    /// Nothing was changed: the guard refused, the dataset does not exist, or
-    /// the preflight could not be read.
+    /// Nothing was changed: the guard refused, the dataset does not exist,
+    /// the preflight could not be read, or the destroy's locks could not be
+    /// taken.
     #[error(transparent)]
     Fs(#[from] FsError),
 
@@ -649,10 +693,11 @@ pub enum DestroyError {
     },
 
     /// A requested remediation names something the fresh preflight did not
-    /// find, or an NFS client id that, re-read during the run, belongs to a
-    /// different client than the preflight saw. Nothing was destroyed; the
-    /// steps before the refusal (an unshare, an unlock) are in `completed`,
-    /// empty when the refusal came before any of them.
+    /// find, the hierarchy grew a dataset the run's locks do not cover, or an
+    /// NFS client id that, re-read during the run, belongs to a different
+    /// client than the preflight saw. Nothing was destroyed; the steps before
+    /// the refusal (an unshare, an unlock) are in `completed`, empty when the
+    /// refusal came before any of them.
     #[error(
         "refusing to destroy {dataset}: {message}; nothing was destroyed (completed: {})",
         steps(completed)
@@ -679,10 +724,10 @@ pub enum DestroyError {
 
     /// nfsd still reports state on the dataset after the NFS remediations
     /// that ran; nothing was unmounted or destroyed. `unlock` says whether
-    /// `unlock_filesystem` was written, `expired` which clients this run
-    /// expired, and `not_named` the clients still holding state that the
-    /// request did not name in [`DestroyOptions::expire_nfs_clients`] — when
-    /// there are any, nothing was expired.
+    /// the unlock ran, `expired` which clients this run expired, and
+    /// `not_named` the clients still holding state that the request did not
+    /// name in [`DestroyOptions::expire_nfs_clients`] — when there are any,
+    /// nothing was expired.
     #[error(
         "{}",
         still_held_message(dataset, clients, *unlock, expired, not_named, completed)
@@ -726,6 +771,21 @@ pub enum DestroyError {
         completed: Vec<CompletedStep>,
     },
 
+    /// The node helper refused `zfs.destroy` on its own pre-destroy checks —
+    /// a lock the run's session does not hold, a hold or a mount it still
+    /// finds, a hierarchy that changed — before destroying anything.
+    #[error(
+        "the node refused zfs destroy -r {dataset} before destroying anything; nothing was \
+         destroyed (completed: {}): {source}",
+        steps(completed)
+    )]
+    Refused {
+        dataset: String,
+        completed: Vec<CompletedStep>,
+        #[source]
+        source: Box<FsError>,
+    },
+
     /// `zfs destroy -r` failed after the pre-destroy checks passed. ZFS
     /// destroys snapshots and descendants before the dataset itself, so some
     /// may already be gone.
@@ -767,11 +827,25 @@ pub enum DestroyError {
     },
 }
 
-/// A command that could not be built (a value the quoting layer refused)
-/// before anything ran. The [`SshError`] is kept, not rendered.
-impl From<SshError> for DestroyError {
-    fn from(e: SshError) -> Self {
-        DestroyError::Fs(FsError::Ssh(e))
+/// The node a failure says could not be reached: a transport cause kept as
+/// an [`SshError`], or a helper call that classified as
+/// [`HlError::Unreachable`].
+fn unreachable_node(e: &FsError) -> Option<(&str, bool)> {
+    match e {
+        FsError::Helper { source, .. } => match source.as_ref() {
+            HlError::Unreachable {
+                node,
+                outcome_unknown,
+                ..
+            } => Some((node, *outcome_unknown)),
+            _ => None,
+        },
+        other => match other.ssh_source() {
+            Some(SshError::Connection { node, .. } | SshError::Timeout { node }) => {
+                Some((node, false))
+            }
+            _ => None,
+        },
     }
 }
 
@@ -784,6 +858,7 @@ impl DestroyError {
             | DestroyError::NfsStillHeld { completed, .. }
             | DestroyError::Unmount { completed, .. }
             | DestroyError::StillMounted { completed, .. }
+            | DestroyError::Refused { completed, .. }
             | DestroyError::Destroy { completed, .. }
             | DestroyError::StillPresent { completed, .. }
             | DestroyError::Verify { completed, .. } => completed,
@@ -808,14 +883,28 @@ impl DestroyError {
         }
     }
 
-    /// The typed transport cause, when there is one.
-    pub fn ssh_source(&self) -> Option<&SshError> {
+    /// The filesystem-layer cause, when there is one.
+    fn fs_source(&self) -> Option<&FsError> {
         match self {
-            DestroyError::Fs(e) => e.ssh_source(),
+            DestroyError::Fs(e) => Some(e),
             DestroyError::Remediation { source: e, .. }
             | DestroyError::Unmount { source: e, .. }
+            | DestroyError::Refused { source: e, .. }
             | DestroyError::Destroy { source: e, .. }
-            | DestroyError::Verify { source: e, .. } => e.ssh_source(),
+            | DestroyError::Verify { source: e, .. } => Some(e),
+            _ => None,
+        }
+    }
+
+    /// The typed transport cause, when there is one.
+    pub fn ssh_source(&self) -> Option<&SshError> {
+        self.fs_source().and_then(FsError::ssh_source)
+    }
+
+    /// The helper call's error a failed step carries, when there is one.
+    pub fn helper_cause(&self) -> Option<&HlError> {
+        match self.fs_source()? {
+            FsError::Helper { source, .. } => Some(source),
             _ => None,
         }
     }
@@ -823,217 +912,95 @@ impl DestroyError {
 
 /// The edge where a destroy failure becomes an [`HlError`].
 ///
-/// - A guard refusal is [`HlError::Denied`], a missing dataset
-///   [`HlError::NotFound`], and a pool root [`HlError::InvalidInput`].
-/// - A `Connection`/`Timeout` cause is [`HlError::Unreachable`], with the
+/// - A failure before anything changed keeps the class of its cause: a guard
+///   refusal is [`HlError::Denied`], a missing dataset [`HlError::NotFound`],
+///   a lock another holder has [`HlError::Locked`].
+/// - A pool root is [`HlError::InvalidInput`].
+/// - A node that could not be reached is [`HlError::Unreachable`], with the
 ///   whole message (including completed steps) and the transport's own reason
-///   kept.
-/// - Everything else is [`HlError::Fs`] with the full rendered message.
+///   kept, and its `outcome_unknown`: a connection lost mid-step leaves that
+///   step's effect unknown.
+/// - Everything else is [`HlError::Destroy`], the [`DestroyError`] kept
+///   whole: its steps, its blockers and its step's typed cause.
 impl From<DestroyError> for HlError {
     fn from(e: DestroyError) -> Self {
         match e {
-            DestroyError::Fs(FsError::Denied(message)) => HlError::Denied { message },
-            DestroyError::Fs(FsError::NotFound(message)) => HlError::NotFound { message },
+            DestroyError::Fs(FsError::Denied(message)) => HlError::denied(message),
+            DestroyError::Fs(FsError::NotFound(message)) => HlError::not_found(message),
             DestroyError::Fs(fs) => fs.into(),
             DestroyError::PoolRoot { .. } => HlError::InvalidInput {
                 message: e.to_string(),
             },
-            other => match other.ssh_source() {
-                Some(SshError::Connection { node, .. } | SshError::Timeout { node }) => {
-                    HlError::Unreachable {
-                        node: node.clone(),
-                        message: error_chain(&other),
-                    }
-                }
-                _ => HlError::Fs(other.to_string()),
+            other => match other.fs_source().and_then(unreachable_node) {
+                Some((node, outcome_unknown)) => HlError::Unreachable {
+                    node: node.to_string(),
+                    message: error_chain(&other),
+                    outcome_unknown,
+                },
+                None => HlError::Destroy(Box::new(other)),
             },
         }
     }
 }
 
 // ---------------------------------------------------------------------------
-// Parsing
+// The helper connection
 // ---------------------------------------------------------------------------
 
-/// `-` and the empty string are ZFS's "none".
-fn dash_none(v: &str) -> Option<String> {
-    (!v.is_empty() && v != "-").then(|| v.to_string())
+/// Where a destroy's reads and steps go: the node's helper, outside the
+/// destroy's lock session (the preflight-only tool, the lock set) or inside
+/// it (everything the destroy itself does).
+enum Conn {
+    Client(PrivClient),
+    Session(Box<PrivSession>),
 }
 
-/// Parse `zfs list -H -o name,type,mountpoint,mounted,sharenfs,origin`.
-pub(crate) fn parse_subtree(stdout: &str, root: &str) -> Result<Vec<SubtreeDataset>, FsError> {
-    let mut out = Vec::new();
-    for line in stdout.lines().filter(|l| !l.is_empty()) {
-        let f: Vec<&str> = line.split('\t').collect();
-        if f.len() != 6 {
-            return Err(FsError::Parse(format!(
-                "unexpected `zfs list` row {line:?}: expected 6 tab-separated fields"
-            )));
+impl Conn {
+    async fn call<O: Op>(&mut self, params: &O::Params) -> Result<O::Result, HlError> {
+        match self {
+            Conn::Client(c) => c.call::<O>(params).await,
+            Conn::Session(s) => s.call::<O>(params).await,
         }
-        if !matches!(f[1], "filesystem" | "volume") {
-            return Err(FsError::Parse(format!(
-                "unexpected dataset type {:?} in `zfs list` row {line:?}",
-                f[1]
-            )));
-        }
-        if !source_within(f[0], root) || f[0].contains('@') {
-            return Err(FsError::Parse(format!(
-                "`zfs list -r {root}` returned {:?}, which is not in its hierarchy",
-                f[0]
-            )));
-        }
-        out.push(SubtreeDataset {
-            name: f[0].to_string(),
-            kind: f[1].to_string(),
-            mountpoint: f[2].to_string(),
-            mounted: f[3] == "yes",
-            sharenfs: f[4].to_string(),
-            origin: dash_none(f[5]),
-        });
     }
-    if out.first().map(|d| d.name.as_str()) != Some(root) {
-        return Err(FsError::Parse(format!(
-            "`zfs list -r {root}` did not list {root} first"
-        )));
-    }
-    Ok(out)
 }
 
-/// Parse `zfs list -H -o name,userrefs,clones -t snapshot`.
-pub(crate) fn parse_snapshots(stdout: &str, root: &str) -> Result<Vec<SubtreeSnapshot>, FsError> {
-    let mut out = Vec::new();
-    for line in stdout.lines().filter(|l| !l.is_empty()) {
-        let f: Vec<&str> = line.split('\t').collect();
-        if f.len() != 3 || !f[0].contains('@') || !source_within(f[0], root) {
-            return Err(FsError::Parse(format!(
-                "unexpected `zfs list -t snapshot` row {line:?}"
-            )));
-        }
-        let userrefs = f[1]
-            .parse::<u64>()
-            .map_err(|e| FsError::Parse(format!("invalid userrefs in row {line:?}: {e}")))?;
-        let clones = match dash_none(f[2]) {
-            None => Vec::new(),
-            Some(c) => c.split(',').map(str::to_string).collect(),
-        };
-        out.push(SubtreeSnapshot {
-            name: f[0].to_string(),
-            userrefs,
-            clones,
-        });
+/// Is `e` the helper declining the request — a policy refusal, a conflict it
+/// found, a lock it could not take or does not see held, a command that
+/// failed — as opposed to a failure to ask it at all?
+fn is_refusal(e: &HlError) -> bool {
+    match e {
+        HlError::Denied { .. } | HlError::Locked { .. } => true,
+        HlError::Helper { error, .. } => matches!(
+            error.kind,
+            ErrorKind::Conflict | ErrorKind::CommandFailed | ErrorKind::LockViolation
+        ),
+        _ => false,
     }
-    Ok(out)
 }
 
-/// Parse `zfs holds -H` rows: `snapshot<TAB>tag<TAB>timestamp`.
-pub(crate) fn parse_holds(stdout: &str) -> Result<Vec<SnapshotHold>, FsError> {
-    stdout
-        .lines()
-        .filter(|l| !l.is_empty())
-        .map(|line| {
-            let f: Vec<&str> = line.split('\t').collect();
-            if f.len() != 3 || f[1].is_empty() {
-                return Err(FsError::Parse(format!(
-                    "unexpected `zfs holds` row {line:?}"
-                )));
-            }
-            Ok(SnapshotHold {
-                snapshot: f[0].to_string(),
-                tag: f[1].to_string(),
-                timestamp: f[2].to_string(),
-            })
-        })
-        .collect()
+/// Did the helper decline `zfs.destroy` before destroying anything? Its
+/// session check, its holds and mounts check and its dry-run tripwire all
+/// run before `zfs destroy -r`; a failure of the command itself is
+/// `command_failed`, which may come after snapshots are gone.
+fn refused_before_destroying(e: &HlError) -> bool {
+    match e {
+        HlError::Denied { .. } | HlError::NotFound { .. } | HlError::Locked { .. } => true,
+        HlError::Helper { error, .. } => {
+            matches!(error.kind, ErrorKind::Conflict | ErrorKind::LockViolation)
+        }
+        _ => false,
+    }
 }
 
-/// Parse `zfs destroy -nv` output: `would destroy <name>` and `would reclaim
-/// <size>` rows (the shape `tests/integration/fs_real_output.rs` pins). Any
-/// other row, or a name outside `root`'s hierarchy, is an error.
-pub(crate) fn parse_dry_run(stdout: &str, root: &str) -> Result<DryRun, FsError> {
-    let mut dry = DryRun {
-        ok: true,
-        ..DryRun::default()
-    };
-    for line in stdout.lines().filter(|l| !l.is_empty()) {
-        if let Some(name) = line.strip_prefix("would destroy ") {
-            if !source_within(name, root) {
-                return Err(FsError::Parse(format!(
-                    "`zfs destroy -r -nv {root}` would destroy {name:?}, outside its hierarchy"
-                )));
-            }
-            dry.would_destroy.push(name.to_string());
-        } else if let Some(size) = line.strip_prefix("would reclaim ") {
-            dry.would_reclaim = Some(size.to_string());
-        } else {
-            return Err(FsError::Parse(format!(
-                "unexpected `zfs destroy -nv` row {line:?}"
-            )));
-        }
-    }
-    Ok(dry)
+/// `name` as the helper takes a dataset. Every name this module sends is one
+/// the helper itself listed, or the caller's already-parsed target.
+fn wire_dataset(name: &str) -> Result<Dataset, FsError> {
+    Dataset::parse(name).map_err(|e| FsError::Parse(e.to_string()))
 }
 
 // ---------------------------------------------------------------------------
 // Pieces shared by the preflight and the destroy
 // ---------------------------------------------------------------------------
-
-/// Is `result` `zfs list`'s "dataset does not exist" answer?
-///
-/// `zfs list` exits 1 for every error it reports, so the exit code alone does
-/// not say that the dataset is absent — `failed to initialize ZFS library` and
-/// `pool I/O is currently suspended` exit 1 too, and would otherwise read as a
-/// missing dataset (or, after a destroy, as a verified one).
-fn is_absent(result: &Result<SshOutput, SshError>) -> bool {
-    match result {
-        Ok(SshOutput {
-            exit_code: 1,
-            stderr,
-            ..
-        })
-        | Err(SshError::RemoteExit {
-            code: 1, stderr, ..
-        }) => stderr.contains("does not exist"),
-        _ => false,
-    }
-}
-
-/// Did the command exit 1 with exactly one stderr line, and is that line one
-/// of `expected`?
-///
-/// `expected` is built from the preflight's own values. A substring test
-/// would not do: a dataset name may contain spaces, so the name in another
-/// error ("cannot unshare 'pool/not currently shared': permission denied")
-/// could carry the phrase and pass for the benign answer.
-fn failed_with_exactly(result: &Result<SshOutput, SshError>, expected: &[&str]) -> bool {
-    let stderr = match result {
-        Ok(SshOutput {
-            exit_code: 1,
-            stderr,
-            ..
-        })
-        | Err(SshError::RemoteExit {
-            code: 1, stderr, ..
-        }) => stderr,
-        _ => return false,
-    };
-    let mut lines = stderr.lines();
-    match (lines.next(), lines.next()) {
-        (Some(line), None) => expected.contains(&line),
-        _ => false,
-    }
-}
-
-/// The one stderr line `zfs unshare <dataset>` exits 1 with when the dataset
-/// is not shared.
-fn not_shared_line(dataset: &str) -> String {
-    format!("cannot unshare '{dataset}': not currently shared")
-}
-
-/// The one stderr line `zfs unmount` exits 1 with when the filesystem is not
-/// mounted, naming it as it was named on the command line (`target`).
-fn not_mounted_line(target: &str) -> String {
-    format!("cannot unmount '{target}': not currently mounted")
-}
 
 /// Are two sightings of an nfsd client id the same client? nfsd reuses
 /// directory ids, so the id alone does not say; the boot-unique `clientid`,
@@ -1045,112 +1012,25 @@ fn same_client(a: &NfsClientHold, b: &NfsClientHold) -> bool {
         && a.address == b.address
 }
 
-/// A command's result as a checked one: a non-zero exit or a transport failure
-/// is an error that keeps its typed cause.
-fn checked(result: Result<SshOutput, SshError>, context: &str) -> Result<SshOutput, FsError> {
-    match result {
-        Ok(out) if out.exit_code == 0 => Ok(out),
-        Ok(out) => Err(FsError::Zfs(format!(
-            "{context}: exit {}\nstderr: {}",
-            out.exit_code, out.stderr
-        ))),
-        Err(e) => Err(FsError::zfs_op(context, e)),
-    }
-}
-
-/// The [`nfsd::unlock_probe_cmd`] result as an answer: `true` when the node's
-/// nfsd offers `unlock_filesystem`, `false` when `test -e` exits 1 without a
-/// complaint (the file does not exist). Anything else is an error that keeps
-/// its typed cause.
-fn unlock_available(result: Result<SshOutput, SshError>) -> Result<bool, FsError> {
-    let absent = matches!(
-        &result,
-        Ok(SshOutput { exit_code: 1, stderr, .. })
-            | Err(SshError::RemoteExit { code: 1, stderr, .. })
-            if stderr.is_empty()
-    );
-    if absent {
-        return Ok(false);
-    }
-    checked(
-        result,
-        &format!("Failed to check for {}", nfsd::NFSD_UNLOCK_FILESYSTEM),
-    )
-    .map(|_| true)
-}
-
-/// The mounts to write to nfsd's `unlock_filesystem`, and the ones that
-/// cannot be.
-///
-/// For each device the preflight found NFS state on: the first of the
-/// preflight's mounts of it that no other mount covers
-/// ([`DatasetMount::covered`]). nfsd releases state by superblock, so one
-/// mount point per device is enough — but the kernel resolves the path it is
-/// given, and a covered mount point resolves to what covers it. A device whose
-/// every mount is covered has no usable path; its mounts are returned second,
-/// for the preflight to report as [`Blocker::MountCovered`].
-fn unlock_targets(
-    mounts: &[DatasetMount],
-    holders: &[NfsClientHold],
-) -> (Vec<DatasetMount>, Vec<DatasetMount>) {
+/// The mounts of the devices NFS clients hold state on that have no mount
+/// point the unlock could be given: every mount of the device has another
+/// stacked over it ([`DatasetMount::covered`]), and the kernel resolves the
+/// path it is given to what covers it. nfsd releases state by superblock, so
+/// one uncovered mount of a device is enough.
+fn uncoverable(mounts: &[DatasetMount], holders: &[NfsClientHold]) -> Vec<DatasetMount> {
     let held: BTreeSet<DevId> = holders
         .iter()
         .flat_map(|h| h.held.iter().filter_map(|s| s.dev))
         .collect();
-    let mut targets: Vec<DatasetMount> = Vec::new();
-    let mut seen = BTreeSet::new();
-    for m in mounts {
-        if held.contains(&m.dev) && !m.covered && seen.insert(m.dev) {
-            targets.push(m.clone());
-        }
-    }
-    let unusable = mounts
+    let reachable: BTreeSet<DevId> = mounts
         .iter()
-        .filter(|m| held.contains(&m.dev) && !seen.contains(&m.dev))
+        .filter(|m| held.contains(&m.dev) && !m.covered)
+        .map(|m| m.dev)
+        .collect();
+    mounts
+        .iter()
+        .filter(|m| held.contains(&m.dev) && !reachable.contains(&m.dev))
         .cloned()
-        .collect();
-    (targets, unusable)
-}
-
-/// Is `path` the directory `dir` or below it (component-wise)?
-fn path_at_or_below(path: &str, dir: &str) -> bool {
-    dir == "/"
-        || path
-            .strip_prefix(dir)
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
-}
-
-/// For each row of a mount table, whether another mount covers it: a mount
-/// on the same mount point or on a directory above it that is not one of the
-/// row's own ancestors (by parent id). Path lookup of the row's mount point
-/// crosses into such a mount and never reaches the row.
-///
-/// Errs towards "covered": a mount this calls covered is one whose path is
-/// not used, never one that is acted on by mistake.
-fn covered_flags(entries: &[MountEntry]) -> Vec<bool> {
-    let by_id: HashMap<u64, usize> = entries
-        .iter()
-        .enumerate()
-        .map(|(i, e)| (e.mount_id, i))
-        .collect();
-    (0..entries.len())
-        .map(|i| {
-            let mut ancestors = BTreeSet::from([i]);
-            let mut at = i;
-            // A parent id that is not in the table (the namespace root's)
-            // ends the walk; the bound stops a malformed cycle.
-            for _ in 0..entries.len() {
-                match by_id.get(&entries[at].parent_id) {
-                    Some(&p) if ancestors.insert(p) => at = p,
-                    _ => break,
-                }
-            }
-            let point = &entries[i].mount_point;
-            entries
-                .iter()
-                .enumerate()
-                .any(|(j, e)| !ancestors.contains(&j) && path_at_or_below(point, &e.mount_point))
-        })
         .collect()
 }
 
@@ -1167,7 +1047,7 @@ fn mount_depth(path: &str) -> usize {
     path.split('/').filter(|c| !c.is_empty()).count()
 }
 
-/// The filesystems to hand to `zfs unmount`, in order: every mounted
+/// The filesystems to hand to `zfs.unmount`, in order: every mounted
 /// filesystem of the hierarchy except a `mountpoint=legacy` one (which `zfs
 /// unmount` refuses, and the preflight reports as [`Blocker::LegacyMount`]),
 /// deepest mount point first, ties broken by dataset name.
@@ -1175,11 +1055,11 @@ fn mount_depth(path: &str) -> usize {
 /// Each is named on its own. `zfs unmount <dataset>` is not relied on to take
 /// a mounted descendant down with it — one with a locally set `mountpoint`
 /// can stay mounted — so a descendant left to its parent's unmount could
-/// survive to the re-check. A descendant an earlier command did take down is
-/// "not currently mounted" when its turn comes, which the destroy accepts.
-/// Deepest mount point first, because a filesystem cannot be unmounted while
-/// another is mounted beneath its mount point, and the dataset hierarchy and
-/// the mount point hierarchy need not agree.
+/// survive to the re-check. A descendant an earlier unmount did take down is
+/// "not currently mounted" when its turn comes, which the helper takes as
+/// done. Deepest mount point first, because a filesystem cannot be unmounted
+/// while another is mounted beneath its mount point, and the dataset
+/// hierarchy and the mount point hierarchy need not agree.
 fn unmount_order(datasets: &[SubtreeDataset]) -> Vec<&SubtreeDataset> {
     let mut mounted: Vec<&SubtreeDataset> = datasets
         .iter()
@@ -1242,15 +1122,18 @@ fn holder_blocker(h: &MountHolder) -> Blocker {
             container: c.name.clone(),
             container_id: c.id.clone(),
             pid: h.pid,
+            comm: h.comm.clone(),
             mnt_ns: h.mnt_ns,
+            namespace_mount: h.namespace_mount,
             independent_mount: h.independent_mount,
             open_reference: h.open_reference,
         },
         None => Blocker::NamespaceHolder {
             class: h.class,
             pid: h.pid,
+            comm: h.comm.clone(),
             mnt_ns: h.mnt_ns,
-            host_namespace: h.host_namespace,
+            namespace_mount: h.namespace_mount,
             independent_mount: h.independent_mount,
             open_reference: h.open_reference,
         },
@@ -1277,63 +1160,14 @@ fn remediation(
 // ---------------------------------------------------------------------------
 
 impl ZfsManager {
-    /// Run `cmd`; a non-zero exit or a transport failure is an error that
-    /// keeps its typed cause.
-    pub(crate) async fn run_checked(
-        &self,
-        cmd: &RemoteCmd,
-        context: &str,
-    ) -> Result<SshOutput, FsError> {
-        checked(
-            self.runner()
-                .run_remote(self.host(), self.user(), cmd)
-                .await,
-            context,
-        )
-    }
-
-    /// Re-read nfsd's client table: the clients holding state on `devs`.
-    async fn nfs_holding(
-        &self,
-        devs: &[DevId],
-    ) -> Result<BTreeMap<NfsClientId, NfsClientHold>, FsError> {
-        let scan = nfsd::scan(self).await?;
-        Ok(nfsd::holds_on(&scan.clients, devs)
-            .into_iter()
-            .map(|h| (h.client_id, h))
-            .collect())
-    }
-
-    /// The host namespace's ZFS mounts of `root`, of a descendant, or of a
-    /// snapshot of either, each marked with whether another mount of the
-    /// whole table covers it.
-    async fn host_mounts(&self, root: &str) -> Result<Vec<DatasetMount>, FsError> {
-        let cmd = RemoteCmd::new("cat")?.push_literal(frag!("/proc/self/mountinfo"));
-        let out = self
-            .run_checked(&cmd, "Failed to read the mount table")
-            .await?;
-        let table = parse_mountinfo(&out.stdout)?;
-        let covered = covered_flags(&table);
-        Ok(table
-            .into_iter()
-            .zip(covered)
-            .filter(|(m, _)| m.is_zfs_mount_within(root))
-            .map(|(m, covered)| DatasetMount {
-                source: m.source,
-                mount_point: m.mount_point,
-                dev: m.dev,
-                covered,
-            })
-            .collect())
-    }
-
-    /// Read-only destroy preflight for `dataset` (see the module docs).
+    /// Read-only destroy preflight for `dataset` (see the module docs). It
+    /// takes no lock.
     ///
     /// # Errors
     /// - [`FsError::Denied`] if the guard will not let `dataset` be named.
-    /// - [`FsError::NotFound`] if it does not exist.
-    /// - [`FsError::ZfsOp`]/[`FsError::Ssh`] (typed cause kept) for a
-    ///   transport failure, [`FsError::Parse`] for output that does not parse.
+    /// - [`FsError::Helper`] (class kept: `not_found` for a dataset that does
+    ///   not exist, `unreachable` for a node that is down) when a read fails.
+    /// - [`FsError::Parse`] for a helper answer this code does not model.
     ///
     /// All as [`DestroyError::Fs`], so the preflight and the destroy end in
     /// the same [`HlError`] for the same fault. A guard refusal to *destroy*
@@ -1343,12 +1177,75 @@ impl ZfsManager {
         dataset: &DatasetName,
     ) -> Result<DestroyPreflight, DestroyError> {
         let root = DatasetId::from_name(dataset.clone(), self.guard())?;
-        Ok(self.preflight(&root).await?)
+        let mut conn = Conn::Client(self.client());
+        Ok(self.preflight(&mut conn, &root).await?)
     }
 
-    async fn preflight(&self, root: &DatasetId) -> Result<DestroyPreflight, FsError> {
+    /// The host namespace's ZFS mounts of `root`, of a descendant, or of a
+    /// snapshot of either, each marked with whether another mount of the
+    /// whole table covers it. A mount of a dataset the policy hides is not
+    /// reported.
+    async fn host_mounts(&self, conn: &mut Conn, root: &str) -> Result<Vec<DatasetMount>, FsError> {
+        let r = conn
+            .call::<ProcMounts>(&ProcMountsParams {
+                fs_type: FsTypeFilter::Zfs,
+            })
+            .await
+            .map_err(|e| FsError::zfs_call("Failed to read the mount table", e))?;
+        r.mounts
+            .into_iter()
+            .filter(|m| m.fs_type == "zfs" && source_within(&m.source, root))
+            .filter(|m| self.guard().shows_dataset_name(&m.source))
+            .map(|m| {
+                Ok(DatasetMount {
+                    dev: DevId::parse_decimal(&m.dev)?,
+                    source: m.source,
+                    mount_point: m.mount_point,
+                    covered: m.covered,
+                })
+            })
+            .collect()
+    }
+
+    /// nfsd's clients holding state on `devs`.
+    async fn nfs_holding(
+        &self,
+        conn: &mut Conn,
+        devs: &[DevId],
+    ) -> Result<(bool, BTreeMap<NfsClientId, NfsClientHold>), FsError> {
+        let r = conn
+            .call::<NfsdClients>(&NoParams {})
+            .await
+            .map_err(|e| FsError::zfs_call("Failed to read NFSv4 client state", e))?;
+        let scan = NfsScan::from_result(r)?;
+        Ok((
+            scan.available,
+            holds_on(&scan.clients, devs)
+                .into_iter()
+                .map(|h| (h.client_id, h))
+                .collect(),
+        ))
+    }
+
+    /// The mount-namespace holders of `root`.
+    async fn holders(&self, conn: &mut Conn, root: &str) -> Result<HolderScan, FsError> {
+        let r = conn
+            .call::<ProcMountHolders>(&DatasetParams {
+                dataset: wire_dataset(root)?,
+            })
+            .await
+            .map_err(|e| FsError::zfs_call(format!("Failed to read the holders of {root}"), e))?;
+        Ok(HolderScan::from_result(r))
+    }
+
+    async fn preflight(
+        &self,
+        conn: &mut Conn,
+        root: &DatasetId,
+    ) -> Result<DestroyPreflight, FsError> {
         let guard = self.guard();
         let root_name = root.token_for(guard, Operation::Read)?.to_string();
+        let wire_root = Dataset::from(root.name().clone());
         let mut blockers = Vec::new();
         if root.name().depth() == 1 {
             blockers.push(Blocker::PoolRoot {
@@ -1357,26 +1254,31 @@ impl ZfsManager {
         }
 
         // 1. The hierarchy, every member guard-evaluated for Destroy.
-        let list = RemoteCmd::new("zfs")?
-            .push_literal(frag!(
-                "list -H -o name,type,mountpoint,mounted,sharenfs,origin -t filesystem,volume -r"
-            ))
-            .push_literal(frag!("--"))
-            .operand(&root_name)?;
-        let result = self
-            .runner()
-            .run_remote(self.host(), self.user(), &list)
-            .await;
-        if is_absent(&result) {
-            return Err(FsError::NotFound(root_name));
+        let listed = conn
+            .call::<ZfsList>(&ZfsListParams {
+                root: wire_root.clone(),
+                depth: ListDepth::Recursive,
+                view: ListView::Hierarchy,
+            })
+            .await
+            .map_err(|e| FsError::zfs_call(format!("Failed to list {root_name}"), e))?;
+        if listed.rows.first().map(|r| r.name.as_str()) != Some(root_name.as_str()) {
+            return Err(FsError::Parse(format!(
+                "zfs.list of {root_name} did not list {root_name} first"
+            )));
         }
-        let listed = checked(result, &format!("Failed to list {root_name}"))?.stdout;
         let mut datasets = Vec::new();
-        let mut hidden = 0usize;
-        let mut hidden_reason = None;
-        for mut ds in parse_subtree(&listed, &root_name)? {
-            let name = DatasetName::parse(&ds.name).map_err(|e| {
-                FsError::Parse(format!("unparseable dataset name {:?}: {e}", ds.name))
+        let mut hidden = usize::try_from(listed.hidden).unwrap_or(usize::MAX);
+        let mut hidden_reason = (hidden > 0).then(|| "the node's policy hides them".to_string());
+        for row in listed.rows {
+            if !source_within(&row.name, &root_name) || row.name.contains('@') {
+                return Err(FsError::Parse(format!(
+                    "zfs.list of {root_name} returned {:?}, which is not in its hierarchy",
+                    row.name
+                )));
+            }
+            let name = DatasetName::parse(&row.name).map_err(|e| {
+                FsError::Parse(format!("unparseable dataset name {:?}: {e}", row.name))
             })?;
             if let Outcome::Refused(reason) | Outcome::Skipped(reason) =
                 guard.apply(Target::Dataset(&name), Operation::Read)
@@ -1389,18 +1291,33 @@ impl ZfsManager {
                 guard.apply(Target::Dataset(&name), Operation::Destroy)
             {
                 blockers.push(Blocker::GuardDenied {
-                    dataset: Some(ds.name.clone()),
+                    dataset: Some(row.name.clone()),
                     count: 1,
                     reason: reason.to_string(),
                 });
             }
-            if ds
-                .origin
-                .as_deref()
-                .is_some_and(|origin| !guard.shows_dataset_name(origin))
+            let origin = if row.origin_hidden
+                || row
+                    .origin
+                    .as_deref()
+                    .is_some_and(|origin| !guard.shows_dataset_name(origin))
             {
-                ds.origin = Some(HIDDEN.to_string());
-            }
+                Some(HIDDEN.to_string())
+            } else {
+                row.origin
+            };
+            let ds = SubtreeDataset {
+                kind: match row.kind {
+                    Some(DatasetType::Volume) => "volume",
+                    _ => "filesystem",
+                }
+                .to_string(),
+                mountpoint: row.mountpoint.unwrap_or_else(|| "-".to_string()),
+                mounted: row.mounted.unwrap_or(false),
+                sharenfs: row.sharenfs.unwrap_or_else(|| "-".to_string()),
+                origin,
+                name: row.name,
+            };
             if ds.kind == "filesystem" && ds.mounted && ds.mountpoint == "legacy" {
                 blockers.push(Blocker::LegacyMount {
                     dataset: ds.name.clone(),
@@ -1420,52 +1337,74 @@ impl ZfsManager {
         }
 
         // 2. Snapshots, with hold counts and clones.
-        let snaps_cmd = RemoteCmd::new("zfs")?
-            .push_literal(frag!("list -H -o name,userrefs,clones -t snapshot -r"))
-            .push_literal(frag!("--"))
-            .operand(&root_name)?;
-        let snaps_out = self
-            .run_checked(
-                &snaps_cmd,
-                &format!("Failed to list snapshots of {root_name}"),
-            )
-            .await?;
+        let listed = conn
+            .call::<ZfsSnapshots>(&ZfsSnapshotsParams {
+                root: wire_root.clone(),
+                recursive: true,
+                prefix: None,
+            })
+            .await
+            .map_err(|e| {
+                FsError::zfs_call(format!("Failed to list snapshots of {root_name}"), e)
+            })?;
         let mut snapshots = Vec::new();
-        for mut s in parse_snapshots(&snaps_out.stdout, &root_name)? {
-            if !guard.shows_dataset_name(&s.name) {
+        let mut held: Vec<SnapshotName> = Vec::new();
+        for s in listed.snapshots {
+            let name = s.name.to_string();
+            if !guard.shows_dataset_name(&name) {
                 continue;
             }
-            for clone in &mut s.clones {
-                let outside = !source_within(clone, &root_name);
-                if !guard.shows_dataset_name(clone) {
-                    *clone = HIDDEN.to_string();
-                }
+            let mut clones = Vec::new();
+            for clone in s.clones {
+                let outside = !source_within(&clone, &root_name);
+                let clone = if guard.shows_dataset_name(&clone) {
+                    clone
+                } else {
+                    HIDDEN.to_string()
+                };
                 if outside {
                     blockers.push(Blocker::Clone {
-                        snapshot: s.name.clone(),
+                        snapshot: name.clone(),
                         clone: clone.clone(),
                     });
                 }
+                clones.push(clone);
             }
-            snapshots.push(s);
+            // A clone the policy hides may be outside the hierarchy; inside
+            // it, its dataset is hidden and refuses the destroy already.
+            for _ in 0..s.clones_hidden {
+                blockers.push(Blocker::Clone {
+                    snapshot: name.clone(),
+                    clone: HIDDEN.to_string(),
+                });
+                clones.push(HIDDEN.to_string());
+            }
+            if s.userrefs > 0 {
+                held.push(s.name);
+            }
+            snapshots.push(SubtreeSnapshot {
+                name,
+                userrefs: s.userrefs,
+                clones,
+            });
         }
 
         // 3. Holds, for the snapshots that have any.
-        let held: Vec<&str> = snapshots
-            .iter()
-            .filter(|s| s.userrefs > 0)
-            .map(|s| s.name.as_str())
-            .collect();
         let mut holds = Vec::new();
-        for chunk in held.chunks(HOLDS_BATCH) {
-            let mut cmd = RemoteCmd::new("zfs")?.push_literal(frag!("holds -H --"));
-            for snap in chunk {
-                cmd = cmd.operand(snap)?;
-            }
-            let out = self
-                .run_checked(&cmd, &format!("Failed to list holds under {root_name}"))
-                .await?;
-            holds.extend(parse_holds(&out.stdout)?);
+        for chunk in held.chunks(HOLDS_MAX) {
+            let rows = conn
+                .call::<ZfsHolds>(&ZfsHoldsParams {
+                    snapshots: chunk.to_vec(),
+                })
+                .await
+                .map_err(|e| {
+                    FsError::zfs_call(format!("Failed to list holds under {root_name}"), e)
+                })?;
+            holds.extend(rows.into_iter().map(|h| SnapshotHold {
+                snapshot: h.snapshot.to_string(),
+                tag: h.tag,
+                timestamp: h.timestamp,
+            }));
         }
         for h in &holds {
             blockers.push(Blocker::Hold {
@@ -1474,59 +1413,53 @@ impl ZfsManager {
             });
         }
 
-        // 4. Dry run, only when the guard would allow the real thing: the
-        // command is the destroy grant, and its token is released only for
-        // `Operation::Destroy`.
+        // 4. Dry run, only when the guard would allow the real thing.
         let dry_run = match root.token_for(guard, Operation::Destroy) {
             Err(e) => DryRun {
                 ok: false,
                 error: Some(format!("not run: {e}")),
                 ..DryRun::default()
             },
-            Ok(token) => {
-                let cmd = ZFS_DESTROY_RECURSIVE
-                    .cmd()
-                    .push_literal(frag!("-nv"))
-                    .push_literal(frag!("--"))
-                    .operand(token)?;
-                match self
-                    .runner()
-                    .run_remote(self.host(), self.user(), &cmd)
-                    .await
-                {
-                    Ok(out) if out.exit_code == 0 => {
-                        let mut dry = parse_dry_run(&out.stdout, &root_name)?;
-                        dry.would_destroy.retain(|n| guard.shows_dataset_name(n));
-                        dry
-                    }
-                    Ok(SshOutput { stderr, .. }) | Err(SshError::RemoteExit { stderr, .. }) => {
-                        blockers.push(Blocker::DryRunFailed {
-                            error: stderr.clone(),
-                        });
-                        DryRun {
-                            ok: false,
-                            error: Some(stderr),
-                            ..DryRun::default()
-                        }
-                    }
-                    Err(e) => {
-                        return Err(FsError::zfs_op(
-                            format!("Failed to dry-run the destroy of {root_name}"),
-                            e,
-                        ));
+            Ok(_) => match conn
+                .call::<ZfsDestroy>(&ZfsDestroyParams {
+                    dataset: wire_root.clone(),
+                    dry_run: true,
+                })
+                .await
+            {
+                Ok(r) => DryRun {
+                    ok: true,
+                    would_destroy: r
+                        .would_destroy
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|n| guard.shows_dataset_name(n))
+                        .collect(),
+                    would_reclaim: r.reclaim,
+                    error: None,
+                },
+                Err(e) if is_refusal(&e) => {
+                    let error = e.to_string();
+                    blockers.push(Blocker::DryRunFailed {
+                        error: error.clone(),
+                    });
+                    DryRun {
+                        ok: false,
+                        error: Some(error),
+                        ..DryRun::default()
                     }
                 }
-            }
+                Err(e) => {
+                    return Err(FsError::zfs_call(
+                        format!("Failed to dry-run the destroy of {root_name}"),
+                        e,
+                    ));
+                }
+            },
         };
 
-        // 5. Host mounts and their devices. A mount of a dataset the guard
-        // hides is neither reported nor looked for.
-        let mounts: Vec<DatasetMount> = self
-            .host_mounts(&root_name)
-            .await?
-            .into_iter()
-            .filter(|m| guard.shows_dataset_name(&m.source))
-            .collect();
+        // 5. Host mounts and their devices.
+        let mounts = self.host_mounts(conn, &root_name).await?;
         blockers.extend(
             stray_mounts(&datasets, &mounts)
                 .into_iter()
@@ -1535,10 +1468,10 @@ impl ZfsManager {
         let devs = devices(&mounts);
 
         // 6. NFSv4 state on those devices.
-        let scan = nfsd::scan(self).await?;
+        let (available, holding) = self.nfs_holding(conn, &devs).await?;
         let nfs = NfsReport {
-            available: scan.available,
-            holders: nfsd::holds_on(&scan.clients, &devs),
+            available,
+            holders: holding.into_values().collect(),
         };
         for h in &nfs.holders {
             blockers.push(Blocker::NfsDelegationHolder {
@@ -1549,20 +1482,15 @@ impl ZfsManager {
                 other: h.other.len(),
             });
         }
-        // A filesystem with NFS state and no mount point the unlock could be
-        // given: every path to it resolves to something stacked over it.
-        blockers.extend(
-            unlock_targets(&mounts, &nfs.holders)
-                .1
-                .into_iter()
-                .map(|m| Blocker::MountCovered {
-                    dataset: m.source,
-                    mount_point: m.mount_point,
-                }),
-        );
+        blockers.extend(uncoverable(&mounts, &nfs.holders).into_iter().map(|m| {
+            Blocker::MountCovered {
+                dataset: m.source,
+                mount_point: m.mount_point,
+            }
+        }));
 
         // 7. Mount-namespace and container holders.
-        let holders = holders::scan(self, &root_name, &devs).await?;
+        let holders = self.holders(conn, &root_name).await?;
         blockers.extend(
             holders
                 .holders
@@ -1570,6 +1498,9 @@ impl ZfsManager {
                 .filter(|h| h.blocks_destroy())
                 .map(holder_blocker),
         );
+        if holders.truncated {
+            blockers.push(Blocker::HolderScanTruncated);
+        }
 
         Ok(DestroyPreflight {
             dataset: root_name,
@@ -1582,6 +1513,21 @@ impl ZfsManager {
             holders,
             blockers,
         })
+    }
+
+    /// The `lock.session` keys of a destroy of `root` (§9.3): exactly the set
+    /// the helper's `zfs.destroy` will require its session to hold, as the
+    /// helper computes it now (`zfs.destroy_keys`). Read without a lock; a
+    /// dataset or project that appears before the destroy makes the helper's
+    /// own re-check refuse it before anything is destroyed.
+    async fn lock_keys(&self, root: &DatasetName) -> Result<Vec<LockKey>, FsError> {
+        self.client()
+            .call::<ZfsDestroyKeys>(&DatasetParams {
+                dataset: Dataset::from(root.clone()),
+            })
+            .await
+            .map(|r| r.keys)
+            .map_err(|e| FsError::zfs_call(format!("Failed to read the lock set of {root}"), e))
     }
 
     /// Destroy `dataset` and its hierarchy (`zfs destroy -r`), performing the
@@ -1597,7 +1543,7 @@ impl ZfsManager {
     ) -> Result<DestroyOutcome, DestroyError> {
         let guard = self.guard();
         let root = DatasetId::from_name(dataset.clone(), guard)?;
-        // Before any command: a refused destroy costs nothing.
+        // Before any call: a refused destroy costs nothing.
         root.token_for(guard, Operation::Destroy)?;
         if root.name().depth() == 1 {
             return Err(DestroyError::PoolRoot {
@@ -1605,7 +1551,24 @@ impl ZfsManager {
             });
         }
 
-        let pre = self.preflight(&root).await?;
+        // The lock set, then one session holding it for the whole run.
+        let client = self.client();
+        let keys = self.lock_keys(root.name()).await?;
+        let keyed: BTreeSet<String> = keys
+            .iter()
+            .filter(|k| k.kind == LockKind::Dataset && k.mode == LockMode::Ex)
+            .map(|k| k.name.clone())
+            .collect();
+        self.emit_step(&format!("Locking {dataset} ({} keys)", keys.len()));
+        let session = client
+            .session(keys, LOCK_WAIT_MS, self.lock_holder().clone())
+            .await
+            .map_err(|e| {
+                FsError::zfs_call(format!("Failed to lock {dataset} for the destroy"), e)
+            })?;
+        let mut conn = Conn::Session(Box::new(session));
+
+        let pre = self.preflight(&mut conn, &root).await?;
         let name = pre.dataset.clone();
 
         // Re-verify every requested remediation against the fresh scan.
@@ -1614,6 +1577,12 @@ impl ZfsManager {
             message,
             completed: Vec::new(),
         };
+        if let Some(d) = pre.datasets.iter().find(|d| !keyed.contains(&d.name)) {
+            return Err(stale(format!(
+                "{} appeared in the hierarchy after its locks were computed",
+                d.name
+            )));
+        }
         let found_holds: BTreeSet<(&str, &str)> = pre
             .holds
             .iter()
@@ -1653,7 +1622,7 @@ impl ZfsManager {
             });
         }
 
-        // Build every command — and make every guard evaluation — up front.
+        // Build every request — and make every guard evaluation — up front.
         // Each value comes from what the preflight enumerated, never from the
         // request: the request only selects among them.
         let mut releases = Vec::new();
@@ -1662,18 +1631,17 @@ impl ZfsManager {
             .iter()
             .filter(|h| wanted_holds.contains(&(h.snapshot.as_str(), h.tag.as_str())))
         {
-            let id = SnapshotId::parse(Backend::Zfs, &h.snapshot, guard)?;
-            let cmd = ZFS_RELEASE
-                .cmd()
-                .push_literal(frag!("--"))
-                .arg(&h.tag)?
-                .operand(id.token_for(guard, Operation::Destroy)?)?;
-            releases.push((h, cmd));
+            let snapshot =
+                SnapshotName::parse(&h.snapshot).map_err(|e| FsError::Parse(e.to_string()))?;
+            guard.permits(Target::Dataset(snapshot.dataset()), Operation::Destroy)?;
+            let tag = hlctrl_priv::proto::zfs_ops::HoldTag::parse(&h.tag)
+                .map_err(|e| FsError::Parse(e.to_string()))?;
+            releases.push((h, ZfsReleaseParams { snapshot, tag }));
         }
         // Naming clients to expire implies the unshare: nfsd releases a
-        // delegation on `unlock_filesystem` only once the filesystem is no
-        // longer exported, and the unlock is the less disruptive path than
-        // expiring the client.
+        // delegation on the unlock only once the filesystem is no longer
+        // exported, and the unlock is the less disruptive path than expiring
+        // the client.
         let unshare_first = opts.unshare_nfs || !opts.expire_nfs_clients.is_empty();
         let mut unshares = Vec::new();
         if unshare_first {
@@ -1681,138 +1649,94 @@ impl ZfsManager {
                 d.kind == "filesystem" && d.mounted && !matches!(d.sharenfs.as_str(), "off" | "-")
             }) {
                 let id = DatasetId::parse(&ds.name, guard)?;
-                let cmd = ZFS_UNSHARE
-                    .cmd()
-                    .push_literal(frag!("--"))
-                    .operand(id.token_for(guard, Operation::Destroy)?)?;
-                unshares.push((ds.name.clone(), ds.sharenfs.clone(), cmd));
+                id.token_for(guard, Operation::Destroy)?;
+                unshares.push((ds.name.clone(), wire_dataset(&ds.name)?));
             }
         }
-        let mut expiries = Vec::new();
-        for &id in &expire_ids {
-            expiries.push((id, nfsd::expire_cmd(id).map_err(FsError::from)?));
-        }
         // The unlock comes with any NFS remediation the caller asked for, and
-        // only when the preflight found state to release. Its mount points are
-        // the preflight's own mountinfo rows, each one no other mount covers
-        // (a device without one is a `MountCovered` blocker, so the run never
-        // gets here with it).
+        // only when the preflight found state to release.
         let nfs_remediation = unshare_first && !pre.nfs.holders.is_empty();
-        let unlocks = if nfs_remediation {
-            unlock_targets(&pre.mounts, &pre.nfs.holders).0
-        } else {
-            Vec::new()
-        };
-        let unlock_probe = nfsd::unlock_probe_cmd().map_err(FsError::from)?;
-        let unlock = nfsd::unlock_cmd().map_err(FsError::from)?;
         let mut unmounts = Vec::new();
         for ds in unmount_order(&pre.datasets) {
             let id = DatasetId::parse(&ds.name, guard)?;
-            let cmd = ZFS_UNMOUNT
-                .cmd()
-                .push_literal(frag!("--"))
-                .operand(id.token_for(guard, Operation::Destroy)?)?;
-            unmounts.push((ds.name.clone(), ds.mountpoint.clone(), cmd));
+            id.token_for(guard, Operation::Destroy)?;
+            unmounts.push((ds.name.clone(), wire_dataset(&ds.name)?));
         }
-        let destroy = ZFS_DESTROY_RECURSIVE
-            .cmd()
-            .push_literal(frag!("--"))
-            .operand(root.token_for(guard, Operation::Destroy)?)?;
-        let verify = RemoteCmd::new("zfs")?
-            .push_literal(frag!("list -H -o name --"))
-            .operand(root.token_for(guard, Operation::Read)?)?;
+        root.token_for(guard, Operation::Destroy)?;
+        let wire_root = Dataset::from(root.name().clone());
         let devs = devices(&pre.mounts);
 
         let mut done: Vec<CompletedStep> = Vec::new();
 
         // Withdraw the NFS shares.
-        for (ds, previous, cmd) in unshares {
-            self.emit_step(&format!("Unsharing {ds} (sharenfs={previous})"));
-            let result = self
-                .runner()
-                .run_remote(self.host(), self.user(), &cmd)
-                .await;
-            // `zfs unshare <dataset>` withdraws the shares of the datasets under
-            // it as well, so one an earlier unshare already took is "not
-            // currently shared" when its turn comes: the state wanted. Only
-            // that exact answer, for this dataset, is taken for it.
-            if failed_with_exactly(&result, &[not_shared_line(&ds).as_str()]) {
-                self.emit_info(&format!("  {ds} is already unshared"));
-                continue;
-            }
-            if let Err(source) = checked(result, &format!("Failed to unshare {ds}")) {
-                return Err(remediation(&name, format!("unshare of {ds}"), done, source));
-            }
-            done.push(CompletedStep::UnsharedNfs {
-                dataset: ds,
-                sharenfs: previous,
-            });
-        }
-
-        // Release the NFS state: first per filesystem (`unlock_filesystem`),
-        // then — for the named clients that still hold some — per client
-        // (`expire`), re-scanning after each; then make sure none still holds
-        // state on the dataset.
-        if nfs_remediation {
-            let probe = self
-                .runner()
-                .run_remote(self.host(), self.user(), &unlock_probe)
-                .await;
-            let available = match unlock_available(probe) {
-                Ok(available) => available,
-                Err(source) => {
+        for (ds, wire) in unshares {
+            self.emit_step(&format!("Unsharing {ds}"));
+            match conn
+                .call::<ZfsUnshare>(&DatasetParams { dataset: wire })
+                .await
+            {
+                Ok(r) => done.push(CompletedStep::UnsharedNfs {
+                    dataset: ds,
+                    sharenfs: r.previous_sharenfs,
+                }),
+                Err(e) => {
                     return Err(remediation(
                         &name,
-                        "check for nfsd's unlock_filesystem".to_string(),
+                        format!("unshare of {ds}"),
                         done,
-                        source,
+                        FsError::zfs_call(format!("Failed to unshare {ds}"), e),
                     ));
                 }
-            };
-            let unlock_outcome = if available {
-                for m in unlocks {
-                    self.emit_step(&format!(
-                        "Releasing nfsd state on {} (at {})",
-                        m.source, m.mount_point
-                    ));
-                    let result = self
-                        .runner()
-                        .run_remote_with_stdin(
-                            self.host(),
-                            self.user(),
-                            &unlock,
-                            &nfsd::unlock_stdin(&m.mount_point),
-                        )
-                        .await;
-                    if let Err(source) = checked(
-                        result,
-                        &format!("Failed to release nfsd state on {}", m.mount_point),
-                    ) {
-                        return Err(remediation(
-                            &name,
-                            format!("NFS unlock of {}", m.mount_point),
-                            done,
+            }
+        }
+
+        // Release the NFS state: first per filesystem (the unlock), then — for
+        // the named clients that still hold some — per client (the expiry),
+        // re-reading after each; then make sure none still holds state on the
+        // dataset.
+        if nfs_remediation {
+            self.emit_step(&format!("Releasing nfsd state on {name}"));
+            let unlock_outcome = match conn
+                .call::<NfsdUnlockFilesystem>(&DatasetParams {
+                    dataset: wire_root.clone(),
+                })
+                .await
+            {
+                Ok(r) => {
+                    for mount_point in r.unlocked {
+                        let source = pre
+                            .mounts
+                            .iter()
+                            .find(|m| m.mount_point == mount_point)
+                            .map_or_else(|| HIDDEN.to_string(), |m| m.source.clone());
+                        done.push(CompletedStep::UnlockedNfs {
                             source,
-                        ));
+                            mount_point,
+                        });
                     }
-                    done.push(CompletedStep::UnlockedNfs {
-                        source: m.source,
-                        mount_point: m.mount_point,
-                    });
+                    NfsUnlock::Ran
                 }
-                NfsUnlock::Ran
-            } else {
-                self.emit_info(&format!(
-                    "  {} does not exist on this node; skipping the NFS unlock",
-                    nfsd::NFSD_UNLOCK_FILESYSTEM
-                ));
-                done.push(CompletedStep::NfsUnlockUnavailable);
-                NfsUnlock::Unavailable
+                Err(HlError::Helper { error, .. }) if error.kind == ErrorKind::Unavailable => {
+                    self.emit_info(&format!(
+                        "  {NFSD_UNLOCK_FILESYSTEM} does not exist on this node; skipping the \
+                         NFS unlock"
+                    ));
+                    done.push(CompletedStep::NfsUnlockUnavailable);
+                    NfsUnlock::Unavailable
+                }
+                Err(e) => {
+                    return Err(remediation(
+                        &name,
+                        format!("NFS unlock of {name}"),
+                        done,
+                        FsError::zfs_call(format!("Failed to release nfsd state on {name}"), e),
+                    ));
+                }
             };
             // What the unshare and the unlock left: the expiry decisions are
             // made on this, never on the preflight's reading.
-            let mut holding = match self.nfs_holding(&devs).await {
-                Ok(holding) => holding,
+            let mut holding = match self.nfs_holding(&mut conn, &devs).await {
+                Ok((_, holding)) => holding,
                 Err(source) => {
                     return Err(remediation(
                         &name,
@@ -1863,42 +1787,38 @@ impl ZfsManager {
             if !holding.is_empty() {
                 // Every client still holding state is named: expire them.
                 let mut expired = Vec::new();
-                for (id, cmd) in expiries
-                    .into_iter()
-                    .filter(|(id, _)| holding.contains_key(id))
-                {
+                for id in expire_ids.iter().filter(|id| holding.contains_key(id)) {
                     self.emit_step(&format!("Expiring NFS client {id}"));
-                    let result = self
-                        .runner()
-                        .run_remote_with_stdin(self.host(), self.user(), &cmd, nfsd::EXPIRE_STDIN)
-                        .await;
-                    let Err(source) = checked(result, &format!("Failed to expire NFS client {id}"))
-                    else {
-                        done.push(CompletedStep::ExpiredNfsClient { client_id: id });
-                        expired.push(id);
-                        continue;
-                    };
-                    // A client whose lease ran out since the re-scan has lost
-                    // its directory, and the write fails. Gone is what the
-                    // expiry was for; any other failure stops the run.
-                    match nfsd::scan(self).await {
-                        Ok(scan) if !scan.clients.iter().any(|c| c.id == id) => {
+                    match conn
+                        .call::<NfsdExpireClient>(&ExpireClientParams {
+                            client_id: id.get(),
+                            dataset: wire_root.clone(),
+                        })
+                        .await
+                    {
+                        Ok(_) => {
+                            done.push(CompletedStep::ExpiredNfsClient { client_id: *id });
+                            expired.push(*id);
+                        }
+                        // A client whose lease ran out since the re-read is
+                        // gone; gone is what the expiry was for.
+                        Err(HlError::NotFound { .. }) => {
                             self.emit_info(&format!(
                                 "  NFS client {id} is already gone; nothing to expire"
                             ));
                         }
-                        _ => {
+                        Err(e) => {
                             return Err(remediation(
                                 &name,
                                 format!("expiry of NFS client {id}"),
                                 done,
-                                source,
+                                FsError::zfs_call(format!("Failed to expire NFS client {id}"), e),
                             ));
                         }
                     }
                 }
-                holding = match self.nfs_holding(&devs).await {
-                    Ok(holding) => holding,
+                holding = match self.nfs_holding(&mut conn, &devs).await {
+                    Ok((_, holding)) => holding,
                     Err(source) => {
                         return Err(remediation(
                             &name,
@@ -1927,29 +1847,17 @@ impl ZfsManager {
         }
 
         // Unmount, each its own step: a failure here leaves every snapshot.
-        for (ds, mountpoint, cmd) in unmounts {
+        for (ds, wire) in unmounts {
             self.emit_step(&format!("Unmounting {ds}"));
-            let result = self
-                .runner()
-                .run_remote(self.host(), self.user(), &cmd)
-                .await;
-            // An earlier unmount of the run may have taken this one down with
-            // it; "not currently mounted" is then the state wanted. Only that
-            // exact answer, naming this dataset (or its mount point), is taken
-            // for it. Whether the hierarchy really is unmounted is the
-            // re-check's question.
-            let by_name = not_mounted_line(&ds);
-            let by_path = not_mounted_line(&mountpoint);
-            if failed_with_exactly(&result, &[by_name.as_str(), by_path.as_str()]) {
-                self.emit_info(&format!("  {ds} is already unmounted"));
-                continue;
-            }
-            if let Err(source) = checked(result, &format!("Failed to unmount {ds}")) {
+            if let Err(e) = conn
+                .call::<ZfsUnmount>(&DatasetParams { dataset: wire })
+                .await
+            {
                 return Err(DestroyError::Unmount {
                     dataset: name,
-                    target: ds,
+                    target: ds.clone(),
                     completed: done,
-                    source: Box::new(source),
+                    source: Box::new(FsError::zfs_call(format!("Failed to unmount {ds}"), e)),
                 });
             }
             done.push(CompletedStep::Unmounted { dataset: ds });
@@ -1962,7 +1870,7 @@ impl ZfsManager {
         // namespace or another — would make `zfs destroy -r` fail busy after
         // it had destroyed snapshots.
         self.emit_step(&format!("Checking that {name} is no longer mounted"));
-        let host = match self.host_mounts(&name).await {
+        let host = match self.host_mounts(&mut conn, &name).await {
             Ok(host) => host,
             Err(source) => {
                 return Err(remediation(
@@ -1973,7 +1881,7 @@ impl ZfsManager {
                 ));
             }
         };
-        let scan = match holders::scan(self, &name, &devs).await {
+        let scan = match self.holders(&mut conn, &name).await {
             Ok(scan) => scan,
             Err(source) => {
                 return Err(remediation(
@@ -1987,19 +1895,9 @@ impl ZfsManager {
         let survivors: Vec<Blocker> = host
             .iter()
             .filter(|m| !is_snapshot_automount(m))
-            .map(|m| {
-                // A mount of a dataset the guard hides is still a survivor; it
-                // is reported without its name.
-                if guard.shows_dataset_name(&m.source) {
-                    host_mount_blocker(m)
-                } else {
-                    Blocker::HostMount {
-                        source: HIDDEN.to_string(),
-                        mount_point: HIDDEN.to_string(),
-                    }
-                }
-            })
+            .map(host_mount_blocker)
             .chain(scan.holders.iter().map(holder_blocker))
+            .chain(scan.truncated.then_some(Blocker::HolderScanTruncated))
             .collect();
         if !survivors.is_empty() {
             return Err(DestroyError::StillMounted {
@@ -2010,20 +1908,17 @@ impl ZfsManager {
         }
 
         // Release the named holds: the last step that can still be undone.
-        for (h, cmd) in releases {
+        for (h, params) in releases {
             self.emit_step(&format!("Releasing hold {:?} on {}", h.tag, h.snapshot));
-            if let Err(source) = self
-                .run_checked(
-                    &cmd,
-                    &format!("Failed to release hold {:?} on {}", h.tag, h.snapshot),
-                )
-                .await
-            {
+            if let Err(e) = conn.call::<ZfsRelease>(&params).await {
                 return Err(remediation(
                     &name,
                     format!("release of hold {:?} on {}", h.tag, h.snapshot),
                     done,
-                    source,
+                    FsError::zfs_call(
+                        format!("Failed to release hold {:?} on {}", h.tag, h.snapshot),
+                        e,
+                    ),
                 ));
             }
             done.push(CompletedStep::ReleasedHold {
@@ -2034,14 +1929,27 @@ impl ZfsManager {
 
         // Destroy.
         self.emit_step(&format!("Destroying {name} (zfs destroy -r)"));
-        if let Err(source) = self
-            .run_checked(&destroy, &format!("Failed to destroy {name}"))
+        if let Err(e) = conn
+            .call::<ZfsDestroy>(&ZfsDestroyParams {
+                dataset: wire_root.clone(),
+                dry_run: false,
+            })
             .await
         {
-            return Err(DestroyError::Destroy {
-                dataset: name,
-                completed: done,
-                source: Box::new(source),
+            let refused = refused_before_destroying(&e);
+            let source = Box::new(FsError::zfs_call(format!("Failed to destroy {name}"), e));
+            return Err(if refused {
+                DestroyError::Refused {
+                    dataset: name,
+                    completed: done,
+                    source,
+                }
+            } else {
+                DestroyError::Destroy {
+                    dataset: name,
+                    completed: done,
+                    source,
+                }
             });
         }
         done.push(CompletedStep::Destroyed {
@@ -2049,30 +1957,33 @@ impl ZfsManager {
         });
 
         // Verify.
-        let result = self
-            .runner()
-            .run_remote(self.host(), self.user(), &verify)
-            .await;
-        if is_absent(&result) {
-            done.push(CompletedStep::VerifiedGone {
-                dataset: name.clone(),
-            });
-            self.emit_info(&format!("  Destroyed {name}"));
-            return Ok(DestroyOutcome {
-                dataset: name,
-                steps: done,
-                destroyed: pre.dry_run.would_destroy,
-            });
-        }
-        match checked(result, &format!("Failed to list {name}")) {
+        match conn
+            .call::<ZfsList>(&ZfsListParams {
+                root: wire_root,
+                depth: ListDepth::Exact(ZfsDepthN::ZERO),
+                view: ListView::Names,
+            })
+            .await
+        {
+            Err(HlError::NotFound { .. }) => {
+                done.push(CompletedStep::VerifiedGone {
+                    dataset: name.clone(),
+                });
+                self.emit_info(&format!("  Destroyed {name}"));
+                Ok(DestroyOutcome {
+                    dataset: name,
+                    steps: done,
+                    destroyed: pre.dry_run.would_destroy,
+                })
+            }
             Ok(_) => Err(DestroyError::StillPresent {
                 dataset: name,
                 completed: done,
             }),
-            Err(source) => Err(DestroyError::Verify {
-                dataset: name,
+            Err(e) => Err(DestroyError::Verify {
                 completed: done,
-                source: Box::new(source),
+                source: Box::new(FsError::zfs_call(format!("Failed to list {name}"), e)),
+                dataset: name,
             }),
         }
     }
@@ -2084,87 +1995,417 @@ impl ZfsManager {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::VecDeque;
     use std::sync::{Arc, Mutex};
+
+    use hlctrl_priv::policy::schema::FsSection;
+    use hlctrl_priv::proto::HelperError;
+    use hlctrl_priv::proto::method::Method;
+    use hlctrl_priv::proto::ops::{Holder, HolderTool};
+    use hlctrl_priv::proto::zfs_ops::{
+        ContainerId, DatasetRow, Empty, HoldRow, HolderClass as WireClass, HolderRef,
+        MountHolder as WireHolder, MountHoldersResult, NfsClient as WireClient,
+        NfsState as WireState, NfsdClientsResult, ProcMountsResult, SnapshotRow, UnlockResult,
+        ZfsDestroyKeysResult, ZfsDestroyResult, ZfsListResult, ZfsSnapshotsResult,
+        ZfsUnshareResult,
+    };
 
     use super::*;
     use crate::fs::guard::{Namespace, PathGuard};
-    use crate::fs::mountinfo::DevId;
+    use crate::fs::testing::Hosts;
+    use crate::priv_client::testing::{FakeHelper, policy};
     use crate::ssh::SshRunner;
+    use hlctrl_priv::proto::zfs_ops::MountRow;
 
-    /// Records `run_remote` and `run_remote_with_stdin` calls in **one**
-    /// ordered list (stdin calls prefixed `<stdin> `), so a golden sequence
-    /// can assert that an expiry happened before the unmount.
-    struct OrderedRunner {
-        responses: Mutex<VecDeque<Result<SshOutput, SshError>>>,
-        calls: Mutex<Vec<String>>,
+    // ── A fake node ─────────────────────────────────────────────────────────
+
+    /// What the unlock does.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Unlock {
+        /// Releases every state on the tree's devices.
+        Releases,
+        /// Runs and releases nothing.
+        Insufficient,
+        /// The node's nfsd has no `unlock_filesystem`.
+        Unavailable,
+        Fails,
     }
 
-    impl OrderedRunner {
-        fn new(responses: Vec<Result<SshOutput, SshError>>) -> Arc<Self> {
-            Arc::new(Self {
-                responses: Mutex::new(responses.into()),
-                calls: Mutex::new(Vec::new()),
-            })
+    /// A node as the helper sees it. Its handlers change it the way the real
+    /// ops would: an unmount removes the dataset's mount, an expiry the
+    /// client, a destroy the tree.
+    #[derive(Debug, Clone)]
+    struct Node {
+        datasets: Vec<DatasetRow>,
+        hidden: u32,
+        /// Datasets `zfs.list`'s `names` view lists beyond `datasets`: a
+        /// dataset the lock set saw and the hierarchy does not, or (negative)
+        /// the other way round.
+        names_extra: Vec<String>,
+        names_missing: Vec<String>,
+        snapshots: Vec<SnapshotRow>,
+        holds: Vec<HoldRow>,
+        mounts: Vec<MountRow>,
+        clients: Vec<WireClient>,
+        holders: Vec<WireHolder>,
+        /// The project keys `zfs.destroy_keys` adds to the tree's.
+        projects: Vec<&'static str>,
+        unlock: Unlock,
+        dry_run_error: Option<HelperError>,
+        unshare_error: Option<HelperError>,
+        unmount_error: Option<(String, HelperError)>,
+        expire_error: Option<HelperError>,
+        destroy_error: Option<HelperError>,
+        verify_error: Option<HelperError>,
+        /// Mount points an unmount leaves in place.
+        sticky: Vec<String>,
+        /// The holders stay after the unmount.
+        holders_stay: bool,
+        destroyed: bool,
+        still_present: bool,
+    }
+
+    fn row(name: &str, mountpoint: &str, mounted: bool, sharenfs: &str) -> DatasetRow {
+        DatasetRow {
+            name: name.into(),
+            kind: Some(DatasetType::Filesystem),
+            mountpoint: Some(mountpoint.into()),
+            mounted: Some(mounted),
+            sharenfs: Some(sharenfs.into()),
+            ..DatasetRow::default()
         }
-        fn calls(&self) -> Vec<String> {
-            self.calls.lock().unwrap().clone()
+    }
+
+    fn snap(name: &str, userrefs: u64, clones: &[&str]) -> SnapshotRow {
+        SnapshotRow {
+            name: SnapshotName::parse(name).unwrap(),
+            userrefs,
+            clones: clones.iter().map(ToString::to_string).collect(),
+            clones_hidden: 0,
+            creation: 1,
+            createtxg: 1,
         }
-        /// Responses nobody asked for.
-        fn unconsumed(&self) -> usize {
-            self.responses.lock().unwrap().len()
+    }
+
+    fn mount(id: u64, dev: &str, mount_point: &str, source: &str) -> MountRow {
+        MountRow {
+            mount_id: id,
+            dev: dev.into(),
+            root: "/".into(),
+            mount_point: mount_point.into(),
+            fs_type: "zfs".into(),
+            source: source.into(),
+            covered: false,
         }
-        fn record(&self, entry: String) -> Result<SshOutput, SshError> {
-            self.calls.lock().unwrap().push(entry);
-            self.responses
-                .lock()
-                .unwrap()
-                .pop_front()
-                .unwrap_or_else(|| {
-                    Err(SshError::Spawn {
-                        node: "mock".into(),
-                        reason: "OrderedRunner: response queue exhausted".into(),
-                    })
+    }
+
+    fn client(id: u64, name: &str, states: &[(&str, &str)]) -> WireClient {
+        WireClient {
+            id,
+            clientid: Some(format!("0x{id:x}")),
+            name: Some(name.into()),
+            address: Some("10.0.0.5:0".into()),
+            states: states
+                .iter()
+                .map(|(kind, dev)| WireState {
+                    dev: Some(dev.to_string()),
+                    kind: Some(kind.to_string()),
                 })
+                .collect(),
         }
     }
 
-    #[async_trait::async_trait]
-    impl SshRunner for OrderedRunner {
-        async fn run_remote(
-            &self,
-            _host: &str,
-            _user: &str,
-            command: &RemoteCmd,
-        ) -> Result<SshOutput, SshError> {
-            let c = command.to_command_string();
-            crate::privileges::assert_registered(&c);
-            self.record(c)
-        }
-
-        async fn run_remote_with_stdin(
-            &self,
-            _host: &str,
-            _user: &str,
-            command: &RemoteCmd,
-            stdin: &[u8],
-        ) -> Result<SshOutput, SshError> {
-            let c = command.to_command_string();
-            crate::privileges::assert_registered(&c);
-            self.record(format!("<stdin {:?}> {c}", String::from_utf8_lossy(stdin)))
+    fn holder(pid: u32, ns: u64, refs: &[HolderRef], container: Option<&str>) -> WireHolder {
+        WireHolder {
+            pid,
+            comm: format!("p{pid}"),
+            class: WireClass::NsOnly,
+            ns,
+            container: container.map(|n| ContainerId {
+                id: format!("{n}-id"),
+                name: n.into(),
+            }),
+            refs: refs.to_vec(),
+            // No propagation reported: a `mount` counts as independent.
+            mounts: Vec::new(),
         }
     }
 
-    fn ok(s: &str) -> Result<SshOutput, SshError> {
-        Ok(SshOutput::ok(s))
+    /// `pool/app`, mounted at `/pool/app` on device `0:217`, one snapshot, no
+    /// holds, nothing else holding it.
+    fn app() -> Node {
+        Node {
+            datasets: vec![row("pool/app", "/pool/app", true, "off")],
+            hidden: 0,
+            names_extra: vec![],
+            names_missing: vec![],
+            snapshots: vec![snap("pool/app@s1", 0, &[])],
+            holds: vec![],
+            mounts: vec![
+                mount(40, "0:217", "/pool/app", "pool/app"),
+                mount(41, "0:30", "/other", "pool/other"),
+            ],
+            clients: vec![],
+            holders: vec![],
+            projects: vec![],
+            unlock: Unlock::Releases,
+            dry_run_error: None,
+            unshare_error: None,
+            unmount_error: None,
+            expire_error: None,
+            destroy_error: None,
+            verify_error: None,
+            sticky: vec![],
+            holders_stay: false,
+            destroyed: false,
+            still_present: false,
+        }
     }
 
-    fn exit(code: i32, stderr: &str) -> Result<SshOutput, SshError> {
-        Err(SshError::RemoteExit {
-            node: "charlie".into(),
-            code,
-            stderr: stderr.into(),
-        })
+    /// `app()` with a child `pool/app/db` at `/pool/app/db` (device `0:218`).
+    fn tree() -> Node {
+        let mut n = app();
+        n.datasets
+            .push(row("pool/app/db", "/pool/app/db", true, "off"));
+        n.mounts
+            .push(mount(42, "0:218", "/pool/app/db", "pool/app/db"));
+        n
+    }
+
+    fn fs_section() -> FsSection {
+        FsSection {
+            allow_datasets: vec!["pool/*".into()],
+            block_datasets: vec!["pool/app/locked".into()],
+            ..Default::default()
+        }
+    }
+
+    fn err(kind: ErrorKind, message: &str) -> HelperError {
+        HelperError::new(kind, message)
+    }
+
+    /// The tree's (non-snapshot) mounts' devices.
+    fn tree_devs(n: &Node) -> Vec<String> {
+        n.mounts
+            .iter()
+            .filter(|m| source_within(&m.source, "pool/app") && !m.source.contains('@'))
+            .map(|m| m.dev.clone())
+            .collect()
+    }
+
+    /// A helper serving `node`, its policy rooting the docker projects at
+    /// `/pool/docker`.
+    fn serve(node: &Arc<Mutex<Node>>) -> FakeHelper {
+        let h = FakeHelper::new();
+        h.with_policy(policy(&[("docker", "/pool/docker", true)], fs_section()));
+        let n = node.clone();
+        h.on::<ZfsList, _>(move |p| {
+            let n = n.lock().unwrap();
+            if n.destroyed && !n.still_present {
+                if let Some(e) = &n.verify_error {
+                    return Err(e.clone());
+                }
+                return Err(err(ErrorKind::NotFound, "dataset pool/app does not exist"));
+            }
+            let mut rows = n.datasets.clone();
+            if p.view == ListView::Names {
+                rows.retain(|r| !n.names_missing.contains(&r.name));
+                rows.extend(n.names_extra.iter().map(|name| DatasetRow {
+                    name: name.clone(),
+                    ..DatasetRow::default()
+                }));
+            }
+            if p.depth != ListDepth::Recursive {
+                rows.truncate(1);
+            }
+            Ok(ZfsListResult {
+                rows,
+                hidden: n.hidden,
+            })
+        });
+        let n = node.clone();
+        h.on::<ZfsSnapshots, _>(move |p| {
+            assert!(p.recursive);
+            Ok(ZfsSnapshotsResult {
+                snapshots: n.lock().unwrap().snapshots.clone(),
+                hidden: 0,
+            })
+        });
+        let n = node.clone();
+        h.on::<ZfsHolds, _>(move |p| {
+            Ok(n.lock()
+                .unwrap()
+                .holds
+                .iter()
+                .filter(|h| p.snapshots.contains(&h.snapshot))
+                .cloned()
+                .collect())
+        });
+        let n = node.clone();
+        h.on::<ZfsDestroy, _>(move |p| {
+            let mut n = n.lock().unwrap();
+            if p.dry_run {
+                if let Some(e) = &n.dry_run_error {
+                    return Err(e.clone());
+                }
+                let mut would: Vec<String> =
+                    n.snapshots.iter().map(|s| s.name.to_string()).collect();
+                would.extend(n.datasets.iter().rev().map(|d| d.name.clone()));
+                return Ok(ZfsDestroyResult {
+                    would_destroy: Some(would),
+                    reclaim: Some("4M".into()),
+                    hidden: Some(0),
+                });
+            }
+            if let Some(e) = &n.destroy_error {
+                return Err(e.clone());
+            }
+            n.destroyed = true;
+            Ok(ZfsDestroyResult::default())
+        });
+        let n = node.clone();
+        h.on::<ProcMounts, _>(move |p| {
+            let n = n.lock().unwrap();
+            Ok(ProcMountsResult {
+                mounts: n
+                    .mounts
+                    .iter()
+                    .filter(|m| p.fs_type != FsTypeFilter::Zfs || m.fs_type == "zfs")
+                    .cloned()
+                    .collect(),
+                hidden: 0,
+            })
+        });
+        let n = node.clone();
+        h.on::<NfsdClients, _>(move |_| {
+            Ok(NfsdClientsResult {
+                available: true,
+                clients: n.lock().unwrap().clients.clone(),
+            })
+        });
+        let n = node.clone();
+        h.on::<NfsdUnlockFilesystem, _>(move |_| {
+            let mut n = n.lock().unwrap();
+            match n.unlock {
+                Unlock::Unavailable => {
+                    return Err(err(
+                        ErrorKind::Unavailable,
+                        "/proc/fs/nfsd/unlock_filesystem does not exist on this node",
+                    ));
+                }
+                Unlock::Fails => return Err(err(ErrorKind::Io, "write failed")),
+                Unlock::Insufficient => {}
+                Unlock::Releases => {
+                    let devs = tree_devs(&n);
+                    for c in &mut n.clients {
+                        c.states
+                            .retain(|s| !s.dev.as_ref().is_some_and(|d| devs.contains(d)));
+                    }
+                    n.clients.retain(|c| !c.states.is_empty());
+                }
+            }
+            Ok(UnlockResult {
+                unlocked: n
+                    .mounts
+                    .iter()
+                    .filter(|m| source_within(&m.source, "pool/app") && !m.covered)
+                    .map(|m| m.mount_point.clone())
+                    .collect(),
+            })
+        });
+        let n = node.clone();
+        h.on::<NfsdExpireClient, _>(move |p| {
+            let mut n = n.lock().unwrap();
+            if let Some(e) = &n.expire_error {
+                return Err(e.clone());
+            }
+            let before = n.clients.len();
+            n.clients.retain(|c| c.id != p.client_id);
+            if n.clients.len() == before {
+                return Err(err(ErrorKind::NotFound, "nfsd client went away"));
+            }
+            Ok(Empty {})
+        });
+        let n = node.clone();
+        h.on::<ProcMountHolders, _>(move |_| {
+            Ok(MountHoldersResult {
+                holders: n.lock().unwrap().holders.clone(),
+                containers_known: true,
+                truncated: false,
+            })
+        });
+        let n = node.clone();
+        h.on::<ZfsUnshare, _>(move |p| {
+            let n = n.lock().unwrap();
+            if let Some(e) = &n.unshare_error {
+                return Err(e.clone());
+            }
+            let previous = n
+                .datasets
+                .iter()
+                .find(|d| d.name == p.dataset.to_string())
+                .and_then(|d| d.sharenfs.clone())
+                .unwrap_or_default();
+            Ok(ZfsUnshareResult {
+                previous_sharenfs: previous,
+            })
+        });
+        let n = node.clone();
+        h.on::<ZfsUnmount, _>(move |p| {
+            let mut n = n.lock().unwrap();
+            let ds = p.dataset.to_string();
+            if let Some((target, e)) = &n.unmount_error
+                && *target == ds
+            {
+                return Err(e.clone());
+            }
+            let sticky = n.sticky.clone();
+            n.mounts
+                .retain(|m| m.source != ds || sticky.contains(&m.mount_point));
+            if !n.holders_stay {
+                n.holders.clear();
+            }
+            Ok(Empty {})
+        });
+        let n = node.clone();
+        h.on::<ZfsRelease, _>(move |p| {
+            n.lock()
+                .unwrap()
+                .holds
+                .retain(|h| !(h.snapshot == p.snapshot && h.tag == p.tag.as_str()));
+            Ok(Empty {})
+        });
+        let n = node.clone();
+        h.on::<ZfsDestroyKeys, _>(move |p| {
+            let n = n.lock().unwrap();
+            if n.destroyed && !n.still_present {
+                return Err(err(ErrorKind::NotFound, "dataset pool/app does not exist"));
+            }
+            let root = p.dataset.to_string();
+            let key = |kind, name: &str, mode| LockKey {
+                kind,
+                name: name.to_string(),
+                mode,
+            };
+            let mut keys: Vec<LockKey> = root
+                .match_indices('/')
+                .map(|(i, _)| key(LockKind::Dataset, &root[..i], LockMode::Sh))
+                .collect();
+            keys.extend(
+                n.datasets
+                    .iter()
+                    .map(|d| d.name.clone())
+                    .filter(|d| !n.names_missing.contains(d))
+                    .chain(n.names_extra.iter().cloned())
+                    .map(|d| key(LockKind::Dataset, &d, LockMode::Ex)),
+            );
+            keys.extend(
+                n.projects
+                    .iter()
+                    .map(|p| key(LockKind::Project, p, LockMode::Ex)),
+            );
+            Ok(ZfsDestroyKeysResult { keys })
+        });
+        h
     }
 
     fn guard() -> PathGuard {
@@ -2176,108 +2417,97 @@ mod tests {
             .build()
     }
 
-    fn mgr(runner: Arc<OrderedRunner>) -> ZfsManager {
-        ZfsManager::new(runner, "charlie", "deployer", Vec::new(), None).with_guard(guard())
+    fn mgr_on(runner: Arc<dyn SshRunner>) -> ZfsManager {
+        ZfsManager::new(runner, "charlie", "deployer").with_guard(guard())
+    }
+
+    /// A node, its helper and a manager on it.
+    fn setup(node: Node) -> (Arc<Mutex<Node>>, FakeHelper, ZfsManager) {
+        let node = Arc::new(Mutex::new(node));
+        let h = serve(&node);
+        let m = mgr_on(Arc::new(h.clone()));
+        (node, h, m)
     }
 
     fn ds(name: &str) -> DatasetName {
         DatasetName::parse(name).unwrap()
     }
 
-    const LIST: &str = "zfs list -H -o name,type,mountpoint,mounted,sharenfs,origin -t filesystem,volume -r -- pool/app";
-    const SNAPS: &str = "zfs list -H -o name,userrefs,clones -t snapshot -r -- pool/app";
-    const DRY: &str = "sudo zfs destroy -r -nv -- pool/app";
-    const MOUNTINFO: &str = "cat /proc/self/mountinfo";
-    const NFS: &str =
-        "sudo grep -r -a -H --include=info --include=states -e '' -- /proc/fs/nfsd/clients";
-    const HOLDERS: &str = "grep -l -s -F -e pool/app -- /proc/[0-9]*/mountinfo || true; test -r /proc/1/mountinfo || { echo 'cannot read /proc/1/mountinfo' >&2; exit 3; }";
-    const UNMOUNT: &str = "sudo zfs unmount -- pool/app";
-    const DESTROY: &str = "sudo zfs destroy -r -- pool/app";
-    const VERIFY: &str = "zfs list -H -o name -- pool/app";
-
-    const SUBTREE: &str = "pool/app\tfilesystem\t/pool/app\tyes\toff\t-\n";
-    const MI: &str = "40 1 0:217 / /pool/app rw shared:5 - zfs pool/app rw\n\
-                      41 1 0:30 / /other rw shared:6 - zfs pool/other rw\n";
-    const DRY_OUT: &str = "would destroy pool/app@s1\nwould destroy pool/app\nwould reclaim 4M\n";
-    const NFS_HOLD: &str = "/proc/fs/nfsd/clients/5/info:name: \"Linux NFSv4.2 bravo\"\n\
-         /proc/fs/nfsd/clients/5/states:- 0x01: { type: deleg, access: r, superblock: \"00:d9:80\", filename: \"/.env\" }\n\
-         /proc/fs/nfsd/clients/5/states:- 0x02: { type: open, access: rw, superblock: \"00:1e:9\", filename: \"/x\" }\n";
-
-    /// The responses for a clean preflight with an optional NFS dump.
-    fn clean_preflight(nfs: Result<SshOutput, SshError>) -> Vec<Result<SshOutput, SshError>> {
-        vec![
-            ok(SUBTREE),
-            ok("pool/app@s1\t0\t-\n"),
-            ok(DRY_OUT),
-            ok(MI),
-            nfs,
-            ok(""),
-        ]
+    fn nothing() -> DestroyOptions {
+        DestroyOptions::default()
     }
 
-    fn preflight_cmds() -> Vec<&'static str> {
-        vec![LIST, SNAPS, DRY, MOUNTINFO, NFS, HOLDERS]
+    /// The methods called, leaving out the policy read.
+    fn methods(h: &FakeHelper) -> Vec<Method> {
+        h.methods()
     }
 
-    /// The commands after the preflight of a destroy with nothing to
-    /// remediate: unmount, the re-check, destroy, verify.
-    fn tail_cmds() -> Vec<&'static str> {
-        vec![UNMOUNT, MOUNTINFO, HOLDERS, DESTROY, VERIFY]
+    const PREFLIGHT: [Method; 6] = [
+        Method::ZfsList,
+        Method::ZfsSnapshots,
+        Method::ZfsDestroy,
+        Method::ProcMounts,
+        Method::NfsdClients,
+        Method::ProcMountHolders,
+    ];
+
+    /// The lock set's read: the helper's own key set for the destroy.
+    const KEYS: [Method; 1] = [Method::ZfsDestroyKeys];
+
+    fn run_of(parts: &[&[Method]]) -> Vec<Method> {
+        parts.iter().flat_map(|p| p.iter().copied()).collect()
     }
 
-    /// Their responses: everything succeeds, nothing is still mounted, and the
-    /// dataset is gone afterwards.
-    fn tail_responses() -> Vec<Result<SshOutput, SshError>> {
-        vec![
-            ok(""),
-            ok(""),
-            ok(""),
-            ok(""),
-            exit(1, "dataset does not exist"),
-        ]
+    /// Whether the destroy of `pool/app` really ran (`zfs.destroy` without
+    /// `dry_run`).
+    fn destroyed(h: &FakeHelper) -> bool {
+        h.calls_of(Method::ZfsDestroy)
+            .iter()
+            .any(|c| c.params["dry_run"] == false)
     }
+
+    // ── preflight ───────────────────────────────────────────────────────────
 
     #[tokio::test]
-    async fn preflight_reports_mounts_dry_run_and_no_blockers() {
-        let runner = OrderedRunner::new(clean_preflight(exit(1, "")));
-        let pre = mgr(runner.clone())
-            .dataset_destroy_preflight(&ds("pool/app"))
-            .await
-            .unwrap();
-        assert_eq!(runner.calls(), preflight_cmds());
+    async fn preflight_reports_mounts_dry_run_and_no_blockers_without_a_lock() {
+        let (_n, h, m) = setup(app());
+        let pre = m.dataset_destroy_preflight(&ds("pool/app")).await.unwrap();
         assert!(pre.blockers.is_empty(), "{:?}", pre.blockers);
-        assert_eq!(pre.mounts.len(), 1);
+        assert_eq!(pre.datasets.len(), 1);
+        assert_eq!(pre.datasets[0].kind, "filesystem");
         assert_eq!(
-            pre.mounts[0].dev,
-            DevId {
-                major: 0,
-                minor: 217
-            }
+            pre.mounts,
+            vec![DatasetMount {
+                source: "pool/app".into(),
+                mount_point: "/pool/app".into(),
+                dev: DevId {
+                    major: 0,
+                    minor: 217
+                },
+                covered: false,
+            }]
         );
-        assert_eq!(pre.dry_run.would_destroy, ["pool/app@s1", "pool/app"]);
+        assert!(pre.dry_run.ok);
+        assert_eq!(pre.dry_run.would_destroy, vec!["pool/app@s1", "pool/app"]);
         assert_eq!(pre.dry_run.would_reclaim.as_deref(), Some("4M"));
-        assert!(pre.nfs.available);
-        // The report serialises (it is what the MCP tool returns).
-        let json = serde_json::to_value(&pre).unwrap();
-        assert_eq!(json["dataset"], "pool/app");
+        assert_eq!(methods(&h), PREFLIGHT.to_vec());
+        assert!(h.sessions().is_empty(), "the preflight takes no lock");
+        assert!(h.calls().iter().all(|c| !c.in_session));
+        let dry = &h.calls_of(Method::ZfsDestroy)[0];
+        assert_eq!(dry.params["dry_run"], true);
+        assert_eq!(dry.params["dataset"], "pool/app");
     }
 
     #[tokio::test]
-    async fn golden_destroy_happy_path() {
-        let mut responses = clean_preflight(exit(1, ""));
-        responses.extend(tail_responses());
-        let runner = OrderedRunner::new(responses);
-        let outcome = mgr(runner.clone())
-            .destroy_dataset(&ds("pool/app"), &DestroyOptions::default())
+    async fn golden_destroy_happy_path_runs_in_one_session() {
+        let (_n, h, m) = setup(app());
+        let out = m
+            .destroy_dataset(&ds("pool/app"), &nothing())
             .await
             .unwrap();
-        let mut expected = preflight_cmds();
-        expected.extend(tail_cmds());
-        assert_eq!(runner.calls(), expected);
-        assert_eq!(runner.unconsumed(), 0);
         assert_eq!(
-            outcome.steps,
-            [
+            out.steps,
+            vec![
                 CompletedStep::Unmounted {
                     dataset: "pool/app".into()
                 },
@@ -2289,869 +2519,426 @@ mod tests {
                 },
             ]
         );
+        assert_eq!(out.destroyed, vec!["pool/app@s1", "pool/app"]);
+        assert_eq!(
+            methods(&h),
+            run_of(&[
+                &KEYS,
+                &PREFLIGHT,
+                &[
+                    Method::ZfsUnmount,
+                    Method::ProcMounts,
+                    Method::ProcMountHolders,
+                    Method::ZfsDestroy,
+                    Method::ZfsList,
+                ],
+            ])
+        );
+        // One session, holding EX on the tree and SH on its ancestor.
+        let sessions = h.sessions();
+        assert_eq!(sessions.len(), 1);
+        let keys: Vec<(LockKind, &str, LockMode)> = sessions[0]
+            .params
+            .keys
+            .iter()
+            .map(|k| (k.kind, k.name.as_str(), k.mode))
+            .collect();
+        assert_eq!(
+            keys,
+            vec![
+                (LockKind::Dataset, "pool", LockMode::Sh),
+                (LockKind::Dataset, "pool/app", LockMode::Ex),
+            ]
+        );
+        assert_eq!(sessions[0].params.holder.op, "dataset_destroy");
+        // Everything after the lock set ran inside it.
+        let calls = h.calls();
+        let first_in = calls.iter().position(|c| c.in_session).unwrap();
+        assert!(calls[first_in..].iter().all(|c| c.in_session));
+        assert!(calls[..first_in].iter().all(|c| !c.in_session));
     }
+
+    #[tokio::test]
+    async fn the_lock_holder_is_the_one_the_caller_names() {
+        let (_n, h, m) = setup(app());
+        let m = m.with_lock_holder(Holder {
+            tool: HolderTool::Mcp,
+            op: "dataset_destroy".into(),
+            reason: Some("retire app".into()),
+        });
+        m.destroy_dataset(&ds("pool/app"), &nothing())
+            .await
+            .unwrap();
+        let holder = &h.sessions()[0].params.holder;
+        assert_eq!(holder.tool, HolderTool::Mcp);
+        assert_eq!(holder.reason.as_deref(), Some("retire app"));
+    }
+
+    #[tokio::test]
+    async fn a_lock_held_elsewhere_refuses_with_nothing_changed() {
+        let (_n, h, m) = setup(app());
+        h.fail_sessions(err(ErrorKind::Locked, "pool/app is held by hlctrl-mcp"));
+        let e = m
+            .destroy_dataset(&ds("pool/app"), &nothing())
+            .await
+            .unwrap_err();
+        assert!(e.completed().is_empty());
+        assert!(matches!(HlError::from(e), HlError::Locked { .. }));
+        assert_eq!(methods(&h), KEYS.to_vec(), "nothing ran past the lock");
+    }
+
+    #[tokio::test]
+    async fn a_dataset_created_after_the_lock_set_was_read_is_stale() {
+        let mut n = tree();
+        n.names_missing = vec!["pool/app/db".into()];
+        let (_n, h, m) = setup(n);
+        let e = m
+            .destroy_dataset(&ds("pool/app"), &nothing())
+            .await
+            .unwrap_err();
+        let DestroyError::StaleRequest { message, .. } = &e else {
+            panic!("expected StaleRequest, got {e:?}");
+        };
+        assert!(message.contains("pool/app/db"), "{message}");
+        assert!(!h.methods().contains(&Method::ZfsUnmount));
+    }
+
+    // ── the lock set ────────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn the_session_takes_exactly_the_keys_the_helper_names() {
+        let mut n = tree();
+        n.projects = vec!["web", "db"];
+        let (_n, h, m) = setup(n);
+        m.destroy_dataset(&ds("pool/app"), &nothing())
+            .await
+            .unwrap();
+        let asked = h.calls_of(Method::ZfsDestroyKeys);
+        assert_eq!(asked.len(), 1);
+        assert_eq!(asked[0].params["dataset"], "pool/app");
+        assert!(!asked[0].in_session, "the key set is read before the lock");
+        let sessions = h.sessions();
+        let keys: Vec<(LockKind, &str, LockMode)> = sessions[0]
+            .params
+            .keys
+            .iter()
+            .map(|k| (k.kind, k.name.as_str(), k.mode))
+            .collect();
+        assert_eq!(
+            keys,
+            vec![
+                (LockKind::Dataset, "pool", LockMode::Sh),
+                (LockKind::Dataset, "pool/app", LockMode::Ex),
+                (LockKind::Dataset, "pool/app/db", LockMode::Ex),
+                (LockKind::Project, "web", LockMode::Ex),
+                (LockKind::Project, "db", LockMode::Ex),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_large_tree_is_not_refused_by_the_controller() {
+        let mut n = app();
+        for i in 0..100 {
+            n.datasets
+                .push(row(&format!("pool/app/c{i}"), "-", false, "off"));
+        }
+        let (_n, h, m) = setup(n);
+        m.destroy_dataset(&ds("pool/app"), &nothing())
+            .await
+            .unwrap();
+        assert_eq!(h.sessions()[0].params.keys.len(), 102);
+    }
+
+    #[tokio::test]
+    async fn a_failed_key_read_keeps_its_class_and_takes_no_lock() {
+        let (_n, h, m) = setup(app());
+        h.on::<ZfsDestroyKeys, _>(|_| {
+            Err(err(ErrorKind::NotFound, "dataset pool/app does not exist"))
+        });
+        let e = m
+            .destroy_dataset(&ds("pool/app"), &nothing())
+            .await
+            .unwrap_err();
+        assert!(matches!(HlError::from(e), HlError::NotFound { .. }));
+        assert!(h.sessions().is_empty());
+    }
+
+    // ── unmount, re-check, destroy, verify ──────────────────────────────────
 
     #[tokio::test]
     async fn unmount_failure_aborts_before_destroy() {
-        let mut responses = clean_preflight(exit(1, ""));
-        responses.push(exit(
-            1,
-            "cannot unmount '/pool/app': pool or dataset is busy",
+        let mut n = app();
+        n.unmount_error = Some((
+            "pool/app".into(),
+            err(
+                ErrorKind::CommandFailed,
+                "cannot unmount '/pool/app': pool or dataset is busy",
+            ),
         ));
-        let runner = OrderedRunner::new(responses);
-        let err = mgr(runner.clone())
-            .destroy_dataset(&ds("pool/app"), &DestroyOptions::default())
+        let (_n, h, m) = setup(n);
+        let e = m
+            .destroy_dataset(&ds("pool/app"), &nothing())
             .await
             .unwrap_err();
-        let mut expected = preflight_cmds();
-        expected.push(UNMOUNT);
-        assert_eq!(runner.calls(), expected, "zfs destroy must never run");
-        assert!(matches!(err, DestroyError::Unmount { .. }), "{err:?}");
-        assert!(err.to_string().contains("nothing was destroyed"), "{err}");
-        assert!(matches!(
-            err.ssh_source(),
-            Some(SshError::RemoteExit { code: 1, .. })
+        let DestroyError::Unmount { target, .. } = &e else {
+            panic!("expected Unmount, got {e:?}");
+        };
+        assert_eq!(target, "pool/app");
+        assert!(e.to_string().contains("nothing was destroyed"), "{e}");
+        assert!(e.to_string().contains("busy"), "the cause is kept: {e}");
+        assert!(!destroyed(&h));
+    }
+
+    #[tokio::test]
+    async fn a_failed_destroy_says_snapshots_may_be_gone_and_a_refused_one_that_nothing_was() {
+        let mut n = app();
+        n.destroy_error = Some(err(ErrorKind::CommandFailed, "dataset is busy"));
+        let (_n, _h, m) = setup(n);
+        let e = m
+            .destroy_dataset(&ds("pool/app"), &nothing())
+            .await
+            .unwrap_err();
+        assert!(matches!(e, DestroyError::Destroy { .. }), "{e:?}");
+        assert!(e.to_string().contains("may already be gone"), "{e}");
+        assert!(!e.completed().is_empty());
+
+        for refusal in [
+            err(
+                ErrorKind::LockViolation,
+                "project web is not held by this session",
+            ),
+            err(ErrorKind::Conflict, "pool/app@s2 is new: the tree changed"),
+        ] {
+            let mut n = app();
+            n.destroy_error = Some(refusal);
+            let (_n, _h, m) = setup(n);
+            let e = m
+                .destroy_dataset(&ds("pool/app"), &nothing())
+                .await
+                .unwrap_err();
+            assert!(matches!(e, DestroyError::Refused { .. }), "{e:?}");
+            assert!(e.to_string().contains("nothing was destroyed"), "{e}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_verify_that_finds_the_dataset_or_fails_is_not_a_verified_destroy() {
+        let mut n = app();
+        n.still_present = true;
+        let (_n, _h, m) = setup(n);
+        let e = m
+            .destroy_dataset(&ds("pool/app"), &nothing())
+            .await
+            .unwrap_err();
+        assert!(matches!(e, DestroyError::StillPresent { .. }), "{e:?}");
+
+        let mut n = app();
+        n.verify_error = Some(err(
+            ErrorKind::CommandFailed,
+            "pool I/O is currently suspended",
         ));
-    }
-
-    #[tokio::test]
-    async fn destroy_failure_after_unmount_says_snapshots_may_be_gone() {
-        let mut responses = clean_preflight(exit(1, ""));
-        responses.extend([
-            ok(""),
-            ok(""),
-            ok(""),
-            exit(1, "cannot destroy 'pool/app': dataset is busy"),
-        ]);
-        let runner = OrderedRunner::new(responses);
-        let err = mgr(runner.clone())
-            .destroy_dataset(&ds("pool/app"), &DestroyOptions::default())
+        let (_n, _h, m) = setup(n);
+        let e = m
+            .destroy_dataset(&ds("pool/app"), &nothing())
             .await
             .unwrap_err();
-        assert!(matches!(err, DestroyError::Destroy { .. }), "{err:?}");
-        let msg = err.to_string();
-        assert!(msg.contains("may already be gone"), "{msg}");
-        assert!(msg.contains("after the pre-destroy checks passed"), "{msg}");
-        assert!(msg.contains("unmounted pool/app"), "{msg}");
-        assert_eq!(err.completed().len(), 1);
-    }
-
-    #[tokio::test]
-    async fn a_list_that_fails_for_another_reason_is_not_a_missing_dataset() {
-        // `zfs list` exits 1 for every error; only its message says "absent".
-        let runner = OrderedRunner::new(vec![exit(
-            1,
-            "internal error: failed to initialize ZFS library",
-        )]);
-        let err = mgr(runner)
-            .destroy_dataset(&ds("pool/app"), &DestroyOptions::default())
-            .await
-            .unwrap_err();
-        let hl = HlError::from(err);
-        assert!(!matches!(hl, HlError::NotFound { .. }), "{hl:?}");
-        assert!(hl.to_string().contains("failed to initialize"), "{hl}");
-    }
-
-    #[tokio::test]
-    async fn a_verify_that_fails_for_another_reason_is_not_a_verified_destroy() {
-        let mut responses = clean_preflight(exit(1, ""));
-        responses.extend([
-            ok(""),
-            ok(""),
-            ok(""),
-            ok(""),
-            exit(1, "internal error: pool I/O is currently suspended"),
-        ]);
-        let err = mgr(OrderedRunner::new(responses))
-            .destroy_dataset(&ds("pool/app"), &DestroyOptions::default())
-            .await
-            .unwrap_err();
-        assert!(matches!(err, DestroyError::Verify { .. }), "{err:?}");
-        assert_eq!(
-            err.completed().last(),
-            Some(&CompletedStep::Destroyed {
-                dataset: "pool/app".into()
-            }),
-            "the destroy ran; it is reported, but not as verified"
-        );
+        assert!(matches!(e, DestroyError::Verify { .. }), "{e:?}");
     }
 
     #[tokio::test]
     async fn a_snapshot_automount_left_after_the_unmount_does_not_stop_the_run() {
-        // ZFS mounts `.zfs/snapshot/<snap>` itself and unmounts it when the
-        // snapshot is destroyed; it is not a mount the operator has to remove.
-        let mut responses = clean_preflight(exit(1, ""));
-        responses.extend([
-            ok(""),
-            ok("43 1 0:300 / /pool/app/.zfs/snapshot/s1 rw - zfs pool/app@s1 rw\n"),
-            ok(""),
-            ok(""),
-            exit(1, "dataset does not exist"),
-        ]);
-        let outcome = mgr(OrderedRunner::new(responses))
-            .destroy_dataset(&ds("pool/app"), &DestroyOptions::default())
+        let mut n = app();
+        n.mounts.push(mount(
+            44,
+            "0:220",
+            "/pool/app/.zfs/snapshot/s1",
+            "pool/app@s1",
+        ));
+        let (_n, h, m) = setup(n);
+        m.destroy_dataset(&ds("pool/app"), &nothing())
             .await
             .unwrap();
-        assert!(matches!(
-            outcome.steps.last(),
-            Some(CompletedStep::VerifiedGone { .. })
-        ));
+        assert!(destroyed(&h));
     }
 
     #[tokio::test]
     async fn a_mount_that_survives_the_unmount_step_stops_the_run_before_destroy() {
-        // `zfs unmount` succeeded, yet the host's mount table still lists a
-        // second mount of the dataset (a bind mount made after the preflight).
-        let mut responses = clean_preflight(exit(1, ""));
-        responses.extend([
-            ok(""),
-            ok("42 1 0:217 / /srv/other rw - zfs pool/app rw\n"),
-            ok(""), // the holder scan: no candidates
-        ]);
-        let runner = OrderedRunner::new(responses);
-        let err = mgr(runner.clone())
-            .destroy_dataset(&ds("pool/app"), &DestroyOptions::default())
+        let mut n = app();
+        n.sticky = vec!["/pool/app".into()];
+        let (_n, h, m) = setup(n);
+        let e = m
+            .destroy_dataset(&ds("pool/app"), &nothing())
             .await
             .unwrap_err();
-        let mut expected = preflight_cmds();
-        expected.extend([UNMOUNT, MOUNTINFO, HOLDERS]);
-        assert_eq!(runner.calls(), expected, "zfs destroy must never run");
-        let DestroyError::StillMounted {
-            survivors,
-            completed,
-            ..
-        } = &err
-        else {
-            panic!("expected StillMounted, got {err:?}");
+        let DestroyError::StillMounted { survivors, .. } = &e else {
+            panic!("expected StillMounted, got {e:?}");
         };
         assert_eq!(
             survivors,
-            &[Blocker::HostMount {
+            &vec![Blocker::HostMount {
                 source: "pool/app".into(),
-                mount_point: "/srv/other".into()
+                mount_point: "/pool/app".into()
             }]
         );
-        assert_eq!(
-            completed,
-            &[CompletedStep::Unmounted {
-                dataset: "pool/app".into()
-            }]
-        );
-        let msg = err.to_string();
+        assert!(!destroyed(&h));
+    }
+
+    /// A slave copy (`master:N`) in another namespace, such as a systemd
+    /// service's private namespace, does not block the preflight.
+    #[tokio::test]
+    async fn a_slave_namespace_copy_does_not_block_the_preflight() {
+        let mut n = app();
+        let mut slave = holder(77, 4026532999, &[HolderRef::Mount], None);
+        slave.mounts = vec![hlctrl_priv::proto::zfs_ops::MountPropagation::from_tags([
+            "master:1",
+        ])];
+        n.holders = vec![slave];
+        let (_n, _h, m) = setup(n);
+        let pre = m.dataset_destroy_preflight(&ds("pool/app")).await.unwrap();
         assert!(
-            msg.contains("still mounted") && msg.contains("nothing was destroyed"),
-            "{msg}"
+            !pre.blockers.iter().any(|b| matches!(
+                b,
+                Blocker::NamespaceHolder { pid: 77, .. } | Blocker::ContainerHolder { pid: 77, .. }
+            )),
+            "{:?}",
+            pre.blockers
         );
     }
 
+    /// A mount in another namespace with no `master:N` tag (here: no
+    /// propagation reported at all, which fails closed) counts as
+    /// independent and blocks the preflight, container or not.
     #[tokio::test]
-    async fn a_re_check_that_cannot_be_made_stops_the_run_before_destroy() {
-        // Not knowing whether the hierarchy is unmounted is not knowing that it
-        // is: the destroy does not go ahead on a read that failed.
-        let mut responses = clean_preflight(exit(1, ""));
-        responses.extend([
-            ok(""),
-            exit(1, "cat: /proc/self/mountinfo: Input/output error"),
-        ]);
-        let runner = OrderedRunner::new(responses);
-        let err = mgr(runner.clone())
-            .destroy_dataset(&ds("pool/app"), &DestroyOptions::default())
+    async fn a_namespace_mount_blocks_the_preflight_container_or_not() {
+        let mut n = app();
+        n.holders = vec![holder(77, 4026532999, &[HolderRef::Mount], None)];
+        let (_n, h, m) = setup(n);
+        let e = m
+            .destroy_dataset(&ds("pool/app"), &nothing())
             .await
             .unwrap_err();
-        assert!(matches!(err, DestroyError::Remediation { .. }), "{err:?}");
-        assert!(err.to_string().contains("nothing was destroyed"), "{err}");
-        assert!(runner.calls().iter().all(|c| c != DESTROY));
-        assert_eq!(
-            err.completed(),
-            [CompletedStep::Unmounted {
-                dataset: "pool/app".into()
-            }]
-        );
-    }
-
-    #[tokio::test]
-    async fn a_container_mount_that_survives_the_unmount_stops_the_run() {
-        // The container's bind of the dataset carries a `master:` tag, so the
-        // preflight takes it for a copy the host's unmount removes. It was not.
-        let mut responses = clean_preflight(exit(1, ""));
-        responses.extend([
-            ok(""),                     // unmount
-            ok(""),                     // host mounts: gone
-            ok("/proc/20/mountinfo\n"), // holder candidates
-            ok(""),                     // docker ps
-            ok("/proc/self/ns/mnt\t1\n/proc/20/ns/mnt\t7\n"),
-            ok("==> /proc/20/mountinfo <==\n41 2 0:217 / /data rw master:9 - zfs pool/app rw\n"),
-            ok(""), // references
-        ]);
-        let runner = OrderedRunner::new(responses);
-        let err = mgr(runner.clone())
-            .destroy_dataset(&ds("pool/app"), &DestroyOptions::default())
-            .await
-            .unwrap_err();
-        let DestroyError::StillMounted { survivors, .. } = &err else {
-            panic!("expected StillMounted, got {err:?}");
-        };
-        assert!(
-            matches!(
-                survivors.as_slice(),
-                [Blocker::NamespaceHolder {
-                    mnt_ns: 7,
-                    independent_mount: false,
-                    ..
-                }]
-            ),
-            "{survivors:?}"
-        );
-        assert!(
-            !runner.calls().iter().any(|c| c == DESTROY),
-            "zfs destroy must never run"
-        );
-    }
-
-    #[tokio::test]
-    async fn an_nfs_holder_blocks_without_an_expiry_request() {
-        let runner = OrderedRunner::new(clean_preflight(ok(NFS_HOLD)));
-        let err = mgr(runner.clone())
-            .destroy_dataset(&ds("pool/app"), &DestroyOptions::default())
-            .await
-            .unwrap_err();
-        assert_eq!(
-            runner.calls(),
-            preflight_cmds(),
-            "nothing beyond the preflight"
-        );
-        let DestroyError::Blocked { unresolved, .. } = &err else {
-            panic!("expected Blocked, got {err:?}");
+        let DestroyError::Blocked { unresolved, .. } = &e else {
+            panic!("expected Blocked, got {e:?}");
         };
         assert!(matches!(
-            unresolved.as_slice(),
-            [Blocker::NfsDelegationHolder {
-                held: 1,
-                other: 1,
+            unresolved[0],
+            Blocker::NamespaceHolder {
+                pid: 77,
+                namespace_mount: true,
+                independent_mount: true,
+                open_reference: false,
                 ..
-            }]
-        ));
-        assert_eq!(err.blockers(), unresolved.as_slice());
-    }
-
-    #[tokio::test]
-    async fn the_preflight_lists_what_else_an_nfs_client_would_lose() {
-        // Expiring a client drops all of its state, so the report names the
-        // part on the dataset and the part elsewhere.
-        let runner = OrderedRunner::new(clean_preflight(ok(NFS_HOLD)));
-        let pre = mgr(runner)
-            .dataset_destroy_preflight(&ds("pool/app"))
-            .await
-            .unwrap();
-        let client = &pre.nfs.holders[0];
-        assert_eq!(client.held[0].filename.as_deref(), Some("/.env"));
-        assert_eq!(client.other[0].filename.as_deref(), Some("/x"));
-        // The options that cover it resolve the blocker, and only that one.
-        let opts = DestroyOptions {
-            expire_nfs_clients: vec![NfsClientId::from(5)],
-            ..DestroyOptions::default()
-        };
-        assert_eq!(pre.unresolved(&DestroyOptions::default()), pre.blockers);
-        assert!(pre.unresolved(&opts).is_empty());
-        // `unshare_nfs` alone covers it provisionally; it stays reported.
-        let unshare = DestroyOptions {
-            unshare_nfs: true,
-            ..DestroyOptions::default()
-        };
-        assert!(pre.unresolved(&unshare).is_empty());
-        assert_eq!(pre.blockers.len(), 1);
-    }
-
-    const UNLOCK_PROBE: &str = "test -e /proc/fs/nfsd/unlock_filesystem";
-    const UNLOCK_APP: &str =
-        "<stdin \"/pool/app\\n\"> sudo tee /proc/fs/nfsd/unlock_filesystem >/dev/null";
-    const EXPIRE_5: &str = "<stdin \"expire\\n\"> sudo tee /proc/fs/nfsd/clients/5/ctl >/dev/null";
-
-    fn expire_5() -> DestroyOptions {
-        DestroyOptions {
-            expire_nfs_clients: vec![NfsClientId::from(5)],
-            ..DestroyOptions::default()
-        }
-    }
-
-    fn unlocked_app() -> CompletedStep {
-        CompletedStep::UnlockedNfs {
-            source: "pool/app".into(),
-            mount_point: "/pool/app".into(),
-        }
-    }
-
-    /// The preflight's commands, then `middle`, then the clean tail.
-    fn sequence(middle: &[&str]) -> Vec<String> {
-        preflight_cmds()
-            .into_iter()
-            .chain(middle.iter().copied())
-            .chain(tail_cmds())
-            .map(String::from)
-            .collect()
-    }
-
-    #[tokio::test]
-    async fn golden_an_unlock_that_releases_the_state_makes_the_expiry_unnecessary() {
-        let mut responses = clean_preflight(ok(NFS_HOLD));
-        responses.extend([
-            ok(""),      // probe: present
-            ok(""),      // unlock /pool/app
-            exit(1, ""), // rescan: no clients left
-        ]);
-        responses.extend(tail_responses());
-        let runner = OrderedRunner::new(responses);
-        let outcome = mgr(runner.clone())
-            .destroy_dataset(&ds("pool/app"), &expire_5())
-            .await
-            .unwrap();
-        assert_eq!(runner.calls(), sequence(&[UNLOCK_PROBE, UNLOCK_APP, NFS]));
-        assert_eq!(runner.unconsumed(), 0);
-        assert_eq!(outcome.steps[0], unlocked_app());
-        assert!(
-            !outcome
-                .steps
-                .iter()
-                .any(|s| matches!(s, CompletedStep::ExpiredNfsClient { .. })),
-            "the named client no longer held anything; it is not expired: {:?}",
-            outcome.steps
-        );
-        let json = serde_json::to_value(&outcome.steps[0]).unwrap();
-        assert_eq!(json["step"], "unlocked_nfs");
-        assert_eq!(json["mount_point"], "/pool/app");
-    }
-
-    #[tokio::test]
-    async fn golden_a_missing_unlock_file_falls_through_to_the_expiry() {
-        let mut responses = clean_preflight(ok(NFS_HOLD));
-        responses.extend([
-            exit(1, ""),  // probe: no unlock_filesystem on this node
-            ok(NFS_HOLD), // rescan: client 5 still holds state
-            ok(""),       // expire
-            exit(1, ""),  // rescan: no clients left
-        ]);
-        responses.extend(tail_responses());
-        let runner = OrderedRunner::new(responses);
-        let outcome = mgr(runner.clone())
-            .destroy_dataset(&ds("pool/app"), &expire_5())
-            .await
-            .unwrap();
-        assert_eq!(
-            runner.calls(),
-            sequence(&[UNLOCK_PROBE, NFS, EXPIRE_5, NFS])
-        );
-        assert_eq!(runner.unconsumed(), 0);
-        assert_eq!(
-            outcome.steps[..2],
-            [
-                CompletedStep::NfsUnlockUnavailable,
-                CompletedStep::ExpiredNfsClient {
-                    client_id: NfsClientId::from(5)
-                },
-            ]
-        );
-        let json = serde_json::to_value(&outcome.steps[0]).unwrap();
-        assert_eq!(
-            json,
-            serde_json::json!({ "step": "nfs_unlock_unavailable" })
-        );
-    }
-
-    #[tokio::test]
-    async fn an_unlock_that_fails_otherwise_aborts_with_its_cause() {
-        let mut responses = clean_preflight(ok(NFS_HOLD));
-        responses.extend([
-            ok(""),
-            exit(1, "tee: /proc/fs/nfsd/unlock_filesystem: Invalid argument"),
-        ]);
-        let runner = OrderedRunner::new(responses);
-        let err = mgr(runner.clone())
-            .destroy_dataset(&ds("pool/app"), &expire_5())
-            .await
-            .unwrap_err();
-        let mut expected: Vec<String> = preflight_cmds().into_iter().map(String::from).collect();
-        expected.extend([UNLOCK_PROBE.to_string(), UNLOCK_APP.to_string()]);
-        assert_eq!(runner.calls(), expected, "no expiry, no unmount");
-        assert!(matches!(err, DestroyError::Remediation { .. }), "{err:?}");
-        assert!(err.completed().is_empty());
-        assert!(matches!(
-            err.ssh_source(),
-            Some(SshError::RemoteExit { code: 1, .. })
-        ));
-        assert!(err.to_string().contains("nothing was destroyed"), "{err}");
-    }
-
-    #[tokio::test]
-    async fn a_probe_that_fails_for_another_reason_is_not_a_missing_file() {
-        // Only `test -e`'s silent exit 1 means "absent"; a lost node stays a
-        // transport failure and stops the run.
-        let mut responses = clean_preflight(ok(NFS_HOLD));
-        responses.push(Err(SshError::connection("charlie", "refused")));
-        let runner = OrderedRunner::new(responses);
-        let err = mgr(runner.clone())
-            .destroy_dataset(&ds("pool/app"), &expire_5())
-            .await
-            .unwrap_err();
-        assert!(matches!(err, DestroyError::Remediation { .. }), "{err:?}");
-        assert!(!runner.calls().iter().any(|c| c.contains("ctl")));
-        assert!(matches!(HlError::from(err), HlError::Unreachable { .. }));
-    }
-
-    #[tokio::test]
-    async fn golden_an_insufficient_unlock_is_followed_by_the_expiry() {
-        let mut responses = vec![
-            ok("pool/app\tfilesystem\t/pool/app\tyes\trw=@10.0.0.0/24\t-\n"),
-            ok(""),
-            ok(DRY_OUT),
-            ok(MI),
-            ok(NFS_HOLD),
-            ok(""),
-        ];
-        responses.extend([
-            ok(""),       // unshare
-            ok(""),       // probe
-            ok(""),       // unlock
-            ok(NFS_HOLD), // rescan: client 5 still holds the delegation
-            ok(""),       // expire
-            exit(1, ""),  // rescan: gone
-        ]);
-        responses.extend(tail_responses());
-        let runner = OrderedRunner::new(responses);
-        let opts = DestroyOptions {
-            unshare_nfs: true,
-            ..expire_5()
-        };
-        let outcome = mgr(runner.clone())
-            .destroy_dataset(&ds("pool/app"), &opts)
-            .await
-            .unwrap();
-        assert_eq!(
-            runner.calls(),
-            sequence(&[
-                "sudo zfs unshare -- pool/app",
-                UNLOCK_PROBE,
-                UNLOCK_APP,
-                NFS,
-                EXPIRE_5,
-                NFS
-            ])
-        );
-        assert_eq!(runner.unconsumed(), 0);
-        assert!(matches!(
-            outcome.steps[0],
-            CompletedStep::UnsharedNfs { .. }
-        ));
-        assert_eq!(outcome.steps[1], unlocked_app());
-        assert_eq!(
-            outcome.steps[2],
-            CompletedStep::ExpiredNfsClient {
-                client_id: NfsClientId::from(5)
             }
-        );
-    }
-
-    #[tokio::test]
-    async fn golden_naming_clients_to_expire_unshares_before_the_unlock() {
-        // No `unshare_nfs`: the named client still implies the unshare, so the
-        // unlock runs against an unexported filesystem and releases the state;
-        // the client is then not expired.
-        let mut responses = vec![
-            ok("pool/app\tfilesystem\t/pool/app\tyes\trw=@10.0.0.0/24\t-\n"),
-            ok(""),
-            ok(DRY_OUT),
-            ok(MI),
-            ok(NFS_HOLD),
-            ok(""),
-        ];
-        responses.extend([
-            ok(""),      // unshare
-            ok(""),      // probe
-            ok(""),      // unlock
-            exit(1, ""), // rescan: released
-        ]);
-        responses.extend(tail_responses());
-        let runner = OrderedRunner::new(responses);
-        let outcome = mgr(runner.clone())
-            .destroy_dataset(&ds("pool/app"), &expire_5())
-            .await
-            .unwrap();
-        assert_eq!(
-            runner.calls(),
-            sequence(&[
-                "sudo zfs unshare -- pool/app",
-                UNLOCK_PROBE,
-                UNLOCK_APP,
-                NFS
-            ])
-        );
-        assert_eq!(runner.unconsumed(), 0);
-        assert!(matches!(
-            outcome.steps[0],
-            CompletedStep::UnsharedNfs { .. }
         ));
-        assert_eq!(outcome.steps[1], unlocked_app());
+        assert!(!h.methods().contains(&Method::ZfsUnmount));
+        assert!(!destroyed(&h));
     }
 
+    /// A truncated holder scan cannot say the dataset is free: the preflight
+    /// reports it and the destroy refuses before anything is touched.
     #[tokio::test]
-    async fn naming_clients_to_expire_skips_the_unshare_of_an_unshared_dataset() {
-        // sharenfs=off: nothing to unshare, so the sequence starts at the probe.
-        let mut responses = clean_preflight(ok(NFS_HOLD));
-        responses.extend([ok(""), ok(""), exit(1, "")]);
-        responses.extend(tail_responses());
-        let runner = OrderedRunner::new(responses);
-        mgr(runner.clone())
-            .destroy_dataset(&ds("pool/app"), &expire_5())
-            .await
-            .unwrap();
-        let calls = runner.calls();
-        assert!(!calls.iter().any(|c| c.contains("unshare")), "{calls:?}");
-        assert_eq!(runner.unconsumed(), 0);
-    }
-
-    #[tokio::test]
-    async fn without_nfs_state_no_unlock_is_attempted() {
-        // `unshare_nfs` asked for, but nothing holds NFS state on the dataset.
-        let mut responses = vec![
-            ok("pool/app\tfilesystem\t/pool/app\tyes\ton\t-\n"),
-            ok(""),
-            ok(DRY_OUT),
-            ok(MI),
-            exit(1, ""),
-            ok(""),
-            ok(""), // unshare
-        ];
-        responses.extend(tail_responses());
-        let runner = OrderedRunner::new(responses);
-        let opts = DestroyOptions {
-            unshare_nfs: true,
-            ..DestroyOptions::default()
-        };
-        mgr(runner.clone())
-            .destroy_dataset(&ds("pool/app"), &opts)
-            .await
-            .unwrap();
-        assert_eq!(runner.calls(), sequence(&["sudo zfs unshare -- pool/app"]));
-        assert_eq!(runner.unconsumed(), 0);
-    }
-
-    #[test]
-    fn unlock_targets_are_one_mount_per_device_with_nfs_state() {
-        let state = |dev: Option<DevId>| nfsd::NfsState {
-            stateid: "0x01".into(),
-            kind: Some("deleg".into()),
-            access: Some("r".into()),
-            superblock: None,
-            dev,
-            filename: None,
-        };
-        let dev = |minor| DevId { major: 0, minor };
-        let mounts = [
-            DatasetMount {
-                source: "pool/app".into(),
-                mount_point: "/pool/app".into(),
-                dev: dev(1),
-                covered: false,
-            },
-            DatasetMount {
-                source: "pool/app/db".into(),
-                mount_point: "/pool/app/db".into(),
-                dev: dev(2),
-                covered: false,
-            },
-            DatasetMount {
-                source: "pool/app".into(),
-                mount_point: "/srv/app".into(),
-                dev: dev(1),
-                covered: false,
-            },
-        ];
-        let holders = [NfsClientHold {
-            client_id: NfsClientId::from(5),
-            clientid: None,
-            name: None,
-            address: None,
-            held: vec![state(Some(dev(1))), state(Some(dev(1)))],
-            other: vec![state(Some(dev(2)))],
-        }];
-        let (targets, unusable) = unlock_targets(&mounts, &holders);
-        assert_eq!(targets, [mounts[0].clone()]);
-        assert!(unusable.is_empty());
-        assert!(unlock_targets(&mounts, &[]).0.is_empty());
-
-        // A covered first mount is passed over for one that is not; with
-        // every mount of the device covered there is no target, only the
-        // mounts to report.
-        let mut covered_first = mounts.clone();
-        covered_first[0].covered = true;
-        let (targets, unusable) = unlock_targets(&covered_first, &holders);
-        assert_eq!(targets, [covered_first[2].clone()]);
-        assert!(unusable.is_empty());
-        let mut all_covered = covered_first;
-        all_covered[2].covered = true;
-        let (targets, unusable) = unlock_targets(&all_covered, &holders);
-        assert!(targets.is_empty());
-        assert_eq!(unusable, [all_covered[0].clone(), all_covered[2].clone()]);
-    }
-
-    fn mie(id: u64, parent: u64, mount_point: &str) -> MountEntry {
-        MountEntry {
-            mount_id: id,
-            parent_id: parent,
-            dev: DevId { major: 0, minor: 1 },
-            root: "/".into(),
-            mount_point: mount_point.into(),
-            optional: Vec::new(),
-            fstype: "zfs".into(),
-            source: "pool/app".into(),
-        }
-    }
-
-    #[test]
-    fn a_mount_is_covered_by_one_stacked_on_or_above_it_and_not_by_its_parents() {
-        let table = [
-            mie(1, 0, "/"),
-            mie(40, 1, "/pool"),
-            mie(41, 40, "/pool/app"),
-            mie(42, 41, "/pool/app/db"),
-            // Stacked on /pool/app: a child of 41 at the same path.
-            mie(43, 41, "/pool/app"),
-            // Something mounted over a directory above /srv/x hides it.
-            mie(50, 1, "/srv/x"),
-            mie(51, 1, "/srv"),
-            // A sibling path is no cover: /pool/apple is not above /pool/app.
-            mie(60, 40, "/pool/apple"),
-        ];
-        // 42 hangs off the covered 41: the lookup of /pool/app/db crosses 43
-        // at /pool/app and never reaches it.
-        assert_eq!(
-            covered_flags(&table),
-            [false, false, true, true, false, true, false, false]
-        );
-    }
-
-    const TREE: &str = "pool/app\tfilesystem\t/pool/app\tyes\ton\t-\n\
-                        pool/app/db\tfilesystem\t/pool/app/db\tyes\ton\t-\n";
-    const TREE_MI: &str = "40 1 0:217 / /pool/app rw shared:5 - zfs pool/app rw\n\
-                           41 40 0:218 / /pool/app/db rw shared:6 - zfs pool/app/db rw\n";
-
-    fn tree_preflight() -> Vec<Result<SshOutput, SshError>> {
-        vec![
-            ok(TREE),
-            ok(""),
-            ok("would destroy pool/app/db\nwould destroy pool/app\n"),
-            ok(TREE_MI),
-            exit(1, ""),
-            ok(""),
-        ]
-    }
-
-    #[tokio::test]
-    async fn an_unshare_an_ancestor_already_made_is_not_a_failure() {
-        // `zfs unshare pool/app` withdraws pool/app/db's inherited share too,
-        // so by the time pool/app/db is named it is "not currently shared".
-        let mut responses = tree_preflight();
-        responses.extend([
-            ok(""),
-            exit(1, "cannot unshare 'pool/app/db': not currently shared"),
-            ok(""), // unmount of pool/app/db; the tail unmounts pool/app
-        ]);
-        responses.extend(tail_responses());
-        let runner = OrderedRunner::new(responses);
-        let opts = DestroyOptions {
-            unshare_nfs: true,
-            ..DestroyOptions::default()
-        };
-        let outcome = mgr(runner.clone())
-            .destroy_dataset(&ds("pool/app"), &opts)
-            .await
-            .unwrap();
-        let calls = runner.calls();
-        assert_eq!(
-            &calls[6..8],
-            [
-                "sudo zfs unshare -- pool/app",
-                "sudo zfs unshare -- pool/app/db"
-            ]
-        );
-        let unshared: Vec<&CompletedStep> = outcome
-            .steps
-            .iter()
-            .filter(|s| matches!(s, CompletedStep::UnsharedNfs { .. }))
-            .collect();
-        assert_eq!(
-            unshared.len(),
-            1,
-            "only the share this run withdrew: {unshared:?}"
-        );
-    }
-
-    #[tokio::test]
-    async fn any_other_unshare_failure_aborts_before_anything_is_unmounted() {
-        let mut responses = tree_preflight();
-        responses.push(exit(1, "cannot unshare 'pool/app': permission denied"));
-        let runner = OrderedRunner::new(responses);
-        let opts = DestroyOptions {
-            unshare_nfs: true,
-            ..DestroyOptions::default()
-        };
-        let err = mgr(runner.clone())
-            .destroy_dataset(&ds("pool/app"), &opts)
+    async fn a_truncated_holder_scan_refuses_the_destroy() {
+        let (_n, h, m) = setup(app());
+        h.on::<ProcMountHolders, _>(|_| {
+            Ok(MountHoldersResult {
+                holders: Vec::new(),
+                containers_known: true,
+                truncated: true,
+            })
+        });
+        let pre = m.dataset_destroy_preflight(&ds("pool/app")).await.unwrap();
+        assert!(pre.blockers.contains(&Blocker::HolderScanTruncated));
+        let e = m
+            .destroy_dataset(&ds("pool/app"), &nothing())
             .await
             .unwrap_err();
-        assert!(matches!(err, DestroyError::Remediation { .. }), "{err:?}");
-        assert!(!runner.calls().iter().any(|c| c.contains("unmount")));
+        let DestroyError::Blocked { unresolved, .. } = &e else {
+            panic!("expected Blocked, got {e:?}");
+        };
+        assert_eq!(unresolved, &vec![Blocker::HolderScanTruncated]);
+        assert!(!h.methods().contains(&Method::ZfsUnmount));
+        assert!(!destroyed(&h));
     }
 
-    const UNMOUNT_DB: &str = "sudo zfs unmount -- pool/app/db";
+    /// `projects_unknown` from `zfs.destroy_keys` is the helper's typed
+    /// conflict: kept whole, and nothing is locked or changed.
+    #[tokio::test]
+    async fn projects_unknown_from_the_key_read_is_a_typed_conflict() {
+        let (_n, h, m) = setup(app());
+        h.on::<ZfsDestroyKeys, _>(|_| {
+            Err(err(
+                ErrorKind::Conflict,
+                "a projects root on the tree cannot be listed",
+            )
+            .with("reason", "projects_unknown")
+            .with("dataset", "pool/app")
+            .with("root", "docker"))
+        });
+        let e = m
+            .destroy_dataset(&ds("pool/app"), &nothing())
+            .await
+            .unwrap_err();
+        match HlError::from(e) {
+            HlError::Helper { error, .. } => {
+                assert_eq!(error.kind, ErrorKind::Conflict);
+                assert_eq!(error.data_str("reason"), Some("projects_unknown"));
+                assert_eq!(error.data_str("root"), Some("docker"));
+            }
+            other => panic!("expected the helper's conflict, got {other:?}"),
+        }
+        assert!(h.sessions().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_container_or_a_reference_blocks_the_preflight() {
+        let mut n = app();
+        n.holders = vec![
+            holder(10, 2, &[HolderRef::Mount], Some("web")),
+            holder(20, 3, &[HolderRef::Cwd], None),
+            holder(30, 4, &[HolderRef::Mount], None),
+        ];
+        let (_n, _h, m) = setup(n);
+        let pre = m.dataset_destroy_preflight(&ds("pool/app")).await.unwrap();
+        assert_eq!(pre.holders.holders.len(), 3);
+        let held: Vec<&Blocker> = pre
+            .blockers
+            .iter()
+            .filter(|b| {
+                matches!(
+                    b,
+                    Blocker::ContainerHolder { .. } | Blocker::NamespaceHolder { .. }
+                )
+            })
+            .collect();
+        assert_eq!(held.len(), 3, "{held:?}");
+        let json = serde_json::to_value(held[0]).unwrap();
+        assert_eq!(json["kind"], "container_holder");
+        assert_eq!(json["container"], "web");
+        assert_eq!(json["comm"], "p10");
+        assert_eq!(json["namespace_mount"], true);
+    }
+
+    // ── mounts ──────────────────────────────────────────────────────────────
 
     #[tokio::test]
     async fn a_parent_and_child_are_each_unmounted_deepest_first() {
-        let mut responses = tree_preflight();
-        responses.push(ok("")); // pool/app/db
-        responses.extend(tail_responses());
-        let runner = OrderedRunner::new(responses);
-        let outcome = mgr(runner.clone())
-            .destroy_dataset(&ds("pool/app"), &DestroyOptions::default())
+        let (_n, h, m) = setup(tree());
+        m.destroy_dataset(&ds("pool/app"), &nothing())
             .await
             .unwrap();
-        let mut expected = preflight_cmds();
-        expected.push(UNMOUNT_DB);
-        expected.extend(tail_cmds());
-        assert_eq!(runner.calls(), expected);
-        assert_eq!(runner.unconsumed(), 0);
-        assert_eq!(
-            outcome.steps[..2],
-            [
-                CompletedStep::Unmounted {
-                    dataset: "pool/app/db".into()
-                },
-                CompletedStep::Unmounted {
-                    dataset: "pool/app".into()
-                },
-            ]
-        );
-    }
-
-    /// A parent and a child whose `mountpoint` is set locally, outside the
-    /// parent's: unmounting the parent need not take the child down.
-    fn local_mountpoint_preflight() -> Vec<Result<SshOutput, SshError>> {
-        vec![
-            ok("pool/app\tfilesystem\t/pool/app\tyes\toff\t-\n\
-                pool/app/db\tfilesystem\t/var/lib/db\tyes\toff\t-\n"),
-            ok(""),
-            ok("would destroy pool/app/db\nwould destroy pool/app\n"),
-            ok("40 1 0:217 / /pool/app rw shared:5 - zfs pool/app rw\n\
-                41 1 0:218 / /var/lib/db rw shared:6 - zfs pool/app/db rw\n"),
-            exit(1, ""),
-            ok(""),
-        ]
-    }
-
-    #[tokio::test]
-    async fn golden_a_child_with_a_local_mountpoint_is_unmounted_by_name() {
-        let mut responses = local_mountpoint_preflight();
-        responses.push(ok("")); // pool/app/db at /var/lib/db: the deeper one
-        responses.extend(tail_responses());
-        let runner = OrderedRunner::new(responses);
-        let outcome = mgr(runner.clone())
-            .destroy_dataset(&ds("pool/app"), &DestroyOptions::default())
-            .await
-            .unwrap();
-        let mut expected = preflight_cmds();
-        expected.push(UNMOUNT_DB);
-        expected.extend(tail_cmds());
-        assert_eq!(runner.calls(), expected);
-        assert_eq!(runner.unconsumed(), 0);
-        let unmounted: Vec<&CompletedStep> = outcome
-            .steps
+        let unmounted: Vec<String> = h
+            .calls_of(Method::ZfsUnmount)
             .iter()
-            .filter(|s| matches!(s, CompletedStep::Unmounted { .. }))
+            .map(|c| c.params["dataset"].as_str().unwrap().to_string())
             .collect();
-        assert_eq!(
-            unmounted,
-            [
-                &CompletedStep::Unmounted {
-                    dataset: "pool/app/db".into()
-                },
-                &CompletedStep::Unmounted {
-                    dataset: "pool/app".into()
-                },
-            ]
-        );
+        assert_eq!(unmounted, vec!["pool/app/db", "pool/app"]);
     }
 
-    #[tokio::test]
-    async fn an_unmount_an_earlier_one_already_made_is_not_a_failure() {
-        let mut responses = tree_preflight();
-        responses.extend([
-            ok(""), // pool/app/db
-            exit(1, "cannot unmount 'pool/app': not currently mounted"),
-            ok(""), // re-check: host mounts
-            ok(""), // re-check: holders
-            ok(""), // destroy
-            exit(1, "dataset does not exist"),
-        ]);
-        let runner = OrderedRunner::new(responses);
-        let outcome = mgr(runner.clone())
-            .destroy_dataset(&ds("pool/app"), &DestroyOptions::default())
-            .await
-            .unwrap();
-        let mut expected = preflight_cmds();
-        expected.push(UNMOUNT_DB);
-        expected.extend(tail_cmds());
-        assert_eq!(runner.calls(), expected);
-        assert_eq!(
-            outcome.steps,
-            [
-                CompletedStep::Unmounted {
-                    dataset: "pool/app/db".into()
-                },
-                CompletedStep::Destroyed {
-                    dataset: "pool/app".into()
-                },
-                CompletedStep::VerifiedGone {
-                    dataset: "pool/app".into()
-                },
-            ],
-            "only the unmount this run made is recorded"
-        );
-    }
-
-    #[tokio::test]
-    async fn any_other_unmount_failure_in_a_hierarchy_aborts_before_destroy() {
-        let mut responses = tree_preflight();
-        responses.extend([
-            ok(""), // pool/app/db
-            exit(1, "cannot unmount '/pool/app': pool or dataset is busy"),
-        ]);
-        let runner = OrderedRunner::new(responses);
-        let err = mgr(runner.clone())
-            .destroy_dataset(&ds("pool/app"), &DestroyOptions::default())
-            .await
-            .unwrap_err();
-        let mut expected = preflight_cmds();
-        expected.extend([UNMOUNT_DB, UNMOUNT]);
-        assert_eq!(runner.calls(), expected, "zfs destroy must never run");
-        let DestroyError::Unmount {
-            target, completed, ..
-        } = &err
-        else {
-            panic!("expected Unmount, got {err:?}");
-        };
-        assert_eq!(target, "pool/app");
-        assert_eq!(
-            completed,
-            &[CompletedStep::Unmounted {
-                dataset: "pool/app/db".into()
-            }]
-        );
-        assert!(err.to_string().contains("nothing was destroyed"), "{err}");
-    }
-
-    fn sd(name: &str, mountpoint: &str, mounted: bool) -> SubtreeDataset {
+    fn sd(name: &str, kind: &str, mountpoint: &str, mounted: bool) -> SubtreeDataset {
         SubtreeDataset {
             name: name.into(),
-            kind: "filesystem".into(),
+            kind: kind.into(),
             mountpoint: mountpoint.into(),
             mounted,
             sharenfs: "off".into(),
@@ -3161,294 +2948,358 @@ mod tests {
 
     #[test]
     fn every_mounted_filesystem_is_unmounted_deepest_mount_point_first() {
-        // Order follows the mount points, not the dataset names: pool/app/a
-        // goes before its parent's sibling and pool/app/a/b after pool/app/a.
-        // Equal depths go by name. Unmounted and legacy datasets are skipped.
-        let datasets = [
-            sd("pool/app", "/pool/app", false),
-            sd("pool/app/x", "/srv", true),
-            sd("pool/app/a", "/srv/a/deep", true),
-            sd("pool/app/a/b", "/elsewhere", true),
-            sd("pool/app/c", "/tie/x", true),
-            sd("pool/app/b", "/tie/y", true),
-            sd("pool/app/leg", "legacy", true),
-            sd("pool/app/gone", "/pool/app/gone", false),
+        let ds = vec![
+            sd("pool/app", "filesystem", "/srv/app", true),
+            sd("pool/app/a", "filesystem", "/srv/app/x/y", true),
+            sd("pool/app/b", "filesystem", "/elsewhere", true),
+            sd("pool/app/c", "filesystem", "/srv/app/c", false),
+            sd("pool/app/d", "filesystem", "legacy", true),
+            sd("pool/app/v", "volume", "-", false),
         ];
-        let order: Vec<&str> = unmount_order(&datasets)
-            .into_iter()
-            .map(|d| d.name.as_str())
-            .collect();
-        assert_eq!(
-            order,
-            [
-                "pool/app/a",
-                "pool/app/b",
-                "pool/app/c",
-                "pool/app/a/b",
-                "pool/app/x"
-            ]
-        );
-        assert!(unmount_order(&[sd("pool/app", "/pool/app", false)]).is_empty());
+        let order: Vec<&str> = unmount_order(&ds).iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(order, vec!["pool/app/a", "pool/app", "pool/app/b"]);
     }
 
-    #[test]
-    fn a_volume_is_never_unmounted() {
-        let mut v = sd("pool/app/vol", "-", true);
-        v.kind = "volume".into();
-        assert!(unmount_order(&[v]).is_empty());
-    }
-
-    fn dm(source: &str, mount_point: &str) -> DatasetMount {
+    fn dm(source: &str, mount_point: &str, minor: u32, covered: bool) -> DatasetMount {
         DatasetMount {
             source: source.into(),
             mount_point: mount_point.into(),
-            dev: DevId { major: 0, minor: 1 },
-            covered: false,
+            dev: DevId { major: 0, minor },
+            covered,
         }
     }
 
     #[test]
     fn stray_mounts_are_those_that_are_not_a_datasets_own() {
-        let datasets = [
-            sd("pool/app", "/pool/app", true),
-            sd("pool/app/leg", "legacy", true),
+        let ds = vec![
+            sd("pool/app", "filesystem", "/pool/app", true),
+            sd("pool/app/l", "filesystem", "legacy", true),
         ];
-        let mounts = [
-            dm("pool/app", "/pool/app"),
-            dm("pool/app/leg", "/mnt/leg"),
-            // ZFS's own snapshot automount.
-            dm("pool/app@s1", "/pool/app/.zfs/snapshot/s1"),
-            // A second mount of the dataset, and a snapshot mounted by hand.
-            dm("pool/app", "/srv/nfs/app"),
-            dm("pool/app@s1", "/mnt/restore"),
+        let mounts = vec![
+            dm("pool/app", "/pool/app", 1, false),
+            dm("pool/app", "/srv/bind", 1, false),
+            dm("pool/app/l", "/mnt/l", 2, false),
+            dm("pool/app@s", "/pool/app/.zfs/snapshot/s", 3, false),
+            dm("pool/app@s", "/mnt/by-hand", 3, false),
         ];
-        let stray: Vec<&str> = stray_mounts(&datasets, &mounts)
-            .into_iter()
+        let stray: Vec<&str> = stray_mounts(&ds, &mounts)
+            .iter()
             .map(|m| m.mount_point.as_str())
             .collect();
-        assert_eq!(stray, ["/srv/nfs/app", "/mnt/restore"]);
+        assert_eq!(stray, vec!["/srv/bind", "/mnt/by-hand"]);
     }
 
     #[tokio::test]
-    async fn a_second_host_mount_of_a_dataset_is_a_blocker_before_anything_is_touched() {
-        let mi = format!("{MI}43 1 0:217 / /srv/nfs/app rw - zfs pool/app rw\n");
-        let runner = OrderedRunner::new(vec![
-            ok(SUBTREE),
-            ok(""),
-            ok(DRY_OUT),
-            ok(&mi),
-            exit(1, ""),
-            ok(""),
-        ]);
-        let pre = mgr(runner)
-            .dataset_destroy_preflight(&ds("pool/app"))
-            .await
-            .unwrap();
-        assert_eq!(
-            pre.blockers,
-            [Blocker::HostMount {
-                source: "pool/app".into(),
-                mount_point: "/srv/nfs/app".into()
-            }]
-        );
-        assert_eq!(pre.mounts.len(), 2, "both mounts are reported");
-    }
-
-    #[tokio::test]
-    async fn a_legacy_mountpoint_is_a_blocker() {
-        let runner = OrderedRunner::new(vec![
-            ok("pool/app\tfilesystem\tlegacy\tyes\toff\t-\n"),
-            ok(""),
-            ok(DRY_OUT),
-            ok("40 1 0:217 / /mnt/app rw - zfs pool/app rw\n"),
-            exit(1, ""),
-            ok(""),
-        ]);
-        let pre = mgr(runner)
-            .dataset_destroy_preflight(&ds("pool/app"))
-            .await
-            .unwrap();
-        assert_eq!(
-            pre.blockers,
-            [Blocker::LegacyMount {
-                dataset: "pool/app".into()
-            }]
-        );
-    }
-
-    /// A guard that lets the pool itself, and everything under it, be destroyed.
-    fn pool_root_guard() -> PathGuard {
-        PathGuard::builder()
-            .allow(Namespace::Dataset, "pool")
-            .unwrap()
-            .build()
-    }
-
-    #[tokio::test]
-    async fn a_pool_root_is_refused_before_any_command() {
-        let runner = OrderedRunner::new(vec![]);
-        let m = ZfsManager::new(runner.clone(), "charlie", "deployer", Vec::new(), None)
-            .with_guard(pool_root_guard());
-        let err = m
-            .destroy_dataset(&ds("pool"), &DestroyOptions::default())
+    async fn a_second_host_mount_and_a_legacy_mountpoint_are_blockers_before_anything_is_touched() {
+        let mut n = app();
+        n.mounts.push(mount(45, "0:217", "/srv/bind", "pool/app"));
+        n.datasets.push(row("pool/app/l", "legacy", true, "off"));
+        let (_n, h, m) = setup(n);
+        let e = m
+            .destroy_dataset(&ds("pool/app"), &nothing())
             .await
             .unwrap_err();
-        assert!(matches!(err, DestroyError::PoolRoot { .. }), "{err:?}");
-        assert!(runner.calls().is_empty());
-        assert!(matches!(HlError::from(err), HlError::InvalidInput { .. }));
+        let unresolved = e.blockers();
+        assert!(unresolved.contains(&Blocker::HostMount {
+            source: "pool/app".into(),
+            mount_point: "/srv/bind".into()
+        }));
+        assert!(unresolved.contains(&Blocker::LegacyMount {
+            dataset: "pool/app/l".into()
+        }));
+        assert!(!h.methods().contains(&Method::ZfsUnmount));
     }
 
+    // ── guard, pool root, clones, absent ────────────────────────────────────
+
     #[tokio::test]
-    async fn the_preflight_of_a_pool_root_reports_it_as_a_blocker() {
-        let runner = OrderedRunner::new(vec![
-            ok("pool\tfilesystem\t/pool\tyes\toff\t-\n"),
-            ok(""),
-            ok("would destroy pool\n"),
-            ok("40 1 0:217 / /pool rw - zfs pool rw\n"),
-            exit(1, ""),
-            ok(""),
-        ]);
-        let m = ZfsManager::new(runner, "charlie", "deployer", Vec::new(), None)
-            .with_guard(pool_root_guard());
+    async fn a_pool_root_is_refused_before_any_call_and_reported_by_the_preflight() {
+        let mut n = app();
+        n.datasets = vec![row("pool", "/pool", true, "off")];
+        let (_n, h, m) = setup(n);
+        let m = m.with_guard(
+            PathGuard::builder()
+                .allow(Namespace::Dataset, "pool")
+                .unwrap()
+                .build(),
+        );
+        let e = m
+            .destroy_dataset(&ds("pool"), &nothing())
+            .await
+            .unwrap_err();
+        assert!(matches!(e, DestroyError::PoolRoot { .. }), "{e:?}");
+        assert!(matches!(HlError::from(e), HlError::InvalidInput { .. }));
+        assert!(h.logged().is_empty());
+
         let pre = m.dataset_destroy_preflight(&ds("pool")).await.unwrap();
+        assert!(pre.blockers.contains(&Blocker::PoolRoot {
+            dataset: "pool".into()
+        }));
+    }
+
+    #[tokio::test]
+    async fn an_unconfigured_guard_refuses_with_zero_calls() {
+        let node = Arc::new(Mutex::new(app()));
+        let h = serve(&node);
+        let m = ZfsManager::new(Arc::new(h.clone()), "charlie", "deployer");
+        let e = m
+            .destroy_dataset(&ds("pool/app"), &nothing())
+            .await
+            .unwrap_err();
+        assert!(matches!(HlError::from(e), HlError::Denied { .. }));
+        assert!(h.logged().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_denied_or_hidden_descendant_blocks_instead_of_shrinking_the_set() {
+        let mut n = app();
+        n.datasets
+            .push(row("pool/app/locked", "/pool/app/locked", false, "off"));
+        n.hidden = 1;
+        n.snapshots.push(snap("pool/app/locked@s", 0, &[]));
+        let (_n, _h, m) = setup(n);
+        let pre = m.dataset_destroy_preflight(&ds("pool/app")).await.unwrap();
+        let hidden: Vec<&Blocker> = pre
+            .blockers
+            .iter()
+            .filter(|b| matches!(b, Blocker::GuardDenied { .. }))
+            .collect();
         assert_eq!(
-            pre.blockers,
-            [Blocker::PoolRoot {
-                dataset: "pool".into()
+            hidden,
+            vec![&Blocker::GuardDenied {
+                dataset: None,
+                count: 2,
+                reason: hidden_reason(&pre),
             }]
         );
-    }
-
-    #[tokio::test]
-    async fn a_client_still_holding_after_expiry_aborts_before_unmount() {
-        let mut responses = clean_preflight(ok(NFS_HOLD));
-        // probe: present; unlock; rescan: still held; expire; rescan: still held
-        responses.extend([ok(""), ok(""), ok(NFS_HOLD), ok(""), ok(NFS_HOLD)]);
-        let runner = OrderedRunner::new(responses);
-        let err = mgr(runner.clone())
-            .destroy_dataset(&ds("pool/app"), &expire_5())
-            .await
-            .unwrap_err();
-        assert!(matches!(err, DestroyError::NfsStillHeld { .. }), "{err:?}");
-        assert!(!runner.calls().iter().any(|c| c.contains("unmount")));
+        assert_eq!(pre.datasets.len(), 1);
         assert_eq!(
-            err.completed(),
-            [
-                unlocked_app(),
-                CompletedStep::ExpiredNfsClient {
-                    client_id: NfsClientId::from(5)
-                }
-            ]
+            pre.snapshots.len(),
+            1,
+            "a hidden dataset's snapshots are not shown"
         );
-        let msg = err.to_string();
-        assert!(
-            msg.contains("still hold state on pool/app: 5 (Linux NFSv4.2 bravo);")
-                && !msg.contains("NfsClientId"),
-            "ids are rendered as numbers: {msg}"
-        );
-        assert!(
-            msg.contains("unlock_filesystem was written") && msg.contains("expired client(s) 5"),
-            "the message says what ran: {msg}"
-        );
-        assert!(!msg.contains("name them in"), "{msg}");
-    }
-
-    #[tokio::test]
-    async fn an_expiry_for_a_client_the_fresh_scan_did_not_find_is_stale() {
-        let runner = OrderedRunner::new(clean_preflight(ok(NFS_HOLD)));
-        let opts = DestroyOptions {
-            expire_nfs_clients: vec![NfsClientId::from(5), NfsClientId::from(77)],
-            ..DestroyOptions::default()
-        };
-        let err = mgr(runner.clone())
-            .destroy_dataset(&ds("pool/app"), &opts)
-            .await
-            .unwrap_err();
-        assert!(matches!(err, DestroyError::StaleRequest { .. }), "{err:?}");
-        assert_eq!(runner.calls(), preflight_cmds(), "no expiry may run");
-    }
-
-    /// A preflight whose one snapshot carries a hold.
-    fn held_preflight() -> Vec<Result<SshOutput, SshError>> {
-        vec![
-            ok(SUBTREE),
-            ok("pool/app@s1\t1\t-\n"),
-            ok("pool/app@s1\tsyncoid\tThu Oct  2 12:00 2026\n"),
-            ok(DRY_OUT),
-            ok(MI),
-            exit(1, ""),
-            ok(""),
-        ]
-    }
-
-    const HOLDS: &str = "zfs holds -H -- pool/app@s1";
-    const RELEASE: &str = "sudo zfs release -- syncoid pool/app@s1";
-
-    fn release_syncoid() -> DestroyOptions {
-        DestroyOptions {
-            release_holds: vec![HoldRef {
-                snapshot: "pool/app@s1".into(),
-                tag: "syncoid".into(),
-            }],
-            ..DestroyOptions::default()
-        }
-    }
-
-    #[tokio::test]
-    async fn an_unreleased_hold_blocks() {
-        let runner = OrderedRunner::new(held_preflight());
-        let err = mgr(runner)
-            .destroy_dataset(&ds("pool/app"), &DestroyOptions::default())
-            .await
-            .unwrap_err();
-        assert!(matches!(err, DestroyError::Blocked { .. }), "{err:?}");
-    }
-
-    #[tokio::test]
-    async fn named_holds_are_released_last_just_before_destroy() {
-        let mut responses = held_preflight();
-        // unmount, re-check x2, release, destroy, verify
-        responses.extend([
-            ok(""),
-            ok(""),
-            ok(""),
-            ok(""),
-            ok(""),
-            exit(1, "does not exist"),
-        ]);
-        let runner = OrderedRunner::new(responses);
-        let outcome = mgr(runner.clone())
-            .destroy_dataset(&ds("pool/app"), &release_syncoid())
-            .await
+        let json = serde_json::to_value(&pre.blockers).unwrap();
+        let b = json
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|b| b["kind"] == "guard_denied")
             .unwrap();
+        assert!(b.get("dataset").is_none(), "{b}");
+    }
+
+    fn hidden_reason(pre: &DestroyPreflight) -> String {
+        pre.blockers
+            .iter()
+            .find_map(|b| match b {
+                Blocker::GuardDenied { reason, .. } => Some(reason.clone()),
+                _ => None,
+            })
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_hidden_datasets_name_is_in_no_part_of_the_report() {
+        let mut n = app();
+        n.datasets
+            .push(row("pool/app/locked", "/pool/app/locked", true, "off"));
+        n.datasets[0].origin = Some("pool/app/locked@o".into());
+        n.snapshots = vec![snap("pool/app@s1", 0, &["pool/app/locked"])];
+        n.mounts
+            .push(mount(46, "0:219", "/pool/app/locked", "pool/app/locked"));
+        let (_n, _h, m) = setup(n);
+        let pre = m.dataset_destroy_preflight(&ds("pool/app")).await.unwrap();
+        let text = serde_json::to_string(&pre).unwrap();
+        assert!(!text.contains("pool/app/locked"), "{text}");
+        assert_eq!(pre.datasets[0].origin.as_deref(), Some(HIDDEN));
+    }
+
+    #[tokio::test]
+    async fn an_outside_or_hidden_clone_is_a_blocker() {
+        let mut n = app();
+        let mut s = snap("pool/app@s1", 0, &["pool/other"]);
+        s.clones_hidden = 1;
+        n.snapshots = vec![s];
+        let (_n, _h, m) = setup(n);
+        let pre = m.dataset_destroy_preflight(&ds("pool/app")).await.unwrap();
+        let clones: Vec<&Blocker> = pre
+            .blockers
+            .iter()
+            .filter(|b| matches!(b, Blocker::Clone { .. }))
+            .collect();
         assert_eq!(
-            runner.calls(),
-            [
-                LIST, SNAPS, HOLDS, DRY, MOUNTINFO, NFS, HOLDERS, UNMOUNT, MOUNTINFO, HOLDERS,
-                RELEASE, DESTROY, VERIFY
+            clones,
+            vec![
+                &Blocker::Clone {
+                    snapshot: "pool/app@s1".into(),
+                    clone: "pool/other".into()
+                },
+                &Blocker::Clone {
+                    snapshot: "pool/app@s1".into(),
+                    clone: HIDDEN.into()
+                },
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn a_refused_dry_run_is_a_blocker_and_a_lost_node_is_an_error() {
+        let mut n = app();
+        n.dry_run_error = Some(err(ErrorKind::Conflict, "pool/app@s1 has a clone outside"));
+        let (_n, _h, m) = setup(n);
+        let pre = m.dataset_destroy_preflight(&ds("pool/app")).await.unwrap();
+        assert!(!pre.dry_run.ok);
+        assert!(
+            pre.blockers
+                .iter()
+                .any(|b| matches!(b, Blocker::DryRunFailed { error } if error.contains("clone"))),
+            "{:?}",
+            pre.blockers
+        );
+    }
+
+    #[tokio::test]
+    async fn a_missing_dataset_is_not_found_from_the_preflight_and_the_destroy() {
+        let mut n = app();
+        n.destroyed = true;
+        let (_n, h, m) = setup(n);
+        let e = m
+            .dataset_destroy_preflight(&ds("pool/app"))
+            .await
+            .unwrap_err();
+        assert!(matches!(HlError::from(e), HlError::NotFound { .. }));
+        let e = m
+            .destroy_dataset(&ds("pool/app"), &nothing())
+            .await
+            .unwrap_err();
+        assert!(matches!(HlError::from(e), HlError::NotFound { .. }));
+        assert!(h.sessions().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_down_node_stays_unreachable() {
+        let runner = Hosts::with_down(&FakeHelper::new(), &["charlie"]);
+        let m = mgr_on(runner);
+        let e = m
+            .dataset_destroy_preflight(&ds("pool/app"))
+            .await
+            .unwrap_err();
+        assert!(matches!(HlError::from(e), HlError::Unreachable { .. }));
+        let e = m
+            .destroy_dataset(&ds("pool/app"), &nothing())
+            .await
+            .unwrap_err();
+        assert!(matches!(HlError::from(e), HlError::Unreachable { .. }));
+    }
+
+    /// A step's failure is kept whole, not flattened to `fs` text: the
+    /// destroy error with its steps, and the envelope's code is the helper
+    /// cause's own.
+    #[test]
+    fn a_failed_step_keeps_its_structure_and_its_causes_code() {
+        let cause = HlError::Helper {
+            node: "charlie".into(),
+            error: Box::new(err(ErrorKind::CommandFailed, "dataset is busy").with("exit", 1)),
+        };
+        let e = DestroyError::Destroy {
+            dataset: "pool/app".into(),
+            completed: vec![CompletedStep::Unmounted {
+                dataset: "pool/app".into(),
+            }],
+            source: Box::new(FsError::zfs_call("Failed to destroy pool/app", cause)),
+        };
+        let hl = HlError::from(e);
+        let HlError::Destroy(d) = &hl else {
+            panic!("expected Destroy, got {hl:?}");
+        };
+        assert_eq!(d.completed().len(), 1);
         assert!(matches!(
-            outcome.steps[1],
-            CompletedStep::ReleasedHold { .. }
+            d.helper_cause(),
+            Some(HlError::Helper { error, .. }) if error.kind == ErrorKind::CommandFailed
+        ));
+        let body = crate::error::envelope(&hl);
+        assert_eq!(body["error"], "helper", "{body}");
+        assert_eq!(body["kind"], "command_failed", "{body}");
+        assert_eq!(body["data"]["exit"], 1, "{body}");
+        assert!(
+            body["message"]
+                .as_str()
+                .unwrap()
+                .contains("may already be gone"),
+            "{body}"
+        );
+        // A destroy error with no helper cause is `fs`, still kept whole.
+        let still = HlError::from(DestroyError::StillPresent {
+            dataset: "pool/app".into(),
+            completed: vec![],
+        });
+        assert!(matches!(still, HlError::Destroy(_)));
+        assert_eq!(crate::error::envelope(&still)["error"], "fs");
+    }
+
+    #[test]
+    fn a_lost_connection_mid_step_keeps_the_outcome_unknown() {
+        let lost = HlError::Unreachable {
+            node: "charlie".into(),
+            message: "the connection to the helper was lost".into(),
+            outcome_unknown: true,
+        };
+        let e = DestroyError::Destroy {
+            dataset: "pool/app".into(),
+            completed: vec![],
+            source: Box::new(FsError::zfs_call("Failed to destroy pool/app", lost)),
+        };
+        assert!(matches!(
+            HlError::from(e),
+            HlError::Unreachable {
+                outcome_unknown: true,
+                ..
+            }
         ));
     }
 
-    /// A preflight whose snapshot `s1` carries two holds and `s2` none.
-    fn two_tag_preflight() -> Vec<Result<SshOutput, SshError>> {
-        vec![
-            ok(SUBTREE),
-            ok("pool/app@s1\t2\t-\fast/app@s2\t0\t-\n"),
-            ok("pool/app@s1\tupgrade-window\tThu Oct  2 12:00 2026\n\
-                pool/app@s1\tdecom-keep\tFri Oct  3 09:30 2026\n"),
-            ok(DRY_OUT),
-            ok(MI),
-            exit(1, ""),
-            ok(""),
-        ]
+    #[test]
+    fn a_failure_after_a_step_on_a_lost_node_is_unreachable_and_keeps_the_steps() {
+        let lost = HlError::Unreachable {
+            outcome_unknown: false,
+            node: "charlie".into(),
+            message: "connection reset".into(),
+        };
+        let e = DestroyError::Unmount {
+            dataset: "pool/app".into(),
+            target: "pool/app/db".into(),
+            completed: vec![CompletedStep::Unmounted {
+                dataset: "pool/app/x".into(),
+            }],
+            source: Box::new(FsError::zfs_call("Failed to unmount pool/app/db", lost)),
+        };
+        let HlError::Unreachable { node, message, .. } = HlError::from(e) else {
+            panic!("expected Unreachable");
+        };
+        assert_eq!(node, "charlie");
+        assert!(
+            message.contains("unmounted pool/app/x") && message.contains("connection reset"),
+            "{message}"
+        );
     }
 
-    fn hold(tag: &str) -> HoldRef {
+    // ── holds ───────────────────────────────────────────────────────────────
+
+    fn held() -> Node {
+        let mut n = app();
+        n.snapshots = vec![snap("pool/app@s1", 2, &[])];
+        n.holds = ["syncoid", "keep"]
+            .iter()
+            .map(|tag| HoldRow {
+                snapshot: SnapshotName::parse("pool/app@s1").unwrap(),
+                tag: tag.to_string(),
+                timestamp: "Mon Jan  1 00:00 2024".into(),
+            })
+            .collect();
+        n
+    }
+
+    fn release(tag: &str) -> HoldRef {
         HoldRef {
             snapshot: "pool/app@s1".into(),
             tag: tag.into(),
@@ -3456,814 +3307,574 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn two_tags_on_one_snapshot_are_two_holds_each_released_by_name() {
-        // `zfs holds` names held snapshots one by one: `zfs holds -r` on a
-        // filesystem errors "is not a snapshot".
-        let runner = OrderedRunner::new(two_tag_preflight());
-        let pre = mgr(runner.clone())
-            .dataset_destroy_preflight(&ds("pool/app"))
-            .await
-            .unwrap();
-        let holds_calls: Vec<String> = runner
-            .calls()
-            .into_iter()
-            .filter(|c| c.contains("holds"))
-            .collect();
-        assert_eq!(holds_calls, [HOLDS], "only the held snapshot, never -r");
-        assert_eq!(pre.holds.len(), 2);
+    async fn an_unreleased_hold_blocks() {
+        let (_n, h, m) = setup(held());
+        let opts = DestroyOptions {
+            release_holds: vec![release("syncoid")],
+            ..nothing()
+        };
+        let e = m.destroy_dataset(&ds("pool/app"), &opts).await.unwrap_err();
         assert_eq!(
-            pre.blockers,
-            [
-                Blocker::Hold {
-                    snapshot: "pool/app@s1".into(),
-                    tag: "upgrade-window".into()
-                },
-                Blocker::Hold {
-                    snapshot: "pool/app@s1".into(),
-                    tag: "decom-keep".into()
-                },
-            ]
-        );
-
-        // Naming one tag leaves the other blocking; nothing is changed.
-        let runner = OrderedRunner::new(two_tag_preflight());
-        let err = mgr(runner.clone())
-            .destroy_dataset(
-                &ds("pool/app"),
-                &DestroyOptions {
-                    release_holds: vec![hold("upgrade-window")],
-                    ..DestroyOptions::default()
-                },
-            )
-            .await
-            .unwrap_err();
-        assert_eq!(
-            err.blockers(),
-            [Blocker::Hold {
+            e.blockers(),
+            &[Blocker::Hold {
                 snapshot: "pool/app@s1".into(),
-                tag: "decom-keep".into()
+                tag: "keep".into()
             }]
         );
-        assert!(!runner.calls().iter().any(|c| c.contains("release")));
+        assert!(h.calls_of(Method::ZfsRelease).is_empty());
+    }
 
-        // Naming both releases both, each by its own command, last.
-        let mut responses = two_tag_preflight();
-        responses.extend([
-            ok(""), // unmount
-            ok(""), // re-check: host mounts
-            ok(""), // re-check: holders
-            ok(""), // release upgrade-window
-            ok(""), // release decom-keep
-            ok(""), // destroy
-            exit(1, "dataset does not exist"),
-        ]);
-        let runner = OrderedRunner::new(responses);
-        let outcome = mgr(runner.clone())
-            .destroy_dataset(
-                &ds("pool/app"),
-                &DestroyOptions {
-                    release_holds: vec![hold("decom-keep"), hold("upgrade-window")],
-                    ..DestroyOptions::default()
-                },
-            )
-            .await
-            .unwrap();
-        assert_eq!(
-            runner.calls(),
-            [
-                LIST,
-                SNAPS,
-                HOLDS,
-                DRY,
-                MOUNTINFO,
-                NFS,
-                HOLDERS,
-                UNMOUNT,
-                MOUNTINFO,
-                HOLDERS,
-                "sudo zfs release -- upgrade-window pool/app@s1",
-                "sudo zfs release -- decom-keep pool/app@s1",
-                DESTROY,
-                VERIFY
-            ]
-        );
-        assert_eq!(runner.unconsumed(), 0);
-        let released: Vec<&CompletedStep> = outcome
+    #[tokio::test]
+    async fn named_holds_are_each_released_last_just_before_destroy() {
+        let (_n, h, m) = setup(held());
+        let opts = DestroyOptions {
+            release_holds: vec![release("syncoid"), release("keep")],
+            ..nothing()
+        };
+        let out = m.destroy_dataset(&ds("pool/app"), &opts).await.unwrap();
+        let ms = h.methods();
+        let releases: Vec<usize> = ms
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| **m == Method::ZfsRelease)
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(releases.len(), 2);
+        let unmount = ms.iter().position(|m| *m == Method::ZfsUnmount).unwrap();
+        assert!(releases.iter().all(|i| *i > unmount));
+        assert_eq!(ms[releases[1] + 1], Method::ZfsDestroy);
+        let tags: Vec<&str> = out
             .steps
             .iter()
-            .filter(|s| matches!(s, CompletedStep::ReleasedHold { .. }))
+            .filter_map(|s| match s {
+                CompletedStep::ReleasedHold { tag, .. } => Some(tag.as_str()),
+                _ => None,
+            })
             .collect();
-        assert_eq!(released.len(), 2, "{:?}", outcome.steps);
+        assert_eq!(tags, vec!["syncoid", "keep"]);
+        assert_eq!(
+            h.calls_of(Method::ZfsHolds)[0].params["snapshots"][0],
+            "pool/app@s1"
+        );
     }
 
     #[tokio::test]
     async fn a_hold_stays_in_place_when_the_unmount_aborts_the_run() {
-        let mut responses = held_preflight();
-        responses.push(exit(
-            1,
-            "cannot unmount '/pool/app': pool or dataset is busy",
-        ));
-        let runner = OrderedRunner::new(responses);
-        let err = mgr(runner.clone())
-            .destroy_dataset(&ds("pool/app"), &release_syncoid())
-            .await
-            .unwrap_err();
-        assert!(matches!(err, DestroyError::Unmount { .. }), "{err:?}");
-        assert!(err.completed().is_empty(), "nothing was released");
-        assert!(!runner.calls().iter().any(|c| c == RELEASE));
+        let mut n = held();
+        n.unmount_error = Some(("pool/app".into(), err(ErrorKind::CommandFailed, "busy")));
+        let (_n, h, m) = setup(n);
+        let opts = DestroyOptions {
+            release_holds: vec![release("syncoid"), release("keep")],
+            ..nothing()
+        };
+        m.destroy_dataset(&ds("pool/app"), &opts).await.unwrap_err();
+        assert!(h.calls_of(Method::ZfsRelease).is_empty());
     }
 
     #[tokio::test]
-    async fn a_hold_stays_in_place_when_something_still_holds_the_mount() {
-        let mut responses = held_preflight();
-        responses.extend([ok(""), ok("42 1 0:217 / /x rw - zfs pool/app rw\n"), ok("")]);
-        let runner = OrderedRunner::new(responses);
-        let err = mgr(runner.clone())
-            .destroy_dataset(&ds("pool/app"), &release_syncoid())
-            .await
-            .unwrap_err();
-        assert!(matches!(err, DestroyError::StillMounted { .. }), "{err:?}");
-        assert!(!runner.calls().iter().any(|c| c == RELEASE));
+    async fn a_hold_the_preflight_did_not_find_is_stale() {
+        let (_n, h, m) = setup(held());
+        let opts = DestroyOptions {
+            release_holds: vec![release("syncoid"), release("keep"), release("gone")],
+            ..nothing()
+        };
+        let e = m.destroy_dataset(&ds("pool/app"), &opts).await.unwrap_err();
+        assert!(matches!(e, DestroyError::StaleRequest { .. }), "{e:?}");
+        assert!(!h.methods().contains(&Method::ZfsUnmount));
+    }
+
+    // ── NFS ─────────────────────────────────────────────────────────────────
+
+    /// `app()`, shared, with client 5 holding a delegation on it and an open
+    /// elsewhere.
+    fn nfs() -> Node {
+        let mut n = app();
+        n.datasets[0].sharenfs = Some("rw=@10.0.0.0/24".into());
+        n.clients = vec![client(
+            5,
+            "Linux NFSv4.2 bravo",
+            &[("deleg", "0:217"), ("open", "0:30")],
+        )];
+        n
+    }
+
+    fn expire(ids: &[u64]) -> DestroyOptions {
+        DestroyOptions {
+            expire_nfs_clients: ids.iter().map(|i| NfsClientId::from(*i)).collect(),
+            ..nothing()
+        }
+    }
+
+    fn unshare() -> DestroyOptions {
+        DestroyOptions {
+            unshare_nfs: true,
+            ..nothing()
+        }
     }
 
     #[tokio::test]
-    async fn an_unconfigured_guard_refuses_with_zero_commands() {
-        let runner = OrderedRunner::new(vec![]);
-        let m = ZfsManager::new(runner.clone(), "charlie", "deployer", Vec::new(), None);
-        let err = m
-            .destroy_dataset(&ds("pool/app"), &DestroyOptions::default())
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(err, DestroyError::Fs(FsError::Denied(_))),
-            "{err:?}"
-        );
-        assert!(runner.calls().is_empty());
-        assert!(matches!(HlError::from(err), HlError::Denied { .. }));
-    }
-
-    #[tokio::test]
-    async fn a_denied_or_hidden_descendant_blocks_instead_of_shrinking_the_set() {
-        let subtree = "pool/app\tfilesystem\t/pool/app\tno\toff\t-\n\
-                       pool/app/locked\tfilesystem\t/pool/app/locked\tno\toff\t-\n\
-                       pool/app/docker/system/abc\tfilesystem\t/x\tno\toff\t-\n";
-        let runner = OrderedRunner::new(vec![
-            ok(subtree),
-            ok("pool/app/locked@s\t0\t-\n"),
-            ok(DRY_OUT),
-            ok(MI),
-            exit(1, ""),
-            ok(""),
-        ]);
-        let pre = mgr(runner)
-            .dataset_destroy_preflight(&ds("pool/app"))
-            .await
-            .unwrap();
-        let guard_blockers: Vec<&Blocker> = pre
-            .blockers
-            .iter()
-            .filter(|b| matches!(b, Blocker::GuardDenied { .. }))
-            .collect();
-        assert_eq!(guard_blockers.len(), 1, "{guard_blockers:?}");
-        assert!(
-            pre.blockers.iter().any(|b| matches!(
-                b,
-                Blocker::GuardDenied {
-                    dataset: None,
-                    count: 2,
-                    ..
-                }
-            )),
-            "hidden datasets are counted, not named: {:?}",
-            pre.blockers
-        );
-        assert_eq!(pre.datasets.len(), 1);
-        assert!(
-            pre.snapshots.is_empty(),
-            "a hidden dataset's snapshots are not shown"
-        );
-        // The count carries no `dataset` key at all.
-        let json = serde_json::to_value(&pre.blockers).unwrap();
-        let hidden = json
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|b| b["kind"] == "guard_denied")
-            .unwrap();
-        assert!(hidden.get("dataset").is_none(), "{hidden}");
-        assert_eq!(hidden["count"], 2);
-    }
-
-    #[tokio::test]
-    async fn a_hidden_datasets_name_is_in_no_part_of_the_report() {
-        let subtree = "pool/app\tfilesystem\t/pool/app\tyes\toff\t-\n\
-                       pool/app/locked\tfilesystem\t/pool/app/locked\tyes\toff\t-\n\
-                       pool/app/clone\tfilesystem\t/pool/app/clone\tno\toff\scratch/locked-base@o\n";
-        let dry = "would destroy pool/app/locked@s\nwould destroy pool/app/locked\n\
-                   would destroy pool/app/clone\nwould destroy pool/app\nwould reclaim 1M\n";
-        let mi = "40 1 0:217 / /pool/app rw - zfs pool/app rw\n\
-                  41 40 0:218 / /pool/app/locked rw - zfs pool/app/locked rw\n";
-        let runner = OrderedRunner::new(vec![
-            ok(subtree),
-            // A snapshot with a clone inside the hierarchy that the guard hides,
-            // one outside it that the guard hides, and one outside it that it
-            // shows.
-            ok("pool/app@s1\t0\scratch/app/locked,pool/hidden-clone,pool/outside\n"),
-            ok(dry),
-            ok(mi),
-            exit(1, ""),
-            ok(""),
-        ]);
-        // `pool/locked-base` and `pool/app/locked` are both blocked.
-        let guard = PathGuard::builder()
-            .allow(Namespace::Dataset, "pool/**")
-            .unwrap()
-            .block(Namespace::Dataset, "pool/app/locked")
-            .unwrap()
-            .block(Namespace::Dataset, "pool/locked-base")
-            .unwrap()
-            .block(Namespace::Dataset, "pool/hidden-clone")
-            .unwrap()
-            .build();
-        let m = ZfsManager::new(runner, "charlie", "deployer", Vec::new(), None).with_guard(guard);
+    async fn an_nfs_holder_blocks_without_a_remediation_and_the_preflight_lists_what_else_it_would_lose()
+     {
+        let (_n, h, m) = setup(nfs());
         let pre = m.dataset_destroy_preflight(&ds("pool/app")).await.unwrap();
-        let json = serde_json::to_string(&pre).unwrap();
-        assert!(!json.contains("locked"), "a hidden name leaked: {json}");
-        assert_eq!(pre.mounts.len(), 1);
-        assert_eq!(
-            pre.dry_run.would_destroy,
-            ["pool/app/clone", "pool/app"],
-            "the dry run keeps only what the guard shows"
-        );
-        let clone = pre
-            .datasets
-            .iter()
-            .find(|d| d.name == "pool/app/clone")
+        assert_eq!(pre.nfs.holders.len(), 1);
+        let c = &pre.nfs.holders[0];
+        assert_eq!(c.clientid.as_deref(), Some("0x5"));
+        assert_eq!((c.held.len(), c.other.len()), (1, 1));
+        assert!(pre.blockers.contains(&Blocker::NfsDelegationHolder {
+            client_id: NfsClientId::from(5),
+            name: Some("Linux NFSv4.2 bravo".into()),
+            address: Some("10.0.0.5:0".into()),
+            held: 1,
+            other: 1,
+        }));
+        let e = m
+            .destroy_dataset(&ds("pool/app"), &nothing())
+            .await
+            .unwrap_err();
+        assert!(matches!(e, DestroyError::Blocked { .. }));
+        assert!(!h.methods().contains(&Method::ZfsUnshare));
+    }
+
+    #[tokio::test]
+    async fn golden_unshare_and_an_unlock_that_releases_the_state() {
+        let (_n, h, m) = setup(nfs());
+        let out = m
+            .destroy_dataset(&ds("pool/app"), &unshare())
+            .await
             .unwrap();
-        assert_eq!(clone.origin.as_deref(), Some(HIDDEN));
-        assert_eq!(pre.snapshots[0].clones, [HIDDEN, HIDDEN, "pool/outside"]);
-        // Only the clones outside the hierarchy block, a hidden one included.
-        let clone_blockers: Vec<&Blocker> = pre
-            .blockers
-            .iter()
-            .filter(|b| matches!(b, Blocker::Clone { .. }))
-            .collect();
         assert_eq!(
-            clone_blockers,
+            out.steps[..2],
             [
-                &Blocker::Clone {
-                    snapshot: "pool/app@s1".into(),
-                    clone: HIDDEN.into()
+                CompletedStep::UnsharedNfs {
+                    dataset: "pool/app".into(),
+                    sharenfs: "rw=@10.0.0.0/24".into()
                 },
-                &Blocker::Clone {
-                    snapshot: "pool/app@s1".into(),
-                    clone: "pool/outside".into()
+                CompletedStep::UnlockedNfs {
+                    source: "pool/app".into(),
+                    mount_point: "/pool/app".into()
                 },
             ]
         );
-    }
-
-    #[tokio::test]
-    async fn an_outside_clone_is_a_blocker() {
-        let runner = OrderedRunner::new(vec![
-            ok(SUBTREE),
-            ok("pool/app@s1\t0\scratch/elsewhere,pool/app/inner\n"),
-            exit(1, "cannot destroy: filesystem has dependent clones"),
-            ok(MI),
-            exit(1, ""),
-            ok(""),
-        ]);
-        let pre = mgr(runner)
-            .dataset_destroy_preflight(&ds("pool/app"))
-            .await
-            .unwrap();
-        assert!(pre.blockers.contains(&Blocker::Clone {
-            snapshot: "pool/app@s1".into(),
-            clone: "pool/elsewhere".into()
-        }));
-        assert!(
-            pre.blockers
-                .iter()
-                .any(|b| matches!(b, Blocker::DryRunFailed { .. }))
-        );
-        assert_eq!(pre.blockers.len(), 2, "an inside clone is not a blocker");
-    }
-
-    #[tokio::test]
-    async fn a_missing_dataset_is_not_found() {
-        let runner = OrderedRunner::new(vec![exit(1, "dataset does not exist")]);
-        let err = mgr(runner)
-            .destroy_dataset(&ds("pool/app"), &DestroyOptions::default())
-            .await
-            .unwrap_err();
-        assert!(matches!(HlError::from(err), HlError::NotFound { .. }));
-    }
-
-    #[tokio::test]
-    async fn the_preflight_classifies_a_fault_the_way_the_destroy_does() {
-        // Missing, denied and unreachable end in the same HlError whichever of
-        // the two tools met them.
-        let missing = mgr(OrderedRunner::new(vec![exit(1, "does not exist")]))
-            .dataset_destroy_preflight(&ds("pool/app"))
-            .await
-            .unwrap_err();
-        assert!(matches!(HlError::from(missing), HlError::NotFound { .. }));
-
-        let denied = mgr(OrderedRunner::new(vec![]))
-            .dataset_destroy_preflight(&ds("pool/app/locked"))
-            .await
-            .unwrap_err();
-        assert!(matches!(HlError::from(denied), HlError::Denied { .. }));
-
-        let down = mgr(OrderedRunner::new(vec![Err(SshError::connection(
-            "charlie", "refused",
-        ))]))
-        .dataset_destroy_preflight(&ds("pool/app"))
-        .await
-        .unwrap_err();
-        assert!(matches!(HlError::from(down), HlError::Unreachable { .. }));
-    }
-
-    #[tokio::test]
-    async fn a_down_node_stays_unreachable() {
-        let runner = OrderedRunner::new(vec![Err(SshError::connection("charlie", "refused"))]);
-        let err = mgr(runner)
-            .destroy_dataset(&ds("pool/app"), &DestroyOptions::default())
-            .await
-            .unwrap_err();
-        assert!(matches!(
-            err.ssh_source(),
-            Some(SshError::Connection { .. })
-        ));
-        assert!(matches!(HlError::from(err), HlError::Unreachable { .. }));
-    }
-
-    #[tokio::test]
-    async fn a_node_lost_mid_run_is_unreachable_and_keeps_the_transports_reason() {
-        let mut responses = clean_preflight(exit(1, ""));
-        responses.push(Err(SshError::Connection {
-            node: "charlie".into(),
-            message: "failed to connect to the remote host".into(),
-            source: Some(Box::new(std::io::Error::other(
-                "ssh: connect to host charlie port 22: Connection refused",
-            ))),
-        }));
-        let runner = OrderedRunner::new(responses);
-        let err = mgr(runner)
-            .destroy_dataset(&ds("pool/app"), &DestroyOptions::default())
-            .await
-            .unwrap_err();
-        assert!(matches!(err, DestroyError::Unmount { .. }), "{err:?}");
-        let HlError::Unreachable { node, message } = HlError::from(err) else {
-            panic!("a lost node must classify as unreachable");
-        };
-        assert_eq!(node, "charlie");
-        assert!(message.contains("Connection refused"), "{message}");
-        assert!(message.contains("zfs unmount"), "{message}");
-    }
-
-    #[test]
-    fn dry_run_parser_is_strict() {
-        assert!(parse_dry_run("would destroy pool/other\n", "pool/app").is_err());
-        assert!(parse_dry_run("will destroy pool/app\n", "pool/app").is_err());
-        let d = parse_dry_run("would destroy pool/app/x y@s \n", "pool/app").unwrap();
-        assert_eq!(
-            d.would_destroy,
-            ["pool/app/x y@s "],
-            "trailing space is data"
-        );
-    }
-
-    #[test]
-    fn subtree_parser_requires_the_root_first_and_rejects_strangers() {
-        assert!(parse_subtree("pool/app/c\tfilesystem\t-\tno\toff\t-\n", "pool/app").is_err());
-        assert!(parse_subtree("pool/apple\tfilesystem\t-\tno\toff\t-\n", "pool/app").is_err());
-        assert!(parse_subtree("pool/app\tsnapshot\t-\t-\t-\t-\n", "pool/app").is_err());
-        let v = parse_subtree(
-            "pool/app\tfilesystem\t/pool/app\tyes\trw=@10.0.0.0/24\scratch/base@s\n\
-             pool/app/vol\tvolume\t-\t-\t-\t-\n",
-            "pool/app",
-        )
-        .unwrap();
-        assert_eq!(v[0].origin.as_deref(), Some("pool/base@s"));
-        assert_eq!(v[0].sharenfs, "rw=@10.0.0.0/24");
-        assert!(!v[1].mounted);
-    }
-
-    #[tokio::test]
-    async fn a_covered_mount_with_nfs_state_is_a_blocker_and_nothing_is_unlocked() {
-        // A tmpfs stacked on /pool/app: the path resolves to it, so writing
-        // /pool/app to unlock_filesystem would release the tmpfs's state.
-        let mi = "40 1 0:217 / /pool/app rw shared:5 - zfs pool/app rw\n\
-                  44 40 0:99 / /pool/app rw - tmpfs tmpfs rw\n";
-        let runner = OrderedRunner::new(vec![
-            ok(SUBTREE),
-            ok("pool/app@s1\t0\t-\n"),
-            ok(DRY_OUT),
-            ok(mi),
-            ok(NFS_HOLD),
-            ok(""),
-        ]);
-        let opts = DestroyOptions {
-            unshare_nfs: true,
-            ..expire_5()
-        };
-        let err = mgr(runner.clone())
-            .destroy_dataset(&ds("pool/app"), &opts)
-            .await
-            .unwrap_err();
-        assert_eq!(runner.calls(), preflight_cmds(), "no unshare, no unlock");
-        let DestroyError::Blocked { unresolved, .. } = &err else {
-            panic!("expected Blocked, got {err:?}");
-        };
-        assert_eq!(
-            unresolved,
-            &[Blocker::MountCovered {
-                dataset: "pool/app".into(),
-                mount_point: "/pool/app".into()
-            }]
-        );
-        let json = serde_json::to_value(&unresolved[0]).unwrap();
-        assert_eq!(json["kind"], "mount_covered");
-    }
-
-    #[tokio::test]
-    async fn the_preflight_reports_whether_a_mount_is_covered() {
-        let mi = "40 1 0:217 / /pool/app rw shared:5 - zfs pool/app rw\n\
-                  44 40 0:99 / /pool/app rw - tmpfs tmpfs rw\n";
-        let runner = OrderedRunner::new(vec![
-            ok(SUBTREE),
-            ok(""),
-            ok(DRY_OUT),
-            ok(mi),
-            exit(1, ""),
-            ok(""),
-        ]);
-        let pre = mgr(runner)
-            .dataset_destroy_preflight(&ds("pool/app"))
-            .await
-            .unwrap();
-        assert!(pre.mounts[0].covered);
-        // No NFS state on it: nothing would be unlocked, so no blocker.
-        assert!(pre.blockers.is_empty(), "{:?}", pre.blockers);
-        let json = serde_json::to_value(&pre).unwrap();
-        assert_eq!(json["mounts"][0]["covered"], true);
-    }
-
-    fn unshare_both() -> DestroyOptions {
-        DestroyOptions {
-            unshare_nfs: true,
-            ..DestroyOptions::default()
-        }
-    }
-
-    #[tokio::test]
-    async fn only_the_exact_not_shared_line_for_that_dataset_is_tolerated() {
-        // pool/app/db's unshare answers each of these; none is "pool/app/db
-        // is already unshared".
-        let near_misses = [
-            exit(
-                1,
-                "cannot unshare 'pool/app/db': not currently shared\nand then something",
-            ),
-            exit(1, "cannot unshare 'pool/app': not currently shared"),
-            exit(1, "cannot unshare 'pool/app/db': not currently shared "),
-            exit(2, "cannot unshare 'pool/app/db': not currently shared"),
-        ];
-        for answer in near_misses {
-            let want = format!("{answer:?}");
-            let mut responses = tree_preflight();
-            responses.extend([ok(""), answer]);
-            let runner = OrderedRunner::new(responses);
-            let err = mgr(runner.clone())
-                .destroy_dataset(&ds("pool/app"), &unshare_both())
-                .await
-                .unwrap_err();
-            assert!(
-                matches!(err, DestroyError::Remediation { .. }),
-                "{want}: {err:?}"
-            );
-            assert!(
-                matches!(err.ssh_source(), Some(SshError::RemoteExit { .. })),
-                "{want}: the transport error is kept"
-            );
-            assert!(
-                !runner.calls().iter().any(|c| c.contains("unmount")),
-                "{want}"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn a_dataset_named_after_the_benign_phrase_does_not_mask_a_real_failure() {
-        let child = "pool/app/not currently shared";
-        let mut responses = vec![
-            ok(&format!(
-                "pool/app\tfilesystem\t/pool/app\tyes\ton\t-\n\
-                 {child}\tfilesystem\t/{child}\tyes\ton\t-\n"
-            )),
-            ok(""),
-            ok(&format!("would destroy {child}\nwould destroy pool/app\n")),
-            ok("40 1 0:217 / /pool/app rw - zfs pool/app rw\n\
-                41 40 0:218 / /pool/app/not\\040currently\\040shared rw - zfs \
-                pool/app/not\\040currently\\040shared rw\n"),
-            exit(1, ""),
-            ok(""),
-        ];
-        responses.extend([
-            ok(""),
-            exit(1, &format!("cannot unshare '{child}': permission denied")),
-        ]);
-        let runner = OrderedRunner::new(responses);
-        let err = mgr(runner.clone())
-            .destroy_dataset(&ds("pool/app"), &unshare_both())
-            .await
-            .unwrap_err();
-        assert!(matches!(err, DestroyError::Remediation { .. }), "{err:?}");
-        assert!(err.to_string().contains("permission denied"), "{err}");
-        assert!(!runner.calls().iter().any(|c| c.contains("unmount")));
-    }
-
-    #[tokio::test]
-    async fn the_not_mounted_line_may_name_the_mount_point() {
-        let mut responses = tree_preflight();
-        responses.extend([
-            ok(""), // pool/app/db
-            exit(1, "cannot unmount '/pool/app': not currently mounted"),
-        ]);
-        responses.extend(tail_responses().into_iter().skip(1));
-        let outcome = mgr(OrderedRunner::new(responses))
-            .destroy_dataset(&ds("pool/app"), &DestroyOptions::default())
-            .await
-            .unwrap();
-        assert!(!outcome.steps.contains(&CompletedStep::Unmounted {
-            dataset: "pool/app".into()
-        }));
-    }
-
-    #[tokio::test]
-    async fn only_the_exact_not_mounted_line_for_that_dataset_is_tolerated() {
-        let near_misses = [
-            "cannot unmount 'pool/app': not currently mounted\nwarning: more",
-            "cannot unmount 'pool/app/db': not currently mounted",
-            "cannot unmount 'pool/app/not currently mounted': permission denied",
-            "",
-        ];
-        for stderr in near_misses {
-            for code in [1, 2] {
-                if code == 2 && stderr.is_empty() {
-                    continue;
-                }
-                let mut responses = tree_preflight();
-                responses.extend([ok(""), exit(code, stderr)]);
-                let runner = OrderedRunner::new(responses);
-                let err = mgr(runner.clone())
-                    .destroy_dataset(&ds("pool/app"), &DestroyOptions::default())
-                    .await
-                    .unwrap_err();
-                let DestroyError::Unmount { target, .. } = &err else {
-                    panic!("{stderr:?} exit {code}: expected Unmount, got {err:?}");
-                };
-                assert_eq!(target, "pool/app");
-                assert!(
-                    matches!(
-                        err.ssh_source(),
-                        Some(SshError::RemoteExit { stderr: s, .. }) if s == stderr
-                    ),
-                    "the real stderr is kept: {err:?}"
-                );
-                assert!(!runner.calls().iter().any(|c| c == DESTROY));
-            }
-        }
-        // Exit 1 with the exact line, named the way it was on the command
-        // line, is tolerated (the parent's unmount took it down).
-        let mut responses = tree_preflight();
-        responses.extend([
-            ok(""),
-            exit(1, "cannot unmount 'pool/app': not currently mounted"),
-        ]);
-        responses.extend(tail_responses().into_iter().skip(1));
-        mgr(OrderedRunner::new(responses))
-            .destroy_dataset(&ds("pool/app"), &DestroyOptions::default())
-            .await
-            .unwrap();
-    }
-
-    /// A preflight of a shared pool/app with client 5 holding a delegation.
-    fn shared_held_preflight(nfs: &str) -> Vec<Result<SshOutput, SshError>> {
-        vec![
-            ok("pool/app\tfilesystem\t/pool/app\tyes\ton\t-\n"),
-            ok(""),
-            ok(DRY_OUT),
-            ok(MI),
-            ok(nfs),
-            ok(""),
-        ]
-    }
-
-    const UNSHARE_APP: &str = "sudo zfs unshare -- pool/app";
-
-    #[tokio::test]
-    async fn golden_unshare_alone_proceeds_when_the_unlock_releases_the_state() {
-        let mut responses = shared_held_preflight(NFS_HOLD);
-        responses.extend([
-            ok(""),      // unshare
-            ok(""),      // probe
-            ok(""),      // unlock
-            exit(1, ""), // rescan: clean
-        ]);
-        responses.extend(tail_responses());
-        let runner = OrderedRunner::new(responses);
-        let outcome = mgr(runner.clone())
-            .destroy_dataset(&ds("pool/app"), &unshare_both())
-            .await
+        assert!(h.calls_of(Method::NfsdExpireClient).is_empty());
+        let ms = h.methods();
+        let unlock = ms
+            .iter()
+            .position(|m| *m == Method::NfsdUnlockFilesystem)
             .unwrap();
         assert_eq!(
-            runner.calls(),
-            sequence(&[UNSHARE_APP, UNLOCK_PROBE, UNLOCK_APP, NFS])
+            ms[unlock + 1],
+            Method::NfsdClients,
+            "re-read after the unlock"
         );
-        assert_eq!(runner.unconsumed(), 0);
-        assert_eq!(outcome.steps[1], unlocked_app());
-        assert!(
-            !outcome
-                .steps
-                .iter()
-                .any(|s| matches!(s, CompletedStep::ExpiredNfsClient { .. }))
-        );
+        assert!(ms.iter().position(|m| *m == Method::ZfsUnmount).unwrap() > unlock);
     }
 
     #[tokio::test]
     async fn unshare_alone_stops_before_the_unmount_when_a_client_still_holds_state() {
-        let mut responses = shared_held_preflight(NFS_HOLD);
-        responses.extend([
-            ok(""),       // unshare
-            ok(""),       // probe
-            ok(""),       // unlock
-            ok(NFS_HOLD), // rescan: client 5 still holds it
-        ]);
-        let runner = OrderedRunner::new(responses);
-        let err = mgr(runner.clone())
-            .destroy_dataset(&ds("pool/app"), &unshare_both())
+        let mut n = nfs();
+        n.unlock = Unlock::Insufficient;
+        let (_n, h, m) = setup(n);
+        let e = m
+            .destroy_dataset(&ds("pool/app"), &unshare())
             .await
             .unwrap_err();
-        let mut expected: Vec<String> = preflight_cmds().into_iter().map(String::from).collect();
-        expected.extend([UNSHARE_APP, UNLOCK_PROBE, UNLOCK_APP, NFS].map(String::from));
-        assert_eq!(runner.calls(), expected, "no expiry, no unmount");
-        assert_eq!(runner.unconsumed(), 0);
         let DestroyError::NfsStillHeld {
             not_named,
             expired,
             unlock,
-            clients,
             ..
-        } = &err
+        } = &e
         else {
-            panic!("expected NfsStillHeld, got {err:?}");
+            panic!("expected NfsStillHeld, got {e:?}");
         };
-        assert_eq!(not_named, &[NfsClientId::from(5)]);
+        assert_eq!(not_named, &vec![NfsClientId::from(5)]);
         assert!(expired.is_empty());
         assert_eq!(*unlock, NfsUnlock::Ran);
-        assert_eq!(clients[0].client_id, NfsClientId::from(5));
-        let msg = err.to_string();
         assert!(
-            msg.contains("no client was expired")
-                && msg.contains("name them in expire_nfs_clients")
-                && msg.contains("nothing was unmounted or destroyed"),
-            "{msg}"
+            e.to_string().contains("name them in expire_nfs_clients"),
+            "{e}"
         );
+        assert!(!h.methods().contains(&Method::ZfsUnmount));
+    }
+
+    #[tokio::test]
+    async fn golden_an_insufficient_unlock_is_followed_by_the_expiry() {
+        let mut n = nfs();
+        n.unlock = Unlock::Insufficient;
+        let (_n, h, m) = setup(n);
+        let out = m
+            .destroy_dataset(&ds("pool/app"), &expire(&[5]))
+            .await
+            .unwrap();
+        assert!(out.steps.contains(&CompletedStep::ExpiredNfsClient {
+            client_id: NfsClientId::from(5)
+        }));
+        let call = &h.calls_of(Method::NfsdExpireClient)[0];
+        assert_eq!(call.params["client_id"], 5);
+        assert_eq!(call.params["dataset"], "pool/app");
+        assert!(call.in_session);
+        // Naming a client implies the unshare, before the unlock.
+        let ms = h.methods();
+        let pos = |m: Method| ms.iter().position(|x| *x == m).unwrap();
+        assert!(pos(Method::ZfsUnshare) < pos(Method::NfsdUnlockFilesystem));
+        assert!(pos(Method::NfsdExpireClient) < pos(Method::ZfsUnmount));
+    }
+
+    #[tokio::test]
+    async fn a_missing_unlock_falls_through_to_the_expiry_and_says_so() {
+        let mut n = nfs();
+        n.unlock = Unlock::Unavailable;
+        let (_n, _h, m) = setup(n.clone());
+        let out = m
+            .destroy_dataset(&ds("pool/app"), &expire(&[5]))
+            .await
+            .unwrap();
+        assert!(out.steps.contains(&CompletedStep::NfsUnlockUnavailable));
+
+        let (_n, _h, m) = setup(n);
+        let e = m
+            .destroy_dataset(&ds("pool/app"), &unshare())
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            e,
+            DestroyError::NfsStillHeld {
+                unlock: NfsUnlock::Unavailable,
+                ..
+            }
+        ));
+        assert!(e.to_string().contains("the unlock was skipped"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn an_unlock_that_fails_otherwise_aborts_with_its_cause() {
+        let mut n = nfs();
+        n.unlock = Unlock::Fails;
+        let (_n, h, m) = setup(n);
+        let e = m
+            .destroy_dataset(&ds("pool/app"), &expire(&[5]))
+            .await
+            .unwrap_err();
+        assert!(matches!(e, DestroyError::Remediation { .. }), "{e:?}");
+        assert!(e.to_string().contains("write failed"), "{e}");
+        assert!(h.calls_of(Method::NfsdExpireClient).is_empty());
+    }
+
+    #[tokio::test]
+    async fn without_nfs_state_no_unlock_is_attempted() {
+        let mut n = nfs();
+        n.clients.clear();
+        let (_n, h, m) = setup(n);
+        m.destroy_dataset(&ds("pool/app"), &unshare())
+            .await
+            .unwrap();
+        assert!(h.calls_of(Method::NfsdUnlockFilesystem).is_empty());
+        assert_eq!(h.calls_of(Method::ZfsUnshare).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_unshared_dataset_is_not_unshared_again() {
+        let mut n = nfs();
+        n.datasets[0].sharenfs = Some("off".into());
+        n.unlock = Unlock::Insufficient;
+        let (_n, h, m) = setup(n);
+        m.destroy_dataset(&ds("pool/app"), &expire(&[5]))
+            .await
+            .unwrap();
+        assert!(h.calls_of(Method::ZfsUnshare).is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_unshare_failure_aborts_before_anything_is_unmounted() {
+        let mut n = nfs();
+        n.unshare_error = Some(err(ErrorKind::CommandFailed, "permission denied"));
+        let (_n, h, m) = setup(n);
+        let e = m
+            .destroy_dataset(&ds("pool/app"), &unshare())
+            .await
+            .unwrap_err();
+        assert!(matches!(e, DestroyError::Remediation { .. }), "{e:?}");
+        assert!(!h.methods().contains(&Method::ZfsUnmount));
     }
 
     #[tokio::test]
     async fn an_unnamed_client_still_holding_stops_the_run_before_any_named_one_is_expired() {
-        let both = format!(
-            "{NFS_HOLD}/proc/fs/nfsd/clients/9/states:- 0x03: {{ type: deleg, access: r, \
-             superblock: \"00:d9:81\", filename: \"/y\" }}\n"
-        );
-        let mut responses = clean_preflight(ok(&both));
-        responses.extend([ok(""), ok(""), ok(&both)]);
-        let runner = OrderedRunner::new(responses);
-        let err = mgr(runner.clone())
-            .destroy_dataset(
-                &ds("pool/app"),
-                &DestroyOptions {
-                    unshare_nfs: true,
-                    ..expire_5()
-                },
-            )
-            .await
-            .unwrap_err();
-        assert!(!runner.calls().iter().any(|c| c.contains("ctl")));
-        let DestroyError::NfsStillHeld { not_named, .. } = &err else {
-            panic!("expected NfsStillHeld, got {err:?}");
+        let mut n = nfs();
+        n.unlock = Unlock::Insufficient;
+        n.clients.push(client(6, "desk", &[("open", "0:217")]));
+        let (_n, h, m) = setup(n);
+        // `unshare_nfs` covers client 6 provisionally; the unlock leaves it.
+        let opts = DestroyOptions {
+            unshare_nfs: true,
+            ..expire(&[5])
         };
-        assert_eq!(not_named, &[NfsClientId::from(9)]);
-    }
-
-    #[tokio::test]
-    async fn the_message_says_when_the_unlock_was_skipped() {
-        let mut responses = shared_held_preflight(NFS_HOLD);
-        responses.extend([ok(""), exit(1, ""), ok(NFS_HOLD)]);
-        let err = mgr(OrderedRunner::new(responses))
-            .destroy_dataset(&ds("pool/app"), &unshare_both())
-            .await
-            .unwrap_err();
-        let msg = err.to_string();
+        let e = m.destroy_dataset(&ds("pool/app"), &opts).await.unwrap_err();
         assert!(
-            msg.contains("the unlock was skipped") && !msg.contains("was written"),
-            "{msg}"
+            matches!(e, DestroyError::NfsStillHeld { ref not_named, .. } if not_named == &vec![NfsClientId::from(6)]),
+            "{e:?}"
         );
+        assert!(h.calls_of(Method::NfsdExpireClient).is_empty());
     }
-
-    const EXPIRE_GONE: &str = "tee: /proc/fs/nfsd/clients/5/ctl: Permission denied";
 
     #[tokio::test]
     async fn a_client_that_vanished_before_its_expiry_counts_as_expired() {
-        let mut responses = clean_preflight(ok(NFS_HOLD));
-        responses.extend([
-            ok(""),               // probe
-            ok(""),               // unlock
-            ok(NFS_HOLD),         // rescan: still held
-            exit(1, EXPIRE_GONE), // expire: its directory is gone
-            exit(1, ""),          // scan: no clients at all
-            exit(1, ""),          // rescan: clean
-        ]);
-        responses.extend(tail_responses());
-        let runner = OrderedRunner::new(responses);
-        let outcome = mgr(runner.clone())
-            .destroy_dataset(&ds("pool/app"), &expire_5())
+        let mut n = nfs();
+        n.unlock = Unlock::Insufficient;
+        n.expire_error = Some(err(ErrorKind::NotFound, "nfsd client 5 went away"));
+        let node = Arc::new(Mutex::new(n));
+        let h = serve(&node);
+        // The client goes between the re-read and the expiry: the second
+        // re-read finds nothing.
+        let calls = Arc::new(Mutex::new(0));
+        let n2 = node.clone();
+        h.on::<NfsdClients, _>(move |_| {
+            let mut c = calls.lock().unwrap();
+            *c += 1;
+            let clients = if *c <= 2 {
+                n2.lock().unwrap().clients.clone()
+            } else {
+                vec![]
+            };
+            Ok(NfsdClientsResult {
+                available: true,
+                clients,
+            })
+        });
+        let m = mgr_on(Arc::new(h.clone()));
+        let out = m
+            .destroy_dataset(&ds("pool/app"), &expire(&[5]))
             .await
             .unwrap();
-        assert_eq!(
-            runner.calls(),
-            sequence(&[UNLOCK_PROBE, UNLOCK_APP, NFS, EXPIRE_5, NFS, NFS])
-        );
-        assert_eq!(runner.unconsumed(), 0);
         assert!(
-            !outcome
-                .steps
+            !out.steps
                 .iter()
-                .any(|s| matches!(s, CompletedStep::ExpiredNfsClient { .. })),
-            "this run did not expire it: {:?}",
-            outcome.steps
+                .any(|s| matches!(s, CompletedStep::ExpiredNfsClient { .. }))
         );
+        assert!(destroyed(&h));
     }
 
     #[tokio::test]
-    async fn a_failed_expiry_of_a_client_still_present_aborts_with_its_cause() {
-        let mut responses = clean_preflight(ok(NFS_HOLD));
-        responses.extend([
-            ok(""),
-            ok(""),
-            ok(NFS_HOLD),
-            exit(1, EXPIRE_GONE),
-            ok(NFS_HOLD), // scan: client 5 is still there
-        ]);
-        let runner = OrderedRunner::new(responses);
-        let err = mgr(runner.clone())
-            .destroy_dataset(&ds("pool/app"), &expire_5())
+    async fn a_failed_expiry_aborts_with_its_cause() {
+        let mut n = nfs();
+        n.unlock = Unlock::Insufficient;
+        n.expire_error = Some(err(ErrorKind::Io, "EIO"));
+        let (_n, h, m) = setup(n);
+        let e = m
+            .destroy_dataset(&ds("pool/app"), &expire(&[5]))
             .await
             .unwrap_err();
-        assert!(matches!(err, DestroyError::Remediation { .. }), "{err:?}");
-        assert!(matches!(
-            err.ssh_source(),
-            Some(SshError::RemoteExit { stderr, .. }) if stderr == EXPIRE_GONE
-        ));
-        assert!(!runner.calls().iter().any(|c| c.contains("unmount")));
+        assert!(matches!(e, DestroyError::Remediation { .. }), "{e:?}");
+        assert!(e.to_string().contains("EIO"), "{e}");
+        assert!(!h.methods().contains(&Method::ZfsUnmount));
     }
 
-    fn with_clientid(clientid: &str) -> String {
-        format!("/proc/fs/nfsd/clients/5/info:clientid: {clientid}\n{NFS_HOLD}")
+    #[tokio::test]
+    async fn an_expiry_for_a_client_the_fresh_scan_did_not_find_is_stale() {
+        let (_n, h, m) = setup(nfs());
+        let e = m
+            .destroy_dataset(&ds("pool/app"), &expire(&[9]))
+            .await
+            .unwrap_err();
+        assert!(matches!(e, DestroyError::StaleRequest { .. }), "{e:?}");
+        assert!(e.completed().is_empty());
+        assert!(!h.methods().contains(&Method::ZfsUnshare));
     }
 
     #[tokio::test]
     async fn a_named_id_that_now_belongs_to_another_client_is_stale() {
-        let mut responses = clean_preflight(ok(&with_clientid("0xaaaa")));
-        responses.extend([
-            ok(""),                       // probe
-            ok(""),                       // unlock
-            ok(&with_clientid("0xbbbb")), // rescan: id 5 is a new client
-        ]);
-        let runner = OrderedRunner::new(responses);
-        let err = mgr(runner.clone())
-            .destroy_dataset(&ds("pool/app"), &expire_5())
+        let mut n = nfs();
+        n.unlock = Unlock::Insufficient;
+        let node = Arc::new(Mutex::new(n));
+        let h = serve(&node);
+        let calls = Arc::new(Mutex::new(0));
+        let n2 = node.clone();
+        h.on::<NfsdClients, _>(move |_| {
+            let mut c = calls.lock().unwrap();
+            *c += 1;
+            let mut clients = n2.lock().unwrap().clients.clone();
+            if *c > 1 {
+                clients[0].clientid = Some("0xbeef".into());
+            }
+            Ok(NfsdClientsResult {
+                available: true,
+                clients,
+            })
+        });
+        let m = mgr_on(Arc::new(h.clone()));
+        let e = m
+            .destroy_dataset(&ds("pool/app"), &expire(&[5]))
             .await
             .unwrap_err();
-        assert!(matches!(err, DestroyError::StaleRequest { .. }), "{err:?}");
-        assert_eq!(err.completed(), [unlocked_app()]);
-        assert!(!runner.calls().iter().any(|c| c.contains("ctl")));
-        let msg = err.to_string();
-        assert!(msg.contains("0xbbbb") && msg.contains("0xaaaa"), "{msg}");
+        let DestroyError::StaleRequest {
+            message, completed, ..
+        } = &e
+        else {
+            panic!("expected StaleRequest, got {e:?}");
+        };
+        assert!(message.contains("0xbeef"), "{message}");
+        assert!(!completed.is_empty(), "the unshare and the unlock ran");
+        assert!(h.calls_of(Method::NfsdExpireClient).is_empty());
     }
 
     #[tokio::test]
-    async fn the_preflight_carries_each_clients_boot_unique_clientid() {
-        let runner = OrderedRunner::new(clean_preflight(ok(&with_clientid("0xaaaa"))));
-        let pre = mgr(runner)
-            .dataset_destroy_preflight(&ds("pool/app"))
+    async fn a_covered_mount_with_nfs_state_is_a_blocker() {
+        let mut n = nfs();
+        n.mounts[0].covered = true;
+        let (_n, h, m) = setup(n);
+        let pre = m.dataset_destroy_preflight(&ds("pool/app")).await.unwrap();
+        assert!(pre.mounts[0].covered);
+        assert!(pre.blockers.contains(&Blocker::MountCovered {
+            dataset: "pool/app".into(),
+            mount_point: "/pool/app".into()
+        }));
+        m.destroy_dataset(&ds("pool/app"), &expire(&[5]))
+            .await
+            .unwrap_err();
+        assert!(h.calls_of(Method::NfsdUnlockFilesystem).is_empty());
+    }
+
+    #[test]
+    fn a_device_with_one_uncovered_mount_is_reachable() {
+        let hold = NfsClientHold {
+            client_id: NfsClientId::from(5),
+            clientid: None,
+            name: None,
+            address: None,
+            held: vec![crate::fs::nfsd::NfsState {
+                kind: Some("deleg".into()),
+                dev: Some(DevId { major: 0, minor: 1 }),
+            }],
+            other: vec![],
+        };
+        let mounts = vec![
+            dm("pool/app", "/a", 1, true),
+            dm("pool/app", "/b", 1, false),
+        ];
+        assert!(uncoverable(&mounts, std::slice::from_ref(&hold)).is_empty());
+        let mounts = vec![
+            dm("pool/app", "/a", 1, true),
+            dm("pool/app/x", "/c", 2, true),
+        ];
+        assert_eq!(
+            uncoverable(&mounts, &[hold]),
+            vec![dm("pool/app", "/a", 1, true)],
+            "a device nobody holds state on is not reported"
+        );
+    }
+
+    /// Records every narration it is handed, tagged with its level.
+    #[derive(Default)]
+    struct RecordingObserver {
+        events: Mutex<Vec<(&'static str, String)>>,
+    }
+
+    impl RecordingObserver {
+        fn events(&self) -> Vec<(&'static str, String)> {
+            self.events.lock().unwrap().clone()
+        }
+    }
+
+    impl crate::fs::observer::FsObserver for RecordingObserver {
+        fn info(&self, message: &str) {
+            self.events.lock().unwrap().push(("info", message.into()));
+        }
+        fn step(&self, message: &str) {
+            self.events.lock().unwrap().push(("step", message.into()));
+        }
+        fn warn(&self, message: &str) {
+            self.events.lock().unwrap().push(("warn", message.into()));
+        }
+    }
+
+    /// Substrings of the destroy narration that appear nowhere in libtest's
+    /// own output.
+    const NARRATION_MARKERS: [&str; 2] =
+        ["Destroying pool/app (zfs destroy -r)", "Destroyed pool/app"];
+
+    #[tokio::test]
+    async fn observer_receives_step_and_info() {
+        let recorder = Arc::new(RecordingObserver::default());
+        let (_n, _h, m) = setup(app());
+        let m = m.with_observer(recorder.clone() as Arc<dyn crate::fs::observer::FsObserver>);
+        m.destroy_dataset(&ds("pool/app"), &nothing())
             .await
             .unwrap();
-        assert_eq!(pre.nfs.holders[0].clientid.as_deref(), Some("0xaaaa"));
-        let json = serde_json::to_value(&pre).unwrap();
-        assert_eq!(json["nfs"]["holders"][0]["clientid"], "0xaaaa");
+
+        let events = recorder.events();
+        assert!(
+            events.contains(&("step", "Destroying pool/app (zfs destroy -r)".to_string())),
+            "missing destroy step: {events:?}"
+        );
+        assert_eq!(
+            events.last(),
+            Some(&("info", "  Destroyed pool/app".to_string())),
+            "the verified destroy is narrated last: {events:?}"
+        );
+    }
+
+    /// A manager with no observer attached must put nothing on stdout;
+    /// `hlctrl -o json` owns that stream.
+    ///
+    /// libtest captures `println!` inside its own process, so this re-runs
+    /// the test binary with `--nocapture` on the ignored child below and
+    /// inspects the child's real stdout.
+    #[test]
+    fn manager_without_observer_writes_nothing_to_stdout() {
+        let exe = std::env::current_exe().expect("path to this test binary");
+        let out = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+                "fs::destroy::tests::stdout_probe_child",
+            ])
+            .output()
+            .expect("re-running this test binary for the stdout probe");
+
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success(),
+            "stdout probe child failed\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}"
+        );
+        assert!(
+            stdout.contains("1 passed"),
+            "stdout probe child did not run the destroy:\n{stdout}"
+        );
+        for marker in NARRATION_MARKERS {
+            assert!(
+                !stdout.contains(marker),
+                "narration reached stdout with no observer attached: {marker:?} in:\n{stdout}"
+            );
+        }
+        for glyph in ['\u{2139}', '\u{25b6}', '\u{26a0}'] {
+            assert!(
+                !stdout.contains(glyph),
+                "a human-log glyph reached stdout: {glyph:?} in:\n{stdout}"
+            );
+        }
+    }
+
+    /// Child half of [`manager_without_observer_writes_nothing_to_stdout`]:
+    /// the same destroy as `observer_receives_step_and_info`, with no
+    /// observer, so every emission takes the `tracing` fallback.
+    #[tokio::test]
+    #[ignore = "child process of manager_without_observer_writes_nothing_to_stdout"]
+    async fn stdout_probe_child() {
+        let (_n, _h, m) = setup(app());
+        m.destroy_dataset(&ds("pool/app"), &nothing())
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_policy_read_is_cached_and_never_a_step() {
+        let (_n, h, m) = setup(app());
+        m.destroy_dataset(&ds("pool/app"), &nothing())
+            .await
+            .unwrap();
+        assert!(h.calls_of(Method::MetaPolicyGet).len() <= 1);
     }
 }

@@ -496,6 +496,42 @@ mod tests {
         assert!(v.get("blockers").is_none());
     }
 
+    /// A lock held elsewhere names who holds it: tool, op, pid and age.
+    #[test]
+    fn a_held_lock_renders_its_holders() {
+        use hlctrl_core::priv_client::proto::ops::{
+            Holder, HolderTool, LockHolder, LockKind, LockMode, LockRef,
+        };
+        let locked = hlctrl_core::HlError::Locked {
+            message: "dataset pool/app is held by another holder".into(),
+            holders: vec![LockHolder {
+                key: LockRef {
+                    kind: LockKind::Dataset,
+                    name: "pool/app".into(),
+                },
+                mode: LockMode::Ex,
+                pid: 4242,
+                peer_uid: None,
+                holder: Some(Holder {
+                    tool: HolderTool::Mcp,
+                    op: "dataset_destroy".into(),
+                    reason: None,
+                }),
+                since: Some("2026-01-01T00:00:00Z".into()),
+            }],
+            data: Default::default(),
+        };
+        let e = DestroyError::Fs(hlctrl_core::fs::error::FsError::zfs_call(
+            "Failed to lock pool/app for the destroy",
+            locked,
+        ));
+        let text = error_json(&e)["error"].as_str().unwrap().to_string();
+        assert!(
+            text.contains("held by mcp dataset_destroy (pid 4242, "),
+            "{text}"
+        );
+    }
+
     #[test]
     fn error_json_carries_the_blockers_of_a_refusal() {
         let e = DestroyError::Blocked {

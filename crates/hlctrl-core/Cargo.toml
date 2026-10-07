@@ -2,11 +2,20 @@
 name        = "hlctrl-core"
 version.workspace = true
 edition.workspace = true
-description = "Shared homelab-ctrl library: SSH, Gitea, inventory, deploy-lock, config"
+description = "Shared homelab-ctrl library: SSH transport, the hlctrl-priv helper client, inventory, service discovery, changelog, config"
 license.workspace = true
 publish     = ["gitea"]
 
+[features]
+# `priv_client::testing`: an in-process node helper for other crates' tests.
+# Builds the helper's server, so it is for dev-dependencies only.
+test-support = ["hlctrl-priv/server"]
+
 [dependencies]
+# The protocol library only (`default-features = false` in the workspace pin):
+# the node helper's wire types, and the shared `line` / `path` primitives.
+hlctrl-priv   = { workspace = true }
+rustix        = { workspace = true }
 serde         = { workspace = true }
 serde_json    = { workspace = true }
 thiserror     = { workspace = true }
@@ -30,12 +39,14 @@ zeroize       = { workspace = true }
 rumdl         = { workspace = true }
 tempfile      = { workspace = true }
 saphyr-parser = { workspace = true }
-linkme        = { workspace = true }
 colored       = "2"
 argon2        = { version = "0.6", features = ["zeroize"] }
 
 [dev-dependencies]
 hlctrl-test-harness = { workspace = true }
+# The helper's server loop, run in-process by tests/priv_client.rs.
+hlctrl-priv = { workspace = true, features = ["server"] }
+base64     = { workspace = true }
 insta      = { workspace = true }
 proptest   = "1"
 tokio      = { workspace = true, features = ["rt-multi-thread", "macros"] }

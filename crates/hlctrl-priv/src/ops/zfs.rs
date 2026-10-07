@@ -1,0 +1,1404 @@
+//! The `zfs.*` op handlers (§11.6). `proc.*` and `nfsd.*` are in
+//! [`super::proc`] and share [`ZfsEnv`].
+//!
+//! Every handler: decode typed params (the dispatcher), check each dataset
+//! against the policy ([`dataset_check`]: `fs.allow_datasets` minus
+//! `fs.block_datasets` for a mutation, the compiled-in `docker_system` floor
+//! always), take the §9.3 keys, then run `zfs` through [`crate::zfs::args`]
+//! and parse its output with [`crate::zfs::parse`].
+//!
+//! # Locks (§9.3, §9.4)
+//!
+//! | op | keys |
+//! |---|---|
+//! | `pools`, `list`, `snapshots`, `holds`, `get`, `resolve_path` | none: a read inside a destroy session runs under the session's keys |
+//! | `snapshot` | SH `D` + SH ancestors |
+//! | `create` | EX P (the project its mountpoint lies in, if any) + EX `D` + SH ancestors, re-checked after locking |
+//! | `set`, `inherit`, `share`, `destroy_snapshot` | EX `D` + SH ancestors |
+//! | `rollback` | [`Locker::scope_rollback`](crate::lock::Locker::scope_rollback) |
+//! | `destroy` dry run | SH `D` + SH ancestors |
+//! | `destroy` | session only: [`Locker::session_only_destroy`](crate::lock::Locker::session_only_destroy) |
+//! | `destroy_keys` | none: reports the set `destroy` requires |
+//! | `release`, `unshare`, `unmount` | session only: EX on the target dataset (so on every dataset of a destroy session's tree) and SH on its ancestors |
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::os::fd::{AsFd, OwnedFd};
+use std::sync::Arc;
+
+use rustix::fs::{Gid, Mode, Uid};
+use serde_json::Value;
+
+use super::{Runtime, check_abs, denied, helper_error, schema};
+use crate::exec::{CaptureLimits, ExecError};
+use crate::fsops::FsOpError;
+use crate::fsops::attrs::{Requested, default_mode_for, new_object_attrs, validate_mode};
+use crate::fsops::dir::read_entries;
+use crate::fsops::resolve::{DIR_RDONLY, PATH_NOFOLLOW, RootFd, fstat, open_beneath, open_path};
+use crate::fsops::stat::kind_of;
+use crate::guard::{Decision, DenySource, Operation, Target};
+use crate::lock::{KeySet, LockTarget, Locker, is_descendant};
+use crate::path::{DatasetName, NormPath};
+use crate::policy::is_at_or_beneath;
+use crate::proto::error::{ErrorKind, HelperError};
+use crate::proto::ops::LockMode;
+use crate::proto::types::Kind;
+use crate::proto::zfs_ops::{
+    CREATE_PROPS_MAX, CreateWarning, Dataset, DatasetParams, Empty, GET_MAX, HOLDS_MAX, HoldRow,
+    ListDepth, PoolsResult, PropChangeResult, PropName, PropValue, ReadProp, SetProp, SnapshotName,
+    SnapshotParams, SnapshotPrefix, SnapshotRow, ZfsCreate, ZfsCreateParams, ZfsCreateResult,
+    ZfsDestroy, ZfsDestroyKeys, ZfsDestroyKeysResult, ZfsDestroyParams, ZfsDestroyResult,
+    ZfsDestroySnapshot, ZfsGet, ZfsGetParams, ZfsHolds, ZfsHoldsParams, ZfsInherit,
+    ZfsInheritParams, ZfsList, ZfsListParams, ZfsListResult, ZfsPools, ZfsRelease,
+    ZfsReleaseParams, ZfsResolvePath, ZfsResolvePathParams, ZfsResolvePathResult, ZfsRollback,
+    ZfsRollbackParams, ZfsRollbackResult, ZfsSet, ZfsSetParams, ZfsShare, ZfsShareResult,
+    ZfsSnapshot, ZfsSnapshotParams, ZfsSnapshotResult, ZfsSnapshots, ZfsSnapshotsParams,
+    ZfsSnapshotsResult, ZfsUnmount, ZfsUnshare, ZfsUnshareResult,
+};
+use crate::server::{CallContext, Dispatcher};
+use crate::zfs::args::{self, MountpointAssign, PropAssign, PropList};
+use crate::zfs::holders::ContainerLookup;
+use crate::zfs::mountinfo::{DevId, covered_flags};
+use crate::zfs::procfs::{PROC, ProcRoot};
+use crate::zfs::topology::{ZfsTopology, host_table, tree};
+use crate::zfs::{
+    self as z, Zfs, compact_utc, does_not_exist, failed_ending_with, failed_with_exactly, parse,
+};
+
+#[cfg(test)]
+mod tests;
+
+/// What the zfs, proc and nfsd handlers share: the runtime, where `/proc`
+/// is, the container seam, the clock and the child bounds.
+pub struct ZfsEnv {
+    pub rt: Arc<Runtime>,
+    /// `/proc` in production; a fixture directory in tests.
+    pub proc_base: String,
+    /// The running containers, for `proc.mount_holders` (S6's seam).
+    pub containers: Arc<dyn ContainerLookup>,
+    /// Seconds since the epoch, for pre-op snapshot names.
+    pub now: fn() -> u64,
+    pub limits: CaptureLimits,
+    /// The most entries read from one projects root when computing the
+    /// projects on a dataset (§9.3).
+    pub project_dirs_max: usize,
+}
+
+fn system_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+impl ZfsEnv {
+    /// The production environment: `/proc`, containers from docker
+    /// (`docker::DockerContainers`), the system clock, the §4.4 bounds.
+    pub fn system(rt: Arc<Runtime>) -> Self {
+        Self {
+            containers: Arc::new(crate::docker::DockerContainers::new(rt.programs.clone())),
+            rt,
+            proc_base: PROC.to_string(),
+            now: system_now,
+            limits: CaptureLimits::default(),
+            project_dirs_max: crate::zfs::topology::PROJECT_DIRS_MAX,
+        }
+    }
+
+    pub fn zfs(&self) -> Zfs<'_> {
+        Zfs::with_limits(&self.rt.programs, self.limits)
+    }
+
+    /// `/proc`, opened for this call.
+    ///
+    /// # Errors
+    ///
+    /// `io`.
+    pub fn proc(&self) -> Result<ProcRoot, HelperError> {
+        ProcRoot::open(&self.proc_base).map_err(|e| helper_error(e, &self.proc_base))
+    }
+}
+
+/// Register every `zfs.*` op with the production environment.
+pub fn register(d: &mut Dispatcher, rt: &Arc<Runtime>) {
+    register_with(d, &Arc::new(ZfsEnv::system(rt.clone())));
+}
+
+/// Register every `zfs.*` op with `env`.
+pub fn register_with(d: &mut Dispatcher, env: &Arc<ZfsEnv>) {
+    macro_rules! reg {
+        ($op:ty, $f:expr) => {{
+            let e = env.clone();
+            d.register::<$op, _>(move |ctx, p| $f(&e, ctx, p));
+        }};
+    }
+    reg!(ZfsPools, pools);
+    reg!(ZfsList, list);
+    reg!(ZfsSnapshots, snapshots);
+    reg!(ZfsHolds, holds);
+    reg!(ZfsGet, get);
+    reg!(ZfsResolvePath, resolve_path);
+    reg!(ZfsSnapshot, snapshot);
+    reg!(ZfsCreate, create);
+    reg!(ZfsSet, set);
+    reg!(ZfsInherit, inherit);
+    reg!(ZfsShare, share);
+    reg!(ZfsRollback, rollback);
+    reg!(ZfsDestroySnapshot, destroy_snapshot);
+    reg!(ZfsRelease, release);
+    reg!(ZfsUnshare, unshare);
+    reg!(ZfsUnmount, unmount);
+    reg!(ZfsDestroy, destroy);
+    reg!(ZfsDestroyKeys, destroy_keys);
+}
+
+// ---------------------------------------------------------------------------
+// Shared pieces
+// ---------------------------------------------------------------------------
+
+/// A value the builder could not place: the caller's, refused whole.
+pub(crate) fn argv<T>(r: Result<T, crate::exec::ArgvError>) -> Result<T, HelperError> {
+    r.map_err(|e| HelperError::from(ExecError::from(e)))
+}
+
+/// `not_found` for a dataset or snapshot.
+pub(crate) fn not_found(what: &str, name: &str) -> HelperError {
+    HelperError::new(ErrorKind::NotFound, format!("{what} {name} does not exist"))
+        .with("target", name)
+}
+
+/// `conflict` with its reason.
+pub(crate) fn conflict(reason: &str, message: impl Into<String>) -> HelperError {
+    HelperError::new(ErrorKind::Conflict, message).with("reason", reason)
+}
+
+fn deny_rule(
+    source: DenySource,
+    pattern: Option<&str>,
+    namespace_block: &'static str,
+) -> &'static str {
+    match (source, pattern) {
+        (DenySource::Hardcoded, Some(p)) => crate::floor::FloorRule::for_hard_block(p).id(),
+        (DenySource::Hardcoded, None) => "hard_block",
+        (DenySource::Block, _) => namespace_block,
+        (DenySource::NotAllowed, _) => "allow_datasets",
+    }
+}
+
+/// The dataset policy (§11.1). A mutation (`Snapshot`, `Mutate`, `Destroy`)
+/// needs an allow entry and no block; a read is refused only by a block or
+/// the floor.
+///
+/// # Errors
+///
+/// `denied` with rule `allow_datasets`, `block_datasets` or the floor id.
+pub(crate) fn dataset_check(
+    rt: &Runtime,
+    d: &DatasetName,
+    op: Operation,
+) -> Result<(), HelperError> {
+    let rules = rt.policy.dataset_rules();
+    let decision = if op.is_mutating() {
+        rules.evaluate_closed(Target::Dataset(d), op)
+    } else {
+        rules.evaluate(Target::Dataset(d), op)
+    };
+    match decision {
+        Decision::Allow => Ok(()),
+        Decision::Deny(r) => Err(denied(
+            deny_rule(r.source, r.pattern.as_deref(), "block_datasets"),
+            &d.to_string(),
+            r.to_string(),
+        )),
+    }
+}
+
+/// Whether the policy shows `d` to a read.
+pub(crate) fn readable(rt: &Runtime, d: &DatasetName) -> bool {
+    dataset_check(rt, d, Operation::Read).is_ok()
+}
+
+/// A listing row's name, as a dataset: a snapshot's dataset part.
+fn dataset_of(name: &str) -> Option<DatasetName> {
+    let ds = name.split(['@', '#']).next()?;
+    DatasetName::parse(ds).ok()
+}
+
+/// The §9.3 keys of a dataset op: `mode` on `d`, SH on its ancestors.
+fn keys(d: &DatasetName, mode: LockMode) -> KeySet {
+    KeySet::dataset(d, mode)
+}
+
+/// Run `cmd` and map "does not exist" for `name` to `not_found`.
+fn run_on(
+    zfs: &Zfs<'_>,
+    cmd: &crate::exec::Cmd<'_>,
+    what: &str,
+    name: &str,
+) -> Result<crate::exec::Captured, HelperError> {
+    let out = zfs.capture(cmd)?;
+    if failed_with_exactly(&out, &does_not_exist(name)) {
+        return Err(not_found(what, name));
+    }
+    Ok(out.success()?)
+}
+
+/// `zfs get` of `props` on `d`.
+pub(crate) fn get_props(
+    zfs: &Zfs<'_>,
+    d: &DatasetName,
+    props: Vec<PropName>,
+) -> Result<BTreeMap<String, PropValue>, HelperError> {
+    let list = PropList::new(props.clone()).ok_or_else(|| schema("props", "no property"))?;
+    let cmd = argv(args::get(zfs.zfs()?, &list, d))?;
+    let out = run_on(zfs, &cmd, "dataset", &d.to_string())?;
+    Ok(parse::get(out.stdout_bytes(), &props)?)
+}
+
+fn get_one(zfs: &Zfs<'_>, d: &DatasetName, prop: PropName) -> Result<PropValue, HelperError> {
+    let name = prop.as_str().to_string();
+    get_props(zfs, d, vec![prop])?
+        .remove(&name)
+        .ok_or_else(|| HelperError::internal("zfs get lost a property"))
+}
+
+// ---------------------------------------------------------------------------
+// Reads
+// ---------------------------------------------------------------------------
+
+fn pools(
+    env: &ZfsEnv,
+    _ctx: &mut CallContext<'_>,
+    _p: crate::proto::ops::NoParams,
+) -> Result<PoolsResult, HelperError> {
+    let zfs = env.zfs();
+    let out = zfs.run(&args::pools(zfs.zpool()?))?;
+    let mut hidden = 0;
+    let pools = parse::pools(out.stdout_bytes())?
+        .into_iter()
+        .filter(|p| {
+            let show = DatasetName::parse(&p.name).is_ok_and(|d| readable(&env.rt, &d));
+            hidden += u32::from(!show);
+            show
+        })
+        .collect();
+    Ok(PoolsResult { pools, hidden })
+}
+
+fn list(
+    env: &ZfsEnv,
+    _ctx: &mut CallContext<'_>,
+    p: ZfsListParams,
+) -> Result<ZfsListResult, HelperError> {
+    let root = p.root.name();
+    dataset_check(&env.rt, root, Operation::Read)?;
+    let zfs = env.zfs();
+    let cmd = argv(args::list(zfs.zfs()?, root, p.depth, p.view))?;
+    let out = run_on(&zfs, &cmd, "dataset", &root.to_string())?;
+    let depth = match p.depth {
+        ListDepth::Exact(n) => Some(n.get()),
+        ListDepth::Recursive => None,
+    };
+    let mut hidden = 0;
+    let mut rows = Vec::new();
+    for (name, mut row) in parse::list(out.stdout_bytes(), root, depth, p.view)? {
+        if !readable(&env.rt, &name) {
+            hidden += 1;
+            continue;
+        }
+        if let Some(o) = &row.origin
+            && !dataset_of(o).is_some_and(|d| readable(&env.rt, &d))
+        {
+            row.origin = None;
+            row.origin_hidden = true;
+        }
+        rows.push(row);
+    }
+    Ok(ZfsListResult { rows, hidden })
+}
+
+fn snapshots(
+    env: &ZfsEnv,
+    _ctx: &mut CallContext<'_>,
+    p: ZfsSnapshotsParams,
+) -> Result<ZfsSnapshotsResult, HelperError> {
+    let root = p.root.name();
+    dataset_check(&env.rt, root, Operation::Read)?;
+    let zfs = env.zfs();
+    let cmd = argv(args::snapshots(zfs.zfs()?, root, p.recursive))?;
+    let out = run_on(&zfs, &cmd, "dataset", &root.to_string())?;
+    let mut hidden = 0;
+    let mut snapshots = Vec::new();
+    for s in parse::snapshots(out.stdout_bytes(), root, p.recursive)? {
+        if p.prefix == Some(SnapshotPrefix::Pre) && !s.name.is_pre() {
+            continue;
+        }
+        if !readable(&env.rt, s.name.dataset()) {
+            hidden += 1;
+            continue;
+        }
+        let (shown, unseen): (Vec<_>, Vec<_>) = s.clones.iter().partition(|c| readable(&env.rt, c));
+        snapshots.push(SnapshotRow {
+            name: s.name,
+            userrefs: s.userrefs,
+            clones: shown.iter().map(ToString::to_string).collect(),
+            clones_hidden: u32::try_from(unseen.len()).unwrap_or(u32::MAX),
+            creation: s.creation,
+            createtxg: s.createtxg,
+        });
+    }
+    Ok(ZfsSnapshotsResult { snapshots, hidden })
+}
+
+/// `zfs holds` for `snaps`, which must all exist.
+fn holds_of(zfs: &Zfs<'_>, snaps: &[SnapshotName]) -> Result<Vec<parse::Hold>, HelperError> {
+    let cmd = argv(args::holds(zfs.zfs()?, snaps))?;
+    let out = zfs.capture(&cmd)?;
+    if let Some(missing) = snaps
+        .iter()
+        .find(|s| failed_with_exactly(&out, &does_not_exist(&s.to_string())))
+    {
+        return Err(not_found("snapshot", &missing.to_string()));
+    }
+    Ok(parse::holds(out.success()?.stdout_bytes(), snaps)?)
+}
+
+fn holds(
+    env: &ZfsEnv,
+    _ctx: &mut CallContext<'_>,
+    p: ZfsHoldsParams,
+) -> Result<Vec<HoldRow>, HelperError> {
+    if p.snapshots.is_empty() || p.snapshots.len() > HOLDS_MAX {
+        return Err(schema(
+            "snapshots",
+            format!(
+                "{} snapshots; 1..={HOLDS_MAX} are allowed",
+                p.snapshots.len()
+            ),
+        ));
+    }
+    for s in &p.snapshots {
+        dataset_check(&env.rt, s.dataset(), Operation::Read)?;
+    }
+    Ok(holds_of(&env.zfs(), &p.snapshots)?
+        .into_iter()
+        .map(|h| HoldRow {
+            snapshot: h.snapshot,
+            tag: h.tag,
+            timestamp: h.timestamp,
+        })
+        .collect())
+}
+
+fn get(
+    env: &ZfsEnv,
+    _ctx: &mut CallContext<'_>,
+    p: ZfsGetParams,
+) -> Result<BTreeMap<String, PropValue>, HelperError> {
+    if p.props.is_empty() || p.props.len() > GET_MAX {
+        return Err(schema(
+            "props",
+            format!("{} properties; 1..={GET_MAX} are allowed", p.props.len()),
+        ));
+    }
+    if p.props.iter().collect::<BTreeSet<_>>().len() != p.props.len() {
+        return Err(schema("props", "a property is named twice"));
+    }
+    let d = p.dataset.name();
+    dataset_check(&env.rt, d, Operation::Read)?;
+    get_props(&env.zfs(), d, p.props)
+}
+
+/// The root a mountpoint lies strictly beneath, and its path relative to
+/// that root.
+fn root_for<'a>(rt: &'a Runtime, mp: &NormPath) -> Option<(&'a RootFd, Vec<String>)> {
+    rt.roots.iter().find_map(|r| {
+        (is_at_or_beneath(mp, &r.path) && mp.depth() > r.path.depth())
+            .then(|| (r, mp.components()[r.path.depth()..].to_vec()))
+    })
+}
+
+fn resolve_path(
+    env: &ZfsEnv,
+    _ctx: &mut CallContext<'_>,
+    p: ZfsResolvePathParams,
+) -> Result<ZfsResolvePathResult, HelperError> {
+    let c = super::check(&env.rt, &p.path, Operation::Read)?;
+    let target = c.target();
+    let (_fd, st) = open_path(c.root, &p.path.rel).map_err(|e| helper_error(e, &target))?;
+    let dev = DevId::from_dev_t(st.st_dev);
+    let proc = env.proc()?;
+    let table = host_table(&proc)?;
+    let covered = covered_flags(&table);
+    let matches: Vec<(usize, &crate::zfs::mountinfo::MountEntry)> = table
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| m.fs_type == "zfs" && m.dev == dev)
+        .collect();
+    let sources: BTreeSet<&str> = matches
+        .iter()
+        .map(|(_, m)| m.source.text.as_str())
+        .collect();
+    let source = match sources.len() {
+        0 => return Ok(ZfsResolvePathResult::default()),
+        1 => *sources.iter().next().unwrap_or(&""),
+        _ => {
+            return Err(HelperError::internal(format!(
+                "{target} is on device {dev}, which the mount table names as several datasets"
+            )));
+        }
+    };
+    if matches.iter().any(|(_, m)| !m.source.exact) {
+        return Err(HelperError::internal("a ZFS mount source is not UTF-8"));
+    }
+    // A path inside `.zfs/snapshot/<s>` is on that snapshot's automount,
+    // whose source is `<ds>@<s>`.
+    let (dataset, snapshot) = if source.contains('@') {
+        let s = SnapshotName::parse(source).map_err(|e| {
+            HelperError::internal(format!("mount source {source:?} is not a snapshot: {e}"))
+        })?;
+        (Dataset::from(s.dataset().clone()), Some(s))
+    } else {
+        let ds = Dataset::parse(source).map_err(|e| {
+            HelperError::internal(format!("mount source {source:?} is not a dataset: {e}"))
+        })?;
+        (ds, None)
+    };
+    dataset_check(&env.rt, dataset.name(), Operation::Read)?;
+    let mountpoint = matches
+        .iter()
+        .filter(|(_, m)| m.root.text == "/" && m.mount_point.exact)
+        .min_by_key(|(i, _)| covered[*i])
+        .map(|(_, m)| m.mount_point.text.clone());
+    Ok(ZfsResolvePathResult {
+        dataset: Some(dataset),
+        snapshot,
+        mountpoint,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// zfs.snapshot
+// ---------------------------------------------------------------------------
+
+/// `<ds>@pre-<slug>-<YYYYmmddTHHMMSS>` (§11.1), UTC.
+pub(crate) fn preop_name(
+    d: &DatasetName,
+    slug: &crate::proto::types::PreOpSlug,
+    secs: u64,
+) -> Result<SnapshotName, HelperError> {
+    SnapshotName::new(d, &format!("pre-{slug}-{}", compact_utc(secs)))
+        .map_err(|e| schema("slug", e.to_string()))
+}
+
+fn snapshot(
+    env: &ZfsEnv,
+    ctx: &mut CallContext<'_>,
+    p: ZfsSnapshotParams,
+) -> Result<ZfsSnapshotResult, HelperError> {
+    let d = p.dataset.name();
+    dataset_check(&env.rt, d, Operation::Snapshot)?;
+    let name = preop_name(d, &p.slug, (env.now)())?;
+    let _scope = env.rt.locker.scope(ctx, &keys(d, LockMode::Sh))?;
+    let zfs = env.zfs();
+    let cmd = argv(args::snapshot(zfs.zfs()?, &name))?;
+    let out = zfs.capture(&cmd)?;
+    if failed_with_exactly(&out, &does_not_exist(&d.to_string())) {
+        return Err(not_found("dataset", &d.to_string()));
+    }
+    if failed_with_exactly(
+        &out,
+        &format!("cannot create snapshot '{name}': dataset already exists"),
+    ) {
+        return Err(conflict("exists", format!("{name} already exists")));
+    }
+    out.success()?;
+    Ok(ZfsSnapshotResult { snapshot: name })
+}
+
+// ---------------------------------------------------------------------------
+// zfs.create
+// ---------------------------------------------------------------------------
+
+/// Where the new dataset will be mounted, checked against the path policy
+/// and walked for symlinks before anything is created.
+struct PlannedMount<'a> {
+    path: NormPath,
+    root: &'a RootFd,
+    rel: Vec<String>,
+    /// The project directory the mountpoint lies in (§9.3), whose EX key the
+    /// create holds.
+    project: Option<LockTarget>,
+}
+
+/// Check a mountpoint (§11.6): strictly beneath a root, allowed by
+/// `fs.allow_paths` for a mutation and outside the floor, with no symlink
+/// and no non-directory on its existing prefix (`zfs` creates the missing
+/// part itself, as root, following links), and, when it exists, an empty
+/// directory: a mount over a non-empty one hides what is there
+/// (`conflict`, `mountpoint_not_empty`, `data.path`).
+fn plan_mount<'a>(rt: &'a Runtime, mp: &str) -> Result<PlannedMount<'a>, HelperError> {
+    let path = NormPath::parse(mp).map_err(|e| schema("mountpoint", e.to_string()))?;
+    let (root, rel) = root_for(rt, &path).ok_or_else(|| {
+        denied(
+            "allow_paths",
+            mp,
+            format!("{mp} is not beneath a policy root"),
+        )
+    })?;
+    let comps: Vec<&str> = rel.iter().map(String::as_str).collect();
+    let project = check_abs(rt, root, path.clone(), &comps, Operation::Mutate)?.project;
+    for i in 1..=comps.len() {
+        let prefix = comps[..i].join("/");
+        match open_beneath(root.fd.as_fd(), &prefix, PATH_NOFOLLOW, "mountpoint") {
+            Ok(fd) => {
+                let st = fstat(fd.as_fd()).map_err(|e| helper_error(e, mp))?;
+                match kind_of(st.st_mode) {
+                    Kind::Dir if i == comps.len() => refuse_non_empty(root, &prefix, mp)?,
+                    Kind::Dir => {}
+                    Kind::Symlink => return Err(helper_error(FsOpError::Symlink, mp)),
+                    found => {
+                        return Err(helper_error(
+                            FsOpError::WrongKind {
+                                what: "mountpoint component",
+                                expected: "directory",
+                                found,
+                            },
+                            mp,
+                        ));
+                    }
+                }
+            }
+            Err(FsOpError::NotFound { .. }) => break,
+            Err(e) => return Err(helper_error(e, mp)),
+        }
+    }
+    Ok(PlannedMount {
+        path,
+        root,
+        rel,
+        project,
+    })
+}
+
+/// `conflict` (`mountpoint_not_empty`) when the directory at `rel` beneath
+/// `root` holds any entry.
+fn refuse_non_empty(root: &RootFd, rel: &str, mp: &str) -> Result<(), HelperError> {
+    let dir = open_beneath(root.fd.as_fd(), rel, DIR_RDONLY, "mountpoint")
+        .map_err(|e| helper_error(e, mp))?;
+    if read_entries(dir.as_fd(), 0)
+        .map_err(|e| helper_error(e, mp))?
+        .more
+    {
+        return Err(conflict(
+            "mountpoint_not_empty",
+            format!("{mp} is a directory that is not empty; a mount would hide what is in it"),
+        )
+        .with("path", mp));
+    }
+    Ok(())
+}
+
+/// The mountpoint a create of `d` under `parent` will have, planned: the
+/// parent must be a filesystem; the mountpoint is `explicit`, or the one
+/// `d` inherits; `None` when it would not be mounted.
+fn target_mount<'a>(
+    rt: &'a Runtime,
+    zfs: &Zfs<'_>,
+    parent: &DatasetName,
+    d: &DatasetName,
+    explicit: Option<&crate::proto::zfs_ops::MountpointPath>,
+) -> Result<Option<PlannedMount<'a>>, HelperError> {
+    let parent_props = get_props(
+        zfs,
+        parent,
+        vec![
+            PropName::Native(ReadProp::Type),
+            PropName::Native(ReadProp::Mountpoint),
+        ],
+    )?;
+    if parent_props.get("type").map(|v| v.value.as_str()) != Some("filesystem") {
+        return Err(conflict(
+            "kind",
+            format!("{parent} is not a filesystem; a dataset cannot be created under it"),
+        ));
+    }
+    let mp = match explicit {
+        Some(m) => Some(m.as_str().to_string()),
+        None => inherited_mountpoint(&parent_props, d),
+    };
+    mp.as_deref().map(|m| plan_mount(rt, m)).transpose()
+}
+
+/// The mountpoint a new child of `parent` inherits: the parent's mounted
+/// path plus the child's last component; `None` for `none`, `legacy`, or a
+/// parent that is not mounted.
+fn inherited_mountpoint(
+    parent: &BTreeMap<String, PropValue>,
+    child: &DatasetName,
+) -> Option<String> {
+    let mp = &parent.get("mountpoint")?.value;
+    if !mp.starts_with('/') {
+        return None;
+    }
+    let last = child.components().last()?;
+    Some(if mp == "/" {
+        format!("/{last}")
+    } else {
+        format!("{mp}/{last}")
+    })
+}
+
+fn create(
+    env: &ZfsEnv,
+    ctx: &mut CallContext<'_>,
+    p: ZfsCreateParams,
+) -> Result<ZfsCreateResult, HelperError> {
+    let rt = &env.rt;
+    let d = p.dataset.name();
+    let Some(parent) = d.parent() else {
+        return Err(denied(
+            "pool_root",
+            &d.to_string(),
+            "a pool root cannot be created",
+        ));
+    };
+    dataset_check(rt, d, Operation::Mutate)?;
+    for k in p.props.keys() {
+        refuse_reserved(k, d)?;
+    }
+    if p.props.len() > CREATE_PROPS_MAX {
+        return Err(schema(
+            "props",
+            format!("at most {CREATE_PROPS_MAX} properties"),
+        ));
+    }
+    let assigns = p
+        .props
+        .iter()
+        .map(|(k, v)| {
+            PropAssign::new(k.clone(), v).map_err(|rule| schema("props", format!("{k}: {rule}")))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let target = d.to_string();
+    if let Some(m) = p.mode {
+        validate_mode(m.bits(), true).map_err(|e| helper_error(e, &target))?;
+    }
+    if let Some(o) = &p.owner {
+        rt.accounts
+            .resolve_owner(o)
+            .map_err(|e| helper_error(e, &target))?;
+    }
+    if let Some(g) = &p.group {
+        rt.accounts
+            .resolve_group(g)
+            .map_err(|e| helper_error(e, &target))?;
+    }
+
+    // EX `D` + SH ancestors, and EX on the project directory the mountpoint
+    // lies in (§9.3): the mountpoint may be inherited from the parent, so
+    // the keys are recomputed once they are held.
+    let zfs = env.zfs();
+    let mut compute = || -> Result<KeySet, HelperError> {
+        let mut k = keys(d, LockMode::Ex);
+        if let Some(project) =
+            target_mount(rt, &zfs, &parent, d, p.mountpoint.as_ref())?.and_then(|m| m.project)
+        {
+            k.insert(project, LockMode::Ex);
+        }
+        Ok(k)
+    };
+    let _scope = rt.locker.scope_rechecked(ctx, &mut compute)?;
+    // Planned again under the keys: the emptiness check holds against every
+    // writer that takes the project key.
+    let plan = target_mount(rt, &zfs, &parent, d, p.mountpoint.as_ref())?;
+    let attrs_asked = p.owner.is_some() || p.group.is_some() || p.mode.is_some();
+    if plan.is_none() && attrs_asked {
+        return Err(conflict(
+            "not_mounted",
+            format!("{d} would not be mounted, so its owner and mode cannot be set"),
+        ));
+    }
+
+    // Under EX `D` nothing else creates `d`; a dataset that exists now is
+    // never ours to undo.
+    if exists(&zfs, d)? {
+        return Err(conflict("exists", format!("{d} already exists")));
+    }
+    let mp_assign = p.mountpoint.clone().map(MountpointAssign);
+    let cmd = argv(args::create(zfs.zfs()?, &assigns, mp_assign.as_ref(), d))?;
+    let out = zfs.capture(&cmd)?;
+    if failed_with_exactly(
+        &out,
+        &format!("cannot create '{d}': dataset already exists"),
+    ) {
+        return Err(conflict("exists", format!("{d} already exists")));
+    }
+    if failed_with_exactly(&out, &format!("cannot create '{d}': parent does not exist")) {
+        return Err(not_found("dataset", &parent.to_string()));
+    }
+    let mut warnings = Vec::new();
+    let mut mount_needed = false;
+    if failed_ending_with(&out, CREATED_NOT_SHARED) {
+        warnings.push(CreateWarning::NotShared);
+    } else if failed_ending_with(&out, CREATED_NOT_MOUNTED) {
+        mount_needed = true;
+    } else if let Err(e) = out.success() {
+        // `zfs create` may fail after the dataset exists: then it is ours,
+        // and is undone.
+        let e = HelperError::from(e);
+        return Err(match exists(&zfs, d) {
+            Ok(true) => undo_create(&zfs, d, e),
+            Ok(false) => e,
+            Err(_) => e.with("undo", "failed"),
+        });
+    }
+
+    let Some(plan) = plan else {
+        return Ok(ZfsCreateResult {
+            dataset: p.dataset,
+            mountpoint: None,
+            after: None,
+            warnings,
+        });
+    };
+    let requested = Requested {
+        owner: p.owner.as_ref(),
+        group: p.group.as_ref(),
+        mode: p.mode,
+    };
+    let finished = if mount_needed {
+        mount_created(&zfs, d).and_then(|()| finish_mount(env, d, &plan, &requested))
+    } else {
+        finish_mount(env, d, &plan, &requested)
+    };
+    match finished {
+        Ok(after) => Ok(ZfsCreateResult {
+            dataset: p.dataset,
+            mountpoint: Some(plan.path.to_string()),
+            after: Some(after),
+            warnings,
+        }),
+        Err(e) => Err(undo_create(&zfs, d, e)),
+    }
+}
+
+/// `zfs create`'s exit-1 line for a dataset it made but could not share.
+const CREATED_NOT_SHARED: &str = "filesystem successfully created, but not shared";
+/// `zfs create`'s exit-1 line for a dataset it made but could not mount.
+const CREATED_NOT_MOUNTED: &str = "filesystem successfully created, but not mounted";
+
+/// Whether `d` exists.
+fn exists(zfs: &Zfs<'_>, d: &DatasetName) -> Result<bool, HelperError> {
+    match tree_root(zfs, d) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind == ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// `zfs list -d 0` of `d`: `not_found` when it does not exist.
+fn tree_root(zfs: &Zfs<'_>, d: &DatasetName) -> Result<(), HelperError> {
+    let cmd = argv(args::list(
+        zfs.zfs()?,
+        d,
+        ListDepth::Exact(crate::proto::zfs_ops::ZfsDepthN::ZERO),
+        crate::proto::zfs_ops::ListView::Names,
+    ))?;
+    run_on(zfs, &cmd, "dataset", &d.to_string()).map(drop)
+}
+
+/// `zfs mount` of a dataset `zfs create` made but left unmounted.
+fn mount_created(zfs: &Zfs<'_>, d: &DatasetName) -> Result<(), HelperError> {
+    zfs.run(&argv(args::mount(zfs.zfs()?, d))?)?;
+    Ok(())
+}
+
+/// Destroy the dataset this call created (it has no children or
+/// snapshots), keeping `e` as the answer.
+fn undo_create(zfs: &Zfs<'_>, d: &DatasetName, e: HelperError) -> HelperError {
+    let undo = || -> Result<(), HelperError> {
+        zfs.run_irreversible(&argv(args::destroy_created(zfs.zfs()?, d))?)?;
+        Ok(())
+    };
+    if undo().is_ok() {
+        e
+    } else {
+        e.with("undo", "failed")
+    }
+}
+
+/// After `zfs create`: the new dataset must be mounted exactly at the
+/// planned path, and the directory reached through the policy root must be
+/// that mount; then `fchown` and `fchmod` it with the §7.3 directory
+/// defaults (its parent directory as parent).
+fn finish_mount(
+    env: &ZfsEnv,
+    d: &DatasetName,
+    plan: &PlannedMount<'_>,
+    requested: &Requested<'_>,
+) -> Result<crate::proto::types::Stat, HelperError> {
+    let rt = &env.rt;
+    let mp = plan.path.to_string();
+    let table = host_table(&env.proc()?)?;
+    let ds = d.to_string();
+    let mount = table
+        .iter()
+        .find(|m| m.is_zfs_of(&ds) && m.mount_point.exact && m.mount_point.text == mp)
+        .ok_or_else(|| {
+            conflict(
+                "mountpoint",
+                format!("{d} is not mounted at {mp} after it was created"),
+            )
+        })?;
+    let rel = plan.rel.join("/");
+    let parent_rel = plan.rel[..plan.rel.len() - 1].join("/");
+    let parent: OwnedFd = open_beneath(
+        plan.root.fd.as_fd(),
+        if parent_rel.is_empty() {
+            "."
+        } else {
+            &parent_rel
+        },
+        DIR_RDONLY,
+        "mountpoint parent",
+    )
+    .map_err(|e| helper_error(e, &mp))?;
+    let pst = fstat(parent.as_fd()).map_err(|e| helper_error(e, &mp))?;
+    let dir = open_beneath(plan.root.fd.as_fd(), &rel, DIR_RDONLY, "mountpoint")
+        .map_err(|e| helper_error(e, &mp))?;
+    let st = fstat(dir.as_fd()).map_err(|e| helper_error(e, &mp))?;
+    if DevId::from_dev_t(st.st_dev) != mount.dev {
+        return Err(conflict(
+            "mountpoint",
+            format!("{mp} does not resolve to the new dataset's mount"),
+        ));
+    }
+    let attrs = new_object_attrs(
+        &pst,
+        requested,
+        true,
+        default_mode_for(pst.st_mode, true),
+        &rt.accounts,
+    )
+    .map_err(|e| helper_error(e, &mp))?;
+    rustix::fs::fchown(
+        &dir,
+        Some(Uid::from_raw(attrs.uid)),
+        Some(Gid::from_raw(attrs.gid)),
+    )
+    .map_err(|e| helper_error(FsOpError::syscall("fchown", e), &mp))?;
+    rustix::fs::fchmod(&dir, Mode::from_raw_mode(attrs.mode))
+        .map_err(|e| helper_error(FsOpError::syscall("fchmod", e), &mp))?;
+    let after = fstat(dir.as_fd()).map_err(|e| helper_error(e, &mp))?;
+    Ok(rt.stat(&after))
+}
+
+// ---------------------------------------------------------------------------
+// zfs.set, zfs.inherit, zfs.share
+// ---------------------------------------------------------------------------
+
+/// `denied` (`reserved_property`) for a property in
+/// [`RESERVED_PROP_NS`](crate::proto::zfs_ops::RESERVED_PROP_NS): no op
+/// sets or inherits one, since a short `dredge:ttl` makes `fs-dredge` reap
+/// every `pre-` recovery point (§11.6).
+fn refuse_reserved(prop: &SetProp, d: &DatasetName) -> Result<(), HelperError> {
+    if prop.is_reserved() {
+        return Err(denied(
+            "reserved_property",
+            &d.to_string(),
+            format!(
+                "{prop} is in the reserved `{}` namespace; set it with zfs directly",
+                crate::proto::zfs_ops::RESERVED_PROP_NS
+            ),
+        )
+        .with("prop", prop.as_str()));
+    }
+    Ok(())
+}
+
+fn set(
+    env: &ZfsEnv,
+    ctx: &mut CallContext<'_>,
+    p: ZfsSetParams,
+) -> Result<PropChangeResult, HelperError> {
+    let d = p.dataset.name();
+    dataset_check(&env.rt, d, Operation::Mutate)?;
+    refuse_reserved(&p.prop, d)?;
+    let assign = PropAssign::new(p.prop.clone(), &p.value)
+        .map_err(|rule| schema("value", format!("{}: {rule}", p.prop)))?;
+    let _scope = env.rt.locker.scope(ctx, &keys(d, LockMode::Ex))?;
+    let zfs = env.zfs();
+    let before = get_one(&zfs, d, p.prop.read_name())?;
+    zfs.run(&argv(args::set(zfs.zfs()?, &assign, d))?)?;
+    let after = get_one(&zfs, d, p.prop.read_name())?;
+    Ok(PropChangeResult {
+        prop: p.prop,
+        before,
+        after,
+    })
+}
+
+fn inherit(
+    env: &ZfsEnv,
+    ctx: &mut CallContext<'_>,
+    p: ZfsInheritParams,
+) -> Result<PropChangeResult, HelperError> {
+    let d = p.dataset.name();
+    dataset_check(&env.rt, d, Operation::Mutate)?;
+    refuse_reserved(&p.prop, d)?;
+    let _scope = env.rt.locker.scope(ctx, &keys(d, LockMode::Ex))?;
+    let zfs = env.zfs();
+    let before = get_one(&zfs, d, p.prop.read_name())?;
+    zfs.run(&argv(args::inherit(zfs.zfs()?, &p.prop, d))?)?;
+    let after = get_one(&zfs, d, p.prop.read_name())?;
+    Ok(PropChangeResult {
+        prop: p.prop,
+        before,
+        after,
+    })
+}
+
+fn sharenfs(zfs: &Zfs<'_>, d: &DatasetName) -> Result<String, HelperError> {
+    Ok(get_one(zfs, d, PropName::Native(ReadProp::Sharenfs))?.value)
+}
+
+fn share(
+    env: &ZfsEnv,
+    ctx: &mut CallContext<'_>,
+    p: DatasetParams,
+) -> Result<ZfsShareResult, HelperError> {
+    let d = p.dataset.name();
+    dataset_check(&env.rt, d, Operation::Mutate)?;
+    let _scope = env.rt.locker.scope(ctx, &keys(d, LockMode::Ex))?;
+    let zfs = env.zfs();
+    let value = sharenfs(&zfs, d)?;
+    if value == "off" {
+        return Err(conflict(
+            "sharenfs_off",
+            format!("{d} has sharenfs=off; there is nothing to share"),
+        ));
+    }
+    zfs.run(&argv(args::share(zfs.zfs()?, d))?)?;
+    Ok(ZfsShareResult { sharenfs: value })
+}
+
+// ---------------------------------------------------------------------------
+// zfs.rollback, zfs.destroy_snapshot
+// ---------------------------------------------------------------------------
+
+pub(crate) fn topology<'a>(env: &'a ZfsEnv, proc: &'a ProcRoot) -> ZfsTopology<'a> {
+    ZfsTopology {
+        zfs: env.zfs(),
+        roots: &env.rt.roots,
+        proc,
+        project_dirs_max: env.project_dirs_max,
+    }
+}
+
+fn names(v: &[&SnapshotName]) -> Value {
+    Value::from(v.iter().map(ToString::to_string).collect::<Vec<_>>())
+}
+
+fn rollback(
+    env: &ZfsEnv,
+    ctx: &mut CallContext<'_>,
+    p: ZfsRollbackParams,
+) -> Result<ZfsRollbackResult, HelperError> {
+    let target = &p.snapshot;
+    if !target.is_pre() {
+        return Err(schema(
+            "snapshot",
+            "only a pre-* snapshot can be rolled back to",
+        ));
+    }
+    let d = target.dataset();
+    let asked: BTreeSet<&SnapshotName> = p.destroy_later.iter().collect();
+    if asked.len() != p.destroy_later.len() {
+        return Err(schema("destroy_later", "a snapshot is listed twice"));
+    }
+    if let Some(other) = asked.iter().find(|s| s.dataset() != d) {
+        return Err(schema(
+            "destroy_later",
+            format!("{other} is not a snapshot of {d}"),
+        ));
+    }
+    dataset_check(&env.rt, d, Operation::Destroy)?;
+    let proc = env.proc()?;
+    let topo = topology(env, &proc);
+    let _scope = env.rt.locker.scope_rollback(ctx, &topo, d)?;
+
+    let zfs = env.zfs();
+    let cmd = argv(args::snapshots(zfs.zfs()?, d, false))?;
+    let out = run_on(&zfs, &cmd, "dataset", &d.to_string())?;
+    let rows = parse::snapshots(out.stdout_bytes(), d, false)?;
+    let at = rows
+        .iter()
+        .find(|r| r.name == *target)
+        .ok_or_else(|| not_found("snapshot", &target.to_string()))?;
+    let later: Vec<&parse::SnapRow> = rows.iter().filter(|r| r.createtxg > at.createtxg).collect();
+    let later_names: BTreeSet<&SnapshotName> = later.iter().map(|r| &r.name).collect();
+    if later_names != asked {
+        let listed: Vec<&SnapshotName> = later_names.iter().copied().collect();
+        return Err(conflict(
+            "later_snapshots",
+            format!(
+                "{d} has {} snapshot(s) newer than {target}; destroy_later must list exactly them",
+                later.len()
+            ),
+        )
+        .with("later", names(&listed)));
+    }
+    for r in &later {
+        if !r.name.is_pre() {
+            return Err(conflict(
+                "later_not_pre",
+                format!("{} is not a pre-* snapshot", r.name),
+            )
+            .with("snapshot", r.name.to_string()));
+        }
+        if r.userrefs > 0 {
+            return Err(conflict("held", format!("{} has holds", r.name))
+                .with("snapshot", r.name.to_string()));
+        }
+        if !r.clones.is_empty() {
+            return Err(conflict("cloned", format!("{} has clones", r.name))
+                .with("snapshot", r.name.to_string()));
+        }
+    }
+    let destroy_later = !later.is_empty();
+    if destroy_later {
+        // `rollback -r` destroys newer bookmarks too, which a SnapshotName
+        // cannot list: refuse rather than destroy them silently.
+        let out = zfs.run(&argv(args::bookmarks(zfs.zfs()?, d))?)?;
+        let newer: Vec<String> = parse::bookmarks(out.stdout_bytes(), d)?
+            .into_iter()
+            .filter(|(_, txg)| *txg > at.createtxg)
+            .map(|(n, _)| n)
+            .collect();
+        if !newer.is_empty() {
+            return Err(conflict(
+                "later_bookmarks",
+                format!("{d} has bookmarks newer than {target}, which rollback -r would destroy"),
+            )
+            .with("bookmarks", Value::from(newer)));
+        }
+    }
+    zfs.run_irreversible(&argv(args::rollback(zfs.zfs()?, target, destroy_later))?)?;
+    Ok(ZfsRollbackResult {
+        rolled_back_to: target.clone(),
+        destroyed: later.iter().map(|r| r.name.clone()).collect(),
+    })
+}
+
+/// One snapshot's row, or `not_found`.
+fn snapshot_row(zfs: &Zfs<'_>, s: &SnapshotName) -> Result<parse::SnapRow, HelperError> {
+    let cmd = argv(args::snapshot_row(zfs.zfs()?, s))?;
+    let out = run_on(zfs, &cmd, "snapshot", &s.to_string())?;
+    let mut rows = parse::snapshots(out.stdout_bytes(), s.dataset(), false)?;
+    match (rows.pop(), rows.is_empty()) {
+        (Some(r), true) if r.name == *s => Ok(r),
+        _ => Err(HelperError::from(z::OutputError::new(
+            "zfs list -t snapshot",
+            format!("listing {s} did not return exactly it"),
+        ))),
+    }
+}
+
+fn destroy_snapshot(
+    env: &ZfsEnv,
+    ctx: &mut CallContext<'_>,
+    p: SnapshotParams,
+) -> Result<Empty, HelperError> {
+    let s = &p.snapshot;
+    if !s.is_pre() {
+        return Err(schema("snapshot", "only a pre-* snapshot can be destroyed"));
+    }
+    let d = s.dataset();
+    dataset_check(&env.rt, d, Operation::Destroy)?;
+    let _scope = env.rt.locker.scope(ctx, &keys(d, LockMode::Ex))?;
+    let zfs = env.zfs();
+    let row = snapshot_row(&zfs, s)?;
+    if row.userrefs > 0 {
+        return Err(conflict(
+            "held",
+            format!("{s} has {} hold(s)", row.userrefs),
+        ));
+    }
+    if !row.clones.is_empty() {
+        return Err(conflict("cloned", format!("{s} has clones")));
+    }
+    zfs.run_irreversible(&argv(args::destroy_snapshot(zfs.zfs()?, s))?)?;
+    Ok(Empty {})
+}
+
+// ---------------------------------------------------------------------------
+// The destroy session: zfs.release, zfs.unshare, zfs.unmount, zfs.destroy
+// ---------------------------------------------------------------------------
+
+/// A session-only op on `d` (§9.4): the session must hold EX on `d` and SH
+/// (or EX) on its ancestors — which a destroy session holds for every
+/// dataset of its tree.
+pub(crate) fn in_session(ctx: &mut CallContext<'_>, d: &DatasetName) -> Result<(), HelperError> {
+    // The target first, so a refusal names the dataset the op acts on
+    // rather than its pool.
+    Locker::session_only(
+        ctx,
+        &KeySet::new().with(crate::lock::LockTarget::dataset(d), LockMode::Ex),
+    )?;
+    Locker::session_only(ctx, &keys(d, LockMode::Ex))
+}
+
+fn release(
+    env: &ZfsEnv,
+    ctx: &mut CallContext<'_>,
+    p: ZfsReleaseParams,
+) -> Result<Empty, HelperError> {
+    let s = &p.snapshot;
+    let d = s.dataset();
+    dataset_check(&env.rt, d, Operation::Destroy)?;
+    in_session(ctx, d)?;
+    let zfs = env.zfs();
+    let found = holds_of(&zfs, std::slice::from_ref(s))?
+        .into_iter()
+        .any(|h| h.snapshot == *s && h.tag == p.tag.as_str());
+    if !found {
+        return Err(HelperError::new(
+            ErrorKind::NotFound,
+            format!("{s} has no hold tagged {:?}", p.tag.as_str()),
+        )
+        .with("target", s.to_string()));
+    }
+    zfs.run(&argv(args::release(zfs.zfs()?, &p.tag, s))?)?;
+    Ok(Empty {})
+}
+
+fn unshare(
+    env: &ZfsEnv,
+    ctx: &mut CallContext<'_>,
+    p: DatasetParams,
+) -> Result<ZfsUnshareResult, HelperError> {
+    let d = p.dataset.name();
+    dataset_check(&env.rt, d, Operation::Destroy)?;
+    in_session(ctx, d)?;
+    let zfs = env.zfs();
+    let previous = sharenfs(&zfs, d)?;
+    let out = zfs.capture(&argv(args::unshare(zfs.zfs()?, d))?)?;
+    if !failed_with_exactly(&out, &format!("cannot unshare '{d}': not currently shared")) {
+        out.success()?;
+    }
+    Ok(ZfsUnshareResult {
+        previous_sharenfs: previous,
+    })
+}
+
+fn unmount(
+    env: &ZfsEnv,
+    ctx: &mut CallContext<'_>,
+    p: DatasetParams,
+) -> Result<Empty, HelperError> {
+    let d = p.dataset.name();
+    dataset_check(&env.rt, d, Operation::Destroy)?;
+    in_session(ctx, d)?;
+    let zfs = env.zfs();
+    let out = zfs.capture(&argv(args::unmount(zfs.zfs()?, d))?)?;
+    if failed_with_exactly(&out, &does_not_exist(&d.to_string())) {
+        return Err(not_found("dataset", &d.to_string()));
+    }
+    if !failed_with_exactly(
+        &out,
+        &format!("cannot unmount '{d}': not currently mounted"),
+    ) {
+        out.success()?;
+    }
+    Ok(Empty {})
+}
+
+fn destroy(
+    env: &ZfsEnv,
+    ctx: &mut CallContext<'_>,
+    p: ZfsDestroyParams,
+) -> Result<ZfsDestroyResult, HelperError> {
+    let d = p.dataset.name();
+    if d.depth() < 2 {
+        return Err(denied(
+            "pool_root",
+            &d.to_string(),
+            "a pool root is never destroyed",
+        ));
+    }
+    dataset_check(&env.rt, d, Operation::Destroy)?;
+    let proc = env.proc()?;
+    let topo = topology(env, &proc);
+    let _scope = if p.dry_run {
+        Some(env.rt.locker.scope(ctx, &keys(d, LockMode::Sh))?)
+    } else {
+        Locker::session_only_destroy(ctx, &topo, d)?;
+        None
+    };
+    let zfs = env.zfs();
+
+    // Every dataset `-r` reaches must be destroyable, hidden ones included.
+    let members = tree(&zfs, d)?;
+    for m in &members {
+        dataset_check(&env.rt, m, Operation::Destroy)?;
+    }
+    // A clone outside the tree makes `-r` fail part-way (after destroying
+    // snapshots): refuse it up front.
+    let cmd = argv(args::snapshots(zfs.zfs()?, d, true))?;
+    let out = run_on(&zfs, &cmd, "dataset", &d.to_string())?;
+    let snaps = parse::snapshots(out.stdout_bytes(), d, true)?;
+    for s in &snaps {
+        if let Some(c) = s.clones.iter().find(|c| *c != d && !is_descendant(c, d)) {
+            let shown = if readable(&env.rt, c) {
+                c.to_string()
+            } else {
+                "<hidden>".to_string()
+            };
+            return Err(conflict(
+                "clone_outside",
+                format!("{} has a clone outside {d} ({shown})", s.name),
+            )
+            .with("snapshot", s.name.to_string())
+            .with("clone", shown));
+        }
+    }
+
+    if !p.dry_run {
+        // `-r` destroys children first and then fails EBUSY on a held
+        // snapshot or a mounted dataset, leaving half a tree: refuse both
+        // before anything is destroyed (§11.11 releases and unmounts first).
+        destroy_preconditions(&proc, &members, &snaps)?;
+        // Tripwire: what `-r` would destroy now, under the session, must be
+        // exactly what was checked.
+        let out = zfs.run(&argv(args::destroy_tree(zfs.zfs()?, d, true))?)?;
+        let dry = parse::dry_run(out.stdout_bytes(), d)?;
+        tripwire(&dry.would_destroy, &members, &snaps)?;
+        zfs.run_irreversible(&argv(args::destroy_tree(zfs.zfs()?, d, false))?)?;
+        return Ok(ZfsDestroyResult::default());
+    }
+    let out = zfs.run(&argv(args::destroy_tree(zfs.zfs()?, d, true))?)?;
+    let dry = parse::dry_run(out.stdout_bytes(), d)?;
+    let mut hidden = 0u32;
+    let would_destroy = dry
+        .would_destroy
+        .into_iter()
+        .filter(|n| {
+            let show = dataset_of(n).is_some_and(|ds| readable(&env.rt, &ds));
+            hidden += u32::from(!show);
+            show
+        })
+        .collect();
+    Ok(ZfsDestroyResult {
+        would_destroy: Some(would_destroy),
+        reclaim: dry.reclaim,
+        hidden: Some(hidden),
+    })
+}
+
+/// `zfs.destroy_keys`: the [`destroy_keys`](crate::lock::destroy_keys) set a
+/// real `zfs.destroy` of `dataset` would require now. A read: it takes no
+/// key, and the set is recomputed (and must still be held) at the destroy.
+fn destroy_keys(
+    env: &ZfsEnv,
+    _ctx: &mut CallContext<'_>,
+    p: DatasetParams,
+) -> Result<ZfsDestroyKeysResult, HelperError> {
+    let d = p.dataset.name();
+    if d.depth() < 2 {
+        return Err(denied(
+            "pool_root",
+            &d.to_string(),
+            "a pool root is never destroyed",
+        ));
+    }
+    dataset_check(&env.rt, d, Operation::Destroy)?;
+    let proc = env.proc()?;
+    let topo = topology(env, &proc);
+    Ok(ZfsDestroyKeysResult {
+        keys: crate::lock::destroy_keys(&topo, d)?.keys().to_wire(),
+    })
+}
+
+/// Before a real `zfs destroy -r`: no snapshot of the tree is held and no
+/// dataset of it (nor a snapshot automount) is mounted on the host.
+fn destroy_preconditions(
+    proc: &ProcRoot,
+    members: &[DatasetName],
+    snaps: &[parse::SnapRow],
+) -> Result<(), HelperError> {
+    if let Some(s) = snaps.iter().find(|s| s.userrefs > 0) {
+        return Err(conflict(
+            "held",
+            format!(
+                "{} has {} hold(s); release them before the destroy",
+                s.name, s.userrefs
+            ),
+        )
+        .with("snapshot", s.name.to_string()));
+    }
+    let table = host_table(proc)?;
+    for m in members {
+        let name = m.to_string();
+        let snap_prefix = format!("{name}@");
+        if let Some(e) = table.iter().find(|e| {
+            e.fs_type == "zfs"
+                && e.source.exact
+                && (e.source.text == name || e.source.text.starts_with(&snap_prefix))
+        }) {
+            return Err(conflict(
+                "mounted",
+                format!(
+                    "{} is mounted at {}; unmount it before the destroy",
+                    e.source.text, e.mount_point.text
+                ),
+            )
+            .with("dataset", name));
+        }
+    }
+    Ok(())
+}
+
+/// Every name `zfs destroy -r -n -v` reports must be a checked member of
+/// the tree, one of its listed snapshots, or a bookmark of a member.
+///
+/// New snapshots of member datasets alone (a snapshot cron firing between
+/// the listing and the dry run) are `conflict` (`tree_changed`): the
+/// caller re-runs the preflight. Any other unexpected name is `internal`
+/// (`tripwire`).
+fn tripwire(
+    would_destroy: &[String],
+    members: &[DatasetName],
+    snaps: &[parse::SnapRow],
+) -> Result<(), HelperError> {
+    let datasets: BTreeSet<String> = members.iter().map(ToString::to_string).collect();
+    let snapshots: BTreeSet<String> = snaps.iter().map(|s| s.name.to_string()).collect();
+    let unexpected: Vec<&String> = would_destroy
+        .iter()
+        .filter(|n| {
+            !(datasets.contains(*n)
+                || snapshots.contains(*n)
+                || n.split_once('#')
+                    .is_some_and(|(ds, _)| datasets.contains(ds)))
+        })
+        .collect();
+    if unexpected.is_empty() {
+        return Ok(());
+    }
+    let new_snapshots = unexpected.iter().all(|n| {
+        n.split_once('@')
+            .is_some_and(|(ds, _)| datasets.contains(ds))
+    });
+    let listed = Value::from(unexpected.iter().map(|n| n.as_str()).collect::<Vec<_>>());
+    if new_snapshots {
+        return Err(conflict(
+            "tree_changed",
+            "snapshots appeared in the tree after it was checked; nothing was destroyed",
+        )
+        .with("snapshots", listed));
+    }
+    Err(HelperError::internal(format!(
+        "zfs destroy -r would destroy {:?}, which was not checked; nothing was destroyed",
+        unexpected[0]
+    ))
+    .with("reason", "tripwire")
+    .with("names", listed))
+}

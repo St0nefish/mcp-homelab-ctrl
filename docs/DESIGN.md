@@ -1,11 +1,11 @@
 # homelab-ctrl — Design
 
 **Status:** Active implementation
-**Last updated:** 2026-09-09
-**Scope:** the `hlctrl` CLI, the MCP server(s), and `hlctrl-deploy` — the
-homelab control plane.
+**Scope:** the `hlctrl` CLI, the MCP server, and the node helper `hlctrl-priv` —
+the homelab control plane. `hlctrl-deploy` is archived and out of scope (see
+`archive/hlctrl-deploy/ARCHIVED.md`).
 **Supersedes:** the shell-based `homelab-admin` repo (`hl` scripts + skills),
-slated for retirement once this lands (§10).
+slated for retirement once this lands (§11).
 **Related (separate) project:** the `devbox` dev host — a container on charlie
 that is *where* Claude Code runs and a *consumer* of this control plane. Out of
 scope here; tracked in `infra-tracker#144`.
@@ -17,10 +17,10 @@ scope here; tracked in `infra-tracker#144`.
 `homelab-admin` is really a **control plane**, not just a repo. It holds the
 knowledge and capabilities agents in *other* projects need to do basic ops
 ("fix the config and deploy the latest version to alpha"): node inventory,
-service discovery, deploy conventions, and the changelog. Today that's locked
-inside one repo's `CLAUDE.md` + shell tooling, so a foreign project's agent
-can't consume it without cloning the whole repo (context bloat + drift). Its
-1Password/`op` dependency also ties it to workstations.
+service discovery, deploy conventions, and the changelog. Locked inside one
+repo's `CLAUDE.md` + shell tooling, a foreign project's agent cannot consume it
+without cloning the whole repo (context bloat + drift). Its 1Password/`op`
+dependency also ties it to workstations.
 
 **`homelab-ctrl`** replaces that with a Rust control plane exposed two ways from
 one codebase:
@@ -28,62 +28,186 @@ one codebase:
 - **`hlctrl`** — a CLI for humans and scripts.
 - **the MCP server** — usable by agents in any project, on any machine.
 
-The MCP becomes the primary cross-repo control surface; `homelab-admin`'s
-CLI/skills retire behind it.
-
-(This surfaced while building out the `devbox` dev host — that work exposed how
-much other projects need homelab-admin's capabilities. devbox itself is a
-separate project; it appears here only as a consumer.)
+The MCP is the primary cross-repo control surface; `homelab-admin`'s CLI/skills
+retire behind it.
 
 ---
 
-## 2. Architecture — shared libraries, three thin binary entrypoints
+## 2. Architecture
 
-The defining structural decision: **shared library crates with thin binary
-entrypoints that call them directly.** No binary invokes another; there is no
-`rust → shell → rust` subprocessing.
+Shared library crates with thin binary entrypoints that call them directly. No
+binary invokes another; there is no `rust → shell → rust` subprocessing. The
+controller side (the `hlctrl` CLI and the MCP container) never runs a command of
+its choosing on a node: every node operation is a typed call to the helper that
+runs on that node.
 
-- **`hlctrl-core`** (library crate) — all foundational logic: inventory,
-  SSH execution (`SshRunner`), service discovery, compose-file reads, changelog,
-  deploy-lock primitives. The single source of truth for shared behavior.
-- **`hlctrl-compose`** (library crate) — parallel compose engine over
-  `hlctrl-core`. SSH-first dispatch: runs
-  `docker compose --progress json -f <remote-path> <op>` over `SshRunner` (no
-  docker contexts, no bind mounts). Streams `RunEvent`s for live progress.
-  Two-level concurrency: a global semaphore (across all nodes) + per-node
+```text
+controller (hlctrl-mcp / hlctrl)                         node
+┌──────────────────────────────┐   ssh -M -N (hlctrl)   ┌─────────────────────────────────┐
+│ hlctrl_core::priv_client     │══════════════════════▶ │ sshd: Match User hlctrl         │
+│  one session channel per     │  session channel       │   ForceCommand hlctrl-priv relay│
+│  connection, stdin/stdout    │ ─────────────────────▶ │   └─ relay, uid hlctrl          │
+└──────────────────────────────┘                        │       │ connect()               │
+                                                        │ /run/hlctrl-priv.sock (0660     │
+                                                        │   root:hlctrl, Accept=yes)      │
+                                                        │   └─ hlctrl-priv@<n>.service    │
+                                                        │       root, 1 process/conn      │
+                                                        │       SO_PEERCRED == peer_uid   │
+                                                        └─────────────────────────────────┘
+```
+
+### 2.1 Crates
+
+- **`hlctrl-priv`** (library + binary `hlctrl-priv`, the node helper) — the
+  root-run helper on each managed node, and the protocol library its client
+  shares. Subcommands: `serve` (one connection, run by the socket unit),
+  `relay` (sshd's forced command), `check-policy`. The library
+  (`default-features = false`) holds the wire protocol (JSON-RPC 2.0 over
+  NDJSON, one typed params/result struct per op) and the primitives with one
+  definition in the workspace (`line`, the `fs::path` newtypes, the guard
+  pattern grammar, the env-file parser), which `hlctrl-core` re-exports at their
+  existing paths. The `server` feature (default) builds the helper. It depends
+  on no other workspace crate. Build spec:
+  `docs/decisions/node-privileged-helper.md`.
+- **`hlctrl-core`** (library) — shared logic: inventory, the SSH session pool
+  (`ssh_pool`), `priv_client` (the helper client), `node_policy`, service
+  discovery, compose-file reads, the file/secret/dataset tool layers, the
+  changelog, `HlError`. The single source of truth for shared behaviour.
+- **`hlctrl-compose`** (library) — parallel compose engine over `hlctrl-core`.
+  Dispatch is one `compose.run` call per target to the node helper (no docker
+  contexts, no bind mounts, no remote shell). Streams `RunEvent`s for live
+  progress. Two-level concurrency: a global semaphore plus per-node
   semaphores, always acquired global-then-node to prevent deadlock. A
   dependency graph orders ops (forward for `up`/`restart`, reverse for `down`;
-  no gating for `pull`/`rm`/`rmi`). Per-service deploy-lock acquired via SSH
-  before each op. Image-staleness checker (`check` op). Modules: `event`,
-  `model`, `dispatch`, `deps`, `discovery`, `filter`, `scheduler`, `checker`.
-- **`hlctrl-tui`** (library crate) — ratatui TUI driven by the `RunEvent`
-  channel from `hlctrl-compose`. Decoupled from the engine; the CLI wires them.
-- **`hlctrl`** / **`hlctrl-cli`** (binary crate, CLI) — thin: arg parsing →
-  `hlctrl-core` / `hlctrl-compose` / `hlctrl-tui` calls. Compose surface covered
-  in §5.1.
-- **`hlctrl-mcp`** (binary crate, MCP server) — thin: MCP protocol /
-  transport → the *same* `hlctrl-core` calls.
-- **`hlctrl-deploy`** (library + binary crate, CI deploy tool) — the CI-triggered
-  deploy-on-push engine, absorbed from the legacy `homelab-deployer` project
-  (see `docs/p3-deploy-migration-design.md`). Authors and rsyncs a project's
-  compose file + `.env` to its node path, runs the initial deploy, and owns
-  storage-backend (ZFS/btrfs/directory) and rollback logic. Built on
-  `hlctrl-core` (SSH, git, the deploy-lock) and `hlctrl-compose` (its scheduler
-  drives `hlctrl-deploy`'s multi-project parallelism; `docker compose pull`/`up`
-  reuse `hlctrl-compose::dispatch`).
+  no gating for `pull`/`rm`/`rmi`). The per-project lock is the helper's:
+  `compose.run` takes it, and a held lock completes the target as lock-busy.
+  Image-staleness checker (`check` op) and the registry client it uses (§3.2).
+  Modules: `event`, `model`, `dispatch`, `deps`, `discovery`, `filter`,
+  `scheduler`, `checker`, `registry`.
+- **`hlctrl-tui`** (library) — ratatui TUI driven by the `RunEvent` channel from
+  `hlctrl-compose`. Decoupled from the engine; the CLI wires them.
+- **`hlctrl-cli`** (binary `hlctrl`) — thin: arg parsing → `hlctrl-core` /
+  `hlctrl-compose` / `hlctrl-tui`. Compose surface in §5.1. Node surface: the
+  helper-backed file, dataset, docker-image and lock commands (`file-list`,
+  `file-read`, `dataset-destroy`, `lock-status`, ...), `hlctrl policy audit`
+  and `hlctrl privileges --check`.
+- **`hlctrl-mcp`** (binary, MCP server) — thin: MCP protocol/transport → the
+  *same* `hlctrl-core` calls.
+- **`hlctrl-test-harness`** — shared integration-test harness.
+- **`archive/hlctrl-deploy`** — archived; not a workspace member, not built,
+  tested or released.
 
-All three binaries depend on `hlctrl-core`; none depends on another. `hlctrl-cli`
-and `hlctrl-deploy` additionally depend on `hlctrl-compose`; `hlctrl-cli` alone
-also depends on `hlctrl-tui`.
+`hlctrl-core` depends on `hlctrl-priv` (library only). `hlctrl-priv` depends on
+no other workspace crate. Every other binary depends on `hlctrl-core`;
+`hlctrl-cli` additionally depends on `hlctrl-compose` and `hlctrl-tui`.
 
-**Why the MCP server and the CLI are separate binaries (not one with an
-`hlctrl mcp` subcommand):** keeping the server its own entrypoint means it's
-impossible to accidentally spin up an MCP server from the CLI tool. Separate
-entrypoints over a shared core — not one binary with a mode flag, and not one
-binary shelling out to the other. `hlctrl-deploy` is a third binary for an
-unrelated reason: it's a one-shot CI job invoked by a deploy pipeline, not a
-long-running server or an interactive tool, so it was never a candidate for
-folding into either of the other two.
+**Why the MCP server and the CLI are separate binaries:** keeping the server its
+own entrypoint means it is impossible to accidentally spin up an MCP server from
+the CLI tool.
+
+### 2.2 Node side
+
+On every managed node:
+
+- **The helper** runs as root and serves a **closed set of typed operations**
+  (files, directories, secrets, locks, ZFS, btrfs, mounts and NFS state,
+  docker, compose). No operation runs a caller-chosen program or takes a
+  caller-chosen flag; every operation is a fixed command shape with typed
+  holes. The tool-to-operation mapping is in `operation-safety-architecture.md`;
+  what a node must grant is in `filesystem-privileges.md`.
+- **Activation.** `hlctrl-priv.socket` listens on `/run/hlctrl-priv.sock`
+  (`root:hlctrl`, 0660, `Accept=yes`); each connection runs
+  `hlctrl-priv@<n>.service` as root, one process per connection. A process lives
+  for one call, or for one lock session. It loads the policy at start, so a
+  policy edit applies from the next connection.
+- **The `hlctrl` account** is the controller's login. Its only command is the
+  forced command `hlctrl-priv relay`, set in a `Match User hlctrl` sshd block.
+  The relay connects to the socket and copies bytes both ways; it parses nothing
+  and applies no policy. The account has no command, shell or TTY of its own
+  and no forwarding of any kind (TCP, stream-local, X11, agent, tunnel), and its
+  key is restricted with `restrict,from="<controller ranges>"`.
+- **Peer check.** The helper accepts a connection only from `peer_uid` (the
+  `hlctrl` uid, declared in the policy) or root, read with `SO_PEERCRED`.
+- **Node policy** is `/etc/hlctrl/policy.toml`, written by the NixOS module or
+  the Ansible role, root-owned, and not writable through the helper. It declares
+  the roots the helper may touch, the path and dataset allow/block lists, the
+  redaction rules, the compose bind policy (`[bind]`: allowed subtrees,
+  profiles, per-service grants) and `exec_into_privileged`. Unknown keys fail
+  the load. There is no `fs_rules` in `nodes.yaml`: an inventory that carries the
+  key fails to load.
+- **Locks** are `flock(2)` files under `/run/hlctrl-priv/locks` (tmpfs), held by
+  the helper process and released by the kernel when it exits. Keys are
+  `project` or `dataset`, shared or exclusive, acquired in one global order. A
+  mutating operation takes its own implied keys; a multi-step sequence opens a
+  `lock.session` and holds its keys for the life of the connection. Holder
+  records let `lock.status` (tool `homelab_lock_status`, `hlctrl lock-status`)
+  name who holds a key.
+- **Path safety.** Every path is a `{root, rel}` pair resolved with `openat2`
+  (`RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS`) from a root
+  directory fd; symlinks and hardlinked targets are refused, and the crate bans
+  path-taking `std` filesystem calls by lint.
+- **Secrets floor.** Compiled in and not relaxable by policy: a project's
+  `secrets/` directory and well-known secret file names are write-only (written
+  through `secret.*`, never read back or hashed); snapshot directories and
+  dockerd's own datasets are unreachable.
+- **Registry auth.** The helper runs `docker` as root with
+  `DOCKER_CONFIG=/root/.docker`; pulls use the credentials in the node's
+  `/root/.docker/config.json`, installed by the module or role. The helper does
+  not use those credentials itself, and hlctrl never sends a pull credential to
+  a node.
+- **Runtime requirements:** Linux 5.11 or later (`openat2`, `close_range`),
+  `fs.protected_hardlinks=1`, and no mount-namespace options on the service
+  unit (ZFS mounts must propagate to the host).
+
+### 2.3 Controller side
+
+- **Transport.** `SessionPool` (`ssh_pool.rs`) holds one native-mux
+  `openssh::Session` per `(user, host)`, spawned `-M -f -N`. Each helper
+  connection is one session channel on it running `hlctrl-priv relay`; a call
+  holds its channel for one request and a lock session holds it until dropped.
+  A per-host permit cap (`SSH_MAX_CHANNELS_PER_HOST`, default 8) keeps the
+  controller below sshd's `MaxSessions`; `SSH_CHANNEL_WAIT_SECS` (default 60s)
+  sets how long a helper call waits for a free channel before returning
+  `channels_exhausted`. Host-key policy: §6.6.
+- **`PrivClient`** (`hlctrl_core::priv_client`) — `call`, `call_streaming` and
+  `session(keys, wait, holder)` over a pooled session, with typed params and
+  results per op. The SSH user is the single global `HL_SSH_USER` (default
+  `hlctrl`), not `nodes.yaml`'s per-node `ssh_user` (the human login, which
+  never reaches an ssh invocation). Callers reach it through
+  `SshRunner::priv_client(host, user)`; a runner without a pool answers every
+  call with `helper_unavailable`.
+- **Node policy on the controller.** `PrivClient::policy()` fetches the node
+  policy with `meta.policy_get`, re-validates it with the helper's own loader,
+  and caches it beside the `meta.hello` result for the pooled session; a changed
+  `policy_digest` refetches it. `hlctrl_core::node_policy::NodePolicy` builds the
+  controller's `PathGuard` from it and maps an absolute path to its
+  `{root, rel}`. Controller-side checks are early errors only; the helper is
+  authoritative. A policy that fails validation is `node_policy`.
+- **Redaction stays on the controller.** The helper returns raw file content;
+  the controller masks it with the policy's `fs.redact` rules before anything
+  reaches an agent. No tool returns the policy or its block lists.
+- **Registry client.** `docker manifest inspect` is not a helper operation. The
+  update check asks each image's registry from the controller process (§3.2),
+  taking the local image's platform and digests from `docker.image_inspect`.
+- **Errors keep their structure.** A helper error arrives as `HlError::Helper`
+  carrying `{code, kind, message, data}`, or as a typed variant (`Denied`,
+  `NotFound`, `Locked`, `StaleRead`, `ValidationFailed`, `Schema`,
+  `InvalidInput`, `UnsupportedOperation`, `NodePolicy`). It is stringified only
+  at the CLI renderer and the MCP error envelope.
+- **Unreachable vs. helper unavailable.** A failure to reach the node or open a
+  channel is an SSH error and classifies `unreachable` (a caller may skip the
+  node). A channel that ends before the first response byte is
+  `helper_unavailable` (the helper is not installed or not listening) when the
+  relay exited 69 (`RELAY_EXIT_UNAVAILABLE`) or the pooled session is still up;
+  otherwise the transport was lost and it is `unreachable`. A channel lost after
+  the request was sent and before the final response is `unreachable` with
+  `outcome_unknown`. `helper_unavailable` is never `unreachable`.
+- **Version skew.** `meta.hello` returns the protocol range, helper version,
+  platform, features, op list and policy digest. The client warns and proceeds on
+  a protocol or version mismatch, and fails only on a typed
+  `unsupported_operation` from a real call. `hlctrl privileges --check` calls
+  `meta.hello` on each enabled node and fails the check on an unreachable node
+  or an unavailable helper.
 
 ---
 
@@ -97,37 +221,33 @@ on alpha's share (the deployed state), per the homelab model.
 - **Network:** internal-only HTTP/SSE, **never internet-exposed** — behind
   alpha's Traefik at `homelab-ctrl.alpha.example.org` (HAProxy-fronted,
   internal DNS only; tailnet/LAN reachable). The name is the *service*, not the
-  protocol — alpha may host other MCP servers later, so a generic `mcp.` name
-  would not stay unambiguous. No DNS or HAProxy work is needed: the existing
-  `*.alpha.example.org` wildcard and its TLS cert already cover it, and
-  HAProxy forwards unmatched hosts to alpha's Traefik.
-- **Packaging:** the `homelab-ctrl` repo holds the source + `docker/mcp/Dockerfile`
-  (`docker/deploy/Dockerfile` builds the `hlctrl-deploy` image); CI builds and
-  pushes both to the Gitea registry on every source change to `master`
+  protocol. The existing `*.alpha.example.org` wildcard and its TLS cert
+  already cover it, and HAProxy forwards unmatched hosts to alpha's Traefik.
+- **Packaging:** the `homelab-ctrl` repo holds the source + `docker/mcp/Dockerfile`;
+  CI builds and pushes the image to the Gitea registry on every source change to `master`
   (`:dev`, `:sha-<commit>`) and moves `:latest` only when a release is
-  published; alpha's compose pulls them.
+  published; alpha's compose pulls it. The node helper is a separate artifact:
+  the release workflow publishes a static musl `hlctrl-priv` binary and its
+  checksum to the Gitea generic package registry for the Ansible role; the NixOS
+  module builds it from source (`flake.nix`). Node packaging lives in
+  `packaging/`.
 - **Health:** the image ships a Docker `HEALTHCHECK` against the unauthenticated
   `GET /healthz` route (§6.1, TOOLS.md's Configuration section). The same
   route is the target for a Traefik backend health check; that wiring lives
   in alpha's compose, not in this repo.
 
-### 3.1 How it reaches nodes — SSH-first, as `deployer`
+### 3.1 How it reaches nodes — through the helper, as `hlctrl`
 
 The container uses **no docker contexts and no path-equivalent bind mounts**. It
-runs ops **on the node over SSH** — `ssh deployer@<node> 'docker compose -f <path>
-<op>'` — reading the compose file where it already lives on the node. This
-mirrors `hlctrl-deploy`'s own SSH model (§3.3), needs no local copy of the file
-(so no mounts), and lifecycle verbs (`restart`/`start`/`stop`) don't even need
-the file (they act by container name).
-
-The connection user is a **single global value** — `Config::deploy_user`, from
-`HL_SSH_USER` (default `deployer`). It is deliberately *not* taken from
-`nodes.yaml`'s per-node `ssh_user`, which records the **human** login for that
-host and never reaches an ssh invocation.
+opens a session as `hlctrl` and talks to the node helper through the relay
+(§2.3); the helper reads the compose file where it already lives on the node and
+runs `docker compose` itself. The connection user is a **single global value** —
+`Config::deploy_user`, from `HL_SSH_USER` (default `hlctrl`).
 
 What the container holds (the standing credentials of §6.5):
 
-- the shared **`deployer` SSH key** (§3.2) — its standing node access;
+- the **`hlctrl` SSH key** (§3.2) — its standing node access, valid only for the
+  relay;
 - a **scoped git push credential** for changelog landing (§7);
 - **server-side secrets:** the base-auth token, a **1Password service-account
   token** (`HOMELAB_MCP_OP_SERVICE_ACCOUNT_TOKEN`, `read_items` on the
@@ -143,7 +263,7 @@ What the container holds (the standing credentials of §6.5):
   Approval (whether a write prompts the human before it runs) is a separate,
   client-enforced mechanism and is not part of this policy file (§6.2).
 
-No NFS mounts, no docker contexts, no socket bind — just SSH out as `deployer`.
+No NFS mounts, no docker contexts, no socket bind — just SSH out as `hlctrl`.
 
 The container's local clone of the data repo (`data_root`: inventory +
 changelog) is kept current by a Gitea push-webhook: `POST /webhook/gitea`
@@ -156,69 +276,56 @@ unconditionally but fails closed — every request 503s until
 5 minutes so a retried delivery doesn't double-pull, and the pull itself is
 bounded by a 30s timeout so a stalled fetch can't wedge the read side.
 
-### 3.2 Remote node identity — the `deployer` user
+### 3.2 Remote node identity and registry auth
 
-homelab-ctrl authenticates to nodes as a dedicated **`deployer` user**, in the
-`docker` group on every node so `docker compose` needs no sudo. The account
-exists and is provisioned this way on all three nodes reached today (alpha,
-delta, charlie): a single shared key authenticates to each with working docker
-access. The host comes from inventory (`nodes.yaml` `ssh_host`); the user
-comes from `HL_SSH_USER` (default, and current value everywhere, `deployer`).
-Provisioning the account on a node is an out-of-band, one-time operator step —
-not part of this codebase's runtime — so it is not covered further here.
+homelab-ctrl authenticates to nodes as the dedicated **`hlctrl` user**. A single
+shared, necessarily *file-based* key authenticates to each node (the rest of the
+homelab uses the 1Password SSH agent, which a container cannot use), so it is a
+standing on-disk credential and should be scoped and rotated accordingly. It
+mounts as a container secret. On the node the key is installed as
+`restrict,from="<ranges>" <key>`, so it opens only the relay and only from the
+controller's source ranges. The host comes from inventory (`nodes.yaml`
+`ssh_host`). Provisioning the account, the sshd block, the policy and the helper
+on a node is the NixOS module / Ansible role's job (`packaging/`); a per-node
+key remains possible with a per-node `IdentityFile` in the container's
+`ssh_config`.
 
-- **Single shared key.** Note this is necessarily a *file-based* key: the rest
-  of the homelab authenticates through the 1Password SSH agent, which a
-  container cannot use. The `deployer` key is therefore a standing on-disk
-  credential and should be scoped and rotated accordingly.
-- **Cert-per-node** stays a future option for both tools at no code cost — a
-  per-node `IdentityFile` in the container's `ssh_config` plus N keys; the tool
-  only runs `ssh deployer@<node> …` and lets ssh select the identity.
-- The key mounts as a container secret (the §6.5 standing credential).
-- **Registry pull auth is the node's, not the tool's.** Every `docker`
-  command runs as `deployer` on the node, so docker reads registry
-  credentials from `~deployer/.docker/config.json` there. That file carries
-  an auth entry for the Gitea registry (`git.example.org`): a
-  `read:package`-only token owned by `stonefish` (package namespaces are
-  per-owner), named `registry-pull (deployer on docker nodes)` in Gitea and
-  held in 1Password `vault/registry-user` as `registry-pull-token`. It is
-  separate from CI's image-push token, so rotating one never touches the
-  other. It is written, merged into any existing auths, and rotated by
-  `hl secret registry-auth <node>…|--all` in homelab-admin, as part of
-  provisioning a node's `deployer` account. hlctrl never handles the
-  credential: it neither sets `DOCKER_CONFIG` nor runs `docker login`.
+- **Pull auth is the node's.** `docker compose pull` runs on the node through
+  the helper, with `DOCKER_CONFIG=/root/.docker`; the credentials are those of
+  `/root/.docker/config.json` there, installed by the module's `registryAuthFile`
+  or the role's `hlctrl_priv_registry_auth_json`. The Gitea registry
+  (`git.example.org`) credential is a `read:package`-only token owned by
+  `stonefish` (package namespaces are per-owner), separate from CI's image-push
+  token so rotating one never touches the other. The token's name and where it
+  is stored are operator records and are not verified here.
+- **The update check's registry auth is the controller's.** `hlctrl compose
+  check --registry` and `homelab_check` with `registry` ask each image's
+  registry for its manifest from the controller process itself (the CLI's
+  machine, or the MCP container), never from the node. The controller reads
+  registry credentials from a docker-format auth file
+  (`{"auths": {"<registry>": {"auth": "<base64 user:password>"}}}`, or
+  `username`/`password`) named by **`HL_REGISTRY_AUTH_FILE`**; unset, every
+  lookup is anonymous, and a file that cannot be read or parsed fails the
+  check before anything is asked. A read-only pull token is all it needs;
+  in the MCP container the file mounts as a secret. Registries are asked
+  over HTTPS only, except those listed in **`HL_REGISTRY_INSECURE`**
+  (comma-separated `host` or `host:port`, exactly as written in image
+  references), which are asked over plain HTTP; a plain-HTTP token realm is
+  refused for any other registry. An image on a loopback registry
+  (`localhost`, `127.0.0.0/8`, `::1`) names the node's own registry, which
+  the controller cannot reach, and is reported `check_failed` /
+  `node_local_registry` without a request.
 
-### 3.3 Relationship between `hlctrl-deploy` and the operational tools
+### 3.3 Locks and concurrent writers
 
-Complementary, not overlapping — **producer and consumer** of the same compose
-file at the node path. `hlctrl-deploy` is its own crate/binary in this
-workspace (absorbed from the legacy `homelab-deployer` project — §2), so this
-is now a relationship between two sibling crates, not two separate repos:
-
-- **`hlctrl-deploy` (producer)** — authors the compose file, rsyncs it to the
-  node's path, runs the initial deploy. The "change the file / ship a new
-  version" CI path.
-- **`hlctrl-mcp` / `hlctrl-cli` (consumer)** — reads that in-place file and runs
-  compose / lifecycle ops against it. The "operate / observe / log" path. It
-  also **edits** files under the node's `docker_root` through the guarded file
-  tools (`homelab_file_*`, see TOOLS.md and `file-management-design.md`): a
-  compose file a deploy owns is still authored by `hlctrl-deploy`, but an
-  operator-managed config file — Traefik's file provider, homepage — is edited
-  in place here.
-
-The rsync is **additive**: it adds and updates files and never passes
-`--delete`. A node's project directory holds runtime state git does not track
-(databases, uploads, generated files), so removing a file from the source tree
-does not remove it from the node; stale files are pruned by hand.
-
-File changes flow through `hlctrl-deploy`; image-refresh, lifecycle,
-observation, and changelog flow through the MCP/CLI. They share the
-`deployer` identity (§3.2) and coordinate via a lock mutex both sides acquire
-over the same SSH call: `<docker_root>/.deployer/locks/<project>.lock`, with
-structured `LockMeta` JSON (CI provenance, a per-acquire nonce, a TTL), a
-remote TTL watchdog that reclaims an orphaned lock without ever evicting a
-live holder, and a `hlctrl-deploy clear-lock` command that validates a stranded
-lock's recorded CI run against the forge before clearing it.
+The helper is the one place that locks a node. Every writer that goes through it
+— file and secret writes, compose operations, dataset operations — is excluded
+per project (or per dataset) by the helper's flock, so two MCP calls, or an MCP
+call and a CLI call, cannot interleave on one project. A lock held by another
+caller surfaces as `locked`, naming the holders. A file or secret write waits at
+most 5 s for its lock; an operation that takes its own keys waits at most 30 s.
+Anything that is not a helper caller — a root shell on the node, or a tool that
+edits files directly — takes no part in this exclusion.
 
 Building/deploying this container is itself changelog-worthy (new service +
 expands agent operational reach over the homelab).
@@ -239,7 +346,8 @@ expands agent operational reach over the homelab).
 
 Full MCP verbs, args, and return shapes are in [`TOOLS.md`](TOOLS.md); this
 section covers the classification, auth tiers, and the `hlctrl` CLI compose
-surface.
+surface. The safety contract (operation catalogue, reversibility, path guard,
+bind policy) is in [`operation-safety-architecture.md`](operation-safety-architecture.md).
 
 ### 5.1 `hlctrl compose` CLI
 
@@ -262,65 +370,82 @@ hlctrl compose <op> [<SERVICE> | --node <NODE> | --all-nodes]
 - **Rendering:**
   - Default (stdout is a tty): interactive ratatui TUI fed by `RunEvent` stream.
   - `--json`: emit each `RunEvent` as a single NDJSON line (implies `--no-tui`).
+    A `completed` result whose helper call failed before compose ran carries
+    `error`: the failure in the MCP error envelope (`{"error": "<code>",
+    "message", ...}`, e.g. `unreachable`, `locked` with `holders`, `denied`
+    with `rule`), so a consumer branches on the code, not on `stderr` text.
   - `--no-tui` (or non-tty stdout): headless plain-text event lines + summary.
 - **`check` op:** queries image digests (container vs local vs registry) and
   reports staleness; does not use the scheduler or TUI.
+
+Other CLI commands over the helper: `hlctrl file-list`, `file-read`,
+`compose-read`, `storage`, `dataset-destroy`, `lock-status`, the node-helper file,
+dataset and docker-image commands, `hlctrl policy audit` (drafts a node's
+`[bind]` policy from what its projects mount) and `hlctrl privileges --check`
+(§2.3).
 
 ### 5.2 MCP read surface
 
 Gated only by base server auth (§6.1). No approval prompt.
 
-- `which <service>` — locate a service across nodes (internal fixed
-  `docker ps`-class read; **no generic docker passthrough**).
-- `status` — multi-node container listing.
-- `nodes` — static inventory (from `nodes.yaml`).
-- `check` — image-staleness check (container vs local vs registry digest) for
-  one service. Read-only, and deliberately its own tool rather than a
+- `homelab_which` / `homelab_status` — locate a service across nodes /
+  multi-node container listing (fixed read; **no generic docker passthrough**).
+- `homelab_nodes` — static inventory (from `nodes.yaml`).
+- `homelab_check` — image-staleness check (container vs local vs registry digest)
+  for one service. Read-only, and deliberately its own tool rather than a
   `homelab_compose` operation: folding it in would force an approval prompt
   just to look at whether an update is pending.
-- `logs` — recent log lines from a service's container over SSH.
-- `dataset_list` — enumerate ZFS datasets or btrfs subvolumes on one node.
-- `privileges` — ask each node's sudo (`sudo -n -l`, which runs nothing)
-  whether every command the tooling runs elevated is granted to the SSH user.
-- `file_list` / `file_read` — list a service's directory, or read one file
-  under it (compose file, `.env`, or an arbitrary relative path), over SSH.
-- `secret_list` — names, sizes and timestamps of a service's docker secrets;
-  never content. For an env file it also lists the key names, never values.
-- `changelog_list` — read/filter the changelog.
-- `changelog_show` — return one changelog entry's raw Markdown.
+- `homelab_logs` — recent log lines from a service's container.
+- `homelab_dataset_list` — enumerate ZFS datasets or btrfs subvolumes on one node.
+- `homelab_dataset_destroy_preflight` — the read-only facts a dataset destroy
+  re-verifies.
+- `homelab_file_list` / `homelab_file_read` — list a service's directory, or
+  read one file under it; content is masked by the node's redaction rules.
+- `homelab_secret_list` — names, sizes and timestamps of a service's docker
+  secrets; never content. For an env file it also lists the key names, never
+  values.
+- `homelab_docker_image_ls` / `homelab_docker_df` — image and disk-usage reads.
+- `homelab_lock_status` — who holds the helper's locks on a node.
+- `homelab_changelog_list` / `homelab_changelog_show` — read the changelog.
 
 ### 5.3 MCP write surface
 
 Every mutating tool is server-gated by `require_reason` where configured
-(§6.1's policy engine) and, for two of them, by a client-enforced approval
+(§6.1's policy engine) and, for ten of them, by a client-enforced approval
 prompt (§6.2):
 
-- `homelab_compose` — a bounded `operation` enum (`up | start | stop |
-  restart`). No per-container verbs, no generic passthrough — the enum is the
-  allowlist, args are bounded values (never shell-interpolated). `up` requires
-  a `reason` that auto-writes a changelog entry (§7).
+- `homelab_compose` — a bounded `operation` enum, optionally limited to named
+  services. No per-container verbs, no generic passthrough — the enum is the
+  allowlist, args are bounded values. `up` requires a `reason` that
+  auto-writes a changelog entry (§7).
 - `homelab_compose_down` — `docker compose down` on a service, split out from
   `homelab_compose` so it can carry the approval flag independently (§6.2).
   Requires a `reason`.
-- `homelab_file_edit` / `homelab_file_write` / `homelab_file_attrs` — guarded
-  edit of an existing file, whole-file write or create, and owner/group/mode
-  change under a node's `docker_root`. Writes are in place and keep the file's
-  owner, group and mode unless explicitly changed; requested attributes are
-  validated types, never raw strings.
+- `homelab_file_edit` / `homelab_file_write` / `homelab_file_attrs` /
+  `homelab_file_rename` / `homelab_file_remove` / `homelab_dir_remove` —
+  guarded edit, whole-file write or create, owner/group/mode change, rename
+  and removal under a node's policy roots. Writes are in place and keep the
+  file's owner, group and mode unless explicitly changed.
 - `homelab_secret_set` — write a docker secret by `op://` reference, resolved
   by the server's own 1Password service account. With `key`, sets a single
   variable of an env file; a `.env` name requires `key`, so an env file is
-  never replaced whole. Carries the approval flag.
+  never replaced whole.
+- `homelab_dataset_create` / `_set` / `_inherit` / `_share` — dataset changes
+  from a closed property set.
+- `homelab_dataset_rollback` / `homelab_snapshot_destroy` — irreversible,
+  `pre-*` snapshots only.
 - `homelab_dataset_destroy` — `zfs destroy -r` of a dataset, its snapshots and
   descendants, after a fresh preflight and the caller's named remediations
-  (held snapshots, NFSv4 clients, NFS shares). Paired with the read-only
-  `homelab_dataset_destroy_preflight`. Carries the approval flag. See
-  `operation-safety-architecture.md` §9.4.
+  (held snapshots, NFSv4 clients, NFS shares).
+- `homelab_docker_image_prune` — images only.
 - `homelab_changelog_add` — a git write (direct push to the changelog branch)
   rather than an infra mutation. No approval flag: entries are append-only,
   git-tracked and revertible, so a bad one is corrected rather than gated.
 
-`homelab_compose_down`, `homelab_secret_set` and `homelab_dataset_destroy` are the only tools that
+`homelab_compose_down`, `homelab_secret_set`, `homelab_dataset_destroy`,
+`homelab_dataset_rollback`, `homelab_snapshot_destroy`, `homelab_docker_image_prune`,
+`homelab_file_remove`, `homelab_dir_remove`, `homelab_dataset_set` and
+`homelab_dataset_inherit` are the only tools that
 carry `_meta["anthropic/requiresUserInteraction"]`; see §6.2.
 
 Full spec for both surfaces in [`TOOLS.md`](TOOLS.md).
@@ -342,7 +467,7 @@ credential). Everything else is gated: connect, all reads (§5.2), and every
 write (§5.3). The credential is an OAuth access token issued by the identity provider (Authelia) and
 sent as `Authorization: Bearer` (or, transitionally, the static token); the
 write surface additionally carries the client-enforced approval prompt of §6.2
-for two of its tools. Never per-call, never in the transcript.
+for ten of its tools. Never per-call, never in the transcript.
 
 **OAuth 2.1 is the primary mechanism; the static token is transitional.**
 When the `HOMELAB_MCP_OAUTH_*` variables are configured (see TOOLS.md's
@@ -358,9 +483,9 @@ OAuth requests are refused (401) until the keys have loaded. Design rationale
 and the provider-specific behaviour (which value the provider puts in `aud`,
 issuer byte-exactness, Authelia's client requirements) live in [`mcp-oauth-design.md`](mcp-oauth-design.md).
 
-**Break-glass.** The `hlctrl` CLI dispatches to nodes over SSH and never
+**Break-glass.** The `hlctrl` CLI reaches nodes through the helper and never
 touches the MCP server, so it works when OAuth, the identity provider or
-`hlctrl-mcp` itself is down.
+`hlctrl-mcp` itself is down. It needs only the `hlctrl` key and the node helper.
 
 **Accepted residual risk.** Any client holds a token that can call every
 write tool.
@@ -377,8 +502,11 @@ write tool.
 
 ### 6.2 Approval — client-enforced
 
-Mutating tools carry no server-side approval gate. Instead, exactly three tools
-— `homelab_compose_down`, `homelab_secret_set` and `homelab_dataset_destroy` — set
+Mutating tools carry no server-side approval gate. Instead, exactly ten tools
+— `homelab_compose_down`, `homelab_secret_set`, `homelab_dataset_destroy`,
+`homelab_dataset_rollback`, `homelab_snapshot_destroy`, `homelab_docker_image_prune`,
+`homelab_file_remove`, `homelab_dir_remove`, `homelab_dataset_set` and
+`homelab_dataset_inherit` — set
 `_meta["anthropic/requiresUserInteraction"]: true` in the `tools/list`
 response (`crates/hlctrl-mcp/src/main.rs`, `requires_user_interaction()`).
 `require_reason` (`policy.rs`, TOOLS.md §Configuration) is unaffected and
@@ -416,19 +544,42 @@ match on tool name only, with no argument-pattern form — `down` and `restart`
 sharing one tool would mean they could not carry different approval
 treatments.
 
+### 6.3 Node-side authorization
+
+Authorization on the node is the helper's, independent of anything the
+controller decides:
+
+- **Who may call.** Only `peer_uid` and root pass the peer check; the `hlctrl`
+  key reaches the socket only through the relay, and only from the `from=`
+  ranges.
+- **What a call may touch.** Every op is checked against the node policy
+  (path and dataset allow minus block, bind policy, `exec_into_privileged`) and
+  the compiled-in secrets floor. A refusal is a typed `denied` naming the rule.
+- **What is not policed.** Compose content is checked for the host paths it
+  hands a container, not for `privileged: true`, `cap_add`, `network_mode: host`
+  or images. A caller who may write a compose file and run `compose.run up` can
+  start a privileged container, which is root on the host. Writing compose files
+  and running compose are both inside the op set on purpose.
+
+The adversary this design addresses is a mistake, not a hostile agent; the
+operator stays in the loop through §6.2. See
+`operation-safety-architecture.md` for the threat model and
+`docs/decisions/node-privileged-helper.md` for the helper's.
+
 ### 6.5 Threat model & accepted residual
 
 - Internal-only, tailnet/LAN, **never internet-exposed**; whole server is
   authed.
-- The **MCP container** holds standing write-capable docker access to all
-  nodes (the shared `deployer` SSH key, required to *execute* writes), plus
-  the base-auth token, a **1Password service-account token** with
-  `read_items` on the existing `homelab` vault (used to resolve `op://`
-  references for `homelab_secret_set`), a git push credential for the
-  changelog, and the webhook HMAC secret. The auth layer gates *callers*, not
-  the container's own capability — so a compromise of the container **from
-  inside the tailnet** yields that access. **Accepted** as a homelab risk
-  given the internal-only posture.
+- The **MCP container** holds the `hlctrl` SSH key, plus the base-auth token, a
+  **1Password service-account token** with `read_items` on the existing
+  `homelab` vault (used to resolve `op://` references for
+  `homelab_secret_set`), a git push credential for the changelog, and the
+  webhook HMAC secret. The key's reach is bounded by the helper: it can call
+  only the typed ops, as each node's policy allows, and only from the
+  controller's source ranges. It opens no shell, command, TTY or forward. The
+  auth layer gates *callers*, not the container's own capability, so a compromise
+  of the container **from inside the tailnet** yields every op on every node, as
+  policy allows. **Accepted** as a homelab risk given the internal-only posture.
   - The `homelab` vault is the operator's general-purpose 1Password vault, so
     the token can read **every credential in it** — not only the secrets this
     server pushes to nodes. This widens the container's blast radius relative
@@ -439,18 +590,11 @@ treatments.
     preserves permissions. Whether individual reads are attributable to this
     service account in the activity log is **unverified** — establish this
     before relying on the log for incident response.
-  - Each node's `deployer` account additionally holds the Gitea registry
-    token (§3.2) on disk. It is outside the container, but anything that can
-    run commands as `deployer` — including this container, through the
-    shared key — can read it. The token is `read:package` only, so that
-    reach is limited to reading the owner's images and packages; it cannot
-    push.
   - Approval is not server-enforced (§6.2): a caller holding the bearer
     token can drive every write tool with no gate at all through a client, or
     a client version, that does not honour the approval flag.
-- A read-only docker-socket-proxy was considered for defense-in-depth and
-  **rejected** — write verbs (restart/deploy) are required and a read-only
-  enforcement layer fights that.
+- There is no read-only docker-socket-proxy: write verbs (restart/deploy) are
+  required, and the helper exposes no docker passthrough.
 
 ### 6.6 SSH host-key trust
 
@@ -467,21 +611,25 @@ node it meant to reach.
   node is then "unknown" again and re-pinned without complaint, which is
   indistinguishable from an attacker substituting a key.
 - **Where the store lives.** By default OpenSSH resolves
-  `$HOME/.ssh/known_hosts`; in both release images that is `/root/.ssh`,
+  `$HOME/.ssh/known_hosts`; in the release image that is `/root/.ssh`,
   which is **container-writable-layer state**. `SSH_KNOWN_HOSTS_FILE`
-  overrides the path for the session pool, the standalone rsync transport,
-  and `hlctrl-deploy setup-ssh` alike.
+  overrides the path for the session pool.
 - **What happens on container replacement.** A restart preserves the writable
   layer, so pins survive. A `compose up` that recreates the container, or any
   image pull, does **not** — without a mount, every node silently re-TOFUs on
-  the next connect. Both images therefore declare `VOLUME /root/.ssh`, but a
+  the next connect. The image therefore declares `VOLUME /root/.ssh`, but a
   `VOLUME` alone is a signpost, not a guarantee: an anonymous volume dies with
   `docker rm -v`, `compose down -v`, or a prune. **A durable deployment must
   bind-mount a host path (or a named volume) at `/root/.ssh`, or point
   `SSH_KNOWN_HOSTS_FILE` at a persistent path.**
-- ControlMaster sockets live under `/tmp/homelab-ctrl-mux-<pid>`, not in
-  `~/.ssh`, so that directory carries only `known_hosts` and the mounted key
-  and is safe to mount wholesale.
+- ControlMaster sockets live in a per-process directory
+  `homelab-ctrl-mux-<pid>` under `$XDG_RUNTIME_DIR` when that is set to an
+  absolute path, else under `/tmp` — not in `~/.ssh`, so that directory
+  carries only `known_hosts` and the mounted key and is safe to mount
+  wholesale. The directory is created mode 0700; whether created or found,
+  it must be a real directory (not a symlink) owned by the process's
+  effective uid with mode exactly 0700, or `SessionPool::new` refuses it
+  with `ControlDirError` and the binary does not start.
 - **Recovery.** When re-establishing a store, carry existing pins over rather
   than re-TOFUing, verifying each against an independent source (the host's
   own `/etc/ssh/ssh_host_ed25519_key.pub`, or a pin already held elsewhere).
@@ -556,54 +704,60 @@ node it meant to reach.
   and `changelog_show` read the working tree, so they will not report a
   just-added entry until then.
 - Needs only **push access** to the changelog repo on the alpha MCP host — a
-  git push credential (deploy key or push token), **not** a Gitea API token (the
-  PR/auto-merge path was dropped).
+  git push credential (deploy key or push token), **not** a Gitea API token.
+- The changelog is controller-local: it is written after a helper session
+  closes and never touches a node.
 
 ---
 
 ## 8. Build phasing
 
 1. **v1 (shipped)** — `hlctrl-core` + the read tools + `changelog_list`/`_show`
-   (base-auth only). Immediately useful cross-repo.
+   (base-auth only).
 2. **v2 (shipped)** — `hlctrl-compose` parallel compose engine + `hlctrl-tui`
-   ratatui TUI + `hlctrl compose` CLI surface, plus the MCP write path:
-   `homelab_compose` (bounded `operation` enum, `reason` auto-changelog on
-   `up`), `homelab_compose_down`, and `homelab_changelog_add` — the write
-   surface of §5.3, gated by `require_reason` and, for the two flagged tools,
-   client-enforced approval (§6.2). SSH-first dispatch, two-level concurrency,
-   dep-ordered scheduling, per-service deploy-lock, image-staleness checker
-   (`homelab_check`).
-3. **`hlctrl-deploy` (shipped)** — the CI deploy-on-push engine, absorbed from
-   the legacy `homelab-deployer` project (§2, §3.3), built as its own image
-   from `docker/deploy/Dockerfile`.
+   ratatui TUI + `hlctrl compose` CLI surface, plus the MCP write path
+   (`homelab_compose`, `homelab_compose_down`, `homelab_changelog_add`), gated
+   by `require_reason` and client-enforced approval (§6.2).
+3. **Node helper (implemented in this workspace).** `hlctrl-priv` with the typed
+   op set, the relay transport, node policy, flock locks, the secrets floor and
+   the compose bind policy; the controller's `priv_client`/`node_policy`; every
+   ctrl-surface node operation (files, secrets, datasets, docker, compose, locks)
+   goes through it; `packaging/` (systemd units, sshd block, Ansible role,
+   `flake.nix` module); a VM integration suite (`integration/`). The VM suites
+   are not run in PR CI. **Unverified:** that the helper is rolled out on the
+   live nodes, and the program paths and docker compose plugin location on them
+   (the VM suite verifies an Ubuntu guest only).
+4. **`hlctrl-deploy`** — archived, not built or released
+   (`archive/hlctrl-deploy/ARCHIVED.md`).
 
 The MCP server and CLI deploy as the **alpha container** (§3) — image built
-by CI to the Gitea registry, pulled by alpha's `compose.yaml`. `hlctrl-deploy`
-ships as a separate CI-job image, invoked per deploy rather than run as a
-standing service.
+by CI to the Gitea registry, pulled by alpha's `compose.yaml`.
 
 ---
 
-## 9. Decisions & rejected alternatives (log)
+## 9. Key decisions
 
 Scoped to `homelab-ctrl`. (Dev-host/transport decisions live in the `devbox` doc.)
 
-| Decision | Chosen | Rejected (why) |
-| --- | --- | --- |
-| Code structure | `hlctrl-core` lib → `hlctrl-compose` engine → `hlctrl-tui` → `hlctrl-cli` binary; separate `hlctrl-mcp` and `hlctrl-deploy` binaries | one binary w/ `hlctrl mcp` subcommand (accidental server start); any binary shelling out to another (`rust→shell→rust`) |
-| Compose engine home | dedicated `hlctrl-compose` crate (absorbed from the legacy `docker-compose-controller`) | in `hlctrl-core` (would bloat the core shared by MCP); separate standalone binary (friction + IPC overhead) |
-| Compose dispatch | SSH-first: `docker compose --progress json -f <remote> <op>` over `SshRunner` | docker contexts + path-equivalence bind mounts (extra container config; reimplements what the deployer already does) |
-| Compose concurrency | two-level semaphores (global + per-node), always acquired global-then-node | single global cap (starves small-node runs); per-node only (no global bound) |
-| Compose dep ordering | forward graph for `up`/`restart`, reverse for `down`, no gating for `pull`/`rm`/`rmi` | no ordering (breaks start order); uniform direction (wrong for teardown) |
-| Approval mechanism | client-enforced, via per-tool `_meta["anthropic/requiresUserInteraction"]` on `homelab_compose_down`, `homelab_secret_set` and `homelab_dataset_destroy` | server-enforced single-use TOTP (would close the reusable-code and offline-mint risks the flag cannot, but costs a per-call operator code; reserved for if an exec-shaped tool is introduced) |
-| Read hardening | none (verbs fixed, no passthrough) | read-only socket proxy (blocks required write verbs) |
-| MCP write surface | `homelab_compose` w/ bounded `operation` enum (`up`/`start`/`stop`/`restart`), `down` split into its own tool | one tool covering all five ops (Claude Code's permission rules match tool names only, so `down` and `restart` could not carry different approval treatments in one tool); per-verb tools for everything (bloat); generic docker/compose passthrough (unsafe) |
-| `require_reason` policy | per-op, config-file-overridable, 4-level precedence (`policy.rs`) | a single hardcoded gate (under-gates `down`, over-gates `restart`) |
-| Changelog coupling | optional `reason` on a write auto-logs it | separate mandatory `changelog_add` step (the cross-machine seam) |
-| Secret resolution | server-resident 1Password service-account token, `op` CLI run as a subprocess | reverse-SSH tunnel to the operator's `secrets-agent` daemon (workstation dependency, protocol handshake, per-item cache) |
-| Node connection | SSH-exec as the shared `deployer` user (no mounts, no contexts) | docker contexts + path-equivalence bind mounts |
-| Host-key policy | accept-new (TOFU) by default, `SSH_STRICT_HOST_CHECKING=true` to harden; trust store path overridable via `SSH_KNOWN_HOSTS_FILE` (§6.6) | strict-by-default (every new node needs an out-of-band pin before first contact); `StrictHostKeyChecking=no` (accepts changed keys — no MITM protection at all) |
-| Deployer integration | `hlctrl-deploy` (producer) / `hlctrl-mcp`+`hlctrl-cli` (consumer) of the in-place file; shared `deployer` user + canonical `<docker_root>/.deployer/locks/<project>.lock` mutex (§3.3) | duplicate deploy paths; competing source-of-truth |
+| Decision | Choice and reason |
+| --- | --- |
+| Code structure | `hlctrl-core` lib → `hlctrl-compose` engine → `hlctrl-tui` → `hlctrl-cli` binary; separate `hlctrl-mcp` binary. A binary never shells out to another, and the server is its own entrypoint so it cannot start by accident from the CLI. |
+| Node access | A root helper serving a closed set of typed ops, reached through a forced-command relay: the boundary is the op set, not a shell, so a mistake lands on a typed refusal. |
+| Transport | Session channels over one pooled SSH master, running the relay; no forwarding of any kind, so the key reaches no other socket on the node. |
+| Node policy | On the node (`/etc/hlctrl/policy.toml`), written by Nix/Ansible; the controller reads a validated copy for early errors and redaction. The helper is authoritative. |
+| Locks | `flock` held by the helper process; released by the kernel on exit, so there is no TTL or reclaim. |
+| Compose engine home | Dedicated `hlctrl-compose` crate over `hlctrl-core`, so the core shared by the MCP stays small. |
+| Compose dispatch | One `compose.run` helper call per target; no docker contexts or bind mounts. |
+| Compose concurrency | Two-level semaphores (global + per-node), always acquired global-then-node. |
+| Compose dep ordering | Forward graph for `up`/`restart`, reverse for `down`, no gating for `pull`/`rm`/`rmi`. |
+| Approval mechanism | Client-enforced, via per-tool `_meta["anthropic/requiresUserInteraction"]` on the ten tools of §6.2. A server-enforced single-use credential is reserved for if an exec-shaped tool is introduced. |
+| Read hardening | Fixed verbs, no passthrough; no docker-socket proxy. |
+| MCP write surface | `homelab_compose` with a bounded `operation` enum, `down` split into its own tool (Claude Code's permission rules match tool names only). |
+| `require_reason` policy | Per-op, config-file-overridable, 4-level precedence (`policy.rs`). |
+| Changelog coupling | An optional `reason` on a write auto-logs it. |
+| Secret resolution | Server-resident 1Password service-account token, `op` CLI run as a subprocess. |
+| Manifest inspect | Runs on the controller (registry client), not the node. |
+| Host-key policy | accept-new (TOFU) by default, `SSH_STRICT_HOST_CHECKING=true` to harden; trust store path overridable via `SSH_KNOWN_HOSTS_FILE` (§6.6). |
 
 ---
 

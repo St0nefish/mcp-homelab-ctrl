@@ -1,0 +1,559 @@
+//! Policy loading (§5.1, §5.4) against a tempdir, with the test's own uid as
+//! the expected owner. The pure validation rules of §5.2 are unit-tested in
+//! `policy::mod`; this file covers the I/O refusals and the end-to-end load.
+
+#![allow(
+    clippy::disallowed_methods,
+    reason = "test fixtures are built with plain paths in a tempdir"
+)]
+
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+
+use hlctrl_priv::fsops::accounts::AccountDb;
+use hlctrl_priv::lock::LockDirs;
+use hlctrl_priv::policy::load::{DirProblem, LoadConfig, LoadError, load, parse_policy};
+use hlctrl_priv::policy::{FORBIDDEN_ROOTS, PolicyError};
+use hlctrl_priv::server::{PolicyLoadError, PolicySource, peer_cred};
+use proptest::prelude::*;
+
+fn own_uid() -> u32 {
+    let (a, _b) = UnixStream::pair().unwrap();
+    peer_cred(&a).unwrap().uid
+}
+
+fn mkdir(path: &Path, mode: u32) {
+    std::fs::DirBuilder::new().mode(mode).create(path).unwrap();
+}
+
+fn chmod(path: &Path, mode: u32) {
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+struct Fx {
+    root: tempfile::TempDir,
+    cfg: LoadConfig,
+}
+
+impl Fx {
+    /// `etc/hlctrl/policy.toml` (0600) under `etc/` (0755), a root at
+    /// `srv/`, lock dirs at `run/{locks,holders}` (0700), passwd/group
+    /// fixtures with uid 1000 and the test's own uid, and
+    /// `protected_hardlinks` reading `1`.
+    fn new() -> Option<Fx> {
+        let uid = own_uid();
+        if uid == 0 {
+            eprintln!("skipping: the test must not run as root");
+            return None;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let t = root.path();
+        mkdir(&t.join("etc"), 0o755);
+        mkdir(&t.join("etc/hlctrl"), 0o755);
+        mkdir(&t.join("srv"), 0o755);
+        mkdir(&t.join("run"), 0o755);
+        mkdir(&t.join("run/locks"), 0o700);
+        mkdir(&t.join("run/holders"), 0o700);
+        std::fs::write(t.join("protected_hardlinks"), b"1\n").unwrap();
+        std::fs::write(
+            t.join("passwd"),
+            format!("root:x:0:0:root:/root:/bin/sh\nme:x:{uid}:{uid}:::\nsvc:x:1000:1000:::\n"),
+        )
+        .unwrap();
+        std::fs::write(t.join("group"), "root:x:0:\n").unwrap();
+        let fx = Fx {
+            cfg: LoadConfig {
+                policy_path: t.join("etc/hlctrl/policy.toml").to_str().unwrap().into(),
+                expected_owner: uid,
+                policy_dirs: vec![
+                    t.join("etc/hlctrl").to_str().unwrap().into(),
+                    t.join("etc").to_str().unwrap().into(),
+                ],
+                protected_hardlinks: Some(t.join("protected_hardlinks").to_str().unwrap().into()),
+                lock_dirs: Some(LockDirs::new(t.join("run/locks"), t.join("run/holders"))),
+                accounts: AccountDb::new(
+                    t.join("passwd").to_str().unwrap().to_string(),
+                    t.join("group").to_str().unwrap().to_string(),
+                ),
+            },
+            root,
+        };
+        fx.write_policy(&fx.good_policy());
+        Some(fx)
+    }
+
+    fn path(&self, rel: &str) -> PathBuf {
+        self.root.path().join(rel)
+    }
+
+    fn good_policy(&self) -> String {
+        format!(
+            "version = 1\npeer_uid = 1000\n\n[roots.srv]\npath = \"{}\"\nprojects = true\n\n[fs]\nallow_paths = [\"{}/**\"]\n",
+            self.path("srv").display(),
+            self.path("srv").display(),
+        )
+    }
+
+    fn write_policy(&self, text: &str) {
+        let p = self.path("etc/hlctrl/policy.toml");
+        std::fs::write(&p, text).unwrap();
+        chmod(&p, 0o600);
+    }
+
+    fn load(&self) -> Result<(), LoadError> {
+        load(&self.cfg).map(drop)
+    }
+}
+
+/// Whether the temp directory is on tmpfs, which the lock check needs.
+fn on_tmpfs(fx: &Fx) -> bool {
+    match fx.cfg.lock_dirs.as_ref().unwrap().check() {
+        Ok(()) => true,
+        Err(e) => {
+            eprintln!("skipping: {e}; set TMPDIR to a tmpfs");
+            false
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The good path
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_valid_layout_loads_with_the_file_digest_and_open_roots() {
+    let Some(fx) = Fx::new() else { return };
+    if !on_tmpfs(&fx) {
+        return;
+    }
+    let loaded = load(&fx.cfg).unwrap();
+    assert_eq!(loaded.policy.peer_uid(), 1000);
+    let expected = format!(
+        "sha256:{}",
+        hlctrl_priv::proto::stream::Sha256Hex::of(fx.good_policy().as_bytes())
+    );
+    assert_eq!(loaded.digest, expected);
+    assert_eq!(loaded.roots.iter().count(), 1);
+    assert_eq!(loaded.peer_policy().peer_uid, 1000);
+    assert_eq!(loaded.peer_policy().digest, expected);
+    // A 0640 policy file is fine: only group/other write bits are refused.
+    chmod(&fx.path("etc/hlctrl/policy.toml"), 0o640);
+    assert!(fx.load().is_ok());
+}
+
+#[test]
+fn production_config_points_at_the_system_paths() {
+    let p = LoadConfig::production();
+    assert_eq!(p.policy_path, "/etc/hlctrl/policy.toml");
+    assert_eq!(p.expected_owner, 0);
+    assert_eq!(p.policy_dirs, ["/etc/hlctrl", "/etc"]);
+    assert_eq!(
+        p.protected_hardlinks.as_deref(),
+        Some("/proc/sys/fs/protected_hardlinks")
+    );
+    assert_eq!(p.lock_dirs, Some(LockDirs::system()));
+}
+
+// ---------------------------------------------------------------------------
+// §5.4 refusals
+// ---------------------------------------------------------------------------
+
+#[test]
+fn policy_file_must_be_a_regular_owned_unwritable_file() {
+    let Some(fx) = Fx::new() else { return };
+    let p = fx.path("etc/hlctrl/policy.toml");
+
+    chmod(&p, 0o620);
+    assert!(matches!(
+        fx.load(),
+        Err(LoadError::PolicyMode { mode: 0o620, .. })
+    ));
+    chmod(&p, 0o602);
+    assert!(matches!(
+        fx.load(),
+        Err(LoadError::PolicyMode { mode: 0o602, .. })
+    ));
+    chmod(&p, 0o600);
+
+    std::fs::remove_file(&p).unwrap();
+    assert!(matches!(fx.load(), Err(LoadError::PolicyFile { .. })));
+    std::fs::write(fx.path("real.toml"), fx.good_policy()).unwrap();
+    std::os::unix::fs::symlink(fx.path("real.toml"), &p).unwrap();
+    let e = fx.load().unwrap_err();
+    assert!(
+        matches!(
+            e,
+            LoadError::PolicyFile {
+                source: hlctrl_priv::fsops::FsOpError::Symlink,
+                ..
+            }
+        ),
+        "{e}"
+    );
+    std::fs::remove_file(&p).unwrap();
+    mkdir(&p, 0o700);
+    assert!(matches!(fx.load(), Err(LoadError::PolicyFile { .. })));
+    std::fs::remove_dir(&p).unwrap();
+
+    let big = format!("{}# {}\n", fx.good_policy(), "x".repeat(1024 * 1024));
+    fx.write_policy(&big);
+    let e = fx.load().unwrap_err();
+    assert!(
+        matches!(
+            e,
+            LoadError::PolicyFile {
+                source: hlctrl_priv::fsops::FsOpError::TooLarge { .. },
+                ..
+            }
+        ),
+        "{e}"
+    );
+}
+
+#[test]
+fn policy_directories_must_be_owned_and_unwritable_and_not_symlinks() {
+    let Some(fx) = Fx::new() else { return };
+    chmod(&fx.path("etc"), 0o775);
+    let e = fx.load().unwrap_err();
+    assert!(
+        matches!(
+            e,
+            LoadError::PolicyDir {
+                reason: DirProblem::Writable { mode: 0o775 },
+                ..
+            }
+        ),
+        "{e}"
+    );
+    chmod(&fx.path("etc"), 0o755);
+
+    let mut cfg = fx.cfg.clone();
+    cfg.expected_owner = own_uid() + 1;
+    // The file is checked first, so the owner mismatch lands there.
+    assert!(matches!(load(&cfg), Err(LoadError::PolicyOwner { .. })));
+
+    // A symlinked directory in the list is refused even when its target is fine.
+    std::os::unix::fs::symlink(fx.path("etc"), fx.path("etc-link")).unwrap();
+    let mut cfg = fx.cfg.clone();
+    cfg.policy_dirs
+        .push(fx.path("etc-link").to_str().unwrap().into());
+    let e = load(&cfg).unwrap_err();
+    assert!(
+        matches!(
+            e,
+            LoadError::PolicyDir {
+                reason: DirProblem::Symlink,
+                ..
+            }
+        ),
+        "{e}"
+    );
+
+    let mut cfg = fx.cfg.clone();
+    cfg.policy_dirs
+        .push(fx.path("nope").to_str().unwrap().into());
+    let e = load(&cfg).unwrap_err();
+    assert!(
+        matches!(
+            e,
+            LoadError::PolicyDir {
+                reason: DirProblem::Missing,
+                ..
+            }
+        ),
+        "{e}"
+    );
+}
+
+#[test]
+fn protected_hardlinks_must_read_one() {
+    let Some(fx) = Fx::new() else { return };
+    for bad in ["0\n", "1 \n", "\n", "11\n"] {
+        std::fs::write(fx.path("protected_hardlinks"), bad).unwrap();
+        let e = fx.load().unwrap_err();
+        assert!(
+            matches!(e, LoadError::ProtectedHardlinks { .. }),
+            "{bad:?}: {e}"
+        );
+    }
+    // The value is one line ending, not trimmed: `1` without a newline is 1.
+    std::fs::write(fx.path("protected_hardlinks"), "1").unwrap();
+    assert!(!matches!(
+        fx.load(),
+        Err(LoadError::ProtectedHardlinks { .. })
+    ));
+    std::fs::remove_file(fx.path("protected_hardlinks")).unwrap();
+    assert!(matches!(
+        fx.load(),
+        Err(LoadError::ProtectedHardlinksRead { .. })
+    ));
+}
+
+#[test]
+fn runtime_directories_must_be_0700_owned_and_on_tmpfs() {
+    let Some(fx) = Fx::new() else { return };
+    chmod(&fx.path("run/holders"), 0o750);
+    let e = fx.load().unwrap_err();
+    assert!(
+        matches!(
+            e,
+            LoadError::RuntimeDir {
+                reason: DirProblem::NotMode0700 { mode: 0o750 },
+                ..
+            }
+        ),
+        "{e}"
+    );
+    chmod(&fx.path("run/holders"), 0o700);
+    std::fs::remove_dir(fx.path("run/locks")).unwrap();
+    let e = fx.load().unwrap_err();
+    assert!(
+        matches!(
+            e,
+            LoadError::RuntimeDir {
+                reason: DirProblem::Missing,
+                ..
+            }
+        ),
+        "{e}"
+    );
+    mkdir(&fx.path("run/real-locks"), 0o700);
+    std::os::unix::fs::symlink(fx.path("run/real-locks"), fx.path("run/locks")).unwrap();
+    let e = fx.load().unwrap_err();
+    assert!(
+        matches!(
+            e,
+            LoadError::RuntimeDir {
+                reason: DirProblem::Symlink,
+                ..
+            }
+        ),
+        "{e}"
+    );
+
+    // Skipping the check entirely is explicit.
+    let mut cfg = fx.cfg.clone();
+    cfg.lock_dirs = None;
+    assert!(load(&cfg).is_ok());
+}
+
+#[test]
+fn the_policy_text_is_validated_after_the_filesystem_checks() {
+    let Some(fx) = Fx::new() else { return };
+    if !on_tmpfs(&fx) {
+        return;
+    }
+    fx.write_policy("version = 1\npeer_uid = 1000\nextra = 1\n");
+    assert!(matches!(fx.load(), Err(LoadError::Toml { .. })));
+    fx.write_policy("version = 1\npeer_uid = [\n");
+    assert!(matches!(fx.load(), Err(LoadError::Toml { .. })));
+    fx.write_policy(
+        b"version = 1\npeer_uid = 1000 # \xff\n"
+            .escape_ascii()
+            .to_string()
+            .as_str(),
+    );
+    // (escape_ascii made it valid UTF-8; write the raw bytes instead)
+    std::fs::write(
+        fx.path("etc/hlctrl/policy.toml"),
+        b"version = 1\npeer_uid = 1000 # \xff\n",
+    )
+    .unwrap();
+    assert!(matches!(fx.load(), Err(LoadError::Toml { .. })));
+
+    fx.write_policy("version = 2\npeer_uid = 1000\n");
+    assert!(matches!(
+        fx.load(),
+        Err(LoadError::Policy {
+            source: PolicyError::Version { found: 2 }
+        })
+    ));
+    fx.write_policy("version = 1\npeer_uid = 0\n");
+    assert!(matches!(
+        fx.load(),
+        Err(LoadError::Policy {
+            source: PolicyError::PeerUidZero
+        })
+    ));
+    fx.write_policy("version = 1\npeer_uid = 4242\n");
+    assert!(matches!(
+        fx.load(),
+        Err(LoadError::PeerUidUnknown { uid: 4242 })
+    ));
+    fx.write_policy(&format!("version = 1\npeer_uid = {}\n", own_uid()));
+    assert!(
+        fx.load().is_ok(),
+        "an existing peer_uid with no roots loads"
+    );
+
+    fx.write_policy("version = 1\npeer_uid = 1000\n[roots.etc]\npath = \"/etc/hlctrl\"\n");
+    assert!(matches!(
+        fx.load(),
+        Err(LoadError::Policy {
+            source: PolicyError::RootForbidden { .. }
+        })
+    ));
+}
+
+#[test]
+fn every_root_must_open_as_a_directory_without_symlinks() {
+    let Some(fx) = Fx::new() else { return };
+    if !on_tmpfs(&fx) {
+        return;
+    }
+    let policy = |path: &Path| {
+        format!(
+            "version = 1\npeer_uid = 1000\n[roots.r]\npath = \"{}\"\n",
+            path.display()
+        )
+    };
+    fx.write_policy(&policy(&fx.path("missing")));
+    let e = fx.load().unwrap_err();
+    assert!(
+        matches!(
+            e,
+            LoadError::Root {
+                source: hlctrl_priv::fsops::FsOpError::NotFound { .. },
+                ..
+            }
+        ),
+        "{e}"
+    );
+
+    std::os::unix::fs::symlink(fx.path("srv"), fx.path("srv-link")).unwrap();
+    fx.write_policy(&policy(&fx.path("srv-link")));
+    let e = fx.load().unwrap_err();
+    assert!(
+        matches!(
+            e,
+            LoadError::Root {
+                source: hlctrl_priv::fsops::FsOpError::Symlink,
+                ..
+            }
+        ),
+        "{e}"
+    );
+    fx.write_policy(&policy(&fx.path("srv-link/sub")));
+    let e = fx.load().unwrap_err();
+    assert!(
+        matches!(
+            e,
+            LoadError::Root {
+                source: hlctrl_priv::fsops::FsOpError::Symlink,
+                ..
+            }
+        ),
+        "{e}"
+    );
+
+    std::fs::write(fx.path("file"), b"").unwrap();
+    fx.write_policy(&policy(&fx.path("file")));
+    let e = fx.load().unwrap_err();
+    assert!(matches!(e, LoadError::Root { .. }), "{e}");
+}
+
+#[test]
+fn a_failed_load_refuses_every_connection_with_its_cause() {
+    let Some(fx) = Fx::new() else { return };
+    fx.write_policy("version = 7\npeer_uid = 1000\n");
+    let e = fx.load().unwrap_err();
+    let src = hlctrl_priv::policy::load::FailedPolicySource(e.clone());
+    match src.load() {
+        Err(PolicyLoadError::Invalid(inner)) => assert_eq!(inner.to_string(), e.to_string()),
+        _ => panic!("expected PolicyLoadError::Invalid"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pure parsing, property-checked
+// ---------------------------------------------------------------------------
+
+fn component() -> impl Strategy<Value = String> {
+    "[a-z][a-z0-9_.-]{0,12}"
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(200))]
+
+    /// No path at, under or above a forbidden root is accepted as a root,
+    /// whatever follows it.
+    #[test]
+    fn forbidden_roots_are_refused_at_any_depth(
+        base in prop::sample::select(FORBIDDEN_ROOTS),
+        tail in prop::collection::vec(component(), 0..3),
+    ) {
+        let mut path = base.to_string();
+        for c in &tail {
+            path.push('/');
+            path.push_str(c);
+        }
+        let toml = format!("version = 1\npeer_uid = 1000\n[roots.r]\npath = \"{path}\"\n");
+        prop_assert!(matches!(
+            parse_policy(&toml),
+            Err(LoadError::Policy { source: PolicyError::RootForbidden { .. } })
+        ), "{path}");
+        let toml = "version = 1\npeer_uid = 1000\n[roots.r]\npath = \"/\"\n";
+        prop_assert!(matches!(
+            parse_policy(toml),
+            Err(LoadError::Policy { source: PolicyError::RootForbidden { .. } })
+        ), "/ is refused");
+    }
+
+    /// Two roots where one contains the other are refused, in either order.
+    #[test]
+    fn overlapping_roots_are_refused(
+        a in component(),
+        b in component(),
+    ) {
+        let toml = format!(
+            "version = 1\npeer_uid = 1000\n[roots.x]\npath = \"/srv/{a}\"\n[roots.y]\npath = \"/srv/{a}/{b}\"\n"
+        );
+        prop_assert!(matches!(
+            parse_policy(&toml),
+            Err(LoadError::Policy { source: PolicyError::RootsOverlap { .. } })
+        ), "{toml}");
+        let toml = format!(
+            "version = 1\npeer_uid = 1000\n[roots.x]\npath = \"/srv/{a}\"\n[roots.y]\npath = \"/srv/{a}\"\n"
+        );
+        prop_assert!(matches!(
+            parse_policy(&toml),
+            Err(LoadError::Policy { source: PolicyError::RootsOverlap { .. } })
+        ), "{toml}");
+        // Siblings are fine.
+        let toml = format!(
+            "version = 1\npeer_uid = 1000\n[roots.x]\npath = \"/srv/{a}\"\n[roots.y]\npath = \"/srv/{a}-sibling\"\n"
+        );
+        prop_assert!(parse_policy(&toml).is_ok(), "{toml}");
+    }
+
+    /// An allow rule outside every root is refused; one under a root is not.
+    #[test]
+    fn allow_paths_must_lie_under_a_root(
+        a in component(),
+        b in component(),
+    ) {
+        let toml = format!(
+            "version = 1\npeer_uid = 1000\n[roots.x]\npath = \"/srv/{a}\"\n[fs]\nallow_paths = [\"/srv/{a}/{b}/**\"]\n"
+        );
+        prop_assert!(parse_policy(&toml).is_ok(), "{toml}");
+        let toml = format!(
+            "version = 1\npeer_uid = 1000\n[roots.x]\npath = \"/srv/{a}\"\n[fs]\nallow_paths = [\"/opt/{b}/**\"]\n"
+        );
+        prop_assert!(matches!(
+            parse_policy(&toml),
+            Err(LoadError::Policy { source: PolicyError::AllowPathOutsideRoots { .. } })
+        ), "{toml}");
+    }
+
+    /// Unknown keys anywhere are a parse error, never ignored.
+    #[test]
+    fn unknown_fields_are_refused(key in "[a-z_]{1,10}") {
+        prop_assume!(!["version", "peer_uid", "exec_into_privileged", "roots", "fs", "bind"].contains(&key.as_str()));
+        let toml = format!("version = 1\npeer_uid = 1000\n{key} = 1\n");
+        prop_assert!(matches!(parse_policy(&toml), Err(LoadError::Toml { .. })), "{toml}");
+        prop_assume!(!["path", "projects"].contains(&key.as_str()));
+        let toml = format!("version = 1\npeer_uid = 1000\n[roots.r]\npath = \"/srv/x\"\n{key} = 1\n");
+        prop_assert!(matches!(parse_policy(&toml), Err(LoadError::Toml { .. })), "{toml}");
+    }
+}

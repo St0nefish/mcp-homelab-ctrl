@@ -1,0 +1,9 @@
+version = 1
+peer_uid = 990
+
+[roots.srv]
+path = "/srv"
+projects = true
+
+[fs]
+allow_paths = ["/srv/**"]

@@ -465,6 +465,7 @@ pub fn changelog_show(cfg: &Config, slug_or_substr: &str) -> Result<String> {
 
     if !changes_dir.is_dir() {
         return Err(HlError::NotFound {
+            data: Default::default(),
             message: format!("changes/ directory not found at {:?}", changes_dir),
         });
     }
@@ -507,6 +508,7 @@ pub fn changelog_show(cfg: &Config, slug_or_substr: &str) -> Result<String> {
 
     match matches.len() {
         0 => Err(HlError::NotFound {
+            data: Default::default(),
             message: format!("no entry matching '{slug_or_substr}' in changes/"),
         }),
         1 => Ok(std::fs::read_to_string(&matches[0])?),

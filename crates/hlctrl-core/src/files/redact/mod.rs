@@ -1,4 +1,4 @@
-//! Redacted files: the compiled form of a node's `fs_rules.redact` rules.
+//! Redacted files: the compiled form of a node's `fs.redact` rules in the node policy.
 //!
 //! A file matching a redact rule is served with secret values masked instead
 //! of being refused. This module holds the *configuration* side —
@@ -211,6 +211,7 @@ pub fn analyze(path_for_ext: &str, content: &str, spec: &RedactSpec) -> Result<A
     {
         // Line and column only: serde_json's messages can quote input.
         return Err(HlError::Denied {
+            data: Default::default(),
             message: format!(
                 "redacted file does not parse as JSON (line {}, column {})",
                 e.line(),
@@ -227,6 +228,7 @@ pub fn analyze(path_for_ext: &str, content: &str, spec: &RedactSpec) -> Result<A
     for n in &scanned {
         if !seen.insert(n.path.as_slice()) {
             return Err(HlError::Denied {
+                data: Default::default(),
                 message: format!(
                     "redacted file has a duplicate key at {}",
                     format_path(&n.path)

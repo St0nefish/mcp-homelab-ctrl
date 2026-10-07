@@ -1,8 +1,21 @@
 # Workspace VM Integration Test Harness
 
 This directory is the **canonical home** for the shared KVM-based integration
-test infrastructure used by the `hlctrl-deploy`, `hlctrl-mcp`, `hlctrl-compose`,
-`hlctrl-core` and `hlctrl-cli` integration suites.
+test infrastructure used by the `hlctrl-core` (which holds the node-helper
+suite), `hlctrl-mcp`, `hlctrl-compose` and `hlctrl-cli` integration suites.
+
+Every controller operation on a node goes through the node helper,
+`hlctrl-priv` (`docs/decisions/node-privileged-helper.md`), so a booted guest is
+first **provisioned** with it: `scripts/provision-helper.sh` installs the static
+helper, the units and sshd block from `packaging/`, the suite policy
+(`helper/policy.toml`) and the fixtures its tests name (`helper/guest-setup.sh`).
+The suites then reach the guest two ways:
+
+- **as `hlctrl`** (the helper's peer), through SSH session channels whose forced
+  command is the relay to the helper socket, exactly as the controller does: every
+  operation under test;
+- **as the login user** (`deployer`, passwordless sudo): seeding fixtures and
+  checking the guest after an operation, never the path under test.
 
 The VM is a 2-disk Ubuntu 24.04 guest with Docker, ZFS, and btrfs:
 
@@ -18,8 +31,10 @@ All test suites use the same four env vars to reach the VM:
 |----------|-------------|
 | `VM_GUEST_ADDR` | Hostname or IP of the guest (the guest's LAN hostname in CI; the QEMU host addr with a port-forward locally) |
 | `VM_GUEST_PORT` | SSH port (`22` in CI; the `VM_QEMU_FWD_PORT` port-forward locally) |
-| `VM_GUEST_USER` | SSH login user inside the VM (`deployer`) |
-| `VM_GUEST_SSH_KEY` | Path to the private SSH key authorised in the VM |
+| `VM_GUEST_USER` | SSH login user inside the VM (`deployer`), for setup and checks |
+| `VM_GUEST_SSH_KEY` | Path to the private SSH key authorised in the VM (for both `deployer` and `hlctrl`) |
+
+`VM_HELPER_USER` (default `hlctrl`) names the helper's account.
 
 ---
 
@@ -27,8 +42,8 @@ All test suites use the same four env vars to reach the VM:
 
 ```text
 integration/
-  vm-test.sh              Lifecycle driver (boot / wait-ssh / test-local / stop / clean)
-  vm-local-test.sh        Local dev convenience wrapper (keys + boot + cargo test + cleanup)
+  vm-test.sh              Lifecycle driver (boot / wait-ssh / provision-helper / test-local / stop / clean)
+  vm-local-test.sh        Local dev convenience wrapper (keys + boot + provision + cargo test + cleanup)
   vm-build-base.sh        One-time base image build (runs packer remotely)
   vm.conf                 Default configuration (committed)
   vm.conf.local.example   Template for your local overrides (copy to vm.conf.local)
@@ -44,15 +59,31 @@ integration/
       meta-data
       user-data
     scripts/
-      provision.sh        Installs Docker + ZFS + btrfs + deployer user + pre-pulled images
+      provision.sh        Installs Docker + ZFS + btrfs + NFS server + deployer user + pre-pulled images
       cleanup.sh          Minimises image size (apt cache, logs, Docker credentials)
   cloud-init/             Per-run cloud-init (generates testpool, btrfs, SSH keys)
     user-data.yaml.j2     Template (variables: {{ ssh_public_key }}, {{ extra_ssh_key }})
     meta-data.yaml        Static meta-data reference (vm-test.sh generates the real one)
+  helper/
+    policy.toml           The node policy the suites run under (/etc/hlctrl/policy.toml)
+    guest-setup.sh        Runs as root in the guest: helper, units, sshd block, policy, fixtures
   scripts/
+    provision-helper.sh   Copies the helper and helper/ into the guest and runs guest-setup.sh
     version.sh            Computes next/latest image version from VERSION + VM_IMAGE_DIR
     check-deps.sh         Validates host prerequisites (run on the KVM host)
 ```
+
+### The provisioned guest
+
+| What | Where |
+|------|-------|
+| Helper binary | `/usr/local/libexec/hlctrl-priv` (static musl build; `HLCTRL_PRIV_BIN`, or built by the script) |
+| Units, tmpfiles, sshd `Match User hlctrl` block | installed unchanged from `packaging/systemd/` and `packaging/sshd/` (socket `/run/hlctrl-priv.sock`; `ForceCommand /usr/local/libexec/hlctrl-priv relay`) |
+| `hlctrl` account | uid/gid 970 (`peer_uid` in the policy), shell `/bin/sh`, the test key with `restrict,from="<this host's address as the guest sees it>/32"` |
+| Policy roots | `apps` (`testpool/hl/apps`, projects `web`, `db`, `etcbind`, `secbind`), `files` (`testpool/hl/files`), `bt` (btrfs `/testbtrfs/hl`), `local` (`/srv/hlctrl-itest`, on the root filesystem, holding a hardlink to `/etc/shadow`), `itest` (`/srv/hlctrl-compose-itest`, the projects root of the compose, cli and mcp suites) |
+| `hlpeer` | a second local user in group `hlctrl`, for the wrong-peer-uid case |
+| `fs.protected_hardlinks` | `1` |
+| NFS server | from the base image; `guest-setup.sh` installs it when an older image lacks it |
 
 ---
 
@@ -170,7 +201,20 @@ Polls `VM_GUEST_ADDR:VM_GUEST_PORT` with the private key until
 `/run/cloud-init-complete` appears (written by the `runcmd` in `user-data.yaml.j2`
 after ZFS pool and btrfs mount are ready).
 
-### Step 4 — Run the deploy integration tests
+### Step 4 — Provision the node helper
+
+```bash
+export VM_SSH_PRIVATE_KEY="/tmp/vm-test-key"
+# optional: a prebuilt static helper; otherwise the script runs
+# cargo build --release -p hlctrl-priv --target x86_64-unknown-linux-musl
+export HLCTRL_PRIV_BIN=target/x86_64-unknown-linux-musl/release/hlctrl-priv
+./integration/vm-test.sh --provision-helper
+```
+
+It is safe to run again on the same guest (a changed policy or socket unit is
+applied; the socket is restarted).
+
+### Step 4b — Run the suites
 
 ```bash
 export VM_GUEST_ADDR="<kvm-host>"   # already set via vm.conf / env
@@ -178,23 +222,21 @@ export VM_GUEST_PORT="2222"          # already set via vm.conf / env
 export VM_GUEST_USER="deployer"
 export VM_GUEST_SSH_KEY="/tmp/vm-test-key"
 
-cargo test -p hlctrl-deploy --test integration -- --ignored --test-threads=1 --nocapture
+./integration/vm-test.sh --test-local          # core, mcp, compose, cli; VM_TEST_FILTER filters names
+# or one suite, or one module:
+cargo test -p hlctrl-core --test integration helper_ -- --ignored --test-threads=1 --nocapture
+HLCTRL_BIN=target/debug/hlctrl cargo test -p hlctrl-cli --test integration -- --ignored --test-threads=1
 ```
 
-Run a specific module or test:
-
-```bash
-cargo test -p hlctrl-deploy --test integration -- --ignored --test-threads=1 zfs
-cargo test -p hlctrl-deploy --test integration -- --ignored --test-threads=1 deployment::test_lifecycle_zfs
-```
-
-### Step 4b — Run the MCP integration tests
-
-The same four env vars are sufficient:
-
-```bash
-cargo test -p hlctrl-mcp --test integration -- --ignored --test-threads=1 --nocapture
-```
+The helper suite (`crates/hlctrl-core/tests/integration/helper_happy.rs`,
+`helper_adversarial.rs`) covers §14.4 of the helper spec: file ownership, secrets,
+compose up/down, ZFS create/snapshot/rollback/destroy, NFS share/unshare under the
+unit's `RestrictAddressFamilies=AF_UNIX`, btrfs snapshots, lock contention, and the
+adversarial cases (escapes, a hardlink to `/etc/shadow`, setuid, chown outside
+policy, secrets, forbidden compose binds, the policy file, oversized payloads,
+version skew, a wrong peer uid, and what the `hlctrl` key cannot do over SSH). Each
+refusal is checked against the guest afterwards. `hlctrl privileges --check` is in
+the cli suite (`crates/hlctrl-cli/tests/integration/privileges.rs`).
 
 ### Step 5 — Tear down
 
@@ -213,22 +255,23 @@ created.
 `vm-local-test.sh` wraps all of the above:
 
 ```bash
-# Run all deploy tests (generates keys, boots VM, runs cargo test, tears down):
+# Every suite (generates keys, boots, provisions the helper, runs cargo test, tears down):
 ./integration/vm-local-test.sh
 
-# Run a specific module:
-./integration/vm-local-test.sh zfs
+# Only tests whose name matches a filter, in every suite:
+./integration/vm-local-test.sh helper_
 
-# Boot and get a shell instead of running tests:
+# Boot and provision, then keep the VM up for a shell:
 ./integration/vm-local-test.sh --shell
 
-# Keep the VM running after tests (for debugging):
+# Keep the VM running after the tests (for debugging):
 ./integration/vm-local-test.sh --no-cleanup
 ```
 
 Prerequisites: `vm.conf.local` must exist with at minimum `VM_HOST_ADDR`,
 `VM_HOST_USER`, `VM_IMAGE_DIR`, `VM_RUN_DIR`, and appropriate `VM_GUEST_ADDR` /
-`VM_QEMU_FWD_PORT` / `VM_GUEST_PORT`. See `vm.conf.local.example`.
+`VM_QEMU_FWD_PORT` / `VM_GUEST_PORT`. See `vm.conf.local.example`. The local Rust
+toolchain needs the `x86_64-unknown-linux-musl` target (the helper is built static).
 
 ---
 
@@ -268,7 +311,7 @@ never runs QEMU itself.
 |----------|--------------------------------|
 | `ci.yaml` (pull requests) | Compile-checks the integration targets only (`cargo test --workspace --all-targets --no-run`). Never boots a VM; the `#[ignore]`d tests do not run. |
 | `dev.yaml` (push to `master`) | Rebuilds the `ci-test` image when `integration/ci-test-image/` changes, and the VM base image when `integration/packer/` changes. Runs no tests. |
-| `release.yaml` (`integration-tests` job) | Boots the VM and runs all five suites. Runs only when a release is published, at the tagged commit; never on a push to `master` or on a PR. `publish` needs it to pass. |
+| `release.yaml` (`integration-tests` job) | Boots the VM, provisions the helper and runs the four suites. Runs only when a release is published, at the tagged commit; never on a push to `master` or on a PR. `publish` and `publish-priv-binary` need it, so a failing suite moves no image tag, publishes no crate or helper binary and deploys nothing. |
 
 ```text
 ubuntu-latest runner  --SSH-->  charlie (KVM host, user: deployer)
@@ -276,7 +319,7 @@ ubuntu-latest runner  --SSH-->  charlie (KVM host, user: deployer)
                                          (QEMU: NIC1 user-mode + NIC2 tap on br-ci0)
 guest gets a DHCP lease on the LAN; pfSense Unbound registers
   hlctrl-testvm-ci-<run_id>.local.example.org
-runner runs: vm-test.sh --wait-ssh, --compose-up, --compose-test
+runner runs: vm-test.sh --wait-ssh, --provision-helper, --compose-up, --compose-test
   ci-test container --SSH:22--> hlctrl-testvm-ci-<run_id>.local.example.org
 ```
 
@@ -295,8 +338,6 @@ Job-level environment:
 | `VM_NAMESPACE` | `ci-<run_id>` |
 | `VM_GUEST_ADDR` | `hlctrl-testvm-ci-<run_id>.local.example.org` (`VM_HOSTNAME` + `-` + `VM_NAMESPACE`) |
 | `VM_GUEST_PORT` | `22` (no port-forward, `VM_QEMU_FWD_PORT` unset) |
-| `GITEA_URL` / `GITEA_OWNER` / `GITEA_REPO` | `git.example.org` / repository owner / `homelab-ctrl` |
-| `GITEA_TOKEN` | `secrets.GIT_PUSH_TOKEN` |
 
 Secrets and variables the job reads:
 
@@ -304,41 +345,24 @@ Secrets and variables the job reads:
 |------|------|---------|
 | `VM_HOST_SSH_KEY` | secret | Private key for `deployer@charlie`; the job fails if unset |
 | `PACKAGE_REGISTRY_TOKEN` | secret | Registry login to pull the `ci-test` image |
-| `GIT_PUSH_TOKEN` | secret | Becomes `GITEA_TOKEN` |
 | `VM_HOST_ADDR`, `VM_HOST_USER`, `VM_IMAGE_DIR`, `VM_RUN_DIR`, `VM_EXTRA_SSH_KEY`, `VM_DEBUG` | variables | See above |
 
 Steps, in order:
 
-1. Check out the tagged commit; build the app binaries and the five stripped
-   integration test binaries (`integration-deploy`, `-mcp`, `-compose`,
-   `-core`, `-cli`).
+1. Check out the tagged commit; build the app binaries, the static
+   `hlctrl-priv` (`x86_64-unknown-linux-musl`) and the four stripped
+   integration test binaries (`integration-core`, `-mcp`, `-compose`, `-cli`).
 2. Set up SSH to the KVM host; clean up any leftover compose project and VM
    for the namespace (`--compose-down`, `--stop`).
 3. Generate an ephemeral ed25519 key; `vm-test.sh --boot` (3 min timeout).
 4. `vm-test.sh --wait-ssh` while pulling
    `github.com/St0nefish/mcp-homelab-ctrl/ci-test:latest` (3 min timeout).
-5. Resolve `DEPLOY_PREV_SHA` (below).
+5. `vm-test.sh --provision-helper` with the helper built in step 1.
 6. `vm-test.sh --compose-up` (copies the workspace into the namespaced
    `ci-workspace-<namespace>` volume), then `--compose-test` (70 min timeout):
-   deploy, mcp, compose, core, cli run in that order inside the `ci-test`
-   container; all five run even if an earlier one fails, and the step fails if
-   any did.
+   core, mcp, compose, cli run in that order inside the `ci-test` container;
+   all four run even if an earlier one fails, and the step fails if any did.
 7. Always: `--compose-down`, then `--stop`.
-
-### `DEPLOY_PREV_SHA`
-
-The `check` job takes the highest stable `v*` tag below the release tag as the
-previous release and resolves it to a commit. The `Resolve DEPLOY_PREV_SHA`
-step exports that commit (validated as 40-char lowercase hex) to the job
-environment; for the first release there is no previous tag and it is left
-unset. `hlctrl-deploy`'s `for_ci` reads it (falling back to `HEAD~1` when
-unset, and rejecting a malformed value).
-
-`docker-compose.vm-test.yml` does not forward `DEPLOY_PREV_SHA` (nor
-`GITEA_*` or `VM_DEBUG`) into the `ci-test` container: the container's
-environment is exactly the list in that file. So inside the suites the
-exported value is not seen; the lifecycle tests that need it set
-`DEPLOY_PREV_SHA` themselves on the `hlctrl-deploy` subprocess they spawn.
 
 ### Requirements
 
@@ -354,11 +378,14 @@ exported value is not seen; the lifecycle tests that need it set
 
 - `crates/hlctrl-test-harness` — the shared Rust harness (`vm`, `ssh`,
   `compose` modules) that every integration suite depends on to reach the VM.
-- `crates/hlctrl-cli/tests/integration/` — the CLI binary smoke suite; it uses
-  the shared harness and runs as the fifth suite against this VM.
-- `crates/hlctrl-deploy/tests/integration/cloud-init/` — a copy of the
-  per-run cloud-init files, which differs from `integration/cloud-init/`;
-  the VM boot uses `integration/cloud-init/`.
+- `crates/hlctrl-test-harness` `helper` module — the helper client as `hlctrl`,
+  raw connections through the relay, and root-side guest checks.
+- `crates/hlctrl-core/tests/integration/` — `helper_*` (the node-helper suite)
+  and `connect_errors`.
+- `crates/hlctrl-mcp/tests/integration/`, `crates/hlctrl-compose/tests/integration/`
+  — the MCP and compose-engine suites, with projects under the `itest` root.
+- `crates/hlctrl-cli/tests/integration/` — the CLI binary smoke suite and
+  `privileges --check`.
 
 ---
 

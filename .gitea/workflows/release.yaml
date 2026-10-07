@@ -11,11 +11,17 @@ name: Release
 #                    v* tag.
 #                    Fmt, clippy and unit tests are not re-run here: ci.yaml gated the
 #                    commit's PR and dev.yaml's verify job re-ran them on master.
-#   integration-tests  the VM-backed suite at the tagged commit.
-#   resolve-images   finds both images' :sha-<commit> digests (waits for a dev build still
+#   integration-tests  the VM-backed suites at the tagged commit: the node helper is
+#                    installed in a fresh guest and the core (helper), mcp, compose and
+#                    cli suites run against it. publish and publish-priv-binary wait for
+#                    it, so a failing suite moves no tag, publishes no crate or helper
+#                    binary and deploys nothing.
+#   resolve-images   finds the image's :sha-<commit> digest (waits for a dev build still
 #                    running, then fails closed).
-#   publish          re-checks the highest-tag guard, adds :latest and :vX.Y.Z to both
-#                    resolved digests and reads them back, then publishes the crates.
+#   publish          after integration-tests passes, re-checks the highest-tag guard, adds :latest and :vX.Y.Z to the
+#                    resolved digest and reads it back, then publishes the crates.
+#   publish-priv-binary  after integration-tests passes, rebuilds the static hlctrl-priv at the tagged commit and uploads it
+#                    with its .sha256 to the Gitea generic package registry.
 #   release-notes    fills an empty release body with the commit subjects since the
 #                    previous stable release; a body the owner wrote is left alone.
 #   deploy           pokes Watchtower asynchronously to pull hlctrl-mcp:latest, then polls
@@ -57,7 +63,6 @@ env:
   RELEASE_SENDERS: "stonefish ci-bot"
   REGISTRY: git.example.org
   MCP_IMAGE: git.example.org/stonefish/hlctrl-mcp
-  DEPLOY_IMAGE: git.example.org/stonefish/hlctrl-deploy
 
 jobs:
   # ─────────────────────────────────────────────────────────────────────────────
@@ -216,10 +221,11 @@ jobs:
           echo "Releasing ${TAG} at ${commit} (previous stable release: ${prev_tag:-none})."
 
   # ─────────────────────────────────────────────────────────────────────────────
-  # integration-tests — SSH to charlie, boot VM on br-ci0, run the suites
-  #         (deploy, mcp, compose, core, cli) via vm-test.sh + docker-compose,
-  #         teardown. Runs at the tagged commit; uses the ci-test:latest and VM
-  #         base images dev.yaml maintains.
+  # integration-tests — SSH to charlie, boot VM on br-ci0, install the static
+  #         hlctrl-priv built here (vm-test.sh --provision-helper), run the suites
+  #         (core with the helper suite, mcp, compose, cli) via vm-test.sh +
+  #         docker-compose, teardown. Runs at the tagged commit; uses the
+  #         ci-test:latest and VM base images dev.yaml maintains.
   # ─────────────────────────────────────────────────────────────────────────────
   integration-tests:
     runs-on: heavy
@@ -243,12 +249,6 @@ jobs:
       # the registered name; keep this in sync with VM_NAMESPACE above.
       VM_GUEST_ADDR: hlctrl-testvm-ci-${{ github.run_id }}.local.example.org
       VM_GUEST_PORT: "22"
-      # Gitea credentials forwarded to the test container so the git-rollback
-      # integration test can exercise the full rollback path.
-      GITEA_URL: git.example.org
-      GITEA_OWNER: ${{ github.repository_owner }}
-      GITEA_REPO: homelab-ctrl
-      GITEA_TOKEN: ${{ secrets.GIT_PUSH_TOKEN }}
     steps:
       - name: Checkout the tagged commit
         uses: actions/checkout@v4
@@ -264,6 +264,8 @@ jobs:
         uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master, 2026-09-29
         with:
           toolchain: ${{ steps.rust.outputs.version }}
+          # The helper installed in the guest is the static musl build.
+          targets: x86_64-unknown-linux-musl
 
       - name: Cache cargo registry and build
         uses: actions/cache@v4
@@ -277,36 +279,27 @@ jobs:
             cargo-integration-
             cargo-
 
-      # Build both integration test binaries and the app binaries.
+      # Build the integration test binaries, the app binaries and the helper.
       #
       # We compile each integration crate separately with --message-format=json
       # to get the exact executable path from the compiler output (the most
       # robust method when multiple test binaries share the deps/ directory).
       # Then we strip each to a well-known name at the workspace root so the
       # ci-test container can find them via the volume mount.
+      # NOTE: no `2>&1` on the JSON builds — cargo emits structured JSON on
+      # stdout and human progress on stderr; merging them feeds non-JSON lines
+      # to jq, which fails the step under `pipefail`. `// empty` drops
+      # non-matching artifacts so we don't need a `grep -v null` that can trip
+      # pipefail.
       - name: Build test and app binaries
         run: |
           set -euo pipefail
 
           # Build app binaries (needed in the ci-test container volume)
-          cargo build -p hlctrl-deploy -p hlctrl-mcp -p hlctrl-cli
+          cargo build -p hlctrl-mcp -p hlctrl-cli
 
-          # Build integration test binary for hlctrl-deploy; capture executable path
-          # NOTE: no `2>&1` — cargo emits structured JSON on stdout and human
-          # progress on stderr; merging them feeds non-JSON lines to jq, which
-          # fails the step under `pipefail`. `// empty` drops non-matching
-          # artifacts so we don't need a `grep -v null` that can trip pipefail.
-          DEPLOY_BIN=$(cargo test -p hlctrl-deploy --test integration --no-run \
-            --message-format=json \
-            | jq -r 'select(.reason == "compiler-artifact" and (.target.kind[]? == "test") and (.target.name == "integration") and (.package_id | contains("hlctrl-deploy"))) | .executable // empty' \
-            | tail -1)
-          if [ -z "$DEPLOY_BIN" ]; then
-            echo "ERROR: hlctrl-deploy integration test binary not found"
-            exit 1
-          fi
-          strip "$DEPLOY_BIN" -o "${GITHUB_WORKSPACE}/integration-deploy"
-          chmod +x "${GITHUB_WORKSPACE}/integration-deploy"
-          echo "hlctrl-deploy integration binary: $(ls -lh ${GITHUB_WORKSPACE}/integration-deploy)"
+          # The static helper, installed in the guest by --provision-helper.
+          cargo build --release --locked -p hlctrl-priv --target x86_64-unknown-linux-musl
 
           # Build integration test binary for hlctrl-mcp; capture executable path
           MCP_BIN=$(cargo test -p hlctrl-mcp --test integration --no-run \
@@ -406,25 +399,14 @@ jobs:
         env:
           VM_SSH_PRIVATE_KEY: ${{ github.workspace }}/.vm_ssh_keys/id_ed25519
 
-      # The commit of the previous stable release (check's prev_tag), i.e. the
-      # last known-good released SHA. Left unset for the first release, where
-      # hlctrl-deploy's for_ci falls back to HEAD~1.
-      - name: Resolve DEPLOY_PREV_SHA
+      # The helper, its units and sshd block (packaging/), the suite policy and
+      # the fixtures, installed in the guest over the login user's sudo.
+      - name: Provision the node helper
+        run: ./integration/vm-test.sh --provision-helper
+        timeout-minutes: 10
         env:
-          PREV_TAG: ${{ needs.check.outputs.prev_tag }}
-          PREV_COMMIT: ${{ needs.check.outputs.prev_commit }}
-        run: |
-          set -euo pipefail
-          if [ -z "${PREV_COMMIT}" ]; then
-            echo "No previous stable release tag — DEPLOY_PREV_SHA left unset (first release)"
-          elif echo "${PREV_COMMIT}" | grep -qE '^[0-9a-f]{40}$'; then
-            echo "DEPLOY_PREV_SHA=${PREV_COMMIT}" >> "$GITHUB_ENV"
-            echo "Resolved DEPLOY_PREV_SHA=${PREV_COMMIT} (${PREV_TAG})"
-          else
-            echo "::error::previous release commit '${PREV_COMMIT}' is not a 40-char lowercase hex SHA-1"
-            exit 1
-          fi
-
+          VM_SSH_PRIVATE_KEY: ${{ github.workspace }}/.vm_ssh_keys/id_ed25519
+          HLCTRL_PRIV_BIN: ${{ github.workspace }}/target/x86_64-unknown-linux-musl/release/hlctrl-priv
 
       - name: Start test infrastructure
         run: ./integration/vm-test.sh --compose-up
@@ -432,11 +414,10 @@ jobs:
           VM_SSH_PRIVATE_KEY: ${{ github.workspace }}/.vm_ssh_keys/id_ed25519
           CI_TEST_IMAGE: ${{ env.CI_TEST_IMAGE }}
 
-      - name: Run integration tests (both suites)
+      - name: Run integration tests
         run: ./integration/vm-test.sh --compose-test
-        # 70m: five suites (deploy → mcp → compose → core → cli) run sequentially
-        # inside the ci-test container; each suite includes VM healthchecks on every
-        # deploy.  Increased from 40m to accommodate the three new engine suites.
+        # Four suites (core with the helper suite → mcp → compose → cli) run
+        # sequentially inside the ci-test container.
         timeout-minutes: 70
         env:
           VM_SSH_PRIVATE_KEY: ${{ github.workspace }}/.vm_ssh_keys/id_ed25519
@@ -451,15 +432,14 @@ jobs:
         run: ./integration/vm-test.sh --stop
 
   # ─────────────────────────────────────────────────────────────────────────────
-  # resolve-images — the digests dev.yaml pushed as :sha-<commit> for both
-  #         images. Waits (bounded) for a dev build still running; fails closed.
+  # resolve-images — the digest dev.yaml pushed as :sha-<commit> for the
+  #         image. Waits (bounded) for a dev build still running; fails closed.
   # ─────────────────────────────────────────────────────────────────────────────
   resolve-images:
     runs-on: ubuntu-latest
     needs: [check]
     outputs:
       mcp_digest: ${{ steps.mcp.outputs.mcp_digest }}
-      deploy_digest: ${{ steps.deploy.outputs.deploy_digest }}
       sha_tag: ${{ steps.mcp.outputs.mcp_sha_tag }}
     steps:
       - name: Checkout the tagged commit
@@ -483,17 +463,8 @@ jobs:
           OUTPUT_PREFIX: mcp_
         run: .gitea/scripts/resolve-release-image.sh
 
-      - name: Resolve hlctrl-deploy
-        id: deploy
-        shell: bash
-        env:
-          IMAGE: ${{ env.DEPLOY_IMAGE }}
-          RELEASE_SHA: ${{ needs.check.outputs.commit }}
-          OUTPUT_PREFIX: deploy_
-        run: .gitea/scripts/resolve-release-image.sh
-
   # ─────────────────────────────────────────────────────────────────────────────
-  # publish — move :latest + :vX.Y.Z on both images to the resolved digests,
+  # publish — move :latest + :vX.Y.Z on the image to the resolved digest,
   #         then cargo publish all crates in dependency order.
   # ─────────────────────────────────────────────────────────────────────────────
   publish:
@@ -523,7 +494,7 @@ jobs:
           echo "${{ secrets.PACKAGE_REGISTRY_TOKEN }}" | docker login ${{ env.REGISTRY }} -u ${{ github.actor }} --password-stdin
 
       # Again, immediately before the retag: a higher release published while this run
-      # sat in the VM suite must win.
+      # was in flight must win.
       - name: Refuse to move :latest backwards
         shell: bash
         env:
@@ -556,23 +527,6 @@ jobs:
             exit 1
           fi
 
-          .gitea/scripts/retag-image.sh "${IMAGE}" "${DIGEST}" latest "${TAG}"
-
-      - name: Tag hlctrl-deploy as latest and the release tag
-        shell: bash
-        env:
-          IMAGE: ${{ env.DEPLOY_IMAGE }}
-          DIGEST: ${{ needs.resolve-images.outputs.deploy_digest }}
-          SHA_TAG: ${{ needs.resolve-images.outputs.sha_tag }}
-          TAG: ${{ needs.check.outputs.tag }}
-        run: |
-          set -euo pipefail
-          source .gitea/scripts/lib/registry.sh
-          current=$(registry_digest "${IMAGE}:${SHA_TAG}")
-          if [ -z "${DIGEST}" ] || [ "${current}" != "${DIGEST}" ]; then
-            echo "::error::${IMAGE}:${SHA_TAG} is '${current}', not the resolved ${DIGEST}."
-            exit 1
-          fi
           .gitea/scripts/retag-image.sh "${IMAGE}" "${DIGEST}" latest "${TAG}"
 
       # Publish all workspace crates in dependency order.
@@ -631,12 +585,55 @@ jobs:
             return "${exit_code}"
           }
 
+          publish_crate hlctrl-priv
           publish_crate hlctrl-core
           publish_crate hlctrl-compose
           publish_crate hlctrl-tui
-          publish_crate hlctrl-deploy
           publish_crate hlctrl-mcp
           publish_crate hlctrl-cli
+
+  # ─────────────────────────────────────────────────────────────────────────────
+  # publish-priv-binary — rebuilds hlctrl-priv at the tagged commit (static musl, checked
+  #         and smoke-tested by build-priv-binary.sh) and uploads it and its sha256 to the
+  #         Gitea generic package registry as hlctrl-priv/<version>/hlctrl-priv-x86_64-unknown-linux-musl[.sha256].
+  #         A file already published is a skip (.gitea/scripts/publish-priv-binary.sh).
+  #         Needs `integration-tests`, the only job that exercises this binary, so a failing
+  #         VM suite publishes no helper. Nothing needs this job, so a failure here does not
+  #         hold back the image promotion.
+  # ─────────────────────────────────────────────────────────────────────────────
+  publish-priv-binary:
+    runs-on: heavy
+    needs: [check, integration-tests]
+    timeout-minutes: 60
+    steps:
+      - name: Checkout the tagged commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.check.outputs.commit }}
+
+      - name: Read the Rust toolchain
+        id: rust
+        shell: bash
+        run: echo "version=$(.gitea/scripts/rust-version.sh)" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master, 2026-09-29
+        with:
+          toolchain: ${{ steps.rust.outputs.version }}
+          targets: x86_64-unknown-linux-musl
+
+      - name: Build, check static, smoke-test
+        shell: bash
+        run: .gitea/scripts/build-priv-binary.sh
+
+      - name: Upload to the generic package registry
+        shell: bash
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
+          OWNER: ${{ github.repository_owner }}
+          REGISTRY_URL: ${{ github.server_url }}
+          REGISTRY_TOKEN: ${{ secrets.PACKAGE_REGISTRY_TOKEN }}
+        run: .gitea/scripts/publish-priv-binary.sh
 
   # ─────────────────────────────────────────────────────────────────────────────
   # release-notes — Gitea generates no release notes. When the published body

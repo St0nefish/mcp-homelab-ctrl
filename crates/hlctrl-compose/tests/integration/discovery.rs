@@ -1,11 +1,15 @@
-//! VM integration tests: discover_projects_on_node against a real `find`.
+//! VM integration tests: discover_projects_on_node against a real node.
+//!
+//! Discovery asks the node's helper (`compose.discover`), which lists the
+//! projects directly inside the roots of its policy marked `projects = true`
+//! (§10.1 of `docs/decisions/node-privileged-helper.md`). These tests seed
+//! projects flat under `TEST_DOCKER_ROOT`, the guest policy's `itest` root.
+//! The node also holds other projects (the helper suite's fixtures), so every
+//! assertion is about this test's own, uniquely named projects only.
 //!
 //! Every test is `#[ignore]` + `#[serial]` and requires a live QEMU VM.
 //! Run via:
-//!   cargo test -p hlctrl-cli --test integration discovery -- --ignored --test-threads=1
-//!
-//! Projects are seeded under a unique sub-root (`<TEST_DOCKER_ROOT>/disco`)
-//! so each test sees a clean, isolated tree.
+//!   cargo test -p hlctrl-compose --test integration discovery -- --ignored --test-threads=1
 
 use serial_test::serial;
 
@@ -13,22 +17,16 @@ use crate::common::compose::{COMPOSE_SINGLE, ProjectDir, TEST_DOCKER_ROOT};
 use crate::common::ssh::{ssh, ssh_check};
 use crate::common::vm::{runner, vm_node};
 
-use hlctrl_compose::discovery::discover_projects_on_node;
-
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
-
-/// Root directory used by every discovery test — isolated from other tests.
-/// Must track TEST_DOCKER_ROOT: if TEST_DOCKER_ROOT changes, update this too.
-const DISCO_ROOT: &str = "/home/deployer/hlctrl-itest/disco";
+use hlctrl_compose::discovery::{discover_on_node, discover_projects_on_node};
+use hlctrl_priv::proto::docker_ops::SkipReason;
+use hlctrl_test_harness::helper::helper_user;
 
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
-/// Seed 3 projects under the disco root and assert discovery returns all 3
-/// with correct project names and compose_path endings.
+/// Seed 3 projects and assert discovery returns each with the correct project
+/// name and absolute compose_path.
 #[tokio::test]
 #[ignore]
 #[serial]
@@ -36,148 +34,138 @@ async fn test_discovers_multiple_projects() {
     let vm = vm_node();
     let run = runner(vm);
 
-    // Ensure the disco root exists and is clean.
-    ssh_check(vm, &format!("rm -rf {DISCO_ROOT} && mkdir -p {DISCO_ROOT}"));
+    let _alpha = ProjectDir::new(vm, TEST_DOCKER_ROOT, "disco-alpha", COMPOSE_SINGLE);
+    let _beta = ProjectDir::new(vm, TEST_DOCKER_ROOT, "disco-beta", COMPOSE_SINGLE);
+    let _gamma = ProjectDir::new(vm, TEST_DOCKER_ROOT, "disco-gamma", COMPOSE_SINGLE);
 
-    // Seed three projects.  ProjectDir::new writes docker-compose.yml.
-    let _alpha = ProjectDir::new(vm, DISCO_ROOT, "alpha", COMPOSE_SINGLE);
-    let _beta = ProjectDir::new(vm, DISCO_ROOT, "beta", COMPOSE_SINGLE);
-    let _gamma = ProjectDir::new(vm, DISCO_ROOT, "gamma", COMPOSE_SINGLE);
-
-    let projects = discover_projects_on_node(&*run, &vm.host, &vm.user, DISCO_ROOT)
+    let projects = discover_projects_on_node(&*run, &vm.host, &helper_user())
         .await
         .expect("discover_projects_on_node must not error");
 
-    // Extract project names for readable assertions.
-    let names: Vec<&str> = projects.iter().map(|p| p.project.as_str()).collect();
-
-    assert!(
-        names.contains(&"alpha"),
-        "expected 'alpha' in discovered projects; got: {names:?}"
-    );
-    assert!(
-        names.contains(&"beta"),
-        "expected 'beta' in discovered projects; got: {names:?}"
-    );
-    assert!(
-        names.contains(&"gamma"),
-        "expected 'gamma' in discovered projects; got: {names:?}"
-    );
-    assert_eq!(
-        projects.len(),
-        3,
-        "expected exactly 3 projects; got: {projects:?}"
-    );
-
-    // Each compose_path must end with the expected filename and live under DISCO_ROOT.
-    for p in &projects {
-        assert!(
-            p.compose_path.ends_with("docker-compose.yml"),
-            "compose_path '{}' must end with docker-compose.yml",
-            p.compose_path
-        );
-        assert!(
-            p.compose_path.starts_with(DISCO_ROOT),
-            "compose_path '{}' must be under DISCO_ROOT ({DISCO_ROOT})",
-            p.compose_path
-        );
-        // compose_path = <DISCO_ROOT>/<project>/docker-compose.yml
-        let expected = format!("{DISCO_ROOT}/{}/docker-compose.yml", p.project);
+    for name in ["disco-alpha", "disco-beta", "disco-gamma"] {
+        let found: Vec<_> = projects.iter().filter(|p| p.project == name).collect();
         assert_eq!(
-            p.compose_path, expected,
-            "compose_path mismatch for project '{}'",
-            p.project
+            found.len(),
+            1,
+            "expected exactly one '{name}' in discovered projects; got: {projects:?}"
+        );
+        assert_eq!(
+            found[0].compose_path,
+            format!("{TEST_DOCKER_ROOT}/{name}/docker-compose.yml"),
+            "compose_path mismatch for project '{name}'"
         );
     }
 }
 
-/// An empty (but existing) root directory must return an empty Vec, not an error.
+/// A directory without a compose file is not a project: it is neither listed
+/// nor reported as skipped, and does not hide its siblings.
 #[tokio::test]
 #[ignore]
 #[serial]
-async fn test_discovers_zero_in_empty_root() {
+async fn test_dir_without_compose_file_is_not_a_project() {
     let vm = vm_node();
     let run = runner(vm);
 
-    // Create an empty root — no project subdirs.
-    let empty_root = format!("{TEST_DOCKER_ROOT}/disco-empty");
-    ssh_check(vm, &format!("rm -rf {empty_root} && mkdir -p {empty_root}"));
+    let _good = ProjectDir::new(vm, TEST_DOCKER_ROOT, "disco-good", COMPOSE_SINGLE);
+    let empty = format!("{TEST_DOCKER_ROOT}/disco-nofile");
+    ssh_check(vm, &format!("rm -rf {empty} && mkdir -p {empty}"));
 
-    let projects = discover_projects_on_node(&*run, &vm.host, &vm.user, &empty_root)
+    let found = discover_on_node(&*run, &vm.host, &helper_user())
         .await
-        .expect("discover_projects_on_node must not error on an empty root");
+        .expect("discover_on_node must not error");
 
+    ssh(vm, &format!("rm -rf {empty}"));
+
+    let names: Vec<&str> = found.projects.iter().map(|p| p.project.as_str()).collect();
     assert!(
-        projects.is_empty(),
-        "expected empty Vec for empty root; got: {projects:?}"
+        names.contains(&"disco-good"),
+        "expected 'disco-good' next to a compose-less dir; got: {names:?}"
     );
-
-    // Cleanup.
-    ssh(vm, &format!("rm -rf {empty_root}"));
+    assert!(
+        !names.contains(&"disco-nofile"),
+        "a dir without a compose file must not be a project; got: {names:?}"
+    );
+    assert!(
+        !found.skipped.iter().any(|s| s.name == "disco-nofile"),
+        "a dir without a compose file is not reported as skipped; got: {:?}",
+        found.skipped
+    );
 }
 
-/// A chmod-000 subdir must not mask the rest of the node.
-///
-/// The `find ... 2>/dev/null || true` in `build_find_command` suppresses
-/// "Permission denied" noise.  This test verifies that the 2 good projects
-/// are still returned even when a sibling directory is untraversable.
+/// Hidden directories and the built-in ignored names are not probed: a compose
+/// file inside them does not make a project, they are reported as skipped,
+/// and the rest of the root is still discovered.
 #[tokio::test]
 #[ignore]
 #[serial]
-async fn test_permission_denied_subdir_does_not_mask_node() {
+async fn test_hidden_and_ignored_dirs_are_skipped() {
     let vm = vm_node();
     let run = runner(vm);
 
-    let root = format!("{TEST_DOCKER_ROOT}/disco-perm");
-    ssh_check(vm, &format!("rm -rf {root} && mkdir -p {root}"));
+    let _good = ProjectDir::new(vm, TEST_DOCKER_ROOT, "disco-visible", COMPOSE_SINGLE);
+    // Plain directories (no containers are ever started from them).
+    let skipped_dirs = [
+        format!("{TEST_DOCKER_ROOT}/.disco-hidden"),
+        format!("{TEST_DOCKER_ROOT}/archive"),
+    ];
+    for d in &skipped_dirs {
+        ssh_check(
+            vm,
+            &format!("rm -rf {d} && mkdir -p {d} && touch {d}/docker-compose.yml"),
+        );
+    }
 
-    // Seed two good projects.
-    let _svc1 = ProjectDir::new(vm, &root, "svc1", COMPOSE_SINGLE);
-    let _svc2 = ProjectDir::new(vm, &root, "svc2", COMPOSE_SINGLE);
-
-    // Create a sibling dir the deployer user cannot traverse.
-    ssh_check(
-        vm,
-        &format!("mkdir -p {root}/secret && chmod 000 {root}/secret"),
-    );
-
-    let projects = discover_projects_on_node(&*run, &vm.host, &vm.user, &root)
+    let found = discover_on_node(&*run, &vm.host, &helper_user())
         .await
-        .expect("discover_projects_on_node must not error when a subdir is unreadable");
+        .expect("discover_on_node must not error");
 
-    // Restore permissions BEFORE assertions so a panic cannot strand a chmod-000 dir
-    // that would break the next test run's cleanup.
-    ssh(vm, &format!("chmod 755 {root}/secret"));
+    for d in &skipped_dirs {
+        ssh(vm, &format!("rm -rf {d}"));
+    }
 
-    let names: Vec<&str> = projects.iter().map(|p| p.project.as_str()).collect();
+    let names: Vec<&str> = found.projects.iter().map(|p| p.project.as_str()).collect();
     assert!(
-        names.contains(&"svc1"),
-        "expected 'svc1' despite unreadable sibling; got: {names:?}"
+        names.contains(&"disco-visible"),
+        "expected 'disco-visible'; got: {names:?}"
     );
     assert!(
-        names.contains(&"svc2"),
-        "expected 'svc2' despite unreadable sibling; got: {names:?}"
+        !names.contains(&"archive") && !names.iter().any(|n| n.contains("hidden")),
+        "hidden/ignored dirs must not be projects; got: {names:?}"
     );
-    // The chmod-000 dir itself has no compose file so it must not appear.
-    assert!(
-        !names.contains(&"secret"),
-        "unreadable dir 'secret' must not appear in results; got: {names:?}"
-    );
-    assert_eq!(
-        projects.len(),
-        2,
-        "expected exactly 2 projects; got: {projects:?}"
-    );
+    let reason = |name: &str| {
+        found
+            .skipped
+            .iter()
+            .find(|s| s.name == name)
+            .map(|s| s.reason)
+    };
+    assert_eq!(reason(".disco-hidden"), Some(SkipReason::Hidden));
+    assert_eq!(reason("archive"), Some(SkipReason::Ignored));
+}
 
-    ssh(vm, &format!("rm -rf {root}"));
+/// Discovery connects to the helper as the helper account: the login user has
+/// no helper socket access, so it must be refused rather than answered.
+#[tokio::test]
+#[ignore]
+#[serial]
+async fn test_discovery_requires_the_helper_account() {
+    let vm = vm_node();
+    let run = runner(vm);
+    if vm.user == helper_user() {
+        return;
+    }
+    let res = discover_projects_on_node(&*run, &vm.host, &vm.user).await;
+    assert!(
+        res.is_err(),
+        "the login user must not reach the helper; got: {res:?}"
+    );
 }
 
 /// A project dir containing both `docker-compose.yml` and `compose.yaml` must
 /// resolve to `docker-compose.yml` (highest priority in `COMPOSE_FILENAMES`).
 ///
-/// Discovery.rs implements `COMPOSE_FILENAMES` priority via `parse_find_output`.
-/// The `find` command includes all compose filename variants, and `parse_find_output`
-/// selects the first match in the priority list.
+/// The helper picks the first `COMPOSE_FILENAMES` match in the project
+/// directory (§10.1).
 #[tokio::test]
 #[ignore]
 #[serial]
@@ -185,11 +173,8 @@ async fn test_compose_filename_priority() {
     let vm = vm_node();
     let run = runner(vm);
 
-    let root = format!("{TEST_DOCKER_ROOT}/disco-prio");
-    ssh_check(vm, &format!("rm -rf {root} && mkdir -p {root}"));
-
     // Seed the project with docker-compose.yml (ProjectDir always writes this file).
-    let proj = ProjectDir::new(vm, &root, "prio-proj", COMPOSE_SINGLE);
+    let proj = ProjectDir::new(vm, TEST_DOCKER_ROOT, "disco-prio", COMPOSE_SINGLE);
 
     // Also write a lower-priority compose.yaml to the same directory.
     let compose_yaml_path = format!("{}/compose.yaml", proj.root);
@@ -213,20 +198,23 @@ async fn test_compose_filename_priority() {
         check.stdout, check.stderr
     );
 
-    let projects = discover_projects_on_node(&*run, &vm.host, &vm.user, &root)
+    let projects = discover_projects_on_node(&*run, &vm.host, &helper_user())
         .await
         .expect("discover_projects_on_node must not error");
 
+    let mine: Vec<_> = projects
+        .iter()
+        .filter(|p| p.project == "disco-prio")
+        .collect();
     assert_eq!(
-        projects.len(),
+        mine.len(),
         1,
-        "expected exactly 1 project; got: {projects:?}"
+        "expected exactly 1 'disco-prio' project; got: {projects:?}"
     );
-    assert_eq!(projects[0].project, "prio-proj");
-    assert!(
-        projects[0].compose_path.ends_with("docker-compose.yml"),
-        "docker-compose.yml must win over compose.yaml; got compose_path='{}'",
-        projects[0].compose_path
+    assert_eq!(
+        mine[0].compose_path,
+        format!("{TEST_DOCKER_ROOT}/disco-prio/docker-compose.yml"),
+        "docker-compose.yml must win over compose.yaml"
     );
 
     // Cleanup secondary file (ProjectDir Drop handles the rest).

@@ -16,30 +16,34 @@
 //! listing names its keys, and [`secret_set`] with a key replaces one key's
 //! value at a time.
 
-use std::ops::Range;
-
 use futures::future::join_all;
-use zeroize::Zeroizing;
+use hlctrl_priv::proto::fs_ops::{
+    DirList, DirListParams, FileAttrs, FileAttrsParams, ListDepth, ListOnly, PathResolve,
+    PathResolveParams, SecretEnvKeys, SecretEnvKeysParams, SecretEnvSet, SecretEnvSetParams,
+    SecretSet, SecretSetParams,
+};
+use hlctrl_priv::proto::ops::Holder;
+use hlctrl_priv::proto::stream::{Sha256Hex, StreamIn};
+use hlctrl_priv::proto::types::{Expect, ProjectName, SecretName, Stat};
 
 use crate::config::Config;
+use crate::discovery::{resolve_target, which};
 use crate::error::{HlError, Result};
-use crate::files::apply::{Precondition, commit};
-use crate::files::attrs::{AttrRequest, AttrWarning, Group, Mode, Owner};
-use crate::files::model::{SecretEntry, SecretListResult, SecretSetResult};
-use crate::files::read::read_file;
+use crate::files::apply::{WRITE_LOCK_WAIT_MS, differing};
+use crate::files::attrs::{AttrRequest, AttrWarning, Group, Owner, ProtoAttrs};
+use crate::files::model::{self, SecretEntry, SecretListResult, SecretSetResult};
+use crate::files::snapshot::capture;
 use crate::files::target::{
-    FileSelector, ResolvedFile, check_path_in_secret_area, real_path, resolve_dir,
-    resolve_file_in_secret_area,
+    ResolvedFile, check_path_in_secret_area, dir_selector, resolve_dir, resolve_matched,
 };
-use crate::frag;
 use crate::fs::guard::Operation;
 use crate::inventory::Inventory;
-use crate::line::strip_line_ending;
-use crate::remote_cmd::RemoteCmd;
+use crate::priv_client::{PrivSession, StreamBuffers};
+use crate::resolver::OpRef;
 use crate::resolver::op_cli::OpResolver;
 use crate::resolver::transform::SecretTransform;
-use crate::resolver::{OpRef, SecretValue};
 use crate::ssh::SshRunner;
+use crate::types::ServiceMatch;
 
 /// The directory, relative to a service's directory, holding its secrets.
 pub const SECRETS_DIR: &str = "secrets";
@@ -341,24 +345,12 @@ fn scalar_text(value: &serde_yaml_ng::Value) -> Option<String> {
 // ---------------------------------------------------------------------------
 // Listing and write-by-reference
 // ---------------------------------------------------------------------------
-
-/// Mode for a secret file. Readable only by its owner; the owner is what makes
-/// it reachable by the container through the bind mount.
-const SECRET_MODE: Mode = Mode::from_bits(0o400);
-
-/// Mode for the secret directory itself.
-const SECRET_DIR_MODE: &str = "0700";
-
-/// One entry per secret in a service's secret directory: `<name>\x1f<size>\x1f<mtime>`.
-/// `%f` is the bare file name, which is all a caller may learn.
-const LIST_SECRETS_SCRIPT: &str = r#"[ -d "$1" ] || exit 0
-find -P "$1" -mindepth 1 -maxdepth 1 -type f -printf '%f\037%s\037%T@\n'"#;
-
-/// Create the secret directory with its mode if absent; leave an existing one
-/// alone. `deployer` is usually not its owner, so a chmod would fail, and on a
-/// directory shared through a POSIX ACL it would reset the mask and revoke
-/// `deployer`'s own access.
-const ENSURE_DIR_SCRIPT: &str = r#"[ -d "$1" ] || mkdir -p -m "$2" -- "$1""#;
+//
+// The node's helper owns the secret area (§8.1 of
+// `docs/decisions/node-privileged-helper.md`): `secret.set` and
+// `secret.env_set` write `<project dir>/secrets/<name>`, creating the
+// directory (0700) when missing, and `secret.env_keys` reads an env file's
+// key names. No secret byte is read back to the controller.
 
 /// Validate a secret's name.
 ///
@@ -381,13 +373,21 @@ pub fn validate_secret_name(name: &str) -> Result<()> {
     Ok(())
 }
 
+/// [`validate_secret_name`], then the helper's own form of it.
+fn secret_name(name: &str) -> Result<SecretName> {
+    validate_secret_name(name)?;
+    SecretName::parse(name).map_err(|e| HlError::InvalidInput {
+        message: e.to_string(),
+    })
+}
+
 /// List the secrets a service has, by name.
 ///
 /// Names, sizes and timestamps only — never content, and never a hash: a hash
 /// of a low-entropy secret is a guessing oracle. An env file additionally
-/// lists its key names: the file is read on the node and parsed here, and
-/// only the names leave this function. A service with no secret directory
-/// lists as empty rather than failing, since "none yet" is an ordinary state.
+/// lists its key names (`secret.env_keys`: only the names leave the node). A
+/// service with no secret directory lists as empty rather than failing, since
+/// "none yet" is an ordinary state.
 pub async fn secret_list(
     runner: &dyn SshRunner,
     inv: &Inventory,
@@ -396,6 +396,14 @@ pub async fn secret_list(
     node: Option<&str>,
 ) -> Result<SecretListResult> {
     let resolved = resolve_dir(runner, inv, cfg, service, node, None).await?;
+    list_secrets(runner, resolved).await
+}
+
+/// [`secret_list`] for a resolved service directory.
+pub(crate) async fn list_secrets(
+    runner: &dyn SshRunner,
+    resolved: ResolvedFile,
+) -> Result<SecretListResult> {
     let dir = secrets_dir(&resolved.service_dir);
 
     // Enumerating names is not reading secrets, so this is `Enumerate`, and
@@ -403,60 +411,60 @@ pub async fn secret_list(
     // apply, the secret floor deliberately does not — this is one of the two
     // callers entitled to look inside that directory at all.
     check_path_in_secret_area(
-        &resolved.guard,
+        resolved.guard(),
         &resolved.docker_root,
         &dir,
         Operation::Enumerate,
     )?;
 
-    let cmd = RemoteCmd::new("sh")?
-        .push_literal(frag!("-c"))
-        .arg(LIST_SECRETS_SCRIPT)?
-        .arg("sh")?
-        .operand(&dir)?;
-    let out = runner
-        .run_remote(&resolved.host, &resolved.user, &cmd)
-        .await?;
+    let client = runner.priv_client(&resolved.host, &resolved.user);
+    let listed = match client
+        .call::<DirList>(&DirListParams {
+            path: resolved.policy.path_ref_str(&dir)?,
+            depth: ListDepth::default(),
+            only: ListOnly::Files,
+        })
+        .await
+    {
+        Ok(listed) => listed.entries,
+        Err(HlError::NotFound { .. }) => Vec::new(),
+        Err(e) => return Err(e),
+    };
 
-    let mut rows = Vec::new();
-    for line in out.stdout.lines() {
-        if line.is_empty() {
-            continue;
+    // Each env file costs a round trip; they are independent, so they run
+    // together rather than one after another.
+    let client = &client;
+    let project = &resolved.project;
+    let key_lists = join_all(listed.iter().map(|e| async move {
+        if !is_env_secret_name(&e.rel) {
+            return (None, None);
         }
-        let mut parts = line.split('\u{1f}');
-        let (Some(name), Some(size), Some(mtime)) = (parts.next(), parts.next(), parts.next())
-        else {
-            return Err(HlError::Fs(format!(
-                "unparseable secret listing row on {}: {line:?}",
-                resolved.node
-            )));
-        };
-        rows.push((name, size, mtime));
-    }
-
-    // Each env file costs a few round trips; they are independent, so they
-    // run together rather than one after another.
-    let key_lists = join_all(rows.iter().map(|(name, _, _)| async {
-        if is_env_secret_name(name) {
-            match env_file_keys(runner, &resolved, &dir, name).await {
-                Ok(keys) => (Some(keys), None),
-                Err(e) => (None, Some(e.to_string())),
+        let keys = match secret_name(&e.rel) {
+            Ok(name) => {
+                client
+                    .call::<SecretEnvKeys>(&SecretEnvKeysParams {
+                        project: project.clone(),
+                        name,
+                    })
+                    .await
             }
-        } else {
-            (None, None)
+            Err(e) => Err(e),
+        };
+        match keys {
+            Ok(r) => (Some(r.keys), None),
+            Err(e) => (None, Some(e.to_string())),
         }
     }))
     .await;
 
-    let mut secrets: Vec<SecretEntry> = rows
+    let mut secrets: Vec<SecretEntry> = listed
         .into_iter()
         .zip(key_lists)
-        .map(|((name, size, mtime), (keys, keys_error))| SecretEntry {
-            name: name.to_string(),
+        .map(|(e, (keys, keys_error))| SecretEntry {
+            name: e.rel,
             exists: true,
-            size: size.parse().unwrap_or(0),
-            // `%T@` is a float; the fractional part is noise here.
-            mtime: mtime.split('.').next().unwrap_or("0").parse().unwrap_or(0),
+            size: e.size,
+            mtime: model::mtime_secs(e.mtime_ns),
             keys,
             keys_error,
         })
@@ -471,105 +479,16 @@ pub async fn secret_list(
     })
 }
 
-/// Settle where secret `name` of `service` is written: validate the name,
-/// create the secret directory if absent, and resolve the file inside it.
-async fn secret_target(
-    runner: &dyn SshRunner,
-    inv: &Inventory,
-    cfg: &Config,
-    service: &str,
-    node: Option<&str>,
-    name: &str,
-) -> Result<ResolvedFile> {
-    validate_secret_name(name)?;
-
-    let dir_target = resolve_dir(runner, inv, cfg, service, node, None).await?;
-    let dir = secrets_dir(&dir_target.service_dir);
-    check_path_in_secret_area(
-        &dir_target.guard,
-        &dir_target.docker_root,
-        &dir,
-        Operation::Mutate,
-    )?;
-
-    // The directory has to exist before the file's path can be resolved: the
-    // resolver requires a real parent.
-    let ensure = RemoteCmd::new("sh")?
-        .push_literal(frag!("-c"))
-        .arg(ENSURE_DIR_SCRIPT)?
-        .arg("sh")?
-        .operand(&dir)?
-        .arg(SECRET_DIR_MODE)?;
-    runner
-        .run_remote(&dir_target.host, &dir_target.user, &ensure)
-        .await?;
-
-    let selector = FileSelector::Relative(format!("{SECRETS_DIR}/{name}"));
-    resolve_file_in_secret_area(
-        runner,
-        inv,
-        cfg,
-        service,
-        node,
-        &selector,
-        Operation::Mutate,
-    )
-    .await
-}
-
-/// Write `value` to the resolved secret file through
-/// [`crate::files::apply::commit`]: in place when it exists (without reading
-/// it), created `0400` (private from the first byte) when it does not.
-///
-/// The mode is always `0400`. `owner`/`group` default to the secret
-/// directory's for a new secret, and are kept as they are for an existing one.
-/// The one [`SecretValue::expose`] call is the write itself.
-async fn store_secret(
-    runner: &dyn SshRunner,
-    resolved: ResolvedFile,
-    name: &str,
-    value: &SecretValue,
-    owner: Option<&Owner>,
-    group: Option<&Group>,
-) -> Result<SecretWritten> {
-    let expect = if resolved.exists {
-        Precondition::Exists
-    } else {
-        Precondition::Absent
-    };
-    let request = AttrRequest {
-        owner: owner.cloned(),
-        group: group.cloned(),
-        mode: Some(SECRET_MODE),
-    };
-    let outcome = commit(runner, &resolved, expect, value.expose(), &request, true).await?;
-
-    Ok(SecretWritten {
-        result: SecretSetResult {
-            node: resolved.node,
-            service: resolved.service,
-            name: name.to_string(),
-            key: None,
-            path: resolved.path,
-            size: outcome
-                .meta
-                .as_ref()
-                .and_then(|m| m.size)
-                .unwrap_or(outcome.bytes),
-            mtime: outcome.meta.as_ref().map(|m| m.mtime),
-        },
-        warnings: outcome.warnings,
-    })
-}
-
 /// A secret written by [`secret_set`].
 #[derive(Debug)]
 pub struct SecretWritten {
     /// What was written, as it is reported.
     pub result: SecretSetResult,
+    /// The pre-write snapshot ids, or `None` when there was nothing to
+    /// snapshot.
+    pub snapshot: Option<Vec<String>>,
     /// Attribute steps after the write that failed: the secret is on the
-    /// node, but these attributes are not what they should be, or could not
-    /// be confirmed ([`crate::files::apply::CommitOutcome::warnings`]).
+    /// node, but these attributes are not what they should be.
     pub warnings: Vec<AttrWarning>,
 }
 
@@ -578,126 +497,330 @@ pub struct SecretWritten {
 ///
 /// The caller supplies a *pointer*; the server resolves it with its own
 /// 1Password service account ([`crate::resolver::op_cli`]), applies
-/// `transform`, and streams the result straight to the node's stdin. The
-/// value is never returned, logged, or placed in an error.
+/// `transform`, and streams the result to the node's helper. The value is
+/// never returned, logged, or placed in an error.
 ///
-/// `owner`/`group` default to the secret directory's, and the mode to `0400`.
-/// The owner is what decides whether the container can read the file through
-/// its bind mount.
+/// The sequence is §9.6 of `docs/decisions/node-privileged-helper.md`: the
+/// reference is resolved first, outside any lock, so the lock is never held
+/// across a 1Password round trip; then a session holding the project lock
+/// takes the pre-write snapshot and writes (`secret.set`, or with `key`
+/// `secret.env_set`). The caller writes the changelog after.
+///
+/// A whole secret is always mode `0400`: created so, and an existing one
+/// replaced in place is set back to `0400` with `file.attrs` when it is not.
+/// It is owned by the secret directory's owner and group unless
+/// `owner`/`group` say otherwise; for an existing one those are applied with
+/// `file.attrs` where they differ. An env file (`key`) is created `0600` and
+/// otherwise keeps its mode.
 ///
 /// With `key`, `name` must be an env file (ending `.env`) and only that key's
 /// assignment is written, as `KEY='value'`: an existing assignment is
-/// replaced in place, an absent one appended, an absent file created. An
-/// existing env file keeps its owner, group and mode unless `owner`/`group`
-/// say otherwise; a new one is created `0600`, owned by the SSH user (compose
-/// reads an `env_file` client-side, as that user) and the secret directory's
-/// group, unless `owner`/`group` are given. See [`locate_env_key`] and
-/// [`check_env_value`] for what is refused.
-#[allow(clippy::too_many_arguments)]
+/// replaced in place, an absent one appended, an absent file created. The
+/// helper refuses a file it cannot edit that way (`invalid_input`); an
+/// existing file is checked for a repeated key before the reference is
+/// resolved, so an approval prompt is not spent on a write that was going to
+/// fail.
+///
+/// # Errors
+///
+/// [`HlError::InvalidInput`] for a bad name/key pairing or value; the
+/// resolver's errors; [`HlError::Locked`]; a failed snapshot; the helper's
+/// refusals. A [`HlError::StaleRead`] carries no digest (`withheld`).
 pub async fn secret_set(
     runner: &dyn SshRunner,
     inv: &Inventory,
     cfg: &Config,
     service: &str,
     node: Option<&str>,
-    name: &str,
-    key: Option<&EnvKey>,
-    op_ref: &OpRef,
-    resolver: &OpResolver,
-    transform: SecretTransform,
-    owner: Option<&Owner>,
-    group: Option<&Group>,
+    req: SecretWrite<'_>,
 ) -> Result<SecretWritten> {
+    validate_secret_set_target(req.name, req.key)?;
+    secret_name(req.name)?;
+    let matched = resolve_target(which(runner, inv, cfg, service, node).await?.matches, node)?;
+    secret_set_matched(runner, inv, cfg, matched, req).await
+}
+
+/// What [`secret_set`] writes, and from where.
+#[derive(Debug)]
+pub struct SecretWrite<'a> {
+    /// The secret file's name, inside the project's `secrets/`.
+    pub name: &'a str,
+    /// With an env file `name`, the one key to set.
+    pub key: Option<&'a EnvKey>,
+    pub op_ref: &'a OpRef,
+    pub resolver: &'a OpResolver,
+    pub transform: SecretTransform,
+    pub owner: Option<&'a Owner>,
+    pub group: Option<&'a Group>,
+    /// Who holds the project lock while the secret is written.
+    pub holder: Holder,
+}
+
+/// [`secret_set`] from the discovered container on.
+pub(crate) async fn secret_set_matched(
+    runner: &dyn SshRunner,
+    inv: &Inventory,
+    cfg: &Config,
+    matched: ServiceMatch,
+    req: SecretWrite<'_>,
+) -> Result<SecretWritten> {
+    let SecretWrite {
+        name,
+        key,
+        op_ref,
+        resolver,
+        transform,
+        owner,
+        group,
+        holder,
+    } = req;
     validate_secret_set_target(name, key)?;
-    let resolved = secret_target(runner, inv, cfg, service, node, name).await?;
-
-    let Some(key) = key else {
-        // Resolve only after the destination is settled, so an approval
-        // prompt is never spent on a write that was going to fail anyway.
-        let value = transform.apply(resolver.fetch(op_ref).await?)?;
-        return store_secret(runner, resolved, name, &value, owner, group).await;
+    let name_wire = secret_name(name)?;
+    let resolved = resolve_matched(
+        runner,
+        inv,
+        cfg,
+        matched,
+        &dir_selector(None),
+        Operation::Enumerate,
+        false,
+    )
+    .await?;
+    let entry = inv
+        .get(&resolved.node)
+        .ok_or_else(|| HlError::UnknownNode {
+            node: resolved.node.clone(),
+        })?
+        .clone();
+    let request = AttrRequest {
+        owner: owner.cloned(),
+        group: group.cloned(),
+        mode: key.is_none().then_some(SECRET_MODE),
     };
+    let attrs = request.to_proto()?;
 
-    // The file is read and the key located before the value is fetched, for
-    // the same reason: a file this cannot edit fails before the prompt.
-    let before = if resolved.exists {
-        Some(Zeroizing::new(read_file(runner, &resolved).await?.content))
-    } else {
-        None
-    };
-    let slot = match &before {
-        Some(content) => locate_env_key(&resolved.path, content, key)?,
-        None => EnvSlot::Append,
-    };
+    let path = format!("{}/{name}", secrets_dir(&resolved.service_dir));
+    check_path_in_secret_area(
+        resolved.guard(),
+        &resolved.docker_root,
+        &path,
+        Operation::Mutate,
+    )?;
+    let path_ref = resolved.policy.path_ref_str(&path)?;
+    let client = runner.priv_client(&resolved.host, &resolved.user);
 
-    let value = transform.apply(resolver.fetch(op_ref).await?)?;
-    check_env_value(key, value.expose())?;
-    let after = splice_env_value(before.as_deref().map_or("", |c| c), &slot, key, &value);
-
-    let (expect, request) = match &before {
-        Some(content) => (
-            Precondition::Content(content),
-            AttrRequest {
-                owner: owner.cloned(),
-                group: group.cloned(),
-                mode: None,
-            },
-        ),
-        None => (
-            Precondition::Absent,
-            AttrRequest {
-                owner: match owner {
-                    Some(o) => Some(o.clone()),
-                    None => Some(Owner::parse(&resolved.user)?),
-                },
-                group: group.cloned(),
-                mode: Some(ENV_FILE_MODE),
-            },
-        ),
-    };
-    let outcome = commit(runner, &resolved, expect, &after, &request, true)
+    // Whether the secret exists decides what the write carries: owner and
+    // group apply at a create only. A missing `secrets/` is a missing secret.
+    let exists = match client
+        .call::<PathResolve>(&PathResolveParams {
+            path: path_ref.clone(),
+        })
         .await
-        .map_err(|e| withhold_content_digests(e, before.as_deref().map(|c| c.as_str())))?;
+    {
+        Ok(r) => r.exists,
+        Err(HlError::NotFound { .. }) => false,
+        Err(e) => return Err(e),
+    };
+    if let (Some(key), true) = (key, exists) {
+        refuse_repeated_keys(&client, &resolved, &name_wire, &path, key).await?;
+    }
+
+    // Resolve only after the destination is settled, and before the lock.
+    let value = transform.apply(resolver.fetch(op_ref).await?)?;
+    if let Some(key) = key {
+        check_env_value(key, value.expose())?;
+    }
+
+    let mut session = client
+        .session(vec![resolved.project_lock()?], WRITE_LOCK_WAIT_MS, holder)
+        .await?;
+    let anchor = if exists {
+        path_ref.clone()
+    } else {
+        resolved.dir_ref.clone()
+    };
+    let snapshot = capture(
+        &mut session,
+        &entry,
+        &resolved.policy,
+        &resolved.service,
+        &anchor,
+        &resolved.dir_ref,
+    )
+    .await?;
+
+    let create = if exists {
+        ProtoAttrs::default()
+    } else {
+        attrs.clone()
+    };
+    let after = match key {
+        None => {
+            set_whole(
+                &mut session,
+                &resolved.project,
+                &name_wire,
+                exists,
+                &create,
+                value.expose().as_bytes(),
+            )
+            .await
+        }
+        Some(key) => {
+            let mut input = value.expose().as_bytes();
+            session
+                .call_streaming::<SecretEnvSet>(
+                    &SecretEnvSetParams {
+                        project: resolved.project.clone(),
+                        name: name_wire.clone(),
+                        key: key.clone(),
+                        value: StreamIn::for_bytes(value.expose().as_bytes()),
+                        owner: create.owner.clone(),
+                        group: create.group.clone(),
+                    },
+                    Some(&mut input),
+                    &mut StreamBuffers::default(),
+                )
+                .await
+                .map(|r| r.after)
+        }
+    }
+    .map_err(withhold_digests)?;
+
+    let mut warnings = Vec::new();
+    if exists {
+        let fix = differing(&attrs, &request, after.as_ref());
+        if !fix.is_empty() {
+            let names = crate::files::apply::fix_names(&fix);
+            if let Err(error) = session
+                .call::<FileAttrs>(&FileAttrsParams {
+                    path: path_ref,
+                    owner: fix.owner,
+                    group: fix.group,
+                    mode: fix.mode,
+                })
+                .await
+            {
+                warnings.push(AttrWarning {
+                    attrs: names,
+                    error,
+                });
+            }
+        }
+    }
+    drop(session);
 
     Ok(SecretWritten {
         result: SecretSetResult {
             node: resolved.node,
             service: resolved.service,
             name: name.to_string(),
-            key: Some(key.as_str().to_string()),
-            path: resolved.path,
-            size: outcome
-                .meta
-                .as_ref()
-                .and_then(|m| m.size)
-                .unwrap_or(outcome.bytes),
-            mtime: outcome.meta.as_ref().map(|m| m.mtime),
+            key: key.map(|k| k.as_str().to_string()),
+            path,
+            size: after.as_ref().map_or(0, |st| st.size),
+            mtime: after.as_ref().map(|st| model::mtime_secs(st.mtime_ns)),
         },
-        warnings: outcome.warnings,
+        snapshot,
+        warnings,
     })
 }
 
-/// A [`HlError::StaleRead`] from the content precondition carries the
-/// SHA-256 of the env file as it was read and as it now is. For a secret that
-/// digest is a guessing oracle, so it is replaced by a fixed marker; every
-/// other error, and a `StaleRead` about presence or path, passes unchanged.
-fn withhold_content_digests(e: HlError, before: Option<&str>) -> HlError {
-    match (e, before) {
-        (
-            HlError::StaleRead {
-                message,
-                expected,
-                actual: _,
-            },
-            Some(before),
-        ) if expected == crate::files::model::content_hash(before) => HlError::StaleRead {
+/// `secret.set` of a whole secret file under CAS. A new secret is created
+/// (`expect: absent`). An existing one is replaced whole: the helper's
+/// `stale_read` to `absent` names its current sha256, which is the CAS the
+/// replacement presents — and goes no further than this function.
+async fn set_whole(
+    session: &mut PrivSession,
+    project: &ProjectName,
+    name: &SecretName,
+    exists: bool,
+    create: &ProtoAttrs,
+    value: &[u8],
+) -> Result<Option<Stat>> {
+    let params = |expect: Expect, attrs: &ProtoAttrs| SecretSetParams {
+        project: project.clone(),
+        name: name.clone(),
+        expect,
+        owner: attrs.owner.clone(),
+        group: attrs.group.clone(),
+        mode: attrs.mode,
+        content: StreamIn::for_bytes(value),
+    };
+    let mut input = value;
+    let first = session
+        .call_streaming::<SecretSet>(
+            &params(Expect::Absent, create),
+            Some(&mut input),
+            &mut StreamBuffers::default(),
+        )
+        .await;
+    let written = match first {
+        Err(HlError::StaleRead { actual, .. }) if exists => {
+            let current = Sha256Hex::parse(&actual).map_err(|_| HlError::StaleRead {
+                message: "the secret changed while it was being replaced".to_string(),
+                expected: WITHHELD_DIGEST.to_string(),
+                actual: WITHHELD_DIGEST.to_string(),
+            })?;
+            let mut input = value;
+            session
+                .call_streaming::<SecretSet>(
+                    &params(Expect::Sha256(current), &ProtoAttrs::default()),
+                    Some(&mut input),
+                    &mut StreamBuffers::default(),
+                )
+                .await?
+        }
+        other => other?,
+    };
+    Ok(written.after)
+}
+
+/// Refuse, before the 1Password round trip, an existing env file that
+/// assigns a key more than once: the helper would refuse the splice.
+async fn refuse_repeated_keys(
+    client: &crate::priv_client::PrivClient,
+    resolved: &ResolvedFile,
+    name: &SecretName,
+    path: &str,
+    key: &EnvKey,
+) -> Result<()> {
+    let keys = client
+        .call::<SecretEnvKeys>(&SecretEnvKeysParams {
+            project: resolved.project.clone(),
+            name: name.clone(),
+        })
+        .await?
+        .keys;
+    let mut seen = std::collections::BTreeSet::new();
+    if let Some(dup) = keys.iter().find(|k| !seen.insert(k.as_str())) {
+        return Err(HlError::InvalidInput {
+            message: format!(
+                "cannot set {key} in {path}: the file assigns {dup} more than once; edit the \
+                 file on the node"
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// A [`HlError::StaleRead`] from a secret write carries the SHA-256 of the
+/// secret as expected and as found. For a secret that digest is a guessing
+/// oracle, so both are replaced by a fixed marker; every other error passes
+/// unchanged.
+fn withhold_digests(e: HlError) -> HlError {
+    match e {
+        HlError::StaleRead { message, .. } => HlError::StaleRead {
             message,
             expected: WITHHELD_DIGEST.to_string(),
             actual: WITHHELD_DIGEST.to_string(),
         },
-        (e, _) => e,
+        e => e,
     }
 }
+
+/// The mode of every whole secret file: readable by its owner only, the
+/// owner being what lets the container read it through its bind mount.
+const SECRET_MODE: crate::files::attrs::Mode = crate::files::attrs::Mode::from_bits(0o400);
 
 /// What a withheld secret digest reads as.
 const WITHHELD_DIGEST: &str = "withheld";
@@ -706,28 +829,23 @@ const WITHHELD_DIGEST: &str = "withheld";
 // Env files
 // ---------------------------------------------------------------------------
 //
-// The parser mirrors how compose reads an `env_file` closely enough to find
-// assignments: a line `[export ]KEY=` or `KEY:` (leading whitespace allowed,
-// whitespace before the separator allowed) assigns `KEY`; a value that opens a
-// quote it does not close on its own line continues until a line that does,
-// and those continuation lines assign nothing. Everything else — comments,
-// blank lines, text that is not an assignment — is skipped.
-//
-// Lines are split by `split_inclusive('\n')` and [`strip_line_ending`], the
-// same rule as `str::lines()`, because a replacement needs each line's byte
-// offsets. Nothing is trimmed: a key is recognised by its pattern, never cut
-// out of a trimmed line, and the bytes around it stay the file's own.
+// The parser and the splicer live in [`hlctrl_priv::env`], shared with the node
+// helper, which is where an env secret is read and spliced. This module keeps
+// the checks that refuse a request before the node is contacted.
 
-/// Suffix of a secret name that is an env file.
-pub const ENV_FILE_SUFFIX: &str = ".env";
-
-/// Mode for a newly created env file: compose reads it client-side, as the
-/// SSH user that owns it.
-const ENV_FILE_MODE: Mode = Mode::from_bits(0o600);
+pub use hlctrl_priv::env::{ENV_FILE_SUFFIX, EnvKey, EnvKeyError, EnvParseError, env_keys};
 
 /// Whether secret `name` is an env file.
 pub fn is_env_secret_name(name: &str) -> bool {
-    name.ends_with(ENV_FILE_SUFFIX)
+    hlctrl_priv::env::is_env_file_name(name)
+}
+
+impl From<EnvKeyError> for HlError {
+    fn from(e: EnvKeyError) -> Self {
+        HlError::InvalidInput {
+            message: e.to_string(),
+        }
+    }
 }
 
 /// Validate a secret name that must be an env file: a valid secret name
@@ -772,355 +890,17 @@ pub fn validate_secret_set_target(name: &str, key: Option<&EnvKey>) -> Result<()
     Ok(())
 }
 
-/// A key to set in an env file:`[A-Za-z_][A-Za-z0-9_]*`.
-///
-/// Narrower than what the parser recognises when listing (which also accepts
-/// `.` and `-` after the first character, as compose does): a key this tool
-/// writes is one every consumer of the file can read as a variable name.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EnvKey(String);
-
-impl EnvKey {
-    /// Parse a caller-supplied key.
-    ///
-    /// # Errors
-    ///
-    /// [`HlError::InvalidInput`] for an empty key or one outside
-    /// `[A-Za-z_][A-Za-z0-9_]*` (wildcards, whitespace, `=` included).
-    pub fn parse(s: &str) -> Result<Self> {
-        let mut chars = s.chars();
-        let valid = chars
-            .next()
-            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-            && chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
-        if valid {
-            Ok(Self(s.to_string()))
-        } else {
-            Err(HlError::InvalidInput {
-                message: format!("invalid env key {s:?}: must match [A-Za-z_][A-Za-z0-9_]*"),
-            })
-        }
-    }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl std::fmt::Display for EnvKey {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-/// One assignment found in an env file. Positions only — never the value.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct EnvAssignment {
-    key: String,
-    /// 1-based line number of the assignment.
-    line_no: usize,
-    /// Byte offset just past the `=` or `:` separator.
-    value_start: usize,
-    /// Byte offset of the end of the assignment's line, before its line
-    /// ending.
-    line_end: usize,
-    /// The separator was `:` rather than `=`.
-    colon: bool,
-    /// The value opens a quote that its own line does not close.
-    multi_line: bool,
-}
-
-/// Why an env file could not be parsed. Carries line numbers and key names,
-/// never content.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum EnvParseError {
-    #[error("the value of {key} opened on line {line} has no closing quote")]
-    UnterminatedQuote { key: String, line: usize },
-}
-
-/// Every assignment in `content`, in file order.
-fn parse_env_assignments(content: &str) -> std::result::Result<Vec<EnvAssignment>, EnvParseError> {
-    let mut out: Vec<EnvAssignment> = Vec::new();
-    // The quote a multi-line value is open in, and the index of the
-    // assignment that opened it.
-    let mut open: Option<(char, usize)> = None;
-    let mut offset = 0;
-
-    for (idx, raw) in content.split_inclusive('\n').enumerate() {
-        let start = offset;
-        offset += raw.len();
-        let line = strip_line_ending(raw);
-
-        if let Some((quote, _)) = open {
-            if closes(quote, line) {
-                open = None;
-            }
-            continue;
-        }
-
-        let Some((key, sep_end, colon)) = match_assignment(line) else {
-            continue;
-        };
-        let rest = line[sep_end..].trim_start_matches(|c: char| c.is_ascii_whitespace());
-        let opened = rest
-            .chars()
-            .next()
-            .filter(|q| matches!(q, '\'' | '"'))
-            .filter(|q| !closes(*q, &rest[1..]));
-        out.push(EnvAssignment {
-            key: key.to_string(),
-            line_no: idx + 1,
-            value_start: start + sep_end,
-            line_end: start + line.len(),
-            colon,
-            multi_line: opened.is_some(),
-        });
-        if let Some(q) = opened {
-            open = Some((q, out.len() - 1));
-        }
-    }
-
-    match open {
-        Some((_, i)) => Err(EnvParseError::UnterminatedQuote {
-            key: out[i].key.clone(),
-            line: out[i].line_no,
-        }),
-        None => Ok(out),
-    }
-}
-
-/// Match `^\s*(export\s+)?KEY\s*[=:]` at the start of `line`, `KEY` being
-/// `[A-Za-z_][A-Za-z0-9_.-]*`. Returns the key, the byte offset just past the
-/// separator, and whether the separator was `:`.
-fn match_assignment(line: &str) -> Option<(&str, usize, bool)> {
-    let ws = |c: char| c.is_ascii_whitespace();
-    let lead = line.len() - line.trim_start_matches(ws).len();
-
-    // `export KEY=` first; `export=` and `export:` assign a key named
-    // `export`, which the second attempt finds.
-    if let Some(after) = line[lead..].strip_prefix("export") {
-        let gap = after.len() - after.trim_start_matches(ws).len();
-        if gap > 0
-            && let Some(m) = match_key_and_separator(line, lead + "export".len() + gap)
-        {
-            return Some(m);
-        }
-    }
-    match_key_and_separator(line, lead)
-}
-
-/// Match `KEY\s*[=:]` at byte offset `at` of `line`.
-fn match_key_and_separator(line: &str, at: usize) -> Option<(&str, usize, bool)> {
-    let tail = &line[at..];
-    let mut chars = tail.char_indices();
-    let (_, first) = chars.next()?;
-    if !(first.is_ascii_alphabetic() || first == '_') {
-        return None;
-    }
-    let key_len = chars
-        .find(|(_, c)| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-')))
-        .map_or(tail.len(), |(i, _)| i);
-    let after_key = &tail[key_len..];
-    let after_ws = after_key.trim_start_matches(|c: char| c.is_ascii_whitespace());
-    let sep = after_ws.chars().next()?;
-    if !matches!(sep, '=' | ':') {
-        return None;
-    }
-    let sep_end = at + key_len + (after_key.len() - after_ws.len()) + 1;
-    Some((&tail[..key_len], sep_end, sep == ':'))
-}
-
-/// Whether `text` contains the closing `quote`. Inside double quotes an
-/// escaped backslash or escaped `"` does not close.
-fn closes(quote: char, text: &str) -> bool {
-    if quote == '"' {
-        text.replace("\\\\", "").replace("\\\"", "").contains('"')
-    } else {
-        text.contains(quote)
-    }
-}
-
-/// The key names `content` assigns, in file order.
-///
-/// # Errors
-///
-/// [`EnvParseError`] for a quoted value that never closes: where its
-/// continuation ends is unknowable, so so is every key after it.
-pub fn env_keys(content: &str) -> std::result::Result<Vec<String>, EnvParseError> {
-    Ok(parse_env_assignments(content)?
-        .into_iter()
-        .map(|a| a.key)
-        .collect())
-}
-
-/// Where a key's new assignment goes.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum EnvSlot {
-    /// Replace the value of the one existing assignment: the bytes in this
-    /// range (from just past the separator to the end of its line).
-    Replace(Range<usize>),
-    /// Append a new assignment at the end of the file.
-    Append,
-}
-
-/// Find where `key` is set in env file `content` (at `path`, for messages).
-///
-/// # Errors
-///
-/// [`HlError::InvalidInput`], refusing rather than guessing, when the file
-/// has a quoted value that never closes, assigns any key more than once (the
-/// target included — which one compose uses is not this tool's call), or
-/// sets `key` with `KEY: value` syntax or with a value spanning several lines.
-fn locate_env_key(path: &str, content: &str, key: &EnvKey) -> Result<EnvSlot> {
-    let refuse = |why: String| HlError::InvalidInput {
-        message: format!("cannot set {key} in {path}: {why}; edit the file on the node"),
-    };
-    // The transport decodes output lossily, so a byte that is not valid UTF-8
-    // reads as U+FFFD, and writing the file back would replace it for good
-    // in every line this edit does not touch.
-    if content.contains('\u{FFFD}') {
-        return Err(refuse(
-            "it holds bytes that are not valid UTF-8, which a rewrite would corrupt".to_string(),
-        ));
-    }
-    let assignments = parse_env_assignments(content).map_err(|e| refuse(e.to_string()))?;
-
-    let mut seen = std::collections::BTreeMap::<&str, usize>::new();
-    for a in &assignments {
-        *seen.entry(&a.key).or_default() += 1;
-    }
-    let repeated: Vec<&str> = seen
-        .iter()
-        .filter(|(_, n)| **n > 1)
-        .map(|(k, _)| *k)
-        .collect();
-    if !repeated.is_empty() {
-        return Err(refuse(format!(
-            "the file assigns {} more than once",
-            repeated.join(", ")
-        )));
-    }
-
-    let Some(target) = assignments.iter().find(|a| a.key == key.as_str()) else {
-        return Ok(EnvSlot::Append);
-    };
-    if target.colon {
-        return Err(refuse(format!(
-            "line {} uses `{key}: value` syntax",
-            target.line_no
-        )));
-    }
-    if target.multi_line {
-        return Err(refuse(format!(
-            "its value on line {} spans several lines",
-            target.line_no
-        )));
-    }
-    Ok(EnvSlot::Replace(target.value_start..target.line_end))
-}
-
-/// Refuse a value that cannot be written as a single-quoted env value.
-///
-/// Single quotes make every other byte literal (`$` included), so the only
-/// values refused are those single quotes cannot hold on one line, and an
-/// empty one. The message never carries the value.
+/// Refuse a value that cannot be written as a single-quoted env value
+/// ([`hlctrl_priv::env::check_env_value`]). The message never carries the
+/// value.
 ///
 /// # Errors
 ///
 /// [`HlError::InvalidInput`] for an empty value or one containing `'`, `\`,
 /// NUL, CR or LF.
 pub fn check_env_value(key: &EnvKey, value: &str) -> Result<()> {
-    if value.is_empty() {
-        return Err(HlError::InvalidInput {
-            message: format!("the value for {key} is empty"),
-        });
-    }
-    if value.contains(['\'', '\\', '\0', '\r', '\n']) {
-        return Err(HlError::InvalidInput {
-            message: format!(
-                "the value for {key} contains a single quote, backslash, NUL, CR or LF, \
-                 which a single-quoted env value cannot hold"
-            ),
-        });
-    }
-    Ok(())
-}
-
-/// `content` with `key` set to `value` at `slot`, written `'value'`. Every
-/// byte outside the slot is unchanged. An appended assignment starts on a new
-/// line (one is added when the file does not end with one) and ends with a
-/// line ending, `\r\n` when the file already uses them and `\n` otherwise.
-fn splice_env_value(
-    content: &str,
-    slot: &EnvSlot,
-    key: &EnvKey,
-    value: &SecretValue,
-) -> Zeroizing<String> {
-    let value = value.expose();
-    let mut out = Zeroizing::new(String::with_capacity(
-        content.len() + key.as_str().len() + value.len() + 6,
-    ));
-    match slot {
-        EnvSlot::Replace(range) => {
-            out.push_str(&content[..range.start]);
-            out.push('\'');
-            out.push_str(value);
-            out.push('\'');
-            out.push_str(&content[range.end..]);
-        }
-        EnvSlot::Append => {
-            let eol = if content.contains("\r\n") {
-                "\r\n"
-            } else {
-                "\n"
-            };
-            out.push_str(content);
-            if !content.is_empty() && !content.ends_with('\n') {
-                out.push_str(eol);
-            }
-            out.push_str(key.as_str());
-            out.push_str("='");
-            out.push_str(value);
-            out.push('\'');
-            out.push_str(eol);
-        }
-    }
-    out
-}
-
-/// The key names env file `name` in secret directory `dir` assigns.
-///
-/// The file is resolved the way [`secret_target`] resolves one: its real path
-/// must still be inside a secret directory and clear the guard. Its content
-/// stays in this function.
-async fn env_file_keys(
-    runner: &dyn SshRunner,
-    base: &ResolvedFile,
-    dir: &str,
-    name: &str,
-) -> Result<Vec<String>> {
-    validate_secret_name(name)?;
-    let (path, exists) =
-        real_path(runner, &base.host, &base.user, &format!("{dir}/{name}")).await?;
-    let in_secret_dir = path
-        .rsplit_once('/')
-        .and_then(|(parent, _)| parent.rsplit('/').next())
-        == Some(SECRETS_DIR);
-    if !in_secret_dir {
-        return Err(HlError::Denied {
-            message: format!("{dir}/{name} resolves to {path}, outside a secret directory"),
-        });
-    }
-    check_path_in_secret_area(&base.guard, &base.docker_root, &path, Operation::Read)?;
-    let file = ResolvedFile {
-        path,
-        exists,
-        redaction: None,
-        ..base.clone()
-    };
-    let content = Zeroizing::new(read_file(runner, &file).await?.content);
-    env_keys(&content).map_err(|e| HlError::InvalidInput {
-        message: format!("{}: {e}", file.path),
+    hlctrl_priv::env::check_env_value(key, value).map_err(|e| HlError::InvalidInput {
+        message: e.to_string(),
     })
 }
 
@@ -1349,17 +1129,24 @@ widgets:
 #[cfg(test)]
 mod env_file_tests {
     use super::*;
+    use hlctrl_priv::env::parse_env_assignments;
 
     fn key(s: &str) -> EnvKey {
         EnvKey::parse(s).expect("valid key")
     }
 
+    /// The splice the helper's `secret.env_set` performs, with the value
+    /// check this module runs before the node is contacted.
     fn set(content: &str, k: &str, value: &str) -> Result<String> {
         let k = key(k);
-        let slot = locate_env_key("/srv/app/secrets/app.env", content, &k)?;
+        let slot =
+            hlctrl_priv::env::locate_env_key(content, &k).map_err(|e| HlError::InvalidInput {
+                message: format!("cannot set {k} in /srv/app/secrets/app.env: {e}"),
+            })?;
         check_env_value(&k, value)?;
-        let out = splice_env_value(content, &slot, &k, &SecretValue::new(value.to_string()));
-        Ok(out.as_str().to_string())
+        Ok(hlctrl_priv::env::splice_env_value(
+            content, &slot, &k, value,
+        ))
     }
 
     fn refused(r: Result<impl std::fmt::Debug>) -> String {
@@ -1385,7 +1172,10 @@ mod env_file_tests {
             "$A",
         ] {
             assert!(
-                matches!(EnvKey::parse(k), Err(HlError::InvalidInput { .. })),
+                matches!(
+                    EnvKey::parse(k).map_err(HlError::from),
+                    Err(HlError::InvalidInput { .. })
+                ),
                 "{k:?} must be refused"
             );
         }
@@ -1448,13 +1238,20 @@ mod env_file_tests {
             &cfg,
             "myapp",
             Some("charlie"),
-            "app.env",
-            None,
-            &op_ref,
-            &resolver,
-            SecretTransform::None,
-            None,
-            None,
+            SecretWrite {
+                name: "app.env",
+                key: None,
+                op_ref: &op_ref,
+                resolver: &resolver,
+                transform: SecretTransform::None,
+                owner: None,
+                group: None,
+                holder: crate::files::apply::write_holder(
+                    hlctrl_priv::proto::ops::HolderTool::Mcp,
+                    "secret.set",
+                    None,
+                ),
+            },
         )
         .await
         .expect_err("refused");
@@ -1474,22 +1271,18 @@ mod env_file_tests {
 export API_TOKEN=abc
   INDENTED=1
 SPACED = x
-COLON: y
-not an assignment
 DOTTED.KEY-1=z
 export=literal-key-named-export
 ";
         assert_eq!(
             env_keys(env).unwrap(),
-            [
-                "API_TOKEN",
-                "INDENTED",
-                "SPACED",
-                "COLON",
-                "DOTTED.KEY-1",
-                "export"
-            ]
+            ["API_TOKEN", "INDENTED", "SPACED", "DOTTED.KEY-1", "export"]
         );
+        // The grammar is strict: `KEY: value` and free text are not
+        // assignments, and a file holding either yields no keys at all.
+        for junk in ["A=1\nCOLON: y\n", "A=1\nnot an assignment\n"] {
+            assert!(env_keys(junk).is_err(), "{junk:?}");
+        }
     }
 
     #[test]
@@ -1620,12 +1413,6 @@ AFTER=1
     }
 
     #[test]
-    fn a_file_with_non_utf8_bytes_is_refused() {
-        let m = refused(set("A=\u{FFFD}\nB=2\n", "B", "v"));
-        assert!(m.contains("not valid UTF-8"), "{m}");
-    }
-
-    #[test]
     fn an_unterminated_quote_is_refused() {
         refused(set("A='open\nB=2\n", "B", "v"));
     }
@@ -1672,14 +1459,13 @@ AFTER=1
     }
 
     #[test]
-    fn withheld_digests_replace_only_a_content_mismatch() {
-        let before = "A=1\n";
+    fn withheld_digests_replace_every_stale_digest() {
         let stale = HlError::StaleRead {
             message: "changed".into(),
-            expected: crate::files::model::content_hash(before),
+            expected: crate::files::model::content_hash("A=1\n"),
             actual: crate::files::model::content_hash("A=2\n"),
         };
-        match withhold_content_digests(stale, Some(before)) {
+        match withhold_digests(stale) {
             HlError::StaleRead {
                 expected, actual, ..
             } => {
@@ -1688,14 +1474,227 @@ AFTER=1
             }
             e => panic!("{e:?}"),
         }
-        let presence = HlError::StaleRead {
-            message: "created".into(),
-            expected: "absent".into(),
-            actual: "present".into(),
+        let other = withhold_digests(HlError::Locked {
+            holders: Vec::new(),
+            data: Default::default(),
+            message: "held".into(),
+        });
+        assert!(matches!(other, HlError::Locked { .. }));
+    }
+}
+
+/// `secret_list` and `secret_set` against the helper's real secret ops, over
+/// a tempdir.
+#[cfg(test)]
+mod helper_tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+    use crate::files::target::FileSelector;
+    use crate::files::testing::{self, APPS, fixture};
+    use crate::priv_client::testing::{FakeHelper, RuntimeFixture};
+    use hlctrl_priv::proto::ops::HolderTool;
+
+    fn fx(layout: impl FnOnce(&std::path::Path)) -> Option<RuntimeFixture> {
+        fixture(layout)
+    }
+
+    fn secrets(t: &std::path::Path) -> std::path::PathBuf {
+        t.join(APPS).join("myapp/secrets")
+    }
+
+    /// A resolver whose `op` prints `value`, or fails when `None` — so a
+    /// test can tell whether the reference was resolved at all.
+    fn resolver(dir: &std::path::Path, value: Option<&str>) -> OpResolver {
+        let body = match value {
+            Some(v) => {
+                let file = dir.join("op-value");
+                std::fs::write(&file, v).unwrap();
+                format!("exec cat '{}'", file.display())
+            }
+            None => "echo 'resolver must not be called' >&2; exit 1".to_string(),
         };
-        match withhold_content_digests(presence, None) {
-            HlError::StaleRead { expected, .. } => assert_eq!(expected, "absent"),
-            e => panic!("{e:?}"),
-        }
+        let path = dir.join("op-stub");
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        OpResolver::new("token".to_string()).with_program(path)
+    }
+
+    async fn set(
+        h: &FakeHelper,
+        fx: &RuntimeFixture,
+        name: &str,
+        key: Option<&str>,
+        value: Option<&str>,
+    ) -> Result<SecretWritten> {
+        let root = format!("{}/{APPS}", fx.path().display());
+        let inv = testing::inventory(&root, None);
+        let op_ref = OpRef::parse("op://vault/item/field").unwrap();
+        let resolver = resolver(fx.path(), value);
+        let key = key.map(|k| EnvKey::parse(k).unwrap());
+        secret_set_matched(
+            h,
+            &inv,
+            &testing::cfg(),
+            testing::matched(),
+            SecretWrite {
+                name,
+                key: key.as_ref(),
+                op_ref: &op_ref,
+                resolver: &resolver,
+                transform: SecretTransform::None,
+                owner: None,
+                group: None,
+                holder: crate::files::apply::write_holder(HolderTool::Mcp, "secret.set", None),
+            },
+        )
+        .await
+    }
+
+    fn mode(p: &std::path::Path) -> u32 {
+        std::fs::metadata(p).unwrap().permissions().mode() & 0o7777
+    }
+
+    #[tokio::test]
+    async fn a_new_secret_is_created_0400_in_a_new_0700_directory() {
+        let Some(fx) = fx(|_| {}) else { return };
+        let h = fx.helper();
+        let w = set(&h, &fx, "db-password", None, Some("s3cret"))
+            .await
+            .unwrap();
+        let file = secrets(fx.path()).join("db-password");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "s3cret");
+        assert_eq!(mode(&file), 0o400);
+        assert_eq!(mode(&secrets(fx.path())), 0o700);
+        assert_eq!(w.result.size, 6);
+        assert!(w.result.path.ends_with("/apps/myapp/secrets/db-password"));
+        assert!(w.result.mtime.is_some());
+        assert_eq!(w.snapshot, None);
+        assert_eq!(h.sessions().len(), 1);
+        assert_eq!(h.sessions()[0].params.keys[0].name, "myapp");
+    }
+
+    /// An existing secret is replaced whole and set back to `0400`, and no
+    /// digest of either value is surfaced.
+    #[tokio::test]
+    async fn an_existing_secret_is_replaced_in_place() {
+        let Some(fx) = fx(|t| {
+            std::fs::create_dir_all(secrets(t)).unwrap();
+            let f = secrets(t).join("tok");
+            std::fs::write(&f, "old").unwrap();
+            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o640)).unwrap();
+        }) else {
+            return;
+        };
+        let h = fx.helper();
+        let w = set(&h, &fx, "tok", None, Some("new-value")).await.unwrap();
+        let file = secrets(fx.path()).join("tok");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "new-value");
+        assert_eq!(mode(&file), 0o400, "a secret is always 0400");
+        assert!(w.warnings.is_empty(), "{:?}", w.warnings);
+        assert_eq!(w.result.size, 9);
+        let rendered = format!("{w:?}");
+        assert!(!rendered.contains(&crate::files::model::content_hash("old")));
+    }
+
+    #[tokio::test]
+    async fn one_env_key_is_spliced_on_the_node() {
+        let Some(fx) = fx(|t| {
+            std::fs::create_dir_all(secrets(t)).unwrap();
+            std::fs::write(
+                secrets(t).join("app.env"),
+                "# app\nDB_PASSWORD=old\nOTHER=x\n",
+            )
+            .unwrap();
+        }) else {
+            return;
+        };
+        let h = fx.helper();
+        let w = set(&h, &fx, "app.env", Some("DB_PASSWORD"), Some("n$ew"))
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(secrets(fx.path()).join("app.env")).unwrap(),
+            "# app\nDB_PASSWORD='n$ew'\nOTHER=x\n"
+        );
+        assert_eq!(w.result.key.as_deref(), Some("DB_PASSWORD"));
+    }
+
+    /// A file the splice would refuse is refused before the reference is
+    /// resolved: the stub resolver fails if it is ever called.
+    #[tokio::test]
+    async fn a_repeated_key_is_refused_before_the_reference_is_resolved() {
+        let Some(fx) = fx(|t| {
+            std::fs::create_dir_all(secrets(t)).unwrap();
+            std::fs::write(secrets(t).join("app.env"), "A=1\nA=2\n").unwrap();
+        }) else {
+            return;
+        };
+        let h = fx.helper();
+        let err = set(&h, &fx, "app.env", Some("B"), None).await.unwrap_err();
+        let HlError::InvalidInput { message } = &err else {
+            panic!("expected invalid_input, got {err:?}");
+        };
+        assert!(message.contains("more than once"), "{message}");
+        assert!(h.sessions().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_value_an_env_file_cannot_hold_is_refused_before_the_lock() {
+        let Some(fx) = fx(|_| {}) else { return };
+        let h = fx.helper();
+        let err = set(&h, &fx, "app.env", Some("K"), Some("it's"))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, HlError::InvalidInput { .. }), "{err:?}");
+        assert!(h.sessions().is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_listing_names_secrets_and_env_keys_never_values() {
+        let Some(fx) = fixture(|t| {
+            std::fs::create_dir_all(secrets(t)).unwrap();
+            std::fs::write(secrets(t).join("tok"), "abc").unwrap();
+            std::fs::write(secrets(t).join("app.env"), "A=CANARY\nB=2\n").unwrap();
+            std::fs::write(secrets(t).join("bad.env"), "not an assignment\n").unwrap();
+        }) else {
+            return;
+        };
+        let h = fx.helper();
+        let r = testing::resolve(
+            &h,
+            &fx,
+            &FileSelector::Relative(".".into()),
+            Operation::Enumerate,
+        )
+        .await
+        .unwrap();
+        let listed = list_secrets(&h, r).await.unwrap();
+        let names: Vec<&str> = listed.secrets.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["app.env", "bad.env", "tok"]);
+        assert_eq!(
+            listed.secrets[0].keys.as_deref(),
+            Some(&["A".to_string(), "B".to_string()][..])
+        );
+        assert!(listed.secrets[1].keys_error.is_some());
+        assert_eq!(listed.secrets[2].size, 3);
+        assert!(listed.secrets[2].keys.is_none());
+        assert!(!format!("{listed:?}").contains("CANARY"));
+        assert!(h.logged().iter().all(|c| c.op != "file.read"));
+    }
+
+    #[tokio::test]
+    async fn a_service_without_a_secret_directory_lists_empty() {
+        let Some(fx) = fixture(|_| {}) else { return };
+        let h = fx.helper();
+        let r = testing::resolve(
+            &h,
+            &fx,
+            &FileSelector::Relative(".".into()),
+            Operation::Enumerate,
+        )
+        .await
+        .unwrap();
+        assert!(list_secrets(&h, r).await.unwrap().secrets.is_empty());
     }
 }

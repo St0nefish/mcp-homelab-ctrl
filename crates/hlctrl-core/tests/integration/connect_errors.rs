@@ -18,13 +18,16 @@ use hlctrl_core::ssh_pool::SessionPool;
 
 fn runner_on_port(port: u16) -> OpenSshRunner {
     let vm = vm_node();
-    OpenSshRunner::new(SessionPool::new(SshOpts {
-        port: Some(port),
-        identity_file: Some(vm.ssh_key_path.clone()),
-        strict_host_checking: false,
-        connect_timeout: 5,
-        ..Default::default()
-    }))
+    OpenSshRunner::new(
+        SessionPool::new(SshOpts {
+            port: Some(port),
+            identity_file: Some(vm.ssh_key_path.clone()),
+            strict_host_checking: false,
+            connect_timeout: 5,
+            ..Default::default()
+        })
+        .expect("SSH control directory"),
+    )
 }
 
 async fn connect_failure(host: &str, port: u16) -> SshError {

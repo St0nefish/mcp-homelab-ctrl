@@ -9,7 +9,7 @@ truth table in §1 Q3. The HMAC-verified webhook puller this document assumes is
 shipped, in `crates/hlctrl-mcp/src/webhook.rs`. Kept for the design rationale (OTP window
 semantics, lock-ordering analysis, consumed-set mechanics) still worth citing, not as a
 contract for future work. The one piece explicitly out of scope here — triggering deploys
-in-process via the `hlctrl-deploy` lib — was never picked up; see `docs/unification-plan.md`
+in-process via the `hlctrl-deploy` lib — was never picked up; see `docs/decisions/unification-plan.md`
 P4 for that open item.
 **Original scope:** OTP write-gate (`OtpGate` module) + `homelab_compose` write tool
 **Out of scope (separate follow-ons):** in-process deploy-lib trigger; `docker/mcp` image

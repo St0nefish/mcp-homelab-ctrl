@@ -1,14 +1,8 @@
 //! Filesystem-layer error type.
 //!
-//! `FsError` is the error type for the `hlctrl_core::fs` trait family
-//! (guard, path, backends). It intentionally mirrors the storage-related
-//! variants of `hlctrl_deploy::error::DeployError` byte-for-byte in their
-//! `#[error(...)]` display strings, so that relocating backend code from
-//! `hlctrl-deploy::storage` to `hlctrl_core::fs` does not change any existing
-//! error text or the tests that assert on it. `From<FsError> for
-//! DeployError` (in `hlctrl-deploy/src/error.rs`) maps each such variant to
-//! its `DeployError` counterpart one-to-one, so both the string and the
-//! variant that existing tests match on stay identical.
+//! `FsError` is the error type for the `hlctrl_core::fs` module family
+//! (guard, path, backends, destroy). Its `#[error(...)]` display strings are
+//! operator-facing text and are asserted on by tests.
 //!
 //! # Errors keep their structure
 //!
@@ -20,7 +14,7 @@
 //! - [`FsError::Ssh`] — a bare transport failure with nothing useful to add.
 //!   It carries the structured [`SshError`](crate::error::SshError), so the
 //!   connection-vs-remote-exit classification that callers rely on survives
-//!   the conversion into `HlError` and `DeployError` unchanged.
+//!   the conversion into `HlError` unchanged.
 //! - [`FsError::ZfsOp`] / [`FsError::BtrfsOp`] — a failure that *does* have
 //!   something to add ("Failed to create dataset tank/app"). The context goes
 //!   in `context` and the cause stays in `source`. `Display` renders
@@ -74,6 +68,24 @@ pub enum FsError {
         source: SshError,
     },
 
+    /// A node-helper call (`hlctrl-priv`) that failed: `context` names what
+    /// was being attempted ("snapshot tank/app"), `source` is the client's
+    /// [`HlError`](crate::error::HlError) kept whole — a helper error with its
+    /// kind and data, or a transport failure (§4.5 of
+    /// `docs/decisions/node-privileged-helper.md`). `label` is `ZFS` or
+    /// `Btrfs`.
+    ///
+    /// `From<FsError> for HlError` classifies on the cause and adds the
+    /// context to it: an `unreachable` cause stays `unreachable`, a
+    /// `not_found` stays `not_found`, a helper error keeps its kind and data.
+    #[error("{label}: {context}: {source}")]
+    Helper {
+        label: &'static str,
+        context: String,
+        #[source]
+        source: Box<crate::error::HlError>,
+    },
+
     /// Several items of one multi-item ZFS operation failed.
     ///
     /// `summary` is the operation-level headline ("snapshot cleanup: 2
@@ -115,7 +127,7 @@ pub enum FsError {
     Parse(String),
 
     /// Structured SSH error — preserves the full `SshError` variant chain,
-    /// same as `DeployError::Ssh` and `HlError::Ssh`.
+    /// same as `HlError::Ssh`.
     #[error("SSH: {0}")]
     Ssh(#[from] SshError),
 }
@@ -134,6 +146,24 @@ impl FsError {
         FsError::BtrfsOp {
             context: context.into(),
             source,
+        }
+    }
+
+    /// Attach `context` to a failed ZFS helper call without discarding it.
+    pub fn zfs_call(context: impl Into<String>, source: crate::error::HlError) -> Self {
+        FsError::Helper {
+            label: "ZFS",
+            context: context.into(),
+            source: Box::new(source),
+        }
+    }
+
+    /// Attach `context` to a failed btrfs helper call without discarding it.
+    pub fn btrfs_call(context: impl Into<String>, source: crate::error::HlError) -> Self {
+        FsError::Helper {
+            label: "Btrfs",
+            context: context.into(),
+            source: Box::new(source),
         }
     }
 
@@ -231,6 +261,15 @@ impl From<SshError> for FsCause {
 impl From<FsError> for FsCause {
     fn from(e: FsError) -> Self {
         FsCause::Fs(Box::new(e))
+    }
+}
+
+/// A rejected path is a refusal to act on a caller-named target, which is what
+/// [`FsError::Denied`] means — not [`FsError::Parse`], which is reserved for
+/// mis-parsing a *backend tool's* output.
+impl From<crate::fs::path::PathError> for FsError {
+    fn from(e: crate::fs::path::PathError) -> Self {
+        FsError::Denied(e.to_string())
     }
 }
 

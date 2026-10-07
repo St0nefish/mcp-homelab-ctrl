@@ -1,0 +1,1359 @@
+//! The `docker.*` and `compose.*` ops through the real server, against a
+//! fake `docker` (a `/bin/sh` script bound through `Programs::for_tests`)
+//! that logs every argv and its cwd, and answers from fixture files.
+
+#![allow(
+    clippy::disallowed_methods,
+    reason = "test fixtures are built with plain paths in a tempdir"
+)]
+
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::thread;
+
+use base64::Engine as _;
+use serde_json::{Value, json};
+
+use crate::compose::project::ComposeProjectResolver;
+use crate::docker::parse;
+use crate::exec::{Program, Programs};
+use crate::fsops::accounts::AccountDb;
+use crate::fsops::resolve::Roots;
+use crate::lock::{LockDirs, Locker};
+use crate::ops::{Runtime, RuntimePolicySource, register_all};
+use crate::policy::load::parse_policy;
+use crate::proto::ops::{Features, Platform};
+use crate::proto::stream::{STREAM_IN, StreamIn, data_notifications, end_notification};
+use crate::proto::wire::Request;
+use crate::server::{Dispatcher, NoLog, Server, StaticHost, peer_cred};
+use crate::zfs::holders::ContainerLookup as _;
+
+const SCRIPT: &str = r#"#!/bin/sh
+T='@T@'
+{ printf 'DIR=%s\n' "$(pwd -P)"; for a in "$@"; do printf 'A %s\n' "$a"; done; printf 'END\n'; } >> "$T/argv.log"
+case "$1" in
+ps) cat "$T/fx/ps.out" ;;
+inspect)
+  case "$*" in
+  *'{"pid":'*) cat "$T/fx/pids.out" ;;
+  *bbbbbbbbbbbb*) cat "$T/fx/inspect_priv.out" ;;
+  *) cat "$T/fx/inspect.out" ;;
+  esac ;;
+logs) printf 'line1\n'; printf 'err1\n' >&2 ;;
+exec) cat; exit 3 ;;
+image)
+  case "$2" in
+  inspect) case "$*" in *missing*) echo 'Error: No such image: missing' >&2; exit 1 ;; esac; cat "$T/fx/image.out" ;;
+  prune) printf 'Deleted Images:\ndeleted: sha256:ab\n\nTotal reclaimed space: 1GB\n' ;;
+  ls) cat "$T/fx/image_ls.out" ;;
+  esac ;;
+system) cat "$T/fx/df.out" ;;
+volume) case "$2" in ls) cat "$T/fx/volume_ls.out" ;; inspect) cat "$T/fx/volume_inspect.out" ;; esac ;;
+compose)
+  secret() {
+    [ -e "$T/fx/secret.fail" ] || return 1
+    printf 'failed to read %s/apps/web/secrets/db.env: line 1: unexpected character ":" in variable name "PASSWORD: hunter2"\n' "$T" >&2
+  }
+  case "$*" in
+  *" config --format json"*)
+    if secret; then exit 15; fi
+    if [ -e "$T/fx/config.fail" ]; then echo 'invalid compose file' >&2; exit 15; fi
+    cat "$T/fx/config.json" ;;
+  *" config --services"*) printf 'web\ndb\n' ;;
+  *" ps -a --format json"*) if secret; then exit 1; fi; cat "$T/fx/compose_ps.out" ;;
+  *) printf '{"status":"ok"}\n'; secret; printf 'progress\n' >&2 ;;
+  esac ;;
+esac
+"#;
+
+fn own_uid() -> u32 {
+    let (a, _b) = UnixStream::pair().unwrap();
+    peer_cred(&a).unwrap().uid
+}
+
+fn id(c: char) -> String {
+    std::iter::repeat_n(c, 64).collect()
+}
+
+struct Fx {
+    _t: tempfile::TempDir,
+    root: PathBuf,
+    rt: Arc<Runtime>,
+    locker: Locker,
+    locks_ok: bool,
+}
+
+/// One logged invocation of the fake docker.
+#[derive(Debug, Clone)]
+struct Run {
+    cwd: String,
+    argv: Vec<String>,
+}
+
+impl Fx {
+    fn new(exec_into_privileged: bool) -> Option<Fx> {
+        let uid = own_uid();
+        if uid == 0 {
+            eprintln!("skipping: peer_uid must not be 0");
+            return None;
+        }
+        let t = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(t.path()).unwrap();
+        // The candidate copies go beside the lock directory, which must be
+        // private (as `/run/hlctrl-priv` is).
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mk = |p: &str, mode| {
+            std::fs::DirBuilder::new()
+                .mode(mode)
+                .create(root.join(p))
+                .unwrap()
+        };
+        mk("apps", 0o755);
+        mk("apps/web", 0o755);
+        mk("apps/web/data", 0o755);
+        mk("locks", 0o700);
+        mk("holders", 0o700);
+        mk("fx", 0o755);
+        mk("bin", 0o755);
+        std::fs::write(
+            root.join("apps/web/compose.yml"),
+            "services:\n  web:\n    image: nginx\n    env_file: app.env\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("apps/web/.env"), "A=1\n").unwrap();
+        std::fs::write(root.join("apps/web/app.env"), "B=2\n").unwrap();
+        let r = root.display().to_string();
+        let script = root.join("bin/docker");
+        // Not `std::fs::write`: see `write_script` (ETXTBSY under parallel tests).
+        crate::exec::testing::write_script(&script, &SCRIPT.replace("@T@", &r));
+
+        let fx =
+            |name: &str, body: String| std::fs::write(root.join("fx").join(name), body).unwrap();
+        fx(
+            "ps.out",
+            format!(
+                concat!(
+                    r#"{{"id":"{a}","names":"web-1","state":"running","status":"Up","image":"nginx","ports":"","project":"web","service":"web","working_dir":"{r}/apps/web","config_files":"{r}/apps/web/compose.yml"}}"#,
+                    "\n",
+                    r#"{{"id":"{b}","names":"priv-1","state":"running","status":"Up","image":"agent","ports":"","project":"","service":"","working_dir":"","config_files":""}}"#,
+                    "\n"
+                ),
+                a = id('a'),
+                b = id('b'),
+                r = r,
+            ),
+        );
+        let inspect = |i: &str, privileged: bool| {
+            format!(
+                r#"{{"id":"{i}","name":"/n","image":"sha256:1","config_image":"nginx","state":"running","pid":42,"privileged":{privileged},"pid_mode":"","mounts":[],"labels":{{"com.docker.compose.project":"web","other":"x"}}}}"#
+            )
+        };
+        fx("inspect.out", inspect(&id('a'), false) + "\n");
+        fx("inspect_priv.out", inspect(&id('b'), true) + "\n");
+        fx(
+            "pids.out",
+            format!(
+                "{{\"pid\":42,\"id\":\"{}\",\"name\":\"/web-1\"}}\n{{\"pid\":0,\"id\":\"{}\",\"name\":\"/priv-1\"}}\n",
+                id('a'),
+                id('b')
+            ),
+        );
+        fx(
+            "image.out",
+            r#"{"id":"sha256:ab","repo_digests":["nginx@sha256:cd"],"os":"linux","arch":"amd64","variant":""}"#.to_string() + "\n",
+        );
+        fx(
+            "image_ls.out",
+            r#"{"ID":"sha256:ab","Repository":"nginx","Tag":"1","Digest":"sha256:cd","CreatedAt":"2024","Size":"1MB"}"#.to_string() + "\n",
+        );
+        fx(
+            "df.out",
+            r#"{"Active":"1","Reclaimable":"0B","Size":"1GB","TotalCount":"2","Type":"Images"}"#
+                .to_string()
+                + "\n",
+        );
+        fx("volume_ls.out", String::new());
+        fx("volume_inspect.out", String::new());
+        fx(
+            "compose_ps.out",
+            r#"{"Name":"web-1","Service":"web","State":"running","Image":"nginx"}"#.to_string()
+                + "\n",
+        );
+        fx("config.json", config_json(&r, "./data"));
+
+        let toml = format!(
+            r#"
+version = 1
+peer_uid = {uid}
+exec_into_privileged = {exec_into_privileged}
+
+[roots.apps]
+path = "{r}/apps"
+projects = true
+
+[fs]
+allow_paths = ["{r}/apps/**"]
+"#
+        );
+        let policy = parse_policy(&toml).unwrap();
+        let roots = match Roots::open(&policy) {
+            Ok(r) => r,
+            Err((name, e)) => {
+                eprintln!("skipping: root {name} did not open ({e})");
+                return None;
+            }
+        };
+        let dirs = LockDirs::new(root.join("locks"), root.join("holders"));
+        let locks_ok = dirs.check().is_ok();
+        let locker = Locker::new(dirs);
+        let programs = Arc::new(Programs::for_tests(
+            Platform::Debian,
+            &[(Program::Docker, script.to_str().unwrap())],
+        ));
+        let rt = Arc::new(Runtime {
+            policy,
+            digest: "sha256:00".into(),
+            roots,
+            accounts: AccountDb::system(),
+            projects: Box::new(ComposeProjectResolver::new(programs.clone())),
+            locker: locker.clone(),
+            programs,
+        });
+        Some(Fx {
+            _t: t,
+            root,
+            rt,
+            locker,
+            locks_ok,
+        })
+    }
+
+    fn path(&self, p: &str) -> PathBuf {
+        self.root.join(p)
+    }
+
+    fn server(&self) -> Server {
+        let mut d = Dispatcher::new();
+        register_all(&mut d, &self.rt);
+        crate::lock::register(&mut d, &self.locker);
+        Server::new(
+            Box::new(RuntimePolicySource(self.rt.clone())),
+            Box::new(StaticHost {
+                platform: Platform::Debian,
+                features: Features::default(),
+            }),
+            d,
+        )
+        .with_log(Box::new(NoLog))
+        .with_sessions(Box::new(self.locker.clone()))
+    }
+
+    /// One call, with optional stream-0 input sent after the request.
+    /// Returns the decoded output streams (1 and 2) and the response.
+    fn call_in(
+        &self,
+        method: &str,
+        params: Value,
+        input: Option<&[u8]>,
+    ) -> (Vec<u8>, Vec<u8>, Value) {
+        let (mut client, srv) = UnixStream::pair().unwrap();
+        let server = self.server();
+        let h = thread::spawn(move || {
+            let w = srv.try_clone().unwrap();
+            server.serve(srv, w);
+        });
+        let mut line = Request {
+            id: 1,
+            method: method.into(),
+            params: params.as_object().cloned(),
+        }
+        .to_line();
+        if let Some(bytes) = input {
+            for n in data_notifications(1, STREAM_IN, bytes) {
+                line.extend(n.to_line());
+            }
+            line.extend(end_notification(1, STREAM_IN).to_line());
+        }
+        client.write_all(&line).unwrap();
+        let mut reader = BufReader::new(client.try_clone().unwrap());
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let resp = loop {
+            let mut l = String::new();
+            assert!(reader.read_line(&mut l).unwrap() > 0, "connection closed");
+            let v: Value = serde_json::from_str(&l).unwrap();
+            if v.get("id").is_some() {
+                break v;
+            }
+            if v["method"] == "stream.data" {
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(v["params"]["data"].as_str().unwrap())
+                    .unwrap();
+                match v["params"]["stream"].as_u64() {
+                    Some(1) => out.extend(bytes),
+                    Some(2) => err.extend(bytes),
+                    s => panic!("unexpected stream {s:?}"),
+                }
+            }
+        };
+        drop(reader);
+        drop(client);
+        h.join().unwrap();
+        (out, err, resp)
+    }
+
+    fn call(&self, method: &str, params: Value) -> Value {
+        self.call_in(method, params, None).2
+    }
+
+    fn runs(&self) -> Vec<Run> {
+        let log = std::fs::read_to_string(self.path("argv.log")).unwrap_or_default();
+        let mut runs = Vec::new();
+        let mut cur: Option<Run> = None;
+        for l in log.lines() {
+            if let Some(c) = l.strip_prefix("DIR=") {
+                cur = Some(Run {
+                    cwd: c.to_string(),
+                    argv: Vec::new(),
+                });
+            } else if let Some(a) = l.strip_prefix("A ") {
+                cur.as_mut().unwrap().argv.push(a.to_string());
+            } else if l == "END" {
+                runs.push(cur.take().unwrap());
+            }
+        }
+        runs
+    }
+
+    fn last(&self) -> Run {
+        self.runs().pop().expect("docker ran")
+    }
+
+    fn clear_log(&self) {
+        let _ = std::fs::remove_file(self.path("argv.log"));
+    }
+
+    fn set_config(&self, body: String) {
+        std::fs::write(self.path("fx/config.json"), body).unwrap();
+    }
+}
+
+/// A rendered config binding `bind_source` into service `web`, with an
+/// interpolated secret value that must never leave the helper.
+fn config_json(root: &str, bind_source: &str) -> String {
+    let source = if bind_source.starts_with('/') {
+        bind_source.to_string()
+    } else {
+        format!("{root}/apps/web/{}", bind_source.trim_start_matches("./"))
+    };
+    json!({
+        "name": "web",
+        "services": {
+            "web": {
+                "image": "nginx",
+                "environment": {"PW": "hunter2-rendered"},
+                "env_file": [{"path": format!("{root}/apps/web/app.env"), "required": true}],
+                "volumes": [{"type": "bind", "source": source, "target": "/data"}]
+            }
+        }
+    })
+    .to_string()
+}
+
+fn ok(v: &Value) -> &Value {
+    assert!(v.get("error").is_none(), "unexpected error: {v}");
+    &v["result"]
+}
+
+fn err_kind(v: &Value) -> &str {
+    v["error"]["data"]["kind"].as_str().unwrap_or("<none>")
+}
+
+fn strs(v: &[&str]) -> Vec<String> {
+    v.iter().map(|s| (*s).to_string()).collect()
+}
+
+// ---------------------------------------------------------------------------
+// docker.*
+// ---------------------------------------------------------------------------
+
+#[test]
+fn ps_argv_and_filters() {
+    let Some(fx) = Fx::new(true) else { return };
+    let r = fx.call("docker.ps", json!({"filter": {"project": "web"}}));
+    assert_eq!(ok(&r).as_array().unwrap().len(), 2);
+    assert_eq!(
+        fx.last().argv,
+        [
+            "ps",
+            "--filter",
+            "label=com.docker.compose.project=web",
+            "--no-trunc",
+            "--format",
+            parse::PS_FORMAT
+        ]
+    );
+    let r = fx.call(
+        "docker.ps",
+        json!({"filter": {"name": "priv-1"}, "include_stopped": true}),
+    );
+    let rows = ok(&r).as_array().unwrap();
+    assert_eq!(rows.len(), 1, "the name filter is exact, in the helper");
+    assert_eq!(rows[0]["id"], id('b'));
+    assert_eq!(
+        fx.last().argv,
+        ["ps", "-a", "--no-trunc", "--format", parse::PS_FORMAT]
+    );
+    let r = fx.call("docker.ps", json!({"filter": {"service": "-x"}}));
+    assert_eq!(err_kind(&r), "schema");
+}
+
+#[test]
+fn container_inspect_resolves_through_ps() {
+    let Some(fx) = Fx::new(true) else { return };
+    let r = fx.call("docker.container_inspect", json!({"container": "web-1"}));
+    let i = ok(&r);
+    assert_eq!(i["id"], id('a'));
+    assert_eq!(i["privileged"], false);
+    assert!(
+        i["labels"].get("other").is_none(),
+        "only compose labels: {i}"
+    );
+    let runs = fx.runs();
+    assert_eq!(runs[0].argv[..2], strs(&["ps", "-a"]));
+    assert_eq!(
+        runs[1].argv,
+        [
+            "inspect",
+            "--type",
+            "container",
+            "--format",
+            parse::INSPECT_FORMAT,
+            "--",
+            &id('a')
+        ]
+    );
+    // An id prefix resolves; an unknown name is not_found and never reaches
+    // docker inspect.
+    fx.clear_log();
+    let r = fx.call(
+        "docker.container_inspect",
+        json!({"container": "bbbbbbbbbbbb"}),
+    );
+    assert_eq!(ok(&r)["privileged"], true);
+    fx.clear_log();
+    let r = fx.call("docker.container_inspect", json!({"container": "nope"}));
+    assert_eq!(err_kind(&r), "not_found");
+    assert_eq!(fx.runs().len(), 1);
+}
+
+#[test]
+fn image_inspect_argv_and_not_found() {
+    let Some(fx) = Fx::new(true) else { return };
+    let r = fx.call("docker.image_inspect", json!({"image": "nginx:1"}));
+    assert_eq!(ok(&r)["repo_digests"][0], "nginx@sha256:cd");
+    assert_eq!(
+        fx.last().argv,
+        [
+            "image",
+            "inspect",
+            "--format",
+            parse::IMAGE_FORMAT,
+            "--",
+            "nginx:1"
+        ]
+    );
+    let r = fx.call("docker.image_inspect", json!({"image": "missing"}));
+    assert_eq!(err_kind(&r), "not_found");
+    let r = fx.call("docker.image_inspect", json!({"image": "-x"}));
+    assert_eq!(err_kind(&r), "schema");
+}
+
+#[test]
+fn logs_stream_both_outputs() {
+    let Some(fx) = Fx::new(true) else { return };
+    let (out, err, r) = fx.call_in(
+        "docker.logs",
+        json!({"container": "web-1", "tail": 50, "since": "10m", "follow": true}),
+        None,
+    );
+    assert_eq!(ok(&r), &json!({}));
+    assert_eq!(out, b"line1\n");
+    assert_eq!(err, b"err1\n");
+    assert_eq!(
+        fx.last().argv,
+        [
+            "logs",
+            "--tail",
+            "50",
+            "--since",
+            "10m",
+            "--follow",
+            "--",
+            &id('a')
+        ]
+    );
+    let r = fx.call("docker.logs", json!({"container": "web-1", "tail": 0}));
+    assert_eq!(err_kind(&r), "schema");
+    let r = fx.call(
+        "docker.logs",
+        json!({"container": "web-1", "tail": 1, "since": "1h; rm"}),
+    );
+    assert_eq!(err_kind(&r), "schema");
+}
+
+#[test]
+fn exec_pipes_stdin_and_reports_the_exit_code() {
+    let Some(fx) = Fx::new(true) else { return };
+    let (out, _err, r) = fx.call_in(
+        "docker.exec",
+        json!({"container": "web-1", "argv": ["cat", "--", "-n"], "user": "www-data", "workdir": "/app", "stdin": true}),
+        Some(b"hello\n"),
+    );
+    assert_eq!(ok(&r)["exit_code"], 3);
+    assert_eq!(out, b"hello\n");
+    let argv = fx.last().argv;
+    assert_eq!(
+        argv,
+        [
+            "exec",
+            "-i",
+            "-u",
+            "www-data",
+            "-w",
+            "/app",
+            "--",
+            &id('a'),
+            "cat",
+            "--",
+            "-n"
+        ]
+    );
+    for flag in ["-t", "--privileged", "-e", "--env-file", "-d"] {
+        assert!(!argv[..7].iter().any(|a| a == flag), "{flag} in {argv:?}");
+    }
+    let (_, _, r) = fx.call_in(
+        "docker.exec",
+        json!({"container": "web-1", "argv": ["true"]}),
+        None,
+    );
+    assert_eq!(ok(&r)["exit_code"], 3);
+    assert_eq!(fx.last().argv, ["exec", "--", &id('a'), "true"]);
+    let r = fx.call("docker.exec", json!({"container": "web-1", "argv": []}));
+    assert_eq!(err_kind(&r), "schema");
+    let r = fx.call(
+        "docker.exec",
+        json!({"container": "web-1", "argv": ["x"], "user": "-u"}),
+    );
+    assert_eq!(err_kind(&r), "schema");
+}
+
+#[test]
+fn exec_into_a_privileged_container_follows_the_policy() {
+    let Some(fx) = Fx::new(false) else { return };
+    let r = fx.call(
+        "docker.exec",
+        json!({"container": "priv-1", "argv": ["sh"]}),
+    );
+    assert_eq!(err_kind(&r), "denied");
+    assert_eq!(r["error"]["data"]["rule"], "exec_into_privileged");
+    assert!(
+        !fx.runs().iter().any(|r| r.argv[0] == "exec"),
+        "exec never ran"
+    );
+    // An unprivileged target is fine under the same policy.
+    let (_, _, r) = fx.call_in(
+        "docker.exec",
+        json!({"container": "web-1", "argv": ["true"]}),
+        None,
+    );
+    assert!(r.get("result").is_some(), "{r}");
+
+    let Some(fx) = Fx::new(true) else { return };
+    let (_, _, r) = fx.call_in(
+        "docker.exec",
+        json!({"container": "priv-1", "argv": ["true"]}),
+        None,
+    );
+    assert!(r.get("result").is_some(), "{r}");
+    assert!(
+        !fx.runs().iter().any(|r| r.argv[0] == "inspect"),
+        "with exec_into_privileged = true the target is not inspected"
+    );
+}
+
+/// A mount source behind a user-owned symlink cannot be judged: it is not
+/// called privileged, but `exec_into_privileged = false` refuses it with
+/// its own reason, and `true` allows it.
+#[test]
+fn an_unjudgeable_mount_is_reported_not_privileged() {
+    for allow in [false, true] {
+        let Some(fx) = Fx::new(allow) else { return };
+        std::os::unix::fs::symlink("/etc", fx.path("fx/link")).unwrap();
+        let source = fx.path("fx/link/x").display().to_string();
+        std::fs::write(
+            fx.path("fx/inspect.out"),
+            format!(
+                r#"{{"id":"{}","name":"/web-1","image":"sha256:1","config_image":"nginx","state":"running","pid":42,"privileged":false,"pid_mode":"","mounts":[{{"Type":"bind","Source":"{source}","Destination":"/x"}}],"labels":{{}}}}"#,
+                id('a')
+            ) + "\n",
+        )
+        .unwrap();
+        let r = fx.call("docker.container_inspect", json!({"container": "web-1"}));
+        assert_eq!(ok(&r)["privileged"], false);
+        assert_eq!(ok(&r)["unjudged_mounts"], json!([source]));
+        let (_, _, r) = fx.call_in(
+            "docker.exec",
+            json!({"container": "web-1", "argv": ["true"]}),
+            None,
+        );
+        if allow {
+            assert!(r.get("result").is_some(), "{r}");
+        } else {
+            assert_eq!(err_kind(&r), "denied");
+            assert_eq!(r["error"]["data"]["reason"], "unjudgeable_mount");
+            let msg = r["error"]["message"].as_str().unwrap();
+            assert!(!msg.contains("is privileged"), "{msg}");
+            assert!(!fx.runs().iter().any(|r| r.argv[0] == "exec"));
+        }
+    }
+}
+
+#[test]
+fn prune_ls_and_df() {
+    let Some(fx) = Fx::new(true) else { return };
+    let r = fx.call("docker.image_prune", json!({"mode": "dangling"}));
+    assert_eq!(ok(&r)["deleted"], json!(["sha256:ab"]));
+    assert_eq!(ok(&r)["space_reclaimed"], "1GB");
+    assert_eq!(fx.last().argv, ["image", "prune", "-f"]);
+    fx.call(
+        "docker.image_prune",
+        json!({"mode": {"unused_older_than_hours": 48}}),
+    );
+    assert_eq!(
+        fx.last().argv,
+        ["image", "prune", "-f", "-a", "--filter", "until=48h"]
+    );
+    let r = fx.call("docker.image_prune", json!({"mode": "all"}));
+    assert_eq!(err_kind(&r), "schema");
+
+    let r = fx.call("docker.image_ls", json!({}));
+    assert_eq!(ok(&r)[0]["repository"], "nginx");
+    assert_eq!(
+        fx.last().argv,
+        [
+            "image",
+            "ls",
+            "--no-trunc",
+            "--digests",
+            "--format",
+            "{{json .}}"
+        ]
+    );
+    let r = fx.call("docker.df", json!({}));
+    assert_eq!(ok(&r)["images"]["total"], "2");
+    assert_eq!(fx.last().argv, ["system", "df", "--format", "{{json .}}"]);
+}
+
+#[test]
+fn the_pid_map_for_mount_holders() {
+    let Some(fx) = Fx::new(true) else { return };
+    let map = crate::docker::pid_map(&fx.rt.programs).unwrap();
+    assert_eq!(map.len(), 1);
+    assert_eq!(map[&42].name, "web-1");
+    let runs = fx.runs();
+    assert_eq!(
+        runs[0].argv,
+        ["ps", "--no-trunc", "--format", parse::PS_FORMAT]
+    );
+    assert_eq!(
+        runs[1].argv,
+        [
+            "inspect",
+            "--type",
+            "container",
+            "--format",
+            parse::PID_FORMAT,
+            "--",
+            &id('a'),
+            &id('b')
+        ]
+    );
+    let lookup = crate::docker::DockerContainers::new(fx.rt.programs.clone());
+    let c = lookup.containers().unwrap().unwrap();
+    assert_eq!((c[0].pid, c[0].id.as_str()), (42, id('a').as_str()));
+    let none = crate::docker::DockerContainers::new(Arc::new(Programs::none(Platform::Debian)));
+    assert_eq!(
+        none.containers().unwrap(),
+        None,
+        "no docker: unknown, not an error"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// compose.*
+// ---------------------------------------------------------------------------
+
+#[test]
+fn discover_and_locate() {
+    let Some(fx) = Fx::new(true) else { return };
+    // A probe-only project, and a directory without a compose file.
+    std::fs::create_dir(fx.path("apps/solo")).unwrap();
+    std::fs::write(fx.path("apps/solo/docker-compose.yml"), "services: {}\n").unwrap();
+    std::fs::create_dir(fx.path("apps/empty")).unwrap();
+    // Names outside the compose grammar are found under compose's own
+    // normalisation; hidden and ignored ones are reported, not dropped.
+    for d in ["Nextcloud", "home.assistant", "archive", ".git"] {
+        std::fs::create_dir(fx.path(&format!("apps/{d}"))).unwrap();
+        std::fs::write(fx.path(&format!("apps/{d}/compose.yml")), "services: {}\n").unwrap();
+    }
+    let r = fx.call("compose.discover", json!({}));
+    let list = ok(&r)["projects"].as_array().unwrap();
+    let names: Vec<(&str, &str)> = list
+        .iter()
+        .map(|p| (p["project"].as_str().unwrap(), p["from"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        names,
+        [
+            ("homeassistant", "probe"),
+            ("nextcloud", "probe"),
+            ("solo", "probe"),
+            ("web", "label")
+        ]
+    );
+    assert_eq!(
+        list[0]["dir"],
+        json!({"root": "apps", "rel": "home.assistant"})
+    );
+    let mut skipped: Vec<(String, String)> = ok(&r)["skipped"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| {
+            (
+                s["name"].as_str().unwrap().to_string(),
+                s["reason"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    skipped.sort();
+    assert_eq!(
+        skipped,
+        [
+            (".git".to_string(), "hidden".to_string()),
+            ("archive".to_string(), "ignored".to_string())
+        ]
+    );
+    let list: Vec<&Value> = list
+        .iter()
+        .filter(|p| p["project"] != "homeassistant" && p["project"] != "nextcloud")
+        .collect();
+    assert_eq!(list[1]["dir"], json!({"root": "apps", "rel": "web"}));
+    assert_eq!(list[1]["files"], json!(["compose.yml"]));
+
+    let r = fx.call("compose.locate", json!({"project": "solo"}));
+    assert_eq!(ok(&r)["files"], json!(["docker-compose.yml"]));
+    let r = fx.call("compose.locate", json!({"project": "nextcloud"}));
+    assert_eq!(ok(&r)["dir"], json!({"root": "apps", "rel": "Nextcloud"}));
+    let r = fx.call("compose.locate", json!({"project": "empty"}));
+    assert_eq!(err_kind(&r), "not_found");
+    let r = fx.call("compose.discover", json!({"root": "nope"}));
+    assert_eq!(err_kind(&r), "not_found");
+}
+
+#[test]
+fn a_label_naming_a_file_outside_the_directory_is_ignored() {
+    let Some(fx) = Fx::new(true) else { return };
+    let r = fx.root.display().to_string();
+    std::fs::write(
+        fx.path("fx/ps.out"),
+        format!(
+            r#"{{"id":"{a}","names":"x","state":"running","status":"Up","image":"x","ports":"","project":"evil","service":"x","working_dir":"{r}/apps/web","config_files":"/etc/passwd"}}"#,
+            a = id('a')
+        ) + "\n",
+    )
+    .unwrap();
+    let res = fx.call("compose.locate", json!({"project": "evil"}));
+    assert_eq!(err_kind(&res), "not_found");
+}
+
+fn compose_prefix(files: &[&str]) -> Vec<String> {
+    let mut v = strs(&[
+        "compose",
+        "--progress",
+        "json",
+        "-p",
+        "web",
+        "--project-directory",
+        ".",
+    ]);
+    for f in files {
+        v.push("-f".into());
+        v.push((*f).into());
+    }
+    v
+}
+
+#[test]
+fn run_up_checks_binds_then_runs_on_the_real_files() {
+    let Some(fx) = Fx::new(true) else { return };
+    if !fx.locks_ok {
+        eprintln!("skipping: lock dir not on tmpfs");
+        return;
+    }
+    let (out, err, r) = fx.call_in("compose.run", json!({"project": "web", "verb": "up"}), None);
+    assert_eq!(ok(&r)["exit_code"], 0);
+    assert_eq!(out, b"{\"status\":\"ok\"}\n");
+    assert_eq!(err, b"progress\n");
+    let runs = fx.runs();
+    let compose: Vec<&Run> = runs.iter().filter(|r| r.argv[0] == "compose").collect();
+    assert_eq!(compose.len(), 2, "config, then up: {runs:?}");
+    let cfg = strs(&[
+        "compose",
+        "-p",
+        "web",
+        "--project-directory",
+        ".",
+        "-f",
+        "compose.yml",
+        "config",
+        "--format",
+        "json",
+    ]);
+    assert_eq!(compose[0].argv, cfg);
+    let mut up = compose_prefix(&["compose.yml"]);
+    up.extend(strs(&["up", "-d"]));
+    assert_eq!(compose[1].argv, up);
+    let dir = fx.path("apps/web").display().to_string();
+    assert!(
+        compose.iter().all(|r| r.cwd == dir),
+        "cwd is the project dir"
+    );
+}
+
+#[test]
+fn run_up_with_a_bad_bind_is_refused_before_compose_runs_the_verb() {
+    let Some(fx) = Fx::new(true) else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    let r = fx.root.display().to_string();
+    for (source, rule) in [
+        ("/etc", "not_allowed"),
+        ("./", "floor:project_dir"),
+        ("./compose.yml", "floor:project_file"),
+    ] {
+        fx.set_config(config_json(&r, source));
+        fx.clear_log();
+        let res = fx.call("compose.run", json!({"project": "web", "verb": "rebuild"}));
+        assert_eq!(err_kind(&res), "bind_denied", "{source}: {res}");
+        let v = &res["error"]["data"]["violations"][0];
+        assert_eq!(v["rule"], rule, "{source}");
+        assert_eq!(v["service"], "web");
+        assert_eq!(v["kind"], "volume_bind");
+        assert!(
+            !fx.runs().iter().any(|r| r.argv.contains(&"up".to_string())),
+            "the verb never ran for {source}"
+        );
+    }
+    std::fs::write(fx.path("fx/config.fail"), "").unwrap();
+    let res = fx.call("compose.run", json!({"project": "web", "verb": "up"}));
+    assert_eq!(err_kind(&res), "validation_failed");
+    assert_eq!(res["error"]["data"]["stderr"], "invalid compose file\n");
+}
+
+#[test]
+fn a_symlinked_env_stops_every_compose_invocation() {
+    let Some(fx) = Fx::new(true) else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    std::fs::remove_file(fx.path("apps/web/.env")).unwrap();
+    std::os::unix::fs::symlink("/etc/passwd", fx.path("apps/web/.env")).unwrap();
+    fx.clear_log();
+    let res = fx.call("compose.run", json!({"project": "web", "verb": "stop"}));
+    assert_eq!(err_kind(&res), "bind_denied");
+    assert_eq!(res["error"]["data"]["violations"][0]["kind"], "dotenv");
+    assert_eq!(res["error"]["data"]["violations"][0]["rule"], "symlink");
+    assert!(
+        !fx.runs().iter().any(|r| r.argv[0] == "compose"),
+        "compose never ran"
+    );
+    let res = fx.call("compose.ps", json!({"project": "web"}));
+    assert_eq!(err_kind(&res), "bind_denied");
+}
+
+#[test]
+fn an_env_file_outside_the_project_is_refused_before_compose_reads_it() {
+    let Some(fx) = Fx::new(true) else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    std::fs::write(
+        fx.path("apps/web/compose.yml"),
+        "services:\n  web:\n    image: x\n    env_file: /etc/shadow\n",
+    )
+    .unwrap();
+    fx.clear_log();
+    let res = fx.call("compose.run", json!({"project": "web", "verb": "restart"}));
+    assert_eq!(err_kind(&res), "bind_denied");
+    let v = &res["error"]["data"]["violations"][0];
+    assert_eq!(
+        (v["kind"].as_str(), v["path"].as_str()),
+        (Some("env_file"), Some("/etc/shadow"))
+    );
+    assert!(!fx.runs().iter().any(|r| r.argv[0] == "compose"));
+}
+
+#[test]
+fn run_per_service_verbs() {
+    let Some(fx) = Fx::new(true) else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    let r = fx.call(
+        "compose.run",
+        json!({"project": "web", "verb": "stop", "services": ["db"]}),
+    );
+    assert_eq!(ok(&r)["exit_code"], 0);
+    let mut want = compose_prefix(&["compose.yml"]);
+    want.extend(strs(&["stop", "--", "db"]));
+    assert_eq!(fx.last().argv, want);
+    let r = fx.call(
+        "compose.run",
+        json!({"project": "web", "verb": "restart", "services": ["nope"]}),
+    );
+    assert_eq!(err_kind(&r), "not_found");
+    for verb in ["down", "rmi"] {
+        let r = fx.call(
+            "compose.run",
+            json!({"project": "web", "verb": verb, "services": ["web"]}),
+        );
+        assert_eq!(err_kind(&r), "schema", "{verb}");
+    }
+    let r = fx.call("compose.run", json!({"project": "web", "verb": "rmi"}));
+    assert_eq!(ok(&r)["exit_code"], 0);
+    let mut want = compose_prefix(&["compose.yml"]);
+    want.extend(strs(&["down", "--rmi", "all"]));
+    assert_eq!(fx.last().argv, want);
+    let r = fx.call("compose.run", json!({"project": "web", "verb": "exec"}));
+    assert_eq!(err_kind(&r), "schema");
+}
+
+#[test]
+fn config_reports_host_paths_and_never_the_rendered_config() {
+    let Some(fx) = Fx::new(true) else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    let (_, _, r) = fx.call_in("compose.config", json!({"project": "web"}), None);
+    let text = r.to_string();
+    assert!(!text.contains("hunter2"), "rendered values leaked: {text}");
+    let res = ok(&r);
+    assert_eq!(res["ok"], true);
+    assert_eq!(res["services"], json!(["web"]));
+    let paths = res["host_paths"].as_array().unwrap();
+    let bind = paths.iter().find(|p| p["kind"] == "volume_bind").unwrap();
+    assert_eq!(bind["allowed"], true);
+    assert_eq!(bind["rule"], "project_local");
+    assert!(
+        paths
+            .iter()
+            .any(|p| p["kind"] == "compose_file" && p["allowed"] == true)
+    );
+
+    // A refused bind is reported, not refused.
+    fx.set_config(config_json(&fx.root.display().to_string(), "/etc"));
+    let r = fx.call("compose.config", json!({"project": "web"}));
+    let paths = ok(&r)["host_paths"].as_array().unwrap().clone();
+    let bind = paths.iter().find(|p| p["kind"] == "volume_bind").unwrap();
+    assert_eq!(
+        (bind["allowed"].as_bool(), bind["rule"].as_str()),
+        (Some(false), Some("not_allowed"))
+    );
+
+    std::fs::write(fx.path("fx/config.fail"), "").unwrap();
+    let r = fx.call("compose.config", json!({"project": "web"}));
+    assert_eq!(ok(&r)["ok"], false);
+    assert_eq!(ok(&r)["error"], "invalid compose file\n");
+}
+
+#[test]
+fn config_with_a_candidate_uses_a_private_copy() {
+    let Some(fx) = Fx::new(true) else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    let content = b"services:\n  web:\n    image: candidate\n";
+    let decl = StreamIn::for_bytes(content);
+    let (_, _, r) = fx.call_in(
+        "compose.config",
+        json!({"project": "web", "candidate": {"file": "compose.yml", "content": decl}}),
+        Some(content),
+    );
+    assert_eq!(ok(&r)["ok"], true, "{r}");
+    let run = fx
+        .runs()
+        .into_iter()
+        .find(|r| r.argv[0] == "compose")
+        .unwrap();
+    assert_eq!(run.cwd, fx.path("apps/web").display().to_string());
+    let f = run.argv.iter().position(|a| a == "-f").unwrap();
+    let copy = &run.argv[f + 1];
+    assert!(
+        copy.starts_with("/proc/self/fd/") && copy.ends_with("/0-compose.yml"),
+        "{copy}"
+    );
+    // The copy directory is gone, and the real file untouched.
+    let left: Vec<_> = std::fs::read_dir(&fx.root)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|n| n.starts_with("compose-"))
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+    assert!(
+        std::fs::read_to_string(fx.path("apps/web/compose.yml"))
+            .unwrap()
+            .contains("nginx")
+    );
+
+    let r = fx.call_in(
+        "compose.config",
+        json!({"project": "web", "candidate": {"file": "other.yml", "content": decl}}),
+        Some(content),
+    );
+    assert_eq!(err_kind(&r.2), "schema");
+}
+
+#[test]
+fn compose_ps_argv() {
+    let Some(fx) = Fx::new(true) else { return };
+    let r = fx.call("compose.ps", json!({"project": "web"}));
+    assert_eq!(ok(&r)[0]["service"], "web");
+    let want = strs(&[
+        "compose",
+        "-p",
+        "web",
+        "--project-directory",
+        ".",
+        "-f",
+        "compose.yml",
+        "ps",
+        "-a",
+        "--format",
+        "json",
+    ]);
+    assert_eq!(fx.last().argv, want);
+    assert_eq!(fx.last().cwd, fx.path("apps/web").display().to_string());
+}
+
+/// compose's dotenv errors quote the offending line; a secret value never
+/// reaches the caller through `compose.config`'s error,
+/// `validation_failed`, `command_failed` or stream 2.
+#[test]
+fn compose_stderr_never_carries_a_secret_value() {
+    let Some(fx) = Fx::new(true) else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    std::fs::create_dir(fx.path("apps/web/secrets")).unwrap();
+    std::fs::write(fx.path("apps/web/secrets/db.env"), "PASSWORD: hunter2\n").unwrap();
+    std::fs::write(fx.path("fx/secret.fail"), "").unwrap();
+    let marker = "<secret file parse error in ";
+    let clean = |what: &str, out: &[u8], err: &[u8], r: &Value| {
+        for (n, b) in [
+            ("stream 1", out),
+            ("stream 2", err),
+            ("response", r.to_string().as_bytes()),
+        ] {
+            let t = String::from_utf8_lossy(b);
+            assert!(!t.contains("hunter2"), "{what} {n}: {t}");
+        }
+    };
+
+    let (out, err, r) = fx.call_in("compose.config", json!({"project": "web"}), None);
+    clean("config", &out, &err, &r);
+    assert_eq!(ok(&r)["ok"], false);
+    assert!(ok(&r)["error"].as_str().unwrap().contains(marker), "{r}");
+
+    let (out, err, r) = fx.call_in("compose.run", json!({"project": "web", "verb": "up"}), None);
+    clean("up", &out, &err, &r);
+    assert_eq!(err_kind(&r), "validation_failed");
+    assert!(
+        r["error"]["data"]["stderr"]
+            .as_str()
+            .unwrap()
+            .contains(marker)
+    );
+
+    let (out, err, r) = fx.call_in(
+        "compose.run",
+        json!({"project": "web", "verb": "stop"}),
+        None,
+    );
+    clean("stop", &out, &err, &r);
+    assert_eq!(ok(&r)["exit_code"], 0);
+    let err = String::from_utf8(err).unwrap();
+    assert!(err.contains(marker) && err.ends_with("progress\n"), "{err}");
+
+    let (out, err, r) = fx.call_in("compose.ps", json!({"project": "web"}), None);
+    clean("ps", &out, &err, &r);
+    assert_eq!(err_kind(&r), "command_failed");
+    assert!(
+        r["error"]["data"]["stderr"]
+            .as_str()
+            .unwrap()
+            .contains(marker)
+    );
+}
+
+/// A probed `compose.yml` brings its `compose.override.yml`, as plain
+/// `docker compose` does, and the pre-check reads the override too.
+#[test]
+fn a_probed_project_uses_and_checks_its_override_file() {
+    let Some(fx) = Fx::new(true) else { return };
+    std::fs::create_dir(fx.path("apps/solo")).unwrap();
+    std::fs::write(
+        fx.path("apps/solo/compose.yml"),
+        "services:\n  s:\n    image: x\n",
+    )
+    .unwrap();
+    std::fs::write(
+        fx.path("apps/solo/compose.override.yml"),
+        "services:\n  s:\n    env_file: /etc/shadow\n",
+    )
+    .unwrap();
+    // The other family's override is not this file's.
+    std::fs::write(fx.path("apps/solo/docker-compose.override.yml"), "x: 1\n").unwrap();
+    let r = fx.call("compose.locate", json!({"project": "solo"}));
+    assert_eq!(
+        ok(&r)["files"],
+        json!(["compose.yml", "compose.override.yml"])
+    );
+    if !fx.locks_ok {
+        return;
+    }
+    fx.clear_log();
+    let r = fx.call("compose.run", json!({"project": "solo", "verb": "stop"}));
+    assert_eq!(err_kind(&r), "bind_denied", "{r}");
+    let v = &r["error"]["data"]["violations"][0];
+    assert_eq!(
+        (v["kind"].as_str(), v["path"].as_str()),
+        (Some("env_file"), Some("/etc/shadow"))
+    );
+    assert!(!fx.runs().iter().any(|r| r.argv[0] == "compose"));
+}
+
+/// An existing named volume that binds a host path is judged
+/// (`volume_existing`), from `docker volume ls` and `inspect`.
+#[test]
+fn an_existing_bind_volume_is_judged() {
+    let Some(fx) = Fx::new(true) else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    std::fs::write(
+        fx.path("fx/volume_ls.out"),
+        "\"web_cache\"\n\"unrelated\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        fx.path("fx/volume_inspect.out"),
+        r#"{"name":"web_cache","driver":"local","options":{"type":"none","o":"bind","device":"/etc"}}"#
+            .to_string()
+            + "\n",
+    )
+    .unwrap();
+    fx.set_config(
+        json!({
+            "name": "web",
+            "services": {"web": {"image": "nginx", "volumes": [{"type": "volume", "source": "cache", "target": "/c"}]}},
+            "volumes": {"cache": {"name": "web_cache"}}
+        })
+        .to_string(),
+    );
+    let r = fx.call("compose.config", json!({"project": "web"}));
+    let paths = ok(&r)["host_paths"].as_array().unwrap();
+    let v = paths
+        .iter()
+        .find(|p| p["kind"] == "volume_existing")
+        .unwrap_or_else(|| panic!("{r}"));
+    assert_eq!(
+        (
+            v["path"].as_str(),
+            v["allowed"].as_bool(),
+            v["rule"].as_str()
+        ),
+        (Some("/etc"), Some(false), Some("not_allowed"))
+    );
+    let inspect = fx
+        .runs()
+        .into_iter()
+        .find(|r| r.argv[..2] == ["volume", "inspect"])
+        .unwrap();
+    assert!(
+        inspect.argv.ends_with(&strs(&["--", "web_cache"])),
+        "{inspect:?}"
+    );
+    let r = fx.call("compose.run", json!({"project": "web", "verb": "up"}));
+    assert_eq!(err_kind(&r), "bind_denied");
+    assert_eq!(
+        r["error"]["data"]["violations"][0]["kind"],
+        "volume_existing"
+    );
+}
+
+/// The pre-check follows `include` and `extends` through the server, and
+/// judges what the followed files name.
+#[test]
+fn includes_and_extends_are_followed_before_compose_runs() {
+    let Some(fx) = Fx::new(true) else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    std::fs::create_dir(fx.path("apps/web/inc")).unwrap();
+    std::fs::write(
+        fx.path("apps/web/compose.yml"),
+        "include:\n  - inc/a.yml\nservices:\n  web:\n    image: x\n",
+    )
+    .unwrap();
+    std::fs::write(
+        fx.path("apps/web/inc/a.yml"),
+        "services:\n  a:\n    extends:\n      file: base.yml\n      service: b\n",
+    )
+    .unwrap();
+    std::fs::write(
+        fx.path("apps/web/inc/base.yml"),
+        "services:\n  b:\n    image: x\n    env_file: ../../../../etc/shadow\n",
+    )
+    .unwrap();
+    fx.clear_log();
+    let r = fx.call("compose.run", json!({"project": "web", "verb": "restart"}));
+    assert_eq!(err_kind(&r), "bind_denied", "{r}");
+    let v = &r["error"]["data"]["violations"];
+    assert!(
+        v.as_array().unwrap().iter().any(|v| v["kind"] == "env_file"
+            && v["service"] == "b"
+            && v["path"]
+                .as_str()
+                .is_some_and(|p| p.ends_with("/etc/shadow"))),
+        "{v}"
+    );
+    assert!(!fx.runs().iter().any(|r| r.argv[0] == "compose"));
+    // With a clean leaf, the same chain passes and compose runs.
+    std::fs::write(
+        fx.path("apps/web/inc/base.yml"),
+        "services:\n  b:\n    image: x\n    env_file: b.env\n",
+    )
+    .unwrap();
+    let r = fx.call("compose.config", json!({"project": "web"}));
+    let paths = ok(&r)["host_paths"].as_array().unwrap();
+    let want = fx.path("apps/web/inc/b.env").display().to_string();
+    assert!(
+        paths
+            .iter()
+            .any(|p| p["path"] == want.as_str() && p["allowed"] == true),
+        "{r}"
+    );
+}
+
+/// An `include[].env_file` interpolates the included file: a secret it
+/// supplies would be rendered into whatever field names it, and a host path
+/// is returned by `compose.config` and named in `bind_denied`. Under
+/// `secrets/` it is refused before compose runs (`secrets_interpolation`).
+#[test]
+fn an_include_env_file_under_secrets_is_refused_before_compose_interpolates_it() {
+    let Some(fx) = Fx::new(true) else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    let root = fx.root.display().to_string();
+    std::fs::create_dir(fx.path("apps/web/inc")).unwrap();
+    std::fs::create_dir(fx.path("apps/web/secrets")).unwrap();
+    std::fs::write(fx.path("apps/web/secrets/db.env"), "DB_PASSWORD=hunter2\n").unwrap();
+    std::fs::write(fx.path("apps/web/inc/vars.env"), "DB_PASSWORD=hunter2\n").unwrap();
+    std::fs::write(
+        fx.path("apps/web/inc/a.yml"),
+        "services:\n  a:\n    image: x\n    volumes: [\"/leak/${DB_PASSWORD}:/m\"]\n",
+    )
+    .unwrap();
+    // What compose renders from that include: the value in a host path.
+    fx.set_config(
+        json!({"name": "web", "services": {"a": {"image": "x", "volumes": [
+            {"type": "bind", "source": "/leak/hunter2", "target": "/m"}
+        ]}}})
+        .to_string(),
+    );
+    let compose = |env_file: &str| {
+        std::fs::write(
+            fx.path("apps/web/compose.yml"),
+            format!("include:\n  - path: inc/a.yml\n    env_file: {env_file}\n"),
+        )
+        .unwrap();
+    };
+
+    // The channel: an interpolating env_file outside `secrets/` is the
+    // project's own configuration, and what it supplies is rendered into a
+    // reported host path.
+    compose("inc/vars.env");
+    let r = fx.call("compose.config", json!({"project": "web"}));
+    let res = ok(&r);
+    assert_eq!(res["ok"], true, "{r}");
+    assert!(
+        res["host_paths"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["path"] == "/leak/hunter2"),
+        "{r}"
+    );
+
+    // Under `secrets/`, the same include is refused and compose never runs.
+    compose("secrets/db.env");
+    fx.clear_log();
+    let r = fx.call("compose.config", json!({"project": "web"}));
+    assert!(!r.to_string().contains("hunter2"), "leaked: {r}");
+    let res = ok(&r);
+    assert_eq!(res["ok"], false, "{r}");
+    let want = format!("{root}/apps/web/secrets/db.env");
+    assert!(
+        res["host_paths"].as_array().unwrap().iter().any(|p| {
+            p["kind"] == "include_env_file"
+                && p["path"] == want.as_str()
+                && p["allowed"] == false
+                && p["rule"] == "secrets_interpolation"
+        }),
+        "{r}"
+    );
+    assert!(!fx.runs().iter().any(|r| r.argv[0] == "compose"));
+
+    let r = fx.call("compose.run", json!({"project": "web", "verb": "up"}));
+    assert!(!r.to_string().contains("hunter2"), "leaked: {r}");
+    assert_eq!(err_kind(&r), "bind_denied", "{r}");
+    assert!(
+        r["error"]["data"]["violations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["rule"] == "secrets_interpolation"),
+        "{r}"
+    );
+    assert!(!fx.runs().iter().any(|r| r.argv[0] == "compose"));
+}
+
+#[test]
+fn secret_ops_resolve_projects_through_the_enumeration() {
+    let Some(fx) = Fx::new(true) else { return };
+    let resolver = ComposeProjectResolver::new(fx.rt.programs.clone());
+    use crate::ops::project::ProjectResolver as _;
+    let web = resolver
+        .resolve(
+            &fx.rt.roots,
+            &crate::proto::types::ProjectName::parse("web").unwrap(),
+        )
+        .unwrap();
+    assert_eq!(web.rel.as_str(), "web");
+}

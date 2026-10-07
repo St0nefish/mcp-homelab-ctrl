@@ -14,6 +14,8 @@ path = "src/main.rs"
 hlctrl-core = { workspace = true }
 hlctrl-compose = { workspace = true }
 hlctrl-tui = { workspace = true }
+# The policy schema and the bind-check verdict types (`policy audit`).
+hlctrl-priv = { workspace = true }
 clap          = { workspace = true, features = ["derive"] }
 anyhow        = { workspace = true }
 tokio         = { workspace = true, features = ["full"] }
@@ -23,6 +25,10 @@ futures       = { workspace = true }
 
 [dev-dependencies]
 hlctrl-test-harness = { workspace = true }
+# The in-process node helper (`hlctrl_core::priv_client::testing`).
+hlctrl-core = { workspace = true, features = ["test-support"] }
+# The helper's protocol types, for canned helper answers.
+hlctrl-priv  = { workspace = true, features = ["server"] }
 tokio        = { workspace = true, features = ["rt-multi-thread", "macros"] }
 async-trait  = { workspace = true }
 serial_test  = "3"

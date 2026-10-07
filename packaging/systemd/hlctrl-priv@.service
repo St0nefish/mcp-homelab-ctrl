@@ -1,0 +1,34 @@
+[Unit]
+Description=hlctrl privileged helper (connection %i)
+# No Requires=: stopping or restarting the socket must not stop a running
+# instance (KillMode=control-group would kill its zfs/docker children mid-operation).
+# The socket starts instances; nothing else needs to tie them to it.
+After=hlctrl-priv.socket
+CollectMode=inactive-or-failed
+# NixOS switch-to-configuration: never stop or restart a running instance on a
+# change. The new unit applies to the next connection. systemd ignores X- keys.
+X-StopIfChanged=false
+X-RestartIfChanged=false
+
+[Service]
+Type=simple
+ExecStart=/usr/local/libexec/hlctrl-priv serve
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+User=root
+Group=root
+# No mount namespace: mounts made by the helper and its children (zfs create,
+# mount, rollback) must propagate to the host (systemd.exec(5), MountFlags=).
+# So none of ProtectSystem, ProtectHome, PrivateTmp, PrivateDevices,
+# PrivateMounts, ProtectKernel*, ProtectControlGroups, ProtectProc, ProcSubset,
+# ReadOnlyPaths, ReadWritePaths, InaccessiblePaths, TemporaryFileSystem,
+# BindPaths, RootDirectory or MountFlags.
+NoNewPrivileges=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service @mount
+SystemCallFilter=~@clock @cpu-emulation @debug @module @obsolete @raw-io @reboot @swap
+SystemCallErrorNumber=EPERM
+RestrictAddressFamilies=AF_UNIX
+KillMode=control-group
+TimeoutStopSec=15s

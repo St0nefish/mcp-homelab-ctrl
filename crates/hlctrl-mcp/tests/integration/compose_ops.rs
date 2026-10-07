@@ -8,8 +8,8 @@
 //! ```
 //!
 //! # Test flow
-//! 1. **Setup**: deploy `mcp-testapp` to the VM using `hlctrl-deploy` with the
-//!    directory-backend fixture (no ZFS needed).
+//! 1. **Setup**: seed `mcp-testapp` into the helper's `itest` projects root on
+//!    the VM over SSH and `docker compose up -d` it.
 //! 2. **Act**: start `hlctrl-mcp` against a temp `HL_DATA_REPO`; call
 //!    `homelab_compose` with `operation: restart`.
 //! 3. **Assert**: tool response has `ok: true`; SSH confirms the container
@@ -18,10 +18,9 @@
 //! # Node-identity note
 //!
 //! `discovery::which` reads the `com.docker.compose.project.config_files`
-//! Docker label.  For containers started by `docker compose up` (which
-//! `hlctrl-deploy` uses), this label is always present and contains the
-//! absolute path of the compose file, e.g.
-//! `/tmp/test-mcp-deploy/mcp-testapp/docker-compose.yml`.
+//! Docker label.  For containers started by `docker compose up`, this label is
+//! always present and contains the absolute path of the compose file, e.g.
+//! `/srv/hlctrl-compose-itest/mcp-testapp/docker-compose.yml`.
 //!
 //! The inventory `docker_root` is therefore NOT consulted for compose_path
 //! resolution in the happy path.  If the label were absent (e.g. a manually
@@ -31,99 +30,55 @@ use serde_json::json;
 use serial_test::serial;
 use tempfile::TempDir;
 
-use crate::common::deploy::hlctrl_deploy_bin;
+use crate::common::compose::{ProjectDir, TEST_DOCKER_ROOT};
 use crate::common::mcp::{McpClient, start_server_for_vm};
-use crate::common::ssh::ssh;
+use crate::common::ssh::{ssh, ssh_check};
 
-/// The node name used in the MCP inventory — must match the fixture node.
+/// The node name used in the MCP inventory.
 const NODE_NAME: &str = "vm-node";
 
-/// The service / project name — matches the fixture `mcp-testapp`.
+/// The service / project name — the fixture's project directory name.
 const SERVICE_NAME: &str = "mcp-testapp";
 
-/// The deploy path on the VM (matches `deploy.json` → `path`).
-/// The parent `/tmp/test-mcp-deploy` is the `docker_root` for the inventory.
-const DEPLOY_PATH: &str = "/tmp/test-mcp-deploy/mcp-testapp";
+/// The project directory on the VM, directly inside the helper's `itest`
+/// projects root (`TEST_DOCKER_ROOT`).
+const DEPLOY_PATH: &str = "/srv/hlctrl-compose-itest/mcp-testapp";
 
-/// The docker_root for the inventory (parent of the deploy path).
-const DOCKER_ROOT: &str = "/tmp/test-mcp-deploy";
+/// The docker_root for the inventory: the projects root.
+const DOCKER_ROOT: &str = TEST_DOCKER_ROOT;
 
 /// Container name as given in the compose file.
 const CONTAINER_NAME: &str = "mcp-testapp-web";
 
+/// The fixture project's compose file.
+const FIXTURE_COMPOSE: &str = include_str!("fixtures/mcp-testapp/docker-compose.yml");
+
 // ---------------------------------------------------------------------------
-// Deploy helper
+// Fixture helpers
 // ---------------------------------------------------------------------------
 
-/// Deploy `mcp-testapp` to the VM using `hlctrl-deploy`.
+/// Seed `mcp-testapp` into the projects root and start it.
 ///
-/// Uses the `mcp-testapp` fixture under `tests/integration/fixtures/`.
-/// The fixture uses the directory backend (no ZFS) so it works on any VM.
-///
-/// `vm` provides `--host`, `--port`, and `--ssh-key`.
-fn deploy_mcp_testapp(vm: &crate::common::vm::VmNode) {
-    // Resolve the fixtures base. In the CI container the test binary is built on
-    // the runner (so CARGO_MANIFEST_DIR bakes a build-host path that does not
-    // exist inside the container), and the workspace is mounted at a different
-    // prefix. HLCTRL_MCP_FIXTURES_DIR overrides the base in that environment,
-    // mirroring HLCTRL_FIXTURES_DIR for the hlctrl-deploy suite.
-    let fixtures_base = std::env::var("HLCTRL_MCP_FIXTURES_DIR")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|_| {
-            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/integration/fixtures")
-        });
-    let fixtures_dir = fixtures_base.join("mcp-testapp");
-
-    let port_str = vm.port.to_string();
-    let key = vm.ssh_key_path.to_str().unwrap();
-
-    // Ensure the deploy base directory exists on the VM.
-    let mkdir = ssh(
+/// The project directory is written over SSH as the login user (it owns the
+/// root) and `docker compose up -d` runs from there. The returned guard tears
+/// the containers and the directory down on drop, panic included.
+fn seed_mcp_testapp(vm: &'static crate::common::vm::VmNode) -> ProjectDir {
+    let proj = ProjectDir::new(vm, DOCKER_ROOT, SERVICE_NAME, FIXTURE_COMPOSE);
+    assert_eq!(proj.root, DEPLOY_PATH);
+    ssh_check(
         vm,
-        &format!("sudo mkdir -p {DOCKER_ROOT} && sudo chown deployer:deployer {DOCKER_ROOT}"),
+        &format!("docker compose -f {} up -d", proj.compose_path),
     );
-    assert!(
-        mkdir.status == 0,
-        "failed to create deploy base dir on VM: {}",
-        mkdir.stderr
-    );
-
-    let out = std::process::Command::new(hlctrl_deploy_bin())
-        .args([
-            "deploy",
-            "project",
-            NODE_NAME,
-            SERVICE_NAME,
-            "--base-dir",
-            fixtures_dir.to_str().expect("fixture path is valid UTF-8"),
-            "--host",
-            &vm.host,
-            "--port",
-            &port_str,
-            "--ssh-key",
-            key,
-            "--no-strict-host-check",
-        ])
-        .output()
-        .expect("failed to spawn hlctrl-deploy");
-
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let stderr = String::from_utf8_lossy(&out.stderr);
-
-    assert!(
-        out.status.success(),
-        "hlctrl-deploy failed (exit {}):\nstdout: {stdout}\nstderr: {stderr}",
-        out.status.code().unwrap_or(-1),
-    );
+    proj
 }
 
-/// Remove the mcp-testapp container and deploy directory (cleanup).
+/// Remove the mcp-testapp container and project directory (cleanup).
 fn cleanup_mcp_testapp(vm: &crate::common::vm::VmNode) {
     ssh(
         vm,
         &format!(
             "docker rm -f {CONTAINER_NAME} 2>/dev/null || true; \
-             sudo rm -rf {DEPLOY_PATH} 2>/dev/null || true"
+             rm -rf {DEPLOY_PATH} 2>/dev/null || true"
         ),
     );
 }
@@ -132,7 +87,7 @@ fn cleanup_mcp_testapp(vm: &crate::common::vm::VmNode) {
 // E2E test: successful restart
 // ---------------------------------------------------------------------------
 
-/// Full end-to-end test: deploy → MCP restart → verify container restarted.
+/// Full end-to-end test: setup → MCP restart → verify container restarted.
 ///
 /// Requires `VM_GUEST_ADDR`, `VM_GUEST_PORT`, `VM_GUEST_USER`, `VM_GUEST_SSH_KEY`.
 #[test]
@@ -144,8 +99,8 @@ fn test_compose_restart_e2e() {
     // Clean up any leftover state from a previous run.
     cleanup_mcp_testapp(vm);
 
-    // Step 1: deploy the fixture so the container is running.
-    deploy_mcp_testapp(vm);
+    // Step 1: seed and start the fixture so the container is running.
+    let _proj = seed_mcp_testapp(vm);
 
     // Confirm the container is running before we do anything.
     let status = ssh(
@@ -154,7 +109,7 @@ fn test_compose_restart_e2e() {
     );
     assert!(
         status.stdout.trim() == "true",
-        "Container {CONTAINER_NAME} is not running after deploy: {}",
+        "Container {CONTAINER_NAME} is not running after setup: {}",
         status.stdout
     );
 
@@ -247,7 +202,7 @@ fn test_compose_restart_e2e() {
 // E2E test: successful up
 // ---------------------------------------------------------------------------
 
-/// Full end-to-end test: deploy → stop container → MCP up → verify container running.
+/// Full end-to-end test: setup → stop container → MCP up → verify container running.
 ///
 /// `up` requires a `reason`.
 ///
@@ -275,8 +230,8 @@ fn test_compose_up_e2e() {
     // Clean up any leftover state.
     cleanup_mcp_testapp(vm);
 
-    // Step 1: deploy the fixture (deploy brings the container up).
-    deploy_mcp_testapp(vm);
+    // Step 1: seed and start the fixture.
+    let _proj = seed_mcp_testapp(vm);
 
     // Stop (do NOT remove) the container so we have something to "up".
     //
@@ -383,7 +338,7 @@ fn test_compose_up_e2e() {
 // E2E test: successful down
 // ---------------------------------------------------------------------------
 
-/// Full end-to-end test: deploy (container running) → MCP down → verify container stopped.
+/// Full end-to-end test: seed (container running) → MCP down → verify container stopped.
 ///
 /// `down` also requires a `reason`.
 ///
@@ -397,8 +352,8 @@ fn test_compose_down_e2e() {
     // Clean up any leftover state.
     cleanup_mcp_testapp(vm);
 
-    // Step 1: deploy the fixture so the container is running.
-    deploy_mcp_testapp(vm);
+    // Step 1: seed and start the fixture so the container is running.
+    let _proj = seed_mcp_testapp(vm);
 
     // Confirm the container is running before the down call.
     let running = ssh(
@@ -407,7 +362,7 @@ fn test_compose_down_e2e() {
     );
     assert!(
         running.stdout.trim() == "true",
-        "Container {CONTAINER_NAME} is not running after deploy: {}",
+        "Container {CONTAINER_NAME} is not running after setup: {}",
         running.stdout
     );
     eprintln!("[test] container confirmed running before down");
@@ -476,7 +431,7 @@ fn test_compose_down_e2e() {
 // E2E test: successful stop
 // ---------------------------------------------------------------------------
 
-/// Full end-to-end test: deploy (container running) → MCP stop → verify container stopped.
+/// Full end-to-end test: seed (container running) → MCP stop → verify container stopped.
 ///
 /// `stop` is a Window-class op.  Unlike `down`, it stops the container but does
 /// NOT remove it — the container remains in `docker ps -a` but not in `docker ps`.
@@ -491,8 +446,8 @@ fn test_compose_stop_e2e() {
     // Clean up any leftover state.
     cleanup_mcp_testapp(vm);
 
-    // Step 1: deploy the fixture so the container is running.
-    deploy_mcp_testapp(vm);
+    // Step 1: seed and start the fixture so the container is running.
+    let _proj = seed_mcp_testapp(vm);
 
     // Confirm the container is running before stop.
     let running = ssh(
@@ -501,7 +456,7 @@ fn test_compose_stop_e2e() {
     );
     assert!(
         running.stdout.trim() == "true",
-        "Container {CONTAINER_NAME} is not running after deploy: {}",
+        "Container {CONTAINER_NAME} is not running after setup: {}",
         running.stdout
     );
     eprintln!("[test] container confirmed running before stop");

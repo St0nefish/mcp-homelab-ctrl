@@ -1,0 +1,279 @@
+---
+- name: Require the role variables
+  ansible.builtin.assert:
+    that:
+      - hlctrl_priv_version is defined
+      - hlctrl_priv_sha256 is defined
+      - hlctrl_priv_uid is defined
+      - hlctrl_priv_policy_toml is defined
+      - hlctrl_priv_policy_toml is search('(?m)^peer_uid\s*=\s*' ~ hlctrl_priv_uid ~ '\s*$')
+      - hlctrl_priv_allowed_sources is defined
+      - hlctrl_priv_allowed_sources is not string
+      - hlctrl_priv_allowed_sources | length > 0
+      - hlctrl_priv_allowed_sources | reject('match', '^[0-9A-Fa-f.:/]+\Z') | list | length == 0
+    fail_msg: >-
+      hlctrl_priv_version, hlctrl_priv_sha256, hlctrl_priv_uid, hlctrl_priv_policy_toml and
+      hlctrl_priv_allowed_sources are required; the policy text must set peer_uid to
+      hlctrl_priv_uid, and hlctrl_priv_allowed_sources must be a non-empty list of
+      addresses or CIDR ranges.
+
+- name: Create the hlctrl group
+  ansible.builtin.group:
+    name: hlctrl
+    gid: "{{ hlctrl_priv_uid }}"
+    system: true
+
+# sshd runs ForceCommand through the login shell (`<shell> -c`), so the shell must be
+# one; the Match block decides what runs (the relay, nothing else).
+- name: Create the hlctrl user (relay-only, no extra groups)
+  ansible.builtin.user:
+    name: hlctrl
+    uid: "{{ hlctrl_priv_uid }}"
+    group: hlctrl
+    groups: []
+    append: false
+    system: true
+    shell: /bin/sh
+    home: /var/lib/hlctrl
+    create_home: true
+    password: "!"
+
+# The Match block's AuthorizedKeysFile is this root-owned file alone, so the hlctrl user,
+# who owns its home, cannot add a key without `from=`.
+- name: Create the authorized_keys.d directory
+  ansible.builtin.file:
+    path: /etc/ssh/authorized_keys.d
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Install the controller keys (authorized_keys.d/hlctrl)
+  ansible.builtin.copy:
+    dest: /etc/ssh/authorized_keys.d/hlctrl
+    content: |
+      {% for key in hlctrl_priv_authorized_keys %}
+      restrict,from="{{ hlctrl_priv_allowed_sources | join(',') }}" {{ key }}
+      {% endfor %}
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Create the libexec directory
+  ansible.builtin.file:
+    path: "{{ hlctrl_priv_binary_path | dirname }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Download the pinned hlctrl-priv binary
+  ansible.builtin.get_url:
+    url: "{{ hlctrl_priv_url }}"
+    dest: "{{ hlctrl_priv_binary_path }}"
+    checksum: "sha256:{{ hlctrl_priv_sha256 }}"
+    headers: "{{ {'Authorization': 'token ' ~ hlctrl_priv_registry_token} if hlctrl_priv_registry_token is defined else {} }}"
+    owner: root
+    group: root
+    mode: "0755"
+  # The Authorization header carries the registry token.
+  no_log: true
+
+- name: Create /etc/hlctrl
+  ansible.builtin.file:
+    path: /etc/hlctrl
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Install the policy
+  ansible.builtin.template:
+    src: policy.toml.j2
+    dest: /etc/hlctrl/policy.toml
+    owner: root
+    group: root
+    mode: "0444"
+    # validate runs on a temp file that is not root-owned, hence --no-owner-check; the
+    # host checks (peer_uid exists, roots exist) do run, on this node.
+    validate: "{{ hlctrl_priv_binary_path }} check-policy %s --no-owner-check"
+
+- name: Install the systemd units
+  ansible.builtin.copy:
+    src: "{{ role_path }}/../../systemd/{{ item }}"
+    dest: "/etc/systemd/system/{{ item }}"
+    owner: root
+    group: root
+    mode: "0644"
+  loop:
+    - hlctrl-priv.socket
+    - hlctrl-priv@.service
+  notify:
+    - hlctrl-priv daemon-reload
+    - hlctrl-priv restart socket
+
+# The shipped unit names the default binary path; a drop-in resets ExecStart to the
+# configured one. The unit file itself is never edited, so the two tasks cannot fight.
+- name: Create the service drop-in directory
+  ansible.builtin.file:
+    path: /etc/systemd/system/hlctrl-priv@.service.d
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Point the service unit at the installed binary
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/hlctrl-priv@.service.d/10-execstart.conf
+    content: |
+      [Service]
+      ExecStart=
+      ExecStart={{ hlctrl_priv_binary_path }} serve
+    owner: root
+    group: root
+    mode: "0644"
+  notify: hlctrl-priv daemon-reload
+
+- name: Install the tmpfiles rules
+  ansible.builtin.copy:
+    src: "{{ role_path }}/../../systemd/hlctrl-priv.tmpfiles.conf"
+    dest: /etc/tmpfiles.d/hlctrl-priv.conf
+    owner: root
+    group: root
+    mode: "0644"
+  register: hlctrl_priv_tmpfiles
+
+- name: Create the run-time directories now
+  ansible.builtin.command: systemd-tmpfiles --create /etc/tmpfiles.d/hlctrl-priv.conf
+  when: hlctrl_priv_tmpfiles is changed
+  changed_when: true
+
+- name: Require fs.protected_hardlinks=1
+  ansible.builtin.copy:
+    dest: /etc/sysctl.d/60-hlctrl-priv.conf
+    content: "fs.protected_hardlinks = 1\n"
+    owner: root
+    group: root
+    mode: "0644"
+  register: hlctrl_priv_sysctl
+
+- name: Apply fs.protected_hardlinks now
+  ansible.builtin.command: sysctl -w fs.protected_hardlinks=1
+  when: hlctrl_priv_sysctl is changed
+  changed_when: true
+
+# Needs `Include /etc/ssh/sshd_config.d/*.conf`, which Ubuntu 22.04 and later ship.
+# The drop-in is live as soon as it is written (the next sshd restart reads it), so a
+# failure of the combined configuration restores the previous drop-in, or removes it.
+- name: Remember the current sshd drop-in
+  ansible.builtin.slurp:
+    src: /etc/ssh/sshd_config.d/50-hlctrl.conf
+  register: hlctrl_priv_sshd_previous
+  failed_when: false
+
+- name: Install the sshd Match block
+  block:
+    # The shipped block names the default binary path in ForceCommand; it is
+    # written with the configured one.
+    - name: Write the drop-in
+      ansible.builtin.copy:
+        # lookup('file') drops the final newline; it is put back.
+        content: >-
+          {{ (lookup('ansible.builtin.file', role_path ~ '/../../sshd/50-hlctrl.conf')
+              | replace('/usr/local/libexec/hlctrl-priv', hlctrl_priv_binary_path)) ~ '\n' }}
+        dest: /etc/ssh/sshd_config.d/50-hlctrl.conf
+        owner: root
+        group: root
+        mode: "0644"
+      # The handler runs at the end of the play, only if the checks below passed.
+      notify: hlctrl-priv reload sshd
+
+    - name: Validate the whole sshd configuration with the drop-in in place
+      ansible.builtin.command: /usr/sbin/sshd -t
+      changed_when: false
+
+    - name: Read the effective sshd settings for hlctrl
+      ansible.builtin.command: /usr/sbin/sshd -T -C user=hlctrl,host=x,addr=127.0.0.1
+      register: hlctrl_priv_sshd
+      changed_when: false
+
+    # Every keyword of the Match block, as `sshd -T` prints it.
+    - name: Assert hlctrl gets only the relay and no forwarding
+      ansible.builtin.assert:
+        that:
+          - hlctrl_priv_sshd.stdout is search('(?m)^authenticationmethods publickey$')
+          - hlctrl_priv_sshd.stdout is search('(?m)^passwordauthentication no$')
+          - hlctrl_priv_sshd.stdout is search('(?m)^kbdinteractiveauthentication no$')
+          - hlctrl_priv_sshd.stdout is search('(?m)^forcecommand ' ~ (hlctrl_priv_binary_path | regex_escape) ~ ' relay$')
+          - hlctrl_priv_sshd.stdout is search('(?m)^allowtcpforwarding no$')
+          - hlctrl_priv_sshd.stdout is search('(?m)^allowstreamlocalforwarding no$')
+          - hlctrl_priv_sshd.stdout is search('(?m)^permittunnel no$')
+          - hlctrl_priv_sshd.stdout is search('(?m)^x11forwarding no$')
+          - hlctrl_priv_sshd.stdout is search('(?m)^allowagentforwarding no$')
+          - hlctrl_priv_sshd.stdout is search('(?m)^permittty no$')
+          - hlctrl_priv_sshd.stdout is search('(?m)^permituserrc no$')
+          - hlctrl_priv_sshd.stdout is search('(?m)^gatewayports no$')
+          - hlctrl_priv_sshd.stdout is search('(?m)^permitlisten none$')
+          - hlctrl_priv_sshd.stdout is search('(?m)^permitopen none$')
+          - hlctrl_priv_sshd.stdout is search('(?m)^authorizedkeysfile /etc/ssh/authorized_keys\.d/%u$')
+          - hlctrl_priv_sshd.stdout is search('(?m)^clientaliveinterval 15$')
+          - hlctrl_priv_sshd.stdout is search('(?m)^clientalivecountmax 4$')
+
+    # The block must not reach any other user: their forwarding stays as configured.
+    - name: Read the effective sshd settings for another user
+      ansible.builtin.command: /usr/sbin/sshd -T -C user=hlctrl-not,host=x,addr=127.0.0.1
+      register: hlctrl_priv_sshd_other
+      changed_when: false
+
+    - name: Assert the block applies to hlctrl only
+      ansible.builtin.assert:
+        that:
+          - hlctrl_priv_sshd_other.stdout is not search('(?m)^forcecommand .*hlctrl-priv relay$')
+
+  rescue:
+    - name: Restore the previous sshd drop-in
+      ansible.builtin.copy:
+        content: "{{ hlctrl_priv_sshd_previous.content | b64decode }}"
+        dest: /etc/ssh/sshd_config.d/50-hlctrl.conf
+        owner: root
+        group: root
+        mode: "0644"
+      when: hlctrl_priv_sshd_previous.content is defined
+
+    - name: Remove the new sshd drop-in
+      ansible.builtin.file:
+        path: /etc/ssh/sshd_config.d/50-hlctrl.conf
+        state: absent
+      when: hlctrl_priv_sshd_previous.content is not defined
+
+    - name: Fail
+      ansible.builtin.fail:
+        msg: >-
+          The sshd configuration with the hlctrl drop-in did not validate or did not
+          have the expected effect; the previous drop-in was restored.
+
+- name: Create root's docker config directory
+  ansible.builtin.file:
+    path: /root/.docker
+    state: directory
+    owner: root
+    group: root
+    mode: "0700"
+  when: hlctrl_priv_registry_auth_json is defined
+
+- name: Install root's registry auth
+  ansible.builtin.copy:
+    dest: /root/.docker/config.json
+    content: "{{ hlctrl_priv_registry_auth_json }}"
+    owner: root
+    group: root
+    mode: "0600"
+  no_log: true
+  when: hlctrl_priv_registry_auth_json is defined
+
+- name: Enable the helper socket
+  ansible.builtin.systemd:
+    name: hlctrl-priv.socket
+    enabled: true
+    state: started
+    daemon_reload: true

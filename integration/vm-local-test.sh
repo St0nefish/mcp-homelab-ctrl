@@ -5,23 +5,26 @@
 #   1. Generates ephemeral SSH keys for VM access
 #   2. Boots a fresh VM on the configured host (2-disk: vdb=ZFS, vdc=btrfs)
 #   3. Waits for SSH and cloud-init to finish
-#   4. Runs integration tests directly via cargo
-#   5. Stops and cleans up everything on exit
+#   4. Installs the node helper (hlctrl-priv), its policy and fixtures in the guest
+#   5. Runs the integration suites directly via cargo (core with the helper suite,
+#      mcp, compose, cli)
+#   6. Stops and cleans up everything on exit
 #
 # Prerequisites:
 #   - vm.conf.local configured for your environment
 #   - SSH access to VM_HOST_ADDR as VM_HOST_USER
-#   - Rust toolchain available locally
+#   - Rust toolchain available locally, with the x86_64-unknown-linux-musl target
+#     (the helper is built static and copied into the guest)
 #   - A pre-built base image (base-ubuntu-zfs-*.qcow2) on VM_HOST
 #
 # Usage:
-#   ./vm-local-test.sh                           # Run all deploy integration tests
-#   ./vm-local-test.sh zfs                       # Run a specific test module
-#   ./vm-local-test.sh deploy::test_lifecycle    # Run a single test by full name
-#   ./vm-local-test.sh --shell                   # Boot VM and get a shell
+#   ./vm-local-test.sh                           # Run every VM suite
+#   ./vm-local-test.sh helper_                   # Run the helper suite only (name filter)
+#   ./vm-local-test.sh helper_happy::helper_btrfs_snapshot   # One test by full name
+#   ./vm-local-test.sh --shell                   # Boot and provision a VM, then wait
 #   ./vm-local-test.sh --no-cleanup              # Keep VM running after tests
 #
-# The trailing argument is passed as a libtest name filter.
+# The trailing argument is passed to every suite as a libtest name filter.
 
 set -euo pipefail
 
@@ -98,6 +101,9 @@ info "Booting VM on ${VM_HOST_ADDR}..."
 
 info "VM ready at ${VM_GUEST_ADDR}:${VM_GUEST_PORT}"
 
+# Step 4: Install the helper, its policy and the suites' fixtures
+"${SCRIPT_DIR}/vm-test.sh" --provision-helper
+
 if [[ $SHELL_ONLY -eq 1 ]]; then
   warn "Shell mode - VM is running. Press Ctrl+C to stop."
   echo ""
@@ -106,20 +112,6 @@ if [[ $SHELL_ONLY -eq 1 ]]; then
   while true; do sleep 3600; done
 fi
 
-# Step 4: Run tests via cargo
-export VM_GUEST_ADDR
-export VM_GUEST_PORT
-export VM_GUEST_USER
-export VM_GUEST_SSH_KEY="${KEYS_DIR}/id_ed25519"
-
-info "Running hlctrl-deploy integration tests..."
-cd "${WORKSPACE_ROOT}"
-
-TEST_CMD="cargo test -p hlctrl-deploy --test integration -- --ignored --test-threads=1 --nocapture"
-if [[ -n "${TEST_PATTERN}" ]]; then
-  TEST_CMD="${TEST_CMD} ${TEST_PATTERN}"
-fi
-
-eval "${TEST_CMD}"
-
-info "Tests complete!"
+# Step 5: Run the suites
+info "Running the VM suites${TEST_PATTERN:+ (filter: ${TEST_PATTERN})}..."
+VM_TEST_FILTER="${TEST_PATTERN}" "${SCRIPT_DIR}/vm-test.sh" --test-local

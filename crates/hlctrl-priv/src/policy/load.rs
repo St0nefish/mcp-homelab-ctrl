@@ -1,0 +1,401 @@
+//! Loading the policy at process start, with the §5.4 startup refusals.
+//!
+//! Every path and expectation is injectable ([`LoadConfig`]) so the loader is
+//! testable without root: a test points it at a tempdir and declares its own
+//! uid as the expected owner. [`LoadConfig::production`] is the real thing,
+//! which requires uid 0.
+
+use std::fmt;
+use std::os::fd::AsFd;
+
+use rustix::io::Errno;
+
+use super::{Policy, PolicyError};
+use crate::fsops::accounts::AccountDb;
+use crate::fsops::resolve::Roots;
+use crate::fsops::stat::{kind_of, mode_bits};
+use crate::fsops::{FsOpError, fixed};
+use crate::lock::LockDirs;
+use crate::proto::error::HelperError;
+use crate::proto::stream::Sha256Hex;
+use crate::proto::types::{Kind, RootName};
+use crate::server::{PeerPolicy, PolicyLoadError, PolicySource, StaticPolicy};
+
+/// The policy file's size limit (§5.4 item 1).
+pub const POLICY_MAX_BYTES: u64 = 1024 * 1024;
+
+/// Where the policy and its guards live, and who must own them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadConfig {
+    /// `/etc/hlctrl/policy.toml`.
+    pub policy_path: String,
+    /// The uid the policy file and directories must be owned by: 0 in
+    /// production, the test's own uid in tests.
+    pub expected_owner: u32,
+    /// Directories that must be owned by `expected_owner`, not group- or
+    /// other-writable, and not symlinks (§5.4 item 2).
+    pub policy_dirs: Vec<String>,
+    /// `/proc/sys/fs/protected_hardlinks`, which must read `1`; `None` skips
+    /// the check (tests on a tmpfs root).
+    pub protected_hardlinks: Option<String>,
+    /// `/run/hlctrl-priv/locks` and `/run/hlctrl-priv/holders`, which must
+    /// exist, be owned by `expected_owner` at mode 0700, not be symlinks, and
+    /// (the lock directory) be on tmpfs (§5.4 item 6, §9.1). `None` skips
+    /// the check.
+    pub lock_dirs: Option<LockDirs>,
+    /// Where `peer_uid` must exist.
+    pub accounts: AccountDb,
+}
+
+impl LoadConfig {
+    /// The node's real configuration (§5.1, §5.4).
+    pub fn production() -> Self {
+        Self {
+            policy_path: "/etc/hlctrl/policy.toml".to_string(),
+            expected_owner: 0,
+            policy_dirs: vec!["/etc/hlctrl".to_string(), "/etc".to_string()],
+            protected_hardlinks: Some("/proc/sys/fs/protected_hardlinks".to_string()),
+            lock_dirs: Some(LockDirs::system()),
+            accounts: AccountDb::system(),
+        }
+    }
+}
+
+/// Why the helper refuses to serve (§5.4). Logged in full; the peer learns
+/// only `internal` / `policy` (root) or `unauthorized` (anyone else).
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+pub enum LoadError {
+    #[error("policy file {path}: {source}")]
+    PolicyFile {
+        path: String,
+        #[source]
+        source: FsOpError,
+    },
+    #[error("policy file {path} is owned by uid {uid}, not {expected}")]
+    PolicyOwner {
+        path: String,
+        uid: u32,
+        expected: u32,
+    },
+    #[error("policy file {path} has mode {mode:#o}; it must not be group- or other-writable")]
+    PolicyMode { path: String, mode: u32 },
+    #[error("policy directory {path}: {reason}")]
+    PolicyDir { path: String, reason: DirProblem },
+    #[error("fs.protected_hardlinks is {value:?}, not 1")]
+    ProtectedHardlinks { value: String },
+    #[error("cannot read protected_hardlinks: {source}")]
+    ProtectedHardlinksRead {
+        #[source]
+        source: FsOpError,
+    },
+    #[error("runtime directory {path}: {reason}")]
+    RuntimeDir { path: String, reason: DirProblem },
+    #[error("lock directory: {source}")]
+    LockDir {
+        #[source]
+        source: HelperError,
+    },
+    #[error("policy file does not parse: {message}")]
+    Toml { message: String },
+    #[error("policy is invalid: {source}")]
+    Policy {
+        #[source]
+        source: PolicyError,
+    },
+    #[error("peer_uid {uid} does not exist in the passwd file")]
+    PeerUidUnknown { uid: u32 },
+    #[error("cannot check peer_uid: {source}")]
+    PeerUidLookup {
+        #[source]
+        source: FsOpError,
+    },
+    #[error("root {name} ({path}): {source}")]
+    Root {
+        name: RootName,
+        path: String,
+        #[source]
+        source: FsOpError,
+    },
+}
+
+/// What is wrong with a guarded directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DirProblem {
+    Missing,
+    Symlink,
+    NotADirectory,
+    WrongOwner { uid: u32, expected: u32 },
+    Writable { mode: u32 },
+    NotMode0700 { mode: u32 },
+    Stat(Errno),
+}
+
+impl fmt::Display for DirProblem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            DirProblem::Missing => f.write_str("missing"),
+            DirProblem::Symlink => f.write_str("is a symlink"),
+            DirProblem::NotADirectory => f.write_str("is not a directory"),
+            DirProblem::WrongOwner { uid, expected } => {
+                write!(f, "owned by uid {uid}, not {expected}")
+            }
+            DirProblem::Writable { mode } => {
+                write!(f, "mode {mode:#o} is group- or other-writable")
+            }
+            DirProblem::NotMode0700 { mode } => write!(f, "mode {mode:#o} is not 0700"),
+            DirProblem::Stat(e) => write!(f, "cannot stat: {e}"),
+        }
+    }
+}
+
+/// What a successful load produces: the policy, its digest and its opened
+/// roots.
+#[derive(Debug)]
+pub struct Loaded {
+    pub policy: Policy,
+    /// `sha256:<hex of the policy file bytes>`.
+    pub digest: String,
+    pub roots: Roots,
+}
+
+impl Loaded {
+    /// The connection loop's view of this policy.
+    pub fn peer_policy(&self) -> StaticPolicy {
+        StaticPolicy {
+            peer_uid: self.policy.peer_uid(),
+            digest: self.digest.clone(),
+        }
+    }
+}
+
+/// Check a directory per §5.4 (items 2 and 6).
+fn check_dir(path: &str, expected_owner: u32, exact_0700: bool) -> Result<(), DirProblem> {
+    let st = match fixed::lstat(path) {
+        Ok(st) => st,
+        Err(Errno::NOENT) => return Err(DirProblem::Missing),
+        Err(e) => return Err(DirProblem::Stat(e)),
+    };
+    match kind_of(st.st_mode) {
+        Kind::Dir => {}
+        Kind::Symlink => return Err(DirProblem::Symlink),
+        _ => return Err(DirProblem::NotADirectory),
+    }
+    if st.st_uid != expected_owner {
+        return Err(DirProblem::WrongOwner {
+            uid: st.st_uid,
+            expected: expected_owner,
+        });
+    }
+    let mode = mode_bits(st.st_mode);
+    if exact_0700 && mode != 0o700 {
+        return Err(DirProblem::NotMode0700 { mode });
+    }
+    if mode & 0o022 != 0 {
+        return Err(DirProblem::Writable { mode });
+    }
+    Ok(())
+}
+
+/// Parse policy TOML into a validated [`Policy`].
+///
+/// # Errors
+///
+/// [`LoadError::Toml`] or [`LoadError::Policy`].
+pub fn parse_policy(text: &str) -> Result<Policy, LoadError> {
+    let file: super::schema::PolicyFile = toml::from_str(text).map_err(|e| LoadError::Toml {
+        message: e.to_string(),
+    })?;
+    Policy::from_file(file).map_err(|source| LoadError::Policy { source })
+}
+
+/// Step 1 of [`load`]: open the policy file without following a symlink, check
+/// kind, owner (unless `skip_owner`), mode and size, and read the checked fd.
+fn read_checked(cfg: &LoadConfig, skip_owner: bool) -> Result<Vec<u8>, LoadError> {
+    // 1. The policy file: regular (O_NOFOLLOW), owned, not writable, bounded.
+    let fd = fixed::open_nofollow(&cfg.policy_path, rustix::fs::OFlags::RDONLY).map_err(|e| {
+        LoadError::PolicyFile {
+            path: cfg.policy_path.clone(),
+            source: match e {
+                Errno::LOOP => FsOpError::Symlink,
+                Errno::NOENT => FsOpError::NotFound {
+                    what: "the policy file",
+                },
+                other => FsOpError::syscall("open", other),
+            },
+        }
+    })?;
+    let st = rustix::fs::fstat(&fd).map_err(|e| LoadError::PolicyFile {
+        path: cfg.policy_path.clone(),
+        source: FsOpError::syscall("fstat", e),
+    })?;
+    let kind = kind_of(st.st_mode);
+    if kind != Kind::File {
+        return Err(LoadError::PolicyFile {
+            path: cfg.policy_path.clone(),
+            source: FsOpError::WrongKind {
+                what: "the policy file",
+                expected: "regular file",
+                found: kind,
+            },
+        });
+    }
+    if !skip_owner && st.st_uid != cfg.expected_owner {
+        return Err(LoadError::PolicyOwner {
+            path: cfg.policy_path.clone(),
+            uid: st.st_uid,
+            expected: cfg.expected_owner,
+        });
+    }
+    let mode = mode_bits(st.st_mode);
+    if mode & 0o022 != 0 {
+        return Err(LoadError::PolicyMode {
+            path: cfg.policy_path.clone(),
+            mode,
+        });
+    }
+    let size = u64::try_from(st.st_size).unwrap_or(u64::MAX);
+    if size > POLICY_MAX_BYTES {
+        return Err(LoadError::PolicyFile {
+            path: cfg.policy_path.clone(),
+            source: FsOpError::TooLarge {
+                what: "the policy file",
+                size,
+                max: POLICY_MAX_BYTES,
+            },
+        });
+    }
+    // Read the fd that was checked, never the name again: up to the bound
+    // plus one byte, so growth past it is refused rather than truncated.
+    let bytes = crate::fsops::edit::read_bounded(fd.as_fd(), "the policy file", POLICY_MAX_BYTES)
+        .map_err(|source| LoadError::PolicyFile {
+        path: cfg.policy_path.clone(),
+        source,
+    })?;
+    drop(fd);
+    Ok(bytes)
+}
+
+/// What `hlctrl-priv check-policy` leaves out of the startup checks.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CheckOpts {
+    /// Do not require the file to be owned by `expected_owner` (a file that has
+    /// not been installed yet is owned by whoever wrote it).
+    pub skip_owner: bool,
+    /// Do not look at the host: `peer_uid` need not exist in the passwd file
+    /// and the roots need not exist.
+    pub skip_host: bool,
+}
+
+/// Validate the policy file at `cfg.policy_path` with the startup checks of
+/// [`load`] that concern the file and its content (§5.4 items 1, 4, 5, 7), and
+/// the host checks unless `opts.skip_host`. Directories, runtime directories
+/// and `protected_hardlinks` are about the installed location and the running
+/// node, and are left to [`load`].
+///
+/// # Errors
+///
+/// The first [`LoadError`] found.
+pub fn check(cfg: &LoadConfig, opts: CheckOpts) -> Result<Policy, LoadError> {
+    let bytes = read_checked(cfg, opts.skip_owner)?;
+    let policy = policy_from_bytes(&bytes)?;
+    if !opts.skip_host {
+        check_host(cfg, &policy)?;
+    }
+    Ok(policy)
+}
+
+/// Parse the checked file's bytes (§5.4 items 7, 4, 5).
+fn policy_from_bytes(bytes: &[u8]) -> Result<Policy, LoadError> {
+    let text = std::str::from_utf8(bytes).map_err(|_| LoadError::Toml {
+        message: "the file is not UTF-8".to_string(),
+    })?;
+    parse_policy(text)
+}
+
+/// The checks that look at the host: `peer_uid` exists in the passwd file, and
+/// each root is an existing directory reached without a symlink. Returns the
+/// opened roots.
+fn check_host(cfg: &LoadConfig, policy: &Policy) -> Result<Roots, LoadError> {
+    match cfg.accounts.uid_exists(policy.peer_uid()) {
+        Ok(true) => {}
+        Ok(false) => {
+            return Err(LoadError::PeerUidUnknown {
+                uid: policy.peer_uid(),
+            });
+        }
+        Err(source) => return Err(LoadError::PeerUidLookup { source }),
+    }
+    Roots::open(policy).map_err(|(name, source)| LoadError::Root {
+        path: policy
+            .root(&name)
+            .map(|r| r.path.to_string())
+            .unwrap_or_default(),
+        name,
+        source,
+    })
+}
+
+/// Load and validate the policy, refusing per §5.4.
+///
+/// # Errors
+///
+/// The first [`LoadError`] found, in the order of §5.4.
+pub fn load(cfg: &LoadConfig) -> Result<Loaded, LoadError> {
+    let bytes = read_checked(cfg, false)?;
+
+    // 2. The directories above it.
+    for dir in &cfg.policy_dirs {
+        check_dir(dir, cfg.expected_owner, false).map_err(|reason| LoadError::PolicyDir {
+            path: dir.clone(),
+            reason,
+        })?;
+    }
+
+    // 3. Hardlink protection.
+    if let Some(path) = &cfg.protected_hardlinks {
+        let raw = fixed::read_regular(path, "protected_hardlinks", 64)
+            .map_err(|source| LoadError::ProtectedHardlinksRead { source })?;
+        let value = String::from_utf8_lossy(&raw);
+        if crate::line::strip_line_ending(&value) != "1" {
+            return Err(LoadError::ProtectedHardlinks {
+                value: value.into_owned(),
+            });
+        }
+    }
+
+    // 6. Runtime directories: owned, 0700, no symlink; the lock directory on
+    // tmpfs (§9.1).
+    if let Some(dirs) = &cfg.lock_dirs {
+        for dir in [&dirs.locks, &dirs.holders] {
+            let path = dir.to_string_lossy().into_owned();
+            check_dir(&path, cfg.expected_owner, true)
+                .map_err(|reason| LoadError::RuntimeDir { path, reason })?;
+        }
+        dirs.check()
+            .map_err(|source| LoadError::LockDir { source })?;
+    }
+
+    // 7, 4, 5. The policy itself.
+    let policy = policy_from_bytes(&bytes)?;
+    let digest = format!("sha256:{}", Sha256Hex::of(&bytes));
+
+    // 4, 5. The host: peer_uid exists, each root opens.
+    let roots = check_host(cfg, &policy)?;
+
+    Ok(Loaded {
+        policy,
+        digest,
+        roots,
+    })
+}
+
+/// A [`PolicySource`] that failed at start: every connection is refused with
+/// the same cause.
+#[derive(Debug, Clone)]
+pub struct FailedPolicySource(pub LoadError);
+
+impl PolicySource for FailedPolicySource {
+    fn load(&self) -> Result<Box<dyn PeerPolicy>, PolicyLoadError> {
+        Err(PolicyLoadError::Invalid(Box::new(self.0.clone())))
+    }
+}

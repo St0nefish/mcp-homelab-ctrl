@@ -1,23 +1,15 @@
-//! Validated file attributes: the only values `chown` and `chmod` accept.
+//! Validated file attributes: the only owner, group and mode values a file
+//! tool sends the node's helper.
 //!
-//! [`crate::files::write::set_attrs`] takes these types, never a `&str`, so a
-//! raw request string cannot reach either command. A value enters one of two
-//! ways:
-//!
-//! - **Requested** ([`Owner::parse`], [`Group::parse`], [`Mode::parse`]) — a
-//!   caller's input, parsed at the handler boundary. Strict: an account name
-//!   from a portable character set, a plain permission mode.
-//! - **Observed** (crate-private) — a value `stat` reported for a file on the
-//!   node, carried back to restore what a write must not change. An observed
-//!   mode ([`Mode::observed`]) may hold the setuid, setgid and sticky bits,
-//!   since restoring a file to what it already was grants nothing new.
-//!   Observed ownership is the numeric id ([`OwnerIds`], `stat`'s `%u`/`%g`),
-//!   never the name: an id with no passwd or group entry — a container's
-//!   `PUID` on a bind mount, say — has no name to give back, and GNU `stat`
-//!   reports it as [`STAT_UNNAMED`], which `chown` cannot take.
+//! A caller's input is parsed at the handler boundary ([`Owner::parse`],
+//! [`Group::parse`], [`Mode::parse`]). Strict: an account name from a
+//! portable character set, a plain permission mode. [`AttrRequest::to_proto`]
+//! is the one way a request reaches a `file.write`, `file.attrs` or
+//! `secret.*` call, so a raw request string never does.
 
 use std::fmt;
 
+use hlctrl_priv::proto::types::{Account as ProtoAccount, AccountName, ModeBits};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{HlError, Result};
@@ -29,9 +21,6 @@ const MAX_NAME_LEN: usize = 32;
 /// tool manages needs setuid, setgid or sticky, and each is an escalation or
 /// a behaviour change rather than an access setting.
 const MAX_REQUESTED_MODE: u16 = 0o777;
-
-/// Highest mode `stat` can report for a file.
-const MAX_OBSERVED_MODE: u16 = 0o7777;
 
 /// A file mode: permission bits, held as a number and always rendered as four
 /// octal digits (`0644`) — never a decimal `644`.
@@ -74,11 +63,6 @@ impl Mode {
         Ok(Self(bits))
     }
 
-    /// A mode `stat` reported (`%a`), special bits included.
-    pub(crate) fn observed(s: &str) -> Option<Self> {
-        parse_octal(s).filter(|b| *b <= MAX_OBSERVED_MODE).map(Self)
-    }
-
     pub fn bits(self) -> u16 {
         self.0
     }
@@ -86,6 +70,18 @@ impl Mode {
     /// Four octal digits, the form `stat` output is padded to.
     pub fn as_octal(self) -> String {
         format!("{:04o}", self.0)
+    }
+
+    /// The mode as the helper takes it.
+    ///
+    /// # Errors
+    ///
+    /// [`HlError::InvalidInput`] if the helper's rule refuses it (it accepts
+    /// every mode this type can hold).
+    pub fn to_proto(self) -> Result<ModeBits> {
+        ModeBits::parse(u32::from(self.0)).map_err(|e| HlError::InvalidInput {
+            message: e.to_string(),
+        })
     }
 }
 
@@ -109,8 +105,8 @@ fn parse_octal(s: &str) -> Option<u16> {
 /// would let an owner name a group.
 ///
 /// A numeric id is refused because a write compares the requested value with
-/// the name `stat` reports (`%U`/`%G`): `1000` never equals `app`, so every
-/// write would `chown` a file that already had that owner.
+/// the name the node reports for the file: `1000` never equals `app`, so
+/// every write would change a file that already had that owner.
 fn valid_requested_name(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= MAX_NAME_LEN
@@ -121,46 +117,11 @@ fn valid_requested_name(s: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
 }
 
-/// What GNU `stat` prints for `%U`/`%G` when the id has no passwd or group
-/// entry.
-pub(crate) const STAT_UNNAMED: &str = "UNKNOWN";
-
-/// Whether a file `stat` reported as owned by `reported` (a `%U`/`%G` name)
-/// already has the requested account `requested`.
-///
-/// An unnamed id ([`STAT_UNNAMED`]) never matches: the name says nothing about
-/// which id the file has, so a requested account is always applied to it.
-pub(crate) fn reports_name(reported: &str, requested: &str) -> bool {
-    reported != STAT_UNNAMED && reported == requested
-}
-
-/// A file's numeric owner and group ids, as `stat` reported them (`%u`,
-/// `%g`): what a write restores ownership to, and what a new file takes from
-/// its parent directory. An id is a `chown` operand whether or not the node
-/// has a name for it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct OwnerIds {
-    pub uid: u32,
-    pub gid: u32,
-}
-
-/// [`Owner`] and [`Group`], for code that handles either.
-pub(crate) trait Account: Clone {
-    /// The name, or the decimal id of one made by [`Account::from_id`].
-    fn as_str(&self) -> &str;
-    /// The account with numeric id `id`, rendered as the decimal id, which
-    /// `chown` reads as that id. Only for an id `stat` reported: a caller's
-    /// request is always a name ([`Owner::parse`], [`Group::parse`]).
-    fn from_id(id: u32) -> Self;
-}
-
 macro_rules! account_name {
     ($(#[$doc:meta])* $name:ident, $what:literal) => {
         $(#[$doc])*
         ///
-        /// A caller's value is always a name. Inside the crate it may instead
-        /// hold a numeric id `stat` reported ([`Account::from_id`]), to restore
-        /// ownership the node may have no name for.
+        /// Always a name, never a numeric id.
         #[derive(Debug, Clone, PartialEq, Eq)]
         pub struct $name(String);
 
@@ -193,15 +154,19 @@ macro_rules! account_name {
             pub fn as_str(&self) -> &str {
                 &self.0
             }
-        }
 
-        impl Account for $name {
-            fn as_str(&self) -> &str {
-                &self.0
-            }
-
-            fn from_id(id: u32) -> Self {
-                Self(id.to_string())
+            /// The account as the helper takes it.
+            ///
+            /// # Errors
+            ///
+            /// [`HlError::InvalidInput`] if the helper's account-name rule
+            /// refuses a name this one accepted.
+            pub fn to_proto(&self) -> Result<ProtoAccount> {
+                AccountName::parse(&self.0)
+                    .map(ProtoAccount::Name)
+                    .map_err(|e| HlError::InvalidInput {
+                        message: e.to_string(),
+                    })
             }
         }
 
@@ -267,9 +232,38 @@ impl AttrRequest {
             .filter(|a| self.sets(*a))
             .collect()
     }
+
+    /// The request as the helper's `owner`, `group` and `mode` fields.
+    ///
+    /// # Errors
+    ///
+    /// As [`Owner::to_proto`]; [`HlError::InvalidInput`] for a mode the
+    /// helper's rule refuses.
+    pub fn to_proto(&self) -> Result<ProtoAttrs> {
+        Ok(ProtoAttrs {
+            owner: self.owner.as_ref().map(Owner::to_proto).transpose()?,
+            group: self.group.as_ref().map(Group::to_proto).transpose()?,
+            mode: self.mode.map(Mode::to_proto).transpose()?,
+        })
+    }
 }
 
-/// A file's ownership and mode as `stat` reported them. `mode` is the
+/// An [`AttrRequest`] in the helper's terms.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProtoAttrs {
+    pub owner: Option<ProtoAccount>,
+    pub group: Option<ProtoAccount>,
+    pub mode: Option<ModeBits>,
+}
+
+impl ProtoAttrs {
+    pub fn is_empty(&self) -> bool {
+        self.owner.is_none() && self.group.is_none() && self.mode.is_none()
+    }
+}
+
+/// A file's ownership and mode as the node reported them. `owner`/`group`
+/// are names, or the decimal id when the node has none; `mode` is the
 /// zero-padded octal string (`0644`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Attrs {
@@ -375,12 +369,17 @@ mod tests {
         assert_eq!(Mode::from_bits(0o640), Mode::parse("0640").unwrap());
     }
 
+    /// Every value a request can hold is one the helper takes.
     #[test]
-    fn observed_modes_keep_special_bits() {
-        assert_eq!(Mode::observed("4755").unwrap().bits(), 0o4755);
-        assert_eq!(Mode::observed("644").unwrap().as_octal(), "0644");
-        assert!(Mode::observed("u+s").is_none());
-        assert!(Mode::observed("17777").is_none());
+    fn a_request_converts_to_the_helpers_fields() {
+        let req = AttrRequest::parse(Some("app"), Some("docker"), Some("0640")).unwrap();
+        let p = req.to_proto().unwrap();
+        assert_eq!(
+            p.owner,
+            Some(ProtoAccount::Name(AccountName::parse("app").unwrap()))
+        );
+        assert_eq!(p.mode.unwrap().bits(), 0o640);
+        assert!(AttrRequest::default().to_proto().unwrap().is_empty());
     }
 
     #[test]
@@ -447,26 +446,6 @@ mod tests {
             invalid(Owner::parse(s));
             invalid(Group::parse(s));
         }
-    }
-
-    /// Observed ownership is a numeric id, never the name `stat` printed, so
-    /// an id with no name is as restorable as one with.
-    #[test]
-    fn observed_ownership_is_the_numeric_id() {
-        assert_eq!(<Owner as Account>::from_id(1000).as_str(), "1000");
-        assert_eq!(<Group as Account>::from_id(0).as_str(), "0");
-        assert_eq!(Owner::from_id(4_294_967_294).to_string(), "4294967294");
-    }
-
-    /// `stat`'s placeholder for an unnamed id never counts as the requested
-    /// name, even a requested account literally called `UNKNOWN`; a known
-    /// name compares as itself.
-    #[test]
-    fn an_unnamed_id_never_matches_a_requested_name() {
-        assert!(!reports_name(STAT_UNNAMED, "app"));
-        assert!(!reports_name(STAT_UNNAMED, STAT_UNNAMED));
-        assert!(reports_name("app", "app"));
-        assert!(!reports_name("app", "root"));
     }
 
     #[test]

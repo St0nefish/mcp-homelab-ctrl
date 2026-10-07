@@ -1,0 +1,17 @@
+---
+- name: Reload systemd
+  ansible.builtin.systemd:
+    daemon_reload: true
+  listen: hlctrl-priv daemon-reload
+
+- name: Restart hlctrl-priv socket
+  ansible.builtin.systemd:
+    name: hlctrl-priv.socket
+    state: restarted
+  listen: hlctrl-priv restart socket
+
+- name: Reload sshd
+  ansible.builtin.systemd:
+    name: ssh
+    state: reloaded
+  listen: hlctrl-priv reload sshd

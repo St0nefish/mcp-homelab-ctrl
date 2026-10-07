@@ -47,7 +47,8 @@ apt-get install -y \
   qemu-guest-agent \
   rsync \
   git \
-  python3
+  python3 \
+  nfs-kernel-server
 
 echo "==> Creating deployer user..."
 # This is the user all tests SSH in as.

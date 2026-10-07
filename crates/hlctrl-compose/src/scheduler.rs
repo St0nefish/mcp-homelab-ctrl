@@ -1,5 +1,5 @@
-//! Two-level concurrency scheduler: global + per-node parallelism, dep gating,
-//! and per-service deploy lock.
+//! Two-level concurrency scheduler: global + per-node parallelism and dep
+//! gating. The per-project lock is the node helper's: `compose.run` takes it.
 //!
 //! # Design overview
 //!
@@ -15,20 +15,16 @@
 //!  │  3. tokio::spawn one task per target                        │
 //!  │     a. Emit Waiting if any dep edges exist                  │
 //!  │     b. Await each dep watch → Skipped if any Some(false)    │
-//!  │     c. Derive lock_path from compose_path (no permit)       │
-//!  │     d. acquire(runner, host, user, lock_path)               │
-//!  │        → on Locked/err: Completed(fail), signal watch=false │
-//!  │        ↑ no permit held during SSH lock round-trips         │
-//!  │     e. Acquire global_permit (OwnedSemaphorePermit)         │
-//!  │     f. Acquire node_permit   (OwnedSemaphorePermit)         │
+//!  │     c. Acquire global_permit (OwnedSemaphorePermit)         │
+//!  │     d. Acquire node_permit   (OwnedSemaphorePermit)         │
 //!  │        ↑ always global-before-node to prevent deadlock      │
-//!  │     g. Emit Started{slot}  ← only after lock acquired       │
-//!  │     h. run_compose_streaming(...)                           │
-//!  │     i. drop(global_permit); drop(node_permit)               │
+//!  │     e. Emit Started{slot}                                   │
+//!  │     f. run_compose_streaming(...) — compose.run takes the   │
+//!  │        project lock; `locked` → lock_busy                   │
+//!  │     g. drop(global_permit); drop(node_permit)               │
 //!  │        ↑ permit dropped BEFORE watch signal                 │
-//!  │     j. Emit Completed(result)                               │
-//!  │     k. signal watch = result.success                        │
-//!  │     l. guard.release() — lock teardown outside permit scope │
+//!  │     h. Emit Completed(result)                               │
+//!  │     i. signal watch = result.success                        │
 //!  │  4. Await all handles → Vec<ComposeResult> in target order  │
 //!  └──────────────────────────────────────────────────────────────┘
 //! ```
@@ -42,7 +38,7 @@
 //!   zero-capacity `Semaphore` (which would deadlock on the first acquire) is
 //!   impossible.
 //! - Every task signals its own watch exactly once on every exit path (skip,
-//!   lock-fail, op-fail, op-ok) so no dependent can wait forever even if a
+//!   op-fail, op-ok) so no dependent can wait forever even if a
 //!   producer panics — see the `JoinError` handler in `run`.
 
 use std::collections::{HashMap, HashSet};
@@ -53,8 +49,8 @@ use futures::StreamExt as _;
 use futures::stream::FuturesUnordered;
 use tokio::sync::{Semaphore, mpsc, watch};
 
-use hlctrl_core::error::{HlError, error_chain};
-use hlctrl_core::lock::{LockMeta, acquire, deploy_lock_path};
+use hlctrl_core::error::{HlError, envelope, error_chain};
+use hlctrl_core::priv_client::proto::ErrorKind;
 use hlctrl_core::ssh::SshRunner;
 
 use crate::deps::ProjectGraph;
@@ -91,7 +87,7 @@ impl Default for SchedulerConfig {
 // ---------------------------------------------------------------------------
 
 /// Concurrent compose-op scheduler with two-level concurrency caps,
-/// dependency-ordered gating, and per-service deploy-lock integration.
+/// and dependency-ordered gating.
 pub struct Scheduler {
     cfg: SchedulerConfig,
 }
@@ -102,8 +98,9 @@ impl Scheduler {
     }
 
     /// Run `cmd` against every target in `targets`, respecting the dependency
-    /// graph `graph` and the two-level concurrency caps.  Acquires the remote
-    /// per-service deploy lock around each op.  Emits `RunEvent`s to `tx`.
+    /// graph `graph` and the two-level concurrency caps.  Each op runs under
+    /// the node helper's project lock (`compose.run` takes it); a held lock is
+    /// a `lock_busy` result.  Emits `RunEvent`s to `tx`.
     ///
     /// Returns one `ComposeResult` per target, in the same order as `targets`.
     pub async fn run(
@@ -147,6 +144,7 @@ impl Scheduler {
                             containers_affected: 0,
                             lock_busy: false,
                             lock_failed: false,
+                            error: None,
                         };
                         let _ = tx
                             .send(RunEvent::Completed {
@@ -272,6 +270,7 @@ impl Scheduler {
                         containers_affected: 0,
                         lock_busy: false,
                         lock_failed: false,
+                        error: None,
                     };
                     let _ = tx
                         .send(RunEvent::Completed {
@@ -379,6 +378,7 @@ impl Scheduler {
                                     containers_affected: 0,
                                     lock_busy: false,
                                     lock_failed: false,
+                                    error: None,
                                 };
                                 return finish!(result, false);
                             }
@@ -409,6 +409,7 @@ impl Scheduler {
                                         containers_affected: 0,
                                         lock_busy: false,
                                         lock_failed: false,
+                                        error: None,
                                     };
                                     return finish!(result, false);
                                 }
@@ -418,153 +419,12 @@ impl Scheduler {
                     }
                 }
 
-                // ---- Phase 2: derive lock path (no permit held) -------------
+                // ---- Phase 2: acquire permits (global → node, fixed order) --
                 //
-                // [FIX 3+4] Permit lifetime: the permits bound only the actual
-                // compose-op execution, NOT the lock acquire/release phases
-                // (which involve network round-trips for SSH commands).  Holding
-                // permits across lock acquire/watchdog/release would throttle on
-                // network latency instead of compute concurrency.
-                //
-                // New permit lifetime:
-                //   derive lock path (no permit held) →
-                //   acquire SSH deploy lock (no permit held) →  [FIX 4]
-                //   acquire global_permit + node_permit →
-                //   emit Started (lock held, permits held) →    [FIX 6]
-                //   run compose op (lock held, permits held) →
-                //   DROP permits ← [FIX 3: drop BEFORE signalling watch]
-                //   emit Completed →
-                //   signal watch channel → dependents unblock after permit freed
-                //   release SSH deploy lock (no permit held)
-                //
-                // Invariant: a woken dependent tries to acquire the global
-                // semaphore only AFTER the current holder has dropped it, so it
-                // does not immediately stall on a still-held permit.
-                //
-                // Lock path derivation (canonical scheme):
-                //   compose_path = <docker_root>/<service>/docker-compose.yml
-                //   service_dir  = parent(compose_path)
-                //   docker_root  = parent(service_dir)
-                //   project      = file_name(service_dir) OR target.project
-                //   lock_path    = <docker_root>/.deployer/locks/<project>.lock
-                //
-                // target.project is always the authoritative project name (set
-                // by ComposeTarget::new as the service name).  docker_root is
-                // derived by walking two levels up from compose_path.
-                let (lock_path, lock_meta) = {
-                    let cp = std::path::Path::new(&target.compose_path);
-                    // service_dir = parent of compose file
-                    // docker_root = parent of service_dir
-                    match cp.parent().and_then(|svc| svc.parent()) {
-                        Some(docker_root) if !docker_root.as_os_str().is_empty() => {
-                            let root_str = docker_root.to_string_lossy();
-                            let (_, lp) = deploy_lock_path(&root_str, &target.project);
-                            let meta = LockMeta::new(
-                                "homelab-ctrl",
-                                target.node.clone(),
-                                target.project.clone(),
-                                3600,
-                                LockMeta::detect_ci(),
-                            );
-                            (lp, Some(meta))
-                        }
-                        _ => {
-                            // Compose path has too few components to derive docker_root.
-                            // Fail closed: refuse to deploy without a lock rather than
-                            // silently bypassing the mutex with a sentinel path.
-                            // No permit is held here, so no permit ordering concern.
-                            let msg = format!(
-                                "cannot derive docker_root from compose_path '{}' \
-                                 — refusing to deploy without a lock",
-                                target.compose_path
-                            );
-                            let result = ComposeResult {
-                                key: target.key.clone(),
-                                node: target.node.clone(),
-                                project: target.project.clone(),
-                                success: false,
-                                exit_code: -1,
-                                stdout: String::new(),
-                                stderr: msg,
-                                duration_ms: 0,
-                                containers_affected: 0,
-                                lock_busy: false,
-                                lock_failed: false,
-                            };
-                            let _ = tx
-                                .send(RunEvent::Completed {
-                                    result: result.clone(),
-                                })
-                                .await;
-                            return finish!(result, false);
-                        }
-                    }
-                };
-
-                // ---- Phase 3: acquire SSH deploy lock (no permit held) ------
-                //
-                // [FIX 4] Acquire the lock before the concurrency permits so
-                // permits are held only while the compose workload runs, not
-                // while waiting on SSH round-trips for lock acquire/watchdog.
-                //
-                // [FIX 6] Do NOT emit Started before we know the lock is held.
-                // A target that fails to acquire the lock never runs; emitting
-                // Started before acquire would mislead consumers.  Started is
-                // emitted AFTER successful lock acquisition below.
-                let guard = match acquire(
-                    Arc::clone(&runner),
-                    &target.ssh_host,
-                    &target.ssh_user,
-                    &lock_path,
-                    lock_meta,
-                )
-                .await
-                {
-                    Ok(g) => g,
-                    Err(e) => {
-                        // Lock not acquired — no permit was ever held; emit the
-                        // terminal Completed event and return.
-                        // `acquire` reports a transport failure as `HlError::Ssh`
-                        // (unclassified), whose `Display` omits the ssh cause;
-                        // this is the edge where it becomes text, so render the
-                        // whole chain.
-                        let (lock_busy, msg) = match e {
-                            HlError::Locked { message } => (true, message),
-                            other => (
-                                false,
-                                format!("lock acquire failed: {}", error_chain(&other)),
-                            ),
-                        };
-                        let result = ComposeResult {
-                            key: target.key.clone(),
-                            node: target.node.clone(),
-                            project: target.project.clone(),
-                            success: false,
-                            exit_code: -1,
-                            stdout: String::new(),
-                            stderr: msg,
-                            duration_ms: 0,
-                            containers_affected: 0,
-                            lock_busy,
-                            // Every non-busy failure here is a lock-phase infra
-                            // failure: `stderr` is our own diagnostic, not raw
-                            // compose output.
-                            lock_failed: !lock_busy,
-                        };
-                        let _ = tx
-                            .send(RunEvent::Completed {
-                                result: result.clone(),
-                            })
-                            .await;
-                        return finish!(result, false);
-                    }
-                };
-
-                // ---- Phase 4: acquire permits (global → node, fixed order) --
-                //
-                // Lock is held; now acquire concurrency permits.  Fixed ordering
-                // (global before node) prevents the two-resource deadlock.
-                // The permits bound only the compose execution window. [FIX 4]
+                // Fixed ordering (global before node) prevents the
+                // two-resource deadlock. The project lock is not the
+                // scheduler's: `compose.run` takes it on the node, for exactly
+                // the span of the compose command.
                 let global_permit = global_sem
                     .acquire_owned()
                     .await
@@ -578,11 +438,7 @@ impl Scheduler {
                     .await
                     .expect("node semaphore closed — impossible (never closed)");
 
-                // ---- Phase 5: emit Started (lock held, permits held) --------
-                //
-                // [FIX 6] Started is emitted only after the lock is successfully
-                // acquired (Phase 3).  A lock-fail target emits only Completed(fail)
-                // above — it never emits Started.
+                // ---- Phase 3: emit Started (permits held) -------------------
                 let slot = slot_counter.fetch_add(1, Ordering::Relaxed) % global_cap_copy;
                 let _ = tx
                     .send(RunEvent::Started {
@@ -593,40 +449,30 @@ impl Scheduler {
                     })
                     .await;
 
-                // ---- Phase 6: run the compose op (lock held, permits held) --
+                // ---- Phase 4: run the compose op (permits held) -------------
+                //
+                // A failed call means compose produced no exit status. Its
+                // error keeps its code in `error` (the standard envelope —
+                // this is where the typed error meets the event stream), and
+                // `stderr` carries it as text, the whole chain. A held
+                // project lock (`locked`) is also `lock_busy`; a lock the
+                // helper could not take otherwise is `lock_failed`.
                 let op_result =
                     match run_compose_streaming(runner.as_ref(), &target, cmd, tx.clone()).await {
                         Ok(r) => r,
-                        Err(e) => ComposeResult {
-                            key: target.key.clone(),
-                            node: target.node.clone(),
-                            project: target.project.clone(),
-                            success: false,
-                            exit_code: -1,
-                            stdout: String::new(),
-                            stderr: error_chain(&e),
-                            duration_ms: 0,
-                            containers_affected: 0,
-                            lock_busy: false,
-                            lock_failed: false,
-                        },
+                        Err(e) => call_failure(&target, &e),
                     };
 
                 let succeeded = op_result.success;
 
-                // ---- Phase 7: drop permits, emit terminal event, signal -----
+                // ---- Phase 5: drop permits, emit terminal event, signal -----
                 //
-                // [FIX 3] Drop permits BEFORE signalling the watch channel.
-                // If the watch signal fired while permits are still held, a
-                // woken dependent would immediately try to acquire the global
-                // semaphore and stall — it would see the permit count as zero
-                // until the current task's async block returns and RAII drops
-                // the guards.  Explicit drop ensures the permit slot is
-                // available the instant the dependent wakes.
-                //
-                // [FIX 4] Permits are dropped before the lock-release SSH
-                // round-trip, so network latency during teardown does not count
-                // against the concurrency cap.
+                // Drop permits BEFORE signalling the watch channel. If the
+                // watch signal fired while permits are still held, a woken
+                // dependent would immediately try to acquire the global
+                // semaphore and stall until RAII dropped the guards. Explicit
+                // drop ensures the permit slot is available the instant the
+                // dependent wakes.
                 drop(global_permit);
                 drop(node_permit);
 
@@ -638,15 +484,7 @@ impl Scheduler {
                     .await;
 
                 // Signal dependents (watch send happens after permits are dropped).
-                let result = finish!(op_result, succeeded);
-
-                // ---- Phase 8: release deploy lock (no permit held) ----------
-                //
-                // Lock teardown is outside the permit window; any SSH latency
-                // here does not stall other tasks waiting on the semaphore.
-                let _ = guard.release().await;
-
-                result
+                finish!(op_result, succeeded)
             });
 
             handles.push((target_key, handle));
@@ -724,6 +562,7 @@ impl Scheduler {
                         containers_affected: 0,
                         lock_busy: false,
                         lock_failed: false,
+                        error: None,
                     };
                     let _ = tx
                         .send(RunEvent::Completed {
@@ -758,9 +597,35 @@ impl Scheduler {
                     containers_affected: 0,
                     lock_busy: false,
                     lock_failed: false,
+                    error: None,
                 })
             })
             .collect()
+    }
+}
+
+/// The result of a `compose.run` call that failed before compose produced
+/// an exit status. The error keeps its code and fields in `error`; only
+/// `stderr` is text.
+fn call_failure(target: &ComposeTarget, e: &HlError) -> ComposeResult {
+    let lock_busy = matches!(e, HlError::Locked { .. });
+    let lock_failed = matches!(
+        e,
+        HlError::Helper { error, .. } if error.kind == ErrorKind::LockViolation
+    );
+    ComposeResult {
+        key: target.key.clone(),
+        node: target.node.clone(),
+        project: target.project.clone(),
+        success: false,
+        exit_code: -1,
+        stdout: String::new(),
+        stderr: error_chain(e),
+        duration_ms: 0,
+        containers_affected: 0,
+        lock_busy,
+        lock_failed,
+        error: Some(Box::new(envelope(e))),
     }
 }
 
@@ -779,8 +644,15 @@ mod tests {
     use tokio::time::timeout;
 
     use hlctrl_core::error::SshError;
+    use hlctrl_core::priv_client::PrivClient;
+    use hlctrl_core::priv_client::testing::FakeHelper;
     use hlctrl_core::remote_cmd::RemoteCmd;
-    use hlctrl_core::ssh::{SshLine, SshOutput, SshRunner};
+    use hlctrl_core::ssh::{SshOutput, SshRunner};
+    use hlctrl_core::test_nodes::DownTransport;
+    use hlctrl_priv::proto::docker_ops::{ComposeRun, ExitResult};
+    use hlctrl_priv::proto::error::{ErrorKind, HelperError};
+    use hlctrl_priv::proto::method::Method;
+    use hlctrl_priv::proto::stream::STREAM_ERR;
 
     use crate::deps::ProjectGraph;
     use crate::event::RunEvent;
@@ -791,9 +663,9 @@ mod tests {
     // Instrumented test runner
     // -----------------------------------------------------------------------
 
-    /// Shared mutable state that the instrumented runner writes to atomically.
+    /// Shared mutable state that the instrumented helpers write to atomically.
     struct RunnerState {
-        /// Current number of in-flight streaming ops globally.
+        /// Current number of in-flight `compose.run` calls globally.
         global_inflight: AtomicUsize,
         /// Peak (max-ever) in-flight globally.
         global_max: AtomicUsize,
@@ -801,72 +673,62 @@ mod tests {
         node_inflight: std::sync::Mutex<HashMap<String, usize>>,
         /// Per-node peak in-flight count.
         node_max: std::sync::Mutex<HashMap<String, usize>>,
-        /// Order in which streaming ops started (key names in start order).
+        /// Order in which compose ops started (key names in start order).
         start_order: std::sync::Mutex<Vec<String>>,
-        /// Commands recorded via run_remote (for lock sequence assertions).
-        remote_calls: std::sync::Mutex<Vec<(String, String, String)>>,
-        /// Keys that should simulate lock failure.
+        /// Keys whose helper answers `locked`: the project lock is held.
         lock_fail_keys: std::sync::Mutex<std::collections::HashSet<String>>,
-        /// Keys whose lock acquire AND held-probe both fail at the transport
-        /// layer, i.e. the node was never reached (issue #41).
+        /// Keys whose node cannot be reached at all.
         lock_unreachable_keys: std::sync::Mutex<std::collections::HashSet<String>>,
+        /// Keys whose helper answers `compose.run` with this error.
+        refuse_keys: std::sync::Mutex<HashMap<String, HelperError>>,
+        /// Keys whose node has no helper (`helper_unavailable`).
+        no_helper_keys: std::sync::Mutex<std::collections::HashSet<String>>,
         /// Keys that should return a non-zero exit code (compose failure).
         fail_keys: std::sync::Mutex<std::collections::HashSet<String>>,
-        /// Keys that should PANIC inside run_remote_streaming.
-        /// Used by the panic-deadlock regression test.
+        /// Keys whose scheduler task should PANIC (in `priv_client`, on the
+        /// task itself). Used by the panic-deadlock regression test.
         panic_keys: std::sync::Mutex<std::collections::HashSet<String>>,
-        /// Optional barrier: when `Some`, each streaming op blocks after
+        /// Optional barrier: when `Some`, each compose op blocks after
         /// incrementing the in-flight counter until the watch channel is
-        /// set to `true`. Using `watch` (not `Notify`) means tasks that
+        /// set to `true`. Using `watch` (not `Notify`) means ops that
         /// start after the release see the `true` value immediately.
         /// Used by cap tests to prove both bounds: cap is reachable AND not
-        /// exceeded. When `None`, the legacy sleep path is used instead.
+        /// exceeded. When `None`, the sleep path is used instead.
         release_barrier: Option<watch::Receiver<bool>>,
-        /// How long each streaming op sleeps to create concurrency overlap
+        /// How long each compose op sleeps to create concurrency overlap
         /// (only used when `release_barrier` is `None`).
         sleep_ms: u64,
     }
 
     impl RunnerState {
-        fn new(sleep_ms: u64) -> Arc<Self> {
+        fn build(release_barrier: Option<watch::Receiver<bool>>, sleep_ms: u64) -> Arc<Self> {
             Arc::new(Self {
                 global_inflight: AtomicUsize::new(0),
                 global_max: AtomicUsize::new(0),
                 node_inflight: std::sync::Mutex::new(HashMap::new()),
                 node_max: std::sync::Mutex::new(HashMap::new()),
                 start_order: std::sync::Mutex::new(Vec::new()),
-                remote_calls: std::sync::Mutex::new(Vec::new()),
                 lock_fail_keys: std::sync::Mutex::new(std::collections::HashSet::new()),
                 lock_unreachable_keys: std::sync::Mutex::new(std::collections::HashSet::new()),
+                refuse_keys: std::sync::Mutex::new(HashMap::new()),
+                no_helper_keys: std::sync::Mutex::new(std::collections::HashSet::new()),
                 fail_keys: std::sync::Mutex::new(std::collections::HashSet::new()),
                 panic_keys: std::sync::Mutex::new(std::collections::HashSet::new()),
-                release_barrier: None,
+                release_barrier,
                 sleep_ms,
             })
         }
 
+        fn new(sleep_ms: u64) -> Arc<Self> {
+            Self::build(None, sleep_ms)
+        }
+
         /// Create a state with a barrier instead of a sleep delay.
-        /// Every streaming op will block after incrementing in-flight until
+        /// Every compose op will block after incrementing in-flight until
         /// the returned `watch::Sender<bool>` is used to send `true`.
-        /// Using `watch` (not `Notify`) means tasks that start after the
-        /// release see `true` immediately and do not block.
         fn new_with_barrier() -> (Arc<Self>, watch::Sender<bool>) {
             let (tx, rx) = watch::channel(false);
-            let state = Arc::new(Self {
-                global_inflight: AtomicUsize::new(0),
-                global_max: AtomicUsize::new(0),
-                node_inflight: std::sync::Mutex::new(HashMap::new()),
-                node_max: std::sync::Mutex::new(HashMap::new()),
-                start_order: std::sync::Mutex::new(Vec::new()),
-                remote_calls: std::sync::Mutex::new(Vec::new()),
-                lock_fail_keys: std::sync::Mutex::new(std::collections::HashSet::new()),
-                lock_unreachable_keys: std::sync::Mutex::new(std::collections::HashSet::new()),
-                fail_keys: std::sync::Mutex::new(std::collections::HashSet::new()),
-                panic_keys: std::sync::Mutex::new(std::collections::HashSet::new()),
-                release_barrier: Some(rx),
-                sleep_ms: 0,
-            });
-            (state, tx)
+            (Self::build(Some(rx), 0), tx)
         }
 
         fn set_lock_fail(&self, key: &str) {
@@ -880,6 +742,14 @@ mod tests {
                 .insert(key.to_string());
         }
 
+        fn set_refuse(&self, key: &str, e: HelperError) {
+            self.refuse_keys.lock().unwrap().insert(key.to_string(), e);
+        }
+
+        fn set_no_helper(&self, key: &str) {
+            self.no_helper_keys.lock().unwrap().insert(key.to_string());
+        }
+
         fn set_fail(&self, key: &str) {
             self.fail_keys.lock().unwrap().insert(key.to_string());
         }
@@ -887,289 +757,46 @@ mod tests {
         fn set_panic(&self, key: &str) {
             self.panic_keys.lock().unwrap().insert(key.to_string());
         }
-    }
 
-    /// An `SshRunner` backed by `RunnerState`.
-    ///
-    /// - `run_remote` responds to lock commands (mkdir/watchdog/rmdir/stat)
-    ///   deterministically.  For targets whose key is in `lock_fail_keys`, the
-    ///   mkdir call returns a "File exists" error so `acquire` returns
-    ///   `HlError::Locked`.
-    ///
-    /// - `run_remote_streaming` records concurrency, sleeps briefly, then
-    ///   returns success or failure based on `fail_keys`.
-    struct InstrumentedRunner {
-        state: Arc<RunnerState>,
-        // The compose key embedded in the compose path lets us identify which
-        // target a streaming call belongs to.  We extract it as the directory
-        // name just before `/docker-compose.yml`.
-        //
-        // Lock-fail detection: the lock path encodes the service name directly.
-    }
-
-    impl InstrumentedRunner {
-        fn new(state: Arc<RunnerState>) -> Self {
-            Self { state }
-        }
-
-        /// Extract the target key from the compose path.
-        ///
-        /// Paths are `/<node>/<project>/docker-compose.yml`.
-        /// Returns `"<node>/<project>"`.
-        fn key_from_compose_path(path: &str) -> String {
-            // e.g. "/charlie/myapp/docker-compose.yml" → "charlie/myapp"
-            // Strip leading slash, then take first two components.
-            let stripped = path.trim_start_matches('/');
-            let parts: Vec<&str> = stripped.splitn(3, '/').collect();
-            if parts.len() >= 2 {
-                format!("{}/{}", parts[0], parts[1])
-            } else {
-                stripped.to_string()
+        /// The body of one `compose.run`: record the start and the
+        /// concurrency, block or sleep, then answer per the key's setting.
+        fn compose_run(&self, key: &str) -> Result<ExitResult, HelperError> {
+            if self.lock_fail_keys.lock().unwrap().contains(key) {
+                return Err(HelperError::new(
+                    ErrorKind::Locked,
+                    format!("project lock of {key} is held by another operation"),
+                )
+                .with(
+                    "holders",
+                    serde_json::to_value(vec![hlctrl_priv::proto::ops::LockHolder {
+                        key: hlctrl_priv::proto::ops::LockRef {
+                            kind: hlctrl_priv::proto::ops::LockKind::Project,
+                            name: key.to_string(),
+                        },
+                        mode: hlctrl_priv::proto::ops::LockMode::Ex,
+                        pid: 4242,
+                        peer_uid: Some(991),
+                        holder: Some(hlctrl_priv::proto::ops::Holder {
+                            tool: hlctrl_priv::proto::ops::HolderTool::Cli,
+                            op: "compose.up".into(),
+                            reason: None,
+                        }),
+                        since: Some("2026-10-06T12:00:00Z".into()),
+                    }])
+                    .unwrap(),
+                ));
             }
-        }
-
-        /// Extract the target key from the new canonical lock path.
-        ///
-        /// Lock paths are `/<node>/.deployer/locks/<project>.lock`.
-        /// Returns `"<node>/<project>"`.
-        fn key_from_lock_path(path: &str) -> String {
-            let stripped = path.trim_start_matches('/');
-            // Split on '/' — expect: [node, ".deployer", "locks", "project.lock"]
-            let parts: Vec<&str> = stripped.splitn(5, '/').collect();
-            if parts.len() >= 4 {
-                let node = parts[0];
-                let project = parts[3].strip_suffix(".lock").unwrap_or(parts[3]);
-                format!("{node}/{project}")
-            } else if parts.len() >= 2 {
-                // Fallback for unexpected path shapes.
-                format!("{}/{}", parts[0], parts[1])
-            } else {
-                stripped.to_string()
+            if let Some(e) = self.refuse_keys.lock().unwrap().get(key) {
+                return Err(e.clone());
             }
-        }
+            let node = key.split_once('/').map_or(key, |(n, _)| n).to_string();
+            self.start_order.lock().unwrap().push(key.to_string());
 
-        /// Extract the target key from the compound acquire command.
-        ///
-        /// Command format (new scheme):
-        ///   `sudo mkdir -p '<locks_dir>' && sudo mkdir '<lock_path>' && sudo chown ...`
-        /// We find the second `sudo mkdir` segment (without -p) and extract the
-        /// lock path from it.
-        fn extract_key_from_acquire_cmd(command: &str) -> String {
-            for segment in command.split(" && ") {
-                let seg = segment.trim();
-                // The mutex mkdir has no -p flag.
-                if seg.starts_with("sudo mkdir ") && !seg.contains("-p") {
-                    let quoted_path = seg.strip_prefix("sudo mkdir ").unwrap_or("").trim();
-                    let path = unquote(quoted_path);
-                    return Self::key_from_lock_path(&path);
-                }
-            }
-            String::new()
-        }
-    }
-
-    /// Strip single-quotes from a shell-quoted path token (best-effort for tests).
-    fn unquote(s: &str) -> String {
-        let s = s.trim();
-        if s.starts_with('\'') && s.ends_with('\'') && s.len() >= 2 {
-            s[1..s.len() - 1].to_string()
-        } else {
-            s.to_string()
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl SshRunner for InstrumentedRunner {
-        /// Handle lock protocol commands:
-        ///
-        /// The new acquire command is a compound:
-        ///   `sudo mkdir -p <locks_dir> && sudo mkdir <lock_path> && sudo chown ...`
-        /// Lock-fail detection: we simulate failure by failing the whole compound
-        /// when the target key is in `lock_fail_keys`.
-        ///
-        /// On acquire failure the core calls `sudo test -d <lock_path>` (held check),
-        /// then `sudo cat <lock_path>/meta.json`, then `sudo stat -c %Y`.
-        /// Other commands: watchdog sleep, sudo rmdir, sudo rm -f — all succeed.
-        async fn run_remote(
-            &self,
-            host: &str,
-            user: &str,
-            command: &RemoteCmd,
-        ) -> std::result::Result<SshOutput, SshError> {
-            let command = command.to_command_string();
-            self.state.remote_calls.lock().unwrap().push((
-                host.to_string(),
-                user.to_string(),
-                command.to_string(),
-            ));
-
-            // Acquire command: "sudo mkdir -p <locks_dir> && sudo mkdir <lock_path> && sudo chown ..."
-            if command.contains("sudo mkdir -p ") && command.contains("sudo mkdir ") {
-                // Extract the lock_path from the compound command.
-                // The pattern is: sudo mkdir -p <locks_dir> && sudo mkdir <lock_path> && ...
-                // We parse the lock_path from the second `sudo mkdir` segment.
-                let key = Self::extract_key_from_acquire_cmd(&command);
-
-                if self.state.lock_fail_keys.lock().unwrap().contains(&key) {
-                    return Err(SshError::RemoteExit {
-                        node: host.to_string(),
-                        code: 1,
-                        stderr: "mkdir: cannot create directory: File exists".to_string(),
-                    });
-                }
-                if self
-                    .state
-                    .lock_unreachable_keys
-                    .lock()
-                    .unwrap()
-                    .contains(&key)
-                {
-                    // The openssh shape: short outer text, ssh's own reason as
-                    // the cause.
-                    return Err(SshError::Connection {
-                        node: host.to_string(),
-                        message: "failed to connect to the remote host".to_string(),
-                        source: Some(Box::<dyn std::error::Error + Send + Sync>::from(
-                            "Could not resolve hostname offline",
-                        )),
-                    });
-                }
-                return Ok(SshOutput::ok(""));
-            }
-
-            // Held-check: sudo test -d <lock_path>
-            if command.starts_with("sudo test -d ") {
-                // Always report "held" when the acquire failed for a lock_fail target.
-                // We extract the key the same way.
-                let quoted_path = command.strip_prefix("sudo test -d ").unwrap_or("").trim();
-                let path = unquote(quoted_path);
-                let key = Self::key_from_lock_path(&path);
-                if self
-                    .state
-                    .lock_unreachable_keys
-                    .lock()
-                    .unwrap()
-                    .contains(&key)
-                {
-                    // Same transport failure that broke the acquire: the probe
-                    // learns nothing.
-                    return Err(SshError::connection(
-                        host,
-                        "failed to connect to the remote host",
-                    ));
-                }
-                if self.state.lock_fail_keys.lock().unwrap().contains(&key) {
-                    return Ok(SshOutput::ok(""));
-                }
-                // Not a lock_fail target → not held
-                return Err(SshError::RemoteExit {
-                    node: host.to_string(),
-                    code: 1,
-                    stderr: "test: not a directory".into(),
-                });
-            }
-
-            // meta.json read (describe_held_lock)
-            if command.starts_with("sudo cat ") {
-                // No meta available in tests.
-                return Err(SshError::RemoteExit {
-                    node: host.to_string(),
-                    code: 1,
-                    stderr: "No such file".into(),
-                });
-            }
-
-            if command.contains("sleep ") && command.contains("sudo rmdir") {
-                // Watchdog spawn — succeed silently.
-                return Ok(SshOutput::ok(""));
-            }
-
-            if command.starts_with("sudo rmdir ") || command.contains("sudo rmdir ") {
-                return Ok(SshOutput::ok(""));
-            }
-
-            if command.starts_with("sudo rm -f ") {
-                return Ok(SshOutput::ok(""));
-            }
-
-            if command.starts_with("sudo stat -c %Y ") {
-                // Return a fake epoch timestamp for age display.
-                return Ok(SshOutput::ok("0"));
-            }
-
-            // Default: succeed with empty output.
-            Ok(SshOutput::ok(""))
-        }
-
-        async fn run_remote_with_stdin(
-            &self,
-            _host: &str,
-            _user: &str,
-            _command: &RemoteCmd,
-            _stdin: &[u8],
-        ) -> std::result::Result<SshOutput, SshError> {
-            // meta.json write — succeed silently in tests.
-            Ok(SshOutput::ok(""))
-        }
-
-        /// The actual "compose op": track in-flight counts, sleep, then return.
-        async fn run_remote_streaming(
-            &self,
-            host: &str,
-            _user: &str,
-            command: &RemoteCmd,
-            _tx: tokio::sync::mpsc::Sender<SshLine>,
-        ) -> std::result::Result<SshOutput, SshError> {
-            let command = command.to_command_string();
-            // Derive the key + node from the command (contains the compose path).
-            // Command format: "docker compose --progress json -f <path> <args>"
-            let compose_key = {
-                // Find the -f argument value.
-                let mut key = String::new();
-                let parts: Vec<&str> = command.split_whitespace().collect();
-                for i in 0..parts.len().saturating_sub(1) {
-                    if parts[i] == "-f" {
-                        let raw = parts[i + 1].trim_matches('\'');
-                        key = Self::key_from_compose_path(raw);
-                        break;
-                    }
-                }
-                key
-            };
-
-            let node = compose_key
-                .split_once('/')
-                .map(|(n, _)| n.to_string())
-                .unwrap_or_else(|| compose_key.clone());
-
-            // Record start order.
-            self.state
-                .start_order
-                .lock()
-                .unwrap()
-                .push(compose_key.clone());
-
-            // Increment global in-flight; update global max.
-            let prev_global = self.state.global_inflight.fetch_add(1, Ordering::SeqCst);
-            let new_global = prev_global + 1;
-            // Update global max.
-            let mut max = self.state.global_max.load(Ordering::SeqCst);
-            while new_global > max {
-                match self.state.global_max.compare_exchange(
-                    max,
-                    new_global,
-                    Ordering::SeqCst,
-                    Ordering::SeqCst,
-                ) {
-                    Ok(_) => break,
-                    Err(actual) => max = actual,
-                }
-            }
-
-            // Increment per-node in-flight; update node max.
+            let new_global = self.global_inflight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.global_max.fetch_max(new_global, Ordering::SeqCst);
             {
-                let mut nf = self.state.node_inflight.lock().unwrap();
-                let mut nm = self.state.node_max.lock().unwrap();
+                let mut nf = self.node_inflight.lock().unwrap();
+                let mut nm = self.node_max.lock().unwrap();
                 let cur = nf.entry(node.clone()).or_insert(0);
                 *cur += 1;
                 let nmax = nm.entry(node.clone()).or_insert(0);
@@ -1178,50 +805,120 @@ mod tests {
                 }
             }
 
-            // If a panic is requested for this key, panic now.  This simulates
-            // an unexpected task failure inside run_remote_streaming and is used
-            // by the panic-deadlock regression test.
-            if self.state.panic_keys.lock().unwrap().contains(&compose_key) {
-                panic!("instrumented panic for key: {compose_key}");
-            }
-
-            // Block until released, OR sleep for the configured duration,
-            // depending on whether a barrier was installed.
-            match &self.state.release_barrier {
+            // The helper serves each call on its own thread: block it.
+            match &self.release_barrier {
                 Some(rx) => {
-                    // Wait until the watch channel is set to `true`.
-                    // `wait_for` re-checks the current value first, so tasks
-                    // that start after the release see `true` immediately.
-                    let mut rx = rx.clone();
-                    let _ = rx.wait_for(|&v| v).await;
+                    while !*rx.borrow() {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
                 }
-                None => {
-                    tokio::time::sleep(Duration::from_millis(self.state.sleep_ms)).await;
-                }
+                None => std::thread::sleep(Duration::from_millis(self.sleep_ms)),
             }
 
-            // Decrement.
-            self.state.global_inflight.fetch_sub(1, Ordering::SeqCst);
+            self.global_inflight.fetch_sub(1, Ordering::SeqCst);
             {
-                let mut nf = self.state.node_inflight.lock().unwrap();
+                let mut nf = self.node_inflight.lock().unwrap();
                 let cur = nf.entry(node).or_insert(1);
                 *cur = cur.saturating_sub(1);
             }
 
-            // Return failure if this key is in fail_keys.
-            if self.state.fail_keys.lock().unwrap().contains(&compose_key) {
-                return Err(SshError::RemoteExit {
-                    node: host.to_string(),
-                    code: 1,
-                    stderr: "compose error".to_string(),
-                });
-            }
+            let exit_code = i32::from(self.fail_keys.lock().unwrap().contains(key));
+            Ok(ExitResult { exit_code })
+        }
+    }
 
-            Ok(SshOutput {
-                stdout: String::new(),
-                stderr: String::new(),
-                exit_code: 0,
-            })
+    /// An `SshRunner` whose every target host (`<project>.<node>.lan`, see
+    /// [`make_target`]) is answered by its own in-process helper backed by
+    /// `RunnerState`. A shell command is a test failure.
+    struct InstrumentedRunner {
+        state: Arc<RunnerState>,
+        helpers: std::sync::Mutex<HashMap<String, FakeHelper>>,
+    }
+
+    impl InstrumentedRunner {
+        fn new(state: Arc<RunnerState>) -> Self {
+            Self {
+                state,
+                helpers: std::sync::Mutex::new(HashMap::new()),
+            }
+        }
+
+        /// `"<project>.<node>.lan"` → `"<node>/<project>"`.
+        fn key_from_host(host: &str) -> String {
+            let mut parts = host.splitn(3, '.');
+            let project = parts.next().unwrap_or_default();
+            let node = parts.next().unwrap_or_default();
+            format!("{node}/{project}")
+        }
+
+        /// The helper answering `host`, created on first use.
+        fn helper(&self, host: &str) -> FakeHelper {
+            let mut helpers = self.helpers.lock().unwrap();
+            helpers
+                .entry(host.to_string())
+                .or_insert_with(|| {
+                    let key = Self::key_from_host(host);
+                    let state = Arc::clone(&self.state);
+                    let h = FakeHelper::new();
+                    h.on_ctx::<ComposeRun, _>(move |ctx, _p| {
+                        let r = state.compose_run(&key)?;
+                        if r.exit_code != 0 {
+                            ctx.write_output(STREAM_ERR, b"compose error\n")?;
+                        }
+                        Ok(r)
+                    });
+                    h
+                })
+                .clone()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl SshRunner for InstrumentedRunner {
+        async fn run_remote(
+            &self,
+            host: &str,
+            _user: &str,
+            command: &RemoteCmd,
+        ) -> std::result::Result<SshOutput, SshError> {
+            panic!(
+                "the scheduler ran a shell command on {host}: {}",
+                command.to_command_string()
+            )
+        }
+
+        fn priv_client(&self, host: &str, user: &str) -> PrivClient {
+            let key = Self::key_from_host(host);
+            // A panic here is on the scheduler task itself.
+            if self.state.panic_keys.lock().unwrap().contains(&key) {
+                self.state.start_order.lock().unwrap().push(key.clone());
+                panic!("instrumented panic for key: {key}");
+            }
+            if self
+                .state
+                .lock_unreachable_keys
+                .lock()
+                .unwrap()
+                .contains(&key)
+            {
+                // The openssh shape: short outer text, ssh's own reason as
+                // the cause.
+                return PrivClient::new(
+                    host,
+                    Arc::new(DownTransport::new(
+                        host,
+                        "failed to connect to the remote host",
+                        "Could not resolve hostname offline",
+                    )),
+                );
+            }
+            if self.state.no_helper_keys.lock().unwrap().contains(&key) {
+                return PrivClient::new(
+                    host,
+                    Arc::new(hlctrl_core::priv_client::NoHelper::new(host)),
+                );
+            }
+            self.helper(host).priv_client(host, user)
         }
     }
 
@@ -1229,11 +926,13 @@ mod tests {
     // Helpers
     // -----------------------------------------------------------------------
 
+    /// A target on `node` whose helper is reached at `<project>.<node>.lan`,
+    /// so each target has its own instrumented helper.
     fn make_target(node: &str, project: &str) -> ComposeTarget {
         ComposeTarget::new(
             node,
             project,
-            format!("{}.lan", node),
+            format!("{project}.{node}.lan"),
             "deploy",
             format!("/{}/{}/docker-compose.yml", node, project),
         )
@@ -1445,7 +1144,7 @@ mod tests {
     /// With targets = [B, A] (B first in the `handles` Vec):
     ///  1. The loop calls `B_handle.await`.  B is waiting on A's watch channel
     ///     (dep gating), so `B_handle.await` blocks indefinitely.
-    ///  2. A's spawned task panics inside `run_remote_streaming`.  Its
+    ///  2. A's spawned task panics while dispatching its op.  Its
     ///     JoinHandle becomes ready with a JoinError, but the loop is stuck on
     ///     B's handle and never reaches A's handle.
     ///  3. A's watch channel is never signalled `Some(false)` (the JoinError
@@ -1461,7 +1160,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn test_panic_in_dep_does_not_deadlock() {
         let state = RunnerState::new(10);
-        // Mark "charlie/a" to panic inside run_remote_streaming.
+        // Mark "charlie/a" to panic on its scheduler task (in `priv_client`).
         state.set_panic("charlie/a");
         let runner: Arc<dyn SshRunner> = Arc::new(InstrumentedRunner::new(Arc::clone(&state)));
 
@@ -1510,7 +1209,7 @@ mod tests {
         );
 
         // B's op must never have run (it was gated on A which panicked before
-        // run_remote_streaming returned normally).
+        // its op ran).
         let starts = state.start_order.lock().unwrap().clone();
         assert!(
             !starts.contains(&"charlie/b".to_string()),
@@ -1529,105 +1228,6 @@ mod tests {
             1,
             "JoinError arm must emit exactly one Completed event for the panicked \
              target 'charlie/a'; events: {events:?}"
-        );
-    }
-
-    // -----------------------------------------------------------------------
-    // Test 3b: Lock released when scheduler task panics while holding it
-    // -----------------------------------------------------------------------
-    /// Regression guard: when a spawned scheduler task holds the deploy lock
-    /// and panics inside `run_remote_streaming`, the `LockGuard` RAII drop
-    /// must fire on unwind and issue the SSH `rmdir` release command.
-    ///
-    /// ## What this test guards
-    ///
-    /// The `LockGuard::Drop` impl spawns a detached tokio task that calls
-    /// `release_remote` (→ `sudo rm -f ... && sudo rmdir <lock_path>`).
-    /// This test asserts that a command containing `sudo rmdir` and the
-    /// expected lock path appears in the `InstrumentedRunner`'s recorded
-    /// `run_remote` calls after the scheduler returns.
-    ///
-    /// ## What would make this test FAIL
-    ///
-    /// - Removing or short-circuiting the `LockGuard::Drop` impl so that
-    ///   panicking tasks do NOT issue the release SSH command.
-    /// - Replacing the `released.store(true)` early-out in `Drop` so that
-    ///   every future drop is a no-op even without a prior release.
-    /// - Moving the lock acquire to inside the spawned task in a way that
-    ///   drops the guard before the streaming op, so no guard is alive when
-    ///   the panic happens (the `rmdir` would still appear, but from a normal
-    ///   release path — the test would still pass; the regression would only
-    ///   be detected if the lock is not released at all).
-    /// - Not issuing `sudo rmdir` inside `release_remote`.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn test_panic_with_lock_held_releases_lock() {
-        let state = RunnerState::new(10);
-        // Mark "charlie/a" to panic inside run_remote_streaming.
-        // The panic happens while the LockGuard is held in the task — the
-        // guard must be dropped (via unwind) and issue the rmdir release.
-        state.set_panic("charlie/a");
-        let runner: Arc<dyn SshRunner> = Arc::new(InstrumentedRunner::new(Arc::clone(&state)));
-
-        // Single target — no dependency graph needed, just one panicking target.
-        let a = make_target("charlie", "a");
-        let targets = vec![a.clone()];
-        let graph = empty_graph(&["charlie/a"]);
-
-        let scheduler = Scheduler::new(SchedulerConfig {
-            global_concurrency: 4,
-            node_concurrency: 4,
-        });
-        let (tx, _rx) = mpsc::channel(256);
-
-        // Run with a timeout; a deadlock here would be caught by the existing
-        // test_panic_in_dep_does_not_deadlock, but belt-and-suspenders.
-        let results = timeout(
-            Duration::from_secs(5),
-            scheduler.run(runner, targets, ComposeCmd::Up, &graph, tx),
-        )
-        .await
-        .expect("scheduler DEADLOCKED unexpectedly");
-
-        // The task must have failed (panicked → synthesised result).
-        assert_eq!(results.len(), 1);
-        let r = &results[0];
-        assert!(
-            !r.success,
-            "panicking task must produce a failure result; got: {r:?}"
-        );
-
-        // The LockGuard::Drop spawns a detached async task for the release.
-        // Yield control to the tokio runtime so that detached task can run.
-        // A single yield is usually enough; we try up to ~50 ms to avoid
-        // flakiness on a loaded CI machine.
-        let lock_path = "/charlie/.deployer/locks/a.lock";
-        // Match the RELEASE command specifically, NOT the TTL watchdog.  Both
-        // contain `sudo rmdir <lock_path>`, but the watchdog (recorded by the
-        // normal acquire() path before the panic) is a backgrounded
-        // `( sleep <ttl>; ... ) &`, while release_remote is a one-shot
-        // `sudo rm -f -- <meta> 2>/dev/null; sudo rmdir <lock_path>` with no
-        // `sleep`.  Requiring `sudo rm -f` AND the absence of `sleep` makes this
-        // test fail if LockGuard::Drop stops issuing the release on unwind — the
-        // watchdog alone must NOT satisfy it.
-        let is_release = |cmd: &str| {
-            cmd.contains("sudo rmdir") && cmd.contains(lock_path) && !cmd.contains("sleep")
-        };
-        let mut found_release = false;
-        for _ in 0..50 {
-            tokio::time::sleep(Duration::from_millis(1)).await;
-            let calls = state.remote_calls.lock().unwrap().clone();
-            if calls.iter().any(|(_, _, cmd)| is_release(cmd)) {
-                found_release = true;
-                break;
-            }
-        }
-
-        let calls = state.remote_calls.lock().unwrap().clone();
-        assert!(
-            found_release,
-            "LockGuard::Drop must issue the release command after panic \
-             ('sudo rm -f -- <meta>; sudo rmdir {lock_path}', distinct from the \
-             TTL watchdog's backgrounded `sleep`); recorded run_remote calls: {calls:?}"
         );
     }
 
@@ -1788,81 +1388,11 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // Test 7: Lock acquired and released around the op
+    // Test 8b: Node unreachable (issue #41)
     // -----------------------------------------------------------------------
-    /// The instrumented runner records run_remote calls. For a single target, we
-    /// must observe: mkdir (lock acquire) → streaming op → rmdir (lock release).
-    #[tokio::test]
-    async fn test_lock_acquired_and_released_around_op() {
-        let state = RunnerState::new(10);
-        let runner_inner = Arc::new(InstrumentedRunner::new(Arc::clone(&state)));
-        let runner: Arc<dyn SshRunner> = Arc::clone(&runner_inner) as Arc<dyn SshRunner>;
-
-        let target = make_target("charlie", "myapp");
-        let graph = empty_graph(&["charlie/myapp"]);
-
-        let scheduler = Scheduler::new(SchedulerConfig::default());
-        let (tx, _rx) = mpsc::channel(64);
-
-        let results = timeout(
-            Duration::from_secs(5),
-            scheduler.run(runner, vec![target], ComposeCmd::Up, &graph, tx),
-        )
-        .await
-        .expect("scheduler timed out");
-
-        assert_eq!(results.len(), 1);
-        assert!(
-            results[0].success,
-            "expected success; got: {:?}",
-            results[0]
-        );
-
-        // Inspect the remote_calls sequence.
-        let calls = state.remote_calls.lock().unwrap().clone();
-
-        // New scheme:
-        //   acquire = compound "sudo mkdir -p ... && sudo mkdir ... && sudo chown ..."
-        //   watchdog = "( sleep ... sudo rmdir ... ) ..."
-        //   release = "sudo rm -f ... ; sudo rmdir ..."
-        let acquire_idx = calls
-            .iter()
-            .position(|(_, _, cmd)| cmd.contains("sudo mkdir -p ") && cmd.contains("sudo mkdir "));
-        let release_idx = calls
-            .iter()
-            .rposition(|(_, _, cmd)| cmd.contains("sudo rmdir "));
-        let streaming_starts = state.start_order.lock().unwrap().clone();
-
-        assert!(
-            acquire_idx.is_some(),
-            "no acquire call found; calls: {calls:?}"
-        );
-        assert!(
-            release_idx.is_some(),
-            "no release/rmdir call found; calls: {calls:?}"
-        );
-
-        let acquire_i = acquire_idx.unwrap();
-        let release_i = release_idx.unwrap();
-
-        // The streaming op records itself in start_order when run_remote_streaming is called.
-        assert!(
-            !streaming_starts.is_empty(),
-            "streaming op never ran; calls: {calls:?}"
-        );
-
-        // acquire must come before release.
-        assert!(
-            acquire_i < release_i,
-            "acquire (idx {acquire_i}) must precede release (idx {release_i}); calls: {calls:?}"
-        );
-    }
-
-    // -----------------------------------------------------------------------
-    // Test 8b: Lock acquire failure — node unreachable (issue #41)
-    // -----------------------------------------------------------------------
-    /// When the node cannot be reached, the acquire error must reach the caller
-    /// intact and be flagged as `lock_failed` (not `lock_busy`).  Before #41
+    /// When the node cannot be reached, the call's error must reach the caller
+    /// intact, with its own code (`unreachable`) — neither `lock_busy` nor
+    /// `lock_failed`: no lock was ever asked for.  Before #41
     /// this reported "is <dir> a writable path on the remote host?", sending
     /// operators to inspect filesystem permissions that were never the problem.
     #[tokio::test]
@@ -1895,9 +1425,12 @@ mod tests {
             "an unreachable node is not a busy mutex; result: {r:?}"
         );
         assert!(
-            r.lock_failed,
-            "lock_failed must be true for a lock-phase infra failure; result: {r:?}"
+            !r.lock_failed,
+            "an unreachable node is not a lock failure; result: {r:?}"
         );
+        let error = r.error.as_ref().expect("the call's error envelope");
+        assert_eq!(error["error"], "unreachable", "{error}");
+        assert_eq!(error["node"], "offline.charlie.lan", "{error}");
         assert!(
             r.stderr.contains("failed to connect to the remote host"),
             "the real transport error must survive to the caller; got: {}",
@@ -1922,13 +1455,91 @@ mod tests {
         );
     }
 
+    /// Every way `compose.run` can fail before compose runs reaches the
+    /// result with its own code and data in `error`; only a lock the helper
+    /// could not take (`lock_violation`) is `lock_failed`.
+    #[tokio::test]
+    async fn a_failed_call_keeps_its_own_code() {
+        let state = RunnerState::new(1);
+        state.set_no_helper("charlie/nohelper");
+        state.set_refuse(
+            "charlie/gone",
+            HelperError::new(ErrorKind::NotFound, "no project gone").with("target", "gone"),
+        );
+        state.set_refuse(
+            "charlie/refused",
+            HelperError::new(ErrorKind::Denied, "policy refuses it")
+                .with("rule", "block_paths")
+                .with("target", "/srv/refused"),
+        );
+        state.set_refuse(
+            "charlie/violation",
+            HelperError::new(ErrorKind::LockViolation, "the lock could not be taken"),
+        );
+        let runner: Arc<dyn SshRunner> = Arc::new(InstrumentedRunner::new(Arc::clone(&state)));
+        let keys = ["nohelper", "gone", "refused", "violation"];
+        let targets = keys.iter().map(|p| make_target("charlie", p)).collect();
+        let full: Vec<String> = keys.iter().map(|p| format!("charlie/{p}")).collect();
+        let refs: Vec<&str> = full.iter().map(String::as_str).collect();
+        let (tx, _rx) = mpsc::channel(64);
+        let results = timeout(
+            Duration::from_secs(5),
+            Scheduler::new(SchedulerConfig::default()).run(
+                runner,
+                targets,
+                ComposeCmd::Up,
+                &empty_graph(&refs),
+                tx,
+            ),
+        )
+        .await
+        .expect("scheduler timed out");
+        let by = |p: &str| {
+            results
+                .iter()
+                .find(|r| r.key == format!("charlie/{p}"))
+                .unwrap()
+                .clone()
+        };
+
+        let r = by("nohelper");
+        let e = r.error.clone().unwrap();
+        assert_eq!(
+            (e["error"].as_str(), e["kind"].as_str()),
+            (Some("helper"), Some("helper_unavailable")),
+            "{e}"
+        );
+        assert!(!r.lock_failed && !r.lock_busy, "{r:?}");
+
+        let r = by("gone");
+        let e = r.error.clone().unwrap();
+        assert_eq!(e["error"], "not_found", "{e}");
+        assert_eq!(e["data"]["target"], "gone", "{e}");
+        assert!(!r.lock_failed && !r.lock_busy, "{r:?}");
+
+        let r = by("refused");
+        let e = r.error.clone().unwrap();
+        assert_eq!(e["error"], "denied", "{e}");
+        assert_eq!(e["rule"], "block_paths", "{e}");
+        assert!(!r.lock_failed && !r.lock_busy, "{r:?}");
+
+        let r = by("violation");
+        let e = r.error.clone().unwrap();
+        assert_eq!(
+            (e["error"].as_str(), e["kind"].as_str()),
+            (Some("helper"), Some("lock_violation")),
+            "{e}"
+        );
+        assert!(r.lock_failed && !r.lock_busy, "{r:?}");
+    }
+
     // -----------------------------------------------------------------------
-    // Test 8: Lock acquire failure — mutex held (HlError::Locked)
+    // Test 8: Project lock held (helper `locked` → HlError::Locked)
     // -----------------------------------------------------------------------
-    /// A target whose deploy mutex is held by another operation yields
+    /// A target whose project lock is held by another operation yields
     /// ComposeResult{success:false, lock_busy:true}, and its dependent is skipped.
-    /// The InstrumentedRunner simulates a "File exists" mkdir failure for
-    /// lock_fail_keys, which the lock::acquire code maps to HlError::Locked.
+    /// The instrumented helper answers `compose.run` with `locked` for
+    /// lock_fail_keys, which the client maps to HlError::Locked.
     #[tokio::test]
     async fn test_lock_acquire_failure() {
         let state = RunnerState::new(10);
@@ -1974,6 +1585,12 @@ mod tests {
             "lock_failed must be false when the mutex is merely held; result: {:?}",
             locked_result
         );
+        // The envelope keeps the code and the holders, structured.
+        let error = locked_result.error.as_ref().expect("the call's error");
+        assert_eq!(error["error"], "locked", "{error}");
+        assert_eq!(error["holders"][0]["pid"], 4242, "{error}");
+        assert_eq!(error["holders"][0]["holder"]["op"], "compose.up", "{error}");
+        assert!(error["holders"][0]["age"].is_string(), "{error}");
         // The stderr must NOT carry the old "lock:" prefix — it is the raw held message.
         assert!(
             !locked_result.stderr.starts_with("lock:"),
@@ -2186,59 +1803,17 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // Test: docker_root + project derivation from ComposeTarget compose path
+    // Test: a project outside the helper's grammar fails closed
     // -----------------------------------------------------------------------
-    /// Verifies that the scheduler derives docker_root and project correctly
-    /// from a ComposeTarget's compose_path and that the resulting lock path
-    /// matches the canonical `deploy_lock_path` formula.
-    #[test]
-    fn test_lock_path_derivation_from_compose_target() {
-        use hlctrl_core::lock::deploy_lock_path;
-
-        // Standard layout: /<node>/<project>/docker-compose.yml
-        let target = make_target("charlie", "myapp");
-        // compose_path = "/charlie/myapp/docker-compose.yml"
-        let cp = std::path::Path::new(&target.compose_path);
-        let docker_root = cp
-            .parent() // /charlie/myapp
-            .and_then(|svc| svc.parent()) // /charlie
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap();
-        let (_, lock_path) = deploy_lock_path(&docker_root, &target.project);
-
-        assert_eq!(
-            lock_path, "/charlie/.deployer/locks/myapp.lock",
-            "lock path derivation mismatch; got: {lock_path}"
-        );
-
-        // Trailing-slash on docker_root (trimmed by deploy_lock_path).
-        let (_, lp2) = deploy_lock_path("/charlie/", "myapp");
-        assert_eq!(
-            lp2, "/charlie/.deployer/locks/myapp.lock",
-            "trailing slash must be trimmed; got: {lp2}"
-        );
-
-        // project field matches target.project, not derive from file name.
-        assert_eq!(target.project, "myapp");
-    }
-
-    // -----------------------------------------------------------------------
-    // Test: shallow compose_path yields failure (fail-closed, FIX 2)
-    // -----------------------------------------------------------------------
-    /// A compose_path with fewer than 2 parent components cannot yield a
-    /// docker_root, so the scheduler must FAIL CLOSED (return a failure result)
-    /// rather than silently acquiring a sentinel lock.
+    /// A target whose project the helper could not name is refused before any
+    /// call: a failure result naming the project, and no compose op.
     #[tokio::test]
-    async fn test_shallow_compose_path_fails_closed() {
+    async fn test_invalid_project_fails_closed() {
         let state = RunnerState::new(5);
         let runner: Arc<dyn SshRunner> = Arc::new(InstrumentedRunner::new(Arc::clone(&state)));
 
-        // Build a target with a shallow compose_path — only one path component,
-        // so `parent().and_then(|svc| svc.parent())` cannot produce a docker_root.
-        let mut target = make_target("charlie", "myapp");
-        target.compose_path = "docker-compose.yml".to_string(); // no parent components
-
-        let graph = empty_graph(&["charlie/myapp"]);
+        let target = ComposeTarget::new("charlie", "My App", "x.charlie.lan", "deploy", "/p");
+        let graph = empty_graph(&["charlie/My App"]);
         let scheduler = Scheduler::new(SchedulerConfig::default());
         let (tx, _rx) = mpsc::channel(64);
 
@@ -2250,24 +1825,48 @@ mod tests {
         .expect("scheduler timed out");
 
         assert_eq!(results.len(), 1);
-
         let r = &results[0];
+        assert!(!r.success, "an invalid project must yield failure");
+        assert!(r.stderr.contains("My App"), "{}", r.stderr);
+        assert!(!r.lock_busy);
         assert!(
-            !r.success,
-            "shallow compose_path must yield failure; got success"
+            state.start_order.lock().unwrap().is_empty(),
+            "compose op must not run"
         );
-        assert!(
-            r.stderr.contains("refusing to deploy without a lock")
-                || r.stderr.contains("cannot derive docker_root"),
-            "stderr must describe the lock failure; got: {}",
-            r.stderr
-        );
+    }
 
-        // The compose op must NOT have run.
-        let starts = state.start_order.lock().unwrap().clone();
-        assert!(
-            starts.is_empty(),
-            "compose op must not run when lock cannot be derived; starts: {starts:?}"
+    /// Every op goes through the helper's `compose.run`, naming the project
+    /// and the verb; the scheduler runs no shell command of its own
+    /// (`InstrumentedRunner::run_remote` panics).
+    #[tokio::test]
+    async fn test_op_is_one_compose_run_call() {
+        let state = RunnerState::new(1);
+        let runner = Arc::new(InstrumentedRunner::new(Arc::clone(&state)));
+        let target = make_target("charlie", "myapp");
+        let host = target.ssh_host.clone();
+        let graph = empty_graph(&["charlie/myapp"]);
+        let scheduler = Scheduler::new(SchedulerConfig::default());
+        let (tx, _rx) = mpsc::channel(64);
+
+        let results = timeout(
+            Duration::from_secs(5),
+            scheduler.run(
+                Arc::clone(&runner) as Arc<dyn SshRunner>,
+                vec![target],
+                ComposeCmd::Down,
+                &graph,
+                tx,
+            ),
+        )
+        .await
+        .expect("scheduler timed out");
+        assert!(results[0].success, "{:?}", results[0]);
+
+        let h = runner.helper(&host);
+        assert_eq!(h.methods(), [Method::ComposeRun]);
+        assert_eq!(
+            h.calls()[0].params,
+            serde_json::json!({"project": "myapp", "verb": "down"})
         );
     }
 
@@ -2652,13 +2251,14 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // Regression: FIX 6 — Lock-fail target does NOT emit Started
+    // Lock-busy target: Started, then exactly one Completed(lock_busy)
     // -----------------------------------------------------------------------
-    /// A target that fails to acquire the deploy lock must emit Completed(fail)
-    /// with lock_busy=true but must NOT emit RunEvent::Started, because the
-    /// compose op never actually starts.
+    /// The helper takes the project lock inside `compose.run`, so a held lock
+    /// is learnt only once the op was dispatched: the target has emitted
+    /// Started, and ends in exactly one Completed(fail) with lock_busy=true.
+    /// The compose command itself never ran.
     #[tokio::test]
-    async fn test_lock_fail_does_not_emit_started() {
+    async fn test_lock_busy_target_completes_once() {
         let state = RunnerState::new(5);
         state.set_lock_fail("charlie/locked");
         let runner: Arc<dyn SshRunner> = Arc::new(InstrumentedRunner::new(Arc::clone(&state)));
@@ -2682,12 +2282,15 @@ mod tests {
 
         let events = drain_events(&mut rx).await;
 
-        // Must NOT have emitted Started.
         assert!(
-            !events
+            events
                 .iter()
                 .any(|e| matches!(e, RunEvent::Started { key, .. } if key == "charlie/locked")),
-            "lock-fail target must not emit Started; events: {events:?}"
+            "the dispatched target emits Started; events: {events:?}"
+        );
+        assert!(
+            state.start_order.lock().unwrap().is_empty(),
+            "the compose command must not run under a held lock"
         );
 
         // Must have emitted exactly one terminal Completed(fail).

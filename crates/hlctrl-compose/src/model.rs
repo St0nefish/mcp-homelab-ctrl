@@ -1,7 +1,6 @@
 //! Compose command vocabulary and the target an operation runs against.
 
-use hlctrl_core::frag;
-use hlctrl_core::remote_cmd::Frag;
+use hlctrl_priv::proto::docker_ops::ComposeVerb;
 
 /// A `docker compose` subcommand the engine knows how to run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -18,20 +17,20 @@ pub enum ComposeCmd {
 }
 
 impl ComposeCmd {
-    /// The words appended after `docker compose [--progress json] -f <file>`,
-    /// as one compile-time-checked shell fragment for
-    /// [`RemoteCmd::push_literal`](hlctrl_core::remote_cmd::RemoteCmd::push_literal).
-    pub fn op_literal(&self) -> Frag {
+    /// The helper's `compose.run` verb for this command. The helper owns the
+    /// words each verb runs ([`ComposeVerb::words`]); the controller only
+    /// picks the variant.
+    pub fn verb(&self) -> ComposeVerb {
         match self {
-            ComposeCmd::Pull => frag!("pull"),
-            ComposeCmd::Up => frag!("up -d"),
-            ComposeCmd::Rebuild => frag!("up -d --build"),
-            ComposeCmd::Start => frag!("start"),
-            ComposeCmd::Stop => frag!("stop"),
-            ComposeCmd::Down => frag!("down"),
-            ComposeCmd::Restart => frag!("restart"),
-            ComposeCmd::Rm => frag!("rm -f"),
-            ComposeCmd::Rmi => frag!("down --rmi all"),
+            ComposeCmd::Pull => ComposeVerb::Pull,
+            ComposeCmd::Up => ComposeVerb::Up,
+            ComposeCmd::Rebuild => ComposeVerb::Rebuild,
+            ComposeCmd::Start => ComposeVerb::Start,
+            ComposeCmd::Stop => ComposeVerb::Stop,
+            ComposeCmd::Down => ComposeVerb::Down,
+            ComposeCmd::Restart => ComposeVerb::Restart,
+            ComposeCmd::Rm => ComposeVerb::Rm,
+            ComposeCmd::Rmi => ComposeVerb::Rmi,
         }
     }
     /// Ops that must run AFTER their dependencies (start order).
@@ -71,6 +70,10 @@ pub struct ComposeTarget {
     pub ssh_user: String,
     /// Absolute path to the compose file ON THE REMOTE NODE.
     pub compose_path: String,
+    /// The services of the project the op is limited to; empty is every
+    /// service. The helper resolves each against the project's own compose
+    /// config and refuses a name it does not have.
+    pub services: Vec<String>,
 }
 
 impl ComposeTarget {
@@ -91,7 +94,15 @@ impl ComposeTarget {
             ssh_host: ssh_host.into(),
             ssh_user: ssh_user.into(),
             compose_path: compose_path.into(),
+            services: Vec::new(),
         }
+    }
+
+    /// Limit the op to `services` of the project (empty is every service).
+    #[must_use]
+    pub fn with_services(mut self, services: Vec<String>) -> Self {
+        self.services = services;
+        self
     }
 }
 
@@ -99,10 +110,10 @@ impl ComposeTarget {
 mod tests {
     use super::*;
 
-    // --- ComposeCmd::op_literal() ---
+    // --- ComposeCmd::verb() ---
 
     #[test]
-    fn op_literal_words() {
+    fn verb_words() {
         for (cmd, words) in [
             (ComposeCmd::Pull, "pull"),
             (ComposeCmd::Up, "up -d"),
@@ -114,7 +125,7 @@ mod tests {
             (ComposeCmd::Rm, "rm -f"),
             (ComposeCmd::Rmi, "down --rmi all"),
         ] {
-            assert_eq!(cmd.op_literal().as_str(), words, "{cmd:?}");
+            assert_eq!(cmd.verb().words().join(" "), words, "{cmd:?}");
         }
     }
 

@@ -10,7 +10,7 @@
 //! | Variable | Default | Notes |
 //! |---|---|---|
 //! | `HL_DATA_REPO` | `$HOME/homelab-admin` | Path to `homelab-admin` clone |
-//! | `HL_SSH_USER` | `deployer` | SSH login user (DESIGN §3.1) |
+//! | `HL_SSH_USER` | `hlctrl` | SSH login user (DESIGN §3.1) |
 //! | `SSH_IDENTITY_FILE` | _(none)_ | Optional `-i` key path |
 //! | `LOG_TAIL_MAX` | `500` | Hard cap for `homelab_logs` |
 //! | `SSH_CONNECT_TIMEOUT` | `30` | `ConnectTimeout` (seconds) |
@@ -18,7 +18,8 @@
 //! | `SSH_ALIVE_COUNT` | `3` | `ServerAliveCountMax` |
 //! | `SSH_CONTROL_PERSIST` | `60` | `ControlPersist` (seconds) |
 //! | `SSH_MAX_CHANNELS_PER_HOST` | `8` | Max concurrent channels per host (stay below sshd `MaxSessions`) |
-//! | `SSH_STRICT_HOST_CHECKING` | `false` | `true` → strict; `false` → accept-new (DESIGN §9) |
+//! | `SSH_CHANNEL_WAIT_SECS` | `60` | Seconds a node-helper call waits for a free channel before `channels_exhausted` |
+//! | `SSH_STRICT_HOST_CHECKING` | `false` | `true` → strict; `false` → accept-new (DESIGN §6.6 SSH host-key trust) |
 //! | `SSH_KNOWN_HOSTS_FILE` | _(none)_ | `UserKnownHostsFile` path; absent → `~/.ssh/known_hosts` (DESIGN §6.6) |
 //! | `SSH_PORT` | _(none)_ | Global SSH port override; absent → ssh default (22) |
 //! | `HL_CHANGELOG_BRANCH` | `master` | Base branch for direct-push changelog landing |
@@ -37,7 +38,7 @@ use crate::ssh::SshOpts;
 pub struct Config {
     /// Path to the `homelab-admin` clone / checkout.
     pub data_root: PathBuf,
-    /// SSH login user (default `"deployer"`).  Set via `HL_SSH_USER` (DESIGN §3.1).
+    /// SSH login user (default `"hlctrl"`).  Set via `HL_SSH_USER` (DESIGN §3.1).
     pub deploy_user: String,
     /// Optional path to an SSH identity file.
     pub identity_file: Option<PathBuf>,
@@ -56,6 +57,10 @@ pub struct Config {
     /// trips channel-open failures without per-node sshd tuning.  Set via
     /// `SSH_MAX_CHANNELS_PER_HOST`.
     pub max_channels_per_host: usize,
+    /// Seconds a node-helper call waits for a free channel before failing
+    /// with `channels_exhausted` (default 60).  Set via
+    /// `SSH_CHANNEL_WAIT_SECS`.
+    pub channel_wait_secs: u32,
     /// When `true`, enforce strict host-key checking; when `false` (default,
     /// DESIGN §9), use `StrictHostKeyChecking=accept-new`.
     pub strict_host_checking: bool,
@@ -82,7 +87,7 @@ impl Config {
     pub fn with_data_root(data_root: impl Into<PathBuf>) -> Self {
         Self {
             data_root: data_root.into(),
-            deploy_user: "deployer".to_string(),
+            deploy_user: "hlctrl".to_string(),
             identity_file: None,
             log_tail_max: 500,
             connect_timeout: 30,
@@ -90,6 +95,7 @@ impl Config {
             server_alive_count_max: 3,
             control_persist: 60,
             max_channels_per_host: crate::ssh::DEFAULT_MAX_CHANNELS_PER_HOST,
+            channel_wait_secs: crate::ssh::DEFAULT_CHANNEL_WAIT.as_secs() as u32,
             // DESIGN §9: accept-new by default.
             strict_host_checking: false,
             known_hosts_file: None,
@@ -106,7 +112,7 @@ impl Config {
     }
 
     /// The [`deploy_user`](Self::deploy_user) [`from_env`](Self::from_env)
-    /// would resolve — `HL_SSH_USER`, else `deployer` — without reading or
+    /// would resolve — `HL_SSH_USER`, else `hlctrl` — without reading or
     /// validating anything else, for a command that needs only the user.
     pub fn deploy_user_from_env() -> String {
         deploy_user_from(&|k: &str| std::env::var(k).ok())
@@ -154,6 +160,11 @@ impl Config {
             "SSH_MAX_CHANNELS_PER_HOST",
             crate::ssh::DEFAULT_MAX_CHANNELS_PER_HOST as u32,
         )? as usize;
+        let channel_wait_secs = parse_u32_opt(
+            get("SSH_CHANNEL_WAIT_SECS"),
+            "SSH_CHANNEL_WAIT_SECS",
+            crate::ssh::DEFAULT_CHANNEL_WAIT.as_secs() as u32,
+        )?;
 
         // ── strict_host_checking ──────────────────────────────────────────────
         // DESIGN §9: default is false (accept-new).  Set SSH_STRICT_HOST_CHECKING=true
@@ -186,6 +197,7 @@ impl Config {
             server_alive_count_max,
             control_persist,
             max_channels_per_host,
+            channel_wait_secs,
             strict_host_checking,
             known_hosts_file,
             ssh_port,
@@ -224,6 +236,7 @@ impl Config {
             known_hosts_file: self.known_hosts_file.clone(),
             command_timeout: None, // uses DEFAULT_COMMAND_TIMEOUT (5 minutes)
             max_channels_per_host: self.max_channels_per_host,
+            channel_wait: std::time::Duration::from_secs(u64::from(self.channel_wait_secs)),
         }
     }
 }
@@ -233,9 +246,9 @@ impl Config {
 // ---------------------------------------------------------------------------
 
 /// The SSH login user: `HL_SSH_USER` (DESIGN §3.1: the container sets it),
-/// else `deployer`. The one place that default is decided.
+/// else `hlctrl`. The one place that default is decided.
 fn deploy_user_from(get: &impl Fn(&str) -> Option<String>) -> String {
-    get("HL_SSH_USER").unwrap_or_else(|| "deployer".to_string())
+    get("HL_SSH_USER").unwrap_or_else(|| "hlctrl".to_string())
 }
 
 /// Parse an optional `u32` from an `Option<String>`, returning `default` when
@@ -291,12 +304,12 @@ mod tests {
     #[test]
     fn with_data_root_deploy_user_default() {
         let cfg = Config::with_data_root("/srv/homelab-admin");
-        assert_eq!(cfg.deploy_user, "deployer");
+        assert_eq!(cfg.deploy_user, "hlctrl");
     }
 
     #[test]
-    fn deploy_user_from_reads_hl_ssh_user_else_deployer() {
-        assert_eq!(deploy_user_from(&|_: &str| None), "deployer");
+    fn deploy_user_from_reads_hl_ssh_user_else_hlctrl() {
+        assert_eq!(deploy_user_from(&|_: &str| None), "hlctrl");
         assert_eq!(
             deploy_user_from(&|k: &str| (k == "HL_SSH_USER").then(|| "admin".to_string())),
             "admin"
@@ -354,7 +367,7 @@ mod tests {
         let cfg = Config::from_getter(map_getter(map)).expect("should succeed");
 
         assert_eq!(cfg.data_root, PathBuf::from("/data/homelab-admin"));
-        assert_eq!(cfg.deploy_user, "deployer");
+        assert_eq!(cfg.deploy_user, "hlctrl");
         assert!(cfg.identity_file.is_none());
         assert_eq!(cfg.log_tail_max, 500);
         assert_eq!(cfg.connect_timeout, 30);
@@ -362,6 +375,26 @@ mod tests {
         assert_eq!(cfg.server_alive_count_max, 3);
         assert_eq!(cfg.control_persist, 60);
         assert_eq!(cfg.changelog_branch, "master");
+    }
+
+    #[test]
+    fn channel_wait_defaults_to_sixty_seconds_and_is_configurable() {
+        let map = HashMap::from([("HL_DATA_REPO", "/data/homelab-admin")]);
+        let cfg = Config::from_getter(map_getter(map)).expect("should succeed");
+        assert_eq!(
+            cfg.ssh_opts().channel_wait,
+            std::time::Duration::from_secs(60)
+        );
+
+        let map = HashMap::from([
+            ("HL_DATA_REPO", "/data/homelab-admin"),
+            ("SSH_CHANNEL_WAIT_SECS", "5"),
+        ]);
+        let cfg = Config::from_getter(map_getter(map)).expect("should succeed");
+        assert_eq!(
+            cfg.ssh_opts().channel_wait,
+            std::time::Duration::from_secs(5)
+        );
     }
 
     // ── HL_CHANGELOG_BRANCH ───────────────────────────────────────────────────

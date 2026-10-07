@@ -854,8 +854,8 @@ async fn test_reverse_order_down() {
 //
 // Setup
 // -----
-// - node-a: 2 projects (a1, a2), docker_root = TEST_DOCKER_ROOT/node-a
-// - node-b: 2 projects (b1, b2), docker_root = TEST_DOCKER_ROOT/node-b
+// - node-a: 2 projects (a1, a2), directly in TEST_DOCKER_ROOT
+// - node-b: 2 projects (b1, b2), directly in TEST_DOCKER_ROOT
 // - SchedulerConfig { global_concurrency: 2, node_concurrency: 1 }
 //
 // With global_concurrency=2 and node_concurrency=1:
@@ -894,12 +894,11 @@ async fn test_multi_node_dispatch() {
     let b1_name = unique_project("sched-mn-b1");
     let b2_name = unique_project("sched-mn-b2");
 
-    // Per-node docker roots: sub-directories of TEST_DOCKER_ROOT.
-    // ProjectDir::new accepts an arbitrary docker_root, so we use distinct
-    // subdirs to give each pseudo-node its own filesystem namespace.
-    // This also makes the lock paths distinct (derived from compose_path).
-    let root_a = format!("{TEST_DOCKER_ROOT}/node-a");
-    let root_b = format!("{TEST_DOCKER_ROOT}/node-b");
+    // Both pseudo-nodes reach the one VM, so their projects share the
+    // helper's projects root (`TEST_DOCKER_ROOT`); the unique names keep them
+    // apart.
+    let root_a = TEST_DOCKER_ROOT.to_string();
+    let root_b = TEST_DOCKER_ROOT.to_string();
 
     // RAII guards — teardown runs in reverse-declaration order on exit.
     let _a1 = ProjectDir::new(vm, &root_a, &a1_name, &compose_yaml("app", "alpine:latest"));
@@ -917,15 +916,14 @@ async fn test_multi_node_dispatch() {
         &compose_yaml("app", "busybox:latest"),
     );
 
-    // Compose paths on the VM — two levels below their respective docker_root
-    // so the scheduler's lock-path derivation walks back to the right root.
+    // Compose paths on the VM: `<root>/<project>/docker-compose.yml`.
     let a1_path = format!("{root_a}/{a1_name}/docker-compose.yml");
     let a2_path = format!("{root_a}/{a2_name}/docker-compose.yml");
     let b1_path = format!("{root_b}/{b1_name}/docker-compose.yml");
     let b2_path = format!("{root_b}/{b2_name}/docker-compose.yml");
 
     // Build ComposeTargets: different `node` strings, same ssh_host/ssh_user.
-    // vm::compose_target() uses vm.host / vm.user for SSH — both pseudo-nodes
+    // vm::compose_target() uses vm.host and the helper account for SSH — both pseudo-nodes
     // end up on the same physical VM.
     let t_a1 = vm::compose_target(vm, "node-a", &a1_name, &a1_path);
     let t_a2 = vm::compose_target(vm, "node-a", &a2_name, &a2_path);

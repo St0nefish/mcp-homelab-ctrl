@@ -100,36 +100,161 @@ pub struct SessionPool {
     max_channels: usize,
     /// Base directory for ControlMaster sockets (unique per-process).
     control_dir: std::path::PathBuf,
+    /// The helper caches (`hlctrl-priv`, §4.6 and §5.5 of
+    /// `docs/decisions/node-privileged-helper.md`) of each pooled session.
+    /// A reconnect replaces the session, and the next
+    /// [`helper_caches`](Self::helper_caches) starts them empty.
+    helper_caches: Mutex<HashMap<NodeKey, HelperCacheEntry>>,
+}
+
+/// The helper caches held for one pooled session.
+struct HelperCacheEntry {
+    /// The session the caches belong to. Weak, so the pool's bookkeeping
+    /// never keeps a session alive (`close_all` needs sole ownership).
+    session: std::sync::Weak<Session>,
+    caches: HelperCaches,
+}
+
+/// A pooled session's `meta.hello` cache (§4.6) and `meta.policy_get` cache
+/// (§5.5).
+#[derive(Clone)]
+pub struct HelperCaches {
+    pub hello: Arc<crate::priv_client::HelloCell>,
+    pub policy: Arc<crate::priv_client::PolicyCell>,
+}
+
+/// One session channel to a node's helper relay (§3.2): the remote
+/// `hlctrl-priv relay`'s stdin and stdout, the child that keeps the channel
+/// open, and the channel permit it holds (see
+/// [`SessionPool::acquire_channel`]).
+pub struct HelperChannel {
+    pub stdin: openssh::ChildStdin,
+    pub stdout: openssh::ChildStdout,
+    pub child: openssh::Child<Arc<Session>>,
+    pub permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+/// Why the pool's private socket directory cannot be used.
+#[derive(Debug, thiserror::Error)]
+pub enum ControlDirError {
+    #[error("cannot create the SSH control directory {path}: {source}")]
+    Create {
+        path: std::path::PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("cannot inspect the SSH control directory {path}: {source}")]
+    Inspect {
+        path: std::path::PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    /// The directory exists but is not one this process can trust: another
+    /// user could have created it to capture the mux sockets.
+    #[error("refusing the SSH control directory {path}: {reason}")]
+    Unsafe {
+        path: std::path::PathBuf,
+        reason: UnsafeDir,
+    },
+}
+
+/// What makes an existing control directory untrustworthy.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum UnsafeDir {
+    #[error("it is a symlink")]
+    Symlink,
+    #[error("it is not a directory")]
+    NotDirectory,
+    #[error("it is owned by uid {owner}, not this process's uid {euid}")]
+    Owner { owner: u32, euid: u32 },
+    #[error("its mode is {mode:o}, not 700")]
+    Mode { mode: u32 },
+}
+
+/// The per-process directory for mux sockets:
+/// `$XDG_RUNTIME_DIR/homelab-ctrl-mux-<pid>` when `XDG_RUNTIME_DIR` is an
+/// absolute path, else `/tmp/homelab-ctrl-mux-<pid>`. Created mode 0700 if
+/// absent; either way it must then be a real directory owned by this
+/// process's effective uid with mode exactly 0700.
+fn private_control_dir() -> Result<std::path::PathBuf, ControlDirError> {
+    let base = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| std::path::PathBuf::from("/tmp"));
+    control_dir_in(&base.join(format!("homelab-ctrl-mux-{}", std::process::id())))
+}
+
+/// Create `path` mode 0700 if absent, then require it to be a real
+/// directory owned by this process's effective uid with mode exactly 0700.
+fn control_dir_in(path: &std::path::Path) -> Result<std::path::PathBuf, ControlDirError> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let path = path.to_path_buf();
+    match std::fs::DirBuilder::new().mode(0o700).create(&path) {
+        Ok(()) => {
+            // The umask may have narrowed the mode; make it exactly 0700.
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).map_err(
+                |source| ControlDirError::Create {
+                    path: path.clone(),
+                    source,
+                },
+            )?;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(source) => return Err(ControlDirError::Create { path, source }),
+    }
+    let meta = std::fs::symlink_metadata(&path).map_err(|source| ControlDirError::Inspect {
+        path: path.clone(),
+        source,
+    })?;
+    let euid = rustix::process::geteuid().as_raw();
+    let reason = if meta.file_type().is_symlink() {
+        Some(UnsafeDir::Symlink)
+    } else if !meta.is_dir() {
+        Some(UnsafeDir::NotDirectory)
+    } else if meta.uid() != euid {
+        Some(UnsafeDir::Owner {
+            owner: meta.uid(),
+            euid,
+        })
+    } else if meta.mode() & 0o7777 != 0o700 {
+        Some(UnsafeDir::Mode {
+            mode: meta.mode() & 0o7777,
+        })
+    } else {
+        None
+    };
+    match reason {
+        Some(reason) => Err(ControlDirError::Unsafe { path, reason }),
+        None => Ok(path),
+    }
 }
 
 impl SessionPool {
     /// Create a new, empty session pool backed by `opts`.
     ///
-    /// The control socket directory is set to `/tmp/homelab-ctrl-mux-<pid>`
-    /// (mode 0700, created best-effort; a warning is logged on failure).
-    pub fn new(opts: SshOpts) -> Arc<Self> {
-        let pid = std::process::id();
-        let control_dir = std::path::PathBuf::from(format!("/tmp/homelab-ctrl-mux-{pid}"));
-        if let Err(e) = std::fs::DirBuilder::new().mode(0o700).create(&control_dir) {
-            // CE-9: surface directory creation failure so the operator has a
-            // clear root-cause message rather than a cryptic socket error later.
-            tracing::warn!(
-                "failed to create mux socket dir {}: {e}",
-                control_dir.display()
-            );
-        }
+    /// Mux sockets live in a per-process directory (see
+    /// [`ControlDirError`] for what is refused).
+    ///
+    /// # Errors
+    ///
+    /// The control directory cannot be created, or exists but is not a
+    /// mode-0700 directory owned by this process's effective uid.
+    pub fn new(opts: SshOpts) -> Result<Arc<Self>, ControlDirError> {
+        let control_dir = private_control_dir()?;
 
         // Floor at 1: a cap of 0 would deadlock every command on an empty
         // semaphore.  `SshOpts` documents 0 as "treated as 1".
         let max_channels = opts.max_channels_per_host.max(1);
 
-        Arc::new(Self {
+        Ok(Arc::new(Self {
             opts,
             sessions: Mutex::new(HashMap::new()),
             channels: Mutex::new(HashMap::new()),
             max_channels,
             control_dir,
-        })
+            helper_caches: Mutex::new(HashMap::new()),
+        }))
     }
 
     /// Return a reference to the `SshOpts` this pool was built from.
@@ -263,6 +388,18 @@ impl SessionPool {
         Ok(arc_session)
     }
 
+    /// Whether the pooled session for `(user, host)` exists and passes its
+    /// health check. Never connects: a helper connection that closed asks
+    /// this to tell a lost transport from a helper that is not listening.
+    pub async fn session_alive(&self, user: &str, host: &str) -> bool {
+        let slot = self.slot_for(user, host);
+        let session = slot.lock().await.clone();
+        match session {
+            Some(s) => s.check().await.is_ok(),
+            None => false,
+        }
+    }
+
     /// Acquire a permit to open one channel (run one command) on `(user, host)`.
     ///
     /// Bounds concurrent channels multiplexed over a single host's master
@@ -299,8 +436,123 @@ impl SessionPool {
             .expect("channel semaphore is never closed")
     }
 
+    /// [`acquire_channel`](Self::acquire_channel), waiting at most
+    /// `SshOpts::channel_wait`.
+    ///
+    /// # Errors
+    ///
+    /// [`HlError::Busy`] when every channel stayed in use for the whole wait.
+    pub async fn acquire_channel_bounded(
+        &self,
+        user: &str,
+        host: &str,
+    ) -> Result<tokio::sync::OwnedSemaphorePermit, crate::error::HlError> {
+        let wait = self.opts.channel_wait;
+        tokio::time::timeout(wait, self.acquire_channel(user, host))
+            .await
+            .map_err(|_| crate::error::HlError::Busy {
+                node: host.to_string(),
+                cap: self.max_channels,
+                waited_secs: wait.as_secs(),
+            })
+    }
+
+    /// The helper caches of the pooled session for `(user, host)`,
+    /// connecting it if needed. A session that reconnected gets fresh, empty
+    /// caches.
+    ///
+    /// # Errors
+    ///
+    /// The connect failure, classified like any other transport failure (a
+    /// connection failure is `Connection`, so `unreachable`).
+    pub async fn helper_caches(
+        &self,
+        user: &str,
+        host: &str,
+    ) -> Result<HelperCaches, crate::error::SshError> {
+        let session = self
+            .get_or_connect(user, host)
+            .await
+            .map_err(|e| crate::ssh::classify_openssh_error(host, &e))?;
+        let key = self.node_key_for(user, host);
+        let mut map = self.helper_caches.lock().unwrap();
+        if let Some(entry) = map.get(&key)
+            && entry
+                .session
+                .upgrade()
+                .is_some_and(|s| Arc::ptr_eq(&s, &session))
+        {
+            return Ok(entry.caches.clone());
+        }
+        let caches = HelperCaches {
+            hello: Arc::new(crate::priv_client::HelloCell::new()),
+            policy: Arc::new(crate::priv_client::PolicyCell::new()),
+        };
+        map.insert(
+            key,
+            HelperCacheEntry {
+                session: Arc::downgrade(&session),
+                caches: caches.clone(),
+            },
+        );
+        Ok(caches)
+    }
+
+    /// Open one session channel on the pooled session for `(user, host)`,
+    /// running the node's helper relay (§3.2), with stdin and stdout piped.
+    ///
+    /// The command sent is the fixed [`RELAY_COMMAND`]; sshd's
+    /// `ForceCommand` for the `hlctrl` login runs the relay whatever is
+    /// sent, so no runtime value is part of it. The channel counts against
+    /// the host's channel cap ([`acquire_channel`](Self::acquire_channel)),
+    /// and the permit is held for as long as the returned channel lives.
+    ///
+    /// [`RELAY_COMMAND`]: hlctrl_priv::proto::RELAY_COMMAND
+    ///
+    /// # Errors
+    ///
+    /// The connect or channel-open failure, classified like any other
+    /// transport failure (a connection failure is `Connection`, so
+    /// `unreachable`); [`HlError::Busy`] when no channel permit came free
+    /// within `SshOpts::channel_wait`.
+    pub async fn helper_channel(
+        &self,
+        user: &str,
+        host: &str,
+    ) -> Result<HelperChannel, crate::error::HlError> {
+        use openssh::Stdio;
+
+        let session = self
+            .get_or_connect(user, host)
+            .await
+            .map_err(|e| crate::ssh::classify_openssh_error(host, &e))?;
+        let permit = self.acquire_channel_bounded(user, host).await?;
+        let mut child = session
+            .arc_raw_command(hlctrl_priv::proto::RELAY_COMMAND)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .await
+            .map_err(|e| crate::ssh::classify_openssh_error(host, &e))?;
+        let no_pipe = |what: &str| crate::error::SshError::Spawn {
+            node: host.to_string(),
+            reason: format!("the relay channel has no {what} pipe"),
+        };
+        let stdin = child.stdin().take().ok_or_else(|| no_pipe("stdin"))?;
+        let stdout = child.stdout().take().ok_or_else(|| no_pipe("stdout"))?;
+        Ok(HelperChannel {
+            stdin,
+            stdout,
+            child,
+            permit,
+        })
+    }
+
     /// Close all open sessions (best-effort; errors are logged, not propagated).
     pub async fn close_all(&self) {
+        self.helper_caches.lock().unwrap().clear();
+
         // Drain all slots under the map lock, then close them outside it.
         let slots: Vec<PooledSession> = {
             let mut map = self.sessions.lock().unwrap();
@@ -425,15 +677,18 @@ mod tests {
         let pool22 = SessionPool::new(SshOpts {
             port: Some(22),
             ..SshOpts::default()
-        });
+        })
+        .unwrap();
         let pool2222 = SessionPool::new(SshOpts {
             port: Some(2222),
             ..SshOpts::default()
-        });
+        })
+        .unwrap();
         let pool_default = SessionPool::new(SshOpts {
             port: None,
             ..SshOpts::default()
-        });
+        })
+        .unwrap();
 
         let key22 = pool22.node_key_for("deploy", "charlie.lan");
         let key2222 = pool2222.node_key_for("deploy", "charlie.lan");
@@ -640,7 +895,8 @@ mod tests {
         let pool = SessionPool::new(SshOpts {
             max_channels_per_host: CAP,
             ..SshOpts::default()
-        });
+        })
+        .unwrap();
 
         let active = Arc::new(AtomicUsize::new(0));
         let peak = Arc::new(AtomicUsize::new(0));
@@ -688,7 +944,8 @@ mod tests {
         let pool = SessionPool::new(SshOpts {
             max_channels_per_host: 1,
             ..SshOpts::default()
-        });
+        })
+        .unwrap();
 
         // Exhaust host A's single permit and hold it.
         let held = pool.acquire_channel("deploy", "node-a.lan").await;
@@ -715,7 +972,8 @@ mod tests {
         let pool = SessionPool::new(SshOpts {
             max_channels_per_host: 0,
             ..SshOpts::default()
-        });
+        })
+        .unwrap();
 
         let got = tokio::time::timeout(
             Duration::from_secs(2),
@@ -725,6 +983,90 @@ mod tests {
         assert!(
             got.is_ok(),
             "acquire_channel deadlocked with cap=0 — the 0→1 floor is missing"
+        );
+    }
+
+    /// With every channel held, a bounded acquire fails with `Busy` naming the
+    /// host and cap once the wait is over, and succeeds again after a release.
+    #[tokio::test]
+    async fn acquire_channel_bounded_times_out_with_busy() {
+        let pool = SessionPool::new(SshOpts {
+            max_channels_per_host: 1,
+            channel_wait: Duration::from_millis(50),
+            ..SshOpts::default()
+        })
+        .unwrap();
+
+        let held = pool.acquire_channel_bounded("deploy", "charlie.lan").await;
+        let held = held.expect("a free channel is granted at once");
+        let err = pool
+            .acquire_channel_bounded("deploy", "charlie.lan")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, crate::error::HlError::Busy { node, cap: 1, .. } if node == "charlie.lan"),
+            "{err:?}"
+        );
+        drop(held);
+        let _again = pool
+            .acquire_channel_bounded("deploy", "charlie.lan")
+            .await
+            .expect("a released channel is granted");
+    }
+
+    // -----------------------------------------------------------------------
+    // Control directory: a squatted or loosened directory is refused.
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn control_dir_is_created_0700() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = tempfile::tempdir().unwrap();
+        let dir = base.path().join("mux");
+        let got = super::control_dir_in(&dir).unwrap();
+        let mode = std::fs::metadata(&got).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode, 0o700);
+        // Re-using our own, correct directory is fine.
+        super::control_dir_in(&dir).unwrap();
+    }
+
+    #[test]
+    fn control_dir_with_loose_mode_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = tempfile::tempdir().unwrap();
+        let dir = base.path().join("mux");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let err = super::control_dir_in(&dir).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                super::ControlDirError::Unsafe {
+                    reason: super::UnsafeDir::Mode { mode: 0o755 },
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn control_dir_symlink_is_refused() {
+        let base = tempfile::tempdir().unwrap();
+        let target = base.path().join("elsewhere");
+        std::fs::create_dir(&target).unwrap();
+        let dir = base.path().join("mux");
+        std::os::unix::fs::symlink(&target, &dir).unwrap();
+        let err = super::control_dir_in(&dir).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                super::ControlDirError::Unsafe {
+                    reason: super::UnsafeDir::Symlink,
+                    ..
+                }
+            ),
+            "{err:?}"
         );
     }
 }

@@ -167,6 +167,7 @@ impl Format {
             "yml" | "yaml" => Ok(Format::Yaml),
             "json" => Ok(Format::Json),
             _ => Err(HlError::Denied {
+                data: Default::default(),
                 message: format!("unsupported format for redacted file: {path}"),
             }),
         }
@@ -209,6 +210,7 @@ enum Ctx {
 
 fn refuse(message: impl Into<String>) -> HlError {
     HlError::Denied {
+        data: Default::default(),
         message: message.into(),
     }
 }

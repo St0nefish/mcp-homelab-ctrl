@@ -1,0 +1,76 @@
+# §6.4 of docs/decisions/node-privileged-helper.md: the helper never names a
+# path to the kernel except through the resolver (`openat2` from a root fd) or
+# the fixed-path module `fsops::fixed`. Outside test fixtures, the only
+# `#[allow(clippy::disallowed_methods)]`s are that module, the lock layer's
+# fixed `/run/hlctrl-priv` and `/proc` opens, and `exec::spawn` (§6.5). `[lints.clippy]
+# disallowed_methods = "deny"` in Cargo.toml makes a new call a build error,
+# so a new allow is a reviewed diff: `grep -rn disallowed_methods src`.
+disallowed-methods = [
+    # std::fs — path-taking
+    { path = "std::fs::File::open", reason = "resolve from a root fd (fsops::resolve)" },
+    { path = "std::fs::File::create", reason = "create through fsops::create (O_TMPFILE + linkat)" },
+    { path = "std::fs::File::create_new", reason = "create through fsops::create" },
+    { path = "std::fs::OpenOptions::open", reason = "resolve from a root fd (fsops::resolve)" },
+    { path = "std::fs::read", reason = "resolve from a root fd (fsops::resolve)" },
+    { path = "std::fs::read_to_string", reason = "resolve from a root fd (fsops::resolve)" },
+    { path = "std::fs::write", reason = "create through fsops::create" },
+    { path = "std::fs::metadata", reason = "fstat a resolved fd" },
+    { path = "std::fs::symlink_metadata", reason = "fstat a resolved fd" },
+    { path = "std::fs::read_dir", reason = "getdents on a resolved fd (fsops::dir)" },
+    { path = "std::fs::create_dir", reason = "mkdirat on a resolved parent (fsops::create)" },
+    { path = "std::fs::create_dir_all", reason = "mkdirat on a resolved parent (fsops::create)" },
+    { path = "std::fs::remove_file", reason = "unlinkat on a resolved parent" },
+    { path = "std::fs::remove_dir", reason = "unlinkat(AT_REMOVEDIR) on a resolved parent" },
+    { path = "std::fs::remove_dir_all", reason = "never: no recursive delete exists in the helper" },
+    { path = "std::fs::rename", reason = "renameat2(RENAME_NOREPLACE) on resolved parents" },
+    { path = "std::fs::copy", reason = "no path-taking copies" },
+    { path = "std::fs::hard_link", reason = "linkat on resolved fds" },
+    { path = "std::fs::soft_link", reason = "the helper never creates symlinks" },
+    { path = "std::fs::set_permissions", reason = "fchmod a resolved fd" },
+    { path = "std::fs::canonicalize", reason = "resolution refuses symlinks; nothing to canonicalize" },
+    { path = "std::fs::read_link", reason = "readlinkat on a resolved parent" },
+    { path = "std::fs::exists", reason = "resolve from a root fd (fsops::resolve)" },
+    { path = "std::fs::DirBuilder::create", reason = "mkdirat on a resolved parent" },
+    # std::path::Path — path-taking
+    { path = "std::path::Path::exists", reason = "resolve from a root fd (fsops::resolve)" },
+    { path = "std::path::Path::try_exists", reason = "resolve from a root fd (fsops::resolve)" },
+    { path = "std::path::Path::is_file", reason = "fstat a resolved fd" },
+    { path = "std::path::Path::is_dir", reason = "fstat a resolved fd" },
+    { path = "std::path::Path::is_symlink", reason = "fstat a resolved fd" },
+    { path = "std::path::Path::metadata", reason = "fstat a resolved fd" },
+    { path = "std::path::Path::symlink_metadata", reason = "fstat a resolved fd" },
+    { path = "std::path::Path::canonicalize", reason = "resolution refuses symlinks" },
+    { path = "std::path::Path::read_dir", reason = "getdents on a resolved fd" },
+    { path = "std::path::Path::read_link", reason = "readlinkat on a resolved parent" },
+    # std::os::unix::fs
+    { path = "std::os::unix::fs::chown", reason = "fchown a resolved fd" },
+    { path = "std::os::unix::fs::lchown", reason = "fchown a resolved fd" },
+    { path = "std::os::unix::fs::fchown", reason = "rustix::fs::fchown on a resolved fd" },
+    { path = "std::os::unix::fs::symlink", reason = "the helper never creates symlinks" },
+    { path = "std::os::unix::fs::chroot", reason = "never" },
+    # rustix — the absolute-path forms. The *at forms take a resolved fd.
+    { path = "rustix::fs::open", reason = "openat2 from a root fd; fixed paths only in fsops::fixed" },
+    { path = "rustix::fs::stat", reason = "statat/fstat on a resolved fd" },
+    { path = "rustix::fs::lstat", reason = "statat/fstat on a resolved fd" },
+    { path = "rustix::fs::readlink", reason = "readlinkat on a resolved parent" },
+    { path = "rustix::fs::chown", reason = "fchown a resolved fd" },
+    { path = "rustix::fs::chmod", reason = "fchmod a resolved fd" },
+    { path = "rustix::fs::mkdir", reason = "mkdirat on a resolved parent" },
+    { path = "rustix::fs::unlink", reason = "unlinkat on a resolved parent" },
+    { path = "rustix::fs::rmdir", reason = "unlinkat(AT_REMOVEDIR) on a resolved parent" },
+    { path = "rustix::fs::rename", reason = "renameat2 on resolved parents" },
+    { path = "rustix::fs::link", reason = "linkat on resolved fds" },
+    { path = "rustix::fs::symlink", reason = "the helper never creates symlinks" },
+    { path = "rustix::fs::symlinkat", reason = "the helper never creates symlinks" },
+    { path = "rustix::fs::access", reason = "resolve, then fstat" },
+    # §6.5: children are spawned by one module, `exec` (its `spawn` file
+    # carries the single allow). It fixes the program path, the environment,
+    # the inherited fds, the cwd and the process group for every child.
+    { path = "std::process::Command::new", reason = "children are spawned only by the exec module (§6.5)" },
+    { path = "std::os::unix::process::CommandExt::pre_exec", reason = "the child's fd and cwd set-up lives in the exec module (§6.5)" },
+    { path = "std::os::unix::process::CommandExt::process_group", reason = "the child's process group is set in the exec module (§6.5)" },
+    # §6.5: `exec::Cmd::lit` takes `&'static str` so that only code writes an
+    # argv fragment. Leaking a runtime string would forge one.
+    { path = "std::boxed::Box::leak", reason = "a leaked runtime string would pass as a static argv fragment (§6.5)" },
+    { path = "std::string::String::leak", reason = "a leaked runtime string would pass as a static argv fragment (§6.5)" },
+    { path = "std::vec::Vec::leak", reason = "a leaked runtime buffer would pass as a static argv fragment (§6.5)" },]

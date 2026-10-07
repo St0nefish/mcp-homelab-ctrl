@@ -11,7 +11,7 @@
 //! Environment variables used:
 //! - `HL_DATA_REPO` — path to the `homelab-admin` working tree (required; tests are skipped if absent)
 //! - `HL_TEST_SERVICE` — service name for `which`/`status` probes (default: `traefik`)
-//! - `HL_SSH_USER` — SSH login user (default: `deployer`)
+//! - `HL_SSH_USER` — SSH login user (default: `hlctrl`)
 
 use std::process::Command;
 

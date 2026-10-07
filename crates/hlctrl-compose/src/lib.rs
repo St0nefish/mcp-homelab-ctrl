@@ -5,4 +5,5 @@ pub mod dispatch;
 pub mod event;
 pub mod filter;
 pub mod model;
+pub mod registry;
 pub mod scheduler;

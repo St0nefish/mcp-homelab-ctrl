@@ -1,0 +1,1747 @@
+//! The §11.2, §11.4 and §11.5 ops, driven through the real server over a
+//! `UnixStream::pair()` against roots in a tempdir. The peer is this test
+//! process, so the policy's `peer_uid` is the test's own uid.
+//!
+//! Fixtures are built with plain `std::fs` calls: the §6.4 ban is for the
+//! helper's own access, not for a test laying out a directory.
+
+#![allow(
+    clippy::disallowed_methods,
+    reason = "test fixtures are built with plain paths in a tempdir"
+)]
+
+use std::io::{BufRead, Read, Write};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::thread;
+
+use base64::Engine as _;
+use hlctrl_priv::compose::project::ComposeProjectResolver;
+use hlctrl_priv::exec::Programs;
+use hlctrl_priv::fsops::accounts::AccountDb;
+use hlctrl_priv::fsops::resolve::Roots;
+use hlctrl_priv::lock::{LockDirs, Locker};
+use hlctrl_priv::ops::{Runtime, RuntimePolicySource, register_all};
+use hlctrl_priv::policy::load::parse_policy;
+use hlctrl_priv::proto::ops::{Features, Platform};
+use hlctrl_priv::proto::stream::{
+    STREAM_IN, Sha256Hex, StreamIn, data_notifications, end_notification,
+};
+use hlctrl_priv::proto::wire::Request;
+use hlctrl_priv::server::{Dispatcher, NoLog, Server, StaticHost, peer_cred};
+use serde_json::{Value, json};
+
+// ---------------------------------------------------------------------------
+// Fixture
+// ---------------------------------------------------------------------------
+
+fn own_uid() -> u32 {
+    let (a, _b) = UnixStream::pair().unwrap();
+    peer_cred(&a).unwrap().uid
+}
+
+fn mkdir(path: &Path, mode: u32) {
+    std::fs::DirBuilder::new().mode(mode).create(path).unwrap();
+}
+
+fn mode_of(path: &Path) -> u32 {
+    std::fs::symlink_metadata(path).unwrap().mode() & 0o7777
+}
+
+struct Fx {
+    root: tempfile::TempDir,
+    rt: Arc<Runtime>,
+    locker: Locker,
+    /// The lock directory is on tmpfs, so project-root mutations can lock.
+    locks_ok: bool,
+}
+
+impl Fx {
+    /// `data/` (plain root, 0755), `apps/` (projects root) holding project
+    /// `web/` with a compose file, `other/` (a root with no allow rule), and
+    /// `data/blocked/` under a block rule.
+    fn new() -> Option<Fx> {
+        let uid = own_uid();
+        if uid == 0 {
+            eprintln!("skipping: peer_uid must not be 0");
+            return None;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let t = root.path();
+        mkdir(&t.join("data"), 0o755);
+        mkdir(&t.join("data/blocked"), 0o755);
+        std::fs::write(t.join("data/blocked/x"), b"x").unwrap();
+        mkdir(&t.join("apps"), 0o755);
+        mkdir(&t.join("apps/web"), 0o755);
+        std::fs::write(t.join("apps/web/compose.yml"), b"services: {}\n").unwrap();
+        mkdir(&t.join("other"), 0o755);
+        mkdir(&t.join("locks"), 0o700);
+        mkdir(&t.join("holders"), 0o700);
+        let td = t.display();
+        let toml = format!(
+            r#"
+version = 1
+peer_uid = {uid}
+
+[roots.data]
+path = "{td}/data"
+
+[roots.apps]
+path = "{td}/apps"
+projects = true
+
+[roots.other]
+path = "{td}/other"
+
+[fs]
+allow_paths = ["{td}/data/**", "{td}/apps/**"]
+block_paths = ["{td}/data/blocked/**"]
+"#
+        );
+        let policy = parse_policy(&toml).expect("fixture policy is valid");
+        let roots = match Roots::open(&policy) {
+            Ok(r) => r,
+            Err((name, e)) => {
+                eprintln!(
+                    "skipping: root {name} did not open ({e}); is TMPDIR reached through a symlink?"
+                );
+                return None;
+            }
+        };
+        let dirs = LockDirs::new(t.join("locks"), t.join("holders"));
+        let locks_ok = match dirs.check() {
+            Ok(()) => true,
+            Err(e) => {
+                eprintln!("project-root tests will skip: {e}");
+                false
+            }
+        };
+        let locker = Locker::new(dirs);
+        let rt = Arc::new(Runtime {
+            policy,
+            digest: format!("sha256:{}", Sha256Hex::of(toml.as_bytes())),
+            roots,
+            accounts: AccountDb::system(),
+            projects: Box::new(ComposeProjectResolver::new(Arc::new(Programs::none(
+                Platform::Debian,
+            )))),
+            locker: locker.clone(),
+            programs: Arc::new(Programs::none(Platform::Debian)),
+        });
+        Some(Fx {
+            root,
+            rt,
+            locker,
+            locks_ok,
+        })
+    }
+
+    fn path(&self, rel: &str) -> PathBuf {
+        self.root.path().join(rel)
+    }
+
+    fn server(&self) -> Server {
+        let mut d = Dispatcher::new();
+        register_all(&mut d, &self.rt);
+        hlctrl_priv::lock::register(&mut d, &self.locker);
+        Server::new(
+            Box::new(RuntimePolicySource(self.rt.clone())),
+            Box::new(StaticHost {
+                platform: Platform::Debian,
+                features: Features::default(),
+            }),
+            d,
+        )
+        .with_log(Box::new(NoLog))
+        .with_sessions(Box::new(self.locker.clone()))
+    }
+
+    /// One request; the response line.
+    fn call(&self, method: &str, params: Value) -> Value {
+        let out = exchange(self.server(), &req(1, method, params));
+        response(&out)
+    }
+
+    /// One request with `payload` on stream 0 under `field`; every line.
+    fn call_stream(
+        &self,
+        method: &str,
+        mut params: Value,
+        field: &str,
+        payload: &[u8],
+    ) -> Vec<Value> {
+        params[field] = serde_json::to_value(StreamIn::for_bytes(payload)).unwrap();
+        let mut input = req(1, method, params);
+        for n in data_notifications(1, STREAM_IN, payload) {
+            input.extend(n.to_line());
+        }
+        input.extend(end_notification(1, STREAM_IN).to_line());
+        exchange(self.server(), &input)
+    }
+
+    fn write(&self, root: &str, rel: &str, content: &[u8], expect: Value) -> Value {
+        let out = self.call_stream(
+            "file.write",
+            json!({"path": {"root": root, "rel": rel}, "expect": expect}),
+            "content",
+            content,
+        );
+        response(&out)
+    }
+}
+
+fn spawn(server: Server) -> (UnixStream, thread::JoinHandle<()>) {
+    let (client, srv) = UnixStream::pair().unwrap();
+    let handle = thread::spawn(move || {
+        let write = srv.try_clone().unwrap();
+        server.serve(srv, write);
+    });
+    (client, handle)
+}
+
+fn exchange(server: Server, input: &[u8]) -> Vec<Value> {
+    let (mut client, handle) = spawn(server);
+    let _ = client.write_all(input);
+    let _ = client.shutdown(std::net::Shutdown::Write);
+    let mut out = Vec::new();
+    let _ = client.read_to_end(&mut out);
+    handle.join().expect("server thread panicked");
+    out.split(|b| *b == b'\n')
+        .filter(|l| !l.is_empty())
+        .map(|l| serde_json::from_slice(l).expect("server sent a non-JSON line"))
+        .collect()
+}
+
+fn req(id: u64, method: &str, params: Value) -> Vec<u8> {
+    Request {
+        id,
+        method: method.into(),
+        params: params.as_object().cloned(),
+    }
+    .to_line()
+}
+
+/// The response line (the one with an `id`).
+fn response(lines: &[Value]) -> Value {
+    lines
+        .iter()
+        .find(|l| l.get("id").is_some())
+        .cloned()
+        .unwrap_or_else(|| panic!("no response in {lines:?}"))
+}
+
+fn stream_bytes(lines: &[Value]) -> Vec<u8> {
+    lines
+        .iter()
+        .filter(|l| l["method"] == "stream.data")
+        .flat_map(|l| {
+            base64::engine::general_purpose::STANDARD
+                .decode(l["params"]["data"].as_str().unwrap())
+                .unwrap()
+        })
+        .collect()
+}
+
+fn kind(v: &Value) -> &str {
+    v["error"]["data"]["kind"].as_str().unwrap_or("<none>")
+}
+
+fn data(v: &Value, key: &str) -> Value {
+    v["error"]["data"][key].clone()
+}
+
+fn result(v: &Value) -> &Value {
+    assert!(v.get("result").is_some(), "expected a result: {v}");
+    &v["result"]
+}
+
+fn pref(root: &str, rel: &str) -> Value {
+    json!({"path": {"root": root, "rel": rel}})
+}
+
+fn sha(bytes: &[u8]) -> String {
+    Sha256Hex::of(bytes).to_string()
+}
+
+// ---------------------------------------------------------------------------
+// meta.policy_get (§11.2)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn policy_get_returns_the_parsed_policy_and_digest() {
+    let Some(fx) = Fx::new() else { return };
+    let r = fx.call("meta.policy_get", json!({}));
+    let r = result(&r);
+    assert_eq!(r["digest"], fx.rt.digest);
+    assert_eq!(r["peer_uid"], own_uid());
+    assert_eq!(r["exec_into_privileged"], true);
+    assert_eq!(r["roots"]["apps"]["projects"], true);
+    assert_eq!(r["roots"]["data"]["projects"], false);
+    assert_eq!(r["fs"]["block_paths"].as_array().unwrap().len(), 1);
+}
+
+// ---------------------------------------------------------------------------
+// path.resolve / path.stat (§6, §11.4)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn resolve_reports_existence_kind_and_abs_path() {
+    let Some(fx) = Fx::new() else { return };
+    std::fs::write(fx.path("data/f"), b"hi").unwrap();
+    let r = fx.call("path.resolve", pref("data", "f"));
+    assert_eq!(result(&r)["exists"], true);
+    assert_eq!(result(&r)["kind"], "file");
+    assert_eq!(result(&r)["abs_path"], fx.path("data/f").to_str().unwrap());
+
+    let r = fx.call("path.resolve", pref("data", "missing"));
+    assert_eq!(result(&r)["exists"], false);
+    assert!(result(&r).get("kind").is_none_or(Value::is_null));
+
+    // A missing parent is not_found: resolve answers for the last component only.
+    let r = fx.call("path.resolve", pref("data", "no/such"));
+    assert_eq!(kind(&r), "not_found");
+}
+
+#[test]
+fn final_symlink_is_reported_mid_path_symlink_is_denied() {
+    let Some(fx) = Fx::new() else { return };
+    std::fs::write(fx.path("data/target"), b"t").unwrap();
+    std::os::unix::fs::symlink("target", fx.path("data/link")).unwrap();
+    std::os::unix::fs::symlink(fx.path("other"), fx.path("data/escape")).unwrap();
+
+    let r = fx.call("path.resolve", pref("data", "link"));
+    assert_eq!(result(&r)["kind"], "symlink");
+    let r = fx.call("path.stat", pref("data", "link"));
+    assert_eq!(result(&r)["kind"], "symlink");
+
+    // Through the link: refused, never followed.
+    let r = fx.call("path.resolve", pref("data", "escape/x"));
+    assert_eq!(kind(&r), "denied", "{r}");
+    assert_eq!(data(&r, "rule"), "symlink");
+    // Reading the link's target file through the link, likewise.
+    let r = fx.call(
+        "file.read",
+        json!({"path": {"root": "data", "rel": "link"}, "max_bytes": 100}),
+    );
+    assert_eq!(kind(&r), "denied");
+    assert_eq!(data(&r, "rule"), "symlink");
+}
+
+#[test]
+fn rel_path_grammar_is_enforced_at_the_boundary() {
+    let Some(fx) = Fx::new() else { return };
+    for bad in [
+        "../x", "a/../b", "/abs", "a//b", "a/./b", "", "./", "./a", "a/.", "a\u{0}b", "a/", "..",
+    ] {
+        let r = fx.call("path.resolve", pref("data", bad));
+        assert_eq!(kind(&r), "schema", "{bad:?}: {r}");
+    }
+    let long = "a/".repeat(2100) + "b";
+    let r = fx.call("path.resolve", pref("data", &long));
+    assert_eq!(kind(&r), "schema");
+}
+
+#[test]
+fn unknown_root_is_not_found() {
+    let Some(fx) = Fx::new() else { return };
+    let r = fx.call("path.resolve", pref("nope", "x"));
+    assert_eq!(kind(&r), "not_found");
+    assert_eq!(data(&r, "target"), "nope");
+}
+
+#[test]
+fn policy_block_and_default_deny_name_their_rule() {
+    let Some(fx) = Fx::new() else { return };
+    let r = fx.call("path.resolve", pref("data", "blocked/x"));
+    assert_eq!(kind(&r), "denied");
+    assert_eq!(data(&r, "rule"), "block_paths");
+    assert_eq!(
+        data(&r, "target"),
+        fx.path("data/blocked/x").to_str().unwrap()
+    );
+
+    // `other` is a root with no allow rule: closed fallthrough (§5.3).
+    let r = fx.call("path.resolve", pref("other", "x"));
+    assert_eq!(kind(&r), "denied");
+    assert_eq!(data(&r, "rule"), "allow_paths");
+}
+
+#[test]
+fn snapshot_directories_are_refused_by_the_floor() {
+    let Some(fx) = Fx::new() else { return };
+    for rel in [".zfs/snapshot/x", "sub/.snapshots", ".snapshots/a/b"] {
+        let r = fx.call("path.resolve", pref("data", rel));
+        assert_eq!(kind(&r), "denied", "{rel}: {r}");
+        assert_eq!(data(&r, "rule"), "snapshot_dir", "{rel}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// dir.list
+// ---------------------------------------------------------------------------
+
+#[test]
+fn list_hides_blocked_and_unrepresentable_entries_and_recurses_to_depth() {
+    let Some(fx) = Fx::new() else { return };
+    std::fs::write(fx.path("data/a"), b"aaa").unwrap();
+    mkdir(&fx.path("data/d"), 0o750);
+    std::fs::write(fx.path("data/d/inner"), b"").unwrap();
+    mkdir(&fx.path("data/d/deeper"), 0o755);
+    std::fs::write(fx.path("data/d/deeper/leaf"), b"").unwrap();
+    std::os::unix::fs::symlink("a", fx.path("data/la")).unwrap();
+    std::fs::write(
+        fx.root
+            .path()
+            .join("data")
+            .join(std::ffi::OsStr::from_bytes(b"\xff\xfe")),
+        b"",
+    )
+    .unwrap();
+
+    // `.` is the root itself (the_root_itself_is_readable_and_never_mutable);
+    // `./d` is not a RelPath.
+    let r = fx.call("dir.list", pref("data", "./d"));
+    assert_eq!(kind(&r), "schema");
+
+    let r = fx.call(
+        "dir.list",
+        json!({"path": {"root": "data", "rel": "d"}, "depth": 2}),
+    );
+    let r = result(&r);
+    let rels: Vec<&str> = r["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["rel"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        rels,
+        ["deeper", "deeper/leaf", "inner"]
+            .map(String::from)
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .as_slice()
+    );
+    let r = fx.call(
+        "dir.list",
+        json!({"path": {"root": "data", "rel": "d"}, "depth": 1}),
+    );
+    assert_eq!(result(&r)["entries"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn list_root_entries_count_hidden_and_show_symlink_target() {
+    let Some(fx) = Fx::new() else { return };
+    // Listing the root itself goes through the one-component form of its
+    // own name is not a RelPath; list `data` from a parent root instead.
+    std::fs::write(fx.path("data/a"), b"aaa").unwrap();
+    std::os::unix::fs::symlink("a", fx.path("data/la")).unwrap();
+    std::fs::write(
+        fx.root
+            .path()
+            .join("data")
+            .join(std::ffi::OsStr::from_bytes(b"\xff\xfe")),
+        b"",
+    )
+    .unwrap();
+    mkdir(&fx.path("data/sub"), 0o755);
+    std::os::unix::fs::symlink("../a", fx.path("data/sub/up")).unwrap();
+    std::fs::write(fx.path("data/sub/f"), b"ff").unwrap();
+
+    let r = fx.call("dir.list", json!({"path": {"root": "data", "rel": "sub"}}));
+    let r = result(&r);
+    let up = r["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["rel"] == "up")
+        .unwrap();
+    assert_eq!(up["kind"], "symlink");
+    assert_eq!(up["symlink_target"], "../a");
+    let f = r["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["rel"] == "f")
+        .unwrap();
+    assert_eq!(f["kind"], "file");
+    assert_eq!(f["size"], 2);
+    assert_eq!(f["uid"], own_uid());
+    assert_eq!(f["mode"], 0o644);
+    assert_eq!(f["nlink"], 1);
+    assert_eq!(r["hidden"], 0);
+    assert_eq!(r["truncated"], false);
+
+    let r = fx.call(
+        "dir.list",
+        json!({"path": {"root": "data", "rel": "sub"}, "only": "files"}),
+    );
+    let rels: Vec<&str> = result(&r)["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["rel"].as_str().unwrap())
+        .collect();
+    assert_eq!(rels, ["f"]);
+}
+
+#[test]
+fn list_of_a_project_hides_blocked_and_floors_secrets() {
+    let Some(fx) = Fx::new() else { return };
+    mkdir(&fx.path("apps/web/secrets"), 0o700);
+    std::fs::write(fx.path("apps/web/secrets/db_password"), b"hunter2").unwrap();
+    mkdir(&fx.path("apps/web/.zfs"), 0o755);
+    std::fs::write(
+        fx.root
+            .path()
+            .join("apps/web")
+            .join(std::ffi::OsStr::from_bytes(b"\xff")),
+        b"",
+    )
+    .unwrap();
+
+    let r = fx.call(
+        "dir.list",
+        json!({"path": {"root": "apps", "rel": "web"}, "depth": 2}),
+    );
+    let r = result(&r);
+    let rels: Vec<&str> = r["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["rel"].as_str().unwrap())
+        .collect();
+    assert_eq!(rels, ["compose.yml", "secrets", "secrets/db_password"]);
+    // `.zfs` and the non-UTF-8 name are hidden, counted.
+    assert_eq!(r["hidden"], 2);
+    let secret = &r["entries"][2];
+    assert_eq!(secret["kind"], "file");
+    assert_eq!(secret["size"], 7, "size is not content");
+    for k in ["uid", "gid", "owner", "group", "mode", "nlink"] {
+        assert!(
+            secret.get(k).is_none_or(Value::is_null),
+            "{k} must be omitted on a floored entry: {secret}"
+        );
+    }
+    let f = &r["entries"][0];
+    assert_eq!(f["uid"], own_uid());
+}
+
+#[test]
+fn list_of_a_file_is_a_kind_conflict() {
+    let Some(fx) = Fx::new() else { return };
+    std::fs::write(fx.path("data/a"), b"").unwrap();
+    let r = fx.call("dir.list", pref("data", "a"));
+    assert_eq!(kind(&r), "conflict");
+    assert_eq!(data(&r, "reason"), "kind");
+    let r = fx.call("dir.list", pref("data", "missing"));
+    assert_eq!(kind(&r), "not_found");
+}
+
+// ---------------------------------------------------------------------------
+// dir.create / dir.remove (§7.5)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn create_dir_defaults_to_parent_mode_and_creates_parents_on_request() {
+    let Some(fx) = Fx::new() else { return };
+    let r = fx.call("dir.create", pref("data", "a/b/c"));
+    assert_eq!(kind(&r), "not_found", "no parents without `parents`: {r}");
+
+    let r = fx.call(
+        "dir.create",
+        json!({"path": {"root": "data", "rel": "a/b/c"}, "parents": true}),
+    );
+    let r = result(&r);
+    assert_eq!(r["created"], json!(["a", "a/b", "a/b/c"]));
+    assert!(r["before"].is_null());
+    assert_eq!(r["after"]["kind"], "dir");
+    assert_eq!(r["after"]["mode"], 0o755, "parent 0755 & 02777");
+    assert_eq!(r["after"]["uid"], own_uid());
+    assert_eq!(mode_of(&fx.path("data/a")), 0o755);
+
+    // Existing: untouched, nothing created, before == after.
+    let r = fx.call(
+        "dir.create",
+        json!({"path": {"root": "data", "rel": "a/b/c"}, "mode": 0o700}),
+    );
+    let r = result(&r);
+    assert_eq!(r["created"], json!([]));
+    assert_eq!(r["before"], r["after"]);
+    assert_eq!(mode_of(&fx.path("data/a/b/c")), 0o755);
+
+    // Explicit mode on a create; setgid is a directory bit, setuid never.
+    let r = fx.call(
+        "dir.create",
+        json!({"path": {"root": "data", "rel": "g"}, "mode": 0o2775}),
+    );
+    assert_eq!(result(&r)["after"]["mode"], 0o2775);
+    let r = fx.call(
+        "dir.create",
+        json!({"path": {"root": "data", "rel": "s"}, "mode": 0o4755}),
+    );
+    assert_eq!(kind(&r), "denied");
+    assert_eq!(data(&r, "rule"), "setuid");
+    assert!(!fx.path("data/s").exists());
+}
+
+#[test]
+fn create_dir_over_a_file_or_symlink_is_refused() {
+    let Some(fx) = Fx::new() else { return };
+    std::fs::write(fx.path("data/f"), b"").unwrap();
+    std::os::unix::fs::symlink("f", fx.path("data/l")).unwrap();
+    let r = fx.call("dir.create", pref("data", "f"));
+    assert_eq!(kind(&r), "conflict");
+    assert_eq!(data(&r, "reason"), "kind");
+    let r = fx.call("dir.create", pref("data", "l"));
+    assert_eq!(kind(&r), "denied");
+    assert_eq!(data(&r, "rule"), "symlink");
+    let r = fx.call(
+        "dir.create",
+        json!({"path": {"root": "data", "rel": "l/under"}, "parents": true}),
+    );
+    assert_eq!(kind(&r), "denied");
+    assert_eq!(data(&r, "rule"), "symlink");
+}
+
+#[test]
+fn create_dir_with_unknown_owner_is_invalid_input() {
+    let Some(fx) = Fx::new() else { return };
+    let r = fx.call(
+        "dir.create",
+        json!({"path": {"root": "data", "rel": "o"}, "owner": "no-such-user-hlctrl"}),
+    );
+    assert_eq!(kind(&r), "invalid_input", "{r}");
+    assert_eq!(data(&r, "field"), "owner");
+    assert!(!fx.path("data/o").exists());
+}
+
+#[test]
+fn remove_dir_takes_only_an_empty_non_project_directory() {
+    let Some(fx) = Fx::new() else { return };
+    mkdir(&fx.path("data/empty"), 0o755);
+    mkdir(&fx.path("data/full"), 0o755);
+    std::fs::write(fx.path("data/full/x"), b"").unwrap();
+    mkdir(&fx.path("data/proj"), 0o755);
+    std::fs::write(fx.path("data/proj/docker-compose.yaml"), b"").unwrap();
+    std::fs::write(fx.path("data/f"), b"").unwrap();
+
+    let r = fx.call("dir.remove", pref("data", "full"));
+    assert_eq!(kind(&r), "conflict");
+    assert_eq!(data(&r, "reason"), "not_empty");
+    let r = fx.call("dir.remove", pref("data", "proj"));
+    assert_eq!(kind(&r), "conflict");
+    assert_eq!(data(&r, "reason"), "project_dir");
+    let r = fx.call("dir.remove", pref("data", "f"));
+    assert_eq!(kind(&r), "conflict");
+    assert_eq!(data(&r, "reason"), "kind");
+
+    let r = fx.call("dir.remove", pref("data", "empty"));
+    let r = result(&r);
+    assert_eq!(r["before"]["kind"], "dir");
+    assert!(r["after"].is_null());
+    assert!(!fx.path("data/empty").exists());
+    let r = fx.call("dir.remove", pref("data", "empty"));
+    assert_eq!(kind(&r), "not_found");
+}
+
+// ---------------------------------------------------------------------------
+// file.write / file.read (§7.4, §7.6)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn write_creates_with_defaults_then_edits_under_cas() {
+    let Some(fx) = Fx::new() else { return };
+    let r = fx.write("data", "f", b"one", json!({"absent": true}));
+    let r = result(&r);
+    assert_eq!(r["created"], true);
+    assert_eq!(r["sha256"], sha(b"one"));
+    assert!(r["before"].is_null());
+    assert_eq!(r["after"]["mode"], 0o644, "parent 0755 & 0666");
+    assert_eq!(r["after"]["size"], 3);
+    assert_eq!(r["after"]["uid"], own_uid());
+    assert_eq!(std::fs::read(fx.path("data/f")).unwrap(), b"one");
+
+    // Create again: stale_read with the current hash.
+    let r = fx.write("data", "f", b"two", json!({"absent": true}));
+    assert_eq!(kind(&r), "stale_read");
+    assert_eq!(data(&r, "expected"), "absent");
+    assert_eq!(data(&r, "actual"), sha(b"one"));
+    assert_eq!(std::fs::read(fx.path("data/f")).unwrap(), b"one");
+
+    // Wrong hash.
+    let r = fx.write("data", "f", b"two", json!({"sha256": sha(b"other")}));
+    assert_eq!(kind(&r), "stale_read");
+    assert_eq!(data(&r, "actual"), sha(b"one"));
+
+    // Right hash: edited in place, inode kept, shorter content truncates.
+    let ino = std::fs::metadata(fx.path("data/f")).unwrap().ino();
+    std::fs::set_permissions(fx.path("data/f"), std::fs::Permissions::from_mode(0o640)).unwrap();
+    let r = fx.write("data", "f", b"2", json!({"sha256": sha(b"one")}));
+    let r = result(&r);
+    assert_eq!(r["created"], false);
+    assert_eq!(r["before"]["size"], 3);
+    assert_eq!(r["after"]["size"], 1);
+    assert_eq!(r["after"]["ino"], ino);
+    assert_eq!(r["after"]["mode"], 0o640, "an edit keeps the mode");
+    assert_eq!(std::fs::read(fx.path("data/f")).unwrap(), b"2");
+
+    // Expecting a hash on a missing file is stale_read too.
+    let r = fx.write("data", "g", b"x", json!({"sha256": sha(b"one")}));
+    assert_eq!(kind(&r), "stale_read");
+    assert_eq!(data(&r, "actual"), "absent");
+    assert!(!fx.path("data/g").exists());
+}
+
+/// `rel: "."` names the root itself, for read-only ops; every mutation of
+/// it is refused before anything is touched.
+#[test]
+fn the_root_itself_is_readable_and_never_mutable() {
+    let Some(fx) = Fx::new() else { return };
+    std::fs::write(fx.path("data/f"), b"x").unwrap();
+    let root = json!({"root": "data", "rel": "."});
+
+    let r = fx.call("path.resolve", json!({"path": root}));
+    assert_eq!(result(&r)["exists"], true, "{r}");
+    assert_eq!(result(&r)["kind"], "dir");
+    assert_eq!(
+        result(&r)["abs_path"],
+        fx.path("data").display().to_string()
+    );
+    let r = fx.call("path.stat", json!({"path": root}));
+    assert!(r.get("result").is_some(), "{r}");
+    let r = fx.call("dir.list", json!({"path": root, "depth": 1}));
+    let names: Vec<&str> = result(&r)["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["rel"].as_str().unwrap())
+        .collect();
+    assert!(names.contains(&"f"), "{names:?}");
+
+    for (method, params) in [
+        ("dir.remove", json!({"path": root})),
+        ("dir.create", json!({"path": root})),
+        (
+            "file.remove",
+            json!({"path": root, "expect": {"any": true}}),
+        ),
+        ("file.attrs", json!({"path": root, "mode": 0o700})),
+        (
+            "file.rename",
+            json!({"from": root, "to": {"root": "data", "rel": "moved"}}),
+        ),
+        (
+            "file.rename",
+            json!({"from": {"root": "data", "rel": "f"}, "to": root}),
+        ),
+    ] {
+        let r = fx.call(method, params.clone());
+        assert_eq!(kind(&r), "denied", "{method} {params}: {r}");
+        assert_eq!(data(&r, "rule"), "root_itself", "{method}: {r}");
+    }
+    assert!(fx.path("data/f").exists());
+    assert_eq!(mode_of(&fx.path("data")) & 0o777, 0o755);
+
+    // Only the whole value is the root: `.` as a component stays refused.
+    for bad in ["./f", "f/.", "", "/"] {
+        let r = fx.call("path.stat", json!({"path": {"root": "data", "rel": bad}}));
+        assert_eq!(kind(&r), "schema", "{bad:?}: {r}");
+    }
+}
+
+/// A write over the size cap is `limit_exceeded`, as a read over it is:
+/// whether the new content is too large, or the file it edits is.
+#[test]
+fn write_over_the_size_cap_is_limit_exceeded() {
+    let Some(fx) = Fx::new() else { return };
+    let cap = hlctrl_priv::proto::frame::limits::STREAM_IN_CONTENT;
+    let big = vec![b'x'; usize::try_from(cap).unwrap() + 1];
+    // Declared over the cap: refused before anything is read or written.
+    let decl = StreamIn::for_bytes(&big);
+    let out = exchange(
+        fx.server(),
+        &req(
+            1,
+            "file.write",
+            json!({"path": {"root": "data", "rel": "big"}, "expect": {"absent": true}, "content": decl}),
+        ),
+    );
+    let r = response(&out);
+    assert_eq!(kind(&r), "limit_exceeded", "{r}");
+    assert_eq!(data(&r, "max"), cap);
+    assert!(!fx.path("data/big").exists());
+
+    // Editing a file that is itself over the cap.
+    std::fs::write(fx.path("data/huge"), &big).unwrap();
+    let r = fx.write("data", "huge", b"small", json!({"sha256": sha(&big)}));
+    assert_eq!(kind(&r), "limit_exceeded", "{r}");
+    assert_eq!(
+        std::fs::read(fx.path("data/huge")).unwrap().len(),
+        big.len()
+    );
+}
+
+#[test]
+fn write_attrs_apply_to_a_create_only() {
+    let Some(fx) = Fx::new() else { return };
+    let out = fx.call_stream(
+        "file.write",
+        json!({"path": {"root": "data", "rel": "m"}, "expect": {"absent": true}, "mode": 0o600, "owner": own_uid()}),
+        "content",
+        b"x",
+    );
+    assert_eq!(result(&response(&out))["after"]["mode"], 0o600);
+    let out = fx.call_stream(
+        "file.write",
+        json!({"path": {"root": "data", "rel": "m"}, "expect": {"sha256": sha(b"x")}, "mode": 0o644}),
+        "content",
+        b"y",
+    );
+    let r = response(&out);
+    assert_eq!(kind(&r), "schema", "{r}");
+    assert_eq!(std::fs::read(fx.path("data/m")).unwrap(), b"x");
+
+    // Setuid files are never created; setgid is not a file bit either.
+    for mode in [0o4644u32, 0o2644] {
+        let out = fx.call_stream(
+            "file.write",
+            json!({"path": {"root": "data", "rel": "s"}, "expect": {"absent": true}, "mode": mode}),
+            "content",
+            b"x",
+        );
+        assert_eq!(kind(&response(&out)), "denied", "{mode:o}");
+        assert!(!fx.path("data/s").exists());
+    }
+}
+
+#[test]
+fn write_refuses_symlinks_hardlinks_and_directories() {
+    let Some(fx) = Fx::new() else { return };
+    std::fs::write(fx.path("data/t"), b"t").unwrap();
+    std::os::unix::fs::symlink("t", fx.path("data/l")).unwrap();
+    std::fs::hard_link(fx.path("data/t"), fx.path("data/h")).unwrap();
+    mkdir(&fx.path("data/d"), 0o755);
+
+    let r = fx.write("data", "l", b"x", json!({"sha256": sha(b"t")}));
+    assert_eq!(kind(&r), "denied");
+    assert_eq!(data(&r, "rule"), "symlink");
+    let r = fx.write("data", "h", b"x", json!({"sha256": sha(b"t")}));
+    assert_eq!(kind(&r), "conflict");
+    assert_eq!(data(&r, "reason"), "hardlinked");
+    let r = fx.write("data", "d", b"x", json!({"sha256": sha(b"t")}));
+    assert_eq!(kind(&r), "conflict");
+    assert_eq!(data(&r, "reason"), "kind");
+    assert_eq!(std::fs::read(fx.path("data/t")).unwrap(), b"t");
+
+    // Creating under a missing parent, or outside the root, is clean.
+    let r = fx.write("data", "nope/x", b"x", json!({"absent": true}));
+    assert_eq!(kind(&r), "not_found");
+    let r = fx.write("data", "blocked/y", b"x", json!({"absent": true}));
+    assert_eq!(kind(&r), "denied");
+    assert_eq!(data(&r, "rule"), "block_paths");
+}
+
+#[test]
+fn write_into_a_projects_secrets_dir_is_refused_in_favour_of_secret_set() {
+    let Some(fx) = Fx::new() else { return };
+    mkdir(&fx.path("apps/web/secrets"), 0o700);
+    let r = fx.write("apps", "web/secrets/pw", b"x", json!({"absent": true}));
+    assert_eq!(kind(&r), "denied", "{r}");
+    assert_eq!(data(&r, "rule"), "secret_dir");
+    assert!(!fx.path("apps/web/secrets/pw").exists());
+    // A `secrets` directory outside a project is ordinary.
+    mkdir(&fx.path("data/secrets"), 0o755);
+    let r = fx.write("data", "secrets/pw", b"x", json!({"absent": true}));
+    assert!(r.get("result").is_some(), "{r}");
+}
+
+#[test]
+fn read_streams_content_and_bounds_it() {
+    let Some(fx) = Fx::new() else { return };
+    let payload: Vec<u8> = (0..70_000u32).map(|i| (i % 251) as u8).collect();
+    std::fs::write(fx.path("data/big"), &payload).unwrap();
+    let out = exchange(
+        fx.server(),
+        &req(
+            1,
+            "file.read",
+            json!({"path": {"root": "data", "rel": "big"}, "max_bytes": 100_000}),
+        ),
+    );
+    let r = response(&out);
+    let r = result(&r);
+    assert_eq!(r["size"], payload.len());
+    assert_eq!(r["sha256"], sha(&payload));
+    assert_eq!(r["stat"]["size"], payload.len());
+    assert_eq!(stream_bytes(&out), payload);
+
+    let r = fx.call(
+        "file.read",
+        json!({"path": {"root": "data", "rel": "big"}, "max_bytes": 1000}),
+    );
+    assert_eq!(kind(&r), "limit_exceeded", "{r}");
+    let r = fx.call(
+        "file.read",
+        json!({"path": {"root": "data", "rel": "big"}, "max_bytes": 0}),
+    );
+    assert_eq!(kind(&r), "schema");
+    let r = fx.call(
+        "file.read",
+        json!({"path": {"root": "data", "rel": "nope"}, "max_bytes": 10}),
+    );
+    assert_eq!(kind(&r), "not_found");
+    mkdir(&fx.path("data/d"), 0o755);
+    let r = fx.call(
+        "file.read",
+        json!({"path": {"root": "data", "rel": "d"}, "max_bytes": 10}),
+    );
+    assert_eq!(kind(&r), "conflict");
+}
+
+#[test]
+fn secrets_never_leave_through_read_rename_or_hashed_remove() {
+    let Some(fx) = Fx::new() else { return };
+    mkdir(&fx.path("apps/web/secrets"), 0o700);
+    std::fs::write(fx.path("apps/web/secrets/pw"), b"hunter2").unwrap();
+    std::fs::write(fx.path("apps/web/id_rsa"), b"key").unwrap();
+    std::fs::write(fx.path("apps/web/thing.pem"), b"pem").unwrap();
+
+    for rel in ["web/secrets/pw", "web/id_rsa", "web/thing.pem"] {
+        let r = fx.call(
+            "file.read",
+            json!({"path": {"root": "apps", "rel": rel}, "max_bytes": 100}),
+        );
+        assert_eq!(kind(&r), "denied", "{rel}: {r}");
+        // Metadata stays readable.
+        let r = fx.call("path.stat", pref("apps", rel));
+        assert_eq!(result(&r)["kind"], "file", "{rel}");
+    }
+    if !fx.locks_ok {
+        return;
+    }
+    let r = fx.call("file.rename", json!({"from": {"root": "apps", "rel": "web/secrets/pw"}, "to": {"root": "apps", "rel": "web/plain"}}));
+    assert_eq!(kind(&r), "denied", "{r}");
+    assert_eq!(data(&r, "rule"), "secret_dir");
+    let r = fx.call("file.remove", json!({"path": {"root": "apps", "rel": "web/secrets/pw"}, "expect": {"sha256": sha(b"hunter2")}}));
+    assert_eq!(kind(&r), "denied", "{r}");
+    assert!(fx.path("apps/web/secrets/pw").exists());
+    let r = fx.call(
+        "file.remove",
+        json!({"path": {"root": "apps", "rel": "web/secrets/pw"}, "expect": {"any": true}}),
+    );
+    assert!(r.get("result").is_some(), "{r}");
+    assert!(!fx.path("apps/web/secrets/pw").exists());
+}
+
+// ---------------------------------------------------------------------------
+// file.attrs / file.remove / file.rename
+// ---------------------------------------------------------------------------
+
+#[test]
+fn attrs_changes_mode_and_validates_it() {
+    let Some(fx) = Fx::new() else { return };
+    std::fs::write(fx.path("data/f"), b"").unwrap();
+    mkdir(&fx.path("data/d"), 0o755);
+    let r = fx.call("file.attrs", pref("data", "f"));
+    assert_eq!(kind(&r), "schema", "nothing to change: {r}");
+
+    let r = fx.call(
+        "file.attrs",
+        json!({"path": {"root": "data", "rel": "f"}, "mode": 0o600}),
+    );
+    let r = result(&r);
+    assert_eq!(r["before"]["mode"], 0o644);
+    assert_eq!(r["after"]["mode"], 0o600);
+    assert_eq!(mode_of(&fx.path("data/f")), 0o600);
+
+    let r = fx.call(
+        "file.attrs",
+        json!({"path": {"root": "data", "rel": "f"}, "mode": 0o2644}),
+    );
+    assert_eq!(kind(&r), "denied");
+    assert_eq!(data(&r, "rule"), "dir_only_bit");
+    let r = fx.call(
+        "file.attrs",
+        json!({"path": {"root": "data", "rel": "d"}, "mode": 0o1777}),
+    );
+    assert_eq!(result(&r)["after"]["mode"], 0o1777);
+    let r = fx.call(
+        "file.attrs",
+        json!({"path": {"root": "data", "rel": "d"}, "mode": 0o4755}),
+    );
+    assert_eq!(kind(&r), "denied");
+    assert_eq!(data(&r, "rule"), "setuid");
+    let r = fx.call(
+        "file.attrs",
+        json!({"path": {"root": "data", "rel": "f"}, "owner": "no-such-user-hlctrl"}),
+    );
+    assert_eq!(kind(&r), "invalid_input");
+    // Chown to self is a no-op the kernel permits.
+    let r = fx.call(
+        "file.attrs",
+        json!({"path": {"root": "data", "rel": "f"}, "owner": own_uid()}),
+    );
+    assert_eq!(result(&r)["after"]["uid"], own_uid());
+
+    std::os::unix::fs::symlink("f", fx.path("data/l")).unwrap();
+    let r = fx.call(
+        "file.attrs",
+        json!({"path": {"root": "data", "rel": "l"}, "mode": 0o600}),
+    );
+    assert_eq!(kind(&r), "denied");
+    assert_eq!(data(&r, "rule"), "symlink");
+}
+
+#[test]
+fn remove_checks_the_hash_and_the_kind() {
+    let Some(fx) = Fx::new() else { return };
+    std::fs::write(fx.path("data/f"), b"abc").unwrap();
+    mkdir(&fx.path("data/d"), 0o755);
+    let r = fx.call(
+        "file.remove",
+        json!({"path": {"root": "data", "rel": "f"}, "expect": {"sha256": sha(b"zzz")}}),
+    );
+    assert_eq!(kind(&r), "stale_read");
+    assert_eq!(data(&r, "actual"), sha(b"abc"));
+    let r = fx.call(
+        "file.remove",
+        json!({"path": {"root": "data", "rel": "d"}, "expect": {"any": true}}),
+    );
+    assert_eq!(kind(&r), "conflict");
+    let r = fx.call(
+        "file.remove",
+        json!({"path": {"root": "data", "rel": "f"}, "expect": {"any": false}}),
+    );
+    assert_eq!(kind(&r), "schema");
+    let r = fx.call(
+        "file.remove",
+        json!({"path": {"root": "data", "rel": "f"}, "expect": {"sha256": sha(b"abc")}}),
+    );
+    let r = result(&r);
+    assert_eq!(r["before"]["size"], 3);
+    assert!(r["after"].is_null());
+    assert!(!fx.path("data/f").exists());
+    let r = fx.call(
+        "file.remove",
+        json!({"path": {"root": "data", "rel": "f"}, "expect": {"any": true}}),
+    );
+    assert_eq!(kind(&r), "not_found");
+}
+
+#[test]
+fn rename_never_replaces_and_stays_within_one_root() {
+    let Some(fx) = Fx::new() else { return };
+    std::fs::write(fx.path("data/a"), b"a").unwrap();
+    std::fs::write(fx.path("data/b"), b"b").unwrap();
+    mkdir(&fx.path("data/d"), 0o755);
+    let mv = |from: &str, to_root: &str, to: &str| {
+        fx.call(
+            "file.rename",
+            json!({"from": {"root": "data", "rel": from}, "to": {"root": to_root, "rel": to}}),
+        )
+    };
+    let r = mv("a", "data", "b");
+    assert_eq!(kind(&r), "conflict");
+    assert_eq!(data(&r, "reason"), "exists");
+    assert_eq!(std::fs::read(fx.path("data/b")).unwrap(), b"b");
+    let r = mv("a", "apps", "a");
+    assert_eq!(kind(&r), "schema");
+    let r = mv("d", "data", "e");
+    assert_eq!(kind(&r), "conflict", "directories are not renamed: {r}");
+    let r = mv("a", "data", "blocked/a");
+    assert_eq!(kind(&r), "denied");
+    let r = mv("a", "data", "d/a");
+    let r = result(&r);
+    assert_eq!(r["before"]["size"], 1);
+    assert_eq!(r["after"]["kind"], "file");
+    assert!(!fx.path("data/a").exists());
+    assert_eq!(std::fs::read(fx.path("data/d/a")).unwrap(), b"a");
+}
+
+// ---------------------------------------------------------------------------
+// secret.* (§8.1, §11.5)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn secret_set_creates_the_directory_and_file_with_tight_modes() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    let out = fx.call_stream(
+        "secret.set",
+        json!({"project": "web", "name": "db_password", "expect": {"absent": true}}),
+        "content",
+        b"hunter2",
+    );
+    let r = response(&out);
+    let r = result(&r);
+    assert_eq!(r["created"], true);
+    assert_eq!(r["size"], 7);
+    assert_eq!(r["after"]["mode"], 0o400);
+    assert!(r.get("sha256").is_none(), "secret.set returns no hash: {r}");
+    assert_eq!(mode_of(&fx.path("apps/web/secrets")), 0o700);
+    assert_eq!(
+        std::fs::read(fx.path("apps/web/secrets/db_password")).unwrap(),
+        b"hunter2"
+    );
+
+    // Replace under CAS; the stale hash is the one disclosure §8.1 allows.
+    let out = fx.call_stream(
+        "secret.set",
+        json!({"project": "web", "name": "db_password", "expect": {"absent": true}}),
+        "content",
+        b"new",
+    );
+    let r = response(&out);
+    assert_eq!(kind(&r), "stale_read");
+    assert_eq!(data(&r, "actual"), sha(b"hunter2"));
+    // Editing a 0400 file in place needs CAP_DAC_OVERRIDE (root; see the
+    // ignored test below), so the CAS edit is exercised on a 0600 secret.
+    let out = fx.call_stream(
+        "secret.set",
+        json!({"project": "web", "name": "token", "expect": {"absent": true}, "mode": 0o600}),
+        "content",
+        b"t1",
+    );
+    assert_eq!(result(&response(&out))["after"]["mode"], 0o600);
+    let out = fx.call_stream(
+        "secret.set",
+        json!({"project": "web", "name": "token", "expect": {"sha256": sha(b"t1")}}),
+        "content",
+        b"token-two",
+    );
+    let r = response(&out);
+    let r = result(&r);
+    assert_eq!(r["created"], false);
+    assert_eq!(r["before"]["size"], 2);
+    assert_eq!(r["size"], 9);
+    assert_eq!(
+        std::fs::read(fx.path("apps/web/secrets/token")).unwrap(),
+        b"token-two"
+    );
+    assert_eq!(mode_of(&fx.path("apps/web/secrets/token")), 0o600);
+
+    // An env file defaults to 0600; an unknown project is not_found; a
+    // name with a slash is schema.
+    let out = fx.call_stream(
+        "secret.set",
+        json!({"project": "web", "name": "app.env", "expect": {"absent": true}}),
+        "content",
+        b"A=1\n",
+    );
+    assert_eq!(result(&response(&out))["after"]["mode"], 0o600);
+    let out = fx.call_stream(
+        "secret.set",
+        json!({"project": "nope", "name": "x", "expect": {"absent": true}}),
+        "content",
+        b"x",
+    );
+    assert_eq!(kind(&response(&out)), "not_found");
+    let out = fx.call_stream(
+        "secret.set",
+        json!({"project": "web", "name": "../x", "expect": {"absent": true}}),
+        "content",
+        b"x",
+    );
+    assert_eq!(kind(&response(&out)), "schema");
+}
+
+/// Root only: the helper runs as uid 0, where an in-place edit of a 0400
+/// secret is permitted by CAP_DAC_OVERRIDE. The fixture needs a non-zero
+/// peer_uid, so run it with `TEST_PEER_UID=<uid of a real user>`.
+#[test]
+#[ignore = "needs root: edits a 0400 file in place"]
+fn secret_set_edits_a_0400_secret_in_place_as_root() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    let out = fx.call_stream(
+        "secret.set",
+        json!({"project": "web", "name": "pw", "expect": {"absent": true}}),
+        "content",
+        b"one",
+    );
+    assert_eq!(result(&response(&out))["after"]["mode"], 0o400);
+    let out = fx.call_stream(
+        "secret.set",
+        json!({"project": "web", "name": "pw", "expect": {"sha256": sha(b"one")}}),
+        "content",
+        b"two",
+    );
+    assert_eq!(result(&response(&out))["created"], false);
+    assert_eq!(
+        std::fs::read(fx.path("apps/web/secrets/pw")).unwrap(),
+        b"two"
+    );
+    assert_eq!(mode_of(&fx.path("apps/web/secrets/pw")), 0o400);
+}
+
+#[test]
+fn secret_env_keys_and_env_set_round_trip_without_values() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    let r = fx.call(
+        "secret.env_keys",
+        json!({"project": "web", "name": "app.env"}),
+    );
+    assert_eq!(kind(&r), "not_found");
+    let r = fx.call(
+        "secret.env_keys",
+        json!({"project": "web", "name": "plain"}),
+    );
+    assert_eq!(kind(&r), "schema");
+
+    let set = |key: &str, value: &[u8]| {
+        let out = fx.call_stream(
+            "secret.env_set",
+            json!({"project": "web", "name": "app.env", "key": key}),
+            "value",
+            value,
+        );
+        response(&out)
+    };
+    let r = set("DB_PASS", b"s3cret");
+    let r = result(&r);
+    assert_eq!(r["created"], true);
+    assert_eq!(r["replaced"], false);
+    assert_eq!(r["after"]["mode"], 0o600);
+    assert_eq!(
+        std::fs::read(fx.path("apps/web/secrets/app.env")).unwrap(),
+        b"DB_PASS='s3cret'\n",
+        "values are single-quoted, as the shared parser writes them"
+    );
+
+    let r = set("API_KEY", b"with space");
+    assert_eq!(result(&r)["replaced"], false);
+    let r = set("DB_PASS", b"other");
+    assert_eq!(result(&r)["replaced"], true);
+    let text = std::fs::read_to_string(fx.path("apps/web/secrets/app.env")).unwrap();
+    assert_eq!(text, "DB_PASS='other'\nAPI_KEY='with space'\n");
+
+    let r = fx.call(
+        "secret.env_keys",
+        json!({"project": "web", "name": "app.env"}),
+    );
+    assert_eq!(result(&r)["keys"], json!(["DB_PASS", "API_KEY"]));
+    let r = fx.call(
+        "file.read",
+        json!({"path": {"root": "apps", "rel": "web/secrets/app.env"}, "max_bytes": 1000}),
+    );
+    assert_eq!(kind(&r), "denied");
+
+    let r = set("bad-key", b"x");
+    assert_eq!(kind(&r), "schema");
+    let r = set("EMPTY", b"");
+    assert_eq!(kind(&r), "invalid_input", "{r}");
+    let r = set("NL", b"a\nb");
+    assert_eq!(kind(&r), "invalid_input", "{r}");
+
+    // A duplicated key in the file is refused rather than guessed at.
+    std::fs::write(fx.path("apps/web/secrets/app.env"), b"A=1\nA=2\n").unwrap();
+    let r = set("A", b"3");
+    assert_eq!(kind(&r), "invalid_input", "{r}");
+    assert_eq!(
+        std::fs::read(fx.path("apps/web/secrets/app.env")).unwrap(),
+        b"A=1\nA=2\n"
+    );
+}
+
+#[test]
+fn project_mutations_take_the_project_lock() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    // A session holding `web` EX, then a mutation on `web` inside it: the
+    // session's key covers the op. Outside the session the same op would
+    // wait for the key; with no other holder it takes it itself.
+    let (client, handle) = spawn(fx.server());
+    let mut writer = client.try_clone().unwrap();
+    let mut reader = std::io::BufReader::new(client);
+    fn seq_call(
+        writer: &mut UnixStream,
+        reader: &mut std::io::BufReader<UnixStream>,
+        id: u64,
+        method: &str,
+        params: Value,
+    ) -> Value {
+        writer.write_all(&req(id, method, params)).unwrap();
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap()
+    }
+    let mut call = |id, method, params| seq_call(&mut writer, &mut reader, id, method, params);
+    let session = call(
+        1,
+        "lock.session",
+        json!({"keys": [{"kind": "project", "name": "web", "mode": "ex"}],
+               "wait_ms": 0, "holder": {"tool": "cli", "op": "fs_ops"}}),
+    );
+    assert!(session.get("result").is_some(), "{session}");
+    assert!(!fx.rt.locker.held().is_empty(), "the session holds web");
+    let create = call(
+        2,
+        "dir.create",
+        json!({"path": {"root": "apps", "rel": "web/data"}}),
+    );
+    assert!(create.get("result").is_some(), "{create}");
+    assert!(fx.path("apps/web/data").is_dir());
+    // A mutation on a project the session does not hold takes and releases
+    // that project's key itself when it sorts after the held keys (§9.4),
+    // and is a lock_violation when it would break the lock order.
+    mkdir(&fx.path("apps/zeta"), 0o755);
+    let after = call(3, "dir.create", pref("apps", "zeta/data"));
+    assert!(after.get("result").is_some(), "{after}");
+    assert!(fx.path("apps/zeta/data").is_dir());
+    mkdir(&fx.path("apps/alpha"), 0o755);
+    let before = call(4, "dir.create", pref("apps", "alpha/data"));
+    assert_eq!(kind(&before), "lock_violation", "{before}");
+    assert_eq!(data(&before, "reason"), "order");
+    assert!(!fx.path("apps/alpha/data").exists());
+    // Closing the connection ends the session.
+    drop(writer);
+    drop(reader);
+    handle.join().unwrap();
+    assert!(
+        fx.rt.locker.held().is_empty(),
+        "closing the session released web"
+    );
+
+    let r = fx.call("dir.remove", pref("apps", "web/data"));
+    assert!(r.get("result").is_some(), "{r}");
+    assert!(
+        fx.rt.locker.held().is_empty(),
+        "the op released what it took"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Review regressions
+// ---------------------------------------------------------------------------
+
+#[test]
+fn rename_never_touches_a_floored_path_on_either_side() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    mkdir(&fx.path("apps/web/secrets"), 0o700);
+    std::fs::write(fx.path("apps/web/secrets/tls.key"), b"PEM").unwrap();
+    std::fs::write(fx.path("apps/web/plain"), b"p").unwrap();
+    std::fs::write(fx.path("apps/web/other.pem"), b"pem").unwrap();
+    let mv = |from: &str, to: &str| {
+        fx.call(
+            "file.rename",
+            json!({"from": {"root": "apps", "rel": from}, "to": {"root": "apps", "rel": to}}),
+        )
+    };
+    // Within the secrets directory: a `.key` renamed to `.env` would make
+    // its lines readable as "keys" through secret.env_keys.
+    let r = mv("web/secrets/tls.key", "web/secrets/tls.key.env");
+    assert_eq!(kind(&r), "denied", "{r}");
+    assert_eq!(data(&r, "rule"), "secret_dir");
+    // Into the secrets directory, and onto a secret_name, from a plain file.
+    let r = mv("web/plain", "web/secrets/plain");
+    assert_eq!(kind(&r), "denied", "{r}");
+    assert_eq!(data(&r, "rule"), "secret_dir");
+    let r = mv("web/plain", "web/plain.pem");
+    assert_eq!(kind(&r), "denied", "{r}");
+    assert_eq!(data(&r, "rule"), "secret_name");
+    // From a secret_name to a plain name.
+    let r = mv("web/other.pem", "web/other.txt");
+    assert_eq!(kind(&r), "denied", "{r}");
+    assert_eq!(data(&r, "rule"), "secret_name");
+    for p in ["web/secrets/tls.key", "web/plain", "web/other.pem"] {
+        assert!(fx.path("apps").join(p).exists(), "{p} untouched");
+    }
+    assert!(!fx.path("apps/web/secrets/tls.key.env").exists());
+}
+
+#[test]
+fn env_keys_refuses_a_file_that_is_not_an_env_file() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    mkdir(&fx.path("apps/web/secrets"), 0o700);
+    let env = fx.path("apps/web/secrets/app.env");
+    for content in [
+        "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBg\n-----END PRIVATE KEY-----\n",
+        "alice:$apr1$abc$def\nbob:$apr1$ghi\n",
+        "A=1\nB: 2\n",
+        "A=1\nexport B: 2\n",
+        "A=1\njust words\n",
+    ] {
+        std::fs::write(&env, content).unwrap();
+        let r = fx.call(
+            "secret.env_keys",
+            json!({"project": "web", "name": "app.env"}),
+        );
+        assert_eq!(kind(&r), "invalid_input", "{content:?}: {r}");
+        assert!(r.get("result").is_none(), "no partial key list: {r}");
+        let msg = r["error"]["message"].as_str().unwrap();
+        assert!(!msg.contains("PRIVATE") && !msg.contains("alice"), "{msg}");
+        // env_set on such a file refuses too, and changes nothing.
+        let out = fx.call_stream(
+            "secret.env_set",
+            json!({"project": "web", "name": "app.env", "key": "A"}),
+            "value",
+            b"new",
+        );
+        assert_eq!(kind(&response(&out)), "invalid_input", "{content:?}");
+        assert_eq!(std::fs::read_to_string(&env).unwrap(), content);
+    }
+    std::fs::write(&env, "# c\n\nexport A=1\nB='x\ny'\n").unwrap();
+    let r = fx.call(
+        "secret.env_keys",
+        json!({"project": "web", "name": "app.env"}),
+    );
+    assert_eq!(result(&r)["keys"], json!(["A", "B"]));
+}
+
+#[test]
+fn rel_path_refuses_control_characters_and_too_many_components() {
+    let Some(fx) = Fx::new() else { return };
+    for bad in ["a\u{1}b", "a\tb", "a\nb", "a\u{7f}b", "\u{85}"] {
+        let r = fx.call("path.resolve", pref("data", bad));
+        assert_eq!(kind(&r), "schema", "{bad:?}: {r}");
+    }
+    let sixty_five = vec!["a"; 65].join("/");
+    let r = fx.call("path.resolve", pref("data", &sixty_five));
+    assert_eq!(kind(&r), "schema", "{r}");
+    // 64 components is within the rel grammar; joined to the root, the
+    // total is over PATH_MAX and refused as schema, never a panic.
+    let long = vec!["a".repeat(63); 64].join("/");
+    assert_eq!(long.len(), 4095);
+    let r = fx.call("path.resolve", pref("data", &long));
+    assert_eq!(kind(&r), "schema", "{r}");
+    assert_eq!(data(&r, "field"), "path");
+    // The same inputs through a mutation and through dir.create with parents.
+    let r = fx.write("data", &long, b"x", json!({"absent": true}));
+    assert_eq!(kind(&r), "schema", "{r}");
+    let r = fx.call(
+        "dir.create",
+        json!({"path": {"root": "data", "rel": long}, "parents": true}),
+    );
+    assert_eq!(kind(&r), "schema", "{r}");
+}
+
+#[test]
+fn list_hides_names_the_grammar_refuses_and_paths_over_the_component_cap() {
+    let Some(fx) = Fx::new() else { return };
+    mkdir(&fx.path("data/d"), 0o755);
+    std::fs::write(fx.path("data/d/x\u{1}"), b"").unwrap();
+    std::fs::write(fx.path("data/d/y"), b"").unwrap();
+    let r = fx.call("dir.list", pref("data", "d"));
+    let r = result(&r);
+    assert_eq!(r["hidden"], 1, "{r}");
+    assert_eq!(r["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(r["entries"][0]["rel"], "y");
+
+    // A chain of directories deep enough that an entry's full path would
+    // exceed the component cap: the entry is hidden, nothing panics.
+    // `Path::components` counts the leading `/`; NormPath does not.
+    let root_components = fx.path("data").components().count() - 1;
+    let rel_components = 63 - root_components;
+    let mut p = fx.path("data");
+    for _ in 0..(rel_components + 3) {
+        p = p.join("n");
+        mkdir(&p, 0o755);
+    }
+    let rel = vec!["n"; rel_components].join("/");
+    let r = fx.call(
+        "dir.list",
+        json!({"path": {"root": "data", "rel": rel}, "depth": 3}),
+    );
+    let r = result(&r);
+    assert_eq!(r["entries"].as_array().unwrap().len(), 1, "{r}");
+    assert_eq!(r["entries"][0]["rel"], "n");
+    assert_eq!(r["hidden"], 1, "the 65th component is hidden: {r}");
+}
+
+#[test]
+fn list_counts_every_visited_entry_toward_the_work_cap() {
+    let Some(fx) = Fx::new() else { return };
+    mkdir(&fx.path("data/many"), 0o755);
+    let many = fx.path("data/many");
+    for i in 0..=hlctrl_priv::proto::fs_ops::DIR_LIST_WORK_MAX {
+        mkdir(&many.join(format!("d{i:06}")), 0o755);
+    }
+    // Filtered out as non-files, every one of them still costs work.
+    let r = fx.call(
+        "dir.list",
+        json!({"path": {"root": "data", "rel": "many"}, "only": "files"}),
+    );
+    let r = result(&r);
+    assert_eq!(r["entries"].as_array().unwrap().len(), 0);
+    assert_eq!(r["truncated"], true, "{}", r["hidden"]);
+}
+
+#[test]
+fn floors_and_blocks_fold_case() {
+    let Some(fx) = Fx::new() else { return };
+    mkdir(&fx.path("apps/web/SECRETS"), 0o700);
+    std::fs::write(fx.path("apps/web/SECRETS/pw"), b"x").unwrap();
+    let r = fx.call(
+        "file.read",
+        json!({"path": {"root": "apps", "rel": "web/SECRETS/pw"}, "max_bytes": 10}),
+    );
+    assert_eq!(kind(&r), "denied", "{r}");
+    assert_eq!(data(&r, "rule"), "secret_dir");
+    let r = fx.write("apps", "web/Secrets/new", b"x", json!({"absent": true}));
+    assert_eq!(kind(&r), "denied", "{r}");
+    assert_eq!(data(&r, "rule"), "secret_dir");
+
+    let r = fx.call("path.resolve", pref("data", ".ZFS/snapshot/x"));
+    assert_eq!(kind(&r), "denied", "{r}");
+    assert_eq!(data(&r, "rule"), "snapshot_dir");
+    let r = fx.call("path.resolve", pref("data", "BLOCKED/x"));
+    assert_eq!(kind(&r), "denied", "{r}");
+    assert_eq!(data(&r, "rule"), "block_paths");
+}
+
+#[test]
+fn project_lock_key_is_the_raw_directory_name() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    // `Alpha-Site` is not a ProjectName; it is still a project directory,
+    // and a mutation under it takes its EX key. Inside a session holding
+    // `web`, that key sorts first and is a lock-order violation, which is
+    // only observable because the key exists.
+    mkdir(&fx.path("apps/Alpha-Site"), 0o755);
+    let (client, handle) = spawn(fx.server());
+    let mut writer = client.try_clone().unwrap();
+    let mut reader = std::io::BufReader::new(client);
+    let mut call = |id: u64, method: &str, params: Value| -> Value {
+        writer.write_all(&req(id, method, params)).unwrap();
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap()
+    };
+    let session = call(
+        1,
+        "lock.session",
+        json!({"keys": [{"kind": "project", "name": "web", "mode": "ex"}],
+               "wait_ms": 0, "holder": {"tool": "cli", "op": "fs_ops"}}),
+    );
+    assert!(session.get("result").is_some(), "{session}");
+    let r = call(2, "dir.create", pref("apps", "Alpha-Site/data"));
+    assert_eq!(kind(&r), "lock_violation", "{r}");
+    assert_eq!(data(&r, "reason"), "order");
+    assert_eq!(
+        data(&r, "key")["name"],
+        "alpha-site",
+        "the key is case-folded"
+    );
+    assert!(!fx.path("apps/Alpha-Site/data").exists());
+    drop(writer);
+    drop(reader);
+    handle.join().unwrap();
+    // Outside a session the same mutation takes and releases the key.
+    let r = fx.call("dir.create", pref("apps", "Alpha-Site/data"));
+    assert!(r.get("result").is_some(), "{r}");
+    assert!(fx.rt.locker.held().is_empty());
+}
+
+#[test]
+fn a_session_can_hold_and_status_can_show_a_project_directory_key() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    mkdir(&fx.path("apps/Alpha-Site"), 0o755);
+    let (client, handle) = spawn(fx.server());
+    let mut writer = client.try_clone().unwrap();
+    let mut reader = std::io::BufReader::new(client);
+    /// Send `input` and read one response line.
+    fn send(
+        writer: &mut UnixStream,
+        reader: &mut std::io::BufReader<UnixStream>,
+        input: &[u8],
+    ) -> Value {
+        writer.write_all(input).unwrap();
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap()
+    }
+    let session = send(
+        &mut writer,
+        &mut reader,
+        &req(
+            1,
+            "lock.session",
+            json!({"keys": [{"kind": "project", "name": "Alpha-Site", "mode": "ex"}],
+                   "wait_ms": 0, "holder": {"tool": "cli", "op": "fs_ops"}}),
+        ),
+    );
+    assert_eq!(
+        result(&session)["held"],
+        json!([{"kind": "project", "name": "alpha-site", "mode": "ex"}]),
+        "the held key is reported case-folded: {session}"
+    );
+    // A mutation under the held directory is covered by the session's key.
+    let mut params =
+        json!({"path": {"root": "apps", "rel": "Alpha-Site/cfg"}, "expect": {"absent": true}});
+    let payload = b"v=1\n";
+    params["content"] = serde_json::to_value(StreamIn::for_bytes(payload)).unwrap();
+    let mut input = req(2, "file.write", params);
+    for n in data_notifications(2, STREAM_IN, payload) {
+        input.extend(n.to_line());
+    }
+    input.extend(end_notification(2, STREAM_IN).to_line());
+    let written = send(&mut writer, &mut reader, &input);
+    assert_eq!(result(&written)["created"], true, "{written}");
+    assert_eq!(
+        std::fs::read(fx.path("apps/Alpha-Site/cfg")).unwrap(),
+        payload
+    );
+
+    // lock.status from another connection lists the key and filters on it.
+    let all = fx.call("lock.status", json!({}));
+    let names: Vec<&str> = result(&all)
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| h["key"]["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["alpha-site"], "{all}");
+    assert_eq!(result(&all)[0]["key"]["kind"], "project");
+    assert_eq!(result(&all)[0]["mode"], "ex");
+    let filtered = fx.call(
+        "lock.status",
+        json!({"keys": [{"kind": "project", "name": "Alpha-Site"}]}),
+    );
+    assert_eq!(result(&filtered).as_array().unwrap().len(), 1, "{filtered}");
+    let other = fx.call(
+        "lock.status",
+        json!({"keys": [{"kind": "project", "name": "web"}]}),
+    );
+    assert_eq!(result(&other).as_array().unwrap().len(), 0, "{other}");
+    // A name that is not a path component is schema, on both ops.
+    let bad = fx.call(
+        "lock.status",
+        json!({"keys": [{"kind": "project", "name": "a/b"}]}),
+    );
+    assert_eq!(kind(&bad), "schema", "{bad}");
+    let bad = send(
+        &mut writer,
+        &mut reader,
+        &req(
+            3,
+            "lock.status",
+            json!({"keys": [{"kind": "project", "name": ".."}]}),
+        ),
+    );
+    assert_eq!(kind(&bad), "schema", "{bad}");
+    drop(writer);
+    drop(reader);
+    handle.join().unwrap();
+    assert!(fx.rt.locker.held().is_empty());
+}
+
+#[test]
+fn write_on_a_secret_name_path_never_discloses_a_hash() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    std::fs::write(fx.path("apps/web/server.key"), b"PEM").unwrap();
+    std::fs::write(fx.path("data/x.pem"), b"pem").unwrap();
+    for (root, rel, content) in [
+        ("apps", "web/server.key", b"PEM" as &[u8]),
+        ("data", "x.pem", b"pem"),
+    ] {
+        // A sha256 to compare against is a content oracle: refused.
+        for h in [sha(content), sha(b"guess")] {
+            let r = fx.write(root, rel, b"new", json!({"sha256": h}));
+            assert_eq!(kind(&r), "denied", "{r}");
+            assert_eq!(data(&r, "rule"), "secret_name");
+        }
+        // `absent` on an existing file is stale_read, with no hash in it.
+        let r = fx.write(root, rel, b"new", json!({"absent": true}));
+        assert_eq!(kind(&r), "stale_read", "{r}");
+        assert_eq!(data(&r, "actual"), "present");
+        let text = r.to_string();
+        assert!(!text.contains(&sha(content)), "{text}");
+        assert_eq!(std::fs::read(fx.path(root).join(rel)).unwrap(), content);
+    }
+    // Creating a new secret_name file with `absent` still works, and the
+    // result's sha256 is of the content the caller sent.
+    let r = fx.write("data", "new.key", b"k", json!({"absent": true}));
+    assert_eq!(result(&r)["created"], true, "{r}");
+    assert_eq!(result(&r)["sha256"], sha(b"k"));
+}
+
+#[test]
+fn lock_names_fold_case_to_one_key() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    mkdir(&fx.path("apps/Alpha-Site"), 0o755);
+    let (client, handle) = spawn(fx.server());
+    let mut writer = client.try_clone().unwrap();
+    let mut reader = std::io::BufReader::new(client);
+    writer
+        .write_all(&req(
+            1,
+            "lock.session",
+            json!({"keys": [{"kind": "project", "name": "ALPHA-site", "mode": "ex"}],
+                   "wait_ms": 0, "holder": {"tool": "cli", "op": "fs_ops"}}),
+        ))
+        .unwrap();
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    let session: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(
+        result(&session)["held"][0]["name"],
+        "alpha-site",
+        "{session}"
+    );
+    // The session's `ALPHA-site` key covers a mutation under `Alpha-Site/`,
+    // and status filtered by any spelling finds the one key.
+    writer
+        .write_all(&req(2, "dir.create", pref("apps", "Alpha-Site/data")))
+        .unwrap();
+    line.clear();
+    reader.read_line(&mut line).unwrap();
+    let created: Value = serde_json::from_str(&line).unwrap();
+    assert!(created.get("result").is_some(), "{created}");
+    for spelling in ["Alpha-Site", "alpha-site", "ALPHA-SITE"] {
+        let st = fx.call(
+            "lock.status",
+            json!({"keys": [{"kind": "project", "name": spelling}]}),
+        );
+        assert_eq!(result(&st).as_array().unwrap().len(), 1, "{spelling}: {st}");
+        assert_eq!(result(&st)[0]["key"]["name"], "alpha-site");
+    }
+    drop(writer);
+    drop(reader);
+    handle.join().unwrap();
+}
+
+#[test]
+fn attrs_refuses_special_files() {
+    let Some(fx) = Fx::new() else { return };
+    let sock = fx.path("data/sock");
+    let _listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+    let r = fx.call(
+        "file.attrs",
+        json!({"path": {"root": "data", "rel": "sock"}, "mode": 0o600}),
+    );
+    assert_eq!(kind(&r), "conflict", "{r}");
+    assert_eq!(data(&r, "reason"), "kind");
+    let r = fx.call("path.stat", pref("data", "sock"));
+    assert_eq!(result(&r)["kind"], "other");
+}

@@ -1,0 +1,869 @@
+//! Host paths in a compose project (§10.2): from the rendered
+//! `docker compose config --format json`, and — for what the rendered config
+//! no longer shows (`include`, `extends.file`) and what compose reads before
+//! it renders anything (`env_file`) — from the raw YAML of each compose file.
+//!
+//! Pure: the caller supplies the bytes. Nothing here ever leaves the helper
+//! except the paths themselves (the rendered config can hold interpolated
+//! secrets, §11.10).
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde_json::Value as Json;
+use serde_yaml_ng::Value as Yaml;
+
+use crate::proto::docker_ops::HostPathKind;
+
+/// One host path a container gets or compose reads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostPath {
+    /// The service it belongs to; `None` for a project-level entry
+    /// (top-level `secrets`, `configs`, `include`).
+    pub service: Option<String>,
+    pub kind: HostPathKind,
+    /// As written or rendered. A relative path is relative to `base`.
+    pub path: String,
+    /// The directory a relative `path` resolves against; `None` means the
+    /// project directory.
+    pub base: Option<String>,
+    /// The mount is read-only (volume kinds).
+    pub read_only: bool,
+    /// Taken from the raw YAML before interpolation.
+    pub raw: bool,
+    /// An `env_file` with `required: false`: compose skips it when it is
+    /// missing, so a missing file is not refused.
+    pub optional: bool,
+}
+
+impl HostPath {
+    pub fn new(service: Option<&str>, kind: HostPathKind, path: &str, read_only: bool) -> Self {
+        Self {
+            service: service.map(str::to_string),
+            kind,
+            path: path.to_string(),
+            base: None,
+            read_only,
+            raw: false,
+            optional: false,
+        }
+    }
+}
+
+/// Whether an `env_file` entry (`{path, required}`) is optional.
+fn json_optional(e: &Json) -> bool {
+    e.get("required").and_then(Json::as_bool) == Some(false)
+}
+
+/// A named volume a service mounts, for the `volume_existing` lookup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NamedVolumeUse {
+    pub service: String,
+    /// The volume's docker name (top-level `volumes.<k>.name`, or `<k>`).
+    pub name: String,
+    pub read_only: bool,
+}
+
+/// What the rendered config yields.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Rendered {
+    pub services: Vec<String>,
+    pub host_paths: Vec<HostPath>,
+    pub named_volumes: Vec<NamedVolumeUse>,
+}
+
+/// Why the rendered config could not be read.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("unparsable compose config: {0}")]
+pub struct ExtractError(pub String);
+
+fn as_str(v: &Json) -> Option<&str> {
+    v.as_str()
+}
+
+/// Whether a build context names something other than a local path.
+pub fn is_remote_context(s: &str) -> bool {
+    s.contains("://")
+        || s.starts_with("git@")
+        || s.starts_with("github.com/")
+        || s.starts_with("service:")
+        || s.starts_with("target:")
+}
+
+/// Whether bind options (`o` of a local volume's `driver_opts`) bind.
+fn opts_bind(o: &str) -> bool {
+    o.split(',').any(|t| t == "bind" || t == "rbind")
+}
+
+fn opts_ro(o: &str) -> bool {
+    o.split(',').any(|t| t == "ro")
+}
+
+/// The host device a local volume's options bind, if any: `device` when
+/// `type` is `bind` or `o` holds `bind`/`rbind`.
+pub fn bound_device(opts: &BTreeMap<String, String>) -> Option<(String, bool)> {
+    let o = opts.get("o").map_or("", String::as_str);
+    let t = opts.get("type").map_or("", String::as_str);
+    let device = opts.get("device")?;
+    (t == "bind" || opts_bind(o)).then(|| (device.clone(), opts_ro(o)))
+}
+
+fn string_map(v: Option<&Json>) -> BTreeMap<String, String> {
+    v.and_then(Json::as_object)
+        .map(|m| {
+            m.iter()
+                .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// A short-syntax volume `src:dst[:opts]`: the source and read-only flag
+/// when the source is a host path (`/`, `.` or `~` first), or the named
+/// volume.
+enum ShortVolume {
+    Bind(String, bool),
+    Named(String, bool),
+    Anonymous,
+}
+
+fn short_volume(s: &str) -> ShortVolume {
+    let parts: Vec<&str> = s.split(':').collect();
+    if parts.len() < 2 {
+        return ShortVolume::Anonymous;
+    }
+    let ro = parts
+        .get(2)
+        .is_some_and(|o| o.split(',').any(|t| t == "ro"));
+    let src = parts[0];
+    if src.starts_with(['/', '.', '~']) {
+        ShortVolume::Bind(src.to_string(), ro)
+    } else {
+        ShortVolume::Named(src.to_string(), ro)
+    }
+}
+
+/// Extract every host path from `docker compose config --format json`
+/// output.
+///
+/// # Errors
+///
+/// [`ExtractError`] when the output is not a JSON object with a `services`
+/// map.
+pub fn rendered(bytes: &[u8], project: &str) -> Result<Rendered, ExtractError> {
+    let doc: Json = serde_json::from_slice(bytes).map_err(|e| ExtractError(e.to_string()))?;
+    let services = doc
+        .get("services")
+        .and_then(Json::as_object)
+        .ok_or_else(|| ExtractError("no services map".into()))?;
+    let top_volumes = doc.get("volumes").and_then(Json::as_object);
+    let mut out = Rendered::default();
+
+    // Top-level secrets and configs: checked once project-level, then once
+    // per service that references them (§10.2 "Service scope").
+    let mut refs: BTreeMap<(&str, String), Vec<String>> = BTreeMap::new();
+    for (svc, def) in services {
+        for (section, list) in [
+            ("secrets", def.get("secrets")),
+            ("configs", def.get("configs")),
+            // A build secret is the same top-level secret, mounted into the
+            // build of this service.
+            ("secrets", def.get("build").and_then(|b| b.get("secrets"))),
+        ] {
+            for r in list.and_then(Json::as_array).into_iter().flatten() {
+                let source = match r {
+                    Json::String(s) => Some(s.clone()),
+                    other => other.get("source").and_then(as_str).map(str::to_string),
+                };
+                if let Some(source) = source {
+                    refs.entry((section, source)).or_default().push(svc.clone());
+                }
+            }
+        }
+    }
+    for (section, kind) in [
+        ("secrets", HostPathKind::SecretFile),
+        ("configs", HostPathKind::ConfigFile),
+    ] {
+        for (name, def) in doc
+            .get(section)
+            .and_then(Json::as_object)
+            .into_iter()
+            .flatten()
+        {
+            let Some(file) = def.get("file").and_then(as_str) else {
+                continue;
+            };
+            out.host_paths.push(HostPath::new(None, kind, file, true));
+            let mut users: Vec<&String> = refs
+                .get(&(section, name.clone()))
+                .into_iter()
+                .flatten()
+                .collect();
+            users.sort();
+            users.dedup();
+            for svc in users {
+                out.host_paths
+                    .push(HostPath::new(Some(svc), kind, file, true));
+            }
+        }
+    }
+
+    for (svc, def) in services {
+        out.services.push(svc.clone());
+        let s = Some(svc.as_str());
+
+        // env_file: strings, or {path, required}.
+        let env_files: Vec<&Json> = match def.get("env_file") {
+            Some(Json::Array(a)) => a.iter().collect(),
+            Some(v @ Json::String(_)) => vec![v],
+            _ => Vec::new(),
+        };
+        for e in env_files {
+            let p = match e {
+                Json::String(p) => Some(p.as_str()),
+                o => o.get("path").and_then(as_str),
+            };
+            if let Some(p) = p {
+                let mut hp = HostPath::new(s, HostPathKind::EnvFile, p, true);
+                hp.optional = json_optional(e);
+                out.host_paths.push(hp);
+            }
+        }
+
+        // label_file: a string or a list.
+        let label_files: Vec<&str> = match def.get("label_file") {
+            Some(Json::Array(a)) => a.iter().filter_map(Json::as_str).collect(),
+            Some(Json::String(p)) => vec![p.as_str()],
+            _ => Vec::new(),
+        };
+        for p in label_files {
+            out.host_paths
+                .push(HostPath::new(s, HostPathKind::LabelFile, p, true));
+        }
+
+        // volumes_from: `service:<s>` (or a bare service name) is judged
+        // through that service's own mounts; `container:<name>` is not in
+        // the project and is reported for refusal.
+        for v in def
+            .get("volumes_from")
+            .and_then(Json::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Json::as_str)
+        {
+            if v.starts_with("container:") {
+                out.host_paths.push(HostPath::new(
+                    s,
+                    HostPathKind::VolumesFrom,
+                    v,
+                    v.ends_with(":ro"),
+                ));
+            }
+        }
+
+        // volumes: long form (what compose renders) or short strings.
+        for v in def
+            .get("volumes")
+            .and_then(Json::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let (kind, source, ro) = match v {
+                Json::String(short) => match short_volume(short) {
+                    ShortVolume::Bind(src, ro) => ("bind", src, ro),
+                    ShortVolume::Named(src, ro) => ("volume", src, ro),
+                    ShortVolume::Anonymous => continue,
+                },
+                o => {
+                    let ro = o.get("read_only").and_then(Json::as_bool).unwrap_or(false);
+                    let t = o.get("type").and_then(as_str).unwrap_or("volume");
+                    let Some(src) = o.get("source").and_then(as_str) else {
+                        continue;
+                    };
+                    (t, src.to_string(), ro)
+                }
+            };
+            match kind {
+                "bind" => {
+                    out.host_paths
+                        .push(HostPath::new(s, HostPathKind::VolumeBind, &source, ro))
+                }
+                "volume" if !source.is_empty() => {
+                    let top = top_volumes.and_then(|t| t.get(&source));
+                    let external = top
+                        .and_then(|t| t.get("external"))
+                        .is_some_and(|e| e.as_bool().unwrap_or(true));
+                    let name = top
+                        .and_then(|t| t.get("name"))
+                        .and_then(as_str)
+                        .map_or_else(
+                            || {
+                                if external {
+                                    source.clone()
+                                } else {
+                                    format!("{project}_{source}")
+                                }
+                            },
+                            str::to_string,
+                        );
+                    let opts = string_map(top.and_then(|t| t.get("driver_opts")));
+                    if let Some((device, opt_ro)) = bound_device(&opts) {
+                        out.host_paths.push(HostPath::new(
+                            s,
+                            HostPathKind::VolumeDriverOpts,
+                            &device,
+                            ro || opt_ro,
+                        ));
+                    }
+                    out.named_volumes.push(NamedVolumeUse {
+                        service: svc.clone(),
+                        name,
+                        read_only: ro,
+                    });
+                }
+                _ => {}
+            }
+        }
+
+        // devices: "src[:dst[:perm]]" or {source, target, permissions}.
+        for d in def
+            .get("devices")
+            .and_then(Json::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let src = match d {
+                Json::String(short) => short.split(':').next().map(str::to_string),
+                o => o.get("source").and_then(as_str).map(str::to_string),
+            };
+            if let Some(src) = src.filter(|s| !s.is_empty()) {
+                out.host_paths
+                    .push(HostPath::new(s, HostPathKind::Device, &src, false));
+            }
+        }
+
+        // build: a context string, or the long form.
+        if let Some(build) = def.get("build") {
+            let (context, obj) = match build {
+                Json::String(c) => (Some(c.as_str()), None),
+                o => (o.get("context").and_then(as_str).or(Some(".")), Some(o)),
+            };
+            let local_context = context.filter(|c| !is_remote_context(c));
+            if let Some(c) = local_context {
+                out.host_paths
+                    .push(HostPath::new(s, HostPathKind::BuildContext, c, true));
+            }
+            if let Some(o) = obj {
+                if let (Some(c), Some(df)) = (local_context, o.get("dockerfile").and_then(as_str)) {
+                    let mut hp = HostPath::new(s, HostPathKind::Dockerfile, df, true);
+                    if !df.starts_with('/') {
+                        hp.base = Some(c.to_string());
+                    }
+                    out.host_paths.push(hp);
+                }
+                let extra: Vec<String> = match o.get("additional_contexts") {
+                    Some(Json::Object(m)) => m
+                        .values()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect(),
+                    Some(Json::Array(a)) => a
+                        .iter()
+                        .filter_map(|v| v.as_str()?.split_once('=').map(|(_, p)| p.to_string()))
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                for p in extra.iter().filter(|p| !is_remote_context(p)) {
+                    out.host_paths
+                        .push(HostPath::new(s, HostPathKind::AdditionalContext, p, true));
+                }
+                let ssh: Vec<String> = match o.get("ssh") {
+                    Some(Json::Array(a)) => a
+                        .iter()
+                        .filter_map(|v| v.as_str()?.split_once('=').map(|(_, p)| p.to_string()))
+                        .collect(),
+                    Some(Json::Object(m)) => m
+                        .iter()
+                        .filter(|(k, _)| k.as_str() != "default")
+                        .filter_map(|(_, v)| v.as_str().map(str::to_string))
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                for p in ssh.iter().filter(|p| !p.is_empty()) {
+                    out.host_paths
+                        .push(HostPath::new(s, HostPathKind::BuildSsh, p, true));
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// A compose-read reference found in a raw compose file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawRef {
+    pub path: HostPath,
+    /// The file is another compose file to read in turn (an `include` or
+    /// `extends` target).
+    pub follow: bool,
+    /// For a followed `include` with a `project_directory`: that directory
+    /// (relative to this file's base), which the included file's own
+    /// relative paths resolve against. `None`: the followed file's own
+    /// directory.
+    pub follow_base: Option<String>,
+}
+
+/// Unwrap compose's YAML tags (`!override`, `!reset`) so the value beneath
+/// is judged; any other tag is refused, never skipped.
+fn untag(v: Yaml) -> Result<Yaml, ExtractError> {
+    Ok(match v {
+        Yaml::Tagged(t) => {
+            let t = *t;
+            if t.tag == "override" || t.tag == "reset" {
+                untag(t.value)?
+            } else {
+                return Err(ExtractError(format!("unsupported YAML tag {}", t.tag)));
+            }
+        }
+        Yaml::Sequence(s) => Yaml::Sequence(s.into_iter().map(untag).collect::<Result<_, _>>()?),
+        Yaml::Mapping(m) => {
+            let mut out = serde_yaml_ng::Mapping::new();
+            for (k, v) in m {
+                out.insert(untag(k)?, untag(v)?);
+            }
+            Yaml::Mapping(out)
+        }
+        other => other,
+    })
+}
+
+/// A string, or a list of strings and `{path, required}` maps: each path,
+/// and whether it is optional (`required: false`).
+fn yaml_paths(v: Option<&Yaml>) -> Vec<(String, bool)> {
+    let one = |e: &Yaml| match e {
+        Yaml::String(s) => Some((s.clone(), false)),
+        Yaml::Mapping(m) => m.get("path").and_then(Yaml::as_str).map(|p| {
+            let optional = m.get("required").and_then(Yaml::as_bool) == Some(false);
+            (p.to_string(), optional)
+        }),
+        _ => None,
+    };
+    match v {
+        Some(Yaml::Sequence(seq)) => seq.iter().filter_map(one).collect(),
+        Some(e) => one(e).into_iter().collect(),
+        None => Vec::new(),
+    }
+}
+
+/// Parse one raw compose file's YAML for the paths compose reads before it
+/// renders: top-level `include` (string, or `{path, project_directory,
+/// env_file}`; the `env_file` is `include_env_file`),
+/// `services.*.extends.file`, `services.*.env_file` and
+/// `services.*.label_file`. Each relative path resolves against `base`:
+/// the project directory for a `-f` file (compose runs with
+/// `--project-directory .`), the included file's directory or its
+/// `project_directory` for an included one.
+///
+/// A value holding `$` is interpolated by compose and cannot be judged
+/// before compose runs; it is returned as written with `raw` set, and the
+/// check refuses it. YAML tags are unwrapped ([`untag`]).
+///
+/// # Errors
+///
+/// [`ExtractError`] when the bytes are not YAML, or hold an unknown tag.
+pub fn raw_refs(text: &str, base: &str) -> Result<Vec<RawRef>, ExtractError> {
+    let doc: Yaml = serde_yaml_ng::from_str(text).map_err(|e| ExtractError(e.to_string()))?;
+    let mut doc = untag(doc)?;
+    doc.apply_merge().map_err(|e| ExtractError(e.to_string()))?;
+    let mut out = Vec::new();
+    let push = |out: &mut Vec<RawRef>,
+                service: Option<&str>,
+                kind,
+                (p, optional): (&str, bool),
+                follow,
+                follow_base: Option<&str>| {
+        let mut hp = HostPath::new(service, kind, p, true);
+        hp.base = Some(base.to_string());
+        hp.raw = true;
+        hp.optional = optional;
+        out.push(RawRef {
+            path: hp,
+            follow,
+            follow_base: follow_base.map(str::to_string),
+        });
+    };
+
+    for inc in doc
+        .get("include")
+        .and_then(Yaml::as_sequence)
+        .into_iter()
+        .flatten()
+    {
+        match inc {
+            Yaml::String(p) => push(
+                &mut out,
+                None,
+                HostPathKind::Include,
+                (p, false),
+                true,
+                None,
+            ),
+            Yaml::Mapping(m) => {
+                let pd = m.get("project_directory").and_then(Yaml::as_str);
+                for (p, _) in yaml_paths(m.get("path")) {
+                    push(&mut out, None, HostPathKind::Include, (&p, false), true, pd);
+                }
+                // Not delivered: compose interpolates the included file
+                // from it.
+                for (p, optional) in yaml_paths(m.get("env_file")) {
+                    push(
+                        &mut out,
+                        None,
+                        HostPathKind::IncludeEnvFile,
+                        (&p, optional),
+                        false,
+                        None,
+                    );
+                }
+                if let Some(pd) = pd {
+                    push(
+                        &mut out,
+                        None,
+                        HostPathKind::Include,
+                        (pd, false),
+                        false,
+                        None,
+                    );
+                    let dotenv = format!("{}/.env", pd.trim_end_matches('/'));
+                    push(
+                        &mut out,
+                        None,
+                        HostPathKind::Dotenv,
+                        (&dotenv, false),
+                        false,
+                        None,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut seen = BTreeSet::new();
+    for (name, def) in doc
+        .get("services")
+        .and_then(Yaml::as_mapping)
+        .into_iter()
+        .flatten()
+    {
+        let Some(svc) = name.as_str() else { continue };
+        if let Some(file) = def
+            .get("extends")
+            .and_then(|e| e.get("file"))
+            .and_then(Yaml::as_str)
+            && seen.insert((svc.to_string(), file.to_string()))
+        {
+            push(
+                &mut out,
+                Some(svc),
+                HostPathKind::Extends,
+                (file, false),
+                true,
+                None,
+            );
+        }
+        for (p, optional) in yaml_paths(def.get("env_file")) {
+            push(
+                &mut out,
+                Some(svc),
+                HostPathKind::EnvFile,
+                (&p, optional),
+                false,
+                None,
+            );
+        }
+        for (p, _) in yaml_paths(def.get("label_file")) {
+            push(
+                &mut out,
+                Some(svc),
+                HostPathKind::LabelFile,
+                (&p, false),
+                false,
+                None,
+            );
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn kinds(r: &Rendered) -> Vec<(Option<&str>, HostPathKind, &str, bool)> {
+        r.host_paths
+            .iter()
+            .map(|h| (h.service.as_deref(), h.kind, h.path.as_str(), h.read_only))
+            .collect()
+    }
+
+    /// A rendered config holding every host-path kind, long and short
+    /// syntax, relative and absolute.
+    #[test]
+    fn rendered_covers_every_kind() {
+        let cfg = json!({
+            "name": "web",
+            "services": {
+                "app": {
+                    "image": "x",
+                    "env_file": [{"path": "/p/web/secrets/db.env", "required": true}, "/p/web/app.env"],
+                    "volumes": [
+                        {"type": "bind", "source": "/p/web/data", "target": "/data", "read_only": true},
+                        {"type": "bind", "source": "./rel", "target": "/rel"},
+                        {"type": "volume", "source": "cache", "target": "/cache"},
+                        {"type": "volume", "source": "ext", "target": "/ext", "read_only": true},
+                        {"type": "tmpfs", "target": "/tmp"},
+                        "/abs/short:/s:ro",
+                        "./short:/s2",
+                        "named:/n",
+                        "/anon"
+                    ],
+                    "devices": [{"source": "/dev/dri", "target": "/dev/dri", "permissions": "rwm"}, "/dev/kfd:/dev/kfd"],
+                    "secrets": [{"source": "db"}],
+                    "configs": ["cfg"],
+                    "build": {
+                        "context": "/p/web/src",
+                        "dockerfile": "Dockerfile",
+                        "additional_contexts": {"base": "/p/web/base", "img": "docker-image://alpine"},
+                        "ssh": ["default", "id=/root/.ssh/id_ed25519"]
+                    }
+                },
+                "remote": {"build": {"context": "https://github.com/x/y.git"}},
+                "short": {"build": "/p/web/short"}
+            },
+            "volumes": {
+                "cache": {"name": "web_cache", "driver_opts": {"type": "none", "o": "bind,ro", "device": "/srv/cache"}},
+                "ext": {"name": "shared", "external": true},
+                "named": {}
+            },
+            "secrets": {"db": {"name": "web_db", "file": "/p/web/secrets/db"}, "env": {"environment": "X"}},
+            "configs": {"cfg": {"file": "/p/web/cfg.toml"}}
+        });
+        let r = rendered(cfg.to_string().as_bytes(), "web").unwrap();
+        assert_eq!(r.services, ["app", "remote", "short"]);
+        let k = kinds(&r);
+        use HostPathKind as K;
+        for want in [
+            (None, K::SecretFile, "/p/web/secrets/db", true),
+            (Some("app"), K::SecretFile, "/p/web/secrets/db", true),
+            (None, K::ConfigFile, "/p/web/cfg.toml", true),
+            (Some("app"), K::ConfigFile, "/p/web/cfg.toml", true),
+            (Some("app"), K::EnvFile, "/p/web/secrets/db.env", true),
+            (Some("app"), K::EnvFile, "/p/web/app.env", true),
+            (Some("app"), K::VolumeBind, "/p/web/data", true),
+            (Some("app"), K::VolumeBind, "./rel", false),
+            (Some("app"), K::VolumeDriverOpts, "/srv/cache", true),
+            (Some("app"), K::VolumeBind, "/abs/short", true),
+            (Some("app"), K::VolumeBind, "./short", false),
+            (Some("app"), K::Device, "/dev/dri", false),
+            (Some("app"), K::Device, "/dev/kfd", false),
+            (Some("app"), K::BuildContext, "/p/web/src", true),
+            (Some("app"), K::Dockerfile, "Dockerfile", true),
+            (Some("app"), K::AdditionalContext, "/p/web/base", true),
+            (Some("app"), K::BuildSsh, "/root/.ssh/id_ed25519", true),
+            (Some("short"), K::BuildContext, "/p/web/short", true),
+        ] {
+            assert!(k.contains(&want), "missing {want:?} in {k:#?}");
+        }
+        assert!(!k.iter().any(|(s, _, _, _)| *s == Some("remote")));
+        let df = r
+            .host_paths
+            .iter()
+            .find(|h| h.kind == K::Dockerfile)
+            .unwrap();
+        assert_eq!(df.base.as_deref(), Some("/p/web/src"));
+        let names: Vec<&str> = r.named_volumes.iter().map(|v| v.name.as_str()).collect();
+        assert_eq!(names, ["web_cache", "shared", "web_named"]);
+    }
+
+    #[test]
+    fn driver_opts_bind_detection() {
+        let m = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> {
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        };
+        assert_eq!(
+            bound_device(&m(&[("type", "none"), ("o", "bind"), ("device", "/x")])),
+            Some(("/x".into(), false))
+        );
+        assert_eq!(
+            bound_device(&m(&[("o", "rbind,ro"), ("device", "/x")])),
+            Some(("/x".into(), true))
+        );
+        assert_eq!(
+            bound_device(&m(&[("type", "bind"), ("device", "/x")])),
+            Some(("/x".into(), false))
+        );
+        assert_eq!(
+            bound_device(&m(&[
+                ("type", "nfs"),
+                ("o", "addr=1.2.3.4"),
+                ("device", ":/export")
+            ])),
+            None
+        );
+        assert_eq!(
+            bound_device(&m(&[("type", "tmpfs"), ("device", "tmpfs")])),
+            None
+        );
+    }
+
+    #[test]
+    fn rendered_refuses_garbage() {
+        assert!(rendered(b"not json", "p").is_err());
+        assert!(rendered(b"{}", "p").is_err());
+    }
+
+    #[test]
+    fn raw_refs_find_includes_extends_and_env_files() {
+        let yaml = r#"
+include:
+  - other/compose.yml
+  - path: [a.yml, b.yml]
+    project_directory: sub
+    env_file: sub/x.env
+x-base: &base
+  env_file: anchored.env
+services:
+  web:
+    <<: *base
+    extends:
+      file: common.yml
+      service: base
+  db:
+    env_file:
+      - path: db.env
+        required: false
+      - ${CONF}/y.env
+"#;
+        let refs = raw_refs(yaml, "/p/web").unwrap();
+        let got: Vec<(Option<&str>, HostPathKind, &str, bool)> = refs
+            .iter()
+            .map(|r| {
+                (
+                    r.path.service.as_deref(),
+                    r.path.kind,
+                    r.path.path.as_str(),
+                    r.follow,
+                )
+            })
+            .collect();
+        use HostPathKind as K;
+        for want in [
+            (None, K::Include, "other/compose.yml", true),
+            (None, K::Include, "a.yml", true),
+            (None, K::Include, "b.yml", true),
+            (None, K::Include, "sub", false),
+            (None, K::Dotenv, "sub/.env", false),
+            (None, K::IncludeEnvFile, "sub/x.env", false),
+            (Some("web"), K::Extends, "common.yml", true),
+            (Some("web"), K::EnvFile, "anchored.env", false),
+            (Some("db"), K::EnvFile, "db.env", false),
+            (Some("db"), K::EnvFile, "${CONF}/y.env", false),
+        ] {
+            assert!(got.contains(&want), "missing {want:?} in {got:#?}");
+        }
+        assert!(
+            refs.iter()
+                .all(|r| r.path.raw && r.path.base.as_deref() == Some("/p/web"))
+        );
+        assert!(raw_refs(": : :\n\t-", "/p").is_err());
+        // The included files' own paths resolve against the project_directory.
+        let a = refs.iter().find(|r| r.path.path == "a.yml").unwrap();
+        assert_eq!(a.follow_base.as_deref(), Some("sub"));
+        let o = refs
+            .iter()
+            .find(|r| r.path.path == "other/compose.yml")
+            .unwrap();
+        assert_eq!(o.follow_base, None);
+        let db = refs.iter().find(|r| r.path.path == "db.env").unwrap();
+        assert!(db.path.optional, "required: false");
+    }
+
+    /// `!override` and `!reset` are unwrapped and the value beneath judged;
+    /// an unknown tag is refused, never skipped.
+    #[test]
+    fn raw_refs_unwrap_tags_and_refuse_unknown_ones() {
+        let yaml = "services:\n  web:\n    env_file: !override /etc/shadow\n    label_file: !reset [./l.labels]\n";
+        let refs = raw_refs(yaml, "/p/web").unwrap();
+        let got: Vec<(HostPathKind, &str)> = refs
+            .iter()
+            .map(|r| (r.path.kind, r.path.path.as_str()))
+            .collect();
+        assert!(
+            got.contains(&(HostPathKind::EnvFile, "/etc/shadow")),
+            "{got:?}"
+        );
+        assert!(
+            got.contains(&(HostPathKind::LabelFile, "./l.labels")),
+            "{got:?}"
+        );
+        let e = raw_refs(
+            "services:\n  web:\n    env_file: !custom /etc/shadow\n",
+            "/p",
+        )
+        .unwrap_err();
+        assert!(e.0.contains("custom"), "{e}");
+        let e = raw_refs("include: !weird [x.yml]\n", "/p").unwrap_err();
+        assert!(e.0.contains("weird"), "{e}");
+    }
+
+    /// `label_file`, `volumes_from: container:`, per-service build secrets,
+    /// and an optional `env_file`.
+    #[test]
+    fn rendered_label_files_volumes_from_and_build_secrets() {
+        let cfg = json!({
+            "services": {
+                "app": {
+                    "label_file": ["/p/web/app.labels"],
+                    "volumes_from": ["container:other", "service:db", "db:ro"],
+                    "env_file": [{"path": "/p/web/opt.env", "required": false}],
+                    "build": {"context": "/p/web/src", "secrets": ["npmrc"]}
+                },
+                "db": {"label_file": "/p/web/db.labels"},
+                "bystander": {"image": "x"}
+            },
+            "secrets": {"npmrc": {"file": "/p/web/secrets/npmrc"}}
+        });
+        let r = rendered(cfg.to_string().as_bytes(), "web").unwrap();
+        let k = kinds(&r);
+        use HostPathKind as K;
+        for want in [
+            (Some("app"), K::LabelFile, "/p/web/app.labels", true),
+            (Some("db"), K::LabelFile, "/p/web/db.labels", true),
+            (Some("app"), K::VolumesFrom, "container:other", false),
+            (Some("app"), K::SecretFile, "/p/web/secrets/npmrc", true),
+            (None, K::SecretFile, "/p/web/secrets/npmrc", true),
+        ] {
+            assert!(k.contains(&want), "missing {want:?} in {k:#?}");
+        }
+        assert_eq!(
+            k.iter()
+                .filter(|(_, kind, _, _)| *kind == K::VolumesFrom)
+                .count(),
+            1,
+            "service refs are judged through the service: {k:#?}"
+        );
+        assert!(
+            !k.iter().any(|(s, _, _, _)| *s == Some("bystander")),
+            "a build secret is scoped to the service that uses it"
+        );
+        let opt = r
+            .host_paths
+            .iter()
+            .find(|h| h.path == "/p/web/opt.env")
+            .unwrap();
+        assert!(opt.optional);
+    }
+}

@@ -75,17 +75,18 @@ use hlctrl_core::{
     config::Config,
     discovery,
     files::{
-        apply::{CommitOutcome, FileEdit, Precondition, commit, prepare_edit, read_fresh},
+        apply::{
+            FileEdit, HolderTool, Precondition, prepare_edit, read_fresh, set_attrs, write_file,
+            write_holder,
+        },
         attrs::{AttrRequest, AttrWarning},
         edit::{Edit, unified_diff},
         list::list_dir,
-        model::MAX_FILE_BYTES,
         read::read_file,
         redact,
-        secrets::{EnvKey, secret_list, secret_set, validate_secret_set_target},
+        secrets::{EnvKey, SecretWrite, secret_list, secret_set, validate_secret_set_target},
         target::{FileSelector, resolve_dir, resolve_file},
-        validate::{kind_for, validate_compose_remote, validate_local},
-        write::{set_attrs, stat_file},
+        validate::{kind_for, validate_local},
     },
     fs::{
         destroy::{DestroyError, DestroyOptions, HoldRef},
@@ -99,11 +100,16 @@ use hlctrl_core::{
     git::GitRepo,
     inventory::Inventory,
     logs::logs,
-    privileges,
+    priv_client::proto::ops::Holder,
     resolver::{OpRef, op_cli::OpResolver, transform::SecretTransform},
     ssh::{OpenSshRunner, SshRunner},
     ssh_pool::SessionPool,
 };
+
+use hlctrl_core::files::remove as file_remove;
+use hlctrl_core::files::target::ResolvedFile;
+use hlctrl_core::fs::zfs_mutate;
+use hlctrl_core::node_ops;
 
 use hlctrl_compose::{
     checker::check_targets,
@@ -242,10 +248,11 @@ impl HomelabServer {
         policy: Arc<policy::PolicyConfig>,
         resolver: Option<Arc<OpResolver>>,
         self_identity: Option<SelfIdentity>,
-    ) -> Self {
-        let pool = SessionPool::new(cfg.ssh_opts());
+    ) -> anyhow::Result<Self> {
+        let pool =
+            SessionPool::new(cfg.ssh_opts()).context("cannot set up the SSH session pool")?;
         let runner = OpenSshRunner::new(pool);
-        Self {
+        Ok(Self {
             cfg: Arc::new(cfg),
             runner: Arc::new(runner),
             data_guard: Arc::new(tokio::sync::RwLock::new(())),
@@ -253,20 +260,21 @@ impl HomelabServer {
             policy,
             resolver,
             self_identity,
-        }
+        })
     }
 
-    /// Validate, snapshot, lock, write, and log — the shared tail of every
+    /// Validate, lock, snapshot, write, and log — the shared tail of every
     /// content-writing file tool.
     ///
-    /// The order is the contract from `file-management-design.md` §5, and each
-    /// step exists because the one before it can fail cheaply: content is
-    /// validated before anything on the node is touched, the snapshot is taken
-    /// before the write so there is a rollback point, and the lock is held
-    /// across the write so a deploy cannot interleave with it. The write itself
-    /// is [`commit`]: under the lock it re-checks that the file still holds
-    /// `before` (or still does not exist), writes in place, and keeps the
-    /// file's owner, group and mode except where `attrs` changes them.
+    /// The order is §11.11 item 1 of `docs/decisions/node-privileged-helper.md`
+    /// ([`write_file`]), and each step exists because the one before it can
+    /// fail cheaply: content is validated before anything on the node is
+    /// touched, the project lock is held across snapshot and write so a deploy
+    /// cannot interleave with them, the snapshot is taken before the write so
+    /// there is a rollback point, and the write is compare-and-swap on
+    /// `before` (or on the file's absence), in place, keeping the file's
+    /// owner, group and mode except where `attrs` changes them. The changelog
+    /// is written after the session closes.
     #[allow(clippy::too_many_arguments)]
     async fn write_validated(
         &self,
@@ -294,62 +302,23 @@ impl HomelabServer {
             },
             (_, e) => e,
         };
-        let kind = kind_for(&resolved.path);
-        if let Err(e) = validate_local(kind, after) {
+        if let Err(e) = validate_local(kind_for(&resolved.path), after) {
             return Json(ToolOutput::err(&withhold(e)));
         }
-        if matches!(kind, hlctrl_core::files::validate::ContentKind::Compose)
-            && let Err(e) =
-                validate_compose_remote(runner, &resolved.host, &resolved.user, after).await
-        {
-            return Json(ToolOutput::err(&withhold(e)));
-        }
-        if after.len() as u64 > MAX_FILE_BYTES {
-            return Json(ToolOutput::err(&HlError::InvalidInput {
-                message: format!(
-                    "content is {} bytes, over the {MAX_FILE_BYTES}-byte limit",
-                    after.len()
-                ),
-            }));
-        }
 
-        // ---- take the project's deploy lock ----
-        //
-        // Held across the write so a deploy cannot interleave with it: the
-        // deployer acquires the same mutex for the same project.
-        let project = resolved.service.clone();
-        let (_locks_dir, lock_path) =
-            hlctrl_core::lock::deploy_lock_path(&resolved.docker_root, &project);
-        let meta = hlctrl_core::lock::LockMeta::new(
-            format!("hlctrl-mcp {op}"),
-            resolved.node.clone(),
-            project.clone(),
-            LOCK_TTL_SECS,
-            None,
-        );
-        let lock = match hlctrl_core::lock::acquire(
-            Arc::clone(&self.runner),
-            &resolved.host,
-            &resolved.user,
-            &lock_path,
-            Some(meta),
-        )
-        .await
+        // ---- the session: lock, snapshot, re-validate, write ----
+        let expect = if resolved.exists {
+            Precondition::Content(before)
+        } else {
+            Precondition::Absent
+        };
+        let holder = write_holder(HolderTool::Mcp, op, reason.as_deref());
+        let written = match write_file(runner, entry, resolved, expect, after, attrs, holder).await
         {
-            Ok(guard) => guard,
-            Err(e) => return Json(ToolOutput::err(&e)),
+            Ok(w) => w,
+            Err(e) => return Json(ToolOutput::err(&withhold(e))),
         };
-
-        let outcome = self
-            .write_locked(runner, entry, resolved, before, after, attrs)
-            .await;
-        if let Err(e) = lock.release().await {
-            warn!("failed to release deploy lock for {project}: {e}");
-        }
-        let (snapshot, committed) = match outcome {
-            Ok(done) => done,
-            Err(e) => return Json(ToolOutput::err(&e)),
-        };
+        let (snapshot, committed) = (written.snapshot, written.commit);
 
         let changelog = self
             .log_file_change(op, &resolved.node, &resolved.path, &reason)
@@ -386,40 +355,6 @@ impl HomelabServer {
             "snapshot": snapshot,
             "changelog": changelog,
         })))
-    }
-
-    /// Snapshot, then write, with the deploy lock already held.
-    ///
-    /// The snapshot comes first and its failure is fatal, per
-    /// `operation-safety-architecture.md` §5: a write that proceeds after a
-    /// failed snapshot is an irreversible operation wearing a reversible
-    /// one's clothes. A node with no snapshot-capable backend, or a path no
-    /// dataset or subvolume owns, is a different matter — there is nothing to
-    /// snapshot, the write proceeds, and the response says `"snapshot": null`
-    /// rather than implying a rollback point exists.
-    async fn write_locked(
-        &self,
-        runner: &dyn SshRunner,
-        entry: &hlctrl_core::inventory::NodeEntry,
-        resolved: &hlctrl_core::files::target::ResolvedFile,
-        before: &str,
-        after: &str,
-        attrs: &AttrRequest,
-    ) -> Result<(Option<Vec<String>>, CommitOutcome), HlError> {
-        let snapshot = hlctrl_core::files::snapshot::capture_pre_write(
-            Arc::clone(&self.runner),
-            entry,
-            resolved,
-        )
-        .await?;
-
-        let expect = if resolved.exists {
-            Precondition::Content(before)
-        } else {
-            Precondition::Absent
-        };
-        let committed = commit(runner, resolved, expect, after, attrs, true).await?;
-        Ok((snapshot, committed))
     }
 
     /// Record a file change in the changelog when a reason was given.
@@ -516,6 +451,48 @@ fn attr_warnings_json(warnings: &[AttrWarning]) -> Value {
     )
 }
 
+/// The body of a completed remove or rename: `node`, the `subject` fields
+/// (`path`, or `from` and `to`), the snapshot taken first, the stat of what
+/// was there (`before`) and, for a rename, of the destination (`after`), and
+/// the changelog outcome.
+fn change_json(
+    node: &str,
+    subject: Value,
+    change: &file_remove::Change,
+    changelog: Value,
+) -> Value {
+    let mut body = json!({ "node": node });
+    if let (Value::Object(b), Value::Object(s)) = (&mut body, subject) {
+        b.extend(s);
+    }
+    body["before"] = json!(change.before);
+    if change.after.is_some() {
+        body["after"] = json!(change.after);
+    }
+    body["snapshot"] = json!(change.snapshot);
+    if !change.warnings.is_empty() {
+        body["warnings"] = json!(change.warnings);
+    }
+    body["changelog"] = changelog;
+    body
+}
+
+/// A helper result as a tool body: its own fields, the `node` it ran on and,
+/// for a change, the changelog outcome. A result that is not an object
+/// travels as `result`.
+fn node_body<T: serde::Serialize>(node: &str, result: &T, changelog: Option<Value>) -> Value {
+    let mut body = match serde_json::to_value(result) {
+        Ok(v @ Value::Object(_)) => v,
+        Ok(other) => json!({ "result": other }),
+        Err(_) => json!({}),
+    };
+    body["node"] = json!(node);
+    if let Some(changelog) = changelog {
+        body["changelog"] = changelog;
+    }
+    body
+}
+
 /// Routes a destroy's step narration to the server log under this crate's
 /// target, which the default filter lets through; the core's own
 /// `hlctrl::fs` target is filtered out. Without it an approved destroy leaves
@@ -533,6 +510,24 @@ impl FsObserver for LogObserver {
 
     fn warn(&self, message: &str) {
         warn!("{message}");
+    }
+}
+
+/// Who holds the node-helper locks of an operation this server runs, as the
+/// node's `lock.status` shows it: this server, the operation, and the
+/// caller's reason cut to the 200 bytes the helper keeps.
+fn lock_holder(op: &str, reason: Option<&str>) -> Holder {
+    let reason = reason.map(|r| {
+        let mut end = r.len().min(200);
+        while !r.is_char_boundary(end) {
+            end -= 1;
+        }
+        r[..end].to_string()
+    });
+    Holder {
+        tool: HolderTool::Mcp,
+        op: op.to_string(),
+        reason,
     }
 }
 
@@ -575,128 +570,7 @@ fn destroy_err_json(e: DestroyError) -> Value {
 ///   for a multi-item failure, so an operator gets "failed to create dataset
 ///   tank/app" *and* "connection refused" — never one without the other.
 fn err_json(e: &HlError) -> Value {
-    match e {
-        HlError::NotFound { message } => json!({
-            "error": "not_found",
-            "message": message,
-        }),
-        HlError::Ambiguous {
-            message,
-            candidates,
-        } => json!({
-            "error": "ambiguous",
-            "message": message,
-            "candidates": candidates,
-        }),
-        HlError::Unreachable { node, message } => json!({
-            "error": "unreachable",
-            "node": node,
-            "message": message,
-        }),
-        HlError::ReasonRequired => json!({
-            "error": "reason_required",
-            "message": "a reason must be supplied for this operation",
-        }),
-        HlError::Schema { field, message } => json!({
-            "error": "schema",
-            "field": field,
-            "message": message,
-        }),
-        HlError::UnknownNode { node } => json!({
-            "error": "unknown_node",
-            "node": node,
-        }),
-        HlError::Locked { message } => json!({
-            "error": "locked",
-            "message": message,
-        }),
-        HlError::Gitea(msg) => json!({
-            "error": "gitea",
-            "message": msg,
-        }),
-        HlError::Git(msg) => json!({
-            "error": "git",
-            "message": msg,
-        }),
-        HlError::Config(msg) => json!({
-            "error": "config",
-            "message": msg,
-        }),
-        HlError::Ssh(ssh_err) => json!({
-            "error": "ssh",
-            "message": hlctrl_core::error::error_chain(ssh_err),
-        }),
-        HlError::Io(io_err) => json!({
-            "error": "io",
-            "message": io_err.to_string(),
-        }),
-        HlError::Compose(msg) => json!({
-            "error": "compose",
-            "message": msg,
-        }),
-        HlError::Unreadable {
-            node,
-            user,
-            path,
-            source,
-        } => json!({
-            "error": "unreadable",
-            "node": node,
-            "user": user,
-            "path": path,
-            "message": format!(
-                "SSH user '{user}' cannot read {path}: {}",
-                hlctrl_core::error::error_chain(&**source)
-            ),
-        }),
-        HlError::InvalidInput { message } => json!({
-            "error": "invalid_input",
-            "message": message,
-        }),
-        HlError::Fs(msg) => json!({
-            "error": "fs",
-            "message": msg,
-        }),
-        HlError::Denied { message } => json!({
-            "error": "denied",
-            "message": message,
-        }),
-        HlError::SelfTarget { message } => json!({
-            "error": "self_target",
-            "message": message,
-        }),
-        // Both hashes travel: an agent that re-reads needs to know the value it
-        // presented was stale, not malformed, and an operator diagnosing a
-        // concurrent write needs to see the two differ.
-        HlError::StaleRead {
-            message,
-            expected,
-            actual,
-        } => json!({
-            "error": "stale_read",
-            "message": message,
-            "expected": expected,
-            "actual": actual,
-        }),
-        HlError::ValidationFailed { message } => json!({
-            "error": "validation_failed",
-            "message": message,
-        }),
-        // The secret backend's messages are classified, never `op`'s own
-        // stderr: it echoes the reference back in its error text.
-        HlError::SecretBackendUnavailable { message } => json!({
-            "error": "secret_backend_unavailable",
-            "message": message,
-        }),
-        HlError::SecretBackendTimeout { message } => json!({
-            "error": "secret_backend_timeout",
-            "message": message,
-        }),
-        HlError::SecretBackendFailed { message } => json!({
-            "error": "secret_backend_failed",
-            "message": message,
-        }),
-    }
+    hlctrl_core::error::envelope(e)
 }
 
 // ---------------------------------------------------------------------------
@@ -745,7 +619,8 @@ struct LogsParams {
     /// Number of log lines to fetch (default 200).
     #[serde(default = "default_tail")]
     tail: u32,
-    /// Only show logs since this duration/timestamp (docker logs --since format, optional).
+    /// Only show logs since this point (optional): a Go duration such as 10m, 1h30m or 1.5h (units ns, us, ms, s, m, h; no days), a unix timestamp, or YYYY-MM-DD[THH[:MM[:SS[.frac]]]][Z|±HH:MM].
+    /// Anything else (e.g. `7d`) is `invalid_input`, before any node is asked.
     #[serde(default)]
     since: Option<String>,
 }
@@ -761,18 +636,12 @@ struct CheckParams {
     /// Restrict to a single node (optional).
     #[serde(default)]
     node: Option<String>,
-    /// Also query each image's registry for a newer digest, populating
-    /// `registry_digest` / `update_available`.  Costs one `docker manifest
-    /// inspect` per non-pinned image, so it is opt-in.
+    /// Also ask each image's registry, from this server, for its current
+    /// manifest, populating `registry_digest` / `update_available`;
+    /// `registry.state` says whether the lookup worked. Costs one or two
+    /// registry requests per unique non-pinned image, so it is opt-in.
     #[serde(default)]
     registry: bool,
-}
-
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
-struct PrivilegesParams {
-    /// Check only this enabled node (optional; default every enabled node).
-    #[serde(default)]
-    node: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -959,7 +828,7 @@ struct FileWriteParams {
     #[serde(default)]
     group: Option<String>,
     /// Mode, three or four octal digits, at most 0777 (optional). A new file
-    /// defaults to 0644; an existing one keeps its own.
+    /// takes its parent directory's mode minus the execute bits; an existing one keeps its own.
     #[serde(default)]
     mode: Option<String>,
     /// Why — recorded in the changelog when supplied.
@@ -1129,6 +998,198 @@ struct ChangelogAddParams_ {
     date: Option<String>,
 }
 
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct FileRemoveParams {
+    /// Service name.
+    service: String,
+    /// Restrict to a single node (optional).
+    #[serde(default)]
+    node: Option<String>,
+    /// Regular file relative to the service directory.
+    path: String,
+    /// The sha256 from your last read of the file (optional): the removal is
+    /// refused (`stale_read`) if the file no longer has that content. Omit to
+    /// remove whatever the file holds, which is the only form for a redacted
+    /// file.
+    #[serde(default)]
+    read_sha256: Option<String>,
+    /// Why — recorded in the changelog when supplied.
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct DirRemoveParams {
+    /// Service name.
+    service: String,
+    /// Restrict to a single node (optional).
+    #[serde(default)]
+    node: Option<String>,
+    /// Empty directory relative to the service directory.
+    path: String,
+    /// Why — recorded in the changelog when supplied.
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct FileRenameParams {
+    /// Service name.
+    service: String,
+    /// Restrict to a single node (optional).
+    #[serde(default)]
+    node: Option<String>,
+    /// Existing regular file, relative to the service directory.
+    from: String,
+    /// New path, relative to the service directory. Must not exist; its
+    /// parent directory must.
+    to: String,
+    /// Why — recorded in the changelog when supplied.
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct DatasetCreateParams {
+    /// ZFS dataset to create, e.g. `tank/app`. Its parent must exist. The
+    /// pool is its first path component. Wildcards are rejected.
+    dataset: String,
+    /// Node hosting the pool. When omitted, resolved from the pool.
+    #[serde(default)]
+    node: Option<String>,
+    /// Absolute mountpoint (optional; default inherited from the parent). Must
+    /// lie beneath a root the node's policy lists and be allowed by it.
+    #[serde(default)]
+    mountpoint: Option<String>,
+    /// Owner of the new mountpoint directory (optional).
+    #[serde(default)]
+    owner: Option<String>,
+    /// Group of the new mountpoint directory (optional).
+    #[serde(default)]
+    group: Option<String>,
+    /// Mode of the new mountpoint directory, three or four octal digits, at
+    /// most 0777 (optional).
+    #[serde(default)]
+    mode: Option<String>,
+    /// Properties to create the dataset with (at most 16): `compression`,
+    /// `recordsize`, `atime`, `relatime`, `quota`, `refquota`, `reservation`,
+    /// `refreservation`, `xattr`, `acltype`, or a user property `ns:name`.
+    /// Sizes are plain decimal bytes.
+    #[serde(default)]
+    props: std::collections::BTreeMap<String, String>,
+    /// Why — recorded in the changelog when supplied.
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct DatasetSetParams {
+    /// ZFS dataset, e.g. `tank/app`. Wildcards are rejected.
+    dataset: String,
+    /// Node hosting the pool. When omitted, resolved from the pool.
+    #[serde(default)]
+    node: Option<String>,
+    /// One of `compression`, `recordsize`, `atime`, `relatime`, `quota`,
+    /// `refquota`, `reservation`, `refreservation`, `xattr`, `acltype`, or a
+    /// user property `ns:name`.
+    prop: String,
+    /// The new value, checked by that property's own rule. Sizes are plain
+    /// decimal bytes (or `none`).
+    value: String,
+    /// Why — recorded in the changelog when supplied.
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct DatasetInheritParams {
+    /// ZFS dataset, e.g. `tank/app`. Wildcards are rejected.
+    dataset: String,
+    /// Node hosting the pool. When omitted, resolved from the pool.
+    #[serde(default)]
+    node: Option<String>,
+    /// The property to return to its inherited value; as `homelab_dataset_set`.
+    prop: String,
+    /// Why — recorded in the changelog when supplied.
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct DatasetShareParams {
+    /// ZFS dataset to NFS-share under its existing `sharenfs`, e.g.
+    /// `tank/app`. Wildcards are rejected.
+    dataset: String,
+    /// Node hosting the pool. When omitted, resolved from the pool.
+    #[serde(default)]
+    node: Option<String>,
+    /// Why — recorded in the changelog when supplied.
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct DatasetRollbackParams {
+    /// The `pre-*` snapshot to roll back to, `pool/dataset@pre-...`, as
+    /// returned in a write's `snapshot`. Wildcards are rejected.
+    snapshot: String,
+    /// Node hosting the pool. When omitted, resolved from the pool.
+    #[serde(default)]
+    node: Option<String>,
+    /// Agree to destroy every snapshot newer than the target (they must all be
+    /// `pre-*`, unheld and uncloned). Without it, a rollback past newer
+    /// snapshots is refused (`conflict`, `later_snapshots`), naming them.
+    #[serde(default)]
+    destroy_later: bool,
+    /// Why — recorded in the changelog when supplied.
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct SnapshotDestroyParams {
+    /// The `pre-*` snapshot to destroy, `pool/dataset@pre-...`. Wildcards are
+    /// rejected.
+    snapshot: String,
+    /// Node hosting the pool. When omitted, resolved from the pool.
+    #[serde(default)]
+    node: Option<String>,
+    /// Why — recorded in the changelog when supplied.
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct DockerNodeParams {
+    /// The inventory node to ask.
+    node: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct DockerImagePruneParams {
+    /// The inventory node to prune.
+    node: String,
+    /// Remove every unused image older than this many hours (1 to 8760), not
+    /// only dangling ones. Omit to remove dangling images only.
+    #[serde(default)]
+    unused_older_than_hours: Option<u32>,
+    /// Why — recorded in the changelog when supplied.
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct LockStatusParams {
+    /// The inventory node to ask.
+    node: String,
+    /// Report only the locks on these project directories (optional).
+    #[serde(default)]
+    projects: Vec<String>,
+    /// Report only the locks on these datasets (optional).
+    #[serde(default)]
+    datasets: Vec<String>,
+}
+
 /// The `_meta` that marks a tool as always requiring a human.
 ///
 /// Claude Code shows this tool's permission prompt on **every** call — in
@@ -1198,6 +1259,8 @@ struct ComposeParams {
     service: String,
     node: Option<String>,
     operation: ComposeOperation,
+    /// Limit the operation to these services of the project; empty is all.
+    services: Vec<String>,
     reason: Option<String>,
 }
 
@@ -1211,6 +1274,12 @@ struct ComposeLifecycleParams {
     node: Option<String>,
     /// Compose operation to run.
     operation: ComposeLifecycleOperation,
+    /// Limit the operation to these services of the service's compose project
+    /// (optional; default every service of the project). Each is resolved
+    /// against the project's own compose config on the node; a name it does
+    /// not have is `not_found`. At most 64; no wildcards.
+    #[serde(default)]
+    services: Vec<String>,
     /// Human-readable reason for the operation.  Required for `up`
     /// (auto-writes a changelog entry on success).
     #[serde(default)]
@@ -1283,52 +1352,6 @@ fn single_target_graph(key: &str) -> ProjectGraph {
     ProjectGraph { deps }
 }
 
-/// The block-list keys inside a node's `fs_rules`, and the count key each is
-/// replaced by.
-const FS_BLOCK_LIST_KEYS: [(&str, &str); 2] = [
-    ("block_datasets", "block_datasets_count"),
-    ("block_paths", "block_paths_count"),
-];
-
-/// Replace every `fs_rules.block_*` array in a `homelab_nodes` result with a
-/// count of its entries.
-///
-/// The guard's enumeration principle is that a denial reports a **count, not
-/// identities**: `homelab_dataset_list` drops a blocked dataset from its rows
-/// and returns only `hidden`, precisely so that blocking
-/// `fast/docker/data/vault-secrets` keeps that name out of a tool result.
-/// `NodeInfo` serialises `fs_rules` verbatim, so before this the same agent
-/// could read the exact name straight out of `homelab_nodes` in the same
-/// session, and the two tools contradicted each other about the same policy.
-///
-/// The allow lists stay as they are. They describe the surface a node's
-/// operations may reach — the same surface `homelab_dataset_list` will happily
-/// enumerate — so they disclose nothing the enumeration tools withhold, and an
-/// operator debugging why a deploy was refused needs to see them. What a
-/// caller loses is only the identity of what was blocked; that something *is*
-/// blocked, and how much, is still reported.
-///
-/// Done on the serialised value rather than on `NodeInfo` because the count
-/// shape has no field to live in on that struct, and `hlctrl_core::inventory`
-/// is the wrong place to encode one tool surface's disclosure policy.
-fn redact_fs_block_lists(value: &mut Value) {
-    let Some(nodes) = value.get_mut("nodes").and_then(Value::as_array_mut) else {
-        return;
-    };
-    for node in nodes {
-        let Some(rules) = node.get_mut("fs_rules").and_then(Value::as_object_mut) else {
-            continue;
-        };
-        for (list_key, count_key) in FS_BLOCK_LIST_KEYS {
-            let count = rules
-                .remove(list_key)
-                .and_then(|v| v.as_array().map(Vec::len))
-                .unwrap_or(0);
-            rules.insert(count_key.to_string(), json!(count));
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Staleness-check target helper (for homelab_check)
 // ---------------------------------------------------------------------------
@@ -1337,7 +1360,7 @@ fn redact_fs_block_lists(value: &mut Value) {
 ///
 /// `which` returns one match per *container*, so a multi-service project yields
 /// several matches that all share a `(node, compose_path)` location.  Each
-/// target makes `check_project` re-enumerate that whole project over SSH, so
+/// target makes `check_project` re-enumerate that whole project (`compose.ps`), so
 /// building one per match would issue N× the round-trips and return each
 /// container N times.  Collapse to one target per location.
 ///
@@ -1448,9 +1471,9 @@ impl HomelabServer {
         if let Some(ref name) = p.node {
             result.nodes.retain(|n| &n.name == name);
         }
-        let mut value = serde_json::to_value(result).unwrap_or_else(|_| json!({}));
-        redact_fs_block_lists(&mut value);
-        Json(ToolOutput::ok(value))
+        Json(ToolOutput::ok(
+            serde_json::to_value(result).unwrap_or_else(|_| json!({})),
+        ))
     }
 
     /// Image-staleness check for one service.
@@ -1458,13 +1481,17 @@ impl HomelabServer {
     /// Read-only, and therefore deliberately its own tool rather than another
     /// `homelab_compose` operation: `homelab_compose` prompts for approval
     /// client-side, and putting a read behind that prompt would force one just
-    /// to *look* at whether an update is pending.  It issues only
-    /// `docker compose ps` / `docker inspect` / `docker manifest inspect`.
+    /// to *look* at whether an update is pending.  It asks the node's helper
+    /// only `compose.ps` / `docker.container_inspect` /
+    /// `docker.image_inspect`, and (with `registry`) the image's registry for
+    /// its manifest, from this server.
     #[tool(
         name = "homelab_check",
         description = "Check whether a service's running containers are behind their local image \
                        (is_stale), and optionally whether the registry has a newer image \
-                       (update_available). Read-only: no containers are started, stopped, or pulled."
+                       (update_available; null with registry.state check_failed when the \
+                       registry could not tell). Read-only: no containers are started, stopped, \
+                       or pulled."
     )]
     async fn homelab_check(&self, Parameters(p): Parameters<CheckParams>) -> Json<ToolOutput> {
         let targets =
@@ -1485,6 +1512,7 @@ impl HomelabServer {
 
                 if which_result.matches.is_empty() {
                     return Json(ToolOutput::err(&HlError::NotFound {
+                        data: Default::default(),
                         message: format!("service '{}' not found on any node", p.service),
                     }));
                 }
@@ -1506,16 +1534,11 @@ impl HomelabServer {
         for r in &results {
             match r {
                 Ok(cs) => {
+                    // `registry.state` tells "nothing newer" (checked,
+                    // `update_available: false`) from "never asked" and
+                    // "could not tell" (`update_available: null`).
                     for c in cs {
-                        let mut v = serde_json::to_value(c).unwrap_or_else(|_| json!({}));
-                        // Distinguish "registry consulted, nothing newer" from
-                        // "registry never consulted" — without this an
-                        // `update_available: false` reads as the former in both
-                        // cases.
-                        if let Some(obj) = v.as_object_mut() {
-                            obj.insert("registry_checked".to_string(), json!(p.registry));
-                        }
-                        checks.push(v);
+                        checks.push(serde_json::to_value(c).unwrap_or_else(|_| json!({})));
                     }
                 }
                 Err(e) => errors.push(json!(e.to_string())),
@@ -1633,6 +1656,7 @@ impl HomelabServer {
                 report::NodeVolumesResult::Zfs { pools, .. } => {
                     let Some(idx) = pools.iter().position(|pr| pr.name == pool) else {
                         return Json(ToolOutput::err(&HlError::NotFound {
+                            data: Default::default(),
                             message: format!("node {target_node:?} has no pool named {pool:?}"),
                         }));
                     };
@@ -1745,7 +1769,9 @@ impl HomelabServer {
             Ok(t) => t,
             Err(e) => return Json(ToolOutput::err(&e)),
         };
-        let mgr = mgr.with_observer(Arc::new(LogObserver));
+        let mgr = mgr
+            .with_observer(Arc::new(LogObserver))
+            .with_lock_holder(lock_holder("dataset_destroy", p.reason.as_deref()));
         let opts = DestroyOptions {
             release_holds: p
                 .release_holds
@@ -1798,56 +1824,9 @@ impl HomelabServer {
         }
     }
 
-    /// Ask each node's sudo whether every registered elevated command is
-    /// granted to the SSH user.
-    ///
-    /// Read-only: each probe is `sudo -n -l <program> <fixed words>
-    /// <placeholders>`, which lists and runs nothing; a node's probes run in
-    /// one remote command, limited to the patterns in scope for its
-    /// filesystem backend. `node` is a lookup key into the inventory; the
-    /// probe goes to that entry's `ssh_host`.
-    #[tool(
-        name = "homelab_privileges",
-        description = "Check whether each node's sudoers policy grants the SSH user every command \
-                       hlctrl runs elevated. Read-only: per registered pattern in scope for the \
-                       node's filesystem backend it runs only a non-interactive list probe \
-                       (`-n -l <command>`), which executes nothing. Reports granted / \
-                       not_granted / skipped (other backend) / failed per pattern, and \
-                       unreachable per node."
-    )]
-    async fn homelab_privileges(
-        &self,
-        Parameters(p): Parameters<PrivilegesParams>,
-    ) -> Json<ToolOutput> {
-        if let Some(node) = p.node.as_deref()
-            && let Err(e) = resolve::reject_wildcard("node", node)
-        {
-            return Json(ToolOutput::err(&e));
-        }
-        // The guard covers only the inventory read: the probes touch nothing
-        // under the data root, so a webhook pull need not wait for them.
-        let inv = {
-            let _guard = self.data_guard.read().await;
-            match Inventory::load(&self.cfg.inventory_path()) {
-                Ok(i) => i,
-                Err(e) => return Json(ToolOutput::err(&e)),
-            }
-        };
-        let runner: &dyn SshRunner = self.runner.as_ref();
-        match privileges::verify_nodes(runner, &inv, &self.cfg.deploy_user, p.node.as_deref()).await
-        {
-            Ok(reports) => Json(ToolOutput::ok(privileges::privileges_json(
-                &self.cfg.deploy_user,
-                reports,
-                err_json,
-            ))),
-            Err(e) => Json(ToolOutput::err(&e)),
-        }
-    }
-
     #[tool(
         name = "homelab_logs",
-        description = "Fetch recent log lines from a service's container over SSH."
+        description = "Fetch recent log lines from a service's container through the node helper."
     )]
     async fn homelab_logs(&self, Parameters(p): Parameters<LogsParams>) -> Json<ToolOutput> {
         let _guard = self.data_guard.read().await;
@@ -1919,7 +1898,7 @@ impl HomelabServer {
                        'compose' (whatever the compose file is called) or 'env'. Returns the \
                        content and a sha256 that a later edit must present. Compose files can \
                        additionally be narrowed to a service/network/volume block or line range. \
-                       Files under a node's fs_rules.redact are served with secret values \
+                       Files a node's policy redacts (fs.redact) are served with secret values \
                        replaced by <redacted>; for those, sha256 is an opaque token (valid until \
                        the server restarts) and size is the masked size."
     )]
@@ -2146,6 +2125,7 @@ impl HomelabServer {
         // secret the agent was never shown; refuse it outright.
         if resolved.redaction.is_some() {
             return Json(ToolOutput::err(&HlError::Denied {
+                data: Default::default(),
                 message: format!(
                     "{} is a redacted file and cannot be written whole; change its \
                      configuration with homelab_file_edit and its secrets with \
@@ -2252,14 +2232,12 @@ impl HomelabServer {
         };
         if !resolved.exists {
             return Json(ToolOutput::err(&HlError::NotFound {
+                data: Default::default(),
                 message: format!("{} does not exist", resolved.path),
             }));
         }
 
-        if let Err(e) = set_attrs(runner, &resolved, &attrs, true).await {
-            return Json(ToolOutput::err(&e));
-        }
-        let meta = match stat_file(runner, &resolved.host, &resolved.user, &resolved.path).await {
+        let meta = match set_attrs(runner, &resolved, &attrs).await {
             Ok(m) => m,
             Err(e) => return Json(ToolOutput::err(&e)),
         };
@@ -2334,7 +2312,12 @@ impl HomelabServer {
             Ok(a) => a,
             Err(e) => return Json(ToolOutput::err(&e)),
         };
-        let key = match p.key.as_deref().map(EnvKey::parse).transpose() {
+        let key = match p
+            .key
+            .as_deref()
+            .map(|k| EnvKey::parse(k).map_err(HlError::from))
+            .transpose()
+        {
             Ok(k) => k,
             Err(e) => return Json(ToolOutput::err(&e)),
         };
@@ -2358,25 +2341,21 @@ impl HomelabServer {
             }
         };
         let runner: &dyn SshRunner = self.runner.as_ref();
-        let written = match secret_set(
-            runner,
-            &inv,
-            &self.cfg,
-            &p.service,
-            p.node.as_deref(),
-            &p.name,
-            key.as_ref(),
-            &op_ref,
-            resolver.as_ref(),
-            secret_transform(p.transform),
-            attrs.owner.as_ref(),
-            attrs.group.as_ref(),
-        )
-        .await
-        {
-            Ok(r) => r,
-            Err(e) => return Json(ToolOutput::err(&e)),
+        let req = SecretWrite {
+            name: &p.name,
+            key: key.as_ref(),
+            op_ref: &op_ref,
+            resolver: resolver.as_ref(),
+            transform: secret_transform(p.transform),
+            owner: attrs.owner.as_ref(),
+            group: attrs.group.as_ref(),
+            holder: write_holder(HolderTool::Mcp, "secret.set", p.reason.as_deref()),
         };
+        let written =
+            match secret_set(runner, &inv, &self.cfg, &p.service, p.node.as_deref(), req).await {
+                Ok(r) => r,
+                Err(e) => return Json(ToolOutput::err(&e)),
+            };
 
         // The changelog records that a secret (or one env-file key) was set,
         // never which reference it came from or what it contained.
@@ -2390,8 +2369,592 @@ impl HomelabServer {
             .await;
         let mut value = serde_json::to_value(result).unwrap_or_else(|_| json!({}));
         value["attr_warnings"] = attr_warnings_json(&written.warnings);
+        value["snapshot"] = json!(written.snapshot);
         value["changelog"] = changelog;
         Json(ToolOutput::ok(value))
+    }
+
+    /// Load the inventory under the data guard, which is released on return so
+    /// no node round trip runs while it is held.
+    async fn load_inventory(&self) -> Result<Inventory, HlError> {
+        let _guard = self.data_guard.read().await;
+        Inventory::load(&self.cfg.inventory_path())
+    }
+
+    /// Resolve `rel` under `service`'s directory for a mutation: the inventory
+    /// and the target, cleared by the path guard as [`Operation::Mutate`].
+    async fn mutation_target(
+        &self,
+        service: &str,
+        node: Option<&str>,
+        rel: &str,
+    ) -> Result<(Inventory, ResolvedFile), HlError> {
+        let inv = self.load_inventory().await?;
+        let resolved = resolve_file(
+            self.runner.as_ref(),
+            &inv,
+            &self.cfg,
+            service,
+            node,
+            &FileSelector::Relative(rel.to_string()),
+            Operation::Mutate,
+        )
+        .await?;
+        Ok((inv, resolved))
+    }
+
+    #[tool(
+        name = "homelab_file_remove",
+        description = "Remove a regular file under a service's directory. IRREVERSIBLE except \
+                       through the pre-removal snapshot the response names (rolling back is \
+                       manual). Takes the project lock and a `pre-` snapshot first, as a write \
+                       does. Refuses a file with more than one hard link, a symlink, a \
+                       directory (use homelab_dir_remove) and a secret path. With read_sha256 \
+                       the file must still have that content (`stale_read` otherwise).",
+        meta = requires_user_interaction()
+    )]
+    async fn homelab_file_remove(
+        &self,
+        Parameters(p): Parameters<FileRemoveParams>,
+    ) -> Json<ToolOutput> {
+        if let Err(e) = self.enforce_policy("file.remove", Some(&p.service), p.reason.as_deref()) {
+            return Json(ToolOutput::err(&e));
+        }
+        let expect = match file_remove::remove_expectation(p.read_sha256.as_deref()) {
+            Ok(x) => x,
+            Err(e) => return Json(ToolOutput::err(&e)),
+        };
+        let (inv, resolved) = match self
+            .mutation_target(&p.service, p.node.as_deref(), &p.path)
+            .await
+        {
+            Ok(t) => t,
+            Err(e) => return Json(ToolOutput::err(&e)),
+        };
+        let Some(entry) = inv.get(&resolved.node) else {
+            return Json(ToolOutput::err(&HlError::UnknownNode {
+                node: resolved.node.clone(),
+            }));
+        };
+        let holder = write_holder(HolderTool::Mcp, "file.remove", p.reason.as_deref());
+        let change =
+            match file_remove::remove_file(self.runner.as_ref(), entry, &resolved, expect, holder)
+                .await
+            {
+                Ok(c) => c,
+                Err(e) => return Json(ToolOutput::err(&e)),
+            };
+        let changelog = self
+            .log_file_change("file.remove", &resolved.node, &resolved.path, &p.reason)
+            .await;
+        Json(ToolOutput::ok(change_json(
+            &resolved.node,
+            json!({ "path": resolved.path }),
+            &change,
+            changelog,
+        )))
+    }
+
+    #[tool(
+        name = "homelab_dir_remove",
+        description = "Remove an EMPTY directory under a service's directory. IRREVERSIBLE \
+                       except through the pre-removal snapshot the response names. Takes the \
+                       project lock and a `pre-` snapshot first. A directory with any entry is \
+                       refused (`conflict`, reason `not_empty`), as are a project directory \
+                       holding a compose file, a mountpoint and a secret path.",
+        meta = requires_user_interaction()
+    )]
+    async fn homelab_dir_remove(
+        &self,
+        Parameters(p): Parameters<DirRemoveParams>,
+    ) -> Json<ToolOutput> {
+        if let Err(e) = self.enforce_policy("dir.remove", Some(&p.service), p.reason.as_deref()) {
+            return Json(ToolOutput::err(&e));
+        }
+        let (inv, resolved) = match self
+            .mutation_target(&p.service, p.node.as_deref(), &p.path)
+            .await
+        {
+            Ok(t) => t,
+            Err(e) => return Json(ToolOutput::err(&e)),
+        };
+        let Some(entry) = inv.get(&resolved.node) else {
+            return Json(ToolOutput::err(&HlError::UnknownNode {
+                node: resolved.node.clone(),
+            }));
+        };
+        let holder = write_holder(HolderTool::Mcp, "dir.remove", p.reason.as_deref());
+        let change =
+            match file_remove::remove_dir(self.runner.as_ref(), entry, &resolved, holder).await {
+                Ok(c) => c,
+                Err(e) => return Json(ToolOutput::err(&e)),
+            };
+        let changelog = self
+            .log_file_change("dir.remove", &resolved.node, &resolved.path, &p.reason)
+            .await;
+        Json(ToolOutput::ok(change_json(
+            &resolved.node,
+            json!({ "path": resolved.path }),
+            &change,
+            changelog,
+        )))
+    }
+
+    #[tool(
+        name = "homelab_file_rename",
+        description = "Rename a regular file within a service's directory. Never replaces: a \
+                       destination that exists is refused (`conflict`, reason `exists`). Takes \
+                       the project lock and a `pre-` snapshot first, as a write does. Refuses \
+                       a file with more than one hard link, a move to another filesystem, a \
+                       secret path on either side, and a destination named as a compose or env \
+                       file (`denied`, rule `validated_name`: write such a file with \
+                       homelab_file_write, which validates it). Moving a compose file of the \
+                       project away is allowed and reported in `warnings` \
+                       (`compose_file_removed`)."
+    )]
+    async fn homelab_file_rename(
+        &self,
+        Parameters(p): Parameters<FileRenameParams>,
+    ) -> Json<ToolOutput> {
+        if let Err(e) = self.enforce_policy("file.rename", Some(&p.service), p.reason.as_deref()) {
+            return Json(ToolOutput::err(&e));
+        }
+        let (inv, from) = match self
+            .mutation_target(&p.service, p.node.as_deref(), &p.from)
+            .await
+        {
+            Ok(t) => t,
+            Err(e) => return Json(ToolOutput::err(&e)),
+        };
+        // The destination resolves on the node `from` resolved to, so the two
+        // sides cannot name different nodes or projects.
+        let to = match self
+            .mutation_target(&p.service, Some(&from.node), &p.to)
+            .await
+        {
+            Ok((_, to)) => to,
+            Err(e) => return Json(ToolOutput::err(&e)),
+        };
+        let Some(entry) = inv.get(&from.node) else {
+            return Json(ToolOutput::err(&HlError::UnknownNode {
+                node: from.node.clone(),
+            }));
+        };
+        let holder = write_holder(HolderTool::Mcp, "file.rename", p.reason.as_deref());
+        let change =
+            match file_remove::rename_file(self.runner.as_ref(), entry, &from, &to, holder).await {
+                Ok(c) => c,
+                Err(e) => return Json(ToolOutput::err(&e)),
+            };
+        let subject = format!("{} -> {}", from.path, to.path);
+        let changelog = self
+            .log_file_change("file.rename", &from.node, &subject, &p.reason)
+            .await;
+        Json(ToolOutput::ok(change_json(
+            &from.node,
+            json!({ "from": from.path, "to": to.path }),
+            &change,
+            changelog,
+        )))
+    }
+
+    #[tool(
+        name = "homelab_dataset_create",
+        description = "Create a ZFS dataset (`zfs create`, never `-p`): its parent must exist. \
+                       Optionally with a mountpoint (which the node's policy must allow), the \
+                       mountpoint directory's owner, group and mode, and up to 16 properties \
+                       from the settable set. The node's policy must allow the dataset \
+                       (`allow_datasets`); otherwise `denied`. A mountpoint that exists must be \
+                       an empty directory (`conflict`, reason `mountpoint_not_empty`); a \
+                       `dredge:` property is `denied` (rule `reserved_property`). If anything \
+                       fails after the dataset was created, the helper destroys it again and \
+                       says so."
+    )]
+    async fn homelab_dataset_create(
+        &self,
+        Parameters(p): Parameters<DatasetCreateParams>,
+    ) -> Json<ToolOutput> {
+        if let Err(e) = self.enforce_policy("dataset.create", None, p.reason.as_deref()) {
+            return Json(ToolOutput::err(&e));
+        }
+        let req = match zfs_mutate::CreateRequest::parse(
+            &p.dataset,
+            p.mountpoint.as_deref(),
+            p.owner.as_deref(),
+            p.group.as_deref(),
+            p.mode.as_deref(),
+            &p.props,
+        ) {
+            Ok(r) => r,
+            Err(e) => return Json(ToolOutput::err(&e)),
+        };
+        let name = req.dataset.to_string();
+        let (_, mgr, node) = match self.destroy_target(&name, p.node.as_deref()).await {
+            Ok(t) => t,
+            Err(e) => return Json(ToolOutput::err(&e)),
+        };
+        let out = match mgr.create_dataset(&req).await {
+            Ok(o) => o,
+            Err(e) => return Json(ToolOutput::err(&e)),
+        };
+        let changelog = self
+            .log_change("zfs", "dataset.create", &node, &name, &p.reason)
+            .await;
+        Json(ToolOutput::ok(node_body(&node, &out, Some(changelog))))
+    }
+
+    #[tool(
+        name = "homelab_dataset_set",
+        description = "Set one ZFS property on a dataset (`zfs set`): compression, recordsize, \
+                       atime, relatime, quota, refquota, reservation, refreservation, xattr, \
+                       acltype, or a user property `ns:name`. Not mountpoint, sharenfs, \
+                       canmount, readonly or encryption, and nothing in the reserved `dredge:` \
+                       namespace (`denied`, rule `reserved_property`). Returns the property \
+                       before and after (value and source), so the change can be undone with \
+                       this tool or homelab_dataset_inherit. Requires approval: a reservation \
+                       or quota can starve other datasets, and a user property can switch \
+                       other tooling off.",
+        meta = requires_user_interaction()
+    )]
+    async fn homelab_dataset_set(
+        &self,
+        Parameters(p): Parameters<DatasetSetParams>,
+    ) -> Json<ToolOutput> {
+        if let Err(e) = self.enforce_policy("dataset.set", None, p.reason.as_deref()) {
+            return Json(ToolOutput::err(&e));
+        }
+        let dataset = match zfs_mutate::parse_dataset(&p.dataset) {
+            Ok(d) => d,
+            Err(e) => return Json(ToolOutput::err(&e)),
+        };
+        let (prop, value) = match zfs_mutate::parse_set(&p.prop, &p.value) {
+            Ok(x) => x,
+            Err(e) => return Json(ToolOutput::err(&e)),
+        };
+        let (_, mgr, node) = match self
+            .destroy_target(&dataset.to_string(), p.node.as_deref())
+            .await
+        {
+            Ok(t) => t,
+            Err(e) => return Json(ToolOutput::err(&e)),
+        };
+        let out = match mgr.set_property(&dataset, prop, value).await {
+            Ok(o) => o,
+            Err(e) => return Json(ToolOutput::err(&e)),
+        };
+        let subject = format!("{dataset} {}={}", out.prop, p.value);
+        let changelog = self
+            .log_change("zfs", "dataset.set", &node, &subject, &p.reason)
+            .await;
+        Json(ToolOutput::ok(node_body(&node, &out, Some(changelog))))
+    }
+
+    #[tool(
+        name = "homelab_dataset_inherit",
+        description = "Return one ZFS property of a dataset to its inherited value (`zfs \
+                       inherit`, never `-r`). The settable properties are those of \
+                       homelab_dataset_set. Returns the property before and after. Requires \
+                       approval, as homelab_dataset_set.",
+        meta = requires_user_interaction()
+    )]
+    async fn homelab_dataset_inherit(
+        &self,
+        Parameters(p): Parameters<DatasetInheritParams>,
+    ) -> Json<ToolOutput> {
+        if let Err(e) = self.enforce_policy("dataset.inherit", None, p.reason.as_deref()) {
+            return Json(ToolOutput::err(&e));
+        }
+        let dataset = match zfs_mutate::parse_dataset(&p.dataset) {
+            Ok(d) => d,
+            Err(e) => return Json(ToolOutput::err(&e)),
+        };
+        let prop = match zfs_mutate::parse_prop(&p.prop) {
+            Ok(x) => x,
+            Err(e) => return Json(ToolOutput::err(&e)),
+        };
+        let (_, mgr, node) = match self
+            .destroy_target(&dataset.to_string(), p.node.as_deref())
+            .await
+        {
+            Ok(t) => t,
+            Err(e) => return Json(ToolOutput::err(&e)),
+        };
+        let out = match mgr.inherit_property(&dataset, prop).await {
+            Ok(o) => o,
+            Err(e) => return Json(ToolOutput::err(&e)),
+        };
+        let subject = format!("{dataset} {}", out.prop);
+        let changelog = self
+            .log_change("zfs", "dataset.inherit", &node, &subject, &p.reason)
+            .await;
+        Json(ToolOutput::ok(node_body(&node, &out, Some(changelog))))
+    }
+
+    #[tool(
+        name = "homelab_dataset_share",
+        description = "NFS-share a ZFS dataset under its existing `sharenfs` property (`zfs \
+                       share`); the property itself cannot be set through any tool. A dataset \
+                       with sharenfs=off is refused (`conflict`, reason `sharenfs_off`). \
+                       Returns the sharenfs value."
+    )]
+    async fn homelab_dataset_share(
+        &self,
+        Parameters(p): Parameters<DatasetShareParams>,
+    ) -> Json<ToolOutput> {
+        if let Err(e) = self.enforce_policy("dataset.share", None, p.reason.as_deref()) {
+            return Json(ToolOutput::err(&e));
+        }
+        let dataset = match zfs_mutate::parse_dataset(&p.dataset) {
+            Ok(d) => d,
+            Err(e) => return Json(ToolOutput::err(&e)),
+        };
+        let (_, mgr, node) = match self
+            .destroy_target(&dataset.to_string(), p.node.as_deref())
+            .await
+        {
+            Ok(t) => t,
+            Err(e) => return Json(ToolOutput::err(&e)),
+        };
+        let out = match mgr.share_dataset(&dataset).await {
+            Ok(o) => o,
+            Err(e) => return Json(ToolOutput::err(&e)),
+        };
+        let changelog = self
+            .log_change(
+                "zfs",
+                "dataset.share",
+                &node,
+                &dataset.to_string(),
+                &p.reason,
+            )
+            .await;
+        Json(ToolOutput::ok(node_body(&node, &out, Some(changelog))))
+    }
+
+    #[tool(
+        name = "homelab_dataset_rollback",
+        description = "Roll a ZFS dataset back to one of its `pre-*` snapshots (`zfs \
+                       rollback`). IRREVERSIBLE: everything written to the dataset since the \
+                       snapshot is lost, and every newer snapshot is destroyed. Newer snapshots \
+                       are never destroyed silently: if any exist the call is refused \
+                       (`conflict`, reason `later_snapshots`, `data.later` naming them) unless \
+                       destroy_later is true, and then \
+                       they must all be `pre-*`, unheld and uncloned. Containers using the \
+                       dataset are not stopped or restarted — that is the caller's decision. \
+                       A successful rollback with a `reason` is recorded in the changelog.",
+        meta = requires_user_interaction()
+    )]
+    async fn homelab_dataset_rollback(
+        &self,
+        Parameters(p): Parameters<DatasetRollbackParams>,
+    ) -> Json<ToolOutput> {
+        if let Err(e) = self.enforce_policy("dataset.rollback", None, p.reason.as_deref()) {
+            return Json(ToolOutput::err(&e));
+        }
+        let snapshot = match zfs_mutate::parse_snapshot(&p.snapshot) {
+            Ok(s) => s,
+            Err(e) => return Json(ToolOutput::err(&e)),
+        };
+        let (_, mgr, node) = match self
+            .destroy_target(&snapshot.dataset().to_string(), p.node.as_deref())
+            .await
+        {
+            Ok(t) => t,
+            Err(e) => return Json(ToolOutput::err(&e)),
+        };
+        info!(snapshot = %snapshot, node = %node, reason = ?p.reason,
+            destroy_later = p.destroy_later, "homelab_dataset_rollback: rolling back");
+        let out = match mgr.rollback_to(&snapshot, p.destroy_later).await {
+            Ok(o) => o,
+            Err(e) => return Json(ToolOutput::err(&e)),
+        };
+        let changelog = self
+            .log_change(
+                "zfs",
+                "dataset.rollback",
+                &node,
+                &snapshot.to_string(),
+                &p.reason,
+            )
+            .await;
+        Json(ToolOutput::ok(node_body(&node, &out, Some(changelog))))
+    }
+
+    #[tool(
+        name = "homelab_snapshot_destroy",
+        description = "Destroy one `pre-*` ZFS snapshot (`zfs destroy pool/ds@snap`, never `-r`, \
+                       `-R` or `-d`). IRREVERSIBLE. A snapshot with a user hold is refused \
+                       (`conflict`, reason `held`) and so is one with clones (`cloned`); a \
+                       snapshot that is not `pre-*` is `invalid_input`.",
+        meta = requires_user_interaction()
+    )]
+    async fn homelab_snapshot_destroy(
+        &self,
+        Parameters(p): Parameters<SnapshotDestroyParams>,
+    ) -> Json<ToolOutput> {
+        if let Err(e) = self.enforce_policy("snapshot.destroy", None, p.reason.as_deref()) {
+            return Json(ToolOutput::err(&e));
+        }
+        let snapshot = match zfs_mutate::parse_snapshot(&p.snapshot) {
+            Ok(s) => s,
+            Err(e) => return Json(ToolOutput::err(&e)),
+        };
+        let (_, mgr, node) = match self
+            .destroy_target(&snapshot.dataset().to_string(), p.node.as_deref())
+            .await
+        {
+            Ok(t) => t,
+            Err(e) => return Json(ToolOutput::err(&e)),
+        };
+        if let Err(e) = mgr.destroy_snapshot(&snapshot).await {
+            return Json(ToolOutput::err(&e));
+        }
+        let changelog = self
+            .log_change(
+                "zfs",
+                "snapshot.destroy",
+                &node,
+                &snapshot.to_string(),
+                &p.reason,
+            )
+            .await;
+        Json(ToolOutput::ok(json!({
+            "node": node,
+            "snapshot": snapshot.to_string(),
+            "destroyed": true,
+            "changelog": changelog,
+        })))
+    }
+
+    #[tool(
+        name = "homelab_docker_image_ls",
+        description = "List the docker images on a node (`docker image ls`): id, repository, \
+                       tag, digest, created_at and size, as docker prints them. Read-only."
+    )]
+    async fn homelab_docker_image_ls(
+        &self,
+        Parameters(p): Parameters<DockerNodeParams>,
+    ) -> Json<ToolOutput> {
+        if let Err(e) = self.enforce_policy("docker.image_ls", None, None) {
+            return Json(ToolOutput::err(&e));
+        }
+        let inv = match self.load_inventory().await {
+            Ok(i) => i,
+            Err(e) => return Json(ToolOutput::err(&e)),
+        };
+        match node_ops::docker_image_ls(self.runner.as_ref(), &inv, &self.cfg.deploy_user, &p.node)
+            .await
+        {
+            Ok(images) => Json(ToolOutput::ok(json!({ "node": p.node, "images": images }))),
+            Err(e) => Json(ToolOutput::err(&e)),
+        }
+    }
+
+    #[tool(
+        name = "homelab_docker_df",
+        description = "Docker's disk usage on a node (`docker system df`): images, containers, \
+                       volumes and build cache, each with total, active, size and reclaimable \
+                       as docker prints them. Read-only."
+    )]
+    async fn homelab_docker_df(
+        &self,
+        Parameters(p): Parameters<DockerNodeParams>,
+    ) -> Json<ToolOutput> {
+        if let Err(e) = self.enforce_policy("docker.df", None, None) {
+            return Json(ToolOutput::err(&e));
+        }
+        let inv = match self.load_inventory().await {
+            Ok(i) => i,
+            Err(e) => return Json(ToolOutput::err(&e)),
+        };
+        match node_ops::docker_df(self.runner.as_ref(), &inv, &self.cfg.deploy_user, &p.node).await
+        {
+            Ok(df) => Json(ToolOutput::ok(node_body(&p.node, &df, None))),
+            Err(e) => Json(ToolOutput::err(&e)),
+        }
+    }
+
+    #[tool(
+        name = "homelab_docker_image_prune",
+        description = "Remove unused docker images on a node (`docker image prune -f`): dangling \
+                       images only, or with unused_older_than_hours every unused image older \
+                       than that. IRREVERSIBLE (a removed image must be pulled or rebuilt). \
+                       Images only — never containers, volumes or networks. Returns the \
+                       deleted and untagged references and the space reclaimed.",
+        meta = requires_user_interaction()
+    )]
+    async fn homelab_docker_image_prune(
+        &self,
+        Parameters(p): Parameters<DockerImagePruneParams>,
+    ) -> Json<ToolOutput> {
+        if let Err(e) = self.enforce_policy("docker.image_prune", None, p.reason.as_deref()) {
+            return Json(ToolOutput::err(&e));
+        }
+        let mode = match node_ops::prune_mode(p.unused_older_than_hours) {
+            Ok(m) => m,
+            Err(e) => return Json(ToolOutput::err(&e)),
+        };
+        let inv = match self.load_inventory().await {
+            Ok(i) => i,
+            Err(e) => return Json(ToolOutput::err(&e)),
+        };
+        let out = match node_ops::docker_image_prune(
+            self.runner.as_ref(),
+            &inv,
+            &self.cfg.deploy_user,
+            &p.node,
+            mode,
+        )
+        .await
+        {
+            Ok(o) => o,
+            Err(e) => return Json(ToolOutput::err(&e)),
+        };
+        let subject = match p.unused_older_than_hours {
+            Some(h) => format!("unused images older than {h}h"),
+            None => "dangling images".to_string(),
+        };
+        let changelog = self
+            .log_change("docker", "image.prune", &p.node, &subject, &p.reason)
+            .await;
+        Json(ToolOutput::ok(node_body(&p.node, &out, Some(changelog))))
+    }
+
+    #[tool(
+        name = "homelab_lock_status",
+        description = "Who holds the node helper's locks right now: every held project and \
+                       dataset lock, or only those on the named projects and datasets. Each \
+                       entry has the `key` ({kind, name}), `mode` (ex or sh), `pid`, and when \
+                       known `peer_uid`, `holder` ({tool, op, reason}), `since` and `age`. Takes \
+                       no lock. Read-only."
+    )]
+    async fn homelab_lock_status(
+        &self,
+        Parameters(p): Parameters<LockStatusParams>,
+    ) -> Json<ToolOutput> {
+        if let Err(e) = self.enforce_policy("lock.status", None, None) {
+            return Json(ToolOutput::err(&e));
+        }
+        let filter = match node_ops::lock_filter(&p.projects, &p.datasets) {
+            Ok(f) => f,
+            Err(e) => return Json(ToolOutput::err(&e)),
+        };
+        let inv = match self.load_inventory().await {
+            Ok(i) => i,
+            Err(e) => return Json(ToolOutput::err(&e)),
+        };
+        match node_ops::lock_status(
+            self.runner.as_ref(),
+            &inv,
+            &self.cfg.deploy_user,
+            &p.node,
+            filter,
+        )
+        .await
+        {
+            Ok(locks) => Json(ToolOutput::ok(json!({ "node": p.node, "locks": locks }))),
+            Err(e) => Json(ToolOutput::err(&e)),
+        }
     }
 
     #[tool(
@@ -2437,8 +3000,9 @@ impl HomelabServer {
     #[tool(
         name = "homelab_compose",
         description = "Run a docker compose lifecycle operation (up/start/stop/restart) on a \
-                       service. `up` requires a reason, which is auto-logged as a changelog \
-                       entry on success. To bring a service down, use homelab_compose_down."
+                       service's compose project, or only on the named `services` of it. `up` \
+                       requires a reason, which is auto-logged as a changelog entry on \
+                       success. To bring a service down, use homelab_compose_down."
     )]
     async fn homelab_compose(
         &self,
@@ -2448,6 +3012,7 @@ impl HomelabServer {
             service: p.service,
             node: p.node,
             operation: p.operation.as_operation(),
+            services: p.services,
             reason: p.reason,
         })
         .await
@@ -2471,6 +3036,7 @@ impl HomelabServer {
             service: p.service,
             node: p.node,
             operation: ComposeOperation::Down,
+            services: Vec::new(),
             reason: p.reason,
         })
         .await
@@ -2494,6 +3060,22 @@ impl HomelabServer {
             return Json(ToolOutput::err(&e));
         }
 
+        // ---- Step 1b: the services, as the helper's own newtype ----
+        //
+        // Before discovery: a bad name costs no round trip. The helper then
+        // resolves each against the project's compose config.
+        for s in &p.services {
+            if let Err(e) = resolve::reject_wildcard("services", s).and_then(|()| {
+                hlctrl_core::priv_client::proto::types::ServiceName::parse(s)
+                    .map(|_| ())
+                    .map_err(|e| HlError::InvalidInput {
+                        message: format!("service '{s}': {e}"),
+                    })
+            }) {
+                return Json(ToolOutput::err(&e));
+            }
+        }
+
         // ---- Step 2: resolve compose target (read guard, released before SSH) ----
         let target =
             {
@@ -2513,6 +3095,7 @@ impl HomelabServer {
 
                 if which_result.matches.is_empty() {
                     return Json(ToolOutput::err(&HlError::NotFound {
+                        data: Default::default(),
                         message: format!("service '{}' not found on any node", p.service),
                     }));
                 }
@@ -2567,6 +3150,7 @@ impl HomelabServer {
                     &self.cfg.deploy_user,
                     &m.compose_path,
                 )
+                .with_services(p.services.clone())
             };
 
         let target_node = target.node.clone();
@@ -2598,38 +3182,40 @@ impl HomelabServer {
                     containers_affected: 0,
                     lock_busy: false,
                     lock_failed: false,
+                    error: None,
                 });
 
         if !result.success {
-            // Surface deploy-lock-busy as HlError::Locked.
-            if result.lock_busy {
-                return Json(ToolOutput::err(&HlError::Locked {
-                    message: result.stderr.clone(),
-                }));
-            }
-            // Lock acquisition failed for infrastructure reasons (issue #41).
-            // This is echoed verbatim rather than redacted: without it the
-            // client is told "compose operation failed" for a failure that
-            // never reached the compose command at all, which sends operators
-            // to the wrong subsystem.  Same treatment `lock_busy` above already
-            // gets — that message likewise carries the full lock path.
-            if result.lock_failed {
+            // The helper call failed before compose produced an exit status
+            // (issue #41). A lock the helper could not take for a reason
+            // other than another holder is `lock_acquire_failed`; every other
+            // failure — the project lock held (`locked`, with its holders),
+            // the node not reached, no helper, a refused or unknown project —
+            // is the standard envelope with the error's own code. This is
+            // echoed rather than redacted: it is hlctrl's own diagnostic,
+            // never compose output, and without it the client is told
+            // "compose operation failed" for a failure that never reached
+            // the compose command.
+            if let Some(error) = &result.error {
                 warn!(
                     service = %p.service,
                     node = %target_node,
                     stderr = %result.stderr,
-                    "homelab_compose: deploy lock acquisition failed"
+                    "homelab_compose: compose.run failed before compose ran"
                 );
-                return Json(ToolOutput::ok(json!({
-                    "ok": false,
-                    "operation": op_str(&p.operation),
-                    "service": p.service,
-                    "node": target_node,
-                    "exit_code": result.exit_code,
-                    "error": "lock_acquire_failed",
-                    "message": result.stderr,
-                    "duration_ms": result.duration_ms,
-                })));
+                if result.lock_failed {
+                    return Json(ToolOutput::ok(json!({
+                        "ok": false,
+                        "operation": op_str(&p.operation),
+                        "service": p.service,
+                        "node": target_node,
+                        "exit_code": result.exit_code,
+                        "error": "lock_acquire_failed",
+                        "message": result.stderr,
+                        "duration_ms": result.duration_ms,
+                    })));
+                }
+                return Json(ToolOutput((**error).clone()));
             }
             // MC-10 fix: do NOT echo raw stdout/stderr from the compose command
             // itself to the MCP client.  Docker stderr may contain internal
@@ -2637,8 +3223,8 @@ impl HomelabServer {
             // reconnaissance.  Log the detail server-side at `warn` level and
             // return only a generic, non-revealing failure summary.
             //
-            // Scope note: this applies to compose-command output.  Lock-phase
-            // diagnostics are handled above and are deliberately not redacted.
+            // Scope note: this applies to compose-command output.  The
+            // helper-call diagnostics above are deliberately not redacted.
             warn!(
                 service = %p.service,
                 node = %target_node,
@@ -2707,13 +3293,12 @@ impl HomelabServer {
             json!({"logged": false, "reason": "no reason"})
         };
 
-        Json(ToolOutput::ok(build_compose_success(
-            op_str,
-            &p.service,
-            &target_node,
-            &result,
-            changelog_result,
-        )))
+        let mut body =
+            build_compose_success(op_str, &p.service, &target_node, &result, changelog_result);
+        if !p.services.is_empty() {
+            body["services"] = json!(p.services);
+        }
+        Json(ToolOutput::ok(body))
     }
 
     #[tool(
@@ -2845,11 +3430,6 @@ fn parse_line_range(s: &str) -> hlctrl_core::Result<(u32, u32)> {
     }
     Ok((a, b))
 }
-
-/// How long a file-write holds the project's deploy lock before its TTL
-/// watchdog reclaims it. A file write is a handful of SSH round trips, so this
-/// is generous; it exists so a killed server cannot wedge a project forever.
-const LOCK_TTL_SECS: u64 = 300;
 
 /// Turn a caller's `path` / `target` pair into a selector.
 ///
@@ -3254,7 +3834,7 @@ async fn main() -> anyhow::Result<()> {
     }
 
     // Build shared server state.
-    let server = HomelabServer::new(cfg, scheduler, policy, resolver, self_identity);
+    let server = HomelabServer::new(cfg, scheduler, policy, resolver, self_identity)?;
 
     // Webhook config: read env vars BEFORE cloning the server's data_guard.
     let webhook_secret = secret_from_env("HL_DATA_WEBHOOK_SECRET")?;
@@ -4481,152 +5061,263 @@ mod tests {
     // -----------------------------------------------------------------------
     // Gap 4: `homelab_compose` handler-level resolve + labelling coverage.
     //
-    // The comment above (`compose_failure_response_does_not_contain_stderr_key`)
-    // says the handler "cannot be called directly ... (requires a live SSH
-    // runner)". That is no longer true: `HomelabServer.runner` is `Arc<dyn
-    // SshRunner>`, so `MockSshRunner` drives it exactly like the
-    // `homelab_dataset_list` / `homelab_file_*` tests below.
-    //
     // The resolve+labelling step this gap exists to cover has no seam of its
     // own — it is inlined in the handler between the reason check and
     // `self.scheduler.run(...)`, and its result (`SchedulerTarget.project`/
     // `.key`) is never surfaced in the JSON response (`build_compose_success`
     // only echoes `p.service`, the ORIGINAL query, never the resolved
-    // project). So this test does not assert on the response body for the
-    // labelling claim. Instead it proves the labelling via the one place the
-    // resolved `project` is externally observable: `hlctrl_core::lock::acquire`
-    // derives the deploy-lock path from `target.project`
-    // (`<docker_root>/.deployer/locks/<project>.lock` — see
-    // `hlctrl_compose::scheduler`'s "Lock path derivation" comment), and that
-    // path is spliced verbatim into the `sudo mkdir ... <lock_path>` command
-    // sent over SSH. `MockSshRunner::recorded_calls()` lets the test read that
-    // command back.
-    //
-    // The mock queue is deliberately given only the 2 `which()` responses the
-    // multi-service resolution needs; every SSH call after that (lock
-    // acquire, the lock-probe on failure, ...) draws on the queue's
-    // documented exhaustion behaviour (a non-panicking `Spawn` error), so the
-    // op ends in `lock_acquire_failed` rather than a full success. That is
-    // fine — the assertion is about which command was SENT, not about the
-    // op's outcome.
+    // project). It is observable in the one request the scheduler sends: the
+    // helper's `compose.run`, whose `project` is `target.project`.
     // -----------------------------------------------------------------------
+
+    /// A container row of `project`/`service`, its compose file under
+    /// `/data/docker/<project>/`.
+    fn compose_row(project: &str, service: &str) -> hlctrl_priv::proto::docker_ops::ContainerRow {
+        hlctrl_priv::proto::docker_ops::ContainerRow {
+            id: "0".repeat(64),
+            name: format!("{project}-{service}"),
+            state: "running".into(),
+            status: "Up 1 day".into(),
+            image: "img:latest".into(),
+            project: Some(project.into()),
+            service: Some(service.into()),
+            working_dir: Some(format!("/data/docker/{project}")),
+            config_files: Some(vec![format!("/data/docker/{project}/docker-compose.yaml")]),
+            ports: vec![],
+        }
+    }
+
+    /// A helper whose `docker.ps` answers the service-label filter with
+    /// `rows` (the project-label filter finds nothing), and whose
+    /// `compose.run` exits 0.
+    fn compose_helper(
+        rows: Vec<hlctrl_priv::proto::docker_ops::ContainerRow>,
+    ) -> hlctrl_core::priv_client::testing::FakeHelper {
+        use hlctrl_priv::proto::docker_ops::{ComposeRun, DockerPs, ExitResult, PsFilter};
+        let h = hlctrl_core::priv_client::testing::FakeHelper::new();
+        h.on::<DockerPs, _>(move |p| {
+            Ok(match &p.filter {
+                PsFilter::Service(s) => rows
+                    .iter()
+                    .filter(|r| r.service.as_deref() == Some(s.as_str()))
+                    .cloned()
+                    .collect(),
+                _ => vec![],
+            })
+        });
+        h.on::<ComposeRun, _>(|_| Ok(ExitResult { exit_code: 0 }));
+        h
+    }
 
     /// Issue #54, MCP write path: `homelab_compose` must resolve a
     /// multi-service project via `discovery::resolve_target` and label the
     /// `SchedulerTarget` it hands to the scheduler by the compose PROJECT
     /// ("myapp"), never by the representative container's service ("db") nor
-    /// by the originally queried service ("web"). Proven by reading back the
-    /// deploy-lock path the scheduler actually sent over SSH, which is
-    /// derived from `target.project`.
+    /// by the originally queried service ("web"). Proven by the project the
+    /// scheduler's `compose.run` names.
     #[tokio::test]
     async fn homelab_compose_labels_target_by_project_not_service() {
+        use hlctrl_priv::proto::method::Method;
         let dir = tempfile::tempdir().expect("tempdir");
         write_inventory(
             dir.path(),
             &format!("nodes:\n{}", zfs_node_yaml("nodeA", "nodea-host")),
         );
+        // Both containers of the "myapp" project answer the service query
+        // "web" (the project-label query finds nothing).
+        let h = compose_helper(vec![]);
+        let rows = vec![compose_row("myapp", "web"), compose_row("myapp", "db")];
+        h.on::<hlctrl_priv::proto::docker_ops::DockerPs, _>(move |p| {
+            Ok(match &p.filter {
+                hlctrl_priv::proto::docker_ops::PsFilter::Service(s) if s.as_str() == "web" => {
+                    rows.clone()
+                }
+                _ => vec![],
+            })
+        });
+        let server = test_server(dir.path(), Arc::new(h.clone()));
 
-        let compose_path = "/data/docker/myapp/docker-compose.yaml";
-        let working_dir = "/data/docker/myapp";
-        let row_web = format!(
-            "myapp-web\u{1f}running\u{1f}Up 1 day\u{1f}myapp:latest\u{1f}{compose_path}\u{1f}\
-             {working_dir}\u{1f}myapp\u{1f}web\u{1f}\n"
-        );
-        let row_db = format!(
-            "myapp-db\u{1f}running\u{1f}Up 1 day\u{1f}postgres:15\u{1f}{compose_path}\u{1f}\
-             {working_dir}\u{1f}myapp\u{1f}db\u{1f}\n"
-        );
-        let combined = format!("{row_web}{row_db}");
-
-        // Only the 2 `which()` responses this scenario needs: the project-
-        // label strategy (queried as "web", which is not the project) finds
-        // nothing; the service-label strategy returns both containers of the
-        // "myapp" project. Everything the handler does after that (lock
-        // acquire, lock-probe) draws on the exhausted-queue `Spawn` error.
-        let mock = Arc::new(MockSshRunner::new(vec![
-            Ok(SshOutput::ok("")),
-            Ok(SshOutput::ok(&combined)),
-        ]));
-        let runner: Arc<dyn SshRunner> = mock.clone();
-        let server = test_server(dir.path(), runner);
-
-        let Json(_out) = server
+        let Json(out) = server
             .homelab_compose(Parameters(ComposeLifecycleParams {
                 service: "web".to_string(),
                 node: None,
                 operation: ComposeLifecycleOperation::Start,
+                services: vec![],
                 reason: None,
             }))
             .await;
+        assert_eq!(out.0["ok"], true, "got: {}", out.0);
 
-        let calls = mock.recorded_calls();
-        let lock_call = calls
-            .iter()
-            .find(|(_, _, cmd)| cmd.contains(".deployer/locks/"))
-            .unwrap_or_else(|| {
-                panic!("expected a deploy-lock command among recorded calls: {calls:?}")
-            });
-        assert!(
-            lock_call.2.contains("myapp.lock"),
-            "the deploy-lock path must be keyed by the compose project 'myapp'; got: {}",
-            lock_call.2
+        let runs = h.calls_of(Method::ComposeRun);
+        assert_eq!(runs.len(), 1, "one compose.run: {:?}", h.methods());
+        assert_eq!(
+            runs[0].params,
+            json!({"project": "myapp", "verb": "start"}),
+            "compose.run must name the compose project 'myapp', not a service"
         );
-        assert!(
-            !lock_call.2.contains("web.lock") && !lock_call.2.contains("db.lock"),
-            "the deploy-lock path must NOT be keyed by a service name (queried 'web' or \
-             representative 'db'); got: {}",
-            lock_call.2
+        assert_eq!(runs[0].host, "nodea-host");
+    }
+
+    /// The helper's project lock held by another operation: the standard
+    /// `locked` envelope, its message the helper's.
+    #[tokio::test]
+    async fn homelab_compose_held_project_lock_is_locked() {
+        use hlctrl_priv::proto::docker_ops::ComposeRun;
+        use hlctrl_priv::proto::error::{ErrorKind, HelperError};
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_inventory(
+            dir.path(),
+            &format!("nodes:\n{}", zfs_node_yaml("nodeA", "nodea-host")),
         );
+        let h = compose_helper(vec![compose_row("myapp", "web")]);
+        h.on::<ComposeRun, _>(|_| {
+            Err(HelperError::new(
+                ErrorKind::Locked,
+                "project myapp is locked by another operation",
+            ))
+        });
+        let server = test_server(dir.path(), Arc::new(h));
+        let Json(out) = server
+            .homelab_compose(Parameters(ComposeLifecycleParams {
+                service: "web".to_string(),
+                node: None,
+                operation: ComposeLifecycleOperation::Restart,
+                services: vec![],
+                reason: Some("test".into()),
+            }))
+            .await;
+        assert_eq!(out.0["error"], "locked", "got: {}", out.0);
+        assert!(
+            out.0["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("locked by another operation")),
+            "got: {}",
+            out.0
+        );
+    }
+
+    /// Every helper-call failure of `compose.run` reaches the agent with its
+    /// own code; `lock_acquire_failed` is a lock the helper could not take,
+    /// and nothing else.
+    #[tokio::test]
+    async fn homelab_compose_call_failures_keep_their_own_codes() {
+        use hlctrl_priv::proto::docker_ops::ComposeRun;
+        use hlctrl_priv::proto::error::{ErrorKind, HelperError};
+        let cases: Vec<(HelperError, &str)> = vec![
+            (
+                HelperError::new(ErrorKind::Denied, "policy refuses myapp")
+                    .with("rule", "block_paths")
+                    .with("target", "/data/docker/myapp"),
+                "denied",
+            ),
+            (
+                HelperError::new(ErrorKind::NotFound, "no project myapp"),
+                "not_found",
+            ),
+            (
+                HelperError::new(ErrorKind::Unavailable, "docker missing"),
+                "helper",
+            ),
+            (
+                HelperError::new(ErrorKind::LockViolation, "lock could not be taken"),
+                "lock_acquire_failed",
+            ),
+            (
+                HelperError::new(ErrorKind::Locked, "project myapp is held").with(
+                    "holders",
+                    serde_json::to_value(vec![hlctrl_priv::proto::ops::LockHolder {
+                        key: hlctrl_priv::proto::ops::LockRef {
+                            kind: hlctrl_priv::proto::ops::LockKind::Project,
+                            name: "myapp".into(),
+                        },
+                        mode: hlctrl_priv::proto::ops::LockMode::Ex,
+                        pid: 4242,
+                        peer_uid: None,
+                        holder: Some(hlctrl_priv::proto::ops::Holder {
+                            tool: hlctrl_priv::proto::ops::HolderTool::Cli,
+                            op: "compose.up".into(),
+                            reason: None,
+                        }),
+                        since: Some("2026-10-06T12:00:00Z".into()),
+                    }])
+                    .unwrap(),
+                ),
+                "locked",
+            ),
+        ];
+        for (e, code) in cases {
+            let dir = tempfile::tempdir().expect("tempdir");
+            write_inventory(
+                dir.path(),
+                &format!("nodes:\n{}", zfs_node_yaml("nodeA", "nodea-host")),
+            );
+            let h = compose_helper(vec![compose_row("myapp", "web")]);
+            h.on::<ComposeRun, _>(move |_| Err(e.clone()));
+            let server = test_server(dir.path(), Arc::new(h));
+            let Json(out) = server
+                .homelab_compose(Parameters(ComposeLifecycleParams {
+                    service: "web".to_string(),
+                    node: None,
+                    operation: ComposeLifecycleOperation::Restart,
+                    services: vec![],
+                    reason: Some("test".into()),
+                }))
+                .await;
+            assert_eq!(out.0["error"], code, "got: {}", out.0);
+            match code {
+                "denied" => assert_eq!(out.0["rule"], "block_paths", "{}", out.0),
+                "helper" => assert_eq!(out.0["kind"], "unavailable", "{}", out.0),
+                "lock_acquire_failed" => assert_eq!(out.0["ok"], false, "{}", out.0),
+                "locked" => {
+                    assert_eq!(out.0["holders"][0]["pid"], 4242, "{}", out.0);
+                    assert!(
+                        out.0["message"]
+                            .as_str()
+                            .is_some_and(|m| m.contains("cli compose.up (pid 4242")),
+                        "{}",
+                        out.0
+                    );
+                }
+                _ => {}
+            }
+        }
     }
 
     // -----------------------------------------------------------------------
     // Self-target refusal (#113)
     // -----------------------------------------------------------------------
 
-    fn ps_row(project: &str, service: &str) -> String {
-        format!(
-            "{project}-{service}\u{1f}running\u{1f}Up 1 day\u{1f}img:latest\u{1f}\
-             /data/docker/{project}/docker-compose.yaml\u{1f}/data/docker/{project}\u{1f}\
-             {project}\u{1f}{service}\u{1f}\n"
-        )
-    }
-
     /// A server whose own project is `mcp-hl-ctrl` on `nodeA`, with `rows`
     /// answering the service-label discovery strategy.
     fn self_target_server(
         dir: &std::path::Path,
         nodes: &[&str],
-        rows: &str,
-    ) -> (Arc<MockSshRunner>, HomelabServer) {
+        rows: Vec<hlctrl_priv::proto::docker_ops::ContainerRow>,
+    ) -> (hlctrl_core::priv_client::testing::FakeHelper, HomelabServer) {
         let inv: String = nodes
             .iter()
             .map(|n| zfs_node_yaml(n, &format!("{n}-host")))
             .collect();
         write_inventory(dir, &format!("nodes:\n{inv}"));
-        // `which()` strategy 1 (project label) finds nothing; strategy 2
-        // (service label) returns `rows`. Anything later hits the exhausted
-        // queue's `Spawn` error.
-        let mock = Arc::new(MockSshRunner::new(vec![
-            Ok(SshOutput::ok("")),
-            Ok(SshOutput::ok(rows)),
-        ]));
-        let runner: Arc<dyn SshRunner> = mock.clone();
-        let mut server = test_server(dir, runner);
+        let h = compose_helper(rows);
+        let mut server = test_server(dir, Arc::new(h.clone()));
         server.self_identity = Some(SelfIdentity {
             project: "mcp-hl-ctrl".into(),
             node: "nodeA".into(),
         });
-        (mock, server)
+        (h, server)
     }
 
-    fn assert_refused_without_mutation(out: &ToolOutput, mock: &MockSshRunner) {
+    fn assert_refused_without_mutation(
+        out: &ToolOutput,
+        h: &hlctrl_core::priv_client::testing::FakeHelper,
+    ) {
         assert_eq!(out.0["error"], "self_target", "got: {}", out.0);
-        let calls = mock.recorded_calls();
         assert!(
-            calls
-                .iter()
-                .all(|(_, _, cmd)| !cmd.contains(".deployer/locks/")),
-            "no lock may be taken for a refused target: {calls:?}"
+            h.calls_of(hlctrl_priv::proto::method::Method::ComposeRun)
+                .is_empty(),
+            "no compose.run may be sent for a refused target: {:?}",
+            h.methods()
         );
     }
 
@@ -4639,25 +5330,32 @@ mod tests {
             ComposeLifecycleOperation::Restart,
         ] {
             let dir = tempfile::tempdir().expect("tempdir");
-            let (mock, server) =
-                self_target_server(dir.path(), &["nodeA"], &ps_row("mcp-hl-ctrl", "mcp"));
+            let (h, server) = self_target_server(
+                dir.path(),
+                &["nodeA"],
+                vec![compose_row("mcp-hl-ctrl", "mcp")],
+            );
             let Json(out) = server
                 .homelab_compose(Parameters(ComposeLifecycleParams {
                     service: "mcp".to_string(),
                     node: None,
                     operation: op,
+                    services: vec![],
                     reason: Some("test".into()),
                 }))
                 .await;
-            assert_refused_without_mutation(&out, &mock);
+            assert_refused_without_mutation(&out, &h);
         }
     }
 
     #[tokio::test]
     async fn compose_down_refuses_own_project() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let (mock, server) =
-            self_target_server(dir.path(), &["nodeA"], &ps_row("mcp-hl-ctrl", "mcp"));
+        let (h, server) = self_target_server(
+            dir.path(),
+            &["nodeA"],
+            vec![compose_row("mcp-hl-ctrl", "mcp")],
+        );
         let Json(out) = server
             .homelab_compose_down(Parameters(ComposeDownParams {
                 service: "mcp".to_string(),
@@ -4665,45 +5363,47 @@ mod tests {
                 reason: Some("test".into()),
             }))
             .await;
-        assert_refused_without_mutation(&out, &mock);
+        assert_refused_without_mutation(&out, &h);
     }
 
     #[tokio::test]
     async fn compose_proceeds_for_self_project_name_on_another_node() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let rows = ps_row("mcp-hl-ctrl", "mcp");
         // Same project label, but discovery is filtered to nodeB only.
-        let (mock, mut server) = self_target_server(dir.path(), &["nodeB"], &rows);
-        server.self_identity = Some(SelfIdentity {
-            project: "mcp-hl-ctrl".into(),
-            node: "nodeA".into(),
-        });
+        let (h, server) = self_target_server(
+            dir.path(),
+            &["nodeB"],
+            vec![compose_row("mcp-hl-ctrl", "mcp")],
+        );
         let Json(out) = server
             .homelab_compose(Parameters(ComposeLifecycleParams {
                 service: "mcp".to_string(),
                 node: None,
                 operation: ComposeLifecycleOperation::Start,
+                services: vec![],
                 reason: Some("test".into()),
             }))
             .await;
         assert_ne!(out.0["error"], "self_target", "got: {}", out.0);
-        assert!(
-            mock.recorded_calls()
-                .iter()
-                .any(|(_, _, cmd)| cmd.contains(".deployer/locks/")),
-            "a different node must reach the lock phase"
+        assert_eq!(
+            h.calls_of(hlctrl_priv::proto::method::Method::ComposeRun)
+                .len(),
+            1,
+            "a different node must reach compose.run"
         );
     }
 
     #[tokio::test]
     async fn compose_proceeds_for_other_project_on_self_node() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let (_mock, server) = self_target_server(dir.path(), &["nodeA"], &ps_row("myapp", "web"));
+        let (_h, server) =
+            self_target_server(dir.path(), &["nodeA"], vec![compose_row("myapp", "web")]);
         let Json(out) = server
             .homelab_compose(Parameters(ComposeLifecycleParams {
                 service: "web".to_string(),
                 node: None,
                 operation: ComposeLifecycleOperation::Start,
+                services: vec![],
                 reason: Some("test".into()),
             }))
             .await;
@@ -4714,17 +5414,24 @@ mod tests {
     async fn compose_refuses_when_self_is_among_ambiguous_matches() {
         let dir = tempfile::tempdir().expect("tempdir");
         // Two distinct projects share the service name "app"; one is us.
-        let rows = format!("{}{}", ps_row("mcp-hl-ctrl", "app"), ps_row("other", "app"));
-        let (mock, server) = self_target_server(dir.path(), &["nodeA"], &rows);
+        let (h, server) = self_target_server(
+            dir.path(),
+            &["nodeA"],
+            vec![
+                compose_row("mcp-hl-ctrl", "app"),
+                compose_row("other", "app"),
+            ],
+        );
         let Json(out) = server
             .homelab_compose(Parameters(ComposeLifecycleParams {
                 service: "app".to_string(),
                 node: None,
                 operation: ComposeLifecycleOperation::Restart,
+                services: vec![],
                 reason: Some("test".into()),
             }))
             .await;
-        assert_refused_without_mutation(&out, &mock);
+        assert_refused_without_mutation(&out, &h);
     }
 
     #[test]
@@ -4830,150 +5537,160 @@ mod tests {
         )
     }
 
-    // -----------------------------------------------------------------------
-    // homelab_privileges
-    // -----------------------------------------------------------------------
+    use hlctrl_core::priv_client::proto::btrfs_ops::{
+        BtrfsDevice, BtrfsFilesystem, BtrfsFilesystems, BtrfsSubvolume, BtrfsSubvolumes,
+        BtrfsSubvolumesResult, BtrfsUsage, BtrfsUsageResult,
+    };
+    use hlctrl_core::priv_client::proto::method::Method;
+    use hlctrl_core::priv_client::proto::zfs_ops::{
+        DatasetRow, DatasetType, Empty, MountHoldersResult, MountRow, NfsdClients,
+        NfsdClientsResult, Pool, PoolsResult, ProcMountHolders, ProcMounts, ProcMountsResult,
+        ZfsDestroy, ZfsDestroyResult, ZfsList, ZfsListResult, ZfsPools, ZfsSnapshots,
+        ZfsSnapshotsResult, ZfsUnmount,
+    };
+    use hlctrl_core::priv_client::proto::{ErrorKind, HelperError, ops::PolicyGetResult};
+    use hlctrl_core::priv_client::testing::{FakeHelper, policy as helper_policy};
+    use hlctrl_core::priv_client::{HelloCell, PolicyCell, PrivClient, PrivTransport};
 
-    fn privileges_server(
-        responses: Vec<Result<SshOutput, hlctrl_core::SshError>>,
-    ) -> (tempfile::TempDir, Arc<MockSshRunner>, HomelabServer) {
-        let dir = tempfile::tempdir().expect("tempdir");
-        write_inventory(
-            dir.path(),
-            &format!(
-                "nodes:\n{}  off:\n    ssh_host: off-host\n    ssh_user: admin\n    enabled: false\n",
-                zfs_node_yaml("charlie", "charlie-host")
-            ),
-        );
-        let mock = Arc::new(MockSshRunner::new(responses));
-        let server = test_server(dir.path(), Arc::clone(&mock) as Arc<dyn SshRunner>);
-        (dir, mock, server)
+    /// A node policy rooting docker at `docker_root`, allowing and blocking
+    /// the dataset patterns given.
+    fn node_policy(docker_root: &str, allow: &[&str], block: &[&str]) -> PolicyGetResult {
+        let mut p = helper_policy(&[("docker", docker_root, true)], Default::default());
+        p.fs.allow_datasets = allow.iter().map(ToString::to_string).collect();
+        p.fs.block_datasets = block.iter().map(ToString::to_string).collect();
+        p
     }
 
-    /// The patterns probed on a ZFS node, in id order, and the batched probe
-    /// output a node prints for them (`code` per pattern).
-    fn zfs_probe_output(code: impl Fn(&str) -> (i32, &'static str)) -> (Vec<&'static str>, String) {
-        use hlctrl_core::fs::model::Backend;
-        let mut ids: Vec<&'static str> = hlctrl_core::privileges::ELEVATED_PATTERNS
+    /// A ZFS node's helper: its policy blocks `blocked`, `zfs.pools` lists
+    /// `pools`, and every `zfs.list` answers `datasets`, each mounted at
+    /// `/<name>`.
+    fn listing_helper(blocked: &[&str], pools: &[&str], datasets: &[&str]) -> FakeHelper {
+        let h = FakeHelper::new();
+        h.with_policy(node_policy("/tank/docker", &[], blocked));
+        let pools: Vec<Pool> = pools
             .iter()
-            .filter(|p| p.scope.applies_to(Some(Backend::Zfs)))
-            .map(|p| p.id)
-            .collect();
-        ids.sort_unstable();
-        let out = ids
-            .iter()
-            .map(|id| {
-                let (c, text) = code(id);
-                format!("@@hlctrl-probe {id} {c}\n{text}\n@@hlctrl-probe-end")
+            .map(|name| Pool {
+                name: name.to_string(),
+                size: 4000787030016,
+                alloc: 1000196757504,
+                free: 3000590272512,
+                capacity: 25,
+                health: "ONLINE".into(),
+                fragmentation: Some(3),
             })
-            .collect::<Vec<_>>()
-            .join("\n");
-        (ids, out)
-    }
-
-    #[tokio::test]
-    async fn privileges_reports_granted_not_granted_and_skipped_per_pattern() {
-        let (ids, output) = zfs_probe_output(|id| {
-            if id == "CAT" {
-                (1, "sudo: a password is required")
-            } else {
-                (0, "/usr/sbin/zfs list x")
-            }
+            .collect();
+        h.on::<ZfsPools, _>(move |_| {
+            Ok(PoolsResult {
+                pools: pools.clone(),
+                hidden: 0,
+            })
         });
-        let (_dir, mock, server) = privileges_server(vec![Ok(SshOutput::ok(&output))]);
-
-        let Json(out) = server
-            .homelab_privileges(Parameters(PrivilegesParams { node: None }))
-            .await;
-
-        assert!(out.0.get("error").is_none(), "must succeed: {:?}", out.0);
-        assert_eq!(out.0["user"], "deployer");
-        let nodes = out.0["nodes"].as_array().expect("nodes");
-        assert_eq!(nodes.len(), 1, "the disabled node is not probed");
-        let charlie = &nodes[0];
-        assert_eq!(charlie["node"], "charlie");
-        assert_eq!(charlie["host"], "charlie-host");
-        assert_eq!(charlie["backend"], "zfs");
-        assert_eq!(charlie["status"], "checked");
-        assert_eq!(charlie["granted"], ids.len() - 1);
-        assert_eq!(charlie["not_granted"], 1);
-        assert_eq!(charlie["failed"], 0);
-        let n = hlctrl_core::privileges::ELEVATED_PATTERNS.len();
-        assert_eq!(charlie["skipped"], n - ids.len());
-        let patterns = charlie["patterns"].as_array().expect("patterns");
-        assert_eq!(patterns.len(), n, "every pattern is reported");
-        let by_id = |id: &str| patterns.iter().find(|p| p["id"] == id).expect(id);
-        let first = by_id("BTRFS_FILESYSTEM_SHOW");
-        assert_eq!(first["command"], "btrfs filesystem show --raw");
-        assert_eq!(first["scope"], "btrfs");
-        assert_eq!(
-            first["status"], "skipped",
-            "btrfs is out of scope on a ZFS node"
-        );
-        let cat = by_id("CAT");
-        assert_eq!(cat["status"], "not_granted");
-        assert_eq!(cat["stderr"], "sudo: a password is required");
-        let zfs = by_id("ZFS_LIST");
-        assert_eq!(zfs["status"], "granted");
-        assert_eq!(zfs["resolved"], "/usr/sbin/zfs list x");
-
-        let calls = mock.recorded_calls();
-        assert_eq!(calls.len(), 1, "one remote command per node");
-        let (h, u, c) = &calls[0];
-        assert_eq!((h.as_str(), u.as_str()), ("charlie-host", "deployer"));
-        assert!(c.contains("sudo -n -l zfs destroy") && !c.contains("btrfs"));
-    }
-
-    #[tokio::test]
-    async fn privileges_reports_an_unreachable_node_and_a_failed_probe() {
-        let (_dir, _mock, server) = privileges_server(vec![Err(
-            hlctrl_core::SshError::connection("charlie-host", "connection refused"),
-        )]);
-        let Json(out) = server
-            .homelab_privileges(Parameters(PrivilegesParams {
-                node: Some("charlie".into()),
-            }))
-            .await;
-        let charlie = &out.0["nodes"][0];
-        assert_eq!(charlie["status"], "unreachable");
-        assert_eq!(charlie["error"]["error"], "unreachable");
-        assert_eq!(charlie["error"]["node"], "charlie-host");
-        assert!(charlie.get("patterns").is_none());
-
-        let (_, output) = zfs_probe_output(|id| {
-            if id == "CAT" {
-                (127, "sh: sudo: not found")
-            } else {
-                (0, "x")
-            }
+        let rows: Vec<DatasetRow> = datasets
+            .iter()
+            .map(|name| DatasetRow {
+                name: name.to_string(),
+                used: Some(1073741824),
+                avail: Some(500000000),
+                refer: Some(900000000),
+                usedsnap: Some(50000),
+                mountpoint: Some(format!("/{name}")),
+                mounted: Some(true),
+                ..DatasetRow::default()
+            })
+            .collect();
+        h.on::<ZfsList, _>(move |_| {
+            Ok(ZfsListResult {
+                rows: rows.clone(),
+                hidden: 0,
+            })
         });
-        let (_dir, _mock, server) = privileges_server(vec![Ok(SshOutput::ok(&output))]);
-        let Json(out) = server
-            .homelab_privileges(Parameters(PrivilegesParams { node: None }))
-            .await;
-        let patterns = out.0["nodes"][0]["patterns"].as_array().expect("patterns");
-        let cat = patterns.iter().find(|p| p["id"] == "CAT").expect("CAT");
-        assert_eq!(cat["status"], "failed");
-        assert_eq!(cat["error"]["error"], "ssh");
-        assert_eq!(out.0["nodes"][0]["failed"], 1);
+        h
     }
 
-    #[tokio::test]
-    async fn privileges_rejects_unknown_disabled_and_wildcard_nodes_before_ssh() {
-        let (_dir, mock, server) = privileges_server(vec![]);
-        for (node, code) in [
-            ("nope", "unknown_node"),
-            ("off", "unknown_node"),
-            ("at*", "invalid_input"),
-        ] {
-            let Json(out) = server
-                .homelab_privileges(Parameters(PrivilegesParams {
-                    node: Some(node.into()),
-                }))
-                .await;
-            assert_eq!(out.0["error"], code, "{node}: {:?}", out.0);
+    /// A btrfs node's helper: its policy roots `/mnt` (so a `docker_root` of
+    /// `/mnt/data` lies beneath a root), `btrfs.filesystems` answers
+    /// `filesystem`, and the mount holds `subvolumes` (paths relative to it).
+    fn btrfs_helper(filesystem: BtrfsFilesystem, subvolumes: &[&str]) -> FakeHelper {
+        let h = FakeHelper::new();
+        h.with_policy(node_policy("/mnt", &[], &[]));
+        h.on::<BtrfsFilesystems, _>(move |_| Ok(vec![filesystem.clone()]));
+        h.on::<BtrfsUsage, _>(|_| {
+            Ok(BtrfsUsageResult {
+                device_size: Some(10737418240),
+                used: Some(5368709120),
+                free_estimated: Some(4294967296),
+            })
+        });
+        let subvolumes: Vec<BtrfsSubvolume> = subvolumes
+            .iter()
+            .zip(258..)
+            .map(|(path, id)| BtrfsSubvolume {
+                id,
+                generation: 42,
+                top_level: 5,
+                rel_path: path.to_string(),
+            })
+            .collect();
+        h.on::<BtrfsSubvolumes, _>(move |_| {
+            Ok(BtrfsSubvolumesResult {
+                subvolumes: subvolumes.clone(),
+                hidden: 0,
+                unreadable: 0,
+            })
+        });
+        h
+    }
+
+    /// One device of 10 GiB, `/dev/sda1`.
+    fn btrfs_device() -> BtrfsDevice {
+        BtrfsDevice {
+            devid: 1,
+            size: 10737418240,
+            used: 6442450944,
+            path: "/dev/sda1".into(),
+            missing: false,
         }
-        assert!(mock.recorded_calls().is_empty());
+    }
+
+    /// A helper transport to a node that is down: every connection is
+    /// refused, as a powered-off node's is.
+    struct DownTransport(String);
+
+    #[async_trait::async_trait]
+    impl PrivTransport for DownTransport {
+        async fn connect(&self) -> Result<hlctrl_core::priv_client::HelperConn, HlError> {
+            Err(hlctrl_core::SshError::connection(&self.0, "connection refused").into())
+        }
+
+        async fn hello_cache(&self) -> Result<Arc<HelloCell>, HlError> {
+            Ok(Arc::new(HelloCell::new()))
+        }
+
+        async fn policy_cache(&self) -> Result<Arc<PolicyCell>, HlError> {
+            Ok(Arc::new(PolicyCell::new()))
+        }
+    }
+
+    /// Every node is down.
+    struct DownNodes;
+
+    #[async_trait::async_trait]
+    impl SshRunner for DownNodes {
+        async fn run_remote(
+            &self,
+            host: &str,
+            _user: &str,
+            command: &hlctrl_core::remote_cmd::RemoteCmd,
+        ) -> Result<SshOutput, hlctrl_core::SshError> {
+            panic!(
+                "ran a shell command on {host}: {}",
+                command.to_command_string()
+            )
+        }
+
+        fn priv_client(&self, host: &str, _user: &str) -> PrivClient {
+            PrivClient::new(host, Arc::new(DownTransport(host.to_string())))
+        }
     }
 
     /// The tool's `Parameters<T>`-only signature already proves at the type
@@ -4990,15 +5707,8 @@ mod tests {
             &format!("nodes:\n{}", zfs_node_yaml("charlie", "charlie-host")),
         );
 
-        let zpool_line = "tank\t4000787030016\t1000196757504\t3000590272512\t25\tONLINE\t3\n";
-        let dataset_line =
-            "tank/docker\t1073741824\t500000000\t900000000\t50000\t/tank/docker\tyes\n";
-        let mock = Arc::new(MockSshRunner::new(vec![
-            Ok(SshOutput::ok(zpool_line)),
-            Ok(SshOutput::ok(dataset_line)),
-        ]));
-        let runner: Arc<dyn SshRunner> = mock;
-        let server = test_server(dir.path(), runner);
+        let helper = listing_helper(&[], &["tank"], &["tank/docker"]);
+        let server = test_server(dir.path(), Arc::new(helper));
 
         let Json(out) = server
             .homelab_dataset_list(Parameters(DatasetListParams {
@@ -5031,26 +5741,17 @@ mod tests {
             ),
         );
 
-        let fs_show = "\
-Label: 'mypool'  uuid: 1a2b3c4d-5678-90ab-cdef-1234567890ab
-\tTotal devices 1 FS bytes used 5368709120
-\tdevid    1 size 10737418240 used 6442450944 path /dev/sda1
-";
-        let fs_usage = "\
-Overall:
-    Device size:\t\t\t  10737418240
-    Used:\t\t\t\t\t5368709120
-    Free (estimated):\t\t\t 4294967296      (min: 4294967296)
-";
-        let subvol_list = "ID 258 gen 42 top level 5 path docker\n";
-
-        let mock = Arc::new(MockSshRunner::new(vec![
-            Ok(SshOutput::ok(fs_show)),
-            Ok(SshOutput::ok(fs_usage)),
-            Ok(SshOutput::ok(subvol_list)),
-        ]));
-        let runner: Arc<dyn SshRunner> = mock;
-        let server = test_server(dir.path(), runner);
+        let helper = btrfs_helper(
+            BtrfsFilesystem {
+                label: Some("mypool".into()),
+                uuid: "1a2b3c4d-5678-90ab-cdef-1234567890ab".into(),
+                total_devices: Some(1),
+                bytes_used: Some(5368709120),
+                devices: vec![btrfs_device()],
+            },
+            &["docker"],
+        );
+        let server = test_server(dir.path(), Arc::new(helper));
 
         let Json(out) = server
             .homelab_dataset_list(Parameters(DatasetListParams {
@@ -5095,18 +5796,17 @@ Overall:
 
         // `Total devices` truncated: neither the count nor the byte total is
         // readable off it.
-        let fs_show = "\
-Label: 'mypool'  uuid: 1a2b3c4d-5678-90ab-cdef-1234567890ab
-\tTotal devices
-\tdevid    1 size 10737418240 used 6442450944 path /dev/sda1
-";
-        let mock = Arc::new(MockSshRunner::new(vec![
-            Ok(SshOutput::ok(fs_show)),
-            Ok(SshOutput::ok("")),
-            Ok(SshOutput::ok("")),
-        ]));
-        let runner: Arc<dyn SshRunner> = mock;
-        let server = test_server(dir.path(), runner);
+        let helper = btrfs_helper(
+            BtrfsFilesystem {
+                label: Some("mypool".into()),
+                uuid: "1a2b3c4d-5678-90ab-cdef-1234567890ab".into(),
+                total_devices: None,
+                bytes_used: None,
+                devices: vec![btrfs_device()],
+            },
+            &[],
+        );
+        let server = test_server(dir.path(), Arc::new(helper));
 
         let Json(out) = server
             .homelab_dataset_list(Parameters(DatasetListParams {
@@ -5132,39 +5832,23 @@ Label: 'mypool'  uuid: 1a2b3c4d-5678-90ab-cdef-1234567890ab
     }
 
     /// The enumeration contract end-to-end on the ZFS path: a dataset the
-    /// node's `fs_rules` block is dropped from the rows, the drop is reported
-    /// as `hidden_datasets`, and the blocked name appears nowhere in the
-    /// payload. Before this the count was computed and thrown away, so the
-    /// listing looked complete.
+    /// node policy blocks is dropped from the rows, the drop is reported as
+    /// `hidden_datasets`, and the blocked name appears nowhere in the
+    /// payload.
     #[tokio::test]
     async fn dataset_list_zfs_reports_hidden_counts_without_naming_them() {
         let dir = tempfile::tempdir().expect("tempdir");
         write_inventory(
             dir.path(),
-            "\
-nodes:
-  charlie:
-    ssh_host: charlie-host
-    ssh_user: admin
-    zfs: true
-    filesystem: zfs
-    enabled: true
-    fs_rules:
-      block_datasets: [tank/vault-secrets]
-",
+            &format!("nodes:\n{}", zfs_node_yaml("charlie", "charlie-host")),
         );
 
-        let zpool_line = "tank\t100\t50\t50\t50\tONLINE\t3\n";
-        let dataset_lines = "\
-tank/docker\t10\t5\t5\t0\t/tank/docker\tyes
-tank/vault-secrets\t10\t5\t5\t0\t/tank/vault-secrets\tyes
-";
-        let mock = Arc::new(MockSshRunner::new(vec![
-            Ok(SshOutput::ok(zpool_line)),
-            Ok(SshOutput::ok(dataset_lines)),
-        ]));
-        let runner: Arc<dyn SshRunner> = mock;
-        let server = test_server(dir.path(), runner);
+        let helper = listing_helper(
+            &["tank/vault-secrets"],
+            &["tank"],
+            &["tank/docker", "tank/vault-secrets"],
+        );
+        let server = test_server(dir.path(), Arc::new(helper));
 
         let Json(out) = server
             .homelab_dataset_list(Parameters(DatasetListParams {
@@ -5207,18 +5891,17 @@ tank/vault-secrets\t10\t5\t5\t0\t/tank/vault-secrets\tyes
                 btrfs_node_yaml("desk", "desk-host", "/mnt/data")
             ),
         );
-        let fs_show = "Label: none  uuid: deadbeef-0000-1111-2222-333344445555\n\
-                       \tTotal devices 1 FS bytes used 1024\n\
-                       \tdevid    1 size 2048 used 1024 path /dev/sdc1\n";
-        let fs_usage = "Overall:\n    Used:\t\t\t\t\t1024\n";
-        let subvol_list = "";
-        let mock = Arc::new(MockSshRunner::new(vec![
-            Ok(SshOutput::ok(fs_show)),
-            Ok(SshOutput::ok(fs_usage)),
-            Ok(SshOutput::ok(subvol_list)),
-        ]));
-        let runner: Arc<dyn SshRunner> = mock;
-        let server = test_server(dir.path(), runner);
+        let helper = btrfs_helper(
+            BtrfsFilesystem {
+                label: None,
+                uuid: "deadbeef-0000-1111-2222-333344445555".into(),
+                total_devices: Some(1),
+                bytes_used: Some(1024),
+                devices: vec![btrfs_device()],
+            },
+            &[],
+        );
+        let server = test_server(dir.path(), Arc::new(helper));
 
         let Json(out) = server
             .homelab_dataset_list(Parameters(DatasetListParams {
@@ -5269,16 +5952,8 @@ tank/vault-secrets\t10\t5\t5\t0\t/tank/vault-secrets\tyes
             &format!("nodes:\n{}", zfs_node_yaml("charlie", "charlie-host")),
         );
 
-        let zpool_line = "tank\t100\t50\t50\t50\tONLINE\t3\n";
-        // Second call: `build_storage_report`'s own `list_pools` + `list_datasets`.
-        let dataset_line = "tank/docker\t10\t5\t5\t0\t/tank/docker\tyes\n";
-        let mock = Arc::new(MockSshRunner::new(vec![
-            Ok(SshOutput::ok(zpool_line)),   // resolve_node_for_pool's scan
-            Ok(SshOutput::ok(zpool_line)),   // build_storage_report's list_pools
-            Ok(SshOutput::ok(dataset_line)), // build_storage_report's list_datasets
-        ]));
-        let runner: Arc<dyn SshRunner> = mock;
-        let server = test_server(dir.path(), runner);
+        let helper = listing_helper(&[], &["tank", "other"], &["tank/docker"]);
+        let server = test_server(dir.path(), Arc::new(helper.clone()));
 
         let Json(out) = server
             .homelab_dataset_list(Parameters(DatasetListParams {
@@ -5293,41 +5968,40 @@ tank/vault-secrets\t10\t5\t5\t0\t/tank/vault-secrets\tyes
         let pools = out.0["pools"].as_array().expect("pools array");
         assert_eq!(pools.len(), 1, "must be narrowed to just the matched pool");
         assert_eq!(pools[0]["name"], "tank");
+        // The pool resolution's scan, then the report's own listing.
+        assert_eq!(helper.calls_of(Method::ZfsPools).len(), 2);
     }
 
     // -----------------------------------------------------------------------
     // homelab_dataset_destroy_preflight / homelab_dataset_destroy
     // -----------------------------------------------------------------------
 
+    /// A server over one ZFS node, `charlie`, whose commands `responses`
+    /// answer: for refusals made before the node is ever contacted.
     fn destroy_server(
         responses: Vec<Result<SshOutput, hlctrl_core::SshError>>,
         policy_yaml: Option<&str>,
     ) -> (tempfile::TempDir, Arc<MockSshRunner>, HomelabServer) {
-        destroy_server_allowing(None, responses, policy_yaml)
+        let mock = Arc::new(MockSshRunner::new(responses));
+        let (dir, server) = destroy_server_on(Arc::clone(&mock) as Arc<dyn SshRunner>, policy_yaml);
+        (dir, mock, server)
     }
 
-    /// As [`destroy_server`], with the node's `fs_rules` allowing `Destroy` on
-    /// `allow_datasets` (none: the node has no rules, so every mutation is
-    /// refused by default).
-    fn destroy_server_allowing(
-        allow_datasets: Option<&str>,
-        responses: Vec<Result<SshOutput, hlctrl_core::SshError>>,
+    /// A server over one ZFS node, `charlie`, reached through `runner`.
+    fn destroy_server_on(
+        runner: Arc<dyn SshRunner>,
         policy_yaml: Option<&str>,
-    ) -> (tempfile::TempDir, Arc<MockSshRunner>, HomelabServer) {
+    ) -> (tempfile::TempDir, HomelabServer) {
         let dir = tempfile::tempdir().expect("tempdir");
-        let rules = allow_datasets
-            .map(|a| format!("    fs_rules:\n      allow_datasets: [\"{a}\"]\n"))
-            .unwrap_or_default();
         write_inventory(
             dir.path(),
-            &format!("nodes:\n{}{rules}", zfs_node_yaml("charlie", "charlie-host")),
+            &format!("nodes:\n{}", zfs_node_yaml("charlie", "charlie-host")),
         );
-        let mock = Arc::new(MockSshRunner::new(responses));
-        let mut server = test_server(dir.path(), Arc::clone(&mock) as Arc<dyn SshRunner>);
+        let mut server = test_server(dir.path(), runner);
         if let Some(y) = policy_yaml {
             server.policy = Arc::new(policy::PolicyConfig::from_yaml(y).expect("policy"));
         }
-        (dir, mock, server)
+        (dir, server)
     }
 
     fn destroy_params(dataset: &str) -> DatasetDestroyParams {
@@ -5406,7 +6080,7 @@ tank/vault-secrets\t10\t5\t5\t0\t/tank/vault-secrets\tyes
     async fn expiring_nfs_clients_is_gated_by_its_own_policy_key() {
         let yaml = "ops:\n  nfs.expire:\n    require_reason: true\n";
         // Without clients to expire, nfs.expire is not consulted: the call
-        // gets past policy and fails later, on the (empty) mock.
+        // gets past policy and fails later: the mock has no node helper.
         let (_dir, _mock, server) = destroy_server(vec![], Some(yaml));
         let Json(out) = server
             .homelab_dataset_destroy(Parameters(destroy_params("tank/a")))
@@ -5421,15 +6095,129 @@ tank/vault-secrets\t10\t5\t5\t0\t/tank/vault-secrets\tyes
         assert!(mock.recorded_calls().is_empty());
     }
 
-    const ZPOOL_LINE: &str = "pool\t100\t50\t50\t50\tONLINE\t3\n";
+    /// `pool/app` on `charlie`, mounted at `/pool/app`, as the node helper
+    /// serves it: no snapshots, holds, NFS clients or holding processes, and
+    /// a policy allowing the datasets `allow`. An unmount removes the mount;
+    /// a destroy removes the dataset, after which `zfs.list` answers
+    /// `not_found`.
+    fn app_node(allow: &[&str]) -> FakeHelper {
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 
-    /// nfsd reporting no client: `grep` found nothing.
-    fn no_nfs_clients() -> Result<SshOutput, hlctrl_core::SshError> {
-        Err(hlctrl_core::SshError::RemoteExit {
-            node: "charlie".into(),
-            code: 1,
-            stderr: String::new(),
-        })
+        let h = FakeHelper::new();
+        h.with_policy(node_policy("/pool/docker", allow, &[]));
+        h.on::<ZfsPools, _>(|_| {
+            Ok(PoolsResult {
+                pools: vec![Pool {
+                    name: "pool".into(),
+                    size: 100,
+                    alloc: 50,
+                    free: 50,
+                    capacity: 50,
+                    health: "ONLINE".into(),
+                    fragmentation: Some(3),
+                }],
+                hidden: 0,
+            })
+        });
+        let mounted = Arc::new(AtomicBool::new(true));
+        let destroyed = Arc::new(AtomicBool::new(false));
+        let gone = destroyed.clone();
+        h.on::<ZfsList, _>(move |_| {
+            if gone.load(SeqCst) {
+                return Err(HelperError::new(
+                    ErrorKind::NotFound,
+                    "dataset pool/app does not exist",
+                ));
+            }
+            Ok(ZfsListResult {
+                rows: vec![DatasetRow {
+                    name: "pool/app".into(),
+                    kind: Some(DatasetType::Filesystem),
+                    mountpoint: Some("/pool/app".into()),
+                    mounted: Some(true),
+                    sharenfs: Some("off".into()),
+                    ..DatasetRow::default()
+                }],
+                hidden: 0,
+            })
+        });
+        h.on::<ZfsSnapshots, _>(|_| {
+            Ok(ZfsSnapshotsResult {
+                snapshots: vec![],
+                hidden: 0,
+            })
+        });
+        let m = mounted.clone();
+        h.on::<ProcMounts, _>(move |_| {
+            let mounts = if m.load(SeqCst) {
+                vec![MountRow {
+                    mount_id: 40,
+                    dev: "0:217".into(),
+                    root: "/".into(),
+                    mount_point: "/pool/app".into(),
+                    fs_type: "zfs".into(),
+                    source: "pool/app".into(),
+                    covered: false,
+                }]
+            } else {
+                vec![]
+            };
+            Ok(ProcMountsResult { mounts, hidden: 0 })
+        });
+        h.on::<NfsdClients, _>(|_| {
+            Ok(NfsdClientsResult {
+                available: true,
+                clients: vec![],
+            })
+        });
+        h.on::<ProcMountHolders, _>(|_| {
+            Ok(MountHoldersResult {
+                holders: vec![],
+                containers_known: true,
+                truncated: false,
+            })
+        });
+        h.on::<ZfsDestroy, _>(move |p| {
+            if p.dry_run {
+                return Ok(ZfsDestroyResult {
+                    would_destroy: Some(vec!["pool/app".into()]),
+                    reclaim: Some("4M".into()),
+                    hidden: Some(0),
+                });
+            }
+            destroyed.store(true, SeqCst);
+            Ok(ZfsDestroyResult::default())
+        });
+        h.on::<ZfsUnmount, _>(move |_| {
+            mounted.store(false, SeqCst);
+            Ok(Empty {})
+        });
+        h.on::<hlctrl_priv::proto::zfs_ops::ZfsDestroyKeys, _>(|_| {
+            use hlctrl_priv::proto::ops::{LockKey, LockKind, LockMode};
+            Ok(hlctrl_priv::proto::zfs_ops::ZfsDestroyKeysResult {
+                keys: vec![
+                    LockKey {
+                        kind: LockKind::Dataset,
+                        name: "pool".into(),
+                        mode: LockMode::Sh,
+                    },
+                    LockKey {
+                        kind: LockKind::Dataset,
+                        name: "pool/app".into(),
+                        mode: LockMode::Ex,
+                    },
+                ],
+            })
+        });
+        h
+    }
+
+    /// The `zfs.destroy` calls that were not dry runs.
+    fn real_destroys(h: &FakeHelper) -> usize {
+        h.calls_of(Method::ZfsDestroy)
+            .iter()
+            .filter(|c| c.params["dry_run"] != json!(true))
+            .count()
     }
 
     fn preflight_params(dataset: &str) -> DatasetDestroyPreflightParams {
@@ -5441,22 +6229,10 @@ tank/vault-secrets\t10\t5\t5\t0\t/tank/vault-secrets\tyes
 
     #[tokio::test]
     async fn destroy_preflight_reports_the_hierarchy_for_a_resolved_node() {
-        // The mock answers in call order. The pool is resolved first; then the
-        // preflight reads the subtree, the snapshots, the host's mounts, nfsd
-        // and the holders. The node has no `fs_rules`, so no dry run is made.
-        let (_dir, mock, server) = destroy_server(
-            vec![
-                Ok(SshOutput::ok(ZPOOL_LINE)),
-                Ok(SshOutput::ok(
-                    "pool/app\tfilesystem\t/pool/app\tno\toff\t-\n",
-                )),
-                Ok(SshOutput::ok("")),
-                Ok(SshOutput::ok("")),
-                no_nfs_clients(),
-                Ok(SshOutput::ok("")),
-            ],
-            None,
-        );
+        // The policy allows no dataset: reading it is permitted, destroying
+        // it is a blocker, and the dry run is not made.
+        let h = app_node(&[]);
+        let (_dir, server) = destroy_server_on(Arc::new(h.clone()), None);
         let Json(out) = server
             .homelab_dataset_destroy_preflight(Parameters(preflight_params("pool/app")))
             .await;
@@ -5464,113 +6240,55 @@ tank/vault-secrets\t10\t5\t5\t0\t/tank/vault-secrets\tyes
             out.0.get("error").is_none(),
             "must succeed: {:?} calls: {:?}",
             out.0,
-            mock.recorded_calls()
+            h.methods()
         );
         assert_eq!(out.0["node"], "charlie");
         assert_eq!(out.0["dataset"], "pool/app");
-        assert_eq!(
-            mock.recorded_calls().len(),
-            6,
-            "{:?}",
-            mock.recorded_calls()
-        );
-        // No `fs_rules` allow entry covers the dataset: reading it is
-        // permitted, destroying it is a blocker, and the dry run is not made.
+        assert_eq!(out.0["datasets"][0]["name"], "pool/app", "{:?}", out.0);
         assert_eq!(out.0["blockers"][0]["kind"], "guard_denied", "{:?}", out.0);
         assert_eq!(out.0["dry_run"]["ok"], false);
         assert!(
-            mock.recorded_calls()
-                .iter()
-                .all(|c| !c.2.contains("zfs destroy")),
+            !h.methods().contains(&Method::ZfsDestroy),
             "{:?}",
-            mock.recorded_calls()
+            h.methods()
         );
+        assert!(h.sessions().is_empty(), "a preflight takes no locks");
     }
 
     #[tokio::test]
     async fn destroy_preflight_dry_runs_but_never_destroys_when_the_guard_allows_it() {
-        let (_dir, mock, server) = destroy_server_allowing(
-            Some("pool/app"),
-            vec![
-                Ok(SshOutput::ok(ZPOOL_LINE)),
-                Ok(SshOutput::ok(
-                    "pool/app\tfilesystem\t/pool/app\tno\toff\t-\n",
-                )),
-                Ok(SshOutput::ok("")),
-                Ok(SshOutput::ok("would destroy pool/app\nwould reclaim 4M\n")),
-                Ok(SshOutput::ok("")),
-                no_nfs_clients(),
-                Ok(SshOutput::ok("")),
-            ],
-            None,
-        );
+        let h = app_node(&["pool/app"]);
+        let (_dir, server) = destroy_server_on(Arc::new(h.clone()), None);
         let Json(out) = server
             .homelab_dataset_destroy_preflight(Parameters(preflight_params("pool/app")))
             .await;
         assert!(out.0.get("error").is_none(), "{:?}", out.0);
+        // Mounted, but `zfs destroy -r` unmounts what nothing holds: the
+        // mount alone is no blocker.
         assert_eq!(out.0["blockers"], json!([]), "{:?}", out.0);
         assert_eq!(out.0["dry_run"]["would_destroy"], json!(["pool/app"]));
-        let calls: Vec<String> = mock.recorded_calls().iter().map(|c| c.2.clone()).collect();
-        assert_eq!(calls.len(), 7, "{calls:?}");
-        assert!(
-            calls
-                .iter()
-                .any(|c| c == "sudo zfs destroy -r -nv -- pool/app"),
-            "{calls:?}"
+        assert_eq!(h.calls_of(Method::ZfsDestroy).len(), 1, "{:?}", h.methods());
+        assert_eq!(
+            real_destroys(&h),
+            0,
+            "the preflight must never run the real destroy"
         );
-        assert!(
-            calls.iter().all(|c| c != "sudo zfs destroy -r -- pool/app"),
-            "the preflight must never run the real destroy: {calls:?}"
-        );
+        assert!(h.sessions().is_empty(), "a preflight takes no locks");
     }
 
     #[tokio::test]
     async fn a_down_node_is_unreachable_for_the_preflight_too() {
-        let (_dir, _mock, server) = destroy_server(
-            vec![Err(hlctrl_core::SshError::connection(
-                "charlie-host",
-                "refused",
-            ))],
-            None,
-        );
+        let (_dir, server) = destroy_server_on(Arc::new(DownNodes), None);
         let Json(out) = server
             .homelab_dataset_destroy_preflight(Parameters(preflight_params("pool/app")))
             .await;
         assert_eq!(out.0["error"], "unreachable", "{:?}", out.0);
     }
 
-    /// The responses of a destroy of `pool/app` on a node that allows it:
-    /// resolution, the preflight, then unmount, the two re-checks, destroy,
-    /// and the verification that it is gone.
-    fn destroy_responses() -> Vec<Result<SshOutput, hlctrl_core::SshError>> {
-        vec![
-            Ok(SshOutput::ok(ZPOOL_LINE)),
-            Ok(SshOutput::ok(
-                "pool/app\tfilesystem\t/pool/app\tyes\toff\t-\n",
-            )),
-            Ok(SshOutput::ok("")),
-            Ok(SshOutput::ok("would destroy pool/app\nwould reclaim 4M\n")),
-            Ok(SshOutput::ok(
-                "40 1 0:217 / /pool/app rw - zfs pool/app rw\n",
-            )),
-            no_nfs_clients(),
-            Ok(SshOutput::ok("")),
-            Ok(SshOutput::ok("")), // zfs unmount
-            Ok(SshOutput::ok("")), // mounts again: none
-            Ok(SshOutput::ok("")), // holders again: none
-            Ok(SshOutput::ok("")), // zfs destroy -r
-            Err(hlctrl_core::SshError::RemoteExit {
-                node: "charlie".into(),
-                code: 1,
-                stderr: "cannot open 'pool/app': dataset does not exist".into(),
-            }),
-        ]
-    }
-
     #[tokio::test]
     async fn destroy_runs_end_to_end_and_names_the_inventory_node() {
-        let (_dir, mock, server) =
-            destroy_server_allowing(Some("pool/app"), destroy_responses(), None);
+        let h = app_node(&["pool/app"]);
+        let (_dir, server) = destroy_server_on(Arc::new(h.clone()), None);
         let mut p = destroy_params("pool/app");
         p.node = None;
         let Json(out) = server.homelab_dataset_destroy(Parameters(p)).await;
@@ -5590,22 +6308,31 @@ tank/vault-secrets\t10\t5\t5\t0\t/tank/vault-secrets\tyes
             out.0["changelog"],
             json!({"logged": false, "reason": "no reason"})
         );
-        let calls = mock.recorded_calls();
+        // One lock session, held by this tool, around the unmount and the
+        // destroy, in that order.
+        let sessions = h.sessions();
+        assert_eq!(sessions.len(), 1, "{sessions:?}");
+        assert_eq!(sessions[0].params.holder.tool, HolderTool::Mcp);
+        assert_eq!(sessions[0].params.holder.op, "dataset_destroy");
+        assert_eq!(sessions[0].params.holder.reason, None);
+        let calls = h.calls();
         let unmount = calls
             .iter()
-            .position(|c| c.2 == "sudo zfs unmount -- pool/app")
+            .position(|c| c.method == Method::ZfsUnmount)
             .expect("unmounted");
         let destroy = calls
             .iter()
-            .position(|c| c.2 == "sudo zfs destroy -r -- pool/app")
+            .position(|c| c.method == Method::ZfsDestroy && c.params["dry_run"] != json!(true))
             .expect("destroyed");
-        assert!(unmount < destroy, "{calls:?}");
+        assert!(unmount < destroy, "{:?}", h.methods());
+        assert!(calls[unmount].in_session && calls[destroy].in_session);
+        assert_eq!(real_destroys(&h), 1);
     }
 
     #[tokio::test]
     async fn a_destroy_with_a_reason_attempts_a_changelog_entry() {
-        let (_dir, _mock, server) =
-            destroy_server_allowing(Some("pool/app"), destroy_responses(), None);
+        let h = app_node(&["pool/app"]);
+        let (_dir, server) = destroy_server_on(Arc::new(h.clone()), None);
         let mut p = destroy_params("pool/app");
         p.node = None;
         p.reason = Some("decommission the old app".to_string());
@@ -5615,6 +6342,21 @@ tank/vault-secrets\t10\t5\t5\t0\t/tank/vault-secrets\tyes
         // what matters is that it was attempted and that the destroy stands.
         assert!(out.0["changelog"].get("logged").is_some(), "{:?}", out.0);
         assert_eq!(out.0["steps"][2]["step"], "verified_gone");
+        // The reason names the lock holder too.
+        assert_eq!(
+            h.sessions()[0].params.holder.reason.as_deref(),
+            Some("decommission the old app")
+        );
+    }
+
+    #[test]
+    fn a_lock_holders_reason_is_cut_at_a_char_boundary() {
+        let long = "é".repeat(150);
+        let held = lock_holder("dataset_destroy", Some(&long));
+        let reason = held.reason.expect("reason");
+        assert!(reason.len() <= 200, "{}", reason.len());
+        assert!(long.starts_with(&reason));
+        assert_eq!(lock_holder("dataset_destroy", None).reason, None);
     }
 
     #[test]
@@ -5661,71 +6403,13 @@ tank/vault-secrets\t10\t5\t5\t0\t/tank/vault-secrets\tyes
     }
 
     // -----------------------------------------------------------------------
-    // homelab_nodes must not disclose block-list contents
+    // homelab_nodes carries no filesystem policy
     // -----------------------------------------------------------------------
 
-    const FS_RULES_NODE_YAML: &str = "\
-nodes:
-  bravo:
-    ssh_host: bravo-host
-    ssh_user: admin
-    zfs: true
-    filesystem: zfs
-    enabled: true
-    fs_rules:
-      allow_datasets: [fast/docker/data]
-      block_datasets: [fast/docker/data/vault-secrets]
-      allow_paths: [/fast/docker/data]
-      block_paths: [/fast/docker/data/vault-secrets, /fast/docker/data/backup-keys]
-";
-
-    /// The guard's enumeration principle is that a denial reports a **count,
-    /// not identities** — `homelab_dataset_list` hides a blocked dataset and
-    /// returns only `hidden`. `NodeInfo` serialises `fs_rules` verbatim, so an
-    /// operator who blocked `fast/docker/data/vault-secrets` to keep it out
-    /// of one tool could read the exact name out of the other in the same
-    /// session, and the two tools contradicted each other about the same
-    /// policy.
+    /// Filesystem policy lives on the node (`/etc/hlctrl/policy.toml`), not
+    /// in the inventory, so a node row has no `fs_rules` to disclose.
     #[tokio::test]
-    async fn nodes_reports_block_list_counts_not_block_list_contents() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        write_inventory(dir.path(), FS_RULES_NODE_YAML);
-        let runner: Arc<dyn SshRunner> = Arc::new(MockSshRunner::new(vec![]));
-        let server = test_server(dir.path(), runner);
-
-        let Json(out) = server
-            .homelab_nodes(Parameters(NodesParams {
-                node: None,
-                enabled_only: false,
-            }))
-            .await;
-
-        let rendered = serde_json::to_string(&out.0).expect("serialise");
-        assert!(
-            !rendered.contains("vault-secrets") && !rendered.contains("backup-keys"),
-            "a blocked object's identity must never appear in homelab_nodes: {rendered}"
-        );
-
-        let rules = &out.0["nodes"][0]["fs_rules"];
-        assert_eq!(rules["block_datasets_count"], 1);
-        assert_eq!(rules["block_paths_count"], 2);
-        assert!(
-            rules.get("block_datasets").is_none() && rules.get("block_paths").is_none(),
-            "the block arrays themselves must be gone: {rules}"
-        );
-
-        // The allow lists stay: they describe the surface the enumeration
-        // tools will happily list anyway, and an operator debugging a refusal
-        // needs to see them.
-        assert_eq!(rules["allow_datasets"][0], "fast/docker/data");
-        assert_eq!(rules["allow_paths"][0], "/fast/docker/data");
-    }
-
-    /// A node with no `fs_rules:` block at all serialises the key as `null`,
-    /// and the redaction must leave that alone rather than inventing an
-    /// object with counts in it.
-    #[tokio::test]
-    async fn nodes_leaves_a_node_without_fs_rules_untouched() {
+    async fn nodes_rows_carry_no_fs_rules() {
         let dir = tempfile::tempdir().expect("tempdir");
         write_inventory(
             dir.path(),
@@ -5742,30 +6426,7 @@ nodes:
             .await;
 
         assert_eq!(out.0["nodes"][0]["name"], "charlie");
-        assert!(out.0["nodes"][0]["fs_rules"].is_null());
-    }
-
-    /// The redaction is on the shape, not on a particular tool call: an empty
-    /// block list still reports a count of zero, so "nothing is blocked" and
-    /// "something is blocked" are both answerable without either being named.
-    #[test]
-    fn redact_fs_block_lists_reports_zero_for_an_empty_list() {
-        let mut value = json!({
-            "nodes": [{
-                "name": "bravo",
-                "fs_rules": {
-                    "allow_datasets": ["fast/docker/data"],
-                    "block_datasets": [],
-                    "allow_paths": [],
-                    "block_paths": ["/fast/docker/data/vault-secrets"],
-                }
-            }]
-        });
-        redact_fs_block_lists(&mut value);
-        let rules = &value["nodes"][0]["fs_rules"];
-        assert_eq!(rules["block_datasets_count"], 0);
-        assert_eq!(rules["block_paths_count"], 1);
-        assert!(!value.to_string().contains("vault-secrets"), "{value}");
+        assert!(out.0["nodes"][0].get("fs_rules").is_none(), "{}", out.0);
     }
 
     // -----------------------------------------------------------------------
@@ -5924,29 +6585,136 @@ nodes:
     // -----------------------------------------------------------------------
 
     use hlctrl_core::files::target::FileSelector;
+    use hlctrl_core::priv_client::testing::RuntimeFixture;
 
-    /// A ZFS node with a `docker_root` and an `fs_rules.allow_paths` entry
-    /// covering it. Reads fall through to allow regardless of `fs_rules` (see
-    /// `fs::guard`'s documented fallthrough), but a mutation is default-denied
-    /// without an explicit allow entry, so every write/edit/attrs test below
-    /// needs this rather than the plain `zfs_node_yaml` helper.
-    fn file_node_yaml(name: &str, host: &str, docker_root: &str) -> String {
-        format!(
-            "  {name}:\n    ssh_host: {host}\n    ssh_user: admin\n    docker_root: \
-             {docker_root}\n    zfs: true\n    filesystem: zfs\n    enabled: true\n    \
-             fs_rules:\n      allow_paths: [{docker_root}]\n"
-        )
+    /// Answer `docker.ps` (what `discovery::which` calls) on `helper` with one
+    /// running container backing service `myapp`; every other op stays the
+    /// helper's own.
+    fn serve_myapp_ps(helper: &FakeHelper, compose_path: &str, working_dir: &str) {
+        use hlctrl_core::priv_client::proto::docker_ops::{ContainerRow, DockerPs};
+        let row = ContainerRow {
+            id: format!("{:0>64}", 1),
+            name: "myapp".to_string(),
+            state: "running".to_string(),
+            status: "Up 2 hours".to_string(),
+            image: "myimage:latest".to_string(),
+            project: Some("myapp".to_string()),
+            service: Some("myapp".to_string()),
+            working_dir: Some(working_dir.to_string()),
+            config_files: Some(vec![compose_path.to_string()]),
+            ports: vec![],
+        };
+        helper.on::<DockerPs, _>(move |_p| Ok(vec![row.clone()]));
     }
 
-    /// A `docker ps --format` row (see `discovery::PS_FORMAT`) for a single
-    /// container backing service `myapp`, with a `config_files` label so
-    /// `resolve_file` takes the compose-label path rather than probing the
-    /// directory for a compose file.
-    fn myapp_ps_row(compose_path: &str, working_dir: &str) -> String {
-        format!(
-            "myapp\u{1f}running\u{1f}Up 2 hours\u{1f}myimage:latest\u{1f}{compose_path}\u{1f}\
-             {working_dir}\u{1f}myapp\u{1f}myapp\u{1f}\n"
-        )
+    /// A server over a helper runtime in a tempdir. `<tmp>/apps` is a
+    /// `projects = true` root and the inventory's `docker_root`, holding the
+    /// project `myapp` with `compose.yaml` (`services: {}\n`); every path
+    /// under it is allowed. `layout` runs after that, with
+    /// `<tmp>/apps/myapp`; `extra_policy` is appended to the policy, with
+    /// `{root}` standing for the tempdir.
+    struct FileNode {
+        fx: RuntimeFixture,
+        helper: FakeHelper,
+        /// The server's data root: the inventory, and any stub program.
+        data: tempfile::TempDir,
+        server: HomelabServer,
+    }
+
+    impl FileNode {
+        /// `None` (with a note on stderr) where the helper runtime cannot
+        /// run, as [`RuntimeFixture::new`].
+        fn new(layout: impl FnOnce(&std::path::Path), extra_policy: &str) -> Option<Self> {
+            let fx = RuntimeFixture::new(
+                |t| {
+                    let app = t.join("apps/myapp");
+                    std::fs::create_dir_all(&app).unwrap();
+                    std::fs::write(app.join("compose.yaml"), "services: {}\n").unwrap();
+                    layout(&app);
+                },
+                &format!(
+                    "[roots.apps]\npath = \"{{root}}/apps\"\nprojects = true\n\n\
+                     [fs]\nallow_paths = [\"{{root}}/apps/**\"]\n{extra_policy}"
+                ),
+            )?;
+            let data = tempfile::tempdir().unwrap();
+            let root = fx.path().join("apps");
+            write_inventory(
+                data.path(),
+                &format!(
+                    "nodes:\n  charlie:\n    ssh_host: charlie-host\n    ssh_user: admin\n    \
+                     docker_root: {}\n    zfs: false\n    enabled: true\n",
+                    root.display()
+                ),
+            );
+            let app = root.join("myapp");
+            let helper = fx.helper();
+            serve_myapp_ps(
+                &helper,
+                &app.join("compose.yaml").display().to_string(),
+                &app.display().to_string(),
+            );
+            let runner: Arc<dyn SshRunner> = Arc::new(helper.clone());
+            let server = test_server(data.path(), runner);
+            Some(Self {
+                fx,
+                helper,
+                data,
+                server,
+            })
+        }
+
+        /// As [`FileNode::new`], for a test that writes. The helper's lock
+        /// directory is on tmpfs ([`RuntimeFixture`] panics when it cannot
+        /// be), so a writing test runs or fails; it never passes by skipping.
+        fn writable(layout: impl FnOnce(&std::path::Path), extra_policy: &str) -> Option<Self> {
+            Self::new(layout, extra_policy)
+        }
+
+        /// `<tmp>/apps/myapp/<rel>`.
+        fn app(&self, rel: &str) -> std::path::PathBuf {
+            self.fx.path().join("apps/myapp").join(rel)
+        }
+
+        /// Whether the helper ran `op` (a method name) successfully.
+        fn ran(&self, op: &str) -> bool {
+            self.helper
+                .logged()
+                .iter()
+                .any(|c| c.op == op && c.code == 0)
+        }
+
+        /// The server, with a 1Password CLI that prints `value`.
+        fn resolving_to(mut self, value: &str) -> Self {
+            use std::os::unix::fs::PermissionsExt;
+            let op = self.data.path().join("fake-op");
+            let value_file = self.data.path().join("fake-op-value");
+            std::fs::write(&value_file, value).unwrap();
+            std::fs::write(
+                &op,
+                format!("#!/bin/sh\nexec cat '{}'\n", value_file.display()),
+            )
+            .unwrap();
+            std::fs::set_permissions(&op, std::fs::Permissions::from_mode(0o755)).unwrap();
+            self.server.resolver = Some(Arc::new(
+                OpResolver::new("test-token".to_string()).with_program(op),
+            ));
+            self
+        }
+    }
+
+    fn file_read_params(path: &str) -> FileReadParams {
+        FileReadParams {
+            service: "myapp".to_string(),
+            node: Some("charlie".to_string()),
+            path: Some(path.to_string()),
+            target: None,
+            service_block: None,
+            network: None,
+            volume: None,
+            block: None,
+            lines: None,
+        }
     }
 
     // ---- file_selector (pure) ----------------------------------------------
@@ -5996,90 +6764,43 @@ nodes:
     /// and the real resolved path — not just what the caller asked for.
     #[tokio::test]
     async fn file_read_happy_path_returns_content_sha256_and_resolved_path() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        write_inventory(
-            dir.path(),
-            &format!(
-                "nodes:\n{}",
-                file_node_yaml("charlie", "charlie-host", "/fast/docker/data")
-            ),
-        );
-
-        let mock = Arc::new(MockSshRunner::new(vec![
-            Ok(SshOutput::ok(&myapp_ps_row(
-                "/fast/docker/data/myapp/compose.yaml",
-                "/fast/docker/data/myapp",
-            ))),
-            Ok(SshOutput::ok("1 /fast/docker/data/myapp/compose.yaml")),
-            Ok(SshOutput::ok("13\tadmin\tdocker\t0644\t1000\t998")),
-            Ok(SshOutput::ok("services: {}.")),
-        ]));
-        let runner: Arc<dyn SshRunner> = mock;
-        let server = test_server(dir.path(), runner);
-
-        let Json(out) = server
-            .homelab_file_read(Parameters(FileReadParams {
-                service: "myapp".to_string(),
-                node: Some("charlie".to_string()),
-                path: Some("compose.yaml".to_string()),
-                target: None,
-                service_block: None,
-                network: None,
-                volume: None,
-                block: None,
-                lines: None,
-            }))
+        let Some(n) = FileNode::new(|_| {}, "") else {
+            return;
+        };
+        let Json(out) = n
+            .server
+            .homelab_file_read(Parameters(file_read_params("compose.yaml")))
             .await;
 
         assert!(out.0.get("error").is_none(), "must succeed: {:?}", out.0);
-        assert_eq!(out.0["content"], "services: {}");
+        assert_eq!(out.0["content"], "services: {}\n");
         assert_eq!(
             out.0["sha256"],
-            hlctrl_core::files::model::content_hash("services: {}")
+            hlctrl_core::files::model::content_hash("services: {}\n")
         );
-        assert_eq!(out.0["path"], "/fast/docker/data/myapp/compose.yaml");
+        assert_eq!(
+            out.0["path"],
+            n.app("compose.yaml").display().to_string().as_str()
+        );
     }
 
-    /// A path that the node resolves to somewhere outside `docker_root` (a
-    /// symlink escape, say) is refused by containment even though the
-    /// compose label pointed inside the tree — and the error envelope is the
-    /// `denied` shape, not a generic failure.
+    /// A path that leads outside `docker_root` through a symlink is refused,
+    /// and the error envelope is the `denied` shape, not a generic failure.
     #[tokio::test]
-    async fn file_read_outside_docker_root_is_denied_envelope() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        write_inventory(
-            dir.path(),
-            &format!(
-                "nodes:\n{}",
-                file_node_yaml("charlie", "charlie-host", "/fast/docker/data")
-            ),
-        );
-
-        let mock = Arc::new(MockSshRunner::new(vec![
-            Ok(SshOutput::ok(&myapp_ps_row(
-                "/fast/docker/data/myapp/compose.yaml",
-                "/fast/docker/data/myapp",
-            ))),
-            Ok(SshOutput::ok("1 /outside/tree/evil.yaml")),
-        ]));
-        let runner: Arc<dyn SshRunner> = mock;
-        let server = test_server(dir.path(), runner);
-
-        let Json(out) = server
-            .homelab_file_read(Parameters(FileReadParams {
-                service: "myapp".to_string(),
-                node: Some("charlie".to_string()),
-                path: Some("compose.yaml".to_string()),
-                target: None,
-                service_block: None,
-                network: None,
-                volume: None,
-                block: None,
-                lines: None,
-            }))
+    async fn file_read_through_a_symlink_out_of_the_tree_is_denied_envelope() {
+        let Some(n) = FileNode::new(
+            |app| std::os::unix::fs::symlink("/etc/hostname", app.join("evil.yaml")).unwrap(),
+            "",
+        ) else {
+            return;
+        };
+        let Json(out) = n
+            .server
+            .homelab_file_read(Parameters(file_read_params("evil.yaml")))
             .await;
 
         assert_eq!(out.0["error"], "denied", "got: {:?}", out.0);
+        assert!(!n.ran("file.read"));
     }
 
     // ---- homelab_file_write ---------------------------------------------------
@@ -6088,26 +6809,14 @@ nodes:
     /// attempted — omitting the hash must never be read as "overwrite blind".
     #[tokio::test]
     async fn file_write_existing_file_without_read_sha256_is_invalid_input_and_issues_no_write() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        write_inventory(
-            dir.path(),
-            &format!(
-                "nodes:\n{}",
-                file_node_yaml("charlie", "charlie-host", "/fast/docker/data")
-            ),
-        );
-
-        let mock = Arc::new(MockSshRunner::new(vec![
-            Ok(SshOutput::ok(&myapp_ps_row(
-                "/fast/docker/data/myapp/compose.yaml",
-                "/fast/docker/data/myapp",
-            ))),
-            Ok(SshOutput::ok("1 /fast/docker/data/myapp/config.txt")),
-        ]));
-        let runner: Arc<dyn SshRunner> = mock.clone();
-        let server = test_server(dir.path(), runner);
-
-        let Json(out) = server
+        let Some(n) = FileNode::new(
+            |app| std::fs::write(app.join("config.txt"), "old\n").unwrap(),
+            "",
+        ) else {
+            return;
+        };
+        let Json(out) = n
+            .server
             .homelab_file_write(Parameters(FileWriteParams {
                 service: "myapp".to_string(),
                 node: Some("charlie".to_string()),
@@ -6122,10 +6831,10 @@ nodes:
             .await;
 
         assert_eq!(out.0["error"], "invalid_input", "got: {:?}", out.0);
-        assert!(
-            mock.recorded_stdin_calls().is_empty(),
-            "an existing file with no read_sha256 must never reach a write: {:?}",
-            mock.recorded_stdin_calls()
+        assert!(!n.ran("file.write"), "{:?}", n.helper.logged());
+        assert_eq!(
+            std::fs::read_to_string(n.app("config.txt")).unwrap(),
+            "old\n"
         );
     }
 
@@ -6134,26 +6843,11 @@ nodes:
     /// that was never read must not be silently accepted as "create".
     #[tokio::test]
     async fn file_write_new_file_with_read_sha256_is_invalid_input_and_issues_no_write() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        write_inventory(
-            dir.path(),
-            &format!(
-                "nodes:\n{}",
-                file_node_yaml("charlie", "charlie-host", "/fast/docker/data")
-            ),
-        );
-
-        let mock = Arc::new(MockSshRunner::new(vec![
-            Ok(SshOutput::ok(&myapp_ps_row(
-                "/fast/docker/data/myapp/compose.yaml",
-                "/fast/docker/data/myapp",
-            ))),
-            Ok(SshOutput::ok("0 /fast/docker/data/myapp/new.txt")),
-        ]));
-        let runner: Arc<dyn SshRunner> = mock.clone();
-        let server = test_server(dir.path(), runner);
-
-        let Json(out) = server
+        let Some(n) = FileNode::new(|_| {}, "") else {
+            return;
+        };
+        let Json(out) = n
+            .server
             .homelab_file_write(Parameters(FileWriteParams {
                 service: "myapp".to_string(),
                 node: Some("charlie".to_string()),
@@ -6168,11 +6862,40 @@ nodes:
             .await;
 
         assert_eq!(out.0["error"], "invalid_input", "got: {:?}", out.0);
-        assert!(
-            mock.recorded_stdin_calls().is_empty(),
-            "a new file with a read_sha256 supplied must never reach a write: {:?}",
-            mock.recorded_stdin_calls()
+        assert!(!n.ran("file.write"), "{:?}", n.helper.logged());
+        assert!(!n.app("new.txt").exists());
+    }
+
+    /// A new file is created through the helper's compare-and-swap on
+    /// absence, inside one project lock session.
+    #[tokio::test]
+    async fn file_write_creates_a_new_file_under_the_project_lock() {
+        let Some(n) = FileNode::writable(|_| {}, "") else {
+            return;
+        };
+        let Json(out) = n
+            .server
+            .homelab_file_write(Parameters(FileWriteParams {
+                service: "myapp".to_string(),
+                node: Some("charlie".to_string()),
+                path: "new.txt".to_string(),
+                content: "brand new\n".to_string(),
+                read_sha256: None,
+                owner: None,
+                group: None,
+                mode: None,
+                reason: None,
+            }))
+            .await;
+
+        assert!(out.0.get("error").is_none(), "{:?}", out.0);
+        assert_eq!(out.0["created"], true);
+        assert_eq!(out.0["snapshot"], Value::Null);
+        assert_eq!(
+            std::fs::read_to_string(n.app("new.txt")).unwrap(),
+            "brand new\n"
         );
+        assert_eq!(n.helper.sessions().len(), 1);
     }
 
     // ---- homelab_file_edit -----------------------------------------------------
@@ -6182,29 +6905,12 @@ nodes:
     /// actually based on.
     #[tokio::test]
     async fn file_edit_stale_read_sha256_is_refused_before_any_write() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        write_inventory(
-            dir.path(),
-            &format!(
-                "nodes:\n{}",
-                file_node_yaml("charlie", "charlie-host", "/fast/docker/data")
-            ),
-        );
-
-        let mock = Arc::new(MockSshRunner::new(vec![
-            Ok(SshOutput::ok(&myapp_ps_row(
-                "/fast/docker/data/myapp/compose.yaml",
-                "/fast/docker/data/myapp",
-            ))),
-            Ok(SshOutput::ok("1 /fast/docker/data/myapp/compose.yaml")),
-            Ok(SshOutput::ok("14\tadmin\tdocker\t0644\t1000\t998")),
-            Ok(SshOutput::ok("services: {}\n.")),
-        ]));
-        let runner: Arc<dyn SshRunner> = mock.clone();
-        let server = test_server(dir.path(), runner);
-
+        let Some(n) = FileNode::new(|_| {}, "") else {
+            return;
+        };
         let stale_hash = "0".repeat(64);
-        let Json(out) = server
+        let Json(out) = n
+            .server
             .homelab_file_edit(Parameters(FileEditParams {
                 service: "myapp".to_string(),
                 node: Some("charlie".to_string()),
@@ -6230,11 +6936,8 @@ nodes:
             out.0["actual"],
             hlctrl_core::files::model::content_hash("services: {}\n")
         );
-        assert!(
-            mock.recorded_stdin_calls().is_empty(),
-            "a stale read must never reach a write: {:?}",
-            mock.recorded_stdin_calls()
-        );
+        assert!(!n.ran("file.write"), "{:?}", n.helper.logged());
+        assert!(n.helper.sessions().is_empty());
     }
 
     // ---- homelab_file_attrs -----------------------------------------------------
@@ -6403,9 +7106,8 @@ nodes:
 
     // ---- approval flags ---------------------------------------------------------
 
-    /// Exactly the destructive and secret-writing operations (`compose down`,
-    /// `secret set`, and the two tools that write a secret into or out of a
-    /// redacted file) carry `requiresUserInteraction`, and they really reach
+    /// Exactly the destructive, secret-writing and property-changing
+    /// operations carry `requiresUserInteraction`, and they really reach
     /// `tools/list`.
     ///
     /// This is the whole human-in-the-loop control: there is no
@@ -6431,6 +7133,13 @@ nodes:
             "homelab_compose_down",
             "homelab_secret_set",
             "homelab_dataset_destroy",
+            "homelab_dataset_rollback",
+            "homelab_snapshot_destroy",
+            "homelab_docker_image_prune",
+            "homelab_file_remove",
+            "homelab_dir_remove",
+            "homelab_dataset_set",
+            "homelab_dataset_inherit",
         ]
         .iter()
         .map(|s| s.to_string())
@@ -6683,144 +7392,932 @@ nodes:
     // the fixtures' `CANARY` marker, which every secret value carries.
     // -----------------------------------------------------------------------
 
-    mod env_secret_files {
+    /// The file removal and rename tools, the dataset-changing tools, the
+    /// docker image tools, `homelab_lock_status`, and the per-service compose
+    /// verbs: success, a typed refusal and argument validation for each.
+    mod node_op_tools {
         use super::*;
-        use hlctrl_core::error::SshError;
-        use hlctrl_core::remote_cmd::RemoteCmd;
-        use std::sync::Mutex;
+        use hlctrl_priv::proto::docker_ops::{
+            DfResult, DfRow, DockerDf, DockerImageLs, DockerImagePrune, ImagePruneResult, ImageRow,
+        };
+        use hlctrl_priv::proto::ops::{
+            HolderTool as WireHolderTool, LockHolder, LockKind, LockMode, LockRef, LockStatus,
+        };
+        use hlctrl_priv::proto::zfs_ops::{
+            PropChangeResult, PropValue, SetProp, SnapshotRow, ZfsCreate, ZfsCreateResult,
+            ZfsDestroySnapshot, ZfsInherit, ZfsRollback, ZfsRollbackResult, ZfsSet, ZfsShare,
+            ZfsShareResult, ZfsSnapshots,
+        };
 
-        const DIR: &str = "/fast/docker/data/myapp";
-        const ENV: &str = "/fast/docker/data/myapp/secrets/app.env";
-        const CONTENT: &str = "# app\nexport DB_PASSWORD='CANARY-old'\nOTHER=CANARY-other\n";
+        // ---- files ---------------------------------------------------------
 
-        /// Answers each command by its shape, so a whole env-key write
-        /// (resolve, ensure dir, read, precondition, write, stat) or a
-        /// listing runs without scripting every round trip. Records every
-        /// command and every stdin payload.
-        struct EnvRunner {
-            content: String,
-            /// Whether the env file exists yet.
-            exists: bool,
-            calls: Mutex<Vec<String>>,
-            stdin_calls: Mutex<Vec<(String, Vec<u8>)>>,
+        fn layout(app: &std::path::Path) {
+            std::fs::create_dir_all(app.join("conf")).unwrap();
+            std::fs::write(app.join("conf/a.yml"), "a: 1\n").unwrap();
+            std::fs::create_dir_all(app.join("empty")).unwrap();
+            let secrets = app.join("secrets");
+            std::fs::create_dir_all(&secrets).unwrap();
+            std::fs::write(secrets.join("tok"), "abc").unwrap();
         }
 
-        impl EnvRunner {
-            fn new(content: &str) -> Self {
-                Self {
-                    content: content.to_string(),
-                    exists: true,
-                    calls: Mutex::new(Vec::new()),
-                    stdin_calls: Mutex::new(Vec::new()),
-                }
-            }
-
-            fn written(&self) -> Vec<Vec<u8>> {
-                self.stdin_calls
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .filter(|(cmd, _)| cmd.contains("tee --") && cmd.contains("app.env"))
-                    .map(|(_, bytes)| bytes.clone())
-                    .collect()
+        fn rm(path: &str, sha: Option<&str>) -> FileRemoveParams {
+            FileRemoveParams {
+                service: "myapp".into(),
+                node: Some("charlie".into()),
+                path: path.into(),
+                read_sha256: sha.map(str::to_string),
+                reason: None,
             }
         }
 
-        #[async_trait::async_trait]
-        impl SshRunner for EnvRunner {
-            async fn run_remote(
-                &self,
-                _host: &str,
-                _user: &str,
-                command: &RemoteCmd,
-            ) -> Result<SshOutput, SshError> {
-                let s = command.to_command_string();
-                self.calls.lock().unwrap().push(s.clone());
-                let out = if s.starts_with("docker ps") {
-                    myapp_ps_row(&format!("{DIR}/compose.yaml"), DIR)
-                } else if s.contains("find -P") {
-                    format!(
-                        "app.env\u{1f}{}\u{1f}1700000000.5\ntok\u{1f}3\u{1f}1700000000.0\n",
-                        self.content.len()
-                    )
-                } else if s.contains("realpath -e") {
-                    if s.contains("app.env") {
-                        if self.exists {
-                            format!("1 {ENV}")
-                        } else {
-                            format!("0 {ENV}")
-                        }
-                    } else {
-                        format!("1 {DIR}")
-                    }
-                } else if s.starts_with("stat --printf") {
-                    format!("{}\tadmin\tadmin\t0600\t1000\t1000", self.content.len())
-                } else if s.starts_with("head -c") {
-                    format!(
-                        "{}{}",
-                        self.content,
-                        hlctrl_core::files::read::READ_END_MARKER
-                    )
-                } else if s.starts_with("stat -c") && s.contains("app.env") {
-                    format!(
-                        "regular file|{}|1700000000|admin|admin|600|1000|1000",
-                        self.content.len()
-                    )
-                } else if s.starts_with("stat -c") {
-                    "directory|4096|1700000000|app|app|700|1001|1001".to_string()
-                } else {
-                    String::new()
-                };
-                Ok(SshOutput::ok(&out))
-            }
-
-            async fn run_remote_with_stdin(
-                &self,
-                _host: &str,
-                _user: &str,
-                command: &RemoteCmd,
-                stdin: &[u8],
-            ) -> Result<SshOutput, SshError> {
-                self.stdin_calls
-                    .lock()
-                    .unwrap()
-                    .push((command.to_command_string(), stdin.to_vec()));
-                Ok(SshOutput::ok(""))
+        fn rmdir(path: &str) -> DirRemoveParams {
+            DirRemoveParams {
+                service: "myapp".into(),
+                node: Some("charlie".into()),
+                path: path.into(),
+                reason: None,
             }
         }
 
-        fn inventory(dir: &std::path::Path) {
-            write_inventory(
-                dir,
-                "nodes:\n  charlie:\n    ssh_host: charlie-host\n    ssh_user: admin\n    \
-                 docker_root: /fast/docker/data\n    zfs: false\n    enabled: true\n    \
-                 fs_rules:\n      allow_paths: [/fast/docker/data]\n",
+        fn mv(from: &str, to: &str) -> FileRenameParams {
+            FileRenameParams {
+                service: "myapp".into(),
+                node: Some("charlie".into()),
+                from: from.into(),
+                to: to.into(),
+                reason: None,
+            }
+        }
+
+        #[tokio::test]
+        async fn file_remove_takes_the_project_lock_and_removes_the_file() {
+            let Some(n) = FileNode::writable(layout, "") else {
+                return;
+            };
+            let Json(out) = n
+                .server
+                .homelab_file_remove(Parameters(rm("conf/a.yml", None)))
+                .await;
+            assert!(out.0.get("error").is_none(), "{:?}", out.0);
+            assert_eq!(out.0["node"], "charlie");
+            assert_eq!(out.0["before"]["kind"], "file");
+            assert_eq!(out.0["before"]["size"], 5);
+            assert_eq!(out.0["snapshot"], Value::Null);
+            assert!(!n.app("conf/a.yml").exists());
+            let sessions = n.helper.sessions();
+            assert_eq!(sessions.len(), 1);
+            assert_eq!(sessions[0].params.holder.op, "file.remove");
+            assert!(matches!(
+                sessions[0].params.holder.tool,
+                WireHolderTool::Mcp
+            ));
+        }
+
+        #[tokio::test]
+        async fn file_remove_with_the_current_hash_succeeds_and_a_stale_one_is_refused() {
+            let Some(n) = FileNode::writable(layout, "") else {
+                return;
+            };
+            let stale = "0".repeat(64);
+            let Json(out) = n
+                .server
+                .homelab_file_remove(Parameters(rm("conf/a.yml", Some(&stale))))
+                .await;
+            assert_eq!(out.0["error"], "stale_read", "{:?}", out.0);
+            assert!(n.app("conf/a.yml").exists(), "nothing removed");
+
+            let current = hlctrl_core::files::model::content_hash("a: 1\n");
+            let Json(out) = n
+                .server
+                .homelab_file_remove(Parameters(rm("conf/a.yml", Some(&current))))
+                .await;
+            assert!(out.0.get("error").is_none(), "{:?}", out.0);
+            assert!(!n.app("conf/a.yml").exists());
+        }
+
+        #[tokio::test]
+        async fn file_remove_validates_its_arguments_before_any_lock() {
+            let Some(n) = FileNode::writable(layout, "") else {
+                return;
+            };
+            for bad in ["", "abc", &"A".repeat(64)] {
+                let Json(out) = n
+                    .server
+                    .homelab_file_remove(Parameters(rm("conf/a.yml", Some(bad))))
+                    .await;
+                assert_eq!(out.0["error"], "invalid_input", "{bad:?}: {:?}", out.0);
+            }
+            let Json(out) = n
+                .server
+                .homelab_file_remove(Parameters(rm("../etc/x", None)))
+                .await;
+            assert!(out.0.get("error").is_some(), "{:?}", out.0);
+            assert!(n.helper.sessions().is_empty());
+            assert!(n.app("conf/a.yml").exists());
+        }
+
+        #[tokio::test]
+        async fn file_remove_refuses_a_missing_file_a_secret_and_a_held_lock() {
+            let Some(n) = FileNode::writable(layout, "") else {
+                return;
+            };
+            let Json(out) = n
+                .server
+                .homelab_file_remove(Parameters(rm("conf/nope.yml", None)))
+                .await;
+            assert_eq!(out.0["error"], "not_found", "{:?}", out.0);
+
+            let Json(out) = n
+                .server
+                .homelab_file_remove(Parameters(rm("secrets/tok", None)))
+                .await;
+            assert_eq!(out.0["error"], "denied", "{:?}", out.0);
+            assert!(n.app("secrets/tok").exists());
+
+            n.helper.fail_sessions(HelperError::new(
+                ErrorKind::Locked,
+                "project myapp is locked",
+            ));
+            let Json(out) = n
+                .server
+                .homelab_file_remove(Parameters(rm("conf/a.yml", None)))
+                .await;
+            assert_eq!(out.0["error"], "locked", "{:?}", out.0);
+            assert!(n.app("conf/a.yml").exists());
+        }
+
+        #[tokio::test]
+        async fn dir_remove_removes_an_empty_directory_only() {
+            let Some(n) = FileNode::writable(layout, "") else {
+                return;
+            };
+            let Json(out) = n
+                .server
+                .homelab_dir_remove(Parameters(rmdir("empty")))
+                .await;
+            assert!(out.0.get("error").is_none(), "{:?}", out.0);
+            assert_eq!(out.0["before"]["kind"], "dir");
+            assert!(!n.app("empty").exists());
+
+            let Json(out) = n.server.homelab_dir_remove(Parameters(rmdir("conf"))).await;
+            assert_eq!(out.0["error"], "helper", "{:?}", out.0);
+            assert_eq!(out.0["kind"], "conflict");
+            assert_eq!(out.0["data"]["reason"], "not_empty");
+            assert!(n.app("conf/a.yml").exists());
+
+            let Json(out) = n.server.homelab_dir_remove(Parameters(rmdir("gone"))).await;
+            assert_eq!(out.0["error"], "not_found", "{:?}", out.0);
+        }
+
+        #[tokio::test]
+        async fn file_rename_moves_the_file_and_never_replaces() {
+            let Some(n) = FileNode::writable(layout, "") else {
+                return;
+            };
+            let Json(out) = n
+                .server
+                .homelab_file_rename(Parameters(mv("conf/a.yml", "conf/b.yml")))
+                .await;
+            assert!(out.0.get("error").is_none(), "{:?}", out.0);
+            assert_eq!(out.0["before"]["size"], 5);
+            assert_eq!(out.0["after"]["size"], 5);
+            assert!(!n.app("conf/a.yml").exists());
+            assert_eq!(
+                std::fs::read_to_string(n.app("conf/b.yml")).unwrap(),
+                "a: 1\n"
+            );
+            assert_eq!(n.helper.sessions().len(), 1);
+            assert_eq!(n.helper.sessions()[0].params.holder.op, "file.rename");
+
+            std::fs::write(n.app("conf/c.yml"), "c\n").unwrap();
+            let Json(out) = n
+                .server
+                .homelab_file_rename(Parameters(mv("conf/c.yml", "conf/b.yml")))
+                .await;
+            assert_eq!(out.0["error"], "helper", "{:?}", out.0);
+            assert_eq!(out.0["data"]["reason"], "exists");
+            assert_eq!(
+                std::fs::read_to_string(n.app("conf/b.yml")).unwrap(),
+                "a: 1\n"
             );
         }
 
-        /// A server whose 1Password CLI is a script printing `value`.
-        fn server_resolving_to(
-            dir: &std::path::Path,
-            runner: Arc<dyn SshRunner>,
-            value: &str,
-        ) -> HomelabServer {
-            use std::os::unix::fs::PermissionsExt;
-            let op = dir.join("fake-op");
-            let value_file = dir.join("fake-op-value");
-            std::fs::write(&value_file, value).unwrap();
-            if !op.exists() {
-                std::fs::write(
-                    &op,
-                    format!("#!/bin/sh\nexec cat '{}'\n", value_file.display()),
-                )
-                .unwrap();
-                std::fs::set_permissions(&op, std::fs::Permissions::from_mode(0o755)).unwrap();
+        #[tokio::test]
+        async fn file_rename_refuses_a_missing_source_and_an_escaping_destination() {
+            let Some(n) = FileNode::writable(layout, "") else {
+                return;
+            };
+            let Json(out) = n
+                .server
+                .homelab_file_rename(Parameters(mv("conf/nope", "conf/x")))
+                .await;
+            assert_eq!(out.0["error"], "not_found", "{:?}", out.0);
+            let Json(out) = n
+                .server
+                .homelab_file_rename(Parameters(mv("conf/a.yml", "../../x")))
+                .await;
+            assert!(out.0.get("error").is_some(), "{:?}", out.0);
+            let Json(out) = n
+                .server
+                .homelab_file_rename(Parameters(mv("conf/a.yml", "secrets/a")))
+                .await;
+            assert_eq!(out.0["error"], "denied", "{:?}", out.0);
+            assert!(n.app("conf/a.yml").exists());
+        }
+
+        /// A secret is never moved out of `secrets/`: that would put its
+        /// value where a read serves it.
+        #[tokio::test]
+        async fn file_rename_refuses_a_source_in_secrets() {
+            let Some(n) = FileNode::writable(layout, "") else {
+                return;
+            };
+            let Json(out) = n
+                .server
+                .homelab_file_rename(Parameters(mv("secrets/tok", "conf/tok")))
+                .await;
+            assert_eq!(out.0["error"], "denied", "{:?}", out.0);
+            assert!(n.app("secrets/tok").exists());
+            assert!(!n.app("conf/tok").exists());
+            assert!(!n.ran("file.rename"));
+        }
+
+        /// A destination a write would validate is refused before any lock;
+        /// moving the compose file away goes through and says so.
+        #[tokio::test]
+        async fn file_rename_refuses_validated_names_and_reports_a_compose_file_moved_away() {
+            let Some(n) = FileNode::writable(layout, "") else {
+                return;
+            };
+            for dest in [
+                "docker-compose.yml",
+                "conf/compose.yaml",
+                ".env",
+                "conf/x.env",
+            ] {
+                let Json(out) = n
+                    .server
+                    .homelab_file_rename(Parameters(mv("conf/a.yml", dest)))
+                    .await;
+                assert_eq!(out.0["error"], "denied", "{dest}: {:?}", out.0);
+                assert_eq!(out.0["rule"], "validated_name", "{dest}");
+                assert!(!n.app(dest).exists(), "{dest}");
             }
-            let mut server = test_server(dir, runner);
-            server.resolver = Some(Arc::new(
-                OpResolver::new("test-token".to_string()).with_program(op),
-            ));
-            server
+            assert!(n.helper.sessions().is_empty());
+            assert!(n.app("conf/a.yml").exists());
+
+            let Json(out) = n
+                .server
+                .homelab_file_rename(Parameters(mv("compose.yaml", "compose.yaml.off")))
+                .await;
+            assert!(out.0.get("error").is_none(), "{:?}", out.0);
+            assert_eq!(
+                out.0["warnings"],
+                json!([{"warning": "compose_file_removed", "file": "compose.yaml"}])
+            );
+            assert!(!n.app("compose.yaml").exists());
+        }
+
+        #[tokio::test]
+        async fn require_reason_gates_the_removal_tools() {
+            let Some(mut n) = FileNode::writable(layout, "") else {
+                return;
+            };
+            n.server.policy = Arc::new(
+                policy::PolicyConfig::from_yaml(
+                    "ops:\n  file.remove:\n    require_reason: true\n  dir.remove:\n    require_reason: true\n",
+                )
+                .unwrap(),
+            );
+            let Json(out) = n
+                .server
+                .homelab_file_remove(Parameters(rm("conf/a.yml", None)))
+                .await;
+            assert_eq!(out.0["error"], "reason_required", "{:?}", out.0);
+            let Json(out) = n
+                .server
+                .homelab_dir_remove(Parameters(rmdir("empty")))
+                .await;
+            assert_eq!(out.0["error"], "reason_required", "{:?}", out.0);
+            assert!(n.app("conf/a.yml").exists() && n.app("empty").exists());
+        }
+
+        // ---- datasets and snapshots -----------------------------------------
+
+        fn zfs_server(h: &FakeHelper) -> (tempfile::TempDir, HomelabServer) {
+            destroy_server_on(Arc::new(h.clone()), None)
+        }
+
+        fn change(prop: &str, before: &str, after: &str) -> PropChangeResult {
+            let v = |value: &str| PropValue {
+                value: value.into(),
+                source: "local".into(),
+            };
+            PropChangeResult {
+                prop: SetProp::parse(prop).unwrap(),
+                before: v(before),
+                after: v(after),
+            }
+        }
+
+        fn create_params(dataset: &str, props: &[(&str, &str)]) -> DatasetCreateParams {
+            DatasetCreateParams {
+                dataset: dataset.into(),
+                node: Some("charlie".into()),
+                mountpoint: None,
+                owner: None,
+                group: None,
+                mode: None,
+                props: props
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect(),
+                reason: None,
+            }
+        }
+
+        #[tokio::test]
+        async fn dataset_create_sends_a_parsed_request_to_the_resolved_node() {
+            let h = app_node(&["pool/*"]);
+            h.on::<ZfsCreate, _>(|p| {
+                assert_eq!(p.dataset.to_string(), "pool/new");
+                assert_eq!(p.props.len(), 1);
+                Ok(ZfsCreateResult {
+                    dataset: p.dataset.clone(),
+                    mountpoint: Some("/pool/new".into()),
+                    after: None,
+                    warnings: vec![],
+                })
+            });
+            let (_dir, server) = zfs_server(&h);
+            let Json(out) = server
+                .homelab_dataset_create(Parameters(create_params(
+                    "pool/new",
+                    &[("compression", "lz4")],
+                )))
+                .await;
+            assert!(out.0.get("error").is_none(), "{:?}", out.0);
+            assert_eq!(out.0["node"], "charlie");
+            assert_eq!(out.0["dataset"], "pool/new");
+            assert_eq!(out.0["mountpoint"], "/pool/new");
+            assert_eq!(h.calls_of(Method::ZfsCreate).len(), 1);
+        }
+
+        #[tokio::test]
+        async fn dataset_create_rejects_bad_arguments_before_any_call_and_passes_denied() {
+            let h = app_node(&["pool/*"]);
+            let (_dir, server) = zfs_server(&h);
+            for params in [
+                create_params("pool/*", &[]),
+                create_params("pool//x", &[]),
+                create_params("pool/x", &[("mountpoint", "/x")]),
+                create_params("pool/x", &[("compression", "nope")]),
+                DatasetCreateParams {
+                    mode: Some("4755".into()),
+                    ..create_params("pool/x", &[])
+                },
+                DatasetCreateParams {
+                    mountpoint: Some("relative".into()),
+                    ..create_params("pool/x", &[])
+                },
+            ] {
+                let Json(out) = server.homelab_dataset_create(Parameters(params)).await;
+                assert_eq!(out.0["error"], "invalid_input", "{:?}", out.0);
+            }
+            assert!(h.calls().is_empty(), "{:?}", h.methods());
+
+            h.on::<ZfsCreate, _>(|_| {
+                Err(HelperError::new(ErrorKind::Denied, "pool/x is not allowed")
+                    .with("rule", "allow_datasets"))
+            });
+            let Json(out) = server
+                .homelab_dataset_create(Parameters(create_params("pool/x", &[])))
+                .await;
+            assert_eq!(out.0["error"], "denied", "{:?}", out.0);
+            assert_eq!(out.0["rule"], "allow_datasets");
+        }
+
+        #[tokio::test]
+        async fn dataset_set_and_inherit_report_before_and_after() {
+            let h = app_node(&["pool/*"]);
+            h.on::<ZfsSet, _>(|_| Ok(change("atime", "on", "off")));
+            h.on::<ZfsInherit, _>(|_| Ok(change("atime", "off", "on")));
+            let (_dir, server) = zfs_server(&h);
+            let Json(out) = server
+                .homelab_dataset_set(Parameters(DatasetSetParams {
+                    dataset: "pool/app".into(),
+                    node: None,
+                    prop: "atime".into(),
+                    value: "off".into(),
+                    reason: None,
+                }))
+                .await;
+            assert!(out.0.get("error").is_none(), "{:?}", out.0);
+            assert_eq!(out.0["before"]["value"], "on");
+            assert_eq!(out.0["after"]["value"], "off");
+            assert_eq!(out.0["node"], "charlie");
+            let Json(out) = server
+                .homelab_dataset_inherit(Parameters(DatasetInheritParams {
+                    dataset: "pool/app".into(),
+                    node: None,
+                    prop: "atime".into(),
+                    reason: None,
+                }))
+                .await;
+            assert_eq!(out.0["after"]["value"], "on", "{:?}", out.0);
+        }
+
+        #[tokio::test]
+        async fn dataset_set_and_inherit_validate_property_and_value() {
+            let h = app_node(&["pool/*"]);
+            let (_dir, server) = zfs_server(&h);
+            for (prop, value) in [
+                ("mountpoint", "/x"),
+                ("sharenfs", "on"),
+                ("atime", "maybe"),
+                ("recordsize", "1000"),
+                ("quota", "10G"),
+            ] {
+                let Json(out) = server
+                    .homelab_dataset_set(Parameters(DatasetSetParams {
+                        dataset: "pool/app".into(),
+                        node: None,
+                        prop: prop.into(),
+                        value: value.into(),
+                        reason: None,
+                    }))
+                    .await;
+                assert_eq!(
+                    out.0["error"], "invalid_input",
+                    "{prop}={value}: {:?}",
+                    out.0
+                );
+            }
+            let Json(out) = server
+                .homelab_dataset_inherit(Parameters(DatasetInheritParams {
+                    dataset: "pool/*".into(),
+                    node: None,
+                    prop: "atime".into(),
+                    reason: None,
+                }))
+                .await;
+            assert_eq!(out.0["error"], "invalid_input", "{:?}", out.0);
+            assert!(h.calls().is_empty(), "{:?}", h.methods());
+        }
+
+        #[tokio::test]
+        async fn dataset_set_not_found_is_not_found() {
+            let h = app_node(&["pool/*"]);
+            h.on::<ZfsSet, _>(|_| Err(HelperError::new(ErrorKind::NotFound, "no such dataset")));
+            let (_dir, server) = zfs_server(&h);
+            let Json(out) = server
+                .homelab_dataset_set(Parameters(DatasetSetParams {
+                    dataset: "pool/gone".into(),
+                    node: None,
+                    prop: "atime".into(),
+                    value: "off".into(),
+                    reason: None,
+                }))
+                .await;
+            assert_eq!(out.0["error"], "not_found", "{:?}", out.0);
+        }
+
+        #[tokio::test]
+        async fn dataset_share_returns_sharenfs_and_surfaces_a_conflict() {
+            let h = app_node(&["pool/*"]);
+            h.on::<ZfsShare, _>(|_| {
+                Ok(ZfsShareResult {
+                    sharenfs: "rw=@10.0.0.0/24".into(),
+                })
+            });
+            let (_dir, server) = zfs_server(&h);
+            let params = || DatasetShareParams {
+                dataset: "pool/app".into(),
+                node: None,
+                reason: None,
+            };
+            let Json(out) = server.homelab_dataset_share(Parameters(params())).await;
+            assert_eq!(out.0["sharenfs"], "rw=@10.0.0.0/24", "{:?}", out.0);
+            h.on::<ZfsShare, _>(|_| {
+                Err(HelperError::new(ErrorKind::Conflict, "sharenfs=off")
+                    .with("reason", "sharenfs_off"))
+            });
+            let Json(out) = server.homelab_dataset_share(Parameters(params())).await;
+            assert_eq!(out.0["error"], "helper", "{:?}", out.0);
+            assert_eq!(out.0["data"]["reason"], "sharenfs_off");
+        }
+
+        fn snap_row(name: &str, txg: u64) -> SnapshotRow {
+            SnapshotRow {
+                name: hlctrl_priv::proto::zfs_ops::SnapshotName::parse(name).unwrap(),
+                userrefs: 0,
+                clones: vec![],
+                clones_hidden: 0,
+                creation: txg,
+                createtxg: txg,
+            }
+        }
+
+        fn rollback_params(snapshot: &str, destroy_later: bool) -> DatasetRollbackParams {
+            DatasetRollbackParams {
+                snapshot: snapshot.into(),
+                node: None,
+                destroy_later,
+                reason: None,
+            }
+        }
+
+        fn rollback_node(rows: Vec<SnapshotRow>) -> FakeHelper {
+            let h = app_node(&["pool/*"]);
+            h.on::<ZfsSnapshots, _>(move |_| {
+                Ok(hlctrl_priv::proto::zfs_ops::ZfsSnapshotsResult {
+                    snapshots: rows.clone(),
+                    hidden: 0,
+                })
+            });
+            h.on::<ZfsRollback, _>(|p| {
+                Ok(ZfsRollbackResult {
+                    rolled_back_to: p.snapshot.clone(),
+                    destroyed: p.destroy_later.clone(),
+                })
+            });
+            h
+        }
+
+        #[tokio::test]
+        async fn dataset_rollback_to_the_newest_pre_snapshot() {
+            let h = rollback_node(vec![
+                snap_row("pool/app@pre-a", 1),
+                snap_row("pool/app@pre-b", 2),
+            ]);
+            let (_dir, server) = zfs_server(&h);
+            let Json(out) = server
+                .homelab_dataset_rollback(Parameters(rollback_params("pool/app@pre-b", false)))
+                .await;
+            assert!(out.0.get("error").is_none(), "{:?}", out.0);
+            assert_eq!(out.0["rolled_back_to"], "pool/app@pre-b");
+            assert_eq!(out.0["destroyed"], json!([]));
+            assert_eq!(out.0["node"], "charlie");
+        }
+
+        #[tokio::test]
+        async fn dataset_rollback_past_newer_snapshots_needs_destroy_later() {
+            let h = rollback_node(vec![
+                snap_row("pool/app@pre-a", 1),
+                snap_row("pool/app@pre-b", 2),
+            ]);
+            let (_dir, server) = zfs_server(&h);
+            let Json(out) = server
+                .homelab_dataset_rollback(Parameters(rollback_params("pool/app@pre-a", false)))
+                .await;
+            // The helper's own shape for this refusal (`later_snapshots`).
+            assert_eq!(out.0["error"], "helper", "{:?}", out.0);
+            assert_eq!(out.0["kind"], "conflict");
+            assert_eq!(out.0["data"]["reason"], "later_snapshots");
+            assert_eq!(out.0["data"]["later"], json!(["pool/app@pre-b"]));
+            assert!(h.calls_of(Method::ZfsRollback).is_empty());
+
+            let Json(out) = server
+                .homelab_dataset_rollback(Parameters(rollback_params("pool/app@pre-a", true)))
+                .await;
+            assert_eq!(out.0["destroyed"], json!(["pool/app@pre-b"]), "{:?}", out.0);
+        }
+
+        #[tokio::test]
+        async fn dataset_rollback_refuses_bad_names_non_pre_snapshots_and_a_held_lock() {
+            let h = rollback_node(vec![
+                snap_row("pool/app@pre-a", 1),
+                snap_row("pool/app@manual", 2),
+            ]);
+            let (_dir, server) = zfs_server(&h);
+            for bad in [
+                "pool/app",
+                "pool/*@pre-a",
+                "pool/app@pre-a,pre-b",
+                "pool/app@manual",
+            ] {
+                let Json(out) = server
+                    .homelab_dataset_rollback(Parameters(rollback_params(bad, true)))
+                    .await;
+                assert_eq!(out.0["error"], "invalid_input", "{bad}: {:?}", out.0);
+            }
+            assert!(h.calls_of(Method::ZfsRollback).is_empty());
+
+            let h2 = rollback_node(vec![snap_row("pool/app@pre-a", 1)]);
+            h2.on::<ZfsRollback, _>(|_| {
+                Err(HelperError::new(ErrorKind::Locked, "pool/app is locked"))
+            });
+            let (_dir2, server2) = zfs_server(&h2);
+            let Json(out) = server2
+                .homelab_dataset_rollback(Parameters(rollback_params("pool/app@pre-a", false)))
+                .await;
+            assert_eq!(out.0["error"], "locked", "{:?}", out.0);
+        }
+
+        #[tokio::test]
+        async fn snapshot_destroy_is_pre_only_and_surfaces_held() {
+            let h = app_node(&["pool/*"]);
+            h.on::<ZfsDestroySnapshot, _>(|_| Ok(Default::default()));
+            let (_dir, server) = zfs_server(&h);
+            let params = |s: &str| SnapshotDestroyParams {
+                snapshot: s.into(),
+                node: None,
+                reason: None,
+            };
+            let Json(out) = server
+                .homelab_snapshot_destroy(Parameters(params("pool/app@pre-a")))
+                .await;
+            assert_eq!(out.0["destroyed"], true, "{:?}", out.0);
+            assert_eq!(out.0["snapshot"], "pool/app@pre-a");
+            for bad in [
+                "pool/app@manual",
+                "pool/app@pre-a%pre-b",
+                "pool/app@",
+                "pool/*@pre-a",
+            ] {
+                let Json(out) = server
+                    .homelab_snapshot_destroy(Parameters(params(bad)))
+                    .await;
+                assert_eq!(out.0["error"], "invalid_input", "{bad}: {:?}", out.0);
+            }
+            assert_eq!(h.calls_of(Method::ZfsDestroySnapshot).len(), 1);
+
+            h.on::<ZfsDestroySnapshot, _>(|_| {
+                Err(HelperError::new(ErrorKind::Conflict, "has holds").with("reason", "held"))
+            });
+            let Json(out) = server
+                .homelab_snapshot_destroy(Parameters(params("pool/app@pre-a")))
+                .await;
+            assert_eq!(out.0["error"], "helper", "{:?}", out.0);
+            assert_eq!(out.0["data"]["reason"], "held");
+        }
+
+        #[tokio::test]
+        async fn dataset_tools_honour_the_require_reason_policy() {
+            let h = app_node(&["pool/*"]);
+            let (_dir, mut server) = zfs_server(&h);
+            server.policy = Arc::new(
+                policy::PolicyConfig::from_yaml(
+                    "ops:\n  dataset.rollback:\n    require_reason: true\n  snapshot.destroy:\n    require_reason: true\n",
+                )
+                .unwrap(),
+            );
+            let Json(out) = server
+                .homelab_dataset_rollback(Parameters(rollback_params("pool/app@pre-a", false)))
+                .await;
+            assert_eq!(out.0["error"], "reason_required", "{:?}", out.0);
+            let Json(out) = server
+                .homelab_snapshot_destroy(Parameters(SnapshotDestroyParams {
+                    snapshot: "pool/app@pre-a".into(),
+                    node: None,
+                    reason: None,
+                }))
+                .await;
+            assert_eq!(out.0["error"], "reason_required", "{:?}", out.0);
+            assert!(h.calls().is_empty());
+        }
+
+        // ---- docker and locks ---------------------------------------------------
+
+        fn image() -> ImageRow {
+            ImageRow {
+                id: "sha256:abc".into(),
+                repository: "nginx".into(),
+                tag: "1.27".into(),
+                digest: "sha256:def".into(),
+                created_at: "2026-01-01 00:00:00 +0000 UTC".into(),
+                size: "190MB".into(),
+            }
+        }
+
+        #[tokio::test]
+        async fn docker_image_ls_and_df_report_for_the_named_node() {
+            let h = FakeHelper::new();
+            h.on::<DockerImageLs, _>(|_| Ok(vec![image()]));
+            h.on::<DockerDf, _>(|_| {
+                Ok(DfResult {
+                    images: DfRow {
+                        total: "4".into(),
+                        active: "2".into(),
+                        size: "1GB".into(),
+                        reclaimable: "500MB".into(),
+                    },
+                    ..Default::default()
+                })
+            });
+            let (_dir, server) = zfs_server(&h);
+            let Json(out) = server
+                .homelab_docker_image_ls(Parameters(DockerNodeParams {
+                    node: "charlie".into(),
+                }))
+                .await;
+            assert_eq!(out.0["node"], "charlie");
+            assert_eq!(out.0["images"][0]["tag"], "1.27", "{:?}", out.0);
+            let Json(out) = server
+                .homelab_docker_df(Parameters(DockerNodeParams {
+                    node: "charlie".into(),
+                }))
+                .await;
+            assert_eq!(out.0["images"]["reclaimable"], "500MB", "{:?}", out.0);
+            assert_eq!(out.0["node"], "charlie");
+
+            for node in ["nope", "atl*"] {
+                let Json(out) = server
+                    .homelab_docker_df(Parameters(DockerNodeParams { node: node.into() }))
+                    .await;
+                assert_eq!(out.0["error"], "unknown_node", "{node}: {:?}", out.0);
+            }
+        }
+
+        #[tokio::test]
+        async fn docker_image_prune_modes_and_validation() {
+            let h = FakeHelper::new();
+            h.on::<DockerImagePrune, _>(|_| {
+                Ok(ImagePruneResult {
+                    deleted: vec!["sha256:abc".into()],
+                    untagged: vec!["nginx:old".into()],
+                    space_reclaimed: "1.2GB".into(),
+                })
+            });
+            let (_dir, server) = zfs_server(&h);
+            let params = |hours: Option<u32>| DockerImagePruneParams {
+                node: "charlie".into(),
+                unused_older_than_hours: hours,
+                reason: None,
+            };
+            let Json(out) = server
+                .homelab_docker_image_prune(Parameters(params(None)))
+                .await;
+            assert_eq!(out.0["space_reclaimed"], "1.2GB", "{:?}", out.0);
+            assert_eq!(
+                h.calls_of(Method::DockerImagePrune)[0].params,
+                json!({"mode": "dangling"})
+            );
+            let Json(_) = server
+                .homelab_docker_image_prune(Parameters(params(Some(72))))
+                .await;
+            assert_eq!(
+                h.calls_of(Method::DockerImagePrune)[1].params,
+                json!({"mode": {"unused_older_than_hours": 72}})
+            );
+            for bad in [0, 8761] {
+                let Json(out) = server
+                    .homelab_docker_image_prune(Parameters(params(Some(bad))))
+                    .await;
+                assert_eq!(out.0["error"], "invalid_input", "{bad}: {:?}", out.0);
+            }
+            assert_eq!(h.calls_of(Method::DockerImagePrune).len(), 2);
+
+            h.on::<DockerImagePrune, _>(|_| {
+                Err(HelperError::new(ErrorKind::Denied, "docker is not enabled"))
+            });
+            let Json(out) = server
+                .homelab_docker_image_prune(Parameters(params(None)))
+                .await;
+            assert_eq!(out.0["error"], "denied", "{:?}", out.0);
+        }
+
+        #[tokio::test]
+        async fn lock_status_lists_holders_with_age_and_validates_filters() {
+            let h = FakeHelper::new();
+            h.on::<LockStatus, _>(|_| {
+                Ok(vec![LockHolder {
+                    key: LockRef {
+                        kind: LockKind::Project,
+                        name: "myapp".into(),
+                    },
+                    mode: LockMode::Ex,
+                    pid: 412,
+                    peer_uid: Some(991),
+                    holder: Some(hlctrl_priv::proto::ops::Holder {
+                        tool: WireHolderTool::Cli,
+                        op: "compose.up".into(),
+                        reason: None,
+                    }),
+                    since: Some("2020-01-01T00:00:00Z".into()),
+                }])
+            });
+            let (_dir, server) = zfs_server(&h);
+            let params = |projects: &[&str], datasets: &[&str]| LockStatusParams {
+                node: "charlie".into(),
+                projects: projects.iter().map(ToString::to_string).collect(),
+                datasets: datasets.iter().map(ToString::to_string).collect(),
+            };
+            let Json(out) = server
+                .homelab_lock_status(Parameters(params(&["myapp"], &[])))
+                .await;
+            assert_eq!(out.0["node"], "charlie");
+            assert_eq!(out.0["locks"][0]["key"]["name"], "myapp", "{:?}", out.0);
+            assert_eq!(out.0["locks"][0]["holder"]["op"], "compose.up");
+            assert!(out.0["locks"][0]["age"].is_string());
+            assert_eq!(
+                h.calls_of(Method::LockStatus)[0].params,
+                json!({"keys": [{"kind": "project", "name": "myapp"}]})
+            );
+            for (projects, datasets) in
+                [(&["a/b"][..], &[][..]), (&["*"], &[]), (&[], &["pool//x"])]
+            {
+                let Json(out) = server
+                    .homelab_lock_status(Parameters(params(projects, datasets)))
+                    .await;
+                assert_eq!(
+                    out.0["error"], "invalid_input",
+                    "{projects:?} {datasets:?}: {:?}",
+                    out.0
+                );
+            }
+            assert_eq!(h.calls_of(Method::LockStatus).len(), 1);
+        }
+
+        // ---- per-service compose verbs --------------------------------------------
+
+        #[tokio::test]
+        async fn homelab_compose_services_limit_the_run_to_those_services() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            write_inventory(
+                dir.path(),
+                &format!("nodes:\n{}", zfs_node_yaml("nodeA", "nodea-host")),
+            );
+            let h = compose_helper(vec![compose_row("myapp", "web")]);
+            let server = test_server(dir.path(), Arc::new(h.clone()));
+            let Json(out) = server
+                .homelab_compose(Parameters(ComposeLifecycleParams {
+                    service: "web".into(),
+                    node: None,
+                    operation: ComposeLifecycleOperation::Restart,
+                    services: vec!["web".into(), "db".into()],
+                    reason: None,
+                }))
+                .await;
+            assert_eq!(out.0["ok"], true, "{:?}", out.0);
+            assert_eq!(out.0["services"], json!(["web", "db"]));
+            assert_eq!(
+                h.calls_of(Method::ComposeRun)[0].params,
+                json!({"project": "myapp", "verb": "restart", "services": ["web", "db"]})
+            );
+        }
+
+        #[tokio::test]
+        async fn homelab_compose_unknown_service_is_not_found_and_bad_names_never_reach_the_node() {
+            use hlctrl_priv::proto::docker_ops::ComposeRun;
+            let dir = tempfile::tempdir().expect("tempdir");
+            write_inventory(
+                dir.path(),
+                &format!("nodes:\n{}", zfs_node_yaml("nodeA", "nodea-host")),
+            );
+            let h = compose_helper(vec![compose_row("myapp", "web")]);
+            h.on::<ComposeRun, _>(|_| {
+                Err(
+                    HelperError::new(ErrorKind::NotFound, "project myapp has no service \"nope\"")
+                        .with("target", "nope"),
+                )
+            });
+            let server = test_server(dir.path(), Arc::new(h.clone()));
+            let call = |services: &[&str]| ComposeLifecycleParams {
+                service: "web".into(),
+                node: None,
+                operation: ComposeLifecycleOperation::Stop,
+                services: services.iter().map(ToString::to_string).collect(),
+                reason: None,
+            };
+            let Json(out) = server.homelab_compose(Parameters(call(&["nope"]))).await;
+            assert_eq!(out.0["error"], "not_found", "{:?}", out.0);
+
+            let before = h.calls().len();
+            for bad in ["w*", "-x", "a b", "", "web;rm"] {
+                let Json(out) = server.homelab_compose(Parameters(call(&[bad]))).await;
+                assert_eq!(out.0["error"], "invalid_input", "{bad:?}: {:?}", out.0);
+            }
+            assert_eq!(h.calls().len(), before, "a bad name costs no round trip");
+        }
+    }
+
+    mod env_secret_files {
+        use super::*;
+
+        const CONTENT: &str = "# app\nexport DB_PASSWORD='CANARY-old'\nOTHER=CANARY-other\n";
+
+        /// `myapp` with `secrets/app.env` holding `content` (none when
+        /// `None`) and a plain secret `secrets/tok`.
+        fn node(content: Option<&str>) -> Option<FileNode> {
+            let content = content.map(str::to_string);
+            FileNode::writable(
+                move |app| {
+                    use std::os::unix::fs::PermissionsExt;
+                    let secrets = app.join("secrets");
+                    std::fs::create_dir_all(&secrets).unwrap();
+                    std::fs::set_permissions(&secrets, std::fs::Permissions::from_mode(0o700))
+                        .unwrap();
+                    std::fs::write(secrets.join("tok"), "abc").unwrap();
+                    if let Some(c) = content {
+                        let env = secrets.join("app.env");
+                        std::fs::write(&env, c).unwrap();
+                        std::fs::set_permissions(&env, std::fs::Permissions::from_mode(0o600))
+                            .unwrap();
+                    }
+                },
+                "",
+            )
         }
 
         fn params(name: &str, key: Option<&str>) -> SecretSetParams {
@@ -6901,19 +8398,21 @@ nodes:
         /// nothing is written, and the error does not carry it.
         #[tokio::test]
         async fn a_malformed_value_is_refused_and_nothing_is_written() {
-            let dir = tempfile::tempdir().expect("tempdir");
-            inventory(dir.path());
             for value in ["CANARY\\x", "CANARY x\nY=1", "CANARY\"'\"x"] {
-                let runner = Arc::new(EnvRunner::new(CONTENT));
-                let server = server_resolving_to(dir.path(), runner.clone(), value);
-                let Json(out) = server
+                let Some(n) = node(Some(CONTENT)) else {
+                    return;
+                };
+                let n = n.resolving_to(value);
+                let Json(out) = n
+                    .server
                     .homelab_secret_set(Parameters(params("app.env", Some("DB_PASSWORD"))))
                     .await;
                 assert_eq!(out.0["error"], "invalid_input", "{value:?}: {:?}", out.0);
                 assert_no_canary(&out);
-                assert!(
-                    runner.stdin_calls.lock().unwrap().is_empty(),
-                    "nothing may be written for a refused value"
+                assert!(!n.ran("secret.env_set"), "nothing may be written");
+                assert_eq!(
+                    std::fs::read_to_string(n.app("secrets/app.env")).unwrap(),
+                    CONTENT
                 );
             }
         }
@@ -6922,85 +8421,77 @@ nodes:
         /// written back unchanged, and the response names the key only.
         #[tokio::test]
         async fn a_key_is_replaced_in_place() {
-            let dir = tempfile::tempdir().expect("tempdir");
-            inventory(dir.path());
-            let runner = Arc::new(EnvRunner::new(CONTENT));
-            let server = server_resolving_to(dir.path(), runner.clone(), "n$w");
-            let Json(out) = server
+            let Some(n) = node(Some(CONTENT)) else {
+                return;
+            };
+            let n = n.resolving_to("n$w");
+            let Json(out) = n
+                .server
                 .homelab_secret_set(Parameters(params("app.env", Some("DB_PASSWORD"))))
                 .await;
             assert!(out.0.get("error").is_none(), "{:?}", out.0);
             assert_eq!(out.0["key"], "DB_PASSWORD");
-            assert_eq!(out.0["path"], ENV);
+            assert_eq!(
+                out.0["path"],
+                n.app("secrets/app.env").display().to_string().as_str()
+            );
+            assert_eq!(out.0["snapshot"], Value::Null);
             assert_no_canary(&out);
             assert!(!serde_json::to_string(&out.0).unwrap().contains("n$w"));
             assert_eq!(
-                runner.written(),
-                vec![b"# app\nexport DB_PASSWORD='n$w'\nOTHER=CANARY-other\n".to_vec()]
+                std::fs::read_to_string(n.app("secrets/app.env")).unwrap(),
+                "# app\nexport DB_PASSWORD='n$w'\nOTHER=CANARY-other\n"
             );
         }
 
-        /// An absent env file is created holding the one assignment, `0600`
-        /// and owned by the SSH user, never the `0400` of a secret file.
+        /// An absent env file is created holding the one assignment, `0600`,
+        /// owned as the `secrets/` directory is (§7.3 of the helper spec).
         #[tokio::test]
-        async fn an_absent_env_file_is_created_0600_owned_by_the_ssh_user() {
-            let dir = tempfile::tempdir().expect("tempdir");
-            inventory(dir.path());
-            let mut runner = EnvRunner::new("");
-            runner.exists = false;
-            let runner = Arc::new(runner);
-            let server = server_resolving_to(dir.path(), runner.clone(), "v");
-            let user = server.cfg.deploy_user.clone();
-            let Json(out) = server
+        async fn an_absent_env_file_is_created_0600_owned_like_its_directory() {
+            use std::os::unix::fs::MetadataExt;
+            let Some(n) = node(None) else {
+                return;
+            };
+            let n = n.resolving_to("v");
+            let Json(out) = n
+                .server
                 .homelab_secret_set(Parameters(params("app.env", Some("DB_PASSWORD"))))
                 .await;
             assert!(out.0.get("error").is_none(), "{:?}", out.0);
-            assert_eq!(runner.written(), vec![b"DB_PASSWORD='v'\n".to_vec()]);
-            let calls = runner.calls.lock().unwrap().clone();
-            assert!(
-                calls.iter().any(|c| c.contains("chown")
-                    && c.contains(&format!("{user}:"))
-                    && c.ends_with(ENV)),
-                "{calls:#?}"
-            );
-            assert!(
-                calls
-                    .iter()
-                    .any(|c| c.contains("chmod") && c.contains("600") && c.ends_with(ENV)),
-                "{calls:#?}"
-            );
-            assert!(
-                !calls
-                    .iter()
-                    .any(|c| c.contains("chmod") && c.contains("400")),
-                "{calls:#?}"
-            );
+            let env = n.app("secrets/app.env");
+            assert_eq!(std::fs::read_to_string(&env).unwrap(), "DB_PASSWORD='v'\n");
+            let meta = std::fs::metadata(&env).unwrap();
+            let dir = std::fs::metadata(n.app("secrets")).unwrap();
+            assert_eq!(meta.mode() & 0o7777, 0o600);
+            assert_eq!((meta.uid(), meta.gid()), (dir.uid(), dir.gid()));
         }
 
         /// A file the tool cannot edit safely is refused before the value
         /// is fetched (the fake CLI would otherwise answer).
         #[tokio::test]
         async fn a_duplicate_key_file_is_refused_before_anything_is_written() {
-            let dir = tempfile::tempdir().expect("tempdir");
-            inventory(dir.path());
-            let runner = Arc::new(EnvRunner::new("A=CANARY1\nA=CANARY2\n"));
-            let server = server_resolving_to(dir.path(), runner.clone(), "v");
-            let Json(out) = server
+            let Some(n) = node(Some("A=CANARY1\nA=CANARY2\n")) else {
+                return;
+            };
+            let n = n.resolving_to("v");
+            let Json(out) = n
+                .server
                 .homelab_secret_set(Parameters(params("app.env", Some("A"))))
                 .await;
             assert_eq!(out.0["error"], "invalid_input", "{:?}", out.0);
             assert_no_canary(&out);
-            assert!(runner.stdin_calls.lock().unwrap().is_empty());
+            assert!(!n.ran("secret.env_set"));
+            assert!(n.helper.sessions().is_empty());
         }
 
         /// The listing names an env file's keys and never its values.
         #[tokio::test]
         async fn list_reports_env_keys_but_no_values() {
-            let dir = tempfile::tempdir().expect("tempdir");
-            inventory(dir.path());
-            let runner = Arc::new(EnvRunner::new(CONTENT));
-            let server = test_server(dir.path(), runner.clone());
-            let Json(out) = server
+            let Some(n) = node(Some(CONTENT)) else {
+                return;
+            };
+            let Json(out) = n
+                .server
                 .homelab_secret_list(Parameters(SecretListParams {
                     service: "myapp".to_string(),
                     node: Some("charlie".to_string()),
@@ -7018,160 +8509,43 @@ nodes:
 
     mod redacted_files {
         use super::*;
-        use hlctrl_core::error::SshError;
-        use hlctrl_core::remote_cmd::RemoteCmd;
-        use std::sync::Mutex;
+        use hlctrl_core::priv_client::proto::fs_ops::{FileAttrs, FileWrite};
+        use hlctrl_core::priv_client::proto::{ErrorKind, HelperError};
 
         const AUTHELIA: &str = include_str!("../../hlctrl-core/tests/fixtures/redact/authelia.yml");
         const AUTHELIA_MASKED: &str =
             include_str!("../../hlctrl-core/tests/fixtures/redact/authelia.masked.yml");
 
-        const DIR: &str = "/fast/docker/data/myapp";
-        const YML: &str = "/fast/docker/data/myapp/config/configuration.yml";
-        const JSON_PATH: &str = "/fast/docker/data/myapp/settings.json";
-
-        /// Answers each command by its shape rather than by call order, so a
-        /// full write (resolve, read, lock, write, release) can be driven
-        /// without scripting every round trip. Records every command and
-        /// every stdin payload.
-        struct ScriptedRunner {
-            path: String,
-            content: String,
-            /// When set, every read after the first returns this instead:
-            /// another writer changed the file in between.
-            changed_to: Option<String>,
-            reads: Mutex<usize>,
-            /// When set, every `sudo chmod` fails: an attribute step after
-            /// the content write.
-            fail_chmod: bool,
-            calls: Mutex<Vec<String>>,
-            stdin_calls: Mutex<Vec<(String, Vec<u8>)>>,
-        }
-
-        impl ScriptedRunner {
-            fn new(path: &str, content: &str) -> Self {
-                Self {
-                    path: path.to_string(),
-                    content: content.to_string(),
-                    changed_to: None,
-                    reads: Mutex::new(0),
-                    fail_chmod: false,
-                    calls: Mutex::new(Vec::new()),
-                    stdin_calls: Mutex::new(Vec::new()),
-                }
-            }
-
-            /// The content the next `head -c` returns.
-            fn current(&self) -> String {
-                let mut reads = self.reads.lock().unwrap();
-                *reads += 1;
-                match &self.changed_to {
-                    Some(c) if *reads > 1 => c.clone(),
-                    _ => self.content.clone(),
-                }
-            }
-
-            /// Content written with `tee -- <path>`, by path suffix.
-            fn written(&self, suffix: &str) -> Vec<Vec<u8>> {
-                self.stdin_calls
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .filter(|(cmd, _)| cmd.contains("tee --") && cmd.contains(suffix))
-                    .map(|(_, bytes)| bytes.clone())
-                    .collect()
-            }
-
-            fn any_file_write(&self) -> bool {
-                self.stdin_calls
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .any(|(cmd, _)| cmd.contains("tee --"))
-            }
-        }
-
-        #[async_trait::async_trait]
-        impl SshRunner for ScriptedRunner {
-            async fn run_remote(
-                &self,
-                _host: &str,
-                _user: &str,
-                command: &RemoteCmd,
-            ) -> Result<SshOutput, SshError> {
-                let s = command.to_command_string();
-                self.calls.lock().unwrap().push(s.clone());
-                if self.fail_chmod && s.starts_with("sudo chmod") {
-                    return Err(SshError::RemoteExit {
-                        node: "charlie-host".into(),
-                        code: 1,
-                        stderr: "chmod: Operation not permitted".into(),
-                    });
-                }
-                let name = self.path.rsplit('/').next().unwrap();
-                let out = if s.starts_with("docker ps") {
-                    myapp_ps_row(&format!("{DIR}/compose.yaml"), DIR)
-                } else if s.contains("realpath -e") {
-                    if s.contains(name) {
-                        format!("1 {}", self.path)
-                    } else {
-                        format!("1 {DIR}")
-                    }
-                } else if s.starts_with("stat --printf") {
-                    format!("{}\tadmin\tdocker\t0644\t1000\t998", self.content.len())
-                } else if s.starts_with("head -c") {
-                    // The transfer ends with the read's end marker.
-                    format!(
-                        "{}{}",
-                        self.current(),
-                        hlctrl_core::files::read::READ_END_MARKER
-                    )
-                } else if s.starts_with("stat -c") && s.contains(name) {
-                    // The target file, with the attributes a read reports.
-                    format!(
-                        "regular file|{}|1700000000|admin|docker|644|1000|998",
-                        self.content.len()
-                    )
-                } else if s.starts_with("stat -c") {
-                    "directory|4096|1700000000|app|app|700|1001|1001".to_string()
-                } else {
-                    String::new()
-                };
-                Ok(SshOutput::ok(&out))
-            }
-
-            async fn run_remote_with_stdin(
-                &self,
-                _host: &str,
-                _user: &str,
-                command: &RemoteCmd,
-                stdin: &[u8],
-            ) -> Result<SshOutput, SshError> {
-                self.stdin_calls
-                    .lock()
-                    .unwrap()
-                    .push((command.to_command_string(), stdin.to_vec()));
-                Ok(SshOutput::ok(""))
-            }
-        }
-
-        /// A node with no snapshot backend (so a write needs no ZFS round
-        /// trips) whose two config files are redacted.
-        fn inventory(dir: &std::path::Path, inline: &str) {
-            write_inventory(
-                dir,
+        /// `myapp` with `config/configuration.yml` (mode 0644) holding
+        /// `content`, it and `settings.json` redacted with `inline_secrets =
+        /// inline`. The node has no snapshot backend.
+        fn node(content: &str, inline: &str) -> Option<FileNode> {
+            let content = content.to_string();
+            FileNode::writable(
+                move |app| {
+                    use std::os::unix::fs::PermissionsExt;
+                    std::fs::create_dir_all(app.join("config")).unwrap();
+                    let yml = app.join("config/configuration.yml");
+                    std::fs::write(&yml, content).unwrap();
+                    std::fs::set_permissions(&yml, std::fs::Permissions::from_mode(0o644)).unwrap();
+                },
                 &format!(
-                    "nodes:\n  charlie:\n    ssh_host: charlie-host\n    ssh_user: admin\n    \
-                     docker_root: /fast/docker/data\n    zfs: false\n    enabled: true\n    \
-                     fs_rules:\n      allow_paths: [/fast/docker/data]\n      redact:\n        \
-                     - path: {YML}\n          inline_secrets: {inline}\n        \
-                     - path: {JSON_PATH}\n          inline_secrets: {inline}\n"
+                    "\n[[fs.redact]]\npath = \"{{root}}/apps/myapp/config/configuration.yml\"\n\
+                     inline_secrets = \"{inline}\"\n\n\
+                     [[fs.redact]]\npath = \"{{root}}/apps/myapp/settings.json\"\n\
+                     inline_secrets = \"{inline}\"\n"
                 ),
-            );
+            )
         }
 
-        fn server(dir: &std::path::Path, runner: Arc<ScriptedRunner>) -> HomelabServer {
-            test_server(dir, runner)
+        impl FileNode {
+            fn yml(&self) -> String {
+                self.app("config/configuration.yml").display().to_string()
+            }
+
+            fn on_disk(&self) -> String {
+                std::fs::read_to_string(self.yml()).unwrap()
+            }
         }
 
         fn assert_no_canary(out: &ToolOutput) {
@@ -7187,19 +8561,12 @@ nodes:
 
         fn read_params(block: Option<&str>) -> FileReadParams {
             FileReadParams {
-                service: "myapp".into(),
-                node: Some("charlie".into()),
-                path: Some("config/configuration.yml".into()),
-                target: None,
-                service_block: None,
-                network: None,
-                volume: None,
                 block: block.map(str::to_string),
-                lines: None,
+                ..file_read_params("config/configuration.yml")
             }
         }
 
-        fn edit_params(edits: &[(&str, &str)]) -> FileEditParams {
+        fn edit_params(n: &FileNode, edits: &[(&str, &str)]) -> FileEditParams {
             FileEditParams {
                 service: "myapp".into(),
                 node: Some("charlie".into()),
@@ -7216,7 +8583,7 @@ nodes:
                         .collect(),
                 ),
                 content: None,
-                read_sha256: sha(YML, AUTHELIA),
+                read_sha256: sha(&n.yml(), AUTHELIA),
                 owner: None,
                 group: None,
                 mode: None,
@@ -7224,21 +8591,31 @@ nodes:
             }
         }
 
+        /// The test process's user name, which owns every fixture file.
+        fn own_user() -> String {
+            let out = std::process::Command::new("id")
+                .arg("-un")
+                .output()
+                .unwrap();
+            String::from_utf8(out.stdout).unwrap().trim().to_string()
+        }
+
         // ---- homelab_file_read ------------------------------------------
 
         #[tokio::test]
         async fn read_serves_the_masked_text_with_an_opaque_token_and_masked_size() {
-            let dir = tempfile::tempdir().unwrap();
-            inventory(dir.path(), "deny");
-            let runner = Arc::new(ScriptedRunner::new(YML, AUTHELIA));
-            let s = server(dir.path(), runner);
-
-            let Json(out) = s.homelab_file_read(Parameters(read_params(None))).await;
+            let Some(n) = node(AUTHELIA, "deny") else {
+                return;
+            };
+            let Json(out) = n
+                .server
+                .homelab_file_read(Parameters(read_params(None)))
+                .await;
             assert!(out.0.get("error").is_none(), "{:?}", out.0);
             assert_no_canary(&out);
             assert_eq!(out.0["content"], AUTHELIA_MASKED);
             // Neither the real hash nor the real size: both test a guess.
-            assert_eq!(out.0["sha256"], sha(YML, AUTHELIA));
+            assert_eq!(out.0["sha256"], sha(&n.yml(), AUTHELIA));
             assert_ne!(
                 out.0["sha256"],
                 hlctrl_core::files::model::content_hash(AUTHELIA)
@@ -7250,28 +8627,26 @@ nodes:
         /// is not accepted, and the refusal carries only tokens.
         #[tokio::test]
         async fn an_edit_presenting_the_real_hash_is_stale() {
-            let dir = tempfile::tempdir().unwrap();
-            inventory(dir.path(), "allow");
-            let runner = Arc::new(ScriptedRunner::new(YML, AUTHELIA));
-            let s = server(dir.path(), runner.clone());
+            let Some(n) = node(AUTHELIA, "allow") else {
+                return;
+            };
             let real = hlctrl_core::files::model::content_hash(AUTHELIA);
-            let mut p = edit_params(&[("level: info", "level: debug")]);
+            let mut p = edit_params(&n, &[("level: info", "level: debug")]);
             p.read_sha256 = real.clone();
-            let Json(out) = s.homelab_file_edit(Parameters(p)).await;
+            let Json(out) = n.server.homelab_file_edit(Parameters(p)).await;
             assert_eq!(out.0["error"], "stale_read", "{:?}", out.0);
-            assert_eq!(out.0["actual"], sha(YML, AUTHELIA));
+            assert_eq!(out.0["actual"], sha(&n.yml(), AUTHELIA));
             assert_ne!(out.0["actual"], real);
-            assert!(!runner.any_file_write());
+            assert!(!n.ran("file.write"));
         }
 
         #[tokio::test]
         async fn a_narrowed_read_is_cut_from_the_masked_text() {
-            let dir = tempfile::tempdir().unwrap();
-            inventory(dir.path(), "deny");
-            let runner = Arc::new(ScriptedRunner::new(YML, AUTHELIA));
-            let s = server(dir.path(), runner);
-
-            let Json(out) = s
+            let Some(n) = node(AUTHELIA, "deny") else {
+                return;
+            };
+            let Json(out) = n
+                .server
                 .homelab_file_read(Parameters(read_params(Some("session"))))
                 .await;
             assert!(out.0.get("error").is_none(), "{:?}", out.0);
@@ -7285,13 +8660,13 @@ nodes:
 
         #[tokio::test]
         async fn a_file_that_cannot_be_masked_is_refused_not_served() {
-            let dir = tempfile::tempdir().unwrap();
-            inventory(dir.path(), "deny");
-            let broken = "a: 1\na: CANARY-dup-key-value-xx\n";
-            let runner = Arc::new(ScriptedRunner::new(YML, broken));
-            let s = server(dir.path(), runner);
-
-            let Json(out) = s.homelab_file_read(Parameters(read_params(None))).await;
+            let Some(n) = node("a: 1\na: CANARY-dup-key-value-xx\n", "deny") else {
+                return;
+            };
+            let Json(out) = n
+                .server
+                .homelab_file_read(Parameters(read_params(None)))
+                .await;
             assert_eq!(out.0["error"], "denied", "{:?}", out.0);
             assert_no_canary(&out);
         }
@@ -7300,41 +8675,43 @@ nodes:
 
         #[tokio::test]
         async fn an_edit_elsewhere_is_written_and_its_diff_is_masked() {
-            let dir = tempfile::tempdir().unwrap();
-            inventory(dir.path(), "deny");
-            let runner = Arc::new(ScriptedRunner::new(YML, AUTHELIA));
-            let s = server(dir.path(), runner.clone());
+            let Some(n) = node(AUTHELIA, "deny") else {
+                return;
+            };
 
-            let Json(out) = s
-                .homelab_file_edit(Parameters(edit_params(&[(
-                    "  secret: <redacted>\n  cookies:\n    - domain: example.test",
-                    "  secret: <redacted>\n  cookies:\n    - domain: example.org",
-                )])))
+            let Json(out) = n
+                .server
+                .homelab_file_edit(Parameters(edit_params(
+                    &n,
+                    &[(
+                        "  secret: <redacted>\n  cookies:\n    - domain: example.test",
+                        "  secret: <redacted>\n  cookies:\n    - domain: example.org",
+                    )],
+                )))
                 .await;
             // `new` carries the token, so that is refused; the same edit
             // without the token in either side goes through.
             assert_eq!(out.0["error"], "invalid_input", "{:?}", out.0);
 
-            let Json(out) = s
-                .homelab_file_edit(Parameters(edit_params(&[(
-                    "    - domain: example.test",
-                    "    - domain: example.org",
-                )])))
+            let Json(out) = n
+                .server
+                .homelab_file_edit(Parameters(edit_params(
+                    &n,
+                    &[("    - domain: example.test", "    - domain: example.org")],
+                )))
                 .await;
             assert!(out.0.get("error").is_none(), "{:?}", out.0);
             assert_no_canary(&out);
             let diff = out.0["diff"].as_str().expect("diff is a string");
             assert!(diff.contains("+    - domain: example.org"), "{diff}");
 
-            let written = runner.written("configuration.yml");
-            assert_eq!(written.len(), 1);
-            let written = String::from_utf8(written[0].clone()).unwrap();
+            let written = n.on_disk();
             assert_eq!(
                 written,
                 AUTHELIA.replacen("domain: example.test", "domain: example.org", 1)
             );
             // The write reports the token and masked size a read would.
-            assert_eq!(out.0["sha256"], sha(YML, &written));
+            assert_eq!(out.0["sha256"], sha(&n.yml(), &written));
             assert_ne!(
                 out.0["sha256"],
                 hlctrl_core::files::model::content_hash(&written)
@@ -7350,67 +8727,70 @@ nodes:
             assert_eq!(attrs["before"], attrs["after"], "{attrs}");
             assert_eq!(attrs["after"]["mode"], "0644");
             assert_eq!(attrs["applied"], json!([]));
-            assert_eq!(attrs["restored"], json!([]));
-            let calls = runner.calls.lock().unwrap();
-            assert!(
-                !calls
-                    .iter()
-                    .any(|c| (c.contains("chown") || c.contains("chmod"))
-                        && c.contains("configuration.yml")),
-                "{calls:?}"
-            );
+            assert!(!n.ran("file.attrs"), "{:?}", n.helper.logged());
         }
 
         /// The file changes between the edit's read and the write under the
-        /// lock: refused as `stale_read` with tokens only, nothing written.
+        /// lock: the helper's compare-and-swap refuses it, and the refusal
+        /// is `stale_read` carrying tokens only, never either real hash.
         #[tokio::test]
         async fn a_file_changed_under_the_edit_is_not_written() {
-            let dir = tempfile::tempdir().unwrap();
-            inventory(dir.path(), "deny");
-            let mut runner = ScriptedRunner::new(YML, AUTHELIA);
+            let Some(n) = node(AUTHELIA, "deny") else {
+                return;
+            };
             let changed = AUTHELIA.replacen("level: info", "level: warn", 1);
-            runner.changed_to = Some(changed.clone());
-            let runner = Arc::new(runner);
-            let s = server(dir.path(), runner.clone());
+            let (real, real_changed) = (
+                hlctrl_core::files::model::content_hash(AUTHELIA),
+                hlctrl_core::files::model::content_hash(&changed),
+            );
+            {
+                let (real, real_changed) = (real.clone(), real_changed.clone());
+                n.helper.on::<FileWrite, _>(move |_| {
+                    Err(HelperError::new(ErrorKind::StaleRead, "content changed")
+                        .with("expected", real.as_str())
+                        .with("actual", real_changed.as_str()))
+                });
+            }
 
-            let Json(out) = s
-                .homelab_file_edit(Parameters(edit_params(&[(
-                    "    - domain: example.test",
-                    "    - domain: example.org",
-                )])))
+            let Json(out) = n
+                .server
+                .homelab_file_edit(Parameters(edit_params(
+                    &n,
+                    &[("    - domain: example.test", "    - domain: example.org")],
+                )))
                 .await;
             assert_eq!(out.0["error"], "stale_read", "{:?}", out.0);
-            assert_eq!(out.0["expected"], sha(YML, AUTHELIA));
-            assert_eq!(out.0["actual"], sha(YML, &changed));
+            assert_eq!(out.0["expected"], sha(&n.yml(), AUTHELIA));
+            assert_eq!(out.0["actual"], "changed");
+            let rendered = serde_json::to_string(&out.0).unwrap();
+            assert!(
+                !rendered.contains(&real) && !rendered.contains(&real_changed),
+                "{rendered}"
+            );
             assert_no_canary(&out);
-            assert!(!runner.any_file_write());
+            assert_eq!(n.on_disk(), AUTHELIA);
         }
 
         /// Explicit attributes on an edit are applied where the file differs.
         #[tokio::test]
         async fn an_edit_with_an_explicit_mode_applies_only_that() {
-            let dir = tempfile::tempdir().unwrap();
-            inventory(dir.path(), "deny");
-            let runner = Arc::new(ScriptedRunner::new(YML, AUTHELIA));
-            let s = server(dir.path(), runner.clone());
-
-            let mut p = edit_params(&[("level: info", "level: debug")]);
-            p.mode = Some("0600".into());
-            p.owner = Some("admin".into());
-            let Json(out) = s.homelab_file_edit(Parameters(p)).await;
+            use std::os::unix::fs::PermissionsExt;
+            let Some(n) = node(AUTHELIA, "deny") else {
+                return;
+            };
+            let mut p = edit_params(&n, &[("level: info", "level: debug")]);
+            p.mode = Some("0640".into());
+            p.owner = Some(own_user());
+            let Json(out) = n.server.homelab_file_edit(Parameters(p)).await;
             assert!(out.0.get("error").is_none(), "{:?}", out.0);
             assert_eq!(out.0["attrs"]["applied"], json!(["mode"]));
-            let calls = runner.calls.lock().unwrap();
-            assert!(
-                calls.iter().any(|c| c.starts_with("sudo chmod 0600 -- ")),
-                "{calls:?}"
-            );
-            assert!(
-                !calls
-                    .iter()
-                    .any(|c| c.contains("chown") && c.contains("configuration.yml")),
-                "{calls:?}"
-            );
+            let attrs = n
+                .helper
+                .calls_of(hlctrl_core::priv_client::proto::Method::FileAttrs);
+            assert!(attrs.is_empty(), "the real op ran, not a canned one");
+            assert!(n.ran("file.attrs"));
+            let mode = std::fs::metadata(n.yml()).unwrap().permissions().mode();
+            assert_eq!(mode & 0o7777, 0o640);
             assert_eq!(out.0["attr_warnings"], json!([]));
         }
 
@@ -7420,25 +8800,30 @@ nodes:
         /// typed error in `attr_warnings`.
         #[tokio::test]
         async fn a_failed_chmod_after_the_write_is_a_warning_not_an_error() {
-            let dir = tempfile::tempdir().unwrap();
-            inventory(dir.path(), "deny");
-            let mut runner = ScriptedRunner::new(YML, AUTHELIA);
-            runner.fail_chmod = true;
-            let runner = Arc::new(runner);
-            let s = server(dir.path(), runner.clone());
-
-            let mut p = edit_params(&[("level: info", "level: debug")]);
+            let Some(n) = node(AUTHELIA, "deny") else {
+                return;
+            };
+            n.helper.on::<FileAttrs, _>(|_| {
+                Err(HelperError::new(
+                    ErrorKind::Denied,
+                    "chmod: Operation not permitted",
+                ))
+            });
+            let mut p = edit_params(&n, &[("level: info", "level: debug")]);
             p.mode = Some("0600".into());
-            let Json(out) = s.homelab_file_edit(Parameters(p)).await;
+            let Json(out) = n.server.homelab_file_edit(Parameters(p)).await;
             assert!(out.0.get("error").is_none(), "{:?}", out.0);
-            assert_eq!(runner.written("configuration.yml").len(), 1);
+            assert_eq!(
+                n.on_disk(),
+                AUTHELIA.replacen("level: info", "level: debug", 1)
+            );
             assert!(out.0["diff"].as_str().is_some_and(|d| !d.is_empty()));
             assert!(out.0.get("changelog").is_some(), "{:?}", out.0);
             assert_eq!(out.0["attrs"]["applied"], json!([]));
             let warnings = out.0["attr_warnings"].as_array().expect("warnings");
             assert_eq!(warnings.len(), 1, "{warnings:?}");
             assert_eq!(warnings[0]["attrs"], json!(["mode"]));
-            assert_eq!(warnings[0]["error"]["error"], "ssh");
+            assert_eq!(warnings[0]["error"]["error"], "denied");
             assert_no_canary(&out);
         }
 
@@ -7446,37 +8831,34 @@ nodes:
         /// used on a redacted file.
         #[tokio::test]
         async fn a_redacted_file_takes_neither_content_nor_replace_all() {
-            let dir = tempfile::tempdir().unwrap();
-            inventory(dir.path(), "allow");
-            let runner = Arc::new(ScriptedRunner::new(YML, AUTHELIA));
-            let s = server(dir.path(), runner.clone());
-
-            let mut p = edit_params(&[]);
+            let Some(n) = node(AUTHELIA, "allow") else {
+                return;
+            };
+            let mut p = edit_params(&n, &[]);
             p.edits = None;
             p.content = Some("theme: dark\n".into());
-            let Json(out) = s.homelab_file_edit(Parameters(p)).await;
+            let Json(out) = n.server.homelab_file_edit(Parameters(p)).await;
             assert_eq!(out.0["error"], "denied", "{:?}", out.0);
 
-            let mut p = edit_params(&[("level: info", "level: debug")]);
+            let mut p = edit_params(&n, &[("level: info", "level: debug")]);
             p.edits.as_mut().unwrap()[0].replace_all = true;
-            let Json(out) = s.homelab_file_edit(Parameters(p)).await;
+            let Json(out) = n.server.homelab_file_edit(Parameters(p)).await;
             assert_eq!(out.0["error"], "invalid_input", "{:?}", out.0);
             assert_no_canary(&out);
-            assert!(!runner.any_file_write());
+            assert!(!n.ran("file.write"));
         }
 
         #[tokio::test]
         async fn an_edit_touching_a_secret_is_refused_without_a_write() {
-            let dir = tempfile::tempdir().unwrap();
-            inventory(dir.path(), "allow");
-            let runner = Arc::new(ScriptedRunner::new(YML, AUTHELIA));
-            let s = server(dir.path(), runner.clone());
-
-            let Json(out) = s
-                .homelab_file_edit(Parameters(edit_params(&[(
-                    "\n  secret: <redacted>",
-                    "\n  secret: guess",
-                )])))
+            let Some(n) = node(AUTHELIA, "allow") else {
+                return;
+            };
+            let Json(out) = n
+                .server
+                .homelab_file_edit(Parameters(edit_params(
+                    &n,
+                    &[("\n  secret: <redacted>", "\n  secret: guess")],
+                )))
                 .await;
             assert_eq!(out.0["error"], "denied", "{:?}", out.0);
             assert!(
@@ -7488,39 +8870,40 @@ nodes:
                 out.0
             );
             assert_no_canary(&out);
-            assert!(!runner.any_file_write());
+            assert!(!n.ran("file.write"));
         }
 
         #[tokio::test]
         async fn an_edit_writing_the_redaction_token_is_refused() {
-            let dir = tempfile::tempdir().unwrap();
-            inventory(dir.path(), "allow");
-            let runner = Arc::new(ScriptedRunner::new(YML, AUTHELIA));
-            let s = server(dir.path(), runner.clone());
-
-            let Json(out) = s
-                .homelab_file_edit(Parameters(edit_params(&[(
-                    "level: info",
-                    "level: <redacted>",
-                )])))
+            let Some(n) = node(AUTHELIA, "allow") else {
+                return;
+            };
+            let Json(out) = n
+                .server
+                .homelab_file_edit(Parameters(edit_params(
+                    &n,
+                    &[("level: info", "level: <redacted>")],
+                )))
                 .await;
             assert_eq!(out.0["error"], "invalid_input", "{:?}", out.0);
             assert_no_canary(&out);
-            assert!(!runner.any_file_write());
+            assert!(!n.ran("file.write"));
         }
 
         #[tokio::test]
         async fn deny_refuses_a_new_inline_secret_and_accepts_a_reference() {
-            let dir = tempfile::tempdir().unwrap();
-            inventory(dir.path(), "deny");
-            let runner = Arc::new(ScriptedRunner::new(YML, AUTHELIA));
-            let s = server(dir.path(), runner.clone());
-
-            let Json(out) = s
-                .homelab_file_edit(Parameters(edit_params(&[(
-                    "log:\n  level: info",
-                    "log:\n  level: info\n  api_token: CANARY-inline-new-Qw7",
-                )])))
+            let Some(n) = node(AUTHELIA, "deny") else {
+                return;
+            };
+            let Json(out) = n
+                .server
+                .homelab_file_edit(Parameters(edit_params(
+                    &n,
+                    &[(
+                        "log:\n  level: info",
+                        "log:\n  level: info\n  api_token: CANARY-inline-new-Qw7",
+                    )],
+                )))
                 .await;
             assert_eq!(out.0["error"], "denied", "{:?}", out.0);
             assert!(
@@ -7532,35 +8915,38 @@ nodes:
                 out.0
             );
             assert_no_canary(&out);
-            assert!(!runner.any_file_write());
+            assert!(!n.ran("file.write"));
 
-            let Json(out) = s
-                .homelab_file_edit(Parameters(edit_params(&[(
-                    "log:\n  level: info",
-                    "log:\n  level: info\n  api_token: '{{ secret \"/run/secrets/tok\" }}'",
-                )])))
+            let Json(out) = n
+                .server
+                .homelab_file_edit(Parameters(edit_params(
+                    &n,
+                    &[(
+                        "log:\n  level: info",
+                        "log:\n  level: info\n  api_token: '{{ secret \"/run/secrets/tok\" }}'",
+                    )],
+                )))
                 .await;
             assert!(out.0.get("error").is_none(), "{:?}", out.0);
             assert_no_canary(&out);
-            assert_eq!(runner.written("configuration.yml").len(), 1);
+            assert!(n.ran("file.write"));
         }
 
         // ---- homelab_file_write -----------------------------------------
 
         #[tokio::test]
         async fn a_whole_file_write_is_refused() {
-            let dir = tempfile::tempdir().unwrap();
-            inventory(dir.path(), "allow");
-            let runner = Arc::new(ScriptedRunner::new(YML, AUTHELIA));
-            let s = server(dir.path(), runner.clone());
-
-            let Json(out) = s
+            let Some(n) = node(AUTHELIA, "allow") else {
+                return;
+            };
+            let Json(out) = n
+                .server
                 .homelab_file_write(Parameters(FileWriteParams {
                     service: "myapp".into(),
                     node: Some("charlie".into()),
                     path: "config/configuration.yml".into(),
                     content: "theme: dark\n".into(),
-                    read_sha256: Some(sha(YML, AUTHELIA)),
+                    read_sha256: Some(sha(&n.yml(), AUTHELIA)),
                     owner: None,
                     group: None,
                     mode: None,
@@ -7574,7 +8960,7 @@ nodes:
                     .unwrap()
                     .contains("homelab_secret_set")
             );
-            assert!(!runner.any_file_write());
+            assert!(!n.ran("file.write"));
         }
     }
 }

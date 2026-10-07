@@ -6,8 +6,9 @@
   `hlctrl` binary to verify the things only observable end-to-end (exit codes,
   TUI/NDJSON/headless output-mode selection, arg-parse → backend wiring). These
   are the only tests in this crate that exercise the `hlctrl` binary itself.
+- `privileges.rs` — `hlctrl privileges --check` against the guest's node helper.
 - `main.rs` — the integration test target entry. Re-exports the shared harness
-  as `common`: `pub mod common { pub use hlctrl_test_harness::{vm, ssh, compose}; }`.
+  as `common`: `pub mod common { pub use hlctrl_test_harness::{compose, helper, ssh, vm}; }`.
 - `common/mod.rs` — thin re-export of the shared harness.
 
 The compose/core **engine** integration tests that used to live here
@@ -19,12 +20,12 @@ The compose/core **engine** integration tests that used to live here
 
 This crate no longer has its own VM harness. There is ONE harness:
 
-- **Shared Rust harness:** `crates/hlctrl-test-harness` (`vm`, `ssh`, `compose`
+- **Shared Rust harness:** `crates/hlctrl-test-harness` (`vm`, `ssh`, `compose`, `helper`
   modules) — dev-dependency of every integration suite.
 - **VM lifecycle + CI driver:** top-level `integration/` (`vm-test.sh`, packer,
   cloud-init, `docker-compose.vm-test.yml`). That VM image has **ZFS (vdb),
-  btrfs (vdc), and Docker**, and runs all five suites (deploy, mcp, compose,
-  core, cli) in the `ci-test` container — see `.gitea/workflows/release.yaml`.
+  btrfs (vdc), and Docker**, is provisioned with the node helper, and runs the four suites (core, mcp, compose,
+  cli) in the `ci-test` container — see `.gitea/workflows/release.yaml`.
 
 ## Running
 

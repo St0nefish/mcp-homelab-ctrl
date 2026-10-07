@@ -1,39 +1,47 @@
-//! logs — tail a service's container logs over SSH.
+//! logs — tail a service's container logs through the node's helper.
 //!
 //! Resolves the service to a single node+container via [`crate::discovery`],
-//! then runs `docker logs` over SSH as the connection user (`HL_SSH_USER`).
+//! then calls the helper op `docker.logs` (§11.9 of
+//! `docs/decisions/node-privileged-helper.md`), which streams the container's
+//! stdout and stderr back as streams 1 and 2.
+
+use hlctrl_priv::proto::docker_ops::{ContainerRef, DockerLogs, LogTail, LogsParams, Since};
 
 use crate::config::Config;
 use crate::discovery::{resolve_container, which};
 use crate::error::{HlError, Result};
-use crate::frag;
 use crate::inventory::Inventory;
-use crate::remote_cmd::RemoteCmd;
 use crate::ssh::SshRunner;
+use crate::stream_lines::LineSink;
 use crate::types::LogsResult;
 
 // ---------------------------------------------------------------------------
 // logs
 // ---------------------------------------------------------------------------
 
-/// Tail a service's container logs over SSH.
+/// Tail a service's container logs.
 ///
 /// # Arguments
 ///
-/// * `runner`  – SSH execution backend.
+/// * `runner`  – the route to each node's helper.
 /// * `inv`     – Node inventory.
 /// * `cfg`     – Runtime configuration (connection user, tail cap, …).
 /// * `service` – Service name to look up via `which`.
 /// * `node`    – Optional node constraint; `None` searches all enabled nodes.
 /// * `tail`    – Number of log lines to fetch (capped at `cfg.log_tail_max`).
-/// * `since`   – Optional `--since` duration/timestamp forwarded to `docker logs`.
+/// * `since`   – Optional: a Go duration such as 10m, 1h30m or 1.5h (units ns, us, ms, s, m, h; no days), a unix timestamp, or YYYY-MM-DD[THH[:MM[:SS[.frac]]]][Z|±HH:MM] (`Since`).
+///
+/// Both of the container's streams are returned, as `docker logs … 2>&1`
+/// did: each line whole, in the order the helper read it. A line split across
+/// chunks, or interleaved with the other stream, is never spliced.
 ///
 /// # Errors
 ///
 /// Returns `Err` when:
 /// - `which` fails or the target is not found / ambiguous.
 /// - The resolved node is missing from the inventory (`NotFound`).
-/// - The SSH call fails (`Ssh` variant).
+/// - `since` is outside that grammar (`InvalidInput`).
+/// - The helper call fails (its error, or `Unreachable`).
 pub async fn logs(
     runner: &dyn SshRunner,
     inv: &Inventory,
@@ -43,37 +51,54 @@ pub async fn logs(
     tail: u32,
     since: Option<&str>,
 ) -> Result<LogsResult> {
-    // Step 1: discover and resolve to a single container.  Logs are per
-    // container, not per project, so a multi-service project must not collapse
-    // to an arbitrary member — `resolve_container` prefers the service sharing
-    // the queried name and otherwise reports the choice as ambiguous.
+    // Validate the caller's values before any node is asked.
+    let since = since
+        .map(Since::parse)
+        .transpose()
+        .map_err(|e| HlError::InvalidInput {
+            message: e.to_string(),
+        })?;
+    // Cap tail at the configured maximum (and at the helper's own bound).
+    let tail = LogTail::parse(tail.clamp(1, cfg.log_tail_max.max(1))).map_err(|e| {
+        HlError::InvalidInput {
+            message: e.to_string(),
+        }
+    })?;
+
+    // Discover and resolve to a single container.  Logs are per container,
+    // not per project, so a multi-service project must not collapse to an
+    // arbitrary member — `resolve_container` prefers the service sharing the
+    // queried name and otherwise reports the choice as ambiguous.
     let w = which(runner, inv, cfg, service, node).await?;
     let m = resolve_container(w.matches, node, service)?;
 
-    // Step 2: resolve SSH host from inventory.
     let entry = inv.get(&m.node).ok_or_else(|| HlError::NotFound {
+        data: Default::default(),
         message: format!("node '{}' not found in inventory", m.node),
     })?;
-    let host = entry.ssh_host.as_str();
+    let container = ContainerRef::parse(&m.container).map_err(|e| HlError::InvalidInput {
+        message: e.to_string(),
+    })?;
 
-    // Step 3: cap tail at the configured maximum.
-    let n = tail.min(cfg.log_tail_max);
-
-    // Step 4: build the remote docker logs command.
-    let mut cmd = RemoteCmd::new("docker")?
-        .push_literal(frag!("logs"))
-        .push_literal(frag!("--tail"))
-        .arg(&n.to_string())?;
-    if let Some(s) = since {
-        cmd = cmd.push_literal(frag!("--since")).arg(s)?;
+    let params = LogsParams {
+        container,
+        tail,
+        since,
+        follow: false,
+    };
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut sink = LineSink::new(tx);
+    runner
+        .priv_client(&entry.ssh_host, &cfg.deploy_user)
+        .call_streaming::<DockerLogs>(&params, None, &mut sink)
+        .await?;
+    sink.finish();
+    drop(sink);
+    let mut lines = Vec::new();
+    while let Ok(l) = rx.try_recv() {
+        lines.push(l.line);
     }
-    let cmd = cmd.operand(&m.container)?.push_literal(frag!("2>&1"));
 
-    // Step 5: execute and collect lines.
-    let output = runner.run_remote(host, &cfg.deploy_user, &cmd).await?;
-    let lines: Vec<String> = output.stdout.lines().map(str::to_string).collect();
-
-    // Step 6: return the result.
     Ok(LogsResult {
         service: m.service,
         node: m.node,
@@ -88,63 +113,13 @@ pub async fn logs(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::error::SshError;
     use crate::inventory::Inventory;
-    use crate::ssh::SshOutput;
+    use crate::priv_client::testing::FakeHelper;
+    use crate::test_nodes::Nodes;
+    use hlctrl_priv::proto::docker_ops::{ContainerRow, DockerPs, PsFilter};
+    use hlctrl_priv::proto::method::Method;
+    use hlctrl_priv::proto::stream::{STREAM_ERR, STREAM_OUT};
 
-    // -----------------------------------------------------------------------
-    // ScriptedRunner
-    // -----------------------------------------------------------------------
-
-    /// A scripting rule: `(host_substring, command_substring, response)`.
-    /// `None` matches anything; `Err(())` simulates a connection failure.
-    type Rule = (
-        Option<&'static str>,
-        Option<&'static str>,
-        std::result::Result<&'static str, ()>,
-    );
-
-    /// A test-only SSH runner that returns canned responses based on command
-    /// content and host, rather than a FIFO queue.  First matching rule wins.
-    struct ScriptedRunner {
-        rules: Vec<Rule>,
-    }
-
-    impl ScriptedRunner {
-        fn new(rules: Vec<Rule>) -> Self {
-            Self { rules }
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl SshRunner for ScriptedRunner {
-        async fn run_remote(
-            &self,
-            host: &str,
-            _user: &str,
-            command: &RemoteCmd,
-        ) -> std::result::Result<SshOutput, SshError> {
-            let command = command.to_command_string();
-            for (host_sub, cmd_sub, response) in &self.rules {
-                let host_match = host_sub.is_none_or(|h| host.contains(h));
-                let cmd_match = cmd_sub.is_none_or(|c| command.contains(c));
-                if host_match && cmd_match {
-                    return match response {
-                        Ok(stdout) => Ok(SshOutput::ok(stdout)),
-                        Err(()) => Err(SshError::connection(host, "simulated connection failure")),
-                    };
-                }
-            }
-            // No rule matched — return empty output.
-            Ok(SshOutput::ok(""))
-        }
-    }
-
-    // -----------------------------------------------------------------------
-    // Fixtures
-    // -----------------------------------------------------------------------
-
-    /// Single-node inventory with nodeA running on nodea.host.
     const INV_ONE_NODE: &str = r#"
 nodes:
     nodeA:
@@ -155,7 +130,6 @@ nodes:
         enabled: true
 "#;
 
-    /// Two-node inventory — used for the ambiguous service test.
     const INV_TWO_NODES: &str = r#"
 nodes:
     nodeA:
@@ -172,340 +146,262 @@ nodes:
         enabled: true
 "#;
 
-    fn one_node_inv() -> Inventory {
-        Inventory::from_str(INV_ONE_NODE).expect("fixture must parse")
-    }
-
-    fn two_node_inv() -> Inventory {
-        Inventory::from_str(INV_TWO_NODES).expect("fixture must parse")
+    fn inv(yaml: &str) -> Inventory {
+        Inventory::from_str(yaml).expect("fixture must parse")
     }
 
     fn test_cfg() -> Config {
         Config::with_data_root("/data/homelab-admin")
     }
 
-    /// Build the unit-separator-delimited docker ps row that the ScriptedRunner
-    /// will return for the `which` probe.
-    fn ps_row(name: &str, project: &str, service: &str) -> String {
-        // Fields: Names, State, Status, Image, config_files, working_dir, project, service, Ports
-        let sep = '\u{1f}';
-        format!(
-            "{name}{sep}running{sep}Up 1 day{sep}img:latest{sep}{sep}/data/docker/{project}{sep}{project}{sep}{service}{sep}"
-        )
-    }
-
-    // -----------------------------------------------------------------------
-    // Happy path
-    // -----------------------------------------------------------------------
-
-    #[tokio::test]
-    async fn happy_path_returns_lines_and_correct_metadata() {
-        let ps = ps_row("jellyfin", "jellyfin", "jellyfin");
-        let ps_static: &'static str = Box::leak(ps.into_boxed_str());
-
-        let log_output = "2026-06-06T00:00:01Z line one\n2026-06-06T00:00:02Z line two\n2026-06-06T00:00:03Z line three";
-
-        let runner = ScriptedRunner::new(vec![
-            // which probe — docker ps with project label filter
-            (
-                Some("nodea"),
-                Some("com.docker.compose.project=jellyfin"),
-                Ok(ps_static),
-            ),
-            // docker logs call
-            (Some("nodea"), Some("docker logs"), Ok(log_output)),
-        ]);
-
-        let inv = one_node_inv();
-        let cfg = test_cfg();
-        let result = logs(&runner, &inv, &cfg, "jellyfin", None, 100, None)
-            .await
-            .expect("logs must succeed");
-
-        assert_eq!(result.service, "jellyfin", "service name mismatch");
-        assert_eq!(result.node, "nodeA", "node name mismatch");
-        assert_eq!(result.lines.len(), 3, "expected 3 log lines");
-    }
-
-    /// Verify the issued `docker logs` command includes `--tail`, the container
-    /// name, and `2>&1`.
-    #[tokio::test]
-    async fn happy_path_command_shape() {
-        let ps = ps_row("myapp", "myapp", "web");
-        let ps_static: &'static str = Box::leak(ps.into_boxed_str());
-
-        // We capture the issued command by using a MockSshRunner for the
-        // second call and a ScriptedRunner shim for the first (which) call.
-        // Simpler: use two rules on a ScriptedRunner and inspect recorded
-        // calls via a thin wrapper that appends to a shared vec.
-        use std::sync::{Arc, Mutex};
-
-        struct CapturingRunner {
-            inner: ScriptedRunner,
-            commands: Arc<Mutex<Vec<String>>>,
+    fn row(name: &str, project: &str, service: &str) -> ContainerRow {
+        ContainerRow {
+            id: "0".repeat(64),
+            name: name.to_string(),
+            state: "running".into(),
+            status: "Up 1 day".into(),
+            image: "img:latest".into(),
+            project: Some(project.into()),
+            service: Some(service.into()),
+            working_dir: Some(format!("/data/docker/{project}")),
+            config_files: None,
+            ports: vec![],
         }
+    }
 
-        #[async_trait::async_trait]
-        impl SshRunner for CapturingRunner {
-            async fn run_remote(
-                &self,
-                host: &str,
-                user: &str,
-                command: &RemoteCmd,
-            ) -> std::result::Result<SshOutput, SshError> {
-                self.commands
-                    .lock()
-                    .unwrap()
-                    .push(command.to_command_string());
-                self.inner.run_remote(host, user, command).await
+    /// A helper listing `rows` for the project filter `project`, and
+    /// answering `docker.logs` with `chunks` on streams 1/2.
+    fn helper(
+        project: &'static str,
+        rows: Vec<ContainerRow>,
+        chunks: Vec<(u8, &'static [u8])>,
+    ) -> FakeHelper {
+        let h = FakeHelper::new();
+        h.on::<DockerPs, _>(move |p| {
+            Ok(match &p.filter {
+                PsFilter::Project(n) if n.as_str() == project => rows.clone(),
+                _ => vec![],
+            })
+        });
+        h.on_ctx::<DockerLogs, _>(move |ctx, _p| {
+            for (s, b) in &chunks {
+                ctx.write_output(*s, b)?;
             }
-        }
-
-        let captured: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-        let runner = CapturingRunner {
-            inner: ScriptedRunner::new(vec![
-                (
-                    Some("nodea"),
-                    Some("com.docker.compose.project=myapp"),
-                    Ok(ps_static),
-                ),
-                (Some("nodea"), Some("docker logs"), Ok("log line")),
-            ]),
-            commands: Arc::clone(&captured),
-        };
-
-        let inv = one_node_inv();
-        let cfg = test_cfg();
-        logs(&runner, &inv, &cfg, "myapp", None, 50, None)
-            .await
-            .expect("logs must succeed");
-
-        let cmds = captured.lock().unwrap().clone();
-        // The last command issued should be the docker logs command.
-        let logs_cmd = cmds
-            .iter()
-            .find(|c| c.contains("docker logs"))
-            .expect("docker logs command must be issued");
-
-        assert!(
-            logs_cmd.contains("--tail"),
-            "command must contain --tail; got: {logs_cmd}"
-        );
-        assert!(
-            logs_cmd.contains("myapp"),
-            "command must contain container name; got: {logs_cmd}"
-        );
-        assert!(
-            logs_cmd.contains("2>&1"),
-            "command must contain 2>&1; got: {logs_cmd}"
-        );
+            Ok(Default::default())
+        });
+        h
     }
 
-    // -----------------------------------------------------------------------
-    // Tail capping
-    // -----------------------------------------------------------------------
+    #[tokio::test]
+    async fn returns_both_streams_as_whole_lines() {
+        let h = helper(
+            "jellyfin",
+            vec![row("jellyfin", "jellyfin", "jellyfin")],
+            vec![
+                (
+                    STREAM_OUT,
+                    b"2026-06-06T00:00:01Z line one\n2026-06-06T00:00:02Z li",
+                ),
+                (STREAM_ERR, b"an error\n"),
+                (STREAM_OUT, b"ne two\nline three"),
+            ],
+        );
+        let runner = Nodes::new().up("nodea.host", h.clone());
+        let result = logs(
+            &runner,
+            &inv(INV_ONE_NODE),
+            &test_cfg(),
+            "jellyfin",
+            None,
+            100,
+            None,
+        )
+        .await
+        .expect("logs must succeed");
+
+        assert_eq!(result.service, "jellyfin");
+        assert_eq!(result.node, "nodeA");
+        assert_eq!(
+            result.lines,
+            [
+                "2026-06-06T00:00:01Z line one",
+                "an error",
+                "2026-06-06T00:00:02Z line two",
+                "line three"
+            ]
+        );
+        let call = &h.calls_of(Method::DockerLogs)[0];
+        assert_eq!(call.params["container"], "jellyfin");
+        assert_eq!(call.params["tail"], 100);
+        assert_eq!(call.params["follow"], false);
+        assert!(call.params.get("since").is_none());
+    }
 
     #[tokio::test]
     async fn tail_capped_at_log_tail_max() {
-        let ps = ps_row("svc", "svc", "svc");
-        let ps_static: &'static str = Box::leak(ps.into_boxed_str());
-
-        use std::sync::{Arc, Mutex};
-
-        struct CapturingRunner {
-            inner: ScriptedRunner,
-            commands: Arc<Mutex<Vec<String>>>,
-        }
-
-        #[async_trait::async_trait]
-        impl SshRunner for CapturingRunner {
-            async fn run_remote(
-                &self,
-                host: &str,
-                user: &str,
-                command: &RemoteCmd,
-            ) -> std::result::Result<SshOutput, SshError> {
-                self.commands
-                    .lock()
-                    .unwrap()
-                    .push(command.to_command_string());
-                self.inner.run_remote(host, user, command).await
-            }
-        }
-
-        let captured: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-        let runner = CapturingRunner {
-            inner: ScriptedRunner::new(vec![
-                (
-                    Some("nodea"),
-                    Some("com.docker.compose.project=svc"),
-                    Ok(ps_static),
-                ),
-                (Some("nodea"), Some("docker logs"), Ok("a line")),
-            ]),
-            commands: Arc::clone(&captured),
-        };
-
-        let inv = one_node_inv();
-        // Default config has log_tail_max = 500.
+        let h = helper("svc", vec![row("svc", "svc", "svc")], vec![]);
+        let runner = Nodes::new().up("nodea.host", h.clone());
         let cfg = test_cfg();
         assert_eq!(cfg.log_tail_max, 500);
-
-        logs(&runner, &inv, &cfg, "svc", None, 10_000, None)
+        logs(&runner, &inv(INV_ONE_NODE), &cfg, "svc", None, 10_000, None)
             .await
-            .expect("logs must succeed");
-
-        let cmds = captured.lock().unwrap().clone();
-        let logs_cmd = cmds
-            .iter()
-            .find(|c| c.contains("docker logs"))
-            .expect("docker logs command must be issued");
-
-        assert!(
-            logs_cmd.contains("--tail 500"),
-            "tail must be capped at 500; got: {logs_cmd}"
-        );
-        assert!(
-            !logs_cmd.contains("10000"),
-            "uncapped value must not appear; got: {logs_cmd}"
-        );
+            .unwrap();
+        assert_eq!(h.calls_of(Method::DockerLogs)[0].params["tail"], 500);
     }
-
-    // -----------------------------------------------------------------------
-    // Since flag
-    // -----------------------------------------------------------------------
 
     #[tokio::test]
-    async fn since_flag_included_in_command() {
-        let ps = ps_row("traefik", "traefik", "traefik");
-        let ps_static: &'static str = Box::leak(ps.into_boxed_str());
-
-        use std::sync::{Arc, Mutex};
-
-        struct CapturingRunner {
-            inner: ScriptedRunner,
-            commands: Arc<Mutex<Vec<String>>>,
-        }
-
-        #[async_trait::async_trait]
-        impl SshRunner for CapturingRunner {
-            async fn run_remote(
-                &self,
-                host: &str,
-                user: &str,
-                command: &RemoteCmd,
-            ) -> std::result::Result<SshOutput, SshError> {
-                self.commands
-                    .lock()
-                    .unwrap()
-                    .push(command.to_command_string());
-                self.inner.run_remote(host, user, command).await
-            }
-        }
-
-        let captured: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-        let runner = CapturingRunner {
-            inner: ScriptedRunner::new(vec![
-                (
-                    Some("nodea"),
-                    Some("com.docker.compose.project=traefik"),
-                    Ok(ps_static),
-                ),
-                (Some("nodea"), Some("docker logs"), Ok("a log line")),
-            ]),
-            commands: Arc::clone(&captured),
-        };
-
-        let inv = one_node_inv();
-        let cfg = test_cfg();
-        logs(&runner, &inv, &cfg, "traefik", None, 100, Some("10m"))
-            .await
-            .expect("logs must succeed");
-
-        let cmds = captured.lock().unwrap().clone();
-        let logs_cmd = cmds
-            .iter()
-            .find(|c| c.contains("docker logs"))
-            .expect("docker logs command must be issued");
-
-        assert!(
-            logs_cmd.contains("--since"),
-            "command must contain --since; got: {logs_cmd}"
+    async fn since_is_passed_through() {
+        let h = helper(
+            "traefik",
+            vec![row("traefik", "traefik", "traefik")],
+            vec![],
         );
-        assert!(
-            logs_cmd.contains("10m"),
-            "command must contain the since value; got: {logs_cmd}"
-        );
+        let runner = Nodes::new().up("nodea.host", h.clone());
+        logs(
+            &runner,
+            &inv(INV_ONE_NODE),
+            &test_cfg(),
+            "traefik",
+            None,
+            100,
+            Some("10m"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(h.calls_of(Method::DockerLogs)[0].params["since"], "10m");
     }
 
-    // -----------------------------------------------------------------------
-    // Ambiguous service
-    // -----------------------------------------------------------------------
+    /// `since` was passed to `docker logs` unvalidated; now a value that is
+    /// neither an age nor a timestamp is refused before any node is asked.
+    #[tokio::test]
+    async fn an_invalid_since_is_refused_before_any_call() {
+        let h = helper(
+            "traefik",
+            vec![row("traefik", "traefik", "traefik")],
+            vec![],
+        );
+        let runner = Nodes::new().up("nodea.host", h.clone());
+        let err = logs(
+            &runner,
+            &inv(INV_ONE_NODE),
+            &test_cfg(),
+            "traefik",
+            None,
+            100,
+            Some("10m;x"),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, HlError::InvalidInput { .. }), "{err:?}");
+        assert!(h.calls().is_empty());
+    }
+
+    /// The grammar is the helper's (`Since`): Go durations, unix timestamps
+    /// and dates are sent; a day unit is refused before any node is asked.
+    #[tokio::test]
+    async fn since_follows_the_helpers_grammar() {
+        for (since, ok) in [
+            ("1h30m", true),
+            ("1.5h", true),
+            ("1700000000", true),
+            ("2026-10-06", true),
+            ("2026-10-06T12:00:00Z", true),
+            ("7d", false),
+            ("-10m", false),
+        ] {
+            let h = helper(
+                "traefik",
+                vec![row("traefik", "traefik", "traefik")],
+                vec![],
+            );
+            let runner = Nodes::new().up("nodea.host", h.clone());
+            let r = logs(
+                &runner,
+                &inv(INV_ONE_NODE),
+                &test_cfg(),
+                "traefik",
+                None,
+                100,
+                Some(since),
+            )
+            .await;
+            if ok {
+                assert!(r.is_ok(), "{since}: {r:?}");
+            } else {
+                assert!(
+                    matches!(r, Err(HlError::InvalidInput { .. })),
+                    "{since}: {r:?}"
+                );
+                assert!(h.calls_of(Method::DockerLogs).is_empty(), "{since}");
+            }
+        }
+    }
 
     #[tokio::test]
     async fn ambiguous_service_returns_err() {
-        // Both nodes return the same service — resolve_container should fire Ambiguous.
-        let ps_a = ps_row("myapp", "myapp", "myapp");
-        let ps_b = ps_row("myapp", "myapp", "myapp");
-        let ps_a_static: &'static str = Box::leak(ps_a.into_boxed_str());
-        let ps_b_static: &'static str = Box::leak(ps_b.into_boxed_str());
-
-        let runner = ScriptedRunner::new(vec![
-            (
-                Some("nodea"),
-                Some("com.docker.compose.project=myapp"),
-                Ok(ps_a_static),
-            ),
-            (
-                Some("nodeb"),
-                Some("com.docker.compose.project=myapp"),
-                Ok(ps_b_static),
-            ),
-        ]);
-
-        let inv = two_node_inv();
-        let cfg = test_cfg();
-        let result = logs(&runner, &inv, &cfg, "myapp", None, 100, None).await;
-
-        assert!(result.is_err(), "ambiguous service must return Err");
-        match result.unwrap_err() {
-            HlError::Ambiguous { .. } => {} // expected
-            other => panic!("expected HlError::Ambiguous, got: {other:?}"),
-        }
+        let mk = || helper("myapp", vec![row("myapp", "myapp", "myapp")], vec![]);
+        let runner = Nodes::new().up("nodea.host", mk()).up("nodeb.host", mk());
+        let result = logs(
+            &runner,
+            &inv(INV_TWO_NODES),
+            &test_cfg(),
+            "myapp",
+            None,
+            100,
+            None,
+        )
+        .await;
+        assert!(
+            matches!(result, Err(HlError::Ambiguous { .. })),
+            "{result:?}"
+        );
     }
 
-    /// A multi-service project (e.g. `myapp` has a `myapp` container and a
-    /// `worker` container) must pick the container whose service name matches
-    /// the query, not an arbitrary/first one — this is what `resolve_container`
-    /// buys over `resolve_target` at the `logs` level.
+    /// A multi-service project picks the container whose service name
+    /// matches the query, not an arbitrary one.
     #[tokio::test]
     async fn multi_service_project_picks_matching_service() {
-        let sep = '\u{1f}';
-        let row_myapp = ps_row("myapp", "myapp", "myapp");
-        let row_worker = format!(
-            "myapp-worker{sep}running{sep}Up 1 day{sep}img:latest{sep}{sep}/data/docker/myapp{sep}myapp{sep}worker{sep}"
+        let h = helper(
+            "myapp",
+            vec![
+                row("myapp", "myapp", "myapp"),
+                row("myapp-worker", "myapp", "worker"),
+            ],
+            vec![(STREAM_OUT, b"a log line\n")],
         );
-        let combined = format!("{row_myapp}\n{row_worker}");
-        let combined_static: &'static str = Box::leak(combined.into_boxed_str());
-
-        let runner = ScriptedRunner::new(vec![
-            (
-                Some("nodea"),
-                Some("com.docker.compose.project=myapp"),
-                Ok(combined_static),
-            ),
-            (Some("nodea"), Some("docker logs"), Ok("a log line")),
-        ]);
-
-        let inv = one_node_inv();
-        let cfg = test_cfg();
-        let result = logs(&runner, &inv, &cfg, "myapp", None, 100, None)
-            .await
-            .expect("logs must resolve the service sharing the project's name");
-
+        let runner = Nodes::new().up("nodea.host", h.clone());
+        let result = logs(
+            &runner,
+            &inv(INV_ONE_NODE),
+            &test_cfg(),
+            "myapp",
+            None,
+            100,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.service, "myapp");
         assert_eq!(
-            result.service, "myapp",
-            "must pick the container whose service matches the query, not 'worker'"
+            h.calls_of(Method::DockerLogs)[0].params["container"],
+            "myapp"
         );
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_node_is_unreachable() {
+        let runner = Nodes::new().down("nodea.host", "refused", "cause");
+        let err = logs(
+            &runner,
+            &inv(INV_ONE_NODE),
+            &test_cfg(),
+            "svc",
+            None,
+            10,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, HlError::Unreachable { .. }), "{err:?}");
     }
 }

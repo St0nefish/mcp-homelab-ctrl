@@ -1,0 +1,1315 @@
+//! The `docker.*` (§11.9) and `compose.*` (§11.10) ops: their newtypes,
+//! params and results.
+//!
+//! Every caller value is a validated newtype on decode. None of them reaches
+//! docker verbatim where an enumeration exists: a [`ContainerRef`] is a
+//! lookup key into `docker ps -a`, a `ProjectName` into the helper's own
+//! project enumeration (§10.1); only the full container id the helper found
+//! is ever sent.
+
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+
+use super::frame::limits;
+use super::method::Method;
+use super::ops::{NoParams, Op};
+use super::stream::StreamIn;
+use super::types::{NameError, PathRef, ProjectName, RelPath, RootName, ServiceName};
+
+fn name_error(what: &'static str, value: &str, rule: &'static str) -> NameError {
+    NameError {
+        what,
+        value: value.chars().take(128).collect(),
+        rule,
+    }
+}
+
+/// Declare a `String`-backed newtype validated by `$validate` on decode.
+macro_rules! docker_newtype {
+    ($(#[$meta:meta])* $name:ident, $what:literal, $validate:expr) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+        #[serde(try_from = "String", into = "String")]
+        pub struct $name(String);
+
+        impl $name {
+            /// Parse a caller-supplied value.
+            ///
+            /// # Errors
+            ///
+            /// [`NameError`] naming the rule the value broke.
+            pub fn parse(s: &str) -> Result<Self, NameError> {
+                let check: fn(&str) -> Result<(), &'static str> = $validate;
+                check(s).map_err(|rule| name_error($what, s, rule))?;
+                Ok(Self(s.to_string()))
+            }
+
+            pub fn as_str(&self) -> &str {
+                &self.0
+            }
+        }
+
+        impl TryFrom<String> for $name {
+            type Error = NameError;
+            fn try_from(s: String) -> Result<Self, NameError> {
+                Self::parse(&s)
+            }
+        }
+
+        impl From<$name> for String {
+            fn from(v: $name) -> String {
+                v.0
+            }
+        }
+
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(&self.0)
+            }
+        }
+    };
+}
+
+fn container_name_rule(s: &str) -> Result<(), &'static str> {
+    let mut chars = s.chars();
+    if !chars.next().is_some_and(|c| c.is_ascii_alphanumeric()) {
+        return Err("must start with [A-Za-z0-9]");
+    }
+    if s.len() > 128 {
+        return Err("at most 128 bytes");
+    }
+    if !chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-')) {
+        return Err("must match [A-Za-z0-9][A-Za-z0-9_.-]*");
+    }
+    Ok(())
+}
+
+docker_newtype!(
+    /// A container as the caller names it (§10.1): a container name, or an
+    /// id prefix of 12 to 64 lowercase hex characters. Both are
+    /// `[A-Za-z0-9][A-Za-z0-9_.-]*`, at most 128 bytes. Resolved against
+    /// `docker ps -a --no-trunc` — an exact name first, then a unique id
+    /// prefix — and sent to docker only as the full 64-hex id found there.
+    ContainerRef,
+    "container",
+    container_name_rule
+);
+
+impl ContainerRef {
+    /// Whether the value can be an id prefix: 12..=64 lowercase hex.
+    pub fn as_id_prefix(&self) -> Option<&str> {
+        let s = self.0.as_str();
+        ((12..=64).contains(&s.len()) && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+            .then_some(s)
+    }
+}
+
+docker_newtype!(
+    /// A container name for `docker.ps`'s `name` filter, matched exactly in
+    /// the helper: `[A-Za-z0-9][A-Za-z0-9_.-]*`, at most 128 bytes.
+    ContainerName,
+    "container name",
+    container_name_rule
+);
+
+docker_newtype!(
+    /// An image reference (`docker.image_inspect`, §11.9): the reference
+    /// grammar's characters `[A-Za-z0-9._/:@-]`, 1..=512 bytes, starting
+    /// with `[A-Za-z0-9]` (so never `-`), with no `//`, `..` or `::`. An
+    /// image id (`sha256:<hex>`) is a reference too. Passed after `--`.
+    ImageRef,
+    "image reference",
+    |s| {
+        if !s.chars().next().is_some_and(|c| c.is_ascii_alphanumeric()) {
+            return Err("must start with [A-Za-z0-9]");
+        }
+        if s.len() > 512 {
+            return Err("at most 512 bytes");
+        }
+        if !s
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '/' | ':' | '@' | '-'))
+        {
+            return Err("must match [A-Za-z0-9._/:@-]");
+        }
+        if s.contains("//") || s.contains("..") || s.contains("::") {
+            return Err("must not contain `//`, `..` or `::`");
+        }
+        Ok(())
+    }
+);
+
+docker_newtype!(
+    /// `docker logs --since` (§11.9), at most [`SINCE_MAX`] bytes: a Go
+    /// duration, a unix timestamp, or a date/time (see [`since_rule`]).
+    Since,
+    "since",
+    since_rule
+);
+
+/// The longest `since` value.
+pub const SINCE_MAX: usize = 64;
+
+/// `docker logs --since`: a strict subset of what docker's `GetTimestamp`
+/// accepts, and nothing it rejects. Grammar checked against moby
+/// `api/types/time/timestamp.go` (v27.5.1, `GetTimestamp` and
+/// `parseTimestamp`):
+///
+/// - a Go duration (`time.ParseDuration`), unsigned: one or more
+///   `<number><unit>`, number `\d+(\.\d*)?` or `\.\d+`, unit
+///   `ns|us|µs|μs|ms|s|m|h` (`1h30m`, `1.5h`); at most `i64::MAX` ns. There
+///   is no day unit: `7d` is not accepted, as docker refuses it;
+/// - a unix timestamp `\d{1,18}(\.\d{1,9})?` (`parseTimestamp`; `0` too);
+/// - a date `YYYY-MM-DD`, then optionally `THH`, `THH:MM`, `THH:MM:SS` or
+///   `THH:MM:SS.\d{1,9}`, then optionally a zone `Z` or `±HH:MM`. Without a
+///   zone it is local time (`2006-01-02T15:04:05`, `2006-01-02T15:04`,
+///   `2006-01-02`); with one, RFC 3339 / RFC 3339 Nano and docker's
+///   `2006-01-02Z07:00` forms. Fields are range-checked as Go's `time.Parse`
+///   does (day within its month, hour < 24, second < 60, zone ≤ 23:59).
+///   `T` and `Z` are upper case only.
+///
+/// Nothing may start with `-`, and only `[0-9.:TZ+-]`, the unit letters and
+/// `µ`/`μ` occur.
+fn since_rule(s: &str) -> Result<(), &'static str> {
+    const RULE: &str = "must be a Go duration (1h30m, 1.5h; no days), a unix timestamp, \
+                        or YYYY-MM-DD[THH[:MM[:SS[.frac]]]][Z|±HH:MM]";
+    if s.is_empty() || s.len() > SINCE_MAX || s.starts_with('-') {
+        return Err(RULE);
+    }
+    if is_go_duration(s) || is_unix_timestamp(s) || is_docker_time(s) {
+        Ok(())
+    } else {
+        Err(RULE)
+    }
+}
+
+/// `\d+(\.\d*)?|\.\d+`: the integer digits and the fraction digits.
+fn duration_number(s: &str) -> Option<(&str, &str, &str)> {
+    let int_len = s.bytes().take_while(u8::is_ascii_digit).count();
+    let (int, rest) = s.split_at(int_len);
+    let (frac, rest) = match rest.strip_prefix('.') {
+        Some(r) => {
+            let n = r.bytes().take_while(u8::is_ascii_digit).count();
+            r.split_at(n)
+        }
+        None => ("", rest),
+    };
+    if int.is_empty() && frac.is_empty() {
+        return None;
+    }
+    Some((int, frac, rest))
+}
+
+/// An unsigned Go duration that `time.ParseDuration` accepts.
+fn is_go_duration(s: &str) -> bool {
+    const UNITS: [(&str, u128); 8] = [
+        ("ns", 1),
+        ("us", 1_000),
+        ("\u{b5}s", 1_000),
+        ("\u{3bc}s", 1_000),
+        ("ms", 1_000_000),
+        ("s", 1_000_000_000),
+        ("m", 60_000_000_000),
+        ("h", 3_600_000_000_000),
+    ];
+    let mut rest = s;
+    let mut total: u128 = 0;
+    while !rest.is_empty() {
+        let Some((int, frac, after)) = duration_number(rest) else {
+            return false;
+        };
+        let Some((unit, scale)) = UNITS.iter().find(|(u, _)| after.starts_with(u)) else {
+            return false;
+        };
+        if int.len() > 19 {
+            return false;
+        }
+        let whole: u128 = if int.is_empty() {
+            0
+        } else {
+            match int.parse() {
+                Ok(v) => v,
+                Err(_) => return false,
+            }
+        };
+        // Go keeps the fraction's leading digits; the rest only rounds down.
+        let mut f: u128 = 0;
+        let mut f_scale: u128 = 1;
+        for b in frac.bytes().take(30) {
+            f = f * 10 + u128::from(b - b'0');
+            f_scale *= 10;
+        }
+        total += whole * scale + f * scale / f_scale;
+        if total > i64::MAX as u128 {
+            return false;
+        }
+        rest = &after[unit.len()..];
+    }
+    true
+}
+
+/// `\d{1,18}(\.\d{1,9})?`: docker's `parseTimestamp` fallback.
+fn is_unix_timestamp(s: &str) -> bool {
+    let (sec, frac) = match s.split_once('.') {
+        Some((a, b)) => (a, Some(b)),
+        None => (s, None),
+    };
+    let digits =
+        |p: &str, max: usize| (1..=max).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_digit());
+    digits(sec, 18) && frac.is_none_or(|f| digits(f, 9))
+}
+
+/// A cursor over `s` for [`is_docker_time`].
+struct Cur<'a>(&'a [u8]);
+
+impl Cur<'_> {
+    fn eat(&mut self, c: u8) -> bool {
+        if self.0.first() == Some(&c) {
+            self.0 = &self.0[1..];
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Exactly `n` digits, as a number.
+    fn num(&mut self, n: usize) -> Option<u32> {
+        let d = self.0.get(..n)?;
+        if !d.iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+        self.0 = &self.0[n..];
+        Some(d.iter().fold(0, |a, b| a * 10 + u32::from(b - b'0')))
+    }
+}
+
+fn days_in_month(y: u32, m: u32) -> u32 {
+    match m {
+        2 if (y.is_multiple_of(4) && !y.is_multiple_of(100)) || y.is_multiple_of(400) => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+}
+
+/// `YYYY-MM-DD[THH[:MM[:SS[.frac]]]][Z|±HH:MM]` with Go's range checks.
+fn is_docker_time(s: &str) -> bool {
+    let mut c = Cur(s.as_bytes());
+    let date = (|| {
+        let y = c.num(4)?;
+        c.eat(b'-').then_some(())?;
+        let m = c.num(2)?;
+        c.eat(b'-').then_some(())?;
+        let d = c.num(2)?;
+        ((1..=12).contains(&m) && (1..=days_in_month(y, m)).contains(&d)).then_some(())
+    })();
+    if date.is_none() {
+        return false;
+    }
+    if c.eat(b'T') {
+        let Some(h) = c.num(2) else { return false };
+        if h > 23 {
+            return false;
+        }
+        if c.eat(b':') {
+            let Some(mi) = c.num(2) else { return false };
+            if mi > 59 {
+                return false;
+            }
+            if c.eat(b':') {
+                let Some(sec) = c.num(2) else { return false };
+                if sec > 59 {
+                    return false;
+                }
+                if c.eat(b'.') {
+                    let n = c.0.iter().take_while(|b| b.is_ascii_digit()).count();
+                    if !(1..=9).contains(&n) {
+                        return false;
+                    }
+                    c.0 = &c.0[n..];
+                }
+            }
+        }
+    }
+    if c.0.is_empty() || c.0 == b"Z" {
+        return true;
+    }
+    if !(c.eat(b'+') || c.eat(b'-')) {
+        return false;
+    }
+    let (Some(h), true, Some(m)) = (c.num(2), c.eat(b':'), c.num(2)) else {
+        return false;
+    };
+    h <= 23 && m <= 59 && c.0.is_empty()
+}
+
+docker_newtype!(
+    /// `docker exec -u` (§10.5): `[A-Za-z0-9_.-]{1,32}(:[A-Za-z0-9_.-]{1,32})?`,
+    /// not starting with `-`.
+    ExecUser,
+    "exec user",
+    |s| {
+        if s.starts_with('-') {
+            return Err("must not start with `-`");
+        }
+        let part = |p: &str| {
+            (1..=32).contains(&p.len())
+                && p.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+        };
+        let ok = match s.split_once(':') {
+            Some((u, g)) => part(u) && part(g),
+            None => part(s),
+        };
+        if ok {
+            Ok(())
+        } else {
+            Err("must match [A-Za-z0-9_.-]{1,32}(:[A-Za-z0-9_.-]{1,32})?")
+        }
+    }
+);
+
+docker_newtype!(
+    /// `docker exec -w` (§10.5): an absolute path inside the container, at
+    /// most 4096 bytes, no NUL.
+    ExecWorkdir,
+    "exec workdir",
+    |s| {
+        if !s.starts_with('/') {
+            return Err("must be absolute");
+        }
+        if s.len() > 4096 {
+            return Err("at most 4096 bytes");
+        }
+        if s.contains('\0') {
+            return Err("must not contain NUL");
+        }
+        Ok(())
+    }
+);
+
+docker_newtype!(
+    /// One element of a `docker.exec` argv (§10.5): at most 4 KiB, no NUL,
+    /// not empty. It runs inside the container after the id, so it may start
+    /// with `-`; no host shell sees it.
+    ExecArg,
+    "exec argv element",
+    |s| {
+        if s.is_empty() {
+            return Err("must not be empty");
+        }
+        if s.len() > 4096 {
+            return Err("at most 4096 bytes");
+        }
+        if s.contains('\0') {
+            return Err("must not contain NUL");
+        }
+        Ok(())
+    }
+);
+
+/// Declare a bounded unsigned newtype.
+macro_rules! bounded_u32 {
+    ($(#[$meta:meta])* $name:ident, $what:literal, $min:expr, $max:expr) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+        #[serde(try_from = "u32", into = "u32")]
+        pub struct $name(u32);
+
+        impl $name {
+            /// # Errors
+            ///
+            /// [`NameError`] outside the range.
+            pub fn parse(v: u32) -> Result<Self, NameError> {
+                if ($min..=$max).contains(&v) {
+                    Ok(Self(v))
+                } else {
+                    Err(name_error($what, &v.to_string(), concat!("must be in ", stringify!($min), "..=", stringify!($max))))
+                }
+            }
+
+            pub const fn get(self) -> u32 {
+                self.0
+            }
+        }
+
+        impl TryFrom<u32> for $name {
+            type Error = NameError;
+            fn try_from(v: u32) -> Result<Self, NameError> {
+                Self::parse(v)
+            }
+        }
+
+        impl From<$name> for u32 {
+            fn from(v: $name) -> u32 {
+                v.0
+            }
+        }
+    };
+}
+
+bounded_u32!(
+    /// `docker logs --tail` (§11.9): 1..=100000.
+    LogTail,
+    "tail",
+    1,
+    100_000
+);
+
+bounded_u32!(
+    /// `docker image prune --filter until=<N>h` (§11.9): 1..=8760.
+    PruneHours,
+    "unused_older_than_hours",
+    1,
+    8760
+);
+
+// ---------------------------------------------------------------------------
+// docker.ps
+// ---------------------------------------------------------------------------
+
+/// `docker.ps`.
+pub struct DockerPs;
+
+impl Op for DockerPs {
+    const METHOD: Method = Method::DockerPs;
+    type Params = DockerPsParams;
+    type Result = Vec<ContainerRow>;
+}
+
+/// Which containers `docker.ps` lists.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "PsFilterRepr", into = "PsFilterRepr")]
+pub enum PsFilter {
+    All,
+    Project(ProjectName),
+    Service(ServiceName),
+    Name(ContainerName),
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum PsFilterRepr {
+    Word(String),
+    Project { project: ProjectName },
+    Service { service: ServiceName },
+    Name { name: ContainerName },
+}
+
+impl TryFrom<PsFilterRepr> for PsFilter {
+    type Error = NameError;
+    fn try_from(r: PsFilterRepr) -> Result<Self, NameError> {
+        match r {
+            PsFilterRepr::Word(w) if w == "all" => Ok(PsFilter::All),
+            PsFilterRepr::Word(w) => Err(name_error(
+                "filter",
+                &w,
+                "must be \"all\", {project}, {service} or {name}",
+            )),
+            PsFilterRepr::Project { project } => Ok(PsFilter::Project(project)),
+            PsFilterRepr::Service { service } => Ok(PsFilter::Service(service)),
+            PsFilterRepr::Name { name } => Ok(PsFilter::Name(name)),
+        }
+    }
+}
+
+impl From<PsFilter> for PsFilterRepr {
+    fn from(f: PsFilter) -> Self {
+        match f {
+            PsFilter::All => PsFilterRepr::Word("all".into()),
+            PsFilter::Project(project) => PsFilterRepr::Project { project },
+            PsFilter::Service(service) => PsFilterRepr::Service { service },
+            PsFilter::Name(name) => PsFilterRepr::Name { name },
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DockerPsParams {
+    pub filter: PsFilter,
+    #[serde(default)]
+    pub include_stopped: bool,
+}
+
+/// One container row. The compose fields are the container's
+/// `com.docker.compose.*` labels, absent when empty.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContainerRow {
+    /// The full 64-hex id.
+    pub id: String,
+    pub name: String,
+    pub state: String,
+    pub status: String,
+    pub image: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub working_dir: Option<String>,
+    /// The `config_files` label split on `,`, in label order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_files: Option<Vec<String>>,
+    /// `.Ports` split on `", "`.
+    pub ports: Vec<String>,
+}
+
+// ---------------------------------------------------------------------------
+// docker.container_inspect / image_inspect
+// ---------------------------------------------------------------------------
+
+/// `docker.container_inspect`: a fixed subset, never env, mounts or the full
+/// config.
+pub struct DockerContainerInspect;
+
+impl Op for DockerContainerInspect {
+    const METHOD: Method = Method::DockerContainerInspect;
+    type Params = ContainerParams;
+    type Result = ContainerInspect;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContainerParams {
+    pub container: ContainerRef,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContainerInspect {
+    pub id: String,
+    /// Without docker's leading `/`.
+    pub name: String,
+    /// `.Image`: the image id the container runs.
+    pub image_id: String,
+    /// `.Config.Image`: the reference it was created from.
+    pub image_ref: String,
+    pub state: String,
+    /// `.State.Pid`; 0 when not running.
+    pub pid: u32,
+    /// §10.6.
+    pub privileged: bool,
+    /// Mount sources whose reach to the daemon socket could not be judged
+    /// (an untrusted symlink on the way, an I/O error), §10.6. Not counted
+    /// as privileged; `docker.exec` refuses them under
+    /// `exec_into_privileged = false`.
+    #[serde(default)]
+    pub unjudged_mounts: Vec<String>,
+    /// The `com.docker.compose.*` labels only.
+    pub labels: std::collections::BTreeMap<String, String>,
+}
+
+/// `docker.image_inspect`.
+pub struct DockerImageInspect;
+
+impl Op for DockerImageInspect {
+    const METHOD: Method = Method::DockerImageInspect;
+    type Params = ImageInspectParams;
+    type Result = ImageInspect;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImageInspectParams {
+    pub image: ImageRef,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageInspect {
+    pub id: String,
+    pub repo_digests: Vec<String>,
+    pub os: String,
+    pub arch: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub variant: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
+// docker.logs / docker.exec
+// ---------------------------------------------------------------------------
+
+/// `docker.logs`: streams 1 and 2, then `{}`.
+pub struct DockerLogs;
+
+impl Op for DockerLogs {
+    const METHOD: Method = Method::DockerLogs;
+    type Params = LogsParams;
+    type Result = Empty;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LogsParams {
+    pub container: ContainerRef,
+    pub tail: LogTail,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<Since>,
+    #[serde(default)]
+    pub follow: bool,
+}
+
+/// An empty result object, `{}`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Empty {}
+
+/// `docker.exec` (§10.5): stream 0 live in when `stdin`, streams 1 and 2
+/// out, then `{exit_code}`.
+pub struct DockerExec;
+
+impl Op for DockerExec {
+    const METHOD: Method = Method::DockerExec;
+    type Params = ExecParams;
+    type Result = ExitResult;
+    const INPUT_MAX: u64 = limits::STREAM_IN_EXEC;
+}
+
+/// The most elements a `docker.exec` argv may have.
+pub const EXEC_ARGV_MAX: usize = 64;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExecParams {
+    pub container: ContainerRef,
+    /// 1..=64 elements (checked by the handler).
+    pub argv: Vec<ExecArg>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<ExecUser>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workdir: Option<ExecWorkdir>,
+    #[serde(default)]
+    pub stdin: bool,
+}
+
+/// `{exit_code}`: the child's code, or 128 + signal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExitResult {
+    pub exit_code: i32,
+}
+
+// ---------------------------------------------------------------------------
+// docker.image_prune / image_ls / df
+// ---------------------------------------------------------------------------
+
+/// `docker.image_prune`: images only.
+pub struct DockerImagePrune;
+
+impl Op for DockerImagePrune {
+    const METHOD: Method = Method::DockerImagePrune;
+    type Params = ImagePruneParams;
+    type Result = ImagePruneResult;
+}
+
+/// What `docker.image_prune` removes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "PruneModeRepr", into = "PruneModeRepr")]
+pub enum PruneMode {
+    /// Dangling images only (`image prune -f`).
+    Dangling,
+    /// Every unused image older than N hours (`-a --filter until=<N>h`).
+    UnusedOlderThan(PruneHours),
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum PruneModeRepr {
+    Word(String),
+    Unused { unused_older_than_hours: PruneHours },
+}
+
+impl TryFrom<PruneModeRepr> for PruneMode {
+    type Error = NameError;
+    fn try_from(r: PruneModeRepr) -> Result<Self, NameError> {
+        match r {
+            PruneModeRepr::Word(w) if w == "dangling" => Ok(PruneMode::Dangling),
+            PruneModeRepr::Word(w) => Err(name_error(
+                "mode",
+                &w,
+                "must be \"dangling\" or {unused_older_than_hours}",
+            )),
+            PruneModeRepr::Unused {
+                unused_older_than_hours,
+            } => Ok(PruneMode::UnusedOlderThan(unused_older_than_hours)),
+        }
+    }
+}
+
+impl From<PruneMode> for PruneModeRepr {
+    fn from(m: PruneMode) -> Self {
+        match m {
+            PruneMode::Dangling => PruneModeRepr::Word("dangling".into()),
+            PruneMode::UnusedOlderThan(h) => PruneModeRepr::Unused {
+                unused_older_than_hours: h,
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImagePruneParams {
+    pub mode: PruneMode,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImagePruneResult {
+    /// The `deleted:` lines' values (image and layer ids).
+    pub deleted: Vec<String>,
+    /// The `untagged:` lines' values (references).
+    pub untagged: Vec<String>,
+    /// docker's `Total reclaimed space:` text, e.g. `1.2GB`.
+    pub space_reclaimed: String,
+}
+
+/// `docker.image_ls`.
+pub struct DockerImageLs;
+
+impl Op for DockerImageLs {
+    const METHOD: Method = Method::DockerImageLs;
+    type Params = NoParams;
+    type Result = Vec<ImageRow>;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageRow {
+    pub id: String,
+    pub repository: String,
+    pub tag: String,
+    pub digest: String,
+    pub created_at: String,
+    pub size: String,
+}
+
+/// `docker.df`.
+pub struct DockerDf;
+
+impl Op for DockerDf {
+    const METHOD: Method = Method::DockerDf;
+    type Params = NoParams;
+    type Result = DfResult;
+}
+
+/// One `docker system df` row, docker's own text per column.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DfRow {
+    pub total: String,
+    pub active: String,
+    pub size: String,
+    pub reclaimable: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DfResult {
+    pub images: DfRow,
+    pub containers: DfRow,
+    pub volumes: DfRow,
+    pub build_cache: DfRow,
+}
+
+// ---------------------------------------------------------------------------
+// compose.*
+// ---------------------------------------------------------------------------
+
+/// Where a project's enumeration entry came from (§10.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProjectSource {
+    /// A compose file found at depth 2 of a `projects = true` root.
+    Probe,
+    /// The labels of a container in `docker ps -a`.
+    Label,
+}
+
+/// `compose.discover`.
+pub struct ComposeDiscover;
+
+impl Op for ComposeDiscover {
+    const METHOD: Method = Method::ComposeDiscover;
+    type Params = DiscoverParams;
+    type Result = DiscoverResult;
+}
+
+/// `compose.discover`'s result: the projects, and every directory under a
+/// projects root that the probe skipped (never silently dropped).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscoverResult {
+    pub projects: Vec<DiscoveredProject>,
+    pub skipped: Vec<SkippedDir>,
+}
+
+/// A directory directly under a projects root that is not probed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkippedDir {
+    pub root: RootName,
+    /// The directory's name; lossily decoded (U+FFFD) when it is not UTF-8.
+    pub name: String,
+    pub reason: SkipReason,
+}
+
+/// Why a directory under a projects root is skipped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SkipReason {
+    /// The name starts with `.`.
+    Hidden,
+    /// A built-in ignored name (`archive`, `repositories`).
+    Ignored,
+    /// The name is not UTF-8.
+    NotUtf8,
+    /// A control character, or over 255 bytes.
+    BadName,
+    /// No compose project name is left after docker compose's
+    /// normalisation (or it is over 64 bytes).
+    NoProjectName,
+    /// A symlink, or not openable as a directory.
+    Unopenable,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DiscoverParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root: Option<RootName>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscoveredProject {
+    pub project: ProjectName,
+    pub root: RootName,
+    pub dir: PathRef,
+    /// The compose files, relative to `dir`, in `-f` order.
+    pub files: Vec<RelPath>,
+    pub from: ProjectSource,
+}
+
+/// `compose.locate`.
+pub struct ComposeLocate;
+
+impl Op for ComposeLocate {
+    const METHOD: Method = Method::ComposeLocate;
+    type Params = ProjectParams;
+    type Result = LocateResult;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectParams {
+    pub project: ProjectName,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocateResult {
+    pub dir: PathRef,
+    pub files: Vec<RelPath>,
+    pub from: ProjectSource,
+}
+
+/// The kind of a host path a container gets or compose reads (§10.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostPathKind {
+    /// `services.*.volumes[]` of type `bind`.
+    VolumeBind,
+    /// A named volume to be created with `driver_opts` binding a device.
+    VolumeDriverOpts,
+    /// An existing named volume whose options bind a device.
+    VolumeExisting,
+    /// Top-level `secrets.<n>.file`.
+    SecretFile,
+    /// Top-level `configs.<n>.file`.
+    ConfigFile,
+    /// `services.*.env_file[]`: delivered into the container's environment.
+    EnvFile,
+    /// `include[].env_file`: compose interpolates the included file from it,
+    /// so its values can end up in any rendered field, host paths included.
+    IncludeEnvFile,
+    /// Top-level `include[]` paths.
+    Include,
+    /// `services.*.extends.file`.
+    Extends,
+    /// `services.*.build.context` (local).
+    BuildContext,
+    /// `services.*.build.dockerfile`.
+    Dockerfile,
+    /// `services.*.build.additional_contexts.*` (local).
+    AdditionalContext,
+    /// `services.*.build.ssh[]` `id=<path>`.
+    BuildSsh,
+    /// `services.*.devices[]`.
+    Device,
+    /// A `-f` compose file compose reads (pre-check, §10.2).
+    ComposeFile,
+    /// The project's `.env` compose reads (pre-check, §10.2).
+    Dotenv,
+    /// `services.*.label_file[]`: compose reads it into labels, which
+    /// `docker inspect` shows to anyone who can list containers.
+    LabelFile,
+    /// `services.*.volumes_from[]` naming `container:<name>`: every mount of
+    /// a container outside the project. Always refused (`container_ref`).
+    VolumesFrom,
+}
+
+impl HostPathKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            HostPathKind::VolumeBind => "volume_bind",
+            HostPathKind::VolumeDriverOpts => "volume_driver_opts",
+            HostPathKind::VolumeExisting => "volume_existing",
+            HostPathKind::SecretFile => "secret_file",
+            HostPathKind::ConfigFile => "config_file",
+            HostPathKind::EnvFile => "env_file",
+            HostPathKind::IncludeEnvFile => "include_env_file",
+            HostPathKind::Include => "include",
+            HostPathKind::Extends => "extends",
+            HostPathKind::BuildContext => "build_context",
+            HostPathKind::Dockerfile => "dockerfile",
+            HostPathKind::AdditionalContext => "additional_context",
+            HostPathKind::BuildSsh => "build_ssh",
+            HostPathKind::Device => "device",
+            HostPathKind::ComposeFile => "compose_file",
+            HostPathKind::Dotenv => "dotenv",
+            HostPathKind::LabelFile => "label_file",
+            HostPathKind::VolumesFrom => "volumes_from",
+        }
+    }
+
+    /// The kinds a container receives as a mount: the bind-mount floor
+    /// (§10.3) applies to them.
+    pub const fn is_mount(self) -> bool {
+        matches!(
+            self,
+            HostPathKind::VolumeBind
+                | HostPathKind::VolumeDriverOpts
+                | HostPathKind::VolumeExisting
+                | HostPathKind::Device
+        )
+    }
+}
+
+impl fmt::Display for HostPathKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// One host path and the bind policy's verdict on it (§10.2, §10.3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostPathReport {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service: Option<String>,
+    pub kind: HostPathKind,
+    /// The path as compose rendered it (made absolute against the project
+    /// directory when relative).
+    pub path: String,
+    pub read_only: bool,
+    pub allowed: bool,
+    /// The rule that allowed (`project_local`, `bind_allow`,
+    /// `profile:<name>`, `secrets_delivery`) or refused it (§10.3).
+    pub rule: String,
+}
+
+/// One refusal in a `bind_denied` error's `data.violations` (§4.5).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BindViolation {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service: Option<String>,
+    pub kind: HostPathKind,
+    pub path: String,
+    pub rule: String,
+}
+
+/// `compose.config`: reports, never refuses; never returns the rendered
+/// config.
+pub struct ComposeConfig;
+
+impl Op for ComposeConfig {
+    const METHOD: Method = Method::ComposeConfig;
+    type Params = ConfigParams;
+    type Result = ConfigReport;
+
+    fn input_stream(params: &ConfigParams) -> Option<&StreamIn> {
+        params.candidate.as_ref().map(|c| &c.content)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConfigParams {
+    pub project: ProjectName,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate: Option<Candidate>,
+}
+
+/// A proposed replacement for one of the project's compose files.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Candidate {
+    /// One of the project's compose files, relative to its directory.
+    pub file: RelPath,
+    /// At most 1 MiB.
+    pub content: StreamIn,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigReport {
+    /// Compose rendered the project.
+    pub ok: bool,
+    /// Why not: compose's bounded stderr, or the pre-check's refusal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub services: Vec<String>,
+    pub host_paths: Vec<HostPathReport>,
+}
+
+/// A `compose.run` verb (§11.10).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ComposeVerb {
+    Up,
+    Rebuild,
+    Start,
+    Stop,
+    Restart,
+    Down,
+    Rm,
+    Rmi,
+    Pull,
+}
+
+impl ComposeVerb {
+    /// The static argv words (`ComposeCmd::op_literal`).
+    pub const fn words(self) -> &'static [&'static str] {
+        match self {
+            ComposeVerb::Up => &["up", "-d"],
+            ComposeVerb::Rebuild => &["up", "-d", "--build"],
+            ComposeVerb::Start => &["start"],
+            ComposeVerb::Stop => &["stop"],
+            ComposeVerb::Restart => &["restart"],
+            ComposeVerb::Down => &["down"],
+            ComposeVerb::Rm => &["rm", "-f"],
+            ComposeVerb::Rmi => &["down", "--rmi", "all"],
+            ComposeVerb::Pull => &["pull"],
+        }
+    }
+
+    /// Whether the verb creates containers: the bind check runs (§10.2).
+    pub const fn creates_containers(self) -> bool {
+        matches!(self, ComposeVerb::Up | ComposeVerb::Rebuild)
+    }
+
+    /// Whether `services` may be given.
+    pub const fn takes_services(self) -> bool {
+        !matches!(self, ComposeVerb::Down | ComposeVerb::Rmi)
+    }
+}
+
+/// `compose.run`: streams 1 and 2, then `{exit_code}`.
+pub struct ComposeRun;
+
+impl Op for ComposeRun {
+    const METHOD: Method = Method::ComposeRun;
+    type Params = RunParams;
+    type Result = ExitResult;
+}
+
+/// The most services a `compose.run` may name.
+pub const RUN_SERVICES_MAX: usize = 64;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunParams {
+    pub project: ProjectName,
+    pub verb: ComposeVerb,
+    /// 1..=64; refused for `down` and `rmi` (checked by the handler).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub services: Option<Vec<ServiceName>>,
+}
+
+/// `compose.ps`.
+pub struct ComposePs;
+
+impl Op for ComposePs {
+    const METHOD: Method = Method::ComposePs;
+    type Params = ProjectParams;
+    type Result = Vec<ComposePsRow>;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComposePsRow {
+    pub name: String,
+    pub service: String,
+    pub state: String,
+    pub image: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn container_ref_grammar_and_prefix() {
+        let r = ContainerRef::parse("web-1").unwrap();
+        assert_eq!(r.as_id_prefix(), None);
+        let id = ContainerRef::parse("0123456789ab").unwrap();
+        assert_eq!(id.as_id_prefix(), Some("0123456789ab"));
+        assert_eq!(
+            ContainerRef::parse("0123456789a").unwrap().as_id_prefix(),
+            None
+        );
+        assert_eq!(
+            ContainerRef::parse("0123456789AB").unwrap().as_id_prefix(),
+            None
+        );
+        for bad in ["", "-x", ".x", "a/b", "a b", "a:b", &"a".repeat(129)] {
+            assert!(ContainerRef::parse(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn image_ref_grammar() {
+        for ok in [
+            "nginx",
+            "nginx:1.27",
+            "ghcr.io/a/b:tag",
+            "registry:5000/x@sha256:abc",
+            "sha256:0123abcd",
+        ] {
+            assert!(ImageRef::parse(ok).is_ok(), "{ok:?}");
+        }
+        for bad in ["", "-x", "a b", "a//b", "a..b", "a::b", "a$b", "/abs"] {
+            assert!(ImageRef::parse(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn since_grammar() {
+        for ok in [
+            // Go durations.
+            "10m",
+            "1s",
+            "1h30m",
+            "1.5h",
+            ".5h",
+            "1.h",
+            "300ms",
+            "2us",
+            "2\u{b5}s",
+            "2\u{3bc}s",
+            "100ns",
+            "1000000s",
+            "2562047h",
+            // Unix timestamps.
+            "0",
+            "1700000000",
+            "1700000000.123456789",
+            // RFC 3339 / Nano.
+            "2024-01-02T03:04:05Z",
+            "2024-01-02T03:04:05.123+02:00",
+            "2024-01-02T03:04:05.123456789-07:00",
+            // Local forms.
+            "2024-01-02T03:04:05",
+            "2024-01-02T03:04:05.5",
+            "2024-01-02T03:04",
+            "2024-01-02T03",
+            "2024-01-02",
+            "2024-02-29",
+            // Zone forms.
+            "2024-01-02Z",
+            "2024-01-02+02:00",
+            "2024-01-02-07:00",
+            "2024-01-02T03:04Z",
+            "2024-01-02T03-07:00",
+        ] {
+            assert!(Since::parse(ok).is_ok(), "{ok:?}");
+        }
+        for bad in [
+            "",
+            "m",
+            "h1",
+            ".h",
+            "7d",
+            "999999d",
+            "10w",
+            "1H",
+            "-1h",
+            "+1h",
+            "-1700000000",
+            "2562048h",
+            "1.2.3",
+            "1700000000.",
+            "1700000000.1234567890",
+            "2024-01-02T03:04:05+0200",
+            "2024-01-02T03:04:05.Z",
+            "2024-01-02T03:04:05.1234567890Z",
+            "2024-01-02t03:04:05Z",
+            "2024-01-02T03:04:05z",
+            "2024-13-02",
+            "2023-02-29",
+            "2024-01-02T24:00",
+            "2024-01-02T03:60",
+            "2024-01-02T03:04:60",
+            "2024-01-02T03:04.5",
+            "2024-01-02T03:04:05+24:00",
+            "2024-1-02",
+            "2024-01-02 03:04:05",
+            "10m;x",
+            "1h 30m",
+            &"1".repeat(65),
+        ] {
+            assert!(Since::parse(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn exec_newtypes() {
+        assert!(ExecUser::parse("www-data").is_ok());
+        assert!(ExecUser::parse("1000:1000").is_ok());
+        for bad in ["", "-u", "a:b:c", "a b", ":x", &"a".repeat(33)] {
+            assert!(ExecUser::parse(bad).is_err(), "{bad:?}");
+        }
+        assert!(ExecWorkdir::parse("/app").is_ok());
+        assert!(ExecWorkdir::parse("app").is_err());
+        assert!(ExecWorkdir::parse("/a\0").is_err());
+        assert!(ExecArg::parse("--version").is_ok());
+        assert!(ExecArg::parse("").is_err());
+        assert!(ExecArg::parse("a\0b").is_err());
+        assert!(ExecArg::parse(&"a".repeat(4097)).is_err());
+    }
+
+    #[test]
+    fn bounded_numbers() {
+        assert!(serde_json::from_value::<LogTail>(json!(0)).is_err());
+        assert!(serde_json::from_value::<LogTail>(json!(100_001)).is_err());
+        assert_eq!(
+            serde_json::from_value::<LogTail>(json!(50)).unwrap().get(),
+            50
+        );
+        assert!(serde_json::from_value::<PruneHours>(json!(8761)).is_err());
+    }
+
+    #[test]
+    fn filter_and_prune_shapes() {
+        let f: PsFilter = serde_json::from_value(json!("all")).unwrap();
+        assert_eq!(f, PsFilter::All);
+        let f: PsFilter = serde_json::from_value(json!({"project": "web"})).unwrap();
+        assert!(matches!(f, PsFilter::Project(_)));
+        assert!(serde_json::from_value::<PsFilter>(json!("any")).is_err());
+        assert!(serde_json::from_value::<PsFilter>(json!({"project": "Web"})).is_err());
+        assert_eq!(serde_json::to_value(PsFilter::All).unwrap(), json!("all"));
+        let m: PruneMode = serde_json::from_value(json!("dangling")).unwrap();
+        assert_eq!(m, PruneMode::Dangling);
+        let m: PruneMode = serde_json::from_value(json!({"unused_older_than_hours": 24})).unwrap();
+        assert!(matches!(m, PruneMode::UnusedOlderThan(h) if h.get() == 24));
+        assert!(serde_json::from_value::<PruneMode>(json!("all")).is_err());
+    }
+
+    #[test]
+    fn verbs() {
+        let v: ComposeVerb = serde_json::from_value(json!("rebuild")).unwrap();
+        assert_eq!(v.words(), ["up", "-d", "--build"]);
+        assert!(v.creates_containers());
+        assert!(!ComposeVerb::Down.takes_services());
+        assert!(serde_json::from_value::<ComposeVerb>(json!("exec")).is_err());
+    }
+}

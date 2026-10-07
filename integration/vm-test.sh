@@ -2,8 +2,7 @@
 # vm-test.sh - Workspace-level VM test lifecycle driver
 #
 # Boots and manages a 2-disk KVM guest (vdb=ZFS, vdc=btrfs) used by
-# both the deploy integration tests (hlctrl-deploy) and the MCP
-# integration tests (hlctrl-mcp).
+# the VM integration suites, and installs the node helper (hlctrl-priv) in it.
 #
 # Usage:
 #   ./vm-test.sh [options]
@@ -11,10 +10,13 @@
 # Options:
 #   --boot            Boot VM (requires VM_SSH_PUBKEY env var)
 #   --wait-ssh        Wait for VM SSH to be ready
+#   --provision-helper Install hlctrl-priv, its units, policy and fixtures in the guest
+#                     (requires VM_SSH_PRIVATE_KEY; HLCTRL_PRIV_BIN or a cargo toolchain)
 #   --compose-up      Copy workspace into ci-workspace volume (requires GITHUB_WORKSPACE)
-#   --compose-test    Run both integration suites in the ci-test container
+#   --compose-test    Run the integration suites in the ci-test container
 #   --compose-down    Stop and clean up compose infrastructure
-#   --test-local      Run both integration suites via cargo (requires VM_SSH_PRIVATE_KEY)
+#   --test-local      Run the integration suites via cargo (requires VM_SSH_PRIVATE_KEY;
+#                     VM_TEST_FILTER, if set, is passed to each suite as a name filter)
 #   --stop            Stop VM and clean ephemeral disks
 #   --clean           Clean up ephemeral disks (all for namespace)
 #   --clean-all       Also remove base images
@@ -62,6 +64,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --wait-ssh)
       ACTION="wait-ssh"
+      shift
+      ;;
+    --provision-helper)
+      ACTION="provision-helper"
       shift
       ;;
     --compose-up)
@@ -574,16 +580,13 @@ compose_up() {
 
   # Create fresh volume and populate with workspace contents.
   # The volume must contain:
-  #   target/debug/hlctrl-deploy    — hlctrl-deploy binary
   #   target/debug/hlctrl-mcp       — hlctrl-mcp binary
   #   target/debug/hlctrl           — hlctrl app binary (used by the cli suite via HLCTRL_BIN)
-  #   integration-deploy            — stripped integration test binary (hlctrl-deploy suite)
   #   integration-mcp               — stripped integration test binary (hlctrl-mcp suite)
   #   integration-compose           — stripped integration test binary (hlctrl-compose suite)
   #   integration-core              — stripped integration test binary (hlctrl-core suite)
   #   integration-cli               — stripped integration test binary (hlctrl-cli suite)
   #   .vm_ssh_keys/id_ed25519       — SSH private key for the test VM
-  #   crates/hlctrl-deploy/tests/integration/fixtures/  — fixture trees
   # These are produced by CI steps before calling compose_up; this function
   # tar-copies the entire workspace tree so they all arrive together.
   echo "  Creating volume ${volume_name}..."
@@ -606,12 +609,12 @@ compose_up() {
 compose_test() {
   echo "==> Running integration tests via docker-compose (project: ${COMPOSE_PROJECT})..."
 
-  # Run all five test suites sequentially inside the ci-test container.
+  # Run the four test suites sequentially inside the ci-test container.
   # --ignored: run tests gated with #[ignore] (the VM-dependent tests).
-  # --test-threads=1: avoid race conditions from concurrent deploys/SSH sessions.
+  # --test-threads=1: the suites share one guest; tests never run concurrently.
   # --nocapture: surface eprintln! infrastructure validation output in CI logs.
   #
-  # All five suites run even if an earlier one fails, then the step fails at the
+  # All suites run even if an earlier one fails, then the step fails at the
   # end if any did. Fail-fast (set -e) would hide later suites' failures behind
   # the first, turning each red suite into a separate ~40-min CI cycle to find.
   # Each test is #[serial] with RAII teardown, so suites don't contaminate.
@@ -627,11 +630,12 @@ compose_test() {
           rc=1
         fi
       }
-      run_suite "[1/5] deploy"  /workspace/integration-deploy
-      run_suite "[2/5] mcp"     /workspace/integration-mcp
-      run_suite "[3/5] compose" /workspace/integration-compose
-      run_suite "[4/5] core"    /workspace/integration-core
-      run_suite "[5/5] cli"     /workspace/integration-cli
+      # core holds the node-helper suite (helper_*), which needs the guest
+      # provisioned first (--provision-helper).
+      run_suite "[1/4] core"    /workspace/integration-core
+      run_suite "[2/4] mcp"     /workspace/integration-mcp
+      run_suite "[3/4] compose" /workspace/integration-compose
+      run_suite "[4/4] cli"     /workspace/integration-cli
       echo "=== SUITE SUMMARY: overall $( [ $rc -eq 0 ] && echo PASS || echo FAIL ) (rc=$rc) ==="
       exit $rc
     '
@@ -666,21 +670,23 @@ run_test_local() {
   export VM_GUEST_USER="${VM_GUEST_USER}"
   export VM_GUEST_SSH_KEY="${ssh_key}"
 
-  echo "  Running hlctrl-deploy integration tests..."
-  cargo test -p hlctrl-deploy --test integration -- --ignored --test-threads=1 --nocapture
-
-  echo "  Running hlctrl-mcp integration tests..."
-  cargo test -p hlctrl-mcp --test integration -- --ignored --test-threads=1 --nocapture
-
-  echo "  Running hlctrl-compose integration tests..."
-  cargo test -p hlctrl-compose --test integration -- --ignored --test-threads=1 --nocapture
-
-  echo "  Running hlctrl-core integration tests..."
-  cargo test -p hlctrl-core --test integration -- --ignored --test-threads=1 --nocapture
-
-  echo "  Running hlctrl-cli integration tests..."
+  # The binaries the cli and mcp suites run as subprocesses.
+  cargo build -p hlctrl-cli -p hlctrl-mcp
   export HLCTRL_BIN="${WORKSPACE_ROOT}/target/debug/hlctrl"
-  cargo test -p hlctrl-cli --test integration -- --ignored --test-threads=1 --nocapture
+  export HLCTRL_MCP_BIN="${WORKSPACE_ROOT}/target/debug/hlctrl-mcp"
+
+  # Every suite runs even if an earlier one fails; the action fails at the end
+  # if any did (as --compose-test does).
+  local rc=0 crate
+  for crate in hlctrl-core hlctrl-mcp hlctrl-compose hlctrl-cli; do
+    echo "  Running ${crate} integration tests..."
+    if ! cargo test -p "${crate}" --test integration -- ${VM_TEST_FILTER:+"${VM_TEST_FILTER}"} \
+      --ignored --test-threads=1 --nocapture; then
+      echo "  ${crate}: FAIL"
+      rc=1
+    fi
+  done
+  return ${rc}
 }
 
 # ============================================================================
@@ -695,6 +701,7 @@ case "$ACTION" in
     check_base_image
     boot_vm
     wait_for_ssh
+    "${SCRIPT_DIR}/scripts/provision-helper.sh"
     compose_up
     compose_test
     compose_down
@@ -710,6 +717,9 @@ case "$ACTION" in
     ;;
   wait-ssh)
     wait_for_ssh
+    ;;
+  provision-helper)
+    "${SCRIPT_DIR}/scripts/provision-helper.sh"
     ;;
   compose-up)
     compose_up

@@ -91,11 +91,6 @@ pub struct NodeInfo {
     #[serde(default)]
     pub roles: Vec<String>,
     pub enabled: bool,
-    /// The node's filesystem allow/block entries, mirrored from its
-    /// `nodes.yaml` `fs_rules:` block. `None` when the node has none, which is
-    /// also how it is omitted from the wire form.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fs_rules: Option<crate::inventory::FsRules>,
 }
 
 // ---------------------------------------------------------------------------

@@ -1,0 +1,639 @@
+//! An in-process node helper for tests: the real `hlctrl-priv` server loop,
+//! run over `UnixStream::pair()`, with no SSH and no root.
+//!
+//! [`FakeHelper`] is an [`SshRunner`] whose [`priv_client`] reaches that
+//! server, so code under test takes it wherever it takes a runner. Its
+//! `run_remote*` methods panic: the ctrl surface has no route to a node but
+//! the helper (§12.2), and a test that reaches a shell command is a bug.
+//!
+//! Two ways to answer calls, freely mixed (a handler registered with
+//! [`on`](FakeHelper::on) replaces whatever answered that op before):
+//!
+//! - **Canned handlers** — [`on`](FakeHelper::on) and
+//!   [`on_ctx`](FakeHelper::on_ctx) register a typed closure per op. Every
+//!   call they answer is recorded with its params ([`calls`](FakeHelper::calls)).
+//! - **The real ops** — [`with_runtime`](FakeHelper::with_runtime) serves
+//!   every op the helper implements against a [`Runtime`], e.g. one built
+//!   over roots in a tempdir by [`RuntimeFixture`].
+//!
+//! `lock.session` is recorded ([`sessions`](FakeHelper::sessions)) and, with
+//! no runtime, granted as asked (or refused, [`fail_sessions`](FakeHelper::fail_sessions)).
+//!
+//! Available to this crate's unit tests, and to other crates through the
+//! `test-support` feature.
+//!
+//! [`SshRunner`]: crate::ssh::SshRunner
+//! [`priv_client`]: crate::ssh::SshRunner::priv_client
+
+#![allow(clippy::unwrap_used, clippy::missing_panics_doc)]
+
+use std::collections::{BTreeMap, HashMap};
+use std::os::unix::net::UnixStream as StdUnixStream;
+use std::sync::{Arc, Mutex};
+
+use hlctrl_priv::ops::{Runtime, RuntimePolicySource, register_all};
+use hlctrl_priv::policy::schema::{FsSection, RootEntry};
+use hlctrl_priv::proto::HelperError;
+use hlctrl_priv::proto::method::Method;
+use hlctrl_priv::proto::ops::{
+    Features, LockSessionParams, LockSessionResult, MetaPolicyGet, NoParams, Op, Platform,
+    PolicyGetResult,
+};
+use hlctrl_priv::proto::types::RootName;
+use hlctrl_priv::server::{
+    CallContext, CallLog, CallRecord, Dispatcher, PolicySource, Server, SessionGuard,
+    SessionOpener, StaticHost, StaticPolicy, peer_cred,
+};
+use serde_json::Value;
+
+use super::{ConnectFn, PrivClient, PrivTransport};
+use crate::error::SshError;
+use crate::remote_cmd::RemoteCmd;
+use crate::ssh::{SshLine, SshOutput, SshRunner};
+
+/// One call a canned handler answered.
+#[derive(Debug, Clone)]
+pub struct Call {
+    /// The host the client was built for.
+    pub host: String,
+    pub method: Method,
+    /// The params as the helper decoded them, re-encoded.
+    pub params: Value,
+    /// Whether the call ran inside a `lock.session`.
+    pub in_session: bool,
+}
+
+/// One `lock.session` request.
+#[derive(Debug, Clone)]
+pub struct SessionCall {
+    pub host: String,
+    pub params: LockSessionParams,
+}
+
+/// One call as the server's call log saw it: every op, canned or real.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoggedCall {
+    pub host: String,
+    pub op: String,
+    /// The error code, 0 for success.
+    pub code: i32,
+}
+
+type Registration = Arc<dyn Fn(&mut Dispatcher, &Recorder) + Send + Sync>;
+
+#[derive(Default)]
+struct Inner {
+    regs: Mutex<BTreeMap<Method, Registration>>,
+    calls: Mutex<Vec<Call>>,
+    sessions: Mutex<Vec<SessionCall>>,
+    log: Mutex<Vec<LoggedCall>>,
+    runtime: Mutex<Option<Arc<Runtime>>>,
+    features: Mutex<Features>,
+    session_error: Mutex<Option<HelperError>>,
+    /// The digest `meta.hello` reports: the canned policy's.
+    policy_digest: Mutex<Option<String>>,
+    /// One transport per host, so the hello and policy caches live as long
+    /// as the fake, as they live as long as a pooled session.
+    transports: Mutex<HashMap<String, Arc<dyn PrivTransport>>>,
+}
+
+/// What a registration closure records into, for one connection.
+#[derive(Clone)]
+struct Recorder {
+    host: String,
+    inner: Arc<Inner>,
+}
+
+/// An in-process helper. Cheap to clone; clones share everything.
+#[derive(Clone, Default)]
+pub struct FakeHelper {
+    inner: Arc<Inner>,
+}
+
+impl std::fmt::Debug for FakeHelper {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FakeHelper").finish_non_exhaustive()
+    }
+}
+
+impl FakeHelper {
+    /// A helper with no ops but the server's own (`meta.hello`,
+    /// `lock.session`).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Answer `O` with `f`, recording each call.
+    pub fn on<O, F>(&self, f: F) -> &Self
+    where
+        O: Op + 'static,
+        F: Fn(O::Params) -> Result<O::Result, HelperError> + Send + Sync + 'static,
+    {
+        self.on_ctx::<O, _>(move |_ctx, p| f(p))
+    }
+
+    /// Answer `O` with `f`, which also gets the call's context (to read an
+    /// input stream or write output streams), recording each call.
+    pub fn on_ctx<O, F>(&self, f: F) -> &Self
+    where
+        O: Op + 'static,
+        F: Fn(&mut CallContext<'_>, O::Params) -> Result<O::Result, HelperError>
+            + Send
+            + Sync
+            + 'static,
+    {
+        let f = Arc::new(f);
+        let reg: Registration = Arc::new(move |d: &mut Dispatcher, rec: &Recorder| {
+            let f = f.clone();
+            let rec = rec.clone();
+            d.register::<O, _>(move |ctx, p| {
+                let in_session = ctx.session().is_some();
+                rec.inner.calls.lock().unwrap().push(Call {
+                    host: rec.host.clone(),
+                    method: O::METHOD,
+                    params: serde_json::to_value(&p).unwrap_or(Value::Null),
+                    in_session,
+                });
+                f(ctx, p)
+            });
+        });
+        self.inner.regs.lock().unwrap().insert(O::METHOD, reg);
+        self
+    }
+
+    /// Answer `meta.policy_get` with `policy`; `meta.hello` reports its
+    /// digest. Calling it again replaces the policy, as an edit of the
+    /// node's policy file does.
+    pub fn with_policy(&self, policy: PolicyGetResult) -> &Self {
+        *self.inner.policy_digest.lock().unwrap() = Some(policy.digest.clone());
+        self.on::<MetaPolicyGet, _>(move |NoParams {}| Ok(policy.clone()))
+    }
+
+    /// Serve every op the helper implements from `rt` (canned handlers still
+    /// win). `rt`'s policy is the one `meta.policy_get` answers, and its
+    /// locker serves `lock.session`.
+    pub fn with_runtime(&self, rt: Arc<Runtime>) -> &Self {
+        *self.inner.runtime.lock().unwrap() = Some(rt);
+        self
+    }
+
+    /// The features `meta.hello` reports.
+    pub fn with_features(&self, features: Features) -> &Self {
+        *self.inner.features.lock().unwrap() = features;
+        self
+    }
+
+    /// Refuse every `lock.session` with `e` (e.g. `locked`).
+    pub fn fail_sessions(&self, e: HelperError) -> &Self {
+        *self.inner.session_error.lock().unwrap() = Some(e);
+        self
+    }
+
+    /// Every call a canned handler answered, in order.
+    pub fn calls(&self) -> Vec<Call> {
+        self.inner.calls.lock().unwrap().clone()
+    }
+
+    /// The calls of one method, in order.
+    pub fn calls_of(&self, m: Method) -> Vec<Call> {
+        self.calls().into_iter().filter(|c| c.method == m).collect()
+    }
+
+    /// The methods of every recorded call, in order, leaving out
+    /// `meta.policy_get` and `meta.hello` (cache fills, not operations).
+    pub fn methods(&self) -> Vec<Method> {
+        self.calls()
+            .into_iter()
+            .map(|c| c.method)
+            .filter(|m| !matches!(m, Method::MetaPolicyGet | Method::MetaHello))
+            .collect()
+    }
+
+    /// Every `lock.session` request, in order.
+    pub fn sessions(&self) -> Vec<SessionCall> {
+        self.inner.sessions.lock().unwrap().clone()
+    }
+
+    /// Every call the server's call log saw, canned or real.
+    pub fn logged(&self) -> Vec<LoggedCall> {
+        self.inner.log.lock().unwrap().clone()
+    }
+
+    /// A client for `host`, as [`SshRunner::priv_client`] hands out.
+    pub fn client(&self, host: &str) -> PrivClient {
+        let transport = {
+            let mut map = self.inner.transports.lock().unwrap();
+            map.entry(host.to_string())
+                .or_insert_with(|| {
+                    let this = self.clone();
+                    let host = host.to_string();
+                    Arc::new(ConnectFn::new(move || {
+                        let (client, srv) = StdUnixStream::pair()?;
+                        let server = this.server(&host);
+                        std::thread::spawn(move || {
+                            if let Ok(write) = srv.try_clone() {
+                                server.serve(srv, write);
+                            }
+                        });
+                        client.set_nonblocking(true)?;
+                        tokio::net::UnixStream::from_std(client)
+                    })) as Arc<dyn PrivTransport>
+                })
+                .clone()
+        };
+        PrivClient::new(host, transport)
+    }
+
+    fn server(&self, host: &str) -> Server {
+        let rec = Recorder {
+            host: host.to_string(),
+            inner: self.inner.clone(),
+        };
+        let rt = self.inner.runtime.lock().unwrap().clone();
+        let mut d = Dispatcher::new();
+        if let Some(rt) = &rt {
+            register_all(&mut d, rt);
+        }
+        for reg in self.inner.regs.lock().unwrap().values() {
+            reg(&mut d, &rec);
+        }
+        let policy: Box<dyn PolicySource> = match &rt {
+            Some(rt) => Box::new(RuntimePolicySource(rt.clone())),
+            None => Box::new(StaticPolicy {
+                peer_uid: own_uid(),
+                digest: self
+                    .inner
+                    .policy_digest
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .unwrap_or_else(|| "sha256:fake".to_string()),
+            }),
+        };
+        let features = *self.inner.features.lock().unwrap();
+        Server::new(
+            policy,
+            Box::new(StaticHost {
+                platform: Platform::Debian,
+                features,
+            }),
+            d,
+        )
+        .with_sessions(Box::new(Opener {
+            rec: rec.clone(),
+            runtime: rt,
+        }))
+        .with_log(Box::new(Log(rec)))
+    }
+}
+
+/// The `peer_uid` a [`RuntimeFixture`] policy names for a test running as
+/// `uid`: that uid, or for root (as CI runs the tests) [`ROOT_RUN_PEER_UID`].
+///
+/// A policy may not name uid 0, on the helper or on the controller, which
+/// validates what `meta.policy_get` returns; neither rule bends for tests.
+/// None needs to: the helper serves a root peer whatever uid its policy
+/// names, so a root run is served by the same check a node applies.
+pub fn policy_peer_uid(uid: u32) -> u32 {
+    if uid == 0 { ROOT_RUN_PEER_UID } else { uid }
+}
+
+/// The policy's `peer_uid` in a [`RuntimeFixture`] built by root: `nobody`.
+pub const ROOT_RUN_PEER_UID: u32 = 65534;
+
+/// The test process's own uid: the peer every in-process connection reports.
+pub fn own_uid() -> u32 {
+    let (a, _b) = StdUnixStream::pair().unwrap();
+    peer_cred(&a).unwrap().uid
+}
+
+struct Log(Recorder);
+
+impl CallLog for Log {
+    fn record(&self, r: &CallRecord<'_>) {
+        self.0.inner.log.lock().unwrap().push(LoggedCall {
+            host: self.0.host.clone(),
+            op: r.op.to_string(),
+            code: r.code,
+        });
+    }
+}
+
+struct Opener {
+    rec: Recorder,
+    runtime: Option<Arc<Runtime>>,
+}
+
+struct Granted;
+
+impl SessionGuard for Granted {
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+}
+
+impl SessionOpener for Opener {
+    fn open(
+        &self,
+        ctx: &mut CallContext<'_>,
+        params: LockSessionParams,
+    ) -> Result<(LockSessionResult, Box<dyn SessionGuard>), HelperError> {
+        self.rec.inner.sessions.lock().unwrap().push(SessionCall {
+            host: self.rec.host.clone(),
+            params: params.clone(),
+        });
+        if let Some(e) = self.rec.inner.session_error.lock().unwrap().clone() {
+            return Err(e);
+        }
+        match &self.runtime {
+            Some(rt) => rt.locker.open(ctx, params),
+            None => Ok((
+                LockSessionResult {
+                    held: params.keys,
+                    since: "2026-01-01T00:00:00Z".to_string(),
+                },
+                Box::new(Granted),
+            )),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl SshRunner for FakeHelper {
+    async fn run_remote(
+        &self,
+        host: &str,
+        _user: &str,
+        command: &RemoteCmd,
+    ) -> Result<SshOutput, SshError> {
+        panic!(
+            "ctrl code ran a shell command on {host}: {}; every node operation goes through the helper",
+            command.to_command_string()
+        )
+    }
+
+    async fn run_remote_streaming(
+        &self,
+        host: &str,
+        _user: &str,
+        command: &RemoteCmd,
+        _tx: tokio::sync::mpsc::Sender<SshLine>,
+    ) -> Result<SshOutput, SshError> {
+        panic!(
+            "ctrl code ran a shell command on {host}: {}; every node operation goes through the helper",
+            command.to_command_string()
+        )
+    }
+
+    async fn run_remote_with_stdin(
+        &self,
+        host: &str,
+        _user: &str,
+        command: &RemoteCmd,
+        _stdin: &[u8],
+    ) -> Result<SshOutput, SshError> {
+        panic!(
+            "ctrl code ran a shell command on {host}: {}; every node operation goes through the helper",
+            command.to_command_string()
+        )
+    }
+
+    fn priv_client(&self, host: &str, _user: &str) -> PrivClient {
+        self.client(host)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Policies
+// ---------------------------------------------------------------------------
+
+/// A `meta.policy_get` result with `roots` (`(name, path, projects)`) and
+/// `fs`, for canned-handler tests. Its paths need not exist.
+pub fn policy(roots: &[(&str, &str, bool)], fs: FsSection) -> PolicyGetResult {
+    PolicyGetResult {
+        digest: "sha256:fake".to_string(),
+        peer_uid: 991,
+        exec_into_privileged: true,
+        roots: roots
+            .iter()
+            .map(|(name, path, projects)| {
+                (
+                    RootName::parse(name).unwrap(),
+                    RootEntry {
+                        path: (*path).to_string(),
+                        projects: *projects,
+                    },
+                )
+            })
+            .collect(),
+        fs,
+        bind: Default::default(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// A real runtime over a tempdir
+// ---------------------------------------------------------------------------
+
+/// A helper [`Runtime`] over roots in a tempdir, for tests that want the real
+/// ops (file reads and writes, CAS, ownership defaults) rather than canned
+/// answers. The policy's peer uid is the test's own; see [`policy_peer_uid`]
+/// for a run as root.
+pub struct RuntimeFixture {
+    pub dir: tempfile::TempDir,
+    pub rt: Arc<Runtime>,
+    /// The helper's lock and holder directories, on [`LOCK_TMPFS`].
+    _locks: tempfile::TempDir,
+}
+
+/// Where a [`RuntimeFixture`] keeps its lock directories: the helper refuses
+/// a lock directory that is not on tmpfs (§9.1), and `/dev/shm` is tmpfs on
+/// every Linux host and in every container these tests run in.
+pub const LOCK_TMPFS: &str = "/dev/shm";
+
+impl RuntimeFixture {
+    /// Build a runtime from `policy_toml`, in which every `{root}` is
+    /// replaced by the tempdir's path. `layout` runs first, with that path, to
+    /// create the roots and their contents. `version` and `peer_uid` are
+    /// supplied; the text must not set them.
+    ///
+    /// `None` (with a note on stderr) when the tempdir is reached through a
+    /// symlink, which the helper's roots refuse.
+    ///
+    /// # Panics
+    ///
+    /// When [`LOCK_TMPFS`] cannot hold the lock directories: every op that
+    /// locks would fail, and skipping would read as a pass.
+    pub fn new(layout: impl FnOnce(&std::path::Path), policy_toml: &str) -> Option<Self> {
+        use hlctrl_priv::compose::project::ComposeProjectResolver;
+        use hlctrl_priv::exec::Programs;
+        use hlctrl_priv::fsops::accounts::AccountDb;
+        use hlctrl_priv::fsops::resolve::Roots;
+        use hlctrl_priv::lock::{LockDirs, Locker};
+        use hlctrl_priv::policy::load::parse_policy;
+        use hlctrl_priv::proto::stream::Sha256Hex;
+        use std::os::unix::fs::DirBuilderExt;
+
+        let uid = own_uid();
+        let dir = tempfile::tempdir().unwrap();
+        let t = dir.path();
+        let locks = tempfile::tempdir_in(LOCK_TMPFS)
+            .unwrap_or_else(|e| panic!("no {LOCK_TMPFS} for the helper's lock directory: {e}"));
+        for d in ["locks", "holders"] {
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(locks.path().join(d))
+                .unwrap();
+        }
+        layout(t);
+        let toml = format!(
+            "version = 1\npeer_uid = {}\n{}",
+            policy_peer_uid(uid),
+            policy_toml.replace("{root}", &t.display().to_string())
+        );
+        let policy = parse_policy(&toml).expect("fixture policy is valid");
+        let roots = match Roots::open(&policy) {
+            Ok(r) => r,
+            Err((name, e)) => {
+                eprintln!("skipping: root {name} did not open ({e})");
+                return None;
+            }
+        };
+        let dirs = LockDirs::new(locks.path().join("locks"), locks.path().join("holders"));
+        if let Err(e) = dirs.check() {
+            panic!("the helper refuses the lock directory under {LOCK_TMPFS}: {e}");
+        }
+        let locker = Locker::new(dirs);
+        let programs = Arc::new(Programs::none(Platform::Debian));
+        let rt = Arc::new(Runtime {
+            policy,
+            digest: format!("sha256:{}", Sha256Hex::of(toml.as_bytes())),
+            roots,
+            accounts: AccountDb::system(),
+            projects: Box::new(ComposeProjectResolver::new(programs.clone())),
+            locker,
+            programs,
+        });
+        Some(Self {
+            dir,
+            rt,
+            _locks: locks,
+        })
+    }
+
+    /// The tempdir's path.
+    pub fn path(&self) -> &std::path::Path {
+        self.dir.path()
+    }
+
+    /// A [`FakeHelper`] serving this runtime.
+    pub fn helper(&self) -> FakeHelper {
+        let h = FakeHelper::new();
+        h.with_runtime(self.rt.clone());
+        h
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fs::guard::{Operation, Target};
+    use crate::fs::path::NormPath;
+    use hlctrl_priv::proto::ErrorKind;
+    use hlctrl_priv::proto::fs_ops::{PathStat, PathStatParams};
+
+    #[tokio::test]
+    async fn canned_handlers_answer_and_are_recorded() {
+        let h = FakeHelper::new();
+        h.with_policy(policy(
+            &[("docker", "/fast/docker", true)],
+            FsSection {
+                allow_paths: vec!["/fast/docker/**".into()],
+                ..Default::default()
+            },
+        ));
+        h.on::<PathStat, _>(|_p: PathStatParams| {
+            Err(HelperError::new(ErrorKind::NotFound, "gone"))
+        });
+        let c = h.priv_client("charlie", "hlctrl");
+        let pol = c.policy().await.unwrap();
+        let path = NormPath::parse("/fast/docker/web/a").unwrap();
+        assert!(
+            pol.guard()
+                .evaluate(Target::Path(&path), Operation::Mutate)
+                .is_allowed()
+        );
+        let r = pol.path_ref(&path).unwrap();
+        let err = c
+            .call::<PathStat>(&PathStatParams { path: r })
+            .await
+            .unwrap_err();
+        assert!(matches!(err, crate::HlError::NotFound { .. }), "{err:?}");
+        let calls = h.calls_of(Method::PathStat);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].host, "charlie");
+        assert_eq!(calls[0].params["path"]["rel"], "web/a");
+        // The policy is cached per host, like a pooled session's.
+        h.priv_client("charlie", "hlctrl").policy().await.unwrap();
+        assert_eq!(h.calls_of(Method::MetaPolicyGet).len(), 1);
+    }
+
+    /// The policy is re-validated per call against the digest `meta.hello`
+    /// reports: a rule added on the node applies to the next operation, over
+    /// the same pooled session.
+    #[tokio::test]
+    async fn a_changed_policy_is_refetched_on_the_next_call() {
+        let h = FakeHelper::new();
+        let mut first = policy(&[("docker", "/fast/docker", true)], FsSection::default());
+        first.digest = "sha256:one".into();
+        h.with_policy(first);
+        let c = h.priv_client("charlie", "hlctrl");
+        assert_eq!(c.policy().await.unwrap().digest(), "sha256:one");
+        assert_eq!(c.policy().await.unwrap().digest(), "sha256:one");
+        assert_eq!(
+            h.calls_of(Method::MetaPolicyGet).len(),
+            1,
+            "unchanged: cached"
+        );
+        let hellos = h.logged().iter().filter(|c| c.op == "meta.hello").count();
+        assert_eq!(hellos, 2, "checked on every call");
+
+        let mut second = policy(
+            &[("docker", "/fast/docker", true)],
+            FsSection {
+                redact: vec![hlctrl_priv::policy::schema::RedactRule {
+                    path: "/fast/docker/*/secrets.yaml".into(),
+                    mask_keys: vec!["password".into()],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        );
+        second.digest = "sha256:two".into();
+        h.with_policy(second);
+        let p = h.priv_client("charlie", "hlctrl").policy().await.unwrap();
+        assert_eq!(p.digest(), "sha256:two");
+        assert_eq!(p.policy().redact().len(), 1);
+        assert_eq!(h.calls_of(Method::MetaPolicyGet).len(), 2);
+    }
+
+    /// A root run names a valid non-root peer; everyone else names itself.
+    #[test]
+    fn a_root_run_names_a_non_root_peer_uid() {
+        assert_eq!(policy_peer_uid(1000), 1000);
+        assert_eq!(policy_peer_uid(0), ROOT_RUN_PEER_UID);
+        assert_ne!(ROOT_RUN_PEER_UID, 0);
+        // Production validation is unchanged: 0 is still refused.
+        let toml = "version = 1\npeer_uid = 0\n";
+        assert!(hlctrl_priv::policy::load::parse_policy(toml).is_err());
+    }
+
+    #[tokio::test]
+    #[should_panic(expected = "ctrl code ran a shell command")]
+    async fn a_shell_command_is_a_test_failure() {
+        let h = FakeHelper::new();
+        let _ = h
+            .run_remote("charlie", "u", &RemoteCmd::new("true").unwrap())
+            .await;
+    }
+}

@@ -1,10 +1,24 @@
 # homelab-ctrl — MCP tool inventory
 
-**Companion to:** [`DESIGN.md`](DESIGN.md) (esp. §5 tool surface, §6 auth)
+**Companion to:** [`DESIGN.md`](DESIGN.md) (tool surface, auth model)
 
 The agent-facing tools exposed by the `hlctrl-mcp` server. Each is a thin
 entrypoint over an `hlctrl-core` / `hlctrl-compose` function; the same functions
-back the `hlctrl` CLI (see DESIGN.md §5.1 for the `hlctrl compose` CLI surface).
+back the `hlctrl` CLI (see DESIGN.md for the `hlctrl compose` CLI surface).
+Every node operation goes through the node's privileged helper (`hlctrl-priv`);
+no tool runs a shell command on a node.
+
+---
+
+## Tool index
+
+33 tools. `*` marks `_meta["anthropic/requiresUserInteraction"]: true` (the
+ten tools in Conventions). Tier is `base` for reads, `write` for the rest.
+
+| Tier | Tools |
+| --- | --- |
+| base | `homelab_which`, `homelab_status`, `homelab_nodes`, `homelab_logs`, `homelab_check`, `homelab_dataset_list`, `homelab_dataset_destroy_preflight`, `homelab_file_list`, `homelab_file_read`, `homelab_secret_list`, `homelab_docker_image_ls`, `homelab_docker_df`, `homelab_lock_status`, `homelab_changelog_list`, `homelab_changelog_show` |
+| write | `homelab_compose`, `homelab_compose_down`\*, `homelab_file_edit`, `homelab_file_write`, `homelab_file_attrs`, `homelab_file_remove`\*, `homelab_dir_remove`\*, `homelab_file_rename`, `homelab_secret_set`\*, `homelab_dataset_create`, `homelab_dataset_set`\*, `homelab_dataset_inherit`\*, `homelab_dataset_share`, `homelab_dataset_rollback`\*, `homelab_snapshot_destroy`\*, `homelab_dataset_destroy`\*, `homelab_docker_image_prune`\*, `homelab_changelog_add` |
 
 ---
 
@@ -12,14 +26,17 @@ back the `hlctrl` CLI (see DESIGN.md §5.1 for the `hlctrl compose` CLI surface)
 
 - **Naming:** tools are prefixed `homelab_` so they're unambiguous in an agent's
   tool set alongside other MCPs. (Open choice — see §"Open choices".)
-- **Auth tiers** (see DESIGN.md §6):
+- **Auth tiers** (see the auth model in DESIGN.md):
   - **base** — every call requires the base server auth header. All read tools.
   - **write** — same base auth, plus `require_reason` where the policy table
-    (§Configuration) sets it for that operation. Three write tools,
-    `homelab_compose_down`, `homelab_secret_set` and
-    `homelab_dataset_destroy`, additionally carry
+    (§Configuration) sets it for that operation. Ten write tools,
+    `homelab_compose_down`, `homelab_secret_set`,
+    `homelab_dataset_destroy`, `homelab_dataset_rollback`,
+    `homelab_snapshot_destroy`, `homelab_docker_image_prune`,
+    `homelab_file_remove`, `homelab_dir_remove`, `homelab_dataset_set` and
+    `homelab_dataset_inherit`, additionally carry
     `_meta["anthropic/requiresUserInteraction"]: true`, which makes Claude
-    Code prompt for approval on every call — see DESIGN.md §6.2 for exactly
+    Code prompt for approval on every call — see the approval discussion in DESIGN.md for exactly
     what that does and does not guarantee. No other tool carries this flag.
     `homelab_changelog_add` is write-tier too — it is a **git** write rather
     than an infra mutation, mutating a shared checkout and pushing — but
@@ -46,28 +63,44 @@ back the `hlctrl` CLI (see DESIGN.md §5.1 for the `hlctrl compose` CLI surface)
   match runs on instead of requiring disambiguation.
 - **Error model:** failures return `{ "error": "<code>", "message": "...", ... }`.
   Codes emitted by the error mapper (`err_json`):
-  - `not_found` — no match for the given service/query.
+  - `not_found` (+`data` when the node's helper reported it, e.g. `target`)
+    — no match for the given service/query, or the target does not exist.
   - `ambiguous` (+`candidates`) — service matched multiple distinct locations
     (or, for `homelab_logs`, multiple containers with no single one named by
     the query); re-issue with `node`, or a more specific query.
+  - `channels_exhausted` (+`node`, `cap`, `waited_secs`) — every relay channel
+    to the node (`cap`, `SSH_MAX_CHANNELS_PER_HOST`) stayed in use for
+    `waited_secs` (`SSH_CHANNEL_WAIT_SECS`, default 60), so a node-helper call
+    was not started. Nothing was sent; retry once the other work finishes.
   - `unreachable` (+`node`) — the node was never reached (transport/timeout).
     For a connection failure `message` carries the underlying ssh cause after
     the transport text (e.g. `failed to connect to the remote host: Could not
     resolve hostname charlie: Name or service not known`), so resolution,
     refusal, key rejection and connect timeout are distinguishable. The cause
     is ssh's own stderr, so it can name the resolved address, port and key
-    path.
+    path. `outcome_unknown: true` (present only then) means the connection
+    to the node's helper was lost after the request was sent and before its
+    answer: the operation may or may not have taken effect, so re-read the
+    target before retrying a mutation.
   - `reason_required` — the operation requires `reason` and none was given.
   - `schema` (+`field`) — changelog frontmatter/body validation failure (see
     `homelab_changelog_add`).
   - `unknown_node` (+`node`) — a node name isn't in the inventory (e.g. a
     changelog entry's `nodes` list).
-  - `locked` — the deploy mutex is held by another operation
-    (`homelab_compose` / `homelab_compose_down` only); `message` names the
-    holder and how long it has been held.
+  - `locked` (+`holders`, `data`) — a lock is held by another operation (the
+    project lock for `homelab_compose` / `homelab_compose_down` and the file
+    writes; the dataset keys for `homelab_dataset_destroy`). `message` is
+    the node helper's, naming the lock, followed by who holds it. `holders`
+    lists them as the helper's `lock.status` reports them — `key`, `mode`,
+    `pid`, and when known `peer_uid`, `holder` (`tool`, `op`, `reason`),
+    `since` — each with `age` (e.g. `3m12s`) when `since` is known. `data`
+    is the rest of the helper's report: `key` (the key not acquired),
+    `holders_known` (false when the helper could not read the holders, then
+    with `holders_error`), and `reason: "keys_grew"` when the keys an op
+    needed kept growing while they were being locked.
   - `self_target` — the service resolves to the MCP server's own compose project
-    (`homelab_compose` / `homelab_compose_down` only). Refused before any lock or
-    SSH mutation; `message` names the supported path (a published release, or the
+    (`homelab_compose` / `homelab_compose_down` only). Refused before any
+    `compose.run` is sent; `message` names the supported path (a published release, or the
     `hlctrl` CLI from a workstation).
   - `git` — a git command outside the retryable changelog push path failed to
     spawn or exited non-zero.
@@ -81,17 +114,22 @@ back the `hlctrl` CLI (see DESIGN.md §5.1 for the `hlctrl compose` CLI surface)
     `[A-Za-z0-9._-]`) is rejected locally, before any SSH command runs, but
     also comes back as `ssh` (wrapping `SshError::Quote`) rather than
     `invalid_input` — despite nothing having executed remotely.
-  - `denied` — the path guard refused the target: it is outside the node's
-    `docker_root`, a secret path, or something the node's `fs_rules` block.
-    `message` carries the guard's own reason. A mutation of a path no
-    `fs_rules` entry allows is refused this way too — writes are default-deny.
+  - `denied` (+`rule`, `data` when the node's helper refused) — the path
+    guard refused the target: it is outside the node's `docker_root`, a
+    secret path, or something the `[fs]` table of the node's policy
+    (`/etc/hlctrl/policy.toml`) blocks. `message` carries the guard's own
+    reason; a helper refusal also names its `rule` (e.g. `block_paths`,
+    `allow_paths`, `symlink`) and its `data` (e.g. `target`). A mutation of
+    a path no `allow_paths` entry allows is refused this way too — writes are
+    default-deny.
   - `stale_read` (+`expected`, `actual`) — the `read_sha256` supplied with an
     edit or overwrite does not match the file's current content, or the file
-    changed between that check and the write (re-checked under the deploy
-    lock). `expected`/`actual` are the two content hashes (freshness tokens
-    for a redacted file); for a file that appeared or disappeared in between
-    they are `absent`/`present`, and for a path that now resolves elsewhere
-    the two real paths. Re-read and re-issue; nothing was written.
+    changed between that check and the write (the helper's compare-and-swap,
+    under the project lock). `expected`/`actual` are the two content hashes;
+    for a redacted file `expected` is the freshness token presented and
+    `actual` reads `changed` (`present` for one that appeared), never a hash;
+    for a file that appeared or disappeared in between they are
+    `absent`/the current hash. Re-read and re-issue; nothing was written.
   - `validation_failed` — candidate content failed its format check (YAML,
     TOML or JSON parse, `.env` syntax, or `docker compose config` for a
     compose file). The file is unchanged.
@@ -138,6 +176,25 @@ back the `hlctrl` CLI (see DESIGN.md §5.1 for the `hlctrl compose` CLI surface)
     or `mode` outside the forms in the File tools section).
   - `gitea` — reserved for Gitea API failures; defined in the error type but
     not currently raised by any tool handler.
+  - `unsupported_operation` (+`node`, `op`) — the node's privileged helper
+    (`hlctrl-priv`) does not serve the operation `op`.
+  - `helper` (+`node`, `kind`, `code`, `data`) — any other failure reported by
+    the node's privileged helper, or of the connection to it, kept whole:
+    `kind` and `code` are the helper's error class and JSON-RPC code, `data`
+    its kind-specific fields. `kind` `helper_unavailable` means the helper is
+    not installed or not listening on that node (never `unreachable`). A helper
+    that dies after taking a request is `unreachable` with `outcome_unknown`.
+    Other kinds seen here: `bind_denied` (`data.violations`: a compose
+    project mounts a host path the node's bind policy does not allow),
+    `conflict` (`data.reason`), `unavailable` (`data.feature`: zfs, btrfs or
+    docker absent on the node), `limit_exceeded` (`data.limit`),
+    `command_failed` (`data.program`, `data.exit_code`) and `protocol`.
+  - `input_stream` (+`node`) — reading the local source of content being
+    sent to the node's privileged helper failed; the call was abandoned.
+  - `node_policy` (+`node`) — the node policy (`/etc/hlctrl/policy.toml`)
+    that `node`'s helper reported does not validate on the controller. The
+    policy is where the controller's path guard and the node's roots come
+    from, so no path or dataset operation on that node can proceed.
   - `unreachable` vs `ssh`: these split on whether the remote command ever ran.
     A transport or timeout failure — the node was not reached, so nothing
     executed — is `unreachable` and always names the `node`. A command that ran
@@ -212,10 +269,15 @@ Locate a service across nodes.
   informational — the same path `homelab_file_read` and `homelab_compose`
   resolve internally from `service` (+`node`); there is no argument on either
   tool to pass a path back in directly (see Deferred / candidate tools).
+- Each node is asked through its helper (`docker.ps`). A node whose helper
+  reports docker absent contributes no matches; a node that cannot be reached
+  fails the call `unreachable`, and one with no helper `helper_unavailable`.
 
 ### `homelab_status`
 
-Multi-node container listing (`docker ps` on each node over SSH as `deploy`).
+Multi-node container listing (the helper's `docker.ps` on each node). A node
+that cannot be reached, or has no helper, is `reachable: false` with the
+error; one whose helper reports docker absent lists no containers.
 
 - **Args:** `node` (string, optional), `match` (string, optional — name
   filter), `all` (bool, default false — include stopped).
@@ -249,41 +311,33 @@ Static inventory from `nodes.yaml`. No node access required (pure data).
         "ssh_user": "stonefish", "ssh_aliases": [],
         "docker_root": "/fast/docker/data", "zfs": true,
         "filesystem": "zfs",
-        "roles": ["media", "ai-inference", "..."], "enabled": true,
-        "fs_rules": {
-          "allow_datasets": ["fast/docker/data"],
-          "allow_paths": ["/fast/docker/data"],
-          "block_datasets_count": 1,
-          "block_paths_count": 0
-        } }
+        "roles": ["media", "ai-inference", "..."], "enabled": true }
     ]
   }
   ```
 
-- **`fs_rules`:** the node's filesystem allow/block configuration, or `null`
-  when the node declares none (it then runs under the unconfigured guard:
-  reads broad, every mutating operation refused).
-
-  The **allow** lists are returned as written. They describe the surface the
-  node's operations may reach — the same surface `homelab_dataset_list` and
-  `homelab_subvolume_list` enumerate — so they disclose nothing those tools
-  withhold, and they are what an operator needs to see to explain a refusal.
-
-  The **block** lists are returned as counts (`block_datasets_count`,
-  `block_paths_count`), never as their entries. This is the same rule the
-  enumeration tools follow: a denial reports a count, not identities. An
-  operator who blocks a dataset to keep it out of `homelab_dataset_list` gets
-  the same treatment here, so the two tools cannot contradict each other about
-  the same policy. That *something* is blocked, and how much, is still
-  reported; what is blocked is not.
+- `ssh_user` is inventory data only: the controller reaches every node as
+  `HL_SSH_USER` (default `hlctrl`), whose only command is the node helper's
+  relay.
+- A node's filesystem policy (allow and block lists, redaction rules) is not
+  part of the inventory: it lives on the node, in the helper's
+  `/etc/hlctrl/policy.toml`, and no node row carries it.
 
 ### `homelab_logs`
 
 Tail a service's container logs.
 
-- **Args:** `service` (required), `node` (optional), `tail` (int, default 200,
-  hard-capped), `since` (string, optional — e.g. `10m`, `2h`).
-- **Returns:** `{ "service": "...", "node": "...", "lines": ["..."] }`.
+- **Args:** `service` (required), `node` (optional), `tail` (int, default 200;
+  clamped to between 1 and `LOG_TAIL_MAX`, default 500), `since` (string, optional, at most 64 bytes —
+  a Go duration such as `10m`, `1h30m` or `1.5h`, units `ns`, `us`, `ms`,
+  `s`, `m`, `h` and no day unit; a unix timestamp such as `1700000000`; or a
+  date `YYYY-MM-DD`, optionally followed by `THH`, `THH:MM`, `THH:MM:SS` or
+  `THH:MM:SS.fraction` and a zone `Z` or `±HH:MM` (local time without one);
+  anything else, `7d` included, is `invalid_input`, before any node is
+  asked).
+- **Returns:** `{ "service": "...", "node": "...", "lines": ["..."] }` — the
+  container's stdout and stderr (the helper's `docker.logs`), each line whole
+  and without its line ending, in the order the helper read them.
 - **Target resolution is per container, not per project** — logs belong to one
   container, so a multi-service project cannot collapse to a single target the
   way the location-based tools do (§Conventions). When the query matches
@@ -303,12 +357,12 @@ Guarded read and edit of files under a node's `docker_root`: compose files,
 `.env`, and the config files services expect to be managed by file edits.
 Confinement, the secret floor and the approval gate are described in
 `file-management-design.md`; the guard itself in
-`operation-safety-architecture.md` §8.
+`operation-safety-architecture.md` (path guard).
 
 Whether an operation needs a `reason` is **configuration** (§Configuration).
-None of the file tools carries the client-enforced approval flag; the write
-tools that do are `homelab_compose_down`, `homelab_secret_set` and
-`homelab_dataset_destroy` (see the Conventions section above).
+Of the file tools only `homelab_file_remove` and `homelab_dir_remove` carry
+the client-enforced approval flag (see the Conventions section above, which
+lists every tool that does).
 
 **Owner, group and mode.** Wherever a tool takes them, they are checked before
 anything touches a node, and anything else is `invalid_input`:
@@ -322,37 +376,34 @@ anything touches a node, and anything else is `invalid_input`:
   are refused.
 
 **Writes keep attributes.** Every content write (`homelab_file_edit`,
-`homelab_file_write`) rewrites an existing file in place, so its inode,
-owner, group, mode and ACLs survive and a single-file bind mount into a
-container keeps working. Under the project's deploy lock, before writing, the
-file is checked again: same real path, still present (or still absent for a
-create), same content as the edit was computed from — otherwise `stale_read`
-and nothing is written. The content is read and compared byte for byte: a
-final newline (`\n` or `\r\n`), several of them, or none are part of the
-content, and an edit keeps them. After writing, an attribute that changed
-although nobody asked is restored, and a requested one is set where it
-differs. Ownership is restored by numeric uid/gid, so an owner or group the
-node has no name for (`stat` reports it as `UNKNOWN`, e.g. a container's
-`PUID` on a bind mount) is restored too; a requested owner or group is
-compared by name and always applied over an `UNKNOWN` one. Those tools
+`homelab_file_write`) goes through the node's helper (`hlctrl-priv`), which
+rewrites an existing file in place, so its inode, owner, group, mode and ACLs
+survive and a single-file bind mount into a container keeps working; the
+content write itself never changes ownership or mode. The write runs inside a
+session holding the project's lock (waiting up to 5 s for it, else `locked`),
+after the pre-write snapshot, and is a compare-and-swap: the file must still
+hold exactly the content the edit was computed from (or still be absent for a
+create) — otherwise `stale_read` and nothing is written. The content is read
+and compared byte for byte: a final newline (`\n` or `\r\n`), several of
+them, or none are part of the content, and an edit keeps them. A path that is
+a symlink is refused (`denied`). After writing, a requested owner, group or
+mode is set where the file differs; an owner or group is compared by name,
+and one the node has no name for is reported by its numeric id. Those tools
 return `created` (bool), `attrs` and `attr_warnings`:
 
 - `attrs`: `{ "before": { "owner", "group", "mode" } | null, "after": { … } |
-  null, "applied": ["owner" | "group" | "mode", …], "restored": [ … ] }` —
-  `before` is `null` and `applied` lists every attribute set for a created
-  file; `after` is `null` when the file could not be `stat`ed after the
-  write.
+  null, "applied": ["owner" | "group" | "mode", …] }` — `before` is `null`
+  and `applied` lists every attribute given for a created file; `after` is
+  `null` when the helper reported no attributes after the write.
 - `attr_warnings`: `[{ "attrs": ["owner" | "group" | "mode", …], "error": {
   "error": "<code>", … } }]`, empty when the attributes are what they should
   be. Once the content is written the call has succeeded — the response
   carries the `diff`, `sha256` and `changelog` of the write — and an
   attribute step after it that fails is reported here, never as the call's
-  error: the `stat` after the write (every attribute unverified), a mode
-  `stat` reported that does not parse, a `chown` or `chmod` that
-  failed, or the `stat` confirming them. `error` is the standard error object
-  (`ssh`, `unreachable`, `fs`, …). An attribute listed here is not in
-  `applied` or `restored`. Fix it with `homelab_file_attrs`; do not repeat the
-  write, whose `read_sha256` no longer matches.
+  error: the helper's `file.attrs` after the write failed. `error` is the
+  standard error object (`denied`, `unreachable`, `helper`, …). An attribute
+  listed here is not in `applied`. Fix it with `homelab_file_attrs`; do not
+  repeat the write, whose `read_sha256` no longer matches.
 
 ### `homelab_file_list`
 
@@ -360,11 +411,14 @@ List a service's directory under the node's `docker_root`.
 
 - **Args:** `service` (required), `node` (optional), `path` (string, optional —
   relative to the service directory; defaults to it), `depth` (int, optional —
-  defaults to 1, capped).
+  defaults to 1, clamped to 1..=8).
 - **Returns:** `{ "node": "...", "path": "...", "entries": [{ "path": "...",
   "kind": "file", "size": 412, "mtime": 1757900000, "owner": "root",
-  "group": "docker", "mode": "0644" }], "hidden_count": 0 }`.
-- An entry matching an `fs_rules.redact` rule reports `"size": null` and
+  "group": "docker", "mode": "0644" }], "hidden_count": 0, "truncated": true }`.
+  `owner`/`group` are the numeric id when the node has no name for it.
+  `truncated` is present, `true`, only when the node's helper stopped at its
+  entry limit and the listing is incomplete.
+- An entry matching a node policy `[[fs.redact]]` rule reports `"size": null` and
   `"redacted": true` (the real length would be a secret-length oracle); the file
   is served masked by `homelab_file_read`. `redacted` is omitted otherwise.
 - Entries the guard or the secret floor denies are **hidden and counted**, never
@@ -380,14 +434,15 @@ Read one file under a service's directory.
   (relative to the service directory) or `target` (`compose` | `env`), plus the
   optional compose extractors `service_block` / `network` / `volume` / `block` /
   `lines`.
-- `target: "compose"` resolves the compose file from the container's
-  `com.docker.compose.project.config_files` label, so its actual name
-  (`compose.yaml`, `docker-compose.yml`, …) never has to be known; with no
-  container it falls back to Compose's own file-name search order.
+- `target: "compose"` is the project's first compose file as the node's
+  helper locates it (`compose.locate`: the project's container labels, else
+  Compose's own file-name search order in the project directory), so its
+  actual name (`compose.yaml`, `docker-compose.yml`, …) never has to be known.
   `target: "env"` is the `.env` beside it.
 - **Returns:** `{ "node": "...", "path": "...", "content": "...",
   "sha256": "...", "size": 412, "owner": "root", "group": "docker",
-  "mode": "0644" }`. `path` is the **resolved real path**.
+  "mode": "0644" }`. `path` is the **resolved real path**. A path that is a
+  symlink is refused (`denied`).
 - `sha256` always covers the **whole file**, including when an extractor
   narrowed `content` — it is what an edit is checked against, and an edit
   applies to the whole file.
@@ -395,9 +450,10 @@ Read one file under a service's directory.
   (its line through the line before the next top-level key), masked as a whole
   read is, rather than re-serialized, so bare `{{ secret … }}` templates
   survive.
-- Refuses a file over the 1 MiB cap (before transferring it) and one containing
-  NUL bytes, as `invalid_input`.
-- **Redacted files.** A file matching a node's `fs_rules.redact` rule is
+- Refuses a file over the 1 MiB cap as `helper` with `kind: limit_exceeded`
+  (the helper stops at the cap), and one that is not valid UTF-8 or contains
+  NUL bytes as `invalid_input`.
+- **Redacted files.** A file matching a node policy `[[fs.redact]]` rule is
   served with every secret value replaced by `<redacted>` (a block scalar
   collapses to `key: <redacted>`); extractors run on the masked text.
   `sha256` is **not** the file's hash but an opaque freshness token (HMAC of
@@ -427,8 +483,8 @@ its owner, group and mode.
   or nothing is written.
 - `read_sha256` is the hash from your last read. A mismatch is `stale_read`
   (+`expected`, `actual`) and nothing is written — an edit to a file you have
-  not read is not expressible. The file is checked again under the deploy
-  lock just before the write (see **Writes keep attributes** above).
+  not read is not expressible. The write itself is compare-and-swap under the
+  project lock (see **Writes keep attributes** above).
 - The file keeps its owner, group and mode; `owner`, `group` and `mode` change
   them, applied only where the file differs.
 - **Returns:** `{ "node", "path", "diff", "sha256", "size", "created",
@@ -477,10 +533,19 @@ Write a file in full, creating it if needed.
   `group?`, `mode?`, `reason?`.
 - An existing file is rewritten **in place** and keeps its owner, group and
   mode unless `owner`/`group`/`mode` change them (see **Writes keep
-  attributes** above). A new file is created mode `0600`, written, then given
-  its parent directory's owner and group and mode `0644`, unless overridden.
+  attributes** above). A new file is created with `owner`/`group`/`mode` as
+  given, and otherwise its parent directory's owner and group and the
+  parent's permission bits without execute (a `0755` directory gives `0644`).
+- A path under the project's `secrets/` is refused: secrets are written with
+  `homelab_secret_set`.
+- A compose file of the project is validated with `docker compose config`
+  on the node before the lock is taken and again under it.
 - A redacted file (existing or not) is refused as `denied`: use
   `homelab_file_edit`.
+- Content over the 1 MiB cap is refused before anything is sent, as a read
+  over it is: `helper` with `kind: limit_exceeded` and `data` `limit:
+  "max_bytes"`, `max`, `value`. The same holds for an edit whose result is
+  over it.
 - **Returns:** as `homelab_file_edit`, without `replacements`; `created` is
   `true` for a new file.
 
@@ -491,7 +556,89 @@ Change owner, group or mode of an existing file. At least one must be given.
 - **Args:** `service`, `node?`, `path`, `owner?`, `group?`, `mode?`,
   `reason?` — in the forms given at the top of this section (no setuid,
   setgid or sticky bit).
-- **Returns:** `{ "node", "path", "owner", "group", "mode", "changelog" }`.
+- The change is the helper's `file.attrs`, which takes the project lock
+  itself and refuses a symlink or a hard-linked file.
+- **Returns:** `{ "node", "path", "owner", "group", "mode", "changelog" }`,
+  the attributes as the helper reports them after the change.
+
+### `homelab_file_remove`
+
+Remove one regular file under a service's directory. **IRREVERSIBLE**, except
+through the pre-removal snapshot the response names (restoring from it is
+manual).
+
+- **Args:** `service`, `node?`, `path` (relative to the service directory),
+  `read_sha256?`, `reason?`.
+- `read_sha256` is the token from your last read: with it, the file must still
+  hold that content (the helper's compare-and-swap, under the lock) or the call
+  is `stale_read` and nothing is removed; a value that is not 64 lowercase hex
+  characters is `invalid_input`. Without it the file is removed whatever it
+  holds, which is the only form for a redacted file (its read token is not its
+  hash).
+- The removal runs as a write does: inside a session holding the project's lock
+  (waiting up to 5 s, else `locked`), after the `pre-` snapshot (a failed
+  snapshot fails the call and nothing is removed). A path that does not exist is
+  `not_found`; a symlink, a directory, a file with more than one hard link, a
+  secret path (`secrets/…`) and anything outside the node's policy are
+  `denied` or `helper` (`kind` `conflict`, `data.reason` `hardlinked` / `kind`)
+  as the helper answers.
+- Carries `_meta["anthropic/requiresUserInteraction"]: true`. Tier: write.
+  Policy key `file.remove`.
+- **Returns:** `{ "node", "path" (absolute), "before": { "kind", "size",
+  "owner", "group", "mode" } , "snapshot": ["pool/ds@pre-…"] | null,
+  "changelog" }` — `before` is the file as it was; `snapshot` is `null` when
+  the node has nothing to snapshot.
+- **Errors:** `reason_required`, target resolution (`not_found`, `ambiguous`,
+  `unknown_node`, `unreachable`), `invalid_input`, `denied`, `stale_read`,
+  `locked`, `helper`.
+
+### `homelab_dir_remove`
+
+Remove one **empty** directory under a service's directory. **IRREVERSIBLE**
+except through the pre-removal snapshot, as `homelab_file_remove`.
+
+- **Args:** `service`, `node?`, `path`, `reason?`.
+- A directory with any entry is `helper` with `kind: conflict` and `data.reason:
+  not_empty`; the same envelope with `reason` `project_dir` (a project directory
+  holding a compose file) or `mountpoint`. The helper also refuses a root and
+  anything its policy does not allow. Locking, snapshot and the secret-path
+  refusal are as for
+  `homelab_file_remove`.
+- Carries `_meta["anthropic/requiresUserInteraction"]: true`. Tier: write.
+  Policy key `dir.remove`.
+- **Returns:** as `homelab_file_remove`, with `before` the directory's stat.
+- **Errors:** as `homelab_file_remove`, without `stale_read`.
+
+### `homelab_file_rename`
+
+Rename a regular file within a service's directory. Never replaces.
+
+- **Args:** `service`, `node?`, `from`, `to` (both relative to the service
+  directory), `reason?`.
+- `to` must not exist (`helper`, `kind: conflict`, `data.reason: exists`) and
+  its parent must; both sides are checked against the node's policy and the
+  secret floor (a `secrets/…` path on either side is `denied`). The helper
+  refuses a file with more than one hard link and a move to another filesystem
+  (`conflict`, `cross_device`). A missing `from` is `not_found`.
+- A `to` with a name a write validates is `denied` with `rule:
+  validated_name`, before anything is locked: one of the project's compose
+  files, any compose file name (`compose.yaml`, `compose.yml`,
+  `docker-compose.yaml`, `docker-compose.yml`) anywhere in the directory, or
+  an env file name (`.env`, `.env.*`, `*.env`). Content arriving by rename
+  would skip the format check and, for a compose file, `docker compose config`
+  and the bind pre-check; write it with `homelab_file_write` instead.
+- Moving one of the project's compose files *away* is allowed; the response
+  then carries `"warnings": [{"warning": "compose_file_removed", "file":
+  "<path relative to the project directory>"}]`, since the project has no such
+  compose file until one is put back.
+- Runs under the project lock after the `pre-` snapshot, as `homelab_file_remove`.
+  Tier: write; no approval flag (a rename loses no data). Policy key
+  `file.rename`.
+- **Returns:** `{ "node", "from", "to" (absolute paths), "before", "after" (the
+  stat of the file at each end, as `homelab_file_remove`'s `before`),
+  "snapshot", "warnings"?, "changelog" }`.
+- **Errors:** `reason_required`, target resolution, `invalid_input`, `denied`,
+  `not_found`, `locked`, `helper`.
 
 ### `homelab_secret_list`
 
@@ -514,16 +661,21 @@ Names of a service's docker secrets.
 
 Write a docker secret **by reference**, so the plaintext never enters agent
 context. Carries `_meta["anthropic/requiresUserInteraction"]: true` — see the
-Conventions section and DESIGN.md §6.2.
+Conventions section and DESIGN.md.
 
 - **Args:** `service`, `node?`, `name` (one file name — separators, traversal,
   a leading `-` and control characters are refused), `key?` (see below),
   `op_ref` (`op://vault/item/field`), `transform?` (`none` | `argon2id`),
   `owner?`, `group?` (in the forms given in the File tools section),
   `reason?`.
-- The secret file is mode `0400`. A new one takes the secret directory's owner
-  and group unless `owner`/`group` are given; an existing one keeps its own
-  unless they are. An existing secret is replaced in place without being read.
+- A secret file is always mode `0400`: a new one is created so, and an
+  existing one is set back to `0400` after it is replaced (a failure of that
+  step is an `attr_warnings` entry). A new one takes the secret directory's
+  owner and group unless `owner`/`group` are given; an existing one keeps its
+  own owner and group unless they are given. An env file (`key`) is created
+  `0600` and otherwise keeps its mode. An existing secret is replaced in
+  place without being read. The write runs under the project
+  lock, after a pre-write snapshot.
 - `transform: argon2id` stores an Argon2id PHC string
   (`$argon2id$v=19$m=65536,t=3,p=4$<salt>$<hash>`, 16-byte random salt,
   32-byte output) instead of the value — for consumers that verify a digest,
@@ -539,8 +691,9 @@ Conventions section and DESIGN.md §6.2.
   `KEY='value'`, or the line is appended when the key is absent. Text after
   the old value on that line, such as a trailing `# comment`, is dropped;
   every other line, comment and blank line is left as it is. A missing file is
-  created, mode `0600`, owned by the deploy user; an existing file keeps its
-  owner, group and mode unless `owner`/`group` are given. The value is
+  created, mode `0600`, owned as the secret directory is unless
+  `owner`/`group` are given; an existing file keeps its owner, group and mode
+  unless `owner`/`group` are given. The value is
   refused as `invalid_input` when it is empty or contains `'`, `\`, NUL, CR
   or LF (a single-quoted value holds every other byte literally, `$`
   included). The file is refused as `invalid_input`, to be edited on the node,
@@ -548,8 +701,9 @@ Conventions section and DESIGN.md §6.2.
   (the target included), sets the target with `KEY: value` syntax, the
   target's current value spans several lines, or it holds bytes that are not
   valid UTF-8 (a rewrite would corrupt them). If the file changes between the
-  read and the write the call fails `stale_read`, and the content digests it
-  carries read `withheld`: a digest of a secret file is a guessing oracle.
+  helper's read and its write the call fails `stale_read`, and the content
+  digests it carries read `withheld`: a digest of a secret file is a guessing
+  oracle.
   The changelog subject is `<path> (key K)`.
 - The server resolves `op_ref` itself, running the `op` CLI as a subprocess
   authenticated by its own 1Password **service-account** token
@@ -562,20 +716,22 @@ Conventions section and DESIGN.md §6.2.
   only the authentication failure is distinguished from a generic backend
   failure — "vault not granted" and "no such item" are not.
 - **Returns:** `{ "node", "service", "name", "key"?, "path", "size", "mtime",
-  "attr_warnings", "changelog" }`. `key` is present only when a key was set;
-  `size` is then that of the whole file. `mtime` is `null` when the secret could not
-  be `stat`ed after the write; `attr_warnings` is as for the file tools'
-  writes (**Writes keep attributes**): the secret is written, and a failed
-  `chown`/`chmod` or `stat` after it is reported there rather than as an
-  error. There is no read counterpart.
+  "attr_warnings", "snapshot", "changelog" }`. `key` is present only when a
+  key was set; `size` is then that of the whole file. `mtime` is `null` when
+  the helper reported no attributes after the write; `attr_warnings` is as
+  for the file tools' writes (**Writes keep attributes**): the secret is
+  written, and a failed owner or group change after it is reported there
+  rather than as an error. `snapshot` is as for `homelab_file_edit`. There is
+  no read counterpart.
 
 ## Read tools (continued) — tier: base — phase: v1
 
 ### `homelab_check`
 
 Image-staleness check for a service. **Read-only** — starts, stops, and pulls
-nothing; issues only `docker compose ps`, `docker inspect`, and (when
-`registry` is set) `docker manifest inspect`.
+nothing; asks each node's helper only `compose.ps`,
+`docker.container_inspect` and `docker.image_inspect`, and (when `registry`
+is set) asks each image's registry for its manifest, from the MCP server.
 
 Deliberately its own tool rather than a `homelab_compose` operation: that tool
 is on the write surface, and a read has no business being gated as a write
@@ -583,44 +739,72 @@ just to *look* at whether an update is pending.
 
 - **Args:** `service` (required), `node` (optional), `registry` (bool, default
   `false` — when true, also queries each non-pinned image's registry, costing
-  one `docker manifest inspect` per unique image).
+  one manifest lookup per unique image, two for a multi-platform index).
 - **Returns:** `{ "checks": [ ... ], "errors": [ ... ] }`, one check per running
   container with `key`, `node`, `project`, `service`, `container_name`,
   `container_digest`, `local_digest`, `is_stale`, `registry_digest`,
-  `update_available`, `registry_checked`.
+  `update_available`, `registry`.
 - **`is_stale`** — the container is running an older image than the one now
   present locally; `docker compose up -d` would adopt it.
-- **`update_available`** — the registry holds a newer image than the local one;
-  `docker compose pull` would fetch it. Only meaningful when
-  `registry_checked` is true.
+- **`registry`** — `{"state": ...}`, how the registry was asked about this
+  container's image:
+  - `not_checked` — `registry` was false.
+  - `pinned` — the image reference is pinned to a digest; nothing is asked.
+  - `checked` — the registry answered; `registry_digest` is its config digest.
+  - `check_failed` — the registry could not tell. Carries `kind` and
+    `message` (the error with its causes). `kind` is one of `auth`
+    (credentials missing or refused: `401`/`403`, a challenge the auth file
+    has no credentials for), `unreachable` (connect, TLS or reset), `timeout`
+    (a request, or the whole lookup, ran out of time), `not_found` (`404`),
+    `rate_limited` (`429`), `registry_error` (any other HTTP status),
+    `protocol` (an answer this client does not understand, or a plain-HTTP
+    token realm for a registry not listed in `HL_REGISTRY_INSECURE`),
+    `no_platform` (the index has no manifest for the local image's
+    platform), `invalid_reference`, or `node_local_registry` (see below).
+- **`update_available`** — `true`: the registry holds a newer image than the
+  local one, and `docker compose pull` would fetch it. `false`: the registry
+  answered with the local image. `null` whenever `registry.state` is not
+  `checked` — "could not tell" is never reported as "nothing newer".
 - **Note:** unlike the write path this does **not** reject an ambiguous service
   name — checking every location a service runs on is a sensible read, and each
-  result carries its own `node`/`key`. Always read `registry_checked` before
-  trusting `update_available`: when it is `false` the registry was never
-  consulted, which is not the same as "nothing newer".
-- **File access:** every command runs as the SSH (deploy) user with no
-  elevation, and `docker compose ps` opens the project's compose file, its
-  `.env` (when present) and every `env_file` entry. The SSH user must be able
-  to read all of them. An existing file it cannot read is never skipped —
-  compose would interpolate empty values and report on a different project
-  than the one deployed — so that project fails.
+  result carries its own `node`/`key`.
+- **Registry lookup:** the OCI distribution API
+  (`GET /v2/<repository>/manifests/<tag>`), Docker Hub for an image without a
+  registry host, over HTTPS unless the registry (`host` or `host:port`, as
+  written in the image reference) is listed in `HL_REGISTRY_INSECURE`. A
+  `401` with a `Bearer` challenge fetches a token from the challenge's realm
+  and retries; a `Basic` challenge retries with credentials. A
+  multi-platform index is resolved to the entry matching the local image's
+  os/architecture/variant (from `docker.image_inspect`). The answer is that
+  manifest's config digest, compared with the local image id. Credentials
+  come from the docker `config.json`-shaped file named by
+  `HL_REGISTRY_AUTH_FILE` (`{"auths": {"<registry>": {"auth":
+  "<base64 user:password>"}}}`, or `username`/`password`); unset, every
+  lookup is anonymous. Each request has 10 s to connect and 30 s in all; a
+  whole lookup has 60 s. An image on a loopback registry (`localhost`,
+  `127.0.0.0/8`, `::1`) names the node's own registry, which the server
+  cannot reach: it is `check_failed` / `node_local_registry` and nothing is
+  asked.
 - **Errors:** each `errors[]` entry is one failed project, as a string. A
-  project whose files the SSH user cannot read reports `unreadable: SSH user
-  '<user>' cannot read <path> on <node>: <cause>`, naming the file and keeping
-  compose's own failure (exit code and stderr) as `<cause>`. A project whose
-  node was never reached (SSH connection failure or timeout on `docker compose
-  ps`) reports as `unreachable: <node>: <cause>`. Any other `docker compose
-  ps` failure reports as `ssh: <cause>` (e.g. `ssh: remote command failed on
-  <node> (exit <n>): <stderr>`). A project that fails is absent from
-  `checks`; the other projects are still checked. A connection failure or
-  timeout on a later per-container `docker inspect` does not fail the
-  project: that container is skipped and the rest are still returned.
+  project whose node was never reached reports as `unreachable: <node>:
+  <cause>`; a `compose.ps` the helper refused reports the helper's error
+  (`helper: <node>: <kind>: <message>`). With `registry` set and an
+  `HL_REGISTRY_AUTH_FILE` that cannot be read or parsed, every project fails
+  with `config: HL_REGISTRY_AUTH_FILE names <path>, which <cannot be read |
+  is not a docker auth file>: <cause>`; with an `HL_REGISTRY_INSECURE` entry
+  that is not a `host` or `host:port`, with `config: HL_REGISTRY_INSECURE:
+  '<entry>' is not a registry host or host:port`. Either way nothing is
+  asked. A project that fails is absent from `checks`; the other projects
+  are still checked. A failure of a later per-container inspect does not
+  fail the project: that container is skipped and the rest are still
+  returned. A failed registry lookup never fails the project; it is that
+  container's `registry.state`.
 
 ### `homelab_dataset_list`
 
-List ZFS datasets or btrfs subvolumes on one node. **Read-only** — issues only
-`zpool list` / `zfs list` (ZFS) or `btrfs filesystem show` / `btrfs filesystem
-usage` / `btrfs subvolume list` (btrfs); nothing is created, destroyed,
+List ZFS datasets or btrfs subvolumes on one node. **Read-only** — asks the node's
+helper only for `zfs.pools` / `zfs.list` (ZFS) or `btrfs.filesystems` /
+`btrfs.usage` / `btrfs.subvolumes` (btrfs); nothing is created, destroyed,
 snapshotted, or mounted. It exercises the `hlctrl-core` pool→node resolution
 path (`fs::resolve::resolve_node_for_pool`) — like `homelab_check`, it carries
 no approval flag and needs no `reason`. The destructive dataset tool,
@@ -683,12 +867,11 @@ same `fs::report::build_storage_report` builder `hlctrl storage` uses, and — i
 
   `hidden_pools` (per node) and `hidden_datasets` (per pool) are the ZFS
   counterparts of btrfs's `hidden_subvolumes` below: a pool or dataset the
-  node's `fs_rules` block is dropped from the rows and **counted** here, so a
+  node policy blocks is dropped from the rows and **counted** here, so a
   partial listing never reads as a complete one. They are always present and
   are `0` when nothing was withheld. They are counts and nothing more — the
-  identities of hidden entries are deliberately not disclosed, which is the
-  same policy `homelab_nodes` applies to `fs_rules.block_*` (returned as
-  `block_datasets_count` / `block_paths_count`). `hidden_pools` describes the
+  identities of hidden entries are deliberately not disclosed (the node
+  policy's block lists are never returned by any tool). `hidden_pools` describes the
   node's full pool listing and is **not** rewritten when `pool` narrows the
   result to one entry.
 - **Returns**, btrfs (`status: "btrfs"`):
@@ -714,7 +897,8 @@ same `fs::report::build_storage_report` builder `hlctrl storage` uses, and — i
   ```
 
   `mount` is omitted entirely when the node has no `docker_root` configured.
-  A subvolume's `used`/`avail` are **always** `null`, never `0` — btrfs cannot
+  `subvolumes` lists every subvolume below the mount, at any depth, each
+  `path` relative to the mount. A subvolume's `used`/`avail` are **always** `null`, never `0` — btrfs cannot
   report per-subvolume space without qgroups, which this project never
   auto-enables.
 
@@ -726,29 +910,30 @@ same `fs::report::build_storage_report` builder `hlctrl storage` uses, and — i
   reporting one unreadable field.
 
   `device_size_total` is the sum of every device's `size`, and is `null`
-  (never `0`) whenever that sum is provably incomplete: a `devid` row printed
-  in a shape the parser does not model is dropped, and a `Total devices N`
-  that disagrees with the number of rows actually present means the output
-  itself is short a device. A filesystem that genuinely reports no devices
+  (never `0`) whenever that sum is provably incomplete: a `Total devices N`
+  that disagrees with the number of device rows the node reported means the
+  output itself is short a device. A filesystem that genuinely reports no devices
   still returns `0`, because that zero was read rather than assumed.
 
-  `hidden_subvolumes` counts the direct-child subvolumes the node's
-  `fs_rules` hid from `subvolumes`, on the same count-not-identities policy as
+  `hidden_subvolumes` counts the subvolumes the node's policy hid from
+  `subvolumes`, on the same count-not-identities policy as
   ZFS's `hidden_pools`/`hidden_datasets` above.
 - **Errors:** `invalid_input` (missing `node`+`pool`, a wildcard in either, or
   `pool` on a btrfs node), `unknown_node` (`node` absent from inventory or
   disabled), `not_found` (a `pool`-only lookup matches no node, or a `pool`
   given alongside `node` doesn't exist on that node), `ambiguous`
   (+`candidates`, each `{"node": ..., "pool": ...}` — a `pool`-only lookup
-  matches two or more nodes), plus `unreachable`/`fs` for a live SSH/command
-  failure on the resolved node.
+  matches two or more nodes), plus `unreachable`, or `helper`/`fs` for a
+  failed node-helper op, on the resolved node.
 
 ### `homelab_dataset_destroy_preflight`
 
 Report everything that stands between a ZFS dataset and `zfs destroy -r`.
-**Read-only** — it lists, reads `/proc`, and runs `zfs destroy -r -nv`, which
-changes nothing. Carries no approval flag and needs no `reason`. Run it before
-`homelab_dataset_destroy`; the destroy re-runs it.
+**Read-only** — every read is a node-helper op (`zfs.list`, `zfs.snapshots`,
+`zfs.holds`, `proc.mounts`, `nfsd.clients`, `proc.mount_holders`), plus the
+helper's dry run (`zfs.destroy` with `dry_run`, i.e. `zfs destroy -r -nv`),
+which changes nothing. It takes no lock. Carries no approval flag and needs no
+`reason`. Run it before `homelab_dataset_destroy`; the destroy re-runs it.
 
 - **Args:**
   - `dataset` (string, required) — e.g. `tank/app`; the pool is its first path
@@ -757,13 +942,13 @@ changes nothing. Carries no approval flag and needs no `reason`. Run it before
     with `-`, a snapshot `@name`) is `invalid_input`, before any SSH call.
   - `node` (string, optional) — the inventory node hosting the dataset. When
     omitted, it is found from the pool: every enabled ZFS node is asked
-    (`zpool list`) and each must answer — a node that cannot be asked fails the
+    (`zfs.pools`) and each must answer — a node that cannot be asked fails the
     call with its own error (`unreachable`, the message naming the node, for one
     that could not be reached) rather than being skipped — and exactly one must
     host the pool (`not_found` for none, `ambiguous` for several). When given,
-    it must be an enabled, ZFS-backed inventory node whose own `zpool list`
-    shows the pool among those its `fs_rules` let the caller see (a pool they
-    hide counts as absent); any such pool qualifies, not only the node's
+    it must be an enabled, ZFS-backed inventory node whose own `zfs.pools`
+    shows the pool among those its node policy lets the caller see (a pool it
+    hides counts as absent); any such pool qualifies, not only the node's
     `docker_root` pool. Naming the node skips the search.
 - **Returns:**
 
@@ -795,21 +980,20 @@ changes nothing. Carries no approval flag and needs no `reason`. Run it before
       "holders": [
         { "client_id": 5, "clientid": "0xe013b96a71f21bdd",
           "name": "Linux NFSv4.2 bravo", "address": "10.0.0.5:812",
-          "held":  [ { "stateid": "0x…", "kind": "deleg", "access": "r",
-                       "superblock": "00:d9:80", "dev": "0:217",
-                       "filename": "/.env" } ],
+          "held":  [ { "kind": "deleg", "dev": "0:217" } ],
           "other": [ ] }
       ]
     },
     "holders": {
       "holders": [
-        { "class": "container", "pid": 4242, "mnt_ns": 4026532600,
-          "host_namespace": false,
+        { "class": "container", "pid": 4242, "comm": "backup",
+          "mnt_ns": 4026532600,
           "container": { "name": "backup", "id": "…" },
-          "independent_mount": true, "open_reference": false,
-          "mount_points": ["/data"] }
+          "namespace_mount": true, "independent_mount": true,
+          "open_reference": false }
       ],
-      "containers_known": true
+      "containers_known": true,
+      "truncated": false
     },
     "blockers": [
       { "kind": "hold", "snapshot": "bulk/backup/syncoid/app@s1", "tag": "keep" },
@@ -817,8 +1001,9 @@ changes nothing. Carries no approval flag and needs no `reason`. Run it before
         "name": "Linux NFSv4.2 bravo", "address": "10.0.0.5:812",
         "held": 1, "other": 0 },
       { "kind": "container_holder", "container": "backup", "container_id": "…",
-        "pid": 4242, "mnt_ns": 4026532600,
-        "independent_mount": true, "open_reference": false }
+        "pid": 4242, "comm": "backup", "mnt_ns": 4026532600,
+        "namespace_mount": true, "independent_mount": true,
+        "open_reference": false }
     ]
   }
   ```
@@ -834,13 +1019,15 @@ changes nothing. Carries no approval flag and needs no `reason`. Run it before
     guard hides are omitted), with `userrefs` (its number of user holds) and
     `clones` (the datasets cloned from it).
   - `holds` — one entry per user hold; `timestamp` is as `zfs holds` prints it.
-  - `dry_run` — `ok` is whether `zfs destroy -r -nv` ran and exited 0;
-    `would_destroy` is its `would destroy` rows in order; `would_reclaim` its
-    `would reclaim` value, else `null`; `error` its stderr, or why it was not
-    run. `ok` is `false` (with `error`) when the dry run failed or was not run
-    because the guard would not allow the destroy.
-  - `mounts` — ZFS mounts, in the host's mount namespace, of the dataset, its
-    descendants, or snapshots of either; `dev` is decimal `major:minor`;
+  - `dry_run` — `ok` is whether the helper's dry run (`zfs destroy -r -nv`)
+    succeeded; `would_destroy` is its `would destroy` rows in order;
+    `would_reclaim` its `would reclaim` value, else `null`; `error` the
+    helper's error message, or why it was not run. `ok` is `false` (with
+    `error`) when the dry run failed or was not run because the guard would
+    not allow the destroy.
+  - `mounts` — ZFS mounts, in the host's mount namespace (`proc.mounts`), of
+    the dataset, its descendants, or snapshots of either; `dev` is decimal
+    `major:minor`;
     `covered` is `true` when another mount, on the same mount point or on a
     directory above it, is stacked over this one, so that the path resolves to
     that other mount.
@@ -850,22 +1037,23 @@ changes nothing. Carries no approval flag and needs no `reason`. Run it before
     `clientid` is nfsd's own boot-unique `0x…` value from the client's `info`
     (`null` when `info` lacks it); `held` is its state there, `other`
     everything else it holds on the server
-    (expiring the client drops both). A state is `stateid`, `kind`, `access`,
-    `superblock` (as nfsd prints it: the device in hex `major:minor`, then the
-    inode), `dev` (the same device, decimal `major:minor`) and `filename`; each
-    but `stateid` is `null` when its row lacks it.
-  - `holders.holders` lists each mount namespace other than the host's that
-    mounts the hierarchy, and each host process holding a reference to it.
-    `class` is `container`, `open_proc` or `ns_only`; `container` is
-    `{ name, id }` for a container's namespace, else `null`; `host_namespace`
-    marks the namespace `zfs unmount` acts on; `mount_points` are the dataset's
-    mount points as that namespace sees them. `independent_mount` means the
-    namespace has a mount of the dataset that does not look like a copy the
-    host's unmount will remove (it has no `master:N` tag); `open_reference`
-    means a process in it has its working directory, root or executable on the
-    dataset. `containers_known` is `false` when Docker could not be queried, so
-    no namespace could be attributed to a container. Open file descriptors and
-    memory maps are not inspected.
+    (expiring the client drops both). A state is `kind` (`open`, `lock`,
+    `deleg`, `layout`, …) and `dev` (the device it is on, decimal
+    `major:minor`); each is `null` when the helper's row lacks it, and a state
+    with no `dev` is never attributed to the dataset.
+  - `holders` — from `proc.mount_holders`, folded to one entry per mount
+    namespace: each namespace other than the host's that mounts the hierarchy,
+    and each namespace a process holding a reference to it runs in. `class` is
+    `container`, `open_proc` or `ns_only`; `pid` is a process holding a
+    reference when there is one, else the namespace's lowest pid, and `comm`
+    its command name; `container` is `{ name, id }` for a container's
+    namespace, else `null`. `namespace_mount` means the namespace is not the
+    host's and mounts the dataset; `open_reference` means a process in it has
+    its working directory, root or executable on the dataset.
+    `containers_known` is `false` when the helper could not match namespaces to
+    containers, so none is attributed to one; `truncated` is `true` when the
+    helper's walk of `/proc` stopped at its bound and the list may be
+    incomplete. Open file descriptors and memory maps are not inspected.
   - A dataset name the guard hides appears nowhere in the report. A hidden
     member of the hierarchy is left out of `datasets` and `snapshots` and only
     counted, in a single `guard_denied` blocker; a mount, dry-run row or holder
@@ -882,15 +1070,25 @@ changes nothing. Carries no approval flag and needs no `reason`. Run it before
   | `clone` | `snapshot`, `clone` | A snapshot in the hierarchy has a clone outside it (`-R` is never emitted). `clone` reads `(hidden by the guard)` when the guard hides that dataset. |
   | `legacy_mount` | `dataset` | A mounted filesystem has `mountpoint=legacy`, which `zfs unmount` refuses. Unmount it with `umount(8)`. |
   | `host_mount` | `source`, `mount_point` | A ZFS mount of the hierarchy in the host's mount namespace that `zfs unmount` of the dataset would not remove: a second (bind) mount of a dataset, or a snapshot mounted by hand. ZFS's own `.zfs/snapshot` automounts are not counted. Unmount it with `umount(8)`. |
-  | `container_holder` | `container`, `container_id`, `pid`, `mnt_ns`, `independent_mount`, `open_reference` | A running container holds the dataset. Stop it. |
-  | `namespace_holder` | `class` (`open_proc` or `ns_only`), `pid`, `mnt_ns`, `host_namespace`, `independent_mount`, `open_reference` | A process, or a mount namespace that is not a container's, holds the dataset. |
+  | `container_holder` | `container`, `container_id`, `pid`, `comm`, `mnt_ns`, `namespace_mount`, `independent_mount`, `open_reference` | A running container holds the dataset. Stop it. |
+  | `namespace_holder` | `class` (`open_proc` or `ns_only`), `pid`, `comm`, `mnt_ns`, `namespace_mount`, `independent_mount`, `open_reference` | A process, or a mount namespace that is not a container's, holds the dataset. |
+  | `holder_scan_truncated` | — | The node's scan of mount namespaces stopped at its bound (`holders.truncated`), so a holder may be missing: the destroy is refused. Never cleared by a remediation. |
   | `nfs_delegation_holder` | `client_id`, `name`, `address`, `held`, `other` | An NFSv4 client holds state on the dataset; `held` and `other` count its states on and off the dataset's devices. Cleared by `expire_nfs_clients`, or provisionally by `unshare_nfs` (see `homelab_dataset_destroy`). |
   | `mount_covered` | `dataset`, `mount_point` | A filesystem NFS clients hold state on is mounted, every one of its mounts has another mount stacked over it, so nfsd's `unlock_filesystem` (which takes a path) would act on the covering filesystem. Never cleared by a remediation: unmount what is stacked over it. |
-  | `dry_run_failed` | `error` | `zfs destroy -r -nv` failed; `error` is its stderr. |
+  | `dry_run_failed` | `error` | The helper refused or failed the dry run; `error` is its message. |
 
-  `container_holder` and `namespace_holder` are reported only for a holder whose
-  `independent_mount` or `open_reference` is true; the other entries of
-  `holders.holders` are informational.
+  A holder is a blocker when `independent_mount` or `open_reference` is
+  true; whether its namespace is a container's decides nothing. The helper
+  reports each mount's propagation (`proc.mount_holders`' `mounts`): a
+  namespace's mount is `independent_mount` when any of its mounts of the
+  dataset lacks a `master:N` tag (Docker's default `rprivate` bind), or when
+  no propagation was reported (fails closed); a tagged mount is assumed to
+  follow the host's unmount (a systemd service's private-namespace slave
+  copy) and does not block by itself. The assumption is a hint, so the
+  destroy re-reads the holders after its unmount step and refuses to go on
+  while a namespace still mounts the hierarchy. With `containers_known`
+  false, a container's namespace is classified `ns_only` and is judged the
+  same way.
 
   The destroy call clears exactly two kinds: `hold` with `release_holds` and
   `nfs_delegation_holder` with `expire_nfs_clients` or, provisionally,
@@ -901,133 +1099,41 @@ changes nothing. Carries no approval flag and needs no `reason`. Run it before
   preflight run again.
 
   In the preflight, a destroy the path guard would refuse is a `guard_denied`
-  blocker, not an error: the mutation of a dataset that no `fs_rules`
-  `allow_datasets` entry covers is denied by default.
+  blocker, not an error: the mutation of a dataset that no `allow_datasets`
+  entry of the node policy's `[fs]` table covers is denied by default.
 - **Errors:** `invalid_input` (a bad `dataset` or `node`, as above; a node that
   is disabled or not ZFS-backed), `unknown_node` (`node` is not in the
   inventory), `not_found` (the dataset does not exist, or no node — the named
   one, or any enabled ZFS node when none is named — has a visible pool of that
   name), `ambiguous` (+`candidates`, each `{"node": ..., "pool": ...}`: no
   `node` was given and several nodes host the pool), `denied` (the guard will
-  not let the dataset be named: the node's `fs_rules` block it, or it is one of
+  not let the dataset be named: the node policy blocks it, or it is one of
   dockerd's own `docker/system` datasets), `unreachable` (+`node`: the named
   node, or one that had to be asked about the pool, could not be reached),
-  `config`/`io` (the inventory cannot be loaded, or the `fs_rules` of a node
-  that had to be consulted are malformed), and `fs` for a failed command or
-  output that does not parse. A fault is classified exactly as
-  `homelab_dataset_destroy` classifies it.
+  `config`/`io` (the inventory cannot be loaded, or the policy of a node that
+  had to be consulted cannot be read or does not validate), and `helper`
+  (+`kind`, `node`) or `fs` for a node-helper op that fails or an answer that
+  does not parse; a helper error keeps its kind. A fault is classified exactly
+  as `homelab_dataset_destroy` classifies it.
 - **Verified on charlie** (Ubuntu 24.04, kernel 7.0.0-34-generic, NFSv4.2
-  client; `filesystem-privileges.md` §5): the nfsd `states` row shapes
-  (delegation and open rows, including rows with no superblock),
-  `/proc/fs/nfsd/clients` being root-only, `unlock_filesystem` being present
-  with an unprivileged `test -e`, and that the unlock releases a delegation
-  only once the dataset is unshared. The node's sudo must grant `grep`,
-  `stat` and `tee` besides `zfs` (the host mount table is read with an
-  unprivileged `cat`), or the preflight fails closed with `fs`
-  (`sudo: a password is required`).
-- **Unverified against a live node** (the one list, shared with
-  `filesystem-privileges.md` §5 and `operation-safety-architecture.md` §12):
-  the `layout`/`lock` row shapes; the reading of a mount tagged `master:N` as
-  following the host's unmount (only a container bind mount was verified);
-  `grep`'s exit codes as the "nfsd not running" signal; that NFS state keeps a
-  superblock busy for `zfs unmount`; the hex `superblock` versus decimal
-  mountinfo device equivalence (the charlie preflight attributed a delegation to
-  the right dataset, but no capture of the two spellings was kept);
-  that an expiry drops all of a client's state; what `unlock_filesystem`
-  releases on other kernels; expiry timing; that a holder the scan misses makes
-  `zfs unmount` fail; how `mount_covered` behaves (false positives and
-  negatives) on a real host mount table; whether the `tee` to `ctl` fails for a
-  client whose lease has lapsed; and that OpenZFS's "not currently mounted"
-  stderr is the single line the tolerance matches. A `states` row that
-  mentions a superblock and does not parse fails the preflight (`fs`) rather
-  than being skipped.
+  client; `filesystem-privileges.md`): that nfsd's `unlock_filesystem`
+  releases a read delegation only once the dataset is unshared.
+- **Exercised in the VM suite:** `zfs.create`, `zfs.snapshot`, `zfs.rollback`,
+  and the controller's destroy of a dataset with NFS unsharing, through the
+  socket-activated helper (`helper_zfs_create_snapshot_rollback_destroy`,
+  `helper_zfs_nfs_share_unshare_destroy_under_the_unit`).
+- **Unverified against a live node:** the holder, nfsd-client, unlock and
+  expire steps through the node helper (the VM suite does not reach them);
+  that NFS state keeps a superblock busy for
+  `zfs unmount`; that an expiry drops all of a client's state; what
+  `unlock_filesystem` releases on other kernels; expiry timing; that a holder
+  the scan misses makes `zfs unmount` fail; and how `mount_covered` behaves
+  (false positives and negatives) on a real host mount table.
 - **CLI:** `hlctrl dataset-destroy <dataset> --dry-run [--node <name>]` prints
   the same preflight (`-o json` emits this shape, `node` included, plus an
   `unresolved` array) and exits 1 only when blockers remain that the requested
   remediation flags do not cover; the remediation flags and the rest of the
   command are under `homelab_dataset_destroy`.
-
-### `homelab_privileges`
-
-Check whether each node grants the SSH user every command the tooling runs
-under `sudo`. **Read-only** — for each registered elevated pattern (the table
-in `filesystem-privileges.md` §2.6) in scope for the node's filesystem backend
-it runs, as the SSH user,
-`sudo -n -l <program> <fixed words> <one placeholder per value argument>`.
-`sudo -l` with a command only reports whether the policy permits it and
-executes nothing; `-n` makes it fail instead of prompting. A node's probes run
-in one remote command. No approval flag, no `reason`.
-
-The program is named bare, as the tooling's own `sudo` invocations name it, so
-`resolved` shows the absolute path sudo will match at run time. Each
-placeholder is shaped like the real values in its position (a snapshot is
-`pool/hlctrl-probe@deploy-probe`, a path is absolute; table in
-`filesystem-privileges.md` §2.7), so a rule that scopes only the operand's
-shape, such as `zfs destroy *@deploy-*`, reports `granted`; a rule narrower
-than the placeholder (a specific dataset, directory or flags) reports
-`not_granted` even where the operands the tooling passes are permitted.
-
-- **Args:** `node` (string, optional) — check only this node. A lookup key:
-  it must name an **enabled** inventory node, and the probe goes to that
-  entry's `ssh_host`. A wildcard (`*`, `?`, `[`) is rejected. Omitted, every
-  enabled node is checked, concurrently.
-- **Returns:**
-
-  ```json
-  {
-    "user": "deployer",
-    "nodes": [
-      { "node": "charlie", "host": "charlie.lan", "backend": "zfs",
-        "status": "checked",
-        "granted": 22, "not_granted": 1, "skipped": 6, "failed": 0,
-        "patterns": [
-          { "id": "BTRFS_FILESYSTEM_SHOW", "command": "btrfs filesystem show --raw",
-            "scope": "btrfs", "status": "skipped" },
-          { "id": "CAT", "command": "cat", "scope": "any",
-            "status": "not_granted", "stderr": "sudo: a password is required" },
-          { "id": "ZFS_DESTROY", "command": "zfs destroy", "scope": "zfs",
-            "status": "granted",
-            "resolved": "/usr/sbin/zfs destroy pool/hlctrl-probe@deploy-probe" }
-        ] },
-      { "node": "delta", "host": "delta.lan", "backend": "btrfs",
-        "status": "unreachable",
-        "error": { "error": "unreachable", "node": "delta.lan",
-                   "message": "connection refused" } }
-    ]
-  }
-  ```
-
-  `user` is the SSH user probed (`HL_SSH_USER`). Per node, `backend` is the
-  inventory's filesystem backend (`zfs`, `btrfs`, or `null` for neither), and
-  `status` is `checked`; `unreachable` when the node could not be reached
-  (transport failure or timeout); or `error` when the probe command failed
-  some other way. For `unreachable` and `error`, `error` carries the standard
-  error envelope instead of `patterns`. Every registered pattern is listed, in
-  id order, with its `scope` (`any`, `zfs`, `btrfs`) and a `status`:
-  - `granted` — sudo exited 0; `resolved` is its output: the absolute path it
-    matched and the probe's arguments.
-  - `not_granted` — sudo exited 1: no rule permits the command, listing it
-    would need a password, or the program is not installed on the node (sudo
-    reports `<program>: command not found`). `stderr` is sudo's own message,
-    possibly empty.
-  - `skipped` — not probed: the pattern's scope is the other filesystem
-    backend, or the node has neither and the scope is not `any`. The node
-    runs no such command and needs no grant for it.
-  - `failed` — the probe ran and failed otherwise (sudo not installed, exit
-    127; another unexpected exit code): `error` is the standard envelope, code
-    `ssh`. When the batched output holds no result for the pattern, `detail`
-    says so instead.
-
-  `granted` / `not_granted` / `skipped` / `failed` count the patterns in each
-  state.
-- **Errors:** `invalid_input` (empty or wildcard `node`), `unknown_node`
-  (`node` absent from the inventory or disabled), `config`/`io` (the
-  inventory cannot be loaded). A node-level or pattern-level failure is
-  reported inside `nodes`, never as a top-level error.
-- **CLI:** `hlctrl privileges --check [--node <name>]` runs the same probe
-  (`-o json` emits this shape with each `error` as its message string) and
-  exits 1 unless at least one node was checked and every pattern in scope is
-  granted on every node checked; `skipped` patterns do not fail the check.
 
 ---
 
@@ -1097,7 +1203,7 @@ is supplied (see their sections above).
   **The local checkout is never modified** — not HEAD, not the index, not a
   working-tree file. A landed entry therefore lives on the remote and does not
   appear on disk until that clone next pulls, so a `homelab_changelog_list`
-  immediately afterwards will not show it. See DESIGN.md §7.
+  immediately afterwards will not show it. See DESIGN.md.
 - **Returns:**
 
   ```json
@@ -1117,8 +1223,8 @@ is supplied (see their sections above).
 ## Write tools — tier: write — phase: v2
 
 Compose mutation goes through two tools, both backed by `hlctrl-compose`'s
-SSH-first dispatch engine (the same engine powering `hlctrl compose`) and
-both fixed-shape: a bounded `operation` (or, for the down tool, a fixed verb)
+scheduler (the engine powering `hlctrl compose`), which sends `compose.run` to
+the node's helper, and both fixed-shape: a bounded `operation` (or, for the down tool, a fixed verb)
 — no per-container verbs, no passthrough. `down` is split into its own tool,
 `homelab_compose_down`, so it alone can carry the client-enforced approval
 flag — Claude Code's permission rules match tool names only, so `down` and
@@ -1126,8 +1232,9 @@ flag — Claude Code's permission rules match tool names only, so `down` and
 
 ### `homelab_compose`
 
-Run a compose lifecycle operation against a service's stack via SSH
-(`docker compose --progress json -f <compose_path> <op>` on the target node).
+Run a compose lifecycle operation against a service's stack through the target
+node's helper (`compose.run` with the project and the operation's verb; the
+helper locates the project's compose files and runs `docker compose`).
 
 - **Args:**
   - `operation` (enum, required) — `up | start | stop | restart`. `hlctrl
@@ -1136,6 +1243,14 @@ Run a compose lifecycle operation against a service's stack via SSH
     MCP tool; `down` has its own tool, below. `up` always runs `docker
     compose up -d` — there is no `pull` or `build` flag on this tool.
   - `service` (required), `node` (optional — required if ambiguous).
+  - `services` (array of strings, optional, default empty = every service of
+    the project) — limit the operation to these services of the compose
+    project `service` resolves to (`compose.run`'s `services`; at most 64).
+    Each is checked before any node is asked — a wildcard, or a name outside
+    `[A-Za-z0-9._-]` or starting with `-`, is `invalid_input` — and the helper
+    resolves it against the project's own compose config: a name the project
+    does not have is `not_found` (`data.target` the name) and nothing runs. The
+    response echoes `services` when given.
   - `reason` (string, optional unless `require_reason` is set for the op —
     `up` requires one by default) — when present, auto-writes a changelog
     entry (below).
@@ -1169,23 +1284,31 @@ Run a compose lifecycle operation against a service's stack via SSH
   `service` string — `ssh` (see the quirk noted in the Conventions error list
   above).
 - **Self-target refusal** — `self_target`, same envelope, raised after discovery
-  and before any lock is taken, when any discovered match is the project named
+  and before any `compose.run` is sent, when any discovered match is the project named
   by `HLCTRL_MCP_SELF_PROJECT` on `HLCTRL_MCP_SELF_NODE` (see *Self identity*).
   Applies to every `operation`, including `down` via `homelab_compose_down`.
-- **Lock-phase failures** mean the operation never ran at all, and split by
+- **Helper-call failures** mean compose never ran (the helper's `compose.run`
+  takes the project's lock itself, before running compose), and split by
   shape:
-  - `locked` — the deploy mutex is held by another operation; goes through the
-    standard error envelope: `{ "error": "locked", "message": "..." }`, where
-    `message` names the holder and how long it has been held.
-  - `lock_acquire_failed` — acquisition failed for infrastructure reasons (the
-    node was not reached, or the acquire command ran and failed). This does
-    **not** use the standard error envelope: it is a normal (`ok: false`)
-    tool result carrying `operation`, `service`, `node`, `exit_code`,
-    `duration_ms`, `error: "lock_acquire_failed"`, and `message` (the
-    underlying error verbatim — transport error with the ssh cause behind it,
-    or the remote command's exit code and stderr — rather than a guessed
-    cause). Compose-command output
-    remains redacted to the server log; this does not.
+  - `lock_acquire_failed` — the helper could not take the project lock for
+    a reason other than another holder (its `lock_violation`). Only that:
+    this does **not** use the standard error envelope: it is a normal
+    (`ok: false`) tool result carrying `operation`, `service`, `node`,
+    `exit_code` (`-1`), `duration_ms`, `error: "lock_acquire_failed"`, and
+    `message` (the underlying error verbatim, with its causes).
+  - Every other failure of the call goes through the standard error
+    envelope with its own code: `locked` (+`holders`) when the project lock
+    is held by another operation; `unreachable` when the node was not
+    reached (with `outcome_unknown` when the connection was lost mid-call);
+    `helper` with `kind: helper_unavailable` when the node has no helper
+    listening; `denied` (+`rule`) when the helper's policy refuses the
+    project; `not_found` for a project the helper does not know; `helper`
+    with its `kind` for anything else — notably `bind_denied` (the project
+    mounts a host path the node's bind policy refuses, `data.violations`
+    naming each service, path and rule); `validation_failed` when
+    `docker compose config` refuses the project. Compose-command output remains
+    redacted to the server log; these are hlctrl's own diagnostics and are
+    not.
 - **Compose-command failure** (the op ran but `docker compose` exited
   non-zero or was killed): also an `ok: false` tool result, not the standard
   error envelope: `{ "ok": false, "operation", "service", "node", "exit_code",
@@ -1197,8 +1320,8 @@ Run a compose lifecycle operation against a service's stack via SSH
 
 ### `homelab_compose_down`
 
-Run `docker compose down` against a service's stack via SSH, stopping and
-removing its containers and networks. Shares its implementation with
+Run `docker compose down` against a service's stack through its node's
+helper, stopping and removing its containers and networks. Shares its implementation with
 `homelab_compose` (same target resolution, lock handling, auto-changelog, and
 error shapes above) except for its fixed verb and its approval flag.
 
@@ -1206,9 +1329,9 @@ error shapes above) except for its fixed verb and its approval flag.
   `reason` (string, schema-optional but required by the default policy —
   `compose.down`'s `require_reason` defaults to `true`, same as `compose.up`).
 - Carries `_meta["anthropic/requiresUserInteraction"]: true` — see the
-  Conventions section and DESIGN.md §6.2. Claude Code prompts for it on every
+  Conventions section and DESIGN.md. Claude Code prompts for it on every
   call, in every permission mode, and no allow rule suppresses that.
-- **Returns, gate errors, target-resolution errors, lock-phase failures and
+- **Returns, gate errors, target-resolution errors, helper-call failures and
   compose-command failure:** identical in shape to `homelab_compose` above,
   with `"operation": "down"`.
 
@@ -1232,36 +1355,37 @@ emitted.
     the first change, so an expired client cannot re-acquire state. The
     `sharenfs` property is not changed. On its own it clears NFS holder
     blockers provisionally: after the unshare the run releases nfsd's state on
-    the filesystem (sequence step 5) and re-scans, and if a client not named in
+    the filesystem (sequence step 6) and re-scans, and if a client not named in
     `expire_nfs_clients` still holds state the call fails with `fs` before
     anything is expired or unmounted, naming the client(s) to expire. Naming
     clients in `expire_nfs_clients` also unshares.
   - `expire_nfs_clients` (array of integers, default empty) — NFSv4 client ids
-    from the preflight's `nfs.holders` to expire (by writing `expire` to the
-    client's nfsd `ctl` file). Expiring drops **all** of a client's state on the
+    from the preflight's `nfs.holders` to expire (`nfsd.expire_client`, which
+    writes `expire` to the client's nfsd `ctl` file). Expiring drops **all** of a client's state on the
     server, not only the part on this dataset. Naming a client also unshares
     the hierarchy's exports first, exactly as `unshare_nfs` does. A named
     client is expired only if it still holds state on the dataset after the
-    unlock (sequence step 5).
+    unlock (sequence step 6).
     An id the fresh preflight does not report as holding state on the dataset
     refuses the call; ids are re-read on every run. An id that the run's
     re-scan maps to a different `clientid`, name or address than the call's
     preflight showed refuses the call as stale, with nothing expired.
 
   Either NFS argument also turns on the unlock: when the preflight found NFS
-  state, the mount point of each filesystem carrying it is written to nfsd's
-  `/proc/fs/nfsd/unlock_filesystem`, which releases nfsd's state on that
-  filesystem only — narrower than an expiry. There is no separate argument for
-  it. Either argument starts the unshare and then the unlock, because while the
-  dataset is still exported the write does not release a read delegation
-  (verified on charlie). The unlock writes one mount point of each filesystem
-  that no other mount covers; a filesystem all of whose mounts are covered is
+  state, `nfsd.unlock_filesystem` on the dataset has the helper write a mount
+  point of every mounted filesystem of the hierarchy to nfsd's
+  `/proc/fs/nfsd/unlock_filesystem`, which releases nfsd's state on those
+  filesystems only — narrower than an expiry. There is no separate argument
+  for it. Either argument starts the unshare and then the unlock, because
+  while the dataset is still exported the write does not release a read
+  delegation (verified on charlie). The helper writes a mount point no other
+  mount covers; a filesystem with NFS state all of whose mounts are covered is
   the `mount_covered` blocker.
   - `reason` (string, optional unless the `dataset.destroy` / `nfs.expire`
     policy requires it) — the changelog summary of a successful destroy (see
     **Auto-changelog**).
 - Carries `_meta["anthropic/requiresUserInteraction"]: true` — see the
-  Conventions section and DESIGN.md §6.2.
+  Conventions section and DESIGN.md.
 - **Policy:** `dataset.destroy` always; `nfs.expire` additionally when
   `expire_nfs_clients` is non-empty (§Configuration). `reason_required`
   before any SSH call.
@@ -1272,13 +1396,13 @@ emitted.
   body. A failed destroy writes no entry. A changelog failure does **not** fail
   the destroy (it already happened) — it is reported in the `changelog` field of
   the result.
-- **Guard:** the node's `fs_rules` must let the caller name the dataset and
-  allow `Destroy` on it and on every descendant. Mutations are default-deny, so
-  a node needs an `allow_datasets` entry covering the target; an entry admits the
+- **Guard:** the node policy's `[fs]` table must let the caller name the
+  dataset and allow `Destroy` on it and on every descendant. Mutations are
+  default-deny, so a node needs an `allow_datasets` entry covering the target; an entry admits the
   dataset it names and everything under it (e.g. `bulk/backup/syncoid` for a
   replica hierarchy). A dataset the guard will not let be named, or will not let
   be destroyed, fails the call `denied`: after the pool has been resolved (a
-  read-only `zpool list`), before the preflight reads anything, and before
+  read-only `zfs.pools`), before the preflight reads anything, and before
   anything is changed. A *descendant* the guard refuses or hides is a
   `guard_denied` blocker no remediation covers, so the call is refused with `fs`
   and that blocker.
@@ -1289,48 +1413,63 @@ emitted.
      refused here (`invalid_input`): `zfs destroy -r <pool>` would destroy
      everything under the root and leave the root in place, and a pool is
      destroyed with `zpool destroy`.
-  2. A fresh preflight. A requested hold or NFS client it did not find is
-     refused as stale, and any blocker not covered by `release_holds` /
+  2. The lock set is the helper's: `zfs.destroy_keys` returns exactly the
+     keys its `zfs.destroy` will require — `EX` on the dataset and each
+     descendant, `SH` on each ancestor, `EX` on each compose project on the
+     hierarchy — and they are taken in one `lock.session`, held until the
+     call returns. The session's holder is `mcp` / `dataset_destroy` with the
+     call's `reason`. A projects root on the hierarchy the helper cannot list
+     fails the call `helper` (`kind: conflict`, `data.reason:
+     projects_unknown`, `data.dataset`, `data.root`); a key another operation
+     holds past a 10 s wait fails it `locked`, with the `holders`; the
+     helper's own limit on a session's keys fails it `helper` (`kind:
+     schema`). Nothing has changed in any of these cases. Every later read and
+     step runs inside the session.
+  3. A fresh preflight. A dataset it lists that the session does not hold
+     (created since step 2) is refused as stale, as is a requested hold or NFS
+     client it did not find, and any blocker not covered by `release_holds` /
      `expire_nfs_clients` / `unshare_nfs` refuses the call, returning those
      blockers.
-  3. Every command that changes anything is built, and every guard evaluation
-     made, before the first of them runs. Each value in them is one the
+  4. Every request that changes anything is built, and every guard evaluation
+     made, before the first of them is sent. Each value in them is one the
      preflight enumerated, never the request's own: the request only selects
      among them.
-  4. `unshare_nfs` or a non-empty `expire_nfs_clients`: `zfs unshare` each
-     mounted NFS-shared filesystem
-     (`unshared_nfs`). One an earlier unshare already withdrew is not an error
-     and is not listed in `steps`; it is recognised only by `zfs` exiting 1
-     with exactly the one line `cannot unshare '<dataset>': not currently
-     shared`, and any other failure is an error carrying the real stderr.
-  5. NFS state, when `unshare_nfs` or `expire_nfs_clients` was given and the
-     preflight found any: write the mount point of each filesystem carrying
-     state to `/proc/fs/nfsd/unlock_filesystem` (`unlocked_nfs`, one per
-     filesystem) and always re-scan nfsd. A node whose nfsd has no such file
-     skips the write (`nfs_unlock_unavailable`); any other failure of it aborts
-     the run with nothing destroyed. A named client whose id now belongs to a
+  5. `unshare_nfs` or a non-empty `expire_nfs_clients`: `zfs.unshare` each
+     mounted NFS-shared filesystem (`unshared_nfs`). The helper takes one an
+     earlier unshare already withdrew as done; any other failure is an error
+     carrying the helper's.
+  6. NFS state, when `unshare_nfs` or `expire_nfs_clients` was given and the
+     preflight found any: `nfsd.unlock_filesystem` on the dataset
+     (`unlocked_nfs`, one per mount point the helper wrote) and always re-read
+     nfsd's clients. A node whose nfsd has no `unlock_filesystem` skips the
+     unlock (`nfs_unlock_unavailable`); any other failure of it aborts the run
+     with nothing destroyed. A named client whose id now belongs to a
      different client refuses the run as stale. If any client still holding
      state was not named in `expire_nfs_clients`, the run stops with `fs`
      before anything is expired or unmounted; the message lists the clients,
      says whether the unlock was written or skipped, and names the client(s) to
      expire. Otherwise expire each named client that still holds state
-     (`expired_nfs_client`; a client whose record is gone on a re-scan after a
-     failed write counts as expired) and re-scan again. Refuse to go on if any
-     client still holds state on the dataset.
-  6. `zfs unmount` every mounted filesystem of the hierarchy, each by name,
+     (`nfsd.expire_client`, `expired_nfs_client`; a client already gone counts
+     as expired) and re-read again. Refuse to go on if any client still holds
+     state on the dataset.
+  7. `zfs.unmount` every mounted filesystem of the hierarchy, each by name,
      deepest mount point first, ties by dataset name (`unmounted`, one per
-     command). One an earlier unmount already took down is not an error and is
-     not listed in `steps`; it is recognised only by `zfs` exiting 1 with
-     exactly the one line `cannot unmount '<dataset or mount point>': not
-     currently mounted`. Any other failure aborts the run here with nothing
-     destroyed.
-  7. Re-read the host's mount table and the mount-namespace and container scan.
-     Anything of the hierarchy still mounted, in the host namespace or another
-     (ZFS's own `.zfs/snapshot` automounts aside), aborts the run here with
-     nothing destroyed, and the survivors are returned as `blockers`.
-  8. Release the named holds (`released_hold`).
-  9. `zfs destroy -r` (`destroyed`).
-  10. Verify the dataset is gone (`verified_gone`).
+     filesystem). The helper takes one an earlier unmount already took down as
+     done. Any other failure aborts the run here with nothing destroyed.
+  8. Re-read the host's mounts (`proc.mounts`) and the mount holders
+     (`proc.mount_holders`). Anything of the hierarchy still mounted, in the
+     host namespace or another (ZFS's own `.zfs/snapshot` automounts aside),
+     aborts the run here with nothing destroyed, and the survivors are
+     returned as `blockers`.
+  9. Release the named holds (`zfs.release`, `released_hold`).
+  10. `zfs.destroy` (`destroyed`). Before destroying anything the helper
+      recomputes the destroy's key set and refuses a session that does not
+      hold all of it (`lock_violation`, `not_held`), refuses a snapshot of
+      the hierarchy with a hold or a dataset still mounted (`conflict`), and
+      checks that its dry run names exactly the checked hierarchy (`conflict`,
+      `tree_changed`, for snapshots taken since); a refusal there fails the
+      call with nothing destroyed.
+  11. Verify the dataset is gone (`verified_gone`).
 - **Not transactional.** The steps before the destroy are not undone when a
   later one fails: an unmounted hierarchy stays unmounted, a withdrawn share
   stays withdrawn (`zfs share <dataset>` restores it), a released hold stays
@@ -1347,10 +1486,16 @@ emitted.
   - Open file descriptors and memory maps are not inspected. A host process
     holding one is found by the unmount, after the requested remediations have
     run; the unmount then fails and nothing is destroyed (unverified against a
-    live node, `filesystem-privileges.md` §5).
-  - The hierarchy is not listed again between the fresh preflight and
-    `zfs destroy -r`: anything created in that window (a dataset, a hold) is not
-    seen by the run.
+    live node).
+  - The lock session keeps every other helper operation off the hierarchy and
+    its project directories, and the helper re-checks holds and mounts before
+    destroying; a change made on the node outside the helper (a `zfs` command
+    run by hand) between the fresh preflight and `zfs destroy -r` is not seen
+    by the run.
+  - The lock set is read before the session opens. A dataset or project
+    that appears on the hierarchy in between is not locked: the helper then
+    refuses the destroy (`lock_violation`, `not_held`, step 10) after the
+    remediations have run but before anything is destroyed.
   - A dataset can stay busy with no visible holder (no process, mount, hold,
     clone, nfsd client state or export-cache entry; a kernel reference held by
     nfsd is suspected, unverified). The run then fails at `zfs destroy -r`,
@@ -1363,8 +1508,8 @@ emitted.
   - Listing one client in `sharenfs` by both IP address and hostname produces
     duplicate-export warnings that make unsharing unreliable; use one.
   - A syncoid replica is not pruned with its source. Destroy it with a second
-    call against the replica's node and pool (an `fs_rules` `allow_datasets`
-    entry is needed there).
+    call against the replica's node and pool (an `allow_datasets` entry in
+    that node's policy is needed there).
   - After destroying a dataset that had a `zfs-mount-generator` systemd mount
     unit, run `systemctl daemon-reload` on the node; the tool does not.
   - A dataset reported orphaned may still be bind-mounted by another compose
@@ -1422,14 +1567,25 @@ emitted.
   | `reason_required` | the `dataset.destroy` policy, or `nfs.expire` when `expire_nfs_clients` is non-empty, requires a `reason` and none was given | no |
   | `invalid_input`, `unknown_node`, `not_found`, `ambiguous`, `unreachable`, `config`/`io` | the target cannot be resolved or read, as for the preflight tool (a missing dataset is `not_found`); `invalid_input` also for a pool's root dataset the guard would allow destroying | no |
   | `denied` | the guard will not let the dataset be named, or refuses `Destroy` on it | no |
-  | `fs` | refused for unresolved blockers (`message` lists them, `blockers` carries them; a descendant the guard refuses or hides is one), or a requested hold or NFS client the fresh preflight did not find | no |
-  | `fs` | a step before the destroy failed — an unshare, the check for `unlock_filesystem` or a write to it, an NFS client expiry, an nfsd re-scan after either, `zfs unmount`, the re-read of the host's mount table or of the mount namespaces that follows it, or a hold release — or an NFS client still holds state after the unlock (and, for named clients, the expiry): the message names who, whether the unlock was written or skipped, which clients were expired, and the clients to name in `expire_nfs_clients` | the steps already done are in `completed_steps`; **nothing was destroyed** |
+  | `locked` | another operation holds a key of the lock set past the 10 s wait | no |
+  | `helper` (`kind: schema`) | the hierarchy needs more lock keys than one session may declare (4096) | no |
+  | `fs` | refused for unresolved blockers (`message` lists them, `blockers` carries them; a descendant the guard refuses or hides is one), a dataset created since the lock set was read, or a requested hold or NFS client the fresh preflight did not find | no |
+  | the helper's own code (see below) | a step before the destroy failed — an unshare, the unlock, an NFS client expiry, a re-read of nfsd's clients after either, an unmount, the re-read of the host's mount table or of the mount namespaces that follows it, or a hold release | the steps already done are in `completed_steps`; **nothing was destroyed** |
+  | `fs` | an NFS client still holds state after the unlock (and, for named clients, the expiry): the message names who, whether the unlock was written or skipped, which clients were expired, and the clients to name in `expire_nfs_clients` | the steps already done are in `completed_steps`; **nothing was destroyed** |
   | `fs` | the unmount step succeeded but part of the hierarchy is still mounted | `completed_steps` lists the unmount; **nothing was destroyed**; `blockers` carries what is still mounted |
-  | `fs` | `zfs destroy -r` failed after the pre-destroy checks passed | snapshots or descendants **may already be gone**; `message` says to check `zfs list -t all -r <dataset>` before retrying |
-  | `fs` | the dataset is still listed after `zfs destroy -r` succeeded, or the check that it is gone could not be made | the destroy ran; check by hand |
+  | the helper's own code | the helper refused `zfs.destroy` before destroying anything (a key of the hierarchy or a project directory not held, a hold or mount it found, a hierarchy that changed) | the steps already done are in `completed_steps`; **nothing was destroyed** |
+  | the helper's own code | `zfs destroy -r` failed after the pre-destroy checks passed | snapshots or descendants **may already be gone**; `message` says to check `zfs list -t all -r <dataset>` before retrying |
+  | `fs` | the dataset is still listed after `zfs destroy -r` succeeded | the destroy ran; check by hand |
+  | the helper's own code | the check that the dataset is gone could not be made | the destroy ran; check by hand |
 
-  A connection or timeout cause underneath any of these still surfaces as
-  `unreachable` (+`node`), with the full message and `completed_steps` kept.
+  **The helper's own code** is the envelope of the helper call that failed:
+  `helper` (+`node`, `kind`, `code`, `data`), `denied`, `not_found`, `locked`
+  and so on, with `message` replaced by the destroy's whole message (what
+  completed, what may be gone). `fs` appears only where no helper call is
+  the cause. A connection or timeout cause underneath any of these still
+  surfaces as `unreachable` (+`node`, and `outcome_unknown` when the
+  connection was lost mid-step), with the full message and `completed_steps`
+  kept.
 - **CLI:**
 
   ```text
@@ -1462,6 +1618,196 @@ emitted.
 
 ---
 
+## Dataset, snapshot, docker and lock tools — tier: base (reads) / write (changes) — phase: v3
+
+Each is one call to the node's helper (`hlctrl-priv`), which checks its policy
+(`allow_datasets` / `block_datasets` for datasets, the roots for paths) and
+takes the locks it needs itself. A dataset argument is a lookup key: the node is
+the one hosting the dataset's pool (`node` names it when more than one does;
+`ambiguous`, `not_found` otherwise), and the helper's own validation applies at
+the handler — a name with a wildcard (`* ? [`), an empty or `.` component, a
+trailing `/` or anything but the canonical spelling is `invalid_input` before
+any node is asked. Snapshot names are `pool/ds@name`; a `%` range, a `,` list,
+`#` bookmark or `@` in the name cannot be expressed.
+
+Every changing tool below writes a changelog entry when `reason` is given (tags
+`zfs` / `docker` and the operation), never failing the change when that fails.
+Errors common to the dataset tools: `reason_required`, `invalid_input`,
+`not_found`, `ambiguous` (+`candidates`), `unknown_node`, `unreachable`,
+`denied` (+`rule`, e.g. `allow_datasets`), `locked` (+`holders`), `helper`,
+`node_policy` (the node's policy does not validate on the controller).
+A helper `conflict` is `helper` with `kind: conflict` and the reason in
+`data.reason`.
+
+### `homelab_dataset_create`
+
+Create a ZFS dataset (`zfs create`, never `-p`: the parent must exist).
+
+- **Args:** `dataset`, `node?`, `mountpoint?` (absolute, normalized, no `,`
+  `=` or control character; must lie beneath one of the node's policy roots and
+  be allowed by `fs.allow_paths`; default inherited), `owner?`, `group?`,
+  `mode?` (of the mountpoint directory; forms as in the File tools section),
+  `props?` (object, at most 16, of `compression`, `recordsize`, `atime`,
+  `relatime`, `quota`, `refquota`, `reservation`, `refreservation`, `xattr`,
+  `acltype` or a user property `ns:name`; each value checked by that
+  property's rule — sizes are plain decimal bytes, `none` where the property
+  takes it), `reason?`.
+- A property outside that set (`mountpoint`, `sharenfs`, `canmount`,
+  `readonly`, `encryption`, …) is `invalid_input`. A user property in the
+  reserved `dredge:` namespace is `denied` with `rule: reserved_property`
+  (`fs-dredge` reaps `pre-` snapshots by `dredge:ttl`; the operator sets it
+  with `zfs` directly). A mountpoint that already exists must be an empty
+  directory, otherwise `helper` with `kind: conflict`, `data.reason:
+  mountpoint_not_empty` and `data.path`; the check runs under the lock of the
+  project the mountpoint lies in, if any. If a step after the create
+  fails, the helper destroys the dataset again (never `-r`) and says so in the
+  error (`data.undo = "failed"` when that fails too).
+- Tier: write; no approval flag. Policy key `dataset.create`.
+- **Returns:** `{ "node", "dataset", "mountpoint"?, "after": <the mountpoint
+  root's stat: kind, size, mtime_ns, uid, gid, owner?, group?, mode, nlink,
+  dev, ino> | null, "warnings"?: ["not_shared"], "changelog" }`. `mountpoint`
+  is absent when the dataset is not mounted.
+
+### `homelab_dataset_set`
+
+Set one property (`zfs set`).
+
+- **Args:** `dataset`, `node?`, `prop`, `value`, `reason?` — `prop` one of
+  the properties above, `value` checked by its rule.
+- A `dredge:*` property is `denied` (`rule: reserved_property`), as for
+  `homelab_dataset_create`.
+- Carries `_meta["anthropic/requiresUserInteraction"]: true`: a native
+  property (`reservation`, `quota`) can starve other datasets, and a user
+  property (`com.sun:auto-snapshot`) can switch off other tooling. Tier:
+  write. Policy key `dataset.set`.
+- **Returns:** `{ "node", "prop", "before": { "value", "source" }, "after": {
+  "value", "source" }, "changelog" }`. `source` is `local`, `default`,
+  `inherited from <ds>`, `received`, `temporary` or `-`.
+
+### `homelab_dataset_inherit`
+
+Return one property to its inherited value (`zfs inherit`, never `-r`).
+
+- **Args:** `dataset`, `node?`, `prop`, `reason?`.
+- A `dredge:*` property is `denied` (`rule: reserved_property`).
+- Carries `_meta["anthropic/requiresUserInteraction"]: true`, as
+  `homelab_dataset_set`. Tier: write. Policy key `dataset.inherit`.
+- **Returns:** as `homelab_dataset_set`.
+
+### `homelab_dataset_share`
+
+NFS-share a dataset under its existing `sharenfs` (`zfs share`); the property
+cannot be set through any tool.
+
+- **Args:** `dataset`, `node?`, `reason?`.
+- A dataset with `sharenfs=off` is `helper`, `kind: conflict`, `data.reason:
+  sharenfs_off`.
+- Tier: write; no approval flag. Policy key `dataset.share`.
+- **Returns:** `{ "node", "sharenfs", "changelog" }`.
+
+### `homelab_dataset_rollback`
+
+Roll a dataset back to one of its `pre-*` snapshots (`zfs rollback`).
+**IRREVERSIBLE**: everything written to the dataset since the snapshot is lost
+and every newer snapshot is destroyed. Containers using the dataset are not
+stopped or restarted; that is the caller's decision.
+
+- **Args:** `snapshot` (`pool/ds@pre-…`; a snapshot that is not `pre-*` is
+  `invalid_input`), `node?`, `destroy_later` (bool, default `false`), `reason?`.
+- The tool lists the dataset's snapshots and takes those newer than the target
+  (by `createtxg`). If there are any and `destroy_later` is false the call is
+  `helper` with `kind: conflict`, `data.reason: later_snapshots` and
+  `data.later` naming them, and nothing is sent; the helper answers the same
+  when the set changed between the listing and the call (re-issue). With
+  `destroy_later` it sends exactly that set; the helper destroys them only if
+  all are `pre-*`, unheld and uncloned, and no bookmark is newer than the
+  target — otherwise `helper` with `kind: conflict` and `data.reason` `held`,
+  `cloned`, `later_not_pre` or `later_bookmarks`. A target the dataset
+  does not have is `not_found`.
+- Carries `_meta["anthropic/requiresUserInteraction"]: true`. Tier: write.
+  Policy key `dataset.rollback`.
+- **Returns:** `{ "node", "rolled_back_to", "destroyed": ["pool/ds@…", …],
+  "changelog" }`.
+
+### `homelab_snapshot_destroy`
+
+Destroy one `pre-*` snapshot (`zfs destroy pool/ds@snap`, never `-r`, `-R` or
+`-d`). **IRREVERSIBLE**.
+
+- **Args:** `snapshot`, `node?`, `reason?`. A snapshot that is not `pre-*` is
+  `invalid_input`; one with a user hold is `helper`, `kind: conflict`,
+  `data.reason: held`; one with clones `data.reason: cloned`.
+- Carries `_meta["anthropic/requiresUserInteraction"]: true`. Tier: write.
+  Policy key `snapshot.destroy`.
+- **Returns:** `{ "node", "snapshot", "destroyed": true, "changelog" }`.
+
+### `homelab_docker_image_ls`
+
+The docker images on a node (`docker image ls`). Read-only, tier: base.
+
+- **Args:** `node` (required; an enabled inventory node, else `unknown_node`).
+- **Returns:** `{ "node", "images": [{ "id", "repository", "tag", "digest",
+  "created_at", "size" }] }`, each field as docker prints it.
+- **Errors:** `unknown_node`, `unreachable`, `denied`, `helper`
+  (`helper_unavailable` when the node has no helper).
+
+### `homelab_docker_df`
+
+Docker's disk usage on a node (`docker system df`). Read-only, tier: base.
+
+- **Args:** `node` (required).
+- **Returns:** `{ "node", "images", "containers", "volumes", "build_cache" }`,
+  each `{ "total", "active", "size", "reclaimable" }` as docker prints them.
+- **Errors:** as `homelab_docker_image_ls`.
+
+### `homelab_docker_image_prune`
+
+Remove unused images on a node (`docker image prune -f`). **IRREVERSIBLE**: a
+removed image must be pulled or rebuilt. Images only — never containers,
+volumes or networks.
+
+- **Args:** `node` (required), `unused_older_than_hours?` (1 to 8760; absent
+  removes dangling images only, present removes every unused image older than
+  that; anything else is `invalid_input`), `reason?`.
+- Carries `_meta["anthropic/requiresUserInteraction"]: true`. Tier: write.
+  Policy key `docker.image_prune`.
+- **Returns:** `{ "node", "deleted": [ids], "untagged": [references],
+  "space_reclaimed": "<docker's text>", "changelog" }`.
+- **Errors:** `reason_required`, `invalid_input`, `unknown_node`,
+  `unreachable`, `denied`, `helper`.
+
+### `homelab_lock_status`
+
+Who holds the node helper's locks right now. Read-only, tier: base; takes no
+lock.
+
+- **Args:** `node` (required), `projects?` (project directory names),
+  `datasets?` (canonical dataset names) — both optional; with neither, every
+  held lock is reported, otherwise only those on the named keys. A wildcard, a
+  name that is not a valid lock name or an invalid dataset name is
+  `invalid_input`.
+- **Returns:** `{ "node", "locks": [{ "key": { "kind": "project" | "dataset",
+  "name" }, "mode": "ex" | "sh", "pid", "peer_uid"?, "holder"?: { "tool":
+  "mcp" | "cli", "op", "reason"? }, "since"?, "age"? }] }`. `holder`, `since`
+  and `age` (e.g. `3m12s`) are absent for a lock whose holder left no record.
+- **Errors:** `invalid_input`, `unknown_node`, `unreachable`, `helper`.
+
+**CLI.** `hlctrl file-remove`, `dir-remove`, `file-rename`, `dataset-create`,
+`dataset-set`, `dataset-inherit`, `dataset-share`, `dataset-rollback`,
+`snapshot-destroy`, `docker-image-ls`, `docker-df`, `docker-image-prune` and
+`lock-status` run the same operations with the same argument rules (`hlctrl
+<command> --help`). The irreversible ones (`file-remove`, `dir-remove`,
+`dataset-rollback`, `snapshot-destroy`, `docker-image-prune`) and the property
+changes (`dataset-set`, `dataset-inherit`) need the target retyped, or `--yes`;
+with no terminal and no `--yes` they refuse. With `-o json` a failure is printed
+on stdout as the tool error envelope (`error`, and for a helper error `kind`,
+`code` and `data`), and the command exits non-zero. They write no changelog
+entry. `hlctrl compose <op> <service> --services a,b` limits the
+operation to those services, as `homelab_compose`'s `services`. The SSH user is
+`HL_SSH_USER`, default `hlctrl`.
+
+---
+
 ## Configuration
 
 ### Per-operation policy
@@ -1480,13 +1826,16 @@ Operations are keyed `<category>.<action>`. Defaults:
 | `secret.set` | no |
 | `dataset.destroy` | no |
 | `nfs.expire` | no |
-| everything else (`file.read`, `file.list`, `secret.list`, unknown keys) | no |
+| `file.remove`, `dir.remove`, `file.rename` | no |
+| `dataset.create`, `dataset.set`, `dataset.inherit`, `dataset.share`, `dataset.rollback` | no |
+| `snapshot.destroy`, `docker.image_prune` | no |
+| everything else (`file.read`, `file.list`, `secret.list`, `docker.image_ls`, `docker.df`, `lock.status`, unknown keys) | no |
 
 - **`require_reason`** — when true the op must carry `reason` (→ auto-changelog),
   else `reason_required`. This is the only thing the policy engine governs;
   approval (whether a human is prompted before a write runs) is a separate,
-  client-enforced mechanism on three specific tools and is not configurable
-  through this file — see the Conventions section and DESIGN.md §6.2.
+  client-enforced mechanism on ten specific tools and is not configurable
+  through this file — see the Conventions section and DESIGN.md.
 - **Every operation is gateable, reads included**, except
   `homelab_dataset_destroy_preflight`, which is read-only and ungated. The
   table above is the default, not the boundary: a config file at
@@ -1542,7 +1891,7 @@ Environment variables read once at startup
 ### OAuth
 
 OAuth 2.1 resource-server support is the primary bearer mechanism; the static
-bearer token (`HOMELAB_MCP_TOKEN`, DESIGN.md §6.1) is a transitional second
+bearer token (`HOMELAB_MCP_TOKEN`, see the auth model in DESIGN.md) is a transitional second
 mechanism. A request is admitted if **either** a valid OAuth access token
 **or** the static token validates. Token validation, JWKS handling, the RFC 9728
 metadata and the `WWW-Authenticate` challenges are provided by the
@@ -1563,7 +1912,7 @@ rule applies to the `_FILE` form of `HOMELAB_MCP_TOKEN`,
 | `HOMELAB_MCP_OAUTH_JWKS_URI` | no | Where to fetch the signing keys (JWKS). When unset, discovered from the issuer. |
 | `HOMELAB_MCP_OAUTH_AUDIENCE` | yes (or `AUDIENCES`) | The value each token's `aud` claim must contain: whatever the identity provider actually stamps into `aud`. For the deployed Authelia client `mcp-hl-ctrl` that is the resource URL (`https://hl-ctrl.alpha.example.org/mcp`, the same value as `RESOURCE`), set through the client's `audience` list with `requested_audience_mode: implicit`. Providers that put the OAuth client ID in `aud` and ignore RFC 8707 resource indicators (e.g. Authentik, Keycloak) need `AUDIENCE` set to the client ID and a dedicated client per server, so one server's tokens are not valid at another. `aud` may be a string or an array; a match on any element is accepted. |
 | `HOMELAB_MCP_OAUTH_RESOURCE` | yes | This resource server's canonical identifier, published verbatim as `resource` in the RFC 9728 metadata and used to derive the metadata URL advertised in `WWW-Authenticate`. |
-| `HOMELAB_MCP_OAUTH_REQUIRED_SCOPE` | no | The scope every token must carry; gates every authenticated route (all routes except `/healthz`, `/webhook/gitea` and the RFC 9728 metadata). A valid token missing it is rejected (403, `insufficient_scope`). A required scope is always in force: when neither this nor `REQUIRED_SCOPES` is set the server uses `mcp:read`. Does **not** provide per-tool granularity, by decision (DESIGN.md §6.1). |
+| `HOMELAB_MCP_OAUTH_REQUIRED_SCOPE` | no | The scope every token must carry; gates every authenticated route (all routes except `/healthz`, `/webhook/gitea` and the RFC 9728 metadata). A valid token missing it is rejected (403, `insufficient_scope`). A required scope is always in force: when neither this nor `REQUIRED_SCOPES` is set the server uses `mcp:read`. Does **not** provide per-tool granularity, by decision (see the auth model in DESIGN.md). |
 | `HOMELAB_MCP_OAUTH_SCOPES_SUPPORTED` | no | Whitespace-separated. Declarative only: advertised in the metadata document's `scopes_supported` and the 401 challenge. Defaults to the required scope. If set without the required scope the server still starts but logs a warning, and clients requesting exactly the advertised scopes get 403 `insufficient_scope`. |
 | `HOMELAB_MCP_OAUTH_ENABLED` | no | `true` forces OAuth on, `false` forces it off; unset infers it (below). |
 | `HOMELAB_MCP_OAUTH_ACCEPT_STATIC_BEARER` | no | Default `true`. `false` makes `HOMELAB_MCP_TOKEN` ignored: only OAuth access tokens are accepted. |
@@ -1579,7 +1928,7 @@ With Authelia, set `HOMELAB_MCP_OAUTH_REQUIRE_AT_JWT=true` (accept only
 opaque and refused), grant the required scope (`mcp:read` by default) and
 `offline_access` (refresh tokens). Authelia delivers scopes in the `scp` claim,
 which the crate's default `SCOPE_CLAIMS` reads. Provider detail:
-[`mcp-oauth-design.md`](mcp-oauth-design.md) §2.
+[`mcp-oauth-design.md`](mcp-oauth-design.md).
 
 `ISSUER`, `RESOURCE` and `JWKS_URI` must be `https` unless the host is loopback
 or `HOMELAB_MCP_OAUTH_ALLOW_INSECURE_HTTP=true`.
@@ -1615,7 +1964,7 @@ or `HOMELAB_MCP_OAUTH_ALLOW_INSECURE_HTTP=true`.
 
 ### Health
 
-`GET /healthz` is served unauthenticated (see DESIGN.md §6.1) and always
+`GET /healthz` is served unauthenticated (see the auth model in DESIGN.md) and always
 returns HTTP 200 while the process is serving — it is a liveness probe, not a
 readiness gate, so degraded configuration is reported in the body rather than
 the status code. Any other method gets axum's 405. Body:
@@ -1656,7 +2005,7 @@ the sections above so the shipped tool contract stays unambiguous.
 - `homelab_inspect` — `docker inspect` (config/mounts/env). Deferred: env often
   holds secrets; would need field filtering before it's safe to surface.
 - `homelab_conventions` — **not built**; durable conventions live in the
-  **kb-search** MCP (DESIGN.md §4). Agents query that, not homelab-ctrl.
+  **kb-search** MCP (see DESIGN.md). Agents query that, not homelab-ctrl.
 - Targeting a file by an **absolute** path (bypassing service discovery) — not
   implemented, and deliberately so. The file tools take `path` only as a
   location *relative to the service directory*, which is itself resolved
@@ -1664,12 +2013,11 @@ the sections above so the shipped tool contract stays unambiguous.
   `docker_root` by the guard. `homelab_which` and `homelab_compose` take no
   path at all. Handing a tool an absolute path would move the confinement
   decision from the server to the caller.
-- Rolling a file write **back** from its snapshot through a tool. The write
-  tools take a pre-operation snapshot and return its id, but restoring one is
-  still `zfs rollback` / `btrfs subvolume snapshot` by hand on the node —
-  there is no `homelab_file_rollback`. Rollback is an irreversible operation
-  in its own right (`operation-safety-architecture.md` §5) and would need the
-  approval gate that §6 describes.
+- Rolling back a single file, or a btrfs subvolume, from a pre-operation
+  snapshot. The write tools return the snapshot's id; a ZFS dataset can be
+  rolled back to it with `homelab_dataset_rollback`, but there is no
+  `homelab_file_rollback`, and a btrfs snapshot is restored by hand on the
+  node.
 - Image provenance on `homelab_compose` (an `image_before`/`image_after` pair
   for `up`) — not implemented; the response has no such fields today (see its
   Returns section). Open question if it's ever built: registry digest vs. tag
@@ -1680,5 +2028,3 @@ the sections above so the shipped tool contract stays unambiguous.
 ## Open choices
 
 - **Tool prefix:** `homelab_*` vs bare names (MCP server already namespaces).
-
-<!-- verify-merge-b: inert doc comment for concurrent-PR verification test -->

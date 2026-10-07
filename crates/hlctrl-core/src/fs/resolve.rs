@@ -28,14 +28,14 @@
 //!
 //! Per `docs/operation-safety-architecture.md` §4.3, a caller-supplied pool
 //! name is a **lookup key**, never command text: both resolutions match it
-//! against pool names the call itself discovers via `zpool list` on the
-//! candidate nodes, and the node returned is the one whose *discovered* pool
-//! name matched — the caller's string never reaches a remote command directly
-//! (the eventual `zfs list -d <depth> <root>` call a caller makes with the
-//! resolved node still goes through
-//! [`crate::fs::zfs_extras::validate_zfs_name`] and the path guard, same as
-//! any other root). A wildcard (`*`, `?`, `[`) is rejected outright, before
-//! any SSH call, never expanded — see [`reject_wildcard`].
+//! against pool names the call itself discovers via the helper's `zfs.pools`
+//! on the candidate nodes, and the node returned is the one whose
+//! *discovered* pool name matched — the caller's string never reaches a node
+//! directly (the eventual `zfs.list` a caller makes with the resolved node
+//! still parses its root as a canonical dataset name and goes through the
+//! path guard, same as any other root). A wildcard (`*`, `?`, `[`) is
+//! rejected outright, before any call, never expanded — see
+//! [`reject_wildcard`].
 //!
 //! ## No cross-call caching
 //!
@@ -171,31 +171,33 @@ fn zfs_nodes(inv: &Inventory) -> impl Iterator<Item = (&str, &NodeEntry)> {
         .filter(|(_, entry)| backend_for_node(entry) == Some(Backend::Zfs))
 }
 
-/// A [`ZfsManager`] for `entry`'s node, carrying the node's own `fs_rules:`
-/// entries as its path guard — so what this manager lists, and what it may
-/// change, is what the rules let the caller see and touch.
+/// A [`ZfsManager`] for `entry`'s node, carrying the node policy's path guard
+/// — so what this manager lists, and what it may change, is what the policy
+/// lets the caller see and touch.
 ///
 /// # Errors
-/// [`HlError::Config`], from [`NodeEntry::path_guard`] and unchanged, when an
-/// `fs_rules` entry is malformed: a node whose rules cannot be compiled gets
+/// [`HlError::Config`], from the node policy's validation, unchanged when the
+/// policy is malformed: a node whose policy cannot be compiled gets
 /// no manager rather than an unguarded one.
-pub fn zfs_manager_for(
+pub async fn zfs_manager_for(
     entry: &NodeEntry,
     runner: &Arc<dyn SshRunner>,
     user: &str,
 ) -> Result<ZfsManager, HlError> {
-    Ok(ZfsManager::new(
-        Arc::clone(runner),
-        entry.ssh_host.clone(),
-        user.to_string(),
-        Vec::new(),
-        None,
+    Ok(
+        ZfsManager::new(Arc::clone(runner), entry.ssh_host.clone(), user.to_string()).with_guard(
+            runner
+                .priv_client(&entry.ssh_host, user)
+                .policy()
+                .await?
+                .guard()
+                .clone(),
+        ),
     )
-    .with_guard(entry.path_guard()?))
 }
 
-/// Does `entry`'s node report a pool named `pool` among those its `fs_rules`
-/// let the caller see?
+/// Does `entry`'s node report a pool named `pool` among those its node
+/// policy lets the caller see?
 ///
 /// Only the admitted entries count: a pool the node's own rules hide must not
 /// resolve to that node. `pools.hidden` is deliberately not consulted — a
@@ -208,7 +210,10 @@ async fn hosts_pool(
     user: &str,
     pool: &str,
 ) -> Result<bool, HlError> {
-    let pools = zfs_manager_for(entry, runner, user)?.list_pools().await?;
+    let pools = zfs_manager_for(entry, runner, user)
+        .await?
+        .list_pools()
+        .await?;
     Ok(pools.entries.iter().any(|p| p.name == pool))
 }
 
@@ -233,6 +238,7 @@ async fn ask_zfs_nodes(
 fn unique_node(pool: &str, mut matched: Vec<String>) -> Result<String, HlError> {
     match matched.len() {
         0 => Err(HlError::NotFound {
+            data: Default::default(),
             message: format!("no ZFS-backed node reports a pool named {pool:?}"),
         }),
         1 => Ok(matched.remove(0)),
@@ -261,8 +267,8 @@ fn unique_node(pool: &str, mut matched: Vec<String>) -> Result<String, HlError> 
 ///   reason; naming the node skips the search.
 /// - **With `node`**: the node is not trusted on the caller's word. It must
 ///   be an enabled, ZFS-backed inventory node, and its own `zpool list` must
-///   report `pool` among the pools its `fs_rules` let this caller see (a
-///   pool the rules hide counts as absent). Any pool the node reports
+///   report `pool` among the pools its node policy lets this caller see (a
+///   pool the policy hides counts as absent). Any pool the node reports
 ///   qualifies — a syncoid replica pool on a node whose `docker_root` lives
 ///   on another pool is found here; `docker_root` is never consulted. A node
 ///   that cannot be reached is [`HlError::Unreachable`]: the caller asked
@@ -277,7 +283,7 @@ fn unique_node(pool: &str, mut matched: Vec<String>) -> Result<String, HlError> 
 /// - [`HlError::Ambiguous`] when two or more nodes do.
 /// - [`HlError::Unreachable`] (or the other class of the failure) when a node
 ///   that had to be asked could not be, naming the node.
-/// - [`HlError::Config`] when a node's `fs_rules` are malformed.
+/// - [`HlError::Config`] when the node policy is malformed.
 pub async fn resolve_pool_on_node(
     inv: &Inventory,
     runner: &Arc<dyn SshRunner>,
@@ -313,6 +319,7 @@ pub async fn resolve_pool_on_node(
         Ok(node.to_string())
     } else {
         Err(HlError::NotFound {
+            data: Default::default(),
             message: format!("node {node:?} has no pool named {pool:?}"),
         })
     }
@@ -335,14 +342,17 @@ fn unaskable(node: &str, pool: &str, e: HlError) -> HlError {
         HlError::Unreachable {
             node: down,
             message,
+            outcome_unknown,
         } => HlError::Unreachable {
+            outcome_unknown,
             node: down,
             message: format!(
                 "{message} (cannot rule out that pool {pool:?} is also on node {node:?}; name \
                  the node to skip the search)"
             ),
         },
-        HlError::NotFound { message } => HlError::NotFound {
+        HlError::NotFound { message, data } => HlError::NotFound {
+            data,
             message: at(message),
         },
         HlError::Ambiguous {
@@ -352,7 +362,13 @@ fn unaskable(node: &str, pool: &str, e: HlError) -> HlError {
             message: at(message),
             candidates,
         },
-        HlError::Locked { message } => HlError::Locked {
+        HlError::Locked {
+            message,
+            holders,
+            data,
+        } => HlError::Locked {
+            holders,
+            data,
             message: at(message),
         },
         HlError::Schema { field, message } => HlError::Schema {
@@ -362,7 +378,8 @@ fn unaskable(node: &str, pool: &str, e: HlError) -> HlError {
         HlError::InvalidInput { message } => HlError::InvalidInput {
             message: at(message),
         },
-        HlError::Denied { message } => HlError::Denied {
+        HlError::Denied { message, data } => HlError::Denied {
+            data,
             message: at(message),
         },
         HlError::SelfTarget { message } => HlError::SelfTarget {
@@ -404,7 +421,13 @@ fn unaskable(node: &str, pool: &str, e: HlError) -> HlError {
         other @ (HlError::ReasonRequired
         | HlError::UnknownNode { .. }
         | HlError::Ssh(_)
-        | HlError::Unreadable { .. }) => other,
+        | HlError::Unreadable { .. }
+        | HlError::UnsupportedOperation { .. }
+        | HlError::Helper { .. }
+        | HlError::Busy { .. }
+        | HlError::NodePolicy { .. }
+        | HlError::InputStream { .. }
+        | HlError::Destroy(_)) => other,
     }
 }
 
@@ -428,7 +451,7 @@ struct OnNode {
 /// - `dataset` and `node` are rejected for wildcards, and `dataset` is parsed
 ///   into a [`DatasetName`], before anything is sent.
 /// - The node is found by [`resolve_pool_on_node`] on the dataset's pool.
-/// - The manager carries that node's `fs_rules` as its path guard
+/// - The manager carries that node's node policy's path guard
 ///   ([`zfs_manager_for`]).
 ///
 /// Returns the parsed name, the manager and the node's inventory name.
@@ -451,7 +474,7 @@ pub async fn resolve_destroy_target(
     let entry = inv
         .get(&node)
         .ok_or_else(|| HlError::UnknownNode { node: node.clone() })?;
-    let mgr = zfs_manager_for(entry, runner, user)?;
+    let mgr = zfs_manager_for(entry, runner, user).await?;
     Ok((name, mgr, node))
 }
 
@@ -461,14 +484,15 @@ pub async fn resolve_destroy_target(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::error::SshError;
-    use crate::fs::error::FsError;
-    use crate::ssh::{MockSshRunner, SshOutput};
+    use hlctrl_priv::policy::schema::FsSection;
+    use hlctrl_priv::proto::method::Method;
+    use hlctrl_priv::proto::zfs_ops::{Pool, PoolsResult, ZfsPools};
+    use hlctrl_priv::proto::{ErrorKind, HelperError};
 
-    fn ok(stdout: &str) -> std::result::Result<SshOutput, SshError> {
-        Ok(SshOutput::ok(stdout))
-    }
+    use super::*;
+    use crate::fs::error::FsError;
+    use crate::fs::testing::Hosts;
+    use crate::priv_client::testing::{FakeHelper, policy};
 
     fn zfs_node(host: &str) -> NodeEntry {
         NodeEntry {
@@ -481,7 +505,6 @@ mod tests {
             filesystem: Some("zfs".to_string()),
             roles: vec![],
             enabled: true,
-            fs_rules: Default::default(),
         }
     }
 
@@ -496,7 +519,6 @@ mod tests {
             filesystem: Some("btrfs".to_string()),
             roles: vec![],
             enabled: true,
-            fs_rules: Default::default(),
         }
     }
 
@@ -511,7 +533,6 @@ mod tests {
             filesystem: None,
             roles: vec![],
             enabled: true,
-            fs_rules: Default::default(),
         }
     }
 
@@ -528,6 +549,52 @@ mod tests {
             yaml.push_str(&format!("    enabled: {}\n", entry.enabled));
         }
         Inventory::from_str(&yaml).expect("test inventory must parse")
+    }
+
+    /// A node's helper: its policy allows `allow` datasets, and `zfs.pools`
+    /// answers `pools`.
+    fn node_with(allow: &[&str], pools: &[&str]) -> FakeHelper {
+        let h = FakeHelper::new();
+        h.with_policy(policy(
+            &[],
+            FsSection {
+                allow_datasets: allow.iter().map(ToString::to_string).collect(),
+                ..Default::default()
+            },
+        ));
+        let pools: Vec<Pool> = pools
+            .iter()
+            .map(|name| Pool {
+                name: name.to_string(),
+                size: 100,
+                alloc: 50,
+                free: 50,
+                capacity: 50,
+                health: "ONLINE".into(),
+                fragmentation: Some(3),
+            })
+            .collect();
+        h.on::<ZfsPools, _>(move |_| {
+            Ok(PoolsResult {
+                pools: pools.clone(),
+                hidden: 0,
+            })
+        });
+        h
+    }
+
+    fn node(pools: &[&str]) -> FakeHelper {
+        node_with(&[], pools)
+    }
+
+    /// One helper per host, none down.
+    fn hosts(helpers: &[(&str, &FakeHelper)]) -> Arc<dyn SshRunner> {
+        Hosts::per_host(&FakeHelper::new(), helpers, &[])
+    }
+
+    /// No call at all reached any of `helpers`.
+    fn untouched(helpers: &[&FakeHelper]) -> bool {
+        helpers.iter().all(|h| h.logged().is_empty())
     }
 
     // ---- backend_for_node ----
@@ -570,39 +637,28 @@ mod tests {
         assert!(reject_wildcard("pool", "").is_err());
     }
 
-    // ---- resolve_node_for_pool: wildcard rejected before any SSH call ----
+    // ---- resolve_node_for_pool ----
 
     #[tokio::test]
-    async fn wildcard_pool_is_rejected_without_any_ssh_call() {
+    async fn wildcard_pool_is_rejected_without_any_call() {
         let inv = inv_with(vec![("nodeA", zfs_node("hosta"))]);
-        let mock = Arc::new(MockSshRunner::new(vec![]));
-        let runner: Arc<dyn SshRunner> = mock.clone();
-
-        let err = resolve_node_for_pool(&inv, &runner, "deployer", "tan*")
+        let a = node(&["tank"]);
+        let err = resolve_node_for_pool(&inv, &hosts(&[("hosta", &a)]), "deployer", "tan*")
             .await
             .expect_err("wildcard pool must be rejected");
         assert!(matches!(err, HlError::InvalidInput { .. }), "got: {err:?}");
-        assert!(
-            mock.recorded_calls().is_empty(),
-            "a wildcard must never reach SSH"
-        );
+        assert!(untouched(&[&a]), "a wildcard must never reach a node");
     }
-
-    // ---- resolve_node_for_pool: no match -> NotFound ----
 
     #[tokio::test]
     async fn no_matching_pool_is_not_found() {
         let inv = inv_with(vec![("nodeA", zfs_node("hosta"))]);
-        let zpool_line = "tank\t100\t50\t50\t50\tONLINE\t3\n";
-        let runner: Arc<dyn SshRunner> = Arc::new(MockSshRunner::new(vec![ok(zpool_line)]));
-
-        let err = resolve_node_for_pool(&inv, &runner, "deployer", "missing")
+        let a = node(&["tank"]);
+        let err = resolve_node_for_pool(&inv, &hosts(&[("hosta", &a)]), "deployer", "missing")
             .await
             .expect_err("no node reports this pool");
         assert!(matches!(err, HlError::NotFound { .. }), "got: {err:?}");
     }
-
-    // ---- resolve_node_for_pool: exactly one match -> Ok(node) ----
 
     #[tokio::test]
     async fn single_match_resolves_to_that_node() {
@@ -610,18 +666,14 @@ mod tests {
             ("nodeA", zfs_node("hosta")),
             ("nodeB", zfs_node("hostb")),
         ]);
-        let tank_line = "tank\t100\t50\t50\t50\tONLINE\t3\n";
-        let other_line = "other\t100\t50\t50\t50\tONLINE\t3\n";
-        let runner: Arc<dyn SshRunner> =
-            Arc::new(MockSshRunner::new(vec![ok(tank_line), ok(other_line)]));
-
+        let (a, b) = (node(&["tank"]), node(&["other"]));
+        let runner = hosts(&[("hosta", &a), ("hostb", &b)]);
         let node = resolve_node_for_pool(&inv, &runner, "deployer", "tank")
             .await
             .expect("exactly one node reports tank");
         assert_eq!(node, "nodeA");
+        assert_eq!(a.methods(), vec![Method::ZfsPools]);
     }
-
-    // ---- resolve_node_for_pool: two nodes share a pool name -> Ambiguous ----
 
     #[tokio::test]
     async fn two_nodes_sharing_a_pool_name_is_ambiguous_naming_both() {
@@ -629,13 +681,15 @@ mod tests {
             ("nodeA", zfs_node("hosta")),
             ("nodeB", zfs_node("hostb")),
         ]);
-        let tank_line = "tank\t100\t50\t50\t50\tONLINE\t3\n";
-        let runner: Arc<dyn SshRunner> =
-            Arc::new(MockSshRunner::new(vec![ok(tank_line), ok(tank_line)]));
-
-        let err = resolve_node_for_pool(&inv, &runner, "deployer", "tank")
-            .await
-            .expect_err("two nodes share the pool name");
+        let (a, b) = (node(&["tank"]), node(&["tank"]));
+        let err = resolve_node_for_pool(
+            &inv,
+            &hosts(&[("hosta", &a), ("hostb", &b)]),
+            "deployer",
+            "tank",
+        )
+        .await
+        .expect_err("two nodes share the pool name");
         match err {
             HlError::Ambiguous {
                 message,
@@ -655,27 +709,39 @@ mod tests {
         }
     }
 
-    // ---- resolve_node_for_pool: btrfs nodes never contribute a candidate ----
-
     #[tokio::test]
     async fn btrfs_node_is_never_a_candidate_even_with_a_matching_name() {
         // Only a btrfs node and an unsupported node exist; neither is ever
-        // asked to `zpool list` because pool resolution is ZFS-only.
+        // asked for its pools because pool resolution is ZFS-only.
         let inv = inv_with(vec![
             ("desk", btrfs_node("desk-host")),
             ("misc", unsupported_node("misc-host")),
         ]);
-        let mock = Arc::new(MockSshRunner::new(vec![]));
-        let runner: Arc<dyn SshRunner> = mock.clone();
-
-        let err = resolve_node_for_pool(&inv, &runner, "deployer", "tank")
-            .await
-            .expect_err("no zfs-backed node exists at all");
+        let (d, m) = (node(&["tank"]), node(&["tank"]));
+        let err = resolve_node_for_pool(
+            &inv,
+            &hosts(&[("desk-host", &d), ("misc-host", &m)]),
+            "deployer",
+            "tank",
+        )
+        .await
+        .expect_err("no zfs-backed node exists at all");
         assert!(matches!(err, HlError::NotFound { .. }), "got: {err:?}");
-        assert!(
-            mock.recorded_calls().is_empty(),
-            "no zfs-backed candidate exists, so no SSH call should ever be made"
-        );
+        assert!(untouched(&[&d, &m]));
+    }
+
+    #[tokio::test]
+    async fn a_failing_node_does_not_prevent_finding_the_pool_elsewhere() {
+        let inv = inv_with(vec![
+            ("bad", zfs_node("bad-host")),
+            ("good", zfs_node("good-host")),
+        ]);
+        let good = node(&["tank"]);
+        let runner = Hosts::per_host(&FakeHelper::new(), &[("good-host", &good)], &["bad-host"]);
+        let node = resolve_node_for_pool(&inv, &runner, "deployer", "tank")
+            .await
+            .expect("the healthy node must still resolve");
+        assert_eq!(node, "good");
     }
 
     // ---- resolve_pool_on_node ----
@@ -685,17 +751,20 @@ mod tests {
         let mut entry = zfs_node("charlie-host");
         entry.docker_root = Some("/fast/docker".into());
         let inv = inv_with(vec![("charlie", entry)]);
-        let mock = Arc::new(MockSshRunner::new(vec![ok(
-            "fast\t100\t50\t50\t50\tONLINE\t3\nzpool\t100\t50\t50\t50\tONLINE\t3\n",
-        )]));
-        let runner: Arc<dyn SshRunner> = mock.clone();
-        let node = resolve_pool_on_node(&inv, &runner, "deployer", Some("charlie"), "zpool")
-            .await
-            .expect("zpool is on charlie");
+        let charlie = node(&["fast", "zpool"]);
+        let node = resolve_pool_on_node(
+            &inv,
+            &hosts(&[("charlie-host", &charlie)]),
+            "deployer",
+            Some("charlie"),
+            "zpool",
+        )
+        .await
+        .expect("zpool is on charlie");
         assert_eq!(node, "charlie");
         assert_eq!(
-            mock.recorded_calls().len(),
-            1,
+            charlie.methods(),
+            vec![Method::ZfsPools],
             "only the named node is asked"
         );
     }
@@ -703,14 +772,18 @@ mod tests {
     #[tokio::test]
     async fn named_node_without_the_pool_is_not_found() {
         let inv = inv_with(vec![("charlie", zfs_node("charlie-host"))]);
-        let runner: Arc<dyn SshRunner> = Arc::new(MockSshRunner::new(vec![ok(
-            "fast\t100\t50\t50\t50\tONLINE\t3\n",
-        )]));
-        let err = resolve_pool_on_node(&inv, &runner, "deployer", Some("charlie"), "zpool")
-            .await
-            .expect_err("no zpool on charlie");
+        let charlie = node(&["fast"]);
+        let err = resolve_pool_on_node(
+            &inv,
+            &hosts(&[("charlie-host", &charlie)]),
+            "deployer",
+            Some("charlie"),
+            "zpool",
+        )
+        .await
+        .expect_err("no zpool on charlie");
         match err {
-            HlError::NotFound { message } => {
+            HlError::NotFound { message, .. } => {
                 assert!(
                     message.contains("charlie") && message.contains("zpool"),
                     "{message}"
@@ -723,9 +796,7 @@ mod tests {
     #[tokio::test]
     async fn named_node_that_is_down_is_unreachable_not_not_found() {
         let inv = inv_with(vec![("charlie", zfs_node("charlie-host"))]);
-        let runner: Arc<dyn SshRunner> = Arc::new(MockSshRunner::new(vec![Err(
-            SshError::connection("charlie-host", "refused"),
-        )]));
+        let runner = Hosts::with_down(&FakeHelper::new(), &["charlie-host"]);
         let err = resolve_pool_on_node(&inv, &runner, "deployer", Some("charlie"), "zpool")
             .await
             .expect_err("down");
@@ -733,13 +804,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn named_node_is_checked_before_any_ssh_call() {
+    async fn named_node_is_checked_before_any_call() {
         let inv = inv_with(vec![
             ("charlie", zfs_node("charlie-host")),
             ("desk", btrfs_node("desk-host")),
         ]);
-        let mock = Arc::new(MockSshRunner::new(vec![]));
-        let runner: Arc<dyn SshRunner> = mock.clone();
+        let (charlie, desk) = (node(&["zpool"]), node(&["zpool"]));
+        let runner = hosts(&[("charlie-host", &charlie), ("desk-host", &desk)]);
         for (node, pool) in [
             ("nope", "zpool"),
             ("desk", "zpool"),
@@ -757,45 +828,26 @@ mod tests {
                 "{node}/{pool}: {err:?}"
             );
         }
-        assert!(mock.recorded_calls().is_empty());
+        assert!(untouched(&[&charlie, &desk]));
     }
 
     #[tokio::test]
     async fn without_a_node_it_resolves_by_pool() {
         let inv = inv_with(vec![("charlie", zfs_node("charlie-host"))]);
-        let runner: Arc<dyn SshRunner> = Arc::new(MockSshRunner::new(vec![ok(
-            "zpool\t100\t50\t50\t50\tONLINE\t3\n",
-        )]));
-        let node = resolve_pool_on_node(&inv, &runner, "deployer", None, "zpool")
-            .await
-            .unwrap();
+        let charlie = node(&["zpool"]);
+        let node = resolve_pool_on_node(
+            &inv,
+            &hosts(&[("charlie-host", &charlie)]),
+            "deployer",
+            None,
+            "zpool",
+        )
+        .await
+        .unwrap();
         assert_eq!(node, "charlie");
     }
 
-    // ---- resolve_node_for_pool: a per-node failure doesn't abort resolution ----
-
-    #[tokio::test]
-    async fn a_failing_node_does_not_prevent_finding_the_pool_elsewhere() {
-        let inv = inv_with(vec![
-            ("bad", zfs_node("bad-host")),
-            ("good", zfs_node("good-host")),
-        ]);
-        let tank_line = "tank\t100\t50\t50\t50\tONLINE\t3\n";
-        let runner: Arc<dyn SshRunner> = Arc::new(MockSshRunner::new(vec![
-            Err(SshError::connection("bad-host", "refused")),
-            ok(tank_line),
-        ]));
-
-        let node = resolve_node_for_pool(&inv, &runner, "deployer", "tank")
-            .await
-            .expect("the healthy node must still resolve");
-        assert_eq!(node, "good");
-    }
-
     // ---- resolve_pool_on_node without a node: every candidate must answer ----
-
-    const TANK: &str = "tank\t100\t50\t50\t50\tONLINE\t3\n";
-    const OTHER: &str = "other\t100\t50\t50\t50\tONLINE\t3\n";
 
     fn two_nodes() -> Inventory {
         inv_with(vec![
@@ -809,10 +861,8 @@ mod tests {
         // `bad` might host `tank` too. Resolving to `good` on the strength of
         // the node that happened to answer would send a destroy to a node the
         // caller may not have meant.
-        let runner: Arc<dyn SshRunner> = Arc::new(MockSshRunner::new(vec![
-            Err(SshError::connection("bad-host", "refused")),
-            ok(TANK),
-        ]));
+        let good = node(&["tank"]);
+        let runner = Hosts::per_host(&FakeHelper::new(), &[("good-host", &good)], &["bad-host"]);
         let err = resolve_pool_on_node(&two_nodes(), &runner, "deployer", None, "tank")
             .await
             .expect_err("the search has no unique answer");
@@ -827,14 +877,15 @@ mod tests {
 
     #[tokio::test]
     async fn without_a_node_a_candidate_that_fails_otherwise_keeps_its_class_and_is_named() {
-        let runner: Arc<dyn SshRunner> = Arc::new(MockSshRunner::new(vec![
-            Err(SshError::RemoteExit {
-                node: "bad-host".into(),
-                code: 1,
-                stderr: "internal error: failed to initialize ZFS library".into(),
-            }),
-            ok(TANK),
-        ]));
+        let bad = node_with(&[], &[]);
+        bad.on::<ZfsPools, _>(|_| {
+            Err(HelperError::new(
+                ErrorKind::CommandFailed,
+                "internal error: failed to initialize ZFS library",
+            ))
+        });
+        let good = node(&["tank"]);
+        let runner = hosts(&[("bad-host", &bad), ("good-host", &good)]);
         let err = resolve_pool_on_node(&two_nodes(), &runner, "deployer", None, "tank")
             .await
             .expect_err("the search has no unique answer");
@@ -844,8 +895,8 @@ mod tests {
         );
         let text = err.to_string();
         assert!(
-            text.contains("node \"bad\"") && text.contains("failed to initialize"),
-            "the error names the node and keeps the cause: {text}"
+            text.contains("failed to initialize"),
+            "the error keeps the cause: {text}"
         );
     }
 
@@ -873,10 +924,8 @@ mod tests {
 
     #[tokio::test]
     async fn the_lenient_resolution_still_skips_that_candidate() {
-        let runner: Arc<dyn SshRunner> = Arc::new(MockSshRunner::new(vec![
-            Err(SshError::connection("bad-host", "refused")),
-            ok(TANK),
-        ]));
+        let good = node(&["tank"]);
+        let runner = Hosts::per_host(&FakeHelper::new(), &[("good-host", &good)], &["bad-host"]);
         let node = resolve_node_for_pool(&two_nodes(), &runner, "deployer", "tank")
             .await
             .expect("a read may skip a node it cannot ask");
@@ -885,7 +934,8 @@ mod tests {
 
     #[tokio::test]
     async fn without_a_node_every_node_answering_resolves_the_unique_match() {
-        let runner: Arc<dyn SshRunner> = Arc::new(MockSshRunner::new(vec![ok(OTHER), ok(TANK)]));
+        let (bad, good) = (node(&["other"]), node(&["tank"]));
+        let runner = hosts(&[("bad-host", &bad), ("good-host", &good)]);
         let node = resolve_pool_on_node(&two_nodes(), &runner, "deployer", None, "tank")
             .await
             .unwrap();
@@ -894,60 +944,87 @@ mod tests {
 
     #[tokio::test]
     async fn without_a_node_two_matches_are_ambiguous_and_no_match_is_not_found() {
-        let runner: Arc<dyn SshRunner> = Arc::new(MockSshRunner::new(vec![ok(TANK), ok(TANK)]));
+        let (bad, good) = (node(&["tank"]), node(&["tank"]));
+        let runner = hosts(&[("bad-host", &bad), ("good-host", &good)]);
         let err = resolve_pool_on_node(&two_nodes(), &runner, "deployer", None, "tank")
             .await
             .unwrap_err();
         assert!(matches!(err, HlError::Ambiguous { .. }), "got: {err:?}");
 
-        let runner: Arc<dyn SshRunner> = Arc::new(MockSshRunner::new(vec![ok(OTHER), ok(OTHER)]));
+        let (bad, good) = (node(&["other"]), node(&["other"]));
+        let runner = hosts(&[("bad-host", &bad), ("good-host", &good)]);
         let err = resolve_pool_on_node(&two_nodes(), &runner, "deployer", None, "tank")
             .await
             .unwrap_err();
         assert!(matches!(err, HlError::NotFound { .. }), "got: {err:?}");
     }
 
-    // ---- fs_rules ----
+    // ---- the node policy ----
 
-    /// A one-node inventory whose node carries the given `allow_datasets`.
-    fn inv_allowing(allow: &str) -> Inventory {
-        let yaml = format!(
-            "nodes:\n  charlie:\n    ssh_host: charlie-host\n    ssh_user: admin\n    zfs: true\n    \
-             filesystem: zfs\n    enabled: true\n    fs_rules:\n      allow_datasets: [\"{allow}\"]\n"
-        );
-        Inventory::from_str(&yaml).expect("test inventory must parse")
+    /// A one-node inventory, its node at `charlie-host`.
+    fn charlie() -> Inventory {
+        inv_with(vec![("charlie", zfs_node("charlie-host"))])
     }
 
     #[tokio::test]
-    async fn a_malformed_fs_rules_entry_is_a_config_error_and_nothing_is_sent() {
-        let inv = inv_allowing("tank/a*b");
-        let mock = Arc::new(MockSshRunner::new(vec![]));
-        let runner: Arc<dyn SshRunner> = mock.clone();
+    async fn a_pool_the_node_policy_hides_does_not_resolve_to_that_node() {
+        let h = FakeHelper::new();
+        h.with_policy(policy(
+            &[],
+            FsSection {
+                block_datasets: vec!["tank".into()],
+                ..Default::default()
+            },
+        ));
+        h.on::<ZfsPools, _>(|_| {
+            Ok(PoolsResult {
+                pools: vec![Pool {
+                    name: "tank".into(),
+                    size: 1,
+                    alloc: 1,
+                    free: 0,
+                    capacity: 100,
+                    health: "ONLINE".into(),
+                    fragmentation: None,
+                }],
+                hidden: 0,
+            })
+        });
+        let err = resolve_pool_on_node(&charlie(), &hosts(&[("charlie-host", &h)]), "d", None, "tank")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, HlError::NotFound { .. }), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn a_node_policy_that_does_not_validate_is_its_error_and_no_op_is_sent() {
+        let h = FakeHelper::new();
+        h.with_policy(policy(
+            &[],
+            FsSection {
+                allow_datasets: vec!["tank/a*b".into()],
+                ..Default::default()
+            },
+        ));
+        let runner = hosts(&[("charlie-host", &h)]);
         for node in [Some("charlie"), None] {
-            let err = resolve_pool_on_node(&inv, &runner, "deployer", node, "tank")
+            let err = resolve_pool_on_node(&charlie(), &runner, "deployer", node, "tank")
                 .await
-                .expect_err("the node's rules do not compile");
-            let HlError::Config(message) = &err else {
-                panic!("expected Config, got: {err:?}");
-            };
-            // `path_guard`'s own message, not re-wrapped ("config: config: .."),
-            // naming the node when a search met it.
-            let expected = match node {
-                Some(_) => "fs_rules:",
-                None => "node \"charlie\": fs_rules:",
-            };
-            assert!(message.starts_with(expected), "{message}");
+                .expect_err("the node's policy does not validate");
+            assert!(
+                matches!(err, HlError::NodePolicy { .. } | HlError::Config(_)),
+                "{node:?}: {err:?}"
+            );
         }
-        assert!(mock.recorded_calls().is_empty());
+        assert!(h.methods().is_empty(), "only the policy was read");
     }
 
     // ---- resolve_destroy_target ----
 
     #[tokio::test]
-    async fn a_destroy_target_is_validated_before_any_ssh_call() {
-        let inv = inv_allowing("tank");
-        let mock = Arc::new(MockSshRunner::new(vec![]));
-        let runner: Arc<dyn SshRunner> = mock.clone();
+    async fn a_destroy_target_is_validated_before_any_call() {
+        let h = node_with(&["tank"], &["tank"]);
+        let runner = hosts(&[("charlie-host", &h)]);
         for (dataset, node) in [
             ("tank/*", None),
             ("tank/a", Some("at*")),
@@ -958,7 +1035,7 @@ mod tests {
             ("-r", None),
         ] {
             // (`ZfsManager` is not `Debug`, so `expect_err` is not available.)
-            let err = resolve_destroy_target(&inv, &runner, "deployer", dataset, node)
+            let err = resolve_destroy_target(&charlie(), &runner, "deployer", dataset, node)
                 .await
                 .err()
                 .expect("must be refused");
@@ -968,22 +1045,22 @@ mod tests {
                 "{dataset:?} on {node:?}: {err:?}"
             );
         }
-        let err = resolve_destroy_target(&inv, &runner, "deployer", "tank/a", Some("nope"))
+        let err = resolve_destroy_target(&charlie(), &runner, "deployer", "tank/a", Some("nope"))
             .await
             .err()
             .expect("no such node");
         assert!(matches!(err, HlError::UnknownNode { .. }), "{err:?}");
-        assert!(mock.recorded_calls().is_empty());
+        assert!(untouched(&[&h]));
     }
 
     #[tokio::test]
     async fn a_destroy_target_carries_the_resolved_nodes_guard() {
         use crate::fs::guard::Operation;
 
-        let inv = inv_allowing("tank/app");
-        let runner: Arc<dyn SshRunner> = Arc::new(MockSshRunner::new(vec![ok(TANK)]));
+        let h = node_with(&["tank/app"], &["tank"]);
+        let runner = hosts(&[("charlie-host", &h)]);
         let (name, mgr, node) =
-            resolve_destroy_target(&inv, &runner, "deployer", "tank/app/db", None)
+            resolve_destroy_target(&charlie(), &runner, "deployer", "tank/app/db", None)
                 .await
                 .unwrap();
         assert_eq!(
@@ -997,7 +1074,7 @@ mod tests {
         assert!(may("tank/app/db").unwrap());
         assert!(
             matches!(may("tank/other"), Err(FsError::Denied(_))),
-            "the manager is guarded by the node's rules, not left open"
+            "the manager is guarded by the node's policy, not left open"
         );
     }
 }

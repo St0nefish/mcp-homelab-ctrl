@@ -1,0 +1,660 @@
+//! Compose projects (§10, §11.10): resolution, the bind check, and the
+//! compose command line.
+//!
+//! - [`project`] — the enumeration project names resolve against (§10.1).
+//! - [`extract`] — host paths from the rendered config and the raw YAML.
+//! - [`hostfs`] — walking a host path from `/` without following an
+//!   untrusted symlink.
+//! - [`bind`] — the bind check (§10.3), one function for `compose.run`,
+//!   `compose.config` and `hlctrl policy audit`.
+//!
+//! Every compose invocation, whatever the verb, is preceded by
+//! [`precheck`]: compose runs as root and opens `.env`, every `-f` file,
+//! every `env_file`, `include` and `extends` file itself, following symlinks,
+//! before it does anything else (§10.2 "What compose itself reads"). The
+//! container-creating verbs then also render the config and judge every
+//! host path in it ([`full_check`]).
+
+pub mod bind;
+pub mod extract;
+pub mod hostfs;
+pub mod project;
+pub mod redact;
+
+use std::collections::BTreeSet;
+use std::os::fd::{AsFd, OwnedFd};
+use std::path::Path;
+
+use rustix::fs::{AtFlags, Mode, OFlags};
+
+use crate::docker::{self, args::ComposeFileArg, argv_err};
+use crate::exec::{Cmd, ResolvedProgram};
+use crate::fsops::edit::Verified;
+use crate::fsops::resolve::{DIR_RDONLY, PATH_NOFOLLOW, RootFd, fstat, open_beneath};
+use crate::ops::Runtime;
+use crate::path::NormPath;
+use crate::proto::docker_ops::{HostPathKind, HostPathReport};
+use crate::proto::error::{ErrorKind, HelperError};
+use crate::proto::types::RelPath;
+
+use extract::HostPath;
+use hostfs::RealHostFs;
+use project::Project;
+
+/// How deep `include` / `extends` files are followed (§10.2 step 2).
+pub const FOLLOW_DEPTH: usize = 8;
+
+/// A project opened for a compose run: its directory fd (the child's cwd)
+/// and the real paths the bind check needs.
+pub struct Opened<'r> {
+    pub project: Project,
+    pub root: &'r RootFd,
+    /// `O_RDONLY | O_DIRECTORY`, reached without a symlink.
+    pub dir: OwnedFd,
+    /// The `-f` files' and `.env`'s real paths.
+    pub project_files: Vec<NormPath>,
+    /// Every `projects = true` root.
+    pub projects_roots: Vec<NormPath>,
+}
+
+impl Opened<'_> {
+    pub fn scope(&self) -> bind::Scope<'_> {
+        bind::Scope {
+            project: &self.project.name,
+            dir: &self.project.abs_dir,
+            project_files: &self.project_files,
+            projects_roots: &self.projects_roots,
+        }
+    }
+}
+
+/// Resolve and open a project.
+///
+/// # Errors
+///
+/// As [`project::locate`]; `not_found` when the directory vanished.
+pub fn open<'r>(
+    rt: &'r Runtime,
+    name: &crate::proto::types::ProjectName,
+) -> Result<Opened<'r>, HelperError> {
+    let project = project::locate(&rt.roots, &rt.programs, name)?;
+    let root = rt
+        .roots
+        .get(&project.root)
+        .ok_or_else(|| HelperError::internal("a project's root is not open"))?;
+    let dir = open_beneath(
+        root.fd.as_fd(),
+        project.dir_name.as_str(),
+        DIR_RDONLY,
+        "project directory",
+    )
+    .map_err(|e| crate::ops::helper_error(e, &project.abs_dir.to_string()))?;
+    let mut project_files = Vec::new();
+    for f in &project.files {
+        project_files.push(join(&project.abs_dir, f.as_str())?);
+    }
+    project_files.push(join(&project.abs_dir, ".env")?);
+    let projects_roots = rt
+        .roots
+        .iter()
+        .filter(|r| r.projects)
+        .map(|r| r.path.clone())
+        .collect();
+    Ok(Opened {
+        project,
+        root,
+        dir,
+        project_files,
+        projects_roots,
+    })
+}
+
+fn join(dir: &NormPath, rel: &str) -> Result<NormPath, HelperError> {
+    NormPath::parse(&format!("{dir}/{rel}")).map_err(|e| HelperError::internal(e.to_string()))
+}
+
+/// `validation_failed` (§4.5) with compose's bounded stderr.
+pub fn validation_failed(message: impl Into<String>, stderr: &str) -> HelperError {
+    HelperError::new(ErrorKind::ValidationFailed, message).with("stderr", stderr)
+}
+
+/// Read a regular file inside the project directory, or `None` when absent.
+fn read_project_file(o: &Opened<'_>, rel: &str) -> Result<Option<Vec<u8>>, HelperError> {
+    let target = format!("{}/{rel}", o.project.abs_dir);
+    let fd = match open_beneath(o.dir.as_fd(), rel, PATH_NOFOLLOW, "compose file") {
+        Ok(fd) => fd,
+        Err(crate::fsops::FsOpError::NotFound { .. }) => return Ok(None),
+        Err(e) => return Err(crate::ops::helper_error(e, &target)),
+    };
+    let st = fstat(fd.as_fd()).map_err(|e| crate::ops::helper_error(e, &target))?;
+    let v = Verified::regular(fd, st, "compose file")
+        .map_err(|e| crate::ops::helper_error(e, &target))?;
+    let (bytes, _) = v
+        .read_all("compose file")
+        .map_err(|e| crate::ops::helper_error(e, &target))?;
+    Ok(Some(bytes))
+}
+
+/// The pre-check's outcome.
+pub struct Precheck {
+    pub reports: Vec<HostPathReport>,
+    /// A compose file the helper could not parse as YAML.
+    pub yaml_error: Option<String>,
+}
+
+impl Precheck {
+    pub fn refused(&self) -> bool {
+        self.yaml_error.is_some() || self.reports.iter().any(|r| !r.allowed)
+    }
+
+    /// The refusal a compose invocation fails with: `bind_denied` for any
+    /// path violation, else `validation_failed` for a compose file the
+    /// helper could not read or parse.
+    ///
+    /// # Errors
+    ///
+    /// As described.
+    pub fn into_result(self) -> Result<(), HelperError> {
+        let v = bind::violations(&self.reports);
+        if !v.is_empty() {
+            return Err(bind::denied(v));
+        }
+        match self.yaml_error {
+            Some(e) => Err(validation_failed(
+                format!("a compose file cannot be checked: {e}"),
+                &e,
+            )),
+            None => Ok(()),
+        }
+    }
+}
+
+/// The paths compose reads before rendering (§10.2): `.env`, each `-f`
+/// file, and — from their raw YAML, following `include` and `extends`
+/// inside the project directory up to [`FOLLOW_DEPTH`] — every `env_file`,
+/// `include` and `extends` path. `candidate` replaces one `-f` file's
+/// content.
+///
+/// # Errors
+///
+/// A filesystem error reading a project file.
+pub fn precheck(
+    rt: &Runtime,
+    o: &Opened<'_>,
+    candidate: Option<(&RelPath, &[u8])>,
+) -> Result<Precheck, HelperError> {
+    let mut paths: Vec<HostPath> = Vec::new();
+    for (i, f) in o.project_files.iter().enumerate() {
+        let kind = if i + 1 == o.project_files.len() {
+            HostPathKind::Dotenv
+        } else {
+            HostPathKind::ComposeFile
+        };
+        paths.push(HostPath::new(None, kind, &f.to_string(), true));
+    }
+
+    let dir = &o.project.abs_dir;
+    let mut start = Vec::new();
+    for f in &o.project.files {
+        let content = candidate.filter(|(c, _)| *c == f).map(|(_, b)| b.to_vec());
+        start.push((join(dir, f.as_str())?, content));
+    }
+    let (mut refs, yaml_error) = collect_refs(dir, start, &mut |abs| {
+        let rel = abs.components()[dir.depth()..].join("/");
+        read_project_file(o, &rel).map_err(|e| e.message)
+    });
+    paths.append(&mut refs);
+    let reports = dedup(bind::check(
+        &o.scope(),
+        rt.policy.bind(),
+        &paths,
+        &RealHostFs,
+    ));
+    Ok(Precheck {
+        reports,
+        yaml_error,
+    })
+}
+
+/// Reads one compose file: `Ok(None)` when it does not exist, `Err` with
+/// why when it exists but cannot be read here.
+pub type ReadFile<'a> = dyn FnMut(&NormPath) -> Result<Option<Vec<u8>>, String> + 'a;
+
+/// Every path the raw compose files name, following `include` and
+/// `extends` inside `dir` up to [`FOLLOW_DEPTH`] (§10.2 step 1), and the
+/// first reason a file could not be checked.
+///
+/// Relative paths resolve as compose resolves them: in a `-f` file against
+/// the project directory (`--project-directory .`), in an included file
+/// against that file's directory or the include's `project_directory`, in
+/// an extended file against its own directory.
+pub fn collect_refs(
+    dir: &NormPath,
+    start: Vec<(NormPath, Option<Vec<u8>>)>,
+    read: &mut ReadFile<'_>,
+) -> (Vec<HostPath>, Option<String>) {
+    let mut paths = Vec::new();
+    let mut yaml_error = None;
+    // (file, content if already known, depth, the base its paths resolve against)
+    let mut queue: Vec<(NormPath, Option<Vec<u8>>, usize, NormPath)> = start
+        .into_iter()
+        .rev()
+        .map(|(f, c)| (f, c, 0, dir.clone()))
+        .collect();
+    let mut seen: BTreeSet<(NormPath, NormPath)> = BTreeSet::new();
+    while let Some((abs, content, depth, base)) = queue.pop() {
+        if !seen.insert((abs.clone(), base.clone())) {
+            continue;
+        }
+        let bytes = match content {
+            Some(b) => b,
+            None => match read(&abs) {
+                Ok(Some(b)) => b,
+                // Missing: the path check judges the path, and compose reports
+                // the missing file.
+                Ok(None) => continue,
+                // Present but unreadable here (a symlink, a hardlink, not a
+                // regular file, too large): compose would still read it, and
+                // what it names could not be checked. Refuse.
+                Err(e) => {
+                    yaml_error = Some(format!("{abs}: {e}"));
+                    continue;
+                }
+            },
+        };
+        let Ok(text) = String::from_utf8(bytes) else {
+            yaml_error = Some(format!("{abs} is not UTF-8"));
+            continue;
+        };
+        let refs = match extract::raw_refs(&text, &base.to_string()) {
+            Ok(r) => r,
+            Err(e) => {
+                yaml_error = Some(format!("{abs}: {e}"));
+                continue;
+            }
+        };
+        for r in refs {
+            if r.follow
+                && depth < FOLLOW_DEPTH
+                && !r.path.path.contains('$')
+                && let Some(target) = bind::lexical(&r.path.path, &base)
+                && target.depth() > dir.depth()
+                && crate::policy::is_at_or_beneath(&target, dir)
+            {
+                let next_base = match &r.follow_base {
+                    Some(pd) => bind::lexical(pd, &base),
+                    None => target.parent(),
+                };
+                if let Some(next_base) = next_base {
+                    queue.push((target, None, depth + 1, next_base));
+                }
+            }
+            paths.push(r.path);
+        }
+    }
+    (paths, yaml_error)
+}
+
+fn dedup(reports: Vec<HostPathReport>) -> Vec<HostPathReport> {
+    let mut seen = BTreeSet::new();
+    reports
+        .into_iter()
+        .filter(|r| seen.insert((r.service.clone(), r.kind, r.path.clone())))
+        .collect()
+}
+
+/// A private copy of the project's compose files, one replaced by a
+/// candidate (`compose.config`, §11.10), in a fresh mode-0700 directory
+/// beside the lock directory (`/run/hlctrl-priv/` in production). Removed on
+/// drop.
+pub struct CandidateDir {
+    base: OwnedFd,
+    name: String,
+    pub dir: OwnedFd,
+    /// The copies' names, in `-f` order.
+    pub files: Vec<RelPath>,
+}
+
+impl CandidateDir {
+    /// # Errors
+    ///
+    /// `internal` when the base directory is not root-only (owned by this
+    /// process's uid, no group or other bits); `io` otherwise.
+    pub fn create(base_path: &Path, contents: Vec<(String, Vec<u8>)>) -> Result<Self, HelperError> {
+        let io = |syscall: &'static str| {
+            move |e: rustix::io::Errno| {
+                HelperError::new(
+                    ErrorKind::Io,
+                    format!("{syscall} in the candidate directory: {e}"),
+                )
+                .with("errno", e.raw_os_error())
+                .with("syscall", syscall)
+            }
+        };
+        let base_str = base_path
+            .to_str()
+            .ok_or_else(|| HelperError::internal("the runtime directory is not UTF-8"))?;
+        let base = crate::fsops::fixed::open_nofollow(base_str, OFlags::RDONLY | OFlags::DIRECTORY)
+            .map_err(io("open"))?;
+        let st = rustix::fs::fstat(&base).map_err(io("fstat"))?;
+        if st.st_uid != rustix::process::geteuid().as_raw() || st.st_mode & 0o077 != 0 {
+            return Err(
+                HelperError::internal(format!("{base_str} is not private to the helper"))
+                    .with("reason", "runtime_dir"),
+            );
+        }
+        let mut rnd = [0u8; 8];
+        getrandom::fill(&mut rnd).map_err(|e| HelperError::internal(format!("getrandom: {e}")))?;
+        let name = format!(
+            "compose-{}",
+            rnd.iter().map(|b| format!("{b:02x}")).collect::<String>()
+        );
+        rustix::fs::mkdirat(&base, name.as_str(), Mode::from_raw_mode(0o700))
+            .map_err(io("mkdirat"))?;
+        let dir = match rustix::fs::openat(&base, name.as_str(), DIR_RDONLY, Mode::empty()) {
+            Ok(d) => d,
+            Err(e) => {
+                let _ = rustix::fs::unlinkat(&base, name.as_str(), AtFlags::REMOVEDIR);
+                return Err(io("openat")(e));
+            }
+        };
+        let mut me = Self {
+            base,
+            name,
+            dir,
+            files: Vec::new(),
+        };
+        for (n, bytes) in contents {
+            let fd = rustix::fs::openat(
+                &me.dir,
+                n.as_str(),
+                OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::from_raw_mode(0o600),
+            )
+            .map_err(io("openat"))?;
+            me.files.push(
+                RelPath::from_component(&n).map_err(|e| HelperError::internal(e.to_string()))?,
+            );
+            let mut off = 0;
+            while off < bytes.len() {
+                off += rustix::io::write(&fd, &bytes[off..]).map_err(io("write"))?;
+            }
+        }
+        Ok(me)
+    }
+}
+
+impl Drop for CandidateDir {
+    fn drop(&mut self) {
+        for f in &self.files {
+            let _ = rustix::fs::unlinkat(&self.dir, f.as_str(), AtFlags::empty());
+        }
+        let _ = rustix::fs::unlinkat(&self.base, self.name.as_str(), AtFlags::REMOVEDIR);
+    }
+}
+
+/// Which `-f` files a compose command names.
+pub enum Files<'a> {
+    /// The project's own files, relative to its directory (the cwd).
+    Real,
+    /// Copies, as `/proc/self/fd/N/<name>`.
+    Copy(&'a CandidateDir),
+}
+
+/// `$DOCKER compose [--progress json] -p <p> --project-directory . -f <f>…`,
+/// cwd the project directory (§6.5 "cwd").
+///
+/// # Errors
+///
+/// `schema` for a file name the argv builder refuses.
+pub fn compose_cmd<'a>(
+    program: &'a ResolvedProgram,
+    o: &'a Opened<'_>,
+    files: &Files<'a>,
+    progress: bool,
+) -> Result<Cmd<'a>, HelperError> {
+    let mut c = docker::cmd(program).lit("compose");
+    if progress {
+        c = c.lits(&["--progress", "json"]);
+    }
+    c = c
+        .opt("-p", &o.project.name)
+        .map_err(argv_err)?
+        .lits(&["--project-directory", "."]);
+    match files {
+        Files::Real => {
+            for f in &o.project.files {
+                c = c.opt("-f", &ComposeFileArg(f.clone())).map_err(argv_err)?;
+            }
+        }
+        Files::Copy(cd) => {
+            for f in &cd.files {
+                c = c
+                    .lit("-f")
+                    .fd_child(cd.dir.as_fd(), &ComposeFileArg(f.clone()))
+                    .map_err(argv_err)?;
+            }
+        }
+    }
+    Ok(c.cwd(o.dir.as_fd()))
+}
+
+/// `compose … config --format json`: the rendered bytes, or compose's
+/// stderr when it refused the project.
+///
+/// # Errors
+///
+/// `unavailable`, `io`, `limit_exceeded`.
+pub fn render(
+    rt: &Runtime,
+    o: &Opened<'_>,
+    files: &Files<'_>,
+) -> Result<Result<Vec<u8>, String>, HelperError> {
+    let program = docker::docker(&rt.programs)?;
+    let c = compose_cmd(program, o, files, false)?.lits(&["config", "--format", "json"]);
+    let out = docker::capture(&c)?;
+    if out.status().success() {
+        Ok(Ok(out.stdout_bytes().to_vec()))
+    } else {
+        Ok(Err(redacted_stderr(&out)))
+    }
+}
+
+/// A failed compose capture's stderr, redacted ([`redact::captured`]).
+pub fn redacted_stderr(out: &crate::exec::Captured) -> String {
+    redact::captured(&out.stderr().text, out.stderr().truncated)
+}
+
+/// A compose capture that must succeed; on failure, `command_failed` with
+/// the stderr redacted.
+///
+/// # Errors
+///
+/// As [`docker::capture_ok`].
+pub fn capture_ok(c: &Cmd<'_>) -> Result<crate::exec::Captured, HelperError> {
+    let out = docker::capture(c)?;
+    let stderr = redacted_stderr(&out);
+    out.success()
+        .map_err(|e| HelperError::from(e).with("stderr", stderr))
+}
+
+/// Options for a streamed compose verb: stream 2 goes through
+/// [`redact::line`].
+pub fn stream_options() -> crate::exec::RunOptions {
+    crate::exec::RunOptions {
+        stderr_lines: Some(crate::exec::LineFilter(redact::stream_line)),
+        ..crate::exec::RunOptions::default()
+    }
+}
+
+/// `compose … config --services`.
+///
+/// # Errors
+///
+/// As [`render`].
+pub fn services(
+    rt: &Runtime,
+    o: &Opened<'_>,
+) -> Result<Result<BTreeSet<String>, String>, HelperError> {
+    let program = docker::docker(&rt.programs)?;
+    let c = compose_cmd(program, o, &Files::Real, false)?.lits(&["config", "--services"]);
+    let out = docker::capture(&c)?;
+    if !out.status().success() {
+        return Ok(Err(redacted_stderr(&out)));
+    }
+    let text = std::str::from_utf8(out.stdout_bytes())
+        .map_err(|e| HelperError::internal(e.to_string()))?;
+    Ok(Ok(text.lines().map(str::to_string).collect()))
+}
+
+/// The rendered config's services and every host path's verdict, including
+/// named volumes that already exist with bind options (`volume_existing`).
+///
+/// # Errors
+///
+/// `internal` for an unparsable config; docker's errors from the volume
+/// lookup.
+pub fn full_check(
+    rt: &Runtime,
+    o: &Opened<'_>,
+    rendered: &[u8],
+) -> Result<(Vec<String>, Vec<HostPathReport>), HelperError> {
+    let r = extract::rendered(rendered, o.project.name.as_str())
+        .map_err(|e| HelperError::internal(e.to_string()).with("reason", "unparsable_output"))?;
+    let mut paths = r.host_paths;
+    if !r.named_volumes.is_empty() {
+        let existing = docker::volume_names(&rt.programs)?;
+        let used: Vec<&docker::args::VolumeName> = existing
+            .iter()
+            .filter(|v| r.named_volumes.iter().any(|u| u.name == v.as_str()))
+            .collect();
+        for info in docker::volume_inspect(&rt.programs, &used)? {
+            let Some((device, ro)) = info.options.as_ref().and_then(extract::bound_device) else {
+                continue;
+            };
+            for u in r.named_volumes.iter().filter(|u| u.name == info.name) {
+                paths.push(HostPath::new(
+                    Some(&u.service),
+                    HostPathKind::VolumeExisting,
+                    &device,
+                    u.read_only || ro,
+                ));
+            }
+        }
+    }
+    let reports = dedup(bind::check(
+        &o.scope(),
+        rt.policy.bind(),
+        &paths,
+        &RealHostFs,
+    ));
+    Ok((r.services, reports))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+
+    fn np(s: &str) -> NormPath {
+        NormPath::parse(s).unwrap()
+    }
+
+    /// Collect from `files` (path → content), starting at `start`.
+    fn run(start: &[&str], files: &[(&str, &str)]) -> (Vec<HostPath>, Option<String>) {
+        let map: BTreeMap<String, String> = files
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect();
+        let start = start.iter().map(|s| (np(s), None)).collect();
+        collect_refs(&np("/p/web"), start, &mut |abs| {
+            Ok(map.get(&abs.to_string()).map(|s| s.as_bytes().to_vec()))
+        })
+    }
+
+    /// Where each path resolves, as the bind check will join it.
+    fn resolved(paths: &[HostPath]) -> Vec<(HostPathKind, String)> {
+        paths
+            .iter()
+            .map(|h| {
+                let base = h.base.as_deref().map_or_else(|| np("/p/web"), np);
+                (h.kind, bind::lexical(&h.path, &base).unwrap().to_string())
+            })
+            .collect()
+    }
+
+    /// A `-f sub/override.yml` resolves against the project directory, as
+    /// compose does with `--project-directory .`, not against `sub/`.
+    #[test]
+    fn a_dash_f_file_resolves_against_the_project_dir() {
+        let (paths, err) = run(
+            &["/p/web/sub/override.yml"],
+            &[(
+                "/p/web/sub/override.yml",
+                "services:\n  web:\n    env_file: ../x.env\n",
+            )],
+        );
+        assert_eq!(err, None);
+        assert_eq!(
+            resolved(&paths),
+            [(HostPathKind::EnvFile, "/p/x.env".to_string())]
+        );
+    }
+
+    /// An included file resolves against its own directory, or the
+    /// include's `project_directory`; an extended file against its own;
+    /// recursion follows both.
+    #[test]
+    fn includes_and_extends_resolve_against_their_own_base() {
+        let (paths, err) = run(
+            &["/p/web/compose.yml"],
+            &[
+                (
+                    "/p/web/compose.yml",
+                    "include:\n  - inc/a.yml\n  - path: inc/b.yml\n    project_directory: pd\nservices:\n  web:\n    extends:\n      file: ext/base.yml\n      service: base\n",
+                ),
+                ("/p/web/inc/a.yml", "services:\n  a:\n    env_file: a.env\n"),
+                ("/p/web/inc/b.yml", "services:\n  b:\n    env_file: b.env\n"),
+                (
+                    "/p/web/ext/base.yml",
+                    "services:\n  base:\n    env_file: base.env\n    extends:\n      file: deeper.yml\n      service: x\n",
+                ),
+                (
+                    "/p/web/ext/deeper.yml",
+                    "services:\n  x:\n    label_file: x.labels\n",
+                ),
+            ],
+        );
+        assert_eq!(err, None);
+        let got = resolved(&paths);
+        for want in [
+            (HostPathKind::EnvFile, "/p/web/inc/a.env"),
+            (HostPathKind::EnvFile, "/p/web/pd/b.env"),
+            (HostPathKind::EnvFile, "/p/web/ext/base.env"),
+            (HostPathKind::LabelFile, "/p/web/ext/x.labels"),
+            (HostPathKind::Extends, "/p/web/ext/deeper.yml"),
+        ] {
+            assert!(
+                got.contains(&(want.0, want.1.to_string())),
+                "missing {want:?} in {got:#?}"
+            );
+        }
+    }
+
+    /// An unknown YAML tag in an included file stops the check.
+    #[test]
+    fn an_unknown_tag_anywhere_fails_closed() {
+        let (_, err) = run(
+            &["/p/web/compose.yml"],
+            &[
+                ("/p/web/compose.yml", "include:\n  - inc.yml\n"),
+                (
+                    "/p/web/inc.yml",
+                    "services:\n  a:\n    env_file: !mystery x\n",
+                ),
+            ],
+        );
+        assert!(err.is_some_and(|e| e.contains("mystery")));
+    }
+}

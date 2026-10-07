@@ -27,6 +27,7 @@ fn apply_edits(src: &str, mut edits: Vec<(Range<usize>, String)>) -> Result<Stri
             && src.is_char_boundary(r.end);
         if !sound {
             return Err(HlError::Denied {
+                data: Default::default(),
                 message: "redacted file: internal error placing values (overlapping or \
                           misaligned edit); refusing"
                     .into(),
@@ -55,6 +56,7 @@ pub fn mask(content: &str, analysis: &Analysis) -> Result<String, HlError> {
     let mut edits = Vec::new();
     for n in analysis.nodes.iter().filter(|n| n.class == Class::Masked) {
         let region = n.node.region.as_ref().ok_or_else(|| HlError::Denied {
+            data: Default::default(),
             message: format!(
                 "redacted file: cannot place masked value at {}",
                 format_path(&n.node.path)
@@ -68,6 +70,7 @@ pub fn mask(content: &str, analysis: &Analysis) -> Result<String, HlError> {
     let out = apply_edits(content, edits)?;
 
     let refused = || HlError::Denied {
+        data: Default::default(),
         message: "redacted file: masking could not be verified; refusing to serve it".into(),
     };
     let after = analysis

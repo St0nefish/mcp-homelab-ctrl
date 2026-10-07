@@ -1,0 +1,299 @@
+//! The op handlers of §11.2 (`meta.policy_get`), §11.4 (`path.*`, `dir.*`,
+//! `file.*`), §11.5 (`secret.*`), §11.6 (`zfs.*`), §11.7 (`btrfs.*`), §11.8
+//! (`proc.*`, `nfsd.*`), §11.9 (`docker.*`) and §11.10 (`compose.*`).
+//!
+//! Every handler follows one shape: decode typed params (the dispatcher's
+//! job), look the root up, check the policy and the floor on the real path
+//! ([`check`]), take the §9.3 lock keys through the [`Locker`], then do the
+//! work through `fsops`. Typed `FsOpError`s become `HelperError`s here
+//! ([`helper_error`]) and nowhere lower.
+
+pub mod btrfs;
+pub mod compose;
+pub mod docker;
+pub mod file;
+pub mod meta;
+pub mod path;
+pub mod proc;
+pub mod project;
+pub mod secret;
+pub mod zfs;
+
+use std::sync::Arc;
+
+use serde_json::Value;
+
+use crate::exec::Programs;
+use crate::floor::{FloorEffect, FloorRule, floor_for};
+use crate::fsops::FsOpError;
+use crate::fsops::accounts::AccountDb;
+use crate::fsops::resolve::{RootFd, Roots};
+use crate::fsops::stat::to_stat;
+use crate::guard::{Decision, Operation, Target};
+use crate::lock::{KeySet, LockTarget, Locker};
+use crate::path::NormPath;
+use crate::policy::Policy;
+use crate::policy::load::Loaded;
+use crate::proto::error::{ErrorKind, HelperError};
+use crate::proto::ops::LockMode;
+use crate::proto::types::{LockName, PathRef, Stat};
+use crate::server::{Dispatcher, PeerPolicy, PolicyLoadError, PolicySource, StaticPolicy};
+use project::ProjectResolver;
+
+/// Everything a handler needs, built once per process.
+pub struct Runtime {
+    pub policy: Policy,
+    pub digest: String,
+    pub roots: Roots,
+    pub accounts: AccountDb,
+    pub projects: Box<dyn ProjectResolver>,
+    pub locker: Locker,
+    /// The programs this process resolved (§6.5), for every op that runs
+    /// one through `exec`.
+    pub programs: Arc<Programs>,
+}
+
+impl Runtime {
+    /// The production runtime from a successful load.
+    pub fn new(loaded: Loaded, locker: Locker, programs: Arc<Programs>) -> Self {
+        Self {
+            policy: loaded.policy,
+            digest: loaded.digest,
+            roots: loaded.roots,
+            accounts: AccountDb::system(),
+            projects: Box::new(crate::compose::project::ComposeProjectResolver::new(
+                programs.clone(),
+            )),
+            locker,
+            programs,
+        }
+    }
+
+    /// The wire [`Stat`] of a raw stat.
+    pub fn stat(&self, st: &rustix::fs::Stat) -> Stat {
+        to_stat(st, &self.accounts)
+    }
+}
+
+/// The policy the connection loop reads, backed by a loaded runtime.
+pub struct RuntimePolicySource(pub Arc<Runtime>);
+
+impl PolicySource for RuntimePolicySource {
+    fn load(&self) -> Result<Box<dyn PeerPolicy>, PolicyLoadError> {
+        Ok(Box::new(StaticPolicy {
+            peer_uid: self.0.policy.peer_uid(),
+            digest: self.0.digest.clone(),
+        }))
+    }
+}
+
+/// Register every op this module implements.
+pub fn register_all(d: &mut Dispatcher, rt: &Arc<Runtime>) {
+    meta::register(d, rt);
+    path::register(d, rt);
+    file::register(d, rt);
+    secret::register(d, rt);
+    btrfs::register(d, rt);
+    zfs::register(d, rt);
+    proc::register(d, rt);
+    docker::register(d, rt);
+    compose::register(d, rt);
+}
+
+// ---------------------------------------------------------------------------
+// Errors at the boundary
+// ---------------------------------------------------------------------------
+
+/// `denied` with its rule id and target (§4.5).
+pub fn denied(rule: &str, target: &str, message: impl Into<String>) -> HelperError {
+    HelperError::new(ErrorKind::Denied, message)
+        .with("rule", rule)
+        .with("target", target)
+}
+
+fn conflict(reason: &str, message: String) -> HelperError {
+    HelperError::new(ErrorKind::Conflict, message).with("reason", reason)
+}
+
+/// The one conversion from a typed filesystem error to the wire envelope.
+pub fn helper_error(e: FsOpError, target: &str) -> HelperError {
+    let msg = e.to_string();
+    match e {
+        FsOpError::Syscall { syscall, errno } => HelperError::new(ErrorKind::Io, msg)
+            .with("errno", errno.raw_os_error())
+            .with("syscall", syscall),
+        FsOpError::Symlink => denied("symlink", target, msg),
+        FsOpError::NotFound { .. } => {
+            HelperError::new(ErrorKind::NotFound, msg).with("target", target)
+        }
+        FsOpError::WrongKind { .. } => conflict("kind", msg),
+        FsOpError::Exists { .. } => conflict("exists", msg),
+        FsOpError::NotEmpty => conflict("not_empty", msg),
+        FsOpError::Busy => conflict("busy", msg),
+        FsOpError::Hardlinked { .. } => conflict("hardlinked", msg),
+        FsOpError::Mountpoint => conflict("mountpoint", msg),
+        FsOpError::ProjectDir => conflict("project_dir", msg),
+        FsOpError::CrossDevice => conflict("cross_device", msg),
+        FsOpError::Changed => conflict("changed", msg),
+        FsOpError::SetidTarget => denied("setid_target", target, msg),
+        FsOpError::Setuid => denied("setuid", target, msg),
+        FsOpError::DirOnlyBit => denied("dir_only_bit", target, msg),
+        FsOpError::TooLarge { what, size, max } => HelperError::limit_exceeded(what, max, size),
+        FsOpError::UnknownAccount { field, .. } => {
+            HelperError::invalid_input(msg).with("field", field)
+        }
+        FsOpError::NotUtf8 | FsOpError::Env(_) => HelperError::invalid_input(msg),
+        FsOpError::InvalidPath { .. } => HelperError::schema("path", msg),
+        FsOpError::NoOpenat2 => {
+            HelperError::new(ErrorKind::Unavailable, msg).with("feature", "openat2")
+        }
+        FsOpError::StaleRead { expected, actual } => HelperError::new(ErrorKind::StaleRead, msg)
+            .with("expected", expected)
+            .with("actual", actual),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Policy and floor check (§6.1 step "Policy check", §8)
+// ---------------------------------------------------------------------------
+
+/// A path that passed the root lookup, the policy and the refuse-everything
+/// floor rules. A write-only floor rule ([`FloorEffect::WriteOnly`]) is
+/// carried for the op to apply its own semantics to.
+pub struct Checked<'a> {
+    pub root: &'a RootFd,
+    pub abs: NormPath,
+    pub floor: Option<FloorRule>,
+    /// The project whose directory the path lies in, when the root holds
+    /// projects and the first component is a project name (§9.3).
+    pub project: Option<LockTarget>,
+}
+
+impl Checked<'_> {
+    /// Whether a read floor applies: content must not leave the helper.
+    pub fn write_only(&self) -> bool {
+        self.floor
+            .is_some_and(|r| r.effect() == FloorEffect::WriteOnly)
+    }
+
+    /// The target as `denied.data.target` names it.
+    pub fn target(&self) -> String {
+        self.abs.to_string()
+    }
+
+    /// The §9.3 keys of a path mutation: EX on the project directory the
+    /// path lies in, or none outside a projects root.
+    pub fn mutation_keys(&self) -> KeySet {
+        match &self.project {
+            Some(t) => KeySet::new().with(t.clone(), LockMode::Ex),
+            None => KeySet::new(),
+        }
+    }
+}
+
+/// Look `path.root` up, build the real path, evaluate `fs.allow_paths` minus
+/// `fs.block_paths` (closed fallthrough, §5.3) and the floor.
+///
+/// # Errors
+///
+/// `not_found` for an unknown root; `denied` with the rule id for a policy
+/// block, the default deny, or a refuse-everything floor rule.
+pub fn check<'a>(
+    rt: &'a Runtime,
+    path: &PathRef,
+    op: Operation,
+) -> Result<Checked<'a>, HelperError> {
+    let root = rt.roots.get(&path.root).ok_or_else(|| {
+        HelperError::new(
+            ErrorKind::NotFound,
+            format!("root {:?} is not in this node's policy", path.root),
+        )
+        .with("target", path.root.as_str())
+    })?;
+    // The root itself (`rel: "."`) is for reading only: no op may create,
+    // change, rename or remove a policy root.
+    if path.rel.is_root() && op.is_mutating() {
+        return Err(denied(
+            "root_itself",
+            &root.path.to_string(),
+            "a policy root itself is addressable by read-only ops only",
+        ));
+    }
+    let abs = root
+        .abs(&path.rel)
+        .map_err(|e| helper_error(e, path.root.as_str()))?;
+    check_abs(
+        rt,
+        root,
+        abs,
+        &path.rel.components().collect::<Vec<_>>(),
+        op,
+    )
+}
+
+/// [`check`] for a path already joined to its root.
+pub fn check_abs<'a>(
+    rt: &'a Runtime,
+    root: &'a RootFd,
+    abs: NormPath,
+    rel_components: &[&str],
+    op: Operation,
+) -> Result<Checked<'a>, HelperError> {
+    match rt
+        .policy
+        .path_rules()
+        .evaluate_closed(Target::Path(&abs), op)
+    {
+        Decision::Allow => {}
+        Decision::Deny(reason) => {
+            let rule = match (reason.source, reason.pattern.as_deref()) {
+                // The compiled-in table: the rule id is the floor entry the
+                // matched pattern belongs to.
+                (crate::guard::DenySource::Hardcoded, Some(pattern)) => {
+                    FloorRule::for_hard_block(pattern).id()
+                }
+                (crate::guard::DenySource::Hardcoded, None) => "hard_block",
+                (crate::guard::DenySource::Block, _) => "block_paths",
+                (crate::guard::DenySource::NotAllowed, _) => "allow_paths",
+            };
+            return Err(denied(rule, &abs.to_string(), reason.to_string()));
+        }
+    }
+    let project_rel = root.projects.then_some(rel_components);
+    let floor = floor_for(&abs, project_rel);
+    if let Some(rule) = floor
+        && rule.effect() == FloorEffect::Refuse
+    {
+        return Err(denied(
+            rule.id(),
+            &abs.to_string(),
+            format!("{abs} is under the compiled-in floor ({rule})"),
+        ));
+    }
+    // The lock key is the raw first component: every mutation under a
+    // project directory takes that directory's EX lock, whatever its
+    // spelling (§9.3). A component that is not a valid lock name is a schema
+    // error, never a silently unlocked mutation.
+    let project = match project_rel.and_then(|c| c.first()) {
+        Some(first) => Some(LockTarget::project(
+            &LockName::parse(first).map_err(|e| HelperError::schema("path", e.to_string()))?,
+        )),
+        None => None,
+    };
+    Ok(Checked {
+        root,
+        abs,
+        floor,
+        project,
+    })
+}
+
+/// A schema refusal for a semantic rule serde cannot express.
+pub fn schema(field: &str, message: impl Into<String>) -> HelperError {
+    HelperError::schema(field, message)
+}
+
+/// Serialize a result for a handler that returns `Value`.
+pub fn to_value<T: serde::Serialize>(v: &T) -> Result<Value, HelperError> {
+    crate::proto::ops::result_value(v)
+}

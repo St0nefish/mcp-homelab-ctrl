@@ -1,0 +1,372 @@
+//! `/proc/<pid>/mountinfo` (`proc(5)`): parsing, escape decoding, and which
+//! mounts another mount covers.
+//!
+//! A row is
+//!
+//! ```text
+//! 36 35 98:0 /mnt1 /mnt2 rw,noatime master:1 - ext3 /dev/root rw,errors=continue
+//! (1)(2)(3)   (4)   (5)      (6)      (7)   (8) (9)   (10)         (11)
+//! ```
+//!
+//! split on single spaces; the kernel writes a space, tab, newline or
+//! backslash inside a field as a three-digit octal escape (`\040`), so a
+//! split never cuts a name. Rows come from `str::lines()` and are never
+//! trimmed (the `line` rule): the last field (super options) runs to the end
+//! of the row.
+
+use std::collections::{BTreeSet, HashMap};
+use std::fmt;
+
+use super::OutputError;
+
+/// A device number as `major:minor`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct DevId {
+    pub major: u32,
+    pub minor: u32,
+}
+
+impl DevId {
+    /// mountinfo's decimal `major:minor`.
+    pub fn parse_decimal(s: &str) -> Option<Self> {
+        let (major, minor) = s.split_once(':')?;
+        let num = |p: &str| {
+            if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+                None
+            } else {
+                p.parse::<u32>().ok()
+            }
+        };
+        Some(Self {
+            major: num(major)?,
+            minor: num(minor)?,
+        })
+    }
+
+    /// A kernel `st_dev` (`dev_t`, the glibc encoding `rustix` returns).
+    pub fn from_dev_t(dev: u64) -> Self {
+        let major = ((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff);
+        let minor = (dev & 0xff) | ((dev >> 12) & !0xff);
+        Self {
+            major: u32::try_from(major).unwrap_or(u32::MAX),
+            minor: u32::try_from(minor).unwrap_or(u32::MAX),
+        }
+    }
+}
+
+impl fmt::Display for DevId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}:{}", self.major, self.minor)
+    }
+}
+
+/// A decoded path field. `exact` is false when the decoded bytes were not
+/// UTF-8 and `text` is a lossy rendering: such a value is shown, never
+/// handed back to the kernel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Field {
+    pub text: String,
+    pub exact: bool,
+}
+
+/// One parsed row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MountEntry {
+    pub mount_id: u64,
+    pub parent_id: u64,
+    pub dev: DevId,
+    /// Field 4: the root of the mount within its filesystem.
+    pub root: Field,
+    /// Field 5: the mount point, relative to the reader's root.
+    pub mount_point: Field,
+    /// The optional fields (`shared:N`, `master:N`, …).
+    pub optional: Vec<String>,
+    pub fs_type: String,
+    /// For ZFS, the dataset or `dataset@snapshot`.
+    pub source: Field,
+}
+
+impl MountEntry {
+    /// A ZFS mount of exactly `dataset` (not a descendant, not a snapshot).
+    pub fn is_zfs_of(&self, dataset: &str) -> bool {
+        self.fs_type == "zfs" && self.source.exact && self.source.text == dataset
+    }
+
+    /// A ZFS mount of `dataset`, a descendant, or a snapshot of either.
+    pub fn is_zfs_within(&self, dataset: &str) -> bool {
+        self.fs_type == "zfs" && self.source.exact && source_within(&self.source.text, dataset)
+    }
+}
+
+/// `source` is `dataset`, a descendant (`dataset/…`), or a snapshot of
+/// either (`…@…`). Component-wise: `tank/app2` is not within `tank/app`.
+pub fn source_within(source: &str, dataset: &str) -> bool {
+    source
+        .strip_prefix(dataset)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/') || rest.starts_with('@'))
+}
+
+/// Decode mountinfo's three-digit octal escapes. A backslash not followed by
+/// three octal digits is kept.
+pub fn decode_octal(s: &str) -> Field {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'\\'
+            && i + 3 < b.len()
+            && b[i + 1..=i + 3].iter().all(|c| (b'0'..=b'7').contains(c))
+        {
+            let v = (u32::from(b[i + 1] - b'0') << 6)
+                | (u32::from(b[i + 2] - b'0') << 3)
+                | u32::from(b[i + 3] - b'0');
+            if let Ok(byte) = u8::try_from(v) {
+                out.push(byte);
+                i += 4;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    match String::from_utf8(out) {
+        Ok(text) => Field { text, exact: true },
+        Err(e) => Field {
+            text: String::from_utf8_lossy(e.as_bytes()).into_owned(),
+            exact: false,
+        },
+    }
+}
+
+/// Encode a path as the kernel's `qword_get` (nfsd's write parser) and
+/// mountinfo read it: space, tab, newline and backslash as octal escapes.
+pub fn encode_octal(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            ' ' => out.push_str("\\040"),
+            '\t' => out.push_str("\\011"),
+            '\n' => out.push_str("\\012"),
+            '\\' => out.push_str("\\134"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Parse one row.
+///
+/// # Errors
+///
+/// [`OutputError`] for a row with too few fields, no `-` separator, or a
+/// non-numeric id or device.
+pub fn parse_line(line: &str) -> Result<MountEntry, OutputError> {
+    let bad = |why: &str| OutputError::new("mountinfo", format!("row {line:?}: {why}"));
+    let fields: Vec<&str> = line.split(' ').collect();
+    let sep = fields
+        .iter()
+        .skip(6)
+        .position(|f| *f == "-")
+        .map(|p| p + 6)
+        .ok_or_else(|| bad("no ` - ` separator after six fields"))?;
+    if fields.len() < sep + 3 {
+        return Err(bad("fewer than two fields after the separator"));
+    }
+    let id = |s: &str| {
+        if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(bad("non-numeric mount id"));
+        }
+        s.parse::<u64>().map_err(|_| bad("mount id out of range"))
+    };
+    let fs_type = decode_octal(fields[sep + 1]);
+    if !fs_type.exact {
+        return Err(bad("filesystem type is not UTF-8"));
+    }
+    Ok(MountEntry {
+        mount_id: id(fields[0])?,
+        parent_id: id(fields[1])?,
+        dev: DevId::parse_decimal(fields[2]).ok_or_else(|| bad("invalid major:minor"))?,
+        root: decode_octal(fields[3]),
+        mount_point: decode_octal(fields[4]),
+        optional: fields[6..sep].iter().map(|s| (*s).to_string()).collect(),
+        fs_type: fs_type.text,
+        source: decode_octal(fields[sep + 2]),
+    })
+}
+
+/// Parse a whole table. An empty row is skipped; any other row that does
+/// not parse fails the whole table (a skipped row could be a holder's mount).
+///
+/// # Errors
+///
+/// [`OutputError`] for bytes that are not UTF-8 or the first bad row.
+pub fn parse(bytes: &[u8]) -> Result<Vec<MountEntry>, OutputError> {
+    // The kernel escapes every byte that could break a row; the raw file is
+    // ASCII whatever the names hold.
+    let text = std::str::from_utf8(bytes)
+        .map_err(|_| OutputError::new("mountinfo", "the table is not UTF-8".to_string()))?;
+    text.lines()
+        .filter(|l| !l.is_empty())
+        .map(parse_line)
+        .collect()
+}
+
+fn path_at_or_below(path: &str, dir: &str) -> bool {
+    dir == "/"
+        || path
+            .strip_prefix(dir)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+/// For each row, whether another mount covers it: a mount on the same mount
+/// point, or on a directory above it, that is not one of the row's own
+/// ancestors (by parent id). A path lookup of the row's mount point crosses
+/// into that mount and never reaches the row. Errs towards "covered": a
+/// covered mount's path is never handed to the kernel.
+pub fn covered_flags(entries: &[MountEntry]) -> Vec<bool> {
+    let by_id: HashMap<u64, usize> = entries
+        .iter()
+        .enumerate()
+        .map(|(i, e)| (e.mount_id, i))
+        .collect();
+    (0..entries.len())
+        .map(|i| {
+            let mut ancestors = BTreeSet::from([i]);
+            let mut at = i;
+            for _ in 0..entries.len() {
+                match by_id.get(&entries[at].parent_id) {
+                    Some(&p) if ancestors.insert(p) => at = p,
+                    _ => break,
+                }
+            }
+            let point = &entries[i].mount_point.text;
+            entries.iter().enumerate().any(|(j, e)| {
+                !ancestors.contains(&j) && path_at_or_below(point, &e.mount_point.text)
+            })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Rows in the shape of a real Ubuntu 24.04 ZFS node's
+    /// `/proc/self/mountinfo`, including a dataset and a mount point with a
+    /// space (`\040`), a snapshot automount, and a docker bind.
+    const FIXTURE: &str = "\
+22 1 0:21 / / rw,relatime shared:1 - zfs rpool/ROOT/ubuntu rw,xattr,noacl,casesensitive
+23 22 0:22 / /proc rw,nosuid,nodev,noexec,relatime shared:12 - proc proc rw
+24 22 0:5 / /dev rw,nosuid,relatime shared:2 - devtmpfs udev rw,size=8138028k,nr_inodes=2034507,mode=755,inode64
+120 22 0:52 / /fast rw,noatime shared:60 - zfs fast rw,xattr,posixacl,casesensitive
+121 120 0:53 / /fast/docker rw,noatime shared:61 - zfs fast/docker rw,xattr,posixacl,casesensitive
+122 121 0:54 / /fast/docker/my\\040app rw,noatime shared:62 - zfs fast/docker/my\\040app rw,xattr,posixacl,casesensitive
+130 122 0:60 / /fast/docker/my\\040app/.zfs/snapshot/pre-x-20260101T000000 ro,relatime shared:70 - zfs fast/docker/my\\040app@pre-x-20260101T000000 ro,xattr
+140 22 0:70 / /mnt/btr rw,relatime shared:80 - btrfs /dev/sdb1 rw,space_cache=v2,subvolid=5,subvol=/
+";
+
+    #[test]
+    fn rows_decode_escapes_and_fields() {
+        let t = parse(FIXTURE.as_bytes()).unwrap();
+        assert_eq!(t.len(), 8);
+        let app = &t[5];
+        assert_eq!(app.mount_id, 122);
+        assert_eq!(app.parent_id, 121);
+        assert_eq!(
+            app.dev,
+            DevId {
+                major: 0,
+                minor: 54
+            }
+        );
+        assert_eq!(app.mount_point.text, "/fast/docker/my app");
+        assert_eq!(app.source.text, "fast/docker/my app");
+        assert!(app.is_zfs_of("fast/docker/my app"));
+        assert!(t[6].is_zfs_within("fast/docker/my app"));
+        assert!(!t[6].is_zfs_of("fast/docker/my app"));
+        assert!(t[4].is_zfs_within("fast/docker"));
+        assert!(!t[4].is_zfs_within("fast/dock"));
+        assert_eq!(app.optional, ["shared:62"]);
+        assert_eq!(t[7].fs_type, "btrfs");
+        assert_eq!(t[7].dev.to_string(), "0:70");
+    }
+
+    #[test]
+    fn a_name_with_spaces_cannot_shift_fields() {
+        // A literal ` - ` cannot appear inside a field: the kernel escapes
+        // the spaces. An optional field `-` before field 7 is not taken as
+        // the separator.
+        let e = parse_line("1 0 0:1 / /a\\040-\\040b rw - zfs t/a\\040-\\040b rw").unwrap();
+        assert_eq!(e.mount_point.text, "/a - b");
+        assert_eq!(e.source.text, "t/a - b");
+    }
+
+    #[test]
+    fn the_last_field_is_not_trimmed_and_bad_rows_fail() {
+        let e = parse_line("1 0 0:1 / /x rw - zfs t/x rw ").unwrap();
+        assert_eq!(e.source.text, "t/x");
+        for bad in [
+            "1 0 0:1 / /x rw zfs t/x rw",
+            "x 0 0:1 / /x rw - zfs t/x rw",
+            "1 0 01 / /x rw - zfs t/x rw",
+            "1 0 0:1 / /x rw -",
+            "1 0 0:1 / /x rw - zfs",
+            "-1 0 0:1 / /x rw - zfs t/x rw",
+        ] {
+            assert!(parse_line(bad).is_err(), "{bad:?}");
+        }
+        assert!(parse(b"\xff").is_err());
+        // A CRLF row: the `\r` is the line ending, not data.
+        assert_eq!(
+            parse(b"1 0 0:1 / /x rw - zfs t/x rw\r\n").unwrap()[0]
+                .source
+                .text,
+            "t/x"
+        );
+    }
+
+    #[test]
+    fn escapes_round_trip_and_odd_backslashes_survive() {
+        let f = decode_octal("a\\040b\\011c\\012d\\134e\\x\\04");
+        assert_eq!(f.text, "a b\tc\nd\\e\\x\\04");
+        assert!(f.exact);
+        assert_eq!(encode_octal("a b\tc\nd\\e"), "a\\040b\\011c\\012d\\134e");
+        let lossy = decode_octal("\\377");
+        assert!(!lossy.exact);
+    }
+
+    #[test]
+    fn dev_t_round_trip() {
+        // makedev(0, 54) and makedev(259, 3).
+        assert_eq!(
+            DevId::from_dev_t(54),
+            DevId {
+                major: 0,
+                minor: 54
+            }
+        );
+        assert_eq!(
+            DevId::from_dev_t((259 << 8) | 3),
+            DevId {
+                major: 259,
+                minor: 3
+            }
+        );
+    }
+
+    #[test]
+    fn covered_is_a_mount_on_or_above_that_is_not_an_ancestor() {
+        let t = parse(
+            b"1 0 0:1 / / rw - zfs r rw
+2 1 0:2 / /a rw - zfs r/a rw
+3 2 0:3 / /a/b rw - zfs r/a/b rw
+4 1 0:4 / /a rw - tmpfs t rw
+",
+        )
+        .unwrap();
+        // Two mounts on /a cover each other (erring towards covered); /a/b
+        // is covered by the second /a, which is not its ancestor. / is an
+        // ancestor of everything, so covers nothing.
+        assert_eq!(covered_flags(&t), [false, true, true, true]);
+    }
+}

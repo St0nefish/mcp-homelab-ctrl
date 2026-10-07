@@ -1,12 +1,14 @@
 [workspace]
 resolver = "2"
+# hlctrl-deploy is archived (see archive/hlctrl-deploy/ARCHIVED.md): not built, tested or released.
+exclude = ["archive/hlctrl-deploy"]
 members = [
+    "crates/hlctrl-priv",
     "crates/hlctrl-core",
     "crates/hlctrl-cli",
     "crates/hlctrl-mcp",
     "crates/hlctrl-compose",
     "crates/hlctrl-tui",
-    "crates/hlctrl-deploy",
     "crates/hlctrl-test-harness",
 ]
 
@@ -19,6 +21,9 @@ license = "MIT OR Apache-2.0"
 [workspace.dependencies]
 # Internal crates. `version` + `registry` are required for `cargo publish`; keep the
 # version equal to [workspace.package] version.
+# hlctrl-priv's default features build the node helper; dependents take the
+# protocol library only.
+hlctrl-priv         = { path = "crates/hlctrl-priv",    version = "0.2.4", registry = "gitea", default-features = false }
 hlctrl-core         = { path = "crates/hlctrl-core",    version = "0.2.4", registry = "gitea" }
 hlctrl-compose      = { path = "crates/hlctrl-compose", version = "0.2.4", registry = "gitea" }
 hlctrl-tui          = { path = "crates/hlctrl-tui",     version = "0.2.4", registry = "gitea" }
@@ -37,6 +42,15 @@ hmac         = "0.12"
 # Per-process key for the opaque freshness token of redacted files.
 getrandom    = "0.3"
 hex          = "0.4"
+# stream.data chunks of the hlctrl-priv protocol carry base64.
+base64       = "0.22"
+# Syscalls: the hlctrl-priv helper (SO_PEERCRED, recv with MSG_PEEK, *at calls) and
+# hlctrl-core (geteuid, for the SSH control directory check).
+rustix       = { version = "1", features = ["event", "fs", "net", "process", "std"] }
+# hlctrl-priv's exec module: close_range(CLOSE_RANGE_CLOEXEC) and fcntl in the
+# forked child before exec (rustix has no close_range).
+libc         = "0.2"
+proptest     = "1"
 shlex        = "1.3"
 # Unified diffs for file-edit responses, and TOML parsing for config-file
 # validation (YAML and JSON are covered by serde_yaml_ng / serde_json).
@@ -54,9 +68,6 @@ indexmap     = { version = "2",    features = ["serde"] }
 # Event-level YAML/JSON parsing with source spans, for masking redacted files.
 saphyr-parser = "0.1"
 async-trait  = "0.1"
-# Link-time collection of the declared `sudo` command patterns
-# (hlctrl_core::privileges::ELEVATED_PATTERNS).
-linkme       = "0.3"
 
 axum         = "0.8"
 schemars     = "1"

@@ -1,0 +1,299 @@
+//! The resolver (§6.1): every target is reached from a root dirfd with
+//! `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS)`.
+//!
+//! No `RESOLVE_NO_XDEV`: datasets under a root are separate mounts and the
+//! resolver must cross them. `ELOOP` — any symlink component — is
+//! [`FsOpError::Symlink`]. A regular file is first opened `O_PATH` and
+//! `fstat`ed, and only then re-opened for I/O through `/proc/self/fd/N`
+//! ([`super::fixed::reopen`]), so a FIFO or device node is never opened for
+//! I/O.
+
+use std::collections::BTreeMap;
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+
+use rustix::fs::{AtFlags, Mode, OFlags, ResolveFlags, Stat as RawStat};
+use rustix::io::Errno;
+
+use super::FsOpError;
+use crate::path::NormPath;
+use crate::policy::Policy;
+use crate::proto::types::{RelPath, RootName};
+
+/// The resolve flags of every lookup beneath a root.
+pub const BENEATH: ResolveFlags = ResolveFlags::BENEATH
+    .union(ResolveFlags::NO_SYMLINKS)
+    .union(ResolveFlags::NO_MAGICLINKS);
+
+/// The flags a root is opened with: `O_PATH | O_DIRECTORY | O_CLOEXEC`.
+const ROOT_OFLAGS: OFlags = OFlags::PATH.union(OFlags::DIRECTORY).union(OFlags::CLOEXEC);
+
+/// `O_PATH | O_NOFOLLOW | O_CLOEXEC`: the first-step open of any target.
+pub const PATH_NOFOLLOW: OFlags = OFlags::PATH.union(OFlags::NOFOLLOW).union(OFlags::CLOEXEC);
+
+/// `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`: a directory to read or
+/// to `*at` from where an `O_PATH` fd would not do (`fchown`, `getdents`).
+pub const DIR_RDONLY: OFlags = OFlags::RDONLY
+    .union(OFlags::DIRECTORY)
+    .union(OFlags::NOFOLLOW)
+    .union(OFlags::CLOEXEC);
+
+/// How many times a lookup is retried on `EAGAIN`, which `RESOLVE_BENEATH`
+/// returns when a rename raced the walk.
+const RACE_RETRIES: u32 = 8;
+
+/// One opened policy root.
+#[derive(Debug)]
+pub struct RootFd {
+    pub name: RootName,
+    pub fd: OwnedFd,
+    pub path: NormPath,
+    pub projects: bool,
+}
+
+impl RootFd {
+    /// The real absolute path of `rel` beneath this root (§6.1).
+    ///
+    /// # Errors
+    ///
+    /// [`FsOpError::InvalidPath`] when the join is over `PATH_MAX` or has
+    /// more components than a path may hold; a root and a rel path are each
+    /// bounded, their sum is not.
+    pub fn abs(&self, rel: &RelPath) -> Result<NormPath, FsOpError> {
+        if rel.is_root() {
+            return Ok(self.path.clone());
+        }
+        let root = self.path.to_string();
+        let len = root.len() + 1 + rel.as_str().len();
+        if len > crate::proto::types::REL_PATH_MAX {
+            return Err(FsOpError::InvalidPath {
+                detail: format!("{len} bytes joined to the root, max 4096"),
+            });
+        }
+        NormPath::parse(&format!("{root}/{rel}")).map_err(|e| FsOpError::InvalidPath {
+            detail: e.to_string(),
+        })
+    }
+}
+
+/// Every policy root, opened once at process start.
+#[derive(Debug, Default)]
+pub struct Roots {
+    roots: BTreeMap<RootName, RootFd>,
+}
+
+impl Roots {
+    /// Open each root of `policy` from `/` with `RESOLVE_NO_SYMLINKS |
+    /// RESOLVE_NO_MAGICLINKS` (§6.1).
+    ///
+    /// # Errors
+    ///
+    /// The first root that does not open as a directory without a symlink
+    /// component, named; or [`FsOpError::NoOpenat2`].
+    pub fn open(policy: &Policy) -> Result<Self, (RootName, FsOpError)> {
+        let mut roots = Self::default();
+        for (name, root) in policy.roots() {
+            roots.add(name.clone(), &root.path, root.projects)?;
+        }
+        Ok(roots)
+    }
+
+    /// Open one root. Tests build their roots in a tempdir with this.
+    ///
+    /// # Errors
+    ///
+    /// As [`open`](Self::open).
+    pub fn add(
+        &mut self,
+        name: RootName,
+        path: &NormPath,
+        projects: bool,
+    ) -> Result<(), (RootName, FsOpError)> {
+        let fd = open_root(path).map_err(|e| (name.clone(), e))?;
+        self.roots.insert(
+            name.clone(),
+            RootFd {
+                name,
+                fd,
+                path: path.clone(),
+                projects,
+            },
+        );
+        Ok(())
+    }
+
+    pub fn get(&self, name: &RootName) -> Option<&RootFd> {
+        self.roots.get(name)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &RootFd> {
+        self.roots.values()
+    }
+}
+
+/// Open an absolute, already-normalized directory path with no symlink in
+/// any component. This is the one absolute-path `openat2`, and it carries no
+/// `RESOLVE_BENEATH` because it starts at `/`.
+fn open_root(path: &NormPath) -> Result<OwnedFd, FsOpError> {
+    let flags = ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_MAGICLINKS;
+    match rustix::fs::openat2(
+        rustix::fs::CWD,
+        path.to_string(),
+        ROOT_OFLAGS,
+        Mode::empty(),
+        flags,
+    ) {
+        Ok(fd) => Ok(fd),
+        Err(e) => Err(classify_open(e, "root")),
+    }
+}
+
+fn classify_open(e: Errno, what: &'static str) -> FsOpError {
+    match e {
+        Errno::LOOP => FsOpError::Symlink,
+        Errno::NOENT => FsOpError::NotFound { what },
+        Errno::NOSYS => FsOpError::NoOpenat2,
+        other => FsOpError::syscall("openat2", other),
+    }
+}
+
+/// `openat2(dir, rel, flags, BENEATH)`: open `rel` beneath `dir`, refusing
+/// every symlink.
+///
+/// # Errors
+///
+/// [`FsOpError::Symlink`] for `ELOOP`, [`FsOpError::NotFound`] for `ENOENT`,
+/// [`FsOpError::NoOpenat2`] for `ENOSYS`, [`FsOpError::Syscall`] otherwise.
+/// A final-component symlink opened with `O_PATH | O_NOFOLLOW` succeeds and
+/// yields an fd to the link itself, per `openat2(2)`.
+pub fn open_beneath(
+    dir: BorrowedFd<'_>,
+    rel: &str,
+    flags: OFlags,
+    what: &'static str,
+) -> Result<OwnedFd, FsOpError> {
+    let mut attempts = 0;
+    loop {
+        match rustix::fs::openat2(dir, rel, flags | OFlags::CLOEXEC, Mode::empty(), BENEATH) {
+            Ok(fd) => return Ok(fd),
+            Err(Errno::AGAIN) if attempts < RACE_RETRIES => attempts += 1,
+            Err(e) => return Err(classify_open(e, what)),
+        }
+    }
+}
+
+/// `fstat`.
+pub fn fstat(fd: BorrowedFd<'_>) -> Result<RawStat, FsOpError> {
+    rustix::fs::fstat(fd).map_err(|e| FsOpError::syscall("fstat", e))
+}
+
+/// `fstatat(dir, name, AT_SYMLINK_NOFOLLOW)` for one component; `Ok(None)`
+/// when it does not exist.
+pub fn stat_name(dir: BorrowedFd<'_>, name: &str) -> Result<Option<RawStat>, FsOpError> {
+    match rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(st) => Ok(Some(st)),
+        Err(Errno::NOENT) => Ok(None),
+        Err(e) => Err(FsOpError::syscall("fstatat", e)),
+    }
+}
+
+/// A target located by its parent directory and final component: what every
+/// create, unlink, link and rename works on.
+#[derive(Debug)]
+pub struct Located {
+    /// The parent, opened `O_PATH | O_DIRECTORY` beneath the root.
+    pub parent: OwnedFd,
+    /// The final component of the rel path.
+    pub name: String,
+    /// The real path of the target.
+    pub abs: NormPath,
+}
+
+impl Located {
+    /// Open the target itself beneath its parent.
+    pub fn open(&self, flags: OFlags, what: &'static str) -> Result<OwnedFd, FsOpError> {
+        open_beneath(self.parent.as_fd(), &self.name, flags, what)
+    }
+
+    /// The target's stat without following a final symlink, or `None`.
+    pub fn stat(&self) -> Result<Option<RawStat>, FsOpError> {
+        stat_name(self.parent.as_fd(), &self.name)
+    }
+
+    /// The parent's own stat.
+    pub fn parent_stat(&self) -> Result<RawStat, FsOpError> {
+        fstat(self.parent.as_fd())
+    }
+
+    /// The parent re-opened `O_RDONLY | O_DIRECTORY`, for calls that refuse an
+    /// `O_PATH` fd (`openat(O_TMPFILE)`, `getdents`, `fsync`).
+    pub fn parent_rdonly(&self) -> Result<OwnedFd, FsOpError> {
+        super::fixed::reopen(&self.parent, OFlags::RDONLY | OFlags::DIRECTORY)
+    }
+}
+
+/// Locate `rel` beneath `root`: open its parent directory (`O_PATH`), which
+/// must exist, and keep the final component (§7.4 step 1).
+///
+/// # Errors
+///
+/// [`FsOpError::NotFound`] (`what = "parent directory"`) when the parent is
+/// missing; [`FsOpError::Symlink`] for a symlink anywhere in the parent
+/// path; [`FsOpError::WrongKind`] when the parent is not a directory.
+pub fn locate(root: &RootFd, rel: &RelPath) -> Result<Located, FsOpError> {
+    // The root itself has no parent beneath the root: nothing created,
+    // unlinked, linked or renamed can be it.
+    if rel.is_root() {
+        return Err(FsOpError::InvalidPath {
+            detail: "the root itself has no parent to locate it in".to_string(),
+        });
+    }
+    let parent = match rel.parent() {
+        Some(p) => {
+            // `O_PATH | O_NOFOLLOW` without `O_DIRECTORY`, so a final
+            // symlink or file is seen for what it is rather than as ENOTDIR.
+            let fd = open_beneath(
+                root.fd.as_fd(),
+                p.as_str(),
+                PATH_NOFOLLOW,
+                "parent directory",
+            )?;
+            let st = fstat(fd.as_fd())?;
+            match super::stat::kind_of(st.st_mode) {
+                crate::proto::types::Kind::Dir => fd,
+                crate::proto::types::Kind::Symlink => return Err(FsOpError::Symlink),
+                found => {
+                    return Err(FsOpError::WrongKind {
+                        what: "parent",
+                        expected: "directory",
+                        found,
+                    });
+                }
+            }
+        }
+        None => rustix::fs::openat2(
+            root.fd.as_fd(),
+            ".",
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+            BENEATH,
+        )
+        .map_err(|e| classify_open(e, "root"))?,
+    };
+    Ok(Located {
+        parent,
+        name: rel.file_name().to_string(),
+        abs: root.abs(rel)?,
+    })
+}
+
+/// Open `rel` beneath `root` as an `O_PATH | O_NOFOLLOW` fd and `fstat` it:
+/// the first step for every existing target.
+///
+/// # Errors
+///
+/// As [`open_beneath`].
+pub fn open_path(root: &RootFd, rel: &RelPath) -> Result<(OwnedFd, RawStat), FsOpError> {
+    let fd = open_beneath(root.fd.as_fd(), rel.as_str(), PATH_NOFOLLOW, "target")?;
+    let st = fstat(fd.as_fd())?;
+    Ok((fd, st))
+}

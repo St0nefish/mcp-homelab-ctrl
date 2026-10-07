@@ -9,7 +9,7 @@
 #                               hlctrl clones it.  The clone must be created and mounted
 #                               by the operator before first start; the Gitea webhook
 #                               only runs `git pull --ff-only` on an existing checkout.
-#   HL_SSH_USER                 SSH user for node operations (default: deployer)
+#   HL_SSH_USER                 SSH user for node operations (default: hlctrl)
 #   SSH_IDENTITY_FILE           Path to the SSH private key (e.g. /run/secrets/id_ed25519)
 #   SSH_PORT                    SSH port for node connections (default: 22)
 #   HOMELAB_MCP_OP_SERVICE_ACCOUNT_TOKEN
@@ -108,9 +108,9 @@ COPY Cargo.toml Cargo.lock ./
 # `registry = "gitea"`. Needed only to PARSE the manifests — path deps build
 # from the local path, so no registry network access or token is required here.
 COPY .cargo/config.toml .cargo/config.toml
+COPY crates/hlctrl-priv/Cargo.toml    crates/hlctrl-priv/Cargo.toml
 COPY crates/hlctrl-core/Cargo.toml    crates/hlctrl-core/Cargo.toml
 COPY crates/hlctrl-compose/Cargo.toml crates/hlctrl-compose/Cargo.toml
-COPY crates/hlctrl-deploy/Cargo.toml  crates/hlctrl-deploy/Cargo.toml
 COPY crates/hlctrl-cli/Cargo.toml     crates/hlctrl-cli/Cargo.toml
 COPY crates/hlctrl-mcp/Cargo.toml     crates/hlctrl-mcp/Cargo.toml
 COPY crates/hlctrl-tui/Cargo.toml     crates/hlctrl-tui/Cargo.toml
@@ -119,21 +119,21 @@ COPY crates/hlctrl-tui/Cargo.toml     crates/hlctrl-tui/Cargo.toml
 # binary (it is a dev-dependency only).
 COPY crates/hlctrl-test-harness/Cargo.toml crates/hlctrl-test-harness/Cargo.toml
 
-# Stub sources: lib crates need lib.rs; binary crates need main.rs; the deploy
+# Stub sources: lib crates need lib.rs; binary crates need main.rs; the priv
 # crate has both a lib and a [[bin]], so both stubs are required.
 # hlctrl-mcp is a pure binary crate (only main.rs, no lib.rs, no build.rs).
 RUN mkdir -p \
+        crates/hlctrl-priv/src \
         crates/hlctrl-core/src \
         crates/hlctrl-compose/src \
-        crates/hlctrl-deploy/src/bin \
         crates/hlctrl-cli/src \
         crates/hlctrl-mcp/src \
         crates/hlctrl-tui/src \
         crates/hlctrl-test-harness/src && \
+    echo 'pub fn _stub() {}' > crates/hlctrl-priv/src/lib.rs && \
+    echo 'fn main() {}' > crates/hlctrl-priv/src/main.rs && \
     echo 'pub fn _stub() {}' > crates/hlctrl-core/src/lib.rs && \
     echo 'pub fn _stub() {}' > crates/hlctrl-compose/src/lib.rs && \
-    echo 'pub fn _stub() {}' > crates/hlctrl-deploy/src/lib.rs && \
-    echo 'fn main() {}' > crates/hlctrl-deploy/src/bin/hlctrl_deploy.rs && \
     echo 'fn main() {}' > crates/hlctrl-cli/src/main.rs && \
     echo 'fn main() {}' > crates/hlctrl-mcp/src/main.rs && \
     echo 'pub fn _stub() {}' > crates/hlctrl-tui/src/lib.rs && \
@@ -152,10 +152,9 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 COPY crates/ crates/
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,id=hlctrl-mcp-target,target=/build/target \
-    touch crates/hlctrl-core/src/lib.rs \
+    touch crates/hlctrl-priv/src/lib.rs \
+          crates/hlctrl-core/src/lib.rs \
           crates/hlctrl-compose/src/lib.rs \
-          crates/hlctrl-deploy/src/lib.rs \
-          crates/hlctrl-deploy/src/bin/hlctrl_deploy.rs \
           crates/hlctrl-mcp/src/main.rs && \
     cargo build --release -p hlctrl-mcp && \
     cp target/release/hlctrl-mcp /usr/local/bin/hlctrl-mcp
@@ -172,7 +171,7 @@ FROM alpine:3.21
 # See infra-tracker#33.
 RUN rm -f /var/run && mkdir -p /var/run && chmod 755 /var/run
 
-# Runtime package set — intentionally leaner than hlctrl-deploy:
+# Runtime package set — intentionally lean:
 #   openssh-client  — hlctrl-mcp SSHes to nodes to run docker compose ops
 #   git             — local homelab-admin clone + webhook-triggered `git pull`
 #   git-crypt       — homelab-admin may be git-crypt'd (data repo)
@@ -186,7 +185,7 @@ RUN rm -f /var/run && mkdir -p /var/run && chmod 755 /var/run
 #                     x86_64-only — this image cannot be built for arm64 as written.
 #                     At ~41 MB it is the largest single thing in the runtime stage.
 #
-# Omitted vs. hlctrl-deploy:
+# Omitted:
 #   rsync           — deploy-push only; mcp has no file-transfer path
 #   docker-cli      — all compose ops are executed on remote nodes over SSH via
 #                     SshRunner; no local docker socket is ever accessed.

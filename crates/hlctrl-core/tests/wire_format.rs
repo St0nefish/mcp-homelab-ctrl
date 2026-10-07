@@ -107,7 +107,6 @@ fn nodes_result() {
                 filesystem: None,
                 roles: vec!["media".to_string(), "storage".to_string()],
                 enabled: true,
-                fs_rules: None,
             },
             NodeInfo {
                 name: "gateway".to_string(),
@@ -120,7 +119,6 @@ fn nodes_result() {
                 filesystem: None,
                 roles: vec!["firewall".to_string()],
                 enabled: true,
-                fs_rules: None,
             },
         ],
     };

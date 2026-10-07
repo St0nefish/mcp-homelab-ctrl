@@ -1,0 +1,790 @@
+//! Parsers for docker's output. Pure functions over bytes.
+//!
+//! Every listing is requested through a fixed Go template that renders one
+//! JSON object per line (`{{json …}}` escapes every value), so no field
+//! separator can be forged by a container name or a label value. Rows are
+//! split with `str::lines()` only (the `line` rule) and never trimmed; an
+//! unparsable row is an error, never skipped.
+
+use std::collections::BTreeMap;
+
+use serde::Deserialize;
+
+use super::args::{ContainerId, VolumeName};
+use crate::proto::docker_ops::{
+    ComposePsRow, ContainerInspect, ContainerRow, DfResult, DfRow, ImageInspect, ImagePruneResult,
+    ImageRow,
+};
+
+/// `docker ps --format`: one JSON object per container. `.Labels` is a
+/// comma-joined string in `docker ps`, and `config_files` itself holds
+/// commas, so each label is fetched on its own with `.Label`.
+pub const PS_FORMAT: &str = concat!(
+    r#"{"id":{{json .ID}},"names":{{json .Names}},"state":{{json .State}},"#,
+    r#""status":{{json .Status}},"image":{{json .Image}},"ports":{{json .Ports}},"#,
+    r#""project":{{json (.Label "com.docker.compose.project")}},"#,
+    r#""service":{{json (.Label "com.docker.compose.service")}},"#,
+    r#""working_dir":{{json (.Label "com.docker.compose.project.working_dir")}},"#,
+    r#""config_files":{{json (.Label "com.docker.compose.project.config_files")}},"#,
+    r#""created":{{json .CreatedAt}}}"#
+);
+
+/// `docker inspect --type container --format`: the fixed subset
+/// `docker.container_inspect` needs. Env and the rest of the config never
+/// leave dockerd.
+pub const INSPECT_FORMAT: &str = concat!(
+    r#"{"id":{{json .Id}},"name":{{json .Name}},"image":{{json .Image}},"#,
+    r#""config_image":{{json .Config.Image}},"state":{{json .State.Status}},"#,
+    r#""pid":{{json .State.Pid}},"privileged":{{json .HostConfig.Privileged}},"#,
+    r#""pid_mode":{{json .HostConfig.PidMode}},"mounts":{{json .Mounts}},"#,
+    r#""labels":{{json .Config.Labels}}}"#
+);
+
+/// `docker inspect --type container --format`: pid, id and name, one line
+/// per container, for the pid map (`proc.mount_holders`).
+pub const PID_FORMAT: &str =
+    r#"{"pid":{{json .State.Pid}},"id":{{json .Id}},"name":{{json .Name}}}"#;
+
+/// `docker image inspect --format`.
+pub const IMAGE_FORMAT: &str = concat!(
+    r#"{"id":{{json .Id}},"repo_digests":{{json .RepoDigests}},"os":{{json .Os}},"#,
+    r#""arch":{{json .Architecture}},"variant":{{json .Variant}}}"#
+);
+
+/// `docker volume ls --format`: each name as a JSON string.
+pub const VOLUME_LS_FORMAT: &str = "{{json .Name}}";
+
+/// `docker volume inspect --format`.
+pub const VOLUME_INSPECT_FORMAT: &str =
+    r#"{"name":{{json .Name}},"driver":{{json .Driver}},"options":{{json .Options}}}"#;
+
+/// `--format '{{json .}}'` for `image ls` and `system df`.
+pub const JSON_ROW: &str = "{{json .}}";
+
+/// Why docker's output did not parse.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("unparsable {what} output at line {line}: {detail}")]
+pub struct ParseError {
+    pub what: &'static str,
+    pub line: usize,
+    pub detail: String,
+}
+
+fn utf8<'a>(what: &'static str, bytes: &'a [u8]) -> Result<&'a str, ParseError> {
+    std::str::from_utf8(bytes).map_err(|e| ParseError {
+        what,
+        line: 0,
+        detail: e.to_string(),
+    })
+}
+
+/// Decode one JSON object per line.
+fn json_lines<T: for<'de> Deserialize<'de>>(
+    what: &'static str,
+    bytes: &[u8],
+) -> Result<Vec<T>, ParseError> {
+    utf8(what, bytes)?
+        .lines()
+        .enumerate()
+        .map(|(i, l)| {
+            serde_json::from_str(l).map_err(|e| ParseError {
+                what,
+                line: i + 1,
+                detail: e.to_string(),
+            })
+        })
+        .collect()
+}
+
+fn non_empty(s: String) -> Option<String> {
+    (!s.is_empty()).then_some(s)
+}
+
+#[derive(Deserialize)]
+struct PsLine {
+    id: String,
+    names: String,
+    state: String,
+    status: String,
+    image: String,
+    ports: String,
+    project: String,
+    service: String,
+    working_dir: String,
+    config_files: String,
+    #[serde(default)]
+    created: String,
+}
+
+/// A parsed `docker ps` row: the wire row, its typed id, and every name
+/// docker listed for it (`.Names` is comma-joined when a container has
+/// legacy links).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PsEntry {
+    pub id: ContainerId,
+    pub names: Vec<String>,
+    pub row: ContainerRow,
+    /// `.CreatedAt` as seconds since the epoch; 0 when docker's text did not
+    /// parse (oldest).
+    pub created: i64,
+}
+
+/// Parse docker's `.CreatedAt` (`2024-05-01 10:20:30 +0200 CEST`) to
+/// seconds since the epoch, UTC.
+pub fn created_at(s: &str) -> Option<i64> {
+    let mut parts = s.split(' ');
+    let date = parts.next()?;
+    let time = parts.next()?;
+    let offset = parts.next()?;
+    let num = |t: &str| t.parse::<i64>().ok();
+    let d: Vec<i64> = date.split('-').map(num).collect::<Option<_>>()?;
+    let t: Vec<i64> = time
+        .split('.')
+        .next()?
+        .split(':')
+        .map(num)
+        .collect::<Option<_>>()?;
+    let ([y, m, day], [hh, mm, ss]) = (d.as_slice(), t.as_slice()) else {
+        return None;
+    };
+    let (sign, off) = match offset.as_bytes().first()? {
+        b'+' => (1, &offset[1..]),
+        b'-' => (-1, &offset[1..]),
+        _ => return None,
+    };
+    if off.len() != 4 {
+        return None;
+    }
+    let off_s = sign * (num(&off[..2])? * 3600 + num(&off[2..])? * 60);
+    // Days from the civil date (Howard Hinnant's algorithm).
+    let (y, m) = if *m <= 2 { (y - 1, m + 9) } else { (*y, m - 3) };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * m + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400 + hh * 3600 + mm * 60 + ss - off_s)
+}
+
+/// Parse `docker ps --format PS_FORMAT` output.
+///
+/// # Errors
+///
+/// [`ParseError`] for a row that is not the template's JSON, or an id that is
+/// not 64 hex characters.
+pub fn ps(bytes: &[u8]) -> Result<Vec<PsEntry>, ParseError> {
+    let lines: Vec<PsLine> = json_lines("docker ps", bytes)?;
+    lines
+        .into_iter()
+        .enumerate()
+        .map(|(i, l)| {
+            let id = ContainerId::parse(&l.id).ok_or_else(|| ParseError {
+                what: "docker ps",
+                line: i + 1,
+                detail: "id is not 64 lowercase hex characters".into(),
+            })?;
+            let names: Vec<String> = l.names.split(',').map(str::to_string).collect();
+            let row = ContainerRow {
+                id: l.id,
+                name: names.first().cloned().unwrap_or_default(),
+                state: l.state,
+                status: l.status,
+                image: l.image,
+                project: non_empty(l.project),
+                service: non_empty(l.service),
+                working_dir: non_empty(l.working_dir),
+                config_files: non_empty(l.config_files)
+                    .map(|c| c.split(',').map(str::to_string).collect()),
+                ports: l
+                    .ports
+                    .split(", ")
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect(),
+            };
+            Ok(PsEntry {
+                id,
+                names,
+                row,
+                created: created_at(&l.created).unwrap_or(0),
+            })
+        })
+        .collect()
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct MountLine {
+    #[serde(rename = "Source", default)]
+    source: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct InspectLine {
+    id: String,
+    name: String,
+    image: String,
+    config_image: String,
+    state: String,
+    pid: i64,
+    privileged: bool,
+    pid_mode: String,
+    #[serde(default)]
+    mounts: Option<Vec<MountLine>>,
+    #[serde(default)]
+    labels: Option<BTreeMap<String, String>>,
+}
+
+/// The daemon sockets whose bind makes a container privileged (§10.6).
+/// `DOCKER_HOST` is never set for the helper's children (§6.5), so the
+/// daemon's socket is the default one.
+pub const DOCKER_SOCKETS: &[&str] = &["/var/run/docker.sock", "/run/docker.sock"];
+
+/// Parse `docker inspect --format INSPECT_FORMAT` output for one container.
+///
+/// # Errors
+///
+/// [`ParseError`] unless the output is exactly one template row.
+pub fn container_inspect(bytes: &[u8]) -> Result<ContainerInspect, ParseError> {
+    container_inspect_with(bytes, &|_| SocketReach::No)
+}
+
+/// Whether a mount source reaches a daemon socket on the host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SocketReach {
+    No,
+    Yes,
+    /// The host walk could not tell (an untrusted symlink, an I/O error).
+    Unjudged,
+}
+
+/// Whether a bind source is a daemon socket or a directory holding one
+/// (`/var/run`, `/run`, `/var`, `/`), as written. An unparsable source
+/// counts.
+pub fn covers_socket(source: &str) -> bool {
+    let Ok(src) = crate::path::NormPath::parse(source) else {
+        return true;
+    };
+    DOCKER_SOCKETS.iter().any(|s| {
+        crate::path::NormPath::parse(s)
+            .is_ok_and(|sock| crate::policy::is_at_or_beneath(&sock, &src))
+    })
+}
+
+/// As [`container_inspect`], with `exposes` deciding (beyond
+/// [`covers_socket`]) whether a mount source reaches a daemon socket — the
+/// runner passes one that follows root-owned links on the host.
+///
+/// # Errors
+///
+/// As [`container_inspect`].
+pub fn container_inspect_with(
+    bytes: &[u8],
+    exposes: &dyn Fn(&str) -> SocketReach,
+) -> Result<ContainerInspect, ParseError> {
+    let mut lines: Vec<InspectLine> = json_lines("docker inspect", bytes)?;
+    if lines.len() != 1 {
+        return Err(ParseError {
+            what: "docker inspect",
+            line: lines.len(),
+            detail: "expected exactly one container".into(),
+        });
+    }
+    let l = lines.remove(0);
+    let mut socket = false;
+    let mut unjudged_mounts = Vec::new();
+    for m in l.mounts.iter().flatten().filter(|m| !m.source.is_empty()) {
+        if covers_socket(&m.source) {
+            socket = true;
+            continue;
+        }
+        match exposes(&m.source) {
+            SocketReach::Yes => socket = true,
+            SocketReach::Unjudged => unjudged_mounts.push(m.source.clone()),
+            SocketReach::No => {}
+        }
+    }
+    let privileged = l.privileged || l.pid_mode == "host" || socket;
+    Ok(ContainerInspect {
+        unjudged_mounts,
+        id: l.id,
+        name: l.name.strip_prefix('/').unwrap_or(&l.name).to_string(),
+        image_id: l.image,
+        image_ref: l.config_image,
+        state: l.state,
+        pid: u32::try_from(l.pid).unwrap_or(0),
+        privileged,
+        labels: l
+            .labels
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|(k, _)| k.starts_with("com.docker.compose."))
+            .collect(),
+    })
+}
+
+/// One container of the pid map: its id and name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContainerInfo {
+    pub id: String,
+    /// Without docker's leading `/`.
+    pub name: String,
+}
+
+#[derive(Deserialize)]
+struct PidLine {
+    pid: i64,
+    id: String,
+    name: String,
+}
+
+/// Parse `docker inspect --format PID_FORMAT` output: running containers'
+/// main pids. A pid of 0 (not running) is left out.
+///
+/// # Errors
+///
+/// [`ParseError`].
+pub fn pids(bytes: &[u8]) -> Result<Vec<(u32, ContainerInfo)>, ParseError> {
+    let lines: Vec<PidLine> = json_lines("docker inspect", bytes)?;
+    Ok(lines
+        .into_iter()
+        .filter_map(|l| {
+            let pid = u32::try_from(l.pid).ok().filter(|p| *p > 0)?;
+            Some((
+                pid,
+                ContainerInfo {
+                    name: l.name.strip_prefix('/').unwrap_or(&l.name).to_string(),
+                    id: l.id,
+                },
+            ))
+        })
+        .collect())
+}
+
+#[derive(Deserialize)]
+struct ImageLine {
+    id: String,
+    #[serde(default)]
+    repo_digests: Option<Vec<String>>,
+    os: String,
+    arch: String,
+    #[serde(default)]
+    variant: Option<String>,
+}
+
+/// Parse `docker image inspect --format IMAGE_FORMAT` output.
+///
+/// # Errors
+///
+/// [`ParseError`] unless the output is exactly one row.
+pub fn image_inspect(bytes: &[u8]) -> Result<ImageInspect, ParseError> {
+    let mut lines: Vec<ImageLine> = json_lines("docker image inspect", bytes)?;
+    if lines.len() != 1 {
+        return Err(ParseError {
+            what: "docker image inspect",
+            line: lines.len(),
+            detail: "expected exactly one image".into(),
+        });
+    }
+    let l = lines.remove(0);
+    Ok(ImageInspect {
+        id: l.id,
+        repo_digests: l.repo_digests.unwrap_or_default(),
+        os: l.os,
+        arch: l.arch,
+        variant: l.variant.and_then(non_empty),
+    })
+}
+
+#[derive(Deserialize)]
+struct ImageLsLine {
+    #[serde(rename = "ID")]
+    id: String,
+    #[serde(rename = "Repository")]
+    repository: String,
+    #[serde(rename = "Tag")]
+    tag: String,
+    #[serde(rename = "Digest", default)]
+    digest: String,
+    #[serde(rename = "CreatedAt")]
+    created_at: String,
+    #[serde(rename = "Size")]
+    size: String,
+}
+
+/// Parse `docker image ls --no-trunc --digests --format '{{json .}}'`.
+///
+/// # Errors
+///
+/// [`ParseError`].
+pub fn image_ls(bytes: &[u8]) -> Result<Vec<ImageRow>, ParseError> {
+    let lines: Vec<ImageLsLine> = json_lines("docker image ls", bytes)?;
+    Ok(lines
+        .into_iter()
+        .map(|l| ImageRow {
+            id: l.id,
+            repository: l.repository,
+            tag: l.tag,
+            digest: l.digest,
+            created_at: l.created_at,
+            size: l.size,
+        })
+        .collect())
+}
+
+#[derive(Deserialize)]
+struct DfLine {
+    #[serde(rename = "Type")]
+    kind: String,
+    #[serde(rename = "TotalCount")]
+    total: String,
+    #[serde(rename = "Active")]
+    active: String,
+    #[serde(rename = "Size")]
+    size: String,
+    #[serde(rename = "Reclaimable")]
+    reclaimable: String,
+}
+
+/// Parse `docker system df --format '{{json .}}'`.
+///
+/// # Errors
+///
+/// [`ParseError`] for a row of an unknown type.
+pub fn df(bytes: &[u8]) -> Result<DfResult, ParseError> {
+    let lines: Vec<DfLine> = json_lines("docker system df", bytes)?;
+    let mut out = DfResult::default();
+    for (i, l) in lines.into_iter().enumerate() {
+        let row = DfRow {
+            total: l.total,
+            active: l.active,
+            size: l.size,
+            reclaimable: l.reclaimable,
+        };
+        match l.kind.as_str() {
+            "Images" => out.images = row,
+            "Containers" => out.containers = row,
+            "Local Volumes" => out.volumes = row,
+            "Build Cache" => out.build_cache = row,
+            other => {
+                return Err(ParseError {
+                    what: "docker system df",
+                    line: i + 1,
+                    detail: format!("unknown type {other:?}"),
+                });
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Parse `docker image prune -f` output: `deleted: <id>` and
+/// `untagged: <ref>` lines, and `Total reclaimed space: <size>`. Other lines
+/// (the `Deleted Images:` heading, blank lines) carry nothing.
+///
+/// # Errors
+///
+/// [`ParseError`] when the output is not UTF-8.
+pub fn image_prune(bytes: &[u8]) -> Result<ImagePruneResult, ParseError> {
+    let mut out = ImagePruneResult {
+        deleted: Vec::new(),
+        untagged: Vec::new(),
+        space_reclaimed: String::new(),
+    };
+    for l in utf8("docker image prune", bytes)?.lines() {
+        if let Some(v) = l.strip_prefix("deleted: ") {
+            out.deleted.push(v.to_string());
+        } else if let Some(v) = l.strip_prefix("untagged: ") {
+            out.untagged.push(v.to_string());
+        } else if let Some(v) = l.strip_prefix("Total reclaimed space: ") {
+            out.space_reclaimed = v.to_string();
+        }
+    }
+    Ok(out)
+}
+
+/// Parse `docker volume ls --format VOLUME_LS_FORMAT`.
+///
+/// # Errors
+///
+/// [`ParseError`] for a row that is not a JSON string or not a valid name.
+pub fn volume_names(bytes: &[u8]) -> Result<Vec<VolumeName>, ParseError> {
+    let names: Vec<String> = json_lines("docker volume ls", bytes)?;
+    names
+        .into_iter()
+        .enumerate()
+        .map(|(i, n)| {
+            VolumeName::parse(&n).ok_or_else(|| ParseError {
+                what: "docker volume ls",
+                line: i + 1,
+                detail: "not a volume name".into(),
+            })
+        })
+        .collect()
+}
+
+/// An existing volume's options (`docker volume inspect`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct VolumeInfo {
+    pub name: String,
+    pub driver: String,
+    #[serde(default)]
+    pub options: Option<BTreeMap<String, String>>,
+}
+
+/// Parse `docker volume inspect --format VOLUME_INSPECT_FORMAT`.
+///
+/// # Errors
+///
+/// [`ParseError`].
+pub fn volume_inspect(bytes: &[u8]) -> Result<Vec<VolumeInfo>, ParseError> {
+    json_lines("docker volume inspect", bytes)
+}
+
+#[derive(Deserialize)]
+struct ComposePsLine {
+    #[serde(rename = "Name")]
+    name: String,
+    #[serde(rename = "Service")]
+    service: String,
+    #[serde(rename = "State")]
+    state: String,
+    #[serde(rename = "Image", default)]
+    image: String,
+}
+
+/// Parse `docker compose ps --format json`: one JSON array (older compose)
+/// or one object per line (compose 2.21 and later).
+///
+/// # Errors
+///
+/// [`ParseError`].
+pub fn compose_ps(bytes: &[u8]) -> Result<Vec<ComposePsRow>, ParseError> {
+    let text = utf8("docker compose ps", bytes)?;
+    let lines: Vec<ComposePsLine> = if text.starts_with('[') {
+        serde_json::from_str(text).map_err(|e| ParseError {
+            what: "docker compose ps",
+            line: 1,
+            detail: e.to_string(),
+        })?
+    } else {
+        json_lines("docker compose ps", bytes)?
+    };
+    Ok(lines
+        .into_iter()
+        .map(|l| ComposePsRow {
+            name: l.name,
+            service: l.service,
+            state: l.state,
+            image: l.image,
+        })
+        .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn id(c: char) -> String {
+        std::iter::repeat_n(c, 64).collect()
+    }
+
+    #[test]
+    fn ps_rows() {
+        let out = format!(
+            concat!(
+                r#"{{"id":"{a}","names":"web-1","state":"running","status":"Up 2 hours","image":"nginx:1","ports":"0.0.0.0:80->80/tcp, :::80->80/tcp","project":"web","service":"web","working_dir":"/fast/docker/web","config_files":"/fast/docker/web/compose.yml,/fast/docker/web/override.yml"}}"#,
+                "\n",
+                r#"{{"id":"{b}","names":"solo,x/alias","state":"exited","status":"Exited (0)","image":"busybox","ports":"","project":"","service":"","working_dir":"","config_files":""}}"#,
+                "\n"
+            ),
+            a = id('a'),
+            b = id('b')
+        );
+        let rows = ps(out.as_bytes()).unwrap();
+        assert_eq!(rows.len(), 2);
+        let w = &rows[0].row;
+        assert_eq!(w.name, "web-1");
+        assert_eq!(w.ports, ["0.0.0.0:80->80/tcp", ":::80->80/tcp"]);
+        assert_eq!(w.project.as_deref(), Some("web"));
+        assert_eq!(
+            w.config_files.as_deref().unwrap(),
+            [
+                "/fast/docker/web/compose.yml",
+                "/fast/docker/web/override.yml"
+            ]
+        );
+        let s = &rows[1];
+        assert_eq!(s.names, ["solo", "x/alias"]);
+        assert_eq!(s.row.project, None);
+        assert!(s.row.ports.is_empty());
+        assert!(ps(b"").unwrap().is_empty());
+    }
+
+    #[test]
+    fn ps_refuses_bad_rows() {
+        assert!(ps(b"not json\n").is_err());
+        let short = r#"{"id":"abc","names":"x","state":"","status":"","image":"","ports":"","project":"","service":"","working_dir":"","config_files":""}"#;
+        assert!(ps(short.as_bytes()).is_err());
+        // An empty line is not a row; it is refused, not skipped.
+        assert!(ps(b"\n").is_err());
+    }
+
+    #[test]
+    fn inspect_subset_and_privilege() {
+        let row = |extra: &str| {
+            format!(
+                r#"{{"id":"{}","name":"/web-1","image":"sha256:1","config_image":"nginx:1","state":"running","pid":42,"privileged":false,"pid_mode":"","mounts":[{{"Type":"bind","Source":"/srv/x","Destination":"/x"}}],"labels":{{"com.docker.compose.project":"web","maintainer":"x"}}{extra}}}"#,
+                id('a')
+            )
+        };
+        let i = container_inspect(row("").as_bytes()).unwrap();
+        assert_eq!(i.name, "web-1");
+        assert_eq!(i.pid, 42);
+        assert!(!i.privileged);
+        assert_eq!(i.labels.len(), 1, "only compose labels leave");
+        let p = row("").replace(r#""privileged":false"#, r#""privileged":true"#);
+        assert!(container_inspect(p.as_bytes()).unwrap().privileged);
+        let h = row("").replace(r#""pid_mode":"""#, r#""pid_mode":"host""#);
+        assert!(container_inspect(h.as_bytes()).unwrap().privileged);
+        // The socket, or any directory holding it.
+        for sock in DOCKER_SOCKETS
+            .iter()
+            .copied()
+            .chain(["/var/run", "/run", "/var", "/"])
+        {
+            let s = row("").replace("/srv/x", sock);
+            assert!(
+                container_inspect(s.as_bytes()).unwrap().privileged,
+                "{sock}"
+            );
+        }
+        for plain in ["/var/lib/x", "/run/user", "/srv"] {
+            let s = row("").replace("/srv/x", plain);
+            assert!(
+                !container_inspect(s.as_bytes()).unwrap().privileged,
+                "{plain}"
+            );
+        }
+        // What the runner's host check says counts too (a root-owned link
+        // to `/run`).
+        let linked = row("").replace("/srv/x", "/srv/dockerrun");
+        assert!(
+            container_inspect_with(linked.as_bytes(), &|s| if s == "/srv/dockerrun" {
+                SocketReach::Yes
+            } else {
+                SocketReach::No
+            })
+            .unwrap()
+            .privileged
+        );
+        // A source the walk cannot judge is reported, not called privileged.
+        let i = container_inspect_with(linked.as_bytes(), &|_| SocketReach::Unjudged).unwrap();
+        assert!(!i.privileged);
+        assert_eq!(i.unjudged_mounts, ["/srv/dockerrun"]);
+        let nulls = row("")
+            .replace(
+                r#""mounts":[{"Type":"bind","Source":"/srv/x","Destination":"/x"}]"#,
+                r#""mounts":null"#,
+            )
+            .replace(
+                r#"{"com.docker.compose.project":"web","maintainer":"x"}"#,
+                "null",
+            );
+        let n = container_inspect(nulls.as_bytes()).unwrap();
+        assert!(n.labels.is_empty());
+        let two = format!("{}\n{}\n", row(""), row(""));
+        assert!(container_inspect(two.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn pid_rows() {
+        let out = format!(
+            "{{\"pid\":10,\"id\":\"{}\",\"name\":\"/a\"}}\n{{\"pid\":0,\"id\":\"{}\",\"name\":\"/b\"}}\n",
+            id('a'),
+            id('b')
+        );
+        let p = pids(out.as_bytes()).unwrap();
+        assert_eq!(p.len(), 1);
+        assert_eq!(p[0].0, 10);
+        assert_eq!(p[0].1.name, "a");
+    }
+
+    #[test]
+    fn image_rows() {
+        let i = image_inspect(
+            br#"{"id":"sha256:ab","repo_digests":["nginx@sha256:cd"],"os":"linux","arch":"arm64","variant":"v8"}"#,
+        )
+        .unwrap();
+        assert_eq!(i.variant.as_deref(), Some("v8"));
+        let i = image_inspect(
+            br#"{"id":"sha256:ab","repo_digests":null,"os":"linux","arch":"amd64","variant":""}"#,
+        )
+        .unwrap();
+        assert!(i.repo_digests.is_empty());
+        assert_eq!(i.variant, None);
+
+        let ls = image_ls(br#"{"Containers":"N/A","CreatedAt":"2024-01-01 00:00:00 +0000 UTC","CreatedSince":"x","Digest":"sha256:cd","ID":"sha256:ab","Repository":"nginx","SharedSize":"N/A","Size":"187MB","Tag":"1","UniqueSize":"N/A","VirtualSize":"187MB"}
+"#).unwrap();
+        assert_eq!(ls[0].repository, "nginx");
+        assert_eq!(ls[0].digest, "sha256:cd");
+    }
+
+    #[test]
+    fn df_rows() {
+        let out = concat!(
+            r#"{"Active":"2","Reclaimable":"1GB (50%)","Size":"2GB","TotalCount":"5","Type":"Images"}"#,
+            "\n",
+            r#"{"Active":"2","Reclaimable":"0B (0%)","Size":"1kB","TotalCount":"2","Type":"Containers"}"#,
+            "\n",
+            r#"{"Active":"1","Reclaimable":"0B","Size":"3GB","TotalCount":"4","Type":"Local Volumes"}"#,
+            "\n",
+            r#"{"Active":"0","Reclaimable":"0B","Size":"0B","TotalCount":"0","Type":"Build Cache"}"#,
+            "\n"
+        );
+        let d = df(out.as_bytes()).unwrap();
+        assert_eq!(d.images.total, "5");
+        assert_eq!(d.volumes.size, "3GB");
+        assert!(
+            df(br#"{"Active":"0","Reclaimable":"0B","Size":"0B","TotalCount":"0","Type":"Other"}"#)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn prune_text() {
+        let p = image_prune(
+            b"Deleted Images:\nuntagged: nginx:1\ndeleted: sha256:ab\ndeleted: sha256:cd\n\nTotal reclaimed space: 1.2GB\n",
+        )
+        .unwrap();
+        assert_eq!(p.untagged, ["nginx:1"]);
+        assert_eq!(p.deleted, ["sha256:ab", "sha256:cd"]);
+        assert_eq!(p.space_reclaimed, "1.2GB");
+        let none = image_prune(b"Total reclaimed space: 0B\n").unwrap();
+        assert!(none.deleted.is_empty());
+    }
+
+    #[test]
+    fn volumes() {
+        let v = volume_names(b"\"web_data\"\n\"other\"\n").unwrap();
+        assert_eq!(v.len(), 2);
+        assert!(volume_names(b"\"-bad\"\n").is_err());
+        let i = volume_inspect(
+            br#"{"name":"web_data","driver":"local","options":{"device":"/srv/data","o":"bind","type":"none"}}
+{"name":"other","driver":"local","options":null}
+"#,
+        )
+        .unwrap();
+        assert_eq!(i[0].options.as_ref().unwrap()["device"], "/srv/data");
+        assert_eq!(i[1].options, None);
+    }
+
+    #[test]
+    fn compose_ps_both_shapes() {
+        let ndjson =
+            b"{\"Name\":\"web-1\",\"Service\":\"web\",\"State\":\"running\",\"Image\":\"nginx\"}\n";
+        assert_eq!(compose_ps(ndjson).unwrap()[0].service, "web");
+        let arr = b"[{\"Name\":\"web-1\",\"Service\":\"web\",\"State\":\"running\",\"Image\":\"nginx\"}]\n";
+        assert_eq!(compose_ps(arr).unwrap()[0].name, "web-1");
+        assert!(compose_ps(b"").unwrap().is_empty());
+    }
+}

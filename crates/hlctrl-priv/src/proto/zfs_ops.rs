@@ -1,0 +1,1606 @@
+//! Typed params and results of the `zfs.*` (§11.6), `proc.*` and `nfsd.*`
+//! (§11.8) ops, and the newtypes only they use.
+//!
+//! Every caller value is validated on decode: a dataset name must already be
+//! canonical (`tank//a` is refused, not normalised), a snapshot name cannot
+//! express ZFS's `%` range or `,` list syntax, and a property is either one
+//! of a closed set of native names or a user property (`ns:name`). Nothing is
+//! sanitized: a value is accepted whole or refused.
+
+use std::collections::BTreeMap;
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+
+use super::method::Method;
+use super::ops::Op;
+use super::types::{Account, ModeBits, NameError, PathRef, PreOpSlug, Stat};
+use crate::path::{DatasetName, is_dataset_component_char};
+
+fn refuse(what: &'static str, value: &str, rule: &'static str) -> NameError {
+    NameError {
+        what,
+        value: value.chars().take(128).collect(),
+        rule,
+    }
+}
+
+/// Declare a `String`-backed serde shape (`try_from` / `into`) for a type
+/// with `parse` and `Display`.
+macro_rules! string_serde {
+    ($t:ty) => {
+        impl TryFrom<String> for $t {
+            type Error = NameError;
+            fn try_from(s: String) -> Result<Self, NameError> {
+                Self::parse(&s)
+            }
+        }
+        impl From<$t> for String {
+            fn from(v: $t) -> String {
+                v.to_string()
+            }
+        }
+    };
+}
+
+// ---------------------------------------------------------------------------
+// Dataset and snapshot names (§11.1)
+// ---------------------------------------------------------------------------
+
+/// The longest dataset or snapshot name ZFS accepts (`ZFS_MAX_DATASET_NAME_LEN`
+/// is 256 with the NUL).
+pub const MAX_ZFS_NAME: usize = 255;
+
+/// A dataset name from the wire: a [`DatasetName`] in its canonical
+/// spelling. `tank//a`, `tank/a/` and `./tank` are refused, so the name a
+/// caller sends is exactly the name a lock key, a policy rule and `zfs`
+/// see.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct Dataset(DatasetName);
+
+impl Dataset {
+    /// # Errors
+    ///
+    /// [`NameError`] for an invalid or non-canonical name.
+    pub fn parse(s: &str) -> Result<Self, NameError> {
+        let d = DatasetName::parse(s)
+            .map_err(|_| refuse("dataset name", s, "not a valid dataset name"))?;
+        if d.to_string() != s {
+            return Err(refuse(
+                "dataset name",
+                s,
+                "not in canonical spelling (no empty, `.` or trailing component)",
+            ));
+        }
+        Ok(Self(d))
+    }
+
+    pub fn name(&self) -> &DatasetName {
+        &self.0
+    }
+}
+
+impl From<DatasetName> for Dataset {
+    fn from(d: DatasetName) -> Self {
+        Self(d)
+    }
+}
+
+impl fmt::Display for Dataset {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+string_serde!(Dataset);
+
+/// Whether `s` is a valid snapshot component (the part after `@`): the
+/// dataset-component character set (which has no `@`, `#`, `%`, `,` or
+/// `/`), non-empty, no leading `-`, not `.` or `..`.
+pub fn is_valid_snap_component(s: &str) -> bool {
+    !s.is_empty()
+        && !s.starts_with('-')
+        && s != "."
+        && s != ".."
+        && s.chars().all(is_dataset_component_char)
+}
+
+/// `<DatasetName>@<snap>` (§11.1). `snap` cannot contain `@`, `#`, `%`, `,`
+/// or `/`, so neither ZFS's `%` range nor its `,` list syntax, nor a
+/// bookmark, can be expressed.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct SnapshotName {
+    dataset: DatasetName,
+    snap: String,
+}
+
+impl SnapshotName {
+    /// # Errors
+    ///
+    /// [`NameError`] for a value that is not `<canonical dataset>@<snap>`.
+    pub fn parse(s: &str) -> Result<Self, NameError> {
+        let what = "snapshot name";
+        if s.len() > MAX_ZFS_NAME {
+            return Err(refuse(what, s, "at most 255 bytes"));
+        }
+        let (ds, snap) = s
+            .split_once('@')
+            .ok_or_else(|| refuse(what, s, "must be <dataset>@<name>"))?;
+        let dataset = Dataset::parse(ds)
+            .map_err(|_| refuse(what, s, "the dataset part is not a canonical dataset name"))?
+            .0;
+        if !is_valid_snap_component(snap) {
+            return Err(refuse(
+                what,
+                s,
+                "the name after `@` must match [A-Za-z0-9_.: -]+, without a leading `-`",
+            ));
+        }
+        Ok(Self {
+            dataset,
+            snap: snap.to_string(),
+        })
+    }
+
+    /// Build from parts the helper chose (`zfs.snapshot`).
+    ///
+    /// # Errors
+    ///
+    /// As [`parse`](Self::parse).
+    pub fn new(dataset: &DatasetName, snap: &str) -> Result<Self, NameError> {
+        Self::parse(&format!("{dataset}@{snap}"))
+    }
+
+    pub fn dataset(&self) -> &DatasetName {
+        &self.dataset
+    }
+
+    /// The part after `@`.
+    pub fn snap(&self) -> &str {
+        &self.snap
+    }
+
+    /// A pre-op snapshot (`pre-*`, §11.1).
+    pub fn is_pre(&self) -> bool {
+        self.snap.starts_with(PRE_PREFIX)
+    }
+}
+
+impl fmt::Display for SnapshotName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}@{}", self.dataset, self.snap)
+    }
+}
+
+string_serde!(SnapshotName);
+
+/// The literal prefix of every pre-op snapshot (`fs-dredge` anchors on it).
+pub const PRE_PREFIX: &str = "pre-";
+
+/// A `zfs hold` tag: 1..=255 bytes, no control character (so a `zfs holds -H`
+/// row cannot be forged with a tab or newline), no leading `-`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct HoldTag(String);
+
+impl HoldTag {
+    /// # Errors
+    ///
+    /// [`NameError`].
+    pub fn parse(s: &str) -> Result<Self, NameError> {
+        let what = "hold tag";
+        if s.is_empty() || s.len() > MAX_ZFS_NAME {
+            return Err(refuse(what, s, "1..=255 bytes"));
+        }
+        if s.starts_with('-') {
+            return Err(refuse(what, s, "must not start with `-`"));
+        }
+        if s.chars().any(char::is_control) {
+            return Err(refuse(what, s, "must not contain control characters"));
+        }
+        Ok(Self(s.to_string()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for HoldTag {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+string_serde!(HoldTag);
+
+// ---------------------------------------------------------------------------
+// Properties
+// ---------------------------------------------------------------------------
+
+/// A ZFS user property: `ns:name`, `[a-z0-9_.:-]`, at most 256 bytes, with a
+/// `:` that is neither first nor last, starting with `[a-z0-9_]`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct UserProp(String);
+
+impl UserProp {
+    /// # Errors
+    ///
+    /// [`NameError`].
+    pub fn parse(s: &str) -> Result<Self, NameError> {
+        let what = "user property";
+        if s.is_empty() || s.len() > 256 {
+            return Err(refuse(what, s, "1..=256 bytes"));
+        }
+        if !s.chars().all(|c| {
+            c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '.' | ':' | '-')
+        }) {
+            return Err(refuse(what, s, "must match [a-z0-9_.:-]+"));
+        }
+        if !s
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+        {
+            return Err(refuse(what, s, "must start with [a-z0-9_]"));
+        }
+        if !s.contains(':') || s.ends_with(':') {
+            return Err(refuse(what, s, "must be ns:name"));
+        }
+        Ok(Self(s.to_string()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for UserProp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+string_serde!(UserProp);
+
+/// The longest user property value accepted (ZFS's limit is 8191 bytes).
+pub const MAX_USER_PROP_VALUE: usize = 8191;
+
+macro_rules! native_props {
+    ($(#[$meta:meta])* $name:ident { $($variant:ident => $wire:literal,)* }) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        pub enum $name {
+            $($variant,)*
+        }
+
+        impl $name {
+            pub const ALL: &'static [$name] = &[$($name::$variant,)*];
+
+            pub const fn as_str(self) -> &'static str {
+                match self {
+                    $($name::$variant => $wire,)*
+                }
+            }
+
+            pub fn from_wire(s: &str) -> Option<Self> {
+                match s {
+                    $($wire => Some($name::$variant),)*
+                    _ => None,
+                }
+            }
+        }
+    };
+}
+
+native_props!(
+    /// The native properties `zfs.get` may read: the read allow-list. Nothing
+    /// here names a key location or other host path a policy did not grant.
+    ReadProp {
+        Type => "type",
+        Creation => "creation",
+        Used => "used",
+        Available => "available",
+        Referenced => "referenced",
+        Compressratio => "compressratio",
+        Mounted => "mounted",
+        Origin => "origin",
+        Quota => "quota",
+        Reservation => "reservation",
+        Recordsize => "recordsize",
+        Mountpoint => "mountpoint",
+        Sharenfs => "sharenfs",
+        Checksum => "checksum",
+        Compression => "compression",
+        Atime => "atime",
+        Relatime => "relatime",
+        Readonly => "readonly",
+        Canmount => "canmount",
+        Xattr => "xattr",
+        Acltype => "acltype",
+        Copies => "copies",
+        Refquota => "refquota",
+        Refreservation => "refreservation",
+        Usedbysnapshots => "usedbysnapshots",
+        Usedbydataset => "usedbydataset",
+        Usedbychildren => "usedbychildren",
+        Logicalused => "logicalused",
+        Logicalreferenced => "logicalreferenced",
+        Encryption => "encryption",
+        Keystatus => "keystatus",
+        Snapdir => "snapdir",
+        Written => "written",
+        Createtxg => "createtxg",
+        Guid => "guid",
+        Volsize => "volsize",
+    }
+);
+
+native_props!(
+    /// The native properties `zfs.create`, `zfs.set` and `zfs.inherit` may
+    /// change (§11.6). `mountpoint`, `sharenfs`, `canmount`, `readonly` and
+    /// `encryption` are not representable.
+    SetNative {
+        Compression => "compression",
+        Recordsize => "recordsize",
+        Atime => "atime",
+        Relatime => "relatime",
+        Quota => "quota",
+        Refquota => "refquota",
+        Reservation => "reservation",
+        Refreservation => "refreservation",
+        Xattr => "xattr",
+        Acltype => "acltype",
+    }
+);
+
+/// A property `zfs.get` reads: an allow-listed native one or a user one.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub enum PropName {
+    Native(ReadProp),
+    User(UserProp),
+}
+
+impl PropName {
+    /// # Errors
+    ///
+    /// [`NameError`] for a native name off the read allow-list, or an
+    /// invalid user property.
+    pub fn parse(s: &str) -> Result<Self, NameError> {
+        if s.contains(':') {
+            return UserProp::parse(s).map(PropName::User);
+        }
+        ReadProp::from_wire(s)
+            .map(PropName::Native)
+            .ok_or_else(|| refuse("property", s, "not a readable property"))
+    }
+
+    pub fn as_str(&self) -> &str {
+        match self {
+            PropName::Native(p) => p.as_str(),
+            PropName::User(u) => u.as_str(),
+        }
+    }
+}
+
+impl fmt::Display for PropName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+string_serde!(PropName);
+
+/// The user-property namespace `fs-dredge` reads its retention from
+/// (`dredge:ttl`). `zfs.create`, `zfs.set` and `zfs.inherit` refuse every
+/// property in it (`denied`, rule `reserved_property`): a short TTL makes
+/// `fs-dredge` reap every `pre-` recovery point of the dataset and its
+/// children, a snapshot destroy without `zfs.destroy_snapshot`'s approval.
+/// The operator sets it with `zfs` directly.
+pub const RESERVED_PROP_NS: &str = "dredge:";
+
+/// A property `zfs.create`, `zfs.set` and `zfs.inherit` may name; one in
+/// [`RESERVED_PROP_NS`] parses, and the ops refuse it.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub enum SetProp {
+    Native(SetNative),
+    User(UserProp),
+}
+
+impl SetProp {
+    /// # Errors
+    ///
+    /// [`NameError`] for a property that cannot be set through the helper.
+    pub fn parse(s: &str) -> Result<Self, NameError> {
+        if s.contains(':') {
+            return UserProp::parse(s).map(SetProp::User);
+        }
+        SetNative::from_wire(s)
+            .map(SetProp::Native)
+            .ok_or_else(|| refuse("property", s, "not a settable property"))
+    }
+
+    pub fn as_str(&self) -> &str {
+        match self {
+            SetProp::Native(p) => p.as_str(),
+            SetProp::User(u) => u.as_str(),
+        }
+    }
+
+    /// Whether the property is in [`RESERVED_PROP_NS`], which no op may set
+    /// or inherit.
+    pub fn is_reserved(&self) -> bool {
+        matches!(self, SetProp::User(u) if u.as_str().starts_with(RESERVED_PROP_NS))
+    }
+
+    /// The same property as `zfs.get` names it.
+    pub fn read_name(&self) -> PropName {
+        match self {
+            SetProp::Native(n) => PropName::Native(
+                ReadProp::from_wire(n.as_str()).expect("every settable native prop is readable"),
+            ),
+            SetProp::User(u) => PropName::User(u.clone()),
+        }
+    }
+
+    /// Validate `value` for this property (§11.6, "validated per prop").
+    /// Numbers are plain decimal bytes; no suffix, no sign.
+    ///
+    /// # Errors
+    ///
+    /// The rule the value broke.
+    pub fn check_value(&self, value: &str) -> Result<(), &'static str> {
+        let one_of = |set: &[&str], rule| {
+            if set.contains(&value) {
+                Ok(())
+            } else {
+                Err(rule)
+            }
+        };
+        match self {
+            SetProp::Native(SetNative::Compression) => {
+                if is_compression(value) {
+                    Ok(())
+                } else {
+                    Err(
+                        "compression: off, on, lz4, lzjb, zle, gzip[-1..9], zstd[-1..19], zstd-fast[-N]",
+                    )
+                }
+            }
+            SetProp::Native(SetNative::Recordsize) => match decimal(value) {
+                Some(n) if n.is_power_of_two() && (512..=16 * 1024 * 1024).contains(&n) => Ok(()),
+                _ => Err("recordsize: a power of two from 512 to 16777216, in bytes"),
+            },
+            SetProp::Native(SetNative::Atime | SetNative::Relatime) => {
+                one_of(&["on", "off"], "must be on or off")
+            }
+            SetProp::Native(SetNative::Quota | SetNative::Refquota | SetNative::Reservation) => {
+                size_or_none(value, false)
+            }
+            SetProp::Native(SetNative::Refreservation) => size_or_none(value, true),
+            SetProp::Native(SetNative::Xattr) => {
+                one_of(&["on", "off", "sa", "dir"], "xattr: on, off, sa or dir")
+            }
+            SetProp::Native(SetNative::Acltype) => one_of(
+                &["off", "noacl", "posix", "posixacl", "nfsv4"],
+                "acltype: off, noacl, posix, posixacl or nfsv4",
+            ),
+            SetProp::User(_) => {
+                if value.len() > MAX_USER_PROP_VALUE {
+                    Err("a user property value is at most 8191 bytes")
+                } else if value.chars().any(char::is_control) {
+                    Err("a user property value must not contain control characters")
+                } else if value.starts_with('-') {
+                    Err("a user property value must not start with `-`")
+                } else {
+                    Ok(())
+                }
+            }
+        }
+    }
+}
+
+impl fmt::Display for SetProp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+string_serde!(SetProp);
+
+/// Plain decimal digits as a `u64`: no sign, no suffix, no leading zero.
+fn decimal(v: &str) -> Option<u64> {
+    if v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) || (v.len() > 1 && v.starts_with('0'))
+    {
+        return None;
+    }
+    v.parse().ok()
+}
+
+fn size_or_none(v: &str, auto: bool) -> Result<(), &'static str> {
+    if v == "none" || (auto && v == "auto") {
+        return Ok(());
+    }
+    match decimal(v) {
+        Some(n) if n > 0 => Ok(()),
+        _ if auto => Err("none, auto, or a positive size in bytes"),
+        _ => Err("none, or a positive size in bytes"),
+    }
+}
+
+fn is_compression(v: &str) -> bool {
+    let level = |s: &str, max: u64| decimal(s).is_some_and(|n| (1..=max).contains(&n));
+    match v {
+        "off" | "on" | "lz4" | "lzjb" | "zle" | "gzip" | "zstd" | "zstd-fast" => true,
+        _ => {
+            if let Some(n) = v.strip_prefix("zstd-fast-") {
+                decimal(n).is_some_and(|n| {
+                    (1..=10).contains(&n) || (n <= 100 && n % 10 == 0) || n == 500 || n == 1000
+                })
+            } else if let Some(n) = v.strip_prefix("zstd-") {
+                level(n, 19)
+            } else if let Some(n) = v.strip_prefix("gzip-") {
+                level(n, 9)
+            } else {
+                false
+            }
+        }
+    }
+}
+
+/// An absolute mountpoint a `zfs.create` caller asks for: normalized (no
+/// empty, `.` or `..` component, no trailing `/`), no `,` or `=`, no control
+/// character, at most 4096 bytes. Policy is applied by the helper.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct MountpointPath(String);
+
+impl MountpointPath {
+    /// # Errors
+    ///
+    /// [`NameError`].
+    pub fn parse(s: &str) -> Result<Self, NameError> {
+        let what = "mountpoint";
+        if s.len() > 4096 {
+            return Err(refuse(what, s, "at most 4096 bytes"));
+        }
+        let Some(rest) = s.strip_prefix('/') else {
+            return Err(refuse(what, s, "must be absolute"));
+        };
+        if rest.is_empty() {
+            return Err(refuse(what, s, "must not be `/`"));
+        }
+        if rest
+            .split('/')
+            .any(|c| c.is_empty() || c == "." || c == "..")
+        {
+            return Err(refuse(what, s, "must be normalized"));
+        }
+        if s.contains([',', '=']) {
+            return Err(refuse(what, s, "must not contain `,` or `=`"));
+        }
+        if s.chars().any(char::is_control) {
+            return Err(refuse(what, s, "must not contain control characters"));
+        }
+        Ok(Self(s.to_string()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for MountpointPath {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+string_serde!(MountpointPath);
+
+/// One property's value and source, as `zfs get -Hp` reports them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PropValue {
+    pub value: String,
+    /// `local`, `default`, `inherited from <ds>`, `received`, `temporary`, or
+    /// `-`.
+    pub source: String,
+}
+
+/// The empty result `{}`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Empty {}
+
+// ---------------------------------------------------------------------------
+// zfs.pools
+// ---------------------------------------------------------------------------
+
+/// `zfs.pools`.
+pub struct ZfsPools;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Pool {
+    pub name: String,
+    pub size: u64,
+    pub alloc: u64,
+    pub free: u64,
+    /// Percent.
+    pub capacity: u64,
+    pub health: String,
+    /// Percent; absent when the pool does not report it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fragmentation: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PoolsResult {
+    pub pools: Vec<Pool>,
+    /// Pools whose root dataset the policy hides.
+    pub hidden: u32,
+}
+
+impl Op for ZfsPools {
+    const METHOD: Method = Method::ZfsPools;
+    type Params = super::ops::NoParams;
+    type Result = PoolsResult;
+}
+
+// ---------------------------------------------------------------------------
+// zfs.list
+// ---------------------------------------------------------------------------
+
+/// `zfs.list`.
+pub struct ZfsList;
+
+/// `-d N` (`0..=16`) or `-r`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum ListDepth {
+    Exact(ZfsDepthN),
+    Recursive,
+}
+
+/// `zfs list -d` depth: `0..=16`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "u32", into = "u32")]
+pub struct ZfsDepthN(u32);
+
+impl ZfsDepthN {
+    pub const MAX: u32 = 16;
+    /// `-d 0`: the dataset itself.
+    pub const ZERO: Self = Self(0);
+
+    /// # Errors
+    ///
+    /// [`NameError`] above 16.
+    pub fn parse(v: u32) -> Result<Self, NameError> {
+        if v <= Self::MAX {
+            Ok(Self(v))
+        } else {
+            Err(refuse("depth", &v.to_string(), "must be in 0..=16"))
+        }
+    }
+
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+}
+
+impl TryFrom<u32> for ZfsDepthN {
+    type Error = NameError;
+    fn try_from(v: u32) -> Result<Self, NameError> {
+        Self::parse(v)
+    }
+}
+
+impl From<ZfsDepthN> for u32 {
+    fn from(v: ZfsDepthN) -> u32 {
+        v.0
+    }
+}
+
+/// Which columns `zfs.list` returns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ListView {
+    /// `name,used,avail,refer,usedsnap,mountpoint,mounted`.
+    Report,
+    /// `name,type,mountpoint,mounted,sharenfs,origin`.
+    Hierarchy,
+    /// `name,mountpoint`.
+    Mountpoints,
+    /// `name`.
+    Names,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ZfsListParams {
+    pub root: Dataset,
+    pub depth: ListDepth,
+    pub view: ListView,
+}
+
+/// `filesystem` or `volume`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DatasetType {
+    Filesystem,
+    Volume,
+}
+
+/// One `zfs list` row. Only the view's columns are present.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DatasetRow {
+    pub name: String,
+    #[serde(default, rename = "type", skip_serializing_if = "Option::is_none")]
+    pub kind: Option<DatasetType>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avail: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refer: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usedsnap: Option<u64>,
+    /// As ZFS prints it: a path, `none`, `legacy`, or `-` for a volume.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mountpoint: Option<String>,
+    /// Absent for a volume (`-`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mounted: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sharenfs: Option<String>,
+    /// The clone origin; absent for a non-clone, or when the origin's dataset
+    /// is hidden by the policy (then `origin_hidden` is set).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub origin_hidden: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ZfsListResult {
+    pub rows: Vec<DatasetRow>,
+    /// Rows the policy hides (§11.1).
+    pub hidden: u32,
+}
+
+impl Op for ZfsList {
+    const METHOD: Method = Method::ZfsList;
+    type Params = ZfsListParams;
+    type Result = ZfsListResult;
+}
+
+// ---------------------------------------------------------------------------
+// zfs.snapshots, zfs.holds, zfs.get
+// ---------------------------------------------------------------------------
+
+/// `zfs.snapshots`.
+pub struct ZfsSnapshots;
+
+/// The only prefix filter `zfs.snapshots` takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SnapshotPrefix {
+    #[serde(rename = "pre-")]
+    Pre,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ZfsSnapshotsParams {
+    pub root: Dataset,
+    #[serde(default)]
+    pub recursive: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix: Option<SnapshotPrefix>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotRow {
+    pub name: SnapshotName,
+    pub userrefs: u64,
+    /// Clones the policy shows.
+    pub clones: Vec<String>,
+    /// Clones the policy hides.
+    #[serde(default)]
+    pub clones_hidden: u32,
+    /// Seconds since the epoch.
+    pub creation: u64,
+    /// The transaction group: the creation order.
+    pub createtxg: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ZfsSnapshotsResult {
+    /// In creation order (`createtxg`).
+    pub snapshots: Vec<SnapshotRow>,
+    pub hidden: u32,
+}
+
+impl Op for ZfsSnapshots {
+    const METHOD: Method = Method::ZfsSnapshots;
+    type Params = ZfsSnapshotsParams;
+    type Result = ZfsSnapshotsResult;
+}
+
+/// `zfs.holds`.
+pub struct ZfsHolds;
+
+/// The most snapshots one `zfs.holds` names.
+pub const HOLDS_MAX: usize = 128;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ZfsHoldsParams {
+    pub snapshots: Vec<SnapshotName>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HoldRow {
+    pub snapshot: SnapshotName,
+    pub tag: String,
+    /// As `zfs holds` prints it.
+    pub timestamp: String,
+}
+
+impl Op for ZfsHolds {
+    const METHOD: Method = Method::ZfsHolds;
+    type Params = ZfsHoldsParams;
+    type Result = Vec<HoldRow>;
+}
+
+/// `zfs.get`.
+pub struct ZfsGet;
+
+/// The most properties one `zfs.get` names.
+pub const GET_MAX: usize = 16;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ZfsGetParams {
+    pub dataset: Dataset,
+    pub props: Vec<PropName>,
+}
+
+impl Op for ZfsGet {
+    const METHOD: Method = Method::ZfsGet;
+    type Params = ZfsGetParams;
+    type Result = BTreeMap<String, PropValue>;
+}
+
+// ---------------------------------------------------------------------------
+// zfs.resolve_path
+// ---------------------------------------------------------------------------
+
+/// `zfs.resolve_path`.
+pub struct ZfsResolvePath;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ZfsResolvePathParams {
+    pub path: PathRef,
+}
+
+/// All absent when the path is not on a ZFS filesystem.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ZfsResolvePathResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dataset: Option<Dataset>,
+    /// Set when the path is inside `<mountpoint>/.zfs/snapshot/<s>`: the
+    /// snapshot `<dataset>@<s>` it reads from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<SnapshotName>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mountpoint: Option<String>,
+}
+
+impl Op for ZfsResolvePath {
+    const METHOD: Method = Method::ZfsResolvePath;
+    type Params = ZfsResolvePathParams;
+    type Result = ZfsResolvePathResult;
+}
+
+// ---------------------------------------------------------------------------
+// zfs.snapshot, zfs.create, zfs.set, zfs.inherit, zfs.share
+// ---------------------------------------------------------------------------
+
+/// `zfs.snapshot`.
+pub struct ZfsSnapshot;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ZfsSnapshotParams {
+    pub dataset: Dataset,
+    pub slug: PreOpSlug,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ZfsSnapshotResult {
+    /// `<ds>@pre-<slug>-<YYYYmmddTHHMMSS>`, UTC.
+    pub snapshot: SnapshotName,
+}
+
+impl Op for ZfsSnapshot {
+    const METHOD: Method = Method::ZfsSnapshot;
+    type Params = ZfsSnapshotParams;
+    type Result = ZfsSnapshotResult;
+}
+
+/// `zfs.create`.
+pub struct ZfsCreate;
+
+/// The most properties one `zfs.create` sets.
+pub const CREATE_PROPS_MAX: usize = 16;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ZfsCreateParams {
+    pub dataset: Dataset,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mountpoint: Option<MountpointPath>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<Account>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<Account>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<ModeBits>,
+    #[serde(default)]
+    pub props: BTreeMap<SetProp, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ZfsCreateResult {
+    pub dataset: Dataset,
+    /// The mounted mountpoint, or absent when the new dataset is not mounted
+    /// (`none`, `legacy`, or an unmounted parent).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mountpoint: Option<String>,
+    /// The mountpoint root after its ownership and mode were set.
+    pub after: Option<Stat>,
+    /// What `zfs create` reported but did not stop the create.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<CreateWarning>,
+}
+
+/// A `zfs.create` warning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CreateWarning {
+    /// `zfs create` made and mounted the dataset but could not share it
+    /// (`filesystem successfully created, but not shared`).
+    NotShared,
+}
+
+impl Op for ZfsCreate {
+    const METHOD: Method = Method::ZfsCreate;
+    type Params = ZfsCreateParams;
+    type Result = ZfsCreateResult;
+}
+
+/// `zfs.set`.
+pub struct ZfsSet;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ZfsSetParams {
+    pub dataset: Dataset,
+    pub prop: SetProp,
+    pub value: String,
+}
+
+/// `zfs.set` / `zfs.inherit`: the property before and after.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PropChangeResult {
+    pub prop: SetProp,
+    pub before: PropValue,
+    pub after: PropValue,
+}
+
+impl Op for ZfsSet {
+    const METHOD: Method = Method::ZfsSet;
+    type Params = ZfsSetParams;
+    type Result = PropChangeResult;
+}
+
+/// `zfs.inherit`.
+pub struct ZfsInherit;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ZfsInheritParams {
+    pub dataset: Dataset,
+    pub prop: SetProp,
+}
+
+impl Op for ZfsInherit {
+    const METHOD: Method = Method::ZfsInherit;
+    type Params = ZfsInheritParams;
+    type Result = PropChangeResult;
+}
+
+/// A dataset-only params shape (`zfs.share`, `zfs.unshare`, `zfs.unmount`,
+/// `proc.mount_holders`, `nfsd.unlock_filesystem`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DatasetParams {
+    pub dataset: Dataset,
+}
+
+/// `zfs.share`.
+pub struct ZfsShare;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ZfsShareResult {
+    pub sharenfs: String,
+}
+
+impl Op for ZfsShare {
+    const METHOD: Method = Method::ZfsShare;
+    type Params = DatasetParams;
+    type Result = ZfsShareResult;
+}
+
+// ---------------------------------------------------------------------------
+// zfs.rollback, zfs.destroy_snapshot
+// ---------------------------------------------------------------------------
+
+/// `zfs.rollback`.
+pub struct ZfsRollback;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ZfsRollbackParams {
+    /// A `pre-*` snapshot.
+    pub snapshot: SnapshotName,
+    /// Exactly the snapshots of the same dataset newer than `snapshot`.
+    #[serde(default)]
+    pub destroy_later: Vec<SnapshotName>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ZfsRollbackResult {
+    pub rolled_back_to: SnapshotName,
+    pub destroyed: Vec<SnapshotName>,
+}
+
+impl Op for ZfsRollback {
+    const METHOD: Method = Method::ZfsRollback;
+    type Params = ZfsRollbackParams;
+    type Result = ZfsRollbackResult;
+}
+
+/// `zfs.destroy_snapshot`.
+pub struct ZfsDestroySnapshot;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnapshotParams {
+    /// A `pre-*` snapshot.
+    pub snapshot: SnapshotName,
+}
+
+impl Op for ZfsDestroySnapshot {
+    const METHOD: Method = Method::ZfsDestroySnapshot;
+    type Params = SnapshotParams;
+    type Result = Empty;
+}
+
+// ---------------------------------------------------------------------------
+// The destroy session's ops: zfs.release, zfs.unshare, zfs.unmount,
+// zfs.destroy
+// ---------------------------------------------------------------------------
+
+/// `zfs.release`.
+pub struct ZfsRelease;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ZfsReleaseParams {
+    pub snapshot: SnapshotName,
+    pub tag: HoldTag,
+}
+
+impl Op for ZfsRelease {
+    const METHOD: Method = Method::ZfsRelease;
+    type Params = ZfsReleaseParams;
+    type Result = Empty;
+}
+
+/// `zfs.unshare`.
+pub struct ZfsUnshare;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ZfsUnshareResult {
+    pub previous_sharenfs: String,
+}
+
+impl Op for ZfsUnshare {
+    const METHOD: Method = Method::ZfsUnshare;
+    type Params = DatasetParams;
+    type Result = ZfsUnshareResult;
+}
+
+/// `zfs.unmount`.
+pub struct ZfsUnmount;
+
+impl Op for ZfsUnmount {
+    const METHOD: Method = Method::ZfsUnmount;
+    type Params = DatasetParams;
+    type Result = Empty;
+}
+
+/// `zfs.destroy`.
+pub struct ZfsDestroy;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ZfsDestroyParams {
+    pub dataset: Dataset,
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// A dry run's `{would_destroy, reclaim?, hidden}`; a real destroy's `{}`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ZfsDestroyResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub would_destroy: Option<Vec<String>>,
+    /// `zfs destroy -nv`'s `would reclaim` value, as printed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reclaim: Option<String>,
+    /// `would destroy` rows the policy hides.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hidden: Option<u32>,
+}
+
+impl Op for ZfsDestroy {
+    const METHOD: Method = Method::ZfsDestroy;
+    type Params = ZfsDestroyParams;
+    type Result = ZfsDestroyResult;
+}
+
+/// `zfs.destroy_keys`: exactly the key set a real `zfs.destroy` of
+/// `dataset` requires its session to hold, computed now (§9.3).
+pub struct ZfsDestroyKeys;
+
+/// `{keys: [{kind, name, mode}]}`, in the global lock order.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ZfsDestroyKeysResult {
+    pub keys: Vec<crate::proto::ops::LockKey>,
+}
+
+impl Op for ZfsDestroyKeys {
+    const METHOD: Method = Method::ZfsDestroyKeys;
+    type Params = DatasetParams;
+    type Result = ZfsDestroyKeysResult;
+}
+
+// ---------------------------------------------------------------------------
+// proc.* (§11.8)
+// ---------------------------------------------------------------------------
+
+/// `proc.mounts`.
+pub struct ProcMounts;
+
+/// Which mounts `proc.mounts` returns.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FsTypeFilter {
+    Zfs,
+    Btrfs,
+    #[default]
+    Any,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProcMountsParams {
+    #[serde(default)]
+    pub fs_type: FsTypeFilter,
+}
+
+/// One row of `/proc/self/mountinfo`, escapes decoded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MountRow {
+    pub mount_id: u64,
+    /// Decimal `major:minor`.
+    pub dev: String,
+    pub root: String,
+    pub mount_point: String,
+    pub fs_type: String,
+    pub source: String,
+    /// Another mount sits on this mount point or a directory above it, so
+    /// the path reaches that mount and not this one.
+    pub covered: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcMountsResult {
+    pub mounts: Vec<MountRow>,
+    /// ZFS mounts of datasets the policy hides.
+    pub hidden: u32,
+}
+
+impl Op for ProcMounts {
+    const METHOD: Method = Method::ProcMounts;
+    type Params = ProcMountsParams;
+    type Result = ProcMountsResult;
+}
+
+/// `proc.mount_holders`.
+pub struct ProcMountHolders;
+
+/// How a holder relates to the dataset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HolderClass {
+    /// The process's mount namespace is a running container's.
+    Container,
+    /// Not a container's namespace; the process's cwd, root or executable is
+    /// on the dataset.
+    OpenProc,
+    /// Not a container's namespace; the namespace mounts the dataset and the
+    /// process holds no reference.
+    NsOnly,
+}
+
+/// What ties a process to the dataset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HolderRef {
+    Cwd,
+    Root,
+    Exe,
+    /// The process's (non-host) mount namespace mounts the dataset.
+    Mount,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContainerId {
+    /// The full 64-hex id.
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MountHolder {
+    pub pid: u32,
+    /// `/proc/<pid>/comm`, as the kernel reports it (may be lossily decoded).
+    pub comm: String,
+    pub class: HolderClass,
+    /// The mount namespace id (the nsfs inode).
+    pub ns: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container: Option<ContainerId>,
+    pub refs: Vec<HolderRef>,
+    /// With a `mount` ref: the propagation of each mount of the dataset (or
+    /// of a descendant or snapshot) in the process's namespace, in table
+    /// order. Empty otherwise.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mounts: Vec<MountPropagation>,
+}
+
+/// A mount's propagation, from mountinfo's optional fields (field 7):
+/// `shared:N`, `master:N`, `propagate_from:N`, `unbindable`. No tag at all is
+/// a private mount. A field that is absent is not set.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MountPropagation {
+    /// `shared:N`: the mount's peer group.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared: Option<u64>,
+    /// `master:N`: the peer group it is a slave of.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub master: Option<u64>,
+    /// `propagate_from:N`: the dominating peer group it receives from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub propagate_from: Option<u64>,
+    /// `unbindable`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unbindable: bool,
+}
+
+impl MountPropagation {
+    /// From mountinfo's optional fields. A tag this does not know, or a
+    /// number that does not parse, is ignored (it cannot make a mount look
+    /// like a slave).
+    pub fn from_tags<'a>(tags: impl IntoIterator<Item = &'a str>) -> Self {
+        let mut p = Self::default();
+        for t in tags {
+            let num = |prefix: &str| t.strip_prefix(prefix).and_then(|n| n.parse().ok());
+            if t == "unbindable" {
+                p.unbindable = true;
+            } else if let Some(n) = num("shared:") {
+                p.shared = Some(n);
+            } else if let Some(n) = num("master:") {
+                p.master = Some(n);
+            } else if let Some(n) = num("propagate_from:") {
+                p.propagate_from = Some(n);
+            }
+        }
+        p
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MountHoldersResult {
+    pub holders: Vec<MountHolder>,
+    /// Whether namespaces could be matched to containers at all.
+    pub containers_known: bool,
+    /// The `/proc` walk stopped at its bound (`holders::MAX_PIDS`, 2^20
+    /// pids): `holders` is incomplete, and a caller deciding whether the
+    /// dataset is free must refuse rather than proceed. Always present.
+    pub truncated: bool,
+}
+
+impl Op for ProcMountHolders {
+    const METHOD: Method = Method::ProcMountHolders;
+    type Params = DatasetParams;
+    type Result = MountHoldersResult;
+}
+
+// ---------------------------------------------------------------------------
+// nfsd.* (§11.8)
+// ---------------------------------------------------------------------------
+
+/// `nfsd.clients`.
+pub struct NfsdClients;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NfsState {
+    /// The superblock's device, decimal `major:minor`; absent when the row
+    /// names none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dev: Option<String>,
+    /// `open`, `lock`, `deleg`, `layout`, ….
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NfsClient {
+    /// The client's directory under `/proc/fs/nfsd/clients`.
+    pub id: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clientid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<String>,
+    pub states: Vec<NfsState>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NfsdClientsResult {
+    /// `false` when `/proc/fs/nfsd/clients` does not exist.
+    pub available: bool,
+    pub clients: Vec<NfsClient>,
+}
+
+impl Op for NfsdClients {
+    const METHOD: Method = Method::NfsdClients;
+    type Params = super::ops::NoParams;
+    type Result = NfsdClientsResult;
+}
+
+/// `nfsd.unlock_filesystem`.
+pub struct NfsdUnlockFilesystem;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnlockResult {
+    pub unlocked: Vec<String>,
+}
+
+impl Op for NfsdUnlockFilesystem {
+    const METHOD: Method = Method::NfsdUnlockFilesystem;
+    type Params = DatasetParams;
+    type Result = UnlockResult;
+}
+
+/// `nfsd.expire_client`.
+pub struct NfsdExpireClient;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExpireClientParams {
+    pub client_id: u64,
+    /// The root of the hierarchy the client must hold state in; the session
+    /// must hold EX on it.
+    pub dataset: Dataset,
+}
+
+impl Op for NfsdExpireClient {
+    const METHOD: Method = Method::NfsdExpireClient;
+    type Params = ExpireClientParams;
+    type Result = Empty;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dataset_must_be_canonical() {
+        assert!(Dataset::parse("tank/a b").is_ok());
+        for bad in [
+            "tank//a", "tank/a/", "./tank", "tank/./a", "", "/tank", "tank/-f",
+        ] {
+            assert!(Dataset::parse(bad).is_err(), "{bad:?}");
+        }
+        let d: Dataset = serde_json::from_value(serde_json::json!("tank/a")).unwrap();
+        assert_eq!(serde_json::to_value(&d).unwrap(), "tank/a");
+    }
+
+    #[test]
+    fn snapshot_names_refuse_list_range_and_bookmark_syntax() {
+        let s = SnapshotName::parse("tank/a b@pre-x-20260101T000000").unwrap();
+        assert_eq!(s.dataset().to_string(), "tank/a b");
+        assert_eq!(s.snap(), "pre-x-20260101T000000");
+        assert!(s.is_pre());
+        for bad in [
+            "tank/a",
+            "tank/a@",
+            "tank/a@b@c",
+            "tank/a@x%y",
+            "tank/a@x,y",
+            "tank/a@x#y",
+            "tank/a#bm",
+            "tank/a@x/y",
+            "tank/a@-r",
+            "tank//a@x",
+            "tank/a@.",
+            "tank/a@x\ty",
+        ] {
+            assert!(SnapshotName::parse(bad).is_err(), "{bad:?}");
+        }
+        assert!(SnapshotName::parse(&format!("tank@{}", "a".repeat(251))).is_err());
+        assert!(!SnapshotName::parse("tank@manual").unwrap().is_pre());
+    }
+
+    #[test]
+    fn hold_tags_and_user_props() {
+        assert!(HoldTag::parse("hlctrl keep").is_ok());
+        for bad in ["", "-x", "a\tb", "a\nb"] {
+            assert!(HoldTag::parse(bad).is_err(), "{bad:?}");
+        }
+        assert!(UserProp::parse("dredge:ttl").is_ok());
+        assert!(UserProp::parse("com.example:a-b_c.d").is_ok());
+        for bad in [
+            "dredge",
+            ":ttl",
+            "dredge:",
+            "Dredge:ttl",
+            "-a:b",
+            "a:b c",
+            "a:b/c",
+        ] {
+            assert!(UserProp::parse(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn prop_names_are_allow_listed() {
+        assert_eq!(
+            PropName::parse("used").unwrap(),
+            PropName::Native(ReadProp::Used)
+        );
+        assert!(matches!(
+            PropName::parse("dredge:ttl").unwrap(),
+            PropName::User(_)
+        ));
+        for bad in ["keylocation", "all", "used,mountpoint", "USED", ""] {
+            assert!(PropName::parse(bad).is_err(), "{bad:?}");
+        }
+        for bad in [
+            "mountpoint",
+            "sharenfs",
+            "canmount",
+            "readonly",
+            "encryption",
+        ] {
+            assert!(SetProp::parse(bad).is_err(), "{bad:?}");
+        }
+        for p in SetNative::ALL {
+            // Every settable native prop is readable (set reports before/after).
+            let _ = SetProp::Native(*p).read_name();
+            assert!(!SetProp::Native(*p).is_reserved());
+        }
+    }
+
+    #[test]
+    fn the_dredge_namespace_is_reserved() {
+        for p in ["dredge:ttl", "dredge:anything"] {
+            assert!(SetProp::parse(p).unwrap().is_reserved(), "{p}");
+        }
+        for p in ["com.sun:auto-snapshot", "dredgex:ttl", "x.dredge:ttl"] {
+            assert!(!SetProp::parse(p).unwrap().is_reserved(), "{p}");
+        }
+    }
+
+    #[test]
+    fn values_are_validated_per_prop() {
+        let ok = |p: &str, v: &str| SetProp::parse(p).unwrap().check_value(v).is_ok();
+        assert!(ok("compression", "zstd-3"));
+        assert!(ok("compression", "zstd-fast-500"));
+        assert!(ok("compression", "gzip-9"));
+        assert!(!ok("compression", "gzip-10"));
+        assert!(!ok("compression", "zstd-fast-55"));
+        assert!(!ok("compression", "lz4,atime=off"));
+        assert!(ok("recordsize", "131072"));
+        assert!(!ok("recordsize", "128K"));
+        assert!(!ok("recordsize", "1000"));
+        assert!(!ok("recordsize", "256"));
+        assert!(ok("quota", "none"));
+        assert!(ok("quota", "1073741824"));
+        assert!(!ok("quota", "0"));
+        assert!(!ok("quota", "-1"));
+        assert!(!ok("quota", "auto"));
+        assert!(ok("refreservation", "auto"));
+        assert!(ok("atime", "off"));
+        assert!(!ok("atime", "OFF"));
+        assert!(ok("xattr", "sa"));
+        assert!(ok("acltype", "posix"));
+        assert!(ok("dredge:ttl", "7d"));
+        assert!(!ok("dredge:ttl", "a\nb"));
+        assert!(!ok("dredge:ttl", "-x"));
+    }
+
+    #[test]
+    fn mountpoints_are_absolute_normalized_and_plain() {
+        assert!(MountpointPath::parse("/fast/docker/data/x y").is_ok());
+        for bad in [
+            "", "/", "rel", "/a//b", "/a/", "/a/../b", "/a,b", "/a=b", "/a\nb",
+        ] {
+            assert!(MountpointPath::parse(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn list_depth_and_view_wire_shapes() {
+        let p: ZfsListParams = serde_json::from_value(serde_json::json!({
+            "root": "tank", "depth": {"exact": 1}, "view": "names"
+        }))
+        .unwrap();
+        assert_eq!(p.depth, ListDepth::Exact(ZfsDepthN::parse(1).unwrap()));
+        let p: ZfsListParams = serde_json::from_value(serde_json::json!({
+            "root": "tank", "depth": "recursive", "view": "report"
+        }))
+        .unwrap();
+        assert_eq!(p.depth, ListDepth::Recursive);
+        assert!(
+            serde_json::from_value::<ZfsListParams>(serde_json::json!({
+                "root": "tank", "depth": {"exact": 17}, "view": "names"
+            }))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn create_props_decode_as_a_map_of_settable_props() {
+        let p: ZfsCreateParams = serde_json::from_value(serde_json::json!({
+            "dataset": "tank/a", "props": {"compression": "lz4", "dredge:ttl": "7d"}
+        }))
+        .unwrap();
+        assert_eq!(p.props.len(), 2);
+        assert!(
+            serde_json::from_value::<ZfsCreateParams>(serde_json::json!({
+                "dataset": "tank/a", "props": {"mountpoint": "/x"}
+            }))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn destroy_result_shapes() {
+        assert_eq!(
+            serde_json::to_value(ZfsDestroyResult::default()).unwrap(),
+            serde_json::json!({})
+        );
+    }
+}

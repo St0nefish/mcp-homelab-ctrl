@@ -25,8 +25,8 @@
 //!
 //! # Node-identity alignment
 //!
-//! See `compose_ops.rs`'s module docs for the general `docker_root` /
-//! `config_files` label story. The second test here deliberately breaks that
+//! See `compose_ops.rs`'s module docs for the general `config_files` label
+//! story. The second test here deliberately breaks that
 //! story: its containers carry NO compose labels and its inventory carries NO
 //! `docker_root`, so `compose_path` resolves to `""` — that is the exact
 //! condition the test exists to exercise.

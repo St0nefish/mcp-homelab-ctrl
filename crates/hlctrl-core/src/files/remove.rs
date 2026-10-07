@@ -1,0 +1,495 @@
+//! Removing and renaming what lies under a service's directory: the helper's
+//! `file.remove`, `dir.remove` and `file.rename`.
+//!
+//! Each runs the edit sequence of §11.11 item 3 of
+//! `docs/decisions/node-privileged-helper.md`, the one [`write_file`] runs
+//! for a write: a session holding the project lock, the pre-write snapshot
+//! (fail-closed, [`capture_pre_write`]), then the op, inside that session.
+//! The helper refuses what it must: a directory that is not empty, a root, a
+//! project directory holding a compose file, a mountpoint, a file with more
+//! than one link, a rename onto an existing name. Those refusals reach the
+//! caller as the helper's own typed errors. This layer refuses one more: a
+//! rename onto a name a write would validate
+//! ([`refuse_validated_destination`]).
+//!
+//! [`write_file`]: crate::files::apply::write_file
+
+use hlctrl_priv::proto::fs_ops::{
+    DirRemove, DirRemoveParams, FileRemove, FileRemoveParams, FileRename, FileRenameParams,
+};
+use hlctrl_priv::proto::ops::Holder;
+use hlctrl_priv::proto::stream::Sha256Hex;
+use hlctrl_priv::proto::types::{Mutated, RemoveExpect, Stat};
+use serde::Serialize;
+
+use crate::error::{ErrorData, HlError, Result};
+use crate::files::apply::WRITE_LOCK_WAIT_MS;
+use crate::files::model::{self, EntryKind};
+use crate::files::snapshot::capture_pre_write;
+use crate::files::target::ResolvedFile;
+use crate::files::validate::{ContentKind, kind_for};
+use crate::inventory::NodeEntry;
+use crate::ssh::SshRunner;
+
+/// What a remove or rename found, or left, at a path.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Observed {
+    pub kind: EntryKind,
+    pub size: u64,
+    pub owner: String,
+    pub group: String,
+    /// Four octal digits, special bits included.
+    pub mode: String,
+}
+
+impl From<&Stat> for Observed {
+    fn from(st: &Stat) -> Self {
+        Self {
+            kind: st.kind.into(),
+            size: st.size,
+            owner: model::stat_owner(st),
+            group: model::stat_group(st),
+            mode: model::mode_string(st.mode),
+        }
+    }
+}
+
+/// A remove or rename that completed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Change {
+    /// The pre-write snapshot ids, or `None` when there was nothing to
+    /// snapshot ([`capture_pre_write`]).
+    pub snapshot: Option<Vec<String>>,
+    /// The source as it was (for a rename, the file that was moved).
+    pub before: Option<Observed>,
+    /// The destination as it is; `None` for a remove.
+    pub after: Option<Observed>,
+    /// What the change left that the caller must know about.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<ChangeWarning>,
+}
+
+impl Change {
+    fn new(snapshot: Option<Vec<String>>, m: &Mutated) -> Self {
+        Self {
+            snapshot,
+            before: m.before.as_ref().map(Observed::from),
+            after: m.after.as_ref().map(Observed::from),
+            warnings: Vec::new(),
+        }
+    }
+}
+
+/// Something a completed change left behind.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "warning", rename_all = "snake_case")]
+pub enum ChangeWarning {
+    /// A rename moved one of the project's compose files away: the project
+    /// has no `file` (relative to its directory) until one is put back, and
+    /// compose cannot render or deploy it.
+    ComposeFileRemoved { file: String },
+}
+
+/// What a file removal requires of the file's content.
+///
+/// # Errors
+///
+/// [`HlError::InvalidInput`] for a `read_sha256` that is not 64 lowercase hex
+/// characters.
+pub fn remove_expectation(read_sha256: Option<&str>) -> Result<RemoveExpect> {
+    match read_sha256 {
+        None => Ok(RemoveExpect::Any),
+        Some(h) => Sha256Hex::parse(h)
+            .map(RemoveExpect::Sha256)
+            .map_err(|rule| HlError::InvalidInput {
+                message: format!("invalid read_sha256 {h:?}: {rule}"),
+            }),
+    }
+}
+
+fn require_exists(resolved: &ResolvedFile) -> Result<()> {
+    if resolved.exists {
+        Ok(())
+    } else {
+        Err(HlError::NotFound {
+            data: Default::default(),
+            message: format!("{} does not exist", resolved.path),
+        })
+    }
+}
+
+/// Remove the regular file `resolved` names, if it still has the content
+/// `expect` requires.
+///
+/// # Errors
+///
+/// [`HlError::NotFound`] for a path that does not exist; [`HlError::Locked`]
+/// when the project lock is not acquired within [`WRITE_LOCK_WAIT_MS`]; a
+/// failed snapshot; [`HlError::StaleRead`] for content that is not what
+/// `expect` names; as the helper's `file.remove`. Nothing is removed after
+/// any of them.
+pub async fn remove_file(
+    runner: &dyn SshRunner,
+    entry: &NodeEntry,
+    resolved: &ResolvedFile,
+    expect: RemoveExpect,
+    holder: Holder,
+) -> Result<Change> {
+    require_exists(resolved)?;
+    let mut session = runner
+        .priv_client(&resolved.host, &resolved.user)
+        .session(vec![resolved.project_lock()?], WRITE_LOCK_WAIT_MS, holder)
+        .await?;
+    let snapshot = capture_pre_write(&mut session, entry, resolved).await?;
+    let removed = session
+        .call::<FileRemove>(&FileRemoveParams {
+            path: resolved.path_ref.clone(),
+            expect,
+        })
+        .await?;
+    Ok(Change::new(snapshot, &removed))
+}
+
+/// Remove the empty directory `resolved` names.
+///
+/// # Errors
+///
+/// As [`remove_file`], with the helper's `dir.remove` refusals: a directory
+/// that is not empty is `conflict` (`not_empty`).
+pub async fn remove_dir(
+    runner: &dyn SshRunner,
+    entry: &NodeEntry,
+    resolved: &ResolvedFile,
+    holder: Holder,
+) -> Result<Change> {
+    require_exists(resolved)?;
+    let mut session = runner
+        .priv_client(&resolved.host, &resolved.user)
+        .session(vec![resolved.project_lock()?], WRITE_LOCK_WAIT_MS, holder)
+        .await?;
+    let snapshot = capture_pre_write(&mut session, entry, resolved).await?;
+    let removed = session
+        .call::<DirRemove>(&DirRemoveParams {
+            path: resolved.path_ref.clone(),
+        })
+        .await?;
+    Ok(Change::new(snapshot, &removed))
+}
+
+/// Refuse a rename onto a name a write validates (§11.11): one of the
+/// project's compose files, any name Docker Compose loads by itself
+/// (`compose.yaml`, `docker-compose.yml`, ...), or an env file (`.env`,
+/// `.env.*`, `*.env`). Content that arrives by rename would skip the checks
+/// a write of the same content faces — the format check, and for a compose
+/// file `compose.config` with the bind pre-check — so the rename is refused
+/// rather than validated after the fact; the content can be written there
+/// with a file write instead.
+///
+/// # Errors
+///
+/// [`HlError::Denied`] with `rule: validated_name` and `target`.
+pub fn refuse_validated_destination(to: &ResolvedFile) -> Result<()> {
+    let validated = to.compose_file().is_some()
+        || matches!(kind_for(&to.path), ContentKind::Compose | ContentKind::Env);
+    if !validated {
+        return Ok(());
+    }
+    let mut data = ErrorData::new();
+    data.insert("rule".into(), "validated_name".into());
+    data.insert("target".into(), to.path.clone().into());
+    Err(HlError::Denied {
+        message: format!(
+            "{} is a compose or env file name, which a write validates and a rename cannot; \
+             write the content there instead",
+            to.path
+        ),
+        data,
+    })
+}
+
+/// Rename the regular file `from` to the not-yet-existing `to`, within the
+/// project directory both were resolved against.
+///
+/// A destination with a validated name is refused
+/// ([`refuse_validated_destination`]). Moving one of the project's compose
+/// files away is allowed, and reported as
+/// [`ChangeWarning::ComposeFileRemoved`].
+///
+/// # Errors
+///
+/// As [`remove_file`]; [`refuse_validated_destination`]'s refusal; the
+/// helper refuses a destination that exists (`conflict`, `exists`) and a
+/// move to another filesystem (`cross_device`).
+pub async fn rename_file(
+    runner: &dyn SshRunner,
+    entry: &NodeEntry,
+    from: &ResolvedFile,
+    to: &ResolvedFile,
+    holder: Holder,
+) -> Result<Change> {
+    require_exists(from)?;
+    if from.project != to.project || from.node != to.node {
+        return Err(HlError::InvalidInput {
+            message: format!(
+                "{} and {} are not in the same project directory",
+                from.path, to.path
+            ),
+        });
+    }
+    refuse_validated_destination(to)?;
+    let removed_compose = from.compose_file();
+    let mut session = runner
+        .priv_client(&from.host, &from.user)
+        .session(vec![from.project_lock()?], WRITE_LOCK_WAIT_MS, holder)
+        .await?;
+    let snapshot = capture_pre_write(&mut session, entry, from).await?;
+    let moved = session
+        .call::<FileRename>(&FileRenameParams {
+            from: from.path_ref.clone(),
+            to: to.path_ref.clone(),
+        })
+        .await?;
+    let mut change = Change::new(snapshot, &moved);
+    if let Some(file) = removed_compose {
+        change.warnings.push(ChangeWarning::ComposeFileRemoved {
+            file: file.to_string(),
+        });
+    }
+    Ok(change)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::HlError;
+    use crate::files::apply::{HolderTool, write_holder};
+    use crate::files::target::FileSelector;
+    use crate::files::testing::{CANNED_ROOT, canned_helper, inventory, resolve_canned};
+    use crate::fs::guard::Operation;
+    use crate::priv_client::testing::FakeHelper;
+    use hlctrl_priv::proto::fs_ops::{DirRemove, FileRemove, FileRename};
+    use hlctrl_priv::proto::types::Kind;
+    use hlctrl_priv::proto::{ErrorKind, HelperError, Method};
+
+    fn stat(kind: Kind, size: u64) -> Stat {
+        Stat {
+            kind,
+            size,
+            mtime_ns: 0,
+            uid: 1000,
+            gid: 1000,
+            owner: Some("app".into()),
+            group: None,
+            mode: 0o100640,
+            nlink: 1,
+            dev: 1,
+            ino: 2,
+        }
+    }
+
+    fn holder() -> Holder {
+        write_holder(HolderTool::Mcp, "file.remove", Some("test"))
+    }
+
+    fn entry() -> NodeEntry {
+        inventory(CANNED_ROOT, None).get("charlie").unwrap().clone()
+    }
+
+    async fn at(h: &FakeHelper, rel: &str) -> ResolvedFile {
+        resolve_canned(h, &FileSelector::Relative(rel.into()), Operation::Mutate)
+            .await
+            .unwrap()
+    }
+
+    #[test]
+    fn expectation_is_any_without_a_token_and_a_digest_with_one() {
+        assert_eq!(remove_expectation(None).unwrap(), RemoveExpect::Any);
+        let h = "a".repeat(64);
+        assert_eq!(
+            remove_expectation(Some(&h)).unwrap(),
+            RemoveExpect::Sha256(Sha256Hex::parse(&h).unwrap())
+        );
+        for bad in ["", "abc", &"A".repeat(64), &"g".repeat(64)] {
+            let e = remove_expectation(Some(bad)).unwrap_err();
+            assert!(matches!(e, HlError::InvalidInput { .. }), "{bad:?}: {e:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn remove_file_holds_the_project_lock_and_reports_the_stat() {
+        let h = canned_helper();
+        h.on::<FileRemove, _>(|p| {
+            assert_eq!(p.path.rel.as_str(), "myapp/conf/a.yml");
+            assert_eq!(p.expect, RemoveExpect::Any);
+            Ok(Mutated {
+                before: Some(stat(Kind::File, 7)),
+                after: None,
+            })
+        });
+        let r = at(&h, "conf/a.yml").await;
+        let c = remove_file(&h, &entry(), &r, RemoveExpect::Any, holder())
+            .await
+            .unwrap();
+        assert_eq!(c.snapshot, None, "the node has no snapshot backend");
+        let before = c.before.unwrap();
+        assert_eq!(before.size, 7);
+        assert_eq!(before.owner, "app");
+        assert_eq!(before.mode, "0640");
+        assert!(c.after.is_none());
+        let sessions = h.sessions();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].params.keys[0].name, "myapp");
+        assert_eq!(sessions[0].params.holder.op, "file.remove");
+        assert!(h.methods().contains(&Method::FileRemove));
+    }
+
+    #[tokio::test]
+    async fn remove_file_passes_the_helpers_typed_refusals_through() {
+        for (kind, check) in [
+            (ErrorKind::Denied, "denied"),
+            (ErrorKind::NotFound, "not_found"),
+            (ErrorKind::StaleRead, "stale_read"),
+        ] {
+            let h = canned_helper();
+            h.on::<FileRemove, _>(move |_| Err(HelperError::new(kind, "refused")));
+            let r = at(&h, "conf/a.yml").await;
+            let e = remove_file(&h, &entry(), &r, RemoveExpect::Any, holder())
+                .await
+                .unwrap_err();
+            let tag = match (&e, check) {
+                (HlError::Denied { .. }, "denied") => "denied",
+                (HlError::NotFound { .. }, "not_found") => "not_found",
+                (HlError::StaleRead { .. }, "stale_read") => "stale_read",
+                _ => panic!("{check}: got {e:?}"),
+            };
+            assert_eq!(tag, check);
+        }
+    }
+
+    #[tokio::test]
+    async fn remove_file_locked_is_locked_and_removes_nothing() {
+        let h = canned_helper();
+        h.fail_sessions(HelperError::new(ErrorKind::Locked, "project is locked"));
+        h.on::<FileRemove, _>(|_| panic!("file.remove ran without the lock"));
+        let r = at(&h, "conf/a.yml").await;
+        let e = remove_file(&h, &entry(), &r, RemoveExpect::Any, holder())
+            .await
+            .unwrap_err();
+        assert!(matches!(e, HlError::Locked { .. }), "{e:?}");
+        assert!(h.calls_of(Method::FileRemove).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_path_that_does_not_exist_is_not_found_before_any_session() {
+        let h = canned_helper();
+        h.on::<hlctrl_priv::proto::fs_ops::PathResolve, _>(|p| {
+            Ok(hlctrl_priv::proto::fs_ops::PathResolveResult {
+                exists: false,
+                kind: None,
+                abs_path: format!("{CANNED_ROOT}/{}", p.path.rel),
+            })
+        });
+        let r = at(&h, "conf/missing.yml").await;
+        let e = remove_file(&h, &entry(), &r, RemoveExpect::Any, holder())
+            .await
+            .unwrap_err();
+        assert!(matches!(e, HlError::NotFound { .. }), "{e:?}");
+        assert!(h.sessions().is_empty());
+    }
+
+    #[tokio::test]
+    async fn remove_dir_surfaces_a_conflict_whole() {
+        let h = canned_helper();
+        h.on::<DirRemove, _>(|_| {
+            Err(
+                HelperError::new(ErrorKind::Conflict, "directory is not empty")
+                    .with("reason", "not_empty"),
+            )
+        });
+        let r = at(&h, "conf").await;
+        let e = remove_dir(&h, &entry(), &r, holder()).await.unwrap_err();
+        match e {
+            HlError::Helper { error, .. } => {
+                assert_eq!(error.kind, ErrorKind::Conflict);
+                assert_eq!(error.data_str("reason"), Some("not_empty"));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn rename_sends_both_paths_in_one_session() {
+        let h = canned_helper();
+        h.on::<FileRename, _>(|p| {
+            assert_eq!(p.from.rel.as_str(), "myapp/conf/a.yml");
+            assert_eq!(p.to.rel.as_str(), "myapp/conf/b.yml");
+            Ok(Mutated {
+                before: Some(stat(Kind::File, 3)),
+                after: Some(stat(Kind::File, 3)),
+            })
+        });
+        let (from, to) = (at(&h, "conf/a.yml").await, at(&h, "conf/b.yml").await);
+        let c = rename_file(&h, &entry(), &from, &to, holder())
+            .await
+            .unwrap();
+        assert!(c.before.is_some() && c.after.is_some());
+        assert!(c.warnings.is_empty());
+        assert_eq!(h.sessions().len(), 1);
+    }
+
+    /// Content renamed onto a compose or env file name would skip the
+    /// validation a write faces: refused before any session.
+    #[tokio::test]
+    async fn rename_onto_a_validated_name_is_refused_before_any_session() {
+        let h = canned_helper();
+        h.on::<FileRename, _>(|_| panic!("renamed onto a validated name"));
+        let from = at(&h, "conf/a.yml").await;
+        for dest in [
+            "compose.yaml",
+            "docker-compose.yml",
+            "sub/compose.yml",
+            ".env",
+            "conf/.env.local",
+            "conf/prod.env",
+        ] {
+            let to = at(&h, dest).await;
+            match rename_file(&h, &entry(), &from, &to, holder()).await {
+                Err(HlError::Denied { data, .. }) => {
+                    assert_eq!(data["rule"], "validated_name", "{dest}");
+                    assert_eq!(data["target"], to.path.as_str(), "{dest}");
+                }
+                other => panic!("{dest}: {other:?}"),
+            }
+        }
+        assert!(h.sessions().is_empty());
+    }
+
+    /// Moving the project's compose file away is allowed, and said.
+    #[tokio::test]
+    async fn rename_of_the_compose_file_away_is_reported() {
+        let h = canned_helper();
+        h.on::<FileRename, _>(|_| {
+            Ok(Mutated {
+                before: Some(stat(Kind::File, 3)),
+                after: Some(stat(Kind::File, 3)),
+            })
+        });
+        let (from, to) = (
+            at(&h, "compose.yaml").await,
+            at(&h, "compose.yaml.bak").await,
+        );
+        let c = rename_file(&h, &entry(), &from, &to, holder())
+            .await
+            .unwrap();
+        assert_eq!(
+            c.warnings,
+            [ChangeWarning::ComposeFileRemoved {
+                file: "compose.yaml".into()
+            }]
+        );
+        assert_eq!(
+            serde_json::to_value(&c.warnings).unwrap(),
+            serde_json::json!([{"warning": "compose_file_removed", "file": "compose.yaml"}])
+        );
+    }
+}

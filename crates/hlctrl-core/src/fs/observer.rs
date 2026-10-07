@@ -1,23 +1,17 @@
 //! Event-sink seam for the filesystem backends.
 //!
-//! The relocated ZFS and btrfs backends narrate what they are doing —
-//! "Creating dataset...", "Rolling back to snapshot ...", "Failed to destroy
-//! ...". In `hlctrl-deploy` that narration went straight to
-//! `output::log_{info,step,warn}`, and `log_info`/`log_step` print
-//! **unconditionally to stdout**. Now that the backends live in
-//! `hlctrl-core`, `hlctrl-cli` and `hlctrl-mcp` can reach them too, and both
-//! write machine-readable results to stdout — a stray `println!` from a
-//! library corrupts `hlctrl -o json`.
+//! The ZFS backend narrates what it is doing during a dataset destroy.
+//! `hlctrl-cli` and `hlctrl-mcp` both write machine-readable results to
+//! stdout, so a stray `println!` from a library would corrupt `hlctrl -o json`.
 //!
-//! So the backends no longer name a printer. They emit through
-//! [`FsObserver`], which the caller supplies:
+//! So the backends name no printer. They emit through [`FsObserver`], which
+//! the caller supplies:
 //!
-//! - `hlctrl-deploy` installs an adapter that forwards to `output::log_*`, so
-//!   its human-facing CLI narration is byte-for-byte what it always was (see
-//!   `crates/hlctrl-deploy/src/storage/mod.rs`).
-//! - Everyone else attaches nothing. With no observer the messages go to
-//!   `tracing`, which routes to whatever subscriber the binary installed —
-//!   stderr, a file, or nowhere at all. Never stdout.
+//! - The CLI attaches an observer that writes to stderr and the MCP server one
+//!   that logs, so each decides where narration goes.
+//! - With no observer the messages go to `tracing`, which routes to whatever
+//!   subscriber the binary installed — stderr, a file, or nowhere at all.
+//!   Never stdout.
 //!
 //! See `docs/operation-safety-architecture.md`.
 
@@ -57,14 +51,6 @@ pub(crate) fn emit_step(observer: Option<&Arc<dyn FsObserver>>, message: &str) {
     match observer {
         Some(observer) => observer.step(message),
         None => tracing::info!(target: "hlctrl::fs", "{message}"),
-    }
-}
-
-/// Emit an [`FsObserver::warn`] message, falling back to `tracing`.
-pub(crate) fn emit_warn(observer: Option<&Arc<dyn FsObserver>>, message: &str) {
-    match observer {
-        Some(observer) => observer.warn(message),
-        None => tracing::warn!(target: "hlctrl::fs", "{message}"),
     }
 }
 
@@ -112,14 +98,12 @@ mod tests {
 
         emit_info(Some(&observer), "detail");
         emit_step(Some(&observer), "phase");
-        emit_warn(Some(&observer), "problem");
 
         assert_eq!(
             recorder.events(),
             vec![
                 ("info", "detail".to_string()),
                 ("step", "phase".to_string()),
-                ("warn", "problem".to_string()),
             ]
         );
     }
@@ -132,6 +116,5 @@ mod tests {
     fn emit_without_observer_does_not_panic() {
         emit_info(None, "detail");
         emit_step(None, "phase");
-        emit_warn(None, "problem");
     }
 }

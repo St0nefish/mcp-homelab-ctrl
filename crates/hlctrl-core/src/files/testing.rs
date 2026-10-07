@@ -1,0 +1,127 @@
+//! Fixtures shared by the file modules' tests: a node helper over a tempdir
+//! ([`fixture`]) or answering canned ([`canned_helper`]), and the inventory,
+//! discovery match and resolution that go with them.
+
+#![allow(clippy::unwrap_used)]
+
+use hlctrl_priv::policy::schema::FsSection;
+use hlctrl_priv::proto::HelperError;
+use hlctrl_priv::proto::docker_ops::{ComposeLocate, LocateResult, ProjectSource};
+use hlctrl_priv::proto::fs_ops::{PathResolve, PathResolveResult};
+use hlctrl_priv::proto::types::{Kind, PathRef, RelPath, RootName};
+
+use crate::config::Config;
+use crate::error::Result;
+use crate::files::target::{FileSelector, ResolvedFile, resolve_matched};
+use crate::fs::guard::Operation;
+use crate::inventory::Inventory;
+use crate::priv_client::testing::{FakeHelper, RuntimeFixture, policy};
+use crate::types::ServiceMatch;
+
+/// The projects root's directory inside a [`fixture`]'s tempdir.
+pub const APPS: &str = "apps";
+
+/// The `docker_root` a [`canned_helper`] serves.
+pub const CANNED_ROOT: &str = "/fast/docker/data";
+
+/// A helper runtime over `<tmp>/apps`, a `projects = true` root holding the
+/// project `myapp` (`compose.yaml`, `conf/`), with every path under it
+/// allowed. `layout` runs after that, with the tempdir's path.
+pub fn fixture(layout: impl FnOnce(&std::path::Path)) -> Option<RuntimeFixture> {
+    RuntimeFixture::new(
+        |t| {
+            let app = t.join(APPS).join("myapp");
+            std::fs::create_dir_all(app.join("conf")).unwrap();
+            std::fs::write(app.join("compose.yaml"), "services: {}\n").unwrap();
+            layout(t);
+        },
+        "[roots.apps]\npath = \"{root}/apps\"\nprojects = true\n\n\
+         [fs]\nallow_paths = [\"{root}/apps/**\"]\n",
+    )
+}
+
+/// One enabled node, `charlie`, with `docker_root` and an optional
+/// `filesystem`.
+pub fn inventory(docker_root: &str, filesystem: Option<&str>) -> Inventory {
+    let fs = filesystem
+        .map(|f| format!("        filesystem: {f}\n"))
+        .unwrap_or_default();
+    Inventory::from_str(&format!(
+        "nodes:\n    charlie:\n        ssh_host: charlie\n        ssh_user: admin\n        \
+         docker_root: {docker_root}\n        zfs: false\n        enabled: true\n{fs}"
+    ))
+    .unwrap()
+}
+
+/// The container `which` finds for service `myapp`.
+pub fn matched() -> ServiceMatch {
+    ServiceMatch {
+        project: "myapp".into(),
+        service: "myapp".into(),
+        node: "charlie".into(),
+        container: "myapp".into(),
+        state: "running".into(),
+        status: "Up".into(),
+        image: "myimage".into(),
+        compose_path: String::new(),
+        ports: vec![],
+    }
+}
+
+pub fn cfg() -> Config {
+    Config::with_data_root("/nonexistent")
+}
+
+/// Resolve `selector` of `myapp` against a [`fixture`].
+pub async fn resolve(
+    h: &FakeHelper,
+    fx: &RuntimeFixture,
+    selector: &FileSelector,
+    op: Operation,
+) -> Result<ResolvedFile> {
+    let root = format!("{}/{APPS}", fx.path().display());
+    let inv = inventory(&root, None);
+    resolve_matched(h, &inv, &cfg(), matched(), selector, op, false).await
+}
+
+/// A helper with one `projects = true` root at [`CANNED_ROOT`], every path
+/// under it allowed, `myapp` located at `<root>/myapp` with `compose.yaml`,
+/// and every `path.resolve` answered "an existing file".
+pub fn canned_helper() -> FakeHelper {
+    let h = FakeHelper::new();
+    h.with_policy(policy(
+        &[("apps", CANNED_ROOT, true)],
+        FsSection {
+            allow_paths: vec![format!("{CANNED_ROOT}/**")],
+            ..Default::default()
+        },
+    ));
+    h.on::<ComposeLocate, _>(|_| {
+        Ok(LocateResult {
+            dir: PathRef {
+                root: RootName::parse("apps").unwrap(),
+                rel: RelPath::parse("myapp").unwrap(),
+            },
+            files: vec![RelPath::parse("compose.yaml").unwrap()],
+            from: ProjectSource::Probe,
+        })
+    });
+    h.on::<PathResolve, _>(|p| {
+        Ok::<_, HelperError>(PathResolveResult {
+            exists: true,
+            kind: Some(Kind::File),
+            abs_path: format!("{CANNED_ROOT}/{}", p.path.rel),
+        })
+    });
+    h
+}
+
+/// Resolve `selector` of `myapp` against a [`canned_helper`].
+pub async fn resolve_canned(
+    h: &FakeHelper,
+    selector: &FileSelector,
+    op: Operation,
+) -> Result<ResolvedFile> {
+    let inv = inventory(CANNED_ROOT, None);
+    resolve_matched(h, &inv, &cfg(), matched(), selector, op, false).await
+}

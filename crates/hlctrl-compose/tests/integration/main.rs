@@ -7,10 +7,13 @@
 //! cargo test -p hlctrl-compose --test integration -- --ignored --test-threads=1
 //! ```
 //!
+//! The engine itself connects to the node helper as `VM_HELPER_USER` (default
+//! `hlctrl`); projects live in the helper policy's `itest` root.
+//!
 //! Required environment variables:
 //! - `VM_GUEST_ADDR`    — IP or hostname of the QEMU guest
 //! - `VM_GUEST_PORT`    — SSH port on the guest
-//! - `VM_GUEST_USER`    — SSH login user (default: `deployer`)
+//! - `VM_GUEST_USER`    — SSH login user for guest setup (default: `deployer`)
 //! - `VM_GUEST_SSH_KEY` — path to the private key for VM access
 //!
 //! Every test is additionally `#[serial]` (single global group): they all share

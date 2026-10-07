@@ -7,14 +7,16 @@
 //! by reading the running container's `com.docker.compose.project.config_files`
 //! Docker label.  This label is always set by `docker compose up` to the
 //! absolute path of the compose file on the VM (e.g.
-//! `/tmp/test-deploy/mcp-testapp/docker-compose.yml`).
+//! `/srv/hlctrl-compose-itest/mcp-testapp/docker-compose.yml`).
 //!
 //! Therefore:
 //! - The inventory `docker_root` field is only used as a FALLBACK when the
-//!   label is absent (non-compose containers).  For hlctrl-deploy-managed
-//!   services it is never consulted during the compose_path resolution.
+//!   label is absent (non-compose containers).
 //! - The inventory `ssh_host` MUST match the VM's address exactly as given to
 //!   `discovery::which`.
+//! - The server connects to the node as the helper account
+//!   ([`helper_user`], `hlctrl` by default), the inventory's `ssh_user` and
+//!   `HL_SSH_USER`; the login user is for guest setup only.
 //! - The global `SSH_PORT` env var on the MCP server sets the port for ALL
 //!   nodes; since the test VM uses a non-standard port, this env var must be
 //!   set to `VM_GUEST_PORT` when starting the server.
@@ -37,6 +39,7 @@ use reqwest::blocking::Client;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
+use super::helper::helper_user;
 use super::vm::VmNode;
 
 // ---------------------------------------------------------------------------
@@ -49,7 +52,7 @@ use super::vm::VmNode;
 /// - `ssh_host` = `vm.host` (the VM's IP/hostname as discovery::which will SSH to)
 /// - `docker_root` = `docker_root` (not used by compose_path resolution for
 ///   containers with config_files label, but set for documentation / fallback)
-/// - `ssh_user` = `vm.user`
+/// - `ssh_user` = the helper account
 /// - `enabled` = true
 /// - `zfs` = false (directory-backend test fixture)
 ///
@@ -69,7 +72,7 @@ pub fn write_inventory(data_root: &Path, vm: &VmNode, node_name: &str, docker_ro
 "#,
         node_name = node_name,
         ssh_host = vm.host,
-        ssh_user = vm.user,
+        ssh_user = helper_user(),
         docker_root = docker_root,
     );
 
@@ -102,7 +105,7 @@ pub fn write_inventory_no_docker_root(data_root: &Path, vm: &VmNode, node_name: 
 "#,
         node_name = node_name,
         ssh_host = vm.host,
-        ssh_user = vm.user,
+        ssh_user = helper_user(),
     );
 
     let path = inventory_dir.join("nodes.yaml");
@@ -145,7 +148,7 @@ impl McpServer {
     ///
     /// Environment:
     /// - `HL_DATA_REPO` → `data_root` (contains `inventory/nodes.yaml`)
-    /// - `HL_SSH_USER` → `vm.user`
+    /// - `HL_SSH_USER` → the helper account
     /// - `SSH_IDENTITY_FILE` → `vm.ssh_key_path`
     /// - `SSH_PORT` → `vm.port` (global port override — test VM uses non-22)
     /// - `MCP_BIND` → `127.0.0.1:<free_port>` (loopback-only; no token → auth disabled)
@@ -169,7 +172,7 @@ impl McpServer {
 
         let mut child = Command::new(&mcp_bin)
             .env("HL_DATA_REPO", data_root)
-            .env("HL_SSH_USER", &vm.user)
+            .env("HL_SSH_USER", helper_user())
             .env("SSH_IDENTITY_FILE", &vm.ssh_key_path)
             .env("SSH_PORT", vm.port.to_string())
             .env("MCP_BIND", &bind_addr)
@@ -396,8 +399,7 @@ fn sse_extract_json(body: &str) -> Value {
 /// Write inventory into `tmp` and start `hlctrl-mcp`.
 ///
 /// `node_name` is the name of the node in the inventory (e.g. `"vm-node"`).
-/// `docker_root` is set to the directory where hlctrl-deploy pushes projects
-/// (e.g. `/tmp/test-deploy` for the `dir-basic` fixture).
+/// `docker_root` is the projects root the tests seed (`TEST_DOCKER_ROOT`).
 ///
 /// Returns the started server and the temp dir (keep it alive for server lifetime).
 pub fn start_server_for_vm(
@@ -415,7 +417,7 @@ pub fn start_server_for_vm(
 /// See [`write_inventory_no_docker_root`] for why this needs its own
 /// inventory writer rather than an `Option<&str>` parameter on the existing
 /// one: every other test relies on `docker_root` being present (even if
-/// unused) for its fixture's `--host`/`--ssh-key` alignment story, so this is
+/// unused), so this is
 /// additive rather than a change to `start_server_for_vm`'s behaviour.
 pub fn start_server_for_vm_no_docker_root(
     tmp: &TempDir,

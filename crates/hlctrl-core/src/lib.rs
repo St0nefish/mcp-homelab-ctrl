@@ -6,11 +6,15 @@ pub mod config;
 pub mod git;
 pub mod inventory;
 pub mod line;
+pub mod node_policy;
 pub mod output;
-pub mod privileges;
+pub mod priv_client;
 pub mod remote_cmd;
 pub mod ssh;
 pub mod ssh_pool;
+pub mod stream_lines;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_nodes;
 
 // Wave 3 — feature modules
 pub mod changelog;
@@ -18,8 +22,8 @@ pub mod compose_read;
 pub mod discovery;
 pub mod files;
 pub mod fs;
-pub mod lock;
 pub mod logs;
+pub mod node_ops;
 pub mod resolver;
 
 pub use error::{HlError, Result, SshError};

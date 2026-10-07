@@ -1,0 +1,135 @@
+//! Shared pieces of the helper VM suite (`helper_happy`, `helper_adversarial`).
+//!
+//! Params are written as JSON and decoded into the op's own params type, so a
+//! test reads like the wire request it sends (§4.1) and still goes through the
+//! client's typed `call`.
+
+use hlctrl_core::HlError;
+use hlctrl_core::priv_client::proto::Op;
+use hlctrl_core::priv_client::proto::fs_ops::{
+    FileRead, FileReadResult, FileWrite, FileWriteResult,
+};
+use hlctrl_core::priv_client::proto::stream::StreamIn;
+use hlctrl_core::priv_client::{PrivClient, StreamBuffers};
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+
+/// Decode `v` into an op's params type. Panics on a shape the client itself
+/// would refuse: those cases go through a raw request instead.
+#[track_caller]
+pub fn params<P: DeserializeOwned>(v: Value) -> P {
+    serde_json::from_value(v.clone()).unwrap_or_else(|e| panic!("params do not decode ({e}): {v}"))
+}
+
+/// One call with no streams.
+pub async fn call<O: Op>(client: &PrivClient, v: Value) -> Result<O::Result, HlError> {
+    client.call::<O>(&params::<O::Params>(v)).await
+}
+
+/// One call with `input` as its stream 0 (declared in `v` by the caller) and
+/// its output streams collected.
+pub async fn call_with_input<O: Op>(
+    client: &PrivClient,
+    v: Value,
+    input: &[u8],
+) -> Result<O::Result, HlError> {
+    let mut src: &[u8] = input;
+    let mut sink = StreamBuffers::default();
+    client
+        .call_streaming::<O>(&params::<O::Params>(v), Some(&mut src), &mut sink)
+        .await
+}
+
+/// The stream-0 declaration of `content`, as JSON.
+pub fn content_decl(content: &[u8]) -> Value {
+    serde_json::to_value(StreamIn::for_bytes(content)).expect("StreamIn serializes")
+}
+
+/// The sha256 of `content`, lowercase hex.
+pub fn sha256_hex(content: &[u8]) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(content)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// `file.write` of `content` to `root:rel`, with `extra` params merged in
+/// (`expect` defaults to `{absent: true}`).
+pub async fn write_file(
+    client: &PrivClient,
+    root: &str,
+    rel: &str,
+    content: &[u8],
+    extra: Value,
+) -> Result<FileWriteResult, HlError> {
+    let mut v = json!({
+        "path": {"root": root, "rel": rel},
+        "expect": {"absent": true},
+        "content": content_decl(content),
+    });
+    if let (Value::Object(m), Value::Object(e)) = (&mut v, extra) {
+        m.extend(e);
+    }
+    call_with_input::<FileWrite>(client, v, content).await
+}
+
+/// `file.read` of `root:rel`: its content and result.
+pub async fn read_file(
+    client: &PrivClient,
+    root: &str,
+    rel: &str,
+) -> Result<(Vec<u8>, FileReadResult), HlError> {
+    let mut sink = StreamBuffers::default();
+    let r = client
+        .call_streaming::<FileRead>(
+            &params(json!({"path": {"root": root, "rel": rel}, "max_bytes": 1_048_576})),
+            None,
+            &mut sink,
+        )
+        .await?;
+    Ok((sink.out, r))
+}
+
+/// A JSON-RPC request line.
+pub fn request_line(id: u64, method: &str, params: Value) -> Vec<u8> {
+    let mut line = serde_json::to_vec(&json!({
+        "jsonrpc": "2.0", "id": id, "method": method, "params": params
+    }))
+    .expect("request serializes");
+    line.push(b'\n');
+    line
+}
+
+/// A `stream.data` notification carrying `bytes` on stream 0 of call `id`.
+pub fn stream_data_line(id: u64, bytes: &[u8]) -> Vec<u8> {
+    use base64::Engine as _;
+    let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+    let mut line = serde_json::to_vec(&json!({
+        "jsonrpc": "2.0", "method": "stream.data",
+        "params": {"id": id, "stream": 0, "data": data}
+    }))
+    .expect("notification serializes");
+    line.push(b'\n');
+    line
+}
+
+/// The `stream.end` notification for stream 0 of call `id`.
+pub fn stream_end_line(id: u64) -> Vec<u8> {
+    let mut line = serde_json::to_vec(&json!({
+        "jsonrpc": "2.0", "method": "stream.end", "params": {"id": id, "stream": 0}
+    }))
+    .expect("notification serializes");
+    line.push(b'\n');
+    line
+}
+
+/// A unique suffix for names a test creates, so a rerun on the same VM does
+/// not collide with a leftover.
+pub fn unique(prefix: &str) -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock after the epoch")
+        .as_nanos();
+    format!("{prefix}-{}", nanos % 1_000_000_000)
+}

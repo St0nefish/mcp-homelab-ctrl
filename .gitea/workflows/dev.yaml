@@ -3,7 +3,7 @@ name: Dev images
 # Also runs fmt/clippy/tests on the merged commit (the verify job); a release waits for
 # it, the image builds do not.
 #
-# Builds both release images once per master commit that touches a source path. PRs build
+# Builds the hlctrl-mcp release image once per master commit that touches a source path. PRs build
 # no image, and a release promotes the build of its tagged commit (release.yaml) and never
 # builds one itself, so this run's result on a master commit is what makes that commit
 # releasable. A build is pushed only under a staging tag; the tags anything reads are
@@ -11,7 +11,7 @@ name: Dev images
 # gets a `sha-` tag, and a release of that commit fails closed. Nothing here touches
 # :latest or pokes Watchtower.
 #
-# Tags, per image (git.example.org/stonefish/hlctrl-mcp and .../hlctrl-deploy):
+# Tags, for the image (git.example.org/stonefish/hlctrl-mcp):
 #   :build-<full commit sha>  staging; every pushed build, smoke-tested or not
 #   :sha-<full commit sha>    immutable, after the smoke test; what release.yaml resolves
 #   :<x.y.z>-dev.<n>          immutable, after the smoke test; x.y.z = latest stable
@@ -24,12 +24,12 @@ name: Dev images
 # A commit that already has its `sha-` image is not rebuilt (that image's job succeeds
 # without building), so a re-run never overwrites an immutable tag.
 #
-# The build args HLCTRL_MCP_GIT_SHA / HLCTRL_DEPLOY_GIT_SHA are the 7-character short sha:
+# The build arg HLCTRL_MCP_GIT_SHA is the 7-character short sha:
 # hlctrl-mcp reports it as `sha` on GET /healthz, and release.yaml's deploy job compares
 # that against the release commit.
 #
 # Also rebuilds the ci-test image and the VM base image when their sources change; the
-# release pipeline's VM suite consumes both.
+# release pipeline's VM suite consumes both (disabled in release.yaml until the helper VM suite).
 #
 # A commit that changed the root Cargo.toml's [workspace.package] version is the release.
 # After every job above succeeds, release-on-bump publishes the Gitea release v<version>
@@ -120,7 +120,7 @@ jobs:
         run: cargo test --workspace --all-targets --no-run
 
   # ─────────────────────────────────────────────────────────────────────────────
-  # images — per image: skip if :sha-<commit> exists, build → :build-<commit>,
+  # images — skip if :sha-<commit> exists, build → :build-<commit>,
   #          smoke-test that digest, then add :sha-<commit> and :<x.y.z>-dev.<n>,
   #          and move :dev if this commit is still master's tip.
   # ─────────────────────────────────────────────────────────────────────────────
@@ -135,10 +135,6 @@ jobs:
             image: git.example.org/stonefish/hlctrl-mcp
             dockerfile: docker/mcp/Dockerfile
             sha_arg: HLCTRL_MCP_GIT_SHA
-          - kind: deploy
-            image: git.example.org/stonefish/hlctrl-deploy
-            dockerfile: docker/deploy/Dockerfile
-            sha_arg: HLCTRL_DEPLOY_GIT_SHA
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -379,6 +375,51 @@ jobs:
           ssh ${VM_HOST_USER}@${VM_HOST_ADDR} "rm -rf ${BUILD_DIR}" || true
 
   # ─────────────────────────────────────────────────────────────────────────────
+  # priv-binary — builds the node helper hlctrl-priv statically for
+  #          x86_64-unknown-linux-musl, checks it is static, smoke-tests --version and
+  #          uploads it as a build artifact (.gitea/scripts/build-priv-binary.sh).
+  #          release.yaml rebuilds and publishes it to the generic package registry.
+  # ─────────────────────────────────────────────────────────────────────────────
+  priv-binary:
+    runs-on: heavy
+    timeout-minutes: 60
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Read the Rust toolchain
+        id: rust
+        shell: bash
+        run: echo "version=$(.gitea/scripts/rust-version.sh)" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master, 2026-09-29
+        with:
+          toolchain: ${{ steps.rust.outputs.version }}
+          targets: x86_64-unknown-linux-musl
+
+      - name: Cache cargo registry and build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-priv-musl-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-priv-musl-
+
+      - name: Build, check static, smoke-test
+        shell: bash
+        run: .gitea/scripts/build-priv-binary.sh
+
+      - name: Upload the binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: hlctrl-priv-x86_64-unknown-linux-musl
+          path: dist/hlctrl-priv/
+          if-no-files-found: error
+
+  # ─────────────────────────────────────────────────────────────────────────────
   # release-on-bump — a master commit that changed [workspace.package] version is
   #          the release: once verify and every build job above succeeded, publishes
   #          v<version> at this commit, which runs release.yaml
@@ -386,9 +427,9 @@ jobs:
   # ─────────────────────────────────────────────────────────────────────────────
   release-on-bump:
     runs-on: ubuntu-latest
-    # Also the ci-test and VM base image jobs: release.yaml's integration suite consumes
-    # those images, so a release waits for a rebuild that the same commit triggered.
-    needs: [verify, images, build-ci-test-image, build-vm-base-image]
+    # Also the ci-test and VM base image jobs: those images serve release.yaml's VM suite, so
+    # a release waits for a rebuild the same commit triggered.
+    needs: [verify, images, priv-binary, build-ci-test-image, build-vm-base-image]
     steps:
       - name: Checkout code
         uses: actions/checkout@v4

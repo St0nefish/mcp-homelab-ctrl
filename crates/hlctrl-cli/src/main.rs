@@ -3,12 +3,15 @@
 //! Usage:
 //!   hlctrl [--output <json|table>] <subcommand> [args…]
 //!
-//! Every operation except `privileges` rendering loads `Config::from_env()`,
-//! the inventory, and an SSH runner once at startup then dispatches to the
-//! appropriate `hlctrl-core` function.
+//! Every operation loads `Config::from_env()`, the inventory, and an SSH
+//! runner once at startup then dispatches to the appropriate `hlctrl-core`
+//! function.
 
 mod compose_ops;
 mod dataset_destroy;
+mod node_cmds;
+mod policy_audit;
+mod privileges;
 
 use std::io::IsTerminal;
 use std::process;
@@ -38,10 +41,6 @@ use hlctrl_core::fs::report::build_storage_report;
 use hlctrl_core::git::GitRepo;
 use hlctrl_core::inventory::Inventory;
 use hlctrl_core::logs::logs;
-use hlctrl_core::privileges::{
-    GrantCounts, GrantFormat, GrantStatus, GrantUser, NodeGrantReport, Platform, privileges_json,
-    verify_nodes,
-};
 use hlctrl_core::ssh::{OpenSshRunner, SshRunner};
 use hlctrl_core::ssh_pool::SessionPool;
 use hlctrl_tui::{TuiConfig, run_tui};
@@ -67,38 +66,6 @@ enum OutputFormat {
 enum FileTargetArg {
     Compose,
     Env,
-}
-
-/// `privileges --format`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-enum GrantFormatArg {
-    Sudoers,
-    Nix,
-}
-
-impl From<GrantFormatArg> for GrantFormat {
-    fn from(f: GrantFormatArg) -> Self {
-        match f {
-            GrantFormatArg::Sudoers => GrantFormat::Sudoers,
-            GrantFormatArg::Nix => GrantFormat::Nix,
-        }
-    }
-}
-
-/// `privileges --platform`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-enum PlatformArg {
-    Debian,
-    Nixos,
-}
-
-impl From<PlatformArg> for Platform {
-    fn from(p: PlatformArg) -> Self {
-        match p {
-            PlatformArg::Debian => Platform::Debian,
-            PlatformArg::Nixos => Platform::Nixos,
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -164,7 +131,7 @@ enum Cmd {
         /// Number of log lines to fetch (default 200, capped at LOG_TAIL_MAX).
         #[arg(long, default_value = "200")]
         tail: u32,
-        /// Only show logs since this duration/timestamp (passed to docker logs --since).
+        /// Only show logs since this point: a Go duration such as 10m, 1h30m or 1.5h (units ns, us, ms, s, m, h; no days), a unix timestamp, or YYYY-MM-DD[THH[:MM[:SS[.frac]]]][Z|±HH:MM].
         #[arg(long)]
         since: Option<String>,
     },
@@ -237,8 +204,8 @@ enum Cmd {
         /// Limit to a single node.
         #[arg(long)]
         node: Option<String>,
-        /// Dataset/subvolume enumeration depth (ZFS only — btrfs
-        /// `list_subvolumes` is always direct-children-only).
+        /// Dataset enumeration depth (ZFS only — btrfs lists every
+        /// subvolume below `docker_root`, at any depth).
         #[arg(long, default_value = "1")]
         depth: u32,
     },
@@ -286,33 +253,34 @@ enum Cmd {
         unshare_nfs: bool,
     },
 
-    /// Print the sudo grant every elevated command needs, or (`--check`) ask
-    /// each node's sudo whether it is granted.
+    /// Node-helper file, dataset, docker-image and lock commands
+    /// (`file-remove`, `dataset-create`, `lock-status`, ...).
+    #[command(flatten)]
+    Node(node_cmds::NodeCmd),
+
+    /// Node policy tools.
+    Policy {
+        #[command(subcommand)]
+        subcommand: policy_audit::PolicyCmd,
+    },
+
+    /// Check that each node's `hlctrl-priv` helper answers.
     ///
-    /// Rendering reads no inventory and no configuration beyond `HL_SSH_USER`.
-    /// `--check` runs, on each enabled node (or `--node`) as the SSH user, one
-    /// command holding a `sudo -n -l` probe per pattern in scope for the
-    /// node's filesystem backend; it runs nothing else and exits 1 unless
-    /// every in-scope pattern is granted on every node checked.
+    /// Calls `meta.hello` on every enabled node (or `--node`) and prints the
+    /// helper's version, protocol range, op count and policy digest. A version
+    /// or protocol difference from this client is a warning. A node that is
+    /// down (`unreachable`) or has no helper listening (`helper_unavailable`)
+    /// fails the check: the exit status is 1 unless every node answered.
     Privileges {
-        /// Grant syntax: a sudoers fragment, or the value of NixOS's
-        /// `security.sudo.extraRules`.
-        #[arg(long, value_enum, default_value = "sudoers", conflicts_with = "check")]
-        format: GrantFormatArg,
-        /// Where the node's binaries live (paths are asserted per platform,
-        /// not read from a node).
-        #[arg(long, value_enum, default_value = "debian", conflicts_with = "check")]
-        platform: PlatformArg,
-        /// Account the rendered grant is for [default: `HL_SSH_USER`, else
-        /// `deployer` — the SSH user the tooling connects as].
-        #[arg(long, conflicts_with = "check")]
-        user: Option<String>,
-        /// Probe the nodes instead of rendering.
-        #[arg(long)]
+        /// Required: the only thing `privileges` does is check.
+        #[arg(long, required = true)]
         check: bool,
-        /// With --check: probe only this enabled node.
-        #[arg(long, requires = "check")]
+        /// Check only this enabled node.
+        #[arg(long, conflicts_with = "all_nodes")]
         node: Option<String>,
+        /// Check every enabled node (the default when `--node` is absent).
+        #[arg(long)]
+        all_nodes: bool,
     },
 
     /// Changelog operations.
@@ -366,11 +334,21 @@ enum Cmd {
         #[arg(long)]
         json: bool,
 
-        /// `check` only: also query each image's registry for a newer digest,
-        /// populating `registry_digest` / `update_available`.  Costs one
-        /// `docker manifest inspect` per non-pinned image, so it is opt-in.
+        /// `check` only: also ask each image's registry, from this machine,
+        /// for its current manifest, populating `registry_digest` /
+        /// `update_available` (`registry.state` says whether that worked).
+        /// Costs one or two registry requests per unique non-pinned image,
+        /// so it is opt-in. Credentials: `HL_REGISTRY_AUTH_FILE`; plain-HTTP
+        /// registries: `HL_REGISTRY_INSECURE`.
         #[arg(long)]
         registry: bool,
+
+        /// Limit `up`, `pull`, `restart`, `stop`, `rebuild` and `rm` to these
+        /// services of the project <SERVICE> resolves to (comma-separated or
+        /// repeated; default every service). Each is resolved against the
+        /// project's own compose config on the node.
+        #[arg(long, value_delimiter = ',')]
+        services: Vec<String>,
     },
 }
 
@@ -443,32 +421,11 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
     let out = cli.output;
 
-    // Rendering the grant reads only the registry compiled into this binary
-    // and, for the default user, `HL_SSH_USER`, so it runs before (and
-    // without) the rest of the configuration or any inventory.
-    if let Cmd::Privileges {
-        format,
-        platform,
-        ref user,
-        check: false,
-        ..
-    } = cli.command
-    {
-        let user = match user {
-            Some(u) => u.clone(),
-            None => Config::deploy_user_from_env(),
-        };
-        let user = GrantUser::parse(&user)?;
-        print!(
-            "{}",
-            hlctrl_core::privileges::render(format.into(), platform.into(), &user)
-        );
-        return Ok(());
-    }
-
     let cfg = Config::from_env().context("failed to load configuration from environment")?;
     let inv = Inventory::load(&cfg.inventory_path()).context("failed to load node inventory")?;
-    let runner = OpenSshRunner::new(SessionPool::new(cfg.ssh_opts()));
+    let runner = OpenSshRunner::new(
+        SessionPool::new(cfg.ssh_opts()).context("cannot set up the SSH session pool")?,
+    );
 
     match cli.command {
         Cmd::Nodes { node, enabled_only } => {
@@ -593,7 +550,9 @@ async fn main() -> Result<()> {
             // build_storage_report constructs ZfsManager/BtrfsManager per
             // node, which store `Arc<dyn SshRunner>` long-term — a fresh
             // Arc-wrapped runner, same as the Compose arm below.
-            let runner = Arc::new(OpenSshRunner::new(SessionPool::new(cfg.ssh_opts())));
+            let runner = Arc::new(OpenSshRunner::new(
+                SessionPool::new(cfg.ssh_opts()).context("cannot set up the SSH session pool")?,
+            ));
             let result = build_storage_report(
                 runner as Arc<dyn hlctrl_core::ssh::SshRunner>,
                 &inv,
@@ -614,8 +573,9 @@ async fn main() -> Result<()> {
             release_holds,
             unshare_nfs,
         } => {
-            let runner: Arc<dyn SshRunner> =
-                Arc::new(OpenSshRunner::new(SessionPool::new(cfg.ssh_opts())));
+            let runner: Arc<dyn SshRunner> = Arc::new(OpenSshRunner::new(
+                SessionPool::new(cfg.ssh_opts()).context("cannot set up the SSH session pool")?,
+            ));
             let clear = dataset_destroy::run(
                 &inv,
                 &cfg,
@@ -639,25 +599,44 @@ async fn main() -> Result<()> {
             }
         }
 
+        Cmd::Node(cmd) => {
+            let runner: Arc<dyn SshRunner> = Arc::new(OpenSshRunner::new(
+                SessionPool::new(cfg.ssh_opts()).context("cannot set up the SSH session pool")?,
+            ));
+            let env = node_cmds::Env {
+                inv: &inv,
+                cfg: &cfg,
+                runner,
+            };
+            node_cmds::run(cmd, &env, out).await?;
+        }
+
+        Cmd::Policy { subcommand } => {
+            let json = matches!(out, OutputFormat::Json);
+            let code =
+                policy_audit::run(&runner, &inv, &cfg.deploy_user, &subcommand, json).await?;
+            if code != 0 {
+                process::exit(code);
+            }
+        }
+
         Cmd::Privileges { node, .. } => {
-            let reports = verify_nodes(&runner, &inv, &cfg.deploy_user, node.as_deref()).await?;
+            let reports =
+                privileges::check_nodes(&runner, &inv, &cfg.deploy_user, node.as_deref()).await?;
             // `all` over no reports is vacuously true: an inventory with no
             // enabled node must not read as a passing check.
             if reports.is_empty() {
                 eprintln!("privileges --check: no enabled node to check");
             }
-            let all_granted = !reports.is_empty() && reports.iter().all(node_fully_granted);
+            let all_answered = !reports.is_empty() && reports.iter().all(|r| r.answered());
             match out {
                 OutputFormat::Json => {
-                    // The CLI's edge rendering of an error is its display text.
-                    let value = privileges_json(&cfg.deploy_user, reports, |e| {
-                        serde_json::Value::String(e.to_string())
-                    });
+                    let value = privileges::privileges_json(&cfg.deploy_user, &reports);
                     println!("{}", serde_json::to_string_pretty(&value)?);
                 }
-                OutputFormat::Table => print_privileges_table(&cfg.deploy_user, &reports),
+                OutputFormat::Table => print!("{}", privileges::render_table(&reports)),
             }
-            if !all_granted {
+            if !all_answered {
                 process::exit(1);
             }
         }
@@ -765,12 +744,16 @@ async fn main() -> Result<()> {
             no_tui,
             json,
             registry,
+            services,
         } => {
             let selection = TargetSelection::validate(service, node, all_nodes, include, exclude)
+                .and_then(|s| s.with_services(op, services))
                 .context("invalid target selection")?;
 
             // Wrap runner in Arc — scheduler, checker need Arc<dyn SshRunner>.
-            let runner = Arc::new(OpenSshRunner::new(SessionPool::new(cfg.ssh_opts())));
+            let runner = Arc::new(OpenSshRunner::new(
+                SessionPool::new(cfg.ssh_opts()).context("cannot set up the SSH session pool")?,
+            ));
 
             run_compose_cmd(
                 runner,
@@ -842,27 +825,10 @@ async fn run_compose_cmd(
             .flat_map(|r| match r {
                 Ok(checks) => checks
                     .iter()
-                    .map(|c| {
-                        serde_json::json!({
-                            "key": c.key,
-                            "node": c.node,
-                            "project": c.project,
-                            "service": c.service,
-                            "container_name": c.container_name,
-                            "is_stale": c.is_stale,
-                            "update_available": c.update_available,
-                            "container_digest": c.container_digest,
-                            "local_digest": c.local_digest,
-                            "registry_digest": c.registry_digest,
-                            // Without this, `update_available: false` is
-                            // ambiguous: it reads as "the registry has nothing
-                            // newer" when it may only mean "the registry was
-                            // never consulted" (the default, unless --registry
-                            // is passed).  Machine consumers need to tell a
-                            // real negative from an unperformed check.
-                            "registry_checked": check_registry,
-                        })
-                    })
+                    // `registry.state` tells "nothing newer" (checked,
+                    // `update_available: false`) from "never asked" and
+                    // "could not tell" (`update_available: null`).
+                    .map(|c| serde_json::to_value(c).unwrap_or_else(|_| serde_json::json!({})))
                     .collect::<Vec<_>>(),
                 Err(e) => vec![serde_json::json!({"error": e.to_string()})],
             })
@@ -1075,57 +1041,6 @@ fn parse_line_range(s: &str) -> Result<(u32, u32)> {
         ));
     }
     Ok((a, b))
-}
-
-// ---------------------------------------------------------------------------
-// privileges --check output
-// ---------------------------------------------------------------------------
-
-/// Did every pattern in scope for this node report granted? Skipped (out of
-/// scope) patterns need no grant; a node that was not reached fails.
-fn node_fully_granted(r: &NodeGrantReport) -> bool {
-    r.counts().is_some_and(|c| c.granted == c.in_scope())
-}
-
-/// `privileges --check`: one summary line per node, then one line per
-/// in-scope pattern that is not granted. Skipped patterns are counted in the
-/// summary, not listed.
-fn print_privileges_table(user: &str, reports: &[NodeGrantReport]) {
-    for r in reports {
-        let backend = r
-            .backend
-            .map_or_else(|| "no zfs/btrfs".to_string(), |b| b.to_string());
-        match &r.result {
-            Ok(checks) => {
-                let counts = GrantCounts::of(checks);
-                println!(
-                    "{} ({}, as {user}, {backend}): {}/{} granted, {} skipped (out of scope)",
-                    r.node,
-                    r.host,
-                    counts.granted,
-                    counts.in_scope(),
-                    counts.skipped,
-                );
-                for c in checks {
-                    let detail = match &c.status {
-                        GrantStatus::Granted { .. } | GrantStatus::Skipped { .. } => continue,
-                        GrantStatus::NotGranted { stderr } => stderr.clone(),
-                        GrantStatus::Failed(e) => e.to_string(),
-                        GrantStatus::NoResult => {
-                            "the batched probe output holds no result for this pattern".to_string()
-                        }
-                    };
-                    println!(
-                        "  {:<12} {:<26} {:<26} {detail}",
-                        c.status.code(),
-                        c.pattern.id,
-                        c.pattern.prefix()
-                    );
-                }
-            }
-            Err(e) => println!("{} ({}): {e}", r.node, r.host),
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1431,6 +1346,9 @@ fn format_table_value(v: &serde_json::Value) -> String {
             let word = if hidden == 1 { "entry" } else { "entries" };
             let _ = writeln!(out, "  ({hidden} {word} hidden by filesystem rules)");
         }
+        if v.get("truncated").and_then(|t| t.as_bool()) == Some(true) {
+            out.push_str("  (listing truncated by the node's limit)\n");
+        }
         return out;
     }
 
@@ -1505,6 +1423,43 @@ fn format_table_value(v: &serde_json::Value) -> String {
         let target = v.get("target").and_then(|t| t.as_str()).unwrap_or("whole");
         let _ = writeln!(out, "# {service} @ {node} [{target}]");
         out.push_str(content);
+        return out;
+    }
+
+    // Compose check — `{"checks": [ContainerCheck | {"error": …}]}`.
+    if let Some(checks) = v.get("checks").and_then(|c| c.as_array()) {
+        if checks.is_empty() {
+            out.push_str("(no running containers)\n");
+        }
+        for c in checks {
+            if let Some(e) = c.get("error").and_then(|e| e.as_str()) {
+                let _ = writeln!(out, "error: {e}");
+                continue;
+            }
+            let key = str_field(c, "key");
+            let name = str_field(c, "container_name");
+            let stale = if c.get("is_stale").and_then(|s| s.as_bool()) == Some(true) {
+                "stale"
+            } else {
+                "current"
+            };
+            let reg = c.get("registry").unwrap_or(&serde_json::Value::Null);
+            let registry = match str_field(reg, "state") {
+                "checked" => match c.get("update_available").and_then(|u| u.as_bool()) {
+                    Some(true) => "update available".to_string(),
+                    Some(false) => "up to date".to_string(),
+                    None => "unknown".to_string(),
+                },
+                "pinned" => "pinned by digest".to_string(),
+                "check_failed" => format!(
+                    "check failed ({}): {}",
+                    str_field(reg, "kind"),
+                    str_field(reg, "message")
+                ),
+                _ => "not checked".to_string(),
+            };
+            let _ = writeln!(out, "{key:<24} {name:<32} {stale:<8} registry: {registry}");
+        }
         return out;
     }
 
@@ -1768,6 +1723,64 @@ mod tests {
         ] {
             assert!(rendered.contains(expected), "{expected} lost: {rendered}");
         }
+    }
+
+    // ── compose check rendering ──────────────────────────────────────────────
+
+    /// Each registry state reads distinctly: a failed lookup names its kind
+    /// and is never rendered as "up to date".
+    #[test]
+    fn compose_check_table_distinguishes_registry_states() {
+        use hlctrl_compose::checker::{ContainerCheck, RegistryCheck};
+        use hlctrl_compose::registry::RegistryErrorKind;
+        let mk = |name: &str, update: Option<bool>, registry: RegistryCheck| ContainerCheck {
+            key: "charlie/app".into(),
+            node: "charlie".into(),
+            project: "app".into(),
+            service: name.into(),
+            container_name: name.into(),
+            container_digest: "sha256:a".into(),
+            local_digest: "sha256:a".into(),
+            is_stale: false,
+            registry_digest: None,
+            update_available: update,
+            registry,
+        };
+        let checks = [
+            mk("c-new", Some(true), RegistryCheck::Checked),
+            mk("c-same", Some(false), RegistryCheck::Checked),
+            mk("c-pin", None, RegistryCheck::Pinned),
+            mk("c-off", None, RegistryCheck::NotChecked),
+            mk(
+                "c-auth",
+                None,
+                RegistryCheck::CheckFailed {
+                    kind: RegistryErrorKind::Auth,
+                    message: "ghcr.io: HTTP 401".into(),
+                },
+            ),
+        ];
+        let v = serde_json::json!({ "checks": checks });
+        assert_eq!(v["checks"][4]["update_available"], serde_json::Value::Null);
+        assert_eq!(v["checks"][4]["registry"]["kind"], "auth");
+        let rendered = format_table_value(&v);
+        let line = |name: &str| {
+            rendered
+                .lines()
+                .find(|l| l.contains(name))
+                .unwrap_or_else(|| panic!("{name} missing: {rendered}"))
+                .to_string()
+        };
+        assert!(line("c-new").contains("update available"), "{rendered}");
+        assert!(line("c-same").contains("up to date"), "{rendered}");
+        assert!(line("c-pin").contains("pinned"), "{rendered}");
+        assert!(line("c-off").contains("not checked"), "{rendered}");
+        let auth = line("c-auth");
+        assert!(
+            auth.contains("check failed (auth)") && auth.contains("HTTP 401"),
+            "{auth}"
+        );
+        assert!(!auth.contains("up to date"), "{auth}");
     }
 
     // ── TG-3: format_table_value unit tests ───────────────────────────────────
@@ -2668,97 +2681,38 @@ mod tests {
     // ── privileges ──────────────────────────────────────────────────────────
 
     #[test]
-    fn privileges_defaults_to_sudoers_debian_deployer_render() {
-        let cli = Cli::try_parse_from(["hlctrl", "privileges"]).expect("parses");
-        match cli.command {
-            Cmd::Privileges {
-                format,
-                platform,
-                user,
-                check,
-                node,
-            } => {
-                assert_eq!(format, GrantFormatArg::Sudoers);
-                assert_eq!(platform, PlatformArg::Debian);
-                assert_eq!(
-                    user, None,
-                    "defaults to HL_SSH_USER, else deployer, at run time"
-                );
-                assert!(!check);
-                assert!(node.is_none());
-            }
-            other => panic!("expected Privileges, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn privileges_node_requires_check_and_check_excludes_render_flags() {
+    fn privileges_requires_check_and_node_excludes_all_nodes() {
+        assert!(Cli::try_parse_from(["hlctrl", "privileges"]).is_err());
         assert!(Cli::try_parse_from(["hlctrl", "privileges", "--node", "charlie"]).is_err());
         assert!(
             Cli::try_parse_from(["hlctrl", "privileges", "--check", "--format", "nix"]).is_err()
         );
         assert!(
-            Cli::try_parse_from(["hlctrl", "privileges", "--check", "--node", "charlie"]).is_ok()
+            Cli::try_parse_from([
+                "hlctrl",
+                "privileges",
+                "--check",
+                "--node",
+                "charlie",
+                "--all-nodes"
+            ])
+            .is_err()
         );
-        assert!(Cli::try_parse_from(["hlctrl", "privileges", "--format", "bogus"]).is_err());
-        let cli = Cli::try_parse_from([
-            "hlctrl",
-            "privileges",
-            "--format",
-            "nix",
-            "--platform",
-            "nixos",
-        ])
-        .expect("parses");
-        assert!(matches!(
-            cli.command,
+        assert!(Cli::try_parse_from(["hlctrl", "privileges", "--check"]).is_ok());
+        assert!(Cli::try_parse_from(["hlctrl", "privileges", "--check", "--all-nodes"]).is_ok());
+        let cli = Cli::try_parse_from(["hlctrl", "privileges", "--check", "--node", "charlie"])
+            .expect("parses");
+        match cli.command {
             Cmd::Privileges {
-                format: GrantFormatArg::Nix,
-                platform: PlatformArg::Nixos,
-                ..
+                check,
+                node,
+                all_nodes,
+            } => {
+                assert!(check);
+                assert_eq!(node.as_deref(), Some("charlie"));
+                assert!(!all_nodes);
             }
-        ));
-    }
-
-    /// A skipped (out-of-scope) pattern needs no grant; anything else short
-    /// of granted, or an unreached node, fails the check.
-    #[test]
-    fn node_fully_granted_ignores_skipped_patterns() {
-        use hlctrl_core::fs::model::Backend;
-        use hlctrl_core::privileges::{ELEVATED_PATTERNS, GrantCheck, Scope};
-        let p = ELEVATED_PATTERNS.iter().next().expect("a pattern");
-        let report = |statuses: Vec<GrantStatus>| NodeGrantReport {
-            node: "charlie".into(),
-            host: "charlie.lan".into(),
-            backend: Some(Backend::Zfs),
-            result: Ok(statuses
-                .into_iter()
-                .map(|status| GrantCheck { pattern: p, status })
-                .collect()),
-        };
-        let granted = || GrantStatus::Granted {
-            resolved: "/usr/bin/x".into(),
-        };
-        let skipped = || GrantStatus::Skipped {
-            scope: Scope::Btrfs,
-            backend: Some(Backend::Zfs),
-        };
-        assert!(node_fully_granted(&report(vec![granted(), skipped()])));
-        assert!(!node_fully_granted(&report(vec![
-            granted(),
-            GrantStatus::NotGranted {
-                stderr: "denied".into()
-            }
-        ])));
-        assert!(!node_fully_granted(&report(vec![GrantStatus::NoResult])));
-        assert!(!node_fully_granted(&NodeGrantReport {
-            node: "delta".into(),
-            host: "delta.lan".into(),
-            backend: None,
-            result: Err(hlctrl_core::HlError::Unreachable {
-                node: "delta.lan".into(),
-                message: "refused".into(),
-            }),
-        }));
+            other => panic!("expected Privileges, got {other:?}"),
+        }
     }
 }

@@ -1,0 +1,159 @@
+//! The docker ops' argv values (§6.5 "Argv"): each is one validated type
+//! that becomes exactly one argv element through the sealed
+//! [`ArgValue`](crate::exec::ArgValue). A composite element
+//! (`label=com.docker.compose.project=<p>`, `until=<N>h`) is built by its
+//! type's `to_arg`, never by a `format!` at a call site.
+
+use std::borrow::Cow;
+use std::ffi::{OsStr, OsString};
+use std::fmt;
+
+use crate::exec::ArgValue;
+use crate::exec::cmd::sealed::Sealed;
+use crate::proto::docker_ops::{
+    ExecArg, ExecUser, ExecWorkdir, ImageRef, LogTail, PruneHours, Since,
+};
+use crate::proto::types::{ProjectName, RelPath, ServiceName};
+
+macro_rules! str_value {
+    ($($t:ty),* $(,)?) => {$(
+        impl Sealed for $t {}
+        impl ArgValue for $t {
+            fn to_arg(&self) -> Cow<'_, OsStr> {
+                Cow::Borrowed(OsStr::new(self.as_str()))
+            }
+        }
+    )*};
+}
+
+str_value!(ImageRef, Since, ExecUser, ExecWorkdir, ExecArg);
+
+impl Sealed for LogTail {}
+impl ArgValue for LogTail {
+    fn to_arg(&self) -> Cow<'_, OsStr> {
+        Cow::Owned(OsString::from(self.get().to_string()))
+    }
+}
+
+/// A full container id: exactly 64 lowercase hex characters. Only ever
+/// built from `docker ps` / `docker inspect` output, never from a request.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ContainerId(String);
+
+impl ContainerId {
+    /// Parse an id docker printed.
+    pub fn parse(s: &str) -> Option<Self> {
+        (s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+            .then(|| Self(s.to_string()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for ContainerId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+str_value!(ContainerId);
+
+/// A docker volume name as `docker volume ls` listed it:
+/// `[A-Za-z0-9][A-Za-z0-9_.-]*`, at most 255 bytes. Only built from docker's
+/// own enumeration (§10.1 rule 3); the compose file's spelling is a lookup
+/// key into it.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct VolumeName(String);
+
+impl VolumeName {
+    pub fn parse(s: &str) -> Option<Self> {
+        let mut chars = s.chars();
+        let ok = chars.next().is_some_and(|c| c.is_ascii_alphanumeric())
+            && s.len() <= 255
+            && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'));
+        ok.then(|| Self(s.to_string()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+str_value!(VolumeName);
+
+/// `docker ps --filter` value for a compose label: one element,
+/// `label=com.docker.compose.project=<p>` or `…service=<s>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LabelFilter {
+    Project(ProjectName),
+    Service(ServiceName),
+}
+
+impl Sealed for LabelFilter {}
+impl ArgValue for LabelFilter {
+    fn to_arg(&self) -> Cow<'_, OsStr> {
+        let (label, value) = match self {
+            LabelFilter::Project(p) => ("com.docker.compose.project", p.as_str()),
+            LabelFilter::Service(s) => ("com.docker.compose.service", s.as_str()),
+        };
+        Cow::Owned(OsString::from(format!("label={label}={value}")))
+    }
+}
+
+/// `docker image prune --filter` value: `until=<N>h`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UntilHours(pub PruneHours);
+
+impl Sealed for UntilHours {}
+impl ArgValue for UntilHours {
+    fn to_arg(&self) -> Cow<'_, OsStr> {
+        Cow::Owned(OsString::from(format!("until={}h", self.0.get())))
+    }
+}
+
+/// A compose file's name relative to the project directory, for `-f`. The
+/// builder refuses one that starts with `-` (it is not an operand).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ComposeFileArg(pub RelPath);
+
+impl Sealed for ComposeFileArg {}
+impl ArgValue for ComposeFileArg {
+    fn to_arg(&self) -> Cow<'_, OsStr> {
+        Cow::Borrowed(OsStr::new(self.0.as_str()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn composite_elements() {
+        let p = LabelFilter::Project(ProjectName::parse("web").unwrap());
+        assert_eq!(
+            p.to_arg(),
+            OsStr::new("label=com.docker.compose.project=web")
+        );
+        let s = LabelFilter::Service(ServiceName::parse("db").unwrap());
+        assert_eq!(
+            s.to_arg(),
+            OsStr::new("label=com.docker.compose.service=db")
+        );
+        let u = UntilHours(PruneHours::parse(24).unwrap());
+        assert_eq!(u.to_arg(), OsStr::new("until=24h"));
+    }
+
+    #[test]
+    fn ids_and_volumes() {
+        let id = "a".repeat(64);
+        assert!(ContainerId::parse(&id).is_some());
+        assert!(ContainerId::parse(&"A".repeat(64)).is_none());
+        assert!(ContainerId::parse(&"a".repeat(63)).is_none());
+        assert!(VolumeName::parse("web_data").is_some());
+        for bad in ["", "-x", "a/b", "a b", "_x"] {
+            assert!(VolumeName::parse(bad).is_none(), "{bad:?}");
+        }
+    }
+}

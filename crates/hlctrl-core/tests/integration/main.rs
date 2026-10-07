@@ -23,8 +23,10 @@
 #![allow(dead_code)]
 
 pub mod common {
-    pub use hlctrl_test_harness::{compose, ssh, vm};
+    pub use hlctrl_test_harness::{compose, helper, ssh, vm};
 }
 
 mod connect_errors;
-mod lock;
+mod helper_adversarial;
+mod helper_happy;
+mod helper_util;

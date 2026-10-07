@@ -1,68 +1,46 @@
 //! Target resolution: `(service, node?, selector)` to a concrete node and a
-//! real path on it, evaluated by the path guard.
+//! path on it, evaluated by the path guard.
 //!
 //! Every file operation goes through this module. It is the single place that
 //! decides *which file on which node* a request means, and the single place
-//! that answers "is this path allowed" — so a new operation cannot acquire its
-//! own, subtly different, answer to either question.
+//! that answers "is this path allowed" on the controller — so a new operation
+//! cannot acquire its own, subtly different, answer to either question.
 //!
-//! Three checks stand between a caller-supplied name and a command:
+//! The node's helper is authoritative: it resolves the project directory
+//! (`compose.locate`), refuses a symlink anywhere in a path, and re-checks
+//! every path against its own policy and floor. The checks here are early
+//! errors that name the caller's request, not the last line of defence:
 //!
-//! 1. **Real-path resolution.** The node resolves the path before the guard
-//!    sees it, so a symlink is judged by what it points at. Editing through a
-//!    symlink edits its target; a symlink out of the allowed tree is refused.
-//! 2. **Containment.** The resolved path must sit under the node's
-//!    `docker_root`, matched component-wise — `/fast/docker/data` must not
-//!    admit `/fast/docker/data-old`. The guard's own fallthrough allows
-//!    unmatched *reads* (`fs::guard`'s documented rule), so containment is
-//!    enforced here rather than being left to it.
-//! 3. **The guard.** [`PathGuard::evaluate`] then applies the hardcoded floor,
-//!    the node's `fs_rules` block entries, and — for mutations — default-deny,
-//!    so an edit requires the operator to have allow-listed the tree in
-//!    `nodes.yaml`.
+//! 1. **Resolution.** `compose.locate` names the project directory and its
+//!    compose files; `path.resolve` reports whether the target exists and
+//!    what it is. A symlink is refused, never followed.
+//! 2. **Containment.** The path must sit under the node's `docker_root`,
+//!    matched component-wise — `/fast/docker/data` must not admit
+//!    `/fast/docker/data-old`.
+//! 3. **The guard.** [`PathGuard::evaluate`] applies the hardcoded floor, the
+//!    node policy's block entries (`/etc/hlctrl/policy.toml`), and — for
+//!    mutations — default-deny.
 //!
 //! Secret paths are refused for reads on top of all three; see
 //! [`crate::files::secrets`].
+
+use std::sync::Arc;
+
+use hlctrl_priv::proto::docker_ops::{ComposeLocate, ProjectParams};
+use hlctrl_priv::proto::fs_ops::{PathResolve, PathResolveParams};
+use hlctrl_priv::proto::ops::{LockKey, LockKind, LockMode};
+use hlctrl_priv::proto::types::{Kind, LockName, PathRef, ProjectName, RelPath};
 
 use crate::config::Config;
 use crate::discovery::{resolve_target, which};
 use crate::error::{HlError, Result};
 use crate::files::redact::RedactSpec;
-use crate::frag;
 use crate::fs::guard::{Decision, Operation, PathGuard, Target};
 use crate::fs::path::NormPath;
 use crate::inventory::Inventory;
-use crate::remote_cmd::RemoteCmd;
+use crate::node_policy::NodePolicy;
 use crate::ssh::SshRunner;
-
-/// The file names Docker Compose itself looks for, in its own precedence
-/// order. Used only when a service has no running container to take the
-/// `com.docker.compose.project.config_files` label from.
-const COMPOSE_FILE_NAMES: &[&str] = &[
-    "compose.yaml",
-    "compose.yml",
-    "docker-compose.yaml",
-    "docker-compose.yml",
-];
-
-/// Resolve a path's parent, then report whether the final component exists.
-///
-/// One round trip, and it works for a file that does not exist yet (a create):
-/// the parent must exist and resolve, the leaf need not. Output is
-/// `<0|1> <path>`: the flag is existence, the path is real.
-///
-/// The script is a constant; the caller's path arrives as `$1`, quoted by
-/// [`RemoteCmd::operand`], so nothing in it is interpreted as shell syntax.
-const RESOLVE_SCRIPT: &str = r#"p=$(realpath -e -- "$(dirname -- "$1")") || exit 2
-b=$(basename -- "$1")
-if [ -e "$p/$b" ]; then printf '1 %s' "$(realpath -e -- "$p/$b")"; else printf '0 %s/%s' "$p" "$b"; fi"#;
-
-/// Find the first compose file that exists in a directory, in Docker's order.
-/// Prints the path, or exits 1 when the directory holds none.
-const PROBE_COMPOSE_SCRIPT: &str = r#"for f in compose.yaml compose.yml docker-compose.yaml docker-compose.yml; do
-  if [ -f "$1/$f" ]; then printf '%s' "$1/$f"; exit 0; fi
-done
-exit 1"#;
+use crate::types::ServiceMatch;
 
 /// What the caller named.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -79,45 +57,100 @@ pub enum FileSelector {
 #[derive(Debug, Clone)]
 pub struct ResolvedFile {
     pub service: String,
+    /// The compose project the service belongs to, as the helper resolves it.
+    pub project: ProjectName,
     pub node: String,
     /// SSH host for `node`, from inventory.
     pub host: String,
     /// SSH login, from config (`deploy_user`).
     pub user: String,
-    /// The service's directory on the node, real path.
+    /// The project's directory on the node.
     pub service_dir: String,
-    /// The file itself, real path. For a file that does not exist yet, the
-    /// parent is real and this is the parent plus the requested name.
+    /// [`service_dir`](Self::service_dir) as the helper names it.
+    pub dir_ref: PathRef,
+    /// The project's compose files, relative to its directory, in `-f` order.
+    pub compose_files: Vec<RelPath>,
+    /// The file itself. For a file that does not exist yet, its parent
+    /// exists and this is the parent plus the requested name.
     pub path: String,
+    /// [`path`](Self::path) as the helper names it.
+    pub path_ref: PathRef,
     pub exists: bool,
-    /// The node's guard, for operations that evaluate further paths (a
-    /// listing filters its entries through it).
-    pub guard: PathGuard,
+    /// The node's policy: its guard evaluates further paths (a listing
+    /// filters its entries through it), and its roots name them.
+    pub policy: Arc<NodePolicy>,
     /// The node's `docker_root`, for containment checks on further paths.
     pub docker_root: String,
-    /// The redaction the node's `fs_rules.redact` applies to this file, if
+    /// The redaction the node policy's `fs.redact` applies to this file, if
     /// any. Always `None` for the secret area, whose files are not served.
     pub redaction: Option<RedactSpec>,
 }
 
-/// Resolve `selector` for `service` and check it against `op`, permitting the
-/// secret area.
-///
-/// Identical to [`resolve_file`] except that the final path is cleared by
-/// [`check_path_in_secret_area`] rather than [`check_path`], so a path inside
-/// a service's `secrets/` directory resolves instead of being refused. Only
-/// [`crate::files::secrets`] may call it — see that function's note on why
-/// this is a second entry point rather than a flag.
-pub(crate) async fn resolve_file_in_secret_area(
-    runner: &dyn SshRunner,
-    inv: &Inventory,
-    cfg: &Config,
-    service: &str,
-    node: Option<&str>,
-    selector: &FileSelector,
-    op: Operation,
-) -> Result<ResolvedFile> {
-    resolve_file_impl(runner, inv, cfg, service, node, selector, op, true).await
+impl ResolvedFile {
+    /// The node's guard.
+    pub fn guard(&self) -> &PathGuard {
+        self.policy.guard()
+    }
+
+    /// The lock key a mutation under the project directory takes: EX on the
+    /// directory's name, lowercased as the helper spells project keys (§9.2).
+    ///
+    /// # Errors
+    ///
+    /// [`HlError::InvalidInput`] when the directory name is not a valid lock
+    /// name (the helper would refuse it too).
+    pub fn project_lock(&self) -> Result<LockKey> {
+        let name = LockName::parse(self.dir_ref.rel.first()).map_err(invalid)?;
+        Ok(LockKey {
+            kind: LockKind::Project,
+            name: name.as_str().to_ascii_lowercase(),
+            mode: LockMode::Ex,
+        })
+    }
+
+    /// The file's path relative to the project directory, when it lies
+    /// beneath it.
+    pub fn rel_in_dir(&self) -> Option<RelPath> {
+        if self.path_ref.root != self.dir_ref.root {
+            return None;
+        }
+        let rest = self
+            .path_ref
+            .rel
+            .as_str()
+            .strip_prefix(self.dir_ref.rel.as_str())?
+            .strip_prefix('/')?;
+        RelPath::parse(rest).ok()
+    }
+
+    /// The file's path relative to the project directory when it is one of
+    /// the project's compose files: what `compose.config` takes a candidate
+    /// for.
+    pub fn compose_file(&self) -> Option<RelPath> {
+        self.rel_in_dir()
+            .filter(|rel| self.compose_files.contains(rel))
+    }
+
+    /// Where a pre-write snapshot is resolved from: the file itself when it
+    /// exists, otherwise its parent (which [`resolve_file`] found to exist).
+    pub fn snapshot_anchor(&self) -> PathRef {
+        if self.exists {
+            return self.path_ref.clone();
+        }
+        match self.path_ref.rel.parent() {
+            Some(rel) => PathRef {
+                root: self.path_ref.root.clone(),
+                rel,
+            },
+            None => self.dir_ref.clone(),
+        }
+    }
+}
+
+fn invalid(e: impl std::fmt::Display) -> HlError {
+    HlError::InvalidInput {
+        message: e.to_string(),
+    }
 }
 
 /// Resolve `selector` for `service` and check it against `op`.
@@ -130,27 +163,27 @@ pub async fn resolve_file(
     selector: &FileSelector,
     op: Operation,
 ) -> Result<ResolvedFile> {
-    resolve_file_impl(runner, inv, cfg, service, node, selector, op, false).await
+    let matched = resolve_target(which(runner, inv, cfg, service, node).await?.matches, node)?;
+    resolve_matched(runner, inv, cfg, matched, selector, op, false).await
 }
 
-/// The shared body of [`resolve_file`] and [`resolve_file_in_secret_area`].
+/// The body of [`resolve_file`], from the discovered container on.
 ///
 /// `in_secret_area` selects which of the two path checks clears the resolved
-/// path. It is private precisely so the choice cannot be made by an arbitrary
-/// caller: the public surface is two named functions, and only
-/// [`crate::files::secrets`] can reach the permissive one.
-#[allow(clippy::too_many_arguments)]
-async fn resolve_file_impl(
+/// path: [`check_path_in_secret_area`] rather than [`check_path`], so a path
+/// inside a service's `secrets/` directory resolves instead of being
+/// refused. It is crate-private precisely so the choice cannot be made by an
+/// arbitrary caller: the public surface passes `false`, and only
+/// [`crate::files::secrets`] may pass `true`.
+pub(crate) async fn resolve_matched(
     runner: &dyn SshRunner,
     inv: &Inventory,
     cfg: &Config,
-    service: &str,
-    node: Option<&str>,
+    matched: ServiceMatch,
     selector: &FileSelector,
     op: Operation,
     in_secret_area: bool,
 ) -> Result<ResolvedFile> {
-    let matched = resolve_target(which(runner, inv, cfg, service, node).await?.matches, node)?;
     let entry = inv.get(&matched.node).ok_or_else(|| HlError::UnknownNode {
         node: matched.node.clone(),
     })?;
@@ -162,33 +195,61 @@ async fn resolve_file_impl(
         .to_string();
     let host = entry.ssh_host.clone();
     let user = cfg.deploy_user.clone();
-    let guard = entry.path_guard()?;
+    let client = runner.priv_client(&host, &user);
+    let policy = client.policy().await?;
 
-    // The compose label is set by whoever ran the container, so it is treated
-    // as a hint: it decides the service directory, but the resolved path still
-    // faces containment and the guard below.
-    let service_dir = match primary_compose_path(&matched.compose_path) {
-        Some(compose) => parent_of(&compose)
-            .map(str::to_string)
-            .unwrap_or_else(|| format!("{docker_root}/{service}")),
-        None => format!("{docker_root}/{service}"),
-    };
+    // The project label is a lookup key: the helper resolves it against its
+    // own enumeration and answers with its own directory and file list.
+    let project = ProjectName::parse(&matched.project).map_err(invalid)?;
+    let located = client
+        .call::<ComposeLocate>(&ProjectParams {
+            project: project.clone(),
+        })
+        .await?;
+    let service_dir = policy
+        .abs_path(&located.dir)
+        .ok_or_else(|| HlError::NotFound {
+            data: Default::default(),
+            message: format!(
+                "project {project} is in root {}, which node {}'s policy does not list",
+                located.dir.root, matched.node
+            ),
+        })?;
 
     let requested = match selector {
         FileSelector::Relative(rel) => join_relative(&service_dir, rel)?,
         FileSelector::Env => format!("{service_dir}/.env"),
-        FileSelector::Compose => match primary_compose_path(&matched.compose_path) {
-            Some(compose) => compose,
-            None => probe_compose(runner, &host, &user, &service_dir).await?,
+        FileSelector::Compose => match located.files.first() {
+            Some(file) => format!("{service_dir}/{file}"),
+            None => {
+                return Err(HlError::NotFound {
+                    data: Default::default(),
+                    message: format!("project {project} has no compose file"),
+                });
+            }
         },
     };
 
-    let (path, exists) = real_path(runner, &host, &user, &requested).await?;
-    if in_secret_area {
-        check_path_in_secret_area(&guard, &docker_root, &path, op)?;
-    } else {
-        check_path(&guard, &docker_root, &path, op)?;
+    // Containment and the guard first, on the requested path: a path outside
+    // the tree is refused before the node is asked about it.
+    check(&policy, &docker_root, &requested, op, in_secret_area)?;
+    let path_ref = policy.path_ref_str(&requested)?;
+    let resolved = client
+        .call::<PathResolve>(&PathResolveParams {
+            path: path_ref.clone(),
+        })
+        .await?;
+    if resolved.kind == Some(Kind::Symlink) {
+        return Err(HlError::Denied {
+            data: Default::default(),
+            message: format!(
+                "{} is a symbolic link; file tools never follow one, so name its target",
+                resolved.abs_path
+            ),
+        });
     }
+    let path = resolved.abs_path;
+    check(&policy, &docker_root, &path, op, in_secret_area)?;
 
     // The secret area is never served, masked or otherwise; only a path that
     // cleared `check_path` (and so `read_denied`) can carry a redaction.
@@ -197,21 +258,39 @@ async fn resolve_file_impl(
     } else {
         NormPath::parse(&path)
             .ok()
-            .and_then(|norm| guard.redaction_for(&norm).cloned())
+            .and_then(|norm| policy.guard().redaction_for(&norm).cloned())
     };
 
     Ok(ResolvedFile {
         service: matched.service,
+        project,
         node: matched.node,
         host,
         user,
         service_dir,
+        dir_ref: located.dir,
+        compose_files: located.files,
         path,
-        exists,
-        guard,
+        path_ref,
+        exists: resolved.exists,
+        policy,
         docker_root,
         redaction,
     })
+}
+
+fn check(
+    policy: &NodePolicy,
+    docker_root: &str,
+    path: &str,
+    op: Operation,
+    in_secret_area: bool,
+) -> Result<()> {
+    if in_secret_area {
+        check_path_in_secret_area(policy.guard(), docker_root, path, op)
+    } else {
+        check_path(policy.guard(), docker_root, path, op)
+    }
 }
 
 /// Resolve a directory for listing. `rel` is relative to the service
@@ -224,22 +303,22 @@ pub async fn resolve_dir(
     node: Option<&str>,
     rel: Option<&str>,
 ) -> Result<ResolvedFile> {
-    let selector = match rel {
-        Some(rel) => FileSelector::Relative(rel.to_string()),
-        // "." resolves to the service directory itself, through exactly the
-        // same path as any other relative request.
-        None => FileSelector::Relative(".".to_string()),
-    };
     resolve_file(
         runner,
         inv,
         cfg,
         service,
         node,
-        &selector,
+        &dir_selector(rel),
         Operation::Enumerate,
     )
     .await
+}
+
+/// The selector [`resolve_dir`] resolves: "." is the service directory
+/// itself, through exactly the same path as any other relative request.
+pub(crate) fn dir_selector(rel: Option<&str>) -> FileSelector {
+    FileSelector::Relative(rel.unwrap_or(".").to_string())
 }
 
 /// Apply containment, the guard, and the secret-read floor to a resolved path.
@@ -255,12 +334,14 @@ pub fn check_path(guard: &PathGuard, docker_root: &str, path: &str, op: Operatio
 
     if !is_under(&norm, &root) {
         return Err(HlError::Denied {
+            data: Default::default(),
             message: format!("{path} is outside {docker_root}"),
         });
     }
 
     if let Some(reason) = crate::files::secrets::read_denied(path) {
         return Err(HlError::Denied {
+            data: Default::default(),
             message: format!("{path} is a secret path ({reason})"),
         });
     }
@@ -273,12 +354,10 @@ pub fn check_path(guard: &PathGuard, docker_root: &str, path: &str, op: Operatio
 ///
 /// The only legitimate callers are the secret tools themselves
 /// ([`crate::files::secrets`]): `secret_list`, which enumerates names inside
-/// the secret directory and reads env files (`*.env`) only to report their
-/// key names, and `secret_set`, which writes a value the operator's resolver
-/// produced — for one key of an env file, after reading the file to splice
-/// that key in. No content read here leaves those functions. Everything else
-/// goes through [`check_path`], where a secret path is refused for every
-/// operation.
+/// the secret directory and asks the helper for env files' key names, and
+/// `secret_set`, which writes a value the operator's resolver produced.
+/// Everything else goes through [`check_path`], where a secret path is
+/// refused for every operation.
 ///
 /// This is a separate function rather than a `bool` parameter on purpose: a
 /// flag is something a future caller can pass wrongly, and the bypass it
@@ -299,6 +378,7 @@ pub(crate) fn check_path_in_secret_area(
 
     if !is_under(&norm, &root) {
         return Err(HlError::Denied {
+            data: Default::default(),
             message: format!("{path} is outside {docker_root}"),
         });
     }
@@ -307,6 +387,7 @@ pub(crate) fn check_path_in_secret_area(
     // one: a snapshot is a copy of a path no rule was written for.
     if let Some(reason) = crate::files::secrets::snapshot_path_denied(path) {
         return Err(HlError::Denied {
+            data: Default::default(),
             message: format!("{path} is refused ({reason})"),
         });
     }
@@ -319,6 +400,7 @@ fn check_contained(guard: &PathGuard, norm: &NormPath, op: Operation) -> Result<
     match guard.evaluate(Target::Path(norm), op) {
         Decision::Allow => Ok(()),
         Decision::Deny(reason) => Err(HlError::Denied {
+            data: Default::default(),
             message: reason.to_string(),
         }),
     }
@@ -354,99 +436,12 @@ fn join_relative(dir: &str, rel: &str) -> Result<String> {
     Ok(format!("{dir}/{rel}"))
 }
 
-/// The first real compose file in a `config_files` label.
-///
-/// Docker writes the label as a comma-separated list when override files are
-/// in use. `.env` entries are skipped: a label may name one, and it is not a
-/// compose file.
-fn primary_compose_path(label: &str) -> Option<String> {
-    label
-        .split(',')
-        .map(str::trim)
-        .find(|p| !p.is_empty() && !is_env_file(p))
-        .map(str::to_string)
-}
-
-fn is_env_file(path: &str) -> bool {
-    let name = path.rsplit('/').next().unwrap_or(path);
-    name == ".env" || name.starts_with(".env.") || name.ends_with(".env")
-}
-
-fn parent_of(path: &str) -> Option<&str> {
-    path.rsplit_once('/')
-        .map(|(dir, _)| dir)
-        .filter(|d| !d.is_empty())
-}
-
-/// Resolve `path` on the node: real parent, plus whether the leaf exists.
-pub(crate) async fn real_path(
-    runner: &dyn SshRunner,
-    host: &str,
-    user: &str,
-    path: &str,
-) -> Result<(String, bool)> {
-    let cmd = RemoteCmd::new("sh")?
-        .push_literal(frag!("-c"))
-        .arg(RESOLVE_SCRIPT)?
-        .arg("sh")?
-        .operand(path)?;
-    let out = runner.run_remote(host, user, &cmd).await?;
-    if out.exit_code != 0 {
-        return Err(HlError::NotFound {
-            message: format!("no such directory for {path} on {host}"),
-        });
-    }
-    parse_resolved(&out.stdout).ok_or_else(|| {
-        HlError::Fs(format!(
-            "could not resolve {path} on {host}: unexpected output {:?}",
-            out.stdout
-        ))
-    })
-}
-
-/// Parse `<0|1> <path>` from [`RESOLVE_SCRIPT`].
-fn parse_resolved(stdout: &str) -> Option<(String, bool)> {
-    let line = crate::line::strip_line_ending(stdout);
-    let (flag, path) = line.split_once(' ')?;
-    if path.is_empty() {
-        return None;
-    }
-    match flag {
-        "1" => Some((path.to_string(), true)),
-        "0" => Some((path.to_string(), false)),
-        _ => None,
-    }
-}
-
-/// Find a service's compose file when no container carries the label.
-async fn probe_compose(
-    runner: &dyn SshRunner,
-    host: &str,
-    user: &str,
-    dir: &str,
-) -> Result<String> {
-    let cmd = RemoteCmd::new("sh")?
-        .push_literal(frag!("-c"))
-        .arg(PROBE_COMPOSE_SCRIPT)?
-        .arg("sh")?
-        .operand(dir)?;
-    let out = runner.run_remote(host, user, &cmd).await?;
-    let found = crate::line::strip_line_ending(&out.stdout).to_string();
-    if out.exit_code != 0 || found.is_empty() {
-        return Err(HlError::NotFound {
-            message: format!(
-                "no compose file in {dir} on {host} (looked for {})",
-                COMPOSE_FILE_NAMES.join(", ")
-            ),
-        });
-    }
-    Ok(found)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::files::testing::{self, APPS, fixture};
     use crate::fs::guard::{Namespace, PathGuardBuilder};
+    use hlctrl_priv::proto::Method;
 
     fn guard_allowing(path: &str) -> PathGuard {
         PathGuardBuilder::new()
@@ -454,6 +449,101 @@ mod tests {
             .expect("allow")
             .build()
     }
+
+    // ---- resolution through the helper ------------------------------------
+
+    /// The project directory and compose file come from the helper's
+    /// `compose.locate`, and the path from its `path.resolve`.
+    #[tokio::test]
+    async fn the_compose_keyword_resolves_through_the_helper() {
+        let Some(fx) = fixture(|_| {}) else { return };
+        let h = fx.helper();
+        let r = testing::resolve(&h, &fx, &FileSelector::Compose, Operation::Read)
+            .await
+            .expect("resolves");
+        let dir = format!("{}/{APPS}/myapp", fx.path().display());
+        assert_eq!(r.service_dir, dir);
+        assert_eq!(r.path, format!("{dir}/compose.yaml"));
+        assert!(r.exists);
+        assert_eq!(r.project.as_str(), "myapp");
+        assert_eq!(
+            r.compose_file().map(|f| f.to_string()),
+            Some("compose.yaml".into())
+        );
+        assert_eq!(r.project_lock().unwrap().name, "myapp");
+    }
+
+    #[tokio::test]
+    async fn a_new_file_resolves_absent_and_anchors_its_snapshot_on_the_parent() {
+        let Some(fx) = fixture(|_| {}) else { return };
+        let h = fx.helper();
+        let r = testing::resolve(
+            &h,
+            &fx,
+            &FileSelector::Relative("conf/new.yml".into()),
+            Operation::Mutate,
+        )
+        .await
+        .expect("resolves");
+        assert!(!r.exists);
+        assert!(r.compose_file().is_none());
+        assert_eq!(r.snapshot_anchor().rel.as_str(), "myapp/conf");
+        assert_eq!(r.rel_in_dir().unwrap().as_str(), "conf/new.yml");
+    }
+
+    /// A symlink is refused rather than followed: the helper would refuse to
+    /// open it anyway, and the guard's verdict would be about another file.
+    #[tokio::test]
+    async fn a_symlink_is_refused() {
+        let Some(fx) = fixture(|t| {
+            std::os::unix::fs::symlink("/etc/passwd", t.join(APPS).join("myapp/link")).unwrap();
+        }) else {
+            return;
+        };
+        let h = fx.helper();
+        let err = testing::resolve(
+            &h,
+            &fx,
+            &FileSelector::Relative("link".into()),
+            Operation::Read,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, HlError::Denied { .. }), "{err:?}");
+    }
+
+    /// A missing parent directory is the helper's `not_found`.
+    #[tokio::test]
+    async fn a_missing_parent_is_not_found() {
+        let Some(fx) = fixture(|_| {}) else { return };
+        let h = fx.helper();
+        let err = testing::resolve(
+            &h,
+            &fx,
+            &FileSelector::Relative("nope/x.yml".into()),
+            Operation::Read,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, HlError::NotFound { .. }), "{err:?}");
+    }
+
+    /// A secret path is refused before the node is asked about it.
+    #[tokio::test]
+    async fn a_secret_path_is_refused_before_path_resolve() {
+        let h = testing::canned_helper();
+        let err = testing::resolve_canned(
+            &h,
+            &FileSelector::Relative("secrets/token".into()),
+            Operation::Read,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, HlError::Denied { .. }), "{err:?}");
+        assert!(h.calls_of(Method::PathResolve).is_empty());
+    }
+
+    // ---- path checks -------------------------------------------------------
 
     /// A redact rule never lifts the secret floor: `check_path` (the gate
     /// `resolve_file` runs before it computes any redaction) still refuses.
@@ -556,7 +646,7 @@ mod tests {
     #[test]
     fn mutation_needs_an_allow_entry() {
         // Reads fall through to allow; mutations default-deny. A node whose
-        // fs_rules allow nothing must not be writable.
+        // policy allows nothing must not be writable.
         let empty = PathGuard::new();
         let path = "/fast/docker/data/traefik/compose.yaml";
         check_path(&empty, "/fast/docker/data", path, Operation::Read)
@@ -659,55 +749,6 @@ mod tests {
         assert_eq!(
             join_relative(dir, "./dynamic/routers.yaml").unwrap(),
             format!("{dir}/dynamic/routers.yaml")
-        );
-    }
-
-    // ---- compose label parsing --------------------------------------------
-
-    #[test]
-    fn label_list_takes_the_first_compose_file_skipping_env() {
-        assert_eq!(
-            primary_compose_path("/srv/app/.env,/srv/app/compose.yaml").as_deref(),
-            Some("/srv/app/compose.yaml")
-        );
-        assert_eq!(
-            primary_compose_path("/srv/app/compose.yaml,/srv/app/override.yaml").as_deref(),
-            Some("/srv/app/compose.yaml")
-        );
-        assert_eq!(primary_compose_path("").as_deref(), None);
-    }
-
-    #[test]
-    fn env_file_shapes_are_recognised() {
-        assert!(is_env_file("/srv/app/.env"));
-        assert!(is_env_file("/srv/app/.env.local"));
-        assert!(is_env_file("/srv/app/prod.env"));
-        assert!(!is_env_file("/srv/app/compose.yaml"));
-    }
-
-    // ---- resolver output parsing ------------------------------------------
-
-    #[test]
-    fn resolved_output_parses_existence_flag() {
-        assert_eq!(
-            parse_resolved("1 /fast/docker/data/traefik/compose.yaml"),
-            Some(("/fast/docker/data/traefik/compose.yaml".to_string(), true))
-        );
-        assert_eq!(
-            parse_resolved("0 /fast/docker/data/traefik/new.yaml\n"),
-            Some(("/fast/docker/data/traefik/new.yaml".to_string(), false))
-        );
-        assert_eq!(parse_resolved(""), None);
-        assert_eq!(parse_resolved("2 /nope"), None);
-    }
-
-    #[test]
-    fn resolved_path_keeps_a_trailing_space_in_the_name() {
-        // A file name may legitimately end in a space; the transport strips
-        // exactly one line ending and nothing else.
-        assert_eq!(
-            parse_resolved("1 /fast/docker/data/odd name \n"),
-            Some(("/fast/docker/data/odd name ".to_string(), true))
         );
     }
 }

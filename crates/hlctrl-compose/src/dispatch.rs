@@ -1,19 +1,22 @@
-//! SSH dispatch of `docker compose` commands, streaming output as `RunEvent`.
+//! Dispatch of one compose operation through the node's helper, streaming
+//! output as `RunEvent`.
 //!
-//! This module replaces the vendored `docker --context` dispatch from
-//! the legacy docker-compose-controller `docker.rs` with SSH-first execution.
-//! The JSON-progress parsing logic is ported directly; the execution mechanism
-//! is replaced with `SshRunner::run_remote_streaming`.
+//! The helper op `compose.run` (§11.10 of
+//! `docs/decisions/node-privileged-helper.md`) locates the project, takes its
+//! project lock, and runs `docker compose --progress json` with the verb's
+//! fixed words. Its stdout and stderr come back as streams 1 and 2, then
+//! `{exit_code}`. The JSON-progress parsing below is the controller's.
 
-use hlctrl_core::frag;
 use std::collections::HashSet;
 use std::time::Instant;
 
 use tokio::sync::mpsc;
 
-use hlctrl_core::error::{HlError, Result, SshError};
-use hlctrl_core::remote_cmd::RemoteCmd;
-use hlctrl_core::ssh::{SshLine, SshRunner};
+use hlctrl_core::error::{HlError, Result};
+use hlctrl_core::ssh::SshRunner;
+use hlctrl_core::stream_lines::{LineSink, StreamLine};
+use hlctrl_priv::proto::docker_ops::{ComposeRun, RunParams};
+use hlctrl_priv::proto::types::{ProjectName, ServiceName};
 
 use crate::event::{ComposeResult, RunEvent};
 use crate::model::{ComposeCmd, ComposeTarget};
@@ -52,28 +55,49 @@ struct DockerWarning {
 }
 
 // ---------------------------------------------------------------------------
-// Command builder (pure / unit-testable)
+// Request builder (pure / unit-testable)
 // ---------------------------------------------------------------------------
 
-/// Build the remote shell command string for one compose operation.
+/// The `compose.run` request for one operation: the target's project, the
+/// command's verb, and the target's services (every service of the project
+/// when it names none).
 ///
-/// Format:
-/// ```text
-/// docker compose --progress json -f <quoted-compose-path> <cmd-args...>
-/// ```
-///
-/// Returns `Err(HlError::Ssh(SshError::Quote(..)))` if `compose_path` contains
-/// a character that cannot be safely shell-quoted (e.g. a NUL byte).
-pub fn build_command(target: &ComposeTarget, cmd: ComposeCmd) -> Result<RemoteCmd> {
-    let out = RemoteCmd::new("docker")?
-        .push_literal(frag!("compose --progress json -f"))
-        .arg(&target.compose_path)?;
-    // `ComposeCmd::op_literal` is a compile-time-checked fragment, so it goes
-    // through `push_literal`: the caller picks the enum variant, never the
-    // command text.
-    Ok(out.push_literal(cmd.op_literal()))
+/// Returns `Err(HlError::InvalidInput)` when the project name or a service
+/// name is outside the helper's grammar, or when services are named for a
+/// verb that takes none (`down`, `rmi`); nothing is sent.
+pub fn run_params(target: &ComposeTarget, cmd: ComposeCmd) -> Result<RunParams> {
+    let project = ProjectName::parse(&target.project).map_err(|e| HlError::InvalidInput {
+        message: format!("project '{}': {e}", target.project),
+    })?;
+    let verb = cmd.verb();
+    let services = if target.services.is_empty() {
+        None
+    } else if !verb.takes_services() {
+        return Err(HlError::InvalidInput {
+            message: format!(
+                "services cannot be named for {}: it acts on the whole project",
+                verb.words().join(" ")
+            ),
+        });
+    } else {
+        Some(
+            target
+                .services
+                .iter()
+                .map(|s| {
+                    ServiceName::parse(s).map_err(|e| HlError::InvalidInput {
+                        message: format!("service '{s}': {e}"),
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?,
+        )
+    };
+    Ok(RunParams {
+        project,
+        verb,
+        services,
+    })
 }
-
 // ---------------------------------------------------------------------------
 // Line parser
 // ---------------------------------------------------------------------------
@@ -138,137 +162,98 @@ fn parse_line(key: &str, line: &str, is_stderr: bool) -> Option<RunEvent> {
 // Public entry point
 // ---------------------------------------------------------------------------
 
-/// Run one compose op against one target over SSH, streaming parsed `RunEvent`s
-/// to `tx` as output arrives, and returning the terminal `ComposeResult`.
+/// Run one compose op against one target through its node's helper,
+/// streaming parsed `RunEvent`s to `tx` as output arrives, and returning the
+/// terminal `ComposeResult`.
 ///
 /// Emits `Output` and `Progress` events during the run; does NOT emit
 /// `Started`/`Completed` (the scheduler owns those).
 ///
 /// # Exit-code contract
 ///
-/// | SSH result                         | Return value                          |
+/// | `compose.run` outcome              | Return value                          |
 /// |------------------------------------|---------------------------------------|
-/// | `Ok(SshOutput{exit_code: 0})`      | `Ok(ComposeResult{success:true, ..})`  |
-/// | `Err(SshError::RemoteExit{code,stderr})`     | `Ok(ComposeResult{success:false, exit_code:code, ..})` |
-/// | `Err(SshError::Connection{..})`    | `Err(HlError::Ssh(SshError::Connection{..}))` |
-/// | `Err(SshError::Quote(..))`         | `Err(HlError::Ssh(SshError::Quote(..)))` (before SSH) |
+/// | `{exit_code: 0}`                   | `Ok(ComposeResult{success:true, ..})` |
+/// | `{exit_code: n}`, `n != 0`         | `Ok(ComposeResult{success:false, exit_code:n, ..})` |
+/// | the project lock is held           | `Err(HlError::Locked{..})`            |
+/// | node unreachable, helper refusal   | `Err(..)`, the error as it is         |
+/// | project outside the name grammar   | `Err(HlError::InvalidInput)`, nothing sent |
 ///
-/// A non-zero compose exit is NOT propagated as an error — the operation ran
-/// successfully over the wire; the compose command itself failed. The scheduler
-/// inspects `ComposeResult::success` to decide what to do next.
+/// A non-zero compose exit is NOT propagated as an error — the operation ran;
+/// the compose command itself failed. The scheduler inspects
+/// `ComposeResult::success` to decide what to do next.
 pub async fn run_compose_streaming(
     runner: &dyn SshRunner,
     target: &ComposeTarget,
     cmd: ComposeCmd,
     tx: mpsc::Sender<RunEvent>,
 ) -> Result<ComposeResult> {
-    let command = build_command(target, cmd)?;
+    let params = run_params(target, cmd)?;
+    let client = runner.priv_client(&target.ssh_host, &target.ssh_user);
     let start = Instant::now();
 
-    // Internal channel for streaming SSH lines.
-    let (line_tx, mut line_rx) = mpsc::channel::<SshLine>(256);
+    // The helper call and the line drain run together: each line is parsed
+    // and sent to the caller as it completes, while the call still runs.
+    let (line_tx, mut line_rx) = mpsc::unbounded_channel::<StreamLine>();
+    let call_fut = async move {
+        let mut sink = LineSink::new(line_tx);
+        let r = client
+            .call_streaming::<ComposeRun>(&params, None, &mut sink)
+            .await;
+        // A last line without a line ending is still a line; dropping the
+        // sink then ends the drain.
+        sink.finish();
+        r
+    };
 
-    // Spawn the SSH runner as a separate task so we can drain the line channel
-    // concurrently.  This is necessary to prevent the bounded channel from
-    // blocking the runner when the consumer is slow.
     let key = target.key.clone();
-    let ssh_host = target.ssh_host.clone();
-    let ssh_user = target.ssh_user.clone();
-
-    // We run `run_remote_streaming` via tokio::join! so both the SSH future and
-    // the line-drain loop run concurrently (cooperative multitasking on a single
-    // thread).  This prevents a deadlock where the bounded SshLine channel fills
-    // up and the runner awaits a send while we also await the runner.
-    //
-    // The drain future sends each parsed RunEvent to the caller's `tx` INLINE
-    // as lines arrive — this is what makes the stream live.  Because `tx.send().await`
-    // yields cooperatively, the ssh_fut continues to make progress between sends.
-    // Backpressure chain: slow caller rx → tx.send().await blocks drain → SshLine
-    // channel(256) fills → run_remote_streaming's pump blocks → remote pipe pressure.
-    let ssh_fut = runner.run_remote_streaming(&ssh_host, &ssh_user, &command, line_tx);
-
     let drain_fut = async {
         let mut seen_ids: HashSet<String> = HashSet::new();
+        let mut stdout: Vec<String> = Vec::new();
+        let mut stderr: Vec<String> = Vec::new();
         let mut tx_alive = true;
-        while let Some(ssh_line) = line_rx.recv().await {
-            let (raw_line, is_stderr) = match ssh_line {
-                SshLine::Stdout(l) => (l, false),
-                SshLine::Stderr(l) => (l, true),
-            };
-            if let Some(ev) = parse_line(&key, &raw_line, is_stderr) {
+        while let Some(StreamLine { line, is_stderr }) = line_rx.recv().await {
+            if let Some(ev) = parse_line(&key, &line, is_stderr) {
                 // Track distinct progress IDs for containers_affected.
                 if let RunEvent::Progress { ref id, .. } = ev {
                     seen_ids.insert(id.clone());
                 }
-                // Send inline: yields to let ssh_fut progress; only stop sending
-                // if the caller's receiver has gone away, but keep draining so the
-                // remote op completes regardless.
+                // Only stop sending if the caller's receiver has gone away;
+                // keep draining so the remote op completes regardless.
                 if tx_alive && tx.send(ev).await.is_err() {
                     tx_alive = false;
                 }
             }
+            if is_stderr {
+                stderr.push(line);
+            } else {
+                stdout.push(line);
+            }
         }
-        seen_ids
+        (seen_ids, stdout, stderr)
     };
 
-    let (ssh_result, seen_ids) = tokio::join!(ssh_fut, drain_fut);
-
+    let (call_result, (seen_ids, stdout, stderr)) = tokio::join!(call_fut, drain_fut);
+    let exit = call_result?;
     let duration_ms = start.elapsed().as_millis() as u64;
 
-    // Map the SSH result to a ComposeResult, distinguishing compose failures
-    // (non-zero exit ≠ 255) from connection failures (exit 255 / spawn error).
-    match ssh_result {
-        Ok(out) => {
-            // Clean exit (exit_code == 0 is the only Ok path from classify_output).
-            Ok(ComposeResult {
-                key: target.key.clone(),
-                node: target.node.clone(),
-                project: target.project.clone(),
-                success: out.exit_code == 0,
-                exit_code: out.exit_code,
-                stdout: out.stdout,
-                stderr: out.stderr,
-                duration_ms,
-                // NOTE: best-effort approximation — count of distinct progress `id`s
-                // seen during streaming.  This mirrors the JSON-mode logic in the
-                // reference docker.rs (parse_affected_containers_json) but without
-                // filtering on terminal status text because the SSHOutput.stdout
-                // is already exhausted by the line channel. Over SSH we lose the
-                // ability to re-parse the buffer, so we count all distinct ids.
-                // This may over-count for multi-layer pulls but is consistent with
-                // the live-streaming discipline.
-                containers_affected: seen_ids.len(),
-                lock_busy: false,
-                lock_failed: false,
-            })
-        }
-        Err(SshError::RemoteExit { code, stderr, .. }) => {
-            // Compose exited non-zero (exit 1..254): a successful SSH dispatch
-            // that ran a failing compose op.  Return Ok with success=false so
-            // the scheduler can decide what to do.
-            Ok(ComposeResult {
-                key: target.key.clone(),
-                node: target.node.clone(),
-                project: target.project.clone(),
-                success: false,
-                exit_code: code,
-                stdout: String::new(), // stdout already consumed by the streaming channel
-                stderr,
-                duration_ms,
-                containers_affected: seen_ids.len(),
-                lock_busy: false,
-                lock_failed: false,
-            })
-        }
-        Err(e @ SshError::Connection { .. })
-        | Err(e @ SshError::Signaled { .. })
-        | Err(e @ SshError::Spawn { .. })
-        | Err(e @ SshError::Timeout { .. })
-        | Err(e @ SshError::Quote(_)) => {
-            // Transport-level or spawn failure — propagate as HlError::Ssh.
-            Err(HlError::Ssh(e))
-        }
-    }
+    Ok(ComposeResult {
+        key: target.key.clone(),
+        node: target.node.clone(),
+        project: target.project.clone(),
+        success: exit.exit_code == 0,
+        exit_code: exit.exit_code,
+        stdout: stdout.join("\n"),
+        stderr: stderr.join("\n"),
+        duration_ms,
+        // NOTE: best-effort approximation — count of distinct progress `id`s
+        // seen during streaming. This may over-count for multi-layer pulls
+        // but is consistent with the live-streaming discipline.
+        containers_affected: seen_ids.len(),
+        lock_busy: false,
+        lock_failed: false,
+        error: None,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -278,7 +263,12 @@ pub async fn run_compose_streaming(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hlctrl_core::ssh::{MockSshRunner, SshOutput};
+    use hlctrl_core::priv_client::testing::FakeHelper;
+    use hlctrl_core::test_nodes::Nodes;
+    use hlctrl_priv::proto::docker_ops::{ComposeVerb, ExitResult};
+    use hlctrl_priv::proto::error::{ErrorKind, HelperError};
+    use hlctrl_priv::proto::method::Method;
+    use hlctrl_priv::proto::stream::{STREAM_ERR, STREAM_OUT};
 
     /// Build a test target with predictable fields.
     fn make_target() -> ComposeTarget {
@@ -291,98 +281,106 @@ mod tests {
         )
     }
 
-    // -----------------------------------------------------------------------
-    // 7. build_command — pure unit test (no runner needed)
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn build_command_contains_docker_compose_progress_json() {
-        let target = make_target();
-        let cmd = build_command(&target, ComposeCmd::Up).unwrap().build();
-        assert!(
-            cmd.contains("docker compose --progress json"),
-            "expected 'docker compose --progress json'; got: {cmd}"
-        );
-    }
-
-    #[test]
-    fn build_command_contains_quoted_compose_path() {
-        let target = make_target();
-        let cmd = build_command(&target, ComposeCmd::Up).unwrap().build();
-        // Plain path with no special chars should appear unquoted.
-        assert!(
-            cmd.contains("/opt/myapp/docker-compose.yml"),
-            "expected compose path; got: {cmd}"
-        );
-    }
-
-    #[test]
-    fn build_command_contains_op_args_up() {
-        let target = make_target();
-        let cmd = build_command(&target, ComposeCmd::Up).unwrap().build();
-        assert!(
-            cmd.ends_with("up -d"),
-            "expected 'up -d' at end; got: {cmd}"
-        );
-    }
-
-    #[test]
-    fn build_command_contains_op_args_pull() {
-        let target = make_target();
-        let cmd = build_command(&target, ComposeCmd::Pull).unwrap().build();
-        assert!(cmd.ends_with("pull"), "expected 'pull' at end; got: {cmd}");
-    }
-
-    #[test]
-    fn build_command_path_with_spaces_is_quoted() {
-        let target = ComposeTarget::new("n", "p", "h", "u", "/opt/my app/docker-compose.yml");
-        let cmd = build_command(&target, ComposeCmd::Stop).unwrap().build();
-        assert!(
-            cmd.contains("'/opt/my app/docker-compose.yml'"),
-            "path with space must be single-quoted; got: {cmd}"
-        );
-    }
-
-    #[test]
-    fn build_command_null_byte_path_returns_err() {
-        let target = ComposeTarget::new("n", "p", "h", "u", "/opt/bad\0path");
-        let result = build_command(&target, ComposeCmd::Up);
-        assert!(
-            result.is_err(),
-            "null byte in path must produce Err; got: {result:?}"
-        );
-    }
-
-    #[test]
-    fn build_command_rmi_has_all_args() {
-        let target = make_target();
-        let cmd = build_command(&target, ComposeCmd::Rmi).unwrap().build();
-        assert!(
-            cmd.ends_with("down --rmi all"),
-            "expected 'down --rmi all' at end; got: {cmd}"
-        );
+    /// A helper answering `compose.run` by writing `out` to stream 1 and
+    /// `err` to stream 2, then exiting with `code`.
+    fn helper(out: &'static str, err: &'static str, code: i32) -> FakeHelper {
+        let h = FakeHelper::new();
+        h.on_ctx::<ComposeRun, _>(move |ctx, _p| {
+            if !out.is_empty() {
+                ctx.write_output(STREAM_OUT, out.as_bytes())?;
+            }
+            if !err.is_empty() {
+                ctx.write_output(STREAM_ERR, err.as_bytes())?;
+            }
+            Ok(ExitResult { exit_code: code })
+        });
+        h
     }
 
     // -----------------------------------------------------------------------
-    // Streaming tests — MockSshRunner (offline)
+    // run_params — pure unit tests (no helper needed)
     // -----------------------------------------------------------------------
 
-    /// Build a realistic `docker compose --progress json` stdout payload mixing
+    #[test]
+    fn run_params_carry_project_and_verb() {
+        let p = run_params(&make_target(), ComposeCmd::Up).unwrap();
+        assert_eq!(p.project.as_str(), "myapp");
+        assert_eq!(p.verb, ComposeVerb::Up);
+        assert_eq!(p.services, None);
+    }
+
+    #[test]
+    fn run_params_carry_the_named_services() {
+        let t = make_target().with_services(vec!["web".into(), "db".into()]);
+        let p = run_params(&t, ComposeCmd::Restart).unwrap();
+        let names: Vec<&str> = p
+            .services
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|s| s.as_str())
+            .collect();
+        assert_eq!(names, ["web", "db"]);
+    }
+
+    #[test]
+    fn run_params_refuses_bad_service_names_and_verbs_that_take_none() {
+        for bad in ["", "-x", "a b", "web;rm", "w*"] {
+            let t = make_target().with_services(vec![bad.into()]);
+            let r = run_params(&t, ComposeCmd::Up);
+            assert!(
+                matches!(r, Err(HlError::InvalidInput { .. })),
+                "{bad:?}: {r:?}"
+            );
+        }
+        for cmd in [ComposeCmd::Down, ComposeCmd::Rmi] {
+            let t = make_target().with_services(vec!["web".into()]);
+            let r = run_params(&t, cmd);
+            assert!(
+                matches!(r, Err(HlError::InvalidInput { .. })),
+                "{cmd:?}: {r:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn run_params_rmi_is_the_rmi_verb() {
+        let p = run_params(&make_target(), ComposeCmd::Rmi).unwrap();
+        assert_eq!(p.verb, ComposeVerb::Rmi);
+        assert_eq!(p.verb.words(), ["down", "--rmi", "all"]);
+    }
+
+    #[test]
+    fn run_params_project_outside_the_grammar_is_invalid_input() {
+        for bad in ["My App", "-x", "a;b", "", "bad\0name"] {
+            let t = ComposeTarget::new("n", bad, "h", "u", "/p");
+            let r = run_params(&t, ComposeCmd::Up);
+            assert!(
+                matches!(r, Err(HlError::InvalidInput { .. })),
+                "{bad:?}: {r:?}"
+            );
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Streaming tests — in-process helper
+    // -----------------------------------------------------------------------
+
+    /// A realistic `docker compose --progress json` stdout payload mixing
     /// JSON progress records and plain text.
-    fn mock_stdout() -> String {
-        let lines = [
-            // Plain text (non-JSON) — should emit Output{is_stderr:false}
-            "Compose up starting...",
-            // DockerProgress JSON records
-            r#"{"id":"sha256:abc","parent_id":null,"status":"Pulling","text":"Pulling image","current":512,"total":1024,"percent":50}"#,
-            r#"{"id":"sha256:def","parent_id":"sha256:abc","status":"Done","text":"Pulled","current":null,"total":null,"percent":null}"#,
-            // Another plain text line
-            "Network created",
-            // Progress with optional fields
-            r#"{"id":"container-1","status":"Started","text":"Started","current":null,"total":null,"percent":null}"#,
-        ];
-        lines.join("\n")
-    }
+    const MOCK_STDOUT: &str = concat!(
+        // Plain text (non-JSON) — should emit Output{is_stderr:false}
+        "Compose up starting...\n",
+        // DockerProgress JSON records
+        r#"{"id":"sha256:abc","parent_id":null,"status":"Pulling","text":"Pulling image","current":512,"total":1024,"percent":50}"#,
+        "\n",
+        r#"{"id":"sha256:def","parent_id":"sha256:abc","status":"Done","text":"Pulled","current":null,"total":null,"percent":null}"#,
+        "\n",
+        // Another plain text line
+        "Network created\n",
+        // Progress with optional fields
+        r#"{"id":"container-1","status":"Started","text":"Started","current":null,"total":null,"percent":null}"#,
+    );
 
     /// Drain a RunEvent receiver until it is empty, returning all events.
     async fn drain(mut rx: mpsc::Receiver<RunEvent>) -> Vec<RunEvent> {
@@ -394,20 +392,30 @@ mod tests {
         events
     }
 
+    async fn run(h: &FakeHelper, cmd: ComposeCmd) -> (Result<ComposeResult>, Vec<RunEvent>) {
+        let (tx, rx) = mpsc::channel(64);
+        let r = run_compose_streaming(h, &make_target(), cmd, tx).await;
+        (r, drain(rx).await)
+    }
+
+    #[tokio::test]
+    async fn the_request_names_the_project_and_verb() {
+        let h = helper("", "", 0);
+        run(&h, ComposeCmd::Rebuild).await.0.unwrap();
+        let calls = h.calls_of(Method::ComposeRun);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].host, "charlie.lan");
+        assert_eq!(
+            calls[0].params,
+            serde_json::json!({"project": "myapp", "verb": "rebuild"})
+        );
+    }
+
     // 1. Progress JSON parsed → RunEvent::Progress with correct fields
     #[tokio::test]
     async fn test_progress_json_parsed() {
-        let mock = MockSshRunner::new(vec![Ok(SshOutput {
-            stdout: mock_stdout(),
-            stderr: String::new(),
-            exit_code: 0,
-        })]);
-        let target = make_target();
-        let (tx, rx) = mpsc::channel(64);
-        let _ = run_compose_streaming(&mock, &target, ComposeCmd::Up, tx)
-            .await
-            .unwrap();
-        let events = drain(rx).await;
+        let (r, events) = run(&helper(MOCK_STDOUT, "", 0), ComposeCmd::Up).await;
+        r.unwrap();
 
         let progress_events: Vec<_> = events
             .iter()
@@ -454,87 +462,58 @@ mod tests {
         assert_eq!(text2, "Pulled");
     }
 
+    fn outputs(events: &[RunEvent]) -> Vec<(&str, bool)> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                RunEvent::Output {
+                    line, is_stderr, ..
+                } => Some((line.as_str(), *is_stderr)),
+                _ => None,
+            })
+            .collect()
+    }
+
     // 2. Non-JSON stdout line → RunEvent::Output{is_stderr:false}
     #[tokio::test]
     async fn test_non_json_stdout_line_is_output() {
-        let mock = MockSshRunner::new(vec![Ok(SshOutput {
-            stdout: "plain text line\nsecond line".to_string(),
-            stderr: String::new(),
-            exit_code: 0,
-        })]);
-        let target = make_target();
-        let (tx, rx) = mpsc::channel(64);
-        let _ = run_compose_streaming(&mock, &target, ComposeCmd::Up, tx)
-            .await
-            .unwrap();
-        let events = drain(rx).await;
-
-        let output_events: Vec<_> = events
-            .iter()
-            .filter_map(|e| {
-                if let RunEvent::Output {
-                    line, is_stderr, ..
-                } = e
-                {
-                    Some((line.as_str(), *is_stderr))
-                } else {
-                    None
-                }
-            })
-            .collect();
-
-        assert_eq!(output_events.len(), 2, "expected 2 Output events");
-        assert_eq!(output_events[0], ("plain text line", false));
-        assert_eq!(output_events[1], ("second line", false));
+        let (r, events) = run(
+            &helper("plain text line\nsecond line", "", 0),
+            ComposeCmd::Up,
+        )
+        .await;
+        r.unwrap();
+        assert_eq!(
+            outputs(&events),
+            [("plain text line", false), ("second line", false)]
+        );
     }
 
     // 3. Stderr line → RunEvent::Output{is_stderr:true}
     #[tokio::test]
     async fn test_stderr_line_is_output_is_stderr_true() {
-        let mock = MockSshRunner::new(vec![Ok(SshOutput {
-            stdout: String::new(),
-            stderr: "error: something went wrong".to_string(),
-            exit_code: 0,
-        })]);
-        let target = make_target();
-        let (tx, rx) = mpsc::channel(64);
-        let _ = run_compose_streaming(&mock, &target, ComposeCmd::Up, tx)
-            .await
-            .unwrap();
-        let events = drain(rx).await;
+        let (r, events) = run(
+            &helper("", "error: something went wrong", 0),
+            ComposeCmd::Up,
+        )
+        .await;
+        r.unwrap();
+        assert_eq!(outputs(&events), [("error: something went wrong", true)]);
+    }
 
-        let stderr_events: Vec<_> = events
-            .iter()
-            .filter_map(|e| {
-                if let RunEvent::Output {
-                    line, is_stderr, ..
-                } = e
-                {
-                    Some((line.as_str(), *is_stderr))
-                } else {
-                    None
-                }
-            })
-            .collect();
-
-        assert_eq!(stderr_events.len(), 1);
-        assert_eq!(stderr_events[0], ("error: something went wrong", true));
+    /// A line's own trailing whitespace is data: only the line ending goes.
+    #[tokio::test]
+    async fn only_the_line_ending_is_removed() {
+        let (r, events) = run(&helper("a \t\r\nb\r\r\n", "", 0), ComposeCmd::Up).await;
+        r.unwrap();
+        assert_eq!(outputs(&events), [("a \t", false), ("b\r", false)]);
     }
 
     // 4. Exit 0 → ComposeResult{success:true, exit_code:0} with key/node/project
     #[tokio::test]
     async fn test_exit_zero_success() {
-        let mock = MockSshRunner::new(vec![Ok(SshOutput {
-            stdout: String::new(),
-            stderr: String::new(),
-            exit_code: 0,
-        })]);
-        let target = make_target();
-        let (tx, _rx) = mpsc::channel(64);
-        let result = run_compose_streaming(&mock, &target, ComposeCmd::Up, tx)
-            .await
-            .unwrap();
-
+        let (r, _) = run(&helper("", "", 0), ComposeCmd::Up).await;
+        let result = r.unwrap();
         assert!(result.success, "expected success=true");
         assert_eq!(result.exit_code, 0);
         assert_eq!(result.key, "charlie/myapp");
@@ -542,191 +521,119 @@ mod tests {
         assert_eq!(result.project, "myapp");
     }
 
-    // 5. Non-zero compose exit → returns Ok(ComposeResult{success:false, exit_code:1}), NOT an Err
-    //
-    // MockSshRunner's run_remote_streaming uses the default trait impl which calls
-    // run_remote.  run_remote pops from the response queue.  If the queue contains
-    // Err(SshError::RemoteExit{code:1,..}), run_remote returns that Err, and the
-    // default streaming impl propagates it through.  So run_compose_streaming must
-    // handle Err(SshError::RemoteExit) → Ok(ComposeResult{success:false}).
+    // 5. Non-zero compose exit → Ok(ComposeResult{success:false, exit_code:1}), NOT an Err
     #[tokio::test]
     async fn test_nonzero_exit_returns_ok_result_not_err() {
-        let mock = MockSshRunner::new(vec![Err(SshError::RemoteExit {
-            node: "charlie.lan".to_string(),
-            code: 1,
-            stderr: "compose error output".to_string(),
-        })]);
-        let target = make_target();
-        let (tx, _rx) = mpsc::channel(64);
-        let result = run_compose_streaming(&mock, &target, ComposeCmd::Up, tx).await;
-
-        assert!(
-            result.is_ok(),
-            "non-zero compose exit must return Ok, not Err; got: {result:?}"
-        );
-        let r = result.unwrap();
+        let (r, _) = run(&helper("", "compose error output\n", 1), ComposeCmd::Up).await;
+        let r = r.expect("non-zero compose exit must return Ok, not Err");
         assert!(!r.success, "success must be false");
         assert_eq!(r.exit_code, 1);
         assert_eq!(r.stderr, "compose error output");
     }
 
-    // 5b. Test with exit_code != 0 also via Ok(SshOutput{exit_code:N}) path
-    // NOTE: MockSshRunner → classify_output maps Ok(SshOutput) only for exit_code==0
-    // (all other codes come back as Err from classify_output inside run_remote).
-    // This test validates the Err(SshError::RemoteExit) recovery path with code:2.
     #[tokio::test]
     async fn test_nonzero_exit_code_2_returns_ok_result() {
-        let mock = MockSshRunner::new(vec![Err(SshError::RemoteExit {
-            node: "charlie.lan".to_string(),
-            code: 2,
-            stderr: "service failed to start".to_string(),
-        })]);
-        let target = make_target();
-        let (tx, _rx) = mpsc::channel(64);
-        let result = run_compose_streaming(&mock, &target, ComposeCmd::Up, tx).await;
-
-        assert!(result.is_ok());
-        let r = result.unwrap();
+        let (r, _) = run(&helper("", "service failed to start", 2), ComposeCmd::Up).await;
+        let r = r.unwrap();
         assert!(!r.success);
         assert_eq!(r.exit_code, 2);
     }
 
-    // 6. Connection error → run_compose_streaming returns Err
+    // 6. Unreachable node → Err(Unreachable)
     #[tokio::test]
-    async fn test_connection_error_returns_err() {
-        let mock = MockSshRunner::new(vec![Err(SshError::connection(
-            "charlie.lan",
-            "Connection refused",
-        ))]);
-        let target = make_target();
+    async fn test_unreachable_node_returns_err() {
+        let nodes = Nodes::new().down("charlie.lan", "Connection refused", "refused");
         let (tx, _rx) = mpsc::channel(64);
-        let result = run_compose_streaming(&mock, &target, ComposeCmd::Up, tx).await;
-
+        let result = run_compose_streaming(&nodes, &make_target(), ComposeCmd::Up, tx).await;
         assert!(
-            result.is_err(),
-            "connection error must propagate as Err; got: {result:?}"
+            matches!(result, Err(HlError::Unreachable { .. })),
+            "unreachable node must propagate as Err; got: {result:?}"
         );
-        match result.unwrap_err() {
-            HlError::Ssh(SshError::Connection { node, .. }) => {
-                assert_eq!(node, "charlie.lan");
-            }
-            other => panic!("expected HlError::Ssh(Connection); got: {other:?}"),
+    }
+
+    /// The helper's project lock held by another operation: `Locked`, as the
+    /// helper reported it.
+    #[tokio::test]
+    async fn a_held_project_lock_is_locked() {
+        let h = FakeHelper::new();
+        h.on::<ComposeRun, _>(|_| {
+            Err(HelperError::new(
+                ErrorKind::Locked,
+                "project lock myapp is held",
+            ))
+        });
+        let (r, _) = run(&h, ComposeCmd::Up).await;
+        match r {
+            Err(HlError::Locked { message, .. }) => assert!(message.contains("held"), "{message}"),
+            other => panic!("expected Locked; got: {other:?}"),
         }
     }
 
-    // 6b. Quote error (from build_command) also returns Err
+    // 6b. A project outside the grammar is refused before any call
     #[tokio::test]
-    async fn test_quote_error_in_path_returns_err() {
-        let target = ComposeTarget::new("n", "p", "h", "u", "/opt/bad\0path");
-        let mock = MockSshRunner::new(vec![]);
+    async fn test_invalid_project_returns_err_without_a_call() {
+        let h = helper("", "", 0);
+        let target = ComposeTarget::new("n", "Bad Project", "h", "u", "/p");
         let (tx, _rx) = mpsc::channel(64);
-        let result = run_compose_streaming(&mock, &target, ComposeCmd::Up, tx).await;
+        let result = run_compose_streaming(&h, &target, ComposeCmd::Up, tx).await;
         assert!(
-            result.is_err(),
-            "null byte in path must produce Err; got: {result:?}"
+            matches!(result, Err(HlError::InvalidInput { .. })),
+            "{result:?}"
         );
+        assert!(h.calls().is_empty());
     }
 
     // Bonus: DockerWarning JSON on stderr → RunEvent::Output with msg field
     #[tokio::test]
     async fn test_docker_warning_on_stderr_uses_msg_field() {
-        let warning_json = r#"{"level":"warning","msg":"image platform mismatch"}"#;
-        let mock = MockSshRunner::new(vec![Ok(SshOutput {
-            stdout: String::new(),
-            stderr: warning_json.to_string(),
-            exit_code: 0,
-        })]);
-        let target = make_target();
-        let (tx, rx) = mpsc::channel(64);
-        let _ = run_compose_streaming(&mock, &target, ComposeCmd::Up, tx)
-            .await
-            .unwrap();
-        let events = drain(rx).await;
-
+        let (r, events) = run(
+            &helper(
+                "",
+                r#"{"level":"warning","msg":"image platform mismatch"}"#,
+                0,
+            ),
+            ComposeCmd::Up,
+        )
+        .await;
+        r.unwrap();
         assert_eq!(events.len(), 1);
-        match &events[0] {
-            RunEvent::Output {
-                line, is_stderr, ..
-            } => {
-                assert_eq!(line, "image platform mismatch");
-                assert!(*is_stderr, "warning on stderr should have is_stderr=true");
-            }
-            other => panic!("expected Output event; got: {other:?}"),
-        }
+        assert_eq!(outputs(&events), [("image platform mismatch", true)]);
     }
 
     // Bonus: DockerWarning JSON on stdout → RunEvent::Output{is_stderr:false}
     #[tokio::test]
     async fn test_docker_warning_on_stdout_uses_msg_field() {
-        let warning_json = r#"{"level":"info","msg":"using legacy compose format"}"#;
-        let mock = MockSshRunner::new(vec![Ok(SshOutput {
-            stdout: warning_json.to_string(),
-            stderr: String::new(),
-            exit_code: 0,
-        })]);
-        let target = make_target();
-        let (tx, rx) = mpsc::channel(64);
-        let _ = run_compose_streaming(&mock, &target, ComposeCmd::Up, tx)
-            .await
-            .unwrap();
-        let events = drain(rx).await;
-
+        let (r, events) = run(
+            &helper(
+                r#"{"level":"info","msg":"using legacy compose format"}"#,
+                "",
+                0,
+            ),
+            ComposeCmd::Up,
+        )
+        .await;
+        r.unwrap();
         assert_eq!(events.len(), 1);
-        match &events[0] {
-            RunEvent::Output {
-                line, is_stderr, ..
-            } => {
-                assert_eq!(line, "using legacy compose format");
-                assert!(!is_stderr);
-            }
-            other => panic!("expected Output event; got: {other:?}"),
-        }
+        assert_eq!(outputs(&events), [("using legacy compose format", false)]);
     }
 
-    // Bonus: mixed output produces events in stdout-then-stderr order
-    // (MockSshRunner's default replay emits stdout lines first, then stderr lines)
+    // Bonus: mixed output produces the right event types
     #[tokio::test]
     async fn test_mixed_output_correct_event_types() {
-        let mock = MockSshRunner::new(vec![Ok(SshOutput {
-            stdout: mock_stdout(),
-            stderr: "a stderr warning line".to_string(),
-            exit_code: 0,
-        })]);
-        let target = make_target();
-        let (tx, rx) = mpsc::channel(64);
-        let result = run_compose_streaming(&mock, &target, ComposeCmd::Up, tx)
-            .await
-            .unwrap();
-        let events = drain(rx).await;
+        let (r, events) = run(
+            &helper(MOCK_STDOUT, "a stderr warning line", 0),
+            ComposeCmd::Up,
+        )
+        .await;
+        let result = r.unwrap();
 
         let progress_count = events
             .iter()
             .filter(|e| matches!(e, RunEvent::Progress { .. }))
             .count();
-        let stdout_output_count = events
-            .iter()
-            .filter(|e| {
-                matches!(
-                    e,
-                    RunEvent::Output {
-                        is_stderr: false,
-                        ..
-                    }
-                )
-            })
-            .count();
-        let stderr_output_count = events
-            .iter()
-            .filter(|e| {
-                matches!(
-                    e,
-                    RunEvent::Output {
-                        is_stderr: true,
-                        ..
-                    }
-                )
-            })
-            .count();
+        let outs = outputs(&events);
+        let stdout_output_count = outs.iter().filter(|(_, e)| !e).count();
+        let stderr_output_count = outs.iter().filter(|(_, e)| *e).count();
 
         assert_eq!(progress_count, 3, "expected 3 Progress events");
         assert_eq!(
@@ -841,134 +748,61 @@ mod tests {
     // containers_affected counts distinct progress ids seen
     #[tokio::test]
     async fn test_containers_affected_counts_distinct_progress_ids() {
-        // Two distinct progress IDs: sha256:abc and container-1
-        // sha256:def has parent_id set to sha256:abc but is still a separate ID
-        let mock = MockSshRunner::new(vec![Ok(SshOutput {
-            stdout: mock_stdout(),
-            stderr: String::new(),
-            exit_code: 0,
-        })]);
-        let target = make_target();
-        let (tx, _rx) = mpsc::channel(64);
-        let result = run_compose_streaming(&mock, &target, ComposeCmd::Up, tx)
-            .await
-            .unwrap();
-        // mock_stdout has 3 progress records with ids: sha256:abc, sha256:def, container-1
-        assert_eq!(result.containers_affected, 3);
+        let (r, _) = run(&helper(MOCK_STDOUT, "", 0), ComposeCmd::Up).await;
+        // MOCK_STDOUT has 3 progress records with ids: sha256:abc, sha256:def, container-1
+        assert_eq!(r.unwrap().containers_affected, 3);
     }
 
     // -----------------------------------------------------------------------
     // Liveness test — verifies events stream BEFORE the op completes
     //
-    // This test FAILS on the old buffered code (collect into Vec, forward after
-    // join!) because in that code the caller's rx receives zero events until
-    // run_compose_streaming returns.  With the fixed inline-send drain the first
-    // event is observable while the SSH future is still running.
+    // This fails on buffered code (collect, forward after the call returns):
+    // the caller's rx would receive zero events until run_compose_streaming
+    // returns.
     // -----------------------------------------------------------------------
-
-    /// A test-only SshRunner that emits lines with deliberate delays to prove
-    /// that events flow to the caller *before* the operation completes.
-    ///
-    /// It sends `LIVENESS_LINE_COUNT` Stdout lines with a sleep between each
-    /// one, then waits an extra `LIVENESS_TAIL_DELAY_MS` before returning —
-    /// ensuring that "first event received" is clearly separated from "op done".
-    struct LivenessRunner;
 
     const LIVENESS_LINE_COUNT: usize = 3;
     const LIVENESS_INTER_LINE_MS: u64 = 30;
     const LIVENESS_TAIL_DELAY_MS: u64 = 150;
 
-    #[async_trait::async_trait]
-    impl hlctrl_core::ssh::SshRunner for LivenessRunner {
-        async fn run_remote(
-            &self,
-            _host: &str,
-            _user: &str,
-            _command: &RemoteCmd,
-        ) -> std::result::Result<hlctrl_core::ssh::SshOutput, hlctrl_core::error::SshError>
-        {
-            // Never called — run_remote_streaming is overridden below.
-            Ok(hlctrl_core::ssh::SshOutput {
-                stdout: String::new(),
-                stderr: String::new(),
-                exit_code: 0,
-            })
-        }
-
-        async fn run_remote_streaming(
-            &self,
-            _host: &str,
-            _user: &str,
-            _command: &RemoteCmd,
-            tx: tokio::sync::mpsc::Sender<hlctrl_core::ssh::SshLine>,
-        ) -> std::result::Result<hlctrl_core::ssh::SshOutput, hlctrl_core::error::SshError>
-        {
-            // Emit LIVENESS_LINE_COUNT plain-text lines with inter-line sleeps so
-            // the drain loop has something to forward to the caller's rx while
-            // this future is still in progress.
+    /// A helper that writes lines with deliberate delays, then waits before
+    /// answering, so "first event received" is clearly separated from "op
+    /// done".
+    fn liveness_helper() -> FakeHelper {
+        let h = FakeHelper::new();
+        h.on_ctx::<ComposeRun, _>(|ctx, _p| {
             for i in 0..LIVENESS_LINE_COUNT {
-                let line = format!("liveness-line-{i}");
-                // Ignore send errors (caller's rx may have been dropped).
-                let _ = tx.send(hlctrl_core::ssh::SshLine::Stdout(line)).await;
-                tokio::time::sleep(std::time::Duration::from_millis(LIVENESS_INTER_LINE_MS)).await;
+                ctx.write_output(STREAM_OUT, format!("liveness-line-{i}\n").as_bytes())?;
+                std::thread::sleep(std::time::Duration::from_millis(LIVENESS_INTER_LINE_MS));
             }
-            // Extra delay after the last line before returning — this is the
-            // "operation still running" window the test assertion checks.
-            tokio::time::sleep(std::time::Duration::from_millis(LIVENESS_TAIL_DELAY_MS)).await;
-            Ok(hlctrl_core::ssh::SshOutput {
-                stdout: String::new(),
-                stderr: String::new(),
-                exit_code: 0,
-            })
-        }
+            std::thread::sleep(std::time::Duration::from_millis(LIVENESS_TAIL_DELAY_MS));
+            Ok(ExitResult { exit_code: 0 })
+        });
+        h
     }
 
-    /// Assert that the FIRST RunEvent arrives on the caller's rx BEFORE
-    /// run_compose_streaming completes.
-    ///
-    /// Old (buffered) behaviour: drain collects into Vec; post-join loop sends
-    /// to tx only after join! resolves → first event only arrives after completion
-    /// → `tokio::select!` below would pick `compose_done` first → test panics.
-    ///
-    /// Fixed (inline-send) behaviour: drain sends each event inline as lines
-    /// arrive → first event arrives while the ssh future still sleeps
-    /// → `tokio::select!` picks `first_event` first → test passes.
     #[tokio::test]
     async fn test_liveness_first_event_arrives_before_completion() {
         use std::time::Duration;
         use tokio::time::timeout;
 
-        let runner = LivenessRunner;
+        let runner = liveness_helper();
         let target = make_target();
-
-        // Channel with capacity > LIVENESS_LINE_COUNT so backpressure doesn't
-        // interfere with the timing assertion.
         let (tx, mut rx) = mpsc::channel::<RunEvent>(16);
 
-        // Run the streaming op as a separate task so we can race it against rx.
         let compose_handle = tokio::spawn(async move {
             run_compose_streaming(&runner, &target, ComposeCmd::Up, tx).await
         });
 
-        // --- Phase 1: assert first event arrives before compose_handle finishes ---
-        //
-        // Total time the liveness runner takes: LIVENESS_LINE_COUNT *
-        // LIVENESS_INTER_LINE_MS + LIVENESS_TAIL_DELAY_MS.
-        // The first line is sent before the first inter-line sleep, so the first
-        // event should arrive within a few ms of the runner starting.
-        // We give ourselves a generous 2 s deadline to rule out any CI slowness.
         let total_runner_ms =
             (LIVENESS_LINE_COUNT as u64) * LIVENESS_INTER_LINE_MS + LIVENESS_TAIL_DELAY_MS;
         let deadline = Duration::from_millis(total_runner_ms * 3 + 2000);
 
-        // We want to see the first event arrive WHILE the task is still running.
-        // Use a flag to check whether the task finished before the first event.
         let first_event = timeout(deadline, rx.recv())
             .await
-            .expect("timed out waiting for first RunEvent — likely buffered (old code)")
+            .expect("timed out waiting for first RunEvent — likely buffered")
             .expect("channel closed before first event");
 
-        // Confirm the first event is one of our liveness lines.
         match &first_event {
             RunEvent::Output {
                 line, is_stderr, ..
@@ -982,31 +816,18 @@ mod tests {
             other => panic!("expected Output event; got: {other:?}"),
         }
 
-        // The compose handle should NOT yet be done — it still has the tail delay
-        // to sleep through.  If it's already finished here that means events were
-        // buffered (i.e. the inline-send fix is missing/reverted).
         assert!(
             !compose_handle.is_finished(),
             "compose_handle finished BEFORE first event was received — \
-             this means events are being buffered (old code path). \
-             The inline-send fix must forward events while the SSH op is still running."
+             events are being buffered instead of forwarded while the op runs"
         );
 
-        // --- Phase 2: drain remaining events and verify overall correctness ---
         let mut all_events = vec![first_event];
         while let Some(ev) = rx.recv().await {
             all_events.push(ev);
         }
+        assert_eq!(all_events.len(), LIVENESS_LINE_COUNT);
 
-        // All LIVENESS_LINE_COUNT lines must ultimately arrive.
-        assert_eq!(
-            all_events.len(),
-            LIVENESS_LINE_COUNT,
-            "expected {LIVENESS_LINE_COUNT} events total; got {}",
-            all_events.len()
-        );
-
-        // The compose task must complete successfully.
         let compose_result = timeout(Duration::from_secs(5), compose_handle)
             .await
             .expect("compose task timed out")

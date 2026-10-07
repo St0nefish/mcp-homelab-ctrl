@@ -129,6 +129,7 @@ struct MaskedView {
 
 fn internal_error() -> HlError {
     HlError::Denied {
+        data: Default::default(),
         message: "redacted file: internal error mapping masked text; refusing".into(),
     }
 }
@@ -554,6 +555,7 @@ pub fn apply_edits_redacted(
         let masked_range = at..at + edit.old.len();
         if let Some(protected) = view.conflict(&masked_range) {
             return Err(HlError::Denied {
+                data: Default::default(),
                 message: format!(
                     "edit {i}: the text overlaps or touches the protected value at {protected}; \
                      leave it out of `old`; a secret held in the file \
@@ -568,6 +570,7 @@ pub fn apply_edits_redacted(
         }
 
         analysis = redact::analyze(path, &current, spec).map_err(|_| HlError::Denied {
+            data: Default::default(),
             message: format!(
                 "edit {i}: the edited file no longer parses as a redacted document; every edit \
                  must leave it valid"
@@ -581,6 +584,7 @@ pub fn apply_edits_redacted(
             .find(|p| !p.kept(&current, &analysis, spec))
         {
             return Err(HlError::Denied {
+                data: Default::default(),
                 message: format!(
                     "edit {i}: the edit would move or reclassify the protected value at {}; \
                      leave masked values, their keys, anchors, tags and aliases as they are; a \
@@ -601,6 +605,7 @@ pub fn apply_edits_redacted(
         })
     {
         return Err(HlError::Denied {
+            data: Default::default(),
             message: format!(
                 "the edits would add an inline secret at {}; this file does not accept inline \
                  secrets — store the value with homelab_secret_set and reference it here with a \
@@ -615,6 +620,7 @@ pub fn apply_edits_redacted(
         .find(|a| a.masked && !protected.iter().any(|p| p.is_at(None, Some(&a.alias.span))))
     {
         return Err(HlError::Denied {
+            data: Default::default(),
             message: format!(
                 "the edits would add an alias to a protected value at {}; an alias copies the \
                  secret to wherever it is placed",
@@ -643,6 +649,7 @@ pub fn apply_edits_redacted(
             .any(|(bs, bt)| *bs == s && *bt == text)
         {
             return Err(HlError::Denied {
+                data: Default::default(),
                 message: format!(
                     "the edits would place a template at {}, whose key does not name a secret; a \
                      template that reads a secret, file or environment variable renders it \
@@ -661,6 +668,7 @@ pub fn apply_edits_redacted(
             }
             None => {
                 return Err(HlError::Denied {
+                    data: Default::default(),
                     message: "the edits would add a template outside a value (in a comment, a \
                               key, or across values); the file's template filter renders it \
                               there too"
@@ -674,6 +682,7 @@ pub fn apply_edits_redacted(
     // holding it would make the masked view ambiguous.
     if current.contains(REDACTION_TOKEN) {
         return Err(HlError::Denied {
+            data: Default::default(),
             message: format!(
                 "the edits would leave the text {REDACTION_TOKEN} in the file; it is reserved \
                  for masked values"
@@ -997,7 +1006,7 @@ mod tests {
         ] {
             let err = redacted(&[edit(old, "x")], InlineSecrets::Allow).unwrap_err();
             assert_no_canary(&err);
-            let HlError::Denied { message } = &err else {
+            let HlError::Denied { message, .. } = &err else {
                 panic!("{old:?}: expected Denied, got {err:?}");
             };
             assert!(message.contains("out-of-band edit"), "{message}");
@@ -1023,7 +1032,7 @@ mod tests {
         let err = redacted(&[edit("  secret:", "  motd:")], InlineSecrets::Allow).unwrap_err();
         assert_no_canary(&err);
         assert!(
-            matches!(&err, HlError::Denied { message } if message.contains("session.secret")),
+            matches!(&err, HlError::Denied { message, .. } if message.contains("session.secret")),
             "{err:?}"
         );
     }
@@ -1047,7 +1056,7 @@ mod tests {
         )
         .unwrap_err();
         assert_no_canary(&err);
-        let HlError::Denied { message } = &err else {
+        let HlError::Denied { message, .. } = &err else {
             panic!("expected Denied, got {err:?}");
         };
         assert!(message.contains("homelab_secret_set"), "{message}");
@@ -1574,7 +1583,7 @@ log:
         )])
         .unwrap_err();
         assert_no_canary(&err);
-        let HlError::Denied { message } = &err else {
+        let HlError::Denied { message, .. } = &err else {
             panic!("expected Denied, got {err:?}");
         };
         assert!(message.contains("out-of-band edit"), "{message}");

@@ -39,6 +39,10 @@ path = "tests/integration/main.rs"
 
 [dev-dependencies]
 hlctrl-test-harness = { workspace = true }
+# The in-process node helper (`hlctrl_core::priv_client::testing`).
+hlctrl-core = { workspace = true, features = ["test-support"] }
+# The helper's protocol types, for canned helper answers.
+hlctrl-priv = { workspace = true }
 async-trait = { workspace = true }
 # `testing`: throwaway signing keys, token minting and a fake JWKS server for
 # the auth tests. The feature list repeats the normal dependency's for

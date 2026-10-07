@@ -88,21 +88,56 @@ fn connection_text(
     join_chain(message.to_string(), cause)
 }
 
+/// The structured detail a helper attached to an error (`error.data`, §4.5):
+/// a `denied`'s `rule` and `target`, a `not_found`'s `target`. Empty for an
+/// error raised on the controller.
+pub type ErrorData = serde_json::Map<String, serde_json::Value>;
+
+pub use hlctrl_priv::proto::ops::LockHolder;
+
+use serde_json::{Value, json};
+
 #[derive(Debug, thiserror::Error)]
 pub enum HlError {
     #[error("not_found: {message}")]
-    NotFound { message: String },
+    NotFound { message: String, data: ErrorData },
     #[error("ambiguous: {message}")]
     Ambiguous {
         message: String,
         candidates: Vec<serde_json::Value>,
     },
-    #[error("unreachable: {node}: {message}")]
-    Unreachable { node: String, message: String },
-    /// The centralized deploy mutex (`<docker_root>/.deployer/locks/<project>.lock`)
-    /// is held by another operation.
-    #[error("locked: {message}")]
-    Locked { message: String },
+    /// The node was not reached, or the connection to it was lost.
+    ///
+    /// `outcome_unknown` is set when the connection was lost after the
+    /// request was sent and before its answer arrived: the node may have
+    /// carried the operation out, so a mutation must be re-read, never
+    /// assumed undone (nor done).
+    #[error("unreachable: {node}: {message}{}", outcome_note(*.outcome_unknown))]
+    Unreachable {
+        node: String,
+        message: String,
+        outcome_unknown: bool,
+    },
+    /// Every relay channel to the node (`cap` of them) stayed in use for the
+    /// whole wait, so the call was not started: nothing was sent, and
+    /// retrying later is safe.
+    #[error("channels_exhausted: {node}: all {cap} channels were in use for {waited_secs}s")]
+    Busy {
+        node: String,
+        cap: usize,
+        waited_secs: u64,
+    },
+    /// A lock is held by another holder: the helper's (§9.5), or the
+    /// controller's deploy mutex. `holders` is the helper's report of who
+    /// holds it (empty when it has none); `data` is the rest of the helper's
+    /// `error.data` as sent — the `key` it could not take, `holders_known`,
+    /// `holders_error`, a `reason` such as `keys_grew`.
+    #[error("locked: {message}{}", render_holders(.holders, .data))]
+    Locked {
+        message: String,
+        holders: Vec<LockHolder>,
+        data: ErrorData,
+    },
     #[error("reason_required")]
     ReasonRequired,
     #[error("schema: {field}: {message}")]
@@ -113,7 +148,7 @@ pub enum HlError {
     /// caller learns *why* (hardcoded floor, a block entry, or nothing allowed
     /// it) rather than only that it was refused.
     #[error("denied: {message}")]
-    Denied { message: String },
+    Denied { message: String, data: ErrorData },
     /// The operation would act on the MCP server's own compose project.
     /// Recreating or stopping that container kills the process running the
     /// operation, so the server refuses instead of attempting it.
@@ -198,6 +233,145 @@ pub enum HlError {
     /// message.
     #[error("fs: {0}")]
     Fs(String),
+    /// The node's helper (`hlctrl-priv`) does not serve `op`: it answered
+    /// `-32601`. The one helper answer a client fails on by itself (§4.6 of
+    /// `docs/decisions/node-privileged-helper.md`).
+    #[error("unsupported_operation: {node}: {op}")]
+    UnsupportedOperation { node: String, op: String },
+    /// Any other helper failure without a dedicated variant, kept whole:
+    /// code, kind, message and data (see
+    /// [`crate::priv_client::map_helper_error`]).
+    #[error("helper: {node}: {error}")]
+    Helper {
+        node: String,
+        #[source]
+        error: Box<hlctrl_priv::proto::HelperError>,
+    },
+    /// The policy `node`'s helper reported (`meta.policy_get`) does not pass
+    /// validation on the controller. The node's policy is the source of its
+    /// path guard and its roots, so nothing path-shaped can be sent to it.
+    #[error("node_policy: {node}: {source}")]
+    NodePolicy {
+        node: String,
+        #[source]
+        source: Box<hlctrl_priv::policy::PolicyError>,
+    },
+    /// Reading the caller's own input stream (the local source of a helper
+    /// call's stream 0) failed. The call is abandoned; nothing on `node`
+    /// went wrong.
+    #[error("input_stream: {node}: reading the input stream failed: {source}")]
+    InputStream {
+        node: String,
+        #[source]
+        source: std::io::Error,
+    },
+    /// A dataset destroy that failed at or after a step, kept whole: the
+    /// steps it completed, the blockers it found, and the typed cause of the
+    /// step that failed. Its code is its cause's (`From<DestroyError>`).
+    #[error("{0}")]
+    Destroy(#[source] Box<crate::fs::destroy::DestroyError>),
+}
+
+impl HlError {
+    /// `not_found` raised on the controller, with no helper data.
+    pub fn not_found(message: impl Into<String>) -> Self {
+        HlError::NotFound {
+            message: message.into(),
+            data: ErrorData::new(),
+        }
+    }
+
+    /// `denied` raised on the controller, with no helper data.
+    pub fn denied(message: impl Into<String>) -> Self {
+        HlError::Denied {
+            message: message.into(),
+            data: ErrorData::new(),
+        }
+    }
+
+    /// `locked` with no holder report.
+    pub fn locked(message: impl Into<String>) -> Self {
+        HlError::Locked {
+            message: message.into(),
+            holders: Vec::new(),
+            data: ErrorData::new(),
+        }
+    }
+
+    /// `unreachable`: the node was not reached, so nothing ran.
+    pub fn unreachable(node: impl Into<String>, message: impl Into<String>) -> Self {
+        HlError::Unreachable {
+            node: node.into(),
+            message: message.into(),
+            outcome_unknown: false,
+        }
+    }
+}
+
+fn outcome_note(outcome_unknown: bool) -> &'static str {
+    if outcome_unknown {
+        " (the connection was lost mid-call; whether the operation took effect is unknown)"
+    } else {
+        ""
+    }
+}
+
+/// How long ago an RFC 3339 `since` was, as `3m12s`; `None` when it does not
+/// parse.
+pub fn holder_age(since: &str, now: chrono::DateTime<chrono::Utc>) -> Option<String> {
+    let at = chrono::DateTime::parse_from_rfc3339(since).ok()?;
+    let secs = (now - at.with_timezone(&chrono::Utc)).num_seconds().max(0);
+    let (h, m, s) = (secs / 3600, secs / 60 % 60, secs % 60);
+    Some(if h > 0 {
+        format!("{h}h{m:02}m")
+    } else if m > 0 {
+        format!("{m}m{s:02}s")
+    } else {
+        format!("{s}s")
+    })
+}
+
+/// One holder as text: `mcp zfs.destroy (pid 412, 3m12s)`, with whatever of
+/// the tool, op, pid and age the report has.
+pub fn render_holder(h: &LockHolder, now: chrono::DateTime<chrono::Utc>) -> String {
+    use hlctrl_priv::proto::ops::HolderTool;
+    let mut out = String::new();
+    match &h.holder {
+        Some(who) => {
+            out.push_str(match who.tool {
+                HolderTool::Mcp => "mcp",
+                HolderTool::Cli => "cli",
+            });
+            out.push(' ');
+            out.push_str(&who.op);
+        }
+        None => out.push_str("unknown holder"),
+    }
+    out.push_str(&format!(" (pid {}", h.pid));
+    if let Some(age) = h.since.as_deref().and_then(|s| holder_age(s, now)) {
+        out.push_str(&format!(", {age}"));
+    }
+    out.push(')');
+    if let Some(reason) = h.holder.as_ref().and_then(|w| w.reason.as_deref()) {
+        out.push_str(&format!(": {reason}"));
+    }
+    out
+}
+
+/// The holders of a `locked`, as the tail of its message: who holds it, or
+/// that the helper could not tell; empty when it reported neither.
+fn render_holders(holders: &[LockHolder], data: &ErrorData) -> String {
+    if holders.is_empty() {
+        let unknown = data.get("holders_known") == Some(&Value::Bool(false));
+        return match data.get("holders_error").and_then(|e| e.get("message")) {
+            Some(Value::String(why)) => format!("; holders unknown: {why}"),
+            _ if unknown => "; holders unknown".to_string(),
+            _ => String::new(),
+        };
+    }
+    let now = chrono::Utc::now();
+    let list: Vec<String> = holders.iter().map(|h| render_holder(h, now)).collect();
+    format!("; held by {}", list.join(", "))
 }
 
 /// Classify an [`SshError`] on its way into [`HlError`].
@@ -213,8 +387,8 @@ pub enum HlError {
 /// being re-derived at each call site.
 ///
 /// Note that sites which construct `HlError::Ssh(..)` explicitly (rather than
-/// via `?` / `.into()`) deliberately bypass this classification — see
-/// `lock::acquire`, which reports the acquire error exactly as received.
+/// via `?` / `.into()`) deliberately bypass this classification and report the
+/// error exactly as received.
 impl From<SshError> for HlError {
     fn from(e: SshError) -> Self {
         match e {
@@ -225,10 +399,12 @@ impl From<SshError> for HlError {
             } => HlError::Unreachable {
                 message: connection_text(&message, &source),
                 node,
+                outcome_unknown: false,
             },
             SshError::Timeout { node } => HlError::Unreachable {
                 node,
                 message: "remote command timed out".to_string(),
+                outcome_unknown: false,
             },
             other => HlError::Ssh(other),
         }
@@ -269,14 +445,14 @@ impl From<crate::fs::error::FsError> for HlError {
                         node,
                         message,
                         source,
-                    } => Some(HlError::Unreachable {
-                        node: node.clone(),
-                        message: format!("{context}: {}", connection_text(message, source)),
-                    }),
-                    SshError::Timeout { node } => Some(HlError::Unreachable {
-                        node: node.clone(),
-                        message: format!("{context}: remote command timed out"),
-                    }),
+                    } => Some(HlError::unreachable(
+                        node.clone(),
+                        format!("{context}: {}", connection_text(message, source)),
+                    )),
+                    SshError::Timeout { node } => Some(HlError::unreachable(
+                        node.clone(),
+                        format!("{context}: remote command timed out"),
+                    )),
                     _ => None,
                 }
             }
@@ -288,9 +464,308 @@ impl From<crate::fs::error::FsError> for HlError {
 
         match e {
             FsError::Ssh(ssh) => ssh.into(),
+            FsError::Helper {
+                label,
+                context,
+                source,
+            } => with_context(&format!("{label}: {context}"), *source),
             other => HlError::Fs(other.to_string()),
         }
     }
+}
+
+/// Add `context` to an [`HlError`] without changing what it is: the variant,
+/// and every structured field, are kept; the context is prefixed to the
+/// message. Used where a layer that knows *what* was being attempted wraps a
+/// cause that knows *why* it failed (an `FsError::Helper`).
+pub fn with_context(context: &str, e: HlError) -> HlError {
+    let at = |message: String| format!("{context}: {message}");
+    match e {
+        HlError::Unreachable {
+            node,
+            message,
+            outcome_unknown,
+        } => HlError::Unreachable {
+            node,
+            message: at(message),
+            outcome_unknown,
+        },
+        HlError::NotFound { message, data } => HlError::NotFound {
+            message: at(message),
+            data,
+        },
+        HlError::Denied { message, data } => HlError::Denied {
+            message: at(message),
+            data,
+        },
+        HlError::Locked {
+            message,
+            holders,
+            data,
+        } => HlError::Locked {
+            message: at(message),
+            holders,
+            data,
+        },
+        HlError::InvalidInput { message } => HlError::InvalidInput {
+            message: at(message),
+        },
+        HlError::ValidationFailed { message } => HlError::ValidationFailed {
+            message: at(message),
+        },
+        HlError::Schema { field, message } => HlError::Schema {
+            field,
+            message: at(message),
+        },
+        HlError::StaleRead {
+            message,
+            expected,
+            actual,
+        } => HlError::StaleRead {
+            message: at(message),
+            expected,
+            actual,
+        },
+        HlError::Helper { node, mut error } => {
+            error.message = at(std::mem::take(&mut error.message));
+            HlError::Helper { node, error }
+        }
+        other => other,
+    }
+}
+
+/// Map an [`HlError`] to the structured JSON error body of TOOLS.md:
+/// `{"error": "<code>", "message": ..., <the variant's own fields>}`.
+///
+/// **This is the edge** `CLAUDE.md`'s *Errors Keep Their Structure* allows a
+/// typed error to become text: the MCP envelope and the compose engine's
+/// `RunEvent` stream both render through it. Everything below it keeps its
+/// variant; here the variant becomes the `error` code an agent branches on,
+/// and the message becomes prose.
+///
+/// - The code comes from the *cause*, not the wrapper: `From<FsError>`
+///   classifies a nested transport failure as `unreachable` even when a
+///   backend added "which dataset" on the way up.
+/// - The message carries the whole chain.
+/// - A helper's data travels: a `denied`'s `rule` (and `data`), a `locked`'s
+///   `holders` (each with its `age`), an `unreachable`'s `outcome_unknown`.
+pub fn envelope(e: &HlError) -> Value {
+    match e {
+        HlError::NotFound { message, data } => with_data(
+            json!({
+                "error": "not_found",
+                "message": message,
+            }),
+            data,
+        ),
+        HlError::Ambiguous {
+            message,
+            candidates,
+        } => json!({
+            "error": "ambiguous",
+            "message": message,
+            "candidates": candidates,
+        }),
+        HlError::Unreachable {
+            node,
+            message,
+            outcome_unknown,
+        } => {
+            let mut body = json!({
+                "error": "unreachable",
+                "node": node,
+                "message": message,
+            });
+            if *outcome_unknown {
+                body["outcome_unknown"] = Value::Bool(true);
+            }
+            body
+        }
+        HlError::Busy {
+            node,
+            cap,
+            waited_secs,
+        } => json!({
+            "error": "channels_exhausted",
+            "node": node,
+            "cap": cap,
+            "waited_secs": waited_secs,
+        }),
+        HlError::ReasonRequired => json!({
+            "error": "reason_required",
+            "message": "a reason must be supplied for this operation",
+        }),
+        HlError::Schema { field, message } => json!({
+            "error": "schema",
+            "field": field,
+            "message": message,
+        }),
+        HlError::UnknownNode { node } => json!({
+            "error": "unknown_node",
+            "node": node,
+        }),
+        HlError::Locked {
+            message,
+            holders,
+            data,
+        } => {
+            let now = chrono::Utc::now();
+            let rendered: Vec<Value> = holders
+                .iter()
+                .map(|h| {
+                    let mut v = serde_json::to_value(h).unwrap_or(Value::Null);
+                    if let Some(age) = h.since.as_deref().and_then(|s| holder_age(s, now)) {
+                        v["age"] = Value::String(age);
+                    }
+                    v
+                })
+                .collect();
+            let mut body = json!({
+                "error": "locked",
+                "message": format!("{message}{}", render_holders(holders, data)),
+                "holders": rendered,
+            });
+            let mut rest = data.clone();
+            rest.remove("holders");
+            with_data(body.take(), &rest)
+        }
+        HlError::Gitea(msg) => json!({
+            "error": "gitea",
+            "message": msg,
+        }),
+        HlError::Git(msg) => json!({
+            "error": "git",
+            "message": msg,
+        }),
+        HlError::Config(msg) => json!({
+            "error": "config",
+            "message": msg,
+        }),
+        HlError::Ssh(ssh_err) => json!({
+            "error": "ssh",
+            "message": error_chain(ssh_err),
+        }),
+        HlError::Io(io_err) => json!({
+            "error": "io",
+            "message": io_err.to_string(),
+        }),
+        HlError::Compose(msg) => json!({
+            "error": "compose",
+            "message": msg,
+        }),
+        HlError::Unreadable {
+            node,
+            user,
+            path,
+            source,
+        } => json!({
+            "error": "unreadable",
+            "node": node,
+            "user": user,
+            "path": path,
+            "message": format!(
+                "SSH user '{user}' cannot read {path}: {}",
+                error_chain(&**source)
+            ),
+        }),
+        HlError::InvalidInput { message } => json!({
+            "error": "invalid_input",
+            "message": message,
+        }),
+        HlError::Fs(msg) => json!({
+            "error": "fs",
+            "message": msg,
+        }),
+        HlError::Denied { message, data } => {
+            let mut body = json!({
+                "error": "denied",
+                "message": message,
+            });
+            if let Some(rule) = data.get("rule") {
+                body["rule"] = rule.clone();
+            }
+            with_data(body, data)
+        }
+        HlError::SelfTarget { message } => json!({
+            "error": "self_target",
+            "message": message,
+        }),
+        // Both hashes travel: an agent that re-reads needs to know the value it
+        // presented was stale, not malformed, and an operator diagnosing a
+        // concurrent write needs to see the two differ.
+        HlError::StaleRead {
+            message,
+            expected,
+            actual,
+        } => json!({
+            "error": "stale_read",
+            "message": message,
+            "expected": expected,
+            "actual": actual,
+        }),
+        HlError::ValidationFailed { message } => json!({
+            "error": "validation_failed",
+            "message": message,
+        }),
+        // The secret backend's messages are classified, never `op`'s own
+        // stderr: it echoes the reference back in its error text.
+        HlError::SecretBackendUnavailable { message } => json!({
+            "error": "secret_backend_unavailable",
+            "message": message,
+        }),
+        HlError::SecretBackendTimeout { message } => json!({
+            "error": "secret_backend_timeout",
+            "message": message,
+        }),
+        HlError::SecretBackendFailed { message } => json!({
+            "error": "secret_backend_failed",
+            "message": message,
+        }),
+        HlError::UnsupportedOperation { node, op } => json!({
+            "error": "unsupported_operation",
+            "node": node,
+            "op": op,
+            "message": format!("the helper on {node} does not serve {op}"),
+        }),
+        // The helper's own kind, code and data travel intact; only the
+        // message is text.
+        HlError::Helper { node, error } => json!({
+            "error": "helper",
+            "node": node,
+            "kind": error.kind.as_str(),
+            "code": error.code,
+            "data": error.data,
+            "message": error.message,
+        }),
+        HlError::InputStream { node, source } => json!({
+            "error": "input_stream",
+            "node": node,
+            "message": error_chain(source),
+        }),
+        HlError::NodePolicy { node, source } => json!({
+            "error": "node_policy",
+            "node": node,
+            "message": error_chain(source),
+        }),
+        // The cause's own code and data, with the destroy's whole message
+        // (what completed, what may be gone) in place of the cause's.
+        HlError::Destroy(d) => {
+            let mut body = match d.helper_cause() {
+                Some(cause) => envelope(cause),
+                None => json!({ "error": "fs" }),
+            };
+            body["message"] = Value::String(d.to_string());
+            body
+        }
+    }
+}
+
+/// `body` with a helper's `data` under `"data"`, when it has any.
+fn with_data(mut body: Value, data: &ErrorData) -> Value {
+    if !data.is_empty() {
+        body["data"] = Value::Object(data.clone());
+    }
+    body
 }
 
 pub type Result<T> = std::result::Result<T, HlError>;
@@ -301,9 +776,7 @@ mod tests {
 
     #[test]
     fn not_found_display_contains_code() {
-        let e = HlError::NotFound {
-            message: "no such service".into(),
-        };
+        let e = HlError::not_found("no such service");
         assert!(e.to_string().contains("not_found"), "got: {e}");
     }
 
@@ -326,11 +799,175 @@ mod tests {
 
     #[test]
     fn unreachable_display_contains_code() {
+        let e = HlError::unreachable("charlie", "timeout");
+        assert!(e.to_string().contains("unreachable"), "got: {e}");
+        assert!(!e.to_string().contains("mid-call"), "got: {e}");
+    }
+
+    #[test]
+    fn a_connection_lost_mid_call_says_the_outcome_is_unknown() {
         let e = HlError::Unreachable {
             node: "charlie".into(),
-            message: "timeout".into(),
+            message: "the connection to the helper was lost".into(),
+            outcome_unknown: true,
         };
-        assert!(e.to_string().contains("unreachable"), "got: {e}");
+        assert!(e.to_string().contains("unknown"), "got: {e}");
+        let body = envelope(&e);
+        assert_eq!(body["error"], "unreachable");
+        assert_eq!(body["outcome_unknown"], true);
+        assert!(
+            envelope(&HlError::unreachable("a", "b"))
+                .get("outcome_unknown")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn busy_envelope_is_channels_exhausted_with_host_and_cap() {
+        let e = HlError::Busy {
+            node: "charlie".into(),
+            cap: 8,
+            waited_secs: 60,
+        };
+        assert!(e.to_string().starts_with("channels_exhausted"), "got: {e}");
+        let body = envelope(&e);
+        assert_eq!(body["error"], "channels_exhausted");
+        assert_eq!(body["node"], "charlie");
+        assert_eq!(body["cap"], 8);
+        assert_eq!(body["waited_secs"], 60);
+    }
+
+    fn holder(pid: u32, op: &str, since: Option<&str>) -> LockHolder {
+        use hlctrl_priv::proto::ops::{Holder, HolderTool, LockKind, LockMode, LockRef};
+        LockHolder {
+            key: LockRef {
+                kind: LockKind::Project,
+                name: "web".into(),
+            },
+            mode: LockMode::Ex,
+            pid,
+            peer_uid: Some(991),
+            holder: Some(Holder {
+                tool: HolderTool::Mcp,
+                op: op.into(),
+                reason: Some("redeploy".into()),
+            }),
+            since: since.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn locked_holders_render_tool_op_pid_and_age() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-10-06T12:03:12Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        assert_eq!(
+            render_holder(
+                &holder(412, "compose.up", Some("2026-10-06T12:00:00Z")),
+                now
+            ),
+            "mcp compose.up (pid 412, 3m12s): redeploy"
+        );
+        let mut bare = holder(7, "x", None);
+        bare.holder = None;
+        assert_eq!(render_holder(&bare, now), "unknown holder (pid 7)");
+
+        let e = HlError::Locked {
+            message: "project web is held".into(),
+            holders: vec![holder(412, "compose.up", Some("2026-10-06T12:00:00Z"))],
+            data: serde_json::from_value(json!({
+                "key": {"kind": "project", "name": "web", "mode": "ex"},
+                "holders_known": true
+            }))
+            .unwrap(),
+        };
+        let text = e.to_string();
+        assert!(text.contains("held by mcp compose.up (pid 412"), "{text}");
+        let body = envelope(&e);
+        assert_eq!(body["error"], "locked");
+        assert_eq!(body["holders"][0]["pid"], 412);
+        assert_eq!(body["holders"][0]["holder"]["op"], "compose.up");
+        assert!(body["holders"][0]["age"].is_string(), "{body}");
+        assert!(
+            body["message"].as_str().unwrap().contains("pid 412"),
+            "{body}"
+        );
+        assert_eq!(body["data"]["key"]["name"], "web", "{body}");
+
+        let unknown = HlError::Locked {
+            message: "project web is held".into(),
+            holders: Vec::new(),
+            data: serde_json::from_value(json!({
+                "holders_known": false,
+                "holders_error": {"kind": "io", "message": "/proc/locks unreadable"},
+                "reason": "keys_grew"
+            }))
+            .unwrap(),
+        };
+        let text = unknown.to_string();
+        assert!(
+            text.contains("holders unknown: /proc/locks unreadable"),
+            "{text}"
+        );
+        assert_eq!(envelope(&unknown)["data"]["reason"], "keys_grew");
+    }
+
+    #[test]
+    fn denied_and_not_found_keep_the_helpers_data() {
+        let mut data = ErrorData::new();
+        data.insert("rule".into(), "block_paths".into());
+        data.insert("target".into(), "/srv/x".into());
+        let body = envelope(&HlError::Denied {
+            message: "blocked".into(),
+            data: data.clone(),
+        });
+        assert_eq!(body["error"], "denied");
+        assert_eq!(body["rule"], "block_paths");
+        assert_eq!(body["data"]["target"], "/srv/x");
+        let body = envelope(&HlError::NotFound {
+            message: "gone".into(),
+            data,
+        });
+        assert_eq!(body["data"]["target"], "/srv/x");
+        assert!(envelope(&HlError::denied("x")).get("data").is_none());
+    }
+
+    // ---- FsError::Helper keeps its cause's class ----------------------------
+
+    #[test]
+    fn a_helper_call_failure_keeps_its_class_and_gains_context() {
+        use crate::fs::error::FsError;
+        use hlctrl_priv::proto::{ErrorKind, HelperError};
+
+        let down: HlError = SshError::connection("charlie", "refused").into();
+        match HlError::from(FsError::zfs_call("snapshot tank/app", down)) {
+            HlError::Unreachable { node, message, .. } => {
+                assert_eq!(node, "charlie");
+                assert!(message.contains("ZFS: snapshot tank/app"), "{message}");
+                assert!(message.contains("refused"), "{message}");
+            }
+            other => panic!("expected unreachable, got {other:?}"),
+        }
+
+        let helper = HlError::Helper {
+            node: "charlie".into(),
+            error: Box::new(HelperError::new(ErrorKind::Conflict, "busy").with("reason", "busy")),
+        };
+        match HlError::from(FsError::btrfs_call("snapshot /srv/a", helper)) {
+            HlError::Helper { node, error } => {
+                assert_eq!(node, "charlie");
+                assert_eq!(error.kind, ErrorKind::Conflict);
+                assert_eq!(error.data_str("reason"), Some("busy"));
+                assert!(error.message.starts_with("Btrfs: snapshot /srv/a: "));
+            }
+            other => panic!("expected helper, got {other:?}"),
+        }
+
+        let gone = HlError::not_found("tank/x");
+        assert!(matches!(
+            HlError::from(FsError::zfs_call("get tank/x", gone)),
+            HlError::NotFound { .. }
+        ));
     }
 
     // ---- From<SshError> classification ------------------------------------
@@ -340,7 +977,7 @@ mod tests {
         let e: HlError =
             SshError::connection("charlie", "failed to connect to the remote host").into();
         match &e {
-            HlError::Unreachable { node, message } => {
+            HlError::Unreachable { node, message, .. } => {
                 assert_eq!(node, "charlie");
                 assert_eq!(message, "failed to connect to the remote host");
             }
@@ -458,7 +1095,7 @@ mod tests {
     fn connection_cause_reaches_the_unreachable_message() {
         let e: HlError = connection_with_cause("ssh: Could not resolve hostname charlie").into();
         match &e {
-            HlError::Unreachable { node, message } => {
+            HlError::Unreachable { node, message, .. } => {
                 assert_eq!(node, "charlie");
                 assert_eq!(
                     message,
@@ -560,7 +1197,7 @@ mod tests {
         let fs_err = crate::fs::error::FsError::Ssh(SshError::connection("charlie", "refused"));
         let hl: HlError = fs_err.into();
         match &hl {
-            HlError::Unreachable { node, message } => {
+            HlError::Unreachable { node, message, .. } => {
                 assert_eq!(node, "charlie");
                 assert_eq!(message, "refused");
             }
@@ -598,7 +1235,7 @@ mod tests {
         );
         let hl: HlError = fs_err.into();
         match &hl {
-            HlError::Unreachable { node, message } => {
+            HlError::Unreachable { node, message, .. } => {
                 assert_eq!(node, "charlie");
                 // Context *and* cause: an operator told only "failed to create
                 // dataset tank/app" is worse off than before this change.
@@ -626,7 +1263,7 @@ mod tests {
         );
         let hl: HlError = fs_err.into();
         match &hl {
-            HlError::Unreachable { node, message } => {
+            HlError::Unreachable { node, message, .. } => {
                 assert_eq!(node, "alpha");
                 assert!(
                     message.contains("Failed to create subvolume /data/app"),

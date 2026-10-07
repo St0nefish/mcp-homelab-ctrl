@@ -717,6 +717,7 @@ mod tests {
             containers_affected: containers,
             lock_busy: false,
             lock_failed: false,
+            error: None,
         }
     }
 
@@ -1417,6 +1418,7 @@ mod tests {
                 containers_affected: 1,
                 lock_busy: false,
                 lock_failed: false,
+                error: None,
             },
         });
         assert_eq!(app.projects[0].duration, Some(Duration::from_millis(2500)));

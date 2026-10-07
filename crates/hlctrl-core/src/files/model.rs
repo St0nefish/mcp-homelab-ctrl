@@ -4,6 +4,7 @@
 //! CLI renderer, so they carry `Serialize` and are snapshot-tested in
 //! `tests/wire_format.rs`. Nothing in this module performs I/O.
 
+use hlctrl_priv::proto::types::{Kind, Stat};
 use serde::{Deserialize, Serialize};
 
 /// Largest file this layer will read or write, in bytes.
@@ -60,6 +61,10 @@ pub struct ListResult {
     /// How many entries the path guard hid. Naming them would leak what the
     /// guard is there to hide, so only the count is reported.
     pub hidden_count: usize,
+    /// The node stopped listing at its entry or work bound: `entries` is
+    /// not the whole directory.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -185,6 +190,39 @@ pub fn content_hash(content: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(content.as_bytes());
     format!("{:x}", hasher.finalize())
+}
+
+/// What a helper `Stat` reports as a file's owner: the name, or the decimal
+/// uid when the node has no name for it.
+pub(crate) fn stat_owner(st: &Stat) -> String {
+    st.owner.clone().unwrap_or_else(|| st.uid.to_string())
+}
+
+/// As [`stat_owner`], for the group.
+pub(crate) fn stat_group(st: &Stat) -> String {
+    st.group.clone().unwrap_or_else(|| st.gid.to_string())
+}
+
+/// Permission bits (special bits included) as four octal digits, the form
+/// [`FileMeta::mode`] documents.
+pub(crate) fn mode_string(mode: u32) -> String {
+    format!("{:04o}", mode & 0o7777)
+}
+
+/// Whole epoch seconds of a nanosecond timestamp, rounded down.
+pub(crate) fn mtime_secs(mtime_ns: i128) -> i64 {
+    i64::try_from(mtime_ns.div_euclid(1_000_000_000)).unwrap_or(i64::MAX)
+}
+
+impl From<Kind> for EntryKind {
+    fn from(k: Kind) -> Self {
+        match k {
+            Kind::File => EntryKind::File,
+            Kind::Dir => EntryKind::Dir,
+            Kind::Symlink => EntryKind::Symlink,
+            Kind::Other => EntryKind::Other,
+        }
+    }
 }
 
 #[cfg(test)]

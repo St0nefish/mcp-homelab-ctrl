@@ -3,7 +3,8 @@
 A Rust control plane for the homelab. Crate layout:
 
 - **`hlctrl-core`** (library) — all shared logic: inventory, SSH dispatch, service
-  discovery, compose-file reads, changelog, deploy-lock primitives.
+  discovery, compose-file reads, changelog, and the client for the node-side
+  `hlctrl-priv` helper through which every node operation goes.
 - **`hlctrl-compose`** (library) — parallel compose engine built on `hlctrl-core`:
   SSH-first dispatch (`docker compose --progress json -f <remote> <op>` over
   `SshRunner`), `RunEvent` streaming, two-level concurrency (global + per-node

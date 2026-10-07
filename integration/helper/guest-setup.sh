@@ -1,0 +1,253 @@
+#!/bin/bash
+# guest-setup.sh - install the node helper and the helper suite's fixtures in the test VM.
+#
+# Runs as root INSIDE the guest (integration/scripts/provision-helper.sh copies it in with
+# its inputs and runs it with sudo). Usage:
+#
+#   guest-setup.sh <staging dir>
+#
+# The staging dir holds:
+#   hlctrl-priv                 the static helper binary
+#   hlctrl-priv.socket          \
+#   hlctrl-priv@.service         } packaging/systemd/, installed unchanged
+#   hlctrl-priv.tmpfiles.conf   /
+#   50-hlctrl.conf              packaging/sshd/, installed unchanged
+#   policy.toml                 integration/helper/policy.toml
+#   authorized_key              the public key the suite connects as `hlctrl` with
+#   allowed_sources             the key's from= ranges, one line, comma-separated
+#
+# It installs what packaging/ansible/hlctrl-priv installs on a node (user, key, binary,
+# units, tmpfiles, sysctl, sshd Match block, policy), then the fixtures the suite's
+# assertions name: the datasets and directories behind the policy's roots, the compose
+# projects, and a second local user (`hlpeer`, in group hlctrl) for the peer-uid case.
+set -euo pipefail
+
+STAGE="${1:?usage: guest-setup.sh <staging dir>}"
+HLCTRL_UID=970
+PEER_USER=hlpeer
+BIN=/usr/local/libexec/hlctrl-priv
+
+step() { echo "==> [guest] $*"; }
+
+# ---------------------------------------------------------------------------
+# The hlctrl account (§3.1)
+# ---------------------------------------------------------------------------
+step "hlctrl account (uid ${HLCTRL_UID})"
+if ! getent group hlctrl >/dev/null; then
+  groupadd --system --gid "${HLCTRL_UID}" hlctrl
+fi
+# Shell /bin/sh: sshd runs ForceCommand through the login shell.
+if ! getent passwd hlctrl >/dev/null; then
+  useradd --system --uid "${HLCTRL_UID}" --gid hlctrl --home-dir /var/lib/hlctrl \
+    --no-create-home --shell /bin/sh hlctrl
+fi
+usermod --shell /bin/sh hlctrl
+[[ "$(id -u hlctrl)" == "${HLCTRL_UID}" ]] || {
+  echo "hlctrl exists with uid $(id -u hlctrl), expected ${HLCTRL_UID}" >&2
+  exit 1
+}
+passwd -l hlctrl >/dev/null
+install -d -o root -g root -m 0755 /var/lib/hlctrl /etc/ssh/authorized_keys.d
+sources="$(cat "${STAGE}/allowed_sources")"
+[[ "${sources}" =~ ^[0-9A-Fa-f.:/,]+$ ]] || {
+  echo "allowed_sources is not a list of addresses: '${sources}'" >&2
+  exit 1
+}
+printf 'restrict,from="%s" %s\n' "${sources}" "$(cat "${STAGE}/authorized_key")" \
+  >/etc/ssh/authorized_keys.d/hlctrl
+chown root:root /etc/ssh/authorized_keys.d/hlctrl
+chmod 0644 /etc/ssh/authorized_keys.d/hlctrl
+
+# ---------------------------------------------------------------------------
+# Binary, units, tmpfiles, sysctl
+# ---------------------------------------------------------------------------
+step "helper binary and units"
+install -d -o root -g root -m 0755 "$(dirname "${BIN}")"
+install -o root -g root -m 0755 "${STAGE}/hlctrl-priv" "${BIN}"
+"${BIN}" --version
+install -o root -g root -m 0644 "${STAGE}/hlctrl-priv.socket" /etc/systemd/system/hlctrl-priv.socket
+install -o root -g root -m 0644 "${STAGE}/hlctrl-priv@.service" /etc/systemd/system/hlctrl-priv@.service
+install -o root -g root -m 0644 "${STAGE}/hlctrl-priv.tmpfiles.conf" /etc/tmpfiles.d/hlctrl-priv.conf
+systemd-tmpfiles --create /etc/tmpfiles.d/hlctrl-priv.conf
+printf 'fs.protected_hardlinks = 1\n' >/etc/sysctl.d/50-hlctrl.conf
+sysctl -q -w fs.protected_hardlinks=1
+
+# ---------------------------------------------------------------------------
+# sshd Match block (§3.1, §13.2 step 5)
+# ---------------------------------------------------------------------------
+step "sshd Match block"
+install -o root -g root -m 0644 "${STAGE}/50-hlctrl.conf" /etc/ssh/sshd_config.d/50-hlctrl.conf
+sshd -t
+effective=$(sshd -T -C user=hlctrl,host=x,addr=127.0.0.1)
+# Every keyword of the block, as packaging/ansible/hlctrl-priv asserts them.
+for want in \
+  'authenticationmethods publickey' \
+  'passwordauthentication no' \
+  'kbdinteractiveauthentication no' \
+  "forcecommand ${BIN} relay" \
+  'allowtcpforwarding no' \
+  'allowstreamlocalforwarding no' \
+  'permittunnel no' \
+  'x11forwarding no' \
+  'allowagentforwarding no' \
+  'permittty no' \
+  'permituserrc no' \
+  'gatewayports no' \
+  'permitlisten none' \
+  'permitopen none'; do
+  grep -qx "${want}" <<<"${effective}" || {
+    echo "sshd -T for hlctrl lacks '${want}'" >&2
+    exit 1
+  }
+done
+# The block must not leak onto other users (open item §15.7): their forwarding stays.
+other=$(sshd -T -C user=deployer,host=x,addr=127.0.0.1)
+if grep -qx "forcecommand ${BIN} relay" <<<"${other}" ||
+  grep -qx 'allowtcpforwarding no' <<<"${other}"; then
+  echo "the hlctrl Match block applies to deployer too" >&2
+  exit 1
+fi
+systemctl reload ssh 2>/dev/null || systemctl restart ssh
+
+# ---------------------------------------------------------------------------
+# Policy (§5)
+# ---------------------------------------------------------------------------
+step "policy"
+install -d -o root -g root -m 0755 /etc/hlctrl
+install -o root -g root -m 0644 "${STAGE}/policy.toml" /etc/hlctrl/policy.toml
+
+# ---------------------------------------------------------------------------
+# Fixtures: the roots' datasets and directories
+# ---------------------------------------------------------------------------
+step "ZFS fixtures"
+for ds in testpool/hl testpool/hl/apps testpool/hl/files testpool/hl/blocked; do
+  zfs list -H -o name "${ds}" >/dev/null 2>&1 || zfs create "${ds}"
+done
+chmod 0755 /testpool/hl /testpool/hl/apps /testpool/hl/files
+
+# Ownership fixtures (numeric ids no account has, so inheritance is unambiguous).
+install -d -o 1234 -g 1234 -m 0750 /testpool/hl/files/owned
+install -d -o 1234 -g 2345 -m 2775 /testpool/hl/files/sgid
+install -d -o root -g root -m 0755 /testpool/hl/files/blocked /testpool/hl/files/shared
+# A setuid file, for "an edit of an existing setuid file is refused".
+printf 'suid\n' >/testpool/hl/files/suid-file
+chmod 04755 /testpool/hl/files/suid-file
+# A plain directory outside every root, for escapes to point at.
+install -d -o root -g root -m 0755 /srv/hlctrl-outside
+printf 'outside\n' >/srv/hlctrl-outside/target
+chmod 0644 /srv/hlctrl-outside/target
+# Symlink escapes: in the middle of a path, as the final component, to /etc.
+ln -sfn /srv/hlctrl-outside /testpool/hl/files/mid-link
+ln -sfn /srv/hlctrl-outside/target /testpool/hl/files/final-link
+ln -sfn /etc /testpool/hl/files/etc-link
+
+step "root-filesystem fixtures"
+install -d -o root -g root -m 0755 /srv/hlctrl-itest
+# The hardlink to /etc/shadow is made last (below): useradd/usermod replace
+# /etc/shadow by rename, which would leave an earlier link on the old inode.
+
+# The projects root of the compose, cli and mcp suites: their harness
+# (hlctrl-test-harness compose::ProjectDir) seeds projects here as the login user.
+LOGIN_USER="${SUDO_USER:-deployer}"
+install -d -o "${LOGIN_USER}" -g "${LOGIN_USER}" -m 0755 /srv/hlctrl-compose-itest
+
+step "btrfs fixtures"
+if ! btrfs subvolume show /testbtrfs/hl >/dev/null 2>&1; then
+  btrfs subvolume create /testbtrfs/hl
+fi
+if ! btrfs subvolume show /testbtrfs/hl/vol1 >/dev/null 2>&1; then
+  btrfs subvolume create /testbtrfs/hl/vol1
+fi
+install -d -o root -g root -m 0755 /testbtrfs/hl/vol1/.snapshots
+printf 'btrfs data\n' >/testbtrfs/hl/vol1/data.txt
+
+# ---------------------------------------------------------------------------
+# Fixtures: compose projects under the `apps` root
+# ---------------------------------------------------------------------------
+step "compose projects"
+project() {
+  local name="$1" yaml="$2"
+  install -d -o root -g root -m 0755 "/testpool/hl/apps/${name}"
+  printf '%s' "${yaml}" >"/testpool/hl/apps/${name}/compose.yaml"
+  chmod 0644 "/testpool/hl/apps/${name}/compose.yaml"
+}
+
+# A project the happy paths bring up and down.
+project web 'services:
+  app:
+    image: alpine:3.21
+    command: ["sleep", "600"]
+    volumes:
+      - ./data:/data
+'
+install -d -o root -g root -m 0755 /testpool/hl/apps/web/data
+
+# A project whose secrets/ the secret ops write into, and the lock tests lock.
+project db 'services:
+  db:
+    image: alpine:3.21
+    command: ["sleep", "600"]
+'
+install -d -o root -g root -m 0700 /testpool/hl/apps/db/secrets
+printf 'existing-secret-value\n' >/testpool/hl/apps/db/secrets/x
+printf 'k\n' >/testpool/hl/apps/db/secrets/x.key
+printf '{}\n' >/testpool/hl/apps/db/secrets/acme.json
+chmod 0400 /testpool/hl/apps/db/secrets/*
+
+# Bind-check refusals (§10.3): a host /etc, and the project's own secrets/.
+project etcbind 'services:
+  app:
+    image: alpine:3.21
+    command: ["sleep", "600"]
+    volumes:
+      - /etc:/host-etc:ro
+'
+project secbind 'services:
+  app:
+    image: alpine:3.21
+    command: ["sleep", "600"]
+    volumes:
+      - ./secrets:/run/app-secrets:ro
+'
+install -d -o root -g root -m 0700 /testpool/hl/apps/secbind/secrets
+printf 'v\n' >/testpool/hl/apps/secbind/secrets/token
+chmod 0400 /testpool/hl/apps/secbind/secrets/token
+
+# ---------------------------------------------------------------------------
+# A second local user for the peer-uid case (§14.4 case 10)
+# ---------------------------------------------------------------------------
+step "peer test user"
+if ! getent passwd "${PEER_USER}" >/dev/null; then
+  useradd --create-home --shell /bin/bash "${PEER_USER}"
+fi
+usermod -aG hlctrl "${PEER_USER}"
+
+# ---------------------------------------------------------------------------
+# NFS server, for zfs share/unshare (optional: the base image may lack it)
+# ---------------------------------------------------------------------------
+if ! command -v exportfs >/dev/null 2>&1; then
+  step "nfs-kernel-server (not in the base image; installing)"
+  if ! timeout 300 bash -c 'DEBIAN_FRONTEND=noninteractive apt-get -qq update &&
+      DEBIAN_FRONTEND=noninteractive apt-get -qq install -y nfs-kernel-server' >/dev/null; then
+    echo "WARNING: nfs-kernel-server could not be installed; the NFS share case will fail" >&2
+  fi
+fi
+
+# ---------------------------------------------------------------------------
+# Start
+# ---------------------------------------------------------------------------
+step "hardlink to /etc/shadow inside the local root"
+# Made by root, on the root filesystem /etc is on (§14.4 case 2). After every
+# account change above, so it is a link to the live /etc/shadow.
+rm -f /srv/hlctrl-itest/shadow-link
+ln /etc/shadow /srv/hlctrl-itest/shadow-link
+[[ "$(stat -c %h /etc/shadow)" == 2 ]]
+
+step "enable hlctrl-priv.socket"
+systemctl daemon-reload
+systemctl enable hlctrl-priv.socket
+# restart, not start: a re-provision may have changed the socket path.
+systemctl restart hlctrl-priv.socket
+systemctl is-active hlctrl-priv.socket
+stat -c '%U:%G %a %n' /run/hlctrl-priv.sock
+step "done"

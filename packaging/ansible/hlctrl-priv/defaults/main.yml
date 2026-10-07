@@ -1,0 +1,18 @@
+---
+# Required (no default): hlctrl_priv_version, hlctrl_priv_sha256, hlctrl_priv_uid,
+# hlctrl_priv_policy_toml, hlctrl_priv_allowed_sources (the addresses and CIDR ranges the
+# controller connects from, written into each key's from=; e.g. the LAN plus the Tailnet,
+# 100.64.0.0/10).
+
+hlctrl_priv_url: >-
+  https://git.example.org/api/packages/stonefish/generic/hlctrl-priv/{{ hlctrl_priv_version }}/hlctrl-priv-x86_64-unknown-linux-musl
+# Optional bearer token for the download (private registry).
+# hlctrl_priv_registry_token:
+
+hlctrl_priv_authorized_keys: []
+
+# Vaulted docker config.json text for root's registry auth; unset leaves root's
+# docker config alone.
+# hlctrl_priv_registry_auth_json:
+
+hlctrl_priv_binary_path: /usr/local/libexec/hlctrl-priv

@@ -7,8 +7,9 @@
 //! - [`TargetSelection`] — the parsed primary selector (single service / node /
 //!   all-nodes) plus glob filters.
 //! - [`build_targets`] — build `Vec<ComposeTarget>` from a selection.
-//! - [`fetch_yaml_for_targets`] — fetch compose YAML over SSH (one `cat` per
-//!   target), used to build the dep graph.
+//! - [`fetch_yaml_for_targets`] — fetch compose YAML through each node's helper
+//!   (one `compose.locate` + `file.read` per target), used to build the dep
+//!   graph.
 //! - [`render_event`] — convert a single `RunEvent` to a human-readable string.
 //! - [`op_to_cmd`] — map a `ComposeOp` to a `ComposeCmd`.
 
@@ -17,14 +18,13 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow};
 use futures::future::join_all;
-use hlctrl_compose::discovery::discover_projects_on_node;
+use hlctrl_compose::discovery::{discover_on_node, fetch_compose_yaml};
 use hlctrl_compose::event::RunEvent;
 use hlctrl_compose::filter::filter_targets;
 use hlctrl_compose::model::{ComposeCmd, ComposeTarget};
 use hlctrl_core::config::Config;
 use hlctrl_core::discovery;
 use hlctrl_core::inventory::Inventory;
-use hlctrl_core::remote_cmd::RemoteCmd;
 use hlctrl_core::ssh::SshRunner;
 
 // ---------------------------------------------------------------------------
@@ -86,6 +86,9 @@ pub struct TargetSelection {
     pub primary: PrimarySelector,
     pub include: Vec<String>,
     pub exclude: Vec<String>,
+    /// Limit the op to these services of the single target project; empty is
+    /// every service. Only a `<SERVICE>` selector carries any.
+    pub services: Vec<String>,
 }
 
 impl TargetSelection {
@@ -131,7 +134,41 @@ impl TargetSelection {
             primary,
             include,
             exclude,
+            services: Vec::new(),
         })
+    }
+}
+
+impl TargetSelection {
+    /// Limit the op to the named services of the one project `<SERVICE>`
+    /// resolves to.
+    ///
+    /// # Errors
+    ///
+    /// For services without a `<SERVICE>` selector (a node or all nodes is a
+    /// set of projects, not one), or for an op that acts on a whole project
+    /// (`down`, `rmi`) or on images (`check`).
+    pub fn with_services(mut self, op: ComposeOp, services: Vec<String>) -> Result<Self> {
+        if services.is_empty() {
+            return Ok(self);
+        }
+        if !matches!(self.primary, PrimarySelector::Service { .. }) {
+            return Err(anyhow!(
+                "--services needs a <SERVICE> target: --node and --all-nodes select whole projects"
+            ));
+        }
+        if matches!(op, ComposeOp::Down | ComposeOp::Rmi | ComposeOp::Check) {
+            return Err(anyhow!(
+                "--services cannot be combined with down, rmi or check: they act on the whole project"
+            ));
+        }
+        for s in &services {
+            hlctrl_core::fs::resolve::reject_wildcard("--services", s)?;
+            hlctrl_core::priv_client::proto::types::ServiceName::parse(s)
+                .map_err(|e| anyhow!("service '{s}': {e}"))?;
+        }
+        self.services = services;
+        Ok(self)
     }
 }
 
@@ -157,7 +194,11 @@ pub async fn build_targets(
     cfg: &Config,
     selection: &TargetSelection,
 ) -> Result<Vec<ComposeTarget>> {
-    let raw = build_targets_raw(runner, inv, cfg, &selection.primary).await?;
+    let raw = build_targets_raw(runner, inv, cfg, &selection.primary)
+        .await?
+        .into_iter()
+        .map(|t| t.with_services(selection.services.clone()))
+        .collect::<Vec<_>>();
 
     let filtered = filter_targets(raw, &selection.include, &selection.exclude);
 
@@ -243,17 +284,20 @@ async fn build_targets_for_node(
         return Err(anyhow!("node '{}' is disabled", node_name));
     }
 
-    let docker_root = entry.docker_root.as_deref().ok_or_else(|| {
-        anyhow!(
+    // `docker_root` marks a docker node; the helper's project roots say where
+    // its projects are.
+    if entry.docker_root.is_none() {
+        return Err(anyhow!(
             "node '{}' has no docker_root configured; cannot enumerate projects",
             node_name
-        )
-    })?;
+        ));
+    }
 
-    let projects =
-        discover_projects_on_node(runner, &entry.ssh_host, &cfg.deploy_user, docker_root)
-            .await
-            .with_context(|| format!("failed to discover projects on node '{}'", node_name))?;
+    let found = discover_on_node(runner, &entry.ssh_host, &cfg.deploy_user)
+        .await
+        .with_context(|| format!("failed to discover projects on node '{}'", node_name))?;
+    warn_skipped(node_name, &found.skipped);
+    let projects = found.projects;
 
     if projects.is_empty() {
         return Err(anyhow!("no compose projects found on node '{}'", node_name));
@@ -275,6 +319,25 @@ async fn build_targets_for_node(
     Ok(targets)
 }
 
+/// One line for a directory under a projects root that discovery skipped.
+fn skipped_line(node: &str, s: &hlctrl_core::priv_client::proto::docker_ops::SkippedDir) -> String {
+    let reason = serde_json::to_value(s.reason)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_string))
+        .unwrap_or_else(|| format!("{:?}", s.reason));
+    format!(
+        "warning: node '{node}': {}/{} is not a compose project target ({reason})",
+        s.root, s.name
+    )
+}
+
+/// Report every skipped directory on stderr: never dropped silently.
+fn warn_skipped(node: &str, skipped: &[hlctrl_core::priv_client::proto::docker_ops::SkippedDir]) {
+    for s in skipped {
+        eprintln!("{}", skipped_line(node, s));
+    }
+}
+
 /// All-nodes path: discover projects concurrently across every enabled node
 /// that has a `docker_root`, union results.
 async fn build_targets_all_nodes(
@@ -282,14 +345,10 @@ async fn build_targets_all_nodes(
     inv: &Inventory,
     cfg: &Config,
 ) -> Result<Vec<ComposeTarget>> {
-    let docker_nodes: Vec<(&str, &str, &str)> = inv
+    let docker_nodes: Vec<(&str, &str)> = inv
         .enabled_nodes()
-        .filter_map(|(name, entry)| {
-            entry
-                .docker_root
-                .as_deref()
-                .map(|root| (name, entry.ssh_host.as_str(), root))
-        })
+        .filter(|(_, entry)| entry.docker_root.is_some())
+        .map(|(name, entry)| (name, entry.ssh_host.as_str()))
         .collect();
 
     if docker_nodes.is_empty() {
@@ -302,14 +361,12 @@ async fn build_targets_all_nodes(
 
     let futures: Vec<_> = docker_nodes
         .iter()
-        .map(|(node_name, ssh_host, docker_root)| {
+        .map(|(node_name, ssh_host)| {
             let node_name = *node_name;
             let ssh_host = *ssh_host;
-            let docker_root = *docker_root;
             let deploy_user = deploy_user.as_str();
             async move {
-                let result =
-                    discover_projects_on_node(runner, ssh_host, deploy_user, docker_root).await;
+                let result = discover_on_node(runner, ssh_host, deploy_user).await;
                 (node_name, ssh_host, result)
             }
         })
@@ -320,8 +377,9 @@ async fn build_targets_all_nodes(
     let mut all_targets: Vec<ComposeTarget> = Vec::new();
     for (node_name, ssh_host, result) in results {
         match result {
-            Ok(projects) => {
-                for p in projects {
+            Ok(found) => {
+                warn_skipped(node_name, &found.skipped);
+                for p in found.projects {
                     all_targets.push(ComposeTarget::new(
                         node_name,
                         &p.project,
@@ -351,10 +409,11 @@ async fn build_targets_all_nodes(
 // Dep-graph YAML fetching
 // ---------------------------------------------------------------------------
 
-/// Fetch compose YAML for each target via `cat <compose_path>` over SSH,
-/// returning a `BTreeMap<key, yaml>` suitable for `ProjectGraph::build`.
+/// Fetch each target's primary compose file through its node's helper
+/// (`compose.locate`, then `file.read`), returning a `BTreeMap<key, yaml>`
+/// suitable for `ProjectGraph::build`.
 ///
-/// A `cat` failure for an individual target is tolerated: the target's YAML is
+/// A failure for an individual target is tolerated: the target's YAML is
 /// set to an empty string so it still appears in the graph (with no deps) and
 /// a warning is printed to stderr.
 pub async fn fetch_yaml_for_targets(
@@ -365,29 +424,19 @@ pub async fn fetch_yaml_for_targets(
         .iter()
         .map(|t| {
             let runner = Arc::clone(&runner);
-            let key = t.key.clone();
-            let ssh_host = t.ssh_host.clone();
-            let ssh_user = t.ssh_user.clone();
-            let compose_path = t.compose_path.clone();
             async move {
-                let cmd = match RemoteCmd::new("cat").and_then(|c| c.operand(&compose_path)) {
-                    Ok(c) => c,
-                    Err(e) => {
-                        eprintln!(
-                            "warning: could not shell-quote compose path for '{}' ({}): {}",
-                            key, compose_path, e
-                        );
-                        return (key, String::new());
-                    }
-                };
-                match runner.run_remote(&ssh_host, &ssh_user, &cmd).await {
-                    Ok(out) => (key, out.stdout),
+                match fetch_compose_yaml(runner.as_ref(), &t.ssh_host, &t.ssh_user, &t.project)
+                    .await
+                {
+                    Ok(yaml) => (t.key.clone(), yaml),
                     Err(e) => {
                         eprintln!(
                             "warning: could not fetch compose YAML for '{}' ({}): {}",
-                            key, compose_path, e
+                            t.key,
+                            t.compose_path,
+                            hlctrl_core::error::error_chain(&e)
                         );
-                        (key, String::new())
+                        (t.key.clone(), String::new())
                     }
                 }
             }
@@ -452,93 +501,15 @@ pub fn render_event(ev: &RunEvent) -> Option<String> {
 #[cfg(test)]
 pub mod tests {
     use super::*;
-    use hlctrl_core::error::SshError;
-    use hlctrl_core::remote_cmd::RemoteCmd;
-    use hlctrl_core::ssh::{SshLine, SshOutput, SshRunner};
-
-    // -----------------------------------------------------------------------
-    // Minimal mock SSH runner for testing
-    // -----------------------------------------------------------------------
-
-    /// Rule: `(host_substr, cmd_substr, ok_response)`.
-    /// `None` for host/cmd matches everything.
-    /// `None` for ok_response means return an SSH Command error.
-    type Rule = (Option<String>, Option<String>, Option<String>);
-
-    /// A scripted SSH runner that maps `(host_substr, cmd_substr)` to canned
-    /// responses.  First matching rule wins; no match → empty success.
-    pub struct ScriptedRunner {
-        rules: Vec<Rule>,
-    }
-
-    impl ScriptedRunner {
-        pub fn new() -> Self {
-            Self { rules: Vec::new() }
-        }
-
-        /// Add a rule that returns `Ok(stdout)` when both host and cmd substrings match.
-        pub fn on(mut self, host_sub: Option<&str>, cmd_sub: Option<&str>, stdout: &str) -> Self {
-            self.rules.push((
-                host_sub.map(|s| s.to_string()),
-                cmd_sub.map(|s| s.to_string()),
-                Some(stdout.to_string()),
-            ));
-            self
-        }
-
-        /// Add a rule that returns an SSH Command error.
-        pub fn on_err(mut self, host_sub: Option<&str>, cmd_sub: Option<&str>) -> Self {
-            self.rules.push((
-                host_sub.map(|s| s.to_string()),
-                cmd_sub.map(|s| s.to_string()),
-                None,
-            ));
-            self
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl SshRunner for ScriptedRunner {
-        async fn run_remote(
-            &self,
-            host: &str,
-            _user: &str,
-            command: &RemoteCmd,
-        ) -> std::result::Result<SshOutput, SshError> {
-            let command = command.to_command_string();
-            for (host_sub, cmd_sub, ok_resp) in &self.rules {
-                let h_match = host_sub
-                    .as_deref()
-                    .map(|h| host.contains(h))
-                    .unwrap_or(true);
-                let c_match = cmd_sub
-                    .as_deref()
-                    .map(|c| command.contains(c))
-                    .unwrap_or(true);
-                if h_match && c_match {
-                    return match ok_resp {
-                        Some(s) => Ok(SshOutput::ok(s.as_str())),
-                        None => Err(SshError::RemoteExit {
-                            node: host.to_string(),
-                            code: 1,
-                            stderr: "scripted runner: error response".to_string(),
-                        }),
-                    };
-                }
-            }
-            Ok(SshOutput::ok(""))
-        }
-
-        async fn run_remote_streaming(
-            &self,
-            host: &str,
-            user: &str,
-            command: &RemoteCmd,
-            _tx: tokio::sync::mpsc::Sender<SshLine>,
-        ) -> std::result::Result<SshOutput, SshError> {
-            self.run_remote(host, user, command).await
-        }
-    }
+    use hlctrl_core::priv_client::testing::{FakeHelper, RuntimeFixture, policy};
+    use hlctrl_core::test_nodes::Nodes;
+    use hlctrl_priv::policy::schema::FsSection;
+    use hlctrl_priv::proto::docker_ops::{
+        ComposeDiscover, ComposeLocate, ContainerRow, DiscoveredProject as Found, DockerPs,
+        LocateResult, ProjectSource, PsFilter,
+    };
+    use hlctrl_priv::proto::error::{ErrorKind, HelperError};
+    use hlctrl_priv::proto::types::{PathRef, ProjectName, RelPath, RootName};
 
     // -----------------------------------------------------------------------
     // op_to_cmd mapping
@@ -618,6 +589,42 @@ pub mod tests {
             result.is_err(),
             "expected error combining --all-nodes with --node"
         );
+    }
+
+    #[test]
+    fn services_need_a_service_target_and_an_op_that_takes_them() {
+        let svc = || {
+            TargetSelection::validate(Some("myapp".to_string()), None, false, vec![], vec![])
+                .unwrap()
+        };
+        let names = || vec!["web".to_string(), "db".to_string()];
+        let sel = svc().with_services(ComposeOp::Restart, names()).unwrap();
+        assert_eq!(sel.services, names());
+        assert!(
+            svc()
+                .with_services(ComposeOp::Up, vec![])
+                .unwrap()
+                .services
+                .is_empty()
+        );
+
+        for op in [ComposeOp::Down, ComposeOp::Rmi, ComposeOp::Check] {
+            assert!(svc().with_services(op, names()).is_err(), "{op:?}");
+        }
+        let node =
+            TargetSelection::validate(None, Some("charlie".into()), false, vec![], vec![]).unwrap();
+        assert!(node.with_services(ComposeOp::Up, names()).is_err());
+        let all = TargetSelection::validate(None, None, true, vec![], vec![]).unwrap();
+        assert!(all.with_services(ComposeOp::Up, names()).is_err());
+
+        for bad in ["w*", "-x", "a b", "", "web;rm"] {
+            assert!(
+                svc()
+                    .with_services(ComposeOp::Up, vec![bad.to_string()])
+                    .is_err(),
+                "{bad:?}"
+            );
+        }
     }
 
     #[test]
@@ -718,12 +725,54 @@ nodes:
         Config::with_data_root("/data/homelab-admin")
     }
 
-    fn find_output_charlie() -> &'static str {
-        "/docker/myapp/docker-compose.yml\n/docker/web/docker-compose.yml\n"
+    fn row(name: &str, project: &str, service: &str, compose_path: &str) -> ContainerRow {
+        ContainerRow {
+            id: "0".repeat(64),
+            name: name.into(),
+            state: "running".into(),
+            status: "Up 1 day".into(),
+            image: format!("{name}:latest"),
+            project: Some(project.into()),
+            service: Some(service.into()),
+            working_dir: Some(format!("/docker/{project}")),
+            config_files: Some(vec![compose_path.into()]),
+            ports: vec![],
+        }
     }
 
-    fn find_output_nodeb() -> &'static str {
-        "/srv/docker/api/docker-compose.yml\n"
+    /// A helper whose project root `docker` is at `root`, holding
+    /// `projects` (each `<root>/<project>/docker-compose.yml`).
+    fn discover_helper(root: &'static str, projects: &[&'static str]) -> FakeHelper {
+        let found: Vec<Found> = projects
+            .iter()
+            .map(|p| Found {
+                project: ProjectName::parse(p).unwrap(),
+                root: RootName::parse("docker").unwrap(),
+                dir: PathRef {
+                    root: RootName::parse("docker").unwrap(),
+                    rel: RelPath::parse(p).unwrap(),
+                },
+                files: vec![RelPath::parse("docker-compose.yml").unwrap()],
+                from: ProjectSource::Probe,
+            })
+            .collect();
+        let h = FakeHelper::new();
+        h.with_policy(policy(&[("docker", root, true)], FsSection::default()));
+        h.on::<ComposeDiscover, _>(move |_| {
+            Ok(hlctrl_priv::proto::docker_ops::DiscoverResult {
+                projects: found.clone(),
+                skipped: Vec::new(),
+            })
+        });
+        h
+    }
+
+    fn charlie() -> FakeHelper {
+        discover_helper("/docker", &["myapp", "web"])
+    }
+
+    fn nodeb() -> FakeHelper {
+        discover_helper("/srv/docker", &["api"])
     }
 
     // -----------------------------------------------------------------------
@@ -733,6 +782,21 @@ nodes:
     // service.
     // -----------------------------------------------------------------------
 
+    /// A directory discovery skipped is reported, with its root, name and
+    /// reason, never dropped.
+    #[test]
+    fn a_skipped_directory_is_reported_with_its_reason() {
+        let s = hlctrl_priv::proto::docker_ops::SkippedDir {
+            root: RootName::parse("docker").unwrap(),
+            name: ".trash".into(),
+            reason: hlctrl_priv::proto::docker_ops::SkipReason::Hidden,
+        };
+        assert_eq!(
+            skipped_line("charlie", &s),
+            "warning: node 'charlie': docker/.trash is not a compose project target (hidden)"
+        );
+    }
+
     /// Issue #54, CLI side: querying a multi-service project by one of its
     /// non-project-named services ("web", not "myapp") must still produce a
     /// `ComposeTarget` keyed by the project ("myapp"), matching the labelling
@@ -741,25 +805,29 @@ nodes:
     #[tokio::test]
     async fn build_targets_single_service_labels_target_by_project_not_service() {
         let compose_path = "/docker/myapp/docker-compose.yml";
-        let working_dir = "/docker/myapp";
-        let row_web = format!(
-            "myapp-web\u{1f}running\u{1f}Up 1 day\u{1f}myapp:latest\u{1f}{compose_path}\u{1f}\
-             {working_dir}\u{1f}myapp\u{1f}web\u{1f}\n"
-        );
-        let row_db = format!(
-            "myapp-db\u{1f}running\u{1f}Up 1 day\u{1f}postgres:15\u{1f}{compose_path}\u{1f}\
-             {working_dir}\u{1f}myapp\u{1f}db\u{1f}\n"
-        );
-        let combined = format!("{row_web}{row_db}");
-
-        // Only the service-label exact strategy is scripted to match; the
-        // project-label strategy (queried as "web", which is not the
-        // project) falls through to the runner's default empty response.
-        let runner = ScriptedRunner::new().on(
-            Some("charlie.lan"),
-            Some("com.docker.compose.service=web"),
-            &combined,
-        );
+        let rows = vec![
+            row("myapp-web", "myapp", "web", compose_path),
+            row("myapp-db", "myapp", "db", compose_path),
+        ];
+        // Only the service-label filter matches; the project-label filter
+        // (queried as "web", which is not the project) finds nothing.
+        let h = FakeHelper::new();
+        h.on::<DockerPs, _>(move |p| {
+            Ok(match &p.filter {
+                PsFilter::Service(s) if s.as_str() == "web" => rows.clone(),
+                _ => vec![],
+            })
+        });
+        // Every other enabled node runs nothing.
+        let empty = || {
+            let h = FakeHelper::new();
+            h.on::<DockerPs, _>(|_| Ok(vec![]));
+            h
+        };
+        let runner = Nodes::new()
+            .up("charlie.lan", h)
+            .up("nodeb.lan", empty())
+            .up("nodisroot.lan", empty());
 
         let targets = build_targets_single_service(&runner, &test_inv(), &test_cfg(), "web", None)
             .await
@@ -784,12 +852,13 @@ nodes:
 
     #[tokio::test]
     async fn build_targets_node_path_returns_discovered_projects() {
-        let runner = ScriptedRunner::new().on(Some("charlie.lan"), Some("find"), find_output_charlie());
+        let runner = Nodes::new().up("charlie.lan", charlie());
 
         let sel = TargetSelection {
             primary: PrimarySelector::Node("charlie".to_string()),
             include: vec![],
             exclude: vec![],
+            services: vec![],
         };
 
         let targets = build_targets(&runner, &test_inv(), &test_cfg(), &sel)
@@ -804,12 +873,13 @@ nodes:
 
     #[tokio::test]
     async fn build_targets_node_path_correct_fields() {
-        let runner = ScriptedRunner::new().on(Some("charlie.lan"), Some("find"), find_output_charlie());
+        let runner = Nodes::new().up("charlie.lan", charlie());
 
         let sel = TargetSelection {
             primary: PrimarySelector::Node("charlie".to_string()),
             include: vec![],
             exclude: vec![],
+            services: vec![],
         };
 
         let targets = build_targets(&runner, &test_inv(), &test_cfg(), &sel)
@@ -823,18 +893,19 @@ nodes:
         // sets charlie's inventory ssh_user to "alice" so this assertion fails if
         // the two sources are ever transposed.  Inventory's `ssh_user` is the
         // *human* login (inventory.rs) and must never reach an ssh invocation.
-        assert_eq!(myapp.ssh_user, "deployer");
+        assert_eq!(myapp.ssh_user, "hlctrl");
         assert_eq!(myapp.compose_path, "/docker/myapp/docker-compose.yml");
     }
 
     #[tokio::test]
     async fn build_targets_node_path_with_include_filter() {
-        let runner = ScriptedRunner::new().on(Some("charlie.lan"), Some("find"), find_output_charlie());
+        let runner = Nodes::new().up("charlie.lan", charlie());
 
         let sel = TargetSelection {
             primary: PrimarySelector::Node("charlie".to_string()),
             include: vec!["charlie/web".to_string()],
             exclude: vec![],
+            services: vec![],
         };
 
         let targets = build_targets(&runner, &test_inv(), &test_cfg(), &sel)
@@ -847,12 +918,13 @@ nodes:
 
     #[tokio::test]
     async fn build_targets_node_path_with_exclude_filter() {
-        let runner = ScriptedRunner::new().on(Some("charlie.lan"), Some("find"), find_output_charlie());
+        let runner = Nodes::new().up("charlie.lan", charlie());
 
         let sel = TargetSelection {
             primary: PrimarySelector::Node("charlie".to_string()),
             include: vec![],
             exclude: vec!["charlie/web".to_string()],
+            services: vec![],
         };
 
         let targets = build_targets(&runner, &test_inv(), &test_cfg(), &sel)
@@ -866,15 +938,18 @@ nodes:
     #[tokio::test]
     async fn build_targets_all_nodes_path() {
         // Both charlie and nodeB have docker_root; nodisroot has no docker_root
-        // and should be skipped; disabled node should be skipped.
-        let runner = ScriptedRunner::new()
-            .on(Some("charlie.lan"), Some("find"), find_output_charlie())
-            .on(Some("nodeb.lan"), Some("find"), find_output_nodeb());
+        // and should be skipped (it has no helper here: asking it would fail
+        // and print a warning, not add targets); disabled node should be
+        // skipped.
+        let runner = Nodes::new()
+            .up("charlie.lan", charlie())
+            .up("nodeb.lan", nodeb());
 
         let sel = TargetSelection {
             primary: PrimarySelector::AllNodes,
             include: vec![],
             exclude: vec![],
+            services: vec![],
         };
 
         let targets = build_targets(&runner, &test_inv(), &test_cfg(), &sel)
@@ -887,15 +962,18 @@ nodes:
         assert!(keys.contains(&"charlie/myapp"));
         assert!(keys.contains(&"charlie/web"));
         assert!(keys.contains(&"nodeB/api"));
+        let api = targets.iter().find(|t| t.key == "nodeB/api").unwrap();
+        assert_eq!(api.compose_path, "/srv/docker/api/docker-compose.yml");
     }
 
     #[tokio::test]
     async fn build_targets_unknown_node_errors() {
-        let runner = ScriptedRunner::new();
+        let runner = Nodes::new();
         let sel = TargetSelection {
             primary: PrimarySelector::Node("nonexistent".to_string()),
             include: vec![],
             exclude: vec![],
+            services: vec![],
         };
         let result = build_targets(&runner, &test_inv(), &test_cfg(), &sel).await;
         assert!(result.is_err());
@@ -904,11 +982,12 @@ nodes:
 
     #[tokio::test]
     async fn build_targets_disabled_node_errors() {
-        let runner = ScriptedRunner::new();
+        let runner = Nodes::new();
         let sel = TargetSelection {
             primary: PrimarySelector::Node("disabled".to_string()),
             include: vec![],
             exclude: vec![],
+            services: vec![],
         };
         let result = build_targets(&runner, &test_inv(), &test_cfg(), &sel).await;
         assert!(result.is_err());
@@ -917,11 +996,12 @@ nodes:
 
     #[tokio::test]
     async fn build_targets_node_with_no_docker_root_errors() {
-        let runner = ScriptedRunner::new();
+        let runner = Nodes::new();
         let sel = TargetSelection {
             primary: PrimarySelector::Node("nodisroot".to_string()),
             include: vec![],
             exclude: vec![],
+            services: vec![],
         };
         let result = build_targets(&runner, &test_inv(), &test_cfg(), &sel).await;
         assert!(result.is_err());
@@ -932,8 +1012,35 @@ nodes:
     // fetch_yaml_for_targets
     // -----------------------------------------------------------------------
 
+    /// Each target's project is located and its primary file read through
+    /// the helper — a real `file.read` over a tempdir root.
     #[tokio::test]
     async fn fetch_yaml_returns_content_for_each_target() {
+        let Some(fx) = RuntimeFixture::new(
+            |t| {
+                for (p, y) in [
+                    ("myapp", "services:\n  app:\n    image: myapp:latest\n"),
+                    ("web", "services:\n  web:\n    image: nginx:latest\n"),
+                ] {
+                    std::fs::create_dir_all(t.join("apps").join(p)).unwrap();
+                    std::fs::write(t.join("apps").join(p).join("docker-compose.yml"), y).unwrap();
+                }
+            },
+            "[roots.apps]\npath = \"{root}/apps\"\nprojects = true\n\n[fs]\nallow_paths = [\"{root}/apps/**\"]\n",
+        ) else {
+            return;
+        };
+        let h = fx.helper();
+        h.on::<ComposeLocate, _>(|p| {
+            Ok(LocateResult {
+                dir: PathRef {
+                    root: RootName::parse("apps").unwrap(),
+                    rel: RelPath::parse(p.project.as_str()).unwrap(),
+                },
+                files: vec![RelPath::parse("docker-compose.yml").unwrap()],
+                from: ProjectSource::Probe,
+            })
+        });
         let t1 = ComposeTarget::new(
             "charlie",
             "myapp",
@@ -949,21 +1056,7 @@ nodes:
             "/docker/web/docker-compose.yml",
         );
 
-        let runner = Arc::new(
-            ScriptedRunner::new()
-                .on(
-                    None,
-                    Some("myapp/docker-compose.yml"),
-                    "services:\n  app:\n    image: myapp:latest\n",
-                )
-                .on(
-                    None,
-                    Some("web/docker-compose.yml"),
-                    "services:\n  web:\n    image: nginx:latest\n",
-                ),
-        );
-
-        let map = fetch_yaml_for_targets(runner, &[t1, t2]).await;
+        let map = fetch_yaml_for_targets(Arc::new(h), &[t1, t2]).await;
 
         assert_eq!(map.len(), 2);
         assert!(map["charlie/myapp"].contains("myapp:latest"));
@@ -971,7 +1064,7 @@ nodes:
     }
 
     #[tokio::test]
-    async fn fetch_yaml_tolerates_cat_failure() {
+    async fn fetch_yaml_tolerates_a_failed_read() {
         let t = ComposeTarget::new(
             "charlie",
             "broken",
@@ -980,10 +1073,11 @@ nodes:
             "/docker/broken/docker-compose.yml",
         );
 
-        // Runner returns an error for cat — should produce an empty entry
-        let runner = Arc::new(ScriptedRunner::new().on_err(None, Some("cat")));
+        // The helper cannot locate the project — should produce an empty entry.
+        let h = FakeHelper::new();
+        h.on::<ComposeLocate, _>(|_| Err(HelperError::new(ErrorKind::NotFound, "no project")));
 
-        let map = fetch_yaml_for_targets(runner, &[t]).await;
+        let map = fetch_yaml_for_targets(Arc::new(h), &[t]).await;
         // Should produce an entry with empty YAML — does not panic or error.
         assert!(map.contains_key("charlie/broken"));
         assert!(map["charlie/broken"].is_empty());
@@ -1086,6 +1180,7 @@ nodes:
                 containers_affected: 2,
                 lock_busy: false,
                 lock_failed: false,
+                error: None,
             },
         };
         let s = render_event(&ev).unwrap();
@@ -1110,6 +1205,7 @@ nodes:
                 containers_affected: 0,
                 lock_busy: false,
                 lock_failed: false,
+                error: None,
             },
         };
         let s = render_event(&ev).unwrap();

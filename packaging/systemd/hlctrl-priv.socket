@@ -1,0 +1,17 @@
+[Unit]
+Description=hlctrl privileged helper socket
+
+[Socket]
+# Directly in /run: /run/hlctrl-priv itself stays root 0700 (locks, holders,
+# compose candidates). The mode admits root and the hlctrl group; the relay
+# (`hlctrl-priv relay`, sshd's ForceCommand for hlctrl) connects as hlctrl.
+ListenStream=/run/hlctrl-priv.sock
+SocketUser=root
+SocketGroup=hlctrl
+SocketMode=0660
+Accept=yes
+MaxConnections=64
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

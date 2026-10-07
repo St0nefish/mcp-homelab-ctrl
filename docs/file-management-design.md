@@ -7,8 +7,8 @@ pre-operation snapshot are built and tested. `homelab_secret_set` resolves
 the server — no workstation or client-side component is involved. Everything
 below is decided unless marked **Open**.
 **Builds on:** `operation-safety-architecture.md` (path guard, operation
-catalogue, approval, reversibility), which lands with the
-filesystem-backend-abstraction rework.
+catalogue, approval, reversibility) and `decisions/node-privileged-helper.md`
+(the node-side helper every file operation goes through).
 **Related:** [`mcp-oauth-design.md`](mcp-oauth-design.md),
 [`decisions/homelab-ctrl-consolidation-plan.md`](decisions/homelab-ctrl-consolidation-plan.md).
 
@@ -26,8 +26,8 @@ In scope: any file under a node's `docker_root` that the path guard admits.
 
 Out of scope:
 
-- **Services deployed by `hlctrl-deploy` from git.** An on-node edit to one is
-  overwritten by the next deploy. Nothing detects or guards this.
+- **Services whose files an external git-driven deploy overwrites.** An on-node
+  edit to one is lost at the next deploy. Nothing detects or guards this.
 - Anything outside `docker_root`.
 
 ---
@@ -37,22 +37,24 @@ Out of scope:
 - **Path guard.** Every path passes `PathGuard` (`operation-safety-architecture.md`
   §8) before a command is built: component-wise matching, `..` rejected, floor
   deny → config deny → allow-list → default deny, config narrows only.
-- **Allow-list:** `<docker_root>/**` for each node, from inventory.
-- **Config deny list:** operator-configured paths and globs under `docker_root`
+- **Allow-list:** `<docker_root>/**` for each node, from inventory, narrowed by the
+  node policy's `[fs]` table (`allow_paths`).
+- **Config deny list:** the node policy's `block_paths` (`/etc/hlctrl/policy.toml`, read from the node's helper): operator-configured paths and globs under `docker_root`
   that tools must not touch. Narrows only. Deny entries may glob inside a
   component (`/**/*.env`, `/**/.env.*`, `/**/*.sqlite*`), still matched one
   component at a time; allow entries match whole components only.
-- **Real-path check.** Before any read or write, the tool resolves the path on
-  the node (`realpath -e`) and evaluates the guard against the resolved path. A
-  target outside the allowed set is refused; a target inside it is operated on
-  directly — editing through a symlink edits the file it points to. The window
-  between resolution and use is accepted.
+- **Helper enforcement.** The controller evaluates the guard first, for an early
+  error. The node's helper (`hlctrl-priv`) re-checks every path against its own
+  policy and floor and is authoritative. It reaches a target from a policy root
+  without following symlinks, so a symlink anywhere in a path is refused, never
+  followed. Before any read or write the tool asks the helper to resolve the path
+  (`path.resolve`), which reports whether it exists and what it is.
 - **Size cap and binary rejection.** Reads and writes above the cap are refused;
   content containing NUL bytes or invalid UTF-8 is refused as binary.
 - **Denial semantics** follow §8 of the safety architecture: a listing hides denied
   entries and reports how many were hidden; a read or write of a denied path is an
   error.
-- **Redaction is not a guard verdict.** A node's `fs_rules.redact` entries change
+- **Redaction is not a guard verdict.** A node policy's `[[fs.redact]]` entries change
   what a *permitted* read returns; they never permit anything the guard or the
   §3.2 floor denies (§3.5).
 
@@ -109,7 +111,7 @@ Some services keep settings and credentials in one file that cannot be split
 (Authelia's `configuration.yml`, Seerr's `settings.json`, a Docker
 `config.json`). Denying the file hides the settings the agent needs; serving it
 raw puts the secrets in the transcript. A file matched by a node's
-`fs_rules.redact` rule is instead **served masked**: every secret value is
+`[[fs.redact]]` rule is instead **served masked**: every secret value is
 replaced by `<redacted>`, and everything else is byte-identical.
 Design record: [`decisions/redacted-files-masked-read-edit.md`](decisions/redacted-files-masked-read-edit.md).
 
@@ -118,8 +120,10 @@ Design record: [`decisions/redacted-files-masked-read-edit.md`](decisions/redact
 filename floor is inert, because `check_path` refuses the path before any
 redaction is computed. A rule can only narrow what a permitted read shows.
 
-**Config.** `redact` is a list under a node's `fs_rules:` in `nodes.yaml`. Each
-entry (`deny_unknown_fields`, like the rest of `fs_rules`):
+**Config.** `redact` is the list of `[[fs.redact]]` tables in the node policy,
+`/etc/hlctrl/policy.toml`; the helper stores and validates the rule and the
+controller evaluates the globs. Each entry (`deny_unknown_fields`, like the rest
+of the policy):
 
 | Field | Meaning |
 |---|---|
@@ -130,7 +134,7 @@ entry (`deny_unknown_fields`, like the rest of `fs_rules`):
 | `unmask_paths` | Dotted-path globs (syntax as `mask_paths`) naming **subtrees** the built-in key test skips: a node at or under a match is not masked for its keys, e.g. `authentication_backend.file.password` for Authelia's hashing parameters. Never lifts the value test, `mask_keys` or `mask_paths`. |
 | `inline_secrets` | `allow` (default) or `deny` — whether the file may hold inline secret values (below). |
 
-A malformed glob fails the inventory load. Key and path matching is ASCII
+A malformed glob is refused when the node policy is loaded. Key and path matching is ASCII
 case-insensitive, so a case variant cannot evade a configured key.
 
 **Formats.** `.yml`, `.yaml` and `.json`, chosen by extension. Anything else
@@ -370,7 +374,7 @@ Edit an existing file: exact search/replace, or its whole content.
 - **Read check:** `read_sha256` is the hash returned by the caller's last read of
   the file. If the file's current hash differs, the edit is refused and the caller
   must re-read. An edit to a file the caller has not read is therefore not
-  expressible. The file is checked again under the deploy lock (§5).
+  expressible. The file is checked again under the project lock (§5).
 - **Attributes:** the file keeps its owner, group and mode. `owner`, `group` and
   `mode` change them explicitly; each is validated before anything runs (§5).
 - **Returns:** `{ node, path, diff, sha256, size, created, attrs, replacements,
@@ -393,7 +397,8 @@ Create a file, or replace an existing file wholesale.
   the file exists, rejected when it does not), `owner?`, `group?`, `mode?`,
   `reason?`
 - **New files:** owner and group default to those of the parent directory and
-  mode to `0644`; explicit arguments override. **Existing files** keep their
+  mode to the parent directory's permission bits without execute bits
+  (`mode & 0666`); explicit arguments override. **Existing files** keep their
   owner, group and mode unless the arguments change them.
 - **Returns:** as `homelab_file_edit`, without `replacements`.
 - A redacted file (§3.5) is refused as `denied`; use `homelab_file_edit`.
@@ -440,7 +445,7 @@ Write a Docker secret by reference. Carries
   The key's line becomes `KEY='value'`, or is appended when the key is
   absent. Text after the old value on that line, such as a trailing `# comment`,
   is dropped; every other line is left as it is. A missing file is created mode
-  `0600`, owned by the deploy user; an existing one keeps its owner, group and
+  `0600`, owned by the secret directory's owner and group; an existing one keeps its owner, group and
   mode. Refused as `invalid_input`: an empty value, or one containing `'`, `\`,
   NUL, CR or LF; a file with a quoted value that never closes, a key assigned
   more than once, the target set with `KEY: value` syntax, the target's
@@ -466,63 +471,54 @@ the same code):
    mode. A bad value is `invalid_input` before any node is touched; no other
    string reaches `chown` or `chmod`. `homelab_secret_set` additionally checks
    its 1Password backend is configured before touching a node.
-2. Resolve the target (discovery, then real path) and evaluate the guard.
-3. Read the file, check `read_sha256` against it, and apply the edit in memory.
-   The read is byte-exact: the transfer prints an end marker after the file's
-   bytes, so the transport's strip of one trailing line ending never reaches
-   the file's own final newline.
+2. Resolve the target (discovery, `compose.locate`, then `path.resolve`) and evaluate the guard.
+3. Read the file (the helper's `file.read`, capped at 1 MiB), check `read_sha256`
+   against it, and apply the edit in memory. The read is byte-exact: no line
+   ending is stripped from the file's content.
 4. Validate the new content: YAML, TOML, or JSON parse by extension; for a compose
-   file, additionally `docker compose config -q` against the candidate; `.env`
+   file, additionally `compose.config` against the candidate on the node; `.env`
    syntax.
-5. Take the project's deploy lock, `<docker_root>/.deployer/locks/<project>.lock`.
-6. Take a pre-edit snapshot of the service's dataset (`pre-` naming, §9.3 of the
-   safety architecture), using the machinery shared with pre-operation compose
-   snapshots (#70).
-7. Re-check under the lock: the path still resolves to the same real path, an
-   existing file still exists and holds exactly the content step 3 read, a new
-   file still does not exist. Otherwise `stale_read`, and nothing is written.
-8. Write in place: truncate the existing file and rewrite it from SSH stdin
-   through a fixed-shape `RemoteCmd`, elevated where file ownership requires.
-   Writing in place keeps the inode, owner, group, mode, ACLs, and single-file
-   bind mounts intact. A new file is created mode `0600` first and written
-   through the same path.
-9. `stat` the file. An attribute the write changed that nobody asked to change is
-   put back to its value from before the write; an attribute the caller asked
-   for is set where it differs. A new file takes the requested attributes,
-   defaulting to the parent directory's owner and group and mode `0644`.
-   Restored and defaulted ownership is the numeric uid/gid `stat` reports
-   (`%u`/`%g`), never the name, so an id with no passwd or group entry
-   (reported as `UNKNOWN`) is handled like any other; a requested owner or
-   group is a name, compared with the reported name, and always applied over
-   `UNKNOWN`. The response's `attrs` reports before, after, and which
-   attributes were applied or restored. The content is written by then, so a
-   failure in this step — the `stat`, a mode `stat` reported that does not
-   parse, a `chown` or `chmod` — does not fail the write: it is reported in
-   `attr_warnings` with its typed error, and step 10 still runs.
+5. Open a session holding the project's lock (exclusive; an advisory `flock` held
+   by the helper). A lock not acquired within 5 seconds is `locked`.
+6. Take a pre-write snapshot of the dataset or subvolume that owns the path (`pre-`
+   naming, §9.3 of the safety architecture). A failed snapshot fails the call;
+   a path no snapshot-capable volume owns proceeds without one.
+7. For a compose file, validate the candidate again under the lock.
+8. Write with `file.write` under compare-and-swap: the file must still hold
+   exactly the content step 3 read (its SHA-256), or still not exist for a new
+   file. Otherwise `stale_read`, and nothing is written. The helper rewrites an
+   existing file in place, keeping its inode, owner, group, mode, ACLs, and
+   single-file bind mounts. A new file appears complete with its final owner,
+   group and mode, or not at all.
+9. An attribute the caller asked to change is set with `file.attrs` where it differs
+   from the file's. A new file takes the requested attributes, defaulting to the
+   parent directory's owner and group and its permission bits without execute
+   bits. The content is written by then, so a failure in this step does not
+   fail the write: it is reported in `attr_warnings` with its typed error. The
+   response's `attrs` reports before, after, and which attributes were applied.
 10. Release the lock, and record a changelog entry — path and diffstat, never
     secret content — when `reason` is supplied or policy requires one.
 
-A secret file written by `homelab_secret_set` goes through the same step 7–9 code without
-the lock, snapshot or content check: an existing secret is replaced without
-being read (only its path and existence are re-checked), and its mode is set to
-`0400`. Setting one key of an env file (`key`) reads the file first and writes
-it back under a content check against what was read, so a concurrent change is
+A secret written by `homelab_secret_set` resolves its `op://` reference first,
+outside any lock, so the lock is never held across a 1Password round trip. It
+then takes the same lock session and pre-write snapshot and writes with the
+helper's `secret.set` (or, with `key`, `secret.env_set`). A whole secret is
+always mode `0400`, created so or set back to it with `file.attrs`. Setting one
+key of an env file edits only that key's assignment; a concurrent change is
 `stale_read` (its digests withheld); the file keeps its mode, or is created
 `0600`.
 
-**Atomicity.** An in-place write is not atomic: an interrupted write can leave a
-truncated file, and a file watcher such as Traefik's file provider can observe a
-partial file. This is accepted — the files are small, most changes take effect
-only after a compose operation, and the pre-edit snapshot is the recovery path.
-If it proves to be a problem, the alternative is a staging workspace outside the
-service datasets (for example in hlctrl-mcp's own dataset, so staged copies are
-never snapshotted with the service): an `edit_start` copies the file there and
-records its owner and mode, edits happen in the copy, and an `edit_apply` moves it
-back atomically with the recorded attributes.
+**Atomicity.** An in-place write of an existing file is not atomic: an interrupted
+write can leave a truncated file, and a file watcher such as Traefik's file
+provider can observe a partial file. This is accepted — the files are small, most
+changes take effect only after a compose operation, and the pre-write snapshot
+is the recovery path.
 
-**Privileges.** Files under `docker_root` are owned by container UIDs and root;
-reading and writing them as `deployer` needs elevation. The implementation adds
-the required entries to `filesystem-privileges.md`.
+**Privileges.** Files under `docker_root` are owned by container UIDs and root. The
+helper runs as root and performs every read and write; the controller reaches it
+only as the `hlctrl` SSH account, whose sole command is `hlctrl-priv relay`.
+What the helper will touch is bounded by the node policy
+(`/etc/hlctrl/policy.toml`), described in `filesystem-privileges.md`.
 
 ---
 
@@ -589,7 +585,9 @@ zeroizing buffer; the operator keeps one 1Password item. A hashing failure is
 
 Approval is enforced by the MCP client, not the server, through the per-tool
 `_meta["anthropic/requiresUserInteraction"]` flag, set on exactly
-`homelab_compose_down`, `homelab_secret_set` and `homelab_dataset_destroy`.
+`homelab_compose_down`, `homelab_secret_set`, `homelab_dataset_destroy`,
+`homelab_dataset_rollback`, `homelab_snapshot_destroy`, `homelab_docker_image_prune`,
+`homelab_file_remove` and `homelab_dir_remove`.
 
 - **Claude Code v2.1.199+** prompts for a flagged tool on every call, in every
   permission mode including `bypassPermissions`, offers no "don't ask again",

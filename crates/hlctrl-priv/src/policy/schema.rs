@@ -1,0 +1,229 @@
+//! The policy file's shape (§5.2), as serde types.
+//!
+//! `deny_unknown_fields` is on **every** table: an unknown key fails the load,
+//! because a dropped block entry would fail open. These types are also the
+//! wire shape of `meta.policy_get`, so the controller reads exactly what the
+//! node validated.
+//!
+//! Field-level grammar (names, grant keys) is validated on decode by the
+//! newtypes in [`crate::proto::types`]; cross-field rules (forbidden roots,
+//! overlaps, undefined profiles, patterns) are [`super::Policy::from_file`]'s.
+
+use std::collections::BTreeMap;
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+
+use crate::proto::types::{NameError, ProfileName, ProjectName, RootName, ServiceName};
+
+/// The one policy version this build reads.
+pub const POLICY_VERSION: u32 = 1;
+
+fn default_true() -> bool {
+    true
+}
+
+/// `/etc/hlctrl/policy.toml`, parsed but not yet validated.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PolicyFile {
+    /// Must be [`POLICY_VERSION`].
+    pub version: u32,
+    /// The `hlctrl` account's uid; not 0.
+    pub peer_uid: u32,
+    /// §10.6; default true.
+    #[serde(default = "default_true")]
+    pub exec_into_privileged: bool,
+    #[serde(default)]
+    pub roots: BTreeMap<RootName, RootEntry>,
+    #[serde(default)]
+    pub fs: FsSection,
+    #[serde(default)]
+    pub bind: BindSection,
+}
+
+/// `[roots.<name>]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RootEntry {
+    /// Absolute, normalized; an existing directory with no symlink
+    /// component; not forbidden (§5.4).
+    pub path: String,
+    /// Compose projects live at `<path>/<project>/`.
+    #[serde(default)]
+    pub projects: bool,
+}
+
+/// `[fs]`: today's `FsRules` shape. Absent or empty, nothing is readable or
+/// writable (§5.3).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FsSection {
+    /// Path subtrees reads and writes are allowed in (allow grammar). Each
+    /// must lie at or beneath a root.
+    #[serde(default)]
+    pub allow_paths: Vec<String>,
+    /// Path subtrees refused regardless (block grammar).
+    #[serde(default)]
+    pub block_paths: Vec<String>,
+    /// Dataset subtrees mutations are allowed on (allow grammar).
+    #[serde(default)]
+    pub allow_datasets: Vec<String>,
+    /// Dataset subtrees refused regardless (block grammar).
+    #[serde(default)]
+    pub block_datasets: Vec<String>,
+    /// Files the controller serves masked. The helper validates the path
+    /// pattern; the glob fields are the controller's (`RedactSpec`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub redact: Vec<RedactRule>,
+}
+
+/// Whether a redacted file may carry inline secret values.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum InlineSecrets {
+    #[default]
+    Allow,
+    Deny,
+}
+
+/// One `[[fs.redact]]` entry: the same fields and semantics as today's
+/// `RedactRule`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RedactRule {
+    /// Path pattern, allow grammar, matched against the file exactly.
+    pub path: String,
+    #[serde(default)]
+    pub mask_keys: Vec<String>,
+    #[serde(default)]
+    pub mask_paths: Vec<String>,
+    #[serde(default)]
+    pub unmask_keys: Vec<String>,
+    #[serde(default)]
+    pub unmask_paths: Vec<String>,
+    #[serde(default)]
+    pub inline_secrets: InlineSecrets,
+}
+
+/// `[bind]` (§10.3). Absent, only project-local host paths are allowed.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BindSection {
+    /// Subtrees any project may bind (not devices). Each passes the
+    /// forbidden-path test of a root.
+    #[serde(default)]
+    pub allow: Vec<String>,
+    /// Profiles applied to every project.
+    #[serde(default)]
+    pub global_profiles: Vec<ProfileName>,
+    #[serde(default)]
+    pub profiles: BTreeMap<ProfileName, BindProfile>,
+    /// `"project"` or `"project/service"` → profiles.
+    #[serde(default)]
+    pub grants: BTreeMap<GrantKey, Vec<ProfileName>>,
+}
+
+/// `[bind.profiles.<name>]`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BindProfile {
+    /// Host-path entries under `/dev`.
+    #[serde(default)]
+    pub devices: Vec<String>,
+    /// Host-path entries for every other kind.
+    #[serde(default)]
+    pub sources: Vec<String>,
+    /// A `volume_bind` of a source must be `read_only: true`.
+    #[serde(default)]
+    pub read_only: bool,
+    /// A source this profile admits may contain `secrets/` directories
+    /// (a backup service reading whole pools). Requires `read_only`, and may
+    /// be granted only to `project/service` keys.
+    #[serde(default)]
+    pub contains_secrets: bool,
+}
+
+/// A `[bind.grants]` key: a project, or a service of one.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub enum GrantKey {
+    Project(ProjectName),
+    Service(ProjectName, ServiceName),
+}
+
+impl GrantKey {
+    /// Parse `project` or `project/service`.
+    ///
+    /// # Errors
+    ///
+    /// [`NameError`] from either name's grammar, or for a second `/`.
+    pub fn parse(s: &str) -> Result<Self, NameError> {
+        match s.split_once('/') {
+            None => Ok(GrantKey::Project(ProjectName::parse(s)?)),
+            Some((project, service)) => Ok(GrantKey::Service(
+                ProjectName::parse(project)?,
+                ServiceName::parse(service)?,
+            )),
+        }
+    }
+
+    /// The project the key names.
+    pub fn project(&self) -> &ProjectName {
+        match self {
+            GrantKey::Project(p) | GrantKey::Service(p, _) => p,
+        }
+    }
+}
+
+impl TryFrom<String> for GrantKey {
+    type Error = NameError;
+    fn try_from(s: String) -> Result<Self, NameError> {
+        Self::parse(&s)
+    }
+}
+
+impl From<GrantKey> for String {
+    fn from(k: GrantKey) -> String {
+        k.to_string()
+    }
+}
+
+impl fmt::Display for GrantKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            GrantKey::Project(p) => write!(f, "{p}"),
+            GrantKey::Service(p, s) => write!(f, "{p}/{s}"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grant_keys() {
+        assert_eq!(
+            GrantKey::parse("monitoring").unwrap(),
+            GrantKey::Project(ProjectName::parse("monitoring").unwrap())
+        );
+        let k = GrantKey::parse("scrutiny/Scrutiny.1").unwrap();
+        assert!(matches!(k, GrantKey::Service(..)));
+        assert_eq!(k.to_string(), "scrutiny/Scrutiny.1");
+        for bad in ["", "A/b", "a/b/c", "a/", "/b"] {
+            assert!(GrantKey::parse(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn unknown_keys_fail_everywhere() {
+        let bad: Result<FsSection, _> = serde_json::from_value(serde_json::json!({
+            "allow_paths": [], "alow_paths": ["/x"]
+        }));
+        assert!(bad.is_err());
+        let bad: Result<BindProfile, _> =
+            serde_json::from_value(serde_json::json!({"source": ["/x"]}));
+        assert!(bad.is_err());
+    }
+}

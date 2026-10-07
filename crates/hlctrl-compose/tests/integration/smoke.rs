@@ -4,17 +4,18 @@
 //! 1. The VM is reachable over SSH.
 //! 2. Docker is available on the VM.
 //! 3. The `docker compose` v2 plugin is available.
-//! 4. The `OpenSshRunner` wired to the VM's port + key actually reaches the VM
-//!    (i.e. the engine transport layer works, not just the raw `ssh` test helper).
+//! 4. The `OpenSshRunner` wired to the VM's port + key actually reaches the
+//!    node helper as the helper account (the engine transport layer works, not
+//!    just the raw `ssh` test helper).
 //!
 //! All tests are `#[ignore]` (no VM in CI by default) and `#[serial]` (one VM,
 //! one Docker daemon — no concurrent test execution).
 
-use hlctrl_core::remote_cmd::RemoteCmd;
 use serial_test::serial;
 
 use crate::common::ssh;
 use crate::common::vm;
+use hlctrl_test_harness::helper::helper_user;
 
 /// Verify that the VM is reachable over SSH and `echo hello` works.
 ///
@@ -54,7 +55,7 @@ async fn test_docker_available() {
 }
 
 /// Verify that the `docker compose` v2 plugin is installed and accessible for
-/// the deployer user (without sudo).
+/// the login user (without sudo).
 #[tokio::test]
 #[ignore]
 #[serial]
@@ -75,11 +76,12 @@ async fn test_docker_compose_v2_available() {
 }
 
 /// Verify that the `OpenSshRunner` built by `common::vm::runner()` — the same
-/// runner the engine uses in production — can reach the VM.
+/// runner the engine uses in production — reaches the node's helper as the
+/// helper account.
 ///
-/// This test drives `runner.run_remote()` directly to confirm that the port-
-/// configured `OpenSshRunner` (engine transport) reaches the guest, not just
-/// the raw `ssh()` helper (which uses its own `ssh` invocation).
+/// The `hlctrl` account runs no commands (it can only forward to the helper's
+/// socket), so the engine transport is exercised through `meta.hello`, the
+/// path every compose op takes, not through a remote shell.
 #[tokio::test]
 #[ignore]
 #[serial]
@@ -87,31 +89,15 @@ async fn test_engine_runner_round_trips() {
     let vm = vm::vm_node();
     let runner = vm::runner(vm);
 
-    // Drive the engine's SSH transport directly — this is the actual path the
-    // compose engine takes, not the test helper's `ssh()` call.
-    let result = runner
-        .run_remote(
-            &vm.host,
-            &vm.user,
-            &RemoteCmd::new("echo").unwrap().arg("from-engine").unwrap(),
-        )
-        .await;
+    let info = runner
+        .priv_client(&vm.host, &helper_user())
+        .hello()
+        .await
+        .expect("meta.hello through the engine runner");
 
     assert!(
-        result.is_ok(),
-        "engine runner.run_remote returned Err: {:?}",
-        result.err()
-    );
-
-    let out = result.unwrap();
-    assert_eq!(
-        out.exit_code, 0,
-        "expected exit_code 0; got {}",
-        out.exit_code
-    );
-    assert!(
-        out.stdout.contains("from-engine"),
-        "expected 'from-engine' in stdout; got: {:?}",
-        out.stdout
+        info.hello.features.docker,
+        "the helper must report docker on the guest; got: {:?}",
+        info.hello
     );
 }
