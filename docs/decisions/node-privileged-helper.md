@@ -539,13 +539,20 @@ context, source }`, §12.2). It never re-stringifies it.
 - The protocol is one integer, `1` in v1. Adding an op or an optional param does not bump
   it. A breaking change to framing or to an existing op's shape does.
 - `helper_version` is the workspace version the helper was built from.
-- **The client warns, and proceeds,** when its protocol is outside `[min, max]`, or when
-  `helper_version` differs from its own version.
+- Compatibility is whether the helper supports what the client needs, not whether both are
+  the same build. **The client warns, and proceeds,** on a real incompatibility only:
+  - its protocol is outside `[min, max]`;
+  - `ops` lacks ops of the client's own catalogue (`Method::ALL`); the warning names them.
+    A helper built with the full op set serves the whole catalogue; an op the helper lists
+    that the client does not know is not an incompatibility.
+- **A `helper_version` different from the client's is informational.** It is logged at
+  debug, never as a warning; `hlctrl privileges --check` shows both versions and does not
+  warn about it.
 - **The client fails** only on a typed `unsupported_operation` (`-32601`) from a real call.
   It does not refuse a call because the op is missing from `ops`.
 - The client caches `hello` per node for the life of the pooled session. It calls `hello`
-  only for `hlctrl privileges --check` (§12.4) and for version warnings; ordinary ops do not
-  depend on it.
+  only for `hlctrl privileges --check` (§12.4) and for incompatibility warnings; ordinary
+  ops do not depend on it.
 
 ## 5. Node policy
 
@@ -2241,17 +2248,21 @@ The approval tiers for the new mutating tools are set per
 
 ### 12.4 `hlctrl privileges --check`
 
-`hlctrl privileges --check [--node <n>|--all-nodes]` calls `meta.hello` on each node and
-prints:
+`hlctrl privileges --check [--node <n>|--all-nodes]` calls `meta.hello` on each enabled
+node with a `docker_root` and prints:
 
 - reachability;
-- `helper_version` and `protocol` against the client's;
-- `platform` and `features`;
-- `policy_digest`;
-- the ops the client uses that are missing from `ops`.
+- `helper_version`, and the client's version beside it when they differ (informational);
+- `protocol`, the `ops` count and `policy_digest`;
+- a warning per incompatibility (§4.6): the client's protocol outside the helper's range,
+  and the ops of the client's catalogue missing from `ops`, by name.
 
-It exits non-zero when a node is unreachable, the helper is unavailable, or a required op is
-missing. `--format` (grant rendering) is gone.
+A node without a `docker_root` carries no helper: it is not contacted and is reported
+`skipped: no docker_root`.
+
+It exits non-zero when a node is unreachable or the helper is unavailable, or when no node
+was checked. A warning, a version difference and a skipped node do not affect the exit
+status. `--format` (grant rendering) is gone.
 
 ## 13. Packaging and distribution
 

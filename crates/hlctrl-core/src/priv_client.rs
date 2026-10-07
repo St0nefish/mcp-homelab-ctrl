@@ -185,11 +185,14 @@ fn is_closed_by_peer(e: &std::io::Error) -> bool {
 // Transports
 // ---------------------------------------------------------------------------
 
-/// A helper's `meta.hello`, and how this client's versions differ from it.
+/// A helper's `meta.hello`, and where it falls short of what this client
+/// needs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HelloInfo {
     pub hello: HelloResult,
-    /// Logged as warnings when fetched; never a refusal (§4.6).
+    /// The real incompatibilities: protocol out of range, catalogue ops
+    /// missing. A build-version difference alone is not one. Logged as
+    /// warnings when fetched; never a refusal (§4.6).
     pub skew: Vec<VersionSkew>,
 }
 
@@ -941,10 +944,12 @@ impl PrivClient {
         .await
     }
 
-    /// The helper's `meta.hello` and the version skew against it, fetched
-    /// once per pooled session and cached there (§4.6) — every client of the
-    /// same session shares it, and a reconnected session fetches anew. A
-    /// skew is logged as a warning when fetched and never refuses anything.
+    /// The helper's `meta.hello` and its incompatibilities with this client,
+    /// fetched once per pooled session and cached there (§4.6) — every client
+    /// of the same session shares it, and a reconnected session fetches anew.
+    /// An incompatibility (protocol out of range, catalogue ops missing) is
+    /// logged as a warning when fetched; a build-version difference alone is
+    /// logged at debug. Neither refuses anything.
     ///
     /// # Errors
     ///
@@ -954,9 +959,17 @@ impl PrivClient {
         let info = cell
             .get_or_try_init(|| async {
                 let hello = self.call::<MetaHello>(&NoParams {}).await?;
-                let skew = skew(PROTOCOL, BUILD_VERSION, &hello);
+                let skew = skew(PROTOCOL, Method::ALL, &hello);
                 for s in &skew {
-                    tracing::warn!(node = %self.node, "hlctrl-priv version skew: {s}");
+                    tracing::warn!(node = %self.node, "hlctrl-priv incompatibility: {s}");
+                }
+                if hello.helper_version != BUILD_VERSION {
+                    tracing::debug!(
+                        node = %self.node,
+                        helper = %hello.helper_version,
+                        client = BUILD_VERSION,
+                        "hlctrl-priv build differs from this client"
+                    );
                 }
                 Ok::<_, HlError>(Arc::new(HelloInfo { hello, skew }))
             })

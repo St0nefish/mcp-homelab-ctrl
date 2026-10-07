@@ -16,7 +16,8 @@ use hlctrl_core::priv_client::proto::frame::limits;
 use hlctrl_core::priv_client::proto::fs_ops::{
     FileAttrs, FileRemove, FileRename, PathStat, SecretSet,
 };
-use hlctrl_core::priv_client::proto::version::{BUILD_VERSION, skew};
+use hlctrl_core::priv_client::proto::method::Method;
+use hlctrl_core::priv_client::proto::version::skew;
 use serde_json::{Value, json};
 use serial_test::serial;
 
@@ -522,7 +523,7 @@ async fn helper_refuses_oversized_payloads() {
 async fn helper_version_mismatch() {
     let client = helper::client();
     let info = client.hello().await.expect("meta.hello");
-    let warned = skew(2, BUILD_VERSION, &info.hello);
+    let warned = skew(2, Method::ALL, &info.hello);
     assert!(
         !warned.is_empty(),
         "protocol 2 against {:?}",

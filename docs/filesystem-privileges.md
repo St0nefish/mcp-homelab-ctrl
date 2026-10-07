@@ -255,33 +255,43 @@ document does not specify them.
 
 `hlctrl privileges --check [--node <n> | --all-nodes]` is the only form (`--check` is
 required, `--node` excludes `--all-nodes`, and with neither every enabled node is checked).
-For each enabled node it calls `meta.hello` through the pooled SSH session (one relay
-channel) as `HL_SSH_USER`. A node's check passes when the helper answers.
+For each enabled node with a `docker_root` it calls `meta.hello` through the pooled SSH
+session (one relay channel) as `HL_SSH_USER`. A node's check passes when the helper answers.
+An enabled node without a `docker_root` (a firewall) carries no helper: it is not contacted
+and is reported `skipped`.
 
 Table output, one line per node:
 
 ```text
-<node> (<host>): helper <version>, protocol <min>-<max>, <n> ops, policy sha256:<hex>
-  warning: <client/helper version or protocol difference>
+<node> (<host>): helper <version>[ (client <version>)], protocol <min>-<max>, <n> ops, policy sha256:<hex>
+  warning: <incompatibility: protocol out of range, or the ops the helper does not serve>
 <node> (<host>): <error code>: <message>
+<node> (<host>): skipped: no docker_root
 ```
 
+`(client <version>)` appears only when the helper was built from another version; that
+difference is informational, not a warning.
+
 `--json` prints `{user, nodes: [...]}`: for an answering node `{node, host, status: "ok",
-helper_version, protocol: {min, max}, ops: <count>, policy_digest, warnings: [...]}`; for
-one that did not, `{node, host, status: <error code>, message}`.
+helper_version, client_version, protocol: {min, max}, ops: <count>, policy_digest,
+warnings: [...]}`, where `warnings` holds only the incompatibilities; for one that did not,
+`{node, host, status: <error code>, message}`; for a docker-less node `{node, host,
+status: "skipped", reason: "no docker_root"}`.
 
 Exit status 1 when any node fails to answer (`unreachable`, or `helper_unavailable` when the
-helper is not installed or not listening), and when there is no enabled node (a message on
-stderr says so). Naming an unknown or disabled node is an error before any call. A version
-or protocol difference is a warning and does not fail.
+helper is not installed or not listening), and when no node was checked (no enabled node
+with a `docker_root`; a message on stderr says so). Naming an unknown or disabled node is an
+error before any call; naming a docker-less node reports it skipped. A warning, a version
+difference and a skipped node do not affect the exit status.
 
 It verifies, end to end, the SSH path, the forced command, the socket, the peer check and
 the policy load (a helper that refuses to start on a bad policy cannot answer), and it
 reports the policy digest. It does not verify: the sshd block's keywords, the
 `authorized_keys` options, the kernel version or sysctl (other than through the helper's
-startup refusals), program availability or the `meta.hello` feature flags (not printed), the
-`/root/.docker/config.json` credentials, or that any particular operation is served (the
-`ops` count is printed, not compared). The Ansible role asserts the sshd keywords with
+startup refusals), program availability or the `meta.hello` feature flags (not printed), or
+the `/root/.docker/config.json` credentials. It compares the helper's `ops` with the
+client's catalogue and warns, by name, about any op the helper does not list; whether a
+listed op succeeds on the node is not checked. The Ansible role asserts the sshd keywords with
 `sshd -T` at install time.
 
 `hlctrl policy audit` drafts the `[bind]` section of a node's policy from what its projects

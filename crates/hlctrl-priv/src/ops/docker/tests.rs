@@ -375,6 +375,21 @@ fn strs(v: &[&str]) -> Vec<String> {
     v.iter().map(|s| (*s).to_string()).collect()
 }
 
+/// A helper built as `main` builds it serves the whole catalogue: the client
+/// treats an op of `Method::ALL` that `meta.hello` omits as missing (§4.6),
+/// so a same-build helper must list every one.
+#[test]
+fn a_full_helper_serves_every_catalogue_op() {
+    let Some(fx) = Fx::new(true) else { return };
+    let served = fx.server().ops();
+    let missing: Vec<&str> = crate::proto::method::Method::ALL
+        .iter()
+        .filter(|m| !served.contains(m))
+        .map(|m| m.as_str())
+        .collect();
+    assert!(missing.is_empty(), "not served: {missing:?}");
+}
+
 // ---------------------------------------------------------------------------
 // docker.*
 // ---------------------------------------------------------------------------

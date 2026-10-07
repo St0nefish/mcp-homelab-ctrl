@@ -255,7 +255,16 @@ async fn hello_round_trips_and_is_cached_per_session() {
     assert_eq!(info.hello.peer_uid, own_uid());
     assert!(info.hello.has_op(Method::LockSession));
     assert!(info.hello.has_op(Method::FileWrite));
-    assert!(info.skew.is_empty());
+    // Same protocol. (This in-process helper serves only a few ops, so the
+    // rest of the catalogue is reported missing.)
+    assert!(
+        !info
+            .skew
+            .iter()
+            .any(|s| matches!(s, VersionSkew::Protocol { .. })),
+        "{:?}",
+        info.skew
+    );
     // A second client of the same pooled session reuses the cache.
     ip.client().hello().await.unwrap();
     assert_eq!(ip.conns.load(Ordering::SeqCst), 1, "hello is fetched once");
@@ -276,12 +285,40 @@ async fn version_skew_warns_and_proceeds() {
     });
     let info = client.hello().await.expect("skew never refuses");
     assert_eq!(info.hello.platform, Platform::Nixos);
+    // The protocol is out of range and every catalogue op but `meta.hello`
+    // is missing; the build difference (99.0.0) is not itself a skew.
     assert_eq!(info.skew.len(), 2, "{:?}", info.skew);
     assert!(matches!(
         info.skew[0],
         VersionSkew::Protocol { client: 1, .. }
     ));
-    assert!(matches!(&info.skew[1], VersionSkew::Build { helper, .. } if helper == "99.0.0"));
+    match &info.skew[1] {
+        VersionSkew::MissingOps { ops } => {
+            assert!(ops.contains(&Method::DockerPs), "{ops:?}");
+            assert!(!ops.contains(&Method::MetaHello), "{ops:?}");
+        }
+        other => panic!("expected MissingOps; got {other:?}"),
+    }
+}
+
+/// The same protocol and every op from a different build: no skew at all.
+#[tokio::test]
+async fn a_build_difference_alone_is_not_skew() {
+    let ops: Vec<&str> = Method::ALL.iter().map(|m| m.as_str()).collect();
+    let client = scripted(move |mut s| {
+        let req = read_request_line(&mut s);
+        send_json(
+            &mut s,
+            &json!({"jsonrpc": "2.0", "id": req["id"], "result": {
+            "protocol": {"min": 1, "max": 1}, "helper_version": "99.0.0",
+            "platform": "debian", "ops": ops,
+            "features": {"zfs": true, "btrfs": false, "docker": true, "nfsd_unlock": false},
+            "policy_digest": "sha256:00", "peer_uid": 991}}),
+        );
+    });
+    let info = client.hello().await.expect("hello");
+    assert_eq!(info.hello.helper_version, "99.0.0");
+    assert!(info.skew.is_empty(), "{:?}", info.skew);
 }
 
 #[tokio::test]

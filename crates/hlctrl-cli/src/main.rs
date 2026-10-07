@@ -270,7 +270,10 @@ enum Cmd {
     /// helper's version, protocol range, op count and policy digest. A version
     /// or protocol difference from this client is a warning. A node that is
     /// down (`unreachable`) or has no helper listening (`helper_unavailable`)
-    /// fails the check: the exit status is 1 unless every node answered.
+    /// fails the check: the exit status is 1 unless every node answered. A
+    /// node without a `docker_root` carries no helper: it is not contacted,
+    /// is listed as `skipped: no docker_root`, and does not affect the exit
+    /// status.
     Privileges {
         /// Required: the only thing `privileges` does is check.
         #[arg(long, required = true)]
@@ -623,12 +626,12 @@ async fn main() -> Result<()> {
         Cmd::Privileges { node, .. } => {
             let reports =
                 privileges::check_nodes(&runner, &inv, &cfg.deploy_user, node.as_deref()).await?;
-            // `all` over no reports is vacuously true: an inventory with no
-            // enabled node must not read as a passing check.
-            if reports.is_empty() {
-                eprintln!("privileges --check: no enabled node to check");
+            // A skipped (docker-less) node neither passes nor fails the
+            // check; an inventory with nothing checked must not read as a pass.
+            if !reports.iter().any(|r| r.answered() || r.failed()) {
+                eprintln!("privileges --check: no enabled node with a docker_root to check");
             }
-            let all_answered = !reports.is_empty() && reports.iter().all(|r| r.answered());
+            let all_answered = privileges::check_passed(&reports);
             match out {
                 OutputFormat::Json => {
                     let value = privileges::privileges_json(&cfg.deploy_user, &reports);

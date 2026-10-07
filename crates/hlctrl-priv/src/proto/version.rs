@@ -2,9 +2,22 @@
 //!
 //! The protocol is one integer. Adding an op or an optional param does not
 //! bump it; a breaking change to framing or to an existing op's shape does.
-//! The client warns, and proceeds, on any skew; it fails only on a typed
+//!
+//! What decides compatibility is whether the helper supports what this client
+//! needs, not whether both were built from the same version. So the client
+//! warns on exactly two things, and proceeds on both:
+//!
+//! - **protocol** — the client's protocol is outside the helper's
+//!   `[min, max]`;
+//! - **missing ops** — the helper's `meta.hello` `ops` lacks ops of this
+//!   build's catalogue ([`Method::ALL`]), which the client may call.
+//!
+//! A difference of build version alone is informational: it is reported (both
+//! versions are in `meta.hello` and the client's [`BUILD_VERSION`]) but never
+//! warned about. Nothing here refuses: the client fails only on a typed
 //! `unsupported_operation` from a real call.
 
+use super::method::Method;
 use super::ops::{HelloResult, ProtocolRange};
 
 /// The protocol this build speaks.
@@ -17,16 +30,18 @@ pub const PROTOCOL_RANGE: ProtocolRange = ProtocolRange {
 };
 
 /// The workspace version this crate was built from: the helper reports it
-/// as `helper_version`, and the client compares against it.
+/// as `helper_version`, and the client shows it beside its own.
 pub const BUILD_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// A difference between a client and the helper it reached. Never a refusal.
+/// An incompatibility between a client and the helper it reached. Warned
+/// about, never a refusal.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VersionSkew {
     /// The client's protocol is outside the helper's `[min, max]`.
     Protocol { client: u32, helper: ProtocolRange },
-    /// The helper was built from a different workspace version.
-    Build { client: String, helper: String },
+    /// The helper does not list these ops of the client's catalogue, in
+    /// catalogue order.
+    MissingOps { ops: Vec<Method> },
 }
 
 impl std::fmt::Display for VersionSkew {
@@ -37,19 +52,18 @@ impl std::fmt::Display for VersionSkew {
                 "client protocol {client} is outside the helper's range [{}, {}]",
                 helper.min, helper.max
             ),
-            VersionSkew::Build { client, helper } => {
-                write!(
-                    f,
-                    "client version {client} differs from helper version {helper}"
-                )
+            VersionSkew::MissingOps { ops } => {
+                let names: Vec<&str> = ops.iter().map(|m| m.as_str()).collect();
+                write!(f, "the helper does not serve {}", names.join(", "))
             }
         }
     }
 }
 
-/// Every skew between a client (`client_protocol`, `client_version`) and the
-/// helper that answered `hello`.
-pub fn skew(client_protocol: u32, client_version: &str, hello: &HelloResult) -> Vec<VersionSkew> {
+/// Every incompatibility between a client (speaking `client_protocol`, using
+/// `client_ops`) and the helper that answered `hello`. A differing
+/// `helper_version` is not one.
+pub fn skew(client_protocol: u32, client_ops: &[Method], hello: &HelloResult) -> Vec<VersionSkew> {
     let mut out = Vec::new();
     if !hello.protocol.contains(client_protocol) {
         out.push(VersionSkew::Protocol {
@@ -57,11 +71,13 @@ pub fn skew(client_protocol: u32, client_version: &str, hello: &HelloResult) -> 
             helper: hello.protocol,
         });
     }
-    if hello.helper_version != client_version {
-        out.push(VersionSkew::Build {
-            client: client_version.to_string(),
-            helper: hello.helper_version.clone(),
-        });
+    let missing: Vec<Method> = client_ops
+        .iter()
+        .copied()
+        .filter(|m| !hello.has_op(*m))
+        .collect();
+    if !missing.is_empty() {
+        out.push(VersionSkew::MissingOps { ops: missing });
     }
     out
 }
@@ -71,12 +87,12 @@ mod tests {
     use super::*;
     use crate::proto::ops::{Features, Platform};
 
-    fn hello(min: u32, max: u32, version: &str) -> HelloResult {
+    fn hello(min: u32, max: u32, version: &str, ops: &[Method]) -> HelloResult {
         HelloResult {
             protocol: ProtocolRange { min, max },
             helper_version: version.into(),
             platform: Platform::Debian,
-            ops: vec![],
+            ops: ops.iter().map(|m| m.as_str().to_string()).collect(),
             features: Features::default(),
             policy_digest: String::new(),
             peer_uid: 991,
@@ -85,14 +101,21 @@ mod tests {
 
     #[test]
     fn no_skew_when_matching() {
-        assert!(skew(1, "0.2.4", &hello(1, 1, "0.2.4")).is_empty());
-        assert!(skew(2, "0.2.4", &hello(1, 3, "0.2.4")).is_empty());
+        assert!(skew(1, Method::ALL, &hello(1, 1, "0.2.4", Method::ALL)).is_empty());
+        assert!(skew(2, Method::ALL, &hello(1, 3, "0.2.4", Method::ALL)).is_empty());
+    }
+
+    /// The same protocol and every op, from a different build: nothing to
+    /// warn about.
+    #[test]
+    fn a_build_difference_alone_is_not_skew() {
+        assert!(skew(1, Method::ALL, &hello(1, 1, "0.3.1", Method::ALL)).is_empty());
     }
 
     #[test]
     fn protocol_outside_range_is_reported() {
         assert_eq!(
-            skew(2, "0.2.4", &hello(1, 1, "0.2.4")),
+            skew(2, Method::ALL, &hello(1, 1, "0.2.4", Method::ALL)),
             vec![VersionSkew::Protocol {
                 client: 2,
                 helper: ProtocolRange { min: 1, max: 1 }
@@ -101,9 +124,31 @@ mod tests {
     }
 
     #[test]
-    fn version_difference_is_reported() {
-        let s = skew(1, "0.2.4", &hello(1, 1, "0.2.5"));
-        assert_eq!(s.len(), 1);
-        assert!(matches!(&s[0], VersionSkew::Build { helper, .. } if helper == "0.2.5"));
+    fn a_missing_op_is_reported_by_name() {
+        let served: Vec<Method> = Method::ALL
+            .iter()
+            .copied()
+            .filter(|m| !matches!(m, Method::DockerDf | Method::ComposePs))
+            .collect();
+        let s = skew(1, Method::ALL, &hello(1, 1, "0.3.0", &served));
+        assert_eq!(
+            s,
+            vec![VersionSkew::MissingOps {
+                ops: vec![Method::DockerDf, Method::ComposePs]
+            }]
+        );
+        assert_eq!(
+            s[0].to_string(),
+            "the helper does not serve docker.df, compose.ps"
+        );
+    }
+
+    /// An op the helper lists that this client does not know is not skew:
+    /// a newer helper may serve more.
+    #[test]
+    fn an_extra_helper_op_is_not_skew() {
+        let mut h = hello(1, 1, "9.0.0", Method::ALL);
+        h.ops.push("some.future_op".into());
+        assert!(skew(1, Method::ALL, &h).is_empty());
     }
 }

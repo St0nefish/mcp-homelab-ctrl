@@ -5525,8 +5525,8 @@ mod tests {
 
     fn zfs_node_yaml(name: &str, host: &str) -> String {
         format!(
-            "  {name}:\n    ssh_host: {host}\n    ssh_user: admin\n    zfs: true\n    \
-             filesystem: zfs\n    enabled: true\n"
+            "  {name}:\n    ssh_host: {host}\n    ssh_user: admin\n    \
+             docker_root: /tank/docker\n    zfs: true\n    filesystem: zfs\n    enabled: true\n"
         )
     }
 
@@ -8961,6 +8961,125 @@ nodes:
                     .contains("homelab_secret_set")
             );
             assert!(!n.ran("file.write"));
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Discovery tools with a docker-less and an unreachable node
+    // -----------------------------------------------------------------------
+
+    mod discovery_node_kinds {
+        use super::*;
+        use hlctrl_core::test_nodes::Nodes;
+        use hlctrl_priv::proto::docker_ops::{ContainerRow, DockerPs, PsFilter};
+
+        /// `charlie` and `alpha` run docker; `pfsense` is an enabled firewall
+        /// with `docker_root: null`, the shape of the real entry.
+        const INVENTORY: &str = "nodes:\n  \
+            charlie:\n    ssh_host: charlie-host\n    ssh_user: admin\n    \
+            docker_root: /srv/docker\n    enabled: true\n  \
+            alpha:\n    ssh_host: alpha-host\n    ssh_user: admin\n    \
+            docker_root: /srv/docker\n    enabled: true\n  \
+            pfsense:\n    ssh_host: gate01\n    ssh_user: admin\n    \
+            docker_root: null\n    enabled: true\n";
+
+        fn authelia_helper() -> FakeHelper {
+            let h = FakeHelper::new();
+            h.on::<DockerPs, _>(|p| {
+                Ok(match &p.filter {
+                    PsFilter::Project(n) if n.as_str() == "authelia" => vec![ContainerRow {
+                        id: "0".repeat(64),
+                        name: "authelia".into(),
+                        state: "running".into(),
+                        status: "Up 1 day".into(),
+                        image: "authelia/authelia".into(),
+                        project: Some("authelia".into()),
+                        service: Some("authelia".into()),
+                        working_dir: None,
+                        config_files: None,
+                        ports: vec![],
+                    }],
+                    _ => vec![],
+                })
+            });
+            h
+        }
+
+        /// The firewall refuses the login, as gate01 does: contacting it at
+        /// all would turn the answer into `unreachable`.
+        fn server(dir: &std::path::Path, alpha_up: bool) -> HomelabServer {
+            write_inventory(dir, INVENTORY);
+            let nodes = Nodes::new().up("charlie-host", authelia_helper()).down(
+                "gate01",
+                "hlctrl@gate01: Permission denied (publickey)",
+                "no hlctrl account",
+            );
+            let nodes = if alpha_up {
+                let empty = FakeHelper::new();
+                empty.on::<DockerPs, _>(|_| Ok(vec![]));
+                nodes.up("alpha-host", empty)
+            } else {
+                nodes.down("alpha-host", "connection refused", "host is down")
+            };
+            test_server(dir, Arc::new(nodes))
+        }
+
+        #[tokio::test]
+        async fn homelab_which_never_contacts_a_docker_less_node() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let Json(out) = server(dir.path(), true)
+                .homelab_which(Parameters(WhichParams {
+                    service: "authelia".into(),
+                    node: None,
+                }))
+                .await;
+            assert!(out.0.get("error").is_none(), "{}", out.0);
+            assert_eq!(out.0["matches"].as_array().unwrap().len(), 1, "{}", out.0);
+            assert_eq!(out.0["matches"][0]["node"], "charlie");
+        }
+
+        /// A docker node that is down fails `homelab_which` with
+        /// `unreachable`, as 0.2.4 did: only docker-less nodes are skipped.
+        #[tokio::test]
+        async fn homelab_which_reports_an_unreachable_docker_node() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let Json(out) = server(dir.path(), false)
+                .homelab_which(Parameters(WhichParams {
+                    service: "authelia".into(),
+                    node: None,
+                }))
+                .await;
+            assert_eq!(out.0["error"], "unreachable", "{}", out.0);
+            assert_eq!(out.0["node"], "alpha-host", "{}", out.0);
+        }
+
+        /// `homelab_status` lists the docker nodes: a down one as
+        /// `reachable: false`, the docker-less one not at all.
+        #[tokio::test]
+        async fn homelab_status_skips_docker_less_and_reports_unreachable() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let Json(out) = server(dir.path(), false)
+                .homelab_status(Parameters(StatusParams {
+                    node: None,
+                    match_name: None,
+                    all: false,
+                }))
+                .await;
+            let nodes: Vec<(String, bool)> = out.0["nodes"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{}", out.0))
+                .iter()
+                .map(|n| {
+                    (
+                        n["node"].as_str().unwrap().to_string(),
+                        n["reachable"].as_bool().unwrap(),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                nodes,
+                [("charlie".to_string(), true), ("alpha".to_string(), false)]
+            );
         }
     }
 }

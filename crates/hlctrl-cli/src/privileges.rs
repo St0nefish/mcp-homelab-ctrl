@@ -7,57 +7,95 @@
 //! the helper says about itself: its version, the protocol range it speaks, how
 //! many ops it serves and the digest of the policy it enforces.
 //!
-//! A version or protocol difference between this client and a helper is a
-//! warning, never a failure: the client still talks to it. A node that cannot
+//! Only a node with a `docker_root` carries the helper. A docker-less node (a
+//! firewall) is not contacted: it is reported `skipped` with the reason
+//! `no docker_root`, and it neither passes nor fails the check.
+//!
+//! A real incompatibility between this client and a helper (the client's
+//! protocol outside the helper's range, or ops of this client's catalogue the
+//! helper does not serve) is a warning, never a failure: the client still
+//! talks to it. A different build version alone is not a warning: both
+//! versions are shown (`helper 0.3.0 (client 0.3.1)`). A node that cannot
 //! be reached (`unreachable`) or that has no helper listening
 //! (`helper_unavailable`) fails the check.
 
 use hlctrl_core::HlError;
 use hlctrl_core::error::envelope;
-use hlctrl_core::inventory::Inventory;
+use hlctrl_core::inventory::{Inventory, NodeEntry};
 use hlctrl_core::priv_client::HelloInfo;
+use hlctrl_core::priv_client::proto::version::BUILD_VERSION;
 use hlctrl_core::ssh::SshRunner;
 use serde_json::{Value, json};
 use std::sync::Arc;
+
+/// Why a docker-less node was not asked.
+pub const SKIPPED_NO_DOCKER_ROOT: &str = "no docker_root";
 
 /// What one node answered.
 #[derive(Debug)]
 pub struct NodeReport {
     pub node: String,
     pub host: String,
-    pub result: Result<Arc<HelloInfo>, HlError>,
+    pub result: NodeCheck,
+}
+
+/// The outcome of checking one node.
+#[derive(Debug)]
+pub enum NodeCheck {
+    /// The helper answered `meta.hello`.
+    Answered(Arc<HelloInfo>),
+    /// The node was asked and did not answer.
+    Failed(HlError),
+    /// The node was not asked: it carries no helper.
+    Skipped { reason: &'static str },
 }
 
 impl NodeReport {
     /// The check passed for this node: its helper answered.
     pub fn answered(&self) -> bool {
-        self.result.is_ok()
+        matches!(self.result, NodeCheck::Answered(_))
     }
 
-    /// The version and protocol differences between this client and the
-    /// node's helper, as display text.
+    /// The check failed for this node: it was asked and did not answer.
+    pub fn failed(&self) -> bool {
+        matches!(self.result, NodeCheck::Failed(_))
+    }
+
+    /// The real incompatibilities between this client and the node's helper
+    /// (protocol out of range, catalogue ops missing), as display text. A
+    /// build-version difference alone is not one.
     pub fn warnings(&self) -> Vec<String> {
         match &self.result {
-            Ok(info) => info.skew.iter().map(ToString::to_string).collect(),
-            Err(_) => Vec::new(),
+            NodeCheck::Answered(info) => info.skew.iter().map(ToString::to_string).collect(),
+            NodeCheck::Failed(_) | NodeCheck::Skipped { .. } => Vec::new(),
         }
     }
 }
 
+/// The check passed: no node failed and at least one node answered. A
+/// skipped node counts neither way, so an inventory whose every node is
+/// skipped checked nothing and does not pass.
+pub fn check_passed(reports: &[NodeReport]) -> bool {
+    reports.iter().any(NodeReport::answered) && !reports.iter().any(NodeReport::failed)
+}
+
 /// `meta.hello` on `node`, or on every enabled node when `node` is `None`.
+///
+/// A node without a `docker_root` is reported [`NodeCheck::Skipped`] and is
+/// never contacted.
 ///
 /// # Errors
 ///
 /// [`HlError::UnknownNode`] when `node` is not an enabled inventory entry.
 /// A node that does not answer is not an error here: it is a report whose
-/// `result` is `Err`.
+/// `result` is [`NodeCheck::Failed`].
 pub async fn check_nodes(
     runner: &dyn SshRunner,
     inv: &Inventory,
     user: &str,
     node: Option<&str>,
 ) -> Result<Vec<NodeReport>, HlError> {
-    let targets: Vec<(String, String)> = match node {
+    let targets: Vec<(&str, &NodeEntry)> = match node {
         Some(name) => {
             let entry =
                 inv.get(name)
@@ -65,16 +103,26 @@ pub async fn check_nodes(
                     .ok_or_else(|| HlError::UnknownNode {
                         node: name.to_string(),
                     })?;
-            vec![(name.to_string(), entry.ssh_host.clone())]
+            vec![(name, entry)]
         }
-        None => inv
-            .enabled_nodes()
-            .map(|(name, e)| (name.to_string(), e.ssh_host.clone()))
-            .collect(),
+        None => inv.enabled_nodes().collect(),
     };
-    let probes = targets.into_iter().map(|(node, host)| async move {
-        let result = runner.priv_client(&host, user).hello().await;
-        NodeReport { node, host, result }
+    let probes = targets.into_iter().map(|(node, entry)| async move {
+        let result = if entry.has_docker() {
+            match runner.priv_client(&entry.ssh_host, user).hello().await {
+                Ok(info) => NodeCheck::Answered(info),
+                Err(e) => NodeCheck::Failed(e),
+            }
+        } else {
+            NodeCheck::Skipped {
+                reason: SKIPPED_NO_DOCKER_ROOT,
+            }
+        };
+        NodeReport {
+            node: node.to_string(),
+            host: entry.ssh_host.clone(),
+            result,
+        }
     });
     Ok(futures::future::join_all(probes).await)
 }
@@ -82,22 +130,24 @@ pub async fn check_nodes(
 /// The JSON shape of a [`check_nodes`] result.
 ///
 /// A node that did not answer carries its error's own `error` code
-/// (`unreachable`, `helper_unavailable`, ...) and message.
+/// (`unreachable`, `helper_unavailable`, ...) and message; a node that was
+/// not asked carries `status: "skipped"` and its `reason`.
 pub fn privileges_json(user: &str, reports: &[NodeReport]) -> Value {
     let nodes: Vec<Value> = reports
         .iter()
         .map(|r| match &r.result {
-            Ok(info) => json!({
+            NodeCheck::Answered(info) => json!({
                 "node": r.node,
                 "host": r.host,
                 "status": "ok",
                 "helper_version": info.hello.helper_version,
-                "protocol": { "min": info.hello.protocol.min, "max": info.hello.protocol.max },
+                "client_version": BUILD_VERSION,
+                "protocol":{ "min": info.hello.protocol.min, "max": info.hello.protocol.max },
                 "ops": info.hello.ops.len(),
                 "policy_digest": info.hello.policy_digest,
                 "warnings": r.warnings(),
             }),
-            Err(e) => {
+            NodeCheck::Failed(e) => {
                 let body = envelope(e);
                 json!({
                     "node": r.node,
@@ -106,22 +156,39 @@ pub fn privileges_json(user: &str, reports: &[NodeReport]) -> Value {
                     "message": body["message"],
                 })
             }
+            NodeCheck::Skipped { reason } => json!({
+                "node": r.node,
+                "host": r.host,
+                "status": "skipped",
+                "reason": reason,
+            }),
         })
         .collect();
     json!({ "user": user, "nodes": nodes })
 }
 
-/// One line per node, then one `warning:` line per client/helper difference.
+/// The helper's version, followed by this client's when they differ: the
+/// difference is informational, not a warning.
+fn helper_version_text(helper: &str) -> String {
+    if helper == BUILD_VERSION {
+        helper.to_string()
+    } else {
+        format!("{helper} (client {BUILD_VERSION})")
+    }
+}
+
+/// One line per node, then one `warning:` line per real incompatibility
+/// between this client and the node's helper.
 pub fn render_table(reports: &[NodeReport]) -> String {
     let mut out = String::new();
     for r in reports {
         match &r.result {
-            Ok(info) => {
+            NodeCheck::Answered(info) => {
                 out.push_str(&format!(
                     "{} ({}): helper {}, protocol {}-{}, {} ops, policy {}\n",
                     r.node,
                     r.host,
-                    info.hello.helper_version,
+                    helper_version_text(&info.hello.helper_version),
                     info.hello.protocol.min,
                     info.hello.protocol.max,
                     info.hello.ops.len(),
@@ -131,7 +198,7 @@ pub fn render_table(reports: &[NodeReport]) -> String {
                     out.push_str(&format!("  warning: {w}\n"));
                 }
             }
-            Err(e) => {
+            NodeCheck::Failed(e) => {
                 let body = envelope(e);
                 out.push_str(&format!(
                     "{} ({}): {}: {}\n",
@@ -140,6 +207,9 @@ pub fn render_table(reports: &[NodeReport]) -> String {
                     body["error"].as_str().unwrap_or("error"),
                     body["message"].as_str().unwrap_or_default(),
                 ));
+            }
+            NodeCheck::Skipped { reason } => {
+                out.push_str(&format!("{} ({}): skipped: {reason}\n", r.node, r.host));
             }
         }
     }
@@ -155,8 +225,22 @@ mod tests {
 
     fn inventory() -> Inventory {
         Inventory::from_str(
-            "nodes:\n  charlie:\n    ssh_host: charlie-host\n    ssh_user: admin\n    enabled: true\n  \
-             off:\n    ssh_host: off-host\n    ssh_user: admin\n    enabled: false\n",
+            "nodes:\n  charlie:\n    ssh_host: charlie-host\n    ssh_user: admin\n    \
+             docker_root: /srv/docker\n    enabled: true\n  \
+             off:\n    ssh_host: off-host\n    ssh_user: admin\n    docker_root: /srv/docker\n    \
+             enabled: false\n",
+        )
+        .expect("inventory parses")
+    }
+
+    /// `charlie` plus an enabled firewall with `docker_root: null`, the shape
+    /// of the real `pfsense` entry.
+    fn inventory_with_firewall() -> Inventory {
+        Inventory::from_str(
+            "nodes:\n  charlie:\n    ssh_host: charlie-host\n    ssh_user: admin\n    \
+             docker_root: /srv/docker\n    enabled: true\n  \
+             pfsense:\n    ssh_host: gate01\n    ssh_user: admin\n    docker_root: null\n    \
+             enabled: true\n",
         )
         .expect("inventory parses")
     }
@@ -168,6 +252,7 @@ mod tests {
             .expect("check runs");
         assert_eq!(reports.len(), 1, "the disabled node is not checked");
         assert!(reports[0].answered());
+        assert!(check_passed(&reports));
 
         let value = privileges_json("admin", &reports);
         assert_eq!(value["nodes"][0]["status"], "ok");
@@ -236,6 +321,7 @@ mod tests {
             .await
             .expect("check runs");
         assert!(!reports[0].answered());
+        assert!(!check_passed(&reports));
 
         let value = privileges_json("admin", &reports);
         assert_eq!(value["nodes"][0]["status"], "unreachable");
@@ -245,5 +331,172 @@ mod tests {
             table.starts_with("charlie (charlie-host): unreachable: "),
             "{table}"
         );
+    }
+
+    /// Answers on `charlie-host` alone; contacting any other host panics, so a
+    /// docker-less node that was asked fails the test.
+    struct OnlyCharlie(FakeHelper);
+
+    #[async_trait::async_trait]
+    impl SshRunner for OnlyCharlie {
+        async fn run_remote(
+            &self,
+            host: &str,
+            _user: &str,
+            _command: &hlctrl_core::remote_cmd::RemoteCmd,
+        ) -> Result<hlctrl_core::ssh::SshOutput, SshError> {
+            panic!("ran a shell command on {host}");
+        }
+
+        fn priv_client(&self, host: &str, user: &str) -> PrivClient {
+            assert_eq!(host, "charlie-host", "contacted a docker-less node");
+            self.0.priv_client(host, user)
+        }
+    }
+
+    /// A node without a `docker_root` is not contacted, is reported
+    /// `skipped: no docker_root`, and does not fail the check.
+    #[tokio::test]
+    async fn a_docker_less_node_is_skipped_and_does_not_fail_the_check() {
+        let runner = OnlyCharlie(FakeHelper::new());
+        let reports = check_nodes(&runner, &inventory_with_firewall(), "admin", None)
+            .await
+            .expect("check runs");
+        assert_eq!(reports.len(), 2);
+        assert!(reports[0].answered());
+        assert!(matches!(
+            reports[1].result,
+            NodeCheck::Skipped {
+                reason: SKIPPED_NO_DOCKER_ROOT
+            }
+        ));
+        assert!(check_passed(&reports), "a skipped node must not fail it");
+
+        let value = privileges_json("admin", &reports);
+        assert_eq!(value["nodes"][1]["node"], "pfsense");
+        assert_eq!(value["nodes"][1]["status"], "skipped");
+        assert_eq!(value["nodes"][1]["reason"], "no docker_root");
+
+        let table = render_table(&reports);
+        assert!(
+            table.contains("pfsense (gate01): skipped: no docker_root\n"),
+            "{table}"
+        );
+
+        // Named alone, it is skipped too, and a check of nothing does not pass.
+        let reports = check_nodes(
+            &runner,
+            &inventory_with_firewall(),
+            "admin",
+            Some("pfsense"),
+        )
+        .await
+        .expect("check runs");
+        assert!(matches!(reports[0].result, NodeCheck::Skipped { .. }));
+        assert!(!check_passed(&reports));
+    }
+
+    /// A down docker node still fails the check alongside a skipped one.
+    #[tokio::test]
+    async fn a_down_docker_node_fails_the_check_beside_a_skipped_one() {
+        let reports = check_nodes(&DownNodes, &inventory_with_firewall(), "admin", None)
+            .await
+            .expect("check runs");
+        assert!(reports[0].failed());
+        assert!(matches!(reports[1].result, NodeCheck::Skipped { .. }));
+        assert!(!check_passed(&reports));
+    }
+
+    // -- versioning (§4.6) --------------------------------------------------
+
+    use hlctrl_core::priv_client::proto::method::Method;
+    use hlctrl_core::priv_client::proto::ops::{Features, HelloResult, Platform, ProtocolRange};
+    use hlctrl_core::priv_client::proto::version::{PROTOCOL, skew};
+
+    /// A report for a helper of `version` speaking `[min, max]` and serving
+    /// `ops`, with its skew computed as the client computes it.
+    fn answered(version: &str, min: u32, max: u32, ops: &[Method]) -> Vec<NodeReport> {
+        let hello = HelloResult {
+            protocol: ProtocolRange { min, max },
+            helper_version: version.into(),
+            platform: Platform::Debian,
+            ops: ops.iter().map(|m| m.as_str().to_string()).collect(),
+            features: Features::default(),
+            policy_digest: "sha256:00".into(),
+            peer_uid: 950,
+        };
+        let skew = skew(PROTOCOL, Method::ALL, &hello);
+        vec![NodeReport {
+            node: "charlie".into(),
+            host: "charlie-host".into(),
+            result: NodeCheck::Answered(Arc::new(HelloInfo { hello, skew })),
+        }]
+    }
+
+    /// Same protocol, every op, another build: no warning, both versions
+    /// shown, and the check passes.
+    #[test]
+    fn a_build_difference_alone_is_shown_but_not_warned() {
+        let reports = answered("0.0.1", PROTOCOL, PROTOCOL, Method::ALL);
+        assert!(reports[0].warnings().is_empty());
+        assert!(check_passed(&reports));
+
+        let table = render_table(&reports);
+        assert!(
+            table.starts_with(&format!(
+                "charlie (charlie-host): helper 0.0.1 (client {BUILD_VERSION}), "
+            )),
+            "{table}"
+        );
+        assert!(!table.contains("warning"), "{table}");
+
+        let value = privileges_json("hlctrl", &reports);
+        assert_eq!(value["nodes"][0]["helper_version"], "0.0.1");
+        assert_eq!(value["nodes"][0]["client_version"], BUILD_VERSION);
+        assert_eq!(value["nodes"][0]["warnings"], json!([]));
+    }
+
+    #[test]
+    fn the_same_build_shows_one_version() {
+        let table = render_table(&answered(BUILD_VERSION, PROTOCOL, PROTOCOL, Method::ALL));
+        assert!(
+            table.starts_with(&format!("charlie (charlie-host): helper {BUILD_VERSION}, ")),
+            "{table}"
+        );
+    }
+
+    /// A helper missing an op this client uses: a warning naming it, and
+    /// the check still passes (a warning never fails it).
+    #[test]
+    fn a_missing_op_is_a_warning_naming_it() {
+        let ops: Vec<Method> = Method::ALL
+            .iter()
+            .copied()
+            .filter(|m| *m != Method::DockerPs)
+            .collect();
+        let reports = answered(BUILD_VERSION, PROTOCOL, PROTOCOL, &ops);
+        assert_eq!(
+            reports[0].warnings(),
+            ["the helper does not serve docker.ps"]
+        );
+        assert!(check_passed(&reports));
+        let table = render_table(&reports);
+        assert!(
+            table.contains("  warning: the helper does not serve docker.ps\n"),
+            "{table}"
+        );
+        let value = privileges_json("hlctrl", &reports);
+        assert_eq!(
+            value["nodes"][0]["warnings"],
+            json!(["the helper does not serve docker.ps"])
+        );
+    }
+
+    #[test]
+    fn a_protocol_out_of_range_is_a_warning() {
+        let reports = answered(BUILD_VERSION, PROTOCOL + 1, PROTOCOL + 2, Method::ALL);
+        let w = reports[0].warnings();
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(w[0].contains("outside the helper's range"), "{w:?}");
     }
 }

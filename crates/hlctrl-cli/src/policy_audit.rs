@@ -226,7 +226,7 @@ pub struct NodeOutcome {
 // Gathering
 // ---------------------------------------------------------------------------
 
-/// Audit `node` (or every enabled node): `compose.discover`, then
+/// Audit `node` (or every enabled node with a `docker_root`): `compose.discover`, then
 /// `compose.config` for each project.
 ///
 /// # Errors
@@ -250,8 +250,10 @@ pub async fn audit_nodes(
                     })?;
             vec![(name.to_string(), entry.ssh_host.clone())]
         }
+        // Only nodes with a `docker_root` carry the helper and compose
+        // projects; a docker-less node is not contacted.
         None => inv
-            .enabled_nodes()
+            .docker_nodes()
             .map(|(name, e)| (name.to_string(), e.ssh_host.clone()))
             .collect(),
     };
@@ -841,9 +843,20 @@ mod tests {
 
     fn inventory() -> Inventory {
         Inventory::from_str(
-            "nodes:\n  charlie:\n    ssh_host: charlie-host\n    ssh_user: admin\n    enabled: true\n",
+            "nodes:\n  charlie:\n    ssh_host: charlie-host\n    ssh_user: admin\n    \
+             docker_root: /srv/docker\n    enabled: true\n  \
+             firewall:\n    ssh_host: fw-host\n    ssh_user: admin\n    docker_root: null\n    \
+             enabled: true\n",
         )
         .expect("inventory parses")
+    }
+
+    /// An enabled node without a `docker_root` is not audited.
+    #[tokio::test]
+    async fn a_docker_less_node_is_not_audited() {
+        let outcomes = audit(&helper(Vec::new())).await;
+        let nodes: Vec<&str> = outcomes.iter().map(|o| o.node.as_str()).collect();
+        assert_eq!(nodes, ["charlie"]);
     }
 
     fn hp(

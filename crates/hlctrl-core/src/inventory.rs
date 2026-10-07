@@ -206,6 +206,15 @@ struct InventoryFile {
     nodes: IndexMap<String, NodeEntry>,
 }
 
+impl NodeEntry {
+    /// The node runs docker, and so carries the `hlctrl-priv` helper: it has
+    /// a `docker_root`. A node without one (a firewall, a workstation) is
+    /// never contacted by a docker, compose or helper scan.
+    pub fn has_docker(&self) -> bool {
+        self.docker_root.is_some()
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Inventory
 // ---------------------------------------------------------------------------
@@ -250,6 +259,14 @@ impl Inventory {
             .iter()
             .filter(|(_, v)| v.enabled)
             .map(|(k, v)| (k.as_str(), v))
+    }
+
+    /// Iterate over the enabled nodes that run docker: those with a
+    /// `docker_root`. Only these nodes carry the `hlctrl-priv` helper, so a
+    /// multi-node docker, compose or helper scan targets exactly this set and
+    /// never contacts a docker-less node such as a firewall.
+    pub fn docker_nodes(&self) -> impl Iterator<Item = (&str, &NodeEntry)> {
+        self.enabled_nodes().filter(|(_, v)| v.has_docker())
     }
 
     /// Iterate over node names in file order (for changelog validation, etc.).
@@ -359,6 +376,21 @@ nodes:
         );
         assert!(!enabled.contains(&"disabled"), "disabled must be excluded");
         assert_eq!(enabled.len(), 2);
+    }
+
+    /// `docker_nodes` is the enabled nodes with a `docker_root`: an enabled
+    /// firewall with `docker_root: null` is not among them.
+    #[test]
+    fn docker_nodes_excludes_nodes_without_docker_root() {
+        let inv = Inventory::from_str(
+            "nodes:\n  docker:\n    ssh_host: d\n    ssh_user: u\n    docker_root: /srv/docker\n  \
+             firewall:\n    ssh_host: f\n    ssh_user: u\n    docker_root: null\n    enabled: true\n  \
+             off:\n    ssh_host: o\n    ssh_user: u\n    docker_root: /srv/docker\n    enabled: false\n",
+        )
+        .expect("parses");
+        let names: Vec<&str> = inv.docker_nodes().map(|(k, _)| k).collect();
+        assert_eq!(names, ["docker"]);
+        assert!(!inv.get("firewall").unwrap().has_docker());
     }
 
     #[test]

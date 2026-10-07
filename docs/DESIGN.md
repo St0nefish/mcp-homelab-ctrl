@@ -204,10 +204,12 @@ On every managed node:
   `outcome_unknown`. `helper_unavailable` is never `unreachable`.
 - **Version skew.** `meta.hello` returns the protocol range, helper version,
   platform, features, op list and policy digest. The client warns and proceeds on
-  a protocol or version mismatch, and fails only on a typed
-  `unsupported_operation` from a real call. `hlctrl privileges --check` calls
-  `meta.hello` on each enabled node and fails the check on an unreachable node
-  or an unavailable helper.
+  a real incompatibility only (its protocol outside the helper's range, or ops of
+  its catalogue missing from the helper's list); a different helper build version
+  alone is informational. It fails only on a typed `unsupported_operation` from a
+  real call. `hlctrl privileges --check` calls `meta.hello` on each enabled node
+  with a `docker_root` (a docker-less node is reported skipped, not contacted)
+  and fails the check on an unreachable node or an unavailable helper.
 
 ---
 
