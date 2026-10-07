@@ -46,9 +46,15 @@ pub const PID_FORMAT: &str =
     r#"{"pid":{{json .State.Pid}},"id":{{json .Id}},"name":{{json .Name}}}"#;
 
 /// `docker image inspect --format`.
+///
+/// docker executes an image template against the raw inspect JSON with
+/// `missingkey=error`, and the engine omits `Variant` when it is empty (every
+/// amd64 image), so `.Variant` fails the whole command. `index` on a map
+/// returns the zero value for a missing key, which `json` renders as `null`.
+/// `Id`, `RepoDigests`, `Os` and `Architecture` are always present.
 pub const IMAGE_FORMAT: &str = concat!(
     r#"{"id":{{json .Id}},"repo_digests":{{json .RepoDigests}},"os":{{json .Os}},"#,
-    r#""arch":{{json .Architecture}},"variant":{{json .Variant}}}"#
+    r#""arch":{{json .Architecture}},"variant":{{json (index . "Variant")}}}"#
 );
 
 /// `docker volume ls --format`: each name as a JSON string.
@@ -721,6 +727,16 @@ mod tests {
         )
         .unwrap();
         assert!(i.repo_digests.is_empty());
+        assert_eq!(i.variant, None);
+        // What IMAGE_FORMAT renders for an image without a variant, verbatim
+        // (docker 29.5.1, lscr.io/linuxserver/sonarr, linux/amd64).
+        let i = image_inspect(
+            br#"{"id":"sha256:eadaf56275e3aaff19428815f22ab68a9cae4e11e7eb368c96087aae7501529a","repo_digests":["lscr.io/linuxserver/sonarr@sha256:82172b363f9eddc02aca544f880a044f2ceb9aaf190bc87e4454e2f705eb91d0"],"os":"linux","arch":"amd64","variant":null}
+"#,
+        )
+        .unwrap();
+        assert_eq!(i.arch, "amd64");
+        assert_eq!(i.repo_digests.len(), 1);
         assert_eq!(i.variant, None);
 
         let ls = image_ls(br#"{"Containers":"N/A","CreatedAt":"2024-01-01 00:00:00 +0000 UTC","CreatedSince":"x","Digest":"sha256:cd","ID":"sha256:ab","Repository":"nginx","SharedSize":"N/A","Size":"187MB","Tag":"1","UniqueSize":"N/A","VirtualSize":"187MB"}

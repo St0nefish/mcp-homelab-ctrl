@@ -787,6 +787,41 @@ async fn main() -> Result<()> {
 ///
 /// Factored out of `main` so it can be independently tested (if needed) and
 /// to keep `main` readable.
+/// `compose check`'s output, `{"checks": [...]}`, and whether anything
+/// failed. A target that failed and a running container that could not be
+/// checked are each an `{"error": ...}` entry, and either makes the run fail
+/// (CT-2: the exit code is the CI gate).
+fn check_report(
+    results: &[hlctrl_core::error::Result<hlctrl_compose::checker::ProjectCheck>],
+) -> (serde_json::Value, bool) {
+    let any_errors = results
+        .iter()
+        .any(|r| r.as_ref().map_or(true, |p| !p.errors.is_empty()));
+
+    let check_output: Vec<serde_json::Value> = results
+        .iter()
+        .flat_map(|r| match r {
+            Ok(project) => project
+                .checks
+                .iter()
+                // `registry.state` tells "nothing newer" (checked,
+                // `update_available: false`) from "never asked" and
+                // "could not tell" (`update_available: null`).
+                .map(|c| serde_json::to_value(c).unwrap_or_else(|_| serde_json::json!({})))
+                .chain(
+                    project
+                        .errors
+                        .iter()
+                        .map(|e| serde_json::json!({"error": e.to_string()})),
+                )
+                .collect::<Vec<_>>(),
+            Err(e) => vec![serde_json::json!({"error": e.to_string()})],
+        })
+        .collect();
+
+    (serde_json::json!({ "checks": check_output }), any_errors)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_compose_cmd(
     runner: Arc<OpenSshRunner>,
@@ -819,26 +854,7 @@ async fn run_compose_cmd(
         )
         .await;
 
-        // CT-2: track whether any target produced an error so we can exit
-        // non-zero.  JSON output is preserved intact ({"error":...} entries
-        // remain for machine consumption); the exit code is the CI gate.
-        let any_errors = results.iter().any(|r| r.is_err());
-
-        let check_output: Vec<serde_json::Value> = results
-            .iter()
-            .flat_map(|r| match r {
-                Ok(checks) => checks
-                    .iter()
-                    // `registry.state` tells "nothing newer" (checked,
-                    // `update_available: false`) from "never asked" and
-                    // "could not tell" (`update_available: null`).
-                    .map(|c| serde_json::to_value(c).unwrap_or_else(|_| serde_json::json!({})))
-                    .collect::<Vec<_>>(),
-                Err(e) => vec![serde_json::json!({"error": e.to_string()})],
-            })
-            .collect();
-
-        let wrapped = serde_json::json!({ "checks": check_output });
+        let (wrapped, any_errors) = check_report(&results);
         emit(out, &wrapped);
         if any_errors {
             process::exit(1);
@@ -1602,35 +1618,64 @@ mod tests {
 
     // ── CT-2 regression: compose check exits non-zero when any target errored ──
 
-    /// CT-2 regression: `any_errors` is true when the check_targets results
-    /// contain at least one `Err`, which must drive a non-zero exit.
-    ///
-    /// We cannot call `process::exit(1)` in a unit test, so we verify the
-    /// flag computation logic directly: `results.iter().any(|r| r.is_err())`.
+    /// CT-2 regression: a target that failed is an `{"error": ...}` entry
+    /// and drives a non-zero exit.
     #[test]
     fn ct2_any_errors_true_when_results_contain_err() {
-        // Simulate the results Vec that check_targets returns.
-        type CheckResult = Result<Vec<i32>>; // simplified stand-in
-        let results: Vec<CheckResult> = vec![
-            Ok(vec![1, 2]),
-            Err(anyhow::anyhow!("SSH error: connection refused")),
+        use hlctrl_compose::checker::ProjectCheck;
+        use hlctrl_core::error::HlError;
+        let results = vec![
+            Ok(ProjectCheck::default()),
+            Err(HlError::Unreachable {
+                node: "charlie".into(),
+                message: "connection refused".into(),
+                outcome_unknown: false,
+            }),
         ];
-        let any_errors = results.iter().any(|r| r.is_err());
-        assert!(
-            any_errors,
-            "CT-2: any_errors must be true when at least one result is Err"
-        );
+        let (out, any_errors) = check_report(&results);
+        assert!(any_errors, "CT-2: a failed target must fail the run");
+        let msg = out["checks"][0]["error"].as_str().unwrap();
+        assert!(msg.contains("unreachable"), "{msg}");
     }
 
-    /// CT-2 regression: `any_errors` is false when all results are Ok.
+    /// CT-2 regression: nothing failed, nothing to report.
     #[test]
     fn ct2_any_errors_false_when_all_results_ok() {
-        type CheckResult = Result<Vec<i32>>;
-        let results: Vec<CheckResult> = vec![Ok(vec![1]), Ok(vec![])];
-        let any_errors = results.iter().any(|r| r.is_err());
+        use hlctrl_compose::checker::ProjectCheck;
+        let results = vec![Ok(ProjectCheck::default()), Ok(ProjectCheck::default())];
+        let (out, any_errors) = check_report(&results);
+        assert!(!any_errors);
+        assert_eq!(out, serde_json::json!({"checks": []}));
+    }
+
+    /// A running container that could not be checked is an `{"error": ...}`
+    /// entry and fails the run: never a clean, silently short result.
+    #[test]
+    fn a_container_that_could_not_be_checked_is_an_error() {
+        use hlctrl_compose::checker::{CheckStep, ContainerCheckError, ProjectCheck};
+        use hlctrl_core::error::HlError;
+        let results = vec![Ok(ProjectCheck {
+            checks: vec![],
+            errors: vec![ContainerCheckError {
+                key: "charlie/sonarr".into(),
+                node: "charlie".into(),
+                project: "sonarr".into(),
+                service: "sonarr".into(),
+                container: "sonarr".into(),
+                step: CheckStep::ImageInspect,
+                source: HlError::InvalidInput {
+                    message: "boom".into(),
+                },
+            }],
+        })];
+        let (out, any_errors) = check_report(&results);
+        assert!(any_errors);
+        let msg = out["checks"][0]["error"].as_str().unwrap();
         assert!(
-            !any_errors,
-            "CT-2: any_errors must be false when all results are Ok"
+            msg.contains("charlie/sonarr")
+                && msg.contains("docker.image_inspect")
+                && msg.contains("boom"),
+            "{msg}"
         );
     }
 

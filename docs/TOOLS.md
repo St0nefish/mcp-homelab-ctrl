@@ -749,6 +749,13 @@ just to *look* at whether an update is pending.
   container with `key`, `node`, `project`, `service`, `container_name`,
   `container_digest`, `local_digest`, `is_stale`, `registry_digest`,
   `update_available`, `registry`.
+- **`errors`** — plain strings, one per target (node/project) that failed as a
+  whole (e.g. the node is unreachable, `compose.ps` refused) and one per
+  running container that could not be checked
+  (`"<node>/<project>: container <name>: docker.container_inspect failed: <cause>"`,
+  likewise `docker.image_inspect`). A container that could not be checked
+  never silently drops out of `checks`: the other containers' checks are still
+  returned, and its error is here.
 - **`is_stale`** — the container is running an older image than the one now
   present locally; `docker compose up -d` would adopt it.
 - **`registry`** — `{"state": ...}`, how the registry was asked about this

@@ -19,9 +19,11 @@
 //!
 //! # Missing / failed containers
 //!
-//! * No containers → empty `Vec<ContainerCheck>`, no error.
-//! * A per-container inspect failure → that container is **skipped**
-//!   (partial result rather than aborting the whole project).
+//! * No containers → empty [`ProjectCheck`], no error.
+//! * A per-container inspect failure → a [`ContainerCheckError`] in
+//!   [`ProjectCheck::errors`], keeping the helper's error as its source; the
+//!   project's other containers are still checked (a partial result, never a
+//!   silently short one).
 //! * The node unreachable → `HlError::Unreachable`; `compose.ps` refused by
 //!   the helper → its error, unchanged.
 //! * A project name outside the helper's grammar → `HlError::InvalidInput`,
@@ -94,6 +96,50 @@ pub enum RegistryCheck {
     },
 }
 
+/// The per-container step that failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckStep {
+    /// `docker.container_inspect`: the image id the container was started from.
+    ContainerInspect,
+    /// `docker.image_inspect`: the current local image for its reference.
+    ImageInspect,
+}
+
+impl std::fmt::Display for CheckStep {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            CheckStep::ContainerInspect => "docker.container_inspect",
+            CheckStep::ImageInspect => "docker.image_inspect",
+        })
+    }
+}
+
+/// A running container that could not be checked. The cause is kept whole
+/// (`source`): an unreachable node stays [`HlError::Unreachable`], and a
+/// helper error keeps the classification the client gave it.
+#[derive(Debug, thiserror::Error)]
+#[error("{key}: container {container}: {step} failed: {source}")]
+pub struct ContainerCheckError {
+    /// `"<node>/<project>"`, as [`ContainerCheck::key`].
+    pub key: String,
+    pub node: String,
+    pub project: String,
+    pub service: String,
+    pub container: String,
+    pub step: CheckStep,
+    #[source]
+    pub source: HlError,
+}
+
+/// One project's check: a report per running container that was checked, and
+/// an error per running container that could not be.
+#[derive(Debug, Default)]
+pub struct ProjectCheck {
+    pub checks: Vec<ContainerCheck>,
+    pub errors: Vec<ContainerCheckError>,
+}
+
 // ---------------------------------------------------------------------------
 // Pure helpers
 // ---------------------------------------------------------------------------
@@ -147,13 +193,14 @@ async fn fetch_registry_digests_for(
 /// **Failures:**
 /// - `compose.ps` failing → `Err`: `HlError::Unreachable` for a node that is
 ///   down, the helper's error otherwise.
-/// - A per-container inspect failing → that container is **skipped** with a
-///   `tracing::warn!` log; the rest are still returned.
+/// - A per-container inspect failing (or a container name / image reference
+///   the helper's grammar refuses) → a [`ContainerCheckError`] in
+///   [`ProjectCheck::errors`]; the rest are still checked.
 pub async fn check_project(
     runner: &dyn SshRunner,
     target: &ComposeTarget,
     check_registry: bool,
-) -> Result<Vec<ContainerCheck>> {
+) -> Result<ProjectCheck> {
     let registry = if check_registry {
         Some(RegistryClient::from_env().map_err(|e| HlError::Config(error_chain(&e)))?)
     } else {
@@ -167,7 +214,7 @@ pub async fn check_project_with(
     runner: &dyn SshRunner,
     target: &ComposeTarget,
     registry: Option<&RegistryClient>,
-) -> Result<Vec<ContainerCheck>> {
+) -> Result<ProjectCheck> {
     let project = ProjectName::parse(&target.project).map_err(|e| HlError::InvalidInput {
         message: format!("project '{}': {e}", target.project),
     })?;
@@ -178,6 +225,7 @@ pub async fn check_project_with(
 
     // --- Steps 2 & 3: per-container digest inspection ---
     let mut checks: Vec<ContainerCheck> = Vec::new();
+    let mut errors: Vec<ContainerCheckError> = Vec::new();
     // The image ref and platform of each check, for the registry phase.
     let mut images: Vec<(String, Platform)> = Vec::new();
 
@@ -204,6 +252,16 @@ pub async fn check_project_with(
             continue;
         }
 
+        let failed = |step: CheckStep, source: HlError| ContainerCheckError {
+            key: target.key.clone(),
+            node: target.node.clone(),
+            project: target.project.clone(),
+            service: row.service.clone(),
+            container: row.name.clone(),
+            step,
+            source,
+        };
+
         // Step 2: the running container's image id (what it was started from).
         let container_digest = match ContainerRef::parse(&row.name) {
             Ok(container) => {
@@ -213,21 +271,18 @@ pub async fn check_project_with(
                 {
                     Ok(c) => c.image_id,
                     Err(e) => {
-                        tracing::warn!(
-                            target = %target.key,
-                            container = %row.name,
-                            "skipping container: docker.container_inspect failed: {e}"
-                        );
+                        errors.push(failed(CheckStep::ContainerInspect, e));
                         continue;
                     }
                 }
             }
             Err(e) => {
-                tracing::warn!(
-                    target = %target.key,
-                    container = %row.name,
-                    "skipping container: {e}"
-                );
+                errors.push(failed(
+                    CheckStep::ContainerInspect,
+                    HlError::InvalidInput {
+                        message: format!("container name {:?}: {e}", row.name),
+                    },
+                ));
                 continue;
             }
         };
@@ -241,21 +296,18 @@ pub async fn check_project_with(
                 {
                     Ok(i) => i,
                     Err(e) => {
-                        tracing::warn!(
-                            target = %target.key,
-                            container = %row.name,
-                            "skipping container: docker.image_inspect failed: {e}"
-                        );
+                        errors.push(failed(CheckStep::ImageInspect, e));
                         continue;
                     }
                 }
             }
             Err(e) => {
-                tracing::warn!(
-                    target = %target.key,
-                    container = %row.name,
-                    "skipping container: {e}"
-                );
+                errors.push(failed(
+                    CheckStep::ImageInspect,
+                    HlError::InvalidInput {
+                        message: format!("image reference {:?}: {e}", row.image),
+                    },
+                ));
                 continue;
             }
         };
@@ -322,7 +374,7 @@ pub async fn check_project_with(
         }
     }
 
-    Ok(checks)
+    Ok(ProjectCheck { checks, errors })
 }
 
 // ---------------------------------------------------------------------------
@@ -338,7 +390,7 @@ const MAX_CONCURRENT_CHECKS: usize = 8;
 
 /// Check all `targets` concurrently, bounded by [`MAX_CONCURRENT_CHECKS`].
 ///
-/// Returns one `Result<Vec<ContainerCheck>>` per target, in input order.
+/// Returns one `Result<ProjectCheck>` per target, in input order.
 /// Per-target errors are preserved (not flattened) so the caller can decide
 /// whether a single node failure should abort the whole run.  With
 /// `check_registry` and an auth file that cannot be used, every target is
@@ -349,7 +401,7 @@ pub async fn check_targets(
     runner: Arc<dyn SshRunner>,
     targets: Vec<ComposeTarget>,
     check_registry: bool,
-) -> Vec<Result<Vec<ContainerCheck>>> {
+) -> Vec<Result<ProjectCheck>> {
     let registry = if check_registry {
         match RegistryClient::from_env() {
             Ok(r) => Some(Arc::new(r)),
@@ -371,7 +423,7 @@ pub async fn check_targets_with(
     runner: Arc<dyn SshRunner>,
     targets: Vec<ComposeTarget>,
     registry: Option<Arc<RegistryClient>>,
-) -> Vec<Result<Vec<ContainerCheck>>> {
+) -> Vec<Result<ProjectCheck>> {
     let semaphore = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_CHECKS));
 
     let futures: Vec<_> = targets
@@ -557,7 +609,7 @@ mod tests {
             &[("nginx:latest", digest)],
         );
 
-        let result = check_project(&h, &target(), false).await.unwrap();
+        let result = check_project(&h, &target(), false).await.unwrap().checks;
         assert_eq!(result.len(), 1);
         let check = &result[0];
         assert_eq!(check.key, "charlie/myapp");
@@ -582,7 +634,7 @@ mod tests {
             &[("myapp-web-1", "sha256:old000000000")],
             &[("nginx:latest", "sha256:new111111111")],
         );
-        let result = check_project(&h, &target(), false).await.unwrap();
+        let result = check_project(&h, &target(), false).await.unwrap().checks;
         assert_eq!(result.len(), 1);
         let check = &result[0];
         assert!(check.is_stale, "expected is_stale=true");
@@ -628,7 +680,7 @@ mod tests {
     #[tokio::test]
     async fn no_containers_returns_empty_vec() {
         let h = helper(vec![], &[], &[]);
-        let result = check_project(&h, &target(), false).await.unwrap();
+        let result = check_project(&h, &target(), false).await.unwrap().checks;
         assert!(result.is_empty());
         assert_eq!(h.methods(), [Method::ComposePs]);
     }
@@ -643,7 +695,7 @@ mod tests {
             &[("myapp-web-1", "sha256:w"), ("myapp-db-1", "sha256:old")],
             &[("nginx:latest", "sha256:w"), ("postgres:15", "sha256:new")],
         );
-        let result = check_project(&h, &target(), false).await.unwrap();
+        let result = check_project(&h, &target(), false).await.unwrap().checks;
         assert_eq!(result.len(), 2);
         assert_eq!(result[0].service, "web");
         assert!(!result[0].is_stale);
@@ -661,7 +713,7 @@ mod tests {
             &[("myapp-db-1", "sha256:d")],
             &[("postgres:15", "sha256:d")],
         );
-        let result = check_project(&h, &target(), false).await.unwrap();
+        let result = check_project(&h, &target(), false).await.unwrap().checks;
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].container_name, "myapp-db-1");
     }
@@ -682,7 +734,7 @@ mod tests {
             ],
             &[("busybox:latest", "sha256:b")],
         );
-        let result = check_project(&h, &target(), false).await.unwrap();
+        let result = check_project(&h, &target(), false).await.unwrap().checks;
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].service, "app");
         let inspected: Vec<_> = h
@@ -710,7 +762,7 @@ mod tests {
             &[("c1", "sha256:d")],
             &[("img:latest", "sha256:d")],
         );
-        let result = check_project(&h, &t, false).await.unwrap();
+        let result = check_project(&h, &t, false).await.unwrap().checks;
         assert_eq!(result.len(), 1);
         let calls = h.calls();
         assert_eq!(calls[0].method, Method::ComposePs);
@@ -724,7 +776,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn per_container_inspect_failure_skips_container() {
+    async fn per_container_inspect_failure_is_reported_not_skipped() {
         // web's container inspect fails; db's image inspect fails; cache is fine.
         let h = helper(
             vec![
@@ -736,8 +788,81 @@ mod tests {
             &[("nginx:latest", "sha256:w"), ("redis:7", "sha256:c")],
         );
         let result = check_project(&h, &target(), false).await.unwrap();
-        assert_eq!(result.len(), 1);
-        assert_eq!(result[0].container_name, "myapp-cache-1");
+        assert_eq!(result.checks.len(), 1);
+        assert_eq!(result.checks[0].container_name, "myapp-cache-1");
+
+        let got: Vec<_> = result
+            .errors
+            .iter()
+            .map(|e| (e.container.as_str(), e.service.as_str(), e.step))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("myapp-web-1", "web", CheckStep::ContainerInspect),
+                ("myapp-db-1", "db", CheckStep::ImageInspect),
+            ]
+        );
+        for e in &result.errors {
+            assert_eq!(e.key, "charlie/myapp");
+            assert_eq!(e.node, "charlie");
+            // The helper's error is kept, classified, as the source: a
+            // `not_found` from the helper stays `NotFound`.
+            assert!(
+                matches!(&e.source, HlError::NotFound { .. }),
+                "{:?}",
+                e.source
+            );
+        }
+        let msg = result.errors[1].to_string();
+        assert!(
+            msg.contains("myapp-db-1") && msg.contains("docker.image_inspect"),
+            "{msg}"
+        );
+    }
+
+    /// Every container's image inspect failing (an older helper's template on
+    /// an image without a variant) is one error per container, never a
+    /// clean empty result.
+    #[tokio::test]
+    async fn an_image_inspect_command_failure_is_an_error_not_an_empty_result() {
+        let h = FakeHelper::new();
+        h.on::<ComposePs, _>(|_| {
+            Ok(vec![ps_row(
+                "myapp-web-1",
+                "web",
+                "running",
+                "nginx:latest",
+            )])
+        });
+        h.on::<DockerContainerInspect, _>(|p| {
+            Ok(ContainerInspect {
+                id: "0".repeat(64),
+                name: p.container.as_str().to_string(),
+                image_id: "sha256:w".into(),
+                image_ref: String::new(),
+                state: "running".into(),
+                pid: 1,
+                privileged: false,
+                unjudged_mounts: vec![],
+                labels: Default::default(),
+            })
+        });
+        h.on::<DockerImageInspect, _>(|_| {
+            Err(HelperError::new(
+                ErrorKind::CommandFailed,
+                "map has no entry for key \"Variant\"",
+            ))
+        });
+        let result = check_project(&h, &target(), false).await.unwrap();
+        assert!(result.checks.is_empty());
+        assert_eq!(result.errors.len(), 1);
+        assert_eq!(result.errors[0].step, CheckStep::ImageInspect);
+        assert!(
+            matches!(&result.errors[0].source, HlError::Helper { error, .. } if error.kind == ErrorKind::CommandFailed),
+            "{:?}",
+            result.errors[0].source
+        );
     }
 
     #[tokio::test]
@@ -798,7 +923,9 @@ mod tests {
         let results = check_targets(runner, vec![t1, t2], false).await;
         assert_eq!(results.len(), 2);
         for (res, node) in results.iter().zip(["node1", "node2"]) {
-            let checks = res.as_ref().expect("each target should succeed");
+            let res = res.as_ref().expect("each target should succeed");
+            assert!(res.errors.is_empty());
+            let checks = &res.checks;
             assert_eq!(checks.len(), 1);
             assert_eq!(checks[0].node, node);
         }
@@ -824,7 +951,7 @@ mod tests {
         );
         let results = check_targets(runner, vec![t1, t2], false).await;
         assert_eq!(results.len(), 2, "must have one result per target");
-        assert_eq!(results[0].as_ref().unwrap().len(), 1);
+        assert_eq!(results[0].as_ref().unwrap().checks.len(), 1);
         match &results[1] {
             Err(HlError::Unreachable { .. }) => {}
             other => panic!("expected Unreachable for target 2, got: {other:?}"),
@@ -908,7 +1035,8 @@ mod tests {
         );
         let result = check_project_with(&h, &target(), Some(&stub_client(&base)))
             .await
-            .unwrap();
+            .unwrap()
+            .checks;
         let check = &result[0];
         assert!(!check.is_stale);
         assert_eq!(check.update_available, Some(true));
@@ -929,7 +1057,8 @@ mod tests {
         );
         let result = check_project_with(&h, &target(), Some(&stub_client(&base)))
             .await
-            .unwrap();
+            .unwrap()
+            .checks;
         assert_eq!(result[0].update_available, Some(false));
         assert_eq!(result[0].registry_digest.as_deref(), Some("sha256:same"));
         assert_eq!(result[0].registry, RegistryCheck::Checked);
@@ -959,7 +1088,8 @@ mod tests {
         );
         let result = check_project_with(&h, &target(), Some(&stub_client(&base)))
             .await
-            .unwrap();
+            .unwrap()
+            .checks;
         let got: Vec<_> = result
             .iter()
             .map(|c| (c.container_name.as_str(), c.registry_digest.as_deref()))
@@ -996,7 +1126,8 @@ mod tests {
         );
         let result = check_project_with(&h, &target(), Some(&stub_client(&base)))
             .await
-            .unwrap();
+            .unwrap()
+            .checks;
         assert_eq!(result[0].update_available, None);
         assert_eq!(result[0].registry_digest, None);
         match &result[0].registry {
@@ -1023,7 +1154,8 @@ mod tests {
         );
         let result = check_project_with(&h, &target(), Some(&stub_client(&base)))
             .await
-            .unwrap();
+            .unwrap()
+            .checks;
         assert_eq!(result[0].update_available, None);
         assert!(
             matches!(
@@ -1051,7 +1183,8 @@ mod tests {
         );
         let result = check_project_with(&h, &target(), Some(&stub_client(&base)))
             .await
-            .unwrap();
+            .unwrap()
+            .checks;
         assert_eq!(result[0].update_available, None);
         assert!(
             matches!(
@@ -1079,7 +1212,8 @@ mod tests {
         );
         let result = check_project_with(&h, &target(), Some(&stub_client(&base)))
             .await
-            .unwrap();
+            .unwrap()
+            .checks;
         assert_eq!(result[0].registry_digest, None);
         assert_eq!(result[0].update_available, None);
         assert_eq!(result[0].registry, RegistryCheck::Pinned);

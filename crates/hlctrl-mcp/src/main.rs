@@ -1533,12 +1533,16 @@ impl HomelabServer {
         let mut errors: Vec<Value> = Vec::new();
         for r in &results {
             match r {
-                Ok(cs) => {
+                Ok(project) => {
                     // `registry.state` tells "nothing newer" (checked,
                     // `update_available: false`) from "never asked" and
                     // "could not tell" (`update_available: null`).
-                    for c in cs {
+                    for c in &project.checks {
                         checks.push(serde_json::to_value(c).unwrap_or_else(|_| json!({})));
+                    }
+                    // A running container that could not be checked.
+                    for e in &project.errors {
+                        errors.push(json!(e.to_string()));
                     }
                 }
                 Err(e) => errors.push(json!(e.to_string())),

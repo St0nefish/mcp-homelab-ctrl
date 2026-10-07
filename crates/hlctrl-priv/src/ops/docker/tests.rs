@@ -163,7 +163,7 @@ impl Fx {
         );
         fx(
             "image.out",
-            r#"{"id":"sha256:ab","repo_digests":["nginx@sha256:cd"],"os":"linux","arch":"amd64","variant":""}"#.to_string() + "\n",
+            r#"{"id":"sha256:ab","repo_digests":["nginx@sha256:cd"],"os":"linux","arch":"amd64","variant":null}"#.to_string() + "\n",
         );
         fx(
             "image_ls.out",
@@ -480,6 +480,9 @@ fn image_inspect_argv_and_not_found() {
             "nginx:1"
         ]
     );
+    // A missing `Variant` key must render as null, not fail the template.
+    assert!(parse::IMAGE_FORMAT.contains(r#""variant":{{json (index . "Variant")}}"#));
+    assert!(!parse::IMAGE_FORMAT.contains(".Variant"));
     let r = fx.call("docker.image_inspect", json!({"image": "missing"}));
     assert_eq!(err_kind(&r), "not_found");
     let r = fx.call("docker.image_inspect", json!({"image": "-x"}));
