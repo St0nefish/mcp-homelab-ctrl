@@ -163,20 +163,20 @@ pub async fn which(
     // outside [A-Za-z0-9._-] before they reach any node.
     validate_identifier("service", service).map_err(HlError::from)?;
 
-    // Determine target nodes: the enabled nodes that run docker. A node
-    // without a `docker_root` has no containers and no helper, so it is
-    // never contacted.
+    // Determine target nodes: the enabled nodes with a helper. A node marked
+    // `helper: false` (a firewall) has no containers and no helper, so it is
+    // never contacted. A missing `docker_root` does not exclude a node.
     let targets: Vec<(&str, _)> = match node {
         Some(name) => match inv.get(name) {
-            Some(entry) if entry.enabled && entry.has_docker() => vec![(name, entry)],
-            Some(_) => vec![], // disabled or docker-less — treat as empty
+            Some(entry) if entry.enabled && entry.has_helper() => vec![(name, entry)],
+            Some(_) => vec![], // disabled or helper-less — treat as empty
             None => {
                 return Err(HlError::UnknownNode {
                     node: name.to_string(),
                 });
             }
         },
-        None => inv.docker_nodes().collect(),
+        None => inv.helper_nodes().collect(),
     };
 
     let user = cfg.deploy_user.as_str();
@@ -273,7 +273,7 @@ pub async fn which(
 /// Unreachable *known* nodes produce a `NodeStatus { reachable: false, error: Some(...) }`
 /// entry rather than failing at the top level.
 ///
-/// Only nodes with a `docker_root` are asked: a docker-less node is never
+/// Only nodes with a helper are asked: a node marked `helper: false` is never
 /// contacted and has no entry (a `node` naming one yields no entries).
 pub async fn status(
     runner: &dyn SshRunner,
@@ -289,15 +289,15 @@ pub async fn status(
         // CD-7: mirror which() — unknown/disabled node is an explicit error,
         // not a silent empty result that the operator reads as "success".
         Some(name) => match inv.get(name) {
-            Some(entry) if entry.enabled && entry.has_docker() => vec![(name, entry)],
-            Some(entry) if entry.enabled => vec![], // docker-less: nothing to ask
+            Some(entry) if entry.enabled && entry.has_helper() => vec![(name, entry)],
+            Some(entry) if entry.enabled => vec![], // helper-less: nothing to ask
             _ => {
                 return Err(HlError::UnknownNode {
                     node: name.to_string(),
                 });
             }
         },
-        None => inv.docker_nodes().collect(),
+        None => inv.helper_nodes().collect(),
     };
 
     let futs: Vec<_> = targets
@@ -928,15 +928,15 @@ nodes:
     }
 
     // -----------------------------------------------------------------------
-    // docker-less and unreachable nodes
+    // helper-less and unreachable nodes
     // -----------------------------------------------------------------------
 
-    /// [`INV_YAML`] plus an enabled firewall with no `docker_root`, the shape
+    /// [`INV_YAML`] plus an enabled firewall marked `helper: false`, the shape
     /// of the real `pfsense` entry.
     fn inv_with_firewall() -> Inventory {
         let yaml = format!(
             "{INV_YAML}    firewall:\n        ssh_host: fw.host\n        ssh_user: carol\n        \
-             docker_root: null\n        zfs: false\n        enabled: true\n"
+             context: null\n        docker_root: null\n        helper: false\n        enabled: true\n"
         );
         Inventory::from_str(&yaml).expect("fixture must parse")
     }
@@ -951,10 +951,10 @@ nodes:
         )
     }
 
-    /// An enabled node without a `docker_root` is never contacted: `which`
+    /// An enabled node marked `helper: false` is never contacted: `which`
     /// answers from the docker nodes alone.
     #[tokio::test]
-    async fn which_never_contacts_a_docker_less_node() {
+    async fn which_never_contacts_a_helper_less_node() {
         let a = ps_helper(|f| {
             if is_project(f, "authelia") {
                 vec![row(
@@ -973,14 +973,14 @@ nodes:
 
         let result = which(&runner, &inv_with_firewall(), &test_cfg(), "authelia", None)
             .await
-            .expect("a docker-less node must not fail which");
+            .expect("a helper-less node must not fail which");
         assert_eq!(result.matches.len(), 1);
         assert_eq!(result.matches[0].node, "nodeA");
 
         // The fuzzy fallback (every container on every node) skips it too.
         let result = which(&runner, &inv_with_firewall(), &test_cfg(), "nothing", None)
             .await
-            .expect("the fallback must not contact the docker-less node");
+            .expect("the fallback must not contact the helper-less node");
         assert!(result.matches.is_empty());
 
         // Named explicitly, it has no containers: empty, not an error.
@@ -992,15 +992,46 @@ nodes:
             Some("firewall"),
         )
         .await
-        .expect("a named docker-less node is empty");
+        .expect("a named helper-less node is empty");
         assert!(result.matches.is_empty());
     }
 
-    /// A docker node that is down still fails `which`, as in 0.2.4, with a
-    /// docker-less node in the inventory: the skip covers only nodes without
-    /// a `docker_root`.
+    /// A docker node with no `docker_root` (and no `context`) is asked like
+    /// any other: `docker_root` only feeds the compose-path fallback, so its
+    /// containers are found, with an empty `compose_path`.
     #[tokio::test]
-    async fn which_with_a_docker_less_node_still_propagates_an_unreachable_docker_node() {
+    async fn which_finds_containers_on_a_node_without_docker_root() {
+        let inv = Inventory::from_str(
+            "nodes:\n    plain:\n        ssh_host: plain.host\n        ssh_user: dave\n        \
+             zfs: false\n        enabled: true\n",
+        )
+        .expect("fixture must parse");
+        let h = ps_helper(|f| match f {
+            PsFilter::Name(n) if n.as_str() == "orphan" => {
+                vec![row("orphan", "nginx:latest", "", "", "", &[])]
+            }
+            _ => vec![],
+        });
+        let runner = Nodes::new().up("plain.host", h);
+        let result = which(&runner, &inv, &test_cfg(), "orphan", None)
+            .await
+            .expect("which succeeds");
+        assert_eq!(result.matches.len(), 1, "{:?}", result.matches);
+        assert_eq!(result.matches[0].node, "plain");
+        assert_eq!(result.matches[0].compose_path, "");
+
+        let named = status(&runner, &inv, &test_cfg(), Some("plain"), None, true)
+            .await
+            .expect("status succeeds");
+        assert_eq!(named.nodes.len(), 1);
+        assert!(named.nodes[0].reachable);
+    }
+
+    /// A docker node that is down still fails `which`, as in 0.2.4, with a
+    /// helper-less node in the inventory: the skip covers only nodes marked
+    /// `helper: false`.
+    #[tokio::test]
+    async fn which_with_a_helper_less_node_still_propagates_an_unreachable_docker_node() {
         let a = ps_helper(|f| {
             if is_project(f, "authelia") {
                 vec![row(
@@ -1027,9 +1058,9 @@ nodes:
     }
 
     /// `status` lists the docker nodes only: a down docker node is reported
-    /// `reachable: false`, the docker-less node has no entry at all.
+    /// `reachable: false`, the helper-less node has no entry at all.
     #[tokio::test]
-    async fn status_skips_a_docker_less_node_and_reports_an_unreachable_one() {
+    async fn status_skips_a_helper_less_node_and_reports_an_unreachable_one() {
         let runner = firewall_refuses(Nodes::new().up("nodea.host", empty()).down(
             "nodeb.host",
             "connection refused",
@@ -1061,7 +1092,7 @@ nodes:
             false,
         )
         .await
-        .expect("a named docker-less node is not an error");
+        .expect("a named helper-less node is not an error");
         assert!(named.nodes.is_empty());
     }
 

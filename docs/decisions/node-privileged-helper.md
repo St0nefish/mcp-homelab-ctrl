@@ -2249,7 +2249,7 @@ The approval tiers for the new mutating tools are set per
 ### 12.4 `hlctrl privileges --check`
 
 `hlctrl privileges --check [--node <n>|--all-nodes]` calls `meta.hello` on each enabled
-node with a `docker_root` and prints:
+node with a helper and prints:
 
 - reachability;
 - `helper_version`, and the client's version beside it when they differ (informational);
@@ -2257,8 +2257,8 @@ node with a `docker_root` and prints:
 - a warning per incompatibility (§4.6): the client's protocol outside the helper's range,
   and the ops of the client's catalogue missing from `ops`, by name.
 
-A node without a `docker_root` carries no helper: it is not contacted and is reported
-`skipped: no docker_root`.
+A node marked `helper: false` in the inventory carries no helper: it is not contacted and
+is reported `skipped: helper: false`. A missing `docker_root` does not skip a node.
 
 It exits non-zero when a node is unreachable or the helper is unavailable, or when no node
 was checked. A warning, a version difference and a skipped node do not affect the exit

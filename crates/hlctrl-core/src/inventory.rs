@@ -2,7 +2,9 @@
 //!
 //! The YAML top-level key is `nodes:`, a map of name → [`NodeEntry`].
 //! Fields `context` and `docker_root` are nullable (firewall/switch nodes set
-//! them to `null`).  `enabled` defaults to `true` when absent.
+//! them to `null`).  `enabled` defaults to `true` when absent, and so does
+//! `helper`: a node without the `hlctrl-priv` helper (a firewall) sets
+//! `helper: false` and is never contacted by a docker or helper scan.
 
 use std::path::Path;
 
@@ -67,6 +69,13 @@ pub struct NodeEntry {
     /// Defaults to `true` when the field is absent.
     #[serde(default = "default_true")]
     pub enabled: bool,
+    /// Whether the node runs the `hlctrl-priv` helper, and with it docker.
+    /// Defaults to `true`; set `helper: false` on a node hlctrl reaches
+    /// through no helper (a firewall). Such a node is never contacted by a
+    /// docker, compose or helper scan. Independent of `docker_root`, which is
+    /// optional on a docker node and only feeds the compose-path fallback.
+    #[serde(default = "default_true")]
+    pub helper: bool,
 }
 
 /// The `fs_rules` key with its separators stripped — what [`normalize_key`]
@@ -155,6 +164,8 @@ struct NodeEntryDe {
     roles: Vec<String>,
     #[serde(default = "default_true")]
     enabled: bool,
+    #[serde(default = "default_true")]
+    helper: bool,
     /// Every key above that is not one of the above. Tolerated, except for
     /// `fs_rules` and a near-miss of it; see [`is_fs_rules_typo`].
     #[serde(flatten)]
@@ -193,6 +204,7 @@ impl<'de> Deserialize<'de> for NodeEntry {
             filesystem: de.filesystem,
             roles: de.roles,
             enabled: de.enabled,
+            helper: de.helper,
         })
     }
 }
@@ -207,11 +219,11 @@ struct InventoryFile {
 }
 
 impl NodeEntry {
-    /// The node runs docker, and so carries the `hlctrl-priv` helper: it has
-    /// a `docker_root`. A node without one (a firewall, a workstation) is
-    /// never contacted by a docker, compose or helper scan.
-    pub fn has_docker(&self) -> bool {
-        self.docker_root.is_some()
+    /// The node carries the `hlctrl-priv` helper (and runs docker): its
+    /// `helper` is not `false`. A node without one (a firewall) is never
+    /// contacted by a docker, compose or helper scan.
+    pub fn has_helper(&self) -> bool {
+        self.helper
     }
 }
 
@@ -261,12 +273,12 @@ impl Inventory {
             .map(|(k, v)| (k.as_str(), v))
     }
 
-    /// Iterate over the enabled nodes that run docker: those with a
-    /// `docker_root`. Only these nodes carry the `hlctrl-priv` helper, so a
-    /// multi-node docker, compose or helper scan targets exactly this set and
-    /// never contacts a docker-less node such as a firewall.
-    pub fn docker_nodes(&self) -> impl Iterator<Item = (&str, &NodeEntry)> {
-        self.enabled_nodes().filter(|(_, v)| v.has_docker())
+    /// Iterate over the enabled nodes that carry the `hlctrl-priv` helper:
+    /// those not marked `helper: false`. A multi-node docker or helper scan
+    /// targets exactly this set and never contacts a helper-less node such as
+    /// a firewall. A docker node without a `docker_root` is included.
+    pub fn helper_nodes(&self) -> impl Iterator<Item = (&str, &NodeEntry)> {
+        self.enabled_nodes().filter(|(_, v)| v.has_helper())
     }
 
     /// Iterate over node names in file order (for changelog validation, etc.).
@@ -378,19 +390,23 @@ nodes:
         assert_eq!(enabled.len(), 2);
     }
 
-    /// `docker_nodes` is the enabled nodes with a `docker_root`: an enabled
-    /// firewall with `docker_root: null` is not among them.
+    /// `helper_nodes` is the enabled nodes not marked `helper: false`: a
+    /// firewall marked so is not among them, a docker node without a
+    /// `docker_root` is, and `helper` defaults to `true`.
     #[test]
-    fn docker_nodes_excludes_nodes_without_docker_root() {
+    fn helper_nodes_excludes_only_nodes_marked_without_a_helper() {
         let inv = Inventory::from_str(
             "nodes:\n  docker:\n    ssh_host: d\n    ssh_user: u\n    docker_root: /srv/docker\n  \
-             firewall:\n    ssh_host: f\n    ssh_user: u\n    docker_root: null\n    enabled: true\n  \
+             plain:\n    ssh_host: p\n    ssh_user: u\n  \
+             firewall:\n    ssh_host: f\n    ssh_user: u\n    context: null\n    \
+             docker_root: null\n    helper: false\n    enabled: true\n  \
              off:\n    ssh_host: o\n    ssh_user: u\n    docker_root: /srv/docker\n    enabled: false\n",
         )
         .expect("parses");
-        let names: Vec<&str> = inv.docker_nodes().map(|(k, _)| k).collect();
-        assert_eq!(names, ["docker"]);
-        assert!(!inv.get("firewall").unwrap().has_docker());
+        let names: Vec<&str> = inv.helper_nodes().map(|(k, _)| k).collect();
+        assert_eq!(names, ["docker", "plain"]);
+        assert!(inv.get("plain").unwrap().has_helper(), "defaults to true");
+        assert!(!inv.get("firewall").unwrap().has_helper());
     }
 
     #[test]

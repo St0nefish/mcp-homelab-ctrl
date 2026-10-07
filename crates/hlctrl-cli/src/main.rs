@@ -267,13 +267,14 @@ enum Cmd {
     /// Check that each node's `hlctrl-priv` helper answers.
     ///
     /// Calls `meta.hello` on every enabled node (or `--node`) and prints the
-    /// helper's version, protocol range, op count and policy digest. A version
-    /// or protocol difference from this client is a warning. A node that is
-    /// down (`unreachable`) or has no helper listening (`helper_unavailable`)
-    /// fails the check: the exit status is 1 unless every node answered. A
-    /// node without a `docker_root` carries no helper: it is not contacted,
-    /// is listed as `skipped: no docker_root`, and does not affect the exit
-    /// status.
+    /// helper's version, protocol range, op count and policy digest. A
+    /// protocol out of range or an op the helper does not serve is a warning;
+    /// a different build version alone is shown, not warned about. A node that
+    /// is down (`unreachable`) or has no helper listening
+    /// (`helper_unavailable`) fails the check: the exit status is 1 unless
+    /// every checked node answered. A node marked `helper: false` in the
+    /// inventory is not contacted, is listed as `skipped: helper: false`, and
+    /// does not affect the exit status.
     Privileges {
         /// Required: the only thing `privileges` does is check.
         #[arg(long, required = true)]
@@ -626,10 +627,10 @@ async fn main() -> Result<()> {
         Cmd::Privileges { node, .. } => {
             let reports =
                 privileges::check_nodes(&runner, &inv, &cfg.deploy_user, node.as_deref()).await?;
-            // A skipped (docker-less) node neither passes nor fails the
+            // A skipped (helper-less) node neither passes nor fails the
             // check; an inventory with nothing checked must not read as a pass.
             if !reports.iter().any(|r| r.answered() || r.failed()) {
-                eprintln!("privileges --check: no enabled node with a docker_root to check");
+                eprintln!("privileges --check: no enabled node with a helper to check");
             }
             let all_answered = privileges::check_passed(&reports);
             match out {

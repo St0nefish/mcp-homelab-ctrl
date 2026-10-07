@@ -8965,7 +8965,7 @@ nodes:
     }
 
     // -----------------------------------------------------------------------
-    // Discovery tools with a docker-less and an unreachable node
+    // Discovery tools with a helper-less and an unreachable node
     // -----------------------------------------------------------------------
 
     mod discovery_node_kinds {
@@ -8973,15 +8973,16 @@ nodes:
         use hlctrl_core::test_nodes::Nodes;
         use hlctrl_priv::proto::docker_ops::{ContainerRow, DockerPs, PsFilter};
 
-        /// `charlie` and `alpha` run docker; `pfsense` is an enabled firewall
-        /// with `docker_root: null`, the shape of the real entry.
+        /// `charlie` and `alpha` run docker (`alpha` with no `docker_root`,
+        /// which does not exclude it); `pfsense` is an enabled firewall marked
+        /// `helper: false`, the shape of the real entry.
         const INVENTORY: &str = "nodes:\n  \
             charlie:\n    ssh_host: charlie-host\n    ssh_user: admin\n    \
             docker_root: /srv/docker\n    enabled: true\n  \
             alpha:\n    ssh_host: alpha-host\n    ssh_user: admin\n    \
-            docker_root: /srv/docker\n    enabled: true\n  \
+            enabled: true\n  \
             pfsense:\n    ssh_host: gate01\n    ssh_user: admin\n    \
-            docker_root: null\n    enabled: true\n";
+            context: null\n    docker_root: null\n    helper: false\n    enabled: true\n";
 
         fn authelia_helper() -> FakeHelper {
             let h = FakeHelper::new();
@@ -9039,7 +9040,7 @@ nodes:
         }
 
         /// A docker node that is down fails `homelab_which` with
-        /// `unreachable`, as 0.2.4 did: only docker-less nodes are skipped.
+        /// `unreachable`, as 0.2.4 did: only helper-less nodes are skipped.
         #[tokio::test]
         async fn homelab_which_reports_an_unreachable_docker_node() {
             let dir = tempfile::tempdir().expect("tempdir");
@@ -9054,7 +9055,7 @@ nodes:
         }
 
         /// `homelab_status` lists the docker nodes: a down one as
-        /// `reachable: false`, the docker-less one not at all.
+        /// `reachable: false`, the helper-less one not at all.
         #[tokio::test]
         async fn homelab_status_skips_docker_less_and_reports_unreachable() {
             let dir = tempfile::tempdir().expect("tempdir");

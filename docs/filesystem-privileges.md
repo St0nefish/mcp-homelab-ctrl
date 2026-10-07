@@ -255,10 +255,10 @@ document does not specify them.
 
 `hlctrl privileges --check [--node <n> | --all-nodes]` is the only form (`--check` is
 required, `--node` excludes `--all-nodes`, and with neither every enabled node is checked).
-For each enabled node with a `docker_root` it calls `meta.hello` through the pooled SSH
-session (one relay channel) as `HL_SSH_USER`. A node's check passes when the helper answers.
-An enabled node without a `docker_root` (a firewall) carries no helper: it is not contacted
-and is reported `skipped`.
+For each enabled node with a helper it calls `meta.hello` through the pooled SSH session
+(one relay channel) as `HL_SSH_USER`. A node's check passes when the helper answers. An
+enabled node marked `helper: false` in the inventory (a firewall) carries no helper: it is
+not contacted and is reported `skipped`. A missing `docker_root` does not skip a node.
 
 Table output, one line per node:
 
@@ -266,7 +266,7 @@ Table output, one line per node:
 <node> (<host>): helper <version>[ (client <version>)], protocol <min>-<max>, <n> ops, policy sha256:<hex>
   warning: <incompatibility: protocol out of range, or the ops the helper does not serve>
 <node> (<host>): <error code>: <message>
-<node> (<host>): skipped: no docker_root
+<node> (<host>): skipped: helper: false
 ```
 
 `(client <version>)` appears only when the helper was built from another version; that
@@ -275,13 +275,13 @@ difference is informational, not a warning.
 `--json` prints `{user, nodes: [...]}`: for an answering node `{node, host, status: "ok",
 helper_version, client_version, protocol: {min, max}, ops: <count>, policy_digest,
 warnings: [...]}`, where `warnings` holds only the incompatibilities; for one that did not,
-`{node, host, status: <error code>, message}`; for a docker-less node `{node, host,
-status: "skipped", reason: "no docker_root"}`.
+`{node, host, status: <error code>, message}`; for a node marked `helper: false` `{node,
+host, status: "skipped", reason: "helper: false"}`.
 
 Exit status 1 when any node fails to answer (`unreachable`, or `helper_unavailable` when the
 helper is not installed or not listening), and when no node was checked (no enabled node
-with a `docker_root`; a message on stderr says so). Naming an unknown or disabled node is an
-error before any call; naming a docker-less node reports it skipped. A warning, a version
+with a helper; a message on stderr says so). Naming an unknown or disabled node is an
+error before any call; naming a node marked `helper: false` reports it skipped. A warning, a version
 difference and a skipped node do not affect the exit status.
 
 It verifies, end to end, the SSH path, the forced command, the socket, the peer check and

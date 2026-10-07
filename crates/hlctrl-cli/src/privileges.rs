@@ -7,9 +7,10 @@
 //! the helper says about itself: its version, the protocol range it speaks, how
 //! many ops it serves and the digest of the policy it enforces.
 //!
-//! Only a node with a `docker_root` carries the helper. A docker-less node (a
-//! firewall) is not contacted: it is reported `skipped` with the reason
-//! `no docker_root`, and it neither passes nor fails the check.
+//! A node marked `helper: false` in the inventory (a firewall) carries no
+//! helper and is not contacted: it is reported `skipped` with the reason
+//! `helper: false`, and it neither passes nor fails the check. A missing
+//! `docker_root` does not skip a node.
 //!
 //! A real incompatibility between this client and a helper (the client's
 //! protocol outside the helper's range, or ops of this client's catalogue the
@@ -28,8 +29,8 @@ use hlctrl_core::ssh::SshRunner;
 use serde_json::{Value, json};
 use std::sync::Arc;
 
-/// Why a docker-less node was not asked.
-pub const SKIPPED_NO_DOCKER_ROOT: &str = "no docker_root";
+/// Why a helper-less node was not asked.
+pub const SKIPPED_NO_HELPER: &str = "helper: false";
 
 /// What one node answered.
 #[derive(Debug)]
@@ -81,7 +82,7 @@ pub fn check_passed(reports: &[NodeReport]) -> bool {
 
 /// `meta.hello` on `node`, or on every enabled node when `node` is `None`.
 ///
-/// A node without a `docker_root` is reported [`NodeCheck::Skipped`] and is
+/// A node marked `helper: false` is reported [`NodeCheck::Skipped`] and is
 /// never contacted.
 ///
 /// # Errors
@@ -108,14 +109,14 @@ pub async fn check_nodes(
         None => inv.enabled_nodes().collect(),
     };
     let probes = targets.into_iter().map(|(node, entry)| async move {
-        let result = if entry.has_docker() {
+        let result = if entry.has_helper() {
             match runner.priv_client(&entry.ssh_host, user).hello().await {
                 Ok(info) => NodeCheck::Answered(info),
                 Err(e) => NodeCheck::Failed(e),
             }
         } else {
             NodeCheck::Skipped {
-                reason: SKIPPED_NO_DOCKER_ROOT,
+                reason: SKIPPED_NO_HELPER,
             }
         };
         NodeReport {
@@ -239,7 +240,7 @@ mod tests {
         Inventory::from_str(
             "nodes:\n  charlie:\n    ssh_host: charlie-host\n    ssh_user: admin\n    \
              docker_root: /srv/docker\n    enabled: true\n  \
-             pfsense:\n    ssh_host: gate01\n    ssh_user: admin\n    docker_root: null\n    \
+             pfsense:\n    ssh_host: gate01\n    ssh_user: admin\n    context: null\n    docker_root: null\n    helper: false\n    \
              enabled: true\n",
         )
         .expect("inventory parses")
@@ -334,7 +335,7 @@ mod tests {
     }
 
     /// Answers on `charlie-host` alone; contacting any other host panics, so a
-    /// docker-less node that was asked fails the test.
+    /// helper-less node that was asked fails the test.
     struct OnlyCharlie(FakeHelper);
 
     #[async_trait::async_trait]
@@ -349,15 +350,15 @@ mod tests {
         }
 
         fn priv_client(&self, host: &str, user: &str) -> PrivClient {
-            assert_eq!(host, "charlie-host", "contacted a docker-less node");
+            assert_eq!(host, "charlie-host", "contacted a helper-less node");
             self.0.priv_client(host, user)
         }
     }
 
-    /// A node without a `docker_root` is not contacted, is reported
-    /// `skipped: no docker_root`, and does not fail the check.
+    /// A node marked `helper: false` is not contacted, is reported
+    /// `skipped: helper: false`, and does not fail the check.
     #[tokio::test]
-    async fn a_docker_less_node_is_skipped_and_does_not_fail_the_check() {
+    async fn a_helper_less_node_is_skipped_and_does_not_fail_the_check() {
         let runner = OnlyCharlie(FakeHelper::new());
         let reports = check_nodes(&runner, &inventory_with_firewall(), "admin", None)
             .await
@@ -367,7 +368,7 @@ mod tests {
         assert!(matches!(
             reports[1].result,
             NodeCheck::Skipped {
-                reason: SKIPPED_NO_DOCKER_ROOT
+                reason: SKIPPED_NO_HELPER
             }
         ));
         assert!(check_passed(&reports), "a skipped node must not fail it");
@@ -375,11 +376,11 @@ mod tests {
         let value = privileges_json("admin", &reports);
         assert_eq!(value["nodes"][1]["node"], "pfsense");
         assert_eq!(value["nodes"][1]["status"], "skipped");
-        assert_eq!(value["nodes"][1]["reason"], "no docker_root");
+        assert_eq!(value["nodes"][1]["reason"], "helper: false");
 
         let table = render_table(&reports);
         assert!(
-            table.contains("pfsense (gate01): skipped: no docker_root\n"),
+            table.contains("pfsense (gate01): skipped: helper: false\n"),
             "{table}"
         );
 

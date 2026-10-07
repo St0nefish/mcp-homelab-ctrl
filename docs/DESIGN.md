@@ -208,8 +208,14 @@ On every managed node:
   its catalogue missing from the helper's list); a different helper build version
   alone is informational. It fails only on a typed `unsupported_operation` from a
   real call. `hlctrl privileges --check` calls `meta.hello` on each enabled node
-  with a `docker_root` (a docker-less node is reported skipped, not contacted)
-  and fails the check on an unreachable node or an unavailable helper.
+  with a helper (a node marked `helper: false` in the inventory, such as the
+  firewall, is reported skipped, not contacted) and fails the check on an
+  unreachable node or an unavailable helper.
+- **Which nodes have a helper.** Every inventory node does unless it sets
+  `helper: false` (default `true`). Multi-node docker and helper scans
+  (`which`, `status`, `privileges --check`, `policy audit`) skip such a node
+  and never contact it. `docker_root` is not the signal: it is optional on a
+  docker node and only feeds the compose-path fallback.
 
 ---
 

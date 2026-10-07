@@ -560,6 +560,7 @@ mod tests {
             filesystem: Some("zfs".to_string()),
             roles: vec![],
             enabled: true,
+            helper: true,
         }
     }
 
@@ -574,6 +575,7 @@ mod tests {
             filesystem: Some("btrfs".to_string()),
             roles: vec![],
             enabled: true,
+            helper: true,
         }
     }
 
@@ -588,6 +590,7 @@ mod tests {
             filesystem: None,
             roles: vec![],
             enabled: true,
+            helper: true,
         }
     }
 

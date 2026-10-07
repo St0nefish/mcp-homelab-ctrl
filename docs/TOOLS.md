@@ -269,18 +269,18 @@ Locate a service across nodes.
   informational — the same path `homelab_file_read` and `homelab_compose`
   resolve internally from `service` (+`node`); there is no argument on either
   tool to pass a path back in directly (see Deferred / candidate tools).
-- Each enabled node with a `docker_root` is asked through its helper
-  (`docker.ps`). A node without a `docker_root` (a firewall) carries no helper
-  and is never contacted: it contributes no matches, and naming it in `node`
-  returns no matches. A node whose helper reports docker absent contributes no
+- Each enabled node with a helper is asked through it (`docker.ps`), whether
+  or not it has a `docker_root`. A node marked `helper: false` in the
+  inventory (a firewall) is never contacted: it contributes no matches, and
+  naming it in `node` returns no matches. A node whose helper reports docker absent contributes no
   matches; a node that cannot be reached fails the call `unreachable`, and one
   with no helper `helper_unavailable`.
 
 ### `homelab_status`
 
 Multi-node container listing (the helper's `docker.ps` on each enabled node
-with a `docker_root`). A node without a `docker_root` is never contacted and
-has no entry (naming it in `node` returns an empty `nodes`). A node that
+with a helper). A node marked `helper: false` in the inventory is never
+contacted and has no entry (naming it in `node` returns an empty `nodes`). A node that
 cannot be reached, or has no helper, is `reachable: false` with the error; one
 whose helper reports docker absent lists no containers.
 
