@@ -143,7 +143,8 @@
     mode: "0644"
   register: hlctrl_priv_tmpfiles
 
-- name: Create the run-time directories now
+# Not a handler: the directories must exist before the socket is started below.
+- name: Create the run-time directories now # noqa: no-handler
   ansible.builtin.command: systemd-tmpfiles --create /etc/tmpfiles.d/hlctrl-priv.conf
   when: hlctrl_priv_tmpfiles is changed
   changed_when: true
@@ -157,7 +158,8 @@
     mode: "0644"
   register: hlctrl_priv_sysctl
 
-- name: Apply fs.protected_hardlinks now
+# Not a handler: the helper refuses to serve without it, and the socket starts below.
+- name: Apply fs.protected_hardlinks now # noqa: no-handler
   ansible.builtin.command: sysctl -w fs.protected_hardlinks=1
   when: hlctrl_priv_sysctl is changed
   changed_when: true

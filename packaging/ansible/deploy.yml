@@ -1,0 +1,74 @@
+---
+# Install hlctrl-priv on the Ubuntu nodes. From the repository root:
+#   ansible-playbook -i packaging/ansible/inventory packaging/ansible/deploy.yml --ask-become-pass --check --diff
+#   ansible-playbook -i packaging/ansible/inventory packaging/ansible/deploy.yml --ask-become-pass
+# Needs the 1Password CLI (`op`) signed in on the controller.
+- name: Deploy the hlctrl-priv node helper
+  hosts: hlctrl_nodes
+  become: true
+  # run_once below relies on the linear strategy.
+  strategy: linear
+  pre_tasks:
+    # The 1Password reads happen once per run, on the controller; nothing private is
+    # stored in this repository.
+    - name: Read the registry credentials from 1Password # noqa: run-once[task]
+      ansible.builtin.set_fact:
+        hlctrl_deploy_registry_user: "{{ lookup('ansible.builtin.pipe', 'op read ' ~ (hlctrl_deploy_op_registry_user | quote)) }}"
+        hlctrl_priv_registry_token: "{{ lookup('ansible.builtin.pipe', 'op read ' ~ (hlctrl_deploy_op_registry_token | quote)) }}"
+      run_once: true
+      no_log: true
+
+    # Root's docker config.json: pull access to the Gitea container registry.
+    - name: Build root's registry auth # noqa: run-once[task]
+      ansible.builtin.set_fact:
+        hlctrl_priv_registry_auth_json: >-
+          {{ {'auths': {hlctrl_deploy_registry_host:
+                {'auth': (hlctrl_deploy_registry_user ~ ':' ~ hlctrl_priv_registry_token) | b64encode}}}
+             | to_nice_json }}
+      run_once: true
+      no_log: true
+
+    - name: Require a controller key and a published checksum # noqa: run-once[task]
+      ansible.builtin.assert:
+        that:
+          - hlctrl_priv_authorized_keys | length > 0
+          - hlctrl_priv_authorized_keys | reject('match', hlctrl_deploy_key_pattern) | list | length == 0
+          - hlctrl_priv_sha256 is match('^[0-9a-f]{64}$')
+        fail_msg: >-
+          packaging/nodes/hlctrl_key.pub must hold the controller's OpenSSH public key(s),
+          one per line, with no options; and the .sha256 of release {{ hlctrl_priv_version }}
+          must be published.
+      vars:
+        # A key type, the base64 key and an optional comment; no options (the role adds them).
+        hlctrl_deploy_key_pattern: >-
+          ^(ssh-ed25519|ecdsa-sha2-nistp(256|384|521)|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com)
+          [A-Za-z0-9+/]+=*( [^"]*)?$
+      run_once: true
+
+    # The role creates hlctrl with this uid and gid; refuse to run when another account
+    # already holds either number.
+    - name: Look up the hlctrl uid
+      ansible.builtin.command: getent passwd {{ hlctrl_priv_uid | int }}
+      register: hlctrl_deploy_uid_owner
+      changed_when: false
+      failed_when: hlctrl_deploy_uid_owner.rc not in [0, 2]
+      check_mode: false
+
+    - name: Look up the hlctrl gid
+      ansible.builtin.command: getent group {{ hlctrl_priv_uid | int }}
+      register: hlctrl_deploy_gid_owner
+      changed_when: false
+      failed_when: hlctrl_deploy_gid_owner.rc not in [0, 2]
+      check_mode: false
+
+    - name: Require the uid and gid to be free or already hlctrl's
+      ansible.builtin.assert:
+        that:
+          - hlctrl_deploy_uid_owner.rc == 2 or hlctrl_deploy_uid_owner.stdout is match('hlctrl:')
+          - hlctrl_deploy_gid_owner.rc == 2 or hlctrl_deploy_gid_owner.stdout is match('hlctrl:')
+        fail_msg: >-
+          uid/gid {{ hlctrl_priv_uid }} is taken on {{ inventory_hostname }}
+          (passwd: {{ hlctrl_deploy_uid_owner.stdout }}; group: {{ hlctrl_deploy_gid_owner.stdout }}).
+
+  roles:
+    - role: hlctrl-priv
