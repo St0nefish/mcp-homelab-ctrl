@@ -179,10 +179,10 @@
     # written with the configured one.
     - name: Write the drop-in
       ansible.builtin.copy:
-        # lookup('file') drops the final newline; it is put back.
-        content: >-
-          {{ (lookup('ansible.builtin.file', role_path ~ '/../../sshd/50-hlctrl.conf')
-              | replace('/usr/local/libexec/hlctrl-priv', hlctrl_priv_binary_path)) ~ '\n' }}
+        # lookup('file') drops the final newline; the double-quoted YAML "\n"
+        # puts a real one back.
+        content: "{{ lookup('ansible.builtin.file', role_path ~ '/../../sshd/50-hlctrl.conf')
+          | replace('/usr/local/libexec/hlctrl-priv', hlctrl_priv_binary_path) }}\n"
         dest: /etc/ssh/sshd_config.d/50-hlctrl.conf
         owner: root
         group: root
