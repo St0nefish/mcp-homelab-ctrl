@@ -45,7 +45,7 @@ the block does not apply to another user.
   roles:
     - role: hlctrl-priv
       vars:
-        hlctrl_priv_version: "0.2.4"
+        hlctrl_priv_version: "0.3.0"
         hlctrl_priv_sha256: "{{ vault_hlctrl_priv_sha256 }}"
         hlctrl_priv_uid: 990
         hlctrl_priv_authorized_keys: ["ssh-ed25519 AAAA... controller"]
