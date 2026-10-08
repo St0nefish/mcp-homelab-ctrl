@@ -2,9 +2,9 @@
 # Computes the dev-image version and tags for a commit on master.
 #
 #   version  <x.y.z>-dev.<n>: x.y.z is the latest stable release tag (v<x.y.z>) reachable
-#            from the commit with its patch number bumped, n the number of commits since
+#            from the commit with its patch number bumped, n the number of first-parent commits (one per merged PR) since
 #            that tag. With no release tag yet, x.y.z is the hlctrl-mcp crate version at the
-#            commit and n counts every commit. Semver-valid, and it sorts after the release
+#            commit and n counts every first-parent commit. Semver-valid, and it sorts after the release
 #            it follows.
 #   sha_tag  sha-<full commit sha>: the tag release.yaml resolves to find this build.
 #
@@ -23,7 +23,7 @@ if tag=$(git describe --tags --abbrev=0 --match 'v[0-9]*' --exclude '*-*' "$comm
     exit 1
   fi
   base="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}.$((BASH_REMATCH[3] + 1))"
-  count=$(git rev-list --count "${tag}..${commit}")
+  count=$(git rev-list --count --first-parent "${tag}..${commit}")
 else
   # The `version` key of the root `[workspace.package]` table: the single source of
   # truth every crate inherits via `version.workspace = true`.
@@ -35,7 +35,7 @@ else
     echo "::error::no release tag, and the [workspace.package] version '${base}' is not <major>.<minor>.<patch>"
     exit 1
   fi
-  count=$(git rev-list --count "$commit")
+  count=$(git rev-list --count --first-parent "$commit")
 fi
 
 {

@@ -676,7 +676,7 @@ jobs:
             range="${COMMIT}"
             header="Changes:"
           fi
-          notes=$(git log --format='- %s' "${range}")
+          notes=$(git log --first-parent --format='- %s' "${range}")
           body=$(printf '%s\n\n%s\n' "${header}" "${notes:-"- (no commits)"}")
           printf '%s\n' "${body}"
 

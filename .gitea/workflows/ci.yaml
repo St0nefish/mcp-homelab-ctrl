@@ -13,7 +13,7 @@ name: CI
 #   the aggregate); branch protection references only
 #   `CI / ci-pass (pull_request)`.
 #
-#   On green, the auto-merge job squash-merges the PR via the Gitea API.
+#   On green, the auto-merge job merge-commits the PR via the Gitea API.
 #   `block_on_outdated_branch` is off, so PR branches are NOT rebased just
 #   because master moved — do not add an auto-rebase bot back.
 
@@ -264,13 +264,14 @@ jobs:
           PR_NUM: ${{ github.event.pull_request.number }}
           PR_TITLE: ${{ github.event.pull_request.title }}
         run: |
-          # Do=squash + no force_merge: block_on_outdated_branch is off, so
+          # Do=merge + no force_merge: block_on_outdated_branch is off, so
           # the "head behind base" check that force_merge used to bypass no
           # longer applies. jq builds the body so titles with
           # quotes/backslashes can't produce invalid JSON (-> 422).
+          # MergeTitleField kept: release notes read first-parent subjects (release.yaml `notes`).
           BODY=$(jq -nc \
             --arg title "${PR_TITLE} (#${PR_NUM})" \
-            '{Do: "squash", MergeTitleField: $title, delete_branch_after_merge: true}')
+            '{Do: "merge", MergeTitleField: $title, delete_branch_after_merge: true}')
           MERGE_URL="${{ github.server_url }}/api/v1/repos/${{ github.repository }}/pulls/${PR_NUM}/merge"
 
           # Gitea returns 405 when it hasn't finished computing the PR's

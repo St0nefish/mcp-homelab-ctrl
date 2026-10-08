@@ -322,12 +322,13 @@ Gitea Actions CI (`.gitea/workflows/ci.yaml`) gates each PR with a single
 - If the changed files cannot be determined, every gated step runs.
 
 `ci-pass` is the single required status check,
-`CI / ci-pass (pull_request)`; on green, the `auto-merge` job squash-merges
+`CI / ci-pass (pull_request)`; on green, the `auto-merge` job merge-commits
 the PR via the Gitea API. `auto-merge` also carries an author gate
 (`github.event.pull_request.user.login == 'stonefish'`): only the repo
 owner's PRs auto-merge, everyone else's requires manual review and merge.
 
-Merges are **squash** merges, titled `<PR title> (#<number>)`, and the source
+Merges are **merge commits** titled `<PR title> (#<number>)` (rebase merge stays
+forbidden; read history with `git log --first-parent`), and the source
 branch is deleted automatically.
 
 PR branches do **not** need to be up to date with `master`

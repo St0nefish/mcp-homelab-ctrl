@@ -16,7 +16,7 @@ name: Dev images
 #   :sha-<full commit sha>    immutable, after the smoke test; what release.yaml resolves
 #   :<x.y.z>-dev.<n>          immutable, after the smoke test; x.y.z = latest stable
 #                             release's patch + 1 (the hlctrl-mcp crate version before the
-#                             first release), n = commits since it (.gitea/scripts/dev-version.sh)
+#                             first release), n = first-parent commits since it (.gitea/scripts/dev-version.sh)
 #   :dev                      moves to the newest master commit whose build passed
 #   :buildcache               registry layer cache, not an image
 # build-, sha- and -dev. name the same digest.
@@ -139,7 +139,7 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
         with:
-          # dev-version.sh counts commits since the latest release tag.
+          # dev-version.sh counts first-parent commits since the latest release tag.
           fetch-depth: 0
           fetch-tags: true
 
