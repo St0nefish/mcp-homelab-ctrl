@@ -1133,3 +1133,484 @@ fn lexical_normalization() {
     assert_eq!(l(""), None);
     assert_eq!(l("/abs//x/").as_deref(), Some("/abs/x"));
 }
+
+// ---------------------------------------------------------------------------
+// Classes and vetted socket proxies
+// ---------------------------------------------------------------------------
+
+/// A node with every class enabled, one write-tier proxy opted in by
+/// service, and a socket profile granted to two services.
+fn class_bind() -> Bind {
+    let toml = r#"
+version = 1
+peer_uid = 991
+
+[roots.docker]
+path = "/fast/docker"
+projects = true
+
+[bind]
+classes = ["gpu", "host-metrics", "host-logs"]
+write_proxies = ["web/rw-proxy"]
+
+[bind.profiles.docker-socket]
+sources = ["/var/run/docker.sock"]
+
+[bind.grants]
+"web/agent" = ["docker-socket"]
+"web/granted-proxy" = ["docker-socket"]
+"#;
+    parse_policy(toml).expect("fixture policy").bind().clone()
+}
+
+/// `docker_state`: read-only image and container state, for the one
+/// service it is granted to; everything else under `docker/system` stays
+/// behind the floor, and every other rule still applies.
+#[test]
+fn docker_state_sets_only_the_docker_system_floor_aside() {
+    let toml = r#"
+version = 1
+peer_uid = 991
+
+[roots.docker]
+path = "/fast/docker"
+projects = true
+
+[bind]
+global_profiles = ["anything"]
+
+[bind.profiles.anything]
+sources = ["/fast/docker/system/**"]
+
+[bind.profiles.docker-state]
+sources = ["/fast/docker/system/image/**", "/fast/docker/system/containers/**"]
+read_only = true
+docker_state = true
+
+[bind.grants]
+"web/cadvisor" = ["docker-state"]
+"#;
+    let b = parse_policy(toml).expect("policy").bind().clone();
+    let mut fs = fs();
+    fs.untrusted.insert("/fast/docker/system/image/link");
+    fs.trusted.insert(
+        "/fast/docker/system/image/moved",
+        "/fast/docker/system/volumes",
+    );
+    let verdict = |service: &str, kind: HostPathKind, path: &str, ro: bool| {
+        let hp = HostPath::new(Some(service), kind, path, ro);
+        web_scope_check(&b, &[hp], &BTreeMap::new(), &fs).remove(0)
+    };
+    let image = "/fast/docker/system/image/zfs/layerdb";
+    let containers = "/fast/docker/system/containers/abc";
+    for (service, kind, path, ro, want) in [
+        (
+            "cadvisor",
+            K::VolumeBind,
+            image,
+            true,
+            "ok:profile:docker-state",
+        ),
+        (
+            "cadvisor",
+            K::VolumeBind,
+            containers,
+            true,
+            "ok:profile:docker-state",
+        ),
+        (
+            "cadvisor",
+            K::VolumeDriverOpts,
+            containers,
+            true,
+            "ok:profile:docker-state",
+        ),
+        // Read-write, a device, or another service: the floor.
+        (
+            "cadvisor",
+            K::VolumeBind,
+            image,
+            false,
+            "floor:docker_system",
+        ),
+        ("cadvisor", K::Device, image, false, "floor:docker_system"),
+        ("app", K::VolumeBind, image, true, "floor:docker_system"),
+        // Not image or container state: the floor, even for a global profile.
+        (
+            "cadvisor",
+            K::VolumeBind,
+            "/fast/docker/system/volumes/x",
+            true,
+            "floor:docker_system",
+        ),
+        (
+            "cadvisor",
+            K::VolumeBind,
+            "/fast/docker/system/overlay2",
+            true,
+            "floor:docker_system",
+        ),
+        (
+            "cadvisor",
+            K::VolumeBind,
+            "/fast/docker/system",
+            true,
+            "floor:docker_system",
+        ),
+        // Symlinks and other floors still win.
+        (
+            "cadvisor",
+            K::VolumeBind,
+            "/fast/docker/system/image/link/x",
+            true,
+            "symlink",
+        ),
+        (
+            "cadvisor",
+            K::VolumeBind,
+            "/fast/docker/system/image/moved/x",
+            true,
+            "floor:docker_system",
+        ),
+        (
+            "cadvisor",
+            K::VolumeBind,
+            "/fast/docker/system/image/.zfs/snapshot/s",
+            true,
+            "floor:snapshot_dir",
+        ),
+    ] {
+        assert_eq!(
+            verdict(service, kind, path, ro),
+            want,
+            "{service} {kind} {path} ro={ro}"
+        );
+    }
+}
+
+/// The packaged example policy names every class and validates.
+#[test]
+fn the_example_policy_enables_every_class() {
+    let p = parse_policy(include_str!("../../../../../packaging/policy.example.toml"))
+        .expect("packaging/policy.example.toml");
+    assert_eq!(p.bind().classes, BindClass::ALL);
+    assert_eq!(p.bind().write_proxies.len(), 1);
+}
+
+fn web_scope_check(
+    bind: &Bind,
+    paths: &[HostPath],
+    facts: &BTreeMap<String, ServiceFacts>,
+    fs: &FakeFs,
+) -> Vec<String> {
+    let project = ProjectName::parse("web").unwrap();
+    let dir = NormPath::parse("/fast/docker/web").unwrap();
+    let files = [NormPath::parse("/fast/docker/web/compose.yml").unwrap()];
+    let roots = [NormPath::parse("/fast/docker").unwrap()];
+    let scope = Scope {
+        project: &project,
+        dir: &dir,
+        project_files: &files,
+        projects_roots: &roots,
+    };
+    check_with(&scope, bind, paths, facts, fs)
+        .into_iter()
+        .map(|r| {
+            if r.allowed {
+                format!("ok:{}", r.rule)
+            } else {
+                r.rule
+            }
+        })
+        .collect()
+}
+
+fn one(bind: &Bind, kind: HostPathKind, path: &str, read_only: bool, fs: &FakeFs) -> String {
+    let hp = HostPath::new(Some("app"), kind, path, read_only);
+    web_scope_check(bind, &[hp], &BTreeMap::new(), fs).remove(0)
+}
+
+#[test]
+fn classes_admit_their_paths_and_nothing_else() {
+    let fs = fs();
+    let b = class_bind();
+    for (kind, path, ro, want) in [
+        // gpu: devices only, read-write.
+        (K::Device, "/dev/dri", false, "ok:class:gpu"),
+        (K::Device, "/dev/dri/renderD128", false, "ok:class:gpu"),
+        (K::Device, "/dev/kfd", false, "ok:class:gpu"),
+        (K::Device, "/dev/nvidia0", false, "ok:class:gpu"),
+        (K::Device, "/dev/nvidiactl", false, "ok:class:gpu"),
+        (
+            K::Device,
+            "/dev/nvidia-caps/nvidia-cap1",
+            false,
+            "ok:class:gpu",
+        ),
+        (K::VolumeBind, "/dev/dri", false, "not_allowed"),
+        // Raw disks are in no class.
+        (K::Device, "/dev/sda", false, "not_allowed"),
+        (K::Device, "/dev/nvme0n1", false, "not_allowed"),
+        (K::Device, "/dev/disk/by-id/ata-x", false, "not_allowed"),
+        (K::Device, "/dev/nvidia", false, "not_allowed"),
+        // host-metrics: exact paths, read-only, not as devices.
+        (K::VolumeBind, "/proc", true, "ok:class:host-metrics"),
+        (K::VolumeBind, "/sys", true, "ok:class:host-metrics"),
+        (
+            K::VolumeBind,
+            "/sys/fs/cgroup",
+            true,
+            "ok:class:host-metrics",
+        ),
+        (K::VolumeBind, "/run/udev", true, "ok:class:host-metrics"),
+        (
+            K::VolumeBind,
+            "/etc/os-release",
+            true,
+            "ok:class:host-metrics",
+        ),
+        (
+            K::VolumeBind,
+            "/var/lib/node_exporter/textfile",
+            true,
+            "ok:class:host-metrics",
+        ),
+        (
+            K::VolumeBind,
+            "/proc",
+            false,
+            "read_only_required:host-metrics",
+        ),
+        (K::VolumeBind, "/proc/1", true, "not_allowed"),
+        (K::VolumeBind, "/etc", true, "not_allowed"),
+        (K::VolumeBind, "/etc/shadow", true, "not_allowed"),
+        (
+            K::VolumeBind,
+            "/etc/machine-id",
+            true,
+            "ok:class:host-metrics",
+        ),
+        (
+            K::VolumeBind,
+            "/etc/machine-id",
+            false,
+            "read_only_required:host-metrics",
+        ),
+        (K::Device, "/proc", false, "not_allowed"),
+        (K::EnvFile, "/etc/os-release", true, "not_allowed"),
+        // host-logs.
+        (
+            K::VolumeBind,
+            "/var/log/journal",
+            true,
+            "ok:class:host-logs",
+        ),
+        (
+            K::VolumeBind,
+            "/var/log/journal",
+            false,
+            "read_only_required:host-logs",
+        ),
+        (K::VolumeBind, "/var/log", true, "not_allowed"),
+        // The docker socket is no class's.
+        (K::VolumeBind, "/var/run/docker.sock", true, "not_allowed"),
+    ] {
+        assert_eq!(one(&b, kind, path, ro, &fs), want, "{kind} {path} ro={ro}");
+    }
+    // Not enabled, not admitted.
+    assert_eq!(
+        one(&Bind::default(), K::VolumeBind, "/proc", true, &fs),
+        "not_allowed"
+    );
+}
+
+/// A class is an allowance at rule 7: symlink and floor refusals win.
+#[test]
+fn floors_and_symlinks_win_over_classes() {
+    let mut fs = fs();
+    fs.untrusted.insert("/run/udev");
+    fs.trusted
+        .insert("/var/lib/node_exporter", "/fast/docker/system");
+    fs.trusted
+        .insert("/var/log/journal", "/fast/docker/db/secrets");
+    fs.trusted
+        .insert("/dev/dri", "/fast/docker/web/.zfs/snapshot");
+    let b = class_bind();
+    assert_eq!(one(&b, K::VolumeBind, "/run/udev", true, &fs), "symlink");
+    assert_eq!(
+        one(
+            &b,
+            K::VolumeBind,
+            "/var/lib/node_exporter/textfile",
+            true,
+            &fs
+        ),
+        "floor:docker_system"
+    );
+    assert_eq!(
+        one(&b, K::VolumeBind, "/var/log/journal", true, &fs),
+        "floor:secret_dir"
+    );
+    assert_eq!(
+        one(&b, K::Device, "/dev/dri/renderD128", false, &fs),
+        "floor:snapshot_dir"
+    );
+}
+
+fn tecnativa(env: &[(&str, &str)]) -> ServiceFacts {
+    ServiceFacts {
+        image: Some("tecnativa/docker-socket-proxy:0.3".into()),
+        environment: env
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), Some((*v).to_string())))
+            .collect(),
+        ..ServiceFacts::default()
+    }
+}
+
+/// `service` mounting the socket (and `extra` paths), with `facts`: the
+/// socket's verdict.
+fn proxy_verdict(
+    b: &Bind,
+    service: &str,
+    facts: ServiceFacts,
+    socket: &str,
+    extra: &[(HostPathKind, &str)],
+) -> String {
+    let fs = fs();
+    let mut paths = vec![HostPath::new(Some(service), K::VolumeBind, socket, true)];
+    for (kind, p) in extra {
+        paths.push(HostPath::new(Some(service), *kind, p, true));
+    }
+    let facts = BTreeMap::from([(service.to_string(), facts)]);
+    web_scope_check(b, &paths, &facts, &fs).remove(0)
+}
+
+#[test]
+fn a_vetted_proxy_mounts_the_socket_by_tier() {
+    let b = class_bind();
+    let sock = "/var/run/docker.sock";
+    // Read tier: no policy line.
+    assert_eq!(
+        proxy_verdict(&b, "proxy", tecnativa(&[("CONTAINERS", "1")]), sock, &[]),
+        "ok:socket_proxy:read"
+    );
+    assert_eq!(
+        proxy_verdict(&b, "proxy", tecnativa(&[]), "/run/docker.sock", &[]),
+        "ok:socket_proxy:read",
+        "the socket's real path"
+    );
+    // An env_file is not a mount.
+    assert_eq!(
+        proxy_verdict(
+            &b,
+            "proxy",
+            tecnativa(&[("POST", "0")]),
+            sock,
+            &[(K::EnvFile, "/fast/docker/web/app.env")]
+        ),
+        "ok:socket_proxy:read"
+    );
+    // Write tier: needs the opt-in.
+    let post = || tecnativa(&[("POST", "1")]);
+    assert_eq!(
+        proxy_verdict(&b, "proxy", post(), sock, &[]),
+        "socket_proxy_write_not_allowed"
+    );
+    assert_eq!(
+        proxy_verdict(&b, "rw-proxy", post(), sock, &[]),
+        "ok:socket_proxy:write"
+    );
+    let mut by_project = class_bind();
+    by_project.write_proxies = vec![GrantKey::parse("web").unwrap()];
+    assert_eq!(
+        proxy_verdict(&by_project, "proxy", post(), sock, &[]),
+        "ok:socket_proxy:write"
+    );
+    // A profile grant still admits a write-tier proxy it names.
+    assert_eq!(
+        proxy_verdict(&b, "granted-proxy", post(), sock, &[]),
+        "ok:profile:docker-socket"
+    );
+    // Wollomatic, from its flags.
+    let wollo = |args: &[&str]| ServiceFacts {
+        image: Some("ghcr.io/wollomatic/socket-proxy:1".into()),
+        command: Some(args.iter().map(|s| s.to_string()).collect()),
+        ..ServiceFacts::default()
+    };
+    assert_eq!(
+        proxy_verdict(&b, "proxy", wollo(&["-allowGET=.*"]), sock, &[]),
+        "ok:socket_proxy:read"
+    );
+    assert_eq!(
+        proxy_verdict(&b, "proxy", wollo(&["-allowPOST=.*"]), sock, &[]),
+        "socket_proxy_write_not_allowed"
+    );
+}
+
+#[test]
+fn each_disqualifier_leaves_the_socket_to_the_profiles() {
+    let b = class_bind();
+    let sock = "/var/run/docker.sock";
+    let base = || tecnativa(&[]);
+    type Extra = Vec<(HostPathKind, &'static str)>;
+    type Disqualify = fn(&mut ServiceFacts);
+    let mut cases: Vec<(&str, ServiceFacts, Extra)> = vec![
+        ("extra bind", base(), vec![(K::VolumeBind, "/fast/media")]),
+        (
+            "project-local bind",
+            base(),
+            vec![(K::VolumeBind, "/fast/docker/web/data")],
+        ),
+        ("a device", base(), vec![(K::Device, "/dev/dri")]),
+        (
+            "a build context",
+            base(),
+            vec![(K::BuildContext, "/fast/docker/web/src")],
+        ),
+        (
+            "a secret file",
+            base(),
+            vec![(K::SecretFile, "/fast/docker/web/secrets/db")],
+        ),
+    ];
+    let disqualifiers: [(&str, Disqualify); 9] = [
+        ("privileged", |f| f.privileged = true),
+        ("cap_add", |f| f.cap_add = true),
+        ("devices", |f| f.devices = true),
+        ("host namespace", |f| f.host_namespace = true),
+        ("unconfined", |f| f.unconfined = true),
+        ("volumes_from", |f| f.volumes_from = true),
+        ("built here", |f| f.build = true),
+        ("wrong image", |f| f.image = Some("alpine:3.21".into())),
+        ("lookalike registry", |f| {
+            f.image = Some("evil.example/tecnativa/docker-socket-proxy".into());
+        }),
+    ];
+    for (name, set) in disqualifiers {
+        let mut f = base();
+        set(&mut f);
+        cases.push((name, f, Vec::new()));
+    }
+    for (name, facts, extra) in cases {
+        // Not a proxy: judged like any service, and nothing grants it.
+        assert_eq!(
+            proxy_verdict(&b, "proxy", facts.clone(), sock, &extra),
+            "not_allowed",
+            "{name}"
+        );
+        // A service granted the socket profile keeps it.
+        assert_eq!(
+            proxy_verdict(&b, "agent", facts, sock, &extra),
+            "ok:profile:docker-socket",
+            "{name}"
+        );
+    }
+    let fs = fs();
+    // A proxy image whose only mount is not the socket is no proxy.
+    let paths = [HostPath::new(Some("proxy"), K::VolumeBind, "/etc", true)];
+    let facts = BTreeMap::from([("proxy".to_string(), base())]);
+    assert_eq!(web_scope_check(&b, &paths, &facts, &fs), ["not_allowed"]);
+    // Without facts (the pre-check), no service is a proxy.
+    assert_eq!(one(&b, K::VolumeBind, sock, true, &fs), "not_allowed");
+}

@@ -16,7 +16,15 @@
 //!    untrusted symlink is `symlink`. Both the lexical and the real path are
 //!    judged below.
 //! 2. **Floor (`floor:<id>`).** Every kind: `snapshot_dir`, `docker_system`,
-//!    `run_secrets` refuse.
+//!    `run_secrets` refuse. The one exception is **docker state**: a
+//!    read-only, non-device mount whose lexical and real paths both lie in
+//!    docker's image or container state
+//!    ([`crate::policy::is_docker_state_path`]: every `docker/system` pair is
+//!    followed by `image` or `containers`), covered by a `docker_state`
+//!    profile granted to this `project/service`, is not refused by
+//!    `docker_system`. Every other floor and rule still applies; the verdict
+//!    is that profile's (rule 7). This is the only way a `docker/system` path
+//!    is ever mountable.
 //! 3. **The project directory (`floor:project_dir`, `floor:project_file`).**
 //!    A mount kind (`volume_bind`, `volume_driver_opts`, `volume_existing`,
 //!    `device`) may not be the project directory or an ancestor of it, nor
@@ -57,13 +65,37 @@
 //!    regular files reached with no symlink (`symlink`, `not_regular_file`);
 //!    `env_file`, `include_env_file`, `label_file`, `include` and `extends`
 //!    must be reached with no symlink.
-//! 7. **Allow.** `project_local` (strictly beneath the project directory; a
-//!    non-mount kind may also be the directory itself), `bind_allow` (not a
-//!    device), or a matching profile entry (`profile:<name>`; a `read_only`
-//!    profile needs a read-only mount, else `read_only_required:<name>`). An
-//!    entry covers a path as written, by the path's real path, or by the
-//!    entry's own real path (`/var/run/docker.sock` covers
-//!    `/run/docker.sock`). Otherwise `not_allowed`.
+//! 7. **Allow.** The first of these that admits the path, in order:
+//!    - `project_local`: strictly beneath the project directory (a non-mount
+//!      kind may also be the directory itself);
+//!    - `bind_allow`: beneath a `bind.allow` entry (not a device);
+//!    - `socket_proxy:<tier>`: the docker socket (`/var/run/docker.sock`,
+//!      `/run/docker.sock`), mounted (not as a device) by a **vetted socket
+//!      proxy** of tier `read`, or of tier `write` when `bind.write_proxies`
+//!      names the `project/service` or its project;
+//!    - `class:<name>`: a path of a class the node enables
+//!      ([`crate::policy::classes`]); `gpu` admits devices only, the others
+//!      admit non-device mounts only and need them read-only, else
+//!      `read_only_required:<name>`;
+//!    - `profile:<name>`: a matching entry of a profile that applies (a
+//!      `read_only` profile needs a read-only mount, else
+//!      `read_only_required:<name>`).
+//!
+//!    An entry (profile, class path, socket) covers a path as written, by the
+//!    path's real path, or by the entry's own real path
+//!    (`/var/run/docker.sock` covers `/run/docker.sock`). Otherwise the
+//!    refusal is `socket_proxy_write_not_allowed` (a write-tier proxy's
+//!    socket, not opted in and not admitted by a profile), else the first
+//!    `read_only_required:<name>`, else `not_allowed`.
+//!
+//! **Vetted socket proxy.** A service of the rendered config whose image is
+//! a recognized proxy and which nothing widens ([`super::proxy::candidate`]),
+//! and whose host paths are the docker socket, mounted at least once, and
+//! nothing else (an `env_file` or `label_file` aside). Its tier is read from
+//! its environment and command ([`super::proxy::tier`]); undetermined is
+//! `write`. Any other service mounting the socket is judged by the rest of
+//! rule 7 like any path. The proxy and class allowances are rule 7: every
+//! refusal of rules 0–6 (symlinks, floors) still wins over them.
 //!
 //! **Whole-pool exception.** A read-only mount (not a device) covered by a
 //! `contains_secrets` profile granted to this `project/service` skips two
@@ -73,16 +105,23 @@
 //! and the verdict is `profile:<name>`. The policy load guarantees such a
 //! profile is `read_only`, never global, and never granted to a bare project.
 
-use crate::floor::{FloorEffect, SECRETS_DIR, floor_for};
+use crate::floor::{FloorRule, SECRETS_DIR, refusing_rules};
 use crate::ops::project::COMPOSE_FILENAMES;
 use crate::path::NormPath;
+use crate::policy::classes::BindClass;
 use crate::policy::schema::GrantKey;
-use crate::policy::{Bind, HostPathEntry, is_at_or_beneath};
+use crate::policy::{Bind, HostPathEntry, Profile, is_at_or_beneath, is_docker_state_path};
 use crate::proto::docker_ops::{BindViolation, HostPathKind, HostPathReport};
 use crate::proto::types::{Kind, ProfileName, ProjectName, ServiceName};
 
-use super::extract::HostPath;
+use std::collections::BTreeMap;
+
+use super::extract::{HostPath, ServiceFacts};
 use super::hostfs::{Canonical, HostFs, HostFsError, Scan};
+use super::proxy::{self, Tier};
+
+/// The docker socket, as a vetted proxy may mount it.
+const DOCKER_SOCKETS: &[&str] = &["/var/run/docker.sock", "/run/docker.sock"];
 
 /// The project a check runs for.
 #[derive(Debug, Clone)]
@@ -211,16 +250,97 @@ fn entry_matches(e: &HostPathEntry, lex: &NormPath, real: &NormPath, fs: &dyn Ho
     }
 }
 
-/// The `contains_secrets` profile that admits this read-only mount, granted
-/// to the scope's `project/service` (never global, never a bare project:
-/// the policy load refuses those, and this looks at service grants only).
-fn secrets_profile<'b>(
+/// Whether a class covers a path: as written, by the path's real path, or by
+/// one of the class's fixed paths' own real path.
+fn class_matches(class: BindClass, lex: &NormPath, real: &NormPath, fs: &dyn HostFs) -> bool {
+    if class.matches(lex) || class.matches(real) {
+        return true;
+    }
+    class.fixed_paths().into_iter().any(|(p, subtree)| {
+        let Ok(path) = NormPath::parse(p) else {
+            return false;
+        };
+        let Ok(c) = fs.canonicalize(&path) else {
+            return false;
+        };
+        if subtree {
+            is_at_or_beneath(real, &c.real)
+        } else {
+            &c.real == real
+        }
+    })
+}
+
+/// Whether a path (as written `lex`, real `real`) is the docker socket.
+fn is_docker_socket(lex: &NormPath, real: &NormPath, fs: &dyn HostFs) -> bool {
+    DOCKER_SOCKETS
+        .iter()
+        .any(|s| HostPathEntry::parse(s).is_ok_and(|e| entry_matches(&e, lex, real, fs)))
+}
+
+/// A path's lexical and real form, or `None` when it cannot be resolved
+/// (the judge refuses it then).
+fn resolve(scope: &Scope<'_>, hp: &HostPath, fs: &dyn HostFs) -> Option<(NormPath, NormPath)> {
+    if hp.raw && hp.path.contains('$') {
+        return None;
+    }
+    let base = match &hp.base {
+        Some(b) => lexical(b, scope.dir)?,
+        None => scope.dir.clone(),
+    };
+    let lex = lexical(&hp.path, &base)?;
+    let real = fs.canonicalize(&lex).ok()?.real;
+    Some((lex, real))
+}
+
+/// The vetted socket proxies among `facts` (§10.3), with their tiers: the
+/// service qualifies ([`proxy::candidate`]), and its host paths are the
+/// docker socket, mounted at least once, and nothing else but `env_file`
+/// and `label_file`.
+fn vetted_proxies<'f>(
+    scope: &Scope<'_>,
+    paths: &[HostPath],
+    facts: &'f BTreeMap<String, ServiceFacts>,
+    fs: &dyn HostFs,
+) -> BTreeMap<&'f str, Tier> {
+    use HostPathKind as K;
+    let mut out = BTreeMap::new();
+    for (svc, f) in facts {
+        let Some(kind) = proxy::candidate(f) else {
+            continue;
+        };
+        let mut sockets = 0usize;
+        let only_the_socket = paths
+            .iter()
+            .filter(|hp| hp.service.as_deref() == Some(svc.as_str()))
+            .all(|hp| match hp.kind {
+                K::EnvFile | K::LabelFile => true,
+                K::VolumeBind | K::VolumeDriverOpts | K::VolumeExisting => {
+                    let socket = resolve(scope, hp, fs)
+                        .is_some_and(|(lex, real)| is_docker_socket(&lex, &real, fs));
+                    sockets += usize::from(socket);
+                    socket
+                }
+                _ => false,
+            });
+        if only_the_socket && sockets > 0 {
+            out.insert(svc.as_str(), proxy::tier(kind, f));
+        }
+    }
+    out
+}
+
+/// The profile of the kind `which` picks (`contains_secrets`,
+/// `docker_state`) that admits this read-only, non-device mount, granted to
+/// the scope's `project/service` (never global, never a bare project: the
+/// policy load refuses those, and this looks at service grants only).
+fn service_profile<'b>(
     scope: &Scope<'_>,
     bind: &'b Bind,
     hp: &HostPath,
-    lex: &NormPath,
-    real: &NormPath,
+    (lex, real): (&NormPath, &NormPath),
     fs: &dyn HostFs,
+    which: fn(&Profile) -> bool,
 ) -> Option<&'b ProfileName> {
     if !(hp.kind.is_mount() && hp.kind != HostPathKind::Device && hp.read_only) {
         return None;
@@ -237,15 +357,20 @@ fn secrets_profile<'b>(
         .flat_map(|(_, names)| names)
         .find(|n| {
             bind.profiles.get(*n).is_some_and(|p| {
-                p.contains_secrets
-                    && p.read_only
-                    && p.sources.iter().any(|e| entry_matches(e, lex, real, fs))
+                which(p) && p.read_only && p.sources.iter().any(|e| entry_matches(e, lex, real, fs))
             })
         })
 }
 
-/// One path's verdict: `Ok(allow rule)` or `Err(refusal rule)`.
-fn judge(scope: &Scope<'_>, bind: &Bind, hp: &HostPath, fs: &dyn HostFs) -> Result<String, String> {
+/// One path's verdict: `Ok(allow rule)` or `Err(refusal rule)`. `proxy` is
+/// the tier of the path's service when it is a vetted socket proxy.
+fn judge(
+    scope: &Scope<'_>,
+    bind: &Bind,
+    hp: &HostPath,
+    proxy: Option<Tier>,
+    fs: &dyn HostFs,
+) -> Result<String, String> {
     use HostPathKind as K;
     let kind = hp.kind;
 
@@ -271,10 +396,18 @@ fn judge(scope: &Scope<'_>, bind: &Bind, hp: &HostPath, fs: &dyn HostFs) -> Resu
     let real = &canon.real;
     let both = [&lex, real];
 
-    // 2. Refuse-everything floor rules.
+    // 2. Refuse-everything floor rules. A read-only mount of docker's image
+    // or container state, admitted by a `docker_state` profile granted to
+    // this `project/service`, sets `docker_system` aside, and only it.
+    let state = if both.iter().all(|p| is_docker_state_path(p)) {
+        service_profile(scope, bind, hp, (&lex, real), fs, |p| p.docker_state)
+    } else {
+        None
+    };
     for p in both {
-        if let Some(rule) = floor_for(p, None)
-            && rule.effect() == FloorEffect::Refuse
+        if let Some(rule) = refusing_rules(p)
+            .into_iter()
+            .find(|r| !(state.is_some() && *r == FloorRule::DockerSystem))
         {
             return Err(format!("floor:{}", rule.id()));
         }
@@ -282,7 +415,7 @@ fn judge(scope: &Scope<'_>, bind: &Bind, hp: &HostPath, fs: &dyn HostFs) -> Resu
 
     // A read-only mount admitted by a `contains_secrets` profile may hold
     // `secrets/` directories and the project directory (rules 3 and 4).
-    let whole = secrets_profile(scope, bind, hp, &lex, real, fs);
+    let whole = service_profile(scope, bind, hp, (&lex, real), fs, |p| p.contains_secrets);
 
     // 3. The project directory and its own files.
     if kind.is_mount() {
@@ -363,8 +496,9 @@ fn judge(scope: &Scope<'_>, bind: &Bind, hp: &HostPath, fs: &dyn HostFs) -> Resu
         _ => {}
     }
 
-    // 7. Allow.
-    if let Some(name) = whole {
+    // 7. Allow. A path past the floor on a `docker_state` profile is that
+    // profile's.
+    if let Some(name) = whole.or(state) {
         return Ok(format!("profile:{name}"));
     }
     if local {
@@ -373,7 +507,39 @@ fn judge(scope: &Scope<'_>, bind: &Bind, hp: &HostPath, fs: &dyn HostFs) -> Resu
     if kind != K::Device && bind.allow.iter().any(|a| is_at_or_beneath(real, a)) {
         return Ok("bind_allow".into());
     }
-    let mut ro_needed: Option<&ProfileName> = None;
+    let mut proxy_refused = false;
+    if let Some(tier) = proxy
+        && kind.is_mount()
+        && kind != K::Device
+        && is_docker_socket(&lex, real, fs)
+    {
+        let opted_in = hp
+            .service
+            .as_deref()
+            .and_then(|s| ServiceName::parse(s).ok())
+            .is_some_and(|s| bind.write_proxy_allowed(scope.project, &s));
+        match tier {
+            Tier::Read => return Ok("socket_proxy:read".into()),
+            Tier::Write if opted_in => return Ok("socket_proxy:write".into()),
+            Tier::Write => proxy_refused = true,
+        }
+    }
+    let mut ro_needed: Option<String> = None;
+    for class in &bind.classes {
+        let applies = if class.is_device() {
+            kind == K::Device
+        } else {
+            kind.is_mount() && kind != K::Device
+        };
+        if !applies || !class_matches(*class, &lex, real, fs) {
+            continue;
+        }
+        if class.read_only() && !hp.read_only {
+            ro_needed.get_or_insert_with(|| class.to_string());
+            continue;
+        }
+        return Ok(format!("class:{class}"));
+    }
     for name in applicable_profiles(bind, scope.project, hp.service.as_deref()) {
         let Some(profile) = bind.profiles.get(name) else {
             continue;
@@ -387,10 +553,13 @@ fn judge(scope: &Scope<'_>, bind: &Bind, hp: &HostPath, fs: &dyn HostFs) -> Resu
             continue;
         }
         if profile.read_only && kind.is_mount() && !hp.read_only {
-            ro_needed.get_or_insert(name);
+            ro_needed.get_or_insert_with(|| name.to_string());
             continue;
         }
         return Ok(format!("profile:{name}"));
+    }
+    if proxy_refused {
+        return Err("socket_proxy_write_not_allowed".into());
     }
     if let Some(name) = ro_needed {
         return Err(format!("read_only_required:{name}"));
@@ -398,14 +567,30 @@ fn judge(scope: &Scope<'_>, bind: &Bind, hp: &HostPath, fs: &dyn HostFs) -> Resu
     Err("not_allowed".into())
 }
 
-/// Judge every host path (§10.3). The report's `path` is the path made
-/// absolute (lexically) against its base, or as written when it cannot be.
+/// Judge every host path (§10.3) with no service facts, so no service is a
+/// vetted socket proxy. The pre-check's paths (compose files, `.env`,
+/// `env_file`, `include`, `extends`, `label_file`) are never mounts, so
+/// nothing is lost for them.
 pub fn check(
     scope: &Scope<'_>,
     bind: &Bind,
     paths: &[HostPath],
     fs: &dyn HostFs,
 ) -> Vec<HostPathReport> {
+    check_with(scope, bind, paths, &BTreeMap::new(), fs)
+}
+
+/// Judge every host path (§10.3), with the rendered services' facts for
+/// recognizing vetted socket proxies. The report's `path` is the path made
+/// absolute (lexically) against its base, or as written when it cannot be.
+pub fn check_with(
+    scope: &Scope<'_>,
+    bind: &Bind,
+    paths: &[HostPath],
+    facts: &BTreeMap<String, ServiceFacts>,
+    fs: &dyn HostFs,
+) -> Vec<HostPathReport> {
+    let proxies = vetted_proxies(scope, paths, facts, fs);
     paths
         .iter()
         .map(|hp| {
@@ -418,7 +603,8 @@ pub fn check(
                 .filter(|_| !(hp.raw && hp.path.contains('$')))
                 .filter(|_| hp.kind != HostPathKind::VolumesFrom)
                 .map_or_else(|| hp.path.clone(), |p| p.to_string());
-            let (allowed, rule) = match judge(scope, bind, hp, fs) {
+            let tier = hp.service.as_deref().and_then(|s| proxies.get(s).copied());
+            let (allowed, rule) = match judge(scope, bind, hp, tier, fs) {
                 Ok(r) => (true, r),
                 Err(r) => (false, r),
             };

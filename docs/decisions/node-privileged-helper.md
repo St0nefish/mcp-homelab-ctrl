@@ -593,6 +593,8 @@ inline_secrets = "allow"         # "allow" | "deny"
 [bind]
 allow = ["/fast", "/scratch", "/bulk"]   # [AbsPath]; subtree; any project
 global_profiles = ["hw-transcode"]       # [ProfileName]; applied to every project
+classes = ["gpu", "host-metrics", "host-logs"]  # [BindClass]; compiled-in, every project
+write_proxies = ["traefik/socket-proxy"] # [grant key]; write-tier socket proxies (§10.3)
 
 [bind.profiles.hw-transcode]             # key: ProfileName
 devices = ["/dev/dri", "/dev/kfd"]       # [HostPathEntry]
@@ -605,11 +607,16 @@ sources = ["/var/run/docker.sock"]
 sources = ["/fast", "/bulk", "/scratch"]
 read_only = true
 contains_secrets = true                  # bool, default false; requires read_only
+[bind.profiles.cadvisor-state]
+sources = ["/fast/docker/system/image/**", "/fast/docker/system/containers/**"]
+read_only = true
+docker_state = true                      # bool, default false; requires read_only
 
 [bind.grants]                            # key: "project" or "project/service"
 monitoring = ["host-metrics", "docker-socket"]
 "scrutiny/scrutiny" = ["raw-disks"]
 "kopia/kopia" = ["backup"]
+"monitoring/cadvisor" = ["cadvisor-state"]
 ```
 
 The schema reuses today's `FsRules` shape, including the redact fields
@@ -629,6 +636,9 @@ The schema reuses today's `FsRules` shape, including the redact fields
 | `contains_secrets` | A profile with `contains_secrets = true` must also set `read_only = true`, may not be in `global_profiles`, and may be granted only to `project/service` keys, never to a bare project; the load fails otherwise (`PolicyError::ContainsSecrets`). What it admits is §10.3's whole-pool exception |
 | `fs.redact` entry | Carried verbatim to `meta.policy_get`. Its globs are validated by the controller, which is the only place they are evaluated (§5.5) |
 | grant key | A `ProjectName` (`[a-z0-9][a-z0-9_-]*`, at most 64 bytes), or `ProjectName/ServiceName` (a service is `[A-Za-z0-9][A-Za-z0-9_.-]*`, at most 64 bytes) |
+| `docker_state` | A profile with `docker_state = true` must also set `read_only = true`, may have no `devices` and not set `contains_secrets`, every `sources` entry must lie in docker's image or container state (`policy::is_docker_state_path`: the path has a `docker/system` pair of components, and every such pair is followed by `image` or `containers`), it may not be in `global_profiles`, and may be granted only to `project/service` keys; the load fails otherwise (`PolicyError::DockerState`). What it admits is §10.3's docker-state exception |
+| `BindClass` | One of the compiled-in class names `gpu`, `host-metrics`, `host-logs` (`policy::classes`, contents in §10.3); any other name fails the load (`PolicyError::UnknownClass`). Duplicates are ignored |
+| `write_proxies` entry | A grant key. Names the `project/service` (or every service of a `project`) whose vetted socket proxy may forward writes (§10.3) |
 
 ### 5.3 Defaults
 
@@ -1080,7 +1090,7 @@ resolution, on the real path from §6.1.
 | `secret_dir` | `<root>/<project>/secrets/**` under a root with `projects = true`: the `secrets` directory directly inside a project directory (`floor::SECRETS_DIR`). A `secrets` name anywhere else is ordinary | **Write-only.** `file.read` refuses. `dir.list` shows the name, kind, size and mtime only. Writes are allowed through `secret.set`, `secret.env_set`, `file.remove`, `file.attrs` and `dir.create`. `file.write` refuses, because secret content always goes through `secret.*` |
 | `secret_name` | File name `.htpasswd` or `acme.json`; extension `key`, `pem`, `p12` or `pfx`; name prefix `id_rsa`, `id_ecdsa` or `id_ed25519`, all case-insensitive (`floor::SECRET_FILE_NAMES`, `SECRET_EXTENSIONS`, `SECRET_NAME_PREFIXES`) | `file.read` refuses, and `dir.list` shows the name, kind, size and mtime only. `file.write` creates or replaces the file with `expect.absent` only (a sha256 to compare against would be a content oracle, so `expect.sha256` is `denied`), and its `stale_read.actual` is `present`, never a hash |
 | `snapshot_dir` | Any component `.zfs` or `.snapshots`, case-insensitive (`floor::SNAPSHOT_DIRS`) | Every path op refuses |
-| `docker_system` | Path `/**/docker/system/**`; dataset `**/docker/system/**` (`guard::ALWAYS_BLOCKED`, evaluated with the policy rules, so the `denied` names rule `docker_system`) | Every op refuses |
+| `docker_system` | Path `/**/docker/system/**`; dataset `**/docker/system/**` (`guard::ALWAYS_BLOCKED`, evaluated with the policy rules, so the `denied` names rule `docker_system`) | Every op refuses. The bind check alone has one exception: a read-only mount of docker's image or container state for the one `project/service` granted a `docker_state` profile (§10.3) |
 | `run_secrets` | `/run/secrets/**` | Every op refuses. This path is already unreachable, since `/run` is a forbidden root, and the entry stays as defence in depth |
 
 **Rename.** `file.rename` refuses when **either** side matches a read-floor rule
@@ -1555,7 +1565,8 @@ and the real path are judged.
    gives the service every mount of a container outside the project, which nothing here
    can judge.
 1. **Floor.** A path matching `snapshot_dir`, `docker_system` or `run_secrets` (§8) is
-   `floor:<rule id>`.
+   `floor:<rule id>`, with one exception for `docker_system` (the docker-state exception
+   below).
 2. **The project directory** (§8). A `volume_bind`, `volume_driver_opts`,
    `volume_existing` or `device` equal to the project directory or an ancestor of it is
    `floor:project_dir`; one equal to a `-f` file or the project's `.env` is
@@ -1596,7 +1607,17 @@ and the real path are judged.
       kinds may also be the directory itself).
    2. `bind_allow`: the kind is not `device`, and the real path is at or beneath a
       `bind.allow` entry.
-   3. `profile:<name>`: an entry of a profile that applies covers the path (exact match, or
+   3. `socket_proxy:<read|write>`: the service is a **vetted socket proxy** (below), the
+      kind is `volume_bind`, `volume_driver_opts` or `volume_existing`, and the path is the
+      docker socket (`/var/run/docker.sock` or `/run/docker.sock`, matched as a profile entry
+      is). A `read` proxy needs no policy line; a `write` proxy needs its
+      `project/service`, or its bare `project`, in `bind.write_proxies`.
+   4. `class:<name>`: a class in `bind.classes` covers the path, as written, by its real
+      path, or by the real path of one of the class's fixed paths. `gpu` applies to the
+      `device` kind only; `host-metrics` and `host-logs` to `volume_bind`,
+      `volume_driver_opts` and `volume_existing` only, and need the mount read-only, or the
+      rule is `read_only_required:<class>`.
+   5. `profile:<name>`: an entry of a profile that applies covers the path (exact match, or
       subtree for an entry ending in `/**`), as written, by its real path, or by the entry's
       own real path (`/var/run/docker.sock` covers `/run/docker.sock`):
       - devices match `devices`; every other kind matches `sources`;
@@ -1604,7 +1625,51 @@ and the real path are judged.
         `grants[<project>/<service>]`;
       - when every matching profile has `read_only = true`, a mount kind must be read-only,
         or the rule is `read_only_required:<profile>`.
-7. Otherwise `not_allowed`.
+7. Otherwise, `socket_proxy_write_not_allowed` for a write-tier proxy's socket that no
+   profile admitted, else the first `read_only_required:<class or profile>`, else
+   `not_allowed`.
+
+**Bind classes** (`policy::classes`). Compiled in; a node enables them by name, and they
+apply to every project and service on it. Matching is component by component in code: there
+is no wildcard beyond what the table shows.
+
+| Class | Kinds | Paths | Mount |
+|---|---|---|---|
+| `gpu` | `device` | `/dev/dri` and beneath, `/dev/kfd`, `/dev/nvidiactl`, `/dev/nvidia-uvm`, `/dev/nvidia-uvm-tools`, `/dev/nvidia-modeset`, `/dev/nvidia<digits>`, `/dev/nvidia-caps` and beneath | read-write |
+| `host-metrics` | non-device mounts | exactly `/proc`, `/sys`, `/sys/fs/cgroup`, `/run/udev`, `/etc/os-release`, `/etc/machine-id`, `/var/lib/node_exporter/textfile` | read-only |
+| `host-logs` | non-device mounts | exactly `/var/log/journal` | read-only |
+
+No class names a raw block device (`/dev/sd*`, `/dev/nvme*`, `/dev/disk/**`, …) or the
+docker socket; those stay single-service profile grants.
+
+**Vetted socket proxy** (`compose::proxy`, `compose::bind::check_with`). A service of the
+rendered config is one when all of these hold:
+
+- its `image` repository, with the tag and digest removed and compared case-insensitively,
+  is `tecnativa/docker-socket-proxy` or `wollomatic/socket-proxy`, and its registry is
+  none (Docker Hub), `docker.io`, `index.docker.io`, `registry-1.docker.io` or `ghcr.io`;
+- it has no `build` section, is not `privileged`, and has no `cap_add`, `devices`,
+  `device_cgroup_rules` or `volumes_from`; none of `pid`, `network_mode`, `ipc`,
+  `userns_mode`, `uts`, `cgroup` is `host`; no `security_opt` holds `unconfined` or is
+  `label=disable` / `label:disable`;
+- its host paths are the docker socket, mounted at least once, and nothing else besides
+  `env_file` and `label_file` (no other mount, device, build path, secret or config file).
+
+Its tier comes from the rendered service; one that cannot be determined is `write`:
+
+- `entrypoint` set, or an `environment` the helper cannot read: `write`.
+- tecnativa: `command` set: `write`. Otherwise `POST` absent, or `0`, `false`, `no`, `off`
+  or empty: `read`; any other value (including an unset passthrough): `write`.
+- wollomatic: `write` when an `SP_ALLOW_POST`, `SP_ALLOW_PUT`, `SP_ALLOW_DELETE` or
+  `SP_ALLOW_PATCH` variable is present and not empty, or a `command` argument
+  `-allow<POST|PUT|DELETE|PATCH>` (one or two dashes, any case) carries a non-empty value
+  (`=<v>`, or the next argument; no value at all counts as `write`). Otherwise `read`.
+
+The facts (`extract::ServiceFacts`) never leave the helper: the rendered environment can
+hold interpolated secrets. The pre-check (`compose::bind::check`) has no service facts, so
+no service is a proxy there; its paths are never mounts. Any other service mounting the
+socket is judged by rules 6.1, 6.2, 6.4 and 6.5 like any path. The image is matched by
+name: the helper does not verify the image's content.
 
 **Whole-pool exception** (`contains_secrets`, §5.2). A `volume_bind`, `volume_driver_opts`
 or `volume_existing` mount that is read-only and covered by the `sources` of a
@@ -1617,14 +1682,36 @@ verdict is `profile:<name>`. A read-write mount, a device, a build context or an
 gets no exception. With `"kopia/kopia" = ["backup"]`, `kopia` may bind `/fast:ro`; the same
 bind read-write, or `/fast:ro` from any other service, is refused.
 
-Grants live **only** in the policy. No compose label or field can grant anything, and no
-grant can widen rules 1 to 5 beyond the whole-pool exception.
+**Docker-state exception** (`docker_state`, §5.2). Rule 1's `docker_system` floor
+(`/**/docker/system/**`, docker's own data root) is set aside for one path when all of these
+hold: the kind is `volume_bind`, `volume_driver_opts` or `volume_existing`; the mount is
+read-only; both the lexical and the real path lie in docker's image or container state
+(every `docker/system` pair of components is followed by `image` or `containers`); and a
+`sources` entry of a `docker_state` profile granted to the scope's own `project/service`
+key covers the path. Only `docker_system` is set aside: `snapshot_dir`, `run_secrets` and
+rules 2 to 5 still apply, and an untrusted symlink is refused by the resolution first. The
+verdict is `profile:<name>` of that profile. Anything else under `docker/system`
+(`volumes`, `overlay2`, `buildkit`, `network`, `plugins`, `swarm`, `tmp`, the `system`
+directory itself), a read-write mount, a device, or another service stays
+`floor:docker_system`. This is the only way a `docker/system` path is ever mountable. It
+exists because cadvisor reads the image and container metadata there to attribute
+container metrics when docker runs on the ZFS graph driver, and a log collector (alloy)
+falls back to the per-container log files under `containers/` when the journal is not
+used; both need read access only, and only for the one service granted it.
+
+Grants, classes and write-proxy opt-ins live **only** in the policy. No compose label or
+field can grant anything (a proxy's image and settings only decide whether the policy's
+proxy rule applies), and nothing in rule 6 can widen rules 0 to 5 beyond the whole-pool
+and docker-state exceptions: symlink and floor refusals win over every class and proxy.
 
 Each verdict is `{service?, kind, path, read_only, allowed, rule}` (`compose.config`'s
-`host_paths`), where `path` is the path made absolute against its base. Each violation is
+`host_paths`), where `path` is the path made absolute against its base. An allowed path's
+`rule` is `project_local`, `bind_allow`, `secrets_delivery`, `socket_proxy:<read|write>`,
+`class:<name>` or `profile:<name>`. Each violation is
 `{service?, kind, path, rule}`, where `rule` is one of `not_allowed`, `symlink`,
 `not_regular_file`, `interpolated`, `secrets_interpolation`, `outside_project`,
-`container_ref`, `invalid_path`, `io`, `read_only_required:<profile>` or `floor:<id>` (`snapshot_dir`, `docker_system`,
+`container_ref`, `invalid_path`, `io`, `read_only_required:<class or profile>`,
+`socket_proxy_write_not_allowed` or `floor:<id>` (`snapshot_dir`, `docker_system`,
 `run_secrets`, `secret_dir`, `other_project`, `scan_limit`, `project_dir`,
 `project_file`). The `bind_denied` message names the service, the kind, the path and the rule
 for every violation.
@@ -1726,7 +1813,17 @@ one bind check (§10.2) through `compose.config`, so it cannot disagree with enf
    informational, any other reason (`unopenable`, `no_project_name`, `bad_name`,
    `not_utf8`) is a project that was not audited.
 2. Keeps every `host_paths` entry with `allowed: false` (the refused ones).
-3. Sorts each refusal. It is **grantable** when its `rule` is `not_allowed`, its path has no
+3. Takes the node-level settings first, and drafts no grant for what they cover:
+   - a `not_allowed` path a bind class would admit (`policy::classes`, matched on the path
+     as reported: `gpu` for a `device`; `host-metrics` or `host-logs` for a read-only
+     non-device mount) adds that class to `classes`;
+   - a `socket_proxy_write_not_allowed` refusal adds its `project/service` to
+     `write_proxies`;
+   - a read-only, non-device mount refused `floor:docker_system` whose path is docker's
+     image or container state (`policy::is_docker_state_path`) is drafted into a
+     `<key>-docker-state` profile (`read_only = true`, `docker_state = true`) granted to that
+     `project/service` only. A read-write one is ungrantable with that reason.
+4. Sorts each remaining refusal. It is **grantable** when its `rule` is `not_allowed`, its path has no
    control character and no `secrets` component (any case), its `project/service` (or bare
    `project`, for an entry with no service) is a valid grant key, and its path is a valid
    `Exact` `HostPathEntry` (its last component is not `**`; a device must lie under
@@ -1735,15 +1832,19 @@ one bind check (§10.2) through `compose.config`, so it cannot disagree with enf
    `container_ref`, `invalid_path`, `io`, `read_only_required:<profile>` (the mount needs to be read-only, or a read-write
    profile granted explicitly), or the exclusions above. Ungrantable entries are listed with service, kind, path, rule and reason, and never
    appear in a profile.
-4. Drafts the grantable ones as the narrowest policy: no `bind.allow`; exact-path entries
+5. Drafts the grantable ones as the narrowest policy: no `bind.allow`; exact-path entries
    (never `/**`); a grant to the `project/service` that mounts the path. A path needed by
-   more than one project is a profile `shared-<dev|ro|rw>-<path slug>` granted to each key.
+   more than one project is a profile `shared-<dev|ro|rw>-<path slug>` granted to each key,
+   unless it is **bespoke** (a raw block device or the docker socket), which is always
+   drafted per key.
    Otherwise each key gets up to three profiles: `<key>` (read-write sources), `<key>-ro`
    (sources whose every mount is read-only; `read_only = true`) and `<key>-dev` (devices).
    A device kind goes under `devices`, every other kind under `sources`; a path used as both
    is drafted in both. A top-level secret or config file is granted to the bare `project`
    only, not again to each service that references it.
-5. Marks a known-risky source with a `# RISKY: <what it exposes>` TOML comment on its entry:
+6. Marks a bespoke entry (raw block device, docker socket, docker state) with
+   `# BESPOKE: … RISKY: <what it exposes>`, and any other known-risky source with a
+   `# RISKY: <what it exposes>` TOML comment on its entry:
    `/`, `/etc`, `/proc`, `/sys`, `/root`, `/boot`, `/var/lib/docker`, `/dev`, `/dev/mem`,
    `/dev/kmem`, `/home`, `/usr`, `/lib/modules`, `/var/lib/containerd`, the docker, containerd
    and podman sockets, any `*.sock` or `*.socket` under `/run` or `/var/run`, the directories
@@ -1753,12 +1854,18 @@ one bind check (§10.2) through `compose.config`, so it cannot disagree with enf
    symlinks resolve; the TOML header says so.
 
 **Output.** TOML on stdout (with `--all-nodes`, one `# ===== node <n> =====` section per node;
-each section parses as a `[bind]` on its own, not as one document), then the paths that cannot
-be granted as `#` comments; a summary on stderr. `--json` (or `--output json`) prints
+each section parses as a `[bind]` on its own, not as one document): a `[bind]` table with
+`classes` and `write_proxies` first, then the profiles and grants, then the paths that cannot
+be granted as `#` comments. A summary on stderr, including one `exceptions:` line per node:
+the node-level settings (classes and write proxies), the single-service grants (and how many
+are `docker_state`), the project-level grants, and how many of the audited services (those
+compose rendered) need a single-service grant, as a count and a percentage. `--json` (or
+`--output json`) prints
 `{nodes: [{node, host, projects: [{project, ok, error?, error_code?, error_envelope?,
-not_audited?, host_paths, allowed, refused: [{service?, kind, path, read_only, rule}]}],
-skipped: [{root, name, reason}], draft: {profiles, grants, ungrantable}}
-| {node, error}]}`. The operator merges the draft into any existing `[bind]` by hand: profile
+not_audited?, services, host_paths, allowed, refused: [{service?, kind, path, read_only,
+rule}]}], skipped: [{root, name, reason}], draft: {classes, write_proxies, profiles:
+{<name>: {devices, sources: [{path, risk?, bespoke?}], read_only, docker_state?}}, grants,
+ungrantable}} | {node, error}]}`. The operator merges the draft into any existing `[bind]` by hand: profile
 names can clash.
 
 **Exit status.** 1 when a node, a project or a skipped directory was not audited (the typed
@@ -2372,7 +2479,10 @@ Tasks:
 - **Bind:** extraction from fixture `compose config --format json` outputs and raw YAML,
   covering every kind in §10.2, long and short volume syntax, relative and absolute paths;
   the §10.3 rules as one table (`compose::bind::tests::the_table`) against a fake
-  filesystem; YAML tags (`!override`, `!reset`, an unknown one); the pre-check's base
+  filesystem; each bind class (admitted, refused, read-only enforced, floors and symlinks
+  still winning), the vetted socket proxy (each disqualifier, read and write tiers, the
+  opt-in) and the docker-state exception against the same fake (`compose::bind::tests`,
+  `compose::proxy::tests`, `policy::classes::tests`); YAML tags (`!override`, `!reset`, an unknown one); the pre-check's base
   directories (`-f sub/override.yml` with `env_file: ../x.env`, include with and without
   `project_directory`, an extends chain); the host-path walk against a tempdir, a trusted
   symlink followed (`/bin → usr/bin` where merged-/usr applies), and the `secrets/` scan
@@ -2562,6 +2672,12 @@ every op against a fake `docker`, so these cover what only the real CLI can show
   `server.key`; a bind of `db/data` under `bind.allow`; `/dev/dri` through a global profile; `/var/run/docker.sock` through a
   `project/service` grant (the `/var/run → /run` link is root's and is followed); a
   `read_only` profile used `:ro`, and refused without it.
+- Node-level rules (`helper_judges_bind_classes_and_socket_proxies`, project `bindclass`):
+  `/proc` and `/sys` `:ro` admitted by the `host-metrics` class and `/proc` read-write
+  refused `read_only_required:host-metrics`; a tecnativa proxy mounting only the socket
+  admitted `socket_proxy:read`, one with `POST=1` refused `socket_proxy_write_not_allowed`
+  and admitted `socket_proxy:write` when in `write_proxies`, a `privileged` one and a plain
+  service refused `not_allowed`; `compose.run up` refuses with exactly those refusals.
 - `docker.exec` with `stdin` into a running container round-trips bytes and returns the exit
   code; with `exec_into_privileged = false` it is refused for a `privileged: true`
   container, a `pid: host` one and one binding `/var/run/docker.sock`, and allowed for a

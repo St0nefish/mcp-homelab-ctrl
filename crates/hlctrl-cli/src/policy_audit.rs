@@ -5,14 +5,24 @@
 //! of a host path. This module never re-implements it: it asks the helper to
 //! render every project (`compose.config`, which reports each path's verdict
 //! and never refuses) and reads the verdicts back. A path the helper refused
-//! for a reason a policy *can* fix (`not_allowed`) is drafted as a grant; every
-//! other refusal is a hard rule, or a path this tool will not grant on its own,
-//! and is listed as "cannot be granted: change the compose file".
+//! for a reason a policy *can* fix is drafted; every other refusal is a hard
+//! rule, or a path this tool will not grant on its own, and is listed as
+//! "cannot be granted: change the compose file".
 //!
-//! The draft is the narrowest one: no `bind.allow`, one exact-path entry per
-//! path, granted to the `project/service` that mounts it (a bare `project`
-//! only for project-level entries such as a top-level secret). A path mounted
-//! by several projects becomes one named shared profile.
+//! Node-level settings come first. A `not_allowed` path that a compiled-in
+//! bind class covers (`hlctrl_priv::policy::classes`, matched on the path as
+//! the helper reported it) suggests that class in `classes`; a vetted socket
+//! proxy refused `socket_proxy_write_not_allowed` suggests its
+//! `project/service` in `write_proxies`. Neither is drafted as a grant. Once
+//! installed, the helper's own verdict decides: a path the class does not in
+//! fact admit (a symlink resolving elsewhere) shows up again on the next audit.
+//!
+//! Every other grantable path gets the narrowest draft: no `bind.allow`, one
+//! exact-path entry per path, granted to the `project/service` that mounts it
+//! (a bare `project` only for project-level entries such as a top-level
+//! secret). A path mounted by several projects becomes one named shared
+//! profile, unless it is bespoke (a raw block device or the docker socket):
+//! that is always drafted per service, and flagged.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -22,8 +32,10 @@ use hlctrl_core::HlError;
 use hlctrl_core::error::envelope;
 use hlctrl_core::inventory::Inventory;
 use hlctrl_core::ssh::SshRunner;
-use hlctrl_priv::policy::HostPathEntry;
+use hlctrl_priv::path::NormPath;
+use hlctrl_priv::policy::classes::BindClass;
 use hlctrl_priv::policy::schema::GrantKey;
+use hlctrl_priv::policy::{HostPathEntry, is_docker_state_path};
 use hlctrl_priv::proto::docker_ops::{
     ComposeConfig, ComposeDiscover, ConfigParams, DiscoverParams, HostPathKind, HostPathReport,
     SkipReason, SkippedDir,
@@ -152,6 +164,8 @@ pub struct ProjectAudit {
     /// Such a project makes the run exit 1.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub not_audited: Option<String>,
+    /// The services compose rendered.
+    pub services: Vec<String>,
     pub host_paths: usize,
     pub allowed: usize,
     pub refused: Vec<Refusal>,
@@ -173,6 +187,10 @@ pub struct DraftEntry {
     /// Set for a known-risky source: what it exposes.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub risk: Option<&'static str>,
+    /// A raw block device or the docker socket: a single-service exception,
+    /// never shared.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub bespoke: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -180,11 +198,20 @@ pub struct DraftProfile {
     pub devices: Vec<DraftEntry>,
     pub sources: Vec<DraftEntry>,
     pub read_only: bool,
+    /// Docker's own image or container state, past the `docker_system`
+    /// floor (always read-only, one `project/service`).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub docker_state: bool,
 }
 
 /// The drafted `[bind]` section.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct Draft {
+    /// Bind classes that would admit refused paths (`bind.classes`).
+    pub classes: BTreeSet<String>,
+    /// Vetted write-tier socket proxies refused for want of an opt-in
+    /// (`bind.write_proxies`).
+    pub write_proxies: BTreeSet<String>,
     pub profiles: BTreeMap<String, DraftProfile>,
     pub grants: BTreeMap<String, Vec<String>>,
     pub ungrantable: Vec<Ungrantable>,
@@ -284,12 +311,11 @@ async fn audit_node(
                 candidate: None,
             };
             match client.call::<ComposeConfig>(&params).await {
-                Ok(report) => Ok(project_audit(
-                    &name,
-                    report.ok,
-                    report.error,
-                    report.host_paths,
-                )),
+                Ok(report) => {
+                    let mut a = project_audit(&name, report.ok, report.error, report.host_paths);
+                    a.services = report.services;
+                    Ok(a)
+                }
                 // A node that cannot be reached fails the node; any other
                 // helper answer fails only this project, with its code.
                 Err(e @ HlError::Unreachable { .. }) => Err(e),
@@ -300,6 +326,7 @@ async fn audit_node(
                     error_code: envelope(&e)["error"].as_str().map(str::to_string),
                     error_envelope: Some(envelope(&e)),
                     not_audited: Some(format!("the helper call failed: {e}")),
+                    services: Vec::new(),
                     host_paths: 0,
                     allowed: 0,
                     refused: Vec::new(),
@@ -362,6 +389,7 @@ fn project_audit(
         error_code: None,
         error_envelope: None,
         not_audited,
+        services: Vec::new(),
         host_paths: total,
         allowed: total - refused.len(),
         refused,
@@ -372,6 +400,34 @@ fn project_audit(
 // Drafting
 // ---------------------------------------------------------------------------
 
+/// [`risk`] of the docker socket.
+const RISK_DOCKER_SOCKET: &str = "the docker socket: root on the node";
+/// [`risk`] of a raw block device.
+const RISK_RAW_DISK: &str = "a raw block device: the data under every filesystem on it";
+
+/// Whether a path is a bespoke exception: a raw block device or the docker
+/// socket. No class covers one; it is drafted per service only.
+pub fn bespoke(path: &str) -> bool {
+    matches!(risk(path), Some(RISK_DOCKER_SOCKET | RISK_RAW_DISK))
+}
+
+/// The bind class that would admit a refused path as reported, if any: the
+/// class's kind and read-only rule fit, and it names the path.
+pub fn covering_class(kind: HostPathKind, path: &str, read_only: bool) -> Option<BindClass> {
+    let p = NormPath::parse(path).ok()?;
+    if p.to_string() != path {
+        return None;
+    }
+    BindClass::ALL.into_iter().find(|c| {
+        let fits = if c.is_device() {
+            kind == HostPathKind::Device
+        } else {
+            kind.is_mount() && kind != HostPathKind::Device && (read_only || !c.read_only())
+        };
+        fits && c.matches(&p)
+    })
+}
+
 /// What a source exposes when it is a known-risky one, else `None`.
 pub fn risk(path: &str) -> Option<&'static str> {
     let at_or_under =
@@ -380,7 +436,7 @@ pub fn risk(path: &str) -> Option<&'static str> {
         return Some("the whole host filesystem");
     }
     if at_or_under("/var/run/docker.sock") || at_or_under("/run/docker.sock") {
-        return Some("the docker socket: root on the node");
+        return Some(RISK_DOCKER_SOCKET);
     }
     if matches!(path, "/run" | "/var/run" | "/var" | "/var/lib") {
         return Some("contains the docker socket or docker's state");
@@ -407,7 +463,7 @@ pub fn risk(path: &str) -> Option<&'static str> {
             .any(|p| first.starts_with(p))
             || matches!(first, "disk" | "mapper")
         {
-            return Some("a raw block device: the data under every filesystem on it");
+            return Some(RISK_RAW_DISK);
         }
     }
     for (base, why) in [
@@ -434,6 +490,27 @@ pub fn risk(path: &str) -> Option<&'static str> {
     None
 }
 
+/// [`risk`]-style note on a docker-state entry.
+const RISK_DOCKER_STATE: &str =
+    "docker's own image or container state, past the docker_system floor";
+
+/// The path of a `floor:docker_system` refusal a `docker_state` profile
+/// could admit (a mount kind other than a device, docker's image or
+/// container state, a service), whether or not it is read-only.
+fn docker_state_candidate(r: &Refusal) -> Option<NormPath> {
+    if r.rule != "floor:docker_system"
+        || r.service.is_none()
+        || !r.kind.is_mount()
+        || r.kind == HostPathKind::Device
+        || r.path.chars().any(char::is_control)
+    {
+        return None;
+    }
+    let p = NormPath::parse(&r.path).ok()?;
+    (p.to_string() == r.path && is_docker_state_path(&p) && GrantKey::parse(&r.key()).is_ok())
+        .then_some(p)
+}
+
 /// Why `r` is not drafted as a grant, or `None` when it is grantable.
 fn ungrantable_reason(r: &Refusal) -> Option<String> {
     match r.rule.as_str() {
@@ -445,6 +522,12 @@ fn ungrantable_reason(r: &Refusal) -> Option<String> {
         }
         "io" => {
             return Some("transient I/O error while judging the path: not audited".to_string());
+        }
+        rule @ "floor:docker_system" if docker_state_candidate(r).is_some() => {
+            return Some(format!(
+                "`{rule}`: docker's image or container state is grantable only to one service, \
+                 mounted read-only, through a docker_state profile"
+            ));
         }
         rule => {
             return Some(format!(
@@ -533,6 +616,8 @@ pub fn build_draft(projects: &[ProjectAudit]) -> Draft {
         device: bool,
     }
     let mut seen: BTreeMap<(String, String), Seen> = BTreeMap::new();
+    // project/service -> docker-state paths it mounts read-only.
+    let mut docker_state: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     // Top-level secrets and configs are checked once per project and again per
     // service; the bare project grant covers all of them.
     let project_level: BTreeSet<(&str, &str)> = projects
@@ -546,6 +631,28 @@ pub fn build_draft(projects: &[ProjectAudit]) -> Draft {
             && matches!(r.kind, HostPathKind::SecretFile | HostPathKind::ConfigFile)
             && project_level.contains(&(r.project.as_str(), r.path.as_str()))
         {
+            continue;
+        }
+        // Node-level settings first: a class, or a write-proxy opt-in.
+        if r.rule == "not_allowed"
+            && let Some(class) = covering_class(r.kind, &r.path, r.read_only)
+        {
+            draft.classes.insert(class.name().to_string());
+            continue;
+        }
+        if r.rule == "socket_proxy_write_not_allowed" && GrantKey::parse(&r.key()).is_ok() {
+            draft.write_proxies.insert(r.key());
+            continue;
+        }
+        // Docker's image or container state, read-only: a bespoke
+        // docker_state profile for this one service.
+        if r.read_only
+            && let Some(p) = docker_state_candidate(r)
+        {
+            docker_state
+                .entry(r.key())
+                .or_default()
+                .insert(p.to_string());
             continue;
         }
         if let Some(reason) = ungrantable_reason(r) {
@@ -590,6 +697,7 @@ pub fn build_draft(projects: &[ProjectAudit]) -> Draft {
         let entry = DraftEntry {
             path: path.to_string(),
             risk: risk(path),
+            bespoke: bespoke(path),
         };
         match class {
             Class::Dev => p.devices.push(entry),
@@ -598,15 +706,15 @@ pub fn build_draft(projects: &[ProjectAudit]) -> Draft {
         p.read_only = class == Class::Ro;
     };
 
-    // Several projects: one shared profile per path. One project: a profile
-    // per (key, class).
+    // Several projects: one shared profile per path, unless it is bespoke.
+    // One project: a profile per (key, class).
     let mut per_key: BTreeMap<(String, Class), Vec<String>> = BTreeMap::new();
     for ((path, class), keys) in &needs {
         let projects: BTreeSet<&str> = keys
             .iter()
             .map(|k| k.split('/').next().unwrap_or(k))
             .collect();
-        if projects.len() > 1 {
+        if projects.len() > 1 && !bespoke(path) {
             let tag = match class {
                 Class::Dev => "dev",
                 Class::Ro => "ro",
@@ -642,6 +750,24 @@ pub fn build_draft(projects: &[ProjectAudit]) -> Draft {
         draft.profiles.insert(name.clone(), p);
         grant(&mut draft, &key, &name);
     }
+    for (key, paths) in docker_state {
+        let name = unique_name(&format!("{}-docker-state", slug(&key)), &mut used);
+        let p = DraftProfile {
+            sources: paths
+                .into_iter()
+                .map(|path| DraftEntry {
+                    path,
+                    risk: Some(RISK_DOCKER_STATE),
+                    bespoke: true,
+                })
+                .collect(),
+            read_only: true,
+            docker_state: true,
+            ..DraftProfile::default()
+        };
+        draft.profiles.insert(name.clone(), p);
+        grant(&mut draft, &key, &name);
+    }
     for g in draft.grants.values_mut() {
         g.sort();
     }
@@ -662,6 +788,13 @@ fn array(out: &mut String, field: &str, entries: &[DraftEntry]) {
     let _ = writeln!(out, "{field} = [");
     for e in entries {
         match e.risk {
+            Some(why) if e.bespoke => {
+                let _ = writeln!(
+                    out,
+                    "    {}, # BESPOKE: a single-service exception, no class covers it. RISKY: {why}",
+                    q(&e.path)
+                );
+            }
             Some(why) => {
                 let _ = writeln!(out, "    {}, # RISKY: {why}", q(&e.path));
             }
@@ -685,8 +818,21 @@ pub fn render_toml(a: &NodeAudit) -> String {
          # RISKY flags are judged on the paths as written, not on where symlinks resolve.\n",
         q(&a.node)
     );
-    if d.profiles.is_empty() {
+    if d.classes.is_empty() && d.write_proxies.is_empty() && d.profiles.is_empty() {
         out.push_str("# Nothing to grant.\n");
+    }
+    if !d.classes.is_empty() || !d.write_proxies.is_empty() {
+        out.push_str("\n[bind]\n# Node-level settings: they apply to every project on the node.\n");
+        let list = |set: &BTreeSet<String>| set.iter().map(|s| q(s)).collect::<Vec<_>>().join(", ");
+        if !d.classes.is_empty() {
+            let _ = writeln!(out, "classes = [{}]", list(&d.classes));
+        }
+        if !d.write_proxies.is_empty() {
+            out.push_str(
+                "# Vetted socket proxies that forward writes (POST and the like) to the docker socket.\n",
+            );
+            let _ = writeln!(out, "write_proxies = [{}]", list(&d.write_proxies));
+        }
     }
     for (name, p) in &d.profiles {
         let _ = writeln!(out, "\n[bind.profiles.{name}]");
@@ -698,6 +844,12 @@ pub fn render_toml(a: &NodeAudit) -> String {
         }
         if p.read_only {
             out.push_str("read_only = true\n");
+        }
+        if p.docker_state {
+            out.push_str(
+                "# BESPOKE: the only way past the docker_system floor; image and container state only.\n\
+                 docker_state = true\n",
+            );
         }
     }
     if !d.grants.is_empty() {
@@ -722,6 +874,42 @@ pub fn render_toml(a: &NodeAudit) -> String {
         }
     }
     out
+}
+
+/// How many exceptions a node's draft makes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Exceptions {
+    /// Grants keyed `project/service`.
+    pub service_grants: usize,
+    /// Grants keyed by a bare `project`.
+    pub project_grants: usize,
+    /// Services the audit rendered (each a candidate for one grant key).
+    pub services: usize,
+    /// Drafted `docker_state` profiles (each granted to one service).
+    pub docker_state: usize,
+}
+
+impl Exceptions {
+    /// The share of audited services that need a single-service grant, in
+    /// percent.
+    pub fn percent(&self) -> f64 {
+        if self.services == 0 {
+            0.0
+        } else {
+            100.0 * self.service_grants as f64 / self.services as f64
+        }
+    }
+}
+
+/// Count `a`'s exceptions.
+pub fn exceptions(a: &NodeAudit) -> Exceptions {
+    let service_grants = a.draft.grants.keys().filter(|k| k.contains('/')).count();
+    Exceptions {
+        service_grants,
+        project_grants: a.draft.grants.len() - service_grants,
+        services: a.projects.iter().map(|p| p.services.len()).sum(),
+        docker_state: a.draft.profiles.values().filter(|p| p.docker_state).count(),
+    }
 }
 
 /// The human summary of one outcome.
@@ -756,6 +944,22 @@ pub fn render_summary(o: &NodeOutcome) -> String {
         refused - a.draft.ungrantable.len(),
         a.draft.ungrantable.len(),
         a.draft.profiles.len(),
+    );
+    let x = exceptions(a);
+    let _ = writeln!(
+        out,
+        "  exceptions: {} node-level settings ({} classes, {} write proxies), \
+         {} single-service grants ({} docker_state), {} project-level grants; \
+         {} of {} audited services ({:.1}%) need a single-service grant",
+        a.draft.classes.len() + a.draft.write_proxies.len(),
+        a.draft.classes.len(),
+        a.draft.write_proxies.len(),
+        x.service_grants,
+        x.docker_state,
+        x.project_grants,
+        x.service_grants,
+        x.services,
+        x.percent(),
     );
     for p in &a.projects {
         if let Some(why) = &p.not_audited {
@@ -872,7 +1076,9 @@ mod tests {
             path: path.to_string(),
             read_only,
             allowed: matches!(rule, "project_local" | "bind_allow" | "secrets_delivery")
-                || rule.starts_with("profile:"),
+                || ["profile:", "class:", "socket_proxy:"]
+                    .iter()
+                    .any(|p| rule.starts_with(p)),
             rule: rule.to_string(),
         }
     }
@@ -920,11 +1126,16 @@ mod tests {
                 return Err(HelperError::new(ErrorKind::NotFound, "no such project"));
             }
             let bad = unrendered.contains(&p.project.as_str());
+            let host_paths = by_name[p.project.as_str()].clone();
+            let services: BTreeSet<String> = host_paths
+                .iter()
+                .filter_map(|h| h.service.clone())
+                .collect();
             Ok(ConfigReport {
                 ok: !bad,
                 error: bad.then(|| "services.web: invalid".to_string()),
-                services: Vec::new(),
-                host_paths: by_name[p.project.as_str()].clone(),
+                services: services.into_iter().collect(),
+                host_paths,
             })
         });
         h
@@ -960,7 +1171,7 @@ mod tests {
                         true,
                         "not_allowed",
                     ),
-                    hp(Some("plex"), Device, "/dev/dri", false, "not_allowed"),
+                    hp(Some("plex"), Device, "/dev/snd", false, "not_allowed"),
                     hp(
                         Some("plex"),
                         VolumeBind,
@@ -987,7 +1198,7 @@ mod tests {
                         true,
                         "not_allowed",
                     ),
-                    hp(Some("agent"), Device, "/dev/dri", false, "not_allowed"),
+                    hp(Some("agent"), Device, "/dev/snd", false, "not_allowed"),
                 ],
             ),
         ]);
@@ -998,11 +1209,11 @@ mod tests {
         // Shared paths are named profiles granted to both services.
         assert_eq!(
             a.draft.grants["media/plex"],
-            vec!["shared-dev-dev-dri", "shared-ro-fast-media"]
+            vec!["shared-dev-dev-snd", "shared-ro-fast-media"]
         );
         assert_eq!(
             a.draft.grants["tools/agent"],
-            vec!["shared-dev-dev-dri", "shared-ro-fast-media"]
+            vec!["shared-dev-dev-snd", "shared-ro-fast-media"]
         );
         // The unshared path is granted to its own service only.
         assert_eq!(a.draft.grants["media/sonarr"], vec!["media-sonarr"]);
@@ -1015,7 +1226,7 @@ mod tests {
         let policy = parse(a);
         let bind = &policy.file().bind;
         assert!(bind.allow.is_empty(), "the draft widens nothing globally");
-        assert_eq!(prof(bind, "shared-dev-dev-dri").devices, ["/dev/dri"]);
+        assert_eq!(prof(bind, "shared-dev-dev-snd").devices, ["/dev/snd"]);
         assert!(prof(bind, "shared-ro-fast-media").read_only);
         assert_eq!(bind.grants.len(), 3);
     }
@@ -1102,8 +1313,8 @@ mod tests {
                 ),
                 hp(Some("agent"), VolumeBind, "/", true, "not_allowed"),
                 hp(Some("agent"), VolumeBind, "/etc/hosts", true, "not_allowed"),
-                hp(Some("agent"), VolumeBind, "/proc", true, "not_allowed"),
-                hp(Some("agent"), VolumeBind, "/sys", true, "not_allowed"),
+                hp(Some("agent"), VolumeBind, "/proc/1", true, "not_allowed"),
+                hp(Some("agent"), VolumeBind, "/sys/class", true, "not_allowed"),
                 hp(
                     Some("agent"),
                     VolumeBind,
@@ -1120,14 +1331,14 @@ mod tests {
             "\"/var/run/docker.sock\"",
             "\"/\"",
             "\"/etc/hosts\"",
-            "\"/proc\"",
-            "\"/sys\"",
+            "\"/proc/1\"",
+            "\"/sys/class\"",
         ] {
             let line = toml
                 .lines()
                 .find(|l| l.trim_start().starts_with(&format!("{p},")))
                 .unwrap_or_else(|| panic!("{p} missing:\n{toml}"));
-            assert!(line.contains("# RISKY:"), "{line}");
+            assert!(line.contains("RISKY:"), "{line}");
         }
         let safe = toml.lines().find(|l| l.contains("/fast/safe")).unwrap();
         assert!(!safe.contains("RISKY"));
@@ -1254,15 +1465,15 @@ mod tests {
         let h = helper(vec![(
             "app",
             vec![
-                hp(Some("web"), Device, "/dev/dri", false, "not_allowed"),
-                hp(Some("web"), VolumeBind, "/dev/dri", false, "not_allowed"),
+                hp(Some("web"), Device, "/dev/snd", false, "not_allowed"),
+                hp(Some("web"), VolumeBind, "/dev/snd", false, "not_allowed"),
             ],
         )]);
         let outcomes = audit(&h).await;
         let a = outcomes[0].result.as_ref().unwrap();
         assert_eq!(a.draft.grants["app/web"], vec!["app-web", "app-web-dev"]);
-        assert_eq!(a.draft.profiles["app-web"].sources[0].path, "/dev/dri");
-        assert_eq!(a.draft.profiles["app-web-dev"].devices[0].path, "/dev/dri");
+        assert_eq!(a.draft.profiles["app-web"].sources[0].path, "/dev/snd");
+        assert_eq!(a.draft.profiles["app-web-dev"].devices[0].path, "/dev/snd");
         parse(a);
     }
 
@@ -1341,6 +1552,255 @@ mod tests {
             draft: Draft::default(),
         };
         assert!(render_toml(&a).contains("not on where symlinks resolve"));
+    }
+
+    /// Paths a class covers suggest the class, a write-tier proxy suggests
+    /// its opt-in, neither is drafted as a grant; raw disks and the socket
+    /// are drafted per service and flagged bespoke; the summary counts the
+    /// exceptions.
+    #[tokio::test]
+    async fn classes_and_proxies_come_first_and_bespoke_entries_are_flagged() {
+        use HostPathKind::*;
+        let h = helper(vec![
+            (
+                "media",
+                vec![
+                    hp(Some("plex"), Device, "/dev/dri", false, "not_allowed"),
+                    hp(Some("plex"), Device, "/dev/nvidia0", false, "not_allowed"),
+                    hp(
+                        Some("plex"),
+                        VolumeBind,
+                        "/fast/media",
+                        true,
+                        "not_allowed",
+                    ),
+                    hp(
+                        Some("jellyfin"),
+                        Device,
+                        "/dev/dri/renderD128",
+                        false,
+                        "not_allowed",
+                    ),
+                    hp(
+                        Some("sonarr"),
+                        VolumeBind,
+                        "/fast/docker/data/media/x",
+                        false,
+                        "project_local",
+                    ),
+                ],
+            ),
+            (
+                "monitoring",
+                vec![
+                    hp(
+                        Some("node-exporter"),
+                        VolumeBind,
+                        "/proc",
+                        true,
+                        "not_allowed",
+                    ),
+                    hp(
+                        Some("node-exporter"),
+                        VolumeBind,
+                        "/sys",
+                        true,
+                        "not_allowed",
+                    ),
+                    // Read-write: no class admits it, so it is drafted.
+                    hp(Some("cadvisor"), VolumeBind, "/sys", false, "not_allowed"),
+                    hp(
+                        Some("promtail"),
+                        VolumeBind,
+                        "/var/log/journal",
+                        true,
+                        "not_allowed",
+                    ),
+                    hp(
+                        Some("socket-proxy"),
+                        VolumeBind,
+                        "/var/run/docker.sock",
+                        false,
+                        "socket_proxy_write_not_allowed",
+                    ),
+                    hp(
+                        Some("ro-proxy"),
+                        VolumeBind,
+                        "/var/run/docker.sock",
+                        true,
+                        "socket_proxy:read",
+                    ),
+                    hp(
+                        Some("agent"),
+                        VolumeBind,
+                        "/var/run/docker.sock",
+                        false,
+                        "not_allowed",
+                    ),
+                    hp(Some("scrutiny"), Device, "/dev/sda", false, "not_allowed"),
+                ],
+            ),
+            (
+                "tools",
+                vec![hp(
+                    Some("dozzle"),
+                    VolumeBind,
+                    "/var/run/docker.sock",
+                    true,
+                    "not_allowed",
+                )],
+            ),
+        ]);
+        let outcomes = audit(&h).await;
+        let a = outcomes[0].result.as_ref().unwrap();
+        assert_eq!(
+            a.draft.classes.iter().collect::<Vec<_>>(),
+            ["gpu", "host-logs", "host-metrics"]
+        );
+        assert_eq!(
+            a.draft.write_proxies.iter().collect::<Vec<_>>(),
+            ["monitoring/socket-proxy"]
+        );
+        // No grant for what a class or the proxy rule admits.
+        let granted: BTreeSet<&str> = a.draft.grants.keys().map(String::as_str).collect();
+        assert_eq!(
+            granted,
+            [
+                "media/plex",
+                "monitoring/agent",
+                "monitoring/cadvisor",
+                "monitoring/scrutiny",
+                "tools/dozzle"
+            ]
+            .into()
+        );
+        // The socket, mounted by two projects, is still drafted per service.
+        assert!(
+            !a.draft.profiles.keys().any(|k| k.starts_with("shared-")),
+            "{:?}",
+            a.draft.profiles.keys()
+        );
+        let toml = render_toml(a);
+        let bind_at = toml.find("[bind]\n").expect("a [bind] table");
+        let profiles_at = toml.find("[bind.profiles.").unwrap();
+        assert!(bind_at < profiles_at, "node-level settings first:\n{toml}");
+        assert!(toml.contains("classes = [\"gpu\", \"host-logs\", \"host-metrics\"]"));
+        assert!(toml.contains("write_proxies = [\"monitoring/socket-proxy\"]"));
+        for p in ["\"/var/run/docker.sock\"", "\"/dev/sda\""] {
+            for line in toml.lines().filter(|l| l.trim_start().starts_with(p)) {
+                assert!(line.contains("# BESPOKE"), "{line}");
+            }
+        }
+        let sys = toml
+            .lines()
+            .find(|l| l.trim_start().starts_with("\"/sys\""))
+            .unwrap();
+        assert!(!sys.contains("BESPOKE"), "{sys}");
+        // The draft round-trips through the helper's own parser.
+        let policy = parse(a);
+        assert_eq!(policy.bind().classes.len(), 3);
+        assert_eq!(policy.bind().write_proxies.len(), 1);
+
+        let x = exceptions(a);
+        assert_eq!(x.service_grants, 5);
+        assert_eq!(x.project_grants, 0);
+        assert_eq!(x.services, 11);
+        assert_eq!(x.docker_state, 0);
+        let summary = render_summary(&outcomes[0]);
+        assert!(
+            summary.contains(
+                "exceptions: 4 node-level settings (3 classes, 1 write proxies), \
+                 5 single-service grants (0 docker_state), 0 project-level grants; \
+                 5 of 11 audited services (45.5%) need a single-service grant"
+            ),
+            "{summary}"
+        );
+    }
+
+    /// Docker's image or container state, mounted read-only by a service,
+    /// is drafted as that service's `docker_state` profile; anything else
+    /// under `docker/system`, or a read-write mount of it, cannot be granted.
+    #[tokio::test]
+    async fn docker_state_is_drafted_per_service_and_flagged() {
+        use HostPathKind::*;
+        let image = "/fast/docker/system/image/zfs/layerdb";
+        let containers = "/fast/docker/system/containers";
+        let floor = "floor:docker_system";
+        let h = helper(vec![(
+            "monitoring",
+            vec![
+                hp(Some("cadvisor"), VolumeBind, image, true, floor),
+                hp(Some("cadvisor"), VolumeBind, containers, true, floor),
+                hp(Some("cadvisor"), VolumeBind, "/proc", true, "not_allowed"),
+                hp(Some("alloy"), VolumeBind, containers, false, floor),
+                hp(
+                    Some("alloy"),
+                    VolumeBind,
+                    "/fast/docker/system/volumes",
+                    true,
+                    floor,
+                ),
+                hp(Some("alloy"), Device, image, false, floor),
+                hp(None, ConfigFile, image, true, floor),
+            ],
+        )]);
+        let outcomes = audit(&h).await;
+        let a = outcomes[0].result.as_ref().unwrap();
+        assert_eq!(
+            a.draft.grants.keys().collect::<Vec<_>>(),
+            ["monitoring/cadvisor"]
+        );
+        let p = &a.draft.profiles["monitoring-cadvisor-docker-state"];
+        assert!(p.docker_state && p.read_only);
+        let paths: Vec<&str> = p.sources.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(paths, [containers, image]);
+        assert!(p.sources.iter().all(|e| e.bespoke));
+        assert_eq!(a.draft.ungrantable.len(), 4);
+        let rw = a
+            .draft
+            .ungrantable
+            .iter()
+            .find(|u| u.refusal.path == containers)
+            .unwrap();
+        assert!(rw.reason.contains("docker_state profile"), "{}", rw.reason);
+        let toml = render_toml(a);
+        assert!(toml.contains("docker_state = true"), "{toml}");
+        for line in toml
+            .lines()
+            .filter(|l| !l.starts_with('#') && l.contains("/fast/docker/system/image"))
+        {
+            assert!(line.contains("# BESPOKE"), "{line}");
+        }
+        let policy = parse(a);
+        assert!(
+            policy.bind().profiles[&hlctrl_priv::proto::types::ProfileName::parse(
+                "monitoring-cadvisor-docker-state"
+            )
+            .unwrap()]
+                .docker_state
+        );
+        assert_eq!(exceptions(a).docker_state, 1);
+        assert!(render_summary(&outcomes[0]).contains("1 single-service grants (1 docker_state)"));
+    }
+
+    #[test]
+    fn covering_classes_follow_kind_and_read_only() {
+        use HostPathKind::*;
+        assert_eq!(
+            covering_class(Device, "/dev/dri/card0", false),
+            Some(BindClass::Gpu)
+        );
+        assert_eq!(covering_class(VolumeBind, "/dev/dri", false), None);
+        assert_eq!(
+            covering_class(VolumeBind, "/proc", true),
+            Some(BindClass::HostMetrics)
+        );
+        assert_eq!(covering_class(VolumeBind, "/proc", false), None);
+        assert_eq!(covering_class(EnvFile, "/etc/os-release", true), None);
+        assert_eq!(covering_class(Device, "/dev/sda", false), None);
+        assert_eq!(covering_class(VolumeBind, "/proc/", true), None);
+        assert!(bespoke("/dev/nvme0n1") && bespoke("/run/docker.sock"));
+        assert!(!bespoke("/dev/dri") && !bespoke("/proc"));
     }
 
     #[test]

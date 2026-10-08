@@ -11,7 +11,7 @@
 
 use hlctrl_core::priv_client::StreamBuffers;
 use hlctrl_core::priv_client::proto::HELPER_SOCKET_PATH;
-use hlctrl_core::priv_client::proto::docker_ops::ComposeRun;
+use hlctrl_core::priv_client::proto::docker_ops::{ComposeConfig, ComposeRun};
 use hlctrl_core::priv_client::proto::frame::limits;
 use hlctrl_core::priv_client::proto::fs_ops::{
     FileAttrs, FileRemove, FileRename, PathStat, SecretSet,
@@ -365,6 +365,84 @@ async fn helper_refuses_compose_binds() {
         ));
         assert_eq!(ps.trim(), "", "{project}: no container created");
     }
+}
+
+/// Node-level bind rules (§10.3) on the real compose renderer: the
+/// `host-metrics` class admits read-only `/proc` and `/sys` and refuses a
+/// read-write `/proc`; a vetted read-tier socket proxy mounts the socket with
+/// no policy line, a write-tier one only when opted in, and a privileged one
+/// or a plain service not at all. `compose.run up` refuses the project with
+/// exactly the refusals, and creates no container.
+#[tokio::test]
+#[ignore]
+#[serial]
+async fn helper_judges_bind_classes_and_socket_proxies() {
+    let client = helper::client();
+    let report = call::<ComposeConfig>(&client, json!({"project": "bindclass"}))
+        .await
+        .expect("compose.config");
+    assert!(report.ok, "{:?}", report.error);
+    let verdict = |service: &str, path: &str| -> String {
+        let r = report
+            .host_paths
+            .iter()
+            .find(|h| h.service.as_deref() == Some(service) && h.path == path)
+            .unwrap_or_else(|| panic!("{service} {path}: {:#?}", report.host_paths));
+        if r.allowed {
+            format!("ok:{}", r.rule)
+        } else {
+            r.rule.clone()
+        }
+    };
+    let sock = "/var/run/docker.sock";
+    for (service, path, want) in [
+        ("metrics", "/proc", "ok:class:host-metrics"),
+        ("metrics", "/sys", "ok:class:host-metrics"),
+        ("rwmetrics", "/proc", "read_only_required:host-metrics"),
+        ("readproxy", sock, "ok:socket_proxy:read"),
+        ("writeproxy", sock, "socket_proxy_write_not_allowed"),
+        ("optedin", sock, "ok:socket_proxy:write"),
+        ("privproxy", sock, "not_allowed"),
+        ("plain", sock, "not_allowed"),
+    ] {
+        assert_eq!(verdict(service, path), want, "{service} {path}");
+    }
+
+    let mut sink = StreamBuffers::default();
+    let e = client
+        .call_streaming::<ComposeRun>(
+            &params(json!({"project": "bindclass", "verb": "up"})),
+            None,
+            &mut sink,
+        )
+        .await
+        .expect_err("refused binds");
+    let d = expect_kind(&e, "bind_denied");
+    let mut refused: Vec<String> = d
+        .get("violations")
+        .and_then(Value::as_array)
+        .unwrap_or_else(|| panic!("violations: {e:?}"))
+        .iter()
+        .map(|v| {
+            format!(
+                "{} {}",
+                v["service"].as_str().unwrap_or_default(),
+                v["rule"].as_str().unwrap_or_default()
+            )
+        })
+        .collect();
+    refused.sort();
+    assert_eq!(
+        refused,
+        [
+            "plain not_allowed",
+            "privproxy not_allowed",
+            "rwmetrics read_only_required:host-metrics",
+            "writeproxy socket_proxy_write_not_allowed",
+        ]
+    );
+    let ps = guest_root_ok("docker ps -a -q --filter label=com.docker.compose.project=bindclass");
+    assert_eq!(ps.trim(), "", "no container created");
 }
 
 /// No op reaches `/etc/hlctrl/policy.toml`: no root resolves it, a link to

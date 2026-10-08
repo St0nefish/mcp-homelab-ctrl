@@ -213,6 +213,51 @@ install -d -o root -g root -m 0700 /testpool/hl/apps/secbind/secrets
 printf 'v\n' >/testpool/hl/apps/secbind/secrets/token
 chmod 0400 /testpool/hl/apps/secbind/secrets/token
 
+# Node-level bind rules (§10.3): the host-metrics class and vetted socket
+# proxies. Only rendered (compose.config) and refused (compose.run), never
+# started, so no image is pulled.
+project bindclass 'services:
+  metrics:
+    image: alpine:3.21
+    command: ["sleep", "600"]
+    volumes:
+      - /proc:/host/proc:ro
+      - /sys:/host/sys:ro
+  rwmetrics:
+    image: alpine:3.21
+    command: ["sleep", "600"]
+    volumes:
+      - /proc:/host/proc
+  readproxy:
+    image: tecnativa/docker-socket-proxy:0.3
+    environment:
+      CONTAINERS: "1"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+  writeproxy:
+    image: tecnativa/docker-socket-proxy:0.3
+    environment:
+      POST: "1"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+  optedin:
+    image: ghcr.io/tecnativa/docker-socket-proxy:0.3
+    environment:
+      POST: "1"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+  privproxy:
+    image: tecnativa/docker-socket-proxy:0.3
+    privileged: true
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+  plain:
+    image: alpine:3.21
+    command: ["sleep", "600"]
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+'
+
 # ---------------------------------------------------------------------------
 # A second local user for the peer-uid case (§14.4 case 10)
 # ---------------------------------------------------------------------------

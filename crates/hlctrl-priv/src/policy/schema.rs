@@ -122,6 +122,15 @@ pub struct BindSection {
     /// `"project"` or `"project/service"` → profiles.
     #[serde(default)]
     pub grants: BTreeMap<GrantKey, Vec<ProfileName>>,
+    /// Compiled-in bind classes enabled on this node, by name
+    /// ([`super::classes::BindClass`]); every project and service gets them.
+    /// An unknown name fails the load.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub classes: Vec<String>,
+    /// `"project"` or `"project/service"`: the vetted docker-socket proxies
+    /// allowed a write tier (§10.3). A read-tier proxy needs no entry.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub write_proxies: Vec<GrantKey>,
 }
 
 /// `[bind.profiles.<name>]`.
@@ -142,6 +151,12 @@ pub struct BindProfile {
     /// be granted only to `project/service` keys.
     #[serde(default)]
     pub contains_secrets: bool,
+    /// The sources are docker's own image or container state (beneath
+    /// `.../docker/system/{image,containers}`), which the `docker_system`
+    /// floor otherwise refuses. Requires `read_only`, no `devices`, and may
+    /// be granted only to `project/service` keys.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub docker_state: bool,
 }
 
 /// A `[bind.grants]` key: a project, or a service of one.

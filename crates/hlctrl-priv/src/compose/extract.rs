@@ -69,6 +69,120 @@ pub struct Rendered {
     pub services: Vec<String>,
     pub host_paths: Vec<HostPath>,
     pub named_volumes: Vec<NamedVolumeUse>,
+    /// Per service, what the bind check needs to recognize a vetted
+    /// docker-socket proxy (§10.3).
+    pub facts: BTreeMap<String, ServiceFacts>,
+}
+
+/// The service-level facts of one rendered service the bind check reads.
+/// Never leaves the helper: `environment` can hold interpolated secrets.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ServiceFacts {
+    /// `image`, as rendered.
+    pub image: Option<String>,
+    /// A `build` section is present: the image is built here.
+    pub build: bool,
+    /// `environment` (with every `env_file` merged in by compose). A value
+    /// of `None` is a variable compose left unset.
+    pub environment: BTreeMap<String, Option<String>>,
+    /// `environment` was present in a shape this module does not read.
+    pub environment_unreadable: bool,
+    /// `command`, as rendered (a list; a string is split on whitespace).
+    pub command: Option<Vec<String>>,
+    /// `entrypoint` is set.
+    pub entrypoint: bool,
+    pub privileged: bool,
+    /// `cap_add` is non-empty.
+    pub cap_add: bool,
+    /// `devices` or `device_cgroup_rules` is non-empty.
+    pub devices: bool,
+    /// A host namespace or mode: `pid`, `network_mode`, `ipc`, `userns_mode`,
+    /// `uts` or `cgroup` is `host`.
+    pub host_namespace: bool,
+    /// A `security_opt` disables confinement (`unconfined`, `label=disable`,
+    /// `label:disable`).
+    pub unconfined: bool,
+    /// `volumes_from` is non-empty.
+    pub volumes_from: bool,
+}
+
+/// `def[key]` holds anything other than null, false, an empty list or an
+/// empty map.
+fn non_empty(def: &Json, key: &str) -> bool {
+    match def.get(key) {
+        None | Some(Json::Null) | Some(Json::Bool(false)) => false,
+        Some(Json::Array(a)) => !a.is_empty(),
+        Some(Json::Object(m)) => !m.is_empty(),
+        Some(Json::String(s)) => !s.is_empty(),
+        Some(_) => true,
+    }
+}
+
+fn service_facts(def: &Json) -> ServiceFacts {
+    let mut f = ServiceFacts {
+        image: def.get("image").and_then(as_str).map(str::to_string),
+        build: def.get("build").is_some_and(|b| !b.is_null()),
+        entrypoint: non_empty(def, "entrypoint"),
+        privileged: def.get("privileged").and_then(Json::as_bool) == Some(true),
+        cap_add: non_empty(def, "cap_add"),
+        devices: non_empty(def, "devices") || non_empty(def, "device_cgroup_rules"),
+        volumes_from: non_empty(def, "volumes_from"),
+        ..ServiceFacts::default()
+    };
+    f.host_namespace = ["pid", "network_mode", "ipc", "userns_mode", "uts", "cgroup"]
+        .iter()
+        .any(|k| def.get(*k).and_then(as_str) == Some("host"));
+    f.unconfined = def
+        .get("security_opt")
+        .and_then(Json::as_array)
+        .into_iter()
+        .flatten()
+        .any(|o| {
+            o.as_str().is_none_or(|s| {
+                let s = s.to_ascii_lowercase();
+                s.contains("unconfined") || s == "label=disable" || s == "label:disable"
+            })
+        });
+    match def.get("environment") {
+        None | Some(Json::Null) => {}
+        Some(Json::Object(m)) => {
+            for (k, v) in m {
+                let value = match v {
+                    Json::Null => None,
+                    Json::String(s) => Some(s.clone()),
+                    other => Some(other.to_string()),
+                };
+                f.environment.insert(k.clone(), value);
+            }
+        }
+        Some(Json::Array(a)) => {
+            for e in a {
+                match e.as_str() {
+                    Some(s) => match s.split_once('=') {
+                        Some((k, v)) => {
+                            f.environment.insert(k.to_string(), Some(v.to_string()));
+                        }
+                        None => {
+                            f.environment.insert(s.to_string(), None);
+                        }
+                    },
+                    None => f.environment_unreadable = true,
+                }
+            }
+        }
+        Some(_) => f.environment_unreadable = true,
+    }
+    f.command = match def.get("command") {
+        None | Some(Json::Null) => None,
+        Some(Json::Array(a)) => Some(
+            a.iter()
+                .map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_string))
+                .collect(),
+        ),
+        Some(Json::String(s)) => Some(s.split_whitespace().map(str::to_string).collect()),
+        Some(other) => Some(vec![other.to_string()]),
+    };
+    f
 }
 
 /// Why the rendered config could not be read.
@@ -210,6 +324,7 @@ pub fn rendered(bytes: &[u8], project: &str) -> Result<Rendered, ExtractError> {
 
     for (svc, def) in services {
         out.services.push(svc.clone());
+        out.facts.insert(svc.clone(), service_facts(def));
         let s = Some(svc.as_str());
 
         // env_file: strings, or {path, required}.
@@ -683,6 +798,73 @@ mod tests {
         assert_eq!(df.base.as_deref(), Some("/p/web/src"));
         let names: Vec<&str> = r.named_volumes.iter().map(|v| v.name.as_str()).collect();
         assert_eq!(names, ["web_cache", "shared", "web_named"]);
+    }
+
+    /// The service-level facts the socket-proxy recognition reads.
+    #[test]
+    fn rendered_service_facts() {
+        let cfg = json!({
+            "services": {
+                "proxy": {
+                    "image": "tecnativa/docker-socket-proxy:0.3",
+                    "environment": {"POST": "1", "CONTAINERS": "1", "UNSET": null},
+                    "volumes": [{"type": "bind", "source": "/var/run/docker.sock", "target": "/var/run/docker.sock", "read_only": true}]
+                },
+                "wollo": {
+                    "image": "wollomatic/socket-proxy:1",
+                    "command": ["-allowGET=.*", "-loglevel=info"],
+                    "environment": ["SP_ALLOW_HEAD=.*", "BARE"]
+                },
+                "wide": {
+                    "image": "x",
+                    "build": {"context": "/p/web/src"},
+                    "entrypoint": ["sh"],
+                    "privileged": true,
+                    "cap_add": ["SYS_ADMIN"],
+                    "device_cgroup_rules": ["c 1:3 mr"],
+                    "network_mode": "host",
+                    "security_opt": ["seccomp=unconfined"],
+                    "volumes_from": ["db"]
+                },
+                "quiet": {
+                    "image": "x",
+                    "cap_add": [],
+                    "pid": "service:other",
+                    "security_opt": ["no-new-privileges:true"],
+                    "command": "serve --port 80"
+                }
+            }
+        });
+        let r = rendered(cfg.to_string().as_bytes(), "web").unwrap();
+        let p = &r.facts["proxy"];
+        assert_eq!(
+            p.image.as_deref(),
+            Some("tecnativa/docker-socket-proxy:0.3")
+        );
+        assert_eq!(p.environment["POST"].as_deref(), Some("1"));
+        assert_eq!(p.environment["UNSET"], None);
+        assert!(!p.build && !p.privileged && p.command.is_none());
+        let w = &r.facts["wollo"];
+        assert_eq!(
+            w.command.as_deref().unwrap(),
+            ["-allowGET=.*", "-loglevel=info"]
+        );
+        assert_eq!(w.environment["SP_ALLOW_HEAD"].as_deref(), Some(".*"));
+        assert_eq!(w.environment["BARE"], None);
+        let wide = &r.facts["wide"];
+        assert!(
+            wide.build
+                && wide.entrypoint
+                && wide.privileged
+                && wide.cap_add
+                && wide.devices
+                && wide.host_namespace
+                && wide.unconfined
+                && wide.volumes_from
+        );
+        let q = &r.facts["quiet"];
+        assert!(!q.cap_add && !q.host_namespace && !q.unconfined);
+        assert_eq!(q.command.as_deref().unwrap(), ["serve", "--port", "80"]);
     }
 
     #[test]

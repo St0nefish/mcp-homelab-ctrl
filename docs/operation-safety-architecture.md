@@ -422,7 +422,7 @@ the real path. Names fold case.
 | `secret_dir` | `<root>/<project>/secrets/**` under a root with `projects = true` | **Write-only.** `file.read` refuses; `dir.list` shows name, kind, size and mtime only. Writes go through `secret.set`, `secret.env_set`, `file.remove`, `file.attrs`, `dir.create`; `file.write` refuses |
 | `secret_name` | `.htpasswd`, `acme.json`; extensions `key`, `pem`, `p12`, `pfx`; prefixes `id_rsa`, `id_ecdsa`, `id_ed25519` | `file.read` refuses; `dir.list` shows metadata only. `file.write` accepts `expect.absent` only; a sha256 expectation is `denied` (it would be a content oracle) |
 | `snapshot_dir` | any component `.zfs` or `.snapshots` | every path operation refuses (`btrfs.subvolume_show` is the one exception, for inspecting a pre-op snapshot) |
-| `docker_system` | `/**/docker/system/**`; datasets `**/docker/system/**` | every operation refuses |
+| `docker_system` | `/**/docker/system/**`; datasets `**/docker/system/**` | every operation refuses (the bind check's docker-state exception, §8.5, is the one exception: a read-only mount of image or container state by one granted service) |
 | `run_secrets` | `/run/secrets/**` | every operation refuses |
 
 `file.rename` refuses when either side matches `secret_dir` or `secret_name`.
@@ -650,7 +650,8 @@ each by walking from `/` one component at a time with `openat2`, and judges it b
 these rules, in order, the first that decides winning:
 
 0. **Container refs.** `volumes_from: container:<name>` is refused.
-1. **Floor.** `snapshot_dir`, `docker_system`, `run_secrets` paths.
+1. **Floor.** `snapshot_dir`, `docker_system`, `run_secrets` paths (with the
+   one docker-state exception below).
 2. **The project directory.** A mount equal to the project directory or an
    ancestor of it, or equal to a `-f` file or `.env`, is refused.
 3. **Secrets and other projects.** A path inside any project's `secrets/` is
@@ -664,15 +665,58 @@ these rules, in order, the first that decides winning:
 4. **Build context** equal to a project directory that has a `secrets/` entry.
 5. **Compose-read files** outside the project directory, or reached through a
    symlink, or not regular files.
-6. **Allow:** strictly beneath the project directory; at or beneath a
-   `bind.allow` entry (not for devices); or covered by an applicable profile.
-7. Otherwise `not_allowed`.
+6. **Allow,** in order: strictly beneath the project directory; at or beneath a
+   `bind.allow` entry (not for devices); the docker socket mounted by a vetted
+   socket proxy (`socket_proxy:<read|write>`); a path of a bind class the node
+   enables (`class:<name>`); or covered by an applicable profile.
+7. Otherwise `socket_proxy_write_not_allowed`, `read_only_required:<name>` or
+   `not_allowed`.
+
+**Node-level rules: classes and socket proxies.** Most services that reach
+outside their project directory do so by convention: a GPU, host metrics, the
+journal, a docker-socket proxy. These are node-level settings rather than
+per-service grants, so a node's policy needs single-service exceptions only for
+the genuinely unusual:
+
+- `[bind] classes = [...]` enables compiled-in classes for every project:
+  `gpu` (the device nodes `/dev/dri/**`, `/dev/kfd` and the nvidia nodes),
+  `host-metrics` (exactly `/proc`, `/sys`, `/sys/fs/cgroup`, `/run/udev`,
+  `/etc/os-release`, `/etc/machine-id`, `/var/lib/node_exporter/textfile`, read-only) and
+  `host-logs` (exactly `/var/log/journal`, read-only). The paths are matched
+  component by component in code; no class names a raw block device or the
+  docker socket, and an unknown class name fails the load.
+- A **vetted socket proxy** — a `tecnativa/docker-socket-proxy` or
+  `wollomatic/socket-proxy` image from Docker Hub or `ghcr.io`, not built
+  locally, not privileged, with no added capabilities, devices, host
+  namespaces, unconfined security options or `volumes_from`, whose only host
+  mount is the docker socket — may mount the raw socket. One that forwards
+  only reads needs no policy line; one that forwards writes (or whose tier
+  cannot be read from its rendered environment and command) needs its
+  `project/service` in `[bind] write_proxies`. Every other service mounting
+  the socket needs a profile grant, as before.
+
+Classes and the proxy rule are allowances at rule 6: every refusal of rules 0
+to 5 still wins over them.
 
 **Profiles and grants live only in the policy.** `[bind.profiles.<name>]`
 declares `sources`, `devices` and `read_only`; `global_profiles` applies to every
 project; `[bind.grants]` maps `project` or `project/service` to profile names.
 When every matching profile is `read_only`, the mount must be read-only. No
-compose label or field can grant anything, and no grant can widen rules 1 to 5.
+compose label or field can grant anything, and no grant can widen rules 1 to 5
+beyond the two exceptions below.
+
+**Docker-state exception.** The `docker_system` floor keeps docker's own data
+root out of every container. A profile with `docker_state = true` (which
+requires `read_only = true`, has no devices, may not be global, may be granted
+only to a `project/service` key, and whose sources must each lie beneath
+`.../docker/system/image` or `.../docker/system/containers`) sets that one
+floor aside for a read-only, non-device mount of image or container state by
+the service it is granted to. Everything else under `docker/system` (volumes,
+overlay2, buildkit, network, plugins, swarm, tmp) stays refused, and every
+other rule still applies. This is the only way a `docker/system` path is ever
+mountable. It exists for cadvisor, which reads image and container metadata
+there to attribute container metrics on the ZFS graph driver, and for a log
+collector's fallback to per-container log files; both only read.
 
 **Whole-pool exception.** A profile with `contains_secrets = true` (which
 requires `read_only = true`, may not be global, and may be granted only to a
@@ -950,7 +994,7 @@ unless marked unverified.
 | Path resolution | Done. `openat2` beneath root fds, no symlinks, no hardlink mutation, a clippy ban on path-taking `std::fs` calls. |
 | Secrets floor | Done. `crates/hlctrl-priv/src/floor.rs`; write-only `secrets/`; `secret.set`/`env_keys`/`env_set`; `homelab_secret_list` returns names, sizes, times and env key names, never content or a hash. |
 | By-reference secret write | Done. `homelab_secret_set` resolves `op://` with the `op` CLI under its own service-account token; plaintext only in a zeroizing buffer and the helper's stdin stream. |
-| Bind policy | Done. `compose::bind::check` with pre-check, profiles, grants and the `contains_secrets` exception; `hlctrl policy audit` drafts a `[bind]` from the verdicts. |
+| Bind policy | Done. `compose::bind::check` with pre-check, profiles, grants, the `contains_secrets` and `docker_state` exceptions, node-level bind classes (`gpu`, `host-metrics`, `host-logs`) and vetted docker-socket proxies (`write_proxies` opt-in for the write tier); `hlctrl policy audit` drafts a `[bind]` from the verdicts, node-level settings first, and reports the exception counts. |
 | Locks | Done. Helper `flock` keys, global order, `lock.session`, implied keys, destroy set, `lock.status`; the controller holds no lock of its own. |
 | Pre-operation snapshots | Done for the file tools and `homelab_secret_set` (`files::snapshot::capture_pre_write`): fail-closed, `Ok(None)` only when there is nothing to snapshot. Not taken for dataset operations, `homelab_compose` or `homelab_compose_down`. No `RecoveryProof` type exists. `fs-dredge` lives in a separate repo. |
 | Operation catalogue | Helper side: done, a closed enum with typed params and results. Tools are hand-written over the catalogue (§4.4); there is no generated surface and no `OpClass`/`DataFlow` type: the classes in §4.1 are documentation. `homelab_compose` resolves `service` through discovery and takes `operation` as an enum. |

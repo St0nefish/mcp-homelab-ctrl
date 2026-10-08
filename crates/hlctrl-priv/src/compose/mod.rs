@@ -7,6 +7,8 @@
 //!   untrusted symlink.
 //! - [`bind`] — the bind check (§10.3), one function for `compose.run`,
 //!   `compose.config` and `hlctrl policy audit`.
+//! - [`proxy`] — the service-level half of recognizing a vetted
+//!   docker-socket proxy.
 //!
 //! Every compose invocation, whatever the verb, is preceded by
 //! [`precheck`]: compose runs as root and opens `.env`, every `-f` file,
@@ -19,6 +21,7 @@ pub mod bind;
 pub mod extract;
 pub mod hostfs;
 pub mod project;
+pub mod proxy;
 pub mod redact;
 
 use std::collections::BTreeSet;
@@ -542,10 +545,11 @@ pub fn full_check(
             }
         }
     }
-    let reports = dedup(bind::check(
+    let reports = dedup(bind::check_with(
         &o.scope(),
         rt.policy.bind(),
         &paths,
+        &r.facts,
         &RealHostFs,
     ));
     Ok((r.services, reports))

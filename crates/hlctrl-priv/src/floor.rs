@@ -161,6 +161,23 @@ pub fn floor_for(abs: &NormPath, project_rel: Option<&[&str]>) -> Option<FloorRu
     None
 }
 
+/// Every refuse-everything rule matching `abs`, in [`floor_for`]'s order
+/// (`snapshot_dir` first, then the compiled-in hard blocks). For a caller
+/// that may set one rule aside (the bind check's `docker_state` exception)
+/// and must still see every other.
+pub fn refusing_rules(abs: &NormPath) -> Vec<FloorRule> {
+    let mut out = Vec::new();
+    if has_snapshot_component(abs.components().iter().map(String::as_str)) {
+        out.push(FloorRule::SnapshotDir);
+    }
+    for rule in crate::guard::hard_blocks() {
+        if rule.namespace() == Namespace::Path && rule.covers(Target::Path(abs)) {
+            out.push(FloorRule::for_hard_block(rule.source()));
+        }
+    }
+    out
+}
+
 /// Whether `rule` lets `op` proceed. `None` always proceeds.
 pub fn floor_permits(rule: Option<FloorRule>, op: Operation) -> bool {
     match rule.map(FloorRule::effect) {

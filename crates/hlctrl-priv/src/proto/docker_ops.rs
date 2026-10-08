@@ -1004,7 +1004,8 @@ pub struct HostPathReport {
     pub read_only: bool,
     pub allowed: bool,
     /// The rule that allowed (`project_local`, `bind_allow`,
-    /// `profile:<name>`, `secrets_delivery`) or refused it (§10.3).
+    /// `socket_proxy:<read|write>`, `class:<name>`, `profile:<name>`,
+    /// `secrets_delivery`) or refused it (§10.3).
     pub rule: String,
 }
 

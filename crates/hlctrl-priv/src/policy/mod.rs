@@ -12,6 +12,7 @@
 //!   runtime directories, `protected_hardlinks`, that `peer_uid` exists and
 //!   that every root is a real directory reached without a symlink.
 
+pub mod classes;
 pub mod schema;
 
 #[cfg(feature = "server")]
@@ -21,7 +22,8 @@ use std::collections::BTreeMap;
 
 use crate::guard::{Namespace, Pattern, PatternError, Rule, RuleSet, Segment};
 use crate::path::NormPath;
-use crate::proto::types::{NameError, ProfileName, RootName};
+use crate::proto::types::{NameError, ProfileName, ProjectName, RootName, ServiceName};
+use classes::BindClass;
 use schema::{BindSection, FsSection, GrantKey, PolicyFile, RedactRule};
 
 pub use schema::POLICY_VERSION;
@@ -96,6 +98,16 @@ pub enum PolicyError {
         name: ProfileName,
         rule: &'static str,
     },
+    /// A `docker_state` profile without `read_only`, with `devices`, with
+    /// `contains_secrets`, with a source outside docker's image or container
+    /// state, in `global_profiles`, or granted to a bare project.
+    #[error("bind: docker_state profile {name} {rule}")]
+    DockerState {
+        name: ProfileName,
+        rule: &'static str,
+    },
+    #[error("bind.classes: {name:?} is not a bind class (known: gpu, host-logs, host-metrics)")]
+    UnknownClass { name: String },
     #[error("{what}: {source}")]
     Name {
         what: &'static str,
@@ -171,6 +183,39 @@ pub struct Profile {
     /// What it admits may contain `secrets/` directories. Always
     /// `read_only`, never global, granted only to `project/service`.
     pub contains_secrets: bool,
+    /// Its sources are docker's image or container state
+    /// ([`is_docker_state_path`]), mountable read-only despite the
+    /// `docker_system` floor. Always `read_only`, no devices, never global,
+    /// granted only to `project/service`.
+    pub docker_state: bool,
+}
+
+/// The subtrees of a docker data root's `system/` directory a
+/// `docker_state` profile may admit: image metadata and per-container state
+/// (what cadvisor reads on a ZFS graph driver, and container logs).
+/// Everything else there (`volumes`, `overlay2`, `buildkit`, `network`,
+/// `plugins`, `swarm`, `tmp`, ...) stays behind the floor.
+pub const DOCKER_STATE_SUBTREES: &[&str] = &["image", "containers"];
+
+/// Whether `path` lies in docker's image or container state: it has at least
+/// one `docker/system` pair of components (in any case, as the floor matches
+/// them), and every such pair is followed by a component in
+/// [`DOCKER_STATE_SUBTREES`] (exact case).
+pub fn is_docker_state_path(path: &NormPath) -> bool {
+    let c = path.components();
+    let mut seen = false;
+    for i in 0..c.len().saturating_sub(1) {
+        if c[i].eq_ignore_ascii_case("docker") && c[i + 1].eq_ignore_ascii_case("system") {
+            seen = true;
+            if !c
+                .get(i + 2)
+                .is_some_and(|s| DOCKER_STATE_SUBTREES.contains(&s.as_str()))
+            {
+                return false;
+            }
+        }
+    }
+    seen
 }
 
 /// The `[bind]` section, validated (§10.3). Enforcement is the compose
@@ -181,6 +226,20 @@ pub struct Bind {
     pub global_profiles: Vec<ProfileName>,
     pub profiles: BTreeMap<ProfileName, Profile>,
     pub grants: BTreeMap<GrantKey, Vec<ProfileName>>,
+    /// Enabled bind classes, sorted, no duplicates.
+    pub classes: Vec<BindClass>,
+    /// The vetted socket proxies allowed a write tier.
+    pub write_proxies: Vec<GrantKey>,
+}
+
+impl Bind {
+    /// Whether `project`'s `service` is opted in to a write-tier socket proxy.
+    pub fn write_proxy_allowed(&self, project: &ProjectName, service: &ServiceName) -> bool {
+        self.write_proxies.iter().any(|k| match k {
+            GrantKey::Project(p) => p == project,
+            GrantKey::Service(p, s) => p == project && s == service,
+        })
+    }
 }
 
 /// A validated policy.
@@ -445,6 +504,26 @@ fn validate_bind(bind: &BindSection) -> Result<Bind, PolicyError> {
                 rule: "must also set read_only = true",
             });
         }
+        if profile.docker_state {
+            let refuse = |rule| PolicyError::DockerState {
+                name: name.clone(),
+                rule,
+            };
+            if !profile.read_only {
+                return Err(refuse("must also set read_only = true"));
+            }
+            if !devices.is_empty() {
+                return Err(refuse("may not have devices"));
+            }
+            if profile.contains_secrets {
+                return Err(refuse("may not also set contains_secrets"));
+            }
+            if !sources.iter().all(|e| is_docker_state_path(e.path())) {
+                return Err(refuse(
+                    "sources must each lie beneath .../docker/system/image or .../docker/system/containers",
+                ));
+            }
+        }
         profiles.insert(
             name.clone(),
             Profile {
@@ -452,6 +531,7 @@ fn validate_bind(bind: &BindSection) -> Result<Bind, PolicyError> {
                 sources,
                 read_only: profile.read_only,
                 contains_secrets: profile.contains_secrets,
+                docker_state: profile.docker_state,
             },
         );
     }
@@ -465,6 +545,12 @@ fn validate_bind(bind: &BindSection) -> Result<Bind, PolicyError> {
         };
         if p.contains_secrets {
             return Err(PolicyError::ContainsSecrets {
+                name: name.clone(),
+                rule: "may not be in global_profiles",
+            });
+        }
+        if p.docker_state {
+            return Err(PolicyError::DockerState {
                 name: name.clone(),
                 rule: "may not be in global_profiles",
             });
@@ -484,14 +570,32 @@ fn validate_bind(bind: &BindSection) -> Result<Bind, PolicyError> {
                     rule: "may be granted only to a project/service key",
                 });
             }
+            if p.docker_state && matches!(key, GrantKey::Project(_)) {
+                return Err(PolicyError::DockerState {
+                    name: name.clone(),
+                    rule: "may be granted only to a project/service key",
+                });
+            }
         }
     }
+
+    let mut classes = Vec::new();
+    for name in &bind.classes {
+        classes.push(
+            BindClass::parse(name)
+                .ok_or_else(|| PolicyError::UnknownClass { name: name.clone() })?,
+        );
+    }
+    classes.sort();
+    classes.dedup();
 
     Ok(Bind {
         allow,
         global_profiles: bind.global_profiles.clone(),
         profiles,
         grants: bind.grants.clone(),
+        classes,
+        write_proxies: bind.write_proxies.clone(),
     })
 }
 
@@ -837,6 +941,148 @@ pub(crate) mod tests {
             v
         });
         assert!(bad_key.is_err());
+    }
+
+    #[test]
+    fn docker_state_paths() {
+        let p = |s| NormPath::parse(s).unwrap();
+        for ok in [
+            "/fast/docker/system/image",
+            "/fast/docker/system/image/zfs/layerdb",
+            "/var/lib/docker/system/containers/abc/abc-json.log",
+            "/x/Docker/SYSTEM/containers",
+        ] {
+            assert!(is_docker_state_path(&p(ok)), "{ok}");
+        }
+        for no in [
+            "/fast/docker/system",
+            "/fast/docker/system/volumes",
+            "/fast/docker/system/overlay2/x",
+            "/fast/docker/system/buildkit",
+            "/fast/docker/system/Image",
+            "/fast/docker/system/image/docker/system/volumes",
+            "/var/lib/docker/containers",
+            "/fast/media",
+        ] {
+            assert!(!is_docker_state_path(&p(no)), "{no}");
+        }
+    }
+
+    #[test]
+    fn docker_state_profiles() {
+        let state = |extra: serde_json::Value| {
+            let mut p = serde_json::json!({
+                "sources": ["/fast/docker/system/image/**", "/fast/docker/system/containers"],
+                "read_only": true,
+                "docker_state": true
+            });
+            for (k, v) in extra.as_object().unwrap() {
+                p[k] = v.clone();
+            }
+            p
+        };
+        let p = with_bind(serde_json::json!({
+            "profiles": {"cadvisor": state(serde_json::json!({}))},
+            "grants": {"monitoring/cadvisor": ["cadvisor"]}
+        }))
+        .unwrap();
+        assert!(p.bind().profiles[&ProfileName::parse("cadvisor").unwrap()].docker_state);
+        let refused = [
+            (
+                serde_json::json!({"profiles": {"s": state(serde_json::json!({"read_only": false}))},
+                                   "grants": {"m/c": ["s"]}}),
+                "read_only",
+            ),
+            (
+                serde_json::json!({"profiles": {"s": state(serde_json::json!({"devices": ["/dev/dri"]}))},
+                                   "grants": {"m/c": ["s"]}}),
+                "devices",
+            ),
+            (
+                serde_json::json!({"profiles": {"s": state(serde_json::json!({"contains_secrets": true}))},
+                                   "grants": {"m/c": ["s"]}}),
+                "contains_secrets",
+            ),
+            (
+                serde_json::json!({"profiles": {"s": state(serde_json::json!({"sources": ["/fast/docker/system/volumes/x"]}))},
+                                   "grants": {"m/c": ["s"]}}),
+                "beneath",
+            ),
+            (
+                serde_json::json!({"profiles": {"s": state(serde_json::json!({"sources": ["/fast/docker/system/**"]}))},
+                                   "grants": {"m/c": ["s"]}}),
+                "beneath",
+            ),
+            (
+                serde_json::json!({"profiles": {"s": state(serde_json::json!({"sources": ["/proc"]}))},
+                                   "grants": {"m/c": ["s"]}}),
+                "beneath",
+            ),
+            (
+                serde_json::json!({"profiles": {"s": state(serde_json::json!({}))},
+                                   "global_profiles": ["s"]}),
+                "global_profiles",
+            ),
+            (
+                serde_json::json!({"profiles": {"s": state(serde_json::json!({}))},
+                                   "grants": {"m": ["s"]}}),
+                "project/service",
+            ),
+        ];
+        for (b, why) in refused {
+            let e = with_bind(b.clone()).unwrap_err();
+            assert!(
+                matches!(&e, PolicyError::DockerState { rule, .. } if rule.contains(why)),
+                "{b}: {e:?}"
+            );
+        }
+        // Unset, the field is not serialized.
+        let v = serde_json::to_value(
+            &with_bind(serde_json::json!({"profiles": {"p": {"sources": ["/x"]}}}))
+                .unwrap()
+                .file()
+                .bind,
+        )
+        .unwrap();
+        assert!(v["profiles"]["p"].get("docker_state").is_none());
+    }
+
+    #[test]
+    fn classes_and_write_proxies() {
+        let p = with_bind(serde_json::json!({
+            "classes": ["host-metrics", "gpu", "gpu"],
+            "write_proxies": ["portainer/socket-proxy", "traefik"]
+        }))
+        .unwrap();
+        let b = p.bind();
+        assert_eq!(b.classes, [BindClass::Gpu, BindClass::HostMetrics]);
+        let proj = |s| ProjectName::parse(s).unwrap();
+        let svc = |s| ServiceName::parse(s).unwrap();
+        assert!(b.write_proxy_allowed(&proj("portainer"), &svc("socket-proxy")));
+        assert!(!b.write_proxy_allowed(&proj("portainer"), &svc("agent")));
+        assert!(b.write_proxy_allowed(&proj("traefik"), &svc("anything")));
+        assert!(!b.write_proxy_allowed(&proj("other"), &svc("socket-proxy")));
+
+        for bad in ["docker-socket", "GPU", "", "raw-disk"] {
+            let e = with_bind(serde_json::json!({"classes": [bad]})).unwrap_err();
+            assert_eq!(
+                e,
+                PolicyError::UnknownClass {
+                    name: bad.to_string()
+                }
+            );
+        }
+        for bad in ["A/b", "a/b/c", "a/", ""] {
+            let mut v = base();
+            v["bind"] = serde_json::json!({"write_proxies": [bad]});
+            assert!(
+                serde_json::from_value::<PolicyFile>(v).is_err(),
+                "write_proxies {bad:?}"
+            );
+        }
+        // Unused, the fields are not serialized: the wire shape is unchanged.
+        let v = serde_json::to_value(&policy(base()).unwrap().file().bind).unwrap();
+        assert!(v.get("classes").is_none() && v.get("write_proxies").is_none());
     }
 
     #[test]

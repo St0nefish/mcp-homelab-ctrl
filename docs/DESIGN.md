@@ -132,7 +132,8 @@ On every managed node:
   the Ansible role, root-owned, and not writable through the helper. It declares
   the roots the helper may touch, the path and dataset allow/block lists, the
   redaction rules, the compose bind policy (`[bind]`: allowed subtrees,
-  profiles, per-service grants) and `exec_into_privileged`. Unknown keys fail
+  node-level bind classes, write-tier socket-proxy opt-ins, profiles,
+  per-service grants) and `exec_into_privileged`. Unknown keys fail
   the load. There is no `fs_rules` in `nodes.yaml`: an inventory that carries the
   key fails to load.
 - **Locks** are `flock(2)` files under `/run/hlctrl-priv/locks` (tmpfs), held by

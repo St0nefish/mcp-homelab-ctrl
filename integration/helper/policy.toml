@@ -44,3 +44,5 @@ block_datasets = ["testpool/hl/blocked"]
 
 [bind]
 allow = ["/testpool/hl/files/shared"]
+classes = ["host-metrics"]
+write_proxies = ["bindclass/optedin"]
