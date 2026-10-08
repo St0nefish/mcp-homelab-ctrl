@@ -25,18 +25,26 @@ classes = ["gpu", "host-metrics", "host-logs"]
 # "project/service" (or "project") here.
 write_proxies = ["traefik/socket-proxy"]
 
-[bind.profiles.backup-src]
-sources = ["/srv/media"]
-read_only = true
+# Subtrees any project on the node may bind read-write (not devices): shared
+# media and data datasets.
+allow = ["/data/media"]
 
-# Docker's own image and container state, read-only, for one service: the only
-# way past the docker_system floor (sources must lie beneath
+# A whole pool, read-only, for a backup service: the only way to mount a tree
+# that holds secrets/ directories or project directories. Read-only, and
+# granted only to a "project/service".
+[bind.profiles.backup-src]
+sources = ["/srv", "/data"]
+read_only = true
+contains_secrets = true
+
+# Docker's own container state, read-only, for one service: the only way past
+# the docker_system floor (sources must lie beneath
 # .../docker/system/image or .../docker/system/containers).
-[bind.profiles.cadvisor-state]
-sources = ["/srv/docker/system/image/**", "/srv/docker/system/containers/**"]
+[bind.profiles.alloy-docker-state]
+sources = ["/srv/docker/system/containers"]
 read_only = true
 docker_state = true
 
 [bind.grants]
 "backup/restic" = ["backup-src"]
-"monitoring/cadvisor" = ["cadvisor-state"]
+"monitoring/alloy" = ["alloy-docker-state"]

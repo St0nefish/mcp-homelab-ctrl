@@ -607,8 +607,8 @@ sources = ["/var/run/docker.sock"]
 sources = ["/fast", "/bulk", "/scratch"]
 read_only = true
 contains_secrets = true                  # bool, default false; requires read_only
-[bind.profiles.cadvisor-state]
-sources = ["/fast/docker/system/image/**", "/fast/docker/system/containers/**"]
+[bind.profiles.alloy-docker-state]
+sources = ["/fast/docker/system/containers"]
 read_only = true
 docker_state = true                      # bool, default false; requires read_only
 
@@ -616,7 +616,7 @@ docker_state = true                      # bool, default false; requires read_on
 monitoring = ["host-metrics", "docker-socket"]
 "scrutiny/scrutiny" = ["raw-disks"]
 "kopia/kopia" = ["backup"]
-"monitoring/cadvisor" = ["cadvisor-state"]
+"monitoring/alloy" = ["alloy-docker-state"]
 ```
 
 The schema reuses today's `FsRules` shape, including the redact fields
@@ -1694,10 +1694,10 @@ verdict is `profile:<name>` of that profile. Anything else under `docker/system`
 (`volumes`, `overlay2`, `buildkit`, `network`, `plugins`, `swarm`, `tmp`, the `system`
 directory itself), a read-write mount, a device, or another service stays
 `floor:docker_system`. This is the only way a `docker/system` path is ever mountable. It
-exists because cadvisor reads the image and container metadata there to attribute
-container metrics when docker runs on the ZFS graph driver, and a log collector (alloy)
-falls back to the per-container log files under `containers/` when the journal is not
-used; both need read access only, and only for the one service granted it.
+exists because a log collector (alloy) tails the per-container log files under
+`containers/`, and a container-metrics collector reads the image and container metadata
+there to attribute metrics when docker runs on the ZFS graph driver; both need read access
+only, and only for the one service granted it.
 
 Grants, classes and write-proxy opt-ins live **only** in the policy. No compose label or
 field can grant anything (a proxy's image and settings only decide whether the policy's

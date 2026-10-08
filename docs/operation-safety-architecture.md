@@ -714,9 +714,9 @@ floor aside for a read-only, non-device mount of image or container state by
 the service it is granted to. Everything else under `docker/system` (volumes,
 overlay2, buildkit, network, plugins, swarm, tmp) stays refused, and every
 other rule still applies. This is the only way a `docker/system` path is ever
-mountable. It exists for cadvisor, which reads image and container metadata
-there to attribute container metrics on the ZFS graph driver, and for a log
-collector's fallback to per-container log files; both only read.
+mountable. It exists for a log collector (alloy) tailing the per-container
+log files under `containers/`, and for a container-metrics collector reading
+image and container metadata there on the ZFS graph driver; both only read.
 
 **Whole-pool exception.** A profile with `contains_secrets = true` (which
 requires `read_only = true`, may not be global, and may be granted only to a

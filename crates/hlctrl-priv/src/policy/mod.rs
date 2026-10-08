@@ -192,7 +192,8 @@ pub struct Profile {
 
 /// The subtrees of a docker data root's `system/` directory a
 /// `docker_state` profile may admit: image metadata and per-container state
-/// (what cadvisor reads on a ZFS graph driver, and container logs).
+/// (container log files, and the metadata a container-metrics collector
+/// reads on a ZFS graph driver).
 /// Everything else there (`volumes`, `overlay2`, `buildkit`, `network`,
 /// `plugins`, `swarm`, `tmp`, ...) stays behind the floor.
 pub const DOCKER_STATE_SUBTREES: &[&str] = &["image", "containers"];
