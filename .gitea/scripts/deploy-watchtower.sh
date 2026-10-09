@@ -12,7 +12,8 @@
 #   DEPLOY_CONTAINER                  optional; matched as the anchored regex ^name$
 #   MCP_IMAGE                         used as image=<MCP_IMAGE>:latest without DEPLOY_CONTAINER
 #   DEPLOY_HEALTHZ_URL                optional; unset -> warn that the rollout is unverified, pass
-#   SHORT_SHA, VERSION                what /healthz must report (`.sha`, `.version`)
+#   SHORT_SHA, VERSION                what /healthz must report (`.sha`, `.version`): the
+#                                     promoted image's short tree and the release version
 #   DEPLOY_DEADLINE_S / DEPLOY_POLL_S / DEPLOY_REPOKE_S
 #                                     seconds; defaults 300 / 5 / 120
 set -euo pipefail
@@ -69,7 +70,7 @@ fi
 : "${SHORT_SHA:?}" "${VERSION:?}"
 
 # GET /healthz answers {"status", "version", "sha", "checks"}; `sha` is the 7-character
-# HLCTRL_MCP_GIT_SHA the dev build baked in (null when unknown). 404/502/503 are expected
+# HLCTRL_MCP_GIT_SHA build-image.sh baked in, the built tree's short hash (null when unknown). 404/502/503 are expected
 # while Traefik drops a container that is starting.
 start=$SECONDS
 repoked=false

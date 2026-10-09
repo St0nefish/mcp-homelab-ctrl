@@ -25,7 +25,7 @@ This crate no longer has its own VM harness. There is ONE harness:
 - **VM lifecycle + CI driver:** top-level `integration/` (`vm-test.sh`, packer,
   cloud-init, `docker-compose.vm-test.yml`). That VM image has **ZFS (vdb),
   btrfs (vdc), and Docker**, is provisioned with the node helper, and runs the four suites (core, mcp, compose,
-  cli) in the `ci-test` container — see `.gitea/workflows/release.yaml`.
+  cli) in the `ci-test` container — see `.gitea/scripts/vm-suite.sh` (run by `ci-slow`).
 
 ## Running
 

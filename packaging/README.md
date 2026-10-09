@@ -139,5 +139,9 @@ ansible-playbook -i packaging/ansible/inventory packaging/ansible/deploy.yml --a
 
 `.gitea/scripts/build-priv-binary.sh` builds `hlctrl-priv` for `x86_64-unknown-linux-musl`,
 checks that it is static, and checks that `hlctrl-priv --version` prints the workspace
-version. `dev.yaml` uploads the result as a build artifact; `release.yaml` publishes it and
-its `.sha256` with `.gitea/scripts/publish-priv-binary.sh`.
+version. CI's `ci-slow` (or `master.yml`'s fallback) builds it on the merged tree, installs
+it in the VM suite's guest, and after the suite passes keeps that exact file as generic
+package `hlctrl-priv-tree/<tree>` (`.gitea/scripts/stash-tested-priv.sh`). An owner release
+fetches the file tested for the released tree (`fetch-tested-priv.sh`, never a rebuild) and
+publishes it and its `.sha256` as `hlctrl-priv/<X.Y.Z>`
+(`.gitea/scripts/publish-priv-binary.sh`).

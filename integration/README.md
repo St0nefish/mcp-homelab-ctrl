@@ -129,7 +129,7 @@ deployer ALL=(root) NOPASSWD: /usr/bin/ip link set tap-vm-* master *
 deployer ALL=(root) NOPASSWD: /usr/bin/ip link set tap-vm-* up
 ```
 
-The release pipeline's `integration-tests` job runs with `VM_BRIDGE=br-ci0`,
+CI's VM suite (`.gitea/scripts/vm-suite.sh`) runs with `VM_BRIDGE=br-ci0`,
 so it exercises these rules.
 
 ### Disk space
@@ -143,7 +143,7 @@ so it exercises these rules.
 ## One-time: build the base image
 
 The base image (`base-ubuntu-zfs-ctrl-<version>.qcow2`) must exist on `VM_IMAGE_DIR`
-before any tests can run. Build it once by hand; after that `dev.yaml` rebuilds it (with the next patch
+before any tests can run. Build it once by hand; after that `master.yml` rebuilds it (with the next patch
 version) on every push to `master` that changes `packer/`:
 
 ```bash
@@ -309,9 +309,10 @@ never runs QEMU itself.
 
 | Workflow | What it does with the VM suite |
 |----------|--------------------------------|
-| `ci.yaml` (pull requests) | Compile-checks the integration targets only (`cargo test --workspace --all-targets --no-run`). Never boots a VM; the `#[ignore]`d tests do not run. |
-| `dev.yaml` (push to `master`) | Rebuilds the `ci-test` image when `integration/ci-test-image/` changes, and the VM base image when `integration/packer/` changes. Runs no tests. |
-| `release.yaml` (`integration-tests` job) | Boots the VM, provisions the helper and runs the four suites. Runs only when a release is published, at the tagged commit; never on a push to `master` or on a PR. `publish` and `publish-priv-binary` need it, so a failing suite moves no image tag, publishes no crate or helper binary and deploys nothing. |
+| `ci.yml` `ci-fast` (every PR push) | Compile-checks the integration targets only (`cargo test --workspace --all-targets --no-run`). Never boots a VM. |
+| `ci.yml` `ci-slow` (an armed PR whose diff touches a code path) | Boots the VM, provisions the helper and runs the four suites on the PR **merged onto master**. A PR merges only when it passes; the helper it installed is kept for the release (`stash-tested-priv.sh`) and the tree's image is tagged `:tree-<tree>` only after it. |
+| `master.yml` | `test` (the fallback, for a merge commit whose tree `ci-slow` did not test) runs the same suite on that commit. `build-ci-test-image` / `build-vm-base-image` rebuild the `ci-test` image when `integration/ci-test-image/` changed and the VM base image when `integration/packer/` changed. |
+| `release.yml` | Runs no suite: it promotes the tested tree's image and publishes the helper binary that suite tested. |
 
 ```text
 ubuntu-latest runner  --SSH-->  charlie (KVM host, user: deployer)
@@ -323,9 +324,9 @@ runner runs: vm-test.sh --wait-ssh, --provision-helper, --compose-up, --compose-
   ci-test container --SSH:22--> hlctrl-testvm-ci-<run_id>.local.example.org
 ```
 
-### `integration-tests` job
+### The VM suite step (`.gitea/scripts/vm-suite.sh`)
 
-Job-level environment:
+Step environment (identical in `ci.yml` `ci-slow` and `master.yml` `test`):
 
 | Variable | Value |
 |----------|-------|
@@ -343,21 +344,25 @@ Secrets and variables the job reads:
 
 | Name | Kind | Purpose |
 |------|------|---------|
-| `VM_HOST_SSH_KEY` | secret | Private key for `deployer@charlie`; the job fails if unset |
+| `VM_HOST_SSH_KEY` | secret | Private key for `deployer@charlie`; the step fails if unset |
 | `PACKAGE_REGISTRY_TOKEN` | secret | Registry login to pull the `ci-test` image |
 | `VM_HOST_ADDR`, `VM_HOST_USER`, `VM_IMAGE_DIR`, `VM_RUN_DIR`, `VM_EXTRA_SSH_KEY`, `VM_DEBUG` | variables | See above |
 
 Steps, in order:
 
-1. Check out the tagged commit; build the app binaries, the static
-   `hlctrl-priv` (`x86_64-unknown-linux-musl`) and the four stripped
-   integration test binaries (`integration-core`, `-mcp`, `-compose`, `-cli`).
-2. Set up SSH to the KVM host; clean up any leftover compose project and VM
+1. Before the step, the job built the static `hlctrl-priv`
+   (`x86_64-unknown-linux-musl`, `.gitea/scripts/build-priv-binary.sh`). The
+   script builds the app binaries and the four stripped integration test
+   binaries (`integration-core`, `-mcp`, `-compose`, `-cli`).
+2. The `ci-test` image: built from the tree into the local daemon when
+   `integration/ci-test-image/` changed against the PR's base (or the commit's
+   parent), otherwise `github.com/St0nefish/mcp-homelab-ctrl/ci-test:latest`
+   is pulled.
+3. Set up SSH to the KVM host; clean up any leftover compose project and VM
    for the namespace (`--compose-down`, `--stop`).
-3. Generate an ephemeral ed25519 key; `vm-test.sh --boot` (3 min timeout).
-4. `vm-test.sh --wait-ssh` while pulling
-   `github.com/St0nefish/mcp-homelab-ctrl/ci-test:latest` (3 min timeout).
-5. `vm-test.sh --provision-helper` with the helper built in step 1.
+4. Generate an ephemeral ed25519 key; `vm-test.sh --boot`, then
+   `vm-test.sh --wait-ssh` (3 min timeout each).
+5. `vm-test.sh --provision-helper` with the helper from step 1.
 6. `vm-test.sh --compose-up` (copies the workspace into the namespaced
    `ci-workspace-<namespace>` volume), then `--compose-test` (70 min timeout):
    core, mcp, compose, cli run in that order inside the `ci-test` container;
@@ -370,7 +375,7 @@ Steps, in order:
   Host prerequisites), and DHCP plus DNS registration of the guest hostname on
   that VLAN.
 - The `ci-test:latest` image and a base image in `VM_IMAGE_DIR` must exist;
-  `dev.yaml` maintains both.
+  `master.yml` maintains both.
 
 ---
 
@@ -393,7 +398,7 @@ Steps, in order:
 
 ### Bridge networking in CI
 
-The release pipeline sets `VM_BRIDGE=br-ci0`:
+CI sets `VM_BRIDGE=br-ci0`:
 
 - NIC1 (user-mode, `eth-internal`, MAC `52:54:00:00:00:01`) is always created.
 - NIC2 (`eth-lan`, MAC `52:54:00:00:00:02`) is added via tap+bridge; the guest

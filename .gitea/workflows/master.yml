@@ -1,0 +1,434 @@
+name: Master
+
+# pr-manual-release, every master commit (KB dev/tools/merge-train-pattern.md, "Test tree
+# and artifact naming"). Ships nothing: no release, no :latest, no crate, no helper
+# binary, no deploy — only the owner's `tea releases create` does (release.yml). Never
+# creates a release.
+#
+#   prepare   .gitea/scripts/master-plan.sh decides the mode:
+#               tag      :sha-<commit> exists (re-run) or :tree-<commit's tree> exists
+#                        (ci-slow tested exactly this tree): retag, no build, no tests
+#               build    FALLBACK: code changed and the tree is untested (master moved
+#                        after ci-slow, or a merge bypassed the gate): test + build here
+#               inherit  docs-only and same manifest version: reuse the parent's digest
+#               none     nothing to attach (a version-only commit: roll PR, hand bump)
+#   test      build only: everything ci-fast and ci-slow run, on the commit — fmt,
+#             clippy, workspace tests, the static node helper, the VM suite with it, and
+#             the helper kept for the release (stash-tested-priv.sh)
+#   image     (module: image) build only: build-tested-image.sh; then add :sha-<commit>
+#             and :<x.y.z>-dev.<n> to the digest, move :dev if the commit is still master's
+#             tip, prune
+#   verified  posts commit status VERIFIED_CONTEXT: success once the commit has a tested
+#             artifact (what release.yml requires); a `warning` for mode none, so a
+#             release of that commit fails at once
+#   build-ci-test-image / build-vm-base-image
+#             test infrastructure, not shipped: when this commit changed
+#             integration/ci-test-image/ (or integration/packer/), push ci-test:latest
+#             (or build the next base-ubuntu-zfs-ctrl-<ver>.qcow2 on the VM host). The VM
+#             suite uses both; ci-slow builds a changed ci-test image locally instead.
+#
+# Image tags (git.example.org/stonefish/hlctrl-mcp), all naming one digest per tree:
+#   :tree-<tree>        ci-slow (or the fallback); the tested build of that tree
+#   :build-<tree>       staging, before the smoke test
+#   :sha-<commit>       immutable; what a release promotes
+#   :<x.y.z>-dev.<n>    immutable (.gitea/scripts/dev-version.sh)
+#   :dev                the newest master commit with an image; only master's tip moves it
+#   :buildcache         layer cache, not an image
+# tree- tags are pruned to the newest KEEP_VERSIONS (sha-, build- and -dev. are not
+# pruned: older ones predate this pipeline). The tested helper binaries
+# (generic package hlctrl-priv-tree) are pruned to KEEP_HELPERS.
+#
+# Re-run a failed run from the Actions UI: every job is idempotent.
+
+on:
+  push:
+    branches: [master]
+
+# Per commit, never cancelled: a cancelled run leaves a commit with no artifact.
+concurrency:
+  group: master-${{ github.sha }}
+  cancel-in-progress: false
+
+env:
+  REGISTRY: git.example.org
+  OWNER: stonefish
+  NAME: hlctrl-mcp
+  KEEP_VERSIONS: 10
+  KEEP_HELPERS: 20
+  VERIFIED_CONTEXT: verified
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      mode: ${{ steps.plan.outputs.mode }}
+      digest: ${{ steps.plan.outputs.digest }}
+      tree: ${{ steps.plan.outputs.tree }}
+      reason: ${{ steps.plan.outputs.reason }}
+      version: ${{ steps.version.outputs.version }}
+      sha_tag: ${{ steps.version.outputs.sha_tag }}
+      manifest: ${{ steps.meta.outputs.version }}
+      initialised: ${{ steps.meta.outputs.initialised }}
+    env:
+      GITEA_TOKEN: ${{ secrets.GIT_PUSH_TOKEN }}
+      COMMIT: ${{ github.sha }}
+      # ── module: image ──
+      IMAGE: git.example.org/stonefish/hlctrl-mcp
+      TOKEN: ${{ secrets.PACKAGE_REGISTRY_TOKEN }} # owner-scoped; the bot token gets 401 on packages
+      # ── end module ──
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Read crate metadata
+        id: meta
+        run: .gitea/scripts/crate-meta.sh
+
+      - name: Compute dev version and tags
+        id: version
+        run: .gitea/scripts/dev-version.sh
+
+      # ── module: image ──
+      - name: Login to registry
+        run: echo "${TOKEN}" | docker login "${REGISTRY}" -u "${OWNER}" --password-stdin
+      # ── end module ──
+
+      # A registry error is not "not found": master-plan.sh fails rather than guessing.
+      - name: Decide what this commit needs
+        id: plan
+        run: .gitea/scripts/master-plan.sh
+
+  # Fallback only. The full suite first, so a fallback build is never tagged before the
+  # commit's tests passed.
+  test:
+    needs: [prepare]
+    if: needs.prepare.outputs.mode == 'build'
+    runs-on: heavy
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Read the Rust toolchain
+        id: rust
+        run: echo "version=$(.gitea/scripts/rust-version.sh)" >> "$GITHUB_OUTPUT"
+
+      - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master, 2026-09-29
+        with:
+          toolchain: ${{ steps.rust.outputs.version }}
+          components: clippy, rustfmt
+          targets: x86_64-unknown-linux-musl
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-slow-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-slow-${{ steps.rust.outputs.version }}-
+            cargo-ci-${{ steps.rust.outputs.version }}-
+
+      - name: Format
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Tests
+        run: cargo test --locked --workspace
+
+      - name: Build the node helper (static, checked, smoke-tested)
+        run: .gitea/scripts/build-priv-binary.sh
+
+      - name: Set up builder
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to registry
+        env:
+          TOKEN: ${{ secrets.PACKAGE_REGISTRY_TOKEN }}
+        run: echo "${TOKEN}" | docker login "${REGISTRY}" -u "${OWNER}" --password-stdin
+
+      - name: VM integration suite
+        timeout-minutes: 100
+        env:
+          HLCTRL_PRIV_BIN: ${{ github.workspace }}/dist/hlctrl-priv/hlctrl-priv-x86_64-unknown-linux-musl
+          # A ci-test change in this commit is tested with an image built from it.
+          CI_TEST_BASE: ${{ github.sha }}^1
+          VM_HOST_SSH_KEY_CONTENT: ${{ secrets.VM_HOST_SSH_KEY }}
+          VM_HOST_ADDR: ${{ vars.VM_HOST_ADDR || 'charlie.local.example.org' }}
+          VM_HOST_USER: ${{ vars.VM_HOST_USER || 'deployer' }}
+          VM_IMAGE_DIR: ${{ vars.VM_IMAGE_DIR }}
+          VM_RUN_DIR: ${{ vars.VM_RUN_DIR }}
+          VM_BRIDGE: "br-ci0"
+          VM_EXTRA_SSH_KEY: ${{ vars.VM_EXTRA_SSH_KEY }}
+          VM_DEBUG: ${{ vars.VM_DEBUG || '1' }}
+          VM_NAMESPACE: ci-${{ github.run_id }}
+          VM_GUEST_ADDR: hlctrl-testvm-ci-${{ github.run_id }}.local.example.org
+          VM_GUEST_PORT: "22"
+        run: .gitea/scripts/vm-suite.sh
+
+      - name: Keep the tested node helper for the release
+        if: needs.prepare.outputs.initialised == 'true'
+        env:
+          REGISTRY_URL: ${{ github.server_url }}
+          REGISTRY_TOKEN: ${{ secrets.PACKAGE_REGISTRY_TOKEN }}
+        run: .gitea/scripts/stash-tested-priv.sh "${{ needs.prepare.outputs.tree }}"
+
+  # ── module: image ──
+  image:
+    needs: [prepare, test]
+    if: >-
+      ${{ !cancelled() && needs.prepare.result == 'success' &&
+      needs.prepare.outputs.initialised == 'true' &&
+      (needs.prepare.outputs.mode == 'tag' || needs.prepare.outputs.mode == 'inherit' ||
+       (needs.prepare.outputs.mode == 'build' && needs.test.result == 'success')) }}
+    runs-on: heavy
+    timeout-minutes: 60
+    env:
+      IMAGE: git.example.org/stonefish/hlctrl-mcp
+      TOKEN: ${{ secrets.PACKAGE_REGISTRY_TOKEN }}
+      MODE: ${{ needs.prepare.outputs.mode }}
+      COMMIT: ${{ github.sha }}
+      SHA_TAG: ${{ needs.prepare.outputs.sha_tag }}
+      DEV_VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up builder
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to registry
+        run: echo "${TOKEN}" | docker login "${REGISTRY}" -u "${OWNER}" --password-stdin
+
+      - name: Build the untested tree (fallback)
+        id: build
+        if: needs.prepare.outputs.mode == 'build'
+        env:
+          INITIALISED: ${{ needs.prepare.outputs.initialised }}
+        run: |
+          echo "::warning::FALLBACK build of ${COMMIT}: ${{ needs.prepare.outputs.reason }}"
+          .gitea/scripts/build-tested-image.sh "${IMAGE}" \
+            "${{ needs.prepare.outputs.tree }}" "${{ needs.prepare.outputs.manifest }}"
+
+      - name: Tag the tested build for this commit
+        id: tag
+        shell: bash
+        env:
+          DIGEST: ${{ needs.prepare.outputs.digest || steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          echo "mode ${MODE}: ${{ needs.prepare.outputs.reason }}"
+          .gitea/scripts/retag-image.sh "${IMAGE}" "${DIGEST}" "${SHA_TAG}" "${DEV_VERSION}"
+          echo "digest=${DIGEST}" >> "$GITHUB_OUTPUT"
+
+      # Only master's tip moves :dev, so a slower run for an older commit never moves it
+      # backwards.
+      - name: Move :dev
+        shell: bash
+        env:
+          DIGEST: ${{ steps.tag.outputs.digest }}
+        run: |
+          set -euo pipefail
+          tip=$(git ls-remote origin refs/heads/master | cut -f1)
+          if [ -z "${tip}" ]; then
+            echo "::error::could not read master's tip from origin; leaving :dev alone."
+            exit 1
+          fi
+          if [ "${tip}" != "${COMMIT}" ]; then
+            echo "::notice::${COMMIT} is no longer master's tip (${tip}); leaving :dev alone."
+            exit 0
+          fi
+          .gitea/scripts/retag-image.sh "${IMAGE}" "${DIGEST}" dev
+
+      - name: Prune old tested builds (newest KEEP_VERSIONS tree- tags, KEEP_HELPERS helpers)
+        run: |
+          .gitea/scripts/prune-packages.sh container "${NAME}" "${KEEP_VERSIONS}" '^tree-'
+          .gitea/scripts/prune-packages.sh generic hlctrl-priv-tree "${KEEP_HELPERS}" '.'
+  # ── end module ──
+
+  verified:
+    needs:
+      - prepare
+      - test
+      # ── module: image ──
+      - image
+      # ── end module ──
+    if: ${{ !cancelled() && needs.prepare.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Post the verified status
+        shell: bash
+        env:
+          GITEA_TOKEN: ${{ secrets.GIT_PUSH_TOKEN }} # ci-bot: write
+          COMMIT: ${{ github.sha }}
+          MODE: ${{ needs.prepare.outputs.mode }}
+          REASON: ${{ needs.prepare.outputs.reason }}
+          INITIALISED: ${{ needs.prepare.outputs.initialised }}
+          TEST_RESULT: ${{ needs.test.result }}
+          # ── module: image ──
+          IMAGE_RESULT: ${{ needs.image.result }}
+          # ── end module ──
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_number }}
+        run: |
+          set -euo pipefail
+          source .gitea/scripts/lib/gitea.sh
+          if [ "${INITIALISED}" != "true" ]; then
+            echo "::warning::uninitialised copy: no ${VERIFIED_CONTEXT} status."
+            exit 0
+          fi
+          image=${IMAGE_RESULT:-success}
+          case "${MODE}" in
+            none)
+              post_commit_status "${COMMIT}" "${VERIFIED_CONTEXT}" warning "no artifact: ${REASON}" "${RUN_URL}"
+              echo "posted ${VERIFIED_CONTEXT}=warning (${REASON})"
+              exit 0 ;;
+            build) ok=$([ "${TEST_RESULT}" = success ] && [ "${image}" = success ] && echo true || echo false) ;;
+            tag | inherit) ok=$([ "${image}" = success ] && echo true || echo false) ;;
+            *) echo "::error::unknown mode '${MODE}'"; exit 1 ;;
+          esac
+          if [ "${ok}" != true ]; then
+            post_commit_status "${COMMIT}" "${VERIFIED_CONTEXT}" failure "mode ${MODE}: test ${TEST_RESULT}, image ${image}" "${RUN_URL}"
+            echo "::error::mode ${MODE}: test ${TEST_RESULT}, image ${image}; posted ${VERIFIED_CONTEXT}=failure"
+            exit 1
+          fi
+          post_commit_status "${COMMIT}" "${VERIFIED_CONTEXT}" success "tested artifact (${MODE})" "${RUN_URL}"
+          echo "posted ${VERIFIED_CONTEXT}=success (${MODE})"
+
+  # ─────────────────────────────────────────────────────────────────────────────
+  # Test infrastructure (not shipped). The VM suite pulls ci-test:latest and boots the
+  # newest base-ubuntu-zfs-ctrl image; both are rebuilt here once a change to their
+  # sources has merged.
+  # ─────────────────────────────────────────────────────────────────────────────
+  build-ci-test-image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Did this commit change integration/ci-test-image/?
+        id: check
+        run: |
+          if ! git rev-parse --verify --quiet HEAD^1 >/dev/null ||
+            ! git diff --quiet HEAD^1 HEAD -- integration/ci-test-image/; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            echo "ci-test image sources changed: rebuilding"
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "ci-test image sources unchanged: nothing to do"
+          fi
+
+      - name: Set up builder
+        if: steps.check.outputs.changed == 'true'
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to registry
+        if: steps.check.outputs.changed == 'true'
+        env:
+          TOKEN: ${{ secrets.PACKAGE_REGISTRY_TOKEN }}
+        run: echo "${TOKEN}" | docker login "${REGISTRY}" -u "${OWNER}" --password-stdin
+
+      - name: Build and push ci-test:latest
+        if: steps.check.outputs.changed == 'true'
+        run: |
+          docker buildx build \
+            --push \
+            --cache-from "type=registry,ref=${REGISTRY}/stonefish/homelab-ctrl/ci-test:buildcache" \
+            --cache-to "type=registry,ref=${REGISTRY}/stonefish/homelab-ctrl/ci-test:buildcache,mode=max" \
+            --tag "${REGISTRY}/stonefish/homelab-ctrl/ci-test:latest" \
+            --file integration/ci-test-image/Dockerfile \
+            .
+
+  build-vm-base-image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      VM_HOST_ADDR: ${{ vars.VM_HOST_ADDR || 'charlie.local.example.org' }}
+      VM_HOST_USER: ${{ vars.VM_HOST_USER || 'deployer' }}
+      VM_IMAGE_DIR: ${{ vars.VM_IMAGE_DIR }}
+      # Repo-unique prefix: homelab-deployer builds base-ubuntu-zfs-deployer-* into the same dir.
+      VM_BASE_IMAGE_NAME: base-ubuntu-zfs-ctrl
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Did this commit change integration/packer/?
+        id: check
+        run: |
+          if ! git rev-parse --verify --quiet HEAD^1 >/dev/null ||
+            ! git diff --quiet HEAD^1 HEAD -- integration/packer/; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            echo "packer sources changed: rebuilding the VM base image"
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "packer sources unchanged: nothing to do"
+          fi
+
+      - name: Setup SSH
+        if: steps.check.outputs.changed == 'true'
+        env:
+          VM_HOST_SSH_KEY: ${{ secrets.VM_HOST_SSH_KEY }}
+        run: |
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          echo "$VM_HOST_SSH_KEY" > ~/.ssh/id_rsa
+          chmod 600 ~/.ssh/id_rsa
+          ssh-keyscan -H "$VM_HOST_ADDR" >> ~/.ssh/known_hosts
+
+      - name: Calculate image version
+        if: steps.check.outputs.changed == 'true'
+        id: version
+        run: |
+          # shellcheck disable=SC2029 # the remote command is built here on purpose
+          CURRENT=$(ssh "${VM_HOST_USER}@${VM_HOST_ADDR}" \
+            "ls -1 ${VM_IMAGE_DIR}/${VM_BASE_IMAGE_NAME}-*.qcow2 2>/dev/null | sed 's/.*${VM_BASE_IMAGE_NAME}-//' | sed 's/.qcow2//' | sort -V | tail -1" || true)
+          # First image under this name: the pipeline exits 0 with empty output.
+          CURRENT="${CURRENT:-0.1.0}"
+          MAJOR=$(echo "$CURRENT" | cut -d. -f1)
+          MINOR=$(echo "$CURRENT" | cut -d. -f2)
+          PATCH=$(echo "$CURRENT" | cut -d. -f3)
+          NEW_VERSION="${MAJOR}.${MINOR}.$((PATCH + 1))"
+          echo "version=${NEW_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "New base image version: ${NEW_VERSION}"
+
+      - name: Build base image with packer
+        if: steps.check.outputs.changed == 'true'
+        timeout-minutes: 30
+        shell: bash
+        run: |
+          set -euo pipefail
+          IMAGE_NAME="${VM_BASE_IMAGE_NAME}-${{ steps.version.outputs.version }}"
+
+          BUILD_DIR=$(ssh "${VM_HOST_USER}@${VM_HOST_ADDR}" "mktemp -d")
+          echo "BUILD_DIR=${BUILD_DIR}" >> "$GITHUB_ENV"
+
+          scp -r integration/packer/* "${VM_HOST_USER}@${VM_HOST_ADDR}:${BUILD_DIR}/"
+
+          ssh "${VM_HOST_USER}@${VM_HOST_ADDR}" bash -c "'
+            set -euo pipefail
+            cd ${BUILD_DIR}
+            packer init .
+            packer build \
+              -var output_directory=output \
+              -var image_name=${IMAGE_NAME} \
+              .
+            # Additive only: never replace an image already in the shared dir.
+            if [ -e ${VM_IMAGE_DIR}/${IMAGE_NAME}.qcow2 ]; then echo \"refusing to overwrite ${VM_IMAGE_DIR}/${IMAGE_NAME}.qcow2\" >&2; exit 1; fi
+            mv -n output/${IMAGE_NAME}.qcow2 ${VM_IMAGE_DIR}/
+          '"
+
+      - name: Cleanup build directory
+        if: always() && steps.check.outputs.changed == 'true'
+        run: |
+          # shellcheck disable=SC2029 # BUILD_DIR is the remote path, expanded here on purpose
+          ssh "${VM_HOST_USER}@${VM_HOST_ADDR}" "rm -rf ${BUILD_DIR}" || true

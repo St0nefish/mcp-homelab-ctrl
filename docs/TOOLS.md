@@ -1990,9 +1990,11 @@ the status code. Any other method gets axum's 405. Body:
 ```
 
 - **`sha`** is `HLCTRL_MCP_GIT_SHA`, read from the environment at startup. The
-  image's runtime stage sets it from a build-arg (`dev.yaml` passes the 7-char
-  short commit SHA); unset, empty, and the Dockerfile's `unknown` default all
-  serialize as `null`.
+  image's runtime stage sets it from a build-arg: the first 7 characters of the
+  git **tree** hash the image was built from (`.gitea/scripts/build-image.sh`;
+  CI builds a PR merged onto master before that merge commit exists, so a tree,
+  not a commit, names the build). Unset, empty, and the Dockerfile's `unknown`
+  default all serialize as `null`.
 - **`checks.data_repo`** is evaluated per request against `HL_DATA_REPO` — a
   filesystem stat only, no subprocess — as `missing` (not a directory),
   `not_a_git_repo` (no `.git`), `unreadable` (a stat failed for any reason

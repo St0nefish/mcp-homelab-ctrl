@@ -26,3 +26,18 @@ shells out to the other. It supersedes the shell-based `homelab-admin` repo.
 
 See [`docs/DESIGN.md`](docs/DESIGN.md) for the full architecture, auth model, and
 build phasing.
+
+## CI and releases
+
+`pr-manual-release`: a PR runs `ci-fast`, then `ci-slow` (the PR merged onto master:
+workspace tests, the VM suite, the `hlctrl-mcp` image as `:tree-<tree>`), then `ci-bot`
+merge-commits it. Every merge retags the tested image `:sha-<commit>`, `:x.y.z-dev.N` and
+`:dev` and ships nothing else. A release is the owner's act:
+
+```bash
+tea releases create --repo stonefish/homelab-ctrl --tag vX.Y.Z --target <full sha> --title vX.Y.Z
+```
+
+where `X.Y.Z` is `[workspace.package] version` at that commit; it promotes the tested image to
+`:vX.Y.Z`/`:latest`, publishes the crates and the tested `hlctrl-priv`, deploys, and opens the
+PR that rolls master to the next patch. Details: `CLAUDE.md` → Workflow.
