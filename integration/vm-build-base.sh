@@ -1,5 +1,5 @@
 #!/bin/bash
-# vm-build-base.sh - Build VM base image (base-ubuntu-zfs) locally or in CI
+# vm-build-base.sh - Build VM base image (base-ubuntu-zfs-ctrl) locally or in CI
 #
 # Copies packer files to the QEMU host via SCP and runs packer build remotely.
 # The resulting image is moved to VM_IMAGE_DIR on the host.
@@ -53,7 +53,7 @@ calculate_version() {
 
   local current
   current=$(ssh "${VM_HOST_USER}@${VM_HOST_ADDR}" \
-    "ls -1 ${VM_IMAGE_DIR}/base-ubuntu-zfs-*.qcow2 2>/dev/null | sed 's/.*base-ubuntu-zfs-//' | sed 's/.qcow2//' | sort -V | tail -1" \
+    "ls -1 ${VM_IMAGE_DIR}/${VM_BASE_IMAGE_NAME}-*.qcow2 2>/dev/null | sed 's/.*${VM_BASE_IMAGE_NAME}-//' | sed 's/.qcow2//' | sort -V | tail -1" \
     2>/dev/null || echo "0.1.0")
 
   if [[ -z "$current" ]]; then
@@ -66,7 +66,7 @@ calculate_version() {
   patch=$(echo "$current" | cut -d. -f3)
 
   NEW_VERSION="${major}.${minor}.$((patch + 1))"
-  IMAGE_NAME="base-ubuntu-zfs-${NEW_VERSION}"
+  IMAGE_NAME="${VM_BASE_IMAGE_NAME}-${NEW_VERSION}"
 
   info "  Current version: ${current}"
   info "  New version: ${NEW_VERSION}"
@@ -98,8 +98,10 @@ build_image() {
             -var image_name=${IMAGE_NAME} \
             .
 
+        # Additive only: never replace an image already in the shared dir.
+        if [ -e ${VM_IMAGE_DIR}/${IMAGE_NAME}.qcow2 ]; then echo \"refusing to overwrite ${VM_IMAGE_DIR}/${IMAGE_NAME}.qcow2\" >&2; exit 1; fi
         echo \"==> Moving image to ${VM_IMAGE_DIR}/\"
-        mv output/${IMAGE_NAME}.qcow2 ${VM_IMAGE_DIR}/
+        mv -n output/${IMAGE_NAME}.qcow2 ${VM_IMAGE_DIR}/
 
         echo \"==> Build complete!\"
         ls -lh ${VM_IMAGE_DIR}/${IMAGE_NAME}.qcow2
@@ -120,7 +122,7 @@ main() {
       --help | -h)
         echo "Usage: $0 [--dry-run]"
         echo ""
-        echo "Build a new VM base image (base-ubuntu-zfs) with Docker, ZFS, btrfs."
+        echo "Build a new VM base image (base-ubuntu-zfs-ctrl) with Docker, ZFS, btrfs."
         echo ""
         echo "Options:"
         echo "  --dry-run  Show what would be done without building"

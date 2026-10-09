@@ -1,5 +1,5 @@
 #!/bin/bash
-# provision.sh - Install packages into base VM image (base-ubuntu-zfs)
+# provision.sh - Install packages into base VM image (base-ubuntu-zfs-ctrl)
 #
 # Runs ONCE during Packer build, not at every test run.
 # Heavy operations (apt install, DKMS compile) happen here so tests start fast.

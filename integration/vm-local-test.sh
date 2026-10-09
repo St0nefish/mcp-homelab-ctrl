@@ -15,7 +15,7 @@
 #   - SSH access to VM_HOST_ADDR as VM_HOST_USER
 #   - Rust toolchain available locally, with the x86_64-unknown-linux-musl target
 #     (the helper is built static and copied into the guest)
-#   - A pre-built base image (base-ubuntu-zfs-*.qcow2) on VM_HOST
+#   - A pre-built base image (base-ubuntu-zfs-ctrl-*.qcow2) on VM_HOST
 #
 # Usage:
 #   ./vm-local-test.sh                           # Run every VM suite
