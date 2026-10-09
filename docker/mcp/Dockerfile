@@ -26,9 +26,9 @@
 #   HOMELAB_MCP_OAUTH_REQUIRED_SCOPE    Scope required on every request (optional; default
 #                                       mcp:read)
 #   HOMELAB_MCP_OAUTH_SCOPES_SUPPORTED  Scopes advertised in metadata, whitespace-separated (optional)
-#   HLCTRL_MCP_GIT_SHA          Build-time git SHA (set via build-arg below), reported as `sha`
-#                               by the unauthenticated GET /healthz route (the "unknown"
-#                               default reports as null)
+#   HLCTRL_MCP_GIT_SHA          Build-time short git TREE hash of the build (set via
+#                               build-arg below), reported as `sha` by the unauthenticated
+#                               GET /healthz route (the "unknown" default reports as null)
 #
 # File-based configuration: each of HOMELAB_MCP_TOKEN, HL_DATA_WEBHOOK_SECRET,
 # HOMELAB_MCP_OP_SERVICE_ACCOUNT_TOKEN and every HOMELAB_MCP_OAUTH_* variable
@@ -230,8 +230,12 @@ COPY --from=builder /usr/local/bin/hlctrl-mcp /usr/local/bin/hlctrl-mcp
 
 WORKDIR /workspace
 
-# Re-expose the build-time SHA as a runtime env var so the binary can surface
-# it in version/status output without re-reading the binary.
+# Both after the COPY so they never bust the build cache (build-image.sh passes them).
+# REVISION: the git tree hash built; release.yml proves a promoted image's label is the
+# released commit's code. HLCTRL_MCP_GIT_SHA: its first 7 characters, reported as `sha`
+# on /healthz and compared by the release's deploy gate.
+ARG REVISION=unknown
+LABEL org.opencontainers.image.revision=$REVISION
 ARG HLCTRL_MCP_GIT_SHA=unknown
 ENV HLCTRL_MCP_GIT_SHA=${HLCTRL_MCP_GIT_SHA}
 

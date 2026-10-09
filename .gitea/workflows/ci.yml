@@ -1,0 +1,388 @@
+name: CI
+
+# pr-manual-release, PR half (KB dev/tools/merge-train-pattern.md, "Gitea mechanics").
+# One workflow, three jobs, per PR:
+#
+#   ci-fast  always runs, never skipped: workflow/script lint and the workspace version
+#            rules always; fmt, clippy, unit tests, a compile of every test target and
+#            `cargo publish --workspace --dry-run` when a code path changed
+#            (.gitea/scripts/code-paths.sh)
+#   ci-slow  needs ci-fast and runs even when it failed, so it FAILS rather than skips
+#            (a skipped required check counts as passing). Fails unless ci-fast passed
+#            and the PR is armed (pr-armed.sh: author in ARM_AUTHORS, or label ARM_LABEL
+#            added by someone in LABEL_ARMERS). Then merges the head onto current master
+#            (merge-tree.sh) and, when a code path changed, on that merged tree: the
+#            workspace tests, the static node helper (build-priv-binary.sh), the VM suite
+#            with that helper installed in a fresh VM (vm-suite.sh), the helper kept for
+#            the release (stash-tested-priv.sh), and last the hlctrl-mcp image built,
+#            smoke-tested and pushed as :tree-<tree> — the marker that the tree passed
+#   merge    after ci-slow: merge commit as ci-bot, title "<PR title> (#N)", head
+#            branch deleted, pinned to the tested head (head_commit_id)
+#
+# Required checks (branch protection): exactly `CI / ci-fast (pull_request)` and
+# `CI / ci-slow (pull_request)`; block_on_outdated_branch off. master.yml retags the
+# :tree- image for the merge commit (same tree) or, when master moved in between, tests
+# and builds the merge commit itself.
+#
+# Gitea reads this file from the PR head, so the PR defines its own gate: a contributor's
+# PR runs only ci-fast until the owner applies the label, which approves the diff
+# including any workflow edit. Nothing a contributor wrote reaches the VM host or the
+# registry before that.
+
+on:
+  pull_request:
+    branches: [master]
+    # labeled: applying ARM_LABEL starts a run (verified on Gitea 1.26.2). Any other label,
+    # and removing one, also re-runs everything (removal fires although `unlabeled` is not
+    # listed); ci-fast and ci-slow must never be skipped on a head.
+    types: [opened, synchronize, reopened, labeled]
+
+# Per PR. A newer event replaces the running pipeline; the merge job lives in this group
+# only (never a shared one: a third run joining a shared group cancels a queued job).
+concurrency:
+  group: pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+env:
+  REGISTRY: git.example.org
+  OWNER: stonefish
+  # Space-separated Gitea logins whose PRs are armed when opened (the roll PR is ci-bot's).
+  ARM_AUTHORS: "stonefish ci-bot"
+  ARM_LABEL: automerge
+  LABEL_ARMERS: "stonefish"
+
+jobs:
+  ci-fast:
+    runs-on: heavy
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Lint workflow YAML
+        shell: bash
+        run: |
+          shopt -s nullglob
+          python3 -c 'import yaml' 2>/dev/null ||
+            pip3 install --quiet --break-system-packages pyyaml 2>/dev/null ||
+            pip3 install --quiet --user pyyaml
+          python3 -c '
+          import sys, yaml
+          bad = 0
+          for p in sys.argv[1:]:
+              try:
+                  yaml.safe_load(open(p)); print("  OK:", p)
+              except yaml.YAMLError as e:
+                  print("  FAIL:", p, "-", e); bad = 1
+          sys.exit(bad)
+          ' .gitea/workflows/*.yml .gitea/workflows/*.yaml .gitea/actionlint.yaml
+
+      - name: Rust version only in rust-toolchain.toml
+        run: .gitea/scripts/check-rust-pins.sh
+
+      # Every member inherits [workspace.package] version, every internal pin equals it.
+      - name: Workspace version rules
+        run: .gitea/scripts/check-workspace-version.sh HEAD
+
+      - name: Shellcheck scripts
+        shell: bash
+        run: |
+          shopt -s nullglob
+          if ! command -v shellcheck >/dev/null; then
+            SUDO=""
+            if [ "$(id -u)" -ne 0 ]; then SUDO=sudo; fi
+            $SUDO apt-get update -qq
+            $SUDO apt-get install -y -qq shellcheck
+          fi
+          shellcheck --version
+          shellcheck -x .gitea/scripts/*.sh .gitea/scripts/lib/*.sh
+
+      # Pinned and checksum-verified; after the shellcheck install, since actionlint runs
+      # shellcheck over every `run:` script.
+      - name: Actionlint workflows
+        shell: bash
+        env:
+          ACTIONLINT_VERSION: 1.7.12
+          ACTIONLINT_SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+        run: |
+          set -euo pipefail
+          tmp=$(mktemp -d)
+          archive="actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          curl -fsSL -o "${tmp}/${archive}" \
+            "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/${archive}"
+          echo "${ACTIONLINT_SHA256}  ${tmp}/${archive}" | sha256sum -c -
+          tar -xzf "${tmp}/${archive}" -C "${tmp}" actionlint
+          "${tmp}/actionlint" -version
+          "${tmp}/actionlint" -config-file .gitea/actionlint.yaml .gitea/workflows/*.y*ml
+
+      - name: Detect code changes
+        id: changes
+        shell: bash
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -uo pipefail
+          git fetch --quiet --no-tags origin +refs/heads/master:refs/remotes/origin/master || true
+          base=$(git merge-base origin/master "${HEAD_SHA}" 2>/dev/null || true)
+          code=""
+          if [ -n "${base}" ]; then
+            code=$(.gitea/scripts/code-paths.sh "${base}" "${HEAD_SHA}" || true)
+          fi
+          case "${code}" in
+            true | false) echo "code paths changed since ${base}: ${code}" ;;
+            *) echo "could not determine the changed files; running everything"; code=true ;;
+          esac
+          echo "code=${code}" >> "$GITHUB_OUTPUT"
+
+      - name: Read the Rust toolchain
+        id: rust
+        if: steps.changes.outputs.code == 'true'
+        run: echo "version=$(.gitea/scripts/rust-version.sh)" >> "$GITHUB_OUTPUT"
+
+      - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master, 2026-09-29
+        if: steps.changes.outputs.code == 'true'
+        with:
+          toolchain: ${{ steps.rust.outputs.version }}
+          components: clippy, rustfmt
+
+      - name: Cache cargo
+        if: steps.changes.outputs.code == 'true'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-ci-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-ci-${{ steps.rust.outputs.version }}-
+
+      - name: Format
+        if: steps.changes.outputs.code == 'true'
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        if: steps.changes.outputs.code == 'true'
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Unit tests
+        if: steps.changes.outputs.code == 'true'
+        run: cargo test --locked --workspace
+      # The VM suites are #[ignore]d here; compiling every test target catches a broken
+      # harness before ci-slow boots a VM.
+      - name: Compile all test targets
+        if: steps.changes.outputs.code == 'true'
+        run: cargo test --locked --workspace --all-targets --no-run
+
+      # ── module: crate ──
+      # Packages and verifies every publishable crate against the others' local packages
+      # (unpublished versions included), catching a file left out of a package, so the
+      # release can publish --no-verify.
+      - name: Publish dry run
+        if: steps.changes.outputs.code == 'true'
+        env:
+          CARGO_REGISTRIES_GITEA_TOKEN: Bearer ${{ secrets.PACKAGE_REGISTRY_TOKEN }}
+        run: cargo publish --workspace --dry-run --locked --registry gitea
+      # ── end module ──
+
+  ci-slow:
+    needs: [ci-fast]
+    # Runs whatever ci-fast concluded, and fails unless it succeeded: never skipped.
+    if: ${{ always() }}
+    # heavy: Rust builds, the host docker daemon, and SSH to the VM host (charlie).
+    runs-on: heavy
+    timeout-minutes: 180
+    env:
+      # ci-bot (scopes write:repository, write:package): close a stale roll PR. Its token
+      # has no issue scope, so labels, the timeline and comments use the job's own token.
+      GITEA_TOKEN: ${{ secrets.GIT_PUSH_TOKEN }}
+      PR_NUMBER: ${{ github.event.pull_request.number }}
+      PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      HEAD_REF: ${{ github.event.pull_request.head.ref }}
+      # ── module: image ──
+      IMAGE: git.example.org/stonefish/hlctrl-mcp
+      TOKEN: ${{ secrets.PACKAGE_REGISTRY_TOKEN }} # owner-scoped; the bot token gets 401 on packages
+      # ── end module ──
+    steps:
+      - name: Require ci-fast
+        env:
+          FAST: ${{ needs.ci-fast.result }}
+        run: |
+          echo "ci-fast: '${FAST}'"
+          if [ "${FAST}" != "success" ]; then
+            echo "::error::ci-fast concluded '${FAST}', not success"; exit 1
+          fi
+
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Require the PR to be armed
+        env:
+          GITEA_TOKEN: ${{ github.token }}
+        run: .gitea/scripts/pr-armed.sh
+
+      # The tree tested here is the merge of the head onto master AS OF NOW; Gitea's merge
+      # commit has the same tree unless master moves first (then master.yml's fallback).
+      - name: Merge the head onto master
+        id: merge
+        shell: bash
+        env:
+          JOB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # The scripts as of the head, kept aside: the merge rewrites the checkout.
+          scripts="${RUNNER_TEMP}/ci-scripts"
+          rm -rf "${scripts}"
+          cp -r .gitea/scripts "${scripts}"
+          git fetch --quiet --no-tags origin +refs/heads/master:refs/remotes/origin/master
+          base=$(git rev-parse origin/master)
+          rc=0
+          tree=$("${scripts}/merge-tree.sh" "${base}" "${HEAD_SHA}") || rc=$?
+          if [ "${rc}" -eq 2 ]; then
+            # A roll PR conflicting with master is superseded (a hand bump touched the
+            # same version line): close it instead of leaving it for the owner.
+            if [[ "${HEAD_REF}" == release/roll-v* && "${PR_AUTHOR}" == ci-bot ]]; then
+              source "${scripts}/lib/gitea.sh"
+              GITEA_TOKEN="${JOB_TOKEN}" gitea_api POST "issues/${PR_NUMBER}/comments" \
+                "$(jq -nc --arg b "Closing: this roll conflicts with master (${base}), where the version was changed by hand. Nothing to do; the next release's roll PR follows master's version." '{body: $b}')" >/dev/null ||
+                echo "::warning::could not comment on #${PR_NUMBER}"
+              gitea_api PATCH "pulls/${PR_NUMBER}" '{"state":"closed"}' >/dev/null
+              gitea_api DELETE "branches/${HEAD_REF}" >/dev/null || true
+              echo "::error::roll PR #${PR_NUMBER} conflicts with master; closed it."
+            else
+              echo "::error::#${PR_NUMBER} conflicts with master ${base}; merge master into the branch and push."
+            fi
+            exit 1
+          fi
+          [ "${rc}" -eq 0 ] || exit "${rc}"
+          code=$("${scripts}/code-paths.sh" "${base}" HEAD)
+          version=$("${scripts}/manifest-version.sh" HEAD)
+          meta=$(GITHUB_OUTPUT=/dev/null "${scripts}/crate-meta.sh")
+          {
+            echo "base=${base}"
+            echo "tree=${tree}"
+            echo "code=${code}"
+            echo "version=${version}"
+            grep '^initialised=' <<<"${meta}"
+          } | tee -a "$GITHUB_OUTPUT"
+          if [ "${code}" != "true" ]; then
+            echo "### no code path changed: ci-slow passes without a build" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Read the Rust toolchain
+        id: rust
+        if: steps.merge.outputs.code == 'true'
+        run: echo "version=$(.gitea/scripts/rust-version.sh)" >> "$GITHUB_OUTPUT"
+
+      - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master, 2026-09-29
+        if: steps.merge.outputs.code == 'true'
+        with:
+          toolchain: ${{ steps.rust.outputs.version }}
+          # The helper installed in the VM is the static musl build.
+          targets: x86_64-unknown-linux-musl
+
+      - name: Cache cargo
+        if: steps.merge.outputs.code == 'true'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-slow-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-slow-${{ steps.rust.outputs.version }}-
+            cargo-ci-${{ steps.rust.outputs.version }}-
+
+      # ci-fast ran these on the head alone; this is the merged tree.
+      - name: Workspace tests (merged tree)
+        if: steps.merge.outputs.code == 'true'
+        run: cargo test --locked --workspace
+
+      - name: Build the node helper (static, checked, smoke-tested)
+        if: steps.merge.outputs.code == 'true'
+        run: .gitea/scripts/build-priv-binary.sh
+
+      - name: Set up builder
+        if: steps.merge.outputs.code == 'true'
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to registry
+        if: steps.merge.outputs.code == 'true'
+        run: echo "${TOKEN}" | docker login "${REGISTRY}" -u "${OWNER}" --password-stdin
+
+      - name: VM integration suite (merged tree)
+        if: steps.merge.outputs.code == 'true'
+        timeout-minutes: 100
+        env:
+          HLCTRL_PRIV_BIN: ${{ github.workspace }}/dist/hlctrl-priv/hlctrl-priv-x86_64-unknown-linux-musl
+          CI_TEST_BASE: ${{ steps.merge.outputs.base }}
+          VM_HOST_SSH_KEY: ${{ secrets.VM_HOST_SSH_KEY }}
+          VM_HOST_ADDR: ${{ vars.VM_HOST_ADDR || 'charlie.local.example.org' }}
+          VM_HOST_USER: ${{ vars.VM_HOST_USER || 'deployer' }}
+          VM_IMAGE_DIR: ${{ vars.VM_IMAGE_DIR }}
+          VM_RUN_DIR: ${{ vars.VM_RUN_DIR }}
+          # The guest joins the LAN on br-ci0 and is reached by its DHCP-registered
+          # hostname hlctrl-testvm-<VM_NAMESPACE> (infra-tracker#39).
+          VM_BRIDGE: "br-ci0"
+          VM_EXTRA_SSH_KEY: ${{ vars.VM_EXTRA_SSH_KEY }}
+          VM_DEBUG: ${{ vars.VM_DEBUG || '1' }}
+          VM_NAMESPACE: ci-${{ github.run_id }}
+          VM_GUEST_ADDR: hlctrl-testvm-ci-${{ github.run_id }}.local.example.org
+          VM_GUEST_PORT: "22"
+        run: .gitea/scripts/vm-suite.sh
+
+      - name: Keep the tested node helper for the release
+        if: steps.merge.outputs.code == 'true' && steps.merge.outputs.initialised == 'true'
+        env:
+          REGISTRY_URL: ${{ github.server_url }}
+          REGISTRY_TOKEN: ${{ secrets.PACKAGE_REGISTRY_TOKEN }}
+        run: .gitea/scripts/stash-tested-priv.sh "${{ steps.merge.outputs.tree }}"
+
+      # ── module: image ──
+      # Last: :tree-<tree> is what master.yml reads as "this exact tree passed".
+      - name: Build, smoke-test and push :tree-<tree>
+        if: steps.merge.outputs.code == 'true'
+        env:
+          INITIALISED: ${{ steps.merge.outputs.initialised }}
+        run: |
+          .gitea/scripts/build-tested-image.sh "${IMAGE}" \
+            "${{ steps.merge.outputs.tree }}" "${{ steps.merge.outputs.version }}"
+      # ── end module ──
+
+      - name: Summary
+        run: |
+          echo "ci-slow passed: merge of ${HEAD_SHA} onto ${{ steps.merge.outputs.base }}," \
+            "tree ${{ steps.merge.outputs.tree }}, code changed: ${{ steps.merge.outputs.code }}"
+
+  merge:
+    # Its own job after ci-slow: a merge from ci-slow's last step gets 405, because the
+    # check is recorded only when the job ends. Implicit success(): ci-slow passed, which
+    # implies ci-fast passed and the PR is armed.
+    needs: [ci-slow]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Merge PR
+        env:
+          PR_NUM: ${{ github.event.pull_request.number }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          TOKEN: ${{ secrets.GIT_PUSH_TOKEN }} # ci-bot bot
+        run: |
+          # head_commit_id: Gitea refuses the merge if the head moved after it was tested.
+          BODY=$(jq -nc --arg title "${PR_TITLE} (#${PR_NUM})" --arg head "${HEAD_SHA}" \
+            '{Do:"merge",MergeTitleField:$title,delete_branch_after_merge:true,head_commit_id:$head}')
+          URL="${{ github.server_url }}/api/v1/repos/${{ github.repository }}/pulls/${PR_NUM}/merge"
+          RESP="${RUNNER_TEMP}/merge_response"
+          # 405 while Gitea has not recorded the check or computed mergeability yet: retry.
+          for attempt in 1 2 3 4 5 6; do
+            CODE=$(curl -s -o "${RESP}" -w '%{http_code}' -X POST \
+              -H "Authorization: token ${TOKEN}" -H "Content-Type: application/json" \
+              -d "$BODY" "$URL")
+            if [ "$CODE" -ge 200 ] && [ "$CODE" -lt 300 ]; then echo "Merged (attempt ${attempt})"; exit 0; fi
+            if [ "$CODE" = "405" ] && grep -q "already merged" "${RESP}"; then echo "Already merged"; exit 0; fi
+            echo "Attempt ${attempt}: HTTP ${CODE}"; cat "${RESP}"; echo
+            sleep $((attempt * 5))
+          done
+          echo "Merge failed after retries (last HTTP ${CODE})"; exit 1

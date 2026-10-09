@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Uploads the staged hlctrl-priv binary and its checksum (build-priv-binary.sh) to the
-# Gitea generic package registry:
+# Uploads the staged hlctrl-priv binary and its checksum to the Gitea generic package
+# registry — in release.yml, the binary the VM suite tested, staged by
+# fetch-tested-priv.sh:
 #
 #   ${REGISTRY_URL}/api/packages/${OWNER}/generic/hlctrl-priv/<VERSION>/<file>
 #
-# The registry is the authority for a published version: it is immutable, and a rebuild
-# of the same commit is not guaranteed to be byte-identical. So when the binary is
+# The registry is the authority for a published version: it is immutable. So when the binary is
 # already published (HTTP 409, a re-run of the release), the published binary is
 # downloaded and the checksum is taken from *that*, never from the local rebuild. An
 # already-published checksum file must match the published binary, otherwise the run

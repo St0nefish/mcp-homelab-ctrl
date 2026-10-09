@@ -1,7 +1,7 @@
 # Private Gitea cargo registry for the homelab-ctrl workspace.
 #
-# CI publishes the workspace crates here (see .gitea/workflows/release.yaml,
-# the `publish` job). The registry INDEX is non-secret and committed so a clean
+# CI publishes the workspace crates here (see .gitea/workflows/release.yml,
+# the `crate` job). The registry INDEX is non-secret and committed so a clean
 # runner can resolve it; the auth TOKEN is injected by CI as
 # `CARGO_REGISTRIES_GITEA_TOKEN` (cargo reads it automatically for the `gitea`
 # registry), sourced from the existing user-level `PACKAGE_REGISTRY_TOKEN`

@@ -1,19 +1,22 @@
 #!/usr/bin/env bash
-# Smoke-tests a release image. dev.yaml runs it on every image it builds, after the push to
-# the staging tag and before any tag that is read gets added.
+# Smoke-tests the hlctrl-mcp image before any tag a consumer reads is put on it
+# (build-tested-image.sh, for ci.yml `ci-slow` and master.yml's fallback), and again on the
+# digest a release promotes (release.yml `image`).
 #
 # Usage:
-#   smoke-test-image.sh mcp    <image ref> [expected short sha]
-# (the image is pulled by `docker run` if not present)
+#   smoke-test-image.sh <image ref> <expected version> <expected revision>
+# (the image is pulled by `docker run` if not present; <revision> is the git tree hash the
+# image was built from, build-image.sh)
 #
-# mcp — starts `hlctrl-mcp` with nothing but a throwaway static bearer token
+# Starts `hlctrl-mcp` with nothing but a throwaway static bearer token
 #   (HOMELAB_MCP_TOKEN; with it set the server binds 0.0.0.0:8080 and enforces auth) and
 #   HL_DATA_REPO pointing at a path that does not exist. Neither a data repo, an SSH key,
 #   an inventory, a secret backend nor OAuth is needed to start: those are reported as
 #   degraded in the /healthz body or fail per tool call. Asserts:
-#   - GET /healthz is 200 with a JSON body whose `version` is non-empty and, when an
-#     expected short sha is given, whose `sha` equals it (the HLCTRL_MCP_GIT_SHA build
-#     arg made it into the image).
+#   - the image's org.opencontainers.image.revision label is <revision>;
+#   - GET /healthz is 200 with a JSON body whose `version` is <version> (the workspace
+#     version compiled in) and whose `sha` is the first 7 characters of <revision> (the
+#     HLCTRL_MCP_GIT_SHA build arg made it into the image).
 #   - POST /mcp with no token, and with a wrong one, is 401.
 #   - POST /mcp `initialize` with the token is 200.
 #
@@ -26,10 +29,12 @@
 set -euo pipefail
 shopt -s inherit_errexit
 
-kind=${1:?usage: smoke-test-image.sh <mcp> <image ref> [expected short sha]}
-image=${2:?usage: smoke-test-image.sh <mcp> <image ref> [expected short sha]}
-expected_sha=${3:-}
-name="hlctrl-smoke-${kind}-${GITHUB_RUN_ID:-local}-$$"
+usage="usage: smoke-test-image.sh <image ref> <expected version> <expected revision>"
+image=${1:?$usage}
+expected_version=${2:?$usage}
+revision=${3:?$usage}
+expected_sha=${revision:0:7}
+name="hlctrl-smoke-mcp-${GITHUB_RUN_ID:-local}-$$"
 body=$(mktemp)
 code=000
 
@@ -79,12 +84,10 @@ smoke_mcp() {
     sleep 1
   done
   [[ "$code" == "200" ]] || fail "/healthz did not return 200 within 60s (last status ${code})"
-  jq -e '(.version | type == "string" and length > 0)' "$body" >/dev/null ||
-    fail "/healthz body has no version: $(cat "$body")"
-  if [[ -n "$expected_sha" ]]; then
-    jq -e --arg sha "$expected_sha" '.sha == $sha' "$body" >/dev/null ||
-      fail "/healthz sha is not ${expected_sha}: $(cat "$body")"
-  fi
+  jq -e --arg v "$expected_version" '.version == $v' "$body" >/dev/null ||
+    fail "/healthz version is not ${expected_version}: $(cat "$body")"
+  jq -e --arg sha "$expected_sha" '.sha == $sha' "$body" >/dev/null ||
+    fail "/healthz sha is not ${expected_sha}: $(cat "$body")"
   echo "ok: /healthz 200 $(cat "$body")"
 
   init='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"smoke-test","version":"0"}}}'
@@ -109,12 +112,14 @@ smoke_mcp() {
   echo "ok: POST /mcp initialize with the token -> 200"
 }
 
-case "$kind" in
-  mcp) smoke_mcp ;;
-  *)
-    echo "::error::smoke-test-image.sh: unknown image kind '${kind}' (mcp)"
-    exit 2
-    ;;
-esac
+label=$(docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$image" 2>/dev/null || true)
+if [[ -z "$label" ]]; then
+  docker pull --quiet "$image" >/dev/null || fail "docker pull failed"
+  label=$(docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$image")
+fi
+[[ "$label" == "$revision" ]] || fail "revision label is '${label}', expected ${revision}"
+echo "ok: revision label ${label}"
+
+smoke_mcp
 
 echo "smoke test passed: ${image}"

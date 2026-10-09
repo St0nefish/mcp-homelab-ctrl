@@ -17,6 +17,8 @@ members = [
 version = "0.3.4"
 edition = "2024"
 license = "MIT OR Apache-2.0"
+# CI publishes nothing unless this names the repository it runs in (.gitea/scripts/crate-meta.sh).
+repository = "https://github.com/St0nefish/mcp-homelab-ctrl"
 
 [workspace.dependencies]
 # Internal crates. `version` + `registry` are required for `cargo publish`; keep the

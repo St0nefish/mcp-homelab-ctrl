@@ -1,19 +1,7 @@
-# actionlint configuration (ci.yaml passes it with -config-file).
-#
-# actionlint runs shellcheck over every `run:` script. Only two info-level style
-# findings are ignored, and only on the workflow files:
-#   SC2086  unquoted `$GITHUB_OUTPUT` / `$GITHUB_ENV` redirect targets and ssh/scp
-#           variable expansions in the existing inline scripts (the paths are
-#           runner-controlled, never operator- or PR-controlled input).
-#   SC2029  ssh commands that expand variables client side on purpose.
-# Every other shellcheck finding, at any severity, and every other actionlint rule
-# still fails the job. Standalone scripts under .gitea/scripts/ are checked by the
-# separate `shellcheck -x` step with no suppressions.
+# actionlint configuration (ci.yml passes it with -config-file). No suppressions:
+# every actionlint rule and every shellcheck finding in a `run:` script fails the job.
+# Standalone scripts are checked by the separate `shellcheck -x` step.
 self-hosted-runner:
   labels:
     - heavy
-paths:
-  .gitea/workflows/**/*.y*ml:
-    ignore:
-      - 'shellcheck reported issue in this script: SC2086:info:.*'
-      - 'shellcheck reported issue in this script: SC2029:info:.*'
+paths: {}

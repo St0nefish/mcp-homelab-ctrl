@@ -3115,7 +3115,7 @@ impl HomelabServer {
                             "'{}' resolves to this server's own compose project \
                                  '{}' on {}: recreating or stopping it would kill the \
                                  process running the operation. Redeploy through a \
-                                 published release (release.yaml, Watchtower), or run \
+                                 published release (release.yml, Watchtower), or run \
                                  `hlctrl compose` from a workstation",
                             p.service, id.project, id.node
                         ),

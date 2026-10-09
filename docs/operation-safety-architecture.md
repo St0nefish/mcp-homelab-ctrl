@@ -967,10 +967,10 @@ features, policy digest, ops the controller uses that the helper lacks), is in
 
 ## 11. Open decisions
 
-- **CI gating for destructive code.** `ci-pass` compile-checks integration tests
-  without executing them; the VM suites do not run in PR CI. Destructive
-  filesystem code can reach `master` having not run against real ZFS in CI. The
-  helper's VM suite exists (`integration/`) and is run by hand.
+- **CI gating for destructive code.** Resolved: `ci-slow` runs the VM suites
+  (helper included, against real ZFS and btrfs in a fresh guest) on every PR
+  that touches a code path, merged onto master, before it can merge
+  (`.gitea/scripts/vm-suite.sh`).
 - **Interop with the archived deploy tool.** `archive/hlctrl-deploy` is not a
   workspace member and is not built; it took a per-project lock and snapshots
   with the `deploy-` prefix that the helper does not honour. Nothing excludes a
