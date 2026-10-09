@@ -14,6 +14,7 @@ shopt -s inherit_errexit
 
 here=$(dirname "${BASH_SOURCE[0]}")
 cargo release version patch --execute --no-confirm >&2
-"${here}/check-workspace-version.sh" --worktree >&2
+# A check only: its outputs must not land in the calling job step's $GITHUB_OUTPUT.
+GITHUB_OUTPUT=/dev/null "${here}/check-workspace-version.sh" --worktree >&2
 
 "${here}/manifest-version.sh" --worktree
