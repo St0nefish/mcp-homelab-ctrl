@@ -285,7 +285,7 @@ or environment variables.
 | `VM_NAMESPACE` | `ci` | Namespaces tap device, VM name, run-ID file |
 | `VM_HOST_ADDR` | `localhost` | Hostname of the KVM hypervisor |
 | `VM_HOST_USER` | `deployer` | SSH user on the hypervisor |
-| `VM_HOST_SSH_KEY` | _(empty)_ | Path to SSH key for hypervisor access (empty = agent) |
+| `VM_HOST_SSH_KEY` | _(empty)_ | Path to SSH key for hypervisor access (empty = agent). A path, never key material: CI receives the `VM_HOST_SSH_KEY` *secret* as `VM_HOST_SSH_KEY_CONTENT`, writes it to `~/.ssh/id_rsa` and unsets both (`.gitea/scripts/vm-suite.sh`) |
 | `VM_GUEST_ADDR` | `localhost` | How to reach the VM guest (usually = VM_HOST_ADDR) |
 | `VM_GUEST_PORT` | `2222` | SSH port on the VM guest (port-forward target) |
 | `VM_GUEST_USER` | `deployer` | SSH login user inside the VM |
