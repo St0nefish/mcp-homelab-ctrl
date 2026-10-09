@@ -19,7 +19,7 @@ variable "output_directory" {
 variable "image_name" {
   type        = string
   description = "Name of the output image"
-  default     = "base-ubuntu-zfs"
+  default     = "base-ubuntu-zfs-ctrl"
 }
 
 variable "disk_size" {

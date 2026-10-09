@@ -1,7 +1,7 @@
 #!/bin/bash
 # version.sh - Calculate VM image version
 #
-# Scans VM_IMAGE_DIR for existing base-ubuntu-zfs-*.qcow2 images and
+# Scans VM_IMAGE_DIR for existing ${VM_BASE_IMAGE_NAME}-*.qcow2 images (base-ubuntu-zfs-ctrl) and
 # computes the next/latest version numbers.
 #
 # Usage:

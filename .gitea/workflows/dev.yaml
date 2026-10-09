@@ -298,6 +298,8 @@ jobs:
       VM_HOST_ADDR: ${{ vars.VM_HOST_ADDR || 'charlie.local.example.org' }}
       VM_HOST_USER: ${{ vars.VM_HOST_USER || 'deployer' }}
       VM_IMAGE_DIR: ${{ vars.VM_IMAGE_DIR }}
+      # Repo-unique prefix: homelab-deployer builds base-ubuntu-zfs-deployer-* into the same dir.
+      VM_BASE_IMAGE_NAME: base-ubuntu-zfs-ctrl
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -337,7 +339,9 @@ jobs:
         id: version
         run: |
           CURRENT=$(ssh ${VM_HOST_USER}@${VM_HOST_ADDR} \
-            "ls -1 ${VM_IMAGE_DIR}/base-ubuntu-zfs-*.qcow2 2>/dev/null | sed 's/.*base-ubuntu-zfs-//' | sed 's/.qcow2//' | sort -V | tail -1" || echo "0.1.0")
+            "ls -1 ${VM_IMAGE_DIR}/${VM_BASE_IMAGE_NAME}-*.qcow2 2>/dev/null | sed 's/.*${VM_BASE_IMAGE_NAME}-//' | sed 's/.qcow2//' | sort -V | tail -1" || true)
+          # First image under this name: the pipeline exits 0 with empty output.
+          CURRENT="${CURRENT:-0.1.0}"
           MAJOR=$(echo $CURRENT | cut -d. -f1)
           MINOR=$(echo $CURRENT | cut -d. -f2)
           PATCH=$(echo $CURRENT | cut -d. -f3)
@@ -351,7 +355,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          IMAGE_NAME="base-ubuntu-zfs-${{ steps.version.outputs.version }}"
+          IMAGE_NAME="${VM_BASE_IMAGE_NAME}-${{ steps.version.outputs.version }}"
 
           BUILD_DIR=$(ssh ${VM_HOST_USER}@${VM_HOST_ADDR} "mktemp -d")
           echo "BUILD_DIR=${BUILD_DIR}" >> $GITHUB_ENV
@@ -366,7 +370,9 @@ jobs:
               -var output_directory=output \
               -var image_name=${IMAGE_NAME} \
               .
-            mv output/${IMAGE_NAME}.qcow2 ${VM_IMAGE_DIR}/
+            # Additive only: never replace an image already in the shared dir.
+            if [ -e ${VM_IMAGE_DIR}/${IMAGE_NAME}.qcow2 ]; then echo \"refusing to overwrite ${VM_IMAGE_DIR}/${IMAGE_NAME}.qcow2\" >&2; exit 1; fi
+            mv -n output/${IMAGE_NAME}.qcow2 ${VM_IMAGE_DIR}/
           '"
 
       - name: Cleanup build directory

@@ -53,7 +53,7 @@ integration/
     launch-vm.sh          Low-level QEMU launcher (local/interactive helper)
     wait-for-ssh.sh       Polls SSH until cloud-init-complete marker appears
   packer/
-    base-image.pkr.hcl    Packer build definition (base-ubuntu-zfs)
+    base-image.pkr.hcl    Packer build definition (base-ubuntu-zfs-ctrl)
     variables.pkr.hcl     Packer variable definitions
     cidata/               Packer-time cloud-init (enables ubuntu user for build)
       meta-data
@@ -142,7 +142,7 @@ so it exercises these rules.
 
 ## One-time: build the base image
 
-The base image (`base-ubuntu-zfs-<version>.qcow2`) must exist on `VM_IMAGE_DIR`
+The base image (`base-ubuntu-zfs-ctrl-<version>.qcow2`) must exist on `VM_IMAGE_DIR`
 before any tests can run. Build it once by hand; after that `dev.yaml` rebuilds it (with the next patch
 version) on every push to `master` that changes `packer/`:
 
@@ -297,7 +297,7 @@ or environment variables.
 | `VM_BRIDGE` | `br0` | Bridge for optional NIC2 (empty = user-mode-only; CI sets `br-ci0`) |
 | `VM_HOSTNAME` | `hlctrl-testvm` | VM hostname (DHCP registration) |
 | `VM_EXTRA_SSH_KEY` | _(empty)_ | Additional SSH public key to inject (local debugging) |
-| `VM_BASE_IMAGE_NAME` | `base-ubuntu-zfs` | Image name prefix |
+| `VM_BASE_IMAGE_NAME` | `base-ubuntu-zfs-ctrl` | Image name prefix (repo-unique; homelab-deployer uses `base-ubuntu-zfs-deployer` in the same dir) |
 | `VM_BASE_IMAGE` | _(empty)_ | Pin a specific image path (empty = auto-pick latest) |
 
 ---
