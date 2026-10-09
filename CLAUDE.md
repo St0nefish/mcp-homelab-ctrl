@@ -293,6 +293,21 @@ position.
 
 ## Workflow
 
+**At a glance (`pr-manual-release`; KB `dev/tools/repo-workflow-patterns.md`,
+detail in `dev/tools/merge-train-pattern.md`).**
+
+- PR open -> `ci-fast`; armed (authored by `stonefish`/`ci-bot`, or `automerge`
+  label) -> `ci-slow` (incl. the VM suite) after ci-fast passes -> merge commit.
+  Never push to master; no squash/rebase.
+- A master merge ships images only: `:dev`, `:sha-<commit>`, `:x.y.z-dev.N`, plus a
+  `verified` commit status. `:latest` = last release; `:dev` = every code merge.
+- Release is MANUAL, owner-only: `tea releases create --repo stonefish/homelab-ctrl
+  --tag vX.Y.Z --target <full verified master sha> --title vX.Y.Z`. Tag must equal
+  `[workspace.package] version` in the root `Cargo.toml`, which on master always holds
+  the NEXT version. The release workflow never builds: it promotes the tested image,
+  publishes the crates and the tested `hlctrl-priv`, deploys, then opens and arms a
+  roll PR to the next patch. Minor/major bumps are made by hand in the PR that warrants them.
+
 This is a **Gitea** repository — use the `tea` CLI for remote operations
 (issues, PRs, CI). `gh` talks only to GitHub and will not work against this
 host.
