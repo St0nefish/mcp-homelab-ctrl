@@ -18,14 +18,16 @@
 # The VM base image is the newest ${VM_BASE_IMAGE_NAME}-*.qcow2 on the VM host
 # (integration/vm.conf; master.yml rebuilds it when integration/packer/ changes).
 #
-# Inputs (env): HLCTRL_PRIV_BIN, VM_HOST_SSH_KEY (secret), VM_HOST_ADDR, VM_HOST_USER,
+# Inputs (env): HLCTRL_PRIV_BIN, VM_HOST_SSH_KEY_CONTENT (the secret VM_HOST_SSH_KEY: the
+#   private key itself; vm.conf's VM_HOST_SSH_KEY is an identity FILE path, so the content
+#   must not travel under that name), VM_HOST_ADDR, VM_HOST_USER,
 #   VM_IMAGE_DIR, VM_RUN_DIR, VM_BRIDGE, VM_NAMESPACE, VM_GUEST_ADDR, VM_GUEST_PORT, and
 #   optionally VM_EXTRA_SSH_KEY, VM_DEBUG, CI_TEST_BASE, CI_TEST_IMAGE_REPO. Run from the
 #   repository root after a registry login and with the toolchain (musl target) installed.
 set -euo pipefail
 shopt -s inherit_errexit
 
-: "${HLCTRL_PRIV_BIN:?}" "${VM_HOST_SSH_KEY:?VM_HOST_SSH_KEY secret is not set}" "${VM_HOST_ADDR:?}"
+: "${HLCTRL_PRIV_BIN:?}" "${VM_HOST_SSH_KEY_CONTENT:?the VM_HOST_SSH_KEY secret is not set}" "${VM_HOST_ADDR:?}"
 : "${VM_NAMESPACE:?}" "${VM_GUEST_ADDR:?}"
 workspace=${GITHUB_WORKSPACE:-$(pwd)}
 export GITHUB_WORKSPACE=$workspace
@@ -74,8 +76,9 @@ echo "::endgroup::"
 echo "::group::SSH to the VM host"
 mkdir -p ~/.ssh
 chmod 700 ~/.ssh
-printf '%s\n' "$VM_HOST_SSH_KEY" >~/.ssh/id_rsa
+printf '%s\n' "$VM_HOST_SSH_KEY_CONTENT" >~/.ssh/id_rsa
 chmod 600 ~/.ssh/id_rsa
+unset VM_HOST_SSH_KEY_CONTENT VM_HOST_SSH_KEY
 ssh-keyscan -H "$VM_HOST_ADDR" >>~/.ssh/known_hosts
 echo "::endgroup::"
 

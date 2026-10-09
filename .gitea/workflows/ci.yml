@@ -317,7 +317,7 @@ jobs:
         env:
           HLCTRL_PRIV_BIN: ${{ github.workspace }}/dist/hlctrl-priv/hlctrl-priv-x86_64-unknown-linux-musl
           CI_TEST_BASE: ${{ steps.merge.outputs.base }}
-          VM_HOST_SSH_KEY: ${{ secrets.VM_HOST_SSH_KEY }}
+          VM_HOST_SSH_KEY_CONTENT: ${{ secrets.VM_HOST_SSH_KEY }}
           VM_HOST_ADDR: ${{ vars.VM_HOST_ADDR || 'charlie.local.example.org' }}
           VM_HOST_USER: ${{ vars.VM_HOST_USER || 'deployer' }}
           VM_IMAGE_DIR: ${{ vars.VM_IMAGE_DIR }}
