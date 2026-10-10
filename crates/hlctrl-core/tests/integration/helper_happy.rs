@@ -412,7 +412,8 @@ async fn helper_zfs_create_snapshot_rollback_destroy() {
     assert!(!guest_exists(&mnt), "the mountpoint went with the dataset");
 }
 
-/// The destroy flow of the controller for `ds`, with NFS unsharing on.
+/// The destroy flow of the controller for `ds` (which unshares an NFS-shared
+/// hierarchy itself).
 async fn destroy_with_controller(client: &hlctrl_core::priv_client::PrivClient, ds: &str) {
     let policy = client.policy().await.expect("meta.policy_get");
     let runner: Arc<dyn SshRunner> = helper::runner();
@@ -420,13 +421,7 @@ async fn destroy_with_controller(client: &hlctrl_core::priv_client::PrivClient, 
         .with_guard(policy.guard().clone());
     let name = DatasetName::parse(ds).expect("dataset name");
     let outcome = mgr
-        .destroy_dataset(
-            &name,
-            &DestroyOptions {
-                unshare_nfs: true,
-                ..Default::default()
-            },
-        )
+        .destroy_dataset(&name, &DestroyOptions::default())
         .await
         .unwrap_or_else(|e| panic!("destroy {ds}: {e:?}"));
     assert!(outcome.destroyed.iter().any(|d| d == ds), "{outcome:?}");

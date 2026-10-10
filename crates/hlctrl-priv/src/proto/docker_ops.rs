@@ -30,6 +30,7 @@ macro_rules! docker_newtype {
     ($(#[$meta:meta])* $name:ident, $what:literal, $validate:expr) => {
         $(#[$meta])*
         #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+        #[cfg_attr(test, derive(schemars::JsonSchema))]
         #[serde(try_from = "String", into = "String")]
         pub struct $name(String);
 
@@ -414,6 +415,7 @@ macro_rules! bounded_u32 {
     ($(#[$meta:meta])* $name:ident, $what:literal, $min:expr, $max:expr) => {
         $(#[$meta])*
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+        #[cfg_attr(test, derive(schemars::JsonSchema))]
         #[serde(try_from = "u32", into = "u32")]
         pub struct $name(u32);
 
@@ -480,6 +482,7 @@ impl Op for DockerPs {
 
 /// Which containers `docker.ps` lists.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(try_from = "PsFilterRepr", into = "PsFilterRepr")]
 pub enum PsFilter {
     All,
@@ -489,6 +492,7 @@ pub enum PsFilter {
 }
 
 #[derive(Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(untagged)]
 enum PsFilterRepr {
     Word(String),
@@ -526,6 +530,7 @@ impl From<PsFilter> for PsFilterRepr {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct DockerPsParams {
     pub filter: PsFilter,
@@ -536,6 +541,7 @@ pub struct DockerPsParams {
 /// One container row. The compose fields are the container's
 /// `com.docker.compose.*` labels, absent when empty.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct ContainerRow {
     /// The full 64-hex id.
     pub id: String,
@@ -571,12 +577,14 @@ impl Op for DockerContainerInspect {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct ContainerParams {
     pub container: ContainerRef,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct ContainerInspect {
     pub id: String,
     /// Without docker's leading `/`.
@@ -610,12 +618,14 @@ impl Op for DockerImageInspect {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct ImageInspectParams {
     pub image: ImageRef,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct ImageInspect {
     pub id: String,
     pub repo_digests: Vec<String>,
@@ -639,6 +649,7 @@ impl Op for DockerLogs {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct LogsParams {
     pub container: ContainerRef,
@@ -651,6 +662,7 @@ pub struct LogsParams {
 
 /// An empty result object, `{}`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct Empty {}
 
 /// `docker.exec` (§10.5): stream 0 live in when `stdin`, streams 1 and 2
@@ -668,6 +680,7 @@ impl Op for DockerExec {
 pub const EXEC_ARGV_MAX: usize = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct ExecParams {
     pub container: ContainerRef,
@@ -683,6 +696,7 @@ pub struct ExecParams {
 
 /// `{exit_code}`: the child's code, or 128 + signal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct ExitResult {
     pub exit_code: i32,
 }
@@ -702,6 +716,7 @@ impl Op for DockerImagePrune {
 
 /// What `docker.image_prune` removes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(try_from = "PruneModeRepr", into = "PruneModeRepr")]
 pub enum PruneMode {
     /// Dangling images only (`image prune -f`).
@@ -711,6 +726,7 @@ pub enum PruneMode {
 }
 
 #[derive(Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(untagged)]
 enum PruneModeRepr {
     Word(String),
@@ -746,12 +762,14 @@ impl From<PruneMode> for PruneModeRepr {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct ImagePruneParams {
     pub mode: PruneMode,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct ImagePruneResult {
     /// The `deleted:` lines' values (image and layer ids).
     pub deleted: Vec<String>,
@@ -771,6 +789,7 @@ impl Op for DockerImageLs {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct ImageRow {
     pub id: String,
     pub repository: String,
@@ -791,6 +810,7 @@ impl Op for DockerDf {
 
 /// One `docker system df` row, docker's own text per column.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct DfRow {
     pub total: String,
     pub active: String,
@@ -799,6 +819,7 @@ pub struct DfRow {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct DfResult {
     pub images: DfRow,
     pub containers: DfRow,
@@ -812,6 +833,7 @@ pub struct DfResult {
 
 /// Where a project's enumeration entry came from (§10.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(rename_all = "lowercase")]
 pub enum ProjectSource {
     /// A compose file found at depth 2 of a `projects = true` root.
@@ -832,6 +854,7 @@ impl Op for ComposeDiscover {
 /// `compose.discover`'s result: the projects, and every directory under a
 /// projects root that the probe skipped (never silently dropped).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct DiscoverResult {
     pub projects: Vec<DiscoveredProject>,
     pub skipped: Vec<SkippedDir>,
@@ -839,6 +862,7 @@ pub struct DiscoverResult {
 
 /// A directory directly under a projects root that is not probed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct SkippedDir {
     pub root: RootName,
     /// The directory's name; lossily decoded (U+FFFD) when it is not UTF-8.
@@ -848,6 +872,7 @@ pub struct SkippedDir {
 
 /// Why a directory under a projects root is skipped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum SkipReason {
     /// The name starts with `.`.
@@ -866,6 +891,7 @@ pub enum SkipReason {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct DiscoverParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -873,6 +899,7 @@ pub struct DiscoverParams {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct DiscoveredProject {
     pub project: ProjectName,
     pub root: RootName,
@@ -892,12 +919,14 @@ impl Op for ComposeLocate {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct ProjectParams {
     pub project: ProjectName,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct LocateResult {
     pub dir: PathRef,
     pub files: Vec<RelPath>,
@@ -906,6 +935,7 @@ pub struct LocateResult {
 
 /// The kind of a host path a container gets or compose reads (§10.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum HostPathKind {
     /// `services.*.volumes[]` of type `bind`.
@@ -994,6 +1024,7 @@ impl fmt::Display for HostPathKind {
 
 /// One host path and the bind policy's verdict on it (§10.2, §10.3).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct HostPathReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service: Option<String>,
@@ -1011,6 +1042,7 @@ pub struct HostPathReport {
 
 /// One refusal in a `bind_denied` error's `data.violations` (§4.5).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct BindViolation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service: Option<String>,
@@ -1034,6 +1066,7 @@ impl Op for ComposeConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct ConfigParams {
     pub project: ProjectName,
@@ -1043,6 +1076,7 @@ pub struct ConfigParams {
 
 /// A proposed replacement for one of the project's compose files.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct Candidate {
     /// One of the project's compose files, relative to its directory.
@@ -1052,6 +1086,7 @@ pub struct Candidate {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct ConfigReport {
     /// Compose rendered the project.
     pub ok: bool,
@@ -1064,6 +1099,7 @@ pub struct ConfigReport {
 
 /// A `compose.run` verb (§11.10).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(rename_all = "lowercase")]
 pub enum ComposeVerb {
     Up,
@@ -1117,6 +1153,7 @@ impl Op for ComposeRun {
 pub const RUN_SERVICES_MAX: usize = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct RunParams {
     pub project: ProjectName,
@@ -1136,6 +1173,7 @@ impl Op for ComposePs {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct ComposePsRow {
     pub name: String,
     pub service: String,

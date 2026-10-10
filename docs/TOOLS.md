@@ -946,6 +946,11 @@ Report everything that stands between a ZFS dataset and `zfs destroy -r`.
 helper's dry run (`zfs.destroy` with `dry_run`, i.e. `zfs destroy -r -nv`),
 which changes nothing. It takes no lock. Carries no approval flag and needs no
 `reason`. Run it before `homelab_dataset_destroy`; the destroy re-runs it.
+NFS client state on the hierarchy is not reported and is not a blocker: the
+destroy withdraws the exports and releases that state itself. `nfsd.clients`
+is read only to count state on the mounts' devices (and on a device whose
+every mount is covered, for `mount_covered`); no client's identity, address
+or state rows reach the caller.
 
 - **Args:**
   - `dataset` (string, required) — e.g. `tank/app`; the pool is its first path
@@ -987,15 +992,6 @@ which changes nothing. It takes no lock. Carries no approval flag and needs no
         "mount_point": "/bulk/backup/syncoid/app", "dev": "0:217",
         "covered": false }
     ],
-    "nfs": {
-      "available": true,
-      "holders": [
-        { "client_id": 5, "clientid": "0xe013b96a71f21bdd",
-          "name": "Linux NFSv4.2 bravo", "address": "10.0.0.5:812",
-          "held":  [ { "kind": "deleg", "dev": "0:217" } ],
-          "other": [ ] }
-      ]
-    },
     "holders": {
       "holders": [
         { "class": "container", "pid": 4242, "comm": "backup",
@@ -1009,9 +1005,6 @@ which changes nothing. It takes no lock. Carries no approval flag and needs no
     },
     "blockers": [
       { "kind": "hold", "snapshot": "bulk/backup/syncoid/app@s1", "tag": "keep" },
-      { "kind": "nfs_delegation_holder", "client_id": 5,
-        "name": "Linux NFSv4.2 bravo", "address": "10.0.0.5:812",
-        "held": 1, "other": 0 },
       { "kind": "container_holder", "container": "backup", "container_id": "…",
         "pid": 4242, "comm": "backup", "mnt_ns": 4026532600,
         "namespace_mount": true, "independent_mount": true,
@@ -1043,16 +1036,6 @@ which changes nothing. It takes no lock. Carries no approval flag and needs no
     `covered` is `true` when another mount, on the same mount point or on a
     directory above it, is stacked over this one, so that the path resolves to
     that other mount.
-  - `nfs.available` is `false` when nfsd is not running on the node.
-    `nfs.holders` lists each NFSv4 client with state on the mounts' devices:
-    `client_id` is the id the tool takes (the nfsd `clients/<id>` directory);
-    `clientid` is nfsd's own boot-unique `0x…` value from the client's `info`
-    (`null` when `info` lacks it); `held` is its state there, `other`
-    everything else it holds on the server
-    (expiring the client drops both). A state is `kind` (`open`, `lock`,
-    `deleg`, `layout`, …) and `dev` (the device it is on, decimal
-    `major:minor`); each is `null` when the helper's row lacks it, and a state
-    with no `dev` is never attributed to the dataset.
   - `holders` — from `proc.mount_holders`, folded to one entry per mount
     namespace: each namespace other than the host's that mounts the hierarchy,
     and each namespace a process holding a reference to it runs in. `class` is
@@ -1085,8 +1068,7 @@ which changes nothing. It takes no lock. Carries no approval flag and needs no
   | `container_holder` | `container`, `container_id`, `pid`, `comm`, `mnt_ns`, `namespace_mount`, `independent_mount`, `open_reference` | A running container holds the dataset. Stop it. |
   | `namespace_holder` | `class` (`open_proc` or `ns_only`), `pid`, `comm`, `mnt_ns`, `namespace_mount`, `independent_mount`, `open_reference` | A process, or a mount namespace that is not a container's, holds the dataset. |
   | `holder_scan_truncated` | — | The node's scan of mount namespaces stopped at its bound (`holders.truncated`), so a holder may be missing: the destroy is refused. Never cleared by a remediation. |
-  | `nfs_delegation_holder` | `client_id`, `name`, `address`, `held`, `other` | An NFSv4 client holds state on the dataset; `held` and `other` count its states on and off the dataset's devices. Cleared by `expire_nfs_clients`, or provisionally by `unshare_nfs` (see `homelab_dataset_destroy`). |
-  | `mount_covered` | `dataset`, `mount_point` | A filesystem NFS clients hold state on is mounted, every one of its mounts has another mount stacked over it, so nfsd's `unlock_filesystem` (which takes a path) would act on the covering filesystem. Never cleared by a remediation: unmount what is stacked over it. |
+  | `mount_covered` | `dataset`, `mount_point` | A filesystem NFS clients hold state on is mounted, and every one of its mounts has another mount stacked over it, so nfsd's `unlock_filesystem` (which takes a path), which the destroy uses to release NFS state, would act on the covering filesystem. Never cleared by a remediation: unmount what is stacked over it. |
   | `dry_run_failed` | `error` | The helper refused or failed the dry run; `error` is its message. |
 
   A holder is a blocker when `independent_mount` or `open_reference` is
@@ -1102,11 +1084,7 @@ which changes nothing. It takes no lock. Carries no approval flag and needs no
   false, a container's namespace is classified `ns_only` and is judged the
   same way.
 
-  The destroy call clears exactly two kinds: `hold` with `release_holds` and
-  `nfs_delegation_holder` with `expire_nfs_clients` or, provisionally,
-  `unshare_nfs` (the run unshares, releases nfsd's state on the filesystem and
-  re-scans; a client still holding state that was not named in
-  `expire_nfs_clients` then fails the call before anything is unmounted).
+  The destroy call clears exactly one kind: `hold`, with `release_holds`.
   Every other kind, `mount_covered` included, is cleared on the node, and the
   preflight run again.
 
@@ -1134,13 +1112,12 @@ which changes nothing. It takes no lock. Carries no approval flag and needs no
   and the controller's destroy of a dataset with NFS unsharing, through the
   socket-activated helper (`helper_zfs_create_snapshot_rollback_destroy`,
   `helper_zfs_nfs_share_unshare_destroy_under_the_unit`).
-- **Unverified against a live node:** the holder, nfsd-client, unlock and
-  expire steps through the node helper (the VM suite does not reach them);
-  that NFS state keeps a superblock busy for
-  `zfs unmount`; that an expiry drops all of a client's state; what
-  `unlock_filesystem` releases on other kernels; expiry timing; that a holder
-  the scan misses makes `zfs unmount` fail; and how `mount_covered` behaves
-  (false positives and negatives) on a real host mount table.
+- **Unverified against a live node:** the holder, nfsd-client and unlock
+  steps through the node helper (the VM suite does not reach them); that NFS
+  state keeps a superblock busy for `zfs unmount`; what `unlock_filesystem`
+  releases on other kernels; that a holder the scan misses makes `zfs unmount`
+  fail; and how `mount_covered` behaves (false positives and negatives) on a
+  real host mount table.
 - **CLI:** `hlctrl dataset-destroy <dataset> --dry-run [--node <name>]` prints
   the same preflight (`-o json` emits this shape, `node` included, plus an
   `unresolved` array) and exits 1 only when blockers remain that the requested
@@ -1362,45 +1339,25 @@ emitted.
     default empty) — user holds to release, exactly as the preflight's `holds`
     listed them; they are released just before the destroy, after the unmount.
     A hold the fresh preflight does not find refuses the call.
-  - `unshare_nfs` (bool, default `false`) — `zfs unshare` every mounted
-    filesystem of the hierarchy whose `sharenfs` is neither `off` nor `-`, as
-    the first change, so an expired client cannot re-acquire state. The
-    `sharenfs` property is not changed. On its own it clears NFS holder
-    blockers provisionally: after the unshare the run releases nfsd's state on
-    the filesystem (sequence step 6) and re-scans, and if a client not named in
-    `expire_nfs_clients` still holds state the call fails with `fs` before
-    anything is expired or unmounted, naming the client(s) to expire. Naming
-    clients in `expire_nfs_clients` also unshares.
-  - `expire_nfs_clients` (array of integers, default empty) — NFSv4 client ids
-    from the preflight's `nfs.holders` to expire (`nfsd.expire_client`, which
-    writes `expire` to the client's nfsd `ctl` file). Expiring drops **all** of a client's state on the
-    server, not only the part on this dataset. Naming a client also unshares
-    the hierarchy's exports first, exactly as `unshare_nfs` does. A named
-    client is expired only if it still holds state on the dataset after the
-    unlock (sequence step 6).
-    An id the fresh preflight does not report as holding state on the dataset
-    refuses the call; ids are re-read on every run. An id that the run's
-    re-scan maps to a different `clientid`, name or address than the call's
-    preflight showed refuses the call as stale, with nothing expired.
-
-  Either NFS argument also turns on the unlock: when the preflight found NFS
-  state, `nfsd.unlock_filesystem` on the dataset has the helper write a mount
-  point of every mounted filesystem of the hierarchy to nfsd's
-  `/proc/fs/nfsd/unlock_filesystem`, which releases nfsd's state on those
-  filesystems only — narrower than an expiry. There is no separate argument
-  for it. Either argument starts the unshare and then the unlock, because
-  while the dataset is still exported the write does not release a read
-  delegation (verified on charlie). The helper writes a mount point no other
-  mount covers; a filesystem with NFS state all of whose mounts are covered is
-  the `mount_covered` blocker.
-  - `reason` (string, optional unless the `dataset.destroy` / `nfs.expire`
-    policy requires it) — the changelog summary of a successful destroy (see
+  - `reason` (string, optional unless the `dataset.destroy` policy requires
+    it) — the changelog summary of a successful destroy (see
     **Auto-changelog**).
+
+  NFS takes no argument. The destroy always `zfs unshare`s every mounted
+  filesystem of the hierarchy whose `sharenfs` is neither `off` nor `-` (the
+  `sharenfs` property is not changed), and, when NFSv4 clients hold state on
+  the hierarchy's devices once the unshare is done, releases it with `nfsd.unlock_filesystem`: the
+  helper writes a mount point of every mounted filesystem of the hierarchy to
+  nfsd's `/proc/fs/nfsd/unlock_filesystem`, which releases nfsd's state on
+  those filesystems only, every client's. The unshare comes first because
+  while the dataset is still exported the write does not release a read
+  delegation (verified on charlie). No client is ever expired. The helper
+  writes a mount point no other mount covers; a filesystem with NFS state all
+  of whose mounts are covered is the `mount_covered` blocker.
 - Carries `_meta["anthropic/requiresUserInteraction"]: true` — see the
   Conventions section and DESIGN.md.
-- **Policy:** `dataset.destroy` always; `nfs.expire` additionally when
-  `expire_nfs_clients` is non-empty (§Configuration). `reason_required`
-  before any SSH call.
+- **Policy:** `dataset.destroy` (§Configuration). `reason_required` before any
+  SSH call.
 - **Auto-changelog:** if `reason` is supplied and non-blank, after a
   *successful* destroy the tool calls the same `changelog_add` core function
   `homelab_changelog_add` uses with `summary: reason`, `nodes: [node]`,
@@ -1438,32 +1395,27 @@ emitted.
      schema`). Nothing has changed in any of these cases. Every later read and
      step runs inside the session.
   3. A fresh preflight. A dataset it lists that the session does not hold
-     (created since step 2) is refused as stale, as is a requested hold or NFS
-     client it did not find, and any blocker not covered by `release_holds` /
-     `expire_nfs_clients` / `unshare_nfs` refuses the call, returning those
-     blockers.
+     (created since step 2) is refused as stale, as is a requested hold it did
+     not find, and any blocker not covered by `release_holds` refuses the
+     call, returning those blockers.
   4. Every request that changes anything is built, and every guard evaluation
      made, before the first of them is sent. Each value in them is one the
      preflight enumerated, never the request's own: the request only selects
      among them.
-  5. `unshare_nfs` or a non-empty `expire_nfs_clients`: `zfs.unshare` each
-     mounted NFS-shared filesystem (`unshared_nfs`). The helper takes one an
-     earlier unshare already withdrew as done; any other failure is an error
-     carrying the helper's.
-  6. NFS state, when `unshare_nfs` or `expire_nfs_clients` was given and the
-     preflight found any: `nfsd.unlock_filesystem` on the dataset
-     (`unlocked_nfs`, one per mount point the helper wrote) and always re-read
-     nfsd's clients. A node whose nfsd has no `unlock_filesystem` skips the
-     unlock (`nfs_unlock_unavailable`); any other failure of it aborts the run
-     with nothing destroyed. A named client whose id now belongs to a
-     different client refuses the run as stale. If any client still holding
-     state was not named in `expire_nfs_clients`, the run stops with `fs`
-     before anything is expired or unmounted; the message lists the clients,
-     says whether the unlock was written or skipped, and names the client(s) to
-     expire. Otherwise expire each named client that still holds state
-     (`nfsd.expire_client`, `expired_nfs_client`; a client already gone counts
-     as expired) and re-read again. Refuse to go on if any client still holds
-     state on the dataset.
+  5. `zfs.unshare` each mounted NFS-shared filesystem (`unshared_nfs`). The
+     helper takes one an earlier unshare already withdrew as done; any other
+     failure is an error carrying the helper's.
+  6. NFS state: read nfsd's clients on the hierarchy's devices
+     (`nfsd.clients`) after the unshare. This reading, not the preflight's,
+     decides: state a client took between the preflight and the unshare is
+     found here. When it finds state: `nfsd.unlock_filesystem` on the dataset
+     (`unlocked_nfs`, one per mount point the helper wrote), then re-read
+     nfsd's clients on those devices. A node whose nfsd has no `unlock_filesystem` skips the
+     unlock (`nfs_unlock_unavailable`) and the re-read decides; any other
+     failure of the unlock aborts the run with nothing destroyed. State still
+     held stops the run with `fs` before anything is unmounted; the message
+     gives how many states and clients are left and whether the unlock was
+     written or skipped, and names no client.
   7. `zfs.unmount` every mounted filesystem of the hierarchy, each by name,
      deepest mount point first, ties by dataset name (`unmounted`, one per
      filesystem). The helper takes one an earlier unmount already took down as
@@ -1485,7 +1437,7 @@ emitted.
 - **Not transactional.** The steps before the destroy are not undone when a
   later one fails: an unmounted hierarchy stays unmounted, a withdrawn share
   stays withdrawn (`zfs share <dataset>` restores it), a released hold stays
-  released, and nfsd state released by the unlock or an expiry stays dropped. `completed_steps` on the
+  released, and nfsd state released by the unlock stays dropped. `completed_steps` on the
   error lists what was done.
 - **Limits:**
   - A ZFS volume held open — a VM disk, an iSCSI LUN, swap, a filesystem mounted
@@ -1530,16 +1482,14 @@ emitted.
 - **Returns:**
 
   After the container in the preflight example's `holders` has been stopped, a
-  call with `release_holds` for the `keep` hold, `unshare_nfs: true`,
-  `expire_nfs_clients: [5]` and a `reason`, on a node where the unlock left
-  client 5 holding state, returns:
+  call with `release_holds` for the `keep` hold and a `reason`, on a node
+  where an NFS client held a delegation on the dataset, returns:
 
   ```json
   { "node": "charlie", "dataset": "bulk/backup/syncoid/app",
     "steps": [
       { "step": "unshared_nfs", "dataset": "bulk/backup/syncoid/app", "sharenfs": "on" },
       { "step": "unlocked_nfs", "source": "bulk/backup/syncoid/app", "mount_point": "/bulk/backup/syncoid/app" },
-      { "step": "expired_nfs_client", "client_id": 5 },
       { "step": "unmounted", "dataset": "bulk/backup/syncoid/app" },
       { "step": "released_hold", "snapshot": "bulk/backup/syncoid/app@s1", "tag": "keep" },
       { "step": "destroyed", "dataset": "bulk/backup/syncoid/app" },
@@ -1554,8 +1504,7 @@ emitted.
   the unshare leaves unchanged), `unlocked_nfs` (`source`, the dataset or
   snapshot mounted there; `mount_point`, the path written to
   `unlock_filesystem`), `nfs_unlock_unavailable` (no fields: the node's nfsd has
-  no `unlock_filesystem`, so the unlock was skipped), `expired_nfs_client`
-  (`client_id`), `unmounted`
+  no `unlock_filesystem`, so the unlock was skipped), `unmounted`
   (`dataset`: the `zfs unmount` of it), `released_hold` (`snapshot`, `tag`), `destroyed` (`dataset`) and
   `verified_gone` (`dataset`). `destroyed` is what the preflight's dry run said
   would be destroyed, not a post-hoc listing; a name the guard hides is not in
@@ -1576,14 +1525,14 @@ emitted.
 
   | Code | When | Anything changed? |
   |---|---|---|
-  | `reason_required` | the `dataset.destroy` policy, or `nfs.expire` when `expire_nfs_clients` is non-empty, requires a `reason` and none was given | no |
+  | `reason_required` | the `dataset.destroy` policy requires a `reason` and none was given | no |
   | `invalid_input`, `unknown_node`, `not_found`, `ambiguous`, `unreachable`, `config`/`io` | the target cannot be resolved or read, as for the preflight tool (a missing dataset is `not_found`); `invalid_input` also for a pool's root dataset the guard would allow destroying | no |
   | `denied` | the guard will not let the dataset be named, or refuses `Destroy` on it | no |
   | `locked` | another operation holds a key of the lock set past the 10 s wait | no |
   | `helper` (`kind: schema`) | the hierarchy needs more lock keys than one session may declare (4096) | no |
-  | `fs` | refused for unresolved blockers (`message` lists them, `blockers` carries them; a descendant the guard refuses or hides is one), a dataset created since the lock set was read, or a requested hold or NFS client the fresh preflight did not find | no |
-  | the helper's own code (see below) | a step before the destroy failed — an unshare, the unlock, an NFS client expiry, a re-read of nfsd's clients after either, an unmount, the re-read of the host's mount table or of the mount namespaces that follows it, or a hold release | the steps already done are in `completed_steps`; **nothing was destroyed** |
-  | `fs` | an NFS client still holds state after the unlock (and, for named clients, the expiry): the message names who, whether the unlock was written or skipped, which clients were expired, and the clients to name in `expire_nfs_clients` | the steps already done are in `completed_steps`; **nothing was destroyed** |
+  | `fs` | refused for unresolved blockers (`message` lists them, `blockers` carries them; a descendant the guard refuses or hides is one), a dataset created since the lock set was read, or a requested hold the fresh preflight did not find | no |
+  | the helper's own code (see below) | a step before the destroy failed — an unshare, the unlock, the re-read of nfsd's clients after it, an unmount, the re-read of the host's mount table or of the mount namespaces that follows it, or a hold release | the steps already done are in `completed_steps`; **nothing was destroyed** |
+  | `fs` | NFS clients still hold state on the hierarchy after the unshare and the unlock: the message gives how many states and clients are left and whether the unlock was written or skipped | the steps already done are in `completed_steps`; **nothing was unmounted or destroyed** |
   | `fs` | the unmount step succeeded but part of the hierarchy is still mounted | `completed_steps` lists the unmount; **nothing was destroyed**; `blockers` carries what is still mounted |
   | the helper's own code | the helper refused `zfs.destroy` before destroying anything (a key of the hierarchy or a project directory not held, a hold or mount it found, a hierarchy that changed) | the steps already done are in `completed_steps`; **nothing was destroyed** |
   | the helper's own code | `zfs destroy -r` failed after the pre-destroy checks passed | snapshots or descendants **may already be gone**; `message` says to check `zfs list -t all -r <dataset>` before retrying |
@@ -1602,7 +1551,7 @@ emitted.
 
   ```text
   hlctrl dataset-destroy <dataset> [--node <name>] [--dry-run] [--yes]
-                         [--release-holds] [--unshare-nfs] [--expire-nfs]
+                         [--release-holds]
   ```
 
   The command runs the same target resolution, preflight and destroy, and
@@ -1611,11 +1560,9 @@ emitted.
   exit status says whether the same flags without `--dry-run` would proceed.
   A dry run that reports blockers the flags do cover exits 0.
   Otherwise the dataset name must be retyped to confirm, unless `--yes` (`-y`);
-  a stdin that is not a terminal is refused without `--yes`. Each remediation
-  flag applies to everything the preflight lists of that kind
-  (`--release-holds` every hold, `--expire-nfs` every client, `--unshare-nfs`
-  every NFS-shared filesystem), and the destroy re-checks each against its
-  fresh preflight.
+  a stdin that is not a terminal is refused without `--yes`. `--release-holds`
+  releases every hold the preflight lists, and the destroy re-checks each
+  against its fresh preflight. NFS needs no flag, as above.
 
   Step narration always goes to stderr. With the global `-o json` flag the
   preflight printed ahead of the confirmation does too, so stdout stays a single
@@ -1837,7 +1784,6 @@ Operations are keyed `<category>.<action>`. Defaults:
 | `file.attrs` | no |
 | `secret.set` | no |
 | `dataset.destroy` | no |
-| `nfs.expire` | no |
 | `file.remove`, `dir.remove`, `file.rename` | no |
 | `dataset.create`, `dataset.set`, `dataset.inherit`, `dataset.share`, `dataset.rollback` | no |
 | `snapshot.destroy`, `docker.image_prune` | no |
@@ -1859,12 +1805,10 @@ Operations are keyed `<category>.<action>`. Defaults:
   therefore be raised at once — which is how hlctrl-mcp's own project is set to
   require a reason on every edit, since a compose write plus `compose up`
   can mount any host path.
-- `dataset.destroy` gates `homelab_dataset_destroy`; `nfs.expire` gates the
-  same call when `expire_nfs_clients` is non-empty, so an operator can require
-  a reason only for the more disruptive remediation. Both are evaluated before
-  any SSH call. Neither has a project, so only the global `ops` overrides
-  apply. A successful destroy with a non-blank `reason` writes a changelog
-  entry, whether or not either key requires one. The preflight tool is ungated.
+- `dataset.destroy` gates `homelab_dataset_destroy`, evaluated before any SSH
+  call. It has no project, so only the global `ops` overrides apply. A
+  successful destroy with a non-blank `reason` writes a changelog entry,
+  whether or not the key requires one. The preflight tool is ungated.
 - `file.attrs` is gated like the other writes: changing a file's owner or mode
   is a mutation, and one that can make a service's config unreadable to the
   container that needs it.

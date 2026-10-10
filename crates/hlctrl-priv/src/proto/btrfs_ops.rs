@@ -19,6 +19,7 @@ impl Op for BtrfsFilesystems {
 /// not give (or gave in a form that is not a plain integer) is absent, never
 /// a guessed zero.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct BtrfsFilesystem {
     /// Absent for `Label: none`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -33,6 +34,7 @@ pub struct BtrfsFilesystem {
 
 /// One device row, in exact bytes (`--raw`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct BtrfsDevice {
     pub devid: u64,
     pub size: u64,
@@ -53,6 +55,7 @@ impl Op for BtrfsUsage {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct BtrfsUsageParams {
     pub mount: PathRef,
@@ -60,6 +63,7 @@ pub struct BtrfsUsageParams {
 
 /// The `Overall:` section of `btrfs filesystem usage --raw`, in bytes.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct BtrfsUsageResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_size: Option<u64>,
@@ -79,6 +83,7 @@ impl Op for BtrfsSubvolumes {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct BtrfsSubvolumesParams {
     pub mount: PathRef,
@@ -91,6 +96,7 @@ pub struct BtrfsSubvolumesParams {
 /// whose path is not UTF-8: they cannot be carried, and since their place
 /// cannot be read they are not attributed to the mount.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct BtrfsSubvolumesResult {
     pub subvolumes: Vec<BtrfsSubvolume>,
     pub hidden: u32,
@@ -101,6 +107,7 @@ pub struct BtrfsSubvolumesResult {
 /// same spelling as a `PathRef.rel` joined to the mount's own `rel`), not to
 /// the filesystem's top level.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct BtrfsSubvolume {
     pub id: u64,
     #[serde(rename = "gen")]
@@ -120,6 +127,7 @@ impl Op for BtrfsSubvolumeShow {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct BtrfsSubvolumeShowParams {
     pub path: PathRef,
@@ -130,6 +138,7 @@ pub struct BtrfsSubvolumeShowParams {
 /// `parent_uuid` records the source of a snapshot; it is not a ZFS clone
 /// origin and implies no destroy-order dependency.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct BtrfsSubvolumeInfo {
     pub uuid: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -162,6 +171,7 @@ impl Op for BtrfsSnapshot {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct BtrfsSnapshotParams {
     pub subvolume: PathRef,
@@ -176,6 +186,7 @@ pub struct BtrfsSnapshotParams {
 /// buffered content, which cannot hold [`Stat`](super::types::Stat)'s `i128`
 /// `mtime_ns`, so the client could not read this result.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct BtrfsSnapshotResult {
     pub snapshot: PathRef,
     pub before: Option<super::types::Stat>,

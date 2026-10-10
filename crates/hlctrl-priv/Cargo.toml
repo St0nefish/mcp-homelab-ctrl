@@ -37,6 +37,8 @@ disallowed_methods = "deny"
 [dev-dependencies]
 proptest = { workspace = true }
 tempfile = { workspace = true }
+# The protocol schema snapshot check (`proto::schema`), test builds only.
+schemars = { workspace = true }
 
 [lib]
 name = "hlctrl_priv"

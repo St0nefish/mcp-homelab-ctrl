@@ -36,6 +36,7 @@ const MAX_CHUNK_B64: usize = limits::STREAM_CHUNK.div_ceil(3) * 4;
 
 /// A lowercase hex sha256 digest: exactly 64 characters of `[0-9a-f]`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(try_from = "String", into = "String")]
 pub struct Sha256Hex(String);
 
@@ -97,6 +98,7 @@ impl std::fmt::Display for Sha256Hex {
 /// An input stream's declaration inside a request's params:
 /// `{"stream": 0, "length": N, "sha256": "…"}`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct StreamIn {
     pub stream: u8,
@@ -117,6 +119,7 @@ impl StreamIn {
 
 /// `stream.data` params.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct StreamDataParams {
     pub id: RequestId,
@@ -126,6 +129,7 @@ pub struct StreamDataParams {
 
 /// `stream.end` params.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct StreamEndParams {
     pub id: RequestId,

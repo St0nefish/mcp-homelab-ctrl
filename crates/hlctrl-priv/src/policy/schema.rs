@@ -25,6 +25,7 @@ fn default_true() -> bool {
 
 /// `/etc/hlctrl/policy.toml`, parsed but not yet validated.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct PolicyFile {
     /// Must be [`POLICY_VERSION`].
@@ -44,6 +45,7 @@ pub struct PolicyFile {
 
 /// `[roots.<name>]`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct RootEntry {
     /// Absolute, normalized; an existing directory with no symlink
@@ -57,6 +59,7 @@ pub struct RootEntry {
 /// `[fs]`: today's `FsRules` shape. Absent or empty, nothing is readable or
 /// writable (§5.3).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct FsSection {
     /// Path subtrees reads and writes are allowed in (allow grammar). Each
@@ -80,6 +83,7 @@ pub struct FsSection {
 
 /// Whether a redacted file may carry inline secret values.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(rename_all = "lowercase")]
 pub enum InlineSecrets {
     #[default]
@@ -90,6 +94,7 @@ pub enum InlineSecrets {
 /// One `[[fs.redact]]` entry: the same fields and semantics as today's
 /// `RedactRule`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct RedactRule {
     /// Path pattern, allow grammar, matched against the file exactly.
@@ -108,6 +113,7 @@ pub struct RedactRule {
 
 /// `[bind]` (§10.3). Absent, only project-local host paths are allowed.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct BindSection {
     /// Subtrees any project may bind (not devices). Each passes the
@@ -135,6 +141,7 @@ pub struct BindSection {
 
 /// `[bind.profiles.<name>]`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct BindProfile {
     /// Host-path entries under `/dev`.
@@ -161,6 +168,7 @@ pub struct BindProfile {
 
 /// A `[bind.grants]` key: a project, or a service of one.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(try_from = "String", into = "String")]
 pub enum GrantKey {
     Project(ProjectName),

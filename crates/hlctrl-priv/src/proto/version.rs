@@ -3,6 +3,14 @@
 //! The protocol is one integer. Adding an op or an optional param does not
 //! bump it; a breaking change to framing or to an existing op's shape does.
 //!
+//! The rule is enforced in tests: `proto-schema.json` at the crate root is a
+//! snapshot of every op's params and result schema and of the framing,
+//! stamped with [`PROTOCOL`]. The `proto_schema_snapshot` unit test (module
+//! `proto::schema`) fails on a breaking difference while [`PROTOCOL`] still
+//! equals the snapshot's, and on any other difference until the snapshot is
+//! regenerated with
+//! `UPDATE_PROTO_SCHEMA=1 cargo test -p hlctrl-priv proto_schema_snapshot`.
+//!
 //! What decides compatibility is whether the helper supports what this client
 //! needs, not whether both were built from the same version. So the client
 //! warns on exactly two things, and proceeds on both:
@@ -21,7 +29,7 @@ use super::method::Method;
 use super::ops::{HelloResult, ProtocolRange};
 
 /// The protocol this build speaks.
-pub const PROTOCOL: u32 = 1;
+pub const PROTOCOL: u32 = 2;
 
 /// The range this build's helper advertises in `meta.hello`.
 pub const PROTOCOL_RANGE: ProtocolRange = ProtocolRange {

@@ -51,6 +51,7 @@ pub fn is_env_file_name(name: &str) -> bool {
 ///
 /// In JSON it is a string, validated on decode.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(try_from = "String", into = "String")]
 pub struct EnvKey(String);
 

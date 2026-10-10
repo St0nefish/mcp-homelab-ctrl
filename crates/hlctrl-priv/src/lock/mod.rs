@@ -482,8 +482,7 @@ impl Locker {
     }
 
     /// The op form of [`require_session`]: for `zfs.release`,
-    /// `zfs.unshare`, `zfs.unmount`, `nfsd.unlock_filesystem` and
-    /// `nfsd.expire_client`.
+    /// `zfs.unshare`, `zfs.unmount` and `nfsd.unlock_filesystem`.
     ///
     /// # Errors
     ///

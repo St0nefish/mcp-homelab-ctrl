@@ -5,23 +5,24 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use super::helper_error;
 use super::zfs::{ZfsEnv, conflict, dataset_check, readable};
+use super::{helper_error, schema};
 use crate::guard::Operation;
 use crate::lock::KeySet;
 use crate::path::DatasetName;
 use crate::proto::error::{ErrorKind, HelperError};
-use crate::proto::ops::{LockMode, NoParams};
+use crate::proto::ops::LockMode;
 use crate::proto::zfs_ops::{
-    DatasetParams, Empty, ExpireClientParams, FsTypeFilter, MountHoldersResult, MountRow,
-    NfsClient, NfsState, NfsdClients, NfsdClientsResult, NfsdExpireClient, NfsdUnlockFilesystem,
-    ProcMountHolders, ProcMounts, ProcMountsParams, ProcMountsResult, UnlockResult,
+    DatasetParams, FsTypeFilter, MountHoldersResult, MountRow, NFSD_DEVS_MAX, NfsClientHeld,
+    NfsdClients, NfsdClientsParams, NfsdClientsResult, NfsdUnlockFilesystem, ProcMountHolders,
+    ProcMounts, ProcMountsParams, ProcMountsResult, UnlockResult,
 };
 use crate::server::{CallContext, Dispatcher};
-use crate::zfs::holders::{self, devices_within};
-use crate::zfs::mountinfo::{MountEntry, covered_flags};
-use crate::zfs::nfsd::{self, parse_info, parse_states};
-use crate::zfs::procfs::ProcRoot;
+use crate::zfs::OutputError;
+use crate::zfs::holders;
+use crate::zfs::mountinfo::{DevId, MountEntry, covered_flags};
+use crate::zfs::nfsd::{self, parse_info, parse_state_row};
+use crate::zfs::procfs::{LineBuf, LinesError, ProcRoot};
 use crate::zfs::topology::host_table;
 
 /// `/proc/fs/nfsd/clients`, relative to `/proc`.
@@ -30,8 +31,14 @@ const CLIENTS: &str = "fs/nfsd/clients";
 const UNLOCK: &str = "fs/nfsd/unlock_filesystem";
 /// The most client directories read.
 const CLIENTS_MAX: usize = 4096;
-/// The most bytes of one client's `info` or `states`.
-const CLIENT_FILE_MAX: usize = 1024 * 1024;
+/// The most bytes of one client's `info`.
+const INFO_MAX: usize = 64 * 1024;
+/// The most bytes of one row of a client's `states` (its line ending
+/// excluded). The file as a whole has no bound: a client can hold hundreds of
+/// thousands of delegations. A row is bounded by its free text — a path
+/// (`PATH_MAX`, 4096) and an owner the kernel prints escaped (up to 1024
+/// bytes, four characters each) — so 64 KiB is never reached by a real row.
+const STATE_ROW_MAX: usize = 64 * 1024;
 
 /// Register every `proc.*` and `nfsd.*` op with the production
 /// environment.
@@ -51,7 +58,6 @@ pub fn register_with(d: &mut Dispatcher, env: &Arc<ZfsEnv>) {
     reg!(ProcMountHolders, mount_holders);
     reg!(NfsdClients, clients);
     reg!(NfsdUnlockFilesystem, unlock_filesystem);
-    reg!(NfsdExpireClient, expire_client);
 }
 
 fn mounts(
@@ -115,37 +121,56 @@ fn mount_holders(
     })
 }
 
-/// One client directory, or `None` when the client went away while it was
-/// being read (it then holds no state).
-fn read_client(proc: &ProcRoot, id: u64) -> Result<Option<NfsClient>, HelperError> {
-    let info = proc
-        .read(&format!("{CLIENTS}/{id}/info"), CLIENT_FILE_MAX)
-        .map_err(|e| helper_error(e, "/proc/fs/nfsd/clients"))?;
-    let states = proc
-        .read(&format!("{CLIENTS}/{id}/states"), CLIENT_FILE_MAX)
-        .map_err(|e| helper_error(e, "/proc/fs/nfsd/clients"))?;
-    let (Some(info), Some(states)) = (info, states) else {
+/// One client directory: how many of its states are on `devs`, with its
+/// `clientid`; `None` when the client went away while it was being read (it
+/// then holds no state).
+///
+/// `states` is read a row at a time and every row is parsed, whatever its
+/// device: a row that does not decode fails the whole reading, so a state on
+/// `devs` is never missed by being skipped. The rows are read through
+/// `bufs`, which a scan shares across its clients.
+fn read_client(
+    proc: &ProcRoot,
+    id: u64,
+    devs: &BTreeSet<DevId>,
+    bufs: &mut LineBuf,
+) -> Result<Option<NfsClientHeld>, HelperError> {
+    let at = |e| helper_error(e, "/proc/fs/nfsd/clients");
+    let Some(info) = proc
+        .read(&format!("{CLIENTS}/{id}/info"), INFO_MAX)
+        .map_err(at)?
+    else {
         return Ok(None);
     };
-    let info = parse_info(&info)?;
-    let states = parse_states(&states)?;
-    Ok(Some(NfsClient {
+    let mut held: u64 = 0;
+    let states = format!("{CLIENTS}/{id}/states");
+    let read = proc.read_lines(&states, STATE_ROW_MAX, bufs, |row| {
+        if let Some(dev) = parse_state_row(row)?.and_then(|s| s.dev)
+            && devs.contains(&dev)
+        {
+            held += 1;
+        }
+        Ok::<(), OutputError>(())
+    });
+    match read {
+        Ok(Some(())) => {}
+        Ok(None) => return Ok(None),
+        Err(LinesError::Fs(e)) => return Err(at(e)),
+        Err(LinesError::Line(e)) => return Err(e.into()),
+    }
+    Ok(Some(NfsClientHeld {
         id,
-        clientid: info.clientid,
-        name: info.name,
-        address: info.address,
-        states: states
-            .into_iter()
-            .map(|s| NfsState {
-                dev: s.dev.map(|d| d.to_string()),
-                kind: s.kind,
-            })
-            .collect(),
+        clientid: parse_info(&info)?.clientid,
+        held,
     }))
 }
 
-/// Every client, by id; `None` when nfsd's client table does not exist.
-fn scan_clients(proc: &ProcRoot) -> Result<Option<Vec<NfsClient>>, HelperError> {
+/// Every client, by id, with how much it holds on `devs`; `None` when
+/// nfsd's client table does not exist.
+fn scan_clients(
+    proc: &ProcRoot,
+    devs: &BTreeSet<DevId>,
+) -> Result<Option<Vec<NfsClientHeld>>, HelperError> {
     let Some(entries) = proc
         .list(CLIENTS, CLIENTS_MAX)
         .map_err(|e| helper_error(e, "/proc/fs/nfsd/clients"))?
@@ -166,8 +191,9 @@ fn scan_clients(proc: &ProcRoot) -> Result<Option<Vec<NfsClient>>, HelperError> 
         .collect();
     ids.sort_unstable();
     let mut out = Vec::new();
+    let mut bufs = LineBuf::new();
     for id in ids {
-        if let Some(c) = read_client(proc, id)? {
+        if let Some(c) = read_client(proc, id, devs, &mut bufs)? {
             out.push(c);
         }
     }
@@ -177,32 +203,36 @@ fn scan_clients(proc: &ProcRoot) -> Result<Option<Vec<NfsClient>>, HelperError> 
 fn clients(
     env: &ZfsEnv,
     _ctx: &mut CallContext<'_>,
-    _p: NoParams,
+    p: NfsdClientsParams,
 ) -> Result<NfsdClientsResult, HelperError> {
-    Ok(match scan_clients(&env.proc()?)? {
+    if p.devs.is_empty() || p.devs.len() > NFSD_DEVS_MAX {
+        return Err(schema(
+            "devs",
+            format!("{} devices; 1..={NFSD_DEVS_MAX} are allowed", p.devs.len()),
+        ));
+    }
+    let devs: BTreeSet<DevId> = p
+        .devs
+        .iter()
+        .map(|d| DevId {
+            major: d.major(),
+            minor: d.minor(),
+        })
+        .collect();
+    Ok(match scan_clients(&env.proc()?, &devs)? {
         None => NfsdClientsResult {
             available: false,
             clients: Vec::new(),
         },
         Some(clients) => NfsdClientsResult {
             available: true,
-            clients,
+            clients: clients.into_iter().filter(|c| c.held > 0).collect(),
         },
     })
 }
 
 fn unavailable(feature: &str, message: &str) -> HelperError {
     HelperError::new(ErrorKind::Unavailable, message).with("feature", feature)
-}
-
-/// A destroy-session op on `d`: the policy, then EX `D` held by the session.
-fn session_dataset(
-    env: &ZfsEnv,
-    ctx: &mut CallContext<'_>,
-    d: &DatasetName,
-) -> Result<(), HelperError> {
-    dataset_check(&env.rt, d, Operation::Destroy)?;
-    super::zfs::in_session(ctx, d)
 }
 
 /// Unlock NFS state on every mounted dataset of the tree rooted at `d`
@@ -276,46 +306,4 @@ fn unlock_paths(
         }
     }
     Ok(paths)
-}
-
-fn expire_client(
-    env: &ZfsEnv,
-    ctx: &mut CallContext<'_>,
-    p: ExpireClientParams,
-) -> Result<Empty, HelperError> {
-    let d = p.dataset.name();
-    session_dataset(env, ctx, d)?;
-    let proc = env.proc()?;
-    if proc
-        .stat(CLIENTS)
-        .map_err(|e| helper_error(e, "/proc/fs/nfsd/clients"))?
-        .is_none()
-    {
-        return Err(unavailable("nfsd", "nfsd is not running on this node"));
-    }
-    let target = format!("nfsd client {}", p.client_id);
-    let client = read_client(&proc, p.client_id)?.ok_or_else(|| {
-        HelperError::new(ErrorKind::NotFound, format!("{target} does not exist"))
-            .with("target", target.clone())
-    })?;
-    let devs = devices_within(&host_table(&proc)?, &d.to_string());
-    let holds_here = client
-        .states
-        .iter()
-        .filter_map(|s| s.dev.as_deref())
-        .any(|dev| devs.iter().any(|d| d.to_string() == dev));
-    if !holds_here {
-        return Err(super::denied(
-            "nfsd_client_scope",
-            &target,
-            format!("{target} holds no state on {d} or below it; it is not expired"),
-        ));
-    }
-    proc.write(&format!("{CLIENTS}/{}/ctl", p.client_id), b"expire\n")
-        .map_err(|e| helper_error(e, "/proc/fs/nfsd/clients"))?
-        .ok_or_else(|| {
-            HelperError::new(ErrorKind::NotFound, format!("{target} went away"))
-                .with("target", target.clone())
-        })?;
-    Ok(Empty {})
 }

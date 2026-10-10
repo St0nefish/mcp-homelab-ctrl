@@ -25,6 +25,40 @@ pub struct ProcRoot {
     fd: OwnedFd,
 }
 
+/// The buffers [`ProcRoot::read_lines`] reads through, kept by the caller so
+/// a scan of many files allocates them once.
+#[derive(Debug, Default)]
+pub struct LineBuf {
+    /// One `read`'s worth of bytes; sized on first use.
+    buf: Vec<u8>,
+    /// A partial line, carried across reads. It never holds a `\n`.
+    pending: Vec<u8>,
+}
+
+impl LineBuf {
+    /// The size of one `read`.
+    const READ: usize = 64 * 1024;
+
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+/// Why [`ProcRoot::read_lines`] stopped.
+#[derive(Debug)]
+pub enum LinesError<E> {
+    /// Reading the file failed, or a line is over its bound.
+    Fs(FsOpError),
+    /// The per-line callback refused a line.
+    Line(E),
+}
+
+impl<E> From<FsOpError> for LinesError<E> {
+    fn from(e: FsOpError) -> Self {
+        Self::Fs(e)
+    }
+}
+
 /// `ENOENT` and `ESRCH`: the file, or the process, is gone.
 fn gone(e: Errno) -> bool {
     matches!(e, Errno::NOENT | Errno::SRCH)
@@ -87,6 +121,83 @@ impl ProcRoot {
         }
     }
 
+    /// Read `rel` line by line, handing each line to `each` without its line
+    /// ending ([`crate::line::strip_line_ending_bytes`] decides what that
+    /// is). There is no bound on the file, only on one line: a line longer
+    /// than `max_line` bytes (its line ending excluded) is an error, never
+    /// split or truncated. `None` when the file (or its process) is gone,
+    /// before or while it is read; lines already handed over then describe
+    /// something that no longer exists, and the caller discards them. The
+    /// reading goes through `bufs`, which carries nothing from one call to
+    /// the next.
+    ///
+    /// # Errors
+    ///
+    /// [`LinesError::Fs`]: [`FsOpError::TooLarge`] for a line past
+    /// `max_line`, [`FsOpError::Syscall`]. [`LinesError::Line`]: the first
+    /// error `each` returned; nothing more is read.
+    pub fn read_lines<E>(
+        &self,
+        rel: &str,
+        max_line: usize,
+        bufs: &mut LineBuf,
+        mut each: impl FnMut(&[u8]) -> Result<(), E>,
+    ) -> Result<Option<()>, LinesError<E>> {
+        let Some(fd) = self.open_at(rel, OFlags::RDONLY)? else {
+            return Ok(None);
+        };
+        let too_long = |size: usize| {
+            LinesError::Fs(FsOpError::TooLarge {
+                what: "proc_line",
+                size: size as u64,
+                max: max_line as u64,
+            })
+        };
+        let LineBuf { buf, pending } = bufs;
+        buf.resize(LineBuf::READ, 0);
+        pending.clear();
+        loop {
+            let n = match rustix::io::read(&fd, &mut buf[..]) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(Errno::INTR) => continue,
+                Err(e) if gone(e) => return Ok(None),
+                Err(e) => return Err(FsOpError::syscall("read(/proc)", e).into()),
+            };
+            let mut chunk = &buf[..n];
+            while let Some(at) = chunk.iter().position(|&b| b == b'\n') {
+                let (head, rest) = chunk.split_at(at + 1);
+                chunk = rest;
+                let line: &[u8] = if pending.is_empty() {
+                    head
+                } else {
+                    pending.extend_from_slice(head);
+                    &pending[..]
+                };
+                let line = crate::line::strip_line_ending_bytes(line);
+                if line.len() > max_line {
+                    return Err(too_long(line.len()));
+                }
+                each(line).map_err(LinesError::Line)?;
+                pending.clear();
+            }
+            pending.extend_from_slice(chunk);
+            // One byte of slack: the line's `\r`, if its `\n` is still to
+            // come.
+            if pending.len() > max_line + 1 {
+                return Err(too_long(pending.len()));
+            }
+        }
+        if !pending.is_empty() {
+            // The last line, with no line ending.
+            if pending.len() > max_line {
+                return Err(too_long(pending.len()));
+            }
+            each(&pending[..]).map_err(LinesError::Line)?;
+        }
+        Ok(Some(()))
+    }
+
     /// `stat` `rel`, following a final (magic) link: `<pid>/cwd` is the
     /// directory the process is in. `None` when gone.
     ///
@@ -133,5 +244,97 @@ impl ProcRoot {
                 Err(e) => return Err(FsOpError::syscall("write(/proc)", e)),
             }
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test fixtures are built with plain paths in a tempdir"
+)]
+mod tests {
+    use super::*;
+
+    type Lines = Result<Option<Vec<Vec<u8>>>, LinesError<()>>;
+
+    fn lines_of(content: &[u8], max_line: usize) -> Lines {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("f"), content).unwrap();
+        let root = ProcRoot::open(dir.path().to_str().unwrap()).unwrap();
+        let mut out = Vec::new();
+        root.read_lines("f", max_line, &mut LineBuf::new(), |l| {
+            out.push(l.to_vec());
+            Ok(())
+        })
+        .map(|o| o.map(|()| out))
+    }
+
+    #[test]
+    fn read_lines_strips_one_line_ending_and_keeps_the_rest() {
+        let got = lines_of(b"a\nb \r\r\n\nc", 16).unwrap().unwrap();
+        assert_eq!(
+            got,
+            vec![b"a".to_vec(), b"b \r".to_vec(), Vec::new(), b"c".to_vec()]
+        );
+    }
+
+    #[test]
+    fn read_lines_has_no_file_bound_only_a_line_bound() {
+        // Well past one read buffer, every line within the bound.
+        let mut big = Vec::new();
+        for _ in 0..100_000 {
+            big.extend_from_slice(b"0123456789\r\n");
+        }
+        let got = lines_of(&big, 10).unwrap().unwrap();
+        assert_eq!(got.len(), 100_000);
+        assert!(got.iter().all(|l| l == b"0123456789"));
+        // One byte over, terminated or not, is refused.
+        for bad in [&b"01234567890\n"[..], b"01234567890"] {
+            assert!(matches!(
+                lines_of(bad, 10),
+                Err(LinesError::Fs(FsOpError::TooLarge { .. }))
+            ));
+        }
+    }
+
+    #[test]
+    fn read_lines_of_a_missing_file_is_none_and_a_callback_error_stops() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = ProcRoot::open(dir.path().to_str().unwrap()).unwrap();
+        assert!(matches!(
+            root.read_lines("nope", 8, &mut LineBuf::new(), |_| Ok::<(), ()>(())),
+            Ok(None)
+        ));
+        std::fs::write(dir.path().join("f"), b"a\nb\n").unwrap();
+        let mut seen = 0;
+        let r = root.read_lines("f", 8, &mut LineBuf::new(), |_| {
+            seen += 1;
+            Err("stop")
+        });
+        assert!(matches!(r, Err(LinesError::Line("stop"))));
+        assert_eq!(seen, 1);
+    }
+
+    /// One `LineBuf` across files: the partial line a refused reading left
+    /// behind never reaches the next file's first line.
+    #[test]
+    fn read_lines_reuses_its_buffers_and_carries_nothing_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = ProcRoot::open(dir.path().to_str().unwrap()).unwrap();
+        std::fs::write(dir.path().join("long"), b"0123456789abcdef").unwrap();
+        std::fs::write(dir.path().join("f"), b"x\ny").unwrap();
+        let mut bufs = LineBuf::new();
+        assert!(matches!(
+            root.read_lines("long", 4, &mut bufs, |_| Ok::<(), ()>(())),
+            Err(LinesError::Fs(FsOpError::TooLarge { .. }))
+        ));
+        let mut out = Vec::new();
+        root.read_lines("f", 4, &mut bufs, |l| {
+            out.push(l.to_vec());
+            Ok::<(), ()>(())
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(out, vec![b"x".to_vec(), b"y".to_vec()]);
     }
 }

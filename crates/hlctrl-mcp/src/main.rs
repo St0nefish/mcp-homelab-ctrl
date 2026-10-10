@@ -91,7 +91,6 @@ use hlctrl_core::{
     fs::{
         destroy::{DestroyError, DestroyOptions, HoldRef},
         guard::Operation,
-        nfsd::NfsClientId,
         observer::FsObserver,
         path::DatasetName,
         report, resolve,
@@ -700,26 +699,7 @@ struct DatasetDestroyParams {
     /// destroy. A hold the fresh preflight does not find refuses the call.
     #[serde(default)]
     release_holds: Vec<HoldRefParams>,
-    /// `zfs unshare` every NFS-shared dataset in the hierarchy first. The
-    /// `sharenfs` property is not changed. With NFS state present, this or
-    /// `expire_nfs_clients` also makes the destroy try nfsd's
-    /// `unlock_filesystem` (per-filesystem release) after the unshare.
-    /// Naming clients in `expire_nfs_clients` unshares too. On its own it
-    /// covers the preflight's NFS holders provisionally: if a client not named
-    /// in `expire_nfs_clients` still holds state after the unlock, the call
-    /// fails before anything is unmounted, naming that client.
-    #[serde(default)]
-    unshare_nfs: bool,
-    /// NFSv4 client ids (from the preflight) to expire. Expiring drops ALL of
-    /// a client's state on the server, not only the part on this dataset.
-    /// Naming a client also unshares the hierarchy's exports first. A named
-    /// client is expired only if it still holds state on the dataset after
-    /// nfsd's `unlock_filesystem` has been tried. A named id that by then
-    /// belongs to a different client (another nfsd `clientid`, name or
-    /// address than the preflight showed) refuses the call as stale.
-    #[serde(default)]
-    expire_nfs_clients: Vec<u64>,
-    /// Why; required when the `dataset.destroy` / `nfs.expire` policy says so.
+    /// Why; required when the `dataset.destroy` policy says so.
     #[serde(default)]
     reason: Option<String>,
 }
@@ -1704,17 +1684,19 @@ impl HomelabServer {
     }
 
     /// Report everything that stands between a dataset and `zfs destroy -r`:
-    /// the hierarchy, snapshots, holds, the dry run, mounts, NFSv4 state and
-    /// the processes holding mounts, plus the resulting `blockers`.
+    /// the hierarchy, snapshots, holds, the dry run, mounts and the processes
+    /// holding mounts, plus the resulting `blockers`. NFS client state is not
+    /// reported: the destroy releases it itself.
     ///
     /// Read-only: lists, reads `/proc`, and runs `zfs destroy -r -nv`, which
     /// changes nothing.
     #[tool(
         name = "homelab_dataset_destroy_preflight",
         description = "Preflight a ZFS dataset destroy. Read-only: reports the hierarchy, \
-                       snapshots, user holds, the `zfs destroy -r -nv` dry run, mounts, NFSv4 \
-                       delegation/open state per client, mount-holding processes, and the \
-                       `blockers` that would refuse the destroy. Nothing is changed."
+                       snapshots, user holds, the `zfs destroy -r -nv` dry run, mounts, \
+                       mount-holding processes, and the `blockers` that would refuse the \
+                       destroy. NFS client state is not reported and is not a blocker: the \
+                       destroy releases it itself. Nothing is changed."
     )]
     async fn homelab_dataset_destroy_preflight(
         &self,
@@ -1745,14 +1727,10 @@ impl HomelabServer {
         description = "Destroy a ZFS dataset with its snapshots and descendants (`zfs destroy \
                        -r`). IRREVERSIBLE. Re-runs the preflight and refuses while any blocker \
                        is not covered by a requested remediation: `release_holds` (holds exactly \
-                       as the preflight listed them), `unshare_nfs` (unshares, then releases \
-                       NFS state with nfsd's per-filesystem `unlock_filesystem`; alone it \
-                       covers NFS holders provisionally and fails before unmounting if an \
-                       unnamed client still holds state), `expire_nfs_clients` \
-                       (drops ALL of each client's NFSv4 state on the server; also unshares the \
-                       hierarchy's exports first; tried only after nfsd's per-filesystem \
-                       `unlock_filesystem`, and only for a named client still holding state). \
-                       Errors carry \
+                       as the preflight listed them). NFS needs no argument: the destroy \
+                       unshares the hierarchy's exports and releases NFS client state on it \
+                       with nfsd's per-filesystem `unlock_filesystem` itself, and fails before \
+                       unmounting anything only if state survives that. Errors carry \
                        `completed_steps` when something was changed before the failure. A \
                        successful destroy with a `reason` is recorded in the changelog.",
         meta = requires_user_interaction()
@@ -1762,11 +1740,6 @@ impl HomelabServer {
         Parameters(p): Parameters<DatasetDestroyParams>,
     ) -> Json<ToolOutput> {
         if let Err(e) = self.enforce_policy("dataset.destroy", None, p.reason.as_deref()) {
-            return Json(ToolOutput::err(&e));
-        }
-        if !p.expire_nfs_clients.is_empty()
-            && let Err(e) = self.enforce_policy("nfs.expire", None, p.reason.as_deref())
-        {
             return Json(ToolOutput::err(&e));
         }
         let (name, mgr, node) = match self.destroy_target(&p.dataset, p.node.as_deref()).await {
@@ -1785,20 +1758,12 @@ impl HomelabServer {
                     tag: h.tag,
                 })
                 .collect(),
-            unshare_nfs: p.unshare_nfs,
-            expire_nfs_clients: p
-                .expire_nfs_clients
-                .into_iter()
-                .map(NfsClientId::from)
-                .collect(),
         };
         info!(
             dataset = %name,
             node = %node,
             reason = ?p.reason,
             release_holds = opts.release_holds.len(),
-            unshare_nfs = opts.unshare_nfs,
-            expire_nfs_clients = opts.expire_nfs_clients.len(),
             "homelab_dataset_destroy: destroying"
         );
         match mgr.destroy_dataset(&name, &opts).await {
@@ -6013,8 +5978,6 @@ mod tests {
             dataset: dataset.to_string(),
             node: Some("charlie".to_string()),
             release_holds: vec![],
-            unshare_nfs: false,
-            expire_nfs_clients: vec![],
             reason: None,
         }
     }
@@ -6076,25 +6039,6 @@ mod tests {
         let Json(out) = server
             .homelab_dataset_destroy(Parameters(destroy_params("tank/a")))
             .await;
-        assert_eq!(out.0["error"], "reason_required", "{:?}", out.0);
-        assert!(mock.recorded_calls().is_empty());
-    }
-
-    #[tokio::test]
-    async fn expiring_nfs_clients_is_gated_by_its_own_policy_key() {
-        let yaml = "ops:\n  nfs.expire:\n    require_reason: true\n";
-        // Without clients to expire, nfs.expire is not consulted: the call
-        // gets past policy and fails later: the mock has no node helper.
-        let (_dir, _mock, server) = destroy_server(vec![], Some(yaml));
-        let Json(out) = server
-            .homelab_dataset_destroy(Parameters(destroy_params("tank/a")))
-            .await;
-        assert_ne!(out.0["error"], "reason_required", "{:?}", out.0);
-
-        let (_dir, mock, server) = destroy_server(vec![], Some(yaml));
-        let mut p = destroy_params("tank/a");
-        p.expire_nfs_clients = vec![5];
-        let Json(out) = server.homelab_dataset_destroy(Parameters(p)).await;
         assert_eq!(out.0["error"], "reason_required", "{:?}", out.0);
         assert!(mock.recorded_calls().is_empty());
     }
@@ -6271,6 +6215,12 @@ mod tests {
         // mount alone is no blocker.
         assert_eq!(out.0["blockers"], json!([]), "{:?}", out.0);
         assert_eq!(out.0["dry_run"]["would_destroy"], json!(["pool/app"]));
+        // NFS client state is the destroy's to release, never reported.
+        assert!(out.0.get("nfs").is_none(), "{:?}", out.0);
+        assert_eq!(
+            h.calls_of(Method::NfsdClients)[0].params["devs"],
+            json!(["0:217"])
+        );
         assert_eq!(h.calls_of(Method::ZfsDestroy).len(), 1, "{:?}", h.methods());
         assert_eq!(
             real_destroys(&h),

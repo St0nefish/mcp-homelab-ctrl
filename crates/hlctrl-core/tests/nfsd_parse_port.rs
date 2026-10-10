@@ -1,21 +1,22 @@
-//! The nfsd client-table parsing cases, run against the parser that now owns
-//! them: the node helper's `hlctrl_priv::zfs::nfsd` reads each client's
-//! `info` and `states`, and the controller attributes the states to devices
+//! The nfsd client-table parsing cases, run against the parser that owns
+//! them: the node helper's `hlctrl_priv::zfs::nfsd` parses each client's
+//! `info`, and each row of its `states` as the row is read, and counts the
+//! rows on the requested devices; the controller reduces the answer to counts
 //! (`hlctrl_core::fs::nfsd`). The end-to-end cases go through both: the
-//! helper's parse, its wire answer, `NfsScan::from_result` and `holds_on`.
+//! helper's per-row parse and count, its wire answer, and
+//! `NfsHeld::from_results`.
 //!
-//! The helper reports a state's `kind` and device only; the cases that once
-//! checked a row's `stateid`, `access` or `filename` check what decides
+//! The helper decides on a row's device only; the cases check what decides
 //! attribution — that the row parses (or is refused) and which device it
 //! names.
 
+use std::collections::BTreeSet;
+
 use hlctrl_core::fs::mountinfo::DevId;
-use hlctrl_core::fs::nfsd::{NfsClientId, NfsScan, holds_on};
-use hlctrl_priv::proto::zfs_ops::{
-    NfsClient as WireClient, NfsState as WireState, NfsdClientsResult,
-};
+use hlctrl_core::fs::nfsd::{NfsHeld, clients_params};
+use hlctrl_priv::proto::zfs_ops::{NfsClientHeld, NfsdClientsResult};
 use hlctrl_priv::zfs::mountinfo::DevId as HelperDev;
-use hlctrl_priv::zfs::nfsd::{State, parse_info, parse_states, parse_superblock};
+use hlctrl_priv::zfs::nfsd::{State, parse_info, parse_state_row, parse_superblock};
 
 const DELEG: &str = "- 0x00000001aabbccdd00000002: { type: deleg, access: r, superblock: \"00:d9:80\", filename: \"/.env\" }";
 
@@ -23,12 +24,23 @@ fn hdev(major: u32, minor: u32) -> Option<HelperDev> {
     Some(HelperDev { major, minor })
 }
 
+/// Every state row of `text`, split the way the helper's reader splits (one
+/// `\n`, optionally preceded by one `\r`, is the line ending — the rule of
+/// `str::lines()`).
+fn parse_rows(text: &str) -> Result<Vec<State>, String> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        out.extend(parse_state_row(line.as_bytes()).map_err(|e| e.to_string())?);
+    }
+    Ok(out)
+}
+
 fn states(text: &str) -> Vec<State> {
-    parse_states(text.as_bytes()).unwrap_or_else(|e| panic!("{text:?}: {e}"))
+    parse_rows(text).unwrap_or_else(|e| panic!("{text:?}: {e}"))
 }
 
 fn refused(text: &str) -> bool {
-    parse_states(text.as_bytes()).is_err()
+    parse_rows(text).is_err()
 }
 
 // ── Single rows ────────────────────────────────────────────────────────────
@@ -186,31 +198,38 @@ fn info_parses_quoted_fields() {
 
 // ── Helper parse → wire → controller attribution ───────────────────────────
 
-/// One client directory as the helper turns it into its wire answer
-/// (`ops::proc::read_client`).
-fn client(id: u64, info: &str, states_text: &str) -> WireClient {
-    let info = parse_info(info.as_bytes()).unwrap();
-    WireClient {
-        id,
-        clientid: info.clientid,
-        name: info.name,
-        address: info.address,
-        states: states(states_text)
-            .into_iter()
-            .map(|s| WireState {
-                dev: s.dev.map(|d| d.to_string()),
-                kind: s.kind,
+/// The helper's answer for `clients` (`(id, info, states)`) and the devices
+/// the controller asked about (`ops::proc::read_client`): each client's rows
+/// on the requested devices counted, the clients with none left out.
+fn answer(devs: &[DevId], clients: &[(u64, &str, &str)]) -> NfsdClientsResult {
+    // The request as the controller sends it, decoded the way the helper does.
+    let wanted: BTreeSet<HelperDev> = clients_params(devs)
+        .devs
+        .iter()
+        .map(|d| HelperDev {
+            major: d.major(),
+            minor: d.minor(),
+        })
+        .collect();
+    NfsdClientsResult {
+        available: true,
+        clients: clients
+            .iter()
+            .map(|(id, info, text)| NfsClientHeld {
+                id: *id,
+                clientid: parse_info(info.as_bytes()).unwrap().clientid,
+                held: states(text)
+                    .iter()
+                    .filter(|s| s.dev.is_some_and(|d| wanted.contains(&d)))
+                    .count() as u64,
             })
+            .filter(|c| c.held > 0)
             .collect(),
     }
 }
 
-fn scan(clients: Vec<WireClient>) -> NfsScan {
-    NfsScan::from_result(NfsdClientsResult {
-        available: true,
-        clients,
-    })
-    .unwrap()
+fn held(devs: &[DevId], clients: &[(u64, &str, &str)]) -> NfsHeld {
+    NfsHeld::from_results([&answer(devs, clients)])
 }
 
 fn dev(major: u32, minor: u32) -> DevId {
@@ -218,29 +237,35 @@ fn dev(major: u32, minor: u32) -> DevId {
 }
 
 #[test]
-fn clients_are_attributed_holds_by_device() {
-    let s = scan(vec![
-        client(
+fn clients_are_counted_by_device() {
+    let other = format!(
+        "{DELEG}\n- 0x03: {{ type: open, access: rw, superblock: \"00:2e:7\", filename: \"/other\" }}\n"
+    );
+    let clients = [
+        (
             5,
             "clientid: 0x1\nname: \"Linux NFSv4.2 bravo\"\n",
-            &format!(
-                "{DELEG}\n- 0x03: {{ type: open, access: rw, superblock: \"00:2e:7\", filename: \"/other\" }}\n"
-            ),
+            other.as_str(),
         ),
-        client(
+        (
             9,
             "name: \"Linux NFSv4.2 courier\"\n",
             "- 0x04: { type: open, access: r, superblock: \"00:2e:9\", filename: \"/x\" }\n",
         ),
-    ]);
-    assert_eq!(s.clients.len(), 2);
-    let holds = holds_on(&s.clients, &[dev(0, 0xd9)]);
-    assert_eq!(holds.len(), 1, "client 9 holds only other-dataset state");
-    assert_eq!(holds[0].client_id, NfsClientId::from(5));
-    assert_eq!(holds[0].held.len(), 1);
-    assert_eq!(holds[0].other.len(), 1);
-    assert_eq!(holds[0].other[0].dev, Some(dev(0, 0x2e)));
-    assert_eq!(holds[0].name.as_deref(), Some("Linux NFSv4.2 bravo"));
+    ];
+    let a = answer(&[dev(0, 0xd9)], &clients);
+    assert_eq!(
+        a.clients,
+        vec![NfsClientHeld {
+            id: 5,
+            clientid: Some("0x1".into()),
+            held: 1
+        }],
+        "client 9 holds only other-dataset state"
+    );
+    let h = held(&[dev(0, 0x2e)], &clients);
+    assert_eq!((h.clients, h.states), (2, 2));
+    assert!(!held(&[dev(0, 0x10)], &clients).any());
 }
 
 /// `info` and `states` captured from charlie (Ubuntu 24.04, kernel
@@ -287,31 +312,27 @@ fn the_charlie_dump_parses_with_every_row_shape_the_kernel_printed() {
 }
 
 #[test]
-fn holds_on_picks_the_charlie_rows_of_the_given_device() {
-    let s = scan(vec![client(15, CHARLIE_INFO, CHARLIE_STATES)]);
-    let clients = &s.clients;
+fn the_charlie_rows_are_counted_on_the_requested_devices_only() {
+    let clients = [(15, CHARLIE_INFO, CHARLIE_STATES)];
 
-    let holds = holds_on(clients, &[dev(0, 0x7a)]);
-    assert_eq!(holds.len(), 1);
-    assert_eq!(holds[0].client_id, NfsClientId::from(15));
-    assert_eq!(holds[0].held.len(), 2);
-    assert!(holds[0].held.iter().all(|s| s.dev == Some(dev(0, 0x7a))));
-    // Everything else the client holds, the rows with no device included, is
-    // what an expiry would also drop.
-    assert_eq!(holds[0].other.len(), 5);
-    assert_eq!(holds[0].name.as_deref(), Some("Linux NFSv4.2 bravo"));
+    let a = answer(&[dev(0, 0x7a)], &clients);
+    assert_eq!(
+        a.clients,
+        vec![NfsClientHeld {
+            id: 15,
+            clientid: Some("0xe013b96a71f21bdd".into()),
+            held: 2
+        }]
+    );
 
     // The three-digit minor is matched as 0x14b, not truncated to 0x14.
-    let holds = holds_on(clients, &[dev(0, 0x14b)]);
-    assert_eq!(holds[0].held.len(), 1);
-    assert!(holds_on(clients, &[dev(0, 0x14)]).is_empty());
+    assert_eq!(held(&[dev(0, 0x14b)], &clients).states, 1);
+    assert!(!held(&[dev(0, 0x14)], &clients).any());
 
-    // A device the client has no state on, and none at all.
-    assert!(holds_on(clients, &[dev(0, 0xd9)]).is_empty());
-    assert!(holds_on(clients, &[]).is_empty());
+    // A device the client has no state on.
+    assert!(!held(&[dev(0, 0xd9)], &clients).any());
 
     // Several devices at once.
-    let holds = holds_on(clients, &[dev(0, 0x2c), dev(0, 0x5c)]);
-    assert_eq!(holds[0].held.len(), 2);
-    assert_eq!(holds[0].other.len(), 5);
+    let h = held(&[dev(0, 0x2c), dev(0, 0x5c)], &clients);
+    assert_eq!((h.clients, h.states), (1, 2));
 }

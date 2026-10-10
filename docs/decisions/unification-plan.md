@@ -184,7 +184,7 @@ via Gitea (auto-merged PR, reusing the changelog machinery). Drop local-bind-mou
 assumptions; dedupe gitea client scopes; delete `deploy-lock.md` (now an internal module,
 not a cross-repo contract); archive the old repos.
 **Status: Not started.** `hlctrl-core::inventory` still loads a single `inventory/nodes.yaml`
-(`crates/hlctrl-core/src/config.rs:192-194`, `crates/hlctrl-core/src/inventory.rs:1`), not the
+(`crates/hlctrl-core/src/config.rs`, `crates/hlctrl-core/src/inventory.rs`), not the
 sharded per-node layout described above; `hlctrl-deploy` still carries its own
 `node.json`/`deploy.json`/`global.json` config model unconverged with inventory
 (`crates/hlctrl-deploy/src/config.rs`); `hlctrl-cli` has no `node add`/`node edit`/deploy-config

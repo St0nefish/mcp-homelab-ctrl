@@ -21,6 +21,7 @@ macro_rules! bounded_u32 {
     ($(#[$meta:meta])* $name:ident, $what:literal, $min:expr, $max:expr, $default:expr) => {
         $(#[$meta])*
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+        #[cfg_attr(test, derive(schemars::JsonSchema))]
         #[serde(try_from = "u32", into = "u32")]
         pub struct $name(u32);
 
@@ -96,12 +97,14 @@ bounded_u32!(
 pub struct PathResolve;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct PathResolveParams {
     pub path: PathRef,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct PathResolveResult {
     pub exists: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -122,6 +125,7 @@ impl Op for PathResolve {
 pub struct PathStat;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct PathStatParams {
     pub path: PathRef,
@@ -142,6 +146,7 @@ pub struct DirList;
 
 /// Which entries `dir.list` returns.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(rename_all = "lowercase")]
 pub enum ListOnly {
     #[default]
@@ -150,6 +155,7 @@ pub enum ListOnly {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct DirListParams {
     pub path: PathRef,
@@ -163,6 +169,7 @@ pub struct DirListParams {
 /// `symlink_target` are omitted for a read-floored entry (§8), which shows
 /// its name, kind, size and mtime only.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct DirEntry {
     /// Relative to the listed directory.
     pub rel: String,
@@ -187,6 +194,7 @@ pub struct DirEntry {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct DirListResult {
     pub entries: Vec<DirEntry>,
     /// Entries the policy or the floor refused: counted, never named.
@@ -213,6 +221,7 @@ impl Op for DirList {
 pub struct DirCreate;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct DirCreateParams {
     pub path: PathRef,
@@ -229,6 +238,7 @@ pub struct DirCreateParams {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct DirCreateResult {
     /// The components created, as paths relative to the root, in order.
     /// Empty when the directory already existed.
@@ -247,6 +257,7 @@ impl Op for DirCreate {
 pub struct DirRemove;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct DirRemoveParams {
     pub path: PathRef,
@@ -266,6 +277,7 @@ impl Op for DirRemove {
 pub struct FileRead;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct FileReadParams {
     pub path: PathRef,
@@ -273,6 +285,7 @@ pub struct FileReadParams {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct FileReadResult {
     pub stat: Stat,
     /// Of the whole file.
@@ -290,6 +303,7 @@ impl Op for FileRead {
 pub struct FileWrite;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct FileWriteParams {
     pub path: PathRef,
@@ -305,6 +319,7 @@ pub struct FileWriteParams {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct FileWriteResult {
     pub created: bool,
     pub sha256: Sha256Hex,
@@ -327,6 +342,7 @@ impl Op for FileWrite {
 pub struct FileAttrs;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct FileAttrsParams {
     pub path: PathRef,
@@ -348,6 +364,7 @@ impl Op for FileAttrs {
 pub struct FileRemove;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct FileRemoveParams {
     pub path: PathRef,
@@ -364,6 +381,7 @@ impl Op for FileRemove {
 pub struct FileRename;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct FileRenameParams {
     pub from: PathRef,
@@ -385,6 +403,7 @@ impl Op for FileRename {
 pub struct SecretSet;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct SecretSetParams {
     pub project: ProjectName,
@@ -401,6 +420,7 @@ pub struct SecretSetParams {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct SecretSetResult {
     pub created: bool,
     pub size: u64,
@@ -423,6 +443,7 @@ impl Op for SecretSet {
 pub struct SecretEnvKeys;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct SecretEnvKeysParams {
     pub project: ProjectName,
@@ -431,6 +452,7 @@ pub struct SecretEnvKeysParams {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct SecretEnvKeysResult {
     pub keys: Vec<String>,
 }
@@ -445,6 +467,7 @@ impl Op for SecretEnvKeys {
 pub struct SecretEnvSet;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct SecretEnvSetParams {
     pub project: ProjectName,
@@ -460,6 +483,7 @@ pub struct SecretEnvSetParams {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct SecretEnvSetResult {
     /// The file did not exist.
     pub created: bool,

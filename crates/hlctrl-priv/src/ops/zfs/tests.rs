@@ -1535,7 +1535,6 @@ fn fake_client(fx: &Fx, id: u64, dev: DevId) {
         ),
     )
     .unwrap();
-    std::fs::write(base.join("ctl"), b"").unwrap();
 }
 
 #[test]
@@ -1543,15 +1542,106 @@ fn nfsd_clients_and_absence() {
     let Some(fx) = Fx::new(vec![]) else {
         return;
     };
-    let r = fx.call("nfsd.clients", json!({}));
+    let devs = json!({"devs": [fx.dev.to_string()]});
+    let r = fx.call("nfsd.clients", devs.clone());
     assert_eq!(result(&r), &json!({"available": false, "clients": []}));
     fake_client(&fx, 7, fx.dev);
-    let r = fx.call("nfsd.clients", json!({}));
-    let c = &result(&r)["clients"][0];
-    assert_eq!(c["id"], 7);
-    assert_eq!(c["name"], "Linux NFSv4.2 bravo");
-    assert_eq!(c["states"][0]["dev"], fx.dev.to_string());
-    assert_eq!(c["states"][0]["kind"], "deleg");
+    let other = DevId {
+        major: 0,
+        minor: 4242,
+    };
+    fake_client(&fx, 8, other);
+    let r = fx.call("nfsd.clients", devs);
+    // Only the client holding state on the named device, counted; no rows,
+    // no name, no address.
+    assert_eq!(
+        result(&r),
+        &json!({"available": true, "clients": [{"id": 7, "clientid": "0xabc", "held": 1}]})
+    );
+    let r = fx.call("nfsd.clients", json!({"devs": ["0:1"]}));
+    assert_eq!(result(&r)["clients"], json!([]));
+}
+
+#[test]
+fn nfsd_clients_streams_a_states_file_of_any_size() {
+    let Some(fx) = Fx::new(vec![]) else {
+        return;
+    };
+    let other = DevId {
+        major: 0,
+        minor: 4242,
+    };
+    fake_client(&fx, 7, other);
+    // ~4 MiB of state on another device, then one row on the dataset's.
+    let row = |dev: DevId, n: usize| {
+        format!(
+            "- 0x{n:032x}: {{ type: deleg, access: r, superblock: \"{}\", filename: \"shadercache/{n}\" }}\n",
+            superblock(dev)
+        )
+    };
+    let mut states = String::new();
+    let mut n = 0;
+    while states.len() < 4 * 1024 * 1024 {
+        states.push_str(&row(other, n));
+        n += 1;
+    }
+    states.push_str(&row(fx.dev, n));
+    std::fs::write(fx.path("proc/fs/nfsd/clients/7/states"), states).unwrap();
+    let r = fx.call("nfsd.clients", json!({"devs": [fx.dev.to_string()]}));
+    assert_eq!(
+        result(&r)["clients"],
+        json!([{"id": 7, "clientid": "0xabc", "held": 1}])
+    );
+}
+
+#[test]
+fn nfsd_clients_fails_closed_on_a_row_it_cannot_read() {
+    let Some(fx) = Fx::new(vec![]) else {
+        return;
+    };
+    fake_client(&fx, 7, fx.dev);
+    let states = fx.path("proc/fs/nfsd/clients/7/states");
+    let good = std::fs::read_to_string(&states).unwrap();
+    // A row whose kernel head names a superblock in an unknown shape fails the
+    // reading, whichever device it is about.
+    std::fs::write(
+        &states,
+        format!("{good}- 0x02: {{ type: deleg, superblock: 00:2c:34 }}\n"),
+    )
+    .unwrap();
+    let r = fx.call("nfsd.clients", json!({"devs": [fx.dev.to_string()]}));
+    assert_eq!(kind(&r), "internal");
+    assert_eq!(data(&r, "reason"), "unexpected_output");
+    // So does a row past the per-row bound.
+    std::fs::write(
+        &states,
+        format!(
+            "{good}- 0x02: {{ type: deleg, superblock: \"00:2c:34\", filename: \"{}\" }}\n",
+            "a".repeat(64 * 1024)
+        ),
+    )
+    .unwrap();
+    let r = fx.call("nfsd.clients", json!({"devs": [fx.dev.to_string()]}));
+    assert!(r.get("error").is_some(), "{r}");
+}
+
+#[test]
+fn nfsd_clients_refuses_bad_devs() {
+    let Some(fx) = Fx::new(vec![]) else {
+        return;
+    };
+    for bad in [
+        json!({}),
+        json!({"devs": []}),
+        json!({"devs": ["00:d9"]}),
+        json!({"devs": ["0:217", "0x1:2"]}),
+        json!({"devs": [" 0:217"]}),
+        json!({"devs": ["0:217"], "extra": 1}),
+        json!({"devs": vec!["0:1"; 1025]}),
+    ] {
+        let r = fx.call("nfsd.clients", bad.clone());
+        assert_eq!(kind(&r), "schema", "{bad}");
+    }
 }
 
 #[test]
@@ -1582,50 +1672,6 @@ fn unlock_filesystem_writes_the_escaped_mountpoint_in_a_session() {
     drop(c);
     let r = fx.call("nfsd.unlock_filesystem", json!({"dataset": "tank/data/x"}));
     assert_eq!(data(&r, "reason"), "not_held");
-}
-
-#[test]
-fn expire_client_needs_state_in_the_hierarchy() {
-    let Some(fx) = Fx::new(vec![]) else {
-        return;
-    };
-    fx.mounts(&[("tank/data/x/y", "/tank/y", fx.dev)]);
-    fake_client(&fx, 7, fx.dev);
-    fake_client(
-        &fx,
-        8,
-        DevId {
-            major: 0,
-            minor: 4242,
-        },
-    );
-    let mut c = fx.conn();
-    assert!(c.session(DESTROY_KEYS).get("result").is_some());
-    let r = c.call(
-        "nfsd.expire_client",
-        json!({"client_id": 8, "dataset": "tank/data/x"}),
-    );
-    assert_eq!(kind(&r), "denied");
-    assert_eq!(data(&r, "rule"), "nfsd_client_scope");
-    let r = c.call(
-        "nfsd.expire_client",
-        json!({"client_id": 9, "dataset": "tank/data/x"}),
-    );
-    assert_eq!(kind(&r), "not_found");
-    let r = c.call(
-        "nfsd.expire_client",
-        json!({"client_id": 7, "dataset": "tank/data/x"}),
-    );
-    assert_eq!(result(&r), &json!({}));
-    assert_eq!(
-        std::fs::read(fx.path("proc/fs/nfsd/clients/7/ctl")).unwrap(),
-        b"expire\n"
-    );
-    assert!(
-        std::fs::read(fx.path("proc/fs/nfsd/clients/8/ctl"))
-            .unwrap()
-            .is_empty()
-    );
 }
 
 // ---------------------------------------------------------------------------
