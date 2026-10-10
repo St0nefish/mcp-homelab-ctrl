@@ -153,17 +153,17 @@ Every operation falls in one class. The class is a property of the verb:
 | Read-only | Changes nothing | `meta.*`, `lock.status`, `path.*`, `dir.list`, `file.read`, `secret.env_keys`, `zfs.{pools,list,snapshots,holds,get,resolve_path,destroy_keys}`, `btrfs.{filesystems,usage,subvolumes,subvolume_show}`, `proc.*`, `nfsd.clients`, `docker.{ps,container_inspect,image_inspect,logs,image_ls,df}`, `compose.{discover,locate,config,ps}` |
 | Reversible | A pre-operation snapshot can undo it (§5) | `file.write`, `file.attrs`, `file.remove`, `file.rename`, `dir.create`, `dir.remove`, `secret.set`, `secret.env_set` (the file tools take the snapshot) |
 | Recoverable by hand | Changes configuration or running state; not snapshotted | `zfs.create`, `zfs.set`, `zfs.inherit`, `zfs.share`, `zfs.snapshot`, `compose.run` (all verbs), `docker.exec` |
-| Irreversible | Nothing undoes it | `zfs.destroy`, `zfs.rollback`, `zfs.destroy_snapshot`, `zfs.release`, `zfs.unshare`, `zfs.unmount`, `nfsd.unlock_filesystem`, `nfsd.expire_client`, `docker.image_prune`; `compose.run` `down`/`rm`/`rmi` remove containers or images |
+| Irreversible | Nothing undoes it | `zfs.destroy`, `zfs.rollback`, `zfs.destroy_snapshot`, `zfs.release`, `zfs.unshare`, `zfs.unmount`, `nfsd.unlock_filesystem`, `docker.image_prune`; `compose.run` `down`/`rm`/`rmi` remove containers or images |
 
 `btrfs.snapshot` takes a read-only snapshot and is recoverable by hand.
 Classify by whether an action can be undone, not by whether it deletes bytes:
 outbound effects such as pushing to a remote or rotating a credential are
 irreversible.
 
-`zfs.unshare`, `zfs.unmount`, `zfs.release`, `nfsd.unlock_filesystem` and
-`nfsd.expire_client` are session-only: they run only inside a `lock.session`
-that holds the destroy hierarchy (§9.4), so they are reachable only as steps of
-the dataset destroy.
+`zfs.unshare`, `zfs.unmount`, `zfs.release` and `nfsd.unlock_filesystem` are
+session-only: they run only inside a `lock.session` that holds the destroy
+hierarchy (§9.4), so they are reachable only as steps of the dataset destroy.
+The helper serves no op that expires an NFS client.
 
 ### 4.2 Data-flow class
 
@@ -229,7 +229,7 @@ means the tool opens a `lock.session` and holds it across the operations listed.
 | `homelab_dataset_rollback` | session: `zfs.snapshots`, `zfs.rollback` | irreversible; approval |
 | `homelab_snapshot_destroy` | `zfs.snapshots`, `zfs.holds`, `zfs.destroy_snapshot` | irreversible; approval |
 | `homelab_dataset_destroy_preflight` | `zfs.list`, `zfs.snapshots`, `zfs.holds`, `zfs.destroy{dry_run}`, `proc.mounts`, `nfsd.clients`, `proc.mount_holders`, `meta.policy_get` | read |
-| `homelab_dataset_destroy` | session on `zfs.destroy_keys`; the preflight again; `zfs.release`, `zfs.unshare`, `nfsd.unlock_filesystem`, `nfsd.clients`, `nfsd.expire_client`, `zfs.unmount`, `zfs.destroy`, `zfs.list{names}` | irreversible; approval |
+| `homelab_dataset_destroy` | session on `zfs.destroy_keys`; the preflight again; `zfs.unshare`, `nfsd.unlock_filesystem`, `nfsd.clients`, `zfs.unmount`, `zfs.release`, `zfs.destroy`, `zfs.list{names}` | irreversible; approval |
 | `homelab_compose` | `compose.discover`, `compose.run` (`up`, `rebuild`, `start`, `stop`, `restart`, `pull`) | recoverable by hand |
 | `homelab_compose_down` | `compose.run` `down` | irreversible; approval |
 | `homelab_docker_image_ls`, `homelab_docker_df` | `docker.image_ls`, `docker.df` | read |
@@ -372,10 +372,11 @@ state: `homelab_compose` (every verb but `down`) and `homelab_dataset_create`,
 helper discovered: per dataset in the hierarchy, `mountpoint`, `mounted`,
 `sharenfs` and `origin`; every snapshot with its hold count and clones; each user
 hold; the `zfs destroy -r -nv` dry run; the host's mounts of the hierarchy;
-NFSv4 clients holding state on those mounts' devices; and mount-namespace and
-container holders — plus the `blockers` derived from them (§9.4).
-`homelab_dataset_destroy` re-runs the preflight under the destroy lock and
-refuses unless every blocker is covered by a remediation the caller named.
+and mount-namespace and container holders — plus the `blockers` derived from
+them (§9.4). NFSv4 client state on the mounts' devices is counted but not
+reported: the destroy releases it itself. `homelab_dataset_destroy` re-runs
+the preflight under the destroy lock and refuses unless every blocker is
+covered by a remediation the caller named.
 
 **Not implemented: a `PlanHash` and an approval credential.** The server holds no
 approval credential and verifies nothing about the client's prompt. The
@@ -849,8 +850,10 @@ nothing is irreversibly gone before the checks that could have predicted the
 failure have passed.
 
 **Preflight** (read-only). It reports the dataset and every descendant,
-snapshots, holds, clones, the `zfs destroy -r -nv` dry run, host mounts, NFSv4
-state and holders, and derives `blockers`:
+snapshots, holds, clones, the `zfs destroy -r -nv` dry run, host mounts and
+holders, and derives `blockers`. It reads NFSv4 client state on the mounts'
+devices (`nfsd.clients`, a count per client) without reporting it: NFS state is
+not a blocker, because the destroy releases it (step 3).
 
 | Blocker | Meaning | Remediable by |
 |---|---|---|
@@ -862,8 +865,8 @@ state and holders, and derives `blockers`:
 | `host_mount` | A ZFS mount of the hierarchy that unmounting the dataset would not remove: a bind mount, or a snapshot mounted by hand. | nothing |
 | `container_holder` | A running container holds the dataset. | not remediable by the tool |
 | `namespace_holder` | A process or non-container mount namespace holds the dataset. | nothing |
-| `nfs_delegation_holder` | An NFSv4 client holds state on the dataset's device. | `expire_nfs_clients`; provisionally `unshare_nfs` alone |
-| `mount_covered` | A filesystem NFS clients hold state on has another mount stacked over every one of its mounts. | nothing (unmount what covers it) |
+| `holder_scan_truncated` | The holder scan stopped at its pid limit, so a holder may be missing. | nothing |
+| `mount_covered` | A filesystem NFS clients hold state on has another mount stacked over every one of its mounts, so the unlock the destroy uses would act on the covering mount. | nothing (unmount what covers it) |
 | `dry_run_failed` | `zfs destroy -r -nv` failed. | nothing |
 
 The NFS and holder reads cover only what they can see: open file descriptors are
@@ -878,28 +881,29 @@ the destroy.
 `zfs.destroy_keys` returns (EX on the projects living on the subtree, EX on the
 dataset and every descendant, SH on ancestors):
 
-1. The preflight, re-run under the lock. Every remediation the caller names must
-   match something that preflight found (a hold by `snapshot` and `tag`, an NFS
-   client by id) or the request is refused as stale. Every blocker must be
-   covered by a named remediation, or the destroy is refused with the unresolved
-   blockers.
-2. `zfs.release` for each named hold.
-3. `zfs.unshare` for each NFS-shared filesystem if either NFS remediation was
-   asked (`unshare_nfs` or a non-empty `expire_nfs_clients`; the `sharenfs`
+1. The preflight, re-run under the lock. Every hold the caller names must match
+   one that preflight found (by `snapshot` and `tag`) or the request is refused
+   as stale. Every blocker must be covered by a named remediation, or the
+   destroy is refused with the unresolved blockers.
+2. `zfs.unshare` for each mounted NFS-shared filesystem, always (the `sharenfs`
    property is not changed).
-4. When the preflight found NFS state: `nfsd.unlock_filesystem` on the root (one
-   call unlocks every mounted dataset of the tree), then `nfsd.clients` again.
-   The unshare precedes the unlock because the unlock does not release a read
-   delegation while the dataset is still exported. A client still holding state
-   that is not named in `expire_nfs_clients` stops the run with `NfsStillHeld`
-   before anything is expired or unmounted. Otherwise `nfsd.expire_client` for
-   each named client still holding state, then a re-scan.
-5. `zfs.unmount` for every mounted filesystem of the hierarchy, deepest mount
+3. `nfsd.clients` on the hierarchy's devices, read after the unshare. This
+   reading, not the preflight's, decides whether to unlock, so state a client
+   took between the preflight and the unshare is not missed. When it finds
+   state: `nfsd.unlock_filesystem` on the root (one call unlocks every mounted
+   dataset of the tree), then `nfsd.clients` on those devices again. The
+   unshare precedes the unlock because the unlock does not release a read
+   delegation while the dataset is still exported. State still held stops the
+   run with `NfsStillHeld` (counts only) before anything is unmounted. No client
+   is expired: an expiry drops all of a client's state on the server, not only
+   the part on this dataset.
+4. `zfs.unmount` for every mounted filesystem of the hierarchy, deepest mount
    point first, each as its own step. A dataset already unmounted ("not
    currently mounted", matched whole) is not an error; any other failure stops
    here with nothing destroyed.
-6. Re-read the mount table and re-run the holder scan; anything still mounted
+5. Re-read the mount table and re-run the holder scan; anything still mounted
    stops the run with nothing destroyed.
+6. `zfs.release` for each named hold.
 7. `zfs.destroy`. The helper refuses a pool root and any dataset of the tree not
    allowed by policy, checks every snapshot of the tree for a clone outside it,
    refuses a snapshot with `userrefs > 0` and any dataset still in the host
@@ -910,9 +914,7 @@ dataset and every descendant, SH on ancestors):
    that confirms it.
 
 Each completed step is recorded and carried by every error after the first
-mutation, so a partial run is reportable. Expiring an NFS client drops **all** of
-its state on the server, not only the part on this dataset; the preflight lists
-what else each client holds so the caller decides knowing that.
+mutation, so a partial run is reportable.
 
 **Operator limits.** What the destroy cannot see or does not do:
 
@@ -1000,7 +1002,7 @@ unless marked unverified.
 | Operation catalogue | Helper side: done, a closed enum with typed params and results. Tools are hand-written over the catalogue (§4.4); there is no generated surface and no `OpClass`/`DataFlow` type: the classes in §4.1 are documentation. `homelab_compose` resolves `service` through discovery and takes `operation` as an enum. |
 | Attribute validation | Done. Owner, group and mode are validated types (`Account`, `ModeBits`); setuid is refused on every kind, setgid and sticky on non-directories; numeric ids and names are accepted. |
 | Approval | Client-enforced only: ten tools carry `requiresUserInteraction` (§6), pinned by a test. The server holds no approval credential. `require_reason` is server-enforced (`policy.rs`). `PlanHash` binding and atomic consumption are not implemented. |
-| Dataset destroy | Done for ZFS: preflight (eleven blocker kinds), re-verification under a destroy-set lock session, `-R` never emitted, no pre-operation snapshot. Helper behaviour covered by the VM suite (`integration/`); **unverified against live nodes**: NFS state keeps a superblock busy for `zfs unmount`; that an expiry drops all of a client's state; what `unlock_filesystem` releases on other kernels; `mount_covered` false-positive behaviour on a real host mount table; that OpenZFS's "not currently mounted" stderr wording is the line the tolerance matches. |
+| Dataset destroy | Done for ZFS: preflight (eleven blocker kinds), re-verification under a destroy-set lock session, `-R` never emitted, no pre-operation snapshot. Helper behaviour covered by the VM suite (`integration/`); **unverified against live nodes**: NFS state keeps a superblock busy for `zfs unmount`; what `unlock_filesystem` releases on other kernels; `mount_covered` false-positive behaviour on a real host mount table; that OpenZFS's "not currently mounted" stderr wording is the line the tolerance matches. |
 | Node-helper mutations | Done. `homelab_file_remove`, `_dir_remove`, `_file_rename`, `homelab_dataset_create`, `_set`, `_inherit`, `_share`, `_rollback`, `homelab_snapshot_destroy`, `homelab_docker_image_prune`, plus read-only `homelab_docker_image_ls`, `_docker_df`, `_lock_status`. Dataset properties are limited to the helper's settable set; `dredge:` is reserved. |
 | Hold-based pinning | Partial. `zfs.holds` is read and `zfs.release` is issued by the dataset destroy for a hold the caller named. Nothing places a hold. |
 | Self-target refusal | Done. `run_compose` returns `HlError::SelfTarget` for the configured self project on the self node, before any helper call. Inert until `HLCTRL_MCP_SELF_PROJECT` and `HLCTRL_MCP_SELF_NODE` are set; the `hlctrl` CLI is not guarded. |

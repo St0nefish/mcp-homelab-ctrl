@@ -53,8 +53,7 @@
 //! - `file.{list,read,edit,write,attrs,remove,rename}` and `dir.remove` — the
 //!   `homelab_file_*` and `homelab_dir_remove` tools.
 //! - `secret.{list,set}` — the `homelab_secret_*` tools.
-//! - `dataset.destroy` — `homelab_dataset_destroy`; `nfs.expire` — the same
-//!   call when `expire_nfs_clients` is non-empty. Neither has a project, so
+//! - `dataset.destroy` — `homelab_dataset_destroy`. It has no project, so
 //!   only the global `ops` overrides apply.
 //! - `dataset.{create,set,inherit,share,rollback}` — the `homelab_dataset_*`
 //!   tools of those names; `snapshot.destroy` — `homelab_snapshot_destroy`;
@@ -103,7 +102,6 @@
 //! | `file.attrs`     | `false`           |
 //! | `secret.set`     | `false`           |
 //! | `dataset.destroy` | `false`          |
-//! | `nfs.expire`     | `false`           |
 //! | `file.remove`, `dir.remove`, `file.rename` | `false` |
 //! | `dataset.create`, `.set`, `.inherit`, `.share`, `.rollback` | `false` |
 //! | `snapshot.destroy`, `docker.image_prune` | `false` |
@@ -224,7 +222,6 @@ const BUILTIN_OPS: &[(&str, bool)] = &[
     ("file.attrs", false),
     ("secret.set", false),
     ("dataset.destroy", false),
-    ("nfs.expire", false),
     ("file.remove", false),
     ("dir.remove", false),
     ("file.rename", false),
@@ -414,7 +411,6 @@ mod tests {
         assert!(!cfg.for_op("file.write", None).require_reason);
         assert!(!cfg.for_op("secret.set", None).require_reason);
         assert!(!cfg.for_op("dataset.destroy", None).require_reason);
-        assert!(!cfg.for_op("nfs.expire", None).require_reason);
     }
 
     /// A global per-op override in the config file applies — including to a

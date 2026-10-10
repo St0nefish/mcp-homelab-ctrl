@@ -46,7 +46,7 @@ workspace gate green: fmt + clippy `-D warnings` + 1502 tests, 0 failed):
   propagates connection/transport SSH errors from `findmnt`/`subvolume list`
   (was `.unwrap_or_default()`); only `RemoteExit` maps to the legit empty case.
 
-**Excluded with reason:** rollback exit-code "bug" (cli.rs:1452) was a **false
+**Excluded with reason:** rollback exit-code "bug" (`cli.rs::run`) was a **false
 positive** — `run_remote` already returns `Err(RemoteExit)` on any non-zero exit;
 rsync `--delete` deferred (destructive behavior change, needs user decision);
 2.13 `is_stale` flip to `unwrap_or(true)` rejected (would force-clear a possibly-live
@@ -169,7 +169,7 @@ expand tests throughout.
   (2.5, 2.12, 2.20, 2.21, 2.24 + OTP/MCP_BIND mediums) ✅
 - `e82b553` Wave 2 — lock correctness: watchdog nonce identity guard (**2.2**),
   release() error propagation, watchdog-spawn-failure warn, fallback-watchdog +
-  lock.rs:293 RemoteCmd. ✅
+  `lock.rs::acquire` RemoteCmd. ✅
 - `fbba461` Wave 3 — storage/rollback data-safety: docker compose stop before
   zfs/btrfs rollback + up -d restart on every path (**2.1**), git-rollback uses
   rollback config not current (**2.7**), delete_subvolume_tree sorts by depth

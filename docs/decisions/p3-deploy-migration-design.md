@@ -16,9 +16,9 @@ ported from.
 
 ## 1. Executive Summary
 
-P3 absorbs `staging/homelab-deployer` (~57 k LOC, sync Rust) into a new workspace crate `crates/hlctrl-deploy` (lib + binary `hlctrl-deploy`). The crate takes a **tokio-async** architecture throughout: every blocking sync call (`std::thread::sleep`, `std::process::Command`, `reqwest::blocking`) is replaced with its async equivalent. The 14-step `Deployer::deploy_inner` pipeline (`deployment.rs:231`) is converted to an `async fn` but remains internally sequential per project — only the outer node loop gains parallelism.
+P3 absorbs `staging/homelab-deployer` (~57 k LOC, sync Rust) into a new workspace crate `crates/hlctrl-deploy` (lib + binary `hlctrl-deploy`). The crate takes a **tokio-async** architecture throughout: every blocking sync call (`std::thread::sleep`, `std::process::Command`, `reqwest::blocking`) is replaced with its async equivalent. The 14-step `Deployer::deploy_inner` pipeline (`deployment.rs::deploy_inner`) is converted to an `async fn` but remains internally sequential per project — only the outer node loop gains parallelism.
 
-Multi-project parallelism is introduced by routing `NodeDeployer::deploy_all` through `hlctrl-compose`'s existing two-level-concurrency scheduler (`crates/hlctrl-compose/src/scheduler.rs`) rather than its current plain `for` loop (`node_deployment.rs:174`). Each project becomes a scheduler task; global and per-node concurrency caps apply. The 14 inner steps stay ordered within a task.
+Multi-project parallelism is introduced by routing `NodeDeployer::deploy_all` through `hlctrl-compose`'s existing two-level-concurrency scheduler (`crates/hlctrl-compose/src/scheduler.rs`) rather than its current plain `for` loop (`node_deployment.rs::deploy_all`). Each project becomes a scheduler task; global and per-node concurrency caps apply. The 14 inner steps stay ordered within a task.
 
 The remote deploy lock is **upgraded** from `hlctrl-core::lock`'s colocated scheme (`<docker_root>/<svc>/.deploy-lock`) to the deployer's canonical scheme (`<docker_root>/.deployer/locks/<project>.lock`), along with structured `LockMeta` JSON, a TTL watchdog, and Gitea-validated `clear-lock` resolution. The P2 integration tests in `crates/hlctrl-cli/tests/integration/lock.rs` must be updated to use the new path formula.
 
@@ -94,8 +94,8 @@ crates/hlctrl-deploy/
 | Module | Owns | Source |
 |---|---|---|
 | `lock.rs` | re-exports + path formula | Upgraded `hlctrl-core::lock` |
-| `ssh_push.rs` | rsync, write_remote_file, prepare_dir | Port from `staging/.../ssh.rs:469-760` |
-| `docker_ops.rs` | inspect, health, digests, rollback-override | Port from `staging/.../docker.rs:93-550` |
+| `ssh_push.rs` | rsync, write_remote_file, prepare_dir | Port from `staging/.../ssh.rs` |
+| `docker_ops.rs` | inspect, health, digests, rollback-override | Port from `staging/.../docker.rs` |
 | `gitea_deploy.rs` | 5 deploy Gitea ops + trait | Port from `staging/.../gitea.rs` |
 | `git_ops.rs` | 6 git fns + WorkingTreeGuard | Port from `staging/.../git.rs` |
 | `healthcheck/` | 4 impl + trait + factory | Port from `staging/.../healthcheck/` |
@@ -133,7 +133,7 @@ The `lib` crate (`hlctrl_deploy`) exposes everything except `clap` parsing. The 
 
 ### 3.1 Canonical scheme (settled)
 
-The deployer's lock is canonical. Path formula (`deployment.rs:1354-1362`):
+The deployer's lock is canonical. Path formula (`deployment.rs::deploy_lock_paths`):
 
 ```text
 <docker_root>/.deployer/locks/<project>.lock
@@ -145,14 +145,14 @@ where `docker_root = parent(deploy_path)`. Lock directory created by `sudo mkdir
 
 **Important context the rest of this section depends on:** the homelab-ctrl half of issue #5
 ("acquire/respect the colocated shared mutex for every compose op homelab-ctrl runs") is
-**already wired** by P2. `crates/hlctrl-compose/src/scheduler.rs:50` imports
-`hlctrl_core::lock::acquire`, and the scheduler's Phase 4 (`scheduler.rs:347`) acquires a
+**already wired** by P2. `crates/hlctrl-compose/src/scheduler.rs` imports
+`hlctrl_core::lock::acquire`, and the scheduler's Phase 4 (`scheduler.rs::Scheduler::run`) acquires a
 per-service lock around every compose op, failing the op with `Completed(fail)` on
 `Locked`/error and releasing on guard drop. What is **not** yet done, and what Wave 1 must
 finish:
 
 1. The scheduler computes the lock path with the **old colocated scheme**
-   (`<parent-dir-of-compose-file>/.deploy-lock`, `scheduler.rs:352-359`) — the scheme proven
+   (`<parent-dir-of-compose-file>/.deploy-lock`, `scheduler.rs::Scheduler::run`) — the scheme proven
    non-viable (dataset creation stomps it). It must move to the canonical
    `deploy_lock_path()` formula.
 2. The scheduler writes **no metadata** — it must write a `LockMeta` with
@@ -179,9 +179,9 @@ Current state (`crates/hlctrl-core/src/lock.rs`):
 
 Required changes:
 
-1. **`lock_path()` → `deploy_lock_path()`**: Change formula to `<docker_root>/.deployer/locks/<project>.lock`. The function signature changes to `fn deploy_lock_path(docker_root: &str, project: &str) -> (String, String)` returning `(locks_dir, lock_path)` (matching `deployment.rs:1354`).
+1. **`lock_path()` → `deploy_lock_path()`**: Change formula to `<docker_root>/.deployer/locks/<project>.lock`. The function signature changes to `fn deploy_lock_path(docker_root: &str, project: &str) -> (String, String)` returning `(locks_dir, lock_path)` (matching `deployment.rs::deploy_lock_paths`).
 
-2. **Add `LockMeta` type**: Port `DeployLockMetadata` + `CiLockInfo` from `deployment.rs:1372-1435` as `pub struct LockMeta` / `pub struct CiLockInfo` into `hlctrl-core::lock`. Both tools reference this type.
+2. **Add `LockMeta` type**: Port `DeployLockMetadata` + `CiLockInfo` from `deployment.rs` as `pub struct LockMeta` / `pub struct CiLockInfo` into `hlctrl-core::lock`. Both tools reference this type.
 
 3. **Upgrade `acquire()`**:
    - `sudo mkdir -p <locks_dir> && sudo mkdir <lock_path> && sudo chown "$(id -un):$(id -gn)" <lock_path>`
@@ -191,7 +191,7 @@ Required changes:
 
 4. **Upgrade `LockGuard::release()`**: Remove meta.json first (`sudo rm -f …/meta.json; sudo rmdir …`)
 
-5. **Add `clear_lock()` free function**: Port `clear_remote_lock` + `lock_is_orphaned` from `cli.rs:1186-1473`. Takes `&dyn SshRunner`, `&str lock_path`, `bool force`, `Option<&dyn DeployGiteaClient>`. `DeployGiteaClient` is defined in `hlctrl-deploy::gitea_deploy` — to avoid a circular dep, factor the `actions_run_status` check into a closure/callback or a minimal trait in `hlctrl-core::lock` (e.g., `pub trait LockValidator { fn run_is_active(&self, owner: &str, repo: &str, run_number: u64) -> bool; }`).
+5. **Add `clear_lock()` free function**: Port `clear_remote_lock` + `lock_is_orphaned` from `cli.rs`. Takes `&dyn SshRunner`, `&str lock_path`, `bool force`, `Option<&dyn DeployGiteaClient>`. `DeployGiteaClient` is defined in `hlctrl-deploy::gitea_deploy` — to avoid a circular dep, factor the `actions_run_status` check into a closure/callback or a minimal trait in `hlctrl-core::lock` (e.g., `pub trait LockValidator { fn run_is_active(&self, owner: &str, repo: &str, run_number: u64) -> bool; }`).
 
 6. **`meta.json` write capability**: See §4 — the stdin/file-write gap in `SshRunner` is the blocking sub-problem.
 
@@ -257,7 +257,7 @@ The deployer creates `<project>.lock` (with a dot, e.g., `myapp.lock`). The old 
 
 Rationale: `SshRunner` is a thin command-execution trait. The push operations (rsync, atomic file write via stdin, ownership, prepare_dir) are deploy-specific. Adding them to core would bloat the trait and couple core to rsync semantics. The push module wraps `Arc<dyn SshRunner>` for command execution and spawns `tokio::process::Command` for rsync (which is a local process, not routed through SshRunner).
 
-**The stdin/file-write gap**: `hlctrl-core::SshRunner::run_remote` takes a command string; it does not support piping stdin content to a remote process. The deployer's `write_remote_file` (`ssh.rs:636`) uses `install -m <mode> /dev/stdin <path>` with stdin fed from the local process. Options:
+**The stdin/file-write gap**: `hlctrl-core::SshRunner::run_remote` takes a command string; it does not support piping stdin content to a remote process. The deployer's `write_remote_file` (`ssh.rs::write_remote_file`) uses `install -m <mode> /dev/stdin <path>` with stdin fed from the local process. Options:
 
 - **Option A (Recommended)**: Add `run_remote_with_stdin(host, user, cmd, stdin_bytes: &[u8])` to `SshRunner` trait with a default no-stdin implementation that returns Err. `SystemSshRunner` overrides it by writing to the process's stdin pipe. `MockSshRunner` captures stdin for assertions. This is the cleanest seam — the trait expresses the capability.
 - Option B: `ssh_push.rs` spawns its own `ssh` subprocess with stdin piped, bypassing `SshRunner`. Simpler initially but untestable via mock.
@@ -283,7 +283,7 @@ impl SshPush {
 }
 ```
 
-`rsync()` spawns `tokio::process::Command::new("rsync")` locally — it's a local process that connects to remote via SSH; it does not go through `SshRunner`. The `--rsync-path=sudo rsync`, `--chown`, `--chmod`, ControlMaster args are forwarded via `-e "ssh …"` (matching `ssh.rs:469-560`). The `write_remote_file` method uses `run_remote_with_stdin` on the underlying runner.
+`rsync()` spawns `tokio::process::Command::new("rsync")` locally — it's a local process that connects to remote via SSH; it does not go through `SshRunner`. The `--rsync-path=sudo rsync`, `--chown`, `--chmod`, ControlMaster args are forwarded via `-e "ssh …"` (matching `ssh.rs::rsync`). The `write_remote_file` method uses `run_remote_with_stdin` on the underlying runner.
 
 ### 4.2 Docker ops
 
@@ -305,9 +305,9 @@ impl DockerOps {
 }
 ```
 
-`get_container_health_infos` (`docker.rs:150`) uses chunked `docker inspect` (chunk size 20, per `docker.rs:177`) — preserve this ARG_MAX guard.
+`get_container_health_infos` (`docker.rs::get_container_health_infos`) uses chunked `docker inspect` (chunk size 20, per `docker.rs::INSPECT_CHUNK_SIZE`) — preserve this ARG_MAX guard.
 
-`deploy_with_digests` (`docker.rs:486`) writes a `docker-compose.override.yml` with pinned image hashes via `SshPush::write_remote_file`, then calls `run_compose_streaming(ComposeCmd::Up)`. It does NOT call `run_compose_streaming` directly because it needs to inject `SshPush`; design: `deploy_with_digests` takes a `&SshPush` parameter and calls the streaming dispatch function from `hlctrl-compose` directly.
+`deploy_with_digests` (`docker.rs::deploy_with_digests`) writes a `docker-compose.override.yml` with pinned image hashes via `SshPush::write_remote_file`, then calls `run_compose_streaming(ComposeCmd::Up)`. It does NOT call `run_compose_streaming` directly because it needs to inject `SshPush`; design: `deploy_with_digests` takes a `&SshPush` parameter and calls the streaming dispatch function from `hlctrl-compose` directly.
 
 ### 4.3 Gitea deploy ops
 
@@ -328,7 +328,7 @@ pub trait DeployGiteaClient: Send + Sync {
 
 ### 4.4 Git ops
 
-Port `staging/homelab-deployer/src/git.rs` to `hlctrl-deploy::git_ops.rs`. All 6 functions use `tokio::process::Command` instead of `std::process::Command`. `WorkingTreeGuard` (RAII `git checkout` restore for git-based rollback, `deployment.rs:1091`) moves here. No overlap with `hlctrl-core::git` (which handles SSH-side git; these are local operations on the deploy repo).
+Port `staging/homelab-deployer/src/git.rs` to `hlctrl-deploy::git_ops.rs`. All 6 functions use `tokio::process::Command` instead of `std::process::Command`. `WorkingTreeGuard` (RAII `git checkout` restore for git-based rollback, `deployment.rs::WorkingTreeGuard`) moves here. No overlap with `hlctrl-core::git` (which handles SSH-side git; these are local operations on the deploy repo).
 
 ---
 
@@ -349,7 +349,7 @@ pub trait Healthcheck: Send + Sync {
 
 All four implementations are mechanical conversions: replace `SshClient::run_remote` with `SshRunner::run_remote`, replace blocking sleep with async sleep.
 
-**SidecarGuard::Drop fix**: `SidecarGuard` (`sidecar_hc.rs:23-50`) runs `docker rm -f <container>` in `Drop`. This is synchronous SSH — cannot be `async fn drop`. Options:
+**SidecarGuard::Drop fix**: `SidecarGuard` (`sidecar_hc.rs::SidecarGuard`) runs `docker rm -f <container>` in `Drop`. This is synchronous SSH — cannot be `async fn drop`. Options:
 
 - **Option A (Recommended)**: Convert `SidecarGuard` to an explicit `async fn cleanup(&self)` method. `SidecarHealthcheckRunner::check()` wraps the sidecar lifecycle in a `scopeguard`-style pattern using `tokio::spawn` + `oneshot` channel, or better: explicit `let guard = SidecarGuard::new(…); let result = run_check(&guard).await; guard.cleanup().await; result`. The `Drop` implementation is removed.
 - Option B: Keep `Drop`, use `tokio::task::spawn_blocking` inside Drop to run a sync SSH call. Requires the blocking SSH client to remain available, which conflicts with the async-only architecture.
@@ -400,7 +400,7 @@ self.ssh_push.write_remote_file(lock_meta_json.as_bytes(), &meta_path, 0o644).aw
 
 `NodeDeployer::deploy_all` builds a `Vec<ComposeTarget>` where each element's `compose_path` is the project's `docker-compose.yml` path on the remote node. The scheduler is then invoked — but with a critical difference from the `hlctrl compose` use case: **deploy is not just compose up**. Each deploy task is the full 14-step pipeline, not a single `run_compose_streaming` call.
 
-**Design decision**: `hlctrl-compose::Scheduler` is too tightly coupled to `run_compose_streaming` — it calls that function directly (`scheduler.rs:54`). For deploy, each task must invoke `deploy_inner` (14 steps).
+**Design decision**: `hlctrl-compose::Scheduler` is too tightly coupled to `run_compose_streaming` — it calls that function directly (`scheduler.rs::Scheduler::run`). For deploy, each task must invoke `deploy_inner` (14 steps).
 
 **Recommended approach**: Extract the scheduler's concurrency skeleton (global + node semaphores, dep-graph gating, `watch` channels, `RunEvent` emission) into a reusable `ConcurrencyEngine` or accept a `Fn(ComposeTarget) -> impl Future` callback parameter. Two concrete options:
 
@@ -417,7 +417,7 @@ self.ssh_push.write_remote_file(lock_meta_json.as_bytes(), &meta_path, 0o644).aw
 
 Per-node concurrency for deploy defaults to **1** (conservative) because: (a) snapshot operations on ZFS/btrfs are node-global (a dataset rollback on one project can conflict with a snapshot of another), (b) the deployer's current behavior is sequential. This can be increased by operator config. The `SchedulerConfig` equivalent for deploy lives in `RunConfig::node_concurrency: Option<usize>` (default 1).
 
-**Priority groups** (`node_deployment.rs:69`, `group_by_priority`): Priority-grouped sequential execution is preserved at the group level. Within a priority group, projects run in parallel (up to node_concurrency). Across groups, higher-priority groups complete before lower ones start. This maps to the dependency-graph gating: all projects in group N block on all projects in group N-1.
+**Priority groups** (`node_deployment.rs::group_by_priority`): Priority-grouped sequential execution is preserved at the group level. Within a priority group, projects run in parallel (up to node_concurrency). Across groups, higher-priority groups complete before lower ones start. This maps to the dependency-graph gating: all projects in group N block on all projects in group N-1.
 
 ### 6.3 Progress emission decision
 
@@ -473,9 +473,9 @@ Binary name: `hlctrl-deploy` (matching the crate name). The current `homelab-dep
 
 ### 8.1 Rewrite of `common/deploy.rs`
 
-Current: `docker exec deployer-test-{ns} homelab-deploy …` (`staging/.../tests/integration/common/deploy.rs:57`).
+Current: `docker exec deployer-test-{ns} homelab-deploy …` (`staging/.../tests/integration/common/deploy.rs::run_deploy_project_with_args`).
 
-New (model on `crates/hlctrl-cli/tests/integration/cli.rs:50`):
+New (model on `crates/hlctrl-cli/tests/integration/cli.rs::hl_bin`):
 
 ```rust
 fn hlctrl_deploy_bin() -> &'static str {
@@ -620,7 +620,7 @@ The runtime Alpine layer is identical: same packages (`openssh-client rsync git 
 
 ### Wave 1 — Lock unification in `hlctrl-core` + scheduler rewire (completes issue #5 homelab-ctrl half)
 
-**Scope**: Upgrade `hlctrl-core::lock` to the canonical scheme (`deploy_lock_path()`, `LockMeta`/`CiLockInfo` types, sudo acquire/release, meta-aware watchdog). Add `run_remote_with_stdin` to `SshRunner` trait (Option A from §4.1). **Rewire `hlctrl-compose::scheduler` (Phase 4, `scheduler.rs:347-363`) onto the new `deploy_lock_path()` formula and have it write `LockMeta { holder_tool: "homelab-ctrl", host, pid, acquired_at }` on acquire** (see §3.1a — this is what actually completes issue #5's "acquire/respect + write homelab-ctrl as holder" deliverable). Update `crates/hlctrl-cli/tests/integration/lock.rs` to the new path formula + add a meta-written assertion.
+**Scope**: Upgrade `hlctrl-core::lock` to the canonical scheme (`deploy_lock_path()`, `LockMeta`/`CiLockInfo` types, sudo acquire/release, meta-aware watchdog). Add `run_remote_with_stdin` to `SshRunner` trait (Option A from §4.1). **Rewire `hlctrl-compose::scheduler` (Phase 4, `scheduler.rs::Scheduler::run`) onto the new `deploy_lock_path()` formula and have it write `LockMeta { holder_tool: "homelab-ctrl", host, pid, acquired_at }` on acquire** (see §3.1a — this is what actually completes issue #5's "acquire/respect + write homelab-ctrl as holder" deliverable). Update `crates/hlctrl-cli/tests/integration/lock.rs` to the new path formula + add a meta-written assertion.
 **Files**: `crates/hlctrl-core/src/lock.rs`, `crates/hlctrl-core/src/ssh.rs`, **`crates/hlctrl-compose/src/scheduler.rs`**, `crates/hlctrl-cli/tests/integration/lock.rs`
 **Dependencies**: Wave 0
 **Tests**: `cargo test -p hlctrl-core` (unit); `cargo test -p hlctrl-compose` (scheduler unit — lock-path computation); `cargo test -p hlctrl-cli --test integration lock -- --ignored` (VM); re-run the P2 scheduler VM tests (`--test integration scheduler`) to confirm the rewire didn't regress dep-gating
@@ -744,7 +744,7 @@ Review focus: test harness completeness, fixture parity, removed-behavior flags.
 | 4 | **SidecarGuard async Drop** (cleanup fires on panic/cancel) | Medium | Medium | Explicit cleanup (Option A); cancel-safety review in Opus pass Wave 5; test with simulated healthcheck failure |
 | 5 | **Multi-disk VM image** (new packer variant, btrfs kernel module availability, ZFS pool setup in CI) | Medium | Medium | Build deploy-base image early (Wave 9 pre-work); test locally before CI; fallback: run storage tests in a separate optional CI job |
 | 6 | **`run_remote_with_stdin` in `SshRunner`** (SSH stdin piping, ControlMaster interaction, deadlock on large writes) | Medium | Medium | Test with large files (>65 KB); use `write_all` + `shutdown` pattern; mock captures bytes for unit tests |
-| 7 | **ARG_MAX docker inspect chunking** (`docker_ops.rs:177`, chunk size 20) | Low | Medium | Port the existing chunk logic directly; add unit test asserting chunking at boundary |
+| 7 | **ARG_MAX docker inspect chunking** (`docker_ops.rs::INSPECT_CHUNK_SIZE`, chunk size 20) | Low | Medium | Port the existing chunk logic directly; add unit test asserting chunking at boundary |
 | 8 | **Git rollback race under parallelism** (two projects on same node both fail and attempt git checkout restore) | Low | High | Serialize git rollback via `tokio::sync::Mutex` in `NodeDeployer` (§6.5); document in code |
 | 9 | **reqwest::blocking → async regression** (Gitea API response parsing, retry behavior, timeout handling) | Low | Medium | Port unit tests with wiremock; identical response shapes; no retry logic in current blocking client |
 | 10 | **`validate_compose` local docker daemon requirement** (validation calls local `docker compose config` — CI runner may not have Docker) | Low | Low | Keep validation optional (already gated by `--strict` flag); document as CI requirement |

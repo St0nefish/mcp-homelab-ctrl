@@ -89,7 +89,6 @@ methods! {
     ProcMountHolders => "proc.mount_holders",
     NfsdClients => "nfsd.clients",
     NfsdUnlockFilesystem => "nfsd.unlock_filesystem",
-    NfsdExpireClient => "nfsd.expire_client",
     // §11.9
     DockerPs => "docker.ps",
     DockerContainerInspect => "docker.container_inspect",

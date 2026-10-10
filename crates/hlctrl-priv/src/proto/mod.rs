@@ -13,6 +13,8 @@
 //! - [`version`] — the protocol number and skew detection (§4.6).
 //! - [`zfs_ops`] — the `zfs.*`, `proc.*` and `nfsd.*` ops.
 //! - [`docker_ops`] — the `docker.*` and `compose.*` ops.
+//! - `schema` (tests only) — the protocol schema snapshot and its
+//!   breaking-change check (§4.6).
 
 pub mod btrfs_ops;
 pub mod docker_ops;
@@ -26,6 +28,9 @@ pub mod types;
 pub mod version;
 pub mod wire;
 pub mod zfs_ops;
+
+#[cfg(test)]
+mod schema;
 
 #[cfg(test)]
 mod result_roundtrip;

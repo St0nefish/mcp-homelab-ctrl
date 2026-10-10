@@ -41,6 +41,7 @@ macro_rules! string_newtype {
     ($(#[$meta:meta])* $name:ident, $what:literal, $validate:expr) => {
         $(#[$meta])*
         #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+        #[cfg_attr(test, derive(schemars::JsonSchema))]
         #[serde(try_from = "String", into = "String")]
         pub struct $name(String);
 
@@ -309,6 +310,7 @@ string_newtype!(
 /// already in this form is refused, so there is exactly one spelling of every
 /// path and the helper never repairs a caller's value.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(try_from = "String", into = "String")]
 pub struct RelPath(String);
 
@@ -472,6 +474,7 @@ impl fmt::Display for RelPath {
 
 /// A target path (§6.1): a root to resolve from and a path beneath it.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct PathRef {
     pub root: RootName,
@@ -491,6 +494,7 @@ impl fmt::Display for PathRef {
 /// An owner or group (§7.1): a number is an id, a string is a name.
 /// `4294967295` is refused, because it means "unchanged" to `chown(2)`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(try_from = "AccountRepr", into = "AccountRepr")]
 pub enum Account {
     Id(u32),
@@ -498,6 +502,7 @@ pub enum Account {
 }
 
 #[derive(Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(untagged)]
 enum AccountRepr {
     Id(u64),
@@ -548,6 +553,7 @@ impl fmt::Display for Account {
 /// sticky bits are admissible depends on the object's kind and is checked by
 /// the op, not here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(try_from = "u32", into = "u32")]
 pub struct ModeBits(u32);
 
@@ -592,6 +598,7 @@ impl From<ModeBits> for u32 {
 
 /// A write's precondition: the target is absent, or has this content.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(try_from = "ExpectRepr", into = "ExpectRepr")]
 pub enum Expect {
     Absent,
@@ -599,6 +606,7 @@ pub enum Expect {
 }
 
 #[derive(Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(untagged)]
 enum ExpectRepr {
     Absent { absent: bool },
@@ -631,6 +639,7 @@ impl From<Expect> for ExpectRepr {
 
 /// A removal's precondition: the target has this content, or any content.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(try_from = "RemoveExpectRepr", into = "RemoveExpectRepr")]
 pub enum RemoveExpect {
     Any,
@@ -638,6 +647,7 @@ pub enum RemoveExpect {
 }
 
 #[derive(Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(untagged)]
 enum RemoveExpectRepr {
     Any { any: bool },
@@ -674,6 +684,7 @@ impl From<RemoveExpect> for RemoveExpectRepr {
 
 /// What an inode is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(rename_all = "lowercase")]
 pub enum Kind {
     File,
@@ -685,6 +696,7 @@ pub enum Kind {
 /// The stat every result carries (§7.8). `owner` and `group` are present when
 /// the reverse lookup in `/etc/passwd` / `/etc/group` succeeds.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct Stat {
     pub kind: Kind,
     pub size: u64,
@@ -705,6 +717,7 @@ pub struct Stat {
 /// The `before` / `after` pair every mutating op returns (§7.8). `before` is
 /// `None` for a create and `after` is `None` for a remove.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct Mutated {
     pub before: Option<Stat>,
     pub after: Option<Stat>,

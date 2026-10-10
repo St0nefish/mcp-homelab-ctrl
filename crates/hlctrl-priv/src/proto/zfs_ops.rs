@@ -56,6 +56,7 @@ pub const MAX_ZFS_NAME: usize = 255;
 /// caller sends is exactly the name a lock key, a policy rule and `zfs`
 /// see.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(try_from = "String", into = "String")]
 pub struct Dataset(DatasetName);
 
@@ -110,6 +111,7 @@ pub fn is_valid_snap_component(s: &str) -> bool {
 /// or `/`, so neither ZFS's `%` range nor its `,` list syntax, nor a
 /// bookmark, can be expressed.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(try_from = "String", into = "String")]
 pub struct SnapshotName {
     dataset: DatasetName,
@@ -182,6 +184,7 @@ pub const PRE_PREFIX: &str = "pre-";
 /// A `zfs hold` tag: 1..=255 bytes, no control character (so a `zfs holds -H`
 /// row cannot be forged with a tab or newline), no leading `-`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(try_from = "String", into = "String")]
 pub struct HoldTag(String);
 
@@ -223,6 +226,7 @@ string_serde!(HoldTag);
 /// A ZFS user property: `ns:name`, `[a-z0-9_.:-]`, at most 256 bytes, with a
 /// `:` that is neither first nor last, starting with `[a-z0-9_]`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(try_from = "String", into = "String")]
 pub struct UserProp(String);
 
@@ -359,6 +363,7 @@ native_props!(
 
 /// A property `zfs.get` reads: an allow-listed native one or a user one.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(try_from = "String", into = "String")]
 pub enum PropName {
     Native(ReadProp),
@@ -406,6 +411,7 @@ pub const RESERVED_PROP_NS: &str = "dredge:";
 /// A property `zfs.create`, `zfs.set` and `zfs.inherit` may name; one in
 /// [`RESERVED_PROP_NS`] parses, and the ops refuse it.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(try_from = "String", into = "String")]
 pub enum SetProp {
     Native(SetNative),
@@ -557,6 +563,7 @@ fn is_compression(v: &str) -> bool {
 /// empty, `.` or `..` component, no trailing `/`), no `,` or `=`, no control
 /// character, at most 4096 bytes. Policy is applied by the helper.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(try_from = "String", into = "String")]
 pub struct MountpointPath(String);
 
@@ -605,6 +612,7 @@ string_serde!(MountpointPath);
 
 /// One property's value and source, as `zfs get -Hp` reports them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct PropValue {
     pub value: String,
     /// `local`, `default`, `inherited from <ds>`, `received`, `temporary`, or
@@ -614,6 +622,7 @@ pub struct PropValue {
 
 /// The empty result `{}`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct Empty {}
 
@@ -625,6 +634,7 @@ pub struct Empty {}
 pub struct ZfsPools;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct Pool {
     pub name: String,
     pub size: u64,
@@ -639,6 +649,7 @@ pub struct Pool {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct PoolsResult {
     pub pools: Vec<Pool>,
     /// Pools whose root dataset the policy hides.
@@ -660,6 +671,7 @@ pub struct ZfsList;
 
 /// `-d N` (`0..=16`) or `-r`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum ListDepth {
     Exact(ZfsDepthN),
@@ -668,6 +680,7 @@ pub enum ListDepth {
 
 /// `zfs list -d` depth: `0..=16`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(try_from = "u32", into = "u32")]
 pub struct ZfsDepthN(u32);
 
@@ -707,6 +720,7 @@ impl From<ZfsDepthN> for u32 {
 
 /// Which columns `zfs.list` returns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ListView {
     /// `name,used,avail,refer,usedsnap,mountpoint,mounted`.
@@ -720,6 +734,7 @@ pub enum ListView {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct ZfsListParams {
     pub root: Dataset,
@@ -729,6 +744,7 @@ pub struct ZfsListParams {
 
 /// `filesystem` or `volume`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum DatasetType {
     Filesystem,
@@ -737,6 +753,7 @@ pub enum DatasetType {
 
 /// One `zfs list` row. Only the view's columns are present.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct DatasetRow {
     pub name: String,
     #[serde(default, rename = "type", skip_serializing_if = "Option::is_none")]
@@ -766,6 +783,7 @@ pub struct DatasetRow {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct ZfsListResult {
     pub rows: Vec<DatasetRow>,
     /// Rows the policy hides (§11.1).
@@ -787,12 +805,14 @@ pub struct ZfsSnapshots;
 
 /// The only prefix filter `zfs.snapshots` takes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub enum SnapshotPrefix {
     #[serde(rename = "pre-")]
     Pre,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct ZfsSnapshotsParams {
     pub root: Dataset,
@@ -803,6 +823,7 @@ pub struct ZfsSnapshotsParams {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct SnapshotRow {
     pub name: SnapshotName,
     pub userrefs: u64,
@@ -818,6 +839,7 @@ pub struct SnapshotRow {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct ZfsSnapshotsResult {
     /// In creation order (`createtxg`).
     pub snapshots: Vec<SnapshotRow>,
@@ -837,12 +859,14 @@ pub struct ZfsHolds;
 pub const HOLDS_MAX: usize = 128;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct ZfsHoldsParams {
     pub snapshots: Vec<SnapshotName>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct HoldRow {
     pub snapshot: SnapshotName,
     pub tag: String,
@@ -863,6 +887,7 @@ pub struct ZfsGet;
 pub const GET_MAX: usize = 16;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct ZfsGetParams {
     pub dataset: Dataset,
@@ -883,6 +908,7 @@ impl Op for ZfsGet {
 pub struct ZfsResolvePath;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct ZfsResolvePathParams {
     pub path: PathRef,
@@ -890,6 +916,7 @@ pub struct ZfsResolvePathParams {
 
 /// All absent when the path is not on a ZFS filesystem.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct ZfsResolvePathResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dataset: Option<Dataset>,
@@ -915,6 +942,7 @@ impl Op for ZfsResolvePath {
 pub struct ZfsSnapshot;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct ZfsSnapshotParams {
     pub dataset: Dataset,
@@ -922,6 +950,7 @@ pub struct ZfsSnapshotParams {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct ZfsSnapshotResult {
     /// `<ds>@pre-<slug>-<YYYYmmddTHHMMSS>`, UTC.
     pub snapshot: SnapshotName,
@@ -940,6 +969,7 @@ pub struct ZfsCreate;
 pub const CREATE_PROPS_MAX: usize = 16;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct ZfsCreateParams {
     pub dataset: Dataset,
@@ -956,6 +986,7 @@ pub struct ZfsCreateParams {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct ZfsCreateResult {
     pub dataset: Dataset,
     /// The mounted mountpoint, or absent when the new dataset is not mounted
@@ -971,6 +1002,7 @@ pub struct ZfsCreateResult {
 
 /// A `zfs.create` warning.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum CreateWarning {
     /// `zfs create` made and mounted the dataset but could not share it
@@ -988,6 +1020,7 @@ impl Op for ZfsCreate {
 pub struct ZfsSet;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct ZfsSetParams {
     pub dataset: Dataset,
@@ -997,6 +1030,7 @@ pub struct ZfsSetParams {
 
 /// `zfs.set` / `zfs.inherit`: the property before and after.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct PropChangeResult {
     pub prop: SetProp,
     pub before: PropValue,
@@ -1013,6 +1047,7 @@ impl Op for ZfsSet {
 pub struct ZfsInherit;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct ZfsInheritParams {
     pub dataset: Dataset,
@@ -1028,6 +1063,7 @@ impl Op for ZfsInherit {
 /// A dataset-only params shape (`zfs.share`, `zfs.unshare`, `zfs.unmount`,
 /// `proc.mount_holders`, `nfsd.unlock_filesystem`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct DatasetParams {
     pub dataset: Dataset,
@@ -1037,6 +1073,7 @@ pub struct DatasetParams {
 pub struct ZfsShare;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct ZfsShareResult {
     pub sharenfs: String,
 }
@@ -1055,6 +1092,7 @@ impl Op for ZfsShare {
 pub struct ZfsRollback;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct ZfsRollbackParams {
     /// A `pre-*` snapshot.
@@ -1065,6 +1103,7 @@ pub struct ZfsRollbackParams {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct ZfsRollbackResult {
     pub rolled_back_to: SnapshotName,
     pub destroyed: Vec<SnapshotName>,
@@ -1080,6 +1119,7 @@ impl Op for ZfsRollback {
 pub struct ZfsDestroySnapshot;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct SnapshotParams {
     /// A `pre-*` snapshot.
@@ -1101,6 +1141,7 @@ impl Op for ZfsDestroySnapshot {
 pub struct ZfsRelease;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct ZfsReleaseParams {
     pub snapshot: SnapshotName,
@@ -1117,6 +1158,7 @@ impl Op for ZfsRelease {
 pub struct ZfsUnshare;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct ZfsUnshareResult {
     pub previous_sharenfs: String,
 }
@@ -1140,6 +1182,7 @@ impl Op for ZfsUnmount {
 pub struct ZfsDestroy;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct ZfsDestroyParams {
     pub dataset: Dataset,
@@ -1149,6 +1192,7 @@ pub struct ZfsDestroyParams {
 
 /// A dry run's `{would_destroy, reclaim?, hidden}`; a real destroy's `{}`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct ZfsDestroyResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub would_destroy: Option<Vec<String>>,
@@ -1172,6 +1216,7 @@ pub struct ZfsDestroyKeys;
 
 /// `{keys: [{kind, name, mode}]}`, in the global lock order.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct ZfsDestroyKeysResult {
     pub keys: Vec<crate::proto::ops::LockKey>,
 }
@@ -1191,6 +1236,7 @@ pub struct ProcMounts;
 
 /// Which mounts `proc.mounts` returns.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum FsTypeFilter {
     Zfs,
@@ -1200,6 +1246,7 @@ pub enum FsTypeFilter {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct ProcMountsParams {
     #[serde(default)]
@@ -1208,6 +1255,7 @@ pub struct ProcMountsParams {
 
 /// One row of `/proc/self/mountinfo`, escapes decoded.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct MountRow {
     pub mount_id: u64,
     /// Decimal `major:minor`.
@@ -1222,6 +1270,7 @@ pub struct MountRow {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct ProcMountsResult {
     pub mounts: Vec<MountRow>,
     /// ZFS mounts of datasets the policy hides.
@@ -1239,6 +1288,7 @@ pub struct ProcMountHolders;
 
 /// How a holder relates to the dataset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum HolderClass {
     /// The process's mount namespace is a running container's.
@@ -1253,6 +1303,7 @@ pub enum HolderClass {
 
 /// What ties a process to the dataset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum HolderRef {
     Cwd,
@@ -1263,6 +1314,7 @@ pub enum HolderRef {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct ContainerId {
     /// The full 64-hex id.
     pub id: String,
@@ -1270,6 +1322,7 @@ pub struct ContainerId {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct MountHolder {
     pub pid: u32,
     /// `/proc/<pid>/comm`, as the kernel reports it (may be lossily decoded).
@@ -1291,6 +1344,7 @@ pub struct MountHolder {
 /// `shared:N`, `master:N`, `propagate_from:N`, `unbindable`. No tag at all is
 /// a private mount. A field that is absent is not set.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct MountPropagation {
     /// `shared:N`: the mount's peer group.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1329,6 +1383,7 @@ impl MountPropagation {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct MountHoldersResult {
     pub holders: Vec<MountHolder>,
     /// Whether namespaces could be matched to containers at all.
@@ -1352,40 +1407,99 @@ impl Op for ProcMountHolders {
 /// `nfsd.clients`.
 pub struct NfsdClients;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NfsState {
-    /// The superblock's device, decimal `major:minor`; absent when the row
-    /// names none.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub dev: Option<String>,
-    /// `open`, `lock`, `deleg`, `layout`, ….
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub kind: Option<String>,
+/// The most devices one `nfsd.clients` names.
+pub const NFSD_DEVS_MAX: usize = 1024;
+
+/// A device number as `mountinfo` and `proc.mounts` print it: decimal
+/// `major:minor`, each part a run of ASCII digits that fits a `u32`. No sign,
+/// no whitespace, no hex.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(try_from = "String", into = "String")]
+pub struct DevNumber {
+    major: u32,
+    minor: u32,
 }
 
+impl DevNumber {
+    pub const fn new(major: u32, minor: u32) -> Self {
+        Self { major, minor }
+    }
+
+    /// # Errors
+    ///
+    /// [`NameError`] unless `s` is two decimal `u32`s joined by one `:`, each
+    /// without leading zeros: one device has exactly one spelling.
+    pub fn parse(s: &str) -> Result<Self, NameError> {
+        let bad = || refuse("device", s, "must be decimal major:minor");
+        let (major, minor) = s.split_once(':').ok_or_else(bad)?;
+        let num = |p: &str| {
+            if p.is_empty()
+                || !p.bytes().all(|b| b.is_ascii_digit())
+                || (p.len() > 1 && p.starts_with('0'))
+            {
+                None
+            } else {
+                p.parse::<u32>().ok()
+            }
+        };
+        Ok(Self {
+            major: num(major).ok_or_else(bad)?,
+            minor: num(minor).ok_or_else(bad)?,
+        })
+    }
+
+    pub const fn major(self) -> u32 {
+        self.major
+    }
+
+    pub const fn minor(self) -> u32 {
+        self.minor
+    }
+}
+
+impl fmt::Display for DevNumber {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}:{}", self.major, self.minor)
+    }
+}
+
+string_serde!(DevNumber);
+
+/// Which devices `nfsd.clients` counts state on: `1..=NFSD_DEVS_MAX` of
+/// them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NfsClient {
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct NfsdClientsParams {
+    pub devs: Vec<DevNumber>,
+}
+
+/// A client holding state on at least one of the requested devices.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct NfsClientHeld {
     /// The client's directory under `/proc/fs/nfsd/clients`.
     pub id: u64,
+    /// nfsd's own id for the client record (`0x…`), from its `info`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clientid: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub address: Option<String>,
-    pub states: Vec<NfsState>,
+    /// How many of its states are on the requested devices; at least 1.
+    pub held: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct NfsdClientsResult {
     /// `false` when `/proc/fs/nfsd/clients` does not exist.
     pub available: bool,
-    pub clients: Vec<NfsClient>,
+    /// Only the clients holding state on the requested devices, by id.
+    pub clients: Vec<NfsClientHeld>,
 }
 
 impl Op for NfsdClients {
     const METHOD: Method = Method::NfsdClients;
-    type Params = super::ops::NoParams;
+    type Params = NfsdClientsParams;
     type Result = NfsdClientsResult;
 }
 
@@ -1393,6 +1507,7 @@ impl Op for NfsdClients {
 pub struct NfsdUnlockFilesystem;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct UnlockResult {
     pub unlocked: Vec<String>,
 }
@@ -1401,24 +1516,6 @@ impl Op for NfsdUnlockFilesystem {
     const METHOD: Method = Method::NfsdUnlockFilesystem;
     type Params = DatasetParams;
     type Result = UnlockResult;
-}
-
-/// `nfsd.expire_client`.
-pub struct NfsdExpireClient;
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ExpireClientParams {
-    pub client_id: u64,
-    /// The root of the hierarchy the client must hold state in; the session
-    /// must hold EX on it.
-    pub dataset: Dataset,
-}
-
-impl Op for NfsdExpireClient {
-    const METHOD: Method = Method::NfsdExpireClient;
-    type Params = ExpireClientParams;
-    type Result = Empty;
 }
 
 #[cfg(test)]
@@ -1435,6 +1532,41 @@ mod tests {
         }
         let d: Dataset = serde_json::from_value(serde_json::json!("tank/a")).unwrap();
         assert_eq!(serde_json::to_value(&d).unwrap(), "tank/a");
+    }
+
+    #[test]
+    fn dev_numbers_are_decimal_major_minor() {
+        let d = DevNumber::parse("259:70000").unwrap();
+        assert_eq!((d.major(), d.minor()), (259, 70000));
+        assert_eq!(d.to_string(), "259:70000");
+        assert_eq!(DevNumber::parse("0:0").unwrap(), DevNumber::new(0, 0));
+        for bad in [
+            "00:217",
+            "0:0217",
+            "0259:1",
+            "",
+            "0",
+            "0:",
+            ":1",
+            "0:1:2",
+            "0xd9:1",
+            "00:d9",
+            " 0:1",
+            "0:1 ",
+            "+0:1",
+            "-1:1",
+            "4294967296:0",
+        ] {
+            assert!(DevNumber::parse(bad).is_err(), "{bad:?}");
+        }
+        let p: NfsdClientsParams =
+            serde_json::from_value(serde_json::json!({"devs": ["0:217"]})).unwrap();
+        assert_eq!(p.devs, vec![DevNumber::new(0, 217)]);
+        assert!(
+            serde_json::from_value::<NfsdClientsParams>(serde_json::json!({"devs": ["0:d9"]}))
+                .is_err()
+        );
+        assert!(serde_json::from_value::<NfsdClientsParams>(serde_json::json!({})).is_err());
     }
 
     #[test]

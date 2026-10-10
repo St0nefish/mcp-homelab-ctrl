@@ -1,11 +1,11 @@
-//! nfsd's client table: `/proc/fs/nfsd/clients/<id>/{info,states,ctl}` and
+//! nfsd's client table: `/proc/fs/nfsd/clients/<id>/{info,states}` and
 //! `/proc/fs/nfsd/unlock_filesystem` (§11.8).
 //!
 //! # `info`
 //!
 //! `key: value` rows; the values this reports are `clientid`, `address` and
 //! `name`, each with one pair of surrounding quotes removed. Unknown keys are
-//! ignored: nothing here decides what is expired.
+//! ignored.
 //!
 //! # `states`
 //!
@@ -23,8 +23,10 @@
 //! anything, `"`, `, ` and `superblock: "` included, so the device is read
 //! only from the kernel-generated head: the head ends at the first
 //! `filename: "` or `owner: "`. A row whose head mentions `superblock` and
-//! does not fit the grammar fails the parse — a skipped row would be a
-//! delegation the destroy preflight never reports. `superblock:` is **hex**
+//! does not fit the grammar fails the parse — a skipped row would be state
+//! the destroy never sees, and never releases. A client's `states` can be
+//! tens of MiB (one row per delegation), so it is parsed a row at a time
+//! ([`parse_state_row`]) as it is read, never whole. `superblock:` is **hex**
 //! `major:minor:inode`; mountinfo's device is decimal, and both decode to a
 //! [`DevId`].
 
@@ -178,32 +180,35 @@ fn parse_state_line(line: &str) -> Option<Result<State, String>> {
     }
 }
 
-/// Parse a `states` file.
+/// Parse one row of a `states` file, as the splitter handed it (its line
+/// ending already removed; every byte is data). `None` for an empty row and
+/// for a row that is not a state row and names no superblock.
 ///
 /// # Errors
 ///
-/// [`OutputError`] for bytes that are not UTF-8, a superblock that does not
+/// [`OutputError`] for a row that is not UTF-8, a superblock that does not
 /// decode, or a row whose kernel-generated head names a superblock but does
 /// not fit the grammar.
-pub fn parse_states(bytes: &[u8]) -> Result<Vec<State>, OutputError> {
+pub fn parse_state_row(row: &[u8]) -> Result<Option<State>, OutputError> {
     const S: &str = "nfsd states";
-    let text =
-        std::str::from_utf8(bytes).map_err(|_| OutputError::new(S, "not UTF-8".to_string()))?;
-    let mut out = Vec::new();
-    for line in text.lines().filter(|l| !l.is_empty()) {
-        match parse_state_line(line) {
-            Some(Ok(s)) => out.push(s),
-            Some(Err(why)) => return Err(OutputError::new(S, format!("row {line:?}: {why}"))),
-            None if kernel_head(line).contains("superblock") => {
-                return Err(OutputError::new(
-                    S,
-                    format!("row {line:?} names a superblock but is not in the known shape"),
-                ));
-            }
-            None => {}
-        }
+    let line = std::str::from_utf8(row).map_err(|_| {
+        OutputError::new(
+            S,
+            format!("row {:?} is not UTF-8", String::from_utf8_lossy(row)),
+        )
+    })?;
+    if line.is_empty() {
+        return Ok(None);
     }
-    Ok(out)
+    match parse_state_line(line) {
+        Some(Ok(s)) => Ok(Some(s)),
+        Some(Err(why)) => Err(OutputError::new(S, format!("row {line:?}: {why}"))),
+        None if kernel_head(line).contains("superblock") => Err(OutputError::new(
+            S,
+            format!("row {line:?} names a superblock but is not in the known shape"),
+        )),
+        None => Ok(None),
+    }
 }
 
 /// The bytes written to `unlock_filesystem` for `mount_point`: the path with
@@ -227,6 +232,16 @@ pub fn unlock_available() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every state row of `bytes`, split the way `str::lines()` splits.
+    fn parse_states(bytes: &[u8]) -> Result<Vec<State>, OutputError> {
+        let text = std::str::from_utf8(bytes).unwrap();
+        let mut out = Vec::new();
+        for line in text.lines() {
+            out.extend(parse_state_row(line.as_bytes())?);
+        }
+        Ok(out)
+    }
 
     #[test]
     fn info_rows() {
@@ -295,6 +310,8 @@ seconds from last renew: 12\nname: \"Linux NFSv4.2 bravo\"\nminor version: 2\n",
         }
         // A row that names no superblock and is not a state row is skipped.
         assert!(parse_states(b"unrelated\n").unwrap().is_empty());
+        assert!(parse_state_row(b"").unwrap().is_none());
+        assert!(parse_state_row(b"- 0x01: { type: deleg, superblock: \"00:2c:34\" }\xff").is_err());
     }
 
     #[test]

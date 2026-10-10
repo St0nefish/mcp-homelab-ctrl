@@ -31,6 +31,7 @@ pub trait Op {
 /// Params of an op that takes none. `params` may be absent or `{}`; any
 /// member is refused.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct NoParams {}
 
@@ -82,6 +83,7 @@ impl Op for MetaHello {
 
 /// The protocol versions a helper speaks, inclusive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct ProtocolRange {
     pub min: u32,
     pub max: u32,
@@ -96,6 +98,7 @@ impl ProtocolRange {
 /// The node platform (§6.5): `nixos` when `/etc/NIXOS` exists, otherwise
 /// `debian`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(rename_all = "lowercase")]
 pub enum Platform {
     Debian,
@@ -104,6 +107,7 @@ pub enum Platform {
 
 /// Which node features this helper can serve.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct Features {
     pub zfs: bool,
     pub btrfs: bool,
@@ -116,6 +120,7 @@ pub struct Features {
 /// `ops` is kept as strings, not [`Method`]s, so a client can read the hello
 /// of a newer helper that lists ops it does not know.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct HelloResult {
     pub protocol: ProtocolRange,
     pub helper_version: String,
@@ -148,6 +153,7 @@ impl Op for MetaPolicyGet {
 /// ([`crate::policy::schema`]), so the controller can re-validate them with
 /// [`crate::policy::Policy::from_file`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct PolicyGetResult {
     /// `sha256:<hex of the policy file bytes>`.
     pub digest: String,
@@ -189,6 +195,7 @@ impl Op for LockSession {
 
 /// What a lock key names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(rename_all = "lowercase")]
 pub enum LockKind {
     Project,
@@ -197,6 +204,7 @@ pub enum LockKind {
 
 /// `ex` is `LOCK_EX`, `sh` is `LOCK_SH`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(rename_all = "lowercase")]
 pub enum LockMode {
     Ex,
@@ -209,6 +217,7 @@ pub enum LockMode {
 /// `lock::LockTarget` at the handler boundary and refuses any other spelling
 /// with `schema`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct LockKey {
     pub kind: LockKind,
@@ -218,6 +227,7 @@ pub struct LockKey {
 
 /// The surface that holds a lock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(rename_all = "lowercase")]
 pub enum HolderTool {
     Mcp,
@@ -226,6 +236,7 @@ pub enum HolderTool {
 
 /// Who holds a session's locks, for `lock.status` (§9.5).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct Holder {
     pub tool: HolderTool,
@@ -238,6 +249,7 @@ pub struct Holder {
 
 /// `lock.session` params: 1..=4096 (`lock::MAX_KEYS`) distinct keys, `wait_ms` in 0..=30000.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct LockSessionParams {
     pub keys: Vec<LockKey>,
@@ -247,6 +259,7 @@ pub struct LockSessionParams {
 
 /// `lock.session`'s result.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct LockSessionResult {
     pub held: Vec<LockKey>,
     pub since: String,
@@ -265,6 +278,7 @@ impl Op for LockStatus {
 /// A lock key without its mode: what `lock.status` filters on and reports.
 /// `name` is a `LockName` or a `DatasetName` by `kind`, as in [`LockKey`].
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct LockRef {
     pub kind: LockKind,
@@ -274,6 +288,7 @@ pub struct LockRef {
 /// `lock.status` params: an optional filter of 1..=4096 keys. Absent, every
 /// held lock is reported.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct LockStatusParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -288,6 +303,7 @@ pub struct LockStatusParams {
 /// between taking the lock and writing its record). `holder` is also absent
 /// for an op that took its own keys outside a session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct LockHolder {
     pub key: LockRef,
     pub mode: LockMode,

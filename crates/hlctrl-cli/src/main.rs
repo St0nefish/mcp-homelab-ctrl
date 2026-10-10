@@ -233,24 +233,9 @@ enum Cmd {
         /// Skip the typed-name confirmation.
         #[arg(long, short = 'y')]
         yes: bool,
-        /// Expire every NFSv4 client the preflight lists as holding state on
-        /// the dataset. Drops ALL of each client's state on the server, not
-        /// only the part on this dataset. Also unshares the hierarchy's NFS
-        /// exports first (as `--unshare-nfs`); nfsd's per-filesystem
-        /// `unlock_filesystem` is then tried; only a client still holding
-        /// state after it is expired.
-        #[arg(long)]
-        expire_nfs: bool,
         /// Release every user hold the preflight lists.
         #[arg(long)]
         release_holds: bool,
-        /// `zfs unshare` every NFS-shared dataset in the hierarchy first
-        /// (`sharenfs` is not changed), then release NFS state with nfsd's
-        /// per-filesystem `unlock_filesystem`. Without `--expire-nfs`, a
-        /// client still holding state after that stops the destroy before
-        /// anything is unmounted.
-        #[arg(long)]
-        unshare_nfs: bool,
     },
 
     /// Node-helper file, dataset, docker-image and lock commands
@@ -573,9 +558,7 @@ async fn main() -> Result<()> {
             node,
             dry_run,
             yes,
-            expire_nfs,
             release_holds,
-            unshare_nfs,
         } => {
             let runner: Arc<dyn SshRunner> = Arc::new(OpenSshRunner::new(
                 SessionPool::new(cfg.ssh_opts()).context("cannot set up the SSH session pool")?,
@@ -589,11 +572,7 @@ async fn main() -> Result<()> {
                     node: node.as_deref(),
                     dry_run,
                     yes,
-                    remediations: dataset_destroy::Remediations {
-                        release_holds,
-                        unshare_nfs,
-                        expire_nfs,
-                    },
+                    remediations: dataset_destroy::Remediations { release_holds },
                     json: matches!(out, OutputFormat::Json),
                 },
             )
@@ -1533,9 +1512,7 @@ mod tests {
             "--node",
             "charlie",
             "--dry-run",
-            "--expire-nfs",
             "--release-holds",
-            "--unshare-nfs",
             "--yes",
         ])
         .expect("parses");
@@ -1545,15 +1522,17 @@ mod tests {
                 node,
                 dry_run,
                 yes,
-                expire_nfs,
                 release_holds,
-                unshare_nfs,
             } => {
                 assert_eq!(dataset, "tank/app");
                 assert_eq!(node.as_deref(), Some("charlie"));
-                assert!(dry_run && yes && expire_nfs && release_holds && unshare_nfs);
+                assert!(dry_run && yes && release_holds);
             }
             other => panic!("wrong command: {other:?}"),
+        }
+        // The NFS flags are gone: the destroy releases NFS state itself.
+        for gone in ["--expire-nfs", "--unshare-nfs"] {
+            assert!(Cli::try_parse_from(["hlctrl", "dataset-destroy", "tank/app", gone]).is_err());
         }
         // Nothing destructive is on unless asked for.
         let cli = Cli::try_parse_from(["hlctrl", "dataset-destroy", "tank/app"]).unwrap();
@@ -1562,9 +1541,7 @@ mod tests {
             Cmd::DatasetDestroy {
                 dry_run: false,
                 yes: false,
-                expire_nfs: false,
                 release_holds: false,
-                unshare_nfs: false,
                 ..
             }
         ));

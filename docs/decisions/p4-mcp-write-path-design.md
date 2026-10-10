@@ -23,8 +23,8 @@ P4 for that open item.
 
 **Finding:** rmcp 1.7.0 (`transport-streamable-http-server`) does expose the session ID
 to tool handlers, but only indirectly: the HTTP request parts are injected into
-`RequestContext.extensions` as `http::request::Parts` (documented in
-`rmcp/src/transport/streamable_http_server/tower.rs:440-495`). The `Mcp-Session-Id` header
+`RequestContext.extensions` as `http::request::Parts` (documented in the doc comment on `StreamableHttpService` in
+`rmcp/src/transport/streamable_http_server/tower.rs`). The `Mcp-Session-Id` header
 is readable inside a `#[tool]` method by extracting `Extension<http::request::Parts>`:
 
 ```rust
@@ -41,7 +41,7 @@ async fn my_tool(
 }
 ```
 
-`SessionId = Arc<str>` (defined in `rmcp/src/transport/common/server_side_http.rs:14`).
+`SessionId = Arc<str>` (defined in `rmcp/src/transport/common/server_side_http.rs`).
 The `LocalSessionManager` assigns one UUID-string per `initialize` handshake and the
 client includes it in every subsequent request header.
 
@@ -249,7 +249,7 @@ scope.
 ```text
 1. Load Inventory from data_root (with data_guard.read())
 2. Call discovery::which(runner, &inv, &cfg, &p.service, p.node.as_deref())
-   — same as homelab_which handler (main.rs:354)
+   — same as homelab_which handler (`main.rs::homelab_which`)
 3. If matches.len() == 0 → return NotFound
 4. If matches.len() > 1 && p.node.is_none() → return Ambiguous { candidates: [...] }
 5. m = matches[0]
@@ -348,7 +348,7 @@ have `require_reason: yes` (TOOLS.md §Configuration). This IS specified.
 - Fields: `summary = reason`, `nodes = [target.node]`, `tags = ["docker", operation_str]`,
   `issues = []`, `body = None`, `date = today`.
 - This calls `changelog_stage` + `changelog_land` — the same path as the
-  `homelab_changelog_add` tool handler (main.rs:515-566).
+  `homelab_changelog_add` tool handler in `main.rs`.
 - A changelog failure does NOT fail the compose op (op already happened); log `warn!`
   and include `{ "logged": false, "error": "..." }` in the response.
 - The `data_guard` write lock must be acquired for `changelog_stage`, but NOT during the
@@ -686,7 +686,7 @@ Chunks are ordered by dependency. Parallelism where noted.
   `HOMELAB_MCP_WRITE_ABSOLUTE_CAP_SECS` env reads in `main()`
 - `HomelabServer` new fields: `otp`, `scheduler`
 - Fail-closed startup path + `error!` logging
-- Module-level doc update (remove v2 placeholder comment from main.rs:14-25)
+- Module-level doc update (remove the `# v2 placeholders` section of the module doc comment in `main.rs`)
 
 **Model:** Haiku (mostly mechanical wiring, pattern established)
 
@@ -759,8 +759,8 @@ A and B can start immediately. C starts after B is reviewed.
 | `up` and `down` require reason | TOOLS.md §Configuration (require_reason column) |
 | Reason → auto-changelog | TOOLS.md §homelab_compose (auto-changelog section) |
 | Changelog failure non-fatal | TOOLS.md §homelab_compose ("does not fail the op") |
-| Scheduler acquires deploy lock internally | hlctrl-compose/src/scheduler.rs:97-101 |
+| Scheduler acquires deploy lock internally | hlctrl-compose/src/scheduler.rs::Scheduler::run |
 | OTP disabled → WriteLocked (fail-closed) | DESIGN.md decision table §decisions item "Write credential" |
-| Session ID via `mcp-session-id` header | rmcp-1.7.0/src/transport/streamable_http_server/tower.rs:465-467 |
+| Session ID via `mcp-session-id` header | rmcp-1.7.0/src/transport/streamable_http_server/tower.rs (`StreamableHttpService` doc comment) |
 | `window_expires_at` in response | TOOLS.md §homelab_compose (Returns section) |
 | Unambiguous target required for writes | TOOLS.md §Conventions (target resolution) |

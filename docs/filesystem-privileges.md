@@ -162,7 +162,7 @@ nodes and on NixOS.
 - **btrfs** is the secondary backend: `filesystem show`, `usage`, `subvolume list/show` and
   read-only snapshots, all as root. `btrfs filesystem show` needs root to see anything.
 - **NFS.** The dataset-destroy sequence needs `/proc/fs/nfsd` (`nfsd.clients`,
-  `nfsd.unlock_filesystem`, `nfsd.expire_client`) and `exportfs` on `PATH` for `zfs share`.
+  `nfsd.unlock_filesystem`) and `exportfs` on `PATH` for `zfs share`.
   A node without `/proc/fs/nfsd/unlock_filesystem` reports `nfsd_unlock: false` in
   `meta.hello`, and the operations that need it answer `unavailable`.
 - **Holder scan.** `proc.mount_holders` reads `/proc/<pid>/ns/mnt`, `cwd`, `root`, `exe` and

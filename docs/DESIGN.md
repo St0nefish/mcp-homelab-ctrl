@@ -445,7 +445,8 @@ prompt (§6.2):
   `pre-*` snapshots only.
 - `homelab_dataset_destroy` — `zfs destroy -r` of a dataset, its snapshots and
   descendants, after a fresh preflight and the caller's named remediations
-  (held snapshots, NFSv4 clients, NFS shares).
+  (held snapshots). It withdraws NFS shares and releases NFSv4 client state on
+  the hierarchy itself.
 - `homelab_docker_image_prune` — images only.
 - `homelab_changelog_add` — a git write (direct push to the changelog branch)
   rather than an infra mutation. No approval flag: entries are append-only,

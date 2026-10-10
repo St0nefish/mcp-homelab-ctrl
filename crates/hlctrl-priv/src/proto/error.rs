@@ -14,6 +14,7 @@ use serde_json::{Map, Value};
 /// kinds are produced by the client only and never sent by the helper:
 /// [`ErrorKind::HelperUnavailable`] and [`ErrorKind::Protocol`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ErrorKind {
     /// -32700: malformed JSON, or a line over its limit.
@@ -249,13 +250,15 @@ impl HelperError {
 
 /// The wire shape of a JSON-RPC error object.
 #[derive(Serialize, Deserialize)]
-struct ErrorObject {
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub(super) struct ErrorObject {
     code: i32,
     message: String,
     data: ErrorData,
 }
 
 #[derive(Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 struct ErrorData {
     kind: ErrorKind,
     #[serde(flatten)]

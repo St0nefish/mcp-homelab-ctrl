@@ -60,6 +60,7 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace                        # unit tests
 cargo test --workspace --all-targets --no-run # compile-check integration suites, no VM
+UPDATE_PROTO_SCHEMA=1 cargo test -p hlctrl-priv proto_schema_snapshot  # regenerate crates/hlctrl-priv/proto-schema.json after a helper protocol change (bump PROTOCOL first if it is breaking)
 ```
 
 VM-backed integration tests are `#[ignore]`d and require a live QEMU VM (see

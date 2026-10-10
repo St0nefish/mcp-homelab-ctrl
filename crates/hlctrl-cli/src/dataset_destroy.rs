@@ -23,15 +23,12 @@ use hlctrl_core::line::strip_line_ending;
 use hlctrl_core::ssh::SshRunner;
 
 /// The remediations the operator asked for on the command line. Each applies
-/// to everything the preflight reported of that kind.
+/// to everything the preflight reported of that kind. NFS client state needs
+/// none: the destroy releases it itself.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Remediations {
     /// Release every user hold the preflight lists.
     pub release_holds: bool,
-    /// `zfs unshare` every NFS-shared dataset in the hierarchy first.
-    pub unshare_nfs: bool,
-    /// Expire every NFSv4 client the preflight lists as holding state.
-    pub expire_nfs: bool,
 }
 
 /// What `hlctrl dataset-destroy` was asked to do.
@@ -57,12 +54,6 @@ pub fn options_from_preflight(pre: &DestroyPreflight, r: Remediations) -> Destro
                     tag: h.tag.clone(),
                 })
                 .collect()
-        } else {
-            Vec::new()
-        },
-        unshare_nfs: r.unshare_nfs,
-        expire_nfs_clients: if r.expire_nfs {
-            pre.nfs.holders.iter().map(|h| h.client_id).collect()
         } else {
             Vec::new()
         },
@@ -136,26 +127,6 @@ pub fn render_preflight(pre: &DestroyPreflight, node: &str) -> String {
         for m in &pre.mounts {
             let _ = writeln!(s, "  {} on {}", m.source, m.mount_point);
         }
-    }
-    if pre.nfs.available {
-        let _ = writeln!(
-            s,
-            "\nNFSv4 clients holding state ({}):",
-            pre.nfs.holders.len()
-        );
-        for c in &pre.nfs.holders {
-            let _ = writeln!(
-                s,
-                "  client {} name={} address={}: {} state(s) here, {} elsewhere (expiring drops all)",
-                c.client_id,
-                c.name.as_deref().unwrap_or("?"),
-                c.address.as_deref().unwrap_or("?"),
-                c.held.len(),
-                c.other.len(),
-            );
-        }
-    } else {
-        let _ = writeln!(s, "\nNFSv4: nfsd not running on the node");
     }
     let _ = writeln!(
         s,
@@ -306,9 +277,8 @@ pub async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hlctrl_core::fs::destroy::{CompletedStep, DryRun, NfsReport, SnapshotHold};
+    use hlctrl_core::fs::destroy::{CompletedStep, DryRun, SnapshotHold};
     use hlctrl_core::fs::holders::HolderScan;
-    use hlctrl_core::fs::nfsd::{NfsClientHold, NfsClientId};
 
     fn ds(s: &str) -> DatasetName {
         DatasetName::parse(s).unwrap()
@@ -333,17 +303,6 @@ mod tests {
             ],
             dry_run: DryRun::default(),
             mounts: vec![],
-            nfs: NfsReport {
-                available: true,
-                holders: vec![NfsClientHold {
-                    client_id: NfsClientId::from(5),
-                    clientid: None,
-                    name: None,
-                    address: None,
-                    held: vec![],
-                    other: vec![],
-                }],
-            },
             holders: HolderScan::default(),
             blockers: vec![],
         }
@@ -353,8 +312,6 @@ mod tests {
     fn no_flags_requests_no_remediation() {
         let o = options_from_preflight(&preflight(), Remediations::default());
         assert!(o.release_holds.is_empty());
-        assert!(!o.unshare_nfs);
-        assert!(o.expire_nfs_clients.is_empty());
     }
 
     #[test]
@@ -363,14 +320,10 @@ mod tests {
             &preflight(),
             Remediations {
                 release_holds: true,
-                unshare_nfs: true,
-                expire_nfs: true,
             },
         );
         assert_eq!(o.release_holds.len(), 2);
         assert_eq!(o.release_holds[1].tag, "a b", "a tag keeps its whitespace");
-        assert!(o.unshare_nfs);
-        assert_eq!(o.expire_nfs_clients, vec![NfsClientId::from(5)]);
     }
 
     #[test]
@@ -392,11 +345,11 @@ mod tests {
     }
 
     #[test]
-    fn render_lists_holds_nfs_and_blockers() {
+    fn render_lists_holds_and_blockers() {
         let text = render_preflight(&preflight(), "charlie");
         assert!(text.starts_with("Destroy preflight for tank/app on charlie\n"));
         assert!(text.contains("tank/app@s1"));
-        assert!(text.contains("client 5"));
+        assert!(!text.contains("NFS"), "{text}");
         assert!(text.contains("Blockers: none"));
     }
 
@@ -443,7 +396,6 @@ mod tests {
             &pre,
             Remediations {
                 release_holds: true,
-                ..Remediations::default()
             },
         );
         assert_eq!(
@@ -471,7 +423,6 @@ mod tests {
             &pre,
             Remediations {
                 release_holds: true,
-                ..Remediations::default()
             },
         );
         let v = preflight_json(&pre, "charlie", &pre.unresolved(&opts));

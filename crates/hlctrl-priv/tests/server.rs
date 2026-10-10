@@ -322,7 +322,7 @@ fn root_peer_is_accepted_root_only() {
 fn hello_reports_everything() {
     let out = exchange(server(), &req(1, "meta.hello", json!({})));
     let r = &out[0]["result"];
-    assert_eq!(r["protocol"], json!({"min": 1, "max": 1}));
+    assert_eq!(r["protocol"], json!({"min": 2, "max": 2}));
     assert_eq!(r["helper_version"], BUILD_VERSION);
     assert_eq!(r["platform"], "debian");
     assert_eq!(r["features"]["zfs"], true);
