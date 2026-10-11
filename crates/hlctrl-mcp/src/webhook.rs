@@ -3,10 +3,10 @@
 //! Gitea POSTs `HMAC-SHA256(secret, raw_body)` in the `X-Gitea-Signature`
 //! header (lowercase hex, no prefix).  On a valid push to the configured
 //! branch the handler takes the write side of the data-guard `RwLock` and
-//! runs `git pull --ff-only` on `data_root`, keeping the MCP server's local
+//! runs `git pull --ff-only` on `state_root`, keeping the MCP server's local
 //! clone fresh.
 //!
-//! When `HL_DATA_WEBHOOK_SECRET` is **unset** at startup the route is still
+//! When `HL_STATE_WEBHOOK_SECRET` is **unset** at startup the route is still
 //! mounted but every request gets `503 Service Unavailable` — this prevents
 //! a silently unauthenticated endpoint when the operator forgets the secret.
 //!
@@ -132,12 +132,12 @@ const PULL_TIMEOUT: Duration = Duration::from_secs(30);
 pub struct WebhookState {
     /// Raw HMAC secret bytes.  `None` means the webhook is disabled.
     pub secret: Option<Vec<u8>>,
-    /// Absolute path to the data-repo clone (`Config::data_root`).
-    pub data_root: PathBuf,
+    /// Absolute path to the state-repo clone (`Config::state_root`).
+    pub state_root: PathBuf,
     /// Branch we act on, e.g. `"master"`.
     pub target_branch: String,
     /// Shared RwLock — write-guard taken during `git pull`.
-    pub data_guard: Arc<tokio::sync::RwLock<()>>,
+    pub state_guard: Arc<tokio::sync::RwLock<()>>,
     /// Replay-protection set: maps delivery UUID → arrival Instant.
     /// Protected by a `std::sync::Mutex` (microsecond hold only; never across
     /// an `.await` point).
@@ -148,15 +148,15 @@ impl WebhookState {
     /// Create a new `WebhookState`, constructing the shared seen-deliveries set.
     pub fn new(
         secret: Option<Vec<u8>>,
-        data_root: PathBuf,
+        state_root: PathBuf,
         target_branch: String,
-        data_guard: Arc<tokio::sync::RwLock<()>>,
+        state_guard: Arc<tokio::sync::RwLock<()>>,
     ) -> Self {
         Self {
             secret,
-            data_root,
+            state_root,
             target_branch,
-            data_guard,
+            state_guard,
             seen_deliveries: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -169,7 +169,7 @@ impl WebhookState {
 /// Outcome of [`verify_and_decide`].
 #[derive(Debug, PartialEq, Eq)]
 pub enum WebhookDecision {
-    /// Run `git pull` on the data repo.
+    /// Run `git pull` on the state repo.
     Pull,
     /// Valid request but nothing to do; carries a human-readable reason.
     Ignore(&'static str),
@@ -182,7 +182,7 @@ pub enum WebhookDecision {
 /// Pure function: verify the HMAC over `body`, inspect event + ref headers,
 /// and decide what to do — with no I/O.
 ///
-/// * `secret` — raw bytes of `HL_DATA_WEBHOOK_SECRET`
+/// * `secret` — raw bytes of `HL_STATE_WEBHOOK_SECRET`
 /// * `signature_header` — value of `X-Gitea-Signature` (lowercase hex)
 /// * `event_header` — value of `X-Gitea-Event` (e.g. `"push"`, `"ping"`)
 /// * `delivery_header` — value of `X-Gitea-Delivery` UUID (for replay protection)
@@ -273,7 +273,7 @@ pub fn verify_and_decide(
 /// Axum handler for `POST /webhook/gitea`.
 ///
 /// Extracts raw body bytes, delegates to [`verify_and_decide`], then
-/// optionally pulls the data repo behind the write side of `data_guard`.
+/// optionally pulls the state repo behind the write side of `state_guard`.
 pub async fn handle(
     State(state): State<WebhookState>,
     headers: HeaderMap,
@@ -283,10 +283,10 @@ pub async fn handle(
     let secret = match &state.secret {
         Some(s) => s.clone(),
         None => {
-            warn!("gitea webhook received but HL_DATA_WEBHOOK_SECRET is not set — returning 503");
+            warn!("gitea webhook received but HL_STATE_WEBHOOK_SECRET is not set — returning 503");
             return (
                 StatusCode::SERVICE_UNAVAILABLE,
-                "webhook disabled: HL_DATA_WEBHOOK_SECRET not configured",
+                "webhook disabled: HL_STATE_WEBHOOK_SECRET not configured",
             )
                 .into_response();
         }
@@ -345,8 +345,8 @@ pub async fn handle(
         WebhookDecision::Pull => {
             info!("gitea webhook: valid push — acquiring write guard and pulling");
             // Take write guard for the duration of the pull.
-            let _guard = state.data_guard.write().await;
-            let repo = GitRepo::new(&state.data_root);
+            let _guard = state.state_guard.write().await;
+            let repo = GitRepo::new(&state.state_root);
 
             // Wrap the pull in a timeout so a stalled git process does not
             // hold the write lock indefinitely (which would block all MCP reads).
@@ -378,7 +378,7 @@ pub async fn handle(
                             );
                             // 409 Conflict: retrying will not help.  The operator
                             // must run `git reset --hard origin/<branch>` on the
-                            // data-repo clone to repair the divergence.
+                            // state-repo clone to repair the divergence.
                             (
                                 StatusCode::CONFLICT,
                                 "git pull failed: diverged history — manual git reset required, not retrying",

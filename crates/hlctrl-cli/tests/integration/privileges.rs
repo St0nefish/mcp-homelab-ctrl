@@ -23,9 +23,9 @@ fn hl_bin() -> String {
     std::env::var("HLCTRL_BIN").unwrap_or_else(|_| env!("CARGO_BIN_EXE_hlctrl").to_string())
 }
 
-/// A data root whose `inventory/nodes.yaml` names the VM as `NODE`, at
+/// A state root whose `inventory/nodes.yaml` names the VM as `NODE`, at
 /// `host`.
-fn data_root(tag: &str, host: &str) -> PathBuf {
+fn state_root(tag: &str, host: &str) -> PathBuf {
     let root = std::env::temp_dir().join(format!("hlctrl-cli-privileges-{tag}"));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(root.join("inventory")).expect("inventory dir");
@@ -40,7 +40,7 @@ fn data_root(tag: &str, host: &str) -> PathBuf {
 fn privileges_check(root: &PathBuf) -> std::process::Output {
     let vm = vm::vm_node();
     Command::new(hl_bin())
-        .env("HL_DATA_REPO", root)
+        .env("HL_STATE_REPO", root)
         .env("HL_SSH_USER", helper::helper_user())
         .env("SSH_IDENTITY_FILE", &vm.ssh_key_path)
         .env("SSH_PORT", vm.port.to_string())
@@ -56,7 +56,7 @@ fn privileges_check(root: &PathBuf) -> std::process::Output {
 #[serial]
 fn test_privileges_check_reports_the_guest_helper() {
     let vm = vm::vm_node();
-    let root = data_root("ok", &vm.host);
+    let root = state_root("ok", &vm.host);
     let out = privileges_check(&root);
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
@@ -84,7 +84,7 @@ fn test_privileges_check_reports_the_guest_helper() {
 #[ignore]
 #[serial]
 fn test_privileges_check_fails_for_an_unreachable_node() {
-    let root = data_root("unreachable", "no-such-host.invalid");
+    let root = state_root("unreachable", "no-such-host.invalid");
     let out = privileges_check(&root);
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(!out.status.success(), "must fail: {stdout}");

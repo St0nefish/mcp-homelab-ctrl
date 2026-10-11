@@ -4,8 +4,9 @@
 #   HOMELAB_MCP_TOKEN           Static bearer token (transitional; accepted alongside OAuth). With
 #                               neither this nor OAuth configured: loopback-only, no auth
 #   MCP_BIND                    Override bind address (default: 0.0.0.0:8080 if token set, else 127.0.0.1:8080)
-#   HL_DATA_REPO                Filesystem PATH to an existing homelab-admin working tree
-#                               (default: $HOME/homelab-admin).  NOT a URL: nothing in
+#   HL_STATE_REPO               Filesystem PATH to an existing homelab-state working tree
+#                               (changelog entries + inventory; default: $HOME/homelab-state).
+#                               NOT a URL: nothing in
 #                               hlctrl clones it.  The clone must be created and mounted
 #                               by the operator before first start; the Gitea webhook
 #                               only runs `git pull --ff-only` on an existing checkout.
@@ -17,8 +18,8 @@
 #                               references for homelab_secret_set (unset → that tool
 #                               reports secret_backend_unavailable; every other tool works)
 #   HOMELAB_MCP_OP_TIMEOUT_SECS Bound on one `op read` (default: 15)
-#   HL_DATA_WEBHOOK_SECRET      HMAC-SHA256 secret for Gitea push webhook (unset → webhook returns 503)
-#   HL_DATA_WEBHOOK_BRANCH      Branch that triggers git pull (default: master)
+#   HL_STATE_WEBHOOK_SECRET     HMAC-SHA256 secret for Gitea push webhook (unset → webhook returns 503)
+#   HL_STATE_WEBHOOK_BRANCH     Branch that triggers git pull (default: master)
 #   HOMELAB_MCP_OAUTH_ISSUER            OAuth issuer, byte-exact as in the provider's discovery document
 #   HOMELAB_MCP_OAUTH_JWKS_URI          OAuth JWKS URI (optional; discovered from the issuer)
 #   HOMELAB_MCP_OAUTH_AUDIENCE          OAuth token audience = the provider's `aud` value (see below)
@@ -30,7 +31,7 @@
 #                               build-arg below), reported as `sha` by the unauthenticated
 #                               GET /healthz route (the "unknown" default reports as null)
 #
-# File-based configuration: each of HOMELAB_MCP_TOKEN, HL_DATA_WEBHOOK_SECRET,
+# File-based configuration: each of HOMELAB_MCP_TOKEN, HL_STATE_WEBHOOK_SECRET,
 # HOMELAB_MCP_OP_SERVICE_ACCOUNT_TOKEN and every HOMELAB_MCP_OAUTH_* variable
 # also accepts a `_FILE` variant naming a file to read the value from. Docker
 # Compose `secrets:` mount files under /run/secrets/
@@ -173,8 +174,8 @@ RUN rm -f /var/run && mkdir -p /var/run && chmod 755 /var/run
 
 # Runtime package set — intentionally lean:
 #   openssh-client  — hlctrl-mcp SSHes to nodes to run docker compose ops
-#   git             — local homelab-admin clone + webhook-triggered `git pull`
-#   git-crypt       — homelab-admin may be git-crypt'd (data repo)
+#   git             — local homelab-state clone + webhook-triggered `git pull`
+#   git-crypt       — homelab-state may be git-crypt'd (state repo)
 #   ca-certificates — TLS verification for Gitea API calls and webhook HTTPS
 #   curl            — healthcheck probes and debug
 #   1password-cli   — resolves op:// references for homelab_secret_set, authenticated
@@ -242,7 +243,7 @@ ENV HLCTRL_MCP_GIT_SHA=${HLCTRL_MCP_GIT_SHA}
 EXPOSE 8080
 
 # Liveness probe against the unauthenticated /healthz route. Always 200 while the
-# process serves HTTP; degraded config (missing data repo, no secret backend) is
+# process serves HTTP; degraded config (missing state repo, no secret backend) is
 # reported in the body, not the status. Hardcodes 127.0.0.1:8080 — a deployment
 # that overrides MCP_BIND to a different port or a non-loopback address must
 # override this HEALTHCHECK in compose to match, or every probe reports unhealthy.

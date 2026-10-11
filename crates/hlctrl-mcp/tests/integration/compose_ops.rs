@@ -10,7 +10,7 @@
 //! # Test flow
 //! 1. **Setup**: seed `mcp-testapp` into the helper's `itest` projects root on
 //!    the VM over SSH and `docker compose up -d` it.
-//! 2. **Act**: start `hlctrl-mcp` against a temp `HL_DATA_REPO`; call
+//! 2. **Act**: start `hlctrl-mcp` against a temp `HL_STATE_REPO`; call
 //!    `homelab_compose` with `operation: restart`.
 //! 3. **Assert**: tool response has `ok: true`; SSH confirms the container
 //!    restarted (new `StartedAt` timestamp).

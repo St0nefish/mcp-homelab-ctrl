@@ -789,7 +789,7 @@ mod tests {
         confirm: &dyn Fn(&str) -> Result<()>,
     ) -> Result<Value> {
         let inv = inventory();
-        let cfg = Config::with_data_root("/nonexistent");
+        let cfg = Config::with_state_root("/nonexistent");
         let env = Env {
             inv: &inv,
             cfg: &cfg,
@@ -1199,7 +1199,7 @@ mod tests {
         args: &[&str],
         confirm: &dyn Fn(&str) -> Result<()>,
     ) -> Result<Value> {
-        let cfg = Config::with_data_root("/nonexistent");
+        let cfg = Config::with_state_root("/nonexistent");
         let env = Env {
             inv,
             cfg: &cfg,

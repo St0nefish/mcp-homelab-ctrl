@@ -1,7 +1,7 @@
 //! Changelog module — file-per-entry change log for homelab-ctrl.
 //!
-//! Entries live in `<data_root>/changes/` as Markdown files with YAML
-//! frontmatter, exactly matching the format produced by `hl-changelog.sh`.
+//! Entries live in `<state_root>/changes/` as Markdown files with YAML
+//! frontmatter, in the format defined by `frontmatter`.
 //!
 //! Landing is an **out-of-tree direct push** to the base branch (default:
 //! `master`).  [`changelog_add`] composes the commit from git objects and a
@@ -10,7 +10,7 @@
 //! fetched `origin/<base>`.
 //!
 //! **The local checkout is never touched**: not HEAD, not `.git/index`, not a
-//! working-tree file.  `data_root` is routinely the operator's own clone with
+//! working-tree file.  `state_root` is routinely the operator's own clone with
 //! work in progress in it, so this path treats it as read-only and keeps its
 //! scratch space — the rendered entry and the index it is staged through —
 //! in a temp directory outside the repository.
@@ -127,9 +127,9 @@ pub struct ChangelogAddParams {
 /// # Locking
 ///
 /// This function does not mutate the working tree, the index, or HEAD, so it
-/// needs no exclusive guard to protect a concurrent *reader* of `data_root`.
+/// needs no exclusive guard to protect a concurrent *reader* of `state_root`.
 /// It does run `git fetch`, which takes the repository's ref locks, so callers
-/// that also run `git pull` on the same clone (the MCP's data webhook) should
+/// that also run `git pull` on the same clone (the MCP's state webhook) should
 /// keep serialising the two against each other.
 pub async fn changelog_add(
     cfg: &Config,
@@ -727,7 +727,7 @@ nodes:
     fn list_empty_dir_returns_empty() {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(tmp.path().join("changes")).unwrap();
-        let cfg = Config::with_data_root(tmp.path());
+        let cfg = Config::with_state_root(tmp.path());
         let result = changelog_list(&cfg, &ChangelogFilter::default()).unwrap();
         assert_eq!(result.count, 0);
         assert!(result.entries.is_empty());
@@ -754,7 +754,7 @@ nodes:
             &entry("2026-03-15", "Mid entry", vec![], vec![]),
         );
 
-        let cfg = Config::with_data_root(tmp.path());
+        let cfg = Config::with_state_root(tmp.path());
         let result = changelog_list(&cfg, &ChangelogFilter::default()).unwrap();
 
         assert_eq!(result.count, 3);
@@ -779,7 +779,7 @@ nodes:
             &entry("2026-06-02", "Bravo entry", vec!["bravo"], vec![]),
         );
 
-        let cfg = Config::with_data_root(tmp.path());
+        let cfg = Config::with_state_root(tmp.path());
         let filter = ChangelogFilter {
             node: Some("charlie".to_string()),
             ..Default::default()
@@ -805,7 +805,7 @@ nodes:
             &entry("2026-06-02", "Auth entry", vec![], vec!["auth"]),
         );
 
-        let cfg = Config::with_data_root(tmp.path());
+        let cfg = Config::with_state_root(tmp.path());
         let filter = ChangelogFilter {
             tag: Some("media".to_string()),
             ..Default::default()
@@ -828,7 +828,7 @@ nodes:
         write_entry(&changes, "2026-06-01-100000-a.md", &e1);
         write_entry(&changes, "2026-06-02-100000-b.md", &e2);
 
-        let cfg = Config::with_data_root(tmp.path());
+        let cfg = Config::with_state_root(tmp.path());
         let filter = ChangelogFilter {
             issue: Some(42),
             ..Default::default()
@@ -854,7 +854,7 @@ nodes:
             &entry("2026-06-06", "New", vec![], vec![]),
         );
 
-        let cfg = Config::with_data_root(tmp.path());
+        let cfg = Config::with_state_root(tmp.path());
         let filter = ChangelogFilter {
             since: Some("2026-06-01".to_string()),
             ..Default::default()
@@ -880,7 +880,7 @@ nodes:
             &entry("2026-06-02", "Update Plex", vec![], vec![]),
         );
 
-        let cfg = Config::with_data_root(tmp.path());
+        let cfg = Config::with_state_root(tmp.path());
         let filter = ChangelogFilter {
             match_text: Some("jellyfin".to_string()),
             ..Default::default()
@@ -906,7 +906,7 @@ nodes:
             write_entry(&changes, &filename, &e);
         }
 
-        let cfg = Config::with_data_root(tmp.path());
+        let cfg = Config::with_state_root(tmp.path());
         let filter = ChangelogFilter {
             limit: Some(2),
             ..Default::default()
@@ -924,7 +924,7 @@ nodes:
         let e = entry("2026-06-06", "Direct lookup", vec![], vec![]);
         write_entry(&changes, "2026-06-06-120000-direct-lookup.md", &e);
 
-        let cfg = Config::with_data_root(tmp.path());
+        let cfg = Config::with_state_root(tmp.path());
         let content = changelog_show(&cfg, "2026-06-06-120000-direct-lookup").unwrap();
         assert!(content.contains("Direct lookup"));
     }
@@ -936,7 +936,7 @@ nodes:
         let e = entry("2026-06-06", "With suffix", vec![], vec![]);
         write_entry(&changes, "2026-06-06-120000-with-suffix.md", &e);
 
-        let cfg = Config::with_data_root(tmp.path());
+        let cfg = Config::with_state_root(tmp.path());
         let content = changelog_show(&cfg, "2026-06-06-120000-with-suffix.md").unwrap();
         assert!(content.contains("With suffix"));
     }
@@ -948,7 +948,7 @@ nodes:
         let e = entry("2026-06-06", "Substring found", vec![], vec![]);
         write_entry(&changes, "2026-06-06-120000-substring-found.md", &e);
 
-        let cfg = Config::with_data_root(tmp.path());
+        let cfg = Config::with_state_root(tmp.path());
         let content = changelog_show(&cfg, "substring").unwrap();
         assert!(content.contains("Substring found"));
     }
@@ -957,7 +957,7 @@ nodes:
     fn show_not_found_returns_error() {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(tmp.path().join("changes")).unwrap();
-        let cfg = Config::with_data_root(tmp.path());
+        let cfg = Config::with_state_root(tmp.path());
         let err = changelog_show(&cfg, "nonexistent").expect_err("should fail");
         assert!(
             matches!(err, HlError::NotFound { .. }),
@@ -975,7 +975,7 @@ nodes:
         std::fs::write(secrets_dir.join("token.md"), "supersecret").unwrap();
         std::fs::create_dir_all(tmp.path().join("changes")).unwrap();
 
-        let cfg = Config::with_data_root(tmp.path());
+        let cfg = Config::with_state_root(tmp.path());
         let err =
             changelog_show(&cfg, "../secrets/token").expect_err("traversal query must return Err");
         assert!(
@@ -993,7 +993,7 @@ nodes:
         let tmp = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(tmp.path().join("changes")).unwrap();
 
-        let cfg = Config::with_data_root(tmp.path());
+        let cfg = Config::with_state_root(tmp.path());
         let err = changelog_show(&cfg, "..").expect_err("bare '..' query must return Err");
         assert!(
             matches!(err, HlError::InvalidInput { .. }),
@@ -1006,7 +1006,7 @@ nodes:
         let tmp = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(tmp.path().join("changes")).unwrap();
 
-        let cfg = Config::with_data_root(tmp.path());
+        let cfg = Config::with_state_root(tmp.path());
         let err = changelog_show(&cfg, "..\\secrets\\token")
             .expect_err("backslash traversal must return Err");
         assert!(
@@ -1020,7 +1020,7 @@ nodes:
         let tmp = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(tmp.path().join("changes")).unwrap();
 
-        let cfg = Config::with_data_root(tmp.path());
+        let cfg = Config::with_state_root(tmp.path());
         let err = changelog_show(&cfg, "subdir/entry").expect_err("query with '/' must return Err");
         assert!(
             matches!(err, HlError::InvalidInput { .. }),
@@ -1036,7 +1036,7 @@ nodes:
         std::fs::write(secrets_dir.join("token.md"), "supersecret").unwrap();
         std::fs::create_dir_all(tmp.path().join("changes")).unwrap();
 
-        let cfg = Config::with_data_root(tmp.path());
+        let cfg = Config::with_state_root(tmp.path());
         match changelog_show(&cfg, "../secrets/token") {
             Err(_) => {} // expected
             Ok(content) => panic!("must not succeed; got content: {content}"),
@@ -1058,7 +1058,7 @@ nodes:
             &entry("2026-06-02", "Update Jellyfin", vec![], vec![]),
         );
 
-        let cfg = Config::with_data_root(tmp.path());
+        let cfg = Config::with_state_root(tmp.path());
         let err = changelog_show(&cfg, "jellyfin").expect_err("should fail");
         assert!(
             matches!(err, HlError::Ambiguous { .. }),
@@ -1085,7 +1085,7 @@ nodes:
             &entry("2026-06-02", "Another entry", vec![], vec![]),
         );
 
-        let cfg = Config::with_data_root(tmp.path());
+        let cfg = Config::with_state_root(tmp.path());
         let report = changelog_validate(&cfg, &inv).unwrap();
         assert_eq!(report.checked, 2);
         assert!(
@@ -1105,7 +1105,7 @@ nodes:
         let bad_content = "---\ndate: \"2026-06-06\"\nsummary: \"Bad\"\nnodes: [\"bogus\"]\n---\n";
         std::fs::write(changes.join("2026-06-06-120000-bad.md"), bad_content).unwrap();
 
-        let cfg = Config::with_data_root(tmp.path());
+        let cfg = Config::with_state_root(tmp.path());
         let report = changelog_validate(&cfg, &inv).unwrap(); // note: Ok, not Err
         assert_eq!(report.checked, 1);
         assert_eq!(report.errors.len(), 1);
@@ -1117,7 +1117,7 @@ nodes:
         let tmp = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(tmp.path().join("changes")).unwrap();
         let inv = make_inv();
-        let cfg = Config::with_data_root(tmp.path());
+        let cfg = Config::with_state_root(tmp.path());
         let report = changelog_validate(&cfg, &inv).unwrap();
         assert_eq!(report.checked, 0);
         assert!(report.errors.is_empty());
@@ -1135,7 +1135,7 @@ nodes:
         let tmp = tempfile::tempdir().unwrap();
         let (bare, work) = setup_git_repo(&tmp);
 
-        let cfg = Config::with_data_root(&work);
+        let cfg = Config::with_state_root(&work);
         let inv = make_inv();
         let git = GitRepo::new(&work);
         let before = local_state(&work);
@@ -1191,7 +1191,7 @@ nodes:
     }
 
     /// The regression test for the data-loss bug: uncommitted work in the
-    /// checkout that `data_root` points at must survive `changelog_add`
+    /// checkout that `state_root` points at must survive `changelog_add`
     /// untouched.
     ///
     /// The landing path used to run `git reset --hard origin/<base>` against
@@ -1218,7 +1218,7 @@ nodes:
         let before = local_state(&work);
 
         let result = changelog_add(
-            &Config::with_data_root(&work),
+            &Config::with_state_root(&work),
             &make_inv(),
             &GitRepo::new(&work),
             ChangelogAddParams {
@@ -1286,7 +1286,7 @@ nodes:
         );
 
         let result = changelog_add(
-            &Config::with_data_root(&work),
+            &Config::with_state_root(&work),
             &make_inv(),
             &GitRepo::new(&work),
             ChangelogAddParams {
@@ -1342,7 +1342,7 @@ nodes:
         }
 
         changelog_add(
-            &Config::with_data_root(&work),
+            &Config::with_state_root(&work),
             &make_inv(),
             &GitRepo::new(&work),
             ChangelogAddParams {
@@ -1373,7 +1373,7 @@ nodes:
         let tmp = tempfile::tempdir().unwrap();
         let (_, work) = setup_git_repo(&tmp);
 
-        let cfg = Config::with_data_root(&work);
+        let cfg = Config::with_state_root(&work);
         let inv = make_inv();
         let git = GitRepo::new(&work);
 
@@ -1427,7 +1427,7 @@ nodes:
         let tmp = tempfile::tempdir().unwrap();
         let (bare, work) = setup_git_repo(&tmp);
 
-        let cfg = Config::with_data_root(&work);
+        let cfg = Config::with_state_root(&work);
         let inv = make_inv();
         let git = GitRepo::new(&work);
 
@@ -1490,7 +1490,7 @@ nodes:
         let (_, work) = setup_git_repo(&tmp);
 
         let result = changelog_add(
-            &Config::with_data_root(&work),
+            &Config::with_state_root(&work),
             &make_inv(),
             &GitRepo::new(&work),
             ChangelogAddParams {
@@ -1533,7 +1533,7 @@ nodes:
         let before = local_state(&work);
 
         let result = changelog_add(
-            &Config::with_data_root(&work),
+            &Config::with_state_root(&work),
             &make_inv(),
             &GitRepo::new(&work),
             ChangelogAddParams {
@@ -1634,7 +1634,7 @@ nodes:
         let before = local_state(&work);
 
         let result = changelog_add(
-            &Config::with_data_root(&work),
+            &Config::with_state_root(&work),
             &make_inv(),
             &GitRepo::new(&work),
             ChangelogAddParams {
@@ -1730,7 +1730,7 @@ nodes:
         let before = local_state(&work);
 
         // ── Call changelog_add — expect server-side rejection ─────────────────
-        let cfg = Config::with_data_root(&work);
+        let cfg = Config::with_state_root(&work);
         let inv = make_inv();
         let git = GitRepo::new(&work);
 
@@ -1842,7 +1842,7 @@ nodes:
         git_sync(&concurrent, &["push", "origin", "master"]);
 
         // Now our changelog_add: same summary, so same slug.
-        let cfg = Config::with_data_root(&work);
+        let cfg = Config::with_state_root(&work);
         let inv = make_inv();
         let git = GitRepo::new(&work);
 
@@ -1912,7 +1912,7 @@ nodes:
         let before = local_state(&work);
 
         let result = changelog_add(
-            &Config::with_data_root(&work),
+            &Config::with_state_root(&work),
             &make_inv(),
             &GitRepo::new(&work),
             ChangelogAddParams {
@@ -1993,7 +1993,7 @@ nodes:
         let before = local_state(&work);
 
         let result = changelog_add(
-            &Config::with_data_root(&work),
+            &Config::with_state_root(&work),
             &make_inv(),
             &GitRepo::new(&work),
             ChangelogAddParams {

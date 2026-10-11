@@ -2,8 +2,8 @@
 //!
 //! # Why this exists
 //!
-//! Changelog entries are linted by `rumdl` in the data repo (see
-//! `homelab-admin/.rumdl.toml` and `.tools/mdlint.sh`). Historically that check
+//! Changelog entries are linted by `rumdl` in the state repo (see
+//! `homelab-state/.rumdl.toml` and its lint wrapper). Historically that check
 //! ran only in a pre-commit hook, which meant an entry written through hlctrl
 //! could land unformatted whenever the hook was not wired up. Rather than
 //! reject such a write, [`fix`] normalises it in place so a malformed *body*
@@ -29,7 +29,7 @@
 //!
 //! # Policy
 //!
-//! The rule set mirrors `homelab-admin/.rumdl.toml` exactly: standard flavor,
+//! The rule set mirrors `homelab-state/.rumdl.toml` exactly: standard flavor,
 //! `MD013` (line length) disabled, everything else at rumdl's defaults. It is
 //! encoded here in Rust rather than read from a file, because that config lives
 //! in a *different repository* and hlctrl must not depend on its presence.
@@ -41,7 +41,7 @@ use rumdl_lib::rules::{all_rules, filter_rules};
 
 use crate::error::{HlError, Result};
 
-/// Rules disabled for changelog entries, mirroring `homelab-admin/.rumdl.toml`.
+/// Rules disabled for changelog entries, mirroring `homelab-state/.rumdl.toml`.
 ///
 /// `MD013` (line length) is "too noisy for changelog entries and detail files
 /// with URLs" per that config's own comment.

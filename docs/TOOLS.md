@@ -1175,7 +1175,7 @@ is supplied (see their sections above).
      every `node` known to inventory) is a **hard gate** — an invalid entry is
      rejected, never repaired. Values cannot be guessed safely.
   2. **Markdown body formatting** is **auto-fixed**, not rejected, using the
-     same `rumdl` rule set the data repo lints with (standard flavor, `MD013`
+     same `rumdl` rule set the state repo lints with (standard flavor, `MD013`
      disabled). Fixing is idempotent and provably leaves frontmatter untouched;
      if a fix ever altered frontmatter, the write is refused rather than
      landed.
@@ -1860,7 +1860,7 @@ naming a file to read the value from; setting both forms of one variable is a
 startup error. Values are trimmed. The file must be a regular file of at most
 64 KiB (a directory, FIFO, device or larger file is a startup error); the same
 rule applies to the `_FILE` form of `HOMELAB_MCP_TOKEN`,
-`HOMELAB_MCP_OP_SERVICE_ACCOUNT_TOKEN` and `HL_DATA_WEBHOOK_SECRET`.
+`HOMELAB_MCP_OP_SERVICE_ACCOUNT_TOKEN` and `HL_STATE_WEBHOOK_SECRET`.
 
 | variable | required | meaning |
 | --- | --- | --- |
@@ -1929,7 +1929,7 @@ the status code. Any other method gets axum's 405. Body:
 {"status": "ok"|"degraded",
  "version": "X.Y.Z",           // env!("CARGO_PKG_VERSION")
  "sha": "abc1234"|null,        // HLCTRL_MCP_GIT_SHA
- "checks": {"data_repo": "ok"|"missing"|"not_a_git_repo"|"unreadable",
+ "checks": {"state_repo": "ok"|"missing"|"not_a_git_repo"|"unreadable",
             "secret_backend": "configured"|"absent"}}
 ```
 
@@ -1939,7 +1939,7 @@ the status code. Any other method gets axum's 405. Body:
   CI builds a PR merged onto master before that merge commit exists, so a tree,
   not a commit, names the build). Unset, empty, and the Dockerfile's `unknown`
   default all serialize as `null`.
-- **`checks.data_repo`** is evaluated per request against `HL_DATA_REPO` — a
+- **`checks.state_repo`** is evaluated per request against `HL_STATE_REPO` — a
   filesystem stat only, no subprocess — as `missing` (not a directory),
   `not_a_git_repo` (no `.git`), `unreadable` (a stat failed for any reason
   other than absence, e.g. permission denied or a stale mount), or `ok`. The
@@ -1948,7 +1948,7 @@ the status code. Any other method gets axum's 405. Body:
   `HOMELAB_MCP_OP_SERVICE_ACCOUNT_TOKEN` (or `_FILE`) is set. `absent` is
   informational only — running without a secret backend is a legitimate
   configuration and does not affect `status`.
-- **`status`** is `degraded` iff `data_repo != ok`.
+- **`status`** is `degraded` iff `state_repo != ok`.
 - The image's Docker `HEALTHCHECK` probes this route at
   `http://127.0.0.1:8080/healthz`; a deployment that changes `MCP_BIND`'s port
   or address must override the healthcheck in its compose file.

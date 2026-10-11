@@ -1,15 +1,15 @@
 //! Integration tests for the `hlctrl` binary.
 //!
 //! These tests require a live homelab environment (real SSH connectivity) and the
-//! `homelab-admin` data repository. They are all marked `#[ignore]` and must be
+//! `homelab-state` state repository. They are all marked `#[ignore]` and must be
 //! run explicitly:
 //!
 //! ```text
-//! HL_DATA_REPO=/path/to/homelab-admin cargo test -p hlctrl-cli --test integration -- --ignored
+//! HL_STATE_REPO=/path/to/homelab-state cargo test -p hlctrl-cli --test integration -- --ignored
 //! ```
 //!
 //! Environment variables used:
-//! - `HL_DATA_REPO` — path to the `homelab-admin` working tree (required; tests are skipped if absent)
+//! - `HL_STATE_REPO` — path to the `homelab-state` working tree (required; tests are skipped if absent)
 //! - `HL_TEST_SERVICE` — service name for `which`/`status` probes (default: `traefik`)
 //! - `HL_SSH_USER` — SSH login user (default: `hlctrl`)
 
@@ -20,9 +20,9 @@ fn hl_bin() -> &'static str {
     env!("CARGO_BIN_EXE_hlctrl")
 }
 
-/// Return the value of `HL_DATA_REPO`, or `None` if unset.
-fn data_repo() -> Option<String> {
-    std::env::var("HL_DATA_REPO").ok()
+/// Return the value of `HL_STATE_REPO`, or `None` if unset.
+fn state_repo() -> Option<String> {
+    std::env::var("HL_STATE_REPO").ok()
 }
 
 /// Return the test service name (default `traefik`).
@@ -30,10 +30,10 @@ fn test_service() -> String {
     std::env::var("HL_TEST_SERVICE").unwrap_or_else(|_| "traefik".to_string())
 }
 
-/// Build a `Command` for `hlctrl` with `HL_DATA_REPO` set.
-fn hl_cmd(data_repo: &str) -> Command {
+/// Build a `Command` for `hlctrl` with `HL_STATE_REPO` set.
+fn hl_cmd(state_repo: &str) -> Command {
     let mut cmd = Command::new(hl_bin());
-    cmd.env("HL_DATA_REPO", data_repo);
+    cmd.env("HL_STATE_REPO", state_repo);
     cmd
 }
 
@@ -43,14 +43,14 @@ fn hl_cmd(data_repo: &str) -> Command {
 
 /// Run `hlctrl --output json nodes`, verify exit 0 and a non-empty `nodes` array.
 ///
-/// Requires: `HL_DATA_REPO` set to a valid `homelab-admin` clone.
+/// Requires: `HL_STATE_REPO` set to a valid `homelab-state` clone.
 #[test]
 #[ignore]
 fn nodes_lists_inventory() {
-    let repo = match data_repo() {
+    let repo = match state_repo() {
         Some(r) => r,
         None => {
-            eprintln!("HL_DATA_REPO not set — skipping nodes_lists_inventory");
+            eprintln!("HL_STATE_REPO not set — skipping nodes_lists_inventory");
             return;
         }
     };
@@ -93,16 +93,16 @@ fn nodes_lists_inventory() {
 /// Run `hlctrl which <SVC>` against a live inventory node.
 ///
 /// Requires:
-/// - `HL_DATA_REPO` — inventory with real nodes
+/// - `HL_STATE_REPO` — inventory with real nodes
 /// - `HL_TEST_SERVICE` — name of a service known to be running (default: `traefik`)
 /// - Live SSH connectivity to at least one node
 #[test]
 #[ignore]
 fn which_finds_service() {
-    let repo = match data_repo() {
+    let repo = match state_repo() {
         Some(r) => r,
         None => {
-            eprintln!("HL_DATA_REPO not set — skipping which_finds_service");
+            eprintln!("HL_STATE_REPO not set — skipping which_finds_service");
             return;
         }
     };
@@ -146,15 +146,15 @@ fn which_finds_service() {
 /// Run `hlctrl --output json status` and verify at least one node reports `reachable: true`.
 ///
 /// Requires:
-/// - `HL_DATA_REPO` — inventory with real nodes
+/// - `HL_STATE_REPO` — inventory with real nodes
 /// - Live SSH connectivity to at least one node
 #[test]
 #[ignore]
 fn status_reaches_a_node() {
-    let repo = match data_repo() {
+    let repo = match state_repo() {
         Some(r) => r,
         None => {
-            eprintln!("HL_DATA_REPO not set — skipping status_reaches_a_node");
+            eprintln!("HL_STATE_REPO not set — skipping status_reaches_a_node");
             return;
         }
     };
@@ -200,15 +200,15 @@ fn status_reaches_a_node() {
 /// Run `hlctrl changelog validate` against the real `changes/` directory.
 ///
 /// Requires:
-/// - `HL_DATA_REPO` pointing at a valid `homelab-admin` clone with a `changes/`
+/// - `HL_STATE_REPO` pointing at a valid `homelab-state` clone with a `changes/`
 ///   directory containing well-formed entries.
 #[test]
 #[ignore]
 fn changelog_validate_passes() {
-    let repo = match data_repo() {
+    let repo = match state_repo() {
         Some(r) => r,
         None => {
-            eprintln!("HL_DATA_REPO not set — skipping changelog_validate_passes");
+            eprintln!("HL_STATE_REPO not set — skipping changelog_validate_passes");
             return;
         }
     };

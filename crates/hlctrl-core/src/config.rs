@@ -1,6 +1,6 @@
 //! Runtime configuration for the homelab-ctrl control plane.
 //!
-//! [`Config`] holds a **data-root pointer** (path to a `homelab-admin`
+//! [`Config`] holds a **state-root pointer** (path to a `homelab-state`
 //! working tree), SSH connection settings, and optional Gitea coordinates for
 //! changelog landing.  It stores pointers and policy, never homelab data
 //! itself.
@@ -9,7 +9,7 @@
 //!
 //! | Variable | Default | Notes |
 //! |---|---|---|
-//! | `HL_DATA_REPO` | `$HOME/homelab-admin` | Path to `homelab-admin` clone |
+//! | `HL_STATE_REPO` | `$HOME/homelab-state` | Path to `homelab-state` clone |
 //! | `HL_SSH_USER` | `hlctrl` | SSH login user (DESIGN §3.1) |
 //! | `SSH_IDENTITY_FILE` | _(none)_ | Optional `-i` key path |
 //! | `LOG_TAIL_MAX` | `500` | Hard cap for `homelab_logs` |
@@ -36,8 +36,8 @@ use crate::ssh::SshOpts;
 /// Runtime configuration for the homelab-ctrl control plane.
 #[derive(Debug, Clone)]
 pub struct Config {
-    /// Path to the `homelab-admin` clone / checkout.
-    pub data_root: PathBuf,
+    /// Path to the `homelab-state` clone / checkout (changelog entries and inventory).
+    pub state_root: PathBuf,
     /// SSH login user (default `"hlctrl"`).  Set via `HL_SSH_USER` (DESIGN §3.1).
     pub deploy_user: String,
     /// Optional path to an SSH identity file.
@@ -82,11 +82,11 @@ pub struct Config {
 impl Config {
     // ── Constructors ──────────────────────────────────────────────────────────
 
-    /// Create a [`Config`] pointing at `data_root` with all other fields at
+    /// Create a [`Config`] pointing at `state_root` with all other fields at
     /// their defaults.  Primary constructor for tests and read-only CLI paths.
-    pub fn with_data_root(data_root: impl Into<PathBuf>) -> Self {
+    pub fn with_state_root(state_root: impl Into<PathBuf>) -> Self {
         Self {
-            data_root: data_root.into(),
+            state_root: state_root.into(),
             deploy_user: "hlctrl".to_string(),
             identity_file: None,
             log_tail_max: 500,
@@ -124,14 +124,14 @@ impl Config {
     ///
     /// [`HashMap`]: std::collections::HashMap
     fn from_getter(get: impl Fn(&str) -> Option<String>) -> Result<Self> {
-        // ── data_root ─────────────────────────────────────────────────────────
-        let data_root = match get("HL_DATA_REPO") {
+        // ── state_root ─────────────────────────────────────────────────────────
+        let state_root = match get("HL_STATE_REPO") {
             Some(p) => PathBuf::from(p),
             None => {
                 let home = get("HOME").ok_or_else(|| {
-                    HlError::Config("HL_DATA_REPO unset and HOME unavailable".to_string())
+                    HlError::Config("HL_STATE_REPO unset and HOME unavailable".to_string())
                 })?;
-                PathBuf::from(home).join("homelab-admin")
+                PathBuf::from(home).join("homelab-state")
             }
         };
 
@@ -188,7 +188,7 @@ impl Config {
         let changelog_branch = get("HL_CHANGELOG_BRANCH").unwrap_or_else(|| "master".to_string());
 
         Ok(Self {
-            data_root,
+            state_root,
             deploy_user,
             identity_file,
             log_tail_max,
@@ -207,14 +207,14 @@ impl Config {
 
     // ── Derived paths ─────────────────────────────────────────────────────────
 
-    /// Path to the inventory node list: `<data_root>/inventory/nodes.yaml`.
+    /// Path to the inventory node list: `<state_root>/inventory/nodes.yaml`.
     pub fn inventory_path(&self) -> PathBuf {
-        self.data_root.join("inventory").join("nodes.yaml")
+        self.state_root.join("inventory").join("nodes.yaml")
     }
 
-    /// Path to the changes directory: `<data_root>/changes`.
+    /// Path to the changes directory: `<state_root>/changes`.
     pub fn changes_dir(&self) -> PathBuf {
-        self.data_root.join("changes")
+        self.state_root.join("changes")
     }
 
     // ── SSH helpers ───────────────────────────────────────────────────────────
@@ -299,11 +299,11 @@ mod tests {
         move |key: &str| owned.get(key).cloned()
     }
 
-    // ── with_data_root defaults ───────────────────────────────────────────────
+    // ── with_state_root defaults ───────────────────────────────────────────────
 
     #[test]
-    fn with_data_root_deploy_user_default() {
-        let cfg = Config::with_data_root("/srv/homelab-admin");
+    fn with_state_root_deploy_user_default() {
+        let cfg = Config::with_state_root("/srv/homelab-state");
         assert_eq!(cfg.deploy_user, "hlctrl");
     }
 
@@ -317,20 +317,20 @@ mod tests {
     }
 
     #[test]
-    fn with_data_root_log_tail_max_default() {
-        let cfg = Config::with_data_root("/srv/homelab-admin");
+    fn with_state_root_log_tail_max_default() {
+        let cfg = Config::with_state_root("/srv/homelab-state");
         assert_eq!(cfg.log_tail_max, 500);
     }
 
     #[test]
-    fn with_data_root_changelog_branch_default_master() {
-        let cfg = Config::with_data_root("/srv/homelab-admin");
+    fn with_state_root_changelog_branch_default_master() {
+        let cfg = Config::with_state_root("/srv/homelab-state");
         assert_eq!(cfg.changelog_branch, "master");
     }
 
     #[test]
-    fn with_data_root_ssh_opts_timers() {
-        let cfg = Config::with_data_root("/srv/homelab-admin");
+    fn with_state_root_ssh_opts_timers() {
+        let cfg = Config::with_state_root("/srv/homelab-state");
         let opts = cfg.ssh_opts();
         assert_eq!(opts.connect_timeout, 30);
         assert_eq!(opts.server_alive_interval, 15);
@@ -342,31 +342,31 @@ mod tests {
     }
 
     #[test]
-    fn with_data_root_inventory_path() {
-        let cfg = Config::with_data_root("/srv/homelab-admin");
+    fn with_state_root_inventory_path() {
+        let cfg = Config::with_state_root("/srv/homelab-state");
         assert_eq!(
             cfg.inventory_path(),
-            PathBuf::from("/srv/homelab-admin/inventory/nodes.yaml")
+            PathBuf::from("/srv/homelab-state/inventory/nodes.yaml")
         );
     }
 
     #[test]
-    fn with_data_root_changes_dir() {
-        let cfg = Config::with_data_root("/srv/homelab-admin");
+    fn with_state_root_changes_dir() {
+        let cfg = Config::with_state_root("/srv/homelab-state");
         assert_eq!(
             cfg.changes_dir(),
-            PathBuf::from("/srv/homelab-admin/changes")
+            PathBuf::from("/srv/homelab-state/changes")
         );
     }
 
-    // ── from_getter — only HL_DATA_REPO set ───────────────────────────────────
+    // ── from_getter — only HL_STATE_REPO set ───────────────────────────────────
 
     #[test]
-    fn from_getter_only_data_repo_applies_defaults() {
-        let map = HashMap::from([("HL_DATA_REPO", "/data/homelab-admin")]);
+    fn from_getter_only_state_repo_applies_defaults() {
+        let map = HashMap::from([("HL_STATE_REPO", "/data/homelab-state")]);
         let cfg = Config::from_getter(map_getter(map)).expect("should succeed");
 
-        assert_eq!(cfg.data_root, PathBuf::from("/data/homelab-admin"));
+        assert_eq!(cfg.state_root, PathBuf::from("/data/homelab-state"));
         assert_eq!(cfg.deploy_user, "hlctrl");
         assert!(cfg.identity_file.is_none());
         assert_eq!(cfg.log_tail_max, 500);
@@ -379,7 +379,7 @@ mod tests {
 
     #[test]
     fn channel_wait_defaults_to_sixty_seconds_and_is_configurable() {
-        let map = HashMap::from([("HL_DATA_REPO", "/data/homelab-admin")]);
+        let map = HashMap::from([("HL_STATE_REPO", "/data/homelab-state")]);
         let cfg = Config::from_getter(map_getter(map)).expect("should succeed");
         assert_eq!(
             cfg.ssh_opts().channel_wait,
@@ -387,7 +387,7 @@ mod tests {
         );
 
         let map = HashMap::from([
-            ("HL_DATA_REPO", "/data/homelab-admin"),
+            ("HL_STATE_REPO", "/data/homelab-state"),
             ("SSH_CHANNEL_WAIT_SECS", "5"),
         ]);
         let cfg = Config::from_getter(map_getter(map)).expect("should succeed");
@@ -401,7 +401,7 @@ mod tests {
 
     #[test]
     fn from_getter_hl_changelog_branch_default_master() {
-        let map = HashMap::from([("HL_DATA_REPO", "/data/homelab-admin")]);
+        let map = HashMap::from([("HL_STATE_REPO", "/data/homelab-state")]);
         let cfg = Config::from_getter(map_getter(map)).expect("should succeed");
         assert_eq!(
             cfg.changelog_branch, "master",
@@ -412,34 +412,34 @@ mod tests {
     #[test]
     fn from_getter_hl_changelog_branch_honored_when_set() {
         let map = HashMap::from([
-            ("HL_DATA_REPO", "/data/homelab-admin"),
+            ("HL_STATE_REPO", "/data/homelab-state"),
             ("HL_CHANGELOG_BRANCH", "production"),
         ]);
         let cfg = Config::from_getter(map_getter(map)).expect("should succeed");
         assert_eq!(cfg.changelog_branch, "production");
     }
 
-    // ── from_getter — no HL_DATA_REPO but HOME set ────────────────────────────
+    // ── from_getter — no HL_STATE_REPO but HOME set ────────────────────────────
 
     #[test]
-    fn from_getter_no_data_repo_falls_back_to_home() {
+    fn from_getter_no_state_repo_falls_back_to_home() {
         let map = HashMap::from([("HOME", "/home/user")]);
         let cfg = Config::from_getter(map_getter(map)).expect("should succeed");
         assert_eq!(
-            cfg.data_root,
-            PathBuf::from("/home/user/homelab-admin")
+            cfg.state_root,
+            PathBuf::from("/home/user/homelab-state")
         );
     }
 
-    // ── from_getter — neither HL_DATA_REPO nor HOME set ──────────────────────
+    // ── from_getter — neither HL_STATE_REPO nor HOME set ──────────────────────
 
     #[test]
-    fn from_getter_no_data_repo_no_home_returns_err() {
+    fn from_getter_no_state_repo_no_home_returns_err() {
         let map = HashMap::new();
         let err = Config::from_getter(map_getter(map)).expect_err("should fail");
         match err {
             HlError::Config(msg) => assert!(
-                msg.contains("HL_DATA_REPO unset and HOME unavailable"),
+                msg.contains("HL_STATE_REPO unset and HOME unavailable"),
                 "unexpected message: {msg}"
             ),
             other => panic!("expected HlError::Config, got {other:?}"),
@@ -451,7 +451,7 @@ mod tests {
     #[test]
     fn from_getter_bad_log_tail_max_returns_err() {
         let map = HashMap::from([
-            ("HL_DATA_REPO", "/data/homelab-admin"),
+            ("HL_STATE_REPO", "/data/homelab-state"),
             ("LOG_TAIL_MAX", "not-a-number"),
         ]);
         let err = Config::from_getter(map_getter(map)).expect_err("should fail");
@@ -468,7 +468,7 @@ mod tests {
     #[test]
     fn from_getter_identity_file_propagated_to_ssh_opts() {
         let map = HashMap::from([
-            ("HL_DATA_REPO", "/data/homelab-admin"),
+            ("HL_STATE_REPO", "/data/homelab-state"),
             ("SSH_IDENTITY_FILE", "/home/user/.ssh/id_ed25519"),
         ]);
         let cfg = Config::from_getter(map_getter(map)).expect("should succeed");
@@ -485,7 +485,7 @@ mod tests {
     fn known_hosts_file_defaults_to_none() {
         // Absent knob must leave OpenSSH's own ~/.ssh/known_hosts resolution
         // alone rather than pinning a path of our choosing.
-        let map = HashMap::from([("HL_DATA_REPO", "/data/homelab-admin")]);
+        let map = HashMap::from([("HL_STATE_REPO", "/data/homelab-state")]);
         let cfg = Config::from_getter(map_getter(map)).expect("should succeed");
         assert!(cfg.known_hosts_file.is_none());
         assert!(cfg.ssh_opts().known_hosts_file.is_none());
@@ -494,7 +494,7 @@ mod tests {
     #[test]
     fn known_hosts_file_propagated_to_ssh_opts() {
         let map = HashMap::from([
-            ("HL_DATA_REPO", "/data/homelab-admin"),
+            ("HL_STATE_REPO", "/data/homelab-state"),
             ("SSH_KNOWN_HOSTS_FILE", "/var/lib/hlctrl/known_hosts"),
         ]);
         let cfg = Config::from_getter(map_getter(map)).expect("should succeed");
@@ -510,7 +510,7 @@ mod tests {
         // Mirrors SSH_IDENTITY_FILE: an empty value would otherwise become a
         // bare `-o UserKnownHostsFile=` on the ssh command line.
         let map = HashMap::from([
-            ("HL_DATA_REPO", "/data/homelab-admin"),
+            ("HL_STATE_REPO", "/data/homelab-state"),
             ("SSH_KNOWN_HOSTS_FILE", ""),
         ]);
         let cfg = Config::from_getter(map_getter(map)).expect("should succeed");
@@ -526,7 +526,7 @@ mod tests {
         // SSH_IDENTITY_FILE="" must be treated identically to the variable
         // being absent — an empty path would silently pass `-i ""` to ssh.
         let map = HashMap::from([
-            ("HL_DATA_REPO", "/data/homelab-admin"),
+            ("HL_STATE_REPO", "/data/homelab-state"),
             ("SSH_IDENTITY_FILE", ""),
         ]);
         let cfg = Config::from_getter(map_getter(map)).expect("should succeed");
@@ -544,7 +544,7 @@ mod tests {
 
     #[test]
     fn ssh_opts_strict_host_checking_default_false() {
-        let cfg = Config::with_data_root("/srv/homelab-admin");
+        let cfg = Config::with_state_root("/srv/homelab-state");
         // DESIGN §9: default is accept-new.
         assert!(!cfg.ssh_opts().strict_host_checking);
     }
@@ -552,7 +552,7 @@ mod tests {
     #[test]
     fn from_getter_strict_host_checking_override_true() {
         let map = HashMap::from([
-            ("HL_DATA_REPO", "/data/homelab-admin"),
+            ("HL_STATE_REPO", "/data/homelab-state"),
             ("SSH_STRICT_HOST_CHECKING", "true"),
         ]);
         let cfg = Config::from_getter(map_getter(map)).expect("should succeed");
@@ -562,7 +562,7 @@ mod tests {
     #[test]
     fn from_getter_strict_host_checking_override_false_explicit() {
         let map = HashMap::from([
-            ("HL_DATA_REPO", "/data/homelab-admin"),
+            ("HL_STATE_REPO", "/data/homelab-state"),
             ("SSH_STRICT_HOST_CHECKING", "false"),
         ]);
         let cfg = Config::from_getter(map_getter(map)).expect("should succeed");
@@ -572,7 +572,7 @@ mod tests {
     #[test]
     fn from_getter_hl_ssh_user_overrides_default() {
         let map = HashMap::from([
-            ("HL_DATA_REPO", "/data/homelab-admin"),
+            ("HL_STATE_REPO", "/data/homelab-state"),
             ("HL_SSH_USER", "admin"),
         ]);
         let cfg = Config::from_getter(map_getter(map)).expect("should succeed");
@@ -583,13 +583,13 @@ mod tests {
 
     #[test]
     fn ssh_opts_port_none_by_default() {
-        let cfg = Config::with_data_root("/srv/homelab-admin");
+        let cfg = Config::with_state_root("/srv/homelab-state");
         assert!(cfg.ssh_opts().port.is_none());
     }
 
     #[test]
     fn ssh_opts_port_propagated_from_field() {
-        let mut cfg = Config::with_data_root("/srv/homelab-admin");
+        let mut cfg = Config::with_state_root("/srv/homelab-state");
         cfg.ssh_port = Some(2222);
         assert_eq!(cfg.ssh_opts().port, Some(2222));
     }
@@ -597,7 +597,7 @@ mod tests {
     #[test]
     fn from_getter_ssh_port_honored() {
         let map = HashMap::from([
-            ("HL_DATA_REPO", "/data/homelab-admin"),
+            ("HL_STATE_REPO", "/data/homelab-state"),
             ("SSH_PORT", "2222"),
         ]);
         let cfg = Config::from_getter(map_getter(map)).expect("should succeed");
@@ -607,7 +607,7 @@ mod tests {
     #[test]
     fn from_getter_bad_ssh_port_returns_err() {
         let map = HashMap::from([
-            ("HL_DATA_REPO", "/data/homelab-admin"),
+            ("HL_STATE_REPO", "/data/homelab-state"),
             ("SSH_PORT", "not-a-port"),
         ]);
         let err = Config::from_getter(map_getter(map)).expect_err("should fail");
