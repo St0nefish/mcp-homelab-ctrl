@@ -797,8 +797,10 @@ outside any project checkout, so nothing edits the files by hand. Before each
 command the CLI clones `HL_STATE_URL` when the path is missing and otherwise
 `git pull --ff-only`s at most once per 60 seconds; an unreachable remote with an
 existing clone only warns. `hlctrl state sync` forces a pull and fails on error;
-`hlctrl state path` prints the clone path for shell tooling. `HL_STATE_SYNC=off`
-disables all of this. Git runs with `GIT_TERMINAL_PROMPT=0`, so authentication
+`hlctrl state path` prints the clone path for shell tooling. Syncing applies to
+the managed default path only: an explicitly set `HL_STATE_REPO` is used as
+given unless `HL_STATE_SYNC=auto`, and `HL_STATE_SYNC=off` disables it
+everywhere. Git runs with `GIT_TERMINAL_PROMPT=0`, so authentication
 is whatever the user's own git/ssh config provides.
 
 The server does not clone or read `homelab-admin`. Durable conventions (TLS,

@@ -11,7 +11,7 @@
 //! |---|---|---|
 //! | `HL_STATE_REPO` | `$XDG_DATA_HOME/hlctrl/homelab-state` (else `$HOME/.local/share/hlctrl/homelab-state`) | Path to the `homelab-state` clone |
 //! | `HL_STATE_URL` | `ssh://git@git.example.org:222/stonefish/homelab-state.git` | Remote the standalone CLI clones from when the path is missing |
-//! | `HL_STATE_SYNC` | `auto` | `off` stops the CLI cloning/pulling the state repo (the server never does) |
+//! | `HL_STATE_SYNC` | `auto` for the default path, `off` when `HL_STATE_REPO` is set | `auto`/`off` forces the CLI to clone/pull the state repo or not (the server never does) |
 //! | `HL_SSH_USER` | `hlctrl` | SSH login user (DESIGN §3.1) |
 //! | `SSH_IDENTITY_FILE` | _(none)_ | Optional `-i` key path |
 //! | `LOG_TAIL_MAX` | `500` | Hard cap for `homelab_logs` |
@@ -47,7 +47,9 @@ pub struct Config {
     /// exist (`HL_STATE_URL`).  Unused by the server, which never clones.
     pub state_url: String,
     /// Whether the standalone CLI keeps `state_root` current — cloning it when
-    /// missing and pulling before commands (default `true`; `HL_STATE_SYNC=off`
+    /// missing and pulling before commands (default `true` only for the managed
+    /// default path; an explicit `HL_STATE_REPO` needs `HL_STATE_SYNC=auto`;
+    /// `HL_STATE_SYNC=off`
     /// disables).  The server ignores it: its clone is operator-created and
     /// updated by the push webhook.
     pub state_sync: bool,
@@ -168,7 +170,11 @@ impl Config {
             .map(|v| v.to_ascii_lowercase())
             .as_deref()
         {
-            None | Some("") | Some("auto") => true,
+            // A path given explicitly is used as is (fixtures, the server's
+            // operator-made clone); only the managed default path syncs
+            // unless `HL_STATE_SYNC=auto` asks for it.
+            None | Some("") => get("HL_STATE_REPO").is_none(),
+            Some("auto") => true,
             Some("off") => false,
             Some(other) => {
                 return Err(HlError::Config(format!(
@@ -497,6 +503,20 @@ mod tests {
         let cfg = Config::from_getter(map_getter(map)).expect("should succeed");
         assert!(!cfg.state_sync);
         assert_eq!(cfg.state_url, "ssh://example/state.git");
+    }
+
+    #[test]
+    fn from_getter_explicit_state_repo_does_not_sync_unless_asked() {
+        let explicit = HashMap::from([("HL_STATE_REPO", "/data/homelab-state")]);
+        let cfg = Config::from_getter(map_getter(explicit)).expect("should succeed");
+        assert!(!cfg.state_sync);
+
+        let asked = HashMap::from([
+            ("HL_STATE_REPO", "/data/homelab-state"),
+            ("HL_STATE_SYNC", "auto"),
+        ]);
+        let cfg = Config::from_getter(map_getter(asked)).expect("should succeed");
+        assert!(cfg.state_sync);
     }
 
     #[test]
