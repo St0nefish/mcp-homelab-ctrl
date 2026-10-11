@@ -6,6 +6,9 @@
 //! Every operation loads `Config::from_env()`, the inventory, and an SSH
 //! runner once at startup then dispatches to the appropriate `hlctrl-core`
 //! function.
+//!
+//! The `homelab-state` clone (`HL_STATE_REPO`) is cloned/refreshed before
+//! every command; see `hlctrl state` and `hlctrl_core::state`.
 
 mod compose_ops;
 mod dataset_destroy;
@@ -272,6 +275,13 @@ enum Cmd {
         all_nodes: bool,
     },
 
+    /// Manage the local `homelab-state` clone that backs inventory and the
+    /// changelog.
+    State {
+        #[command(subcommand)]
+        subcommand: StateCmd,
+    },
+
     /// Changelog operations.
     Changelog {
         #[command(subcommand)]
@@ -339,6 +349,14 @@ enum Cmd {
         #[arg(long, value_delimiter = ',')]
         services: Vec<String>,
     },
+}
+
+#[derive(Debug, Subcommand)]
+enum StateCmd {
+    /// Clone or fast-forward the state repo now (ignores the 60s freshness window).
+    Sync,
+    /// Print the path of the state clone.
+    Path,
 }
 
 #[derive(Debug, Subcommand)]
@@ -411,6 +429,27 @@ async fn main() -> Result<()> {
     let out = cli.output;
 
     let cfg = Config::from_env().context("failed to load configuration from environment")?;
+
+    // `state` manages the clone itself; every other command first makes sure
+    // it exists and is reasonably current.
+    if let Cmd::State { subcommand } = &cli.command {
+        match subcommand {
+            StateCmd::Path => println!("{}", cfg.state_root.display()),
+            StateCmd::Sync => {
+                let outcome = hlctrl_core::state::sync(&cfg, true)
+                    .await
+                    .context("failed to sync the state repo")?;
+                emit(out, &outcome);
+            }
+        }
+        return Ok(());
+    }
+    if let hlctrl_core::state::SyncOutcome::Stale { reason } = hlctrl_core::state::sync(&cfg, false)
+        .await
+        .context("failed to sync the state repo")?
+    {
+        eprintln!("warning: state repo not refreshed, using the local clone: {reason}");
+    }
     let inv = Inventory::load(&cfg.inventory_path()).context("failed to load node inventory")?;
     let runner = OpenSshRunner::new(
         SessionPool::new(cfg.ssh_opts()).context("cannot set up the SSH session pool")?,
@@ -623,6 +662,9 @@ async fn main() -> Result<()> {
                 process::exit(1);
             }
         }
+
+        // Handled before the inventory loads, above.
+        Cmd::State { .. } => {}
 
         Cmd::Changelog { subcommand } => match subcommand {
             ChangelogCmd::List {
