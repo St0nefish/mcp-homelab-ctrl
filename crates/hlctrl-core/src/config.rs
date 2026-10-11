@@ -9,7 +9,9 @@
 //!
 //! | Variable | Default | Notes |
 //! |---|---|---|
-//! | `HL_STATE_REPO` | `$HOME/homelab-state` | Path to `homelab-state` clone |
+//! | `HL_STATE_REPO` | `$XDG_DATA_HOME/hlctrl/homelab-state` (else `$HOME/.local/share/hlctrl/homelab-state`) | Path to the `homelab-state` clone |
+//! | `HL_STATE_URL` | `ssh://git@git.example.org:222/stonefish/homelab-state.git` | Remote the standalone CLI clones from when the path is missing |
+//! | `HL_STATE_SYNC` | `auto` | `off` stops the CLI cloning/pulling the state repo (the server never does) |
 //! | `HL_SSH_USER` | `hlctrl` | SSH login user (DESIGN §3.1) |
 //! | `SSH_IDENTITY_FILE` | _(none)_ | Optional `-i` key path |
 //! | `LOG_TAIL_MAX` | `500` | Hard cap for `homelab_logs` |
@@ -29,6 +31,9 @@ use std::path::PathBuf;
 use crate::error::{HlError, Result};
 use crate::ssh::SshOpts;
 
+/// Remote of the `homelab-state` repo, over the Gitea SSH port.
+pub const DEFAULT_STATE_URL: &str = "ssh://git@git.example.org:222/stonefish/homelab-state.git";
+
 // ---------------------------------------------------------------------------
 // Config
 // ---------------------------------------------------------------------------
@@ -38,6 +43,14 @@ use crate::ssh::SshOpts;
 pub struct Config {
     /// Path to the `homelab-state` clone / checkout (changelog entries and inventory).
     pub state_root: PathBuf,
+    /// Remote the standalone CLI clones `state_root` from when it does not
+    /// exist (`HL_STATE_URL`).  Unused by the server, which never clones.
+    pub state_url: String,
+    /// Whether the standalone CLI keeps `state_root` current — cloning it when
+    /// missing and pulling before commands (default `true`; `HL_STATE_SYNC=off`
+    /// disables).  The server ignores it: its clone is operator-created and
+    /// updated by the push webhook.
+    pub state_sync: bool,
     /// SSH login user (default `"hlctrl"`).  Set via `HL_SSH_USER` (DESIGN §3.1).
     pub deploy_user: String,
     /// Optional path to an SSH identity file.
@@ -87,6 +100,10 @@ impl Config {
     pub fn with_state_root(state_root: impl Into<PathBuf>) -> Self {
         Self {
             state_root: state_root.into(),
+            state_url: DEFAULT_STATE_URL.to_string(),
+            // An explicit path is used as given: tests and read-only callers
+            // never want a network clone or pull behind their back.
+            state_sync: false,
             deploy_user: "hlctrl".to_string(),
             identity_file: None,
             log_tail_max: 500,
@@ -125,13 +142,38 @@ impl Config {
     /// [`HashMap`]: std::collections::HashMap
     fn from_getter(get: impl Fn(&str) -> Option<String>) -> Result<Self> {
         // ── state_root ─────────────────────────────────────────────────────────
+        // The default lives under the XDG data dir, outside any project
+        // checkout, so nothing edits the files by hand: the tools own them.
         let state_root = match get("HL_STATE_REPO") {
             Some(p) => PathBuf::from(p),
             None => {
-                let home = get("HOME").ok_or_else(|| {
-                    HlError::Config("HL_STATE_REPO unset and HOME unavailable".to_string())
-                })?;
-                PathBuf::from(home).join("homelab-state")
+                let data_home = match get("XDG_DATA_HOME").filter(|s| !s.is_empty()) {
+                    Some(x) => PathBuf::from(x),
+                    None => {
+                        let home = get("HOME").ok_or_else(|| {
+                            HlError::Config("HL_STATE_REPO unset and HOME unavailable".to_string())
+                        })?;
+                        PathBuf::from(home).join(".local").join("share")
+                    }
+                };
+                data_home.join("hlctrl").join("homelab-state")
+            }
+        };
+
+        // ── state_url / state_sync ───────────────────────────────────────────
+        let state_url = get("HL_STATE_URL")
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| DEFAULT_STATE_URL.to_string());
+        let state_sync = match get("HL_STATE_SYNC")
+            .map(|v| v.to_ascii_lowercase())
+            .as_deref()
+        {
+            None | Some("") | Some("auto") => true,
+            Some("off") => false,
+            Some(other) => {
+                return Err(HlError::Config(format!(
+                    "HL_STATE_SYNC must be `auto` or `off`, got `{other}`"
+                )));
             }
         };
 
@@ -189,6 +231,8 @@ impl Config {
 
         Ok(Self {
             state_root,
+            state_url,
+            state_sync,
             deploy_user,
             identity_file,
             log_tail_max,
@@ -427,8 +471,39 @@ mod tests {
         let cfg = Config::from_getter(map_getter(map)).expect("should succeed");
         assert_eq!(
             cfg.state_root,
-            PathBuf::from("/home/user/homelab-state")
+            PathBuf::from("/home/user/.local/share/hlctrl/homelab-state")
         );
+        assert!(cfg.state_sync, "managed default path syncs");
+        assert_eq!(cfg.state_url, DEFAULT_STATE_URL);
+    }
+
+    #[test]
+    fn from_getter_no_state_repo_prefers_xdg_data_home() {
+        let map = HashMap::from([("HOME", "/home/user"), ("XDG_DATA_HOME", "/x/data")]);
+        let cfg = Config::from_getter(map_getter(map)).expect("should succeed");
+        assert_eq!(
+            cfg.state_root,
+            PathBuf::from("/x/data/hlctrl/homelab-state")
+        );
+    }
+
+    #[test]
+    fn from_getter_state_sync_and_url_overrides() {
+        let map = HashMap::from([
+            ("HL_STATE_REPO", "/data/homelab-state"),
+            ("HL_STATE_SYNC", "OFF"),
+            ("HL_STATE_URL", "ssh://example/state.git"),
+        ]);
+        let cfg = Config::from_getter(map_getter(map)).expect("should succeed");
+        assert!(!cfg.state_sync);
+        assert_eq!(cfg.state_url, "ssh://example/state.git");
+    }
+
+    #[test]
+    fn from_getter_bad_state_sync_returns_err() {
+        let map = HashMap::from([("HL_STATE_REPO", "/d"), ("HL_STATE_SYNC", "maybe")]);
+        let err = Config::from_getter(map_getter(map)).expect_err("should fail");
+        assert!(matches!(err, HlError::Config(m) if m.contains("HL_STATE_SYNC")));
     }
 
     // ── from_getter — neither HL_STATE_REPO nor HOME set ──────────────────────

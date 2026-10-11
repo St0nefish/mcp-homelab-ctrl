@@ -28,6 +28,10 @@ shell-based `homelab-admin` repo.
   with single-service / `--node` / `--all-nodes` targeting and
   TUI (default) / `--json` (NDJSON) / `--no-tui` rendering. `hlctrl privileges
   --check [--node X | --all-nodes]` calls `meta.hello` on each node's helper.
+  The CLI owns a `homelab-state` clone (`HL_STATE_REPO`, default under
+  `$XDG_DATA_HOME/hlctrl/`; `HL_STATE_URL`, `HL_STATE_SYNC=off`): it clones/pulls
+  before each command (`hlctrl_core::state`); `hlctrl state sync|path` for
+  scripts. Never edit that clone by hand; the server's clone is operator-made.
 - `crates/hlctrl-mcp` (bin `hlctrl-mcp`) — MCP server exposing homelab ops
   (inventory, discovery, deploys, changelog) to agents. See `docs/TOOLS.md`
   for the tool inventory (naming, auth tiers, error model).

@@ -193,7 +193,14 @@ impl GitRepo {
     /// operator has staged but not yet committed.
     async fn run_git_env(&self, env: &[(&str, &std::path::Path)], args: &[&str]) -> Result<String> {
         let mut cmd = tokio::process::Command::new("git");
-        cmd.kill_on_drop(true).arg("-C").arg(&self.dir).args(args);
+        // Never wait on a credential prompt: this runs unattended (webhook
+        // pulls, the standalone CLI's background sync), where a prompt would
+        // hang until the caller's timeout instead of failing.
+        cmd.kill_on_drop(true)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .arg("-C")
+            .arg(&self.dir)
+            .args(args);
         for (key, value) in env {
             cmd.env(key, value);
         }
@@ -210,6 +217,31 @@ impl GitRepo {
             let stderr = String::from_utf8_lossy(&output.stderr);
             let stderr = strip_line_ending(&stderr);
             Err(HlError::Git(format!("git {args:?} failed: {stderr}")))
+        }
+    }
+
+    /// `git clone --branch <branch> -- <url> <dir>`, returning a handle to the
+    /// new clone.
+    ///
+    /// `url` comes from operator configuration, never from a caller, and is
+    /// passed after `--` so it cannot be read as an option; `branch` is
+    /// validated by [`validate_git_ref`].  The parent of `dir` must exist.
+    pub async fn clone_from(url: &str, branch: &str, dir: &std::path::Path) -> Result<Self> {
+        validate_git_ref(branch)?;
+        let output = tokio::process::Command::new("git")
+            .kill_on_drop(true)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .args(["clone", "--branch", branch, "--", url])
+            .arg(dir)
+            .output()
+            .await
+            .map_err(|e| HlError::Git(format!("failed to spawn git: {e}")))?;
+        if output.status.success() {
+            Ok(Self::new(dir))
+        } else {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let stderr = strip_line_ending(&stderr);
+            Err(HlError::Git(format!("git clone of {url} failed: {stderr}")))
         }
     }
 

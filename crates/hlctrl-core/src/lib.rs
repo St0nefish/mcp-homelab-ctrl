@@ -12,6 +12,7 @@ pub mod priv_client;
 pub mod remote_cmd;
 pub mod ssh;
 pub mod ssh_pool;
+pub mod state;
 pub mod stream_lines;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_nodes;
